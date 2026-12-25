@@ -165,6 +165,7 @@ pub mod fs_std;
 pub mod heap_commit;
 pub mod image_sharing;
 pub mod interrupt;
+pub mod iommu_gate;
 pub mod job_control;
 mod job_leader;
 pub mod jobs;
@@ -329,6 +330,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(recv_pool::phases());
     out.extend_from_slice(no_receiver::phases());
     out.extend_from_slice(devmgr::phases());
+    out.extend_from_slice(iommu_gate::phases());
     out.extend_from_slice(pager::phases());
     out.extend_from_slice(budget::phases());
     out.extend_from_slice(node_handle::phases());

@@ -306,6 +306,7 @@ fn capture_bound_phase(caps: &Caps)
     );
     expect_busy_returns(
         authority,
+        1,
         |caps| snapshot_request(badge, caps),
         "SNAPSHOT beside the held SNAPSHOT",
     );
@@ -317,11 +318,13 @@ fn capture_bound_phase(caps: &Caps)
     );
     expect_busy_returns(
         handle,
+        1,
         checkpoint_request,
         "CHECKPOINT beside the held CHECKPOINT",
     );
     expect_busy_returns(
         startup_info().procmgr_endpoint,
+        2,
         |caps| {
             create_request(
                 procmgr_labels::CREATE_FROM_FILE,

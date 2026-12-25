@@ -30,45 +30,41 @@ third cap a `CREATE_DMA_HOLD` create returns); procmgr identifies the target pro
 `procmgr_labels::PROCESS_HANDLE` (kind 1, no rights) whose identity is the child's process badge,
 which tells it from the child's own procmgr cap (`ProcessInfo.procmgr_endpoint_cap`), badged with
 the process badge alone (kind 0). procmgr serves a label on a handle under that identity, so a
-handle names its child to every label, and refuses `DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`,
-`REGISTER_THREAD`, `REGISTER_END_QUEUE`, `READ_VERIFIED` and `QUIESCE`, which name their sender, on
-a badge of that kind with `UNAUTHORIZED`, deleting the caps the request carried: only the process
-itself sends them (§ Label 21, § Label 22, § Label 26, § Label 29, § Label 31, § Label 34).
-`BIND_DEATH_OBSERVER`, `LIST_CHILDREN`, `DESTROY_CHILD` and `CHECKPOINT` are served on a process
-handle only, `LIST_CHILDREN` and `DESTROY_CHILD` on a launcher handle too (below), and refused on
-any other cap but a launcher handle with `UNAUTHORIZED` (§ Label 25, § Process Tree, § Label 35). A
-release token is served `RELEASE_HOLD` alone, and `RELEASE_HOLD` is served on no other badge (§
-Label 3). A badge of a kind procmgr's main endpoint does not define is served no label. Each of
-these refusals is `UNAUTHORIZED`, made before the label is served, and deletes the caps the request
-carried ([docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern). A
-launcher handle gets none of them: its request gate decides every request on it first, and refuses
-one with `ipc::gate::REQUEST_REFUSED` (below). `READ_APP_FILE`, which names its sender too, and
-`CREATE_FROM_APP` are refused on a badge of any kind but the process's own, `CREATE_FROM_APP`
-being served on a session creator and a tree creator too (§ Session creator, § Tree creator), by
-procmgr's request gate instead, with `ipc::gate::REQUEST_REFUSED` (§ Label 38, § Label 39);
-`QUERY_IDENTITY` is served on the process's own badge, on a process handle and on a launcher handle
-alone (§ Label 40), and `QUERY_ROOT` on the process's own badge alone (§ Label 59).
-`MINT_VIEW_INSTALLER` and `CONFIGURE_TREE` are served on a session creator alone, `INSTALL_VIEW` on
-a view installer alone, and `LIST_JOBS` and `DESTROY_JOB` on a job root alone, by the request gate
-too (§ Label 49, § Label 50, § Label 51, § Jobs).
+handle names its child to every label.
+
+procmgr's **request gate** decides every request against one table, `procmgr_labels::TABLE`, before
+procmgr reads any of it ([docs/ipc-design.md](../../../docs/ipc-design.md) § Request Contract). A
+row of the table serves one label on badges of one kind, with the right it needs, if any, and the
+data words and caps of the label's layout. The gate refuses a request no row admits with
+`ipc::gate::REQUEST_REFUSED`, the reason in its data word 0 (§ Refusal reply there), and deletes the
+caps the request carried. It refuses, in this order, an unknown label: an unassigned one, or a label
+other than the four creates with a bit set above its low 16; then a badge of a kind no row serves
+the label on; a badge without the label's right; and a number of data words or of caps outside the
+label's. A section below states the badge, the words and the caps of its label, and its error codes
+are procmgr's answers to a request the gate admitted.
+
+A label that names its sender is served on the process's own procmgr cap (kind 0) alone, so only the
+process itself sends it: `DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`, `REGISTER_THREAD`,
+`REGISTER_END_QUEUE`, `READ_VERIFIED`, `READ_APP_FILE`, `QUIESCE`, `QUERY_ROOT`, `STOP_SELF`,
+`TAKE_EVENTS` and `EXIT_AS` among them. `CONFIGURE_NAMESPACE`, `CONFIGURE_CREATOR`,
+`BIND_DEATH_OBSERVER` and `CHECKPOINT` are served on a process handle alone, and the other labels of
+a process handle on a launcher handle too, under a right (below). A release token is served
+`RELEASE_HOLD` alone, and `RELEASE_HOLD` is served on no other badge (§ Label 3). `CREATE_PROCESS`
+and `CREATE_FROM_FILE` are served on the process's own cap, a process handle, a session creator and
+a tree creator; `CREATE_FROM_APP` on those but the process handle (§ Session creator, § Tree
+creator); and `CREATE_UNSEALED` on the process's own cap alone. `QUERY_IDENTITY` is served on the
+process's own cap, a process handle and a launcher handle (§ Label 40). `MINT_VIEW_INSTALLER`,
+`CONFIGURE_TREE` and `TRUST_EXTEND` are served on a session creator alone, `INSTALL_VIEW` on a view
+installer alone, and `LIST_JOBS` and `DESTROY_JOB` on a job root alone (§ Label 49, § Label 50, §
+Label 51, § Label 57, § Jobs).
 
 A **launcher handle**, the one handle a `CREATE_FROM_APP` reply carries (§ Label 39), is badged with
 a badge of kind `procmgr_labels::LAUNCHER_HANDLE` (kind 3) whose identity is the child's process
-badge and whose rights are some of the eleven of `procmgr_labels::LAUNCHER_RIGHTS`, below. procmgr
-checks every request on a launcher handle, and every `NARROW` on a badge of any kind, against its
-request gate's handle table (`procmgr_labels::HANDLE_TABLE`) before it reads it, but
-`QUERY_IDENTITY` and `QUERY_ROOT`, which the app table checks (§ Label 40, § Label 59). The table
-serves a launcher each label of the table below whose right it carries, with that label's data words
-and caps, and refuses any other request with `ipc::gate::REQUEST_REFUSED`, deleting its caps, the
-reason in its data word 0 ([docs/ipc-design.md](../../../docs/ipc-design.md) § Refusal reply): an
-unknown label for a label it has no row for, the labels this section gives the process handle alone
-(`CONFIGURE_NAMESPACE`, `CONFIGURE_CREATOR`, `BIND_DEATH_OBSERVER`, `CHECKPOINT`), the debug labels
-(§ Crash Endpoint and Debug Authority) and an unassigned opcode among them, and a missing right for
-a label whose right it lacks. So a section below that refuses a sender of another kind, or one
-without some authority, with `UNAUTHORIZED` refuses a launcher with `ipc::gate::REQUEST_REFUSED`
-instead. A launcher names its child to each label it is served as a process handle does, and a
-section below that names the process handle as a label's sender names a launcher carrying the
-label's right too. No right of a launcher reaches the child's namespace, its memory or its debugging
+badge and whose rights are some of the eleven of `procmgr_labels::LAUNCHER_RIGHTS`, below. The
+request gate serves a launcher each label of the table below whose right it carries, and no other. A
+launcher names its child to each label it is served as a process handle does, and a section below
+that names the process handle as a label's sender names a launcher carrying the label's right too.
+No right of a launcher reaches the child's namespace, its memory or its debugging
 ([docs/application-model.md](../../../docs/application-model.md) § Launching).
 
 | Right | Bit | Label it is served |
@@ -93,10 +89,8 @@ job-control handle carries no authority its launcher did not, and it is a handle
 give a job-control client without its start, query or narrowing, and without its destroy but for
 an interrupt's. The interrupt right, of either kind, carries the stop and the destroy that
 `INTERRUPT`'s defaults make of a process whose main thread cannot take the upcall (§ Label 43), so
-a handle that keeps it without `STOP` or `DESTROY` can still stop or end its process so. procmgr's
-request gate decides every request on it against the handle table, as on a launcher handle: it
-serves the label of each right it carries and refuses any other request with
-`ipc::gate::REQUEST_REFUSED`.
+a handle that keeps it without `STOP` or `DESTROY` can still stop or end its process so. The request
+gate serves it the label of each right it carries, and no other.
 
 | Right | Bit | Label it is served |
 |---|---|---|
@@ -134,9 +128,8 @@ label 61 in § Label 61: `QUERY_SENDER_IDENTITY`, label 62 in § Label 62: `CREA
 label 63 in § Label 63: `CRASH_REPORTER`,
 label 45 in § Label 45: `NARROW`, label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in § Label 33:
 `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and label 36 in
-§ Label 36: `QUERY_RESIDENCY`. Labels 4–7 and 10 are unassigned; procmgr replies `UNKNOWN_OPCODE`
-(`0xFFFF`) to them and to any other unknown opcode, and deletes the caps such a request carried (see
-§ Capability Transfer); on a launcher handle its request gate refuses them first, as above.
+§ Label 36: `QUERY_RESIDENCY`. Labels 4–7 and 10 are unassigned, and the request gate refuses them
+as any other unknown label.
 
 Memory-cap allocation is owned by memmgr, not procmgr, per
 [docs/process-lifecycle.md](../../../docs/process-lifecycle.md)
@@ -159,21 +152,13 @@ in the service's bootstrap rounds
 on the tree creator `TRUST_EXTEND` mints on it (§ Tree creator).
 
 procmgr serves a create on a session creator under its identity, as the create of the process it
-names: the creator, its band ceiling, its node and its recorded identity are that process's. Its
-request gate serves `CREATE_PROCESS` and `CREATE_FROM_FILE` on the kind against the handle table
-(`procmgr_labels::HANDLE_TABLE`), each with no right, 1 to 64 data words and 1 to 4 caps,
-`MINT_VIEW_INSTALLER` against the same table, with `SESSION_RIGHT_VIEW_INSTALLER`, no data word and
-one cap (§ Label 49), `CONFIGURE_TREE` against it too, with `SESSION_RIGHT_CONFIGURE_TREE`, one
-or two data words and one or two caps (§ Label 51), `TRUST_EXTEND` against it too, with
-`SESSION_RIGHT_TRUST_EXTEND`, one data word and two caps (§ Label 57), and `CREATE_FROM_APP` against
-the app table (`procmgr_labels::APP_TABLE`), with no right, as on the process's own badge
-(§ Label 39, step 1). It
-refuses every other label on the kind with
-`ipc::gate::REQUEST_REFUSED`, deleting its caps: a label of a process handle, of a launcher or of a
-job-control handle is a wrong kind, and `NARROW` is served no session creator. A
-`CREATE_FROM_APP` on a session creator that carries `SESSION_RIGHT_HIDDEN_ENTRY` may start an
-app's hidden entry, whatever the identity the process it names has (§ Label 39, step 6); a create
-on it may not ask for another session creator, since the process it names is not a fatal service.
+names: the creator, its band ceiling, its node and its recorded identity are that process's. The
+request gate serves the kind `CREATE_PROCESS`, `CREATE_FROM_FILE` and `CREATE_FROM_APP` with no
+right, each with the words and caps it takes on the process's own cap, and the labels of the rights
+below, and no other. A `CREATE_FROM_APP` on a session creator that carries
+`SESSION_RIGHT_HIDDEN_ENTRY` may start an app's hidden entry, whatever the identity the process it
+names has (§ Label 39, step 6); a create on it may not ask for another session creator, since the
+process it names is not a fatal service.
 
 | Right | Bit | What it is for |
 |---|---|---|
@@ -196,11 +181,10 @@ names the statement's members and their digests, which no holder of a handle is 
 holder may read it. A holder of a session creator carrying `SESSION_RIGHT_TRUST_EXTEND` builds an
 anchor set through it with `TRUST_EXTEND` (§ Label 57).
 
-Its request gate serves `CLOSE_INDEX` (§ Label 56) on the kind against the handle table
-(`procmgr_labels::HANDLE_TABLE`), with no right, no data word and no cap, and refuses every other
-label on it with `ipc::gate::REQUEST_REFUSED`. A process holds at most
-`procmgr_labels::INDEX_HANDLES_PER_PROCESS` (2) handles at once. A handle ends at `CLOSE_INDEX` or
-at the end of the process that opened it, and its index's frames return to the opener's account.
+The request gate serves the kind `CLOSE_INDEX` (§ Label 56), with no right, and no other label. A
+process holds at most `procmgr_labels::INDEX_HANDLES_PER_PROCESS` (2) handles at once. A handle ends
+at `CLOSE_INDEX` or at the end of the process that opened it, and its index's frames return to the
+opener's account.
 
 ### Tree creator
 
@@ -212,12 +196,11 @@ rights of that session creator less `SESSION_RIGHT_TRUST_EXTEND`
 `SESSION_RIGHT_HIDDEN_ENTRY` alone.
 
 procmgr serves a create on a tree creator as a create on that session creator (§ Session creator),
-and records each child it creates with the set. Its request gate serves `CREATE_PROCESS` and
-`CREATE_FROM_FILE` on the kind against the handle table, `CREATE_FROM_APP` against the app table
-(`procmgr_labels::APP_TABLE`), each with no right, and `RELEASE_TREE_CREATOR` (§ Label 58), and
-refuses every other label on it with `ipc::gate::REQUEST_REFUSED`, a wrong kind. `TRUST_EXTEND` is
-among them, so a tree creator never mints or widens a set. Every child of a process recorded with
-the set takes the same set, and no process changes its set.
+and records each child it creates with the set. The request gate serves the kind `CREATE_PROCESS`,
+`CREATE_FROM_FILE`, `CREATE_FROM_APP` and `RELEASE_TREE_CREATOR` (§ Label 58), each with no right,
+and no other label. `TRUST_EXTEND` is served on a session creator alone, so a tree creator never
+mints or widens a set. Every child of a process recorded with the set takes the same set, and no
+process changes its set.
 
 A tree creator ends at `RELEASE_TREE_CREATOR` or at the end of the process that holds the session
 creator it was minted on. The set is freed when the tree creator and the last process recorded with
@@ -466,7 +449,7 @@ holds a handle to it.
 |---|---|---|
 | 1 | `INVALID_ELF` | The verified body's ELF validation or relocation failed (the TLS block's checks aside, see `OUT_OF_MEMORY`), or the image has more than `LOAD_SEGMENTS_MAX` (64) `PT_LOAD` segments or takes more than `IMAGE_PAGES_MAX` (16,384) pages in memory ([docs/limits.md](../../../docs/limits.md) § 2.4 Userspace Compile-Time Constants) |
 | 2 | `OUT_OF_MEMORY` | procmgr's own `CSpace` is short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), or memory-cap, kernel-object, or badge allocation failed, the copy of the object among them, for a reason other than a max (`LIMIT`), the main thread's TLS block could not be built, the stack or IPC-buffer pages could not be mapped, the pager of a child that attaches a shared image or is restored could not be bound (**Pinned flag** below), or, with `CREATE_DMA_HOLD`, the room for the child's held reclaim or the derivation of its release token (the child, never started, is destroyed and its pages returned) |
-| 7 | `INVALID_ARGUMENT` | No module capability, the length is zero or past the cap's pages, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY` or `CREATE_CHARGE_NODE` set without a cap of its own (**Death relay** below), reserved label bits (38, 39, `[43..64]`) set, `CREATE_CREATOR_NAMED` without a creator endpoint or with `CREATE_RESTORE` (**Named-creator flag** below), the scheduling fields violate the resolution rules below (band above the creator's ceiling, or priority above the resolved band), the argv and env violate the rules of **argv and env** below, `CREATE_PHYS_ACCESS` comes from a creator that is not phys-class (**Physical-address flag** below), or the request's badge names no live process or one a destroy has begun on (§ Process Tree), as when the creator's destroy begins before the child is recorded or before procmgr's reply delivers it, or a destroy marked the child itself (`DESTROY_CHILD`, or a destroy of a subtree it is in) before procmgr's reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` comes without its data word, or `CREATE_RESERVE` comes from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (**Memory max and reserve** below), `CREATE_FATAL` comes from a creator other than the un-badged one (**Fatal flag** below), `CREATE_SESSION_CREATOR` comes from a creator that is not a fatal service or with `CREATE_DMA_HOLD` (**Session-creator flag** below), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore** below) |
+| 7 | `INVALID_ARGUMENT` | cap[0] is null, the length is zero or past the cap's pages, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY` or `CREATE_CHARGE_NODE` set without a cap of its own (**Death relay** below), reserved label bits below 48 (38, 39, `[43..48]`) set (the request gate refuses one from 48 up as an unknown label, § Messages), `CREATE_CREATOR_NAMED` without a creator endpoint or with `CREATE_RESTORE` (**Named-creator flag** below), the scheduling fields violate the resolution rules below (band above the creator's ceiling, or priority above the resolved band), the argv and env violate the rules of **argv and env** below, `CREATE_PHYS_ACCESS` comes from a creator that is not phys-class (**Physical-address flag** below), or the request's badge names no live process or one a destroy has begun on (§ Process Tree), as when the creator's destroy begins before the child is recorded or before procmgr's reply delivers it, or a destroy marked the child itself (`DESTROY_CHILD`, or a destroy of a subtree it is in) before procmgr's reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` comes without its data word, or `CREATE_RESERVE` comes from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (**Memory max and reserve** below), `CREATE_FATAL` comes from a creator other than the un-badged one (**Fatal flag** below), `CREATE_SESSION_CREATOR` comes from a creator that is not a fatal service or with `CREATE_DMA_HOLD` (**Session-creator flag** below), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore** below) |
 | 11 | `MAP_FAILED` | The module cap, a copy frame or a segment could not be mapped |
 | 12 | `INSUFFICIENT_RIGHTS` | The module cap lacks the map right, or a rights derivation failed during segment load |
 | 14 | `ARGV_ENV_STILL_MAPPED` | A copy window of the argv and env would not unmap; the caller withholds its argv/env run (**argv and env** below) |
@@ -603,11 +586,11 @@ quarantined for the rest of the boot
 Teardown). The release token is the create reply's cap[2], a SEND badged with a badge of kind
 `procmgr_labels::RELEASE_TOKEN` (kind 2, no rights) whose identity is the child's process badge;
 procmgr mints it only here, so only the creator, or a process the creator hands it to, can release
-the hold. procmgr refuses every label but `RELEASE_HOLD` on the token with `UNAUTHORIZED` (§
-Messages). A child destroyed before `START_PROCESS` never ran, so it touched no device, and its
-teardown sends `PROCESS_DIED` at once. procmgr reserves the room the child's parked record takes
-before it replies to the create, so no teardown frees a held child's pages for want of a record;
-when it cannot, or cannot derive the token, the create fails with `OUT_OF_MEMORY`.
+the hold. The request gate serves the token no label but `RELEASE_HOLD` (§ Messages). A child
+destroyed before `START_PROCESS` never ran, so it touched no device, and its teardown sends
+`PROCESS_DIED` at once. procmgr reserves the room the child's parked record takes before it replies
+to the create, so no teardown frees a held child's pages for want of a record; when it cannot, or
+cannot derive the token, the create fails with `OUT_OF_MEMORY`.
 
 **Physical-address flag.** The label's bit 30 (`CREATE_PHYS_ACCESS`, in the window shared with
 `CREATE_FROM_FILE`) creates the child phys-class: procmgr registers it with memmgr with
@@ -636,9 +619,7 @@ donations. The creator is the process the request's badge names, and the child's
 the creator's node, so a max on the creator's node bounds its children too. A child of the
 un-badged creator (badge 0: init, or svcmgr's mint source) is a top-level node. procmgr refuses a
 request whose badge names no live process (a reaped process's own cap or handle) with
-`INVALID_ARGUMENT` before any resource is acquired: its child would sit under no creator's node. A
-cap of another kind, such as a release token, is refused `UNAUTHORIZED` before that, and a launcher
-handle `ipc::gate::REQUEST_REFUSED` (§ Messages).
+`INVALID_ARGUMENT` before any resource is acquired: its child would sit under no creator's node.
 
 The label's bit 31 (`CREATE_MEMORY_MAX`) carries a max in pages in the data word after the fixed
 ones: data[1] of either create label, four words later with `CREATE_ARGV_ENV`. A request that sets
@@ -764,11 +745,13 @@ it passes descriptors ([runtime/ruststd](../../../runtime/ruststd/README.md) § 
 **Scheduling fields.** Bits `[18..23]` (`CREATE_PRIORITY`) and `[23..28]`
 (`CREATE_BAND_MAX`) of the label window — shared by `CREATE_PROCESS` and
 `CREATE_FROM_FILE` — carry the child's scheduling placement; bits 38, 39 and `[43..64]`
-remain reserved and MUST be zero (`INVALID_ARGUMENT` otherwise, which keeps a
-future field addition provably additive). Resolution, against the **creator's
-band ceiling** (badge 0 = init, ceiling `sched_policy::PROCMGR_PRIORITY` (27), so no band
-procmgr mints reaches `MEMMGR_PRIORITY` (28), which only memmgr's receive threads run at after
-init's reap; a badged caller's ceiling is its own minted `band_max`; a badge that names no
+remain reserved and MUST be zero, which keeps a future field addition provably
+additive: procmgr refuses bits 38, 39 and `[43..48]` with `INVALID_ARGUMENT`, and
+its request gate bits `[48..64]` with `REQUEST_REFUSED`, as an unknown label
+(§ Messages). Resolution, against the **creator's band ceiling** (badge 0 = init,
+ceiling `sched_policy::PROCMGR_PRIORITY` (27), so no band procmgr mints reaches
+`MEMMGR_PRIORITY` (28), which only memmgr's receive threads run at after init's
+reap; a badged caller's ceiling is its own minted `band_max`; a badge that names no
 live process is refused, as **Memory max and reserve** above says):
 
 | Field | 0 (unspecified) | Nonzero |
@@ -859,13 +842,12 @@ memmgr `PROCESS_DIED` for the child's memmgr badge, deletes its copy of the
 child's badged memmgr SEND, and drops the held record, so memmgr returns the
 child's frames to its free pool.
 
-procmgr serves the label only when the sender's badge is of kind
-`procmgr_labels::RELEASE_TOKEN`, and looks the child up by its identity. Any other sender carrying
-the child's badge, its process handle and the child's own procmgr cap included,
-however the child granted a copy onward before it died, is refused
-`UNAUTHORIZED` and the hold stays. Like every badge-gated label, the token can
-be minted by a holder of an un-badged SEND on procmgr's endpoint, which only
-init and svcmgr hold (§ `REGISTER_INIT_TEARDOWN`).
+The request gate serves the label on a badge of kind `procmgr_labels::RELEASE_TOKEN` alone, and
+procmgr looks the child up by its identity. It refuses any other sender carrying the child's badge,
+its process handle and the child's own procmgr cap included, however the child granted a copy onward
+before it died, and the hold stays. Like every badge-gated label, the token can be minted by a
+holder of an un-badged SEND on procmgr's endpoint, which only init and svcmgr hold (§
+`REGISTER_INIT_TEARDOWN`).
 
 procmgr replies to a `DESTROY_PROCESS` only once the child is torn down and its
 record parked, by whichever of its threads tore the child down, since a
@@ -888,7 +870,7 @@ to a new child.
 | Code | Name | Meaning |
 |---|---|---|
 | 4 | `INVALID_BADGE` | procmgr holds no reclaim for the token's child |
-| 13 | `UNAUTHORIZED` | The sender's badge is not of kind `RELEASE_TOKEN`: it is not a release token; any hold stays |
+
 
 ### Label 8: `DESTROY_PROCESS`
 
@@ -965,16 +947,15 @@ child. Sent on the process handle.
 procmgr copies each cap into the child's CSpace and writes the slots into the
 direction's `<dir>_memory_cap`, `<dir>_data_notification_cap`, and
 `<dir>_space_notification_cap` fields of the child's `ProcessInfo`, then deletes
-its own copies. It deletes every cap the request carried on success and on
-every failure, including caps past cap[2]. Every check precedes the copies, and
-a copy that fails revokes the copies already made, so a refused call installs
-nothing in the child. A spawner calls this once per piped direction. A second
-call for a direction already configured is refused, since procmgr cannot remove
-the earlier triple from the child's CSpace.
+its own copies. It deletes every cap the request carried on success and on every failure. Every
+check precedes the copies, and a copy that fails revokes the copies already made, so a refused call
+installs nothing in the child. A spawner calls this once per piped direction. A second call for a
+direction already configured is refused, since procmgr cannot remove the earlier triple from the
+child's CSpace.
 
 **Error codes:** 2 `OUT_OF_MEMORY` (mapping or `cap_copy` failed), 4
-`INVALID_BADGE`, 5 `ALREADY_STARTED`, 7 `INVALID_ARGUMENT` (fewer than three
-caps, a zero cap, an unknown direction, or a direction already configured).
+`INVALID_BADGE`, 5 `ALREADY_STARTED`, 7 `INVALID_ARGUMENT` (a null cap, an unknown direction, or a
+direction already configured).
 
 ### Label 12: `CONFIGURE_NAMESPACE`
 
@@ -1003,11 +984,9 @@ which the kernel moves only through a cap with `GRANT`
 § Label 13). A `SEND`-only copy would withhold nothing a lookup does not
 hand back, since every cap a lookup through the anchor returns carries
 `SEND_GRANT`. It does not validate cap shape.
-procmgr consumes the transferred caps on success and failure alike, and deletes
-any cap past cap[1].
+procmgr consumes the transferred caps on success and failure alike.
 
-**Error codes:** 4 `INVALID_BADGE`, 5 `ALREADY_STARTED`, 7 `INVALID_ARGUMENT`
-(no cap in cap[0]).
+**Error codes:** 4 `INVALID_BADGE`, 5 `ALREADY_STARTED`, 7 `INVALID_ARGUMENT` (a null cap[0]).
 
 ### Label 37: `CONFIGURE_CREATOR`
 
@@ -1031,10 +1010,10 @@ the protocol to `creator_rounds`. It deletes every cap the request carried, on s
 every failure. Every check precedes the copy, so a refused call installs nothing.
 
 **Error codes:** 2 `OUT_OF_MEMORY` (mapping or `cap_copy` failed), 4 `INVALID_BADGE`, 5
-`ALREADY_STARTED`, 7 `INVALID_ARGUMENT` (no cap, a cap that is not an endpoint SEND, an unknown
-protocol, `CREATOR_ROUNDS_NAMED` for a child `CREATE_RESTORE` made, which resumes past the startup
-that takes the named rounds, or a child that already holds a creator endpoint, from its create or an
-earlier call).
+`ALREADY_STARTED`, 7 `INVALID_ARGUMENT` (a cap that is not an endpoint SEND, an unknown protocol,
+`CREATOR_ROUNDS_NAMED` for a child `CREATE_RESTORE` made, which resumes past the startup that takes
+the named rounds, or a child that already holds a creator endpoint, from its create or an earlier
+call).
 
 ### Label 13: `CREATE_FROM_FILE`
 
@@ -1134,7 +1113,7 @@ included, as for `CREATE_PROCESS`.
 |---|---|---|
 | 1 | `INVALID_ELF` | The verified body's ELF validation or relocation failed (the TLS block's checks aside, see `OUT_OF_MEMORY`), or the image has more than `LOAD_SEGMENTS_MAX` (64) `PT_LOAD` segments or takes more than `IMAGE_PAGES_MAX` (16,384) pages in memory ([docs/limits.md](../../../docs/limits.md) § 2.4 Userspace Compile-Time Constants) |
 | 2 | `OUT_OF_MEMORY` | procmgr's own `CSpace` is short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), or memory-cap, kernel-object, or badge allocation failed, the copy of the object among them, for a reason other than a max (`LIMIT`), the main thread's TLS block could not be built (an oversized or overaligned `PT_TLS`, or a mapping), the stack or IPC-buffer pages could not be mapped, the pager of a child that attaches a shared image or is restored could not be bound (§ Label 1, **Pinned flag**), the file's server refused the read session, its open or a read for want of memory, the session's page or its own (`fs_errors::OUT_OF_MEMORY`, **Read session**), or, with `CREATE_DMA_HOLD`, the room for the child's held reclaim or the derivation of its release token (the child, never started, is destroyed and its pages returned) |
-| 7 | `INVALID_ARGUMENT` | No file cap, `file_size` zero, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY`, `CREATE_ARGV_ENV` or `CREATE_CHARGE_NODE` set without a cap of its own, reserved label bits (38, 39, `[43..64]`) set, `CREATE_CREATOR_NAMED` without a creator endpoint or with `CREATE_RESTORE` (Label 1's **Named-creator flag**), `CREATE_PHYS_ACCESS` from a creator that is not phys-class (Label 1's **Physical-address flag**), a badge that names no live process or one a destroy has begun on before the reply delivers the child, a destroy that marked the child itself before the reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` without its data word, or `CREATE_RESERVE` from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (Label 1's **Memory max and reserve**), `CREATE_FATAL` from a creator other than the un-badged one (Label 1's **Fatal flag**), `CREATE_SESSION_CREATOR` from a creator that is not a fatal service or with `CREATE_DMA_HOLD` (Label 1's **Session-creator flag**), the scheduling fields violate the resolution rules (band above the creator's ceiling, or priority above the resolved band), or the argv and env violate the rules of **argv and env** (§ Label 1), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore**, § Label 1) |
+| 7 | `INVALID_ARGUMENT` | cap[0] is null, `file_size` zero, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY`, `CREATE_ARGV_ENV` or `CREATE_CHARGE_NODE` set without a cap of its own, reserved label bits below 48 (38, 39, `[43..48]`) set (the request gate refuses one from 48 up as an unknown label, § Messages), `CREATE_CREATOR_NAMED` without a creator endpoint or with `CREATE_RESTORE` (Label 1's **Named-creator flag**), `CREATE_PHYS_ACCESS` from a creator that is not phys-class (Label 1's **Physical-address flag**), a badge that names no live process or one a destroy has begun on before the reply delivers the child, a destroy that marked the child itself before the reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` without its data word, or `CREATE_RESERVE` from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (Label 1's **Memory max and reserve**), `CREATE_FATAL` from a creator other than the un-badged one (Label 1's **Fatal flag**), `CREATE_SESSION_CREATOR` from a creator that is not a fatal service or with `CREATE_DMA_HOLD` (Label 1's **Session-creator flag**), the scheduling fields violate the resolution rules (band above the creator's ceiling, or priority above the resolved band), or the argv and env violate the rules of **argv and env** (§ Label 1), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore**, § Label 1) |
 | 10 | `IO_ERROR` | The `FS_SESSION` or the `FS_OPEN` of the file cap failed, for a reason other than a max (`LIMIT`) or a want of memory (`OUT_OF_MEMORY`), or went unanswered for `FILE_CAP_CALL_TIMEOUT_MS`, or, for a sender other than the fatal services, the whole read passed `FILE_REQUEST_DEADLINE_MS` (30 s from admission; § Requests that wait on a sender's server), or the object's bytes did not all arrive: an `FS_READ_MEMORY` against procmgr's open failed for such another reason, went unanswered for that long or returned zero bytes before `file_size`, its cache page could not be mapped, or its reply named a range past that page |
 | 11 | `MAP_FAILED` | A copy frame or a segment could not be mapped |
 | 12 | `INSUFFICIENT_RIGHTS` | Rights derivation failed during segment load |
@@ -1166,14 +1145,14 @@ whose process handles init endows.
 | cap[0] | a cap on the observing `EventQueue` carrying `POST` |
 
 procmgr binds the queue with `aspace_bind_notification` and deletes its copy of the cap on every
-outcome, as it deletes any further cap. Once bound, the first terminal end of any thread of the
-child, a fault or a `sys_aspace_exit`, posts the death entry `(exit reason, correlator)` to the
-queue, once: a later end posts nothing ([syscalls.md](../../../core/kernel/docs/syscalls.md) §
-`SYS_ASPACE_BIND_NOTIFICATION` (53)). A child that has already ended posts its retained reason at
-once, so a bind that follows the end loses nothing. The binding takes one death-observer node of the
-queue's pool until the child's address space is torn down (none when the bind follows the end). Only
-a terminal end posts: `sys_thread_exit` posts only to the exiting thread's observers, and a teardown
-(`DESTROY_PROCESS`, or procmgr's reap) posts to neither
+outcome. Once bound, the first terminal end of any thread of the child, a fault or a
+`sys_aspace_exit`, posts the death entry `(exit reason, correlator)` to the queue, once: a later end
+posts nothing ([syscalls.md](../../../core/kernel/docs/syscalls.md) § `SYS_ASPACE_BIND_NOTIFICATION`
+(53)). A child that has already ended posts its retained reason at once, so a bind that follows the
+end loses nothing. The binding takes one death-observer node of the queue's pool until the child's
+address space is torn down (none when the bind follows the end). Only a terminal end posts:
+`sys_thread_exit` posts only to the exiting thread's observers, and a teardown (`DESTROY_PROCESS`,
+or procmgr's reap) posts to neither
 ([docs/process-lifecycle.md](../../../docs/process-lifecycle.md#exit-reason) § Exit reason). A fault
 or `sys_aspace_exit` of the main thread that is its address space's first terminal end posts both to
 this observer and to the main thread's observers; a later one posts only to the main thread's
@@ -1187,8 +1166,8 @@ observers.
 |---|---|---|
 | 2 | `OUT_OF_MEMORY` | The queue has no free death-observer node |
 | 4 | `INVALID_BADGE` | The handle names no live process: it was torn down, or never created |
-| 7 | `INVALID_ARGUMENT` | No cap, or a cap that is not an `EventQueue` cap carrying `POST` |
-| 13 | `UNAUTHORIZED` | Not sent on a process handle: the child's own procmgr cap, or any other badge but a launcher handle, which the request gate refuses with `ipc::gate::REQUEST_REFUSED` (§ Messages) |
+| 7 | `INVALID_ARGUMENT` | cap[0] is not an `EventQueue` cap carrying `POST` |
+
 
 ---
 
@@ -1232,10 +1211,10 @@ parent link is the session model's process tree
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::LIST_CHILDREN` (27) |
-| sent on | the process's handle, or its launcher handle carrying `LAUNCHER_RIGHT_LIST_CHILDREN`; a launcher without that right is refused by the request gate with `ipc::gate::REQUEST_REFUSED` (§ Messages), and any other cap with `UNAUTHORIZED` |
+| sent on | the process's handle, or its launcher handle carrying `LAUNCHER_RIGHT_LIST_CHILDREN` |
 | `data[0]` | `0` to start the walk, `1` to resume after the badge in `data[1]` |
 | `data[1]` | The cursor badge when `data[0]` is `1` |
-| caps | none; procmgr deletes any cap the message carried |
+| caps | None |
 
 Reply `SUCCESS` with `data[0]` = the page's count, then, for each child of the process above the
 cursor in ascending badge order, `LIST_CHILDREN_WORDS_PER_ENTRY` (11) words: a `LIST_PROCESSES`
@@ -1255,9 +1234,9 @@ failed query, reports `0`. Refusals: `INVALID_BADGE` when the handle names no li
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::DESTROY_CHILD` (28) |
-| sent on | the parent's handle, or its launcher handle carrying `LAUNCHER_RIGHT_DESTROY_CHILD`; a launcher without that right is refused by the request gate with `ipc::gate::REQUEST_REFUSED` (§ Messages), and any other cap with `UNAUTHORIZED` |
+| sent on | the parent's handle, or its launcher handle carrying `LAUNCHER_RIGHT_DESTROY_CHILD` |
 | `data[0]` | The badge of one child of the process, as `LIST_CHILDREN` lists it |
-| caps | none; procmgr deletes any cap the message carried |
+| caps | None |
 
 Destroy the named child together with every process below it, as `DESTROY_PROCESS` destroys a
 process (§ Label 8), a child that has already ended included. The check that the badge names a child
@@ -1272,7 +1251,7 @@ child of the process, a grandchild or a child a destroy has marked among them.
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::REGISTER_END_QUEUE` (29) |
-| caller's cap badge | The sender's own process badge (its `ProcessInfo.procmgr_endpoint_cap`); a process handle is refused (§ Messages) |
+| caller's cap badge | The sender's own process badge (its `ProcessInfo.procmgr_endpoint_cap`) (§ Messages) |
 | `data[0]` | The correlator every post to the queue carries |
 | cap[0] | A cap on an `EventQueue` carrying `POST`, the end queue |
 
@@ -1284,11 +1263,11 @@ its own death observers and makes each destroy, so the holder of the queue's rec
 the end whoever caused it. A process registers one queue for its life: procmgr refuses a second with
 `END_QUEUE_PRESENT`, so no process replaces the queue another holder watches its end through.
 procmgr does not check the cap's type or rights: a cap that is no `POST` cap on an event queue is
-kept as the queue, and the post to it fails. procmgr deletes caps past cap[0], the queue of a
-refused request, and its copy of the queue once it has posted. Replies `SUCCESS`; `INVALID_ARGUMENT`
-without a cap; `INVALID_BADGE` when the badge names no live process; `UNAUTHORIZED` when the request
-came on a process handle; `END_QUEUE_PRESENT` (19) when the process registered a queue before.
-Telling another holder of one's own end confers no authority over anything.
+kept as the queue, and the post to it fails. procmgr deletes the queue of a refused request, and its
+copy of the queue once it has posted. Replies `SUCCESS`; `INVALID_ARGUMENT` for a null cap[0];
+`INVALID_BADGE` when the badge names no live process; `END_QUEUE_PRESENT` (19) when the process
+registered a queue before. Telling another holder of one's own end confers no authority over
+anything.
 
 ---
 
@@ -1303,18 +1282,16 @@ either create label), per
 procmgr consumes the cap during
 process creation and does not return it.
 
-Every cap a request transfers lands in procmgr's CSpace, whether or not the
-request's layout names it. procmgr deletes the caps a layout does not name
-(caps past the last named position, and every cap of a label that names none:
-`START_PROCESS`, `RELEASE_HOLD`, `DESTROY_PROCESS`, `QUERY_PROCESS`, `LIST_CHILDREN`,
-`DESTROY_CHILD`, `INIT_TEARDOWN_DONE`, and unknown opcodes), and every cap of a refused request, a
-refused `REGISTER_THREAD`'s thread cap among them, except the init-reap
-refusals of an un-badged sender that keep caps init may still be running on
-(§ `REGISTER_INIT_TEARDOWN`), and the `BUSY` refusal, which carries the caps back (§ Requests that
-wait on a sender's server). A padded or refused request from any badged sender
-therefore cannot grow procmgr's CSpace. Replies to the calls procmgr makes on a
-caller-supplied file cap are treated the same way: procmgr deletes every reply
-cap it does not use.
+Every cap a request transfers lands in procmgr's CSpace, whether or not the request's layout names
+it. The request gate refuses a request with a cap past its label's layout, or with one on a label
+that names none, and deletes the caps of every request it refuses (§ Messages). procmgr deletes the
+caps a create carries that its flags name no place for (§ Label 1), and every cap of a request it
+refuses itself, a refused `REGISTER_THREAD`'s thread cap among them, except the init-reap refusals
+of an un-badged sender that keep caps init may still be running on (§ `REGISTER_INIT_TEARDOWN`), and
+the `BUSY` refusal, which carries the caps back (§ Requests that wait on a sender's server). A
+padded or refused request from any badged sender therefore cannot grow procmgr's CSpace. Replies to
+the calls procmgr makes on a caller-supplied file cap are treated the same way: procmgr deletes
+every reply cap it does not use.
 
 On the reply to a create of a signed object (`CREATE_PROCESS`, `CREATE_FROM_FILE`), procmgr
 transfers a badged process handle endpoint (for subsequent per-process operations), a derived copy
@@ -1335,7 +1312,7 @@ Wire format:
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::REGISTER_DEATH_EQ` (14) |
-| caller's cap badge | MUST be a client badge (kind 0) carrying `procmgr_labels::DEATH_EQ_AUTHORITY` (right 0); svcmgr mints this badged `SEND\|GRANT` cap for real-logd on each launch, from the badge-0 `SEND\|GRANT` procmgr source init hands it at the handover (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)) |
+| caller's cap badge | A client badge (kind 0) carrying `procmgr_labels::DEATH_EQ_AUTHORITY` (right 0); svcmgr mints this badged `SEND\|GRANT` cap for real-logd on each launch, from the badge-0 `SEND\|GRANT` procmgr source init hands it at the handover (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)) |
 | `caps[0]` | `EventQueue` cap with `POST` right; it needs no death-observer nodes, since nothing binds it |
 
 Procmgr stores the cap in
@@ -1354,20 +1331,16 @@ before the registration posts nothing. A post the full queue refuses
 (`QueueFull`) is dropped, as the kernel drops a post to a full queue; logd's
 full-drain resync recovers it.
 
-Reply: `procmgr_errors::SUCCESS` once stored, `UNAUTHORIZED` if the
-caller lacks `DEATH_EQ_AUTHORITY`, `INVALID_ARGUMENT` if no cap was
-transferred. Each registration replaces the last, so a restarted logd's queue
-takes every death after its registration, and the dead instance's queue no
-more. The authority admits no other registrant: a badge is set once, so only
-a holder of an un-badged source on procmgr's endpoint can mint it
-([docs/capability-model.md](../../../docs/capability-model.md) § Kernel
-guarantees), and svcmgr mints it for each logd launch alone. A forward holds
-the queue's lock across its post, and a registration swaps the cap under the
-same lock, so no post reaches a cap the registration then deletes
-([README](../README.md) § Concurrency). procmgr writes no log line serving the
-request: logd waits on the reply before its owner thread takes the log
-endpoint. procmgr deletes every cap a refused request carried, and any cap
-past `caps[0]`.
+Reply: `procmgr_errors::SUCCESS` once stored, `INVALID_ARGUMENT` if `caps[0]` is null. Each
+registration replaces the last, so a restarted logd's queue takes every death after its
+registration, and the dead instance's queue no more. The authority admits no other registrant: a
+badge is set once, so only a holder of an un-badged source on procmgr's endpoint can mint it
+([docs/capability-model.md](../../../docs/capability-model.md) § Kernel guarantees), and svcmgr
+mints it for each logd launch alone. A forward holds the queue's lock across its post, and a
+registration swaps the cap under the same lock, so no post reaches a cap the registration then
+deletes ([README](../README.md) § Concurrency). procmgr writes no log line serving the request: logd
+waits on the reply before its owner thread takes the log endpoint. procmgr deletes the cap of a
+refused request.
 
 logd derives a `POST`-only copy from its `RECV+POST` event queue
 before sending — the kernel's cap-transfer moves the sent cap into
@@ -1385,18 +1358,18 @@ Wire format:
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::QUERY_LIVE_PROCESSES` (18) |
-| caller's cap badge | MUST carry `procmgr_labels::DEATH_EQ_AUTHORITY`, as for `REGISTER_DEATH_EQ`; a badge names a process handle, so the list is not public |
+| caller's cap badge | A client badge carrying `procmgr_labels::DEATH_EQ_AUTHORITY`, as for `REGISTER_DEATH_EQ`; a badge names a process handle, so the list is not public |
 | `data[0]` | `0` to start the walk, `1` to resume after the badge in `data[1]` |
 | `data[1]` | The cursor badge when `data[0]` is `1` |
-| caps | none; procmgr deletes any cap the message carried |
+| caps | None |
 
 Reply `SUCCESS` with `data[0]` = the page's count and `data[1..=count]` = the
 badges of live processes above the cursor, ascending, at most
 `LIVE_PROCESSES_PAGE` (`MSG_DATA_WORDS_MAX - 1` = 63). A page shorter than that
 ends the walk; a full page is followed by a call resuming after its last badge.
 A process that stays live across the whole walk is listed exactly once,
-whatever spawns and deaths happen between pages. `UNAUTHORIZED` for any other
-badge; `INVALID_ARGUMENT` for a `data[0]` other than 0 or 1.
+whatever spawns and deaths happen between pages. `INVALID_ARGUMENT` for a `data[0]` other than 0 or
+1.
 
 Real-logd walks it to resync its slots after its death queue may have dropped a
 post (see [logd IPC interface](../../logd/docs/ipc-interface.md) § Death-queue
@@ -1414,20 +1387,19 @@ Wire format:
 | `data[0]` | `1` on the first round (carrying kernel-object caps); `0` on subsequent donation rounds |
 | `caps[0..]` | Round 1: 4 kernel-object caps (`AddressSpace`, `CSpace`, main `Thread`, init-logd `Thread`) — MOVED out of init's CSpace via IPC cap-transfer. Subsequent rounds: 1-4 reclaimable Memory caps per round (every reclaimable Memory cap init solely owns; the set is in [docs/process-lifecycle.md](../../../docs/process-lifecycle.md#init-reap) § Init reap). |
 
-**Gate.** Labels 15 and 16 are accepted only on an un-badged cap
-(`req.badge == 0`). Init holds one; the only other badge-0 holder is svcmgr,
-whose `procmgr_death_auth_source` is a mint source for real-logd's
-`DEATH_EQ_AUTHORITY` cap and a debug-authority holder's `DEBUG_AUTHORITY` cap (see the
-[svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)), a trusted minter.
-Every other process holds only SENDs on procmgr badged with a process badge (or
-a badge svcmgr mints from its source), so none of them can stage a handoff or
-hand procmgr caps to forward to memmgr's `DONATE_MEMORY_CAPS`. The handoff is
-one-shot: once the reap has run, every further round and `INIT_TEARDOWN_DONE`
-is refused. The gate is badge 0 rather than a right
-([docs/capability-model.md](../../../docs/capability-model.md) § Kind and
-rights pattern) because the handoff's sender is init itself, which holds
-procmgr's un-badged endpoint from before any badge is minted; a right would
-only add a badged cap for init to derive and for svcmgr's mint source to be
+**Sender.** Labels 15 and 16 are accepted only on an un-badged cap. The request gate admits them on
+a badge of kind 0 with no right, which it cannot tell from an un-badged cap, and procmgr then
+refuses a sender whose badge is not 0 (`init_reap`). Init holds an un-badged cap; the only other
+badge-0 holder is svcmgr, whose `procmgr_death_auth_source` is a mint source for real-logd's
+`DEATH_EQ_AUTHORITY` cap and a debug-authority holder's `DEBUG_AUTHORITY` cap (see the [svcmgr IPC
+interface](../../svcmgr/docs/ipc-interface.md)), a trusted minter. Every other process holds only
+SENDs on procmgr badged with a process badge (or a badge svcmgr mints from its source), so none of
+them can stage a handoff or hand procmgr caps to forward to memmgr's `DONATE_MEMORY_CAPS`. The
+handoff is one-shot: once the reap has run, every further round and `INIT_TEARDOWN_DONE` is refused.
+The check is badge 0 rather than a right
+([docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern) because
+the handoff's sender is init itself, which holds procmgr's un-badged endpoint from before any badge
+is minted; a right would only add a badged cap for init to derive and for svcmgr's mint source to be
 able to forge.
 
 On the first round procmgr stores the kernel-object caps and binds a death
@@ -1440,15 +1412,14 @@ second death. Either bind failing rejects the round with `INVALID_ARGUMENT`.
 Subsequent rounds append to the donation Memory cap list. `INIT_TEARDOWN_DONE`
 (label 16, no caps, no data words) closes the stream and arms the state machine.
 
-Reply: `procmgr_errors::SUCCESS` on accept; `UNAUTHORIZED` from a badged sender;
-`INVALID_ARGUMENT` when a first round arrives while a handoff is open or after
-the reap, a first round carries other than 4 caps, either death-EQ bind fails,
-or a donation round arrives before the first round or after the reap. procmgr
-deletes the caps of a badged sender's round, and of any round refused after the
-reap. The caps of an un-badged round refused before the reap stay in procmgr's
-CSpace: they may be init's live `AddressSpace` or Memory
-caps, which procmgr cannot delete while init's threads run on them or its
-address space maps them.
+Reply: `procmgr_errors::SUCCESS` on accept; `UNAUTHORIZED` from a sender badged as a process;
+`INVALID_ARGUMENT` when a first round arrives while a handoff is open or after the reap, a first
+round carries other than 4 caps, either death-EQ bind fails, or a donation round arrives before the
+first round or after the reap. procmgr deletes the caps of a badged sender's round, of a round the
+request gate refuses, which is not one of init's (more than one data word, none, or no cap), and of
+any round refused after the reap. The caps of an un-badged round procmgr itself refuses before the
+reap stay in procmgr's CSpace: they may be init's live `AddressSpace` or Memory caps, which procmgr
+cannot delete while init's threads run on them or its address space maps them.
 
 ## INIT_TEARDOWN_DONE — end-of-stream notification
 
@@ -1459,24 +1430,19 @@ Wire format:
 | label | `procmgr_labels::INIT_TEARDOWN_DONE` (16) |
 | caps | none |
 
-Procmgr replies `SUCCESS` then arms the state machine, `UNAUTHORIZED` from a
-badged sender, or `INVALID_ARGUMENT` when no handoff is open (none yet, or the
-reap ran) or the state machine is already armed; it deletes any cap the message
-carried. Init proceeds to `sys_thread_exit` immediately (per
-[services/init/docs/bootstrap.md](../../init/docs/bootstrap.md#handover) § Handover).
-Each death-EQ event with
-`INIT_REAP_CORRELATOR` (reserved `u64::MAX`, which no 48-bit process badge equals) calls
-[`init_reap::run_reap`](../src/init_reap.rs), which counts the death and, on the
-second, executes the six-step teardown (Threads → AddressSpace →
-DONATE_MEMORY_CAPS → revoke and delete procmgr's CSpace capability, the last
-reference to init's CSpace, which frees it and releases the caps init still holds →
-log), whether or not `INIT_TEARDOWN_DONE` has armed the reap: a threadless init can
-send no further round.
-init-logd normally exits last, once real-logd's `HANDOVER_RELEASE` releases it;
-procmgr never force-stops it. If the handover never completes, init-logd serves on
-and init's caps stay held until shutdown — a benign hold, not a wedge (see the
-[logd handover protocol](../../logd/docs/handover-protocol.md) § Failure modes).
-The system-scope reap model is in
+Procmgr replies `SUCCESS` then arms the state machine, `UNAUTHORIZED` from a sender badged as a
+process, or `INVALID_ARGUMENT` when no handoff is open (none yet, or the reap ran) or the state
+machine is already armed. Init proceeds to `sys_thread_exit` immediately (per
+[services/init/docs/bootstrap.md](../../init/docs/bootstrap.md#handover) § Handover). Each death-EQ
+event with `INIT_REAP_CORRELATOR` (reserved `u64::MAX`, which no 48-bit process badge equals) calls
+[`init_reap::run_reap`](../src/init_reap.rs), which counts the death and, on the second, executes
+the six-step teardown (Threads → AddressSpace → DONATE_MEMORY_CAPS → revoke and delete procmgr's
+CSpace capability, the last reference to init's CSpace, which frees it and releases the caps init
+still holds → log), whether or not `INIT_TEARDOWN_DONE` has armed the reap: a threadless init can
+send no further round. init-logd normally exits last, once real-logd's `HANDOVER_RELEASE` releases
+it; procmgr never force-stops it. If the handover never completes, init-logd serves on and init's
+caps stay held until shutdown — a benign hold, not a wedge (see the [logd handover
+protocol](../../logd/docs/handover-protocol.md) § Failure modes). The system-scope reap model is in
 [docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Init reap.
 
 ## QUERY_INIT_REAP — init reap outcome
@@ -1488,8 +1454,8 @@ Wire format:
 | label | `procmgr_labels::QUERY_INIT_REAP` (17) |
 | caps | none |
 
-Accepted on any procmgr cap, badged or not: it returns two words and changes no
-state. Procmgr deletes any cap the message carried. Reply `SUCCESS` with:
+Accepted on any process's own procmgr cap (kind 0), badged or not: it returns two words and changes
+no state. Reply `SUCCESS` with:
 
 | Field | Meaning |
 |---|---|
@@ -1545,11 +1511,11 @@ Labels 19–21, 23, 24, 30, 32, 33 and 36 are the **debug authority**, label 22 
 registry** it reads, and label 26 the **core-path declaration** its `ATTACH_PROCESS` reply reports.
 `REGISTER_CRASH_SERVICE`, `ATTACH_PROCESS`, `LIST_PROCESSES`, `DETACH_PROCESS`, `MAKE_RESIDENT`,
 `MAKE_PRIVATE`, `SNAPSHOT` and `QUERY_RESIDENCY` are served only on a client badge carrying
-`procmgr_labels::DEBUG_AUTHORITY` (right 1), which svcmgr mints, from the un-badged procmgr source
-init endows it, for a service whose definition sets `debug_authority = yes` ([`.svc` Service
+`procmgr_labels::DEBUG_AUTHORITY` (right 1), as `CRASH_REPORTER` (§ Label 63: `CRASH_REPORTER`) is,
+which svcmgr mints, from the un-badged procmgr source init endows it, for a service whose definition
+sets `debug_authority = yes` ([`.svc` Service
 Definitions](../../svcmgr/docs/service-definitions.md)); no other path mints it, so an image that
-stages no such service has no attach path. `CRASH_REPORTER` (label 63) is served on the same
-badge, by the request gate (§ Label 63: `CRASH_REPORTER`). The crash service
+stages no such service has no attach path. The crash service
 ([services/crashd/README.md](../../crashd/README.md)) and the GDB stub
 ([services/gdbstub/README.md](../../gdbstub/README.md)) are its consumers.
 
@@ -1558,8 +1524,8 @@ badge, by the request gate (§ Label 63: `CRASH_REPORTER`). The crash service
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::REGISTER_CRASH_SERVICE` (19) |
-| caller's cap badge | MUST carry `DEBUG_AUTHORITY` |
-| `caps[0]` | A Thread cap of the service's main thread (any rights); further caps are deleted |
+| caller's cap badge | A client badge (kind 0) carrying `DEBUG_AUTHORITY` |
+| `caps[0]` | A Thread cap of the service's main thread (any rights) |
 
 procmgr parks the decliner, keeps the thread cap, and replies `SUCCESS` with one cap, `RECV` on the
 crash endpoint. The park is a message on the endpoint itself: the request worker serving the
@@ -1570,24 +1536,24 @@ kept cap on every pass of its reaper, which the service's own death wakes, befor
 request, and after the teardown of a `DESTROY_PROCESS`, which posts no death ([README](../README.md)
 § Concurrency): once the cap is gone (procmgr's teardown of the service revokes every cap derived
 from its main thread) or its thread has exited, procmgr deletes the cap and signals the decliner,
-which receives again, declining the faults already queued. Replies: `UNAUTHORIZED` without the
-authority; `INVALID_ARGUMENT` without a thread cap, or when procmgr has no crash endpoint;
-`CRASH_SERVICE_PRESENT` while a registered service lives; `OUT_OF_MEMORY` when the `RECV` cap cannot
-be derived or the park fails. A refused request's caps are deleted. A `SUCCESS` reply that cannot
-deliver the `RECV` cap (the caller's `CSpace` cannot take it, or the caller is gone) registers
-nothing: procmgr deletes the `RECV` cap and the kept thread cap and signals the decliner, as at the
-take-back. svctest's `crash_endpoint` phase drives the registration, the refusal of a second one,
-the handover, the take-back, and a registration after it.
+which receives again, declining the faults already queued. Replies: `INVALID_ARGUMENT` for a null
+`caps[0]`, or when procmgr has no crash endpoint; `CRASH_SERVICE_PRESENT` while a registered service
+lives; `OUT_OF_MEMORY` when the `RECV` cap cannot be derived or the park fails. A refused request's
+caps are deleted. A `SUCCESS` reply that cannot deliver the `RECV` cap (the caller's `CSpace` cannot
+take it, or the caller is gone) registers nothing: procmgr deletes the `RECV` cap and the kept
+thread cap and signals the decliner, as at the take-back. svctest's `crash_endpoint` phase drives
+the registration, the refusal of a second one, the handover, the take-back, and a registration after
+it.
 
 ### Label 20: `ATTACH_PROCESS`
 
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::ATTACH_PROCESS` (20) |
-| caller's cap badge | MUST carry `DEBUG_AUTHORITY` |
+| caller's cap badge | A client badge (kind 0) carrying `DEBUG_AUTHORITY` |
 | `data[0]` | The target: its process badge, or a thread's crash badge as a fault message on the crash endpoint carries it |
 | `data[1]` | The index of the first thread to return |
-| `caps[0]` | Optional: the **debugger watch**, a Thread cap of the caller's own main thread, of any rights; further caps are deleted |
+| `caps[0]` | Optional: the **debugger watch**, a Thread cap of the caller's own main thread, of any rights |
 
 Reply `SUCCESS` with:
 
@@ -1647,21 +1613,20 @@ only reads the watched thread's state, which takes no right.
 target's domain without changing what an earlier request means: a request that carries no cap is
 answered as before, a request naming a process badge means what it meant, and a caller that
 reads only `data[0]` to `data[4]` and pages from index 0 sees the main thread first, as before,
-with the registered threads after it. Refusals, in order: `UNAUTHORIZED` without the authority;
-`INVALID_BADGE` when no live process carries the badge, or no registered thread of a live process
-the crash badge, which covers init, memmgr, and procmgr, none of which procmgr created;
-`NOT_ATTACHABLE` when the target declared itself undebuggable (Label 21); `OUT_OF_MEMORY` when the
-cap of a thread still listed cannot be derived, or threads keep going through four derivations of
-the page, the caps already derived for the reply then deleted. The refusal order is
-`process_table::attach_target`.
+with the registered threads after it. Refusals, in order: `INVALID_BADGE` when no live process
+carries the badge, or no registered thread of a live process the crash badge, which covers init,
+memmgr, and procmgr, none of which procmgr created; `NOT_ATTACHABLE` when the target declared itself
+undebuggable (Label 21); `OUT_OF_MEMORY` when the cap of a thread still listed cannot be derived, or
+threads keep going through four derivations of the page, the caps already derived for the reply then
+deleted. The refusal order is `process_table::attach_target`.
 
 ### Label 21: `DECLARE_NO_DEBUG`
 
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::DECLARE_NO_DEBUG` (21) |
-| caller's cap badge | The sender's own process badge (its `ProcessInfo.procmgr_endpoint_cap`); a process handle is refused (§ Messages) |
-| caps | none; procmgr deletes any cap the message carried |
+| caller's cap badge | The sender's own process badge (its `ProcessInfo.procmgr_endpoint_cap`) (§ Messages) |
+| caps | None |
 
 The sender declares itself undebuggable. procmgr first has memmgr mark it no-lend
 (`memmgr_labels::MARK_NO_LEND`, asked again from where each reply stopped until one says the walk is
@@ -1692,13 +1657,12 @@ debug-authority holder, so none attaches to itself. logd does not declare: every
 bounded, so a holder that stops it waits on its own log output for at most that bound. Nor do the
 serial and framebuffer drivers: no thread of logd's but a sink's own writer waits on either for
 longer than `SINK_STALL_MS` ([logd IPC interface](../../logd/docs/ipc-interface.md#output-sinks) §
-Output sinks). Replies `SUCCESS`; `UNAUTHORIZED` when the request came on a process handle, or from
-a process of a tree marked no-opt-out (§ Label 51), checked before anything is marked;
-`INVALID_BADGE` when the badge names no live process, or when memmgr holds no record of the sender,
-as for a process being torn down; or `OUT_OF_MEMORY` when the call to memmgr failed. Either failure
-makes no declaration: the sender stays debuggable. crashd ignores the reply, which leaves it bound
-after a failure, never lendable: its budget node is in the system reserve, whose chunks memmgr never
-evicts.
+Output sinks). Replies `SUCCESS`; `UNAUTHORIZED` from a process of a tree marked no-opt-out (§ Label
+51), checked before anything is marked; `INVALID_BADGE` when the badge names no live process, or
+when memmgr holds no record of the sender, as for a process being torn down; or `OUT_OF_MEMORY` when
+the call to memmgr failed. Either failure makes no declaration: the sender stays debuggable. crashd
+ignores the reply, which leaves it bound after a failure, never lendable: its budget node is in the
+system reserve, whose chunks memmgr never evicts.
 
 Any process may declare itself, on its own cap alone: the badge names the sender, and the process
 handle its creator holds is of kind `procmgr_labels::PROCESS_HANDLE`, on which procmgr refuses the
@@ -1722,8 +1686,8 @@ bound ([crashd Operation](../../crashd/docs/operation.md) § Bounds) declines th
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::REGISTER_THREAD` (22) |
-| caller's cap badge | The sender's own process badge (its `ProcessInfo.procmgr_endpoint_cap`); a process handle is refused (§ Messages) |
-| `caps[0]` | A Thread cap with `OBSERVE`, `CONTROL`, and `UPCALL` (`RIGHTS_THREAD`); further caps are deleted |
+| caller's cap badge | The sender's own process badge (its `ProcessInfo.procmgr_endpoint_cap`) (§ Messages) |
+| `caps[0]` | A Thread cap with `OBSERVE`, `CONTROL`, and `UPCALL` (`RIGHTS_THREAD`) |
 
 The sender hands procmgr a cap of one of its threads, which procmgr keeps in the process's registry
 until the thread exits, the cap is revoked, or the process is torn down; `ATTACH_PROCESS` lists it.
@@ -1803,11 +1767,10 @@ thread's exception class to a handler of its own. A restore of the creator's lea
 thread unbound when the creator's registration found it under the child's badge and a debugger then
 bound it (Label 24).
 
-Replies `SUCCESS`; refusals, in order: `UNAUTHORIZED` when the request came on a process handle
-(§ Messages); `INVALID_BADGE` when the badge names no live process;
-`NOT_ATTACHABLE` when the process declared itself undebuggable (Label 21), after procmgr unbinds
-the thread as the declaration unbinds the declarer's threads, and on which the runtime sends no
-further registration; `INVALID_ARGUMENT` without a Thread cap carrying `RIGHTS_THREAD`;
+Replies `SUCCESS`; refusals, in order: `INVALID_BADGE` when the badge names no live process;
+`NOT_ATTACHABLE` when the process declared itself undebuggable (Label 21), after procmgr unbinds the
+thread as the declaration unbinds the declarer's threads, and on which the runtime sends no further
+registration; `INVALID_ARGUMENT` for a cap[0] that is no Thread cap carrying `RIGHTS_THREAD`;
 `THREAD_LIMIT` at the bound, after any sweep due; `OUT_OF_MEMORY` when procmgr's heap cannot hold
 the entry, or when procmgr's own `CSpace` is short of its headroom and its top-up was refused
 ([README.md](../README.md) § CSpace headroom). A refused request's caps are deleted.
@@ -1817,10 +1780,10 @@ the entry, or when procmgr's own `CSpace` is short of its headroom and its top-u
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::LIST_PROCESSES` (23) |
-| caller's cap badge | MUST carry `DEBUG_AUTHORITY` |
+| caller's cap badge | A client badge (kind 0) carrying `DEBUG_AUTHORITY` |
 | `data[0]` | `0` to start the walk, `1` to resume after the badge in `data[1]` |
 | `data[1]` | The cursor badge when `data[0]` is `1` |
-| caps | none; procmgr deletes any cap the message carried |
+| caps | None |
 
 Reply `SUCCESS` with `data[0]` = the page's count, then, for each live process above the cursor in
 ascending badge order, `LIST_PROCESSES_WORDS_PER_ENTRY` (10) words: its process badge, its name's
@@ -1838,18 +1801,18 @@ which init creates, carry their service name. procmgr records it at
 creation and never changes it. It is a label the creator chose, not an identity: two processes can
 share one, and a debugger that looks a process up by name takes the first match in badge order.
 The walk lists every live process procmgr created, those that declared themselves undebuggable
-(Label 21) among them, which then refuse the attach. Refusals: `UNAUTHORIZED` without the
-authority; `INVALID_ARGUMENT` for a `data[0]` other than 0 or 1. The GDB stub walks it to find the
-process its host names ([services/gdbstub/README.md](../../gdbstub/README.md)).
+(Label 21) among them, which then refuse the attach. Refusals: `INVALID_ARGUMENT` for a `data[0]`
+other than 0 or 1. The GDB stub walks it to find the process its host names
+([services/gdbstub/README.md](../../gdbstub/README.md)).
 
 ### Label 24: `DETACH_PROCESS`
 
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::DETACH_PROCESS` (24) |
-| caller's cap badge | MUST carry `DEBUG_AUTHORITY` |
+| caller's cap badge | A client badge (kind 0) carrying `DEBUG_AUTHORITY` |
 | `data[0]` | The target's process badge |
-| caps | none; procmgr deletes any cap the message carried |
+| caps | None |
 
 procmgr hands the target's crash bindings back after a debugger's attach. It binds the main thread
 to the crash endpoint again under the process badge when its exception class is bound under a
@@ -1902,20 +1865,20 @@ then on (§ Reply in [docs/fault-handling.md](../../../docs/fault-handling.md)).
 other class, so the target's own handler of another class the debugger bound over is not bound back
 either.
 
-Replies `SUCCESS`; refusals, in order: `UNAUTHORIZED` without the authority; `INVALID_BADGE` when
-no live process carries the badge (a thread's crash badge names no process here); `NOT_ATTACHABLE`
-when the target declared itself undebuggable (Label 21). The refusal order is
-`process_table::detach_target`. svctest's `crash_endpoint` phase drives a `LIST_PROCESSES` walk to
-a process it attached to, this request's restore of a registered thread whose exception and upcall
-classes it rebound, and the same restore once an attach's watch thread exits.
+Replies `SUCCESS`; refusals, in order: `INVALID_BADGE` when no live process carries the badge (a
+thread's crash badge names no process here); `NOT_ATTACHABLE` when the target declared itself
+undebuggable (Label 21). The refusal order is `process_table::detach_target`. svctest's
+`crash_endpoint` phase drives a `LIST_PROCESSES` walk to a process it attached to, this request's
+restore of a registered thread whose exception and upcall classes it rebound, and the same restore
+once an attach's watch thread exits.
 
 ### Label 26: `DECLARE_NO_CORE`
 
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::DECLARE_NO_CORE` (26) |
-| caller's cap badge | The sender's own process badge (its `ProcessInfo.procmgr_endpoint_cap`); a process handle is refused (§ Messages) |
-| caps | none; procmgr deletes any cap the message carried |
+| caller's cap badge | The sender's own process badge (its `ProcessInfo.procmgr_endpoint_cap`) (§ Messages) |
+| caps | None |
 
 The sender declares itself on the **core path**, the processes a core dump waits on: the crash
 service writes a core to `/data/machine/crash` through vfsd, the filesystem driver of the root
@@ -1928,9 +1891,8 @@ on the process it describes. procmgr marks the sender, and every `ATTACH_PROCESS
 then on carries `ATTACH_FLAG_NO_CORE` in `data[7]` (Label 20); the crash service writes no core of a
 process whose reply carries it, and still reports the fault in the log. The mark changes nothing
 else: the process stays attachable and bound to the crash endpoint. It is one-way for the process's
-life. A repeat is answered as the first. Replies `SUCCESS`, `UNAUTHORIZED` when the request came on
-a process handle or from a process of a tree marked no-opt-out (§ Label 51), or `INVALID_BADGE`
-when the badge names no live process.
+life. A repeat is answered as the first. Replies `SUCCESS`, `UNAUTHORIZED` from a process of a tree
+marked no-opt-out (§ Label 51), or `INVALID_BADGE` when the badge names no live process.
 
 The duty falls on every process a dump can wait on: vfsd, each filesystem driver, each block driver,
 devmgr, and each IOMMU driver, which each send the declaration at startup, before they serve a
@@ -1948,11 +1910,11 @@ process.
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::MAKE_RESIDENT` (30) |
-| caller's cap badge | MUST carry `DEBUG_AUTHORITY` |
+| caller's cap badge | A client badge (kind 0) carrying `DEBUG_AUTHORITY` |
 | `data[0]` | The target's process badge |
 | `data[1]` | The first address of the range |
 | `data[2]` | The range's length in bytes, nonzero |
-| caps | none; procmgr deletes any cap the message carried |
+| caps | None |
 
 `SYS_THREAD_READ_MEM` fails with `InvalidAddress` on a page that is not present and does not ask the
 pager ([core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md) §
@@ -1979,10 +1941,10 @@ where its walk stopped. `ipc::make_resident` asks until it is done, pausing
 `ipc::PENDING_PAUSE_MS` (2 ms) before each request after a pending reply; after
 `ipc::PENDING_TRIES` (500) pauses in all, about a second, it asks on from `data[2]` with no pause,
 the chunks on disk it passes over staying not present, and returns `false`. Refusals, in order:
-`UNAUTHORIZED` without the authority; `INVALID_BADGE` when no live process carries the badge;
-then memmgr's: `INVALID_ARGUMENT` for a zero length or a range past the address space, and
-`OUT_OF_MEMORY` when memmgr could not restore a chunk of the range or the call to it failed.
-svctest's `memmgr_swap` phase reads a page of an evicted chunk this way.
+`INVALID_BADGE` when no live process carries the badge; then memmgr's: `INVALID_ARGUMENT` for a zero
+length or a range past the address space, and `OUT_OF_MEMORY` when memmgr could not restore a chunk
+of the range or the call to it failed. svctest's `memmgr_swap` phase reads a page of an evicted
+chunk this way.
 
 ### Label 31: `READ_VERIFIED`
 
@@ -2003,20 +1965,18 @@ before it parses a file it reads from the root filesystem as trusted input. Its 
 procmgr serves it as follows:
 
 1. **Checks.** `procmgr_labels::ReadVerifiedRequest::decode` reads the length, the role word and
-   the name block. A request with no file cap, a length of zero or past its role's bound, a role
+   the name block. A request with a null cap[0], a length of zero or past its role's bound, a role
    word other than the six (the app role's among them), or no name block or a name that is not a
    canonical install path is refused with `INVALID_ARGUMENT` before procmgr opens the file. A
    request in the driver role from a sender whose signature policy does not load drivers is refused
-   with `UNAUTHORIZED` before any read. A request sent on a process handle, which names another
-   process, is refused with `UNAUTHORIZED` (§ Messages), and one whose badge names no live process
-   with `INVALID_BADGE`. Each of these refusals deletes every cap the request carried.
+   with `UNAUTHORIZED` before any read, and one whose badge names no live process with
+   `INVALID_BADGE`. Each of these refusals deletes the cap.
 2. **The account.** Under the table lock procmgr derives a copy of the sender's memmgr SEND from its
    table entry, so the copy is charged to the sender: its budget bounds it, and a teardown of the
    sender that deletes the entry's slot meanwhile cannot hand the request another cap. A sender
    procmgr registered with no memmgr SEND is refused with `OUT_OF_MEMORY`.
 3. **Admission.** The read is one of the requests that wait on a sender's server: admitted here,
-   or refused `BUSY` with its caps (§ Requests that wait on a sender's server). Every cap past
-   cap[0] is deleted once it is admitted.
+   or refused `BUSY` with its cap (§ Requests that wait on a sender's server).
 4. **One copy.** With no lock held, procmgr opens the file (`FS_OPEN`) in a read session charged to
    the sender's account (§ Label 13, **Read session**), reads it once, `[0,
    length)`, one `FS_READ_MEMORY` at a time, into one run of frames it requests on the sender's
@@ -2052,10 +2012,10 @@ record.
 |---|---|---|
 | 2 | `OUT_OF_MEMORY` | The run could not be had on the sender's account for a reason other than a max (`LIMIT`), the file's server refused the read session, its open or a read for want of memory (§ Label 13, **Read session**), the sender has no memmgr SEND, or the map-only cap could not be derived |
 | 4 | `INVALID_BADGE` | No live process carries the badge |
-| 7 | `INVALID_ARGUMENT` | No file cap, a length of zero or past the role's bound, a role word other than the six, or no name block or a name not in the canonical form |
+| 7 | `INVALID_ARGUMENT` | A null cap[0], a length of zero or past the role's bound, a role word other than the six, or no name block or a name not in the canonical form |
 | 10 | `IO_ERROR` | As for `CREATE_FROM_FILE` (§ Label 13) |
 | 11 | `MAP_FAILED` | The run could not be mapped in procmgr, or its mapping would not come down |
-| 13 | `UNAUTHORIZED` | Sent on a process handle (§ Messages), or the role is the driver role and the sender's signature policy does not load drivers |
+| 13 | `UNAUTHORIZED` | The role is the driver role and the sender's signature policy does not load drivers |
 | 18 | `SIGNATURE_REFUSED` | The copy does not verify in the requested role under the name |
 | 21 | `LIMIT` | The max of the sender's budget node or of an ancestor refused the run (`memmgr_errors::LIMIT`), or the read session, its open or a read (§ Label 13, **Read session**) |
 | 29 | `BUSY` | As for `CREATE_FROM_FILE` (§ Label 13) |
@@ -2090,10 +2050,8 @@ seal states it, and the pin and the seal hash bind the seal.
 
 procmgr serves it as follows:
 
-1. **Gate.** procmgr's request gate (`procmgr_labels::APP_TABLE`) admits the label on a client
-   badge (kind 0), with any rights, 18 to 49 data words and exactly one cap, before any other
-   check; it refuses every other request with `ipc::gate::REQUEST_REFUSED` and deletes its caps,
-   a request on a process handle among them.
+1. **Gate.** The request gate (§ Messages) admits the label on a client badge (kind 0), with any
+   rights, 18 to 49 data words and exactly one cap, before any other check.
 2. **Checks.** `ReadAppFileRequest::decode` reads the pin, the seal hash and the name block; no
    name block, or a path `is_path` refuses, is refused with `INVALID_ARGUMENT`. A sender whose
    signature policy does not hold the app role is refused with `UNAUTHORIZED`, one whose badge
@@ -2208,12 +2166,12 @@ gives the executable's length. The limits are the seal format's
 
 procmgr serves it as follows:
 
-1. **Gate.** procmgr's request gate (`procmgr_labels::APP_TABLE`) admits the label on a client
-   badge (kind 0), on a session creator (kind 6; § Session creator) and on a tree creator (kind 9;
-   § Tree creator), with any rights, 2 to 63 data words and 1 to 4 caps, before any other check; it
-   refuses every other request, a request on a process handle and a label with any of bits 48 to 63
-   set among them, with `ipc::gate::REQUEST_REFUSED` and deletes its caps.
-2. **Checks.** A refused or reserved label bit, or caps that do not match the flags, is refused
+1. **Gate.** The request gate (§ Messages) admits the label on a client badge (kind 0), on a session
+   creator (kind 6; § Session creator) and on a tree creator (kind 9; § Tree creator), with any
+   rights, 2 to 63 data words and 1 to 4 caps, before any other check; it refuses a label with any
+   of bits 48 to 63 set as an unknown one.
+2. **Checks.** A refused label bit, a reserved one below 48 (the request gate refuses one from 48
+   up, § Messages), or caps that do not match the flags, is refused
    with `INVALID_ARGUMENT`. `AppTarget::decode` reads the app block; a block that does not
    decode, an identifier, entry name or path not in the seal format's form
    (`objsig::app::ident`), or `CREATE_APP_INTERPRETER` with `CREATE_APP_OWN_PROGRAM`, is
@@ -2351,7 +2309,7 @@ handle carrying `LAUNCHER_RIGHT_QUERY`.
 | caller's cap | The sender's own procmgr cap, a process handle, or a launcher handle carrying `LAUNCHER_RIGHT_QUERY` |
 | `data[0]` | The record: `IDENTITY_OF_APP` (0) the app's, `IDENTITY_OF_INTERPRETER` (1) the interpreter's of an interpreted entry |
 
-procmgr's request gate (`procmgr_labels::APP_TABLE`) admits it on a client badge (kind 0), a
+The request gate (§ Messages) admits it on a client badge (kind 0), a
 process handle, or a launcher handle carrying `LAUNCHER_RIGHT_QUERY`, with exactly one data word and
 no cap, and refuses any other with `ipc::gate::REQUEST_REFUSED`.
 
@@ -2395,7 +2353,7 @@ rights.
 | `data[1]` | Its rights, in that kind's bits (§ Messages) |
 | caps | None |
 
-procmgr's request gate (`procmgr_labels::HANDLE_TABLE`) admits it on a launcher handle carrying
+The request gate (§ Messages) admits it on a launcher handle carrying
 `LAUNCHER_RIGHT_NARROW`, with exactly two data words and no cap, and refuses any other, on a badge
 of any kind, with `ipc::gate::REQUEST_REFUSED`. `procmgr_labels::NarrowRequest::decode` reads the
 words, and `process_table::narrowed_badge` decides the request under the table lock: the kind must
@@ -2436,7 +2394,7 @@ handle that names a job, it stops every process of the job (§ Jobs).
 | data | None |
 | caps | None |
 
-procmgr's request gate (`procmgr_labels::HANDLE_TABLE`) admits it on those handles with no data
+The request gate (§ Messages) admits it on those handles with no data
 word and no cap, and refuses any other, on a badge of any kind, with `ipc::gate::REQUEST_REFUSED`.
 procmgr makes the stop as the transition table of docs/process-lifecycle.md § Stop and Capture
 Holds says: a process a capture holds is stopped with no hold of its own, the capture's end then
@@ -2864,12 +2822,10 @@ process its creator did not create (`UNAUTHORIZED`) are host tests of procmgr's 
 A **job root** is badged with a badge of kind `procmgr_labels::JOB_ROOT` (kind 7) whose identity is
 the badge of the process `CONFIGURE_TREE` marked and whose rights are some of the two of
 `procmgr_labels::JOB_ROOT_RIGHTS`, below. A `CONFIGURE_TREE` commit that applies the mark replies
-one, a `SEND|GRANT` with both rights, to the marker alone; no other request mints one. procmgr's
-request gate decides every request on the kind against the handle table: it serves the label of
-each right it carries and refuses any other request with `ipc::gate::REQUEST_REFUSED`, deleting
-its caps. It names the jobs whose first process the root created while the root lives: once the
-root has ended, its jobs keep no root, and a request on it is refused `INVALID_BADGE`, whatever
-process later takes the badge.
+one, a `SEND|GRANT` with both rights, to the marker alone; no other request mints one. The request
+gate serves the kind the label of each right it carries, and no other. It names the jobs whose first
+process the root created while the root lives: once the root has ended, its jobs keep no root, and a
+request on it is refused `INVALID_BADGE`, whatever process later takes the badge.
 
 | Right | Bit | Label it is served |
 |---|---|---|
@@ -3214,7 +3170,7 @@ row its sets list, and composes no row of a root its tree does not trust
 | `data[0..8]` | The root's pin (`procmgr_labels::QueryRootRequest`) |
 | caps | None |
 
-procmgr's request gate (`procmgr_labels::APP_TABLE`) admits it on a client badge (kind 0) with
+The request gate (§ Messages) admits it on a client badge (kind 0) with
 exactly `QUERY_ROOT_WORDS` (8) data words and no cap, and refuses any other with
 `ipc::gate::REQUEST_REFUSED`. procmgr then refuses a sender whose signature policy does not hold the
 app role with `UNAUTHORIZED`, as for `READ_APP_FILE` (§ Label 38), and answers from the boot store
@@ -3295,7 +3251,7 @@ readers of its slots ([services/logd/docs/sinks.md](../../logd/docs/sinks.md) §
 | `data[1]` | The moment, in microseconds since boot |
 | caps | None |
 
-procmgr's request gate (`procmgr_labels::APP_TABLE`) admits it on a client badge carrying
+The request gate (§ Messages) admits it on a client badge carrying
 `DEATH_EQ_AUTHORITY` with exactly `SENDER_IDENTITY_WORDS` (2) data words and no cap, and refuses
 any other with `ipc::gate::REQUEST_REFUSED`. The right already shows its holder every process's
 badge and end (§ `REGISTER_DEATH_EQ`, § `QUERY_LIVE_PROCESSES`), and this answer names only the app
@@ -3354,11 +3310,10 @@ procmgr admits it only from a creator its rule admits (step 3).
 
 procmgr serves it as follows:
 
-1. **Gate.** procmgr's request gate (`procmgr_labels::APP_TABLE`) admits the label on a client
-   badge (kind 0) alone, with any rights, 3 to 39 data words and 1 to 4 caps, before any other
-   check; it refuses every other request, one on a process, launcher or job-control handle or a
-   session creator among them, with `ipc::gate::REQUEST_REFUSED` and deletes its caps.
-2. **Checks.** A refused or reserved label bit, or caps that do not match the flags, is refused
+1. **Gate.** The request gate (§ Messages) admits the label on a client badge (kind 0) alone, with
+   any rights, 3 to 39 data words and 1 to 4 caps, before any other check.
+2. **Checks.** A refused label bit, a reserved one below 48 (the request gate refuses one from 48
+   up, § Messages), or caps that do not match the flags, is refused
    with `INVALID_ARGUMENT`, and so is a path that does not decode or a size of no bytes or past
    `READ_VERIFIED_IMAGE_MAX`. The creator, the scheduling fields, the memory max and
    `CREATE_CREATOR_NAMED` are checked as for `CREATE_PROCESS` (§ Label 1), and a creator whose
@@ -3428,11 +3383,11 @@ is refused one from an entry without the attribute `PermissionDenied`
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::MAKE_PRIVATE` (32) |
-| caller's cap badge | MUST carry `DEBUG_AUTHORITY` |
+| caller's cap badge | A client badge (kind 0) carrying `DEBUG_AUTHORITY` |
 | `data[0]` | The target's process badge |
 | `data[1]` | The first address of the range |
 | `data[2]` | The range's length in bytes, nonzero |
-| caps | none; procmgr deletes any cap the message carried |
+| caps | None |
 
 A text write of `SYS_THREAD_WRITE_MEM` fails with `InvalidState` on a read-only page whose frame
 another leaf maps too or carries the shared-text mark
@@ -3449,23 +3404,22 @@ passed over.
 
 Replies `SUCCESS` with `data[0]` the address memmgr stopped at, memmgr's reply word: the range's end
 when the whole range is done, else the address the caller asks again from, with the rest of the
-range. `ipc::make_private` asks until it is done. Refusals, in order: `UNAUTHORIZED` without the
-authority; `INVALID_BADGE` when no live process carries the badge; `NOT_ATTACHABLE` for a process
-that declared itself undebuggable (Label 21), whose memory no debugger may write, so a copy would
-only cost it pages; then memmgr's: `INVALID_ARGUMENT` for a zero length or a range past the address
-space, and `OUT_OF_MEMORY` when memmgr could not make a copy or the call to it failed.
-svctest's `memmgr_memory_object_text` phase makes a child's executable attachment private this way
-before it writes a breakpoint into it, and checks the refusals without the authority and for
-svctest itself.
+range. `ipc::make_private` asks until it is done. Refusals, in order: `INVALID_BADGE` when no live
+process carries the badge; `NOT_ATTACHABLE` for a process that declared itself undebuggable (Label
+21), whose memory no debugger may write, so a copy would only cost it pages; then memmgr's:
+`INVALID_ARGUMENT` for a zero length or a range past the address space, and `OUT_OF_MEMORY` when
+memmgr could not make a copy or the call to it failed. svctest's `memmgr_memory_object_text` phase
+makes a child's executable attachment private this way before it writes a breakpoint into it, and
+checks the refusals without the authority and for svctest itself.
 
 ### Label 33: `SNAPSHOT`
 
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::SNAPSHOT` (33) |
-| caller's cap badge | MUST carry `DEBUG_AUTHORITY` |
+| caller's cap badge | A client badge (kind 0) carrying `DEBUG_AUTHORITY` |
 | `data[0]` | The target's process badge |
-| `caps[0]` | A memmgr SEND the sender presents, its own or one handed to it (crashd forwards its live-core requester's, services/crashd/docs/operation.md § Live Core), the **account**: procmgr requests the snapshot's frames on it and seals them through it. procmgr deletes any further cap the message carried once the request is checked and admitted, and the account once it has replied; a `BUSY` refusal carries them back instead (§ Requests that wait on a sender's server) |
+| `caps[0]` | A memmgr SEND the sender presents, its own or one handed to it (crashd forwards its live-core requester's, services/crashd/docs/operation.md § Live Core), the **account**: procmgr requests the snapshot's frames on it and seals them through it. procmgr deletes the account once it has replied; a `BUSY` refusal carries it back instead (§ Requests that wait on a sender's server) |
 
 A debugger or a core writer that needs a consistent copy of a live process's memory asks for one
 here. procmgr finds the target under the table lock and derives copies of its `AddressSpace` cap,
@@ -3545,36 +3499,35 @@ tables.
 Replies `SUCCESS` with `caps[0]` the object's handle, which `ATTACH_OBJECT` and `OBJECT_RELEASE`
 take; `data[0]` the object's pages; and `data[1]` `procmgr_snapshot::SNAPSHOT_COMPLETE` (1) when no
 run of the layout is absent, else `0`. A reply procmgr cannot deliver releases the object. Refusals,
-in order: `UNAUTHORIZED` without the authority; `INVALID_ARGUMENT` without `caps[0]`;
-`INVALID_BADGE` when no live process carries the badge, or the target ended during the capture;
-`NOT_ATTACHABLE` for a process that declared itself undebuggable (Label 21); `BUSY` (29), once the
-checks above pass and before any call on the account, past the bound on the requests that wait on a
-sender's server, the reply carrying back the request's caps (§ Requests that wait on a sender's
-server); `SPACE_HELD` (20) when another capture of the target holds its space, or the hold was
-interrupted, when nothing was captured and the sender may ask again (a stop does not refuse a
-capture: the capture of a stopped process shares the stop's hold and leaves it stopped,
-[docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop and Capture Holds); `LIMIT`
-(21) when the max of the account's budget node or of an ancestor refused its frames; and
-`OUT_OF_MEMORY` when the account refused a request otherwise, failed a call or did not answer within
-the bound, granted a cap whose size is not the pages its reply names, or the object would take more
-than `SEAL_OBJECT_MAX_GRANTS` (63) grants, or when procmgr's heap or address space refused the
-capture's own memory. svctest's `procmgr_snapshot` phase snapshots a child whose writer thread never
-registered, requires a capture whose account is a Notification to reply `OUT_OF_MEMORY` and procmgr
-to log its failed step, and checks the refusals without the authority, without an account, and for
-an exited child. It then has a child pass it a copy of the child's own address-space cap, and
-requires that the copy carries no `RIGHTS_AS_HOLD` and that its holds and releases, before and
-during a `SNAPSHOT` of the child, are refused: only procmgr holds a child's space, so no delegate of
-the child can hold the space first and turn a capture into `SPACE_HELD`, nor release the capture's
-hold.
+in order: `INVALID_ARGUMENT` for a null `caps[0]`; `INVALID_BADGE` when no live process carries the
+badge, or the target ended during the capture; `NOT_ATTACHABLE` for a process that declared itself
+undebuggable (Label 21); `BUSY` (29), once the checks above pass and before any call on the account,
+past the bound on the requests that wait on a sender's server, the reply carrying back the request's
+caps (§ Requests that wait on a sender's server); `SPACE_HELD` (20) when another capture of the
+target holds its space, or the hold was interrupted, when nothing was captured and the sender may
+ask again (a stop does not refuse a capture: the capture of a stopped process shares the stop's hold
+and leaves it stopped, [docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop and
+Capture Holds); `LIMIT` (21) when the max of the account's budget node or of an ancestor refused its
+frames; and `OUT_OF_MEMORY` when the account refused a request otherwise, failed a call or did not
+answer within the bound, granted a cap whose size is not the pages its reply names, or the object
+would take more than `SEAL_OBJECT_MAX_GRANTS` (63) grants, or when procmgr's heap or address space
+refused the capture's own memory. svctest's `procmgr_snapshot` phase snapshots a child whose writer
+thread never registered, requires a capture whose account is a Notification to reply `OUT_OF_MEMORY`
+and procmgr to log its failed step, and checks the refusals without the authority, without an
+account, and for an exited child. It then has a child pass it a copy of the child's own
+address-space cap, and requires that the copy carries no `RIGHTS_AS_HOLD` and that its holds and
+releases, before and during a `SNAPSHOT` of the child, are refused: only procmgr holds a child's
+space, so no delegate of the child can hold the space first and turn a capture into `SPACE_HELD`,
+nor release the capture's hold.
 
 ### Label 34: `QUIESCE`
 
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::QUIESCE` (34) |
-| caller's cap | The process's own procmgr cap; on a process handle the request is refused (§ Messages) |
+| caller's cap | The process's own procmgr cap (§ Messages) |
 | `data[0]` | To enter the point, the **restore stack pointer**, nonzero; to end it, 0 |
-| `caps[0]` | To enter the point, a Notification cap with `RIGHTS_NTF_NOTIFY`, which procmgr keeps for the point; to end it, none. procmgr deletes any further cap |
+| `caps[0]` | To enter the point, a Notification cap with `RIGHTS_NTF_NOTIFY`, which procmgr keeps for the point; to end it, none |
 
 A process enters its quiesce point here, and leaves it
 ([docs/checkpoint-restore.md](../../../docs/checkpoint-restore.md#quiesce-point) § Quiesce point);
@@ -3601,7 +3554,7 @@ the Notification of a refused request.
 |---|---|
 | label | `procmgr_labels::CHECKPOINT` (35) |
 | caller's cap | A process handle (§ Messages), which names the process |
-| `caps[0]` | The **account**, a memmgr SEND as `SNAPSHOT` takes one (§ Label 33). procmgr deletes any further cap the message carried once the request is checked and admitted, and the account once it has replied; a `BUSY` refusal carries them back instead (§ Requests that wait on a sender's server) |
+| `caps[0]` | The **account**, a memmgr SEND as `SNAPSHOT` takes one (§ Label 33). procmgr deletes the account once it has replied; a `BUSY` refusal carries it back instead (§ Requests that wait on a sender's server) |
 
 The process's controller, a holder of its process handle, takes a checkpoint of it at its quiesce
 point here ([docs/checkpoint-restore.md](../../../docs/checkpoint-restore.md#checkpoint)
@@ -3626,29 +3579,26 @@ memmgr mark the object a checkpoint (`MARK_CHECKPOINT`,
 memmgr endpoint with SEND copies of the object handle and of the account; memmgr marks it only when
 the account is a SEND on memmgr's endpoint whose badge names the process record that sealed the
 object. A refused mark releases the object and refuses the checkpoint `NOT_RESTORABLE` (23),
-signalling nothing; an incomplete capture is not marked. Refusals, in order: `UNAUTHORIZED` on a cap
-that is not a process handle, a launcher handle being refused before that by the request gate with
-`ipc::gate::REQUEST_REFUSED` (§ Messages); `INVALID_ARGUMENT` without `caps[0]`; `INVALID_BADGE`
-when no live process carries the badge, or the process ended during the capture; `NOT_QUIESCED` (22)
-when the process is at no quiesce point, or left the one procmgr found before the hold; `BUSY`,
-counted under the process the handle names, `SPACE_HELD`, `LIMIT` and `OUT_OF_MEMORY` as for
-`SNAPSHOT`; and `NOT_RESTORABLE` when memmgr
-refuses the mark. svctest's `procmgr_checkpoint` phase checkpoints a quiesced child and reads the
-section back, and checks the refusals of a child at no point, after its point ended and after a
-point that timed out, without an account, on a cap that is no process handle, and of a pinned
-child's `QUIESCE`.
+signalling nothing; an incomplete capture is not marked. Refusals, in order: `INVALID_ARGUMENT` for
+a null `caps[0]`; `INVALID_BADGE` when no live process carries the badge, or the process ended
+during the capture; `NOT_QUIESCED` (22) when the process is at no quiesce point, or left the one
+procmgr found before the hold; `BUSY`, counted under the process the handle names, `SPACE_HELD`,
+`LIMIT` and `OUT_OF_MEMORY` as for `SNAPSHOT`; and `NOT_RESTORABLE` when memmgr refuses the mark.
+svctest's `procmgr_checkpoint` phase checkpoints a quiesced child and reads the section back, and
+checks the refusals of a child at no point, after its point ended and after a point that timed out,
+without an account, on a cap that is no process handle, and of a pinned child's `QUIESCE`.
 
 ### Label 36: `QUERY_RESIDENCY`
 
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::QUERY_RESIDENCY` (36) |
-| caller's cap badge | MUST carry `DEBUG_AUTHORITY` |
+| caller's cap badge | A client badge (kind 0) carrying `DEBUG_AUTHORITY` |
 | `data[0]` | The target's process badge |
 | `data[1]` | The first address of the range, page-aligned |
 | `data[2]` | The range's length in bytes, a nonzero multiple of the page size |
 | `data[3]` | Optional: a NUMA node `n` as `n + 1`, whose resident pages the reply's `data[10]` counts; 0 or absent for none. procmgr passes it on unchanged |
-| caps | none; procmgr deletes any cap the message carried |
+| caps | None |
 
 A debugger or a test that must know where a process's pages are asks here how a range of them lies
 across memmgr's residency states: resident, being evicted, held raw or compressed, being written to
@@ -3668,12 +3618,12 @@ as memmgr's § Label 39 lists them (`memmgr_labels::RESIDENCY_*`); and `data[10]
 on the node `data[3]` names. The node word reads no more than the rest: the same debug authority,
 and the frames of the target's own resident pages. Each request's part is counted at one instant; a
 range counted over several requests is not counted at one instant. Refusals, in order:
-`UNAUTHORIZED` without the authority; `INVALID_BADGE` when no live process carries the badge;
-`NOT_ATTACHABLE` for a process that declared itself undebuggable; then memmgr's: `INVALID_ARGUMENT`
-for an address or a length off a page, a zero length, a range past the address space, or a node at
-or past the kernel's node count; and `OUT_OF_MEMORY` when the call to memmgr failed. svctest's
-`memmgr_swap_raw` phase counts the pages of its fixture's main region on disk this way, and checks
-the refusals without the authority and for an exited process.
+`INVALID_BADGE` when no live process carries the badge; `NOT_ATTACHABLE` for a process that declared
+itself undebuggable; then memmgr's: `INVALID_ARGUMENT` for an address or a length off a page, a zero
+length, a range past the address space, or a node at or past the kernel's node count; and
+`OUT_OF_MEMORY` when the call to memmgr failed. svctest's `memmgr_swap_raw` phase counts the pages
+of its fixture's main region on disk this way, and checks the refusals without the authority and for
+an exited process.
 
 ### Snapshot object layout
 
@@ -3799,7 +3749,7 @@ process's own origin, in a slot logd keeps apart from the process's and flags as
 | `data[0]` | The process badge of the target, or the crash badge of a registered thread of it (Label 22) |
 | caps | None |
 
-procmgr's request gate (`procmgr_labels::APP_TABLE`) admits it on a client badge carrying
+The request gate (§ Messages) admits it on a client badge carrying
 `DEBUG_AUTHORITY` with exactly one data word and no cap, and refuses any other with
 `ipc::gate::REQUEST_REFUSED`. Under one hold of the table lock procmgr finds the target
 (`process_table::crash_reporter_target`) and derives, on the target's log source, a `SEND` badged

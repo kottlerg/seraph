@@ -86,7 +86,7 @@ pub mod trust_sets;
 pub mod view;
 
 pub use create_blobs::{ArgvEnvRefusal, ArgvEnvTally, checked_total, decode_header};
-pub use dma_holds::{DmaHolds, HeldReclaim, ReleaseRefusal, release_target, release_token_badge};
+pub use dma_holds::{DmaHolds, HeldReclaim, release_token_badge};
 pub use init_reap::{CapDisposition, DeathOutcome, InitReap, Refusal, poll_within};
 pub use names::ProcessName;
 pub use request_caps::{CreateCaps, CreateTailCaps, split_create_caps};
@@ -100,6 +100,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use ipc::badge::{Badge, Kind, Rights};
+use ipc::procmgr_labels::ProcmgrOp;
 
 /// How long a reaped or destroyed child stays in [`RecentExits`], in
 /// nanoseconds: 30 s.
@@ -2079,13 +2080,10 @@ pub fn decode_memory_max(
 
 // ── Debug authority ─────────────────────────────────────────────────────────
 
-/// Why procmgr refuses an `ATTACH_PROCESS`.
+/// Why procmgr refuses an `ATTACH_PROCESS` the request gate admitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttachRefusal
 {
-    /// The caller's badge lacks `procmgr_labels::DEBUG_AUTHORITY`
-    /// (`UNAUTHORIZED`).
-    Unauthorized,
     /// No live process carries the target badge (`INVALID_BADGE`). memmgr
     /// and procmgr, which procmgr did not create, are never in the table.
     Unknown,
@@ -2095,170 +2093,53 @@ pub enum AttachRefusal
     NotAttachable,
 }
 
-/// The badge procmgr serves a request badged `badge` under, and whether
-/// the request came on a handle: for a badge of kind
-/// `procmgr_labels::PROCESS_HANDLE`, `procmgr_labels::LAUNCHER_HANDLE`,
-/// `procmgr_labels::JOB_CONTROL_HANDLE`, `procmgr_labels::SESSION_CREATOR`,
-/// `procmgr_labels::VIEW_INSTALLER`, `procmgr_labels::JOB_ROOT`,
-/// `procmgr_labels::VERIFIED_INDEX` or `procmgr_labels::TREE_CREATOR`, its
-/// identity, the process badge of the child it names (for a session creator,
-/// its holder; for a view installer, its root; for a job root, the marked
-/// process) or, for a verified-index handle or a tree creator, the id of its
-/// record ([`trust_sets`]), and `true`; for any other badge, the badge as
-/// received and `false`. The request gate serves a verified-index handle and
-/// a tree creator only the labels of their rows, whose handlers read the
-/// identity as a record id.
-#[must_use]
-pub fn request_badge(badge: u64) -> (u64, bool)
+impl AttachRefusal
 {
-    use ipc::procmgr_labels::{
-        JOB_CONTROL_HANDLE, JOB_ROOT, LAUNCHER_HANDLE, PROCESS_HANDLE, SESSION_CREATOR,
-        TREE_CREATOR, VERIFIED_INDEX, VIEW_INSTALLER,
-    };
+    /// The reply code of the refusal.
+    #[must_use]
+    pub const fn code(self) -> u64
+    {
+        match self
+        {
+            Self::Unknown => ipc::procmgr_errors::INVALID_BADGE,
+            Self::NotAttachable => ipc::procmgr_errors::NOT_ATTACHABLE,
+        }
+    }
+}
+
+/// The badge procmgr serves an admitted request badged `badge` under
+/// (docs/capability-model.md § Kind and rights pattern). A client badge, of
+/// kind 0, is served as received, so one that carries a right, an authority
+/// over identity 0, names no process and is never taken for the un-badged
+/// creator. A badge of any other kind is served under its identity: the
+/// process a handle names (for a session creator, its holder; for a view
+/// installer, its root; for a job root, the marked process; for a release
+/// token, the torn-down child), or, for a verified-index handle and a tree
+/// creator, the id of its record ([`trust_sets`]), which only the handlers
+/// of their own labels read. The request gate (`procmgr_labels::TABLE`)
+/// decides which labels each kind is served.
+#[must_use]
+pub const fn request_badge(badge: u64) -> u64
+{
     let decoded = Badge::from_raw(badge);
-    let kind = decoded.kind();
-    if kind == PROCESS_HANDLE
-        || kind == LAUNCHER_HANDLE
-        || kind == JOB_CONTROL_HANDLE
-        || kind == SESSION_CREATOR
-        || kind == VIEW_INSTALLER
-        || kind == JOB_ROOT
-        || kind == VERIFIED_INDEX
-        || kind == TREE_CREATOR
+    if decoded.kind().code() == Kind::CLIENT.code()
     {
-        (decoded.identity(), true)
+        badge
     }
     else
     {
-        (badge, false)
-    }
-}
-
-/// Whether procmgr serves `opcode` (a label's low 16 bits) on a process
-/// handle: every label but `DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`,
-/// `REGISTER_THREAD`, `REGISTER_END_QUEUE`, `READ_VERIFIED` and `QUIESCE`,
-/// which name their sender itself (`READ_VERIFIED` charges the copy to the
-/// sender's account, and `QUIESCE` is the process's own consent) and are
-/// served on the process's own procmgr cap alone.
-#[must_use]
-pub fn served_on_handle(opcode: u64) -> bool
-{
-    !matches!(
-        opcode,
-        ipc::procmgr_labels::DECLARE_NO_DEBUG
-            | ipc::procmgr_labels::DECLARE_NO_CORE
-            | ipc::procmgr_labels::REGISTER_THREAD
-            | ipc::procmgr_labels::REGISTER_END_QUEUE
-            | ipc::procmgr_labels::READ_VERIFIED
-            | ipc::procmgr_labels::QUIESCE
-    )
-}
-
-/// Whether procmgr serves `opcode` on a process handle alone:
-/// `BIND_DEATH_OBSERVER`, through which only the child's creator chooses who
-/// observes the child's address space, `LIST_CHILDREN` and
-/// `DESTROY_CHILD`, whose authority is the handle's over the process and
-/// everything below it, and `CHECKPOINT`, which only the process's
-/// controller takes.
-#[must_use]
-pub fn served_on_handle_only(opcode: u64) -> bool
-{
-    matches!(
-        opcode,
-        ipc::procmgr_labels::BIND_DEATH_OBSERVER
-            | ipc::procmgr_labels::LIST_CHILDREN
-            | ipc::procmgr_labels::DESTROY_CHILD
-            | ipc::procmgr_labels::CHECKPOINT
-    )
-}
-
-/// The error procmgr refuses `opcode` with for the kind of the badge it came
-/// on, read from the request's `badge` as received, before it serves it
-/// (docs/capability-model.md § Kind and rights pattern): `UNAUTHORIZED` for
-/// a label sent on a badge of a kind procmgr does not serve it on, `None`
-/// when it serves it. A client badge (kind 0, a process's own cap or an
-/// authority) is served every label but `RELEASE_HOLD` and those served on a
-/// process handle alone ([`served_on_handle_only`]); a process handle every
-/// label [`served_on_handle`] admits but `RELEASE_HOLD`; a release token
-/// `RELEASE_HOLD` alone; and a badge of any other kind nothing.
-#[must_use]
-pub fn sender_refusal(opcode: u64, badge: u64) -> Option<u64>
-{
-    use ipc::procmgr_labels::{PROCESS_HANDLE, RELEASE_HOLD, RELEASE_TOKEN};
-    let kind = Badge::from_raw(badge).kind();
-    let served = if kind == ipc::badge::Kind::CLIENT
-    {
-        opcode != RELEASE_HOLD && !served_on_handle_only(opcode)
-    }
-    else if kind == PROCESS_HANDLE
-    {
-        opcode != RELEASE_HOLD && served_on_handle(opcode)
-    }
-    else
-    {
-        kind == RELEASE_TOKEN && opcode == RELEASE_HOLD
-    };
-    (!served).then_some(ipc::procmgr_errors::UNAUTHORIZED)
-}
-
-/// The request-gate table procmgr checks a request against before it serves
-/// it (docs/ipc-design.md § Request Contract), or that it checks it by hand.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RequestGate
-{
-    /// `procmgr_labels::APP_TABLE`: an app label, on a badge of any kind.
-    App,
-    /// `procmgr_labels::HANDLE_TABLE`: any other label on a launcher handle, a
-    /// job-control handle, a session creator, a view installer, a job root, a
-    /// verified-index handle or a tree creator, and a label of `procmgr_labels::HANDLE_GATED_LABELS` on a badge of any
-    /// kind, so a badge of those kinds is served only the labels of that
-    /// table's rows, each with the right of its row.
-    Handle,
-    /// [`sender_refusal`]: every other request.
-    Sender,
-}
-
-/// The gate procmgr checks the request of label `label`, badged `badge` as
-/// received, against ([`RequestGate`]).
-#[must_use]
-pub fn request_gate(label: u64, badge: u64) -> RequestGate
-{
-    use ipc::procmgr_labels::{
-        APP_LABELS, HANDLE_GATED_LABELS, JOB_CONTROL_HANDLE, JOB_ROOT, LAUNCHER_HANDLE,
-        SESSION_CREATOR, TREE_CREATOR, VERIFIED_INDEX, VIEW_INSTALLER,
-    };
-    let opcode = label & 0xFFFF;
-    let kind = Badge::from_raw(badge).kind();
-    if APP_LABELS.contains(&opcode)
-    {
-        RequestGate::App
-    }
-    else if HANDLE_GATED_LABELS.contains(&opcode)
-        || kind == LAUNCHER_HANDLE
-        || kind == JOB_CONTROL_HANDLE
-        || kind == SESSION_CREATOR
-        || kind == VIEW_INSTALLER
-        || kind == JOB_ROOT
-        || kind == VERIFIED_INDEX
-        || kind == TREE_CREATOR
-    {
-        RequestGate::Handle
-    }
-    else
-    {
-        RequestGate::Sender
+        decoded.identity()
     }
 }
 
 /// The badge of the handle a `NARROW` request `req` asks for, sent on the
-/// handle badged `sender` (as received) of a process of `table`: the
-/// kind and rights the request names over the sender's identity, the same
-/// process.
+/// launcher handle badged `sender` (as received) of a process of `table`:
+/// the kind and rights the request names over the sender's identity, the same
+/// process. The request gate serves `NARROW` on a launcher handle alone.
 ///
 /// # Errors
 /// `INVALID_ARGUMENT` when `req` is no `procmgr_labels::NarrowRequest`;
-/// `UNAUTHORIZED` when the sender is no launcher handle, or the launcher
-/// rights the asked handle stands for
+/// `UNAUTHORIZED` when the launcher rights the asked handle stands for
 /// (`procmgr_labels::launcher_rights_for`) are not within the sender's, so
 /// no handle is wider than the one it was narrowed from; `INVALID_BADGE` when
 /// the sender names neither a process of `table` that no destroy has marked
@@ -2275,7 +2156,7 @@ pub fn narrowed_badge(
     let sender = Badge::from_raw(sender);
     let within = ipc::procmgr_labels::launcher_rights_for(asked.kind, asked.rights)
         .is_some_and(|needed| sender.rights().contains(needed));
-    if sender.kind() != ipc::procmgr_labels::LAUNCHER_HANDLE || !within
+    if !within
     {
         return Err(UNAUTHORIZED);
     }
@@ -2356,7 +2237,7 @@ pub enum Headroom
     Short,
 }
 
-/// The error procmgr refuses `opcode` with, before it serves it, under
+/// The error procmgr refuses `op` with, before it serves it, under
 /// [`Headroom::Short`]: `OUT_OF_MEMORY` for the create labels
 /// (`CREATE_PROCESS`, `CREATE_FROM_FILE`, `CREATE_FROM_APP`,
 /// `CREATE_UNSEALED`), each of whose
@@ -2373,37 +2254,20 @@ pub enum Headroom
 /// ([`threads::ThreadRegistry::reserve_within`]); the rest keep no
 /// capability, or a fixed few per process or for the boot.
 #[must_use]
-pub fn headroom_refusal(opcode: u64) -> Option<u64>
+pub fn headroom_refusal(op: ProcmgrOp) -> Option<u64>
 {
     matches!(
-        opcode,
-        ipc::procmgr_labels::CREATE_PROCESS
-            | ipc::procmgr_labels::CREATE_FROM_FILE
-            | ipc::procmgr_labels::CREATE_FROM_APP
-            | ipc::procmgr_labels::CREATE_UNSEALED
-            | ipc::procmgr_labels::OBSERVE
-            | ipc::procmgr_labels::INSTALL_VIEW
-            | ipc::procmgr_labels::OPEN_INDEX
-            | ipc::procmgr_labels::TRUST_EXTEND
+        op,
+        ProcmgrOp::CreateProcess
+            | ProcmgrOp::CreateFromFile
+            | ProcmgrOp::CreateFromApp
+            | ProcmgrOp::CreateUnsealed
+            | ProcmgrOp::Observe
+            | ProcmgrOp::InstallView
+            | ProcmgrOp::OpenIndex
+            | ProcmgrOp::TrustExtend
     )
     .then_some(ipc::procmgr_errors::OUT_OF_MEMORY)
-}
-
-/// Whether a request on procmgr's endpoint badged `caller_badge` is a
-/// client badge carrying `procmgr_labels::DEBUG_AUTHORITY`.
-#[must_use]
-pub fn debug_authorized(caller_badge: u64) -> bool
-{
-    Badge::from_raw(caller_badge).grants(Kind::CLIENT, ipc::procmgr_labels::DEBUG_AUTHORITY)
-}
-
-/// Whether a request on procmgr's endpoint badged `caller_badge` is a
-/// client badge carrying `procmgr_labels::DEATH_EQ_AUTHORITY`, which
-/// `REGISTER_DEATH_EQ` and `QUERY_LIVE_PROCESSES` need.
-#[must_use]
-pub fn death_eq_authorized(caller_badge: u64) -> bool
-{
-    Badge::from_raw(caller_badge).grants(Kind::CLIENT, ipc::procmgr_labels::DEATH_EQ_AUTHORITY)
 }
 
 /// The thread the badge of an `ATTACH_PROCESS` request names.
@@ -2438,9 +2302,9 @@ impl NamedThread
     }
 }
 
-/// The entry an `ATTACH_PROCESS` from `caller_badge` for `target` reaches,
-/// with the thread `target` names, or why it is refused: the caller's
-/// authority first, then the target's presence, then its no-debug mark.
+/// The entry an `ATTACH_PROCESS` for `target` reaches, with the thread
+/// `target` names, or why it is refused: the target's presence, then its
+/// no-debug mark. The request gate checked the caller's authority.
 /// `target` is a process badge, or the crash badge of one of a process's
 /// registered threads, as a fault message on the crash endpoint carries it.
 ///
@@ -2448,14 +2312,9 @@ impl NamedThread
 /// The [`AttachRefusal`] that refuses it.
 pub fn attach_target(
     table: &mut ProcessTable,
-    caller_badge: u64,
     target: u64,
 ) -> Result<(&mut ProcessEntry, NamedThread), AttachRefusal>
 {
-    if !debug_authorized(caller_badge)
-    {
-        return Err(AttachRefusal::Unauthorized);
-    }
     let (idx, named) = if threads::is_crash_badge(target)
     {
         let idx = table
@@ -2502,23 +2361,17 @@ pub fn crash_reporter_target(table: &ProcessTable, target: u64) -> Option<(u64, 
         .map(|entry| (entry.badge, entry.log_source))
 }
 
-/// The entry a `DETACH_PROCESS` from `caller_badge` for the process badge
-/// `target` reaches, or why it is refused, in [`attach_target`]'s order: the
-/// caller's authority, the target's presence, its no-debug mark. Unlike an
-/// attach, it takes a process badge alone.
+/// The entry a `DETACH_PROCESS` for the process badge `target` reaches, or
+/// why it is refused, in [`attach_target`]'s order: the target's presence,
+/// its no-debug mark. Unlike an attach, it takes a process badge alone.
 ///
 /// # Errors
 /// The [`AttachRefusal`] that refuses it.
 pub fn detach_target(
     table: &mut ProcessTable,
-    caller_badge: u64,
     target: u64,
 ) -> Result<&mut ProcessEntry, AttachRefusal>
 {
-    if !debug_authorized(caller_badge)
-    {
-        return Err(AttachRefusal::Unauthorized);
-    }
     let entry = table
         .find_mut_by_badge(target)
         .ok_or(AttachRefusal::Unknown)?;
@@ -2533,9 +2386,6 @@ pub fn detach_target(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotRefusal
 {
-    /// The caller's badge lacks `procmgr_labels::DEBUG_AUTHORITY`
-    /// (`UNAUTHORIZED`).
-    Unauthorized,
     /// The request carries no account to charge (`INVALID_ARGUMENT`).
     NoAccount,
     /// As [`AttachRefusal::Unknown`] and [`AttachRefusal::NotAttachable`].
@@ -2550,25 +2400,16 @@ impl SnapshotRefusal
     {
         match self
         {
-            SnapshotRefusal::Unauthorized
-            | SnapshotRefusal::Target(AttachRefusal::Unauthorized) =>
-            {
-                ipc::procmgr_errors::UNAUTHORIZED
-            }
             SnapshotRefusal::NoAccount => ipc::procmgr_errors::INVALID_ARGUMENT,
-            SnapshotRefusal::Target(AttachRefusal::Unknown) => ipc::procmgr_errors::INVALID_BADGE,
-            SnapshotRefusal::Target(AttachRefusal::NotAttachable) =>
-            {
-                ipc::procmgr_errors::NOT_ATTACHABLE
-            }
+            SnapshotRefusal::Target(refusal) => refusal.code(),
         }
     }
 }
 
-/// The entry a `SNAPSHOT` from `caller_badge` for the process badge `target`
-/// reaches, or why it is refused: the caller's authority, then the account
-/// cap `account` (0 when the request carried none), then the target's
-/// presence and its no-debug mark, as for a detach ([`detach_target`]). The
+/// The entry a `SNAPSHOT` for the process badge `target` reaches, or why it
+/// is refused: the account cap `account` (0 when the request carried a null
+/// one), then the target's presence and its no-debug mark, as for a detach
+/// ([`detach_target`]). The
 /// account is checked before the target, so a request without one learns
 /// nothing of the table.
 ///
@@ -2576,20 +2417,15 @@ impl SnapshotRefusal
 /// The [`SnapshotRefusal`] that refuses it.
 pub fn snapshot_target(
     table: &mut ProcessTable,
-    caller_badge: u64,
     target: u64,
     account: u64,
 ) -> Result<&mut ProcessEntry, SnapshotRefusal>
 {
-    if !debug_authorized(caller_badge)
-    {
-        return Err(SnapshotRefusal::Unauthorized);
-    }
     if account == 0
     {
         return Err(SnapshotRefusal::NoAccount);
     }
-    detach_target(table, caller_badge, target).map_err(SnapshotRefusal::Target)
+    detach_target(table, target).map_err(SnapshotRefusal::Target)
 }
 
 /// The entry a `REGISTER_THREAD` sent on a cap badged `sender_badge` registers
@@ -2854,33 +2690,6 @@ mod tests
             .raw()
     }
 
-    // Defect caught: an authority read as a bit, so a badge of another kind
-    // carrying the bit, or a process badge, is served; or a right that
-    // narrows rather than adds, so a cap carrying both rights is refused.
-    #[test]
-    fn each_authority_is_a_right_of_a_client_badge()
-    {
-        use ipc::procmgr_labels::{CLIENT_RIGHTS, DEATH_EQ_AUTHORITY, DEBUG_AUTHORITY};
-        assert!(death_eq_authorized(authority(DEATH_EQ_AUTHORITY)));
-        assert!(debug_authorized(authority(DEBUG_AUTHORITY)));
-        assert!(death_eq_authorized(authority(CLIENT_RIGHTS)));
-        assert!(debug_authorized(authority(CLIENT_RIGHTS)));
-        assert!(!death_eq_authorized(authority(DEBUG_AUTHORITY)));
-        assert!(!debug_authorized(authority(DEATH_EQ_AUTHORITY)));
-        for badge in [0, 0x50, handle_of(0x50), debugger()]
-        {
-            assert!(!death_eq_authorized(badge));
-            assert!(!debug_authorized(badge));
-        }
-        let other_kind = |rights| {
-            Badge::new(ipc::procmgr_labels::PROCESS_HANDLE, rights, 0x50)
-                .unwrap()
-                .raw()
-        };
-        assert!(!death_eq_authorized(other_kind(DEATH_EQ_AUTHORITY)));
-        assert!(!debug_authorized(other_kind(DEBUG_AUTHORITY)));
-    }
-
     /// A thread-state value standing for "exited" in the resync tests; the
     /// function compares against whatever value the caller passes.
     const EXITED: u32 = 3;
@@ -3101,32 +2910,9 @@ mod tests
     }
 
     /// The badge and named-thread index an attach reaches, for comparison.
-    fn attached(
-        table: &mut ProcessTable,
-        caller: u64,
-        target: u64,
-    ) -> Result<(u64, u64), AttachRefusal>
+    fn attached(table: &mut ProcessTable, target: u64) -> Result<(u64, u64), AttachRefusal>
     {
-        attach_target(table, caller, target).map(|(e, named)| (e.badge, named.index_in(e)))
-    }
-
-    #[test]
-    fn an_attach_needs_the_debug_authority_badge()
-    {
-        use ipc::procmgr_labels::{DEATH_EQ_AUTHORITY, DEBUG_AUTHORITY};
-        let mut table = ProcessTable::new();
-        table.insert(entry_with_badge(0x1234)).unwrap();
-        for badge in [0, 0x1234, authority(DEATH_EQ_AUTHORITY)]
-        {
-            assert_eq!(
-                attached(&mut table, badge, 0x1234),
-                Err(AttachRefusal::Unauthorized)
-            );
-        }
-        assert_eq!(
-            attached(&mut table, authority(DEBUG_AUTHORITY), 0x1234),
-            Ok((0x1234, 0))
-        );
+        attach_target(table, target).map(|(e, named)| (e.badge, named.index_in(e)))
     }
 
     #[test]
@@ -3135,21 +2921,10 @@ mod tests
         // memmgr and procmgr are never in the table, and neither is a reaped
         // child, nor a crash badge no registered thread carries.
         let mut table = ProcessTable::new();
-        assert_eq!(
-            attached(
-                &mut table,
-                authority(ipc::procmgr_labels::DEBUG_AUTHORITY),
-                0x99
-            ),
-            Err(AttachRefusal::Unknown)
-        );
+        assert_eq!(attached(&mut table, 0x99), Err(AttachRefusal::Unknown));
         let crash_badge = table.mint_crash_badge();
         assert_eq!(
-            attached(
-                &mut table,
-                authority(ipc::procmgr_labels::DEBUG_AUTHORITY),
-                crash_badge
-            ),
+            attached(&mut table, crash_badge),
             Err(AttachRefusal::Unknown)
         );
     }
@@ -3157,7 +2932,6 @@ mod tests
     #[test]
     fn an_attach_by_a_thread_crash_badge_reaches_its_process_and_names_the_thread()
     {
-        use ipc::procmgr_labels::DEBUG_AUTHORITY;
         let mut table = ProcessTable::new();
         table.insert(entry_with_badge(0x40)).unwrap();
         table.insert(entry_with_badge(0x50)).unwrap();
@@ -3172,18 +2946,9 @@ mod tests
                 .push(RegisteredThread::new(cap, badge, Origin::Own));
         }
         // The list is the main thread, then the registered ones in order.
-        assert_eq!(
-            attached(&mut table, authority(DEBUG_AUTHORITY), first),
-            Ok((0x50, 1))
-        );
-        assert_eq!(
-            attached(&mut table, authority(DEBUG_AUTHORITY), second),
-            Ok((0x50, 3))
-        );
-        assert_eq!(
-            attached(&mut table, authority(DEBUG_AUTHORITY), 0x50),
-            Ok((0x50, 0))
-        );
+        assert_eq!(attached(&mut table, first), Ok((0x50, 1)));
+        assert_eq!(attached(&mut table, second), Ok((0x50, 3)));
+        assert_eq!(attached(&mut table, 0x50), Ok((0x50, 0)));
         // A crash badge is procmgr's binding whether or not its thread is
         // still registered; another process's badge, or a debugger's, is not.
         let unregistered = table.mint_crash_badge();
@@ -3194,7 +2959,7 @@ mod tests
         assert!(!entry.is_crash_binding(0x40));
         assert!(!entry.is_crash_binding(0x51));
         // A named thread swept out since is no longer listed.
-        let (entry, named) = attach_target(&mut table, authority(DEBUG_AUTHORITY), first).unwrap();
+        let (entry, named) = attach_target(&mut table, first).unwrap();
         entry.threads.sweep(|t| t.cap != 7, |_| {});
         assert_eq!(named.index_in(entry), ipc::procmgr_labels::ATTACH_NO_THREAD);
     }
@@ -3259,28 +3024,17 @@ mod tests
         table.insert(entry_with_badge(0x78)).unwrap();
         assert_eq!(table.declare_no_debug(0x77).map(|d| d.thread_cap), Some(41));
         assert_eq!(
-            attached(
-                &mut table,
-                authority(ipc::procmgr_labels::DEBUG_AUTHORITY),
-                0x77
-            ),
+            attached(&mut table, 0x77),
             Err(AttachRefusal::NotAttachable)
         );
         // The declaration marks its sender alone.
-        assert_eq!(
-            attached(
-                &mut table,
-                authority(ipc::procmgr_labels::DEBUG_AUTHORITY),
-                0x78
-            ),
-            Ok((0x78, 0))
-        );
+        assert_eq!(attached(&mut table, 0x78), Ok((0x78, 0)));
     }
 
     #[test]
     fn a_no_core_declaration_marks_its_sender_alone_and_leaves_it_attachable()
     {
-        use ipc::procmgr_labels::{ATTACH_FLAG_NO_CORE, DEBUG_AUTHORITY};
+        use ipc::procmgr_labels::ATTACH_FLAG_NO_CORE;
         let mut table = ProcessTable::new();
         table.insert(entry_with_badge(0x77)).unwrap();
         table.insert(entry_with_badge(0x78)).unwrap();
@@ -3288,16 +3042,16 @@ mod tests
         assert!(table.declare_no_core(0x77));
         // A repeat is answered as the first.
         assert!(table.declare_no_core(0x77));
-        let (entry, _) = attach_target(&mut table, authority(DEBUG_AUTHORITY), 0x77).unwrap();
+        let (entry, _) = attach_target(&mut table, 0x77).unwrap();
         assert_eq!(entry.attach_flags(), ATTACH_FLAG_NO_CORE);
-        let (entry, _) = attach_target(&mut table, authority(DEBUG_AUTHORITY), 0x78).unwrap();
+        let (entry, _) = attach_target(&mut table, 0x78).unwrap();
         assert_eq!(entry.attach_flags(), 0);
     }
 
     #[test]
     fn the_attach_flags_report_a_reserve_node_beside_the_no_core_declaration()
     {
-        use ipc::procmgr_labels::{ATTACH_FLAG_NO_CORE, ATTACH_FLAG_RESERVE, DEBUG_AUTHORITY};
+        use ipc::procmgr_labels::{ATTACH_FLAG_NO_CORE, ATTACH_FLAG_RESERVE};
         let mut table = ProcessTable::new();
         table
             .insert(ProcessEntry {
@@ -3306,81 +3060,63 @@ mod tests
             })
             .unwrap();
         table.insert(entry_with_badge(0x78)).unwrap();
-        let (entry, _) = attach_target(&mut table, authority(DEBUG_AUTHORITY), 0x77).unwrap();
+        let (entry, _) = attach_target(&mut table, 0x77).unwrap();
         assert_eq!(entry.attach_flags(), ATTACH_FLAG_RESERVE);
         assert!(table.declare_no_core(0x77));
-        let (entry, _) = attach_target(&mut table, authority(DEBUG_AUTHORITY), 0x77).unwrap();
+        let (entry, _) = attach_target(&mut table, 0x77).unwrap();
         assert_eq!(
             entry.attach_flags(),
             ATTACH_FLAG_NO_CORE | ATTACH_FLAG_RESERVE
         );
-        let (entry, _) = attach_target(&mut table, authority(DEBUG_AUTHORITY), 0x78).unwrap();
+        let (entry, _) = attach_target(&mut table, 0x78).unwrap();
         assert_eq!(entry.attach_flags(), 0);
     }
 
     #[test]
     fn a_detach_is_refused_as_an_attach_is_and_takes_a_process_badge_alone()
     {
-        let auth = authority(ipc::procmgr_labels::DEBUG_AUTHORITY);
         let mut table = ProcessTable::new();
         table.insert(entry_with_badge(0x77)).unwrap();
         table.insert(entry_with_badge(0x78)).unwrap();
         assert!(table.declare_no_debug(0x78).is_some());
-        let detached = |t: &mut ProcessTable, caller, target| {
-            detach_target(t, caller, target).map(|e| e.badge)
-        };
+        let detached = |t: &mut ProcessTable, target| detach_target(t, target).map(|e| e.badge);
+        assert_eq!(detached(&mut table, 0x79), Err(AttachRefusal::Unknown));
         assert_eq!(
-            detached(&mut table, 0, 0x77),
-            Err(AttachRefusal::Unauthorized)
-        );
-        assert_eq!(
-            detached(&mut table, auth, 0x79),
-            Err(AttachRefusal::Unknown)
-        );
-        assert_eq!(
-            detached(&mut table, auth, 0x78),
+            detached(&mut table, 0x78),
             Err(AttachRefusal::NotAttachable)
         );
         // A thread crash badge names a thread, not the process to detach.
         let crash = table.mint_crash_badge();
-        assert_eq!(
-            detached(&mut table, auth, crash),
-            Err(AttachRefusal::Unknown)
-        );
-        assert_eq!(detached(&mut table, auth, 0x77), Ok(0x77));
+        assert_eq!(detached(&mut table, crash), Err(AttachRefusal::Unknown));
+        assert_eq!(detached(&mut table, 0x77), Ok(0x77));
     }
 
     #[test]
-    fn a_snapshot_is_refused_for_its_authority_then_its_account_then_its_target()
+    fn a_snapshot_is_refused_for_its_account_then_its_target()
     {
-        let auth = authority(ipc::procmgr_labels::DEBUG_AUTHORITY);
         let mut table = ProcessTable::new();
         table.insert(entry_with_badge(0x77)).unwrap();
         table.insert(entry_with_badge(0x78)).unwrap();
         assert!(table.declare_no_debug(0x78).is_some());
-        let refused = |t: &mut ProcessTable, caller, target, account| {
-            snapshot_target(t, caller, target, account)
+        let refused = |t: &mut ProcessTable, target, account| {
+            snapshot_target(t, target, account)
                 .map(|e| e.badge)
                 .map_err(SnapshotRefusal::code)
         };
         // Each refusal is the first that applies, whatever the later ones.
         assert_eq!(
-            refused(&mut table, 0, 0x79, 0),
-            Err(ipc::procmgr_errors::UNAUTHORIZED)
-        );
-        assert_eq!(
-            refused(&mut table, auth, 0x79, 0),
+            refused(&mut table, 0x79, 0),
             Err(ipc::procmgr_errors::INVALID_ARGUMENT)
         );
         assert_eq!(
-            refused(&mut table, auth, 0x79, 5),
+            refused(&mut table, 0x79, 5),
             Err(ipc::procmgr_errors::INVALID_BADGE)
         );
         assert_eq!(
-            refused(&mut table, auth, 0x78, 5),
+            refused(&mut table, 0x78, 5),
             Err(ipc::procmgr_errors::NOT_ATTACHABLE)
         );
-        assert_eq!(refused(&mut table, auth, 0x77, 5), Ok(0x77));
+        assert_eq!(refused(&mut table, 0x77, 5), Ok(0x77));
     }
 
     #[test]
@@ -3550,39 +3286,53 @@ mod tests
         assert!(!entry.declare_unbinds(None));
     }
 
+    // Defect caught: a request on a handle served under the badge as received,
+    // which names no process or record; or an authority badge served under
+    // its identity, 0, which is the un-badged creator's.
     #[test]
-    fn a_process_handle_names_its_child_and_sends_neither_declaration_nor_registration()
+    fn a_handle_is_served_under_its_identity_and_a_client_badge_as_received()
     {
         use ipc::procmgr_labels::{
-            DECLARE_NO_CORE, DECLARE_NO_DEBUG, DESTROY_PROCESS, QUERY_PROCESS, REGISTER_THREAD,
-            START_PROCESS,
+            CLIENT_RIGHTS, DEATH_EQ_AUTHORITY, DEBUG_AUTHORITY, JOB_CONTROL_HANDLE, JOB_ROOT,
+            LAUNCHER_HANDLE, PROCESS_HANDLE, RELEASE_TOKEN, SESSION_CREATOR, TREE_CREATOR,
+            VERIFIED_INDEX, VIEW_INSTALLER,
         };
-        // A child's own procmgr cap carries its process badge alone; its
-        // process handle is of its own kind over it, served under it.
-        assert_eq!(request_badge(0x50), (0x50, false));
-        assert_eq!(request_badge(handle_of(0x50)), (0x50, true));
         let top = ipc::badge::IDENTITY_MASK;
-        assert_eq!(request_badge(handle_of(top)), (top, true));
+        for kind in [
+            PROCESS_HANDLE,
+            RELEASE_TOKEN,
+            LAUNCHER_HANDLE,
+            JOB_CONTROL_HANDLE,
+            VIEW_INSTALLER,
+            SESSION_CREATOR,
+            JOB_ROOT,
+            VERIFIED_INDEX,
+            TREE_CREATOR,
+        ]
+        {
+            for identity in [0x50, top]
+            {
+                for rights in [Rights::NONE, Rights::bit::<0>()]
+                {
+                    let badge = Badge::new(kind, rights, identity).unwrap().raw();
+                    assert_eq!(request_badge(badge), identity);
+                }
+            }
+        }
+        assert_eq!(request_badge(0), 0);
+        assert_eq!(request_badge(0x50), 0x50);
+        for rights in [DEATH_EQ_AUTHORITY, DEBUG_AUTHORITY, CLIENT_RIGHTS]
+        {
+            let badge = authority(rights);
+            assert_eq!(request_badge(badge), badge);
+            assert_ne!(request_badge(badge), 0);
+        }
         // A handle's kind is no process badge's.
         assert!(!badge_is_acceptable(
             handle_of(0x50),
             ipc::log_badges::LOG_BADGE_FIRST_CHILD,
             ipc::procmgr_labels::INIT_REAP_CORRELATOR,
         ));
-        // A badge of any other kind, or carrying a right, stays as received,
-        // so it names no process.
-        let token = crate::release_token_badge(0x50).unwrap();
-        assert_eq!(request_badge(token), (token, false));
-        let auth = authority(ipc::procmgr_labels::DEBUG_AUTHORITY);
-        assert_eq!(request_badge(auth), (auth, false));
-        for opcode in [DECLARE_NO_DEBUG, DECLARE_NO_CORE, REGISTER_THREAD]
-        {
-            assert!(!served_on_handle(opcode));
-        }
-        for opcode in [START_PROCESS, DESTROY_PROCESS, QUERY_PROCESS]
-        {
-            assert!(served_on_handle(opcode));
-        }
     }
 
     /// A launcher handle over the child `badge` with the rights `rights`.
@@ -3602,109 +3352,6 @@ mod tests
             msg = msg.word(i, word);
         }
         msg.build()
-    }
-
-    // Defect caught: a request on a launcher handle that falls through to the
-    // kind check of the process handle, which serves it labels the launcher
-    // lacks (CONFIGURE_NAMESPACE, CHECKPOINT, ATTACH_PROCESS), or a NARROW on
-    // another kind that no table checks; or an app label taken from its own
-    // table, so a launcher's QUERY_IDENTITY is refused.
-    #[test]
-    fn a_launcher_and_narrow_are_gated_by_the_handle_table_and_app_labels_by_theirs()
-    {
-        use ipc::procmgr_labels::{
-            ATTACH_PROCESS, CHECKPOINT, CONFIGURE_NAMESPACE, CRASH_REPORTER, CREATE_FROM_APP,
-            CREATE_UNSEALED, HANDLE_GATED_LABELS, JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS,
-            LAUNCHER_RIGHTS, NARROW, QUERY_IDENTITY, QUERY_PROCESS, READ_APP_FILE, START_PROCESS,
-        };
-        let launcher = launcher_of(0x50, LAUNCHER_RIGHTS);
-        let handle = handle_of(0x50);
-        let token = crate::release_token_badge(0x50).unwrap();
-        let job = Badge::new(JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, 0x50)
-            .unwrap()
-            .raw();
-        for badge in [0x50, handle, launcher, token, job]
-        {
-            for label in [
-                QUERY_IDENTITY,
-                READ_APP_FILE,
-                CREATE_FROM_APP,
-                CREATE_UNSEALED,
-                CRASH_REPORTER,
-            ]
-            {
-                assert_eq!(request_gate(label, badge), RequestGate::App);
-            }
-            for label in HANDLE_GATED_LABELS
-            {
-                assert_eq!(request_gate(label, badge), RequestGate::Handle);
-            }
-        }
-        assert!(HANDLE_GATED_LABELS.contains(&NARROW));
-        for label in [
-            START_PROCESS,
-            QUERY_PROCESS,
-            CONFIGURE_NAMESPACE,
-            CHECKPOINT,
-            ATTACH_PROCESS,
-        ]
-        {
-            assert_eq!(request_gate(label, launcher), RequestGate::Handle);
-            assert_eq!(request_gate(label, job), RequestGate::Handle);
-            assert_eq!(request_gate(label, handle), RequestGate::Sender);
-            assert_eq!(request_gate(label, 0x50), RequestGate::Sender);
-        }
-        // A launcher's and a job-control handle's requests are served on
-        // the child's badge.
-        assert_eq!(request_badge(launcher), (0x50, true));
-        assert_eq!(request_badge(job), (0x50, true));
-        let top = ipc::badge::IDENTITY_MASK;
-        assert_eq!(request_badge(launcher_of(top, Rights::NONE)), (top, true));
-    }
-
-    // Defect caught: a request on a session creator left to the kind check,
-    // which refuses every label on it, so its holder cannot create; or served
-    // under the badge as received, which names no process and so no creator.
-    #[test]
-    fn a_session_creator_is_gated_by_the_handle_table_and_creates_as_its_holder()
-    {
-        use ipc::procmgr_labels::{
-            CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS, QUERY_PROCESS, SESSION_CREATOR,
-            SESSION_CREATOR_RIGHTS, START_PROCESS,
-        };
-        let session = Badge::new(SESSION_CREATOR, SESSION_CREATOR_RIGHTS, 0x50)
-            .unwrap()
-            .raw();
-        for label in [
-            CREATE_PROCESS,
-            CREATE_FROM_FILE,
-            START_PROCESS,
-            QUERY_PROCESS,
-        ]
-        {
-            assert_eq!(request_gate(label, session), RequestGate::Handle);
-            assert_eq!(request_gate(label, 0x50), RequestGate::Sender);
-        }
-        assert_eq!(request_gate(CREATE_FROM_APP, session), RequestGate::App);
-        assert_eq!(request_badge(session), (0x50, true));
-    }
-
-    // Defect caught: a request on a view installer left to the kind check,
-    // which refuses every label on it, so no install is served; or served
-    // under the badge as received, which names no process and so no root whose
-    // subtree bounds the install.
-    #[test]
-    fn a_view_installer_is_gated_by_the_handle_table_and_installs_as_its_root()
-    {
-        use ipc::procmgr_labels::{INSTALL_VIEW, QUERY_PROCESS, START_PROCESS, VIEW_INSTALLER};
-        let installer = Badge::new(VIEW_INSTALLER, Rights::NONE, 0x50)
-            .unwrap()
-            .raw();
-        for label in [INSTALL_VIEW, START_PROCESS, QUERY_PROCESS]
-        {
-            assert_eq!(request_gate(label, installer), RequestGate::Handle);
-        }
-        assert_eq!(request_badge(installer), (0x50, true));
     }
 
     // Defect caught: a NARROW that widens the handle it was sent on, gives a
@@ -3785,22 +3432,21 @@ mod tests
     }
 
     // Defect caught: a job-control handle narrowed from a launcher that
-    // lacks the launcher right one of its rights stands for, or from a
-    // handle that is no launcher.
+    // lacks the launcher right one of its rights stands for.
     #[test]
     fn narrow_gives_a_job_control_handle_within_the_launchers_rights_of_their_names()
     {
         use ipc::procmgr_errors::UNAUTHORIZED;
         use ipc::procmgr_labels::{
-            JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, JOB_RIGHT_OBSERVE, JOB_RIGHT_STOP,
-            LAUNCHER_RIGHT_NARROW, LAUNCHER_RIGHT_STOP, LAUNCHER_RIGHTS,
+            JOB_CONTROL_HANDLE, JOB_RIGHT_OBSERVE, JOB_RIGHT_STOP, LAUNCHER_RIGHT_NARROW,
+            LAUNCHER_RIGHT_STOP, LAUNCHER_RIGHTS,
         };
         let mut table = ProcessTable::new();
         table.insert(entry_with_badge(0x50)).unwrap();
         let full = launcher_of(0x50, LAUNCHER_RIGHTS);
         // A job-control handle, its rights standing for the launcher's of
         // their names: given by a launcher carrying them, refused by one that
-        // lacks one, and never given on a handle of another kind.
+        // lacks one.
         let job = JOB_RIGHT_STOP.union(JOB_RIGHT_OBSERVE);
         let job_words = [u64::from(JOB_CONTROL_HANDLE.code()), u64::from(job.raw())];
         assert_eq!(
@@ -3831,18 +3477,6 @@ mod tests
                 .unwrap()
                 .raw())
         );
-        for sender in [
-            handle_of(0x50),
-            Badge::new(JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, 0x50)
-                .unwrap()
-                .raw(),
-        ]
-        {
-            assert_eq!(
-                narrowed_badge(&table, sender, &narrow_request(&stop_words)),
-                Err(UNAUTHORIZED)
-            );
-        }
     }
 
     // Defect caught: an observer bound to a process that is gone or being
@@ -3903,123 +3537,32 @@ mod tests
     }
 
     #[test]
-    fn sender_refusal_matches_each_label_to_its_cap()
-    {
-        use ipc::procmgr_errors::UNAUTHORIZED;
-        use ipc::procmgr_labels::{
-            BIND_DEATH_OBSERVER, DECLARE_NO_CORE, DECLARE_NO_DEBUG, QUERY_PROCESS, READ_VERIFIED,
-            REGISTER_THREAD,
-        };
-        let (own, handle) = (0x50, handle_of(0x50));
-        // Labels naming their sender are refused on a handle. A verified read
-        // on a handle would charge the copy to the child, not its sender.
-        for opcode in [
-            DECLARE_NO_DEBUG,
-            DECLARE_NO_CORE,
-            REGISTER_THREAD,
-            READ_VERIFIED,
-        ]
-        {
-            assert_eq!(sender_refusal(opcode, handle), Some(UNAUTHORIZED));
-            assert_eq!(sender_refusal(opcode, own), None);
-        }
-        // The observer bind is the creator's: refused on any other cap.
-        assert_eq!(sender_refusal(BIND_DEATH_OBSERVER, handle), None);
-        assert_eq!(sender_refusal(BIND_DEATH_OBSERVER, own), Some(UNAUTHORIZED));
-        // Quiescing is the process's own consent, a checkpoint its controller's.
-        assert_eq!(
-            sender_refusal(ipc::procmgr_labels::QUIESCE, handle),
-            Some(UNAUTHORIZED)
-        );
-        assert_eq!(sender_refusal(ipc::procmgr_labels::QUIESCE, own), None);
-        assert_eq!(
-            sender_refusal(ipc::procmgr_labels::CHECKPOINT, handle),
-            None
-        );
-        assert_eq!(
-            sender_refusal(ipc::procmgr_labels::CHECKPOINT, own),
-            Some(UNAUTHORIZED)
-        );
-        // Every other label is served on both.
-        assert_eq!(sender_refusal(QUERY_PROCESS, handle), None);
-        assert_eq!(sender_refusal(QUERY_PROCESS, own), None);
-    }
-
-    #[test]
-    fn sender_refusal_refuses_a_badge_of_another_kind()
-    {
-        use ipc::badge::{Badge, Kind, Rights};
-        use ipc::procmgr_errors::UNAUTHORIZED;
-        use ipc::procmgr_labels::{
-            DECLARE_NO_DEBUG, DESTROY_PROCESS, QUERY_PROCESS, RELEASE_HOLD, START_PROCESS,
-        };
-        let (own, handle) = (0x50, handle_of(0x50));
-        let token = crate::release_token_badge(0x50).unwrap();
-        // The release token is served `RELEASE_HOLD` alone, and no other
-        // badge is served it.
-        assert_eq!(sender_refusal(RELEASE_HOLD, token), None);
-        for opcode in [
-            DESTROY_PROCESS,
-            QUERY_PROCESS,
-            START_PROCESS,
-            DECLARE_NO_DEBUG,
-        ]
-        {
-            assert_eq!(sender_refusal(opcode, token), Some(UNAUTHORIZED));
-        }
-        assert_eq!(sender_refusal(RELEASE_HOLD, own), Some(UNAUTHORIZED));
-        assert_eq!(sender_refusal(RELEASE_HOLD, handle), Some(UNAUTHORIZED));
-        // A kind the main endpoint does not define is served nothing.
-        let other = Badge::new(Kind::new::<3>(), Rights::NONE, 0x50)
-            .unwrap()
-            .raw();
-        for opcode in [
-            QUERY_PROCESS,
-            DESTROY_PROCESS,
-            RELEASE_HOLD,
-            DECLARE_NO_DEBUG,
-        ]
-        {
-            assert_eq!(sender_refusal(opcode, other), Some(UNAUTHORIZED));
-        }
-        // An authority's rights leave a client badge served as one.
-        let auth = authority(ipc::procmgr_labels::DEBUG_AUTHORITY);
-        assert_eq!(sender_refusal(QUERY_PROCESS, auth), None);
-        assert_eq!(sender_refusal(RELEASE_HOLD, auth), Some(UNAUTHORIZED));
-    }
-
-    #[test]
     fn headroom_refusal_refuses_only_the_labels_that_keep_caps_with_each_request()
     {
         use ipc::procmgr_errors::OUT_OF_MEMORY;
-        use ipc::procmgr_labels::{
-            CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS, CREATE_UNSEALED, INSTALL_VIEW,
-            OBSERVE, OPEN_INDEX, TRUST_EXTEND,
-        };
         let refused = [
-            CREATE_PROCESS,
-            CREATE_FROM_FILE,
-            CREATE_FROM_APP,
-            CREATE_UNSEALED,
-            OBSERVE,
-            INSTALL_VIEW,
-            OPEN_INDEX,
-            TRUST_EXTEND,
+            ProcmgrOp::CreateProcess,
+            ProcmgrOp::CreateFromFile,
+            ProcmgrOp::CreateFromApp,
+            ProcmgrOp::CreateUnsealed,
+            ProcmgrOp::Observe,
+            ProcmgrOp::InstallView,
+            ProcmgrOp::OpenIndex,
+            ProcmgrOp::TrustExtend,
         ];
-        for opcode in refused
+        for op in refused
         {
-            assert_eq!(
-                headroom_refusal(opcode),
-                Some(OUT_OF_MEMORY),
-                "opcode {opcode}"
-            );
+            assert_eq!(headroom_refusal(op), Some(OUT_OF_MEMORY), "{op:?}");
         }
         // Every other label, `REGISTER_THREAD` (refused at its reservation)
         // and the ones that keep a few caps per process or for the boot among
-        // them, and an unknown opcode, is served.
-        for opcode in (0..=64).filter(|op| !refused.contains(op))
+        // them, is served.
+        for row in ipc::procmgr_labels::TABLE.rows()
         {
-            assert_eq!(headroom_refusal(opcode), None, "opcode {opcode}");
+            if !refused.contains(&row.op)
+            {
+                assert_eq!(headroom_refusal(row.op), None, "{:?}", row.op);
+            }
         }
     }
 
@@ -5267,10 +4810,7 @@ mod tests
         taken.started = true;
         assert!(table.holds_mut().park(&taken));
         assert!(table.badge_in_use(16));
-        table
-            .holds_mut()
-            .release(release_token_badge(16).unwrap())
-            .unwrap();
+        table.holds_mut().release(16).unwrap();
         assert!(!table.badge_in_use(16));
     }
 
@@ -5588,27 +5128,6 @@ mod tests
         );
         let entry = table.find_by_badge(0x10).expect("live");
         assert_eq!((entry.end_queue, entry.end_correlator), (9, 1));
-    }
-
-    #[test]
-    fn the_tree_labels_are_served_on_the_cap_their_authority_needs()
-    {
-        use ipc::procmgr_labels::{DESTROY_CHILD, LIST_CHILDREN, REGISTER_END_QUEUE};
-        let own = 0x40;
-        let handle = handle_of(own);
-        assert_eq!(
-            sender_refusal(REGISTER_END_QUEUE, handle),
-            Some(ipc::procmgr_errors::UNAUTHORIZED)
-        );
-        assert_eq!(sender_refusal(REGISTER_END_QUEUE, own), None);
-        for opcode in [LIST_CHILDREN, DESTROY_CHILD]
-        {
-            assert_eq!(sender_refusal(opcode, handle), None);
-            assert_eq!(
-                sender_refusal(opcode, own),
-                Some(ipc::procmgr_errors::UNAUTHORIZED)
-            );
-        }
     }
 
     // Defect caught: a child created in a tree that a tree creator rooted

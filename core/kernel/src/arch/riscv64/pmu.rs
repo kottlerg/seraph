@@ -423,7 +423,7 @@ pub unsafe fn arm_hardlockup(_state: &ArchPmu) -> Result<u64, NotArmed>
 /// Where the hardlockup detector is armed, its counter is released first and
 /// claimed and started again after (`sse::armed_counter`), a new period: a
 /// platform that counts each event on one counter alone (QEMU counts cycles
-/// on the first counter claimed for them, `target/riscv/pmu.c`) then counts
+/// on the first counter claimed for them, `target/riscv/tcg/pmu.c`) then counts
 /// the configuration's events, and the detector's counter while no
 /// configuration counts cycles. A claim refused there disarms the detector
 /// on this hart (`sse::disarm`), which the log names.

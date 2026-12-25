@@ -9,17 +9,16 @@
 //! and the SCI (`services/acpid/README.md`), so the ACPI sleep and reset
 //! sequences run in it and the fixed events reach the OS through it: pwrmgr,
 //! the power policy, reaches them through a SEND badged
-//! [`acpid_labels::POWER_AUTHORITY`](crate::acpid_labels::POWER_AUTHORITY) (`acpid.power`). Every request carries
-//! the caller's compiled [`super::ACPID_LABELS_VERSION`] in `data[0]`.
-//! The handler checks the label first, then the badge, then the version,
-//! then the argument.
+//! [`acpid_labels::POWER_AUTHORITY`](crate::acpid_labels::POWER_AUTHORITY) (`acpid.power`). acpid checks
+//! every request against [`TABLE`] and then the words the operation carries.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::badge::{Badge, Kind, Rights};
+use crate::badge::{Kind, Rights};
+use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 
 /// Enter a sleep state: write `SLP_TYP` and then `SLP_TYP | SLP_EN` to
 /// `PM1a_CNT`, the `SLP_TYP` read from the state's `\_Sx_` package,
@@ -31,8 +30,8 @@ use crate::badge::{Badge, Kind, Rights};
 /// [`sleep_control_value`] to its `SLEEP_CONTROL_REG` (ACPI 6.5
 /// § 4.8.3.7), after `\_PTS` as above.
 ///
-/// Request: `data[0]` = the version; `data[1]` = the state, of which
-/// only [`STATE_S5`] (soft-off) is served; `data[2]` = the end
+/// Request: `data[0]` = the state, of which only [`STATE_S5`]
+/// (soft-off) is served; `data[1]` = the end
 /// ([`END_ORDERLY`] or [`END_ABRUPT`]). On the success path the
 /// platform powers off and no reply arrives; a
 /// [`super::acpid_errors::SUCCESS`] reply means the platform still runs
@@ -47,7 +46,7 @@ pub const SLEEP: u64 = 1;
 /// Reset the platform: write the FADT's `RESET_VALUE` to its
 /// `RESET_REG`.
 ///
-/// Request: `data[0]` = the version; `data[2]` = the end
+/// Request: `data[0]` = the end
 /// ([`END_ORDERLY`] or [`END_ABRUPT`]). On the success path the machine
 /// resets and no reply arrives; a [`super::acpid_errors::SUCCESS`]
 /// reply means the write returned and the platform still runs. Replies
@@ -59,7 +58,7 @@ pub const RESET: u64 = 2;
 /// Wait for a power event: acpid holds the call until one is pending,
 /// with no bound, then replies with every event pending.
 ///
-/// Request: `data[0]` = the version. Reply
+/// Request: no words. Reply
 /// ([`super::acpid_errors::SUCCESS`]): `data[0]` = the events, a mask of
 /// [`EVENT_POWER_BUTTON`]. An event is consumed by the reply that
 /// delivers it; one whose reply cannot be delivered (the caller died) is
@@ -84,8 +83,8 @@ pub const WAIT_EVENT: u64 = 3;
 /// the death of a core service, which may call no service
 /// (`docs/supervision.md` § Core Set and System Death).
 ///
-/// Request: `data[0]` = the version; `data[1]` = the state, of which
-/// only [`STATE_S5`] is served. Reply ([`super::acpid_errors::SUCCESS`]):
+/// Request: `data[0]` = the state, of which only [`STATE_S5`] is
+/// served. Reply ([`super::acpid_errors::SUCCESS`]):
 /// `caps[0]` = the capability, derived from acpid's on every call: a
 /// `Use`-only `IoPort` over the `PM1a_CNT` block or over
 /// `SLEEP_CONTROL_REG`'s port, or an `Mmio` with `RIGHTS_MMIO_MAP` and
@@ -112,12 +111,12 @@ pub const SLEEP_REGISTER_CONTROL_MEMORY: u64 = 2;
 /// [`SLEEP`]'s and [`QUERY_SLEEP`]'s state argument for S5, soft-off.
 pub const STATE_S5: u64 = 5;
 
-/// [`SLEEP`]'s and [`RESET`]'s end (`data[2]`): the power-off or reset
-/// is not an orderly end of the system (pwrmgr's ordinary shutdown after a
+/// [`SLEEP`]'s and [`RESET`]'s end: the power-off or reset is
+/// not an orderly end of the system (pwrmgr's ordinary shutdown after a
 /// core service died). acpid's wait for logd before its writes is a plain
 /// flush barrier (`super::log_flush::Flush::Barrier`).
 pub const END_ABRUPT: u64 = 0;
-/// [`SLEEP`]'s and [`RESET`]'s end (`data[2]`): an orderly end of the
+/// [`SLEEP`]'s and [`RESET`]'s end: an orderly end of the
 /// system, one an operator or a client asked for. acpid's wait for logd
 /// before its writes asks for the orderly end
 /// (`super::log_flush::Flush::OrderlyEnd`), so logd clears its persistent
@@ -182,44 +181,85 @@ pub const EVENT_POWER_BUTTON: u64 = 1;
 
 /// Right of a client badge on acpid's service endpoint, right 0 of kind 0
 /// (docs/capability-model.md § Kind and rights pattern), which svcmgr mints
-/// on the recipe's `acpid.power` entry. Without it [`SLEEP`],
-/// [`QUERY_SLEEP`], [`RESET`] and [`WAIT_EVENT`] reply
-/// [`super::acpid_errors::UNAUTHORIZED`].
+/// on the recipe's `acpid.power` entry. Every label needs it ([`TABLE`]).
 pub const POWER_AUTHORITY: Rights = Rights::bit::<0>();
 
 /// Every right a client badge on acpid's service endpoint may carry:
 /// [`POWER_AUTHORITY`].
 pub const CLIENT_RIGHTS: Rights = POWER_AUTHORITY;
 
-/// Whether acpid serves `label` on `badge`: [`SLEEP`], [`RESET`],
-/// [`WAIT_EVENT`] and [`QUERY_SLEEP`] on a client badge carrying
-/// [`POWER_AUTHORITY`]; no other label.
-#[must_use]
-pub const fn served_on(label: u64, badge: u64) -> bool
+/// The operations of acpid's service endpoint, one for each label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op
 {
-    let badge = Badge::from_raw(badge);
-    match label
-    {
-        SLEEP | RESET | WAIT_EVENT | QUERY_SLEEP => badge.grants(Kind::CLIENT, POWER_AUTHORITY),
-        _ => false,
+    /// [`SLEEP`].
+    Sleep,
+    /// [`RESET`].
+    Reset,
+    /// [`WAIT_EVENT`].
+    WaitEvent,
+    /// [`QUERY_SLEEP`].
+    QuerySleep,
+}
+
+/// The row of a label: a client badge carrying [`POWER_AUTHORITY`], and no
+/// cap.
+const fn row(op: Op, opcode: u64, words: u8) -> Row<Op>
+{
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: Need::Every(POWER_AUTHORITY),
+        words: Count::exactly(words),
+        caps: Count::exactly(0),
     }
 }
+
+/// The endpoint's gate rows.
+const ROWS: [Row<Op>; 4] = [
+    row(Op::Sleep, SLEEP, 2),
+    row(Op::Reset, RESET, 1),
+    row(Op::WaitEvent, WAIT_EVENT, 0),
+    row(Op::QuerySleep, QUERY_SLEEP, 1),
+];
+
+/// The table acpid checks every request against.
+pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
+
+/// Every label acpid serves.
+pub const LABELS: [u64; 4] = [SLEEP, RESET, WAIT_EVENT, QUERY_SLEEP];
+
+const _: () = core::assert!(
+    TABLE.serves_labels(&LABELS),
+    "an acpid label has no row, or a row no label"
+);
 
 #[cfg(kani)]
 mod proofs
 {
-    //! The contract of the endpoint's gate (`crate::property`) on every label,
-    //! badge and added rights.
+    //! The endpoint's gate table, through `property::request_gate_holds`.
 
     use crate::property;
 
-    /// The gate serves each label on a client badge with its right alone, and
-    /// adding a right to a badge never refuses a label. Loops only over the
-    /// fixed label table.
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the table's first check that fails, its badge decoded at its
+    /// bits, its capabilities deleted when it is refused, and its reply the
+    /// refusal's. The longest loop is the byte compare of the admitted
+    /// request's 6 data words with the message's, 48 bytes, so an unwind
+    /// bound of 50 covers it, the search of the table's rows and the walks of
+    /// the 4 capabilities.
     #[kani::proof]
-    fn the_gate_serves_by_kind_and_additive_rights()
+    #[kani::unwind(50)]
+    fn every_request_is_decided_by_the_first_failing_check()
     {
-        property::acpid::gate_holds(kani::any(), kani::any(), kani::any());
+        property::request_gate_holds(
+            &super::TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
     }
 }
 
@@ -227,12 +267,13 @@ mod proofs
 mod tests
 {
     use super::*;
+    use crate::badge::Badge;
+    use crate::gate::Refusal;
 
-    // Defect caught: a gate that serves a label on a badge without its right,
-    // on another kind or on the un-badged 0, or refuses one its right admits,
-    // or serves a label the endpoint does not define.
+    // Defect caught: a row that serves a label without its right, on another
+    // kind or on the un-badged 0, or with other words than its handler reads.
     #[test]
-    fn the_gate_serves_each_label_on_its_kind_and_right()
+    fn each_label_is_admitted_on_its_right_with_its_words_alone()
     {
         let holder = Badge::new(Kind::CLIENT, POWER_AUTHORITY, 1).unwrap().raw();
         let other_kind = Badge::new(Kind::new::<1>(), Rights::first::<12>(), 1)
@@ -245,15 +286,31 @@ mod tests
         )
         .unwrap()
         .raw();
-        for label in 0..=0x40
+        for (label, words) in [(SLEEP, 2), (RESET, 1), (WAIT_EVENT, 0), (QUERY_SLEEP, 1)]
         {
-            let gated =
-                label == SLEEP || label == RESET || label == WAIT_EVENT || label == QUERY_SLEEP;
-            assert_eq!(served_on(label, holder), gated, "label {label}");
-            assert!(!served_on(label, other_kind), "label {label}");
-            assert!(!served_on(label, without), "label {label}");
-            assert!(!served_on(label, 0), "label {label}");
+            for sent in 0..=3
+            {
+                let refusal = (sent != words).then_some(Refusal::WordCount);
+                assert_eq!(
+                    TABLE.admit(label, holder, sent, 0).err(),
+                    refusal,
+                    "label {label}, {sent} words"
+                );
+            }
+            assert_eq!(TABLE.admit(label, holder, words, 1), Err(Refusal::CapCount));
+            assert_eq!(
+                TABLE.admit(label, other_kind, words, 0),
+                Err(Refusal::WrongKind)
+            );
+            for badge in [without, 0]
+            {
+                assert_eq!(
+                    TABLE.admit(label, badge, words, 0),
+                    Err(Refusal::MissingRight)
+                );
+            }
         }
+        assert_eq!(TABLE.admit(0x77, holder, 0, 0), Err(Refusal::UnknownLabel));
     }
 
     // Defect caught: a write that loses SCI_EN or another bit, keeps a stale

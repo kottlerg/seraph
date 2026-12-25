@@ -179,7 +179,7 @@ Options:
       --x86-paging <X86_PAGING>
           Guest x86-64 paging depth (`x86_64` only; ignored on riscv64). Pins the QEMU CPU's `la57` property; the bootloader enables 5-level paging when CPUID reports LA57, so this selects the depth a run exercises [default: 4] [possible values: 4, 5]
       --x86-shadow-stack <X86_SHADOW_STACK>
-          Whether the guest x86-64 CPU offers CET supervisor shadow stacks (`x86_64` only; ignored on riscv64). Pins the QEMU CPU's `cet-ss` property, so the host's CPU never decides it; a QEMU without the property cannot offer them and gets no pin. `on` boots the kernel on shadow stacks, or refuses to boot when the accelerator or the QEMU cannot offer them; the cet cell (`cargo xtask test cet`) is where they are tested [default: off] [possible values: off, on]
+          Whether the guest x86-64 CPU offers CET supervisor shadow stacks (`x86_64` only; ignored on riscv64). Pins the QEMU CPU's `cet-ss` property, so the host's CPU never decides it. `on` boots the kernel on shadow stacks, or refuses to boot when the accelerator cannot offer them; the cet cell (`cargo xtask test cet`) is where they are tested [default: off] [possible values: off, on]
       --iommu <IOMMU>
           Whether the machine's IOMMU is attached, with the driven `virtio-pci` devices behind it. `absent` boots the no-IOMMU variant, the no-iommu device cell of the local and release host runs (docs/testing.md "Coverage tiers"), which keeps devmgr's unconfined path covered while the attached IOMMU confines every device a driver binds [default: attached] [possible values: attached, absent]
       --second-disk <PATH>
@@ -315,7 +315,7 @@ Options:
           [default: 4]
 
       --x86-shadow-stack <X86_SHADOW_STACK>
-          Whether the guest x86-64 CPU offers CET supervisor shadow stacks (`x86_64` only; ignored on riscv64). Pins the QEMU CPU's `cet-ss` property, so the host's CPU never decides it; a QEMU without the property cannot offer them and gets no pin. `on` boots the kernel on shadow stacks, or refuses to boot when the accelerator or the QEMU cannot offer them; the cet cell (`cargo xtask test cet`) is where they are tested
+          Whether the guest x86-64 CPU offers CET supervisor shadow stacks (`x86_64` only; ignored on riscv64). Pins the QEMU CPU's `cet-ss` property, so the host's CPU never decides it. `on` boots the kernel on shadow stacks, or refuses to boot when the accelerator cannot offer them; the cet cell (`cargo xtask test cet`) is where they are tested
 
           Possible values:
           - off: No `CET_SS` in the guest's CPUID (`cet-ss=off`) — the default

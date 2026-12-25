@@ -4447,7 +4447,7 @@ pub mod checkpoint {
             e::SUCCESS => None,
             e::NOT_QUIESCED => Some(io::ErrorKind::ResourceBusy),
             e::INVALID_BADGE => Some(io::ErrorKind::NotFound),
-            e::UNAUTHORIZED | ipc::gate::REQUEST_REFUSED => Some(io::ErrorKind::PermissionDenied),
+            ipc::gate::REQUEST_REFUSED => Some(io::ErrorKind::PermissionDenied),
             e::LIMIT => Some(io::ErrorKind::QuotaExceeded),
             e::NOT_RESTORABLE => Some(io::ErrorKind::Unsupported),
             e::SPACE_HELD => Some(io::ErrorKind::WouldBlock),

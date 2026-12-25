@@ -113,7 +113,7 @@ does is stalled; without the seed, on a refusal, or with no answer, pwrmgr acts 
 (`ipc::log_flush::wait` holds the steps). These three, `SHUTDOWN` without `SHUTDOWN_AFTER_FAILURE`,
 are an orderly end: the flush carries `ORDERLY`, so logd also clears its persistent store and the
 next boot shows none of this boot's lines, and the `SLEEP` or `RESET` pwrmgr then calls on acpid
-carries `acpid_labels::END_ORDERLY` in `data[2]`. When the power-off or reset returns and the
+carries `acpid_labels::END_ORDERLY` as its end. When the power-off or reset returns and the
 platform runs on, pwrmgr flushes once more with `RESUME`, so logd reopens its persistent store and a
 failure that follows is kept for the next boot. A `SHUTDOWN` with `SHUTDOWN_AFTER_FAILURE` is not:
 its flush is a plain one, without `ORDERLY`, so logd keeps its persistent store and the next boot

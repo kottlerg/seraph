@@ -20,6 +20,12 @@
 use core::prelude::rust_2024::*;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
+/// Words in a line, the unit a long copy loads under one bounds and alignment check.
+const LINE_WORDS: usize = 8;
+
+/// Bytes in a line.
+const LINE_BYTES: usize = LINE_WORDS * 8;
+
 /// Why a read of [`PeerMemory`] was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerError
@@ -188,6 +194,13 @@ trait PeerLoads
     fn word32(&self, offset: usize) -> Result<u32, PeerError>;
     /// The 8-byte word at `offset`, loaded once.
     fn word64(&self, offset: usize) -> Result<u64, PeerError>;
+    /// The `count` lines from `offset`, each word loaded once, when its line is taken. The bounds
+    /// and the alignment are checked once, for them all.
+    fn lines(
+        &self,
+        offset: usize,
+        count: usize,
+    ) -> Result<impl Iterator<Item = [u64; LINE_WORDS]>, PeerError>;
 }
 
 impl PeerLoads for PeerMemory<'_>
@@ -246,6 +259,36 @@ impl PeerLoads for PeerMemory<'_>
         // 8-byte load is defined on a read-only mapping on both targets.
         Ok(unsafe { &*word }.load(Ordering::Relaxed))
     }
+
+    fn lines(
+        &self,
+        offset: usize,
+        count: usize,
+    ) -> Result<impl Iterator<Item = [u64; LINE_WORDS]>, PeerError>
+    {
+        let len = count
+            .checked_mul(LINE_BYTES)
+            .ok_or(PeerError::OutOfBounds)?;
+        let end = offset.checked_add(len).ok_or(PeerError::OutOfBounds)?;
+        let bytes = self.bytes.get(offset..end).ok_or(PeerError::OutOfBounds)?;
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "the lines' alignment is checked below, before any load through them"
+        )]
+        let first = bytes.as_ptr().cast::<[AtomicU64; LINE_WORDS]>();
+        if !first.is_aligned()
+        {
+            return Err(PeerError::Misaligned);
+        }
+        // SAFETY: `first` addresses the `count` lines of atomics that `bytes` spans, inside the
+        // span, which stays mapped readable for `'a`; it is aligned for `AtomicU64`, which has
+        // the size of eight `AtomicU8`s. This program only loads the span, and a relaxed 8-byte
+        // load is defined on a read-only mapping on both targets.
+        let lines = unsafe { core::slice::from_raw_parts(first, count) };
+        Ok(lines
+            .iter()
+            .map(|line| line.each_ref().map(|word| word.load(Ordering::Relaxed))))
+    }
 }
 
 /// Order the reads after a word load as `order` asks.
@@ -265,6 +308,37 @@ fn load_word32<P: PeerLoads>(peer: &P, offset: usize, order: Load) -> Result<u32
     let word = peer.word32(offset)?;
     order_after(order);
     Ok(word)
+}
+
+/// Copy `words.len()` words from the word boundary `at` into `words`, each loaded once: whole lines,
+/// then the words after the last line. Returns the offset after them.
+fn copy_words<P: PeerLoads, W>(
+    peer: &P,
+    mut at: usize,
+    words: &mut [W],
+    store: impl Fn(&mut W, u64),
+) -> Result<usize, PeerError>
+{
+    // `at` stays at most the copy's end, which does not overflow, so its additions do not wrap.
+    let (lines, rest) = words.as_chunks_mut::<LINE_WORDS>();
+    if !lines.is_empty()
+    {
+        let count = lines.len();
+        for (line, loaded) in lines.iter_mut().zip(peer.lines(at, count)?)
+        {
+            for (slot, word) in line.iter_mut().zip(loaded)
+            {
+                store(slot, word);
+            }
+            at = at.wrapping_add(LINE_BYTES);
+        }
+    }
+    for slot in rest
+    {
+        store(slot, peer.word64(at)?);
+        at = at.wrapping_add(8);
+    }
+    Ok(at)
 }
 
 /// Copy `dst.len()` bytes from `offset` into `dst`: the bytes up to the first 8-byte boundary
@@ -289,12 +363,21 @@ fn copy_once<P: PeerLoads>(peer: &P, offset: usize, dst: &mut [u8]) -> Result<()
         *slot = peer.byte(at).ok_or(PeerError::OutOfBounds)?;
         at = at.wrapping_add(1);
     }
-    let (words, tail) = rest.as_chunks_mut::<8>();
-    for chunk in words
+    let (chunks, tail) = rest.as_chunks_mut::<8>();
+    let count = chunks.len();
+    // SAFETY: every 8 bytes are a `u64` and every `u64` is 8 bytes, so the bytes may be written as
+    // either.
+    let (_, words, _) = unsafe { chunks.as_flattened_mut().align_to_mut::<u64>() };
+    // Whole words where the destination is on a word boundary too: riscv64 code may not assume
+    // unaligned accesses, so there a store of unknown alignment is one store a byte.
+    at = if words.len() == count
     {
-        *chunk = peer.word64(at)?.to_ne_bytes();
-        at = at.wrapping_add(8);
+        copy_words(peer, at, words, |slot, word| *slot = word)?
     }
+    else
+    {
+        copy_words(peer, at, chunks, |slot, word| *slot = word.to_ne_bytes())?
+    };
     for slot in tail
     {
         *slot = peer.byte(at).ok_or(PeerError::OutOfBounds)?;
@@ -329,8 +412,9 @@ mod tests
     use super::*;
     use std::cell::{Cell, RefCell};
 
-    /// Bytes in a test span.
-    const SPAN: usize = 40;
+    /// Bytes in a test span: a line with a lead before it, and words and a tail after it, at
+    /// every alignment.
+    const SPAN: usize = LINE_BYTES + 32;
 
     /// A span on an 8-byte boundary, so that offsets fix the alignment of each load.
     #[repr(C, align(8))]
@@ -462,6 +546,21 @@ mod tests
             self.loaded(offset, &word.to_ne_bytes());
             Ok(word)
         }
+
+        // One recorded load a word, so that the peer writes between the words of a line too.
+        fn lines(
+            &self,
+            offset: usize,
+            count: usize,
+        ) -> Result<impl Iterator<Item = [u64; LINE_WORDS]>, PeerError>
+        {
+            self.memory().lines(offset, count).map(drop)?;
+            Ok((0..count).map(move |line| {
+                core::array::from_fn(|word| {
+                    self.word64(offset + line * LINE_BYTES + word * 8).unwrap()
+                })
+            }))
+        }
     }
 
     // Defect guarded: a copy that loads a byte twice or not at all (a word that overlaps the
@@ -492,6 +591,11 @@ mod tests
                 {
                     assert_eq!(b, region.0[offset + i].load(Ordering::Relaxed));
                 }
+                // The mapped type's own loads, which the peer above stands in for a line at a
+                // time.
+                let mut mapped = vec![0u8; len];
+                peer.memory().read(offset, &mut mapped).unwrap();
+                assert_eq!(mapped, dst, "offset {offset} len {len}");
             }
         }
     }
@@ -697,10 +801,53 @@ mod proofs
         }
     }
 
+    /// The mapped type's own loads for a copy too short for a line: a proof that reached `lines`
+    /// would fail, and leaving its loop out keeps the proof within its memory.
+    struct Short<'a>(PeerMemory<'a>);
+
+    impl PeerLoads for Short<'_>
+    {
+        fn span(&self) -> usize
+        {
+            self.0.span()
+        }
+
+        fn misalignment(&self, offset: usize) -> usize
+        {
+            self.0.misalignment(offset)
+        }
+
+        fn byte(&self, offset: usize) -> Option<u8>
+        {
+            self.0.byte(offset)
+        }
+
+        fn word32(&self, offset: usize) -> Result<u32, PeerError>
+        {
+            self.0.word32(offset)
+        }
+
+        fn word64(&self, offset: usize) -> Result<u64, PeerError>
+        {
+            self.0.word64(offset)
+        }
+
+        fn lines(
+            &self,
+            _offset: usize,
+            _count: usize,
+        ) -> Result<impl Iterator<Item = [u64; LINE_WORDS]>, PeerError>
+        {
+            assert!(false, "a copy of at most 8 bytes holds no line");
+            Ok(core::iter::empty())
+        }
+    }
+
     /// A counted record: on every span of 16 bytes, every count, every body offset and every
     /// destination of up to 8 bytes, the copy takes the count clamped to the destination and the
     /// span after the body, copies exactly those bytes, and loads nothing outside the span; a body
-    /// past the span is refused. The longest loops are the span's construction (16 bytes) and the
+    /// past the span is refused. No copy that short takes a line ([`Short`]; the host tests copy
+    /// lines at every offset and length of their span). The longest loops are the span's construction (16 bytes) and the
     /// copy's byte loops (at most 7 bytes each side of one word), so an unwind bound of 17 covers
     /// them.
     #[kani::proof]
@@ -709,12 +856,12 @@ mod proofs
     {
         let span = any_span();
         // SAFETY: nothing writes the span during the proof.
-        let peer = unsafe { PeerMemory::from_atomics(&span.0) };
+        let peer = Short(unsafe { PeerMemory::from_atomics(&span.0) });
         let body: usize = kani::any();
         let dst_len: usize = kani::any();
         kani::assume(dst_len <= 8);
         let mut dst = [0u8; 8];
-        match peer.read_counted(0, body, &mut dst[..dst_len])
+        match read_counted(&peer, 0, body, &mut dst[..dst_len])
         {
             Ok(record) =>
             {

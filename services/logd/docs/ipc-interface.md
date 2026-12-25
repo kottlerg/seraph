@@ -1278,7 +1278,7 @@ The reply's label is its status:
   until a `RESUME` reopens it, so a request asked again finds it cleared and an orderly end after a
   resume clears it again. pwrmgr sets the flag before the power-off or reset a `SHUTDOWN` without
   `SHUTDOWN_AFTER_FAILURE`, a `REBOOT` request or the power button orders, and acpid before a
-  write that pwrmgr's request marks orderly (`acpid_labels::END_ORDERLY` in `data[2]`); pwrmgr's
+  write that pwrmgr's request marks orderly (`acpid_labels::END_ORDERLY`); pwrmgr's
   power-off on a core service's death or for a `SHUTDOWN` after a failure (svcmgr's graceful
   shutdown), and every other holder's flush, set none, so the ring keeps the lines that led to them.
 - **Resume.** A request with `RESUME` (`ipc::log_flush::Flush::Resume`) says that the orderly end

@@ -12,6 +12,7 @@ dependencies = [
  "log",
  "mmio",
  "recv-pool",
+ "shmem",
  "syscall",
  "syscall-abi",
 ]
@@ -264,6 +265,7 @@ dependencies = [
  "process-abi",
  "recv-pool",
  "restart-budget",
+ "shmem",
  "syscall",
  "syscall-abi",
  "virtio-core",
@@ -337,6 +339,7 @@ dependencies = [
  "ipc",
  "namespace-protocol",
  "recv-pool",
+ "shmem",
  "syscall",
  "syscall-abi",
 ]
@@ -726,6 +729,7 @@ dependencies = [
  "ipc",
  "logd-codec",
  "logd-slot-table",
+ "shmem",
  "syscall",
  "syscall-abi",
 ]
@@ -793,6 +797,7 @@ dependencies = [
  "memmgr-free-pool",
  "process-abi",
  "process-layout",
+ "shmem",
  "syscall",
  "syscall-abi",
 ]
@@ -935,6 +940,7 @@ dependencies = [
  "process-layout",
  "procmgr-process-table",
  "recv-pool",
+ "shmem",
  "syscall",
  "syscall-abi",
 ]
@@ -1307,6 +1313,7 @@ dependencies = [
  "elf",
  "fatfs-parse",
  "hwrng-protocol",
+ "iommu-core",
  "ipc",
  "log",
  "logd-codec",
@@ -1513,6 +1520,7 @@ dependencies = [
  "namespace-protocol",
  "ns-client",
  "recv-pool",
+ "shmem",
  "storage-statement",
  "syscall",
  "syscall-abi",
@@ -1628,6 +1636,7 @@ dependencies = [
  "driver-binding",
  "ipc",
  "recv-pool",
+ "shmem",
  "syscall",
  "syscall-abi",
  "virtio-core",

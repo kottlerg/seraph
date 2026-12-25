@@ -4,6 +4,12 @@
 // shared/ipc/src/procmgr_labels.rs
 
 //! IPC labels for the process manager (`procmgr`).
+//!
+//! procmgr's request gate admits a request by [`TABLE`], which holds each
+//! label's badge kinds, right, data words and capabilities, and refuses any
+//! other with [`crate::gate::REQUEST_REFUSED`], deleting its capabilities. The
+//! refusals a label's own documentation names are procmgr's, of a request the
+//! gate admitted. [`CRASH_TABLE`] is the crash endpoint's.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines a type and functions, imports the prelude the crate root
@@ -355,10 +361,11 @@ pub const CREATE_SESSION_CREATOR: u64 = 1 << 41;
 /// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`
 /// (**Named-rounds flag**).
 pub const CREATE_CREATOR_NAMED: u64 = 1 << 42;
-/// Still-reserved bits of a create label: `38`, `39` and `[43..64]`. Procmgr rejects
-/// labels with any of these set (`INVALID_ARGUMENT`), so a future field
-/// addition is provably additive: existing senders are known to send
-/// zeros.
+/// Still-reserved bits of a create label: `38`, `39` and `[43..64]`. A
+/// label with any of these set is refused, by procmgr's request gate for bits
+/// 48 to 63 (`REQUEST_REFUSED`, an unknown label) and by procmgr for the
+/// others (`INVALID_ARGUMENT`), so a future field addition is provably
+/// additive: existing senders are known to send zeros.
 pub const CREATE_RESERVED_MASK: u64 =
     !((1 << 38) - 1) & !CREATE_FATAL & !CREATE_SESSION_CREATOR & !CREATE_CREATOR_NAMED;
 
@@ -504,20 +511,18 @@ pub const fn create_sched_bits(priority: u8, band_max: u8) -> u64
 /// [`CREATE_DMA_HOLD`], sent on the child's release token (the create
 /// reply's third cap, a badge of kind [`RELEASE_TOKEN`]) once the
 /// child is torn down: procmgr sends memmgr `PROCESS_DIED` for it.
-/// Replies `SUCCESS`; `UNAUTHORIZED` when the sender's badge is of another
-/// kind (the process handle, or the child's own procmgr cap), the hold
-/// staying; or `INVALID_BADGE` when procmgr holds
-/// no reclaim for the token (the child is live, was never held, or was
-/// released already). Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 3: `RELEASE_HOLD`.
+/// Served on no badge of another kind (the process handle, or the child's own
+/// procmgr cap). Replies `SUCCESS`, or `INVALID_BADGE` when procmgr holds no
+/// reclaim for the token (the child is live, was never held, or was released
+/// already). Specified in `services/procmgr/docs/ipc-interface.md` § Label 3:
+/// `RELEASE_HOLD`.
 pub const RELEASE_HOLD: u64 = 3;
 
 /// Kind of a release token on procmgr's main endpoint, kind 2 with no
 /// rights: the SEND the create reply of a [`CREATE_DMA_HOLD`] child carries
 /// as its third cap, whose identity is the child's process badge. procmgr
 /// serves [`RELEASE_HOLD`] only on a badge of this kind, so only the
-/// creator can release the hold, and refuses every other label on it with
-/// `UNAUTHORIZED`. Specified in
+/// creator can release the hold, and no other label on it. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 3: `RELEASE_HOLD`.
 pub const RELEASE_TOKEN: Kind = Kind::new::<2>();
 
@@ -552,28 +557,27 @@ pub const QUERY_PROCESS: u64 = 9;
 /// fault or an exit) of any of the child's threads then posts
 /// `(exit reason, correlator)` to the queue, once; a child that has already
 /// ended posts its retained reason at once. procmgr keeps the address space's `Control` right
-/// and deletes its copy of the cap whatever the outcome. Replies
-/// `SUCCESS`; `UNAUTHORIZED` on a cap other than a process handle;
-/// `INVALID_BADGE` when the handle names no live process;
-/// `INVALID_ARGUMENT` without a queue cap or on one that lacks `POST`;
-/// `OUT_OF_MEMORY` when the queue has no free observer node. Specified
-/// in `services/procmgr/docs/ipc-interface.md` § Label 25:
+/// and deletes its copy of the cap whatever the outcome. Replies `SUCCESS`;
+/// `INVALID_BADGE` when the handle names no live process; `INVALID_ARGUMENT`
+/// for a cap that is no queue cap with `POST`; `OUT_OF_MEMORY` when the queue
+/// has no free observer node. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 25:
 /// `BIND_DEATH_OBSERVER`.
 pub const BIND_DEATH_OBSERVER: u64 = 25;
-/// List the children of a process, sent on its badged `process_handle`
-/// only (`UNAUTHORIZED` on any other cap), one page per call: the
-/// processes whose parent it is, by creation or by re-parenting, without
-/// those a destroy has begun on. `data[0]` is 0 to start the walk or 1 to
-/// resume after the badge in `data[1]`, as for [`LIST_PROCESSES`]. The
-/// reply carries the page's count in `data[0]`, then per child, in
-/// ascending badge order, [`LIST_CHILDREN_WORDS_PER_ENTRY`] words: its
-/// badge, its name as [`LIST_PROCESSES`] lists it, and the pages charged
-/// to its memmgr budget node and every node below it
-/// ([`pack_child_entry`]), `0` for a child memmgr no longer knows; at most
-/// [`LIST_CHILDREN_PAGE`] entries, and a page shorter than that ends the
-/// walk. `INVALID_BADGE` when the handle names no live process;
-/// `INVALID_ARGUMENT` for a `data[0]` other than 0 or 1. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 27: `LIST_CHILDREN`.
+/// List the children of a process, sent on its badged `process_handle`, or on
+/// a launcher handle carrying [`LAUNCHER_RIGHT_LIST_CHILDREN`], one page per
+/// call: the processes whose parent it is, by creation or by re-parenting,
+/// without those a destroy has begun on. `data[0]` is 0 to start the walk or
+/// 1 to resume after the badge in `data[1]`, as for [`LIST_PROCESSES`]. The
+/// reply carries the page's count in `data[0]`, then per child, in ascending
+/// badge order, [`LIST_CHILDREN_WORDS_PER_ENTRY`] words: its badge, its name
+/// as [`LIST_PROCESSES`] lists it, and the pages charged to its memmgr budget
+/// node and every node below it ([`pack_child_entry`]), `0` for a child
+/// memmgr no longer knows; at most [`LIST_CHILDREN_PAGE`] entries, and a page
+/// shorter than that ends the walk. `INVALID_BADGE` when the handle names no
+/// live process; `INVALID_ARGUMENT` for a `data[0]` other than 0 or 1.
+/// Specified in `services/procmgr/docs/ipc-interface.md` § Label 27:
+/// `LIST_CHILDREN`.
 pub const LIST_CHILDREN: u64 = 27;
 /// Data words one [`LIST_CHILDREN`] entry takes: a [`LIST_PROCESSES`]
 /// entry, then the subtree's pages.
@@ -584,28 +588,27 @@ pub const LIST_CHILDREN_PAGE: usize =
     (super::MSG_DATA_WORDS_MAX - 1) / LIST_CHILDREN_WORDS_PER_ENTRY;
 /// Destroy one child of a process, named by its badge in `data[0]`,
 /// together with every process below it, as [`DESTROY_PROCESS`] destroys
-/// a process; sent on the parent's badged `process_handle` only
-/// (`UNAUTHORIZED` on any other cap). The handle is the authority: its
-/// holder may destroy the parent with everything below it, and the badge
-/// only names one of its children. Replies `SUCCESS` once the subtree is
-/// torn down, as [`DESTROY_PROCESS`] does; `INVALID_BADGE` when `data[0]` names no live child of the
-/// process, or one a destroy has marked. Specified in `services/procmgr/docs/ipc-interface.md`
-/// § Label 28: `DESTROY_CHILD`.
+/// a process; sent on the parent's badged `process_handle`, or on its
+/// launcher handle carrying [`LAUNCHER_RIGHT_DESTROY_CHILD`]. The handle is
+/// the authority: its holder may destroy the parent with everything below it,
+/// and the badge only names one of its children. Replies `SUCCESS` once the
+/// subtree is torn down, as [`DESTROY_PROCESS`] does; `INVALID_BADGE` when
+/// `data[0]` names no live child of the process, or one a destroy has marked.
+/// Specified in `services/procmgr/docs/ipc-interface.md` § Label 28:
+/// `DESTROY_CHILD`.
 pub const DESTROY_CHILD: u64 = 28;
-/// Register an end queue on the sender itself, sent on its own procmgr
-/// cap (its process badge names it; `UNAUTHORIZED` on a
-/// [`PROCESS_HANDLE`] badge): `caps[0]` a `POST` cap on an
-/// `EventQueue` (not checked: a post to any other cap fails), `data[0]`
-/// the correlator. procmgr posts the process's end to the queue once, as the entry `(reason, correlator)` a death
-/// observer receives: the fault class, the exit reason, or the reason a
-/// destroy tore it down with, whoever ended it. Replies `SUCCESS`;
-/// `INVALID_ARGUMENT` without a queue cap; `INVALID_BADGE` when the badge
-/// names no live process; `END_QUEUE_PRESENT` when the
-/// process registered one before, so no process replaces the queue another
-/// holder watches its end through. Caps past `caps[0]`, and the queue of a
-/// refused request, are deleted. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 29:
-/// `REGISTER_END_QUEUE`.
+/// Register an end queue on the sender itself, sent on its own procmgr cap
+/// alone (its process badge names it): `caps[0]` a `POST` cap on an
+/// `EventQueue` (not checked: a post to any other cap fails), `data[0]` the
+/// correlator. procmgr posts the process's end to the queue once, as the
+/// entry `(reason, correlator)` a death observer receives: the fault class,
+/// the exit reason, or the reason a destroy tore it down with, whoever ended
+/// it. Replies `SUCCESS`; `INVALID_ARGUMENT` for a null `caps[0]`;
+/// `INVALID_BADGE` when the badge names no live process; `END_QUEUE_PRESENT`
+/// when the process registered one before, so no process replaces the queue
+/// another holder watches its end through. The queue of a refused request is
+/// deleted. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 29: `REGISTER_END_QUEUE`.
 pub const REGISTER_END_QUEUE: u64 = 29;
 /// Install one direction's shmem-backed stdio pipe on a child
 /// created via [`CREATE_PROCESS`] / [`CREATE_FROM_FILE`] but not yet
@@ -667,7 +670,7 @@ pub const PIPE_DIR_STDERR: u64 = 2;
 /// Ordering: valid only between create and `START_PROCESS`.
 /// Replies `ALREADY_STARTED` if the target is running.
 /// `INVALID_BADGE` if the `process_handle` is unknown.
-/// `INVALID_ARGUMENT` if no cap was provided in `caps[0]`.
+/// `INVALID_ARGUMENT` for a null `caps[0]`.
 /// Idempotent before start; later calls overwrite the previous
 /// caps (the prior caps are `cap_delete`'d procmgr-side).
 pub const CONFIGURE_NAMESPACE: u64 = 12;
@@ -682,7 +685,7 @@ pub const CONFIGURE_NAMESPACE: u64 = 12;
 /// creator endpoint, and they exclude each other: a creator whose create has
 /// no room for cap[1] sends this request instead. Replies `SUCCESS`;
 /// `INVALID_BADGE` when the handle names no live process; `ALREADY_STARTED`
-/// once the child runs; `INVALID_ARGUMENT` without a cap, for a cap that is
+/// once the child runs; `INVALID_ARGUMENT` for a `caps[0]` that is
 /// not an endpoint SEND, an unknown protocol, `CREATOR_ROUNDS_NAMED` on a
 /// restored child ([`CREATE_RESTORE`]), which resumes past the startup that
 /// reads its rounds, or a child that holds a creator endpoint; `OUT_OF_MEMORY`
@@ -726,41 +729,39 @@ pub const LIVE_PROCESSES_PAGE: usize = super::MSG_DATA_WORDS_MAX - 1;
 /// crash endpoint, which procmgr binds the exception class of every
 /// process it creates to, badged with its process badge, until the
 /// process sends [`DECLARE_NO_DEBUG`]. Served only on a badge carrying
-/// [`DEBUG_AUTHORITY`]
-/// (`UNAUTHORIZED` otherwise). Caps: `[thread]`, a Thread cap of the
-/// service's main thread, which procmgr keeps to tell when the service is
-/// gone and take the receive side back. Replies `SUCCESS` with
-/// one cap, `RECV` on the crash endpoint; `CRASH_SERVICE_PRESENT` while a
-/// registered service lives; `INVALID_ARGUMENT` without the thread cap
-/// or with no crash endpoint; `OUT_OF_MEMORY` when the `RECV` cap cannot
-/// be derived or the decliner cannot be parked. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § `REGISTER_CRASH_SERVICE`.
+/// [`DEBUG_AUTHORITY`]. Caps: `[thread]`, a Thread cap of the service's main
+/// thread, which procmgr keeps to tell when the service is gone and take the
+/// receive side back. Replies `SUCCESS` with one cap, `RECV` on the crash
+/// endpoint; `CRASH_SERVICE_PRESENT` while a registered service lives;
+/// `INVALID_ARGUMENT` for a null thread cap or with no crash endpoint;
+/// `OUT_OF_MEMORY` when the `RECV` cap cannot be derived or the decliner
+/// cannot be parked. Specified in `services/procmgr/docs/ipc-interface.md` §
+/// `REGISTER_CRASH_SERVICE`.
 pub const REGISTER_CRASH_SERVICE: u64 = 19;
 
 /// Attach to a process: the Thread caps procmgr holds for it, each with
-/// `OBSERVE`, `CONTROL`, and `UPCALL`, and where its image lies. Served
-/// only on a badge carrying [`DEBUG_AUTHORITY`] (`UNAUTHORIZED`
-/// otherwise). `data[0]` names the target: its process badge, or the badge
-/// a fault message on the crash endpoint carries for one of its threads;
-/// `data[1]` is the index of the first thread to return. `caps[0]`, when
-/// sent, is a Thread cap of the caller's own main thread, of any rights
-/// (procmgr only reads the thread's state): procmgr keeps it as the
-/// target's debugger, and once that thread has exited it restores the
-/// target's crash bindings as [`DETACH_PROCESS`] does, so a debugger that
-/// dies attached leaves no thread bound to its dead endpoint. Replies
-/// `SUCCESS` with `data[0]` the number of live threads procmgr holds for
-/// the target (its main thread, then each registered one, [`REGISTER_THREAD`]),
-/// `data[1]` its load bias, `data[2]`/`data[3]` the start and end of its
-/// biased text, `data[4]` the address of its `ProcessInfo` page,
-/// `data[`[`ATTACH_WORD_PROCESS_BADGE`]`]` the target's process badge,
-/// `data[`[`ATTACH_WORD_NAMED_THREAD`]`]` the index of the thread the
-/// request's badge names, and `data[`[`ATTACH_WORD_FLAGS`]`]` the
+/// `OBSERVE`, `CONTROL`, and `UPCALL`, and where its image lies. Served only
+/// on a badge carrying [`DEBUG_AUTHORITY`]. `data[0]` names the target: its
+/// process badge, or the badge a fault message on the crash endpoint carries
+/// for one of its threads; `data[1]` is the index of the first thread to
+/// return. `caps[0]`, when sent, is a Thread cap of the caller's own main
+/// thread, of any rights (procmgr only reads the thread's state): procmgr
+/// keeps it as the target's debugger, and once that thread has exited it
+/// restores the target's crash bindings as [`DETACH_PROCESS`] does, so a
+/// debugger that dies attached leaves no thread bound to its dead endpoint.
+/// Replies `SUCCESS` with `data[0]` the number of live threads procmgr holds
+/// for the target (its main thread, then each registered one,
+/// [`REGISTER_THREAD`]), `data[1]` its load bias, `data[2]`/`data[3]` the
+/// start and end of its biased text, `data[4]` the address of its
+/// `ProcessInfo` page, `data[`[`ATTACH_WORD_PROCESS_BADGE`]`]` the target's
+/// process badge, `data[`[`ATTACH_WORD_NAMED_THREAD`]`]` the index of the
+/// thread the request's badge names, and `data[`[`ATTACH_WORD_FLAGS`]`]` the
 /// target's declarations and placement ([`ATTACH_FLAG_NO_CORE`],
-/// [`ATTACH_FLAG_RESERVE`]), and with the caps of
-/// threads `data[1]..` of the request, at most [`ATTACH_THREADS_PAGE`];
-/// `INVALID_BADGE` when no live process carries the badge (memmgr and
-/// procmgr, which procmgr did not create, among them); `NOT_ATTACHABLE`
-/// when the target sent [`DECLARE_NO_DEBUG`]. Specified in
+/// [`ATTACH_FLAG_RESERVE`]), and with the caps of threads `data[1]..` of the
+/// request, at most [`ATTACH_THREADS_PAGE`]; `INVALID_BADGE` when no live
+/// process carries the badge (memmgr and procmgr, which procmgr did not
+/// create, among them); `NOT_ATTACHABLE` when the target sent
+/// [`DECLARE_NO_DEBUG`]. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `ATTACH_PROCESS`.
 pub const ATTACH_PROCESS: u64 = 20;
 
@@ -797,16 +798,14 @@ pub const ATTACH_FLAG_RESERVE: u64 = 1 << 1;
 /// own origin, in a slot logd keeps apart from the process's. Sent on a
 /// client badge carrying [`DEBUG_AUTHORITY`], `data[0]` naming the target as
 /// [`ATTACH_PROCESS`]'s does: its process badge, or the badge a fault message
-/// on the crash endpoint carries for one of its threads; no cap. procmgr's
-/// request gate ([`APP_TABLE`]) refuses any other badge, and a request of
-/// other than one data word or with a cap, with `gate::REQUEST_REFUSED`. A
-/// process that sent [`DECLARE_NO_DEBUG`] is served too: the SEND writes only
-/// into the process's own origin and reads nothing of the process. Replies
+/// on the crash endpoint carries for one of its threads; no cap. A process
+/// that sent [`DECLARE_NO_DEBUG`] is served too: the SEND writes only into
+/// the process's own origin and reads nothing of the process. Replies
 /// `SUCCESS` with `caps[0]` the SEND; `INVALID_BADGE` when no live process
 /// carries the badge (memmgr and procmgr among them); `OUT_OF_MEMORY` when
 /// the SEND cannot be derived, as when the session's end revoked the
-/// process's source. Specified in `services/procmgr/docs/ipc-interface.md`
-/// § Label 63: `CRASH_REPORTER`.
+/// process's source. Specified in `services/procmgr/docs/ipc-interface.md` §
+/// Label 63: `CRASH_REPORTER`.
 pub const CRASH_REPORTER: u64 = 63;
 
 /// The caller declares itself on the core path, the processes a core dump
@@ -818,10 +817,10 @@ pub const CRASH_REPORTER: u64 = 63;
 /// IOMMU driver, through which a core is written, and by the log sink,
 /// which the dump's outcome line and every process's log output wait on
 /// while the dump holds its threads. No data, no caps. Replies `SUCCESS`,
-/// `UNAUTHORIZED` on a [`PROCESS_HANDLE`] badge or from a process of a tree
-/// marked no-opt-out ([`TREE_NO_OPT_OUT`]), or `INVALID_BADGE` when
-/// the badge names no live process. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_CORE`.
+/// `UNAUTHORIZED` from a process of a tree marked no-opt-out
+/// ([`TREE_NO_OPT_OUT`]), or `INVALID_BADGE` when the badge names no live
+/// process. Specified in `services/procmgr/docs/ipc-interface.md` §
+/// `DECLARE_NO_CORE`.
 pub const DECLARE_NO_CORE: u64 = 26;
 
 /// Kind of a debugger's binding on procmgr's crash endpoint, kind 2 with no
@@ -855,18 +854,16 @@ pub const THREAD_CRASH_BINDING: Kind = Kind::new::<1>();
 /// badge of the thread's own when the thread's binding is the process's,
 /// or a debugger's ([`DEBUGGER_BINDING`]) while the process has no
 /// debugger watched ([`ATTACH_PROCESS`] `caps[0]`). Replies `SUCCESS`;
-/// `UNAUTHORIZED` on a [`PROCESS_HANDLE`] badge; `INVALID_BADGE` when the
-/// badge names no live process; `NOT_ATTACHABLE` when the process sent
-/// [`DECLARE_NO_DEBUG`], after unbinding the thread as the declaration
-/// does when the cap carries the rights above;
-/// `INVALID_ARGUMENT` without a Thread cap carrying those rights;
+/// `INVALID_BADGE` when the badge names no live process; `NOT_ATTACHABLE`
+/// when the process sent [`DECLARE_NO_DEBUG`], after unbinding the thread as
+/// the declaration does when the cap carries the rights above;
+/// `INVALID_ARGUMENT` for a `caps[0]` that is no Thread cap carrying those
+/// rights;
 /// `THREAD_LIMIT` at [`REGISTERED_THREADS_MAX`]; `OUT_OF_MEMORY` when the
-/// heap cannot hold the entry. At those two
-/// refusals a debugger's binding on the thread is bound back to the crash
-/// endpoint under the process badge, whether or not a debugger is
-/// watched. A refused request's cap is deleted.
-/// Specified in `services/procmgr/docs/ipc-interface.md`
-/// § `REGISTER_THREAD`.
+/// heap cannot hold the entry. At those two refusals a debugger's binding on
+/// the thread is bound back to the crash endpoint under the process badge,
+/// whether or not a debugger is watched. A refused request's cap is deleted.
+/// Specified in `services/procmgr/docs/ipc-interface.md` § `REGISTER_THREAD`.
 pub const REGISTER_THREAD: u64 = 22;
 
 /// Registered threads procmgr holds for one process at most
@@ -889,12 +886,11 @@ pub const REGISTERED_THREADS_MAX: usize = 16384;
 /// it spawns a thread, by each process a stop of which would deadlock a
 /// debug-authority holder: the debug port's driver and every
 /// debug-authority holder. No
-/// data, no caps. Replies `SUCCESS`; `UNAUTHORIZED` on a
-/// [`PROCESS_HANDLE`] badge, or from a process of a tree marked no-opt-out
-/// ([`TREE_NO_OPT_OUT`]); `INVALID_BADGE` when the badge names no live
-/// process, or one memmgr holds no record of; or `OUT_OF_MEMORY` when the call to memmgr
-/// failed. Either failure declares nothing: the caller stays debuggable.
-/// Specified in
+/// data, no caps. Replies `SUCCESS`; `UNAUTHORIZED` from a process of a tree
+/// marked no-opt-out ([`TREE_NO_OPT_OUT`]); `INVALID_BADGE` when the badge
+/// names no live process, or one memmgr holds no record of; or
+/// `OUT_OF_MEMORY` when the call to memmgr failed. Either failure declares
+/// nothing: the caller stays debuggable. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_DEBUG`.
 pub const DECLARE_NO_DEBUG: u64 = 21;
 
@@ -902,21 +898,18 @@ pub const DECLARE_NO_DEBUG: u64 = 21;
 /// rights: the SEND a create reply carries as its first cap, whose identity
 /// is the child's process badge. procmgr serves a label on it under that
 /// identity, so the handle names the child as the child's own cap does, and
-/// refuses [`DECLARE_NO_DEBUG`], [`DECLARE_NO_CORE`] and
-/// [`REGISTER_THREAD`] on it, since those name the sender itself: only the
-/// child's own procmgr cap, its process badge of kind 0, sends them.
-/// Specified in `services/procmgr/docs/ipc-interface.md` § Messages.
+/// serves on it no label that names its sender ([`DECLARE_NO_DEBUG`],
+/// [`DECLARE_NO_CORE`], [`REGISTER_THREAD`] among them): only the child's own
+/// procmgr cap, its process badge of kind 0, sends those. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Messages.
 pub const PROCESS_HANDLE: Kind = Kind::new::<1>();
 
 /// Kind of a launcher handle on procmgr's main endpoint, kind 3: the SEND a
 /// [`CREATE_FROM_APP`] reply carries as its first cap, with every right of
 /// [`LAUNCHER_RIGHTS`], whose identity is the child's process badge, and the
-/// SEND a [`NARROW`] reply carries, with the rights asked for. procmgr's
-/// request gate checks every request on a badge of this kind against
-/// [`HANDLE_TABLE`], and [`QUERY_IDENTITY`] and [`QUERY_ROOT`] against
-/// [`APP_TABLE`], which refuses the second on it: each
-/// label it serves needs the right of its row, and it serves no label that
-/// reaches the process's namespace, its memory or its debugging
+/// SEND a [`NARROW`] reply carries, with the rights asked for. Each label it
+/// is served ([`TABLE`]) needs the right of its row, and it is served no
+/// label that reaches the process's namespace, its memory or its debugging
 /// ([`CONFIGURE_NAMESPACE`], [`CHECKPOINT`], the [`DEBUG_AUTHORITY`] labels).
 /// Specified in `services/procmgr/docs/ipc-interface.md` § Launcher handle.
 pub const LAUNCHER_HANDLE: Kind = Kind::new::<3>();
@@ -964,7 +957,7 @@ pub const LAUNCHER_RIGHTS: Rights = LAUNCHER_RIGHT_START
 /// a [`NARROW`] reply carries when asked for this kind, with rights of
 /// [`JOB_CONTROL_RIGHTS`], whose identity is the process badge of the
 /// launcher it was narrowed from. procmgr's request gate checks every request
-/// on a badge of this kind against [`HANDLE_TABLE`]: it is served [`STOP`],
+/// on a badge of this kind against [`TABLE`]: it is served [`STOP`],
 /// [`CONTINUE`], [`INTERRUPT`] and [`OBSERVE`], each needing the right of
 /// its name, and no other label. Specified in `services/procmgr/docs/ipc-interface.md`
 /// § Job-control handle.
@@ -990,7 +983,7 @@ pub const JOB_CONTROL_RIGHTS: Rights = JOB_RIGHT_STOP
 /// the SEND|GRANT, with the Identify right, a [`MINT_VIEW_INSTALLER`] reply
 /// carries, whose identity is the process badge of the root it was minted over.
 /// procmgr's request gate checks every request on a badge of this kind against
-/// [`HANDLE_TABLE`]: it is served [`INSTALL_VIEW`] for every process
+/// [`TABLE`]: it is served [`INSTALL_VIEW`] for every process
 /// [`CREATE_FROM_APP`] or [`CREATE_UNSEALED`] made whose parent chain reaches
 /// the root, the root included, and no other label. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 49: `MINT_VIEW_INSTALLER`.
@@ -1002,8 +995,8 @@ pub const VIEW_INSTALLER: Kind = Kind::new::<5>();
 /// [`SESSION_CREATOR_RIGHTS`], whose identity is the child's process badge.
 /// procmgr serves a create on it under that identity, as the holder's own
 /// create: its request gate serves [`CREATE_PROCESS`] and
-/// [`CREATE_FROM_FILE`] on it against [`HANDLE_TABLE`] and
-/// [`CREATE_FROM_APP`] against [`APP_TABLE`], each with no right, and
+/// [`CREATE_FROM_FILE`] on it against [`TABLE`] and
+/// [`CREATE_FROM_APP`] against [`TABLE`], each with no right, and
 /// [`MINT_VIEW_INSTALLER`] with [`SESSION_RIGHT_VIEW_INSTALLER`],
 /// [`CONFIGURE_TREE`] with [`SESSION_RIGHT_CONFIGURE_TREE`] and
 /// [`TRUST_EXTEND`] with [`SESSION_RIGHT_TRUST_EXTEND`], and refuses every
@@ -1039,7 +1032,7 @@ pub const SESSION_CREATOR_RIGHTS: Rights = SESSION_RIGHT_VIEW_INSTALLER
 /// [`CONFIGURE_TREE`] commit replies when the configuration marks its
 /// process a job root, with every right of [`JOB_ROOT_RIGHTS`], whose
 /// identity is the marked process's badge. procmgr's request gate checks
-/// every request on a badge of this kind against [`HANDLE_TABLE`]: it is
+/// every request on a badge of this kind against [`TABLE`]: it is
 /// served [`LIST_JOBS`] and [`DESTROY_JOB`], each needing the right of its
 /// name, and no other label. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Job root.
@@ -1061,7 +1054,7 @@ pub const JOB_ROOT_RIGHTS: Rights = JOB_ROOT_RIGHT_LIST.union(JOB_ROOT_RIGHT_DES
 /// through it by sending a copy of it as `caps[0]` of [`READ_MEMBER`] on its
 /// own cap, and the index by [`READ_INDEX`] the same way, and a session creator's holder builds a set through it with
 /// [`TRUST_EXTEND`]; procmgr's request gate serves [`CLOSE_INDEX`] on it
-/// against [`HANDLE_TABLE`] and refuses every other label on it. Specified
+/// against [`TABLE`] and refuses every other label on it. Specified
 /// in `services/procmgr/docs/ipc-interface.md` § Verified-index handle.
 pub const VERIFIED_INDEX: Kind = Kind::new::<8>();
 
@@ -1072,7 +1065,7 @@ pub const VERIFIED_INDEX: Kind = Kind::new::<8>();
 /// and the process that holds the session creator. procmgr serves a create
 /// on it as that session creator's, its child recorded with the set: its
 /// request gate serves [`CREATE_PROCESS`] and [`CREATE_FROM_FILE`] on it
-/// against [`HANDLE_TABLE`] and [`CREATE_FROM_APP`] against [`APP_TABLE`],
+/// against [`TABLE`] and [`CREATE_FROM_APP`] against [`TABLE`],
 /// each with no right, and [`RELEASE_TREE_CREATOR`], and refuses every
 /// other label on it, [`TRUST_EXTEND`] among them, so it never mints or
 /// widens a set. Specified in `services/procmgr/docs/ipc-interface.md`
@@ -1100,18 +1093,18 @@ pub const ATTACH_THREADS_PAGE: usize = super::MSG_CAP_SLOTS_MAX;
 
 /// List the live processes procmgr tracks with their names, one page
 /// per call, so a debugger finds the process a host names. Served only
-/// on a badge carrying [`DEBUG_AUTHORITY`] (`UNAUTHORIZED` otherwise).
-/// `data[0]` is 0 to start the walk or 1 to resume after the badge in
-/// `data[1]`, as for [`QUERY_LIVE_PROCESSES`]. The reply carries the
-/// page's count in `data[0]`, then per entry, in ascending badge order,
-/// [`LIST_PROCESSES_WORDS_PER_ENTRY`] words: the process badge, its
-/// name's length, and the name's bytes ([`pack_list_entry`]); at most
+/// on a badge carrying [`DEBUG_AUTHORITY`]. `data[0]` is 0 to start the walk
+/// or 1 to resume after the badge in `data[1]`, as for
+/// [`QUERY_LIVE_PROCESSES`]. The reply carries the page's count in `data[0]`,
+/// then per entry, in ascending badge order,
+/// [`LIST_PROCESSES_WORDS_PER_ENTRY`] words: the process badge, its name's
+/// length, and the name's bytes ([`pack_list_entry`]); at most
 /// [`LIST_PROCESSES_PAGE`] entries, and a page shorter than that ends the
-/// walk. A name is the first string of the argv the process's creator
-/// passed, truncated to [`super::svcmgr_labels::NAME_MAX`] bytes, or
-/// empty: a label the creator chose, not an identity. A process that
-/// declared itself undebuggable is listed and refuses the attach.
-/// `INVALID_ARGUMENT` for a `data[0]` other than 0 or 1. Specified in
+/// walk. A name is the first string of the argv the process's creator passed,
+/// truncated to [`super::svcmgr_labels::NAME_MAX`] bytes, or empty: a label
+/// the creator chose, not an identity. A process that declared itself
+/// undebuggable is listed and refuses the attach. `INVALID_ARGUMENT` for a
+/// `data[0]` other than 0 or 1. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `LIST_PROCESSES`.
 pub const LIST_PROCESSES: u64 = 23;
 
@@ -1282,10 +1275,10 @@ fn entry_base(index: usize, stride: usize) -> Option<usize>
 /// `caps[0]`). A debugger holds no SEND on the
 /// crash endpoint, so it cannot restore those bindings itself. Served
 /// only on a badge carrying [`DEBUG_AUTHORITY`]. `data[0]` is the
-/// target's process badge. Replies `SUCCESS`; `UNAUTHORIZED` without the
-/// authority; `INVALID_BADGE` when no live process carries the badge;
-/// `NOT_ATTACHABLE` when it declared itself undebuggable. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § `DETACH_PROCESS`.
+/// target's process badge. Replies `SUCCESS`; `INVALID_BADGE` when no live
+/// process carries the badge; `NOT_ATTACHABLE` when it declared itself
+/// undebuggable. Specified in `services/procmgr/docs/ipc-interface.md` §
+/// `DETACH_PROCESS`.
 pub const DETACH_PROCESS: u64 = 24;
 
 /// Make a range of a process's memory resident for a debugger: memmgr
@@ -1303,20 +1296,18 @@ pub const DETACH_PROCESS: u64 = 24;
 /// on disk the swap service was asked to restore, which the sender asks for
 /// again after a pause, else `0`; and `data[2]` memmgr's: where its walk
 /// stopped, past the chunks on disk it posted, from which a sender whose
-/// pauses are spent asks again, passing those chunks over;
-/// `UNAUTHORIZED` without the authority; `INVALID_BADGE` when no live
-/// process carries the badge; `INVALID_ARGUMENT` for a zero length or a
-/// range past the address space; `OUT_OF_MEMORY` when a chunk could not be
-/// restored. A process that declared itself undebuggable is served too,
-/// since the request reads and writes nothing of it.
-/// Specified in `services/procmgr/docs/ipc-interface.md` § `MAKE_RESIDENT`.
+/// pauses are spent asks again, passing those chunks over; `INVALID_BADGE`
+/// when no live process carries the badge; `INVALID_ARGUMENT` for a zero
+/// length or a range past the address space; `OUT_OF_MEMORY` when a chunk
+/// could not be restored. A process that declared itself undebuggable is
+/// served too, since the request reads and writes nothing of it. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § `MAKE_RESIDENT`.
 pub const MAKE_RESIDENT: u64 = 30;
 
 /// Read a signed data file for the sender and give it the body read-only,
-/// once it verifies (docs/signing.md § Verifier Discipline). Sent on the
-/// sender's own procmgr cap: a process handle, which names another
-/// process, is refused `UNAUTHORIZED`, and a badge no live process carries
-/// `INVALID_BADGE`.
+/// once it verifies (docs/signing.md § Verifier Discipline). Served on the
+/// sender's own procmgr cap alone, whose badge no live process carries being
+/// refused `INVALID_BADGE`.
 ///
 /// `data[0]` is the file's length in bytes, 1 to [`READ_VERIFIED_MAX`], or to
 /// [`READ_VERIFIED_IMAGE_MAX`] for a driver image; `data[1]` the role the
@@ -1344,15 +1335,15 @@ pub const MAKE_RESIDENT: u64 = 30;
 /// run, so no process but memmgr can write it. The sender unmaps it,
 /// deletes the cap and releases the region (`memmgr_labels::RELEASE_MEMORY_CAPS`
 /// on its own memmgr cap) when done; its death releases it with its
-/// record. Refusals: `INVALID_ARGUMENT` for a missing cap, a length of zero
-/// or past the role's bound, a role word other than the six, or a missing or
+/// record. Refusals: `INVALID_ARGUMENT` for a null cap, a length of zero or
+/// past the role's bound, a role word other than the six, or a missing or
 /// non-canonical name, and `UNAUTHORIZED` for the driver role from a sender
 /// whose policy does not load drivers, each before any read;
 /// `SIGNATURE_REFUSED` when the copy does not verify; `LIMIT` when the max of
 /// the sender's budget node or of an ancestor refuses the run; `IO_ERROR`,
 /// `OUT_OF_MEMORY` and `MAP_FAILED` as for [`CREATE_FROM_FILE`]'s read;
-/// `procmgr_errors::BUSY`, after the checks above and before any read, for the
-/// causes that code lists, the reply carrying back the request's caps
+/// `procmgr_errors::BUSY`, after the checks above and before any read, for
+/// the causes that code lists, the reply carrying back the request's caps
 /// (`crate::procmgr_busy`). Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `READ_VERIFIED`.
 pub const READ_VERIFIED: u64 = 31;
@@ -1368,13 +1359,12 @@ pub const READ_VERIFIED: u64 = 31;
 /// passed over. Replies `SUCCESS` with `data[0]` where memmgr stopped,
 /// which makes a bounded number of copies per request: the range's end when
 /// it is all done, else the address to ask again from (`ipc::make_private`
-/// asks until it is done); `UNAUTHORIZED` without the authority;
-/// `INVALID_BADGE` when no live process carries the badge;
-/// `NOT_ATTACHABLE` for a process that declared itself undebuggable
+/// asks until it is done); `INVALID_BADGE` when no live process carries the
+/// badge; `NOT_ATTACHABLE` for a process that declared itself undebuggable
 /// ([`DECLARE_NO_DEBUG`]), whose memory no debugger may write;
 /// `INVALID_ARGUMENT` for a zero length or a range past the address space;
-/// `OUT_OF_MEMORY` when a copy could not be made.
-/// Specified in `services/procmgr/docs/ipc-interface.md` § `MAKE_PRIVATE`.
+/// `OUT_OF_MEMORY` when a copy could not be made. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § `MAKE_PRIVATE`.
 pub const MAKE_PRIVATE: u64 = 32;
 
 /// Capture a live process's pages into a memory object for a debugger or a
@@ -1396,19 +1386,18 @@ pub const MAKE_PRIVATE: u64 = 32;
 /// `crate::procmgr_snapshot` states. Replies `SUCCESS` with `caps[0]` the
 /// object's handle, `data[0]` the object's pages and `data[1]`
 /// `crate::procmgr_snapshot::SNAPSHOT_COMPLETE` when no run is absent, else
-/// `0`; `UNAUTHORIZED` without the authority; `INVALID_ARGUMENT` without
-/// `caps[0]`; `INVALID_BADGE` when no live process carries the badge, or it
-/// ended during the capture; `NOT_ATTACHABLE` when it declared itself
-/// undebuggable; `SPACE_HELD` when another capture of it holds its space, a
-/// hold procmgr did not take does, or the hold was interrupted (a stop
-/// refuses no capture: the capture of a stopped process shares the stop's
-/// hold and leaves it stopped); `LIMIT` when
-/// the max of the account's budget node or of an ancestor refused its frames;
-/// `OUT_OF_MEMORY` when the account refused otherwise or failed a call,
-/// granted a run procmgr refuses, or the object would take more grants than
-/// one seal names; `procmgr_errors::BUSY`, after the checks before the
-/// capture and before any call on the account, for the causes that code lists,
-/// the reply carrying back the request's caps (`crate::procmgr_busy`).
+/// `0`; `INVALID_ARGUMENT` for a null `caps[0]`; `INVALID_BADGE` when no live
+/// process carries the badge, or it ended during the capture;
+/// `NOT_ATTACHABLE` when it declared itself undebuggable; `SPACE_HELD` when
+/// another capture of it holds its space, a hold procmgr did not take does,
+/// or the hold was interrupted (a stop refuses no capture: the capture of a
+/// stopped process shares the stop's hold and leaves it stopped); `LIMIT`
+/// when the max of the account's budget node or of an ancestor refused its
+/// frames; `OUT_OF_MEMORY` when the account refused otherwise or failed a
+/// call, granted a run procmgr refuses, or the object would take more grants
+/// than one seal names; `procmgr_errors::BUSY`, after the checks before the
+/// capture and before any call on the account, for the causes that code
+/// lists, the reply carrying back the request's caps (`crate::procmgr_busy`).
 /// Specified in `services/procmgr/docs/ipc-interface.md` § Label 33:
 /// `SNAPSHOT`.
 pub const SNAPSHOT: u64 = 33;
@@ -1424,8 +1413,7 @@ pub const SNAPSHOT: u64 = 33;
 /// `NOT_RESTORABLE` when the sender was created pinned, phys-class or with a
 /// DMA hold; `INVALID_ARGUMENT` for a stack pointer without a cap, a cap
 /// without a stack pointer, or a point entered while one is recorded;
-/// `UNAUTHORIZED` on a [`PROCESS_HANDLE`] badge; `INVALID_BADGE` when the
-/// badge names no live process. Specified in
+/// `INVALID_BADGE` when the badge names no live process. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 34: `QUIESCE`.
 pub const QUIESCE: u64 = 34;
 
@@ -1439,16 +1427,14 @@ pub const QUIESCE: u64 = 34;
 /// complete capture's object a checkpoint
 /// (`crate::memmgr_labels::MARK_CHECKPOINT`) before the reply. Replies as
 /// [`SNAPSHOT`] does, and then signals the process's Notification when the
-/// capture is complete and the reply was delivered; `UNAUTHORIZED` on a cap
-/// other than a process handle; `INVALID_ARGUMENT` without `caps[0]`;
-/// `INVALID_BADGE` when the process ended before or during the capture;
-/// `NOT_QUIESCED` when it is at no quiesce point, or left it before the
-/// hold; `SPACE_HELD`, `LIMIT`, `OUT_OF_MEMORY` and `procmgr_errors::BUSY`
-/// as for [`SNAPSHOT`], the request counted under the process the handle
-/// names; `NOT_RESTORABLE` when memmgr refused the mark, the object
-/// released.
-/// Specified in `services/procmgr/docs/ipc-interface.md` § Label 35:
-/// `CHECKPOINT`.
+/// capture is complete and the reply was delivered; `INVALID_ARGUMENT` for a
+/// null `caps[0]`; `INVALID_BADGE` when the process ended before or during
+/// the capture; `NOT_QUIESCED` when it is at no quiesce point, or left it
+/// before the hold; `SPACE_HELD`, `LIMIT`, `OUT_OF_MEMORY` and
+/// `procmgr_errors::BUSY` as for [`SNAPSHOT`], the request counted under the
+/// process the handle names; `NOT_RESTORABLE` when memmgr refused the mark,
+/// the object released. Specified in `services/procmgr/docs/ipc-interface.md`
+/// § Label 35: `CHECKPOINT`.
 pub const CHECKPOINT: u64 = 35;
 
 /// Count the pages of a range of a process's address space by residency
@@ -1467,14 +1453,13 @@ pub const CHECKPOINT: u64 = 35;
 /// to there in each state, and `crate::memmgr_labels::RESIDENCY_ON_NODE` the
 /// resident ones on the node. Each request counts its part at one instant, so a
 /// range counted over several requests is not counted at one instant.
-/// `UNAUTHORIZED` without the authority; `INVALID_BADGE` when no live
-/// process carries the badge; `NOT_ATTACHABLE` for a process that declared
-/// itself undebuggable ([`DECLARE_NO_DEBUG`]), whose state no debugger may
-/// read; `INVALID_ARGUMENT` for an address or a length off a page, a zero
-/// length, a range past the address space, or a node at or past the
-/// kernel's node count; `OUT_OF_MEMORY` when the call
-/// to memmgr failed. Specified in `services/procmgr/docs/ipc-interface.md`
-/// § Label 36: `QUERY_RESIDENCY`.
+/// `INVALID_BADGE` when no live process carries the badge; `NOT_ATTACHABLE`
+/// for a process that declared itself undebuggable ([`DECLARE_NO_DEBUG`]),
+/// whose state no debugger may read; `INVALID_ARGUMENT` for an address or a
+/// length off a page, a zero length, a range past the address space, or a
+/// node at or past the kernel's node count; `OUT_OF_MEMORY` when the call to
+/// memmgr failed. Specified in `services/procmgr/docs/ipc-interface.md` §
+/// Label 36: `QUERY_RESIDENCY`.
 pub const QUERY_RESIDENCY: u64 = 36;
 
 /// The most bytes a [`READ_VERIFIED`] file may hold, its trailer included:
@@ -1660,6 +1645,15 @@ impl ReadVerifiedReply
 /// length, whose bytes follow.
 pub const READ_VERIFIED_NAME_WORD: usize = 2;
 
+/// The fewest data words of a [`READ_VERIFIED`] request: the length, the
+/// role and a name block of one word of bytes.
+pub const READ_VERIFIED_MIN_WORDS: usize = READ_VERIFIED_NAME_WORD + 2;
+
+/// The most data words of a [`READ_VERIFIED`] request: its name at
+/// [`CREATE_NAME_MAX`] bytes.
+pub const READ_VERIFIED_MAX_WORDS: usize =
+    READ_VERIFIED_NAME_WORD + 1 + CREATE_NAME_MAX.div_ceil(8);
+
 /// The name a [`READ_VERIFIED`] request carries in its name block: `None`
 /// when the request delivers no length word, the length is zero or above
 /// [`CREATE_NAME_MAX`], or the words delivered do not cover the name's
@@ -1674,7 +1668,7 @@ pub fn read_verified_name(req: &crate::IpcMessage) -> Option<&[u8]>
 /// read-only once it matches the seal's line (docs/signing.md § Seals and
 /// Sets): the read of an app's data a launcher or a shell makes, with no
 /// process created. Sent on the sender's own procmgr cap, a client badge of
-/// kind 0; procmgr's request gate ([`APP_TABLE`]) refuses any other kind, a
+/// kind 0; procmgr's request gate ([`TABLE`]) refuses any other kind, a
 /// word count outside 18 to [`READ_APP_FILE_MAX_WORDS`] and a cap count
 /// other than one with `gate::REQUEST_REFUSED`.
 ///
@@ -1818,7 +1812,7 @@ impl<'a> ReadAppFileRequest<'a>
 /// creator's own app (docs/process-lifecycle.md § Creation from an App).
 /// Sent on the creator's own procmgr cap, a client badge of kind 0, on a
 /// [`SESSION_CREATOR`] or on a [`TREE_CREATOR`], each with no right needed;
-/// procmgr's request gate ([`APP_TABLE`]) refuses any other kind, a word
+/// procmgr's request gate ([`TABLE`]) refuses any other kind, a word
 /// count outside [`CREATE_FROM_APP_MIN_WORDS`] to
 /// [`CREATE_FROM_APP_MAX_WORDS`], a cap count outside 1 to 4 and a label with
 /// any of bits 48 to 63 set with `gate::REQUEST_REFUSED`.
@@ -1901,10 +1895,11 @@ pub const CREATE_APP_RESERVED_MASK: u64 = !((1 << 40) - 1) & !CREATE_CREATOR_NAM
 pub const CREATE_APP_REFUSED: u64 =
     CREATE_PINNED | CREATE_DMA_HOLD | CREATE_PHYS_ACCESS | CREATE_RESERVE | CREATE_RESTORE;
 
-/// The label bits that name [`CREATE_FROM_APP`] and [`CREATE_UNSEALED`] to
-/// the request gate: the opcode and the bits a gate row must cover
+/// The label bits that name a create ([`CREATE_PROCESS`],
+/// [`CREATE_FROM_FILE`], [`CREATE_FROM_APP`] and [`CREATE_UNSEALED`]) to the
+/// request gate: the opcode and the bits a gate row must cover
 /// (`gate::SHARED_LABELS`); the create's flags lie between them.
-pub const CREATE_APP_OPCODE_MASK: u64 = 0xFFFF | crate::gate::SHARED_LABELS;
+pub const CREATE_OPCODE_MASK: u64 = 0xFFFF | crate::gate::SHARED_LABELS;
 
 /// The longest identifier a [`CREATE_FROM_APP`] request carries: the seal
 /// format's (`objsig::app::ident::IDENTIFIER_MAX`), which procmgr's process
@@ -2080,7 +2075,7 @@ pub(crate) fn entry_names(msg: &crate::IpcMessage, at: usize) -> Option<(&[u8], 
 /// of its creator (docs/application-model.md § Unsealed agents,
 /// docs/signing.md § Code with no signer). Sent on the creator's own
 /// procmgr cap, a client badge of kind 0; procmgr's request gate
-/// ([`APP_TABLE`]) refuses any other kind, a word count outside
+/// ([`TABLE`]) refuses any other kind, a word count outside
 /// [`CREATE_UNSEALED_MIN_WORDS`] to [`CREATE_UNSEALED_MAX_WORDS`], a cap count
 /// outside 1 to 4 and a label with any of bits 48 to 63 set with
 /// `gate::REQUEST_REFUSED`.
@@ -2190,7 +2185,7 @@ pub fn with_unsealed_path(
 /// sent on its own procmgr cap, a client badge of kind 0, or its child's when
 /// sent on the child's process handle, of kind [`PROCESS_HANDLE`], or on its
 /// launcher handle carrying [`LAUNCHER_RIGHT_QUERY`]. procmgr's request gate
-/// ([`APP_TABLE`]) refuses any other badge, and a request of other than one
+/// ([`TABLE`]) refuses any other badge, and a request of other than one
 /// data word or with a cap, with `gate::REQUEST_REFUSED`.
 ///
 /// `data[0]` selects the record: [`IDENTITY_OF_APP`] the app's identity,
@@ -2546,7 +2541,7 @@ pub(crate) fn digest_at(req: &crate::IpcMessage, first: usize) -> [u8; 64]
 
 /// Make a narrower handle of the process a launcher handle names, sent on a
 /// [`LAUNCHER_HANDLE`] badge carrying [`LAUNCHER_RIGHT_NARROW`]; procmgr's
-/// request gate ([`HANDLE_TABLE`]) refuses any other badge, and a request
+/// request gate ([`TABLE`]) refuses any other badge, and a request
 /// that is not 2 data words and no capability, with `gate::REQUEST_REFUSED`.
 /// `data[0]` is the kind of the handle asked for and `data[1]` its rights in
 /// that kind's bits ([`NarrowRequest`]): a launcher handle
@@ -2660,7 +2655,7 @@ pub fn launcher_rights_for(kind: Kind, rights: Rights) -> Option<Rights>
 /// (docs/process-lifecycle.md § Stop and Capture Holds). Sent on a launcher
 /// handle carrying [`LAUNCHER_RIGHT_STOP`], a job-control handle carrying
 /// [`JOB_RIGHT_STOP`], or a process handle, with no data word and no
-/// capability; procmgr's request gate ([`HANDLE_TABLE`]) refuses any other
+/// capability; procmgr's request gate ([`TABLE`]) refuses any other
 /// request with `gate::REQUEST_REFUSED`.
 ///
 /// Replies `SUCCESS` once the space is held, and posts a stop
@@ -2711,7 +2706,7 @@ pub const CONTINUE: u64 = 42;
 /// continues are the job's (§ Jobs of the document below). Sent on a launcher
 /// handle carrying [`LAUNCHER_RIGHT_OBSERVE`], a job-control handle carrying
 /// [`JOB_RIGHT_OBSERVE`], or a process handle, with one or two data words and
-/// one capability; procmgr's request gate ([`HANDLE_TABLE`]) refuses any other
+/// one capability; procmgr's request gate ([`TABLE`]) refuses any other
 /// request.
 ///
 /// Replies `SUCCESS`. Refusals: `INVALID_ARGUMENT` when `cap[0]` is no event
@@ -2746,7 +2741,7 @@ pub const STOP_SELF: u64 = 46;
 /// launcher handle carrying [`LAUNCHER_RIGHT_INTERRUPT`], a job-control
 /// handle carrying [`JOB_RIGHT_INTERRUPT`], or a process handle, with
 /// [`INTERRUPT_WORDS`] data words and no capability; procmgr's request gate
-/// ([`HANDLE_TABLE`]) refuses any other request with
+/// ([`TABLE`]) refuses any other request with
 /// `gate::REQUEST_REFUSED`. The upcall of a stopped process is delivered
 /// after its [`CONTINUE`] (docs/process-lifecycle.md § Stop and Capture
 /// Holds). On a handle that names a job (its identity the badge of a live
@@ -3587,7 +3582,7 @@ pub const RELEASE_TREE_CREATOR: u64 = 58;
 /// Ask procmgr which scope the sender's own tree gives a root, and the root's
 /// label: sent on the sender's own procmgr cap, a client badge of kind 0,
 /// `data[0..8]` the root's pin ([`QueryRootRequest`]), no cap. procmgr's
-/// request gate ([`APP_TABLE`]) refuses any other badge, and a request of
+/// request gate ([`TABLE`]) refuses any other badge, and a request of
 /// other than [`QUERY_ROOT_WORDS`] data words or with a cap, with
 /// `gate::REQUEST_REFUSED`. A view service asks it of each root its sets'
 /// rows name, and composes no row of a root its tree does not trust.
@@ -3627,7 +3622,7 @@ pub const READ_INDEX: u64 = 60;
 /// [`DEATH_EQ_AUTHORITY`], which logd alone holds, `data[0]` the process
 /// badge and `data[1]` the moment, in microseconds since boot
 /// ([`SenderIdentityRequest`]), no cap. procmgr's request gate
-/// ([`APP_TABLE`]) refuses any other badge, and a request of other than
+/// ([`TABLE`]) refuses any other badge, and a request of other than
 /// [`SENDER_IDENTITY_WORDS`] data words or with a cap, with
 /// `gate::REQUEST_REFUSED`. logd asks it of each sender slot it creates, the
 /// moment being the slot's creation, while the sender's first call is still
@@ -4157,7 +4152,7 @@ impl ObserveRequest
     /// end alone. `None` when the flags set a bit other than
     /// [`OBSERVE_TRANSITIONS`], which procmgr refuses with
     /// `INVALID_ARGUMENT`. The request gate admits one or two words
-    /// ([`HANDLE_TABLE`]).
+    /// ([`TABLE`]).
     #[must_use]
     pub fn decode(req: &crate::IpcMessage) -> Option<Self>
     {
@@ -4252,284 +4247,140 @@ impl ObserverEvent
     }
 }
 
-/// The operations of procmgr's app labels, as its request gate admits them
-/// ([`APP_TABLE`]).
+/// The operations of procmgr's endpoint, one per label, as its request gate
+/// admits them ([`TABLE`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AppOp
+pub enum ProcmgrOp
 {
-    /// [`READ_APP_FILE`].
-    ReadFile,
+    /// [`CREATE_PROCESS`].
+    CreateProcess,
+    /// [`CREATE_FROM_FILE`].
+    CreateFromFile,
     /// [`CREATE_FROM_APP`].
-    Create,
+    CreateFromApp,
     /// [`CREATE_UNSEALED`].
     CreateUnsealed,
-    /// [`QUERY_IDENTITY`], on the sender's own cap or on a process handle.
-    QueryIdentity,
-    /// [`QUERY_ROOT`], on the sender's own cap.
-    QueryRoot,
-    /// [`QUERY_SENDER_IDENTITY`], on a client badge carrying
-    /// [`DEATH_EQ_AUTHORITY`].
-    QuerySender,
-    /// [`CRASH_REPORTER`], on a client badge carrying [`DEBUG_AUTHORITY`].
-    CrashReporter,
-}
-
-/// The gate rows of procmgr's app labels. [`READ_APP_FILE`] and
-/// [`CREATE_FROM_APP`] are served on a client badge, kind 0, with any rights,
-/// since a process's own procmgr cap may carry [`DEATH_EQ_AUTHORITY`] or
-/// [`DEBUG_AUTHORITY`], and [`CREATE_FROM_APP`] on a session creator and on
-/// a tree creator with any rights, its handler checking
-/// [`SESSION_RIGHT_HIDDEN_ENTRY`] for a hidden entry; [`CREATE_UNSEALED`] on a
-/// client badge alone, with any rights, its handler checking the creator's
-/// record and tree; [`QUERY_IDENTITY`] on a client badge, on a process
-/// handle, and on a launcher handle carrying [`LAUNCHER_RIGHT_QUERY`];
-/// [`QUERY_ROOT`] on a client badge with any rights, its handler checking the
-/// sender's signature policy; [`QUERY_SENDER_IDENTITY`] on a client badge
-/// carrying [`DEATH_EQ_AUTHORITY`]; [`CRASH_REPORTER`] on a client badge
-/// carrying [`DEBUG_AUTHORITY`]. A row's counts are `u8`s, so the word counts
-/// are written as numbers, which the assert after [`APP_LABELS`] holds to the
-/// constants.
-const APP_ROWS: [crate::gate::Row<AppOp>; 11] = [
-    crate::gate::Row {
-        op: AppOp::ReadFile,
-        opcode: READ_APP_FILE,
-        mask: crate::gate::WHOLE_LABEL,
-        kind: Kind::CLIENT,
-        rights: crate::gate::Need::Nothing,
-        words: crate::gate::Count::between(18, 49),
-        caps: crate::gate::Count::exactly(1),
-    },
-    crate::gate::Row {
-        op: AppOp::Create,
-        opcode: CREATE_FROM_APP,
-        mask: CREATE_APP_OPCODE_MASK,
-        kind: Kind::CLIENT,
-        rights: crate::gate::Need::Nothing,
-        words: crate::gate::Count::between(2, 63),
-        caps: crate::gate::Count::between(1, 4),
-    },
-    crate::gate::Row {
-        op: AppOp::Create,
-        opcode: CREATE_FROM_APP,
-        mask: CREATE_APP_OPCODE_MASK,
-        kind: SESSION_CREATOR,
-        rights: crate::gate::Need::Nothing,
-        words: crate::gate::Count::between(2, 63),
-        caps: crate::gate::Count::between(1, 4),
-    },
-    crate::gate::Row {
-        op: AppOp::Create,
-        opcode: CREATE_FROM_APP,
-        mask: CREATE_APP_OPCODE_MASK,
-        kind: TREE_CREATOR,
-        rights: crate::gate::Need::Nothing,
-        words: crate::gate::Count::between(2, 63),
-        caps: crate::gate::Count::between(1, 4),
-    },
-    crate::gate::Row {
-        op: AppOp::CreateUnsealed,
-        opcode: CREATE_UNSEALED,
-        mask: CREATE_APP_OPCODE_MASK,
-        kind: Kind::CLIENT,
-        rights: crate::gate::Need::Nothing,
-        words: crate::gate::Count::between(3, 39),
-        caps: crate::gate::Count::between(1, 4),
-    },
-    crate::gate::Row {
-        op: AppOp::QueryIdentity,
-        opcode: QUERY_IDENTITY,
-        mask: crate::gate::WHOLE_LABEL,
-        kind: Kind::CLIENT,
-        rights: crate::gate::Need::Nothing,
-        words: crate::gate::Count::exactly(1),
-        caps: crate::gate::Count::exactly(0),
-    },
-    crate::gate::Row {
-        op: AppOp::QueryIdentity,
-        opcode: QUERY_IDENTITY,
-        mask: crate::gate::WHOLE_LABEL,
-        kind: PROCESS_HANDLE,
-        rights: crate::gate::Need::Nothing,
-        words: crate::gate::Count::exactly(1),
-        caps: crate::gate::Count::exactly(0),
-    },
-    crate::gate::Row {
-        op: AppOp::QueryIdentity,
-        opcode: QUERY_IDENTITY,
-        mask: crate::gate::WHOLE_LABEL,
-        kind: LAUNCHER_HANDLE,
-        rights: crate::gate::Need::Every(LAUNCHER_RIGHT_QUERY),
-        words: crate::gate::Count::exactly(1),
-        caps: crate::gate::Count::exactly(0),
-    },
-    crate::gate::Row {
-        op: AppOp::QueryRoot,
-        opcode: QUERY_ROOT,
-        mask: crate::gate::WHOLE_LABEL,
-        kind: Kind::CLIENT,
-        rights: crate::gate::Need::Nothing,
-        words: crate::gate::Count::exactly(8),
-        caps: crate::gate::Count::exactly(0),
-    },
-    crate::gate::Row {
-        op: AppOp::QuerySender,
-        opcode: QUERY_SENDER_IDENTITY,
-        mask: crate::gate::WHOLE_LABEL,
-        kind: Kind::CLIENT,
-        rights: crate::gate::Need::Every(DEATH_EQ_AUTHORITY),
-        words: crate::gate::Count::exactly(2),
-        caps: crate::gate::Count::exactly(0),
-    },
-    crate::gate::Row {
-        op: AppOp::CrashReporter,
-        opcode: CRASH_REPORTER,
-        mask: crate::gate::WHOLE_LABEL,
-        kind: Kind::CLIENT,
-        rights: crate::gate::Need::Every(DEBUG_AUTHORITY),
-        words: crate::gate::Count::exactly(1),
-        caps: crate::gate::Count::exactly(0),
-    },
-];
-
-/// The table procmgr checks each request of an app label against
-/// ([`APP_LABELS`]) before its handler runs, on a badge of any kind.
-/// [`HANDLE_TABLE`] checks the requests on a launcher handle of the other
-/// labels; procmgr's other requests are checked by hand in its dispatcher.
-pub const APP_TABLE: crate::gate::Table<AppOp, crate::gate::BadgeLayout> =
-    crate::gate::Table::new(&APP_ROWS);
-
-/// procmgr's app labels, which [`APP_TABLE`] serves.
-pub const APP_LABELS: [u64; 7] = [
-    READ_APP_FILE,
-    CREATE_FROM_APP,
-    CREATE_UNSEALED,
-    QUERY_IDENTITY,
-    QUERY_ROOT,
-    QUERY_SENDER_IDENTITY,
-    CRASH_REPORTER,
-];
-
-const _: () = core::assert!(
-    APP_TABLE.serves_labels(&APP_LABELS)
-        && READ_APP_FILE_MIN_WORDS == 18
-        && READ_APP_FILE_MAX_WORDS == 49
-        && CREATE_FROM_APP_MIN_WORDS == 2
-        && CREATE_FROM_APP_MAX_WORDS == 63
-        && CREATE_UNSEALED_MIN_WORDS == 3
-        && CREATE_UNSEALED_MAX_WORDS == 39
-        && QUERY_ROOT_WORDS == 8
-        && SENDER_IDENTITY_WORDS == 2
-        && crate::MSG_CAP_SLOTS_MAX == 4
-);
-
-/// The operations of procmgr's handle labels, as its request gate admits them
-/// ([`HANDLE_TABLE`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HandleOp
-{
     /// [`START_PROCESS`].
-    Start,
+    StartProcess,
+    /// [`RELEASE_HOLD`].
+    ReleaseHold,
     /// [`DESTROY_PROCESS`].
-    Destroy,
+    DestroyProcess,
     /// [`QUERY_PROCESS`].
-    Query,
+    QueryProcess,
     /// [`CONFIGURE_PIPE`].
     ConfigurePipe,
+    /// [`CONFIGURE_NAMESPACE`].
+    ConfigureNamespace,
+    /// [`CONFIGURE_CREATOR`].
+    ConfigureCreator,
+    /// [`BIND_DEATH_OBSERVER`].
+    BindDeathObserver,
     /// [`LIST_CHILDREN`].
     ListChildren,
     /// [`DESTROY_CHILD`].
     DestroyChild,
+    /// [`CHECKPOINT`].
+    Checkpoint,
     /// [`NARROW`].
     Narrow,
     /// [`STOP`].
     Stop,
     /// [`CONTINUE`].
     Continue,
+    /// [`INTERRUPT`].
+    Interrupt,
     /// [`OBSERVE`].
     Observe,
     /// [`STOP_SELF`].
     StopSelf,
-    /// [`INTERRUPT`].
-    Interrupt,
     /// [`TAKE_EVENTS`].
     TakeEvents,
     /// [`EXIT_AS`].
     ExitAs,
-    /// [`CREATE_PROCESS`] or [`CREATE_FROM_FILE`], on a session creator.
-    Create,
-    /// [`MINT_VIEW_INSTALLER`], on a session creator.
-    MintViewInstaller,
-    /// [`INSTALL_VIEW`], on a view installer.
-    InstallView,
-    /// [`CONFIGURE_TREE`], on a session creator.
-    ConfigureTree,
-    /// [`LIST_JOBS`], on a job root.
-    ListJobs,
-    /// [`DESTROY_JOB`], on a job root.
-    DestroyJob,
-    /// [`OPEN_INDEX`], on the sender's own cap.
+    /// [`QUIESCE`].
+    Quiesce,
+    /// [`REGISTER_END_QUEUE`].
+    RegisterEndQueue,
+    /// [`REGISTER_THREAD`].
+    RegisterThread,
+    /// [`DECLARE_NO_DEBUG`].
+    DeclareNoDebug,
+    /// [`DECLARE_NO_CORE`].
+    DeclareNoCore,
+    /// [`READ_VERIFIED`].
+    ReadVerified,
+    /// [`READ_APP_FILE`].
+    ReadAppFile,
+    /// [`QUERY_IDENTITY`].
+    QueryIdentity,
+    /// [`QUERY_ROOT`].
+    QueryRoot,
+    /// [`OPEN_INDEX`].
     OpenIndex,
-    /// [`READ_MEMBER`], on the sender's own cap.
+    /// [`READ_MEMBER`].
     ReadMember,
-    /// [`READ_INDEX`], on the sender's own cap.
+    /// [`READ_INDEX`].
     ReadIndex,
-    /// [`CLOSE_INDEX`], on a verified-index handle.
+    /// [`CLOSE_INDEX`].
     CloseIndex,
-    /// [`TRUST_EXTEND`], on a session creator.
+    /// [`TRUST_EXTEND`].
     TrustExtend,
-    /// [`RELEASE_TREE_CREATOR`], on a tree creator.
+    /// [`RELEASE_TREE_CREATOR`].
     ReleaseTreeCreator,
+    /// [`MINT_VIEW_INSTALLER`].
+    MintViewInstaller,
+    /// [`INSTALL_VIEW`].
+    InstallView,
+    /// [`CONFIGURE_TREE`].
+    ConfigureTree,
+    /// [`LIST_JOBS`].
+    ListJobs,
+    /// [`DESTROY_JOB`].
+    DestroyJob,
+    /// [`REGISTER_DEATH_EQ`].
+    RegisterDeathEq,
+    /// [`QUERY_LIVE_PROCESSES`].
+    QueryLiveProcesses,
+    /// [`QUERY_SENDER_IDENTITY`].
+    QuerySenderIdentity,
+    /// [`REGISTER_CRASH_SERVICE`].
+    RegisterCrashService,
+    /// [`ATTACH_PROCESS`].
+    AttachProcess,
+    /// [`DETACH_PROCESS`].
+    DetachProcess,
+    /// [`LIST_PROCESSES`].
+    ListProcesses,
+    /// [`CRASH_REPORTER`].
+    CrashReporter,
+    /// [`MAKE_RESIDENT`].
+    MakeResident,
+    /// [`MAKE_PRIVATE`].
+    MakePrivate,
+    /// [`QUERY_RESIDENCY`].
+    QueryResidency,
+    /// [`SNAPSHOT`].
+    Snapshot,
+    /// [`REGISTER_INIT_TEARDOWN`].
+    RegisterInitTeardown,
+    /// [`INIT_TEARDOWN_DONE`].
+    InitTeardownDone,
+    /// [`QUERY_INIT_REAP`].
+    QueryInitReap,
 }
 
-/// A launcher handle's row of the label `opcode` for `op`, which needs the
-/// launcher right `right` and carries `words` data words and `caps`
-/// capabilities.
-const fn launcher_row(
-    op: HandleOp,
-    opcode: u64,
-    right: Rights,
-    words: crate::gate::Count,
-    caps: crate::gate::Count,
-) -> crate::gate::Row<HandleOp>
-{
-    handle_row(
-        op,
-        opcode,
-        LAUNCHER_HANDLE,
-        crate::gate::Need::Every(right),
-        words,
-        caps,
-    )
-}
-
-/// The row of the create label `opcode` on a session creator or a tree
-/// creator (`kind`), with no right: the label's flags are packed fields,
-/// outside the row's mask, and its counts are a create's, word 0 the object's
-/// length and up to every data word, the object's source and up to every
-/// capability a message carries.
-const fn create_row(opcode: u64, kind: Kind) -> crate::gate::Row<HandleOp>
-{
-    crate::gate::Row {
-        op: HandleOp::Create,
-        opcode,
-        mask: 0xFFFF | crate::gate::SHARED_LABELS,
-        kind,
-        rights: crate::gate::Need::Nothing,
-        words: crate::gate::Count::between(1, 64),
-        caps: crate::gate::Count::between(1, 4),
-    }
-}
-
-/// The row of the label `opcode` for `op` on a badge of `kind`, which
-/// needs `rights` and carries `words` data words and `caps` capabilities.
-const fn handle_row(
-    op: HandleOp,
+/// The row of the label `opcode`, whose every bit is the opcode's, for `op`
+/// on a badge of `kind`, which needs `rights` and carries `words` data words
+/// and `caps` capabilities.
+const fn row(
+    op: ProcmgrOp,
     opcode: u64,
     kind: Kind,
     rights: crate::gate::Need,
     words: crate::gate::Count,
     caps: crate::gate::Count,
-) -> crate::gate::Row<HandleOp>
+) -> crate::gate::Row<ProcmgrOp>
 {
     crate::gate::Row {
         op,
@@ -4542,299 +4393,684 @@ const fn handle_row(
     }
 }
 
-/// The gate rows of the labels a launcher handle is served, each needing the
-/// launcher right of its name, and of [`NARROW`], served on a launcher handle
-/// alone; of [`STOP`], [`CONTINUE`], [`INTERRUPT`] and [`OBSERVE`] on a
-/// job-control handle, each needing the job-control right of its name, and on
-/// a process handle, which carries no rights; and of [`STOP_SELF`],
-/// [`TAKE_EVENTS`] and [`EXIT_AS`] on a client badge, the sender's own cap,
-/// with any rights; of [`CREATE_PROCESS`] and [`CREATE_FROM_FILE`] on a
-/// session creator, with any rights ([`create_row`]), and of
-/// [`MINT_VIEW_INSTALLER`] on one carrying [`SESSION_RIGHT_VIEW_INSTALLER`]
-/// and [`CONFIGURE_TREE`] on one carrying [`SESSION_RIGHT_CONFIGURE_TREE`];
-/// of [`INSTALL_VIEW`] on a view installer; and of [`LIST_JOBS`] and
-/// [`DESTROY_JOB`] on a job root, each needing the job-root right of its
-/// name; of [`CREATE_PROCESS`] and [`CREATE_FROM_FILE`] on a tree creator too,
-/// and [`RELEASE_TREE_CREATOR`] on one; of [`OPEN_INDEX`] and
-/// [`READ_MEMBER`] and [`READ_INDEX`] on a client badge, with any rights, of [`CLOSE_INDEX`] on
-/// a verified-index handle, and of [`TRUST_EXTEND`] on a session creator
-/// carrying [`SESSION_RIGHT_TRUST_EXTEND`]. The counts are each label's wire
-/// layout:
-/// [`START_PROCESS`]'s none or two numbers ([`start_numbers`], which
-/// refuses one),
-/// [`CONFIGURE_PIPE`]'s direction and ring capacity with its three
-/// capabilities, [`LIST_CHILDREN`]'s start word and the cursor it resumes
-/// after, [`DESTROY_CHILD`]'s child badge, [`NARROW`]'s [`NARROW_WORDS`],
-/// [`INTERRUPT`]'s [`INTERRUPT_WORDS`], [`EXIT_AS`]'s [`EXIT_AS_WORDS`],
-/// [`OBSERVE`]'s correlator and its optional flags with its queue,
-/// [`MINT_VIEW_INSTALLER`]'s root handle, [`INSTALL_VIEW`]'s round word with
-/// up to [`INSTALL_VIEW_MAX_WORDS`] and its child with up to every capability,
-/// [`CONFIGURE_TREE`]'s round word and process handle, [`LIST_JOBS`]'s
-/// start word and the key it resumes after, [`DESTROY_JOB`]'s key,
-/// [`OPEN_INDEX`]'s [`OPEN_INDEX_MIN_WORDS`] to [`OPEN_INDEX_MAX_WORDS`] with
-/// the statement's directory, [`READ_MEMBER`]'s name block of up to
-/// [`READ_MEMBER_MAX_WORDS`] with the handle, [`READ_INDEX`]'s handle,
-/// [`TRUST_EXTEND`]'s directory
-/// word with the handle and the charge-only node handle, and no data word for
-/// the others.
-/// The numbers are `u8`s, so the assert after [`HANDLE_LABELS`] holds
-/// each word count with a constant to it.
-const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 37] = {
+/// The row of the create label `opcode` for `op` on a badge of `kind`, with
+/// no right: the label's flags are packed fields, outside the row's mask, and
+/// it carries `words` data words and its object's source with up to every
+/// capability a message carries.
+const fn create_row(
+    op: ProcmgrOp,
+    opcode: u64,
+    kind: Kind,
+    words: crate::gate::Count,
+) -> crate::gate::Row<ProcmgrOp>
+{
+    crate::gate::Row {
+        op,
+        opcode,
+        mask: CREATE_OPCODE_MASK,
+        kind,
+        rights: crate::gate::Need::Nothing,
+        words,
+        caps: crate::gate::Count::between(1, 4),
+    }
+}
+
+/// The gate rows of every label of procmgr's endpoint.
+///
+/// - A client badge (kind 0) is a process's own procmgr cap or an authority
+///   svcmgr minted. It is served the creates, the labels that name their
+///   sender, the init-reap labels and, with [`DEATH_EQ_AUTHORITY`] or
+///   [`DEBUG_AUTHORITY`], the labels of that authority. The labels that need
+///   no right take any rights, since a process's own cap may carry an
+///   authority.
+/// - A process handle is served the labels that name its child, with no
+///   right, and the creates of a signed object, made as its child's.
+/// - A launcher handle and a job-control handle are served the labels of the
+///   rights they carry, each its own.
+/// - A release token, a view installer, a job root and a verified-index handle
+///   are each served the labels of their kind alone.
+/// - A session creator is served the creates of a signed object and of an app,
+///   and with its rights [`MINT_VIEW_INSTALLER`], [`CONFIGURE_TREE`] and
+///   [`TRUST_EXTEND`]; a tree creator the creates and
+///   [`RELEASE_TREE_CREATOR`].
+///
+/// What a row cannot say its handler checks: a create's flags and fields, the
+/// un-badged sender of [`REGISTER_INIT_TEARDOWN`] and [`INIT_TEARDOWN_DONE`],
+/// which the badge layout does not tell from a badge of kind 0 with no
+/// rights, and the sender's record where a label reads it. The counts are
+/// each label's wire layout. Those of a constant are written as numbers, since
+/// a count is a `u8`, and the assert after [`LABELS`] holds them to it.
+const ROWS: [crate::gate::Row<ProcmgrOp>; 82] = {
     use crate::gate::{Count, Need};
     [
-        launcher_row(
-            HandleOp::Start,
+        create_row(
+            ProcmgrOp::CreateProcess,
+            CREATE_PROCESS,
+            Kind::CLIENT,
+            Count::between(1, 64),
+        ),
+        create_row(
+            ProcmgrOp::CreateProcess,
+            CREATE_PROCESS,
+            PROCESS_HANDLE,
+            Count::between(1, 64),
+        ),
+        create_row(
+            ProcmgrOp::CreateProcess,
+            CREATE_PROCESS,
+            SESSION_CREATOR,
+            Count::between(1, 64),
+        ),
+        create_row(
+            ProcmgrOp::CreateProcess,
+            CREATE_PROCESS,
+            TREE_CREATOR,
+            Count::between(1, 64),
+        ),
+        create_row(
+            ProcmgrOp::CreateFromFile,
+            CREATE_FROM_FILE,
+            Kind::CLIENT,
+            Count::between(1, 64),
+        ),
+        create_row(
+            ProcmgrOp::CreateFromFile,
+            CREATE_FROM_FILE,
+            PROCESS_HANDLE,
+            Count::between(1, 64),
+        ),
+        create_row(
+            ProcmgrOp::CreateFromFile,
+            CREATE_FROM_FILE,
+            SESSION_CREATOR,
+            Count::between(1, 64),
+        ),
+        create_row(
+            ProcmgrOp::CreateFromFile,
+            CREATE_FROM_FILE,
+            TREE_CREATOR,
+            Count::between(1, 64),
+        ),
+        create_row(
+            ProcmgrOp::CreateFromApp,
+            CREATE_FROM_APP,
+            Kind::CLIENT,
+            Count::between(2, 63),
+        ),
+        create_row(
+            ProcmgrOp::CreateFromApp,
+            CREATE_FROM_APP,
+            SESSION_CREATOR,
+            Count::between(2, 63),
+        ),
+        create_row(
+            ProcmgrOp::CreateFromApp,
+            CREATE_FROM_APP,
+            TREE_CREATOR,
+            Count::between(2, 63),
+        ),
+        create_row(
+            ProcmgrOp::CreateUnsealed,
+            CREATE_UNSEALED,
+            Kind::CLIENT,
+            Count::between(3, 39),
+        ),
+        row(
+            ProcmgrOp::StartProcess,
             START_PROCESS,
-            LAUNCHER_RIGHT_START,
+            PROCESS_HANDLE,
+            Need::Nothing,
             Count::between(0, 2),
             Count::exactly(0),
         ),
-        launcher_row(
-            HandleOp::Destroy,
+        row(
+            ProcmgrOp::StartProcess,
+            START_PROCESS,
+            LAUNCHER_HANDLE,
+            Need::Every(LAUNCHER_RIGHT_START),
+            Count::between(0, 2),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::ReleaseHold,
+            RELEASE_HOLD,
+            RELEASE_TOKEN,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::DestroyProcess,
             DESTROY_PROCESS,
-            LAUNCHER_RIGHT_DESTROY,
+            PROCESS_HANDLE,
+            Need::Nothing,
             Count::exactly(0),
             Count::exactly(0),
         ),
-        launcher_row(
-            HandleOp::Query,
+        row(
+            ProcmgrOp::DestroyProcess,
+            DESTROY_PROCESS,
+            LAUNCHER_HANDLE,
+            Need::Every(LAUNCHER_RIGHT_DESTROY),
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::QueryProcess,
             QUERY_PROCESS,
-            LAUNCHER_RIGHT_QUERY,
+            PROCESS_HANDLE,
+            Need::Nothing,
             Count::exactly(0),
             Count::exactly(0),
         ),
-        launcher_row(
-            HandleOp::ConfigurePipe,
+        row(
+            ProcmgrOp::QueryProcess,
+            QUERY_PROCESS,
+            LAUNCHER_HANDLE,
+            Need::Every(LAUNCHER_RIGHT_QUERY),
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::ConfigurePipe,
             CONFIGURE_PIPE,
-            LAUNCHER_RIGHT_CONFIGURE_PIPE,
+            PROCESS_HANDLE,
+            Need::Nothing,
             Count::exactly(2),
             Count::exactly(3),
         ),
-        launcher_row(
-            HandleOp::ListChildren,
+        row(
+            ProcmgrOp::ConfigurePipe,
+            CONFIGURE_PIPE,
+            LAUNCHER_HANDLE,
+            Need::Every(LAUNCHER_RIGHT_CONFIGURE_PIPE),
+            Count::exactly(2),
+            Count::exactly(3),
+        ),
+        row(
+            ProcmgrOp::ConfigureNamespace,
+            CONFIGURE_NAMESPACE,
+            PROCESS_HANDLE,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::between(1, 2),
+        ),
+        row(
+            ProcmgrOp::ConfigureCreator,
+            CONFIGURE_CREATOR,
+            PROCESS_HANDLE,
+            Need::Nothing,
+            Count::exactly(1),
+            Count::exactly(1),
+        ),
+        row(
+            ProcmgrOp::BindDeathObserver,
+            BIND_DEATH_OBSERVER,
+            PROCESS_HANDLE,
+            Need::Nothing,
+            Count::exactly(1),
+            Count::exactly(1),
+        ),
+        row(
+            ProcmgrOp::ListChildren,
             LIST_CHILDREN,
-            LAUNCHER_RIGHT_LIST_CHILDREN,
+            PROCESS_HANDLE,
+            Need::Nothing,
             Count::between(1, 2),
             Count::exactly(0),
         ),
-        launcher_row(
-            HandleOp::DestroyChild,
+        row(
+            ProcmgrOp::ListChildren,
+            LIST_CHILDREN,
+            LAUNCHER_HANDLE,
+            Need::Every(LAUNCHER_RIGHT_LIST_CHILDREN),
+            Count::between(1, 2),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::DestroyChild,
             DESTROY_CHILD,
-            LAUNCHER_RIGHT_DESTROY_CHILD,
+            PROCESS_HANDLE,
+            Need::Nothing,
             Count::exactly(1),
             Count::exactly(0),
         ),
-        launcher_row(
-            HandleOp::Narrow,
+        row(
+            ProcmgrOp::DestroyChild,
+            DESTROY_CHILD,
+            LAUNCHER_HANDLE,
+            Need::Every(LAUNCHER_RIGHT_DESTROY_CHILD),
+            Count::exactly(1),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::Checkpoint,
+            CHECKPOINT,
+            PROCESS_HANDLE,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(1),
+        ),
+        row(
+            ProcmgrOp::Narrow,
             NARROW,
-            LAUNCHER_RIGHT_NARROW,
+            LAUNCHER_HANDLE,
+            Need::Every(LAUNCHER_RIGHT_NARROW),
             Count::exactly(2),
             Count::exactly(0),
         ),
-        launcher_row(
-            HandleOp::Stop,
+        row(
+            ProcmgrOp::Stop,
             STOP,
-            LAUNCHER_RIGHT_STOP,
+            PROCESS_HANDLE,
+            Need::Nothing,
             Count::exactly(0),
             Count::exactly(0),
         ),
-        launcher_row(
-            HandleOp::Continue,
-            CONTINUE,
-            LAUNCHER_RIGHT_CONTINUE,
+        row(
+            ProcmgrOp::Stop,
+            STOP,
+            LAUNCHER_HANDLE,
+            Need::Every(LAUNCHER_RIGHT_STOP),
             Count::exactly(0),
             Count::exactly(0),
         ),
-        launcher_row(
-            HandleOp::Observe,
-            OBSERVE,
-            LAUNCHER_RIGHT_OBSERVE,
-            Count::between(1, 2),
-            Count::exactly(1),
-        ),
-        launcher_row(
-            HandleOp::Interrupt,
-            INTERRUPT,
-            LAUNCHER_RIGHT_INTERRUPT,
-            Count::exactly(2),
-            Count::exactly(0),
-        ),
-        handle_row(
-            HandleOp::Stop,
+        row(
+            ProcmgrOp::Stop,
             STOP,
             JOB_CONTROL_HANDLE,
             Need::Every(JOB_RIGHT_STOP),
             Count::exactly(0),
             Count::exactly(0),
         ),
-        handle_row(
-            HandleOp::Continue,
+        row(
+            ProcmgrOp::Continue,
+            CONTINUE,
+            PROCESS_HANDLE,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::Continue,
+            CONTINUE,
+            LAUNCHER_HANDLE,
+            Need::Every(LAUNCHER_RIGHT_CONTINUE),
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::Continue,
             CONTINUE,
             JOB_CONTROL_HANDLE,
             Need::Every(JOB_RIGHT_CONTINUE),
             Count::exactly(0),
             Count::exactly(0),
         ),
-        handle_row(
-            HandleOp::Observe,
-            OBSERVE,
-            JOB_CONTROL_HANDLE,
-            Need::Every(JOB_RIGHT_OBSERVE),
-            Count::between(1, 2),
-            Count::exactly(1),
+        row(
+            ProcmgrOp::Interrupt,
+            INTERRUPT,
+            PROCESS_HANDLE,
+            Need::Nothing,
+            Count::exactly(2),
+            Count::exactly(0),
         ),
-        handle_row(
-            HandleOp::Interrupt,
+        row(
+            ProcmgrOp::Interrupt,
+            INTERRUPT,
+            LAUNCHER_HANDLE,
+            Need::Every(LAUNCHER_RIGHT_INTERRUPT),
+            Count::exactly(2),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::Interrupt,
             INTERRUPT,
             JOB_CONTROL_HANDLE,
             Need::Every(JOB_RIGHT_INTERRUPT),
             Count::exactly(2),
             Count::exactly(0),
         ),
-        handle_row(
-            HandleOp::Stop,
-            STOP,
-            PROCESS_HANDLE,
-            Need::Nothing,
-            Count::exactly(0),
-            Count::exactly(0),
-        ),
-        handle_row(
-            HandleOp::Continue,
-            CONTINUE,
-            PROCESS_HANDLE,
-            Need::Nothing,
-            Count::exactly(0),
-            Count::exactly(0),
-        ),
-        handle_row(
-            HandleOp::Observe,
+        row(
+            ProcmgrOp::Observe,
             OBSERVE,
             PROCESS_HANDLE,
             Need::Nothing,
             Count::between(1, 2),
             Count::exactly(1),
         ),
-        handle_row(
-            HandleOp::Interrupt,
-            INTERRUPT,
-            PROCESS_HANDLE,
-            Need::Nothing,
-            Count::exactly(2),
-            Count::exactly(0),
+        row(
+            ProcmgrOp::Observe,
+            OBSERVE,
+            LAUNCHER_HANDLE,
+            Need::Every(LAUNCHER_RIGHT_OBSERVE),
+            Count::between(1, 2),
+            Count::exactly(1),
         ),
-        handle_row(
-            HandleOp::StopSelf,
+        row(
+            ProcmgrOp::Observe,
+            OBSERVE,
+            JOB_CONTROL_HANDLE,
+            Need::Every(JOB_RIGHT_OBSERVE),
+            Count::between(1, 2),
+            Count::exactly(1),
+        ),
+        row(
+            ProcmgrOp::StopSelf,
             STOP_SELF,
             Kind::CLIENT,
             Need::Nothing,
             Count::exactly(0),
             Count::exactly(0),
         ),
-        handle_row(
-            HandleOp::TakeEvents,
+        row(
+            ProcmgrOp::TakeEvents,
             TAKE_EVENTS,
             Kind::CLIENT,
             Need::Nothing,
             Count::exactly(0),
             Count::exactly(0),
         ),
-        handle_row(
-            HandleOp::ExitAs,
+        row(
+            ProcmgrOp::ExitAs,
             EXIT_AS,
             Kind::CLIENT,
             Need::Nothing,
             Count::exactly(2),
             Count::exactly(0),
         ),
-        create_row(CREATE_PROCESS, SESSION_CREATOR),
-        create_row(CREATE_FROM_FILE, SESSION_CREATOR),
-        create_row(CREATE_PROCESS, TREE_CREATOR),
-        create_row(CREATE_FROM_FILE, TREE_CREATOR),
-        handle_row(
-            HandleOp::MintViewInstaller,
-            MINT_VIEW_INSTALLER,
-            SESSION_CREATOR,
-            Need::Every(SESSION_RIGHT_VIEW_INSTALLER),
-            Count::exactly(0),
-            Count::exactly(1),
-        ),
-        handle_row(
-            HandleOp::InstallView,
-            INSTALL_VIEW,
-            VIEW_INSTALLER,
+        row(
+            ProcmgrOp::Quiesce,
+            QUIESCE,
+            Kind::CLIENT,
             Need::Nothing,
-            Count::between(1, 26),
-            Count::between(1, 4),
+            Count::between(0, 1),
+            Count::between(0, 1),
         ),
-        handle_row(
-            HandleOp::ConfigureTree,
-            CONFIGURE_TREE,
-            SESSION_CREATOR,
-            Need::Every(SESSION_RIGHT_CONFIGURE_TREE),
-            Count::between(1, 2),
-            Count::between(1, 2),
+        row(
+            ProcmgrOp::RegisterEndQueue,
+            REGISTER_END_QUEUE,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::exactly(1),
+            Count::exactly(1),
         ),
-        handle_row(
-            HandleOp::ListJobs,
-            LIST_JOBS,
-            JOB_ROOT,
-            Need::Every(JOB_ROOT_RIGHT_LIST),
-            Count::between(1, 2),
+        row(
+            ProcmgrOp::RegisterThread,
+            REGISTER_THREAD,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(1),
+        ),
+        row(
+            ProcmgrOp::DeclareNoDebug,
+            DECLARE_NO_DEBUG,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::exactly(0),
             Count::exactly(0),
         ),
-        handle_row(
-            HandleOp::DestroyJob,
-            DESTROY_JOB,
-            JOB_ROOT,
-            Need::Every(JOB_ROOT_RIGHT_DESTROY),
+        row(
+            ProcmgrOp::DeclareNoCore,
+            DECLARE_NO_CORE,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::ReadVerified,
+            READ_VERIFIED,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::between(4, 35),
+            Count::exactly(1),
+        ),
+        row(
+            ProcmgrOp::ReadAppFile,
+            READ_APP_FILE,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::between(18, 49),
+            Count::exactly(1),
+        ),
+        row(
+            ProcmgrOp::QueryIdentity,
+            QUERY_IDENTITY,
+            Kind::CLIENT,
+            Need::Nothing,
             Count::exactly(1),
             Count::exactly(0),
         ),
-        handle_row(
-            HandleOp::OpenIndex,
+        row(
+            ProcmgrOp::QueryIdentity,
+            QUERY_IDENTITY,
+            PROCESS_HANDLE,
+            Need::Nothing,
+            Count::exactly(1),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::QueryIdentity,
+            QUERY_IDENTITY,
+            LAUNCHER_HANDLE,
+            Need::Every(LAUNCHER_RIGHT_QUERY),
+            Count::exactly(1),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::QueryRoot,
+            QUERY_ROOT,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::exactly(8),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::OpenIndex,
             OPEN_INDEX,
             Kind::CLIENT,
             Need::Nothing,
             Count::between(3, 35),
             Count::exactly(1),
         ),
-        handle_row(
-            HandleOp::ReadMember,
+        row(
+            ProcmgrOp::ReadMember,
             READ_MEMBER,
             Kind::CLIENT,
             Need::Nothing,
             Count::between(2, 33),
             Count::exactly(1),
         ),
-        handle_row(
-            HandleOp::ReadIndex,
+        row(
+            ProcmgrOp::ReadIndex,
             READ_INDEX,
             Kind::CLIENT,
             Need::Nothing,
             Count::exactly(0),
             Count::exactly(1),
         ),
-        handle_row(
-            HandleOp::CloseIndex,
+        row(
+            ProcmgrOp::CloseIndex,
             CLOSE_INDEX,
             VERIFIED_INDEX,
             Need::Nothing,
             Count::exactly(0),
             Count::exactly(0),
         ),
-        handle_row(
-            HandleOp::TrustExtend,
+        row(
+            ProcmgrOp::TrustExtend,
             TRUST_EXTEND,
             SESSION_CREATOR,
             Need::Every(SESSION_RIGHT_TRUST_EXTEND),
             Count::exactly(1),
             Count::exactly(2),
         ),
-        handle_row(
-            HandleOp::ReleaseTreeCreator,
+        row(
+            ProcmgrOp::ReleaseTreeCreator,
             RELEASE_TREE_CREATOR,
             TREE_CREATOR,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::MintViewInstaller,
+            MINT_VIEW_INSTALLER,
+            SESSION_CREATOR,
+            Need::Every(SESSION_RIGHT_VIEW_INSTALLER),
+            Count::exactly(0),
+            Count::exactly(1),
+        ),
+        row(
+            ProcmgrOp::InstallView,
+            INSTALL_VIEW,
+            VIEW_INSTALLER,
+            Need::Nothing,
+            Count::between(1, 26),
+            Count::between(1, 4),
+        ),
+        row(
+            ProcmgrOp::ConfigureTree,
+            CONFIGURE_TREE,
+            SESSION_CREATOR,
+            Need::Every(SESSION_RIGHT_CONFIGURE_TREE),
+            Count::between(1, 2),
+            Count::between(1, 2),
+        ),
+        row(
+            ProcmgrOp::ListJobs,
+            LIST_JOBS,
+            JOB_ROOT,
+            Need::Every(JOB_ROOT_RIGHT_LIST),
+            Count::between(1, 2),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::DestroyJob,
+            DESTROY_JOB,
+            JOB_ROOT,
+            Need::Every(JOB_ROOT_RIGHT_DESTROY),
+            Count::exactly(1),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::RegisterDeathEq,
+            REGISTER_DEATH_EQ,
+            Kind::CLIENT,
+            Need::Every(DEATH_EQ_AUTHORITY),
+            Count::exactly(0),
+            Count::exactly(1),
+        ),
+        row(
+            ProcmgrOp::QueryLiveProcesses,
+            QUERY_LIVE_PROCESSES,
+            Kind::CLIENT,
+            Need::Every(DEATH_EQ_AUTHORITY),
+            Count::between(1, 2),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::QuerySenderIdentity,
+            QUERY_SENDER_IDENTITY,
+            Kind::CLIENT,
+            Need::Every(DEATH_EQ_AUTHORITY),
+            Count::exactly(2),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::RegisterCrashService,
+            REGISTER_CRASH_SERVICE,
+            Kind::CLIENT,
+            Need::Every(DEBUG_AUTHORITY),
+            Count::exactly(0),
+            Count::exactly(1),
+        ),
+        row(
+            ProcmgrOp::AttachProcess,
+            ATTACH_PROCESS,
+            Kind::CLIENT,
+            Need::Every(DEBUG_AUTHORITY),
+            Count::exactly(2),
+            Count::between(0, 1),
+        ),
+        row(
+            ProcmgrOp::DetachProcess,
+            DETACH_PROCESS,
+            Kind::CLIENT,
+            Need::Every(DEBUG_AUTHORITY),
+            Count::exactly(1),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::ListProcesses,
+            LIST_PROCESSES,
+            Kind::CLIENT,
+            Need::Every(DEBUG_AUTHORITY),
+            Count::between(1, 2),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::CrashReporter,
+            CRASH_REPORTER,
+            Kind::CLIENT,
+            Need::Every(DEBUG_AUTHORITY),
+            Count::exactly(1),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::MakeResident,
+            MAKE_RESIDENT,
+            Kind::CLIENT,
+            Need::Every(DEBUG_AUTHORITY),
+            Count::exactly(3),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::MakePrivate,
+            MAKE_PRIVATE,
+            Kind::CLIENT,
+            Need::Every(DEBUG_AUTHORITY),
+            Count::exactly(3),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::QueryResidency,
+            QUERY_RESIDENCY,
+            Kind::CLIENT,
+            Need::Every(DEBUG_AUTHORITY),
+            Count::between(3, 4),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::Snapshot,
+            SNAPSHOT,
+            Kind::CLIENT,
+            Need::Every(DEBUG_AUTHORITY),
+            Count::exactly(1),
+            Count::exactly(1),
+        ),
+        row(
+            ProcmgrOp::RegisterInitTeardown,
+            REGISTER_INIT_TEARDOWN,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::exactly(1),
+            Count::between(1, 4),
+        ),
+        row(
+            ProcmgrOp::InitTeardownDone,
+            INIT_TEARDOWN_DONE,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        row(
+            ProcmgrOp::QueryInitReap,
+            QUERY_INIT_REAP,
+            Kind::CLIENT,
             Need::Nothing,
             Count::exactly(0),
             Count::exactly(0),
@@ -4842,74 +5078,85 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 37] = {
     ]
 };
 
-/// The table procmgr checks each request on a [`LAUNCHER_HANDLE`], a
-/// [`JOB_CONTROL_HANDLE`], a [`VIEW_INSTALLER`], a [`SESSION_CREATOR`], a
-/// [`JOB_ROOT`], a [`VERIFIED_INDEX`] or a [`TREE_CREATOR`] badge against,
-/// but those of its app labels ([`APP_TABLE`]), and each request of a label
-/// of [`HANDLE_GATED_LABELS`] on any badge, before its handler runs: a badge
-/// of those seven kinds is served only the labels of its rows, each with the
-/// right of its row.
-pub const HANDLE_TABLE: crate::gate::Table<HandleOp, crate::gate::BadgeLayout> =
-    crate::gate::Table::new(&HANDLE_ROWS);
+/// The table procmgr checks every request on its endpoint against before a
+/// handler runs (docs/ipc-design.md § Request Contract).
+pub const TABLE: crate::gate::Table<ProcmgrOp, crate::gate::BadgeLayout> =
+    crate::gate::Table::new(&ROWS);
 
-/// The labels [`HANDLE_TABLE`] serves.
-pub const HANDLE_LABELS: [u64; 27] = [
+/// Every label of procmgr's endpoint, which [`TABLE`] serves.
+pub const LABELS: [u64; 58] = [
+    CREATE_PROCESS,
+    CREATE_FROM_FILE,
+    CREATE_FROM_APP,
+    CREATE_UNSEALED,
     START_PROCESS,
+    RELEASE_HOLD,
     DESTROY_PROCESS,
     QUERY_PROCESS,
     CONFIGURE_PIPE,
+    CONFIGURE_NAMESPACE,
+    CONFIGURE_CREATOR,
+    BIND_DEATH_OBSERVER,
     LIST_CHILDREN,
     DESTROY_CHILD,
+    CHECKPOINT,
     NARROW,
     STOP,
     CONTINUE,
+    INTERRUPT,
     OBSERVE,
     STOP_SELF,
-    INTERRUPT,
     TAKE_EVENTS,
     EXIT_AS,
-    CREATE_PROCESS,
-    CREATE_FROM_FILE,
-    MINT_VIEW_INSTALLER,
-    INSTALL_VIEW,
-    CONFIGURE_TREE,
-    LIST_JOBS,
-    DESTROY_JOB,
+    QUIESCE,
+    REGISTER_END_QUEUE,
+    REGISTER_THREAD,
+    DECLARE_NO_DEBUG,
+    DECLARE_NO_CORE,
+    READ_VERIFIED,
+    READ_APP_FILE,
+    QUERY_IDENTITY,
+    QUERY_ROOT,
     OPEN_INDEX,
     READ_MEMBER,
     READ_INDEX,
     CLOSE_INDEX,
     TRUST_EXTEND,
     RELEASE_TREE_CREATOR,
-];
-
-/// The labels [`HANDLE_TABLE`] checks on a badge of any kind: those no
-/// other gate serves, so a request of one on a badge no row of theirs names
-/// is refused by the table.
-pub const HANDLE_GATED_LABELS: [u64; 19] = [
-    NARROW,
-    STOP,
-    CONTINUE,
-    OBSERVE,
-    STOP_SELF,
-    INTERRUPT,
-    TAKE_EVENTS,
-    EXIT_AS,
     MINT_VIEW_INSTALLER,
     INSTALL_VIEW,
     CONFIGURE_TREE,
     LIST_JOBS,
     DESTROY_JOB,
-    OPEN_INDEX,
-    READ_MEMBER,
-    READ_INDEX,
-    CLOSE_INDEX,
-    TRUST_EXTEND,
-    RELEASE_TREE_CREATOR,
+    REGISTER_DEATH_EQ,
+    QUERY_LIVE_PROCESSES,
+    QUERY_SENDER_IDENTITY,
+    REGISTER_CRASH_SERVICE,
+    ATTACH_PROCESS,
+    DETACH_PROCESS,
+    LIST_PROCESSES,
+    CRASH_REPORTER,
+    MAKE_RESIDENT,
+    MAKE_PRIVATE,
+    QUERY_RESIDENCY,
+    SNAPSHOT,
+    REGISTER_INIT_TEARDOWN,
+    INIT_TEARDOWN_DONE,
+    QUERY_INIT_REAP,
 ];
 
 const _: () = core::assert!(
-    HANDLE_TABLE.serves_labels(&HANDLE_LABELS)
+    TABLE.serves_labels(&LABELS)
+        && READ_VERIFIED_MIN_WORDS == 4
+        && READ_VERIFIED_MAX_WORDS == 35
+        && READ_APP_FILE_MIN_WORDS == 18
+        && READ_APP_FILE_MAX_WORDS == 49
+        && CREATE_FROM_APP_MIN_WORDS == 2
+        && CREATE_FROM_APP_MAX_WORDS == 63
+        && CREATE_UNSEALED_MIN_WORDS == 3
+        && CREATE_UNSEALED_MAX_WORDS == 39
+        && QUERY_ROOT_WORDS == 8
+        && SENDER_IDENTITY_WORDS == 2
         && OPEN_INDEX_MIN_WORDS == 3
         && OPEN_INDEX_MAX_WORDS == 35
         && READ_MEMBER_MAX_WORDS == 33
@@ -4920,6 +5167,54 @@ const _: () = core::assert!(
         && crate::MSG_DATA_WORDS_MAX == 64
         && crate::MSG_CAP_SLOTS_MAX == 4
 );
+
+/// The handover message a request worker of procmgr sends its decliner on the
+/// crash endpoint, un-badged, with no data word and no capability: the
+/// decliner answers it and receives no more until procmgr takes the endpoint
+/// back from the crash service (`services/procmgr/docs/ipc-interface.md`
+/// § `REGISTER_CRASH_SERVICE`). procmgr alone holds a `SEND` on the
+/// endpoint, so nothing else sends it.
+pub const CRASH_PARK: u64 = 0;
+
+/// The operations of the crash endpoint while procmgr's decliner receives on
+/// it, as its request gate admits them ([`CRASH_TABLE`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrashOp
+{
+    /// A fault the kernel or a pager's forward delivers.
+    Fault,
+    /// [`CRASH_PARK`].
+    Park,
+}
+
+/// The gate rows of the crash endpoint: a fault on each kind of badge procmgr
+/// binds an exception class under, the process badge (kind 0) and a
+/// registered thread's crash badge ([`THREAD_CRASH_BINDING`]), and
+/// [`CRASH_PARK`].
+const CRASH_ROWS: [crate::gate::Row<CrashOp>; 3] = [
+    crate::gate::fault_row(CrashOp::Fault, Kind::CLIENT, crate::gate::Need::Nothing),
+    crate::gate::fault_row(
+        CrashOp::Fault,
+        THREAD_CRASH_BINDING,
+        crate::gate::Need::Nothing,
+    ),
+    crate::gate::Row {
+        op: CrashOp::Park,
+        opcode: CRASH_PARK,
+        mask: crate::gate::WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: crate::gate::Need::Nothing,
+        words: crate::gate::Count::exactly(0),
+        caps: crate::gate::Count::exactly(0),
+    },
+];
+
+/// The table procmgr's decliner checks every message on the crash endpoint
+/// against (docs/ipc-design.md § Fault endpoints).
+pub const CRASH_TABLE: crate::gate::Table<CrashOp, crate::gate::BadgeLayout> =
+    crate::gate::Table::new(&CRASH_ROWS);
+
+const _: () = core::assert!(CRASH_TABLE.serves_labels(&[CRASH_PARK]));
 
 /// Right of a client badge on procmgr's main endpoint, right 1 of kind 0,
 /// that authorises [`REGISTER_CRASH_SERVICE`], [`ATTACH_PROCESS`], [`LIST_PROCESSES`],
@@ -4946,9 +5241,9 @@ pub const REGISTER_INIT_TEARDOWN: u64 = 15;
 /// Notification end of init's reap-handoff cap stream. After this call
 /// init has no caps left to transfer; procmgr's state machine
 /// transitions to "armed". Init calls `sys_thread_exit` immediately
-/// after this IPC replies. Replies `UNAUTHORIZED` from a badged sender,
-/// and `INVALID_ARGUMENT` when no handoff is open or the state machine
-/// is already armed.
+/// after this IPC replies. Replies `UNAUTHORIZED` from a sender badged as a
+/// process, and `INVALID_ARGUMENT` when no handoff is open or the state
+/// machine is already armed.
 pub const INIT_TEARDOWN_DONE: u64 = 16;
 
 /// Report the outcome of init's reap. Any caller; no caps, no state
@@ -5493,17 +5788,34 @@ mod proofs
     }
 
     /// Every label, badge, capability set and request of up to 6 data words is
-    /// decided by the first check of procmgr's handle table that fails
-    /// (`property::request_gate_holds`). The longest loop is the byte compare
-    /// of the admitted request's 6 data words with the message's, 48 bytes, so
-    /// an unwind bound of 50 covers it, the search of the table's rows and the
-    /// walks of the 4 capabilities.
+    /// decided by the first check of procmgr's table that fails
+    /// (`property::request_gate_holds`). The longest loop is the search of the
+    /// table's 82 rows, so an unwind bound of 84 covers it, the byte compare of
+    /// the admitted request's 6 data words with the message's and the walks of
+    /// the 4 capabilities.
     #[kani::proof]
-    #[kani::unwind(50)]
-    fn every_handle_request_is_decided_by_the_first_failing_check()
+    #[kani::unwind(84)]
+    fn every_request_is_decided_by_the_first_failing_check()
     {
         property::request_gate_holds(
-            &super::HANDLE_TABLE,
+            &super::TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// Every message on the crash endpoint of up to 6 data words is decided by
+    /// the first check of its table that fails
+    /// (`property::request_gate_holds`). The longest loop is the byte compare
+    /// of the admitted message's 6 data words with the received one's, 48
+    /// bytes, so an unwind bound of 50 covers it.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_crash_message_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::CRASH_TABLE,
             &property::any_message::<6>(),
             kani::any(),
             kani::any(),
@@ -5557,60 +5869,60 @@ mod tests
     }
 
     // Defect caught: a launcher served a label it holds no right for, a label
-    // with no row (CONFIGURE_NAMESPACE, CHECKPOINT, the debug labels), or a
+    // of another kind (CONFIGURE_NAMESPACE, CHECKPOINT, the debug labels), or a
     // request of another layout than its label's; or a NARROW served on a
     // badge of another kind than a launcher.
     #[test]
-    fn the_handle_table_serves_a_launcher_each_label_with_its_right_alone()
+    fn the_gate_serves_a_launcher_each_label_with_its_right_alone()
     {
         use crate::badge::{Badge, Kind, Rights};
         use crate::gate::{Refusal, gate_with};
         use procmgr_labels::{
             ATTACH_PROCESS, CHECKPOINT, CONFIGURE_NAMESPACE, CONFIGURE_PIPE, DESTROY_CHILD,
-            DESTROY_PROCESS, HANDLE_TABLE, HandleOp, LAUNCHER_HANDLE,
-            LAUNCHER_RIGHT_CONFIGURE_PIPE, LAUNCHER_RIGHT_DESTROY, LAUNCHER_RIGHT_DESTROY_CHILD,
-            LAUNCHER_RIGHT_LIST_CHILDREN, LAUNCHER_RIGHT_NARROW, LAUNCHER_RIGHT_QUERY,
-            LAUNCHER_RIGHT_START, LAUNCHER_RIGHTS, LIST_CHILDREN, NARROW, PROCESS_HANDLE,
-            QUERY_PROCESS, SNAPSHOT, START_PROCESS,
+            DESTROY_PROCESS, LAUNCHER_HANDLE, LAUNCHER_RIGHT_CONFIGURE_PIPE,
+            LAUNCHER_RIGHT_DESTROY, LAUNCHER_RIGHT_DESTROY_CHILD, LAUNCHER_RIGHT_LIST_CHILDREN,
+            LAUNCHER_RIGHT_NARROW, LAUNCHER_RIGHT_QUERY, LAUNCHER_RIGHT_START, LAUNCHER_RIGHTS,
+            LIST_CHILDREN, NARROW, PROCESS_HANDLE, ProcmgrOp as Op, QUERY_PROCESS, SNAPSHOT,
+            START_PROCESS, TABLE,
         };
         let launcher = |rights: Rights| Badge::new(LAUNCHER_HANDLE, rights, 0x50).unwrap().raw();
         let decide = |msg: &IpcMessage| {
-            gate_with(&HANDLE_TABLE, msg, |_| {})
+            gate_with(&TABLE, msg, |_| {})
                 .map(|admitted| admitted.op())
                 .map_err(|refused| refused.refusal())
         };
         for (label, op, right, words, caps) in [
-            (START_PROCESS, HandleOp::Start, LAUNCHER_RIGHT_START, 2, 0),
+            (START_PROCESS, Op::StartProcess, LAUNCHER_RIGHT_START, 2, 0),
             (
                 DESTROY_PROCESS,
-                HandleOp::Destroy,
+                Op::DestroyProcess,
                 LAUNCHER_RIGHT_DESTROY,
                 0,
                 0,
             ),
-            (QUERY_PROCESS, HandleOp::Query, LAUNCHER_RIGHT_QUERY, 0, 0),
+            (QUERY_PROCESS, Op::QueryProcess, LAUNCHER_RIGHT_QUERY, 0, 0),
             (
                 CONFIGURE_PIPE,
-                HandleOp::ConfigurePipe,
+                Op::ConfigurePipe,
                 LAUNCHER_RIGHT_CONFIGURE_PIPE,
                 2,
                 3,
             ),
             (
                 LIST_CHILDREN,
-                HandleOp::ListChildren,
+                Op::ListChildren,
                 LAUNCHER_RIGHT_LIST_CHILDREN,
                 2,
                 0,
             ),
             (
                 DESTROY_CHILD,
-                HandleOp::DestroyChild,
+                Op::DestroyChild,
                 LAUNCHER_RIGHT_DESTROY_CHILD,
                 1,
                 0,
             ),
-            (NARROW, HandleOp::Narrow, LAUNCHER_RIGHT_NARROW, 2, 0),
+            (NARROW, Op::Narrow, LAUNCHER_RIGHT_NARROW, 2, 0),
         ]
         {
             assert_eq!(
@@ -5639,7 +5951,7 @@ mod tests
         {
             assert_eq!(
                 decide(&request(label, launcher(LAUNCHER_RIGHTS), 0, 0)),
-                Err(Refusal::UnknownLabel)
+                Err(Refusal::WrongKind)
             );
         }
         let handle = Badge::new(PROCESS_HANDLE, Rights::NONE, 0x50)
@@ -5664,12 +5976,12 @@ mod tests
     // that admits one with them; procmgr refuses the one word the row admits
     // between them (`start_numbers`).
     #[test]
-    fn the_handle_table_admits_a_launcher_start_of_none_to_two_words()
+    fn the_gate_admits_a_launcher_start_of_none_to_two_words()
     {
         use crate::badge::Badge;
         use crate::gate::gate_with;
         use procmgr_labels::{
-            HANDLE_TABLE, HandleOp, LAUNCHER_HANDLE, LAUNCHER_RIGHT_START, START_PROCESS,
+            LAUNCHER_HANDLE, LAUNCHER_RIGHT_START, ProcmgrOp, START_PROCESS, TABLE,
         };
         let badge = Badge::new(LAUNCHER_HANDLE, LAUNCHER_RIGHT_START, 0x50)
             .unwrap()
@@ -5677,36 +5989,272 @@ mod tests
         for words in 0..=2
         {
             assert_eq!(
-                gate_with(
-                    &HANDLE_TABLE,
-                    &request(START_PROCESS, badge, words, 0),
-                    |_| {}
-                )
-                .map(|admitted| admitted.op())
-                .ok(),
-                Some(HandleOp::Start),
+                gate_with(&TABLE, &request(START_PROCESS, badge, words, 0), |_| {})
+                    .map(|admitted| admitted.op())
+                    .ok(),
+                Some(ProcmgrOp::StartProcess),
                 "{words} words"
             );
         }
+    }
+
+    // Defect caught: a label of the debug or the death-queue authority served
+    // without its right, with the other's alone, or on a process handle whose
+    // badge sets the right's bit; or with a word or a capability past its
+    // layout.
+    #[test]
+    fn an_authority_label_is_served_on_a_client_badge_with_its_right_alone()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::gate::{Refusal, gate_with};
+        use procmgr_labels::{
+            ATTACH_PROCESS, CLIENT_RIGHTS, CRASH_REPORTER, DEATH_EQ_AUTHORITY, DEBUG_AUTHORITY,
+            DETACH_PROCESS, LIST_PROCESSES, MAKE_PRIVATE, MAKE_RESIDENT, PROCESS_HANDLE,
+            ProcmgrOp as Op, QUERY_LIVE_PROCESSES, QUERY_RESIDENCY, QUERY_SENDER_IDENTITY,
+            REGISTER_CRASH_SERVICE, REGISTER_DEATH_EQ, SNAPSHOT, TABLE,
+        };
+        let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
+        let decide = |msg: &IpcMessage| {
+            gate_with(&TABLE, msg, |_| {})
+                .map(|admitted| admitted.op())
+                .map_err(|refused| refused.refusal())
+        };
+        let (eq, debug) = (DEATH_EQ_AUTHORITY, DEBUG_AUTHORITY);
+        // Each label's right, and its fewest and most words and caps.
+        for (label, op, right, (words, most), (caps, most_caps)) in [
+            (REGISTER_DEATH_EQ, Op::RegisterDeathEq, eq, (0, 0), (1, 1)),
+            (
+                QUERY_LIVE_PROCESSES,
+                Op::QueryLiveProcesses,
+                eq,
+                (1, 2),
+                (0, 0),
+            ),
+            (
+                QUERY_SENDER_IDENTITY,
+                Op::QuerySenderIdentity,
+                eq,
+                (2, 2),
+                (0, 0),
+            ),
+            (
+                REGISTER_CRASH_SERVICE,
+                Op::RegisterCrashService,
+                debug,
+                (0, 0),
+                (1, 1),
+            ),
+            (ATTACH_PROCESS, Op::AttachProcess, debug, (2, 2), (0, 1)),
+            (DETACH_PROCESS, Op::DetachProcess, debug, (1, 1), (0, 0)),
+            (LIST_PROCESSES, Op::ListProcesses, debug, (1, 2), (0, 0)),
+            (CRASH_REPORTER, Op::CrashReporter, debug, (1, 1), (0, 0)),
+            (MAKE_RESIDENT, Op::MakeResident, debug, (3, 3), (0, 0)),
+            (MAKE_PRIVATE, Op::MakePrivate, debug, (3, 3), (0, 0)),
+            (QUERY_RESIDENCY, Op::QueryResidency, debug, (3, 4), (0, 0)),
+            (SNAPSHOT, Op::Snapshot, debug, (1, 1), (1, 1)),
+        ]
+        {
+            for rights in [right, CLIENT_RIGHTS]
+            {
+                let holder = badge(Kind::CLIENT, rights);
+                assert_eq!(decide(&request(label, holder, words, caps)), Ok(op));
+                assert_eq!(decide(&request(label, holder, most, most_caps)), Ok(op));
+                assert_eq!(
+                    decide(&request(label, holder, most + 1, caps)),
+                    Err(Refusal::WordCount)
+                );
+                assert_eq!(
+                    decide(&request(label, holder, words, most_caps + 1)),
+                    Err(Refusal::CapCount)
+                );
+            }
+            let other = if right == eq { debug } else { eq };
+            for rights in [Rights::NONE, other]
+            {
+                assert_eq!(
+                    decide(&request(label, badge(Kind::CLIENT, rights), words, caps)),
+                    Err(Refusal::MissingRight)
+                );
+            }
+            assert_eq!(
+                decide(&request(label, badge(PROCESS_HANDLE, right), words, caps)),
+                Err(Refusal::WrongKind)
+            );
+        }
+    }
+
+    // Defect caught: a label that acts on the process its badge names served
+    // on a client badge, which would act on the sender instead; a release
+    // token or a handle served more than its own labels; or a label of the
+    // sender itself served on a handle, which would act on the handle's child.
+    #[test]
+    fn the_handle_labels_and_the_own_labels_are_served_on_their_kinds_alone()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::gate::{Refusal, gate_with};
+        use procmgr_labels::{
+            BIND_DEATH_OBSERVER, CHECKPOINT, CONFIGURE_CREATOR, CONFIGURE_NAMESPACE,
+            CONFIGURE_PIPE, DECLARE_NO_CORE, DECLARE_NO_DEBUG, DESTROY_CHILD, DESTROY_PROCESS,
+            INIT_TEARDOWN_DONE, LIST_CHILDREN, PROCESS_HANDLE, QUERY_INIT_REAP, QUERY_PROCESS,
+            QUIESCE, READ_VERIFIED, REGISTER_END_QUEUE, REGISTER_INIT_TEARDOWN, REGISTER_THREAD,
+            RELEASE_HOLD, RELEASE_TOKEN, START_PROCESS, TABLE,
+        };
+        let decide = |label: u64, kind: Kind, words: usize, caps: usize| {
+            let badge = Badge::new(kind, Rights::NONE, 0x50).unwrap().raw();
+            gate_with(&TABLE, &request(label, badge, words, caps), |_| {})
+                .map(|_| ())
+                .map_err(|refused| refused.refusal())
+        };
+        let serves = |kind: Kind, others: [Kind; 2], labels: &[(u64, usize, usize)]| {
+            for &(label, words, caps) in labels
+            {
+                assert_eq!(decide(label, kind, words, caps), Ok(()), "{label}");
+                for other in others
+                {
+                    assert_eq!(
+                        decide(label, other, words, caps),
+                        Err(Refusal::WrongKind),
+                        "{label}"
+                    );
+                }
+            }
+        };
+        serves(
+            PROCESS_HANDLE,
+            [Kind::CLIENT, RELEASE_TOKEN],
+            &[
+                (START_PROCESS, 0, 0),
+                (START_PROCESS, 2, 0),
+                (DESTROY_PROCESS, 0, 0),
+                (QUERY_PROCESS, 0, 0),
+                (CONFIGURE_PIPE, 2, 3),
+                (CONFIGURE_NAMESPACE, 0, 1),
+                (CONFIGURE_NAMESPACE, 0, 2),
+                (CONFIGURE_CREATOR, 1, 1),
+                (BIND_DEATH_OBSERVER, 1, 1),
+                (LIST_CHILDREN, 1, 0),
+                (DESTROY_CHILD, 1, 0),
+                (CHECKPOINT, 0, 1),
+            ],
+        );
+        serves(
+            RELEASE_TOKEN,
+            [Kind::CLIENT, PROCESS_HANDLE],
+            &[(RELEASE_HOLD, 0, 0)],
+        );
+        serves(
+            Kind::CLIENT,
+            [PROCESS_HANDLE, RELEASE_TOKEN],
+            &[
+                (QUIESCE, 0, 0),
+                (QUIESCE, 1, 1),
+                (REGISTER_END_QUEUE, 1, 1),
+                (REGISTER_THREAD, 0, 1),
+                (DECLARE_NO_DEBUG, 0, 0),
+                (DECLARE_NO_CORE, 0, 0),
+                (READ_VERIFIED, 4, 1),
+                (READ_VERIFIED, 35, 1),
+                (REGISTER_INIT_TEARDOWN, 1, 4),
+                (INIT_TEARDOWN_DONE, 0, 0),
+                (QUERY_INIT_REAP, 0, 0),
+            ],
+        );
+    }
+
+    // Defect caught: a label whose upper bits are set served as the label its
+    // low bits name, which a dispatcher that reads the low 16 bits alone
+    // does; or a create refused for the flags its label packs.
+    #[test]
+    fn only_a_create_packs_fields_into_its_label()
+    {
+        use crate::gate::{Refusal, gate_with};
+        use procmgr_labels::{CREATE_OPCODE_MASK, LABELS, TABLE};
+        let refusal = |label: u64| {
+            gate_with(&TABLE, &request(label, 0x50, 0, 0), |_| {})
+                .err()
+                .map(|refused| refused.refusal())
+        };
+        let mut packed = 0;
+        for label in LABELS
+        {
+            let flagged = refusal(label | (1 << 29));
+            if TABLE
+                .rows()
+                .iter()
+                .any(|row| row.opcode == label && row.mask == CREATE_OPCODE_MASK)
+            {
+                packed += 1;
+                assert_ne!(flagged, Some(Refusal::UnknownLabel), "{label}");
+            }
+            else
+            {
+                assert_eq!(flagged, Some(Refusal::UnknownLabel), "{label}");
+            }
+        }
+        assert_eq!(packed, 4);
+    }
+
+    // Defect caught: a fault on one of the badges procmgr binds refused, which
+    // would kill a process whose crash service is parked away; a fault of a
+    // badge it never binds admitted; or the handover refused, which would
+    // leave the decliner receiving beside a crash service.
+    #[test]
+    fn the_crash_table_admits_each_binding_and_the_handover()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::gate::{Refusal, gate_with};
+        use procmgr_labels::{
+            CRASH_PARK, CRASH_TABLE, CrashOp, DEBUGGER_BINDING, THREAD_CRASH_BINDING,
+        };
+        use syscall_abi::{FAULT_LABEL, FAULT_REPLY_KILL};
+        let badge = |kind: Kind| Badge::new(kind, Rights::NONE, 0x50).unwrap().raw();
+        let decide = |msg: &IpcMessage| {
+            gate_with(&CRASH_TABLE, msg, |_| {})
+                .map(|admitted| admitted.op())
+                .map_err(|refused| (refused.refusal(), refused.reply().label))
+        };
+        for kind in [Kind::CLIENT, THREAD_CRASH_BINDING]
+        {
+            for words in [4, 5]
+            {
+                assert_eq!(
+                    decide(&request(FAULT_LABEL, badge(kind), words, 0)),
+                    Ok(CrashOp::Fault)
+                );
+            }
+            assert_eq!(
+                decide(&request(FAULT_LABEL, badge(kind), 3, 0)),
+                Err((Refusal::WordCount, FAULT_REPLY_KILL))
+            );
+        }
+        assert_eq!(
+            decide(&request(FAULT_LABEL, badge(DEBUGGER_BINDING), 4, 0)),
+            Err((Refusal::WrongKind, FAULT_REPLY_KILL))
+        );
+        assert_eq!(decide(&request(CRASH_PARK, 0, 0, 0)), Ok(CrashOp::Park));
+        assert_eq!(
+            decide(&request(CRASH_PARK, 0, 1, 0)),
+            Err((Refusal::WordCount, crate::gate::REQUEST_REFUSED))
+        );
     }
 
     // Defect caught: a stop, continue or observe served on a job-control
     // handle without the right of its name, on a kind no row names, or with
     // counts other than the label's.
     #[test]
-    fn the_handle_table_serves_job_control_on_its_handles_with_their_rights()
+    fn the_gate_serves_job_control_on_its_handles_with_their_rights()
     {
         use crate::badge::{Badge, Kind, Rights};
         use crate::gate::{Refusal, gate_with};
         use procmgr_labels::{
-            CONTINUE, HANDLE_TABLE, HandleOp, JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS,
-            JOB_RIGHT_CONTINUE, JOB_RIGHT_OBSERVE, JOB_RIGHT_STOP, LAUNCHER_HANDLE,
-            LAUNCHER_RIGHT_CONTINUE, LAUNCHER_RIGHT_OBSERVE, LAUNCHER_RIGHT_STOP, LAUNCHER_RIGHTS,
-            OBSERVE, PROCESS_HANDLE, STOP,
+            CONTINUE, JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, JOB_RIGHT_CONTINUE,
+            JOB_RIGHT_OBSERVE, JOB_RIGHT_STOP, LAUNCHER_HANDLE, LAUNCHER_RIGHT_CONTINUE,
+            LAUNCHER_RIGHT_OBSERVE, LAUNCHER_RIGHT_STOP, LAUNCHER_RIGHTS, OBSERVE, PROCESS_HANDLE,
+            ProcmgrOp, STOP, TABLE,
         };
         let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
         let decide = |msg: &IpcMessage| {
-            gate_with(&HANDLE_TABLE, msg, |_| {})
+            gate_with(&TABLE, msg, |_| {})
                 .map(|admitted| admitted.op())
                 .map_err(|refused| refused.refusal())
         };
@@ -5714,7 +6262,7 @@ mod tests
         for (label, op, job, launcher, (words, most), caps) in [
             (
                 STOP,
-                HandleOp::Stop,
+                ProcmgrOp::Stop,
                 JOB_RIGHT_STOP,
                 LAUNCHER_RIGHT_STOP,
                 (0, 0),
@@ -5722,7 +6270,7 @@ mod tests
             ),
             (
                 CONTINUE,
-                HandleOp::Continue,
+                ProcmgrOp::Continue,
                 JOB_RIGHT_CONTINUE,
                 LAUNCHER_RIGHT_CONTINUE,
                 (0, 0),
@@ -5730,7 +6278,7 @@ mod tests
             ),
             (
                 OBSERVE,
-                HandleOp::Observe,
+                ProcmgrOp::Observe,
                 JOB_RIGHT_OBSERVE,
                 LAUNCHER_RIGHT_OBSERVE,
                 (1, 2),
@@ -5791,19 +6339,18 @@ mod tests
         use crate::badge::{Badge, Kind, Rights};
         use crate::gate::{Refusal, gate_with};
         use procmgr_labels::{
-            HANDLE_GATED_LABELS, HANDLE_LABELS, HANDLE_TABLE, HandleOp, JOB_CONTROL_HANDLE,
-            JOB_CONTROL_RIGHTS, LAUNCHER_HANDLE, LAUNCHER_RIGHTS, NARROW, PROCESS_HANDLE,
-            QUERY_PROCESS, START_PROCESS, STOP_SELF,
+            JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, LAUNCHER_HANDLE, LAUNCHER_RIGHTS, NARROW,
+            PROCESS_HANDLE, ProcmgrOp, QUERY_PROCESS, START_PROCESS, STOP_SELF, TABLE,
         };
         let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
         let decide = |msg: &IpcMessage| {
-            gate_with(&HANDLE_TABLE, msg, |_| {})
+            gate_with(&TABLE, msg, |_| {})
                 .map(|admitted| admitted.op())
                 .map_err(|refused| refused.refusal())
         };
         assert_eq!(
             decide(&request(STOP_SELF, 0x50, 0, 0)),
-            Ok(HandleOp::StopSelf)
+            Ok(ProcmgrOp::StopSelf)
         );
         for sender in [
             badge(JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS),
@@ -5828,11 +6375,6 @@ mod tests
                 Err(Refusal::WrongKind)
             );
         }
-        assert!(
-            HANDLE_GATED_LABELS
-                .iter()
-                .all(|label| HANDLE_LABELS.contains(label))
-        );
     }
 
     // Defect caught: a session creator served a label other than the creates,
@@ -5844,32 +6386,28 @@ mod tests
         use crate::badge::{Badge, Kind, Rights};
         use crate::gate::{Refusal, gate_with};
         use procmgr_labels::{
-            APP_TABLE, AppOp, CREATE_CREATOR_NAMED, CREATE_FROM_APP, CREATE_FROM_FILE,
-            CREATE_PROCESS, CREATE_SESSION_CREATOR, HANDLE_TABLE, HandleOp, LAUNCHER_HANDLE,
-            LAUNCHER_RIGHTS, NARROW, QUERY_PROCESS, SESSION_CREATOR, SESSION_CREATOR_RIGHTS,
-            START_PROCESS, STOP,
+            CREATE_CREATOR_NAMED, CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS,
+            CREATE_SESSION_CREATOR, LAUNCHER_HANDLE, LAUNCHER_RIGHTS, NARROW, ProcmgrOp,
+            QUERY_PROCESS, SESSION_CREATOR, SESSION_CREATOR_RIGHTS, START_PROCESS, STOP, TABLE,
         };
         let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
         let decide = |msg: &IpcMessage| {
-            gate_with(&HANDLE_TABLE, msg, |_| {})
+            gate_with(&TABLE, msg, |_| {})
                 .map(|admitted| admitted.op())
                 .map_err(|refused| refused.refusal())
         };
         for rights in [SESSION_CREATOR_RIGHTS, Rights::NONE]
         {
             let session = badge(SESSION_CREATOR, rights);
-            for label in [CREATE_PROCESS, CREATE_FROM_FILE]
+            for (label, op) in [
+                (CREATE_PROCESS, ProcmgrOp::CreateProcess),
+                (CREATE_FROM_FILE, ProcmgrOp::CreateFromFile),
+            ]
             {
                 // The flags are packed fields the row's mask leaves out.
                 let flagged = label | CREATE_SESSION_CREATOR | CREATE_CREATOR_NAMED | (1 << 29);
-                assert_eq!(
-                    decide(&request(flagged, session, 1, 1)),
-                    Ok(HandleOp::Create)
-                );
-                assert_eq!(
-                    decide(&request(label, session, 64, 4)),
-                    Ok(HandleOp::Create)
-                );
+                assert_eq!(decide(&request(flagged, session, 1, 1)), Ok(op));
+                assert_eq!(decide(&request(label, session, 64, 4)), Ok(op));
                 assert_eq!(
                     decide(&request(label, session, 0, 1)),
                     Err(Refusal::WordCount)
@@ -5889,10 +6427,10 @@ mod tests
             for label in [CREATE_FROM_APP, CREATE_FROM_APP | CREATE_CREATOR_NAMED]
             {
                 assert_eq!(
-                    gate_with(&APP_TABLE, &request(label, session, 2, 1), |_| {})
+                    gate_with(&TABLE, &request(label, session, 2, 1), |_| {})
                         .map(|admitted| admitted.op())
                         .map_err(|refused| refused.refusal()),
-                    Ok(AppOp::Create)
+                    Ok(ProcmgrOp::CreateFromApp)
                 );
             }
         }
@@ -5917,13 +6455,13 @@ mod tests
         use crate::badge::{Badge, Kind, Rights};
         use crate::gate::{Refusal, gate_with};
         use procmgr_labels::{
-            CLOSE_INDEX, HANDLE_TABLE, HandleOp, OPEN_INDEX, READ_INDEX, READ_MEMBER,
-            RELEASE_TREE_CREATOR, SESSION_CREATOR, SESSION_CREATOR_RIGHTS,
-            SESSION_RIGHT_TRUST_EXTEND, TRUST_EXTEND, VERIFIED_INDEX,
+            CLOSE_INDEX, OPEN_INDEX, ProcmgrOp, READ_INDEX, READ_MEMBER, RELEASE_TREE_CREATOR,
+            SESSION_CREATOR, SESSION_CREATOR_RIGHTS, SESSION_RIGHT_TRUST_EXTEND, TABLE,
+            TRUST_EXTEND, VERIFIED_INDEX,
         };
         let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
         let decide = |msg: &IpcMessage| {
-            gate_with(&HANDLE_TABLE, msg, |_| {})
+            gate_with(&TABLE, msg, |_| {})
                 .map(|admitted| admitted.op())
                 .map_err(|refused| refused.refusal())
         };
@@ -5936,7 +6474,7 @@ mod tests
         {
             assert_eq!(
                 decide(&request(OPEN_INDEX, client, 3 + 8 * pins, 1)),
-                Ok(HandleOp::OpenIndex)
+                Ok(ProcmgrOp::OpenIndex)
             );
         }
         assert_eq!(
@@ -5954,7 +6492,7 @@ mod tests
         // READ_MEMBER: a name block, the handle's copy.
         assert_eq!(
             decide(&request(READ_MEMBER, client, 2, 1)),
-            Ok(HandleOp::ReadMember)
+            Ok(ProcmgrOp::ReadMember)
         );
         assert_eq!(
             decide(&request(READ_MEMBER, client, 2, 2)),
@@ -5963,7 +6501,7 @@ mod tests
         // CLOSE_INDEX on the handle alone, nothing in it.
         assert_eq!(
             decide(&request(CLOSE_INDEX, index, 0, 0)),
-            Ok(HandleOp::CloseIndex)
+            Ok(ProcmgrOp::CloseIndex)
         );
         assert_eq!(
             decide(&request(CLOSE_INDEX, index, 1, 0)),
@@ -5973,7 +6511,7 @@ mod tests
         // the handle's copy and the charge-only node handle.
         assert_eq!(
             decide(&request(TRUST_EXTEND, session, 1, 2)),
-            Ok(HandleOp::TrustExtend)
+            Ok(ProcmgrOp::TrustExtend)
         );
         assert_eq!(
             decide(&request(
@@ -6018,17 +6556,17 @@ mod tests
     {
         use crate::badge::{Badge, Kind, Rights};
         use crate::gate::{Refusal, gate_with};
-        use procmgr_labels::{HANDLE_TABLE, HandleOp, READ_INDEX, VERIFIED_INDEX};
+        use procmgr_labels::{ProcmgrOp, READ_INDEX, TABLE, VERIFIED_INDEX};
         let badge = |kind: Kind| Badge::new(kind, Rights::NONE, 0x50).unwrap().raw();
         let decide = |msg: &IpcMessage| {
-            gate_with(&HANDLE_TABLE, msg, |_| {})
+            gate_with(&TABLE, msg, |_| {})
                 .map(|admitted| admitted.op())
                 .map_err(|refused| refused.refusal())
         };
         let client = badge(Kind::CLIENT);
         assert_eq!(
             decide(&request(READ_INDEX, client, 0, 1)),
-            Ok(HandleOp::ReadIndex)
+            Ok(ProcmgrOp::ReadIndex)
         );
         assert_eq!(
             decide(&request(READ_INDEX, client, 1, 1)),
@@ -6057,14 +6595,14 @@ mod tests
         use crate::badge::{Badge, Kind, Rights};
         use crate::gate::{Refusal, gate_with};
         use procmgr_labels::{
-            APP_TABLE, AppOp, CLOSE_INDEX, CONFIGURE_TREE, CREATE_FROM_APP, CREATE_FROM_FILE,
-            CREATE_PROCESS, HANDLE_TABLE, HandleOp, MINT_VIEW_INSTALLER, NARROW, QUERY_PROCESS,
-            RELEASE_TREE_CREATOR, SESSION_CREATOR_RIGHTS, SESSION_RIGHT_TRUST_EXTEND,
-            START_PROCESS, TREE_CREATOR, TREE_CREATOR_RIGHTS, TRUST_EXTEND,
+            CLOSE_INDEX, CONFIGURE_TREE, CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS,
+            MINT_VIEW_INSTALLER, NARROW, ProcmgrOp, QUERY_PROCESS, RELEASE_TREE_CREATOR,
+            SESSION_CREATOR_RIGHTS, SESSION_RIGHT_TRUST_EXTEND, START_PROCESS, TABLE, TREE_CREATOR,
+            TREE_CREATOR_RIGHTS, TRUST_EXTEND,
         };
         let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
         let decide = |msg: &IpcMessage| {
-            gate_with(&HANDLE_TABLE, msg, |_| {})
+            gate_with(&TABLE, msg, |_| {})
                 .map(|admitted| admitted.op())
                 .map_err(|refused| refused.refusal())
         };
@@ -6076,19 +6614,22 @@ mod tests
         for rights in [TREE_CREATOR_RIGHTS, SESSION_CREATOR_RIGHTS, Rights::NONE]
         {
             let held = badge(TREE_CREATOR, rights);
-            for label in [CREATE_PROCESS, CREATE_FROM_FILE]
+            for (label, op) in [
+                (CREATE_PROCESS, ProcmgrOp::CreateProcess),
+                (CREATE_FROM_FILE, ProcmgrOp::CreateFromFile),
+            ]
             {
-                assert_eq!(decide(&request(label, held, 1, 1)), Ok(HandleOp::Create));
+                assert_eq!(decide(&request(label, held, 1, 1)), Ok(op));
             }
             assert_eq!(
-                gate_with(&APP_TABLE, &request(CREATE_FROM_APP, held, 2, 1), |_| {})
+                gate_with(&TABLE, &request(CREATE_FROM_APP, held, 2, 1), |_| {})
                     .map(|admitted| admitted.op())
                     .map_err(|refused| refused.refusal()),
-                Ok(AppOp::Create)
+                Ok(ProcmgrOp::CreateFromApp)
             );
             assert_eq!(
                 decide(&request(RELEASE_TREE_CREATOR, held, 0, 0)),
-                Ok(HandleOp::ReleaseTreeCreator)
+                Ok(ProcmgrOp::ReleaseTreeCreator)
             );
             assert_eq!(
                 decide(&request(TRUST_EXTEND, held, 1, 2)),
@@ -6268,14 +6809,13 @@ mod tests
         use crate::badge::{Badge, Kind, Rights};
         use crate::gate::{Refusal, gate_with};
         use procmgr_labels::{
-            HANDLE_TABLE, HandleOp, INSTALL_VIEW, LAUNCHER_HANDLE, LAUNCHER_RIGHTS,
-            MINT_VIEW_INSTALLER, PROCESS_HANDLE, SESSION_CREATOR, SESSION_CREATOR_RIGHTS,
-            SESSION_RIGHT_HIDDEN_ENTRY, SESSION_RIGHT_VIEW_INSTALLER, START_PROCESS,
-            VIEW_INSTALLER,
+            INSTALL_VIEW, LAUNCHER_HANDLE, LAUNCHER_RIGHTS, MINT_VIEW_INSTALLER, PROCESS_HANDLE,
+            ProcmgrOp, SESSION_CREATOR, SESSION_CREATOR_RIGHTS, SESSION_RIGHT_HIDDEN_ENTRY,
+            SESSION_RIGHT_VIEW_INSTALLER, START_PROCESS, TABLE, VIEW_INSTALLER,
         };
         let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
         let decide = |label: u64, badge: u64, words: usize, caps: usize| {
-            gate_with(&HANDLE_TABLE, &request(label, badge, words, caps), |_| {})
+            gate_with(&TABLE, &request(label, badge, words, caps), |_| {})
                 .map(|admitted| admitted.op())
                 .map_err(|refused| refused.refusal())
         };
@@ -6284,7 +6824,7 @@ mod tests
             let session = badge(SESSION_CREATOR, rights);
             assert_eq!(
                 decide(MINT_VIEW_INSTALLER, session, 0, 1),
-                Ok(HandleOp::MintViewInstaller)
+                Ok(ProcmgrOp::MintViewInstaller)
             );
             assert_eq!(
                 decide(MINT_VIEW_INSTALLER, session, 1, 1),
@@ -6307,11 +6847,11 @@ mod tests
         let installer = badge(VIEW_INSTALLER, Rights::NONE);
         assert_eq!(
             decide(INSTALL_VIEW, installer, 1, 1),
-            Ok(HandleOp::InstallView)
+            Ok(ProcmgrOp::InstallView)
         );
         assert_eq!(
             decide(INSTALL_VIEW, installer, 26, 4),
-            Ok(HandleOp::InstallView)
+            Ok(ProcmgrOp::InstallView)
         );
         assert_eq!(
             decide(INSTALL_VIEW, installer, 27, 1),
@@ -6859,13 +7399,13 @@ mod tests
         use crate::badge::{Badge, Kind, Rights};
         use crate::gate::{Refusal, gate_with};
         use procmgr_labels::{
-            EXIT_AS, HANDLE_GATED_LABELS, HANDLE_TABLE, HandleOp, INTERRUPT, JOB_CONTROL_HANDLE,
-            JOB_CONTROL_RIGHTS, JOB_RIGHT_INTERRUPT, LAUNCHER_HANDLE, LAUNCHER_RIGHT_INTERRUPT,
-            LAUNCHER_RIGHTS, PROCESS_HANDLE, TAKE_EVENTS,
+            EXIT_AS, INTERRUPT, JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, JOB_RIGHT_INTERRUPT,
+            LAUNCHER_HANDLE, LAUNCHER_RIGHT_INTERRUPT, LAUNCHER_RIGHTS, PROCESS_HANDLE, ProcmgrOp,
+            TABLE, TAKE_EVENTS,
         };
         let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
         let decide = |msg: &IpcMessage| {
-            gate_with(&HANDLE_TABLE, msg, |_| {})
+            gate_with(&TABLE, msg, |_| {})
                 .map(|admitted| admitted.op())
                 .map_err(|refused| refused.refusal())
         };
@@ -6877,7 +7417,7 @@ mod tests
         {
             assert_eq!(
                 decide(&request(INTERRUPT, holder, 2, 0)),
-                Ok(HandleOp::Interrupt)
+                Ok(ProcmgrOp::Interrupt)
             );
             assert_eq!(
                 decide(&request(INTERRUPT, holder, 1, 0)),
@@ -6914,9 +7454,9 @@ mod tests
         );
         assert_eq!(
             decide(&request(TAKE_EVENTS, 0x50, 0, 0)),
-            Ok(HandleOp::TakeEvents)
+            Ok(ProcmgrOp::TakeEvents)
         );
-        assert_eq!(decide(&request(EXIT_AS, 0x50, 2, 0)), Ok(HandleOp::ExitAs));
+        assert_eq!(decide(&request(EXIT_AS, 0x50, 2, 0)), Ok(ProcmgrOp::ExitAs));
         assert_eq!(
             decide(&request(TAKE_EVENTS, 0x50, 1, 0)),
             Err(Refusal::WordCount)
@@ -6939,10 +7479,6 @@ mod tests
                 decide(&request(EXIT_AS, sender, 2, 0)),
                 Err(Refusal::WrongKind)
             );
-        }
-        for label in [INTERRUPT, TAKE_EVENTS, EXIT_AS]
-        {
-            assert!(HANDLE_GATED_LABELS.contains(&label));
         }
     }
 
@@ -7277,8 +7813,8 @@ mod tests
     {
         use crate::badge::{Badge, Kind, Rights};
         use crate::procmgr_labels::{
-            APP_TABLE, AppOp, DEATH_EQ_AUTHORITY, DEBUG_AUTHORITY, PROCESS_HANDLE,
-            QUERY_SENDER_IDENTITY, SenderIdentityRequest,
+            DEATH_EQ_AUTHORITY, DEBUG_AUTHORITY, PROCESS_HANDLE, ProcmgrOp, QUERY_SENDER_IDENTITY,
+            SenderIdentityRequest, TABLE,
         };
         let request = SenderIdentityRequest {
             badge: 0x0000_1234_5678_9abc,
@@ -7287,7 +7823,7 @@ mod tests
         let on = |badge: u64, words: &[u64], caps: &[u64]| {
             let mut msg = crate::property::message(QUERY_SENDER_IDENTITY, caps, words);
             msg.badge = badge;
-            crate::gate::gate_with(&APP_TABLE, &msg, |_| {}).map(|admitted| admitted.op())
+            crate::gate::gate_with(&TABLE, &msg, |_| {}).map(|admitted| admitted.op())
         };
         let authority = Badge::new(Kind::CLIENT, DEATH_EQ_AUTHORITY, 0)
             .unwrap()
@@ -7296,11 +7832,17 @@ mod tests
             .words(0, &request.words())
             .build();
         assert_eq!(SenderIdentityRequest::decode(&msg), Some(request));
-        assert_eq!(on(authority, &request.words(), &[]), Ok(AppOp::QuerySender));
+        assert_eq!(
+            on(authority, &request.words(), &[]),
+            Ok(ProcmgrOp::QuerySenderIdentity)
+        );
         let both = Badge::new(Kind::CLIENT, DEATH_EQ_AUTHORITY.union(DEBUG_AUTHORITY), 9)
             .unwrap()
             .raw();
-        assert_eq!(on(both, &request.words(), &[]), Ok(AppOp::QuerySender));
+        assert_eq!(
+            on(both, &request.words(), &[]),
+            Ok(ProcmgrOp::QuerySenderIdentity)
+        );
         for badge in [
             Badge::new(Kind::CLIENT, Rights::NONE, 0x20).unwrap().raw(),
             Badge::new(Kind::CLIENT, DEBUG_AUTHORITY, 0).unwrap().raw(),
@@ -7311,18 +7853,21 @@ mod tests
         {
             assert_ne!(
                 on(badge, &request.words(), &[]),
-                Ok(AppOp::QuerySender),
+                Ok(ProcmgrOp::QuerySenderIdentity),
                 "{badge:#x}"
             );
         }
-        assert_ne!(on(authority, &[request.badge], &[]), Ok(AppOp::QuerySender));
+        assert_ne!(
+            on(authority, &[request.badge], &[]),
+            Ok(ProcmgrOp::QuerySenderIdentity)
+        );
         assert_ne!(
             on(authority, &[request.badge, 1, 2], &[]),
-            Ok(AppOp::QuerySender)
+            Ok(ProcmgrOp::QuerySenderIdentity)
         );
         assert_ne!(
             on(authority, &request.words(), &[5]),
-            Ok(AppOp::QuerySender)
+            Ok(ProcmgrOp::QuerySenderIdentity)
         );
     }
 
@@ -7334,20 +7879,20 @@ mod tests
     {
         use crate::badge::{Badge, Kind, Rights};
         use crate::procmgr_labels::{
-            APP_TABLE, AppOp, CRASH_REPORTER, DEATH_EQ_AUTHORITY, DEBUG_AUTHORITY, PROCESS_HANDLE,
+            CRASH_REPORTER, DEATH_EQ_AUTHORITY, DEBUG_AUTHORITY, PROCESS_HANDLE, ProcmgrOp, TABLE,
         };
         let on = |badge: u64, words: &[u64], caps: &[u64]| {
             let mut msg = crate::property::message(CRASH_REPORTER, caps, words);
             msg.badge = badge;
-            crate::gate::gate_with(&APP_TABLE, &msg, |_| {}).map(|admitted| admitted.op())
+            crate::gate::gate_with(&TABLE, &msg, |_| {}).map(|admitted| admitted.op())
         };
         let target = 0x0000_1234_5678_9abc;
         let authority = Badge::new(Kind::CLIENT, DEBUG_AUTHORITY, 0).unwrap().raw();
-        assert_eq!(on(authority, &[target], &[]), Ok(AppOp::CrashReporter));
+        assert_eq!(on(authority, &[target], &[]), Ok(ProcmgrOp::CrashReporter));
         let both = Badge::new(Kind::CLIENT, DEATH_EQ_AUTHORITY.union(DEBUG_AUTHORITY), 9)
             .unwrap()
             .raw();
-        assert_eq!(on(both, &[target], &[]), Ok(AppOp::CrashReporter));
+        assert_eq!(on(both, &[target], &[]), Ok(ProcmgrOp::CrashReporter));
         for badge in [
             Badge::new(Kind::CLIENT, Rights::NONE, 0x20).unwrap().raw(),
             Badge::new(Kind::CLIENT, DEATH_EQ_AUTHORITY, 0)
@@ -7363,13 +7908,16 @@ mod tests
         {
             assert_ne!(
                 on(badge, &[target], &[]),
-                Ok(AppOp::CrashReporter),
+                Ok(ProcmgrOp::CrashReporter),
                 "{badge:#x}"
             );
         }
-        assert_ne!(on(authority, &[], &[]), Ok(AppOp::CrashReporter));
-        assert_ne!(on(authority, &[target, 1], &[]), Ok(AppOp::CrashReporter));
-        assert_ne!(on(authority, &[target], &[5]), Ok(AppOp::CrashReporter));
+        assert_ne!(on(authority, &[], &[]), Ok(ProcmgrOp::CrashReporter));
+        assert_ne!(
+            on(authority, &[target, 1], &[]),
+            Ok(ProcmgrOp::CrashReporter)
+        );
+        assert_ne!(on(authority, &[target], &[5]), Ok(ProcmgrOp::CrashReporter));
     }
 
     // Defect caught: a request of no bytes, or with no name, decoded as one

@@ -241,20 +241,30 @@ fn install_hint_for(name: &str) -> String
 {
     match name
     {
-        "qemu-system-x86_64" => "Install with:\n  \
+        "qemu-system-x86_64" => format!(
+            "QEMU {}.{} or newer is required. Install with:\n  \
             Fedora:           dnf install qemu-system-x86\n  \
-            Debian / Ubuntu:  apt install qemu-system-x86\n  \
+            Debian 13:        apt install -t trixie-backports qemu-system-x86\n  \
+            Ubuntu:           26.04's own QEMU is too old \
+            (docs/build-system.md § QEMU and Firmware)\n  \
             Arch:             pacman -S qemu-system-x86\n  \
             macOS (Homebrew): brew install qemu\n  \
-            FreeBSD:          pkg install qemu"
-            .into(),
-        "qemu-system-riscv64" => "Install with:\n  \
+            FreeBSD:          pkg install qemu",
+            crate::qemu::MIN_QEMU.0,
+            crate::qemu::MIN_QEMU.1
+        ),
+        "qemu-system-riscv64" => format!(
+            "QEMU {}.{} or newer is required. Install with:\n  \
             Fedora:           dnf install qemu-system-riscv\n  \
-            Debian / Ubuntu:  apt install qemu-system-riscv (older releases: qemu-system-misc)\n  \
+            Debian 13:        apt install -t trixie-backports qemu-system-riscv\n  \
+            Ubuntu:           26.04's own QEMU is too old \
+            (docs/build-system.md § QEMU and Firmware)\n  \
             Arch:             pacman -S qemu-system-riscv\n  \
             macOS (Homebrew): brew install qemu\n  \
-            FreeBSD:          pkg install qemu"
-            .into(),
+            FreeBSD:          pkg install qemu",
+            crate::qemu::MIN_QEMU.0,
+            crate::qemu::MIN_QEMU.1
+        ),
         "qemu-riscv64" | "riscv64-linux-gnu-gcc" => "`cargo xtask test` runs the riscv64 \
             host tests under QEMU user-mode emulation, linked by the riscv64 Linux cross \
             compiler against its C library. Install with:\n  \
@@ -365,6 +375,28 @@ pub fn debug_port_or_free(requested: Option<u16>) -> Result<u16>
 mod tests
 {
     use super::*;
+
+    // The defect caught: a hint that installs a QEMU the version check then
+    // refuses, as Ubuntu 26.04's own package is.
+    #[test]
+    fn the_qemu_hints_state_the_minimum_and_send_no_ubuntu_host_to_its_archive()
+    {
+        let (major, minor) = crate::qemu::MIN_QEMU;
+        for name in ["qemu-system-x86_64", "qemu-system-riscv64"]
+        {
+            let hint = install_hint_for(name);
+            assert!(
+                hint.contains(&format!("QEMU {major}.{minor} or newer")),
+                "{hint}"
+            );
+            assert!(
+                !hint
+                    .lines()
+                    .any(|l| l.contains("Ubuntu") && l.contains("apt install")),
+                "{hint}"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]

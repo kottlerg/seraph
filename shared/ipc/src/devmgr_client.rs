@@ -13,9 +13,7 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::{
-    DEVMGR_LABELS_VERSION, IpcMessage, devmgr_errors, devmgr_labels, ipc_call, ipc_call_timeout,
-};
+use crate::{IpcMessage, devmgr_errors, devmgr_labels, ipc_call, ipc_call_timeout};
 
 /// Why [`report_driver_ready`] failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,9 +22,7 @@ pub enum ReadyError
     /// The `ipc_call` itself failed, with this syscall error.
     Call(i64),
     /// devmgr replied this non-`SUCCESS` label
-    /// ([`devmgr_errors::INVALID_REQUEST`] for a refused report,
-    /// [`devmgr_errors::LABEL_VERSION_MISMATCH`] for another label-set
-    /// version).
+    /// ([`devmgr_errors::INVALID_REQUEST`] for a refused report).
     Refused(u64),
 }
 
@@ -57,16 +53,9 @@ impl core::fmt::Display for ReadyError
 /// [`ReadyError::Call`] when the call fails, and [`ReadyError::Refused`]
 /// with devmgr's reply label when devmgr does not accept the report. Either
 /// way devmgr serves no client the driver, which then exits.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the request and reply `IpcMessage`s (568 B each) and the builder's copy; on its \
-              caller's stack, 32 KiB at the smallest (a std driver's main thread)"
-)]
 pub unsafe fn report_driver_ready(devmgr_ep: u64, ipc_buf: *mut u64) -> Result<(), ReadyError>
 {
-    let request = IpcMessage::builder(devmgr_labels::DRIVER_READY)
-        .word(0, u64::from(DEVMGR_LABELS_VERSION))
-        .build();
+    let request = IpcMessage::new(devmgr_labels::DRIVER_READY);
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(devmgr_ep, &request, ipc_buf) }.map_err(ReadyError::Call)?;
     ready_reply(&reply)
@@ -141,8 +130,7 @@ pub unsafe fn query_device(
 ) -> Result<u64, ClassCallError>
 {
     let request = IpcMessage::builder(devmgr_labels::QUERY_DEVICE)
-        .word(0, u64::from(DEVMGR_LABELS_VERSION))
-        .word(1, ordinal)
+        .word(0, ordinal)
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(class_send, &request, ipc_buf) }.map_err(ClassCallError::Call)?;
@@ -171,17 +159,10 @@ pub struct ClassWatch
 /// [`ClassCallError`]: [`devmgr_errors::WATCHERS_FULL`] for a class that
 /// holds its most watches, and the other refusals
 /// [`devmgr_labels::WATCH_CLASS`] names.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the request and reply `IpcMessage`s (568 B each) and the builder's copy; on its \
-              caller's stack, 32 KiB at the smallest (a std process's main thread)"
-)]
 pub unsafe fn watch_class(class_send: u64, ipc_buf: *mut u64)
 -> Result<ClassWatch, ClassCallError>
 {
-    let request = IpcMessage::builder(devmgr_labels::WATCH_CLASS)
-        .word(0, u64::from(DEVMGR_LABELS_VERSION))
-        .build();
+    let request = IpcMessage::new(devmgr_labels::WATCH_CLASS);
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(class_send, &request, ipc_buf) }.map_err(ClassCallError::Call)?;
     watch_reply(&reply)
@@ -198,11 +179,6 @@ pub unsafe fn watch_class(class_send: u64, ipc_buf: *mut u64)
 /// # Errors
 /// As [`watch_class`], and [`ClassCallError::Call`] with `WouldBlock` when
 /// the bound passes with no answer or `timeout_ms` is 0.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the request and reply `IpcMessage`s (568 B each) and the builder's copy; on its \
-              caller's stack, 32 KiB at the smallest (a std process's main thread)"
-)]
 pub unsafe fn watch_class_timeout(
     class_send: u64,
     ipc_buf: *mut u64,
@@ -210,9 +186,7 @@ pub unsafe fn watch_class_timeout(
 ) -> Result<ClassWatch, ClassCallError>
 {
     let timeout_ms = call_bound(Some(timeout_ms))?;
-    let request = IpcMessage::builder(devmgr_labels::WATCH_CLASS)
-        .word(0, u64::from(DEVMGR_LABELS_VERSION))
-        .build();
+    let request = IpcMessage::new(devmgr_labels::WATCH_CLASS);
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call_timeout(class_send, &request, ipc_buf, timeout_ms) }
         .map_err(ClassCallError::Call)?;
@@ -254,8 +228,7 @@ pub unsafe fn decline_restart(
 ) -> Result<(), ClassCallError>
 {
     let request = IpcMessage::builder(devmgr_labels::DECLINE_RESTART)
-        .word(0, u64::from(DEVMGR_LABELS_VERSION))
-        .word(1, ordinal)
+        .word(0, ordinal)
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(class_send, &request, ipc_buf) }.map_err(ClassCallError::Call)?;
@@ -299,8 +272,7 @@ pub unsafe fn query_device_location(
 ) -> Result<devmgr_labels::PciLocation, ClassCallError>
 {
     let request = IpcMessage::builder(devmgr_labels::QUERY_DEVICE_LOCATION)
-        .word(0, u64::from(DEVMGR_LABELS_VERSION))
-        .word(1, ordinal)
+        .word(0, ordinal)
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(class_send, &request, ipc_buf) }.map_err(ClassCallError::Call)?;
@@ -332,8 +304,7 @@ pub unsafe fn query_device_timeout(
 {
     let timeout_ms = call_bound(Some(timeout_ms))?;
     let request = IpcMessage::builder(devmgr_labels::QUERY_DEVICE)
-        .word(0, u64::from(DEVMGR_LABELS_VERSION))
-        .word(1, ordinal)
+        .word(0, ordinal)
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call_timeout(class_send, &request, ipc_buf, timeout_ms) }
@@ -656,8 +627,8 @@ fn unwatched_outcome(
 ///
 /// # Errors
 /// [`ClassCallError`]; [`ClassCallError::Refused`] with
-/// [`devmgr_errors::INVALID_REQUEST`], unsent, for a name longer than
-/// [`devmgr_labels::MAX_CLASS_NAME_BYTES`].
+/// [`devmgr_errors::INVALID_REQUEST`], unsent, for an empty name or one longer
+/// than [`devmgr_labels::MAX_CLASS_NAME_BYTES`].
 #[expect(
     clippy::large_stack_frames,
     reason = "the request and reply `IpcMessage`s (568 B each) and the builder's copy; on its \
@@ -670,34 +641,11 @@ pub unsafe fn mint_class_send(
     ipc_buf: *mut u64,
 ) -> Result<u64, ClassCallError>
 {
-    if class.len() > devmgr_labels::MAX_CLASS_NAME_BYTES
-    {
-        return Err(ClassCallError::Refused(devmgr_errors::INVALID_REQUEST));
-    }
-    let request = IpcMessage::builder(devmgr_labels::MINT_CLASS_SEND)
-        .word(0, u64::from(DEVMGR_LABELS_VERSION))
-        .word(1, u64::from(rights.raw()))
-        .word(2, u64::try_from(class.len()).unwrap_or(u64::MAX))
-        .bytes(3, class)
-        .build();
+    let request = devmgr_labels::mint_message(class, rights)
+        .ok_or(ClassCallError::Refused(devmgr_errors::INVALID_REQUEST))?;
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(registry, &request, ipc_buf) }.map_err(ClassCallError::Call)?;
     class_call_cap(&reply)
-}
-
-/// The class name a [`devmgr_labels::MINT_CLASS_SEND`] request carries:
-/// `data[at]` its length, `data[at + 1..]` its bytes. `None` when the length is 0, past
-/// [`devmgr_labels::MAX_CLASS_NAME_BYTES`], or past the words sent.
-#[must_use]
-pub fn class_name_of(msg: &IpcMessage, at: usize) -> Option<&[u8]>
-{
-    let len = usize::try_from(*msg.words().get(at)?).ok()?;
-    if len == 0 || len > devmgr_labels::MAX_CLASS_NAME_BYTES
-    {
-        return None;
-    }
-    let start = at.checked_add(1)?.checked_mul(8)?;
-    msg.data_bytes().get(start..)?.get(..len)
 }
 
 /// The cap of a class call's `SUCCESS` reply: its first cap, which must not
@@ -735,25 +683,10 @@ pub(crate) fn class_call_location(
 #[cfg(kani)]
 mod proofs
 {
-    //! The contract of a `MINT_CLASS_SEND` request's class name
-    //! (`crate::property`) on every request of up to 6 data words and every
-    //! name position in them and one past, which covers a name of up to
-    //! `MAX_CLASS_NAME_BYTES` that fits the words, one cut by them, and one
-    //! past the limit.
+    //! The contract of the replies a driver and a class SEND's holder read
+    //! (`crate::property`).
 
     use crate::property;
-
-    /// Every class name of every request up to the bounds above is read
-    /// exactly. The longest loop is the builder's walk of the capabilities, so
-    /// an unwind bound of `MSG_CAP_SLOTS_MAX + 2` covers it.
-    #[kani::proof]
-    #[kani::unwind(7)]
-    fn every_class_name_is_read_exactly()
-    {
-        let at: usize = kani::any();
-        kani::assume(at <= 6);
-        property::devmgr::class_name_holds(&property::any_message::<6>(), at);
-    }
 
     /// Every reply of devmgr's driver-ready and class calls, of any label,
     /// up to 3 data words and up to `MSG_CAP_SLOTS_MAX` capabilities, is read
@@ -1021,29 +954,5 @@ mod tests
         assert_eq!(unwatched_outcome(Ok(9), Some(short)), Ok(9));
         let withdrawn = Err(ClassCallError::Refused(devmgr_errors::WITHDRAWN));
         assert_eq!(unwatched_outcome(withdrawn, Some(short)), withdrawn);
-    }
-
-    #[test]
-    fn a_class_name_reads_back_from_its_words()
-    {
-        let msg = IpcMessage::builder(devmgr_labels::MINT_CLASS_SEND)
-            .word(0, 17)
-            .word(1, 3)
-            .word(2, 11)
-            .bytes(3, b"debug-port!")
-            .build();
-        assert_eq!(class_name_of(&msg, 2), Some(&b"debug-port!"[..]));
-        let short = IpcMessage::builder(0).word(1, 4).bytes(2, b"rtc").build();
-        assert_eq!(class_name_of(&short, 1), Some(&b"rtc\0"[..]));
-        let long = IpcMessage::builder(0).word(1, 9).bytes(2, b"rtc").build();
-        assert_eq!(class_name_of(&long, 1), None);
-        let empty = IpcMessage::builder(0).word(1, 0).build();
-        assert_eq!(class_name_of(&empty, 1), None);
-        let over = IpcMessage::builder(0)
-            .word(1, devmgr_labels::MAX_CLASS_NAME_BYTES as u64 + 1)
-            .bytes(2, &[b'a'; 40])
-            .build();
-        assert_eq!(class_name_of(&over, 1), None);
-        assert_eq!(class_name_of(&empty, 5), None);
     }
 }

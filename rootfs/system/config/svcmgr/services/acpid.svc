@@ -6,9 +6,9 @@
 # client kind carrying POWER_AUTHORITY, for the sleep, reset and power-button
 # (WAIT_EVENT) requests; seed-only, and pwrmgr is the only recipe seeding it.
 # The svctest and test images stage tests/acpid.svc over this recipe, which
-# also publishes acpid.deny:client, a twin carrying no right that the
-# SLEEP/RESET/WAIT_EVENT gate rejects, for svctest to assert the deny path;
-# the default image publishes no such name.
+# also publishes acpid.deny:client, a twin carrying no right that acpid's
+# request gate refuses, and the seed-only acpid.power.test, for svctest to
+# drive the gate; the default image publishes neither.
 # `seed = devmgr.acpi` delivers cap[1], a SEND on devmgr's registry whose
 # client badge carries REGISTRY_QUERY_AUTHORITY and ACPI_AUTHORITY, through
 # which acpid acquires the

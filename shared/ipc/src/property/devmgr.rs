@@ -3,19 +3,26 @@
 
 // shared/ipc/src/property/devmgr.rs
 
-//! devmgr's protocols: its gate over its labels ([`devmgr_gate_holds`]), a PCI
-//! function word (`PciLocation::from_word`), a `MINT_CLASS_SEND` request's
-//! class name ([`class_name_of`]), and the replies a driver reads to its ready,
-//! class and DMA calls ([`devmgr_replies_hold`], [`dma_replies_hold`]).
+//! devmgr's protocols: the gate tables of its registry, private driver and
+//! DMA endpoints, a PCI function word (`PciLocation::from_word`), the registry
+//! requests of a variable length ([`registry_requests_hold_on`]) with the
+//! client's build of a `MINT_CLASS_SEND` ([`mint_round_trip_holds`]), and the
+//! replies a driver reads to its ready, class and DMA calls
+//! ([`devmgr_replies_hold`], [`dma_replies_hold`]).
 
-use super::{Input, block_at, client_gate_holds, wider_still_served, word_of};
-use crate::badge::{Badge, Rights};
+use super::{Input, block_at, word_of};
+use crate::badge::Rights;
 use crate::devmgr_client::{
-    ClassCallError, ClassWatch, ReadyError, class_call_cap, class_call_location, class_name_of,
-    decline_reply, ready_reply, watch_reply,
+    ClassCallError, ClassWatch, ReadyError, class_call_cap, class_call_location, decline_reply,
+    ready_reply, watch_reply,
 };
 use crate::devmgr_dma_client::{DmaError, DmaFaults, faults_reply, map_reply, unmap_reply};
-use crate::devmgr_labels::{MAX_CLASS_NAME_BYTES, PciLocation};
+use crate::devmgr_labels::{
+    CLASS_RIGHTS, CLIENT_RIGHTS, DRIVERS_DIR_PATH_MAX, DRIVERS_DIR_PATH_WORD, MAX_CLASS_NAME_BYTES,
+    MintRequest, PciLocation, REGISTRY_TABLE, RegistryOp, authority_badge, decode_dir_path,
+    decode_mint, mint_message,
+};
+use crate::gate::{BadgeLayout, Table, gate_with};
 use crate::{IpcMessage, devmgr_dma_labels, devmgr_errors, devmgr_labels};
 
 /// The checks of devmgr's protocols on `input`, its label and each data word
@@ -23,9 +30,11 @@ use crate::{IpcMessage, devmgr_dma_labels, devmgr_errors, devmgr_labels};
 pub(super) fn holds(input: &Input<'_>)
 {
     let msg = input.message();
-    devmgr_gate_holds(input.label(), input.badge(), input.more_rights(2));
-    class_name_holds(msg, 2);
-    class_name_holds(msg, usize::from(input.shape_byte(6)));
+    input.gate_holds(&REGISTRY_TABLE);
+    input.gate_holds(&devmgr_labels::DRIVER_TABLE);
+    input.gate_holds(&devmgr_dma_labels::TABLE);
+    registry_requests_hold_on(&REGISTRY_TABLE, msg);
+    mint_round_trip_holds(input.body(), input.datum(0));
     devmgr_replies_hold(msg);
     dma_replies_hold(msg);
     pci_location_holds(input.label());
@@ -35,93 +44,115 @@ pub(super) fn holds(input: &Input<'_>)
     }
 }
 
-/// [`class_name_of`] reads the class name at word `at` of `req` as a
-/// name block of at most [`MAX_CLASS_NAME_BYTES`] bytes ([`block_at`]):
-/// devmgr reads it at word 2 of every `MINT_CLASS_SEND` request.
-pub(crate) fn class_name_holds(req: &IpcMessage, at: usize)
+/// A `SET_DRIVERS_DIR`, `BIND_DRIVERS` or `MINT_CLASS_SEND` that `table`, the
+/// registry endpoint's or rows of it, admits of `req` on a client badge with
+/// every right is read as its layout says, by this property's own reading:
+/// the path or the name is the block at its word ([`block_at`]), which ends
+/// the words, every byte after it zero, and a mint's rights are the first
+/// word, within [`CLASS_RIGHTS`]; and the request is `INVALID_REQUEST` else.
+pub(crate) fn registry_requests_hold_on(table: &Table<RegistryOp, BadgeLayout>, req: &IpcMessage)
 {
-    let expected = block_at(req, at, MAX_CLASS_NAME_BYTES);
-    let got = class_name_of(req, at);
-    assert_eq!(
-        got.map(<[u8]>::len),
-        expected.map(<[u8]>::len),
-        "a class name's length was misread"
-    );
-    if let (Some(got), Some(expected)) = (got, expected)
+    let sent = IpcMessage {
+        badge: authority_badge(CLIENT_RIGHTS),
+        ..*req
+    };
+    let Ok(admitted) = gate_with(table, &sent, |_| {})
+    else
     {
-        assert!(
-            core::ptr::eq(got, expected),
-            "a class name's bytes were misplaced"
-        );
+        return;
+    };
+    match admitted.op()
+    {
+        RegistryOp::SetDriversDir | RegistryOp::BindDrivers =>
+        {
+            let expected = last_block_at(&sent, DRIVERS_DIR_PATH_WORD, DRIVERS_DIR_PATH_MAX);
+            same_block(decode_dir_path(&admitted), expected);
+        }
+        RegistryOp::MintClassSend =>
+        {
+            let word = word_of(&sent, 0);
+            let within = word & !u64::from(CLASS_RIGHTS.raw()) == 0;
+            let expected = last_block_at(&sent, 1, MAX_CLASS_NAME_BYTES).filter(|_| within);
+            let got = decode_mint(&admitted);
+            assert!(
+                got.is_ok_and(|mint| u64::from(mint.rights.raw()) == word) || expected.is_none(),
+                "a mint's rights were misread"
+            );
+            same_block(got.map(|mint| mint.name), expected);
+        }
+        RegistryOp::Device
+        | RegistryOp::WatchClass
+        | RegistryOp::DeclineRestart
+        | RegistryOp::DeviceLocation
+        | RegistryOp::AcpiTable
+        | RegistryOp::ShutdownDevice
+        | RegistryOp::AcpiResources
+        | RegistryOp::RegionGrant
+        | RegistryOp::PciConfig
+        | RegistryOp::OscResult
+        | RegistryOp::BridgeWindows
+        | RegistryOp::PrtTable
+        | RegistryOp::HostBridge
+        | RegistryOp::Hotplug =>
+        {}
     }
 }
 
-/// [`devmgr_labels::served_on`] serves each client label of the registry
-/// as [`client_gate_holds`] says, and each class label on a badge of the
-/// class kind whose rights are within [`devmgr_labels::CLASS_RIGHTS`] and whose identity is a slot below
-/// [`devmgr_labels::class_badge::MAX_SLOTS`], a class badge with more rights
-/// within those still served; no label on the device kind
-/// (`services/devmgr/docs/responsibilities.md`).
-pub(crate) fn devmgr_gate_holds(opcode: u64, raw: u64, more: u16)
+/// The block at word `at` of `req` ([`block_at`]) when its words are the
+/// message's last and every byte after it is zero.
+fn last_block_at(req: &IpcMessage, at: usize, max: usize) -> Option<&[u8]>
 {
-    use devmgr_labels as d;
-    let class_labels = [
-        d::QUERY_DEVICE,
-        d::WATCH_CLASS,
-        d::DECLINE_RESTART,
-        d::QUERY_DEVICE_LOCATION,
-    ];
-    if !class_labels.contains(&opcode)
+    let block = block_at(req, at, max)?;
+    let start = at.saturating_add(1);
+    let ends = req.words().len() == start.saturating_add(block.len().div_ceil(8));
+    let after = start.saturating_mul(8).saturating_add(block.len());
+    let clear = req.data_bytes().get(after..)?.iter().all(|&b| b == 0);
+    (ends && clear).then_some(block)
+}
+
+/// `got` is `expected`, in place, or `INVALID_REQUEST` when there is none.
+fn same_block(got: Result<&[u8], u64>, expected: Option<&[u8]>)
+{
+    let in_place = |got: &[u8], expected: &[u8]| {
+        got.len() == expected.len() && core::ptr::eq(got.as_ptr(), expected.as_ptr())
+    };
+    assert!(
+        match got
+        {
+            Ok(got) => expected.is_some_and(|expected| in_place(got, expected)),
+            Err(status) => expected.is_none() && status == devmgr_errors::INVALID_REQUEST,
+        },
+        "a registry request's block was misread"
+    );
+}
+
+/// The client builds a `MINT_CLASS_SEND` ([`mint_message`]) of every name of
+/// 1 to [`MAX_CLASS_NAME_BYTES`] bytes and of no other, and devmgr admits it
+/// and reads the same name and rights: `name`, cut to one byte past the bound,
+/// with the rights within [`CLASS_RIGHTS`] that `rights`'s low bits name.
+pub(crate) fn mint_round_trip_holds(name: &[u8], rights: u64)
+{
+    let name = name.get(..=MAX_CLASS_NAME_BYTES).unwrap_or(name);
+    let rights =
+        Rights::from_raw((rights & u64::from(CLASS_RIGHTS.raw())) as u16).unwrap_or(Rights::NONE);
+    let Some(msg) = mint_message(name, rights)
+    else
     {
-        client_gate_holds(
-            d::served_on,
-            &[
-                (
-                    &[d::QUERY_ACPI_TABLE, d::QUERY_HOST_BRIDGE],
-                    d::REGISTRY_QUERY_AUTHORITY,
-                ),
-                (&[d::SET_DRIVERS_DIR], d::DRIVERS_DIR_AUTHORITY),
-                (&[d::QUERY_SHUTDOWN_DEVICE], d::SHUTDOWN_DEVICE_AUTHORITY),
-                (&[d::BIND_DRIVERS], d::BIND_AUTHORITY),
-                (&[d::MINT_CLASS_SEND], d::CLASS_AUTHORITY),
-                (
-                    &[
-                        d::QUERY_ACPI_RESOURCES,
-                        d::ACPI_REGION_GRANT,
-                        d::ACPI_PCI_CONFIG,
-                        d::OSC_RESULT,
-                        d::BRIDGE_WINDOWS,
-                        d::PRT_TABLE,
-                        d::ACPI_HOTPLUG,
-                    ],
-                    d::ACPI_AUTHORITY,
-                ),
-            ],
-            opcode,
-            raw,
-            more,
+        assert!(
+            name.is_empty() || name.len() > MAX_CLASS_NAME_BYTES,
+            "a class name within the bound was not built"
         );
         return;
-    }
-    if !d::served_on(opcode, raw)
-    {
-        return;
-    }
-    let badge = Badge::from_raw(raw);
+    };
+    let sent = IpcMessage {
+        badge: authority_badge(devmgr_labels::CLASS_AUTHORITY),
+        ..msg
+    };
     assert!(
-        badge.kind() == d::CLASS,
-        "a class label was served on another kind"
+        gate_with(&REGISTRY_TABLE, &sent, |_| {})
+            .is_ok_and(|admitted| decode_mint(&admitted) == Ok(MintRequest { rights, name })),
+        "a mint does not read back as its client built it"
     );
-    assert!(
-        d::CLASS_RIGHTS.contains(badge.rights()),
-        "a class label was served on rights no class grants"
-    );
-    assert!(
-        usize::try_from(badge.identity()).is_ok_and(|slot| slot < d::class_badge::MAX_SLOTS),
-        "a class label was served on a slot past the table"
-    );
-    let more = Rights::from_raw(more & d::CLASS_RIGHTS.raw()).unwrap_or(Rights::NONE);
-    wider_still_served(d::served_on, opcode, badge, more.raw());
 }
 
 /// [`PciLocation::from_word`] refuses a word with a bit set past bit 31 and
@@ -257,27 +288,88 @@ pub(crate) fn dma_replies_hold(reply: &IpcMessage)
 #[cfg(test)]
 mod tests
 {
-    use super::super::seeds::seed_messages;
+    use super::super::seeds::{input_message, named_seeds, seed_messages};
+    use super::super::word_of;
     use crate::IpcMessage;
-    use crate::devmgr_client::{class_call_cap, class_call_location, class_name_of};
+    use crate::devmgr_client::{class_call_cap, class_call_location};
     use crate::devmgr_dma_client::faults_reply;
-    use crate::devmgr_labels::MINT_CLASS_SEND;
+    use crate::devmgr_labels::{
+        CLIENT_RIGHTS, REGISTRY_TABLE, RegistryOp, authority_badge, decode_dir_path, decode_mint,
+    };
+    use crate::gate::{Admitted, gate_with};
 
-    // Defect caught: seeds that no longer reach devmgr's class name decoder or
-    // the decoders of its class and DMA replies (a changed format leaves each
-    // refused at its first check), so the search starts from no input past
-    // that refusal.
+    // Defect caught: seeds that no longer reach the decoders of devmgr's class
+    // and DMA replies (a changed format leaves each refused at its first
+    // check), so the search starts from no input past that refusal.
     #[test]
     fn the_seeds_reach_the_class_and_dma_decoders()
     {
-        let messages = seed_messages();
-        let reaches =
-            |f: &dyn Fn(&IpcMessage, &[u64]) -> bool| messages.iter().any(|(m, d)| f(m, d));
-        assert!(reaches(
-            &|m, _| m.label == MINT_CLASS_SEND && class_name_of(m, 2).is_some()
+        assert!(
+            seed_messages()
+                .iter()
+                .any(|(m, _)| class_call_cap(m).is_ok()
+                    && class_call_location(m).is_ok()
+                    && faults_reply(m).is_ok_and(|f| f.confined))
+        );
+    }
+
+    // Defect caught: no seed that reaches a row of the registry's or the DMA
+    // endpoint's table, so the search starts from no input its gate admits. A
+    // row of the drivers' endpoint takes no word, so none carries its badge.
+    #[test]
+    fn a_seed_reaches_a_row_of_each_table()
+    {
+        let admitted = |decide: fn(&IpcMessage) -> bool| {
+            named_seeds().iter().any(|(_, bytes)| {
+                let msg = input_message(bytes);
+                // `ipc_holds` reads an absent `data[0]` as badge 0.
+                decide(&IpcMessage {
+                    badge: word_of(&msg, 0),
+                    ..msg
+                })
+            })
+        };
+        assert!(admitted(
+            |msg| gate_with(&REGISTRY_TABLE, msg, |_| {}).is_ok()
         ));
-        assert!(reaches(&|m, _| class_call_cap(m).is_ok()
-            && class_call_location(m).is_ok()
-            && faults_reply(m).is_ok_and(|f| f.confined)));
+        assert!(admitted(|msg| gate_with(
+            &crate::devmgr_dma_labels::TABLE,
+            msg,
+            |_| {}
+        )
+        .is_ok()));
+    }
+
+    // Defect caught: seeds that no longer reach a decoder of the registry's
+    // variable-length requests past its gate, so the search starts at the
+    // refusal.
+    #[test]
+    fn the_seeds_reach_the_registry_decoders()
+    {
+        let reaches = |reads: fn(&Admitted<'_, RegistryOp>) -> bool| {
+            named_seeds().iter().any(|(_, bytes)| {
+                let msg = IpcMessage {
+                    badge: authority_badge(CLIENT_RIGHTS),
+                    ..input_message(bytes)
+                };
+                gate_with(&REGISTRY_TABLE, &msg, |_| {}).is_ok_and(|a| reads(&a))
+            })
+        };
+        for (op, reads) in [
+            (
+                RegistryOp::SetDriversDir,
+                (|a| a.op() == RegistryOp::SetDriversDir && decode_dir_path(a).is_ok())
+                    as fn(&Admitted<'_, RegistryOp>) -> bool,
+            ),
+            (RegistryOp::BindDrivers, |a| {
+                a.op() == RegistryOp::BindDrivers && decode_dir_path(a).is_ok()
+            }),
+            (RegistryOp::MintClassSend, |a| {
+                a.op() == RegistryOp::MintClassSend && decode_mint(a).is_ok()
+            }),
+        ]
+        {
+            assert!(reaches(reads), "{op:?}");
+        }
     }
 }

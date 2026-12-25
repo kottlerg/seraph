@@ -311,12 +311,11 @@ pub fn platform_line(_irq_range: &IrqRangeAllocator, line: u32, mode: u64, _isa:
     (line, mode)
 }
 
-/// Reply to an authorised, version-checked `QUERY_SHUTDOWN_DEVICE` with
-/// pwrmgr's shutdown actuator cap: a Reset-only `SbiControl` derivation
-/// (`msg` is unused; the request carries no RISC-V parameter). Replies
-/// `NO_DEVICE` when devmgr holds no `SbiControl` cap and
-/// `INVALID_REQUEST` when the derivation fails.
-pub fn reply_shutdown_device(firmware: &Firmware, _msg: &IpcMessage, reply: &mut Reply)
+/// Reply to an admitted `QUERY_SHUTDOWN_DEVICE` with
+/// pwrmgr's shutdown actuator cap, a Reset-only `SbiControl` derivation;
+/// `NO_DEVICE` when devmgr holds no `SbiControl` cap, and `INVALID_REQUEST`
+/// when the derivation fails.
+pub fn reply_shutdown_device(firmware: &Firmware, reply: &mut Reply)
 {
     if firmware.arch.sbi_control_cap == 0
     {

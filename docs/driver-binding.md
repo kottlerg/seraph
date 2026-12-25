@@ -478,41 +478,40 @@ Every driver of a class is served under its class file's policy, so no declarati
 access to its class, and a deployment that installs no class file for a class serves it to no
 one.
 
-One registry label, `QUERY_DEVICE`, serves every class. It carries an instance ordinal in
-`data[1]` (absent is 0) and takes the class and its rights from the caller's class SEND,
-never from the message; a registry SEND not of the class kind gets `UNAUTHORIZED`. devmgr answers
-with the SEND on the served driver at that ordinal, a client badge carrying the badge's rights,
-`WITHDRAWN` at a withdrawn driver's ordinal, and `NO_DEVICE` past the last served driver of the
-class, which a class whose drivers the drivers-directory pass binds is at every ordinal before
-`SET_DRIVERS_DIR` arrives. A query received while that pass or its settle runs, whose answer would
-name no driver, waits until both are done and is answered from the settled drivers. A class's
-ordinals are assigned in the order its drivers are first served: within one pass in record order,
-and a later pass appends after every ordinal an earlier pass assigned. An ordinal never moves once
-its pass settles, and a withdrawn driver's ordinal stays as a tombstone. A class configured with no
-served driver, and a served class no class file configured, are logged after the drivers-directory
-settle. devmgr's class table holds at most 64 classes.
+One registry label, `QUERY_DEVICE`, serves every class. It carries an instance ordinal in `data[0]`
+(0 is the first) and takes the class and its rights from the caller's class SEND, never from the
+message; the request gate refuses a registry SEND not of the class kind
+([ipc-design.md](ipc-design.md) § Request Contract). devmgr answers with the SEND on the served
+driver at that ordinal, a client badge carrying the badge's rights, `WITHDRAWN` at a withdrawn
+driver's ordinal, and `NO_DEVICE` past the last served driver of the class, which a class whose
+drivers the drivers-directory pass binds is at every ordinal before `SET_DRIVERS_DIR` arrives. A
+query received while that pass or its settle runs, whose answer would name no driver, waits until
+both are done and is answered from the settled drivers. A class's ordinals are assigned in the order
+its drivers are first served: within one pass in record order, and a later pass appends after every
+ordinal an earlier pass assigned. An ordinal never moves once its pass settles, and a withdrawn
+driver's ordinal stays as a tombstone. A class configured with no served driver, and a served class
+no class file configured, are logged after the drivers-directory settle. devmgr's class table holds
+at most 64 classes.
 
-A consumer learns that a class changed through a second label on its class SEND,
-`WATCH_CLASS`, refused `UNAUTHORIZED` like `QUERY_DEVICE` to a SEND without a class slot.
-A class SEND carries no grant right, so devmgr creates the watch's Notification itself and
-replies with a copy that carries the wait right only, with the ordinals the class has served
-so far, withdrawn ones included. devmgr signals the Notification, without blocking, in the
-hold of its registry lock that serves a new driver of the class and in each that withdraws
-one, so a consumer that registers and then probes `QUERY_DEVICE` from its last known ordinal
-misses no change. A consumer that cannot run without a class's driver waits on the watch
-while the class serves none, and never polls `QUERY_DEVICE`. A class holds at most
-`MAX_CLASS_WATCHERS` = 8 watches, and a registration past it is refused `WATCHERS_FULL`. A
-watch lasts while its consumer holds a copy of the Notification: devmgr drops it, the next
-time it signals the class or finds the class full, once its own copy is the only reference
-left, as it is after the consumer deletes its copy or exits.
+A consumer learns that a class changed through a second label on its class SEND, `WATCH_CLASS`,
+which the request gate refuses like `QUERY_DEVICE` on a SEND not of the class kind. A class SEND
+carries no grant right, so devmgr creates the watch's Notification itself and replies with a copy
+that carries the wait right only, with the ordinals the class has served so far, withdrawn ones
+included. devmgr signals the Notification, without blocking, in the hold of its registry lock that
+serves a new driver of the class and in each that withdraws one, so a consumer that registers and
+then probes `QUERY_DEVICE` from its last known ordinal misses no change. A consumer that cannot run
+without a class's driver waits on the watch while the class serves none, and never polls
+`QUERY_DEVICE`. A class holds at most `MAX_CLASS_WATCHERS` = 8 watches, and a registration past it
+is refused `WATCHERS_FULL`. A watch lasts while its consumer holds a copy of the Notification:
+devmgr drops it, the next time it signals the class or finds the class full, once its own copy is
+the only reference left, as it is after the consumer deletes its copy or exits.
 
-A consumer asks where a served driver's device sits with `QUERY_DEVICE_LOCATION` on its class
-SEND, refused `UNAUTHORIZED` like `QUERY_DEVICE` to a SEND without a class slot. devmgr answers
-with the PCI segment, bus, device, and function of the function it bound the driver at that
-ordinal to, `NO_LOCATION` for a driver of a platform device, and `WITHDRAWN` and `NO_DEVICE`
-at the ordinals `QUERY_DEVICE` answers them at. An ordinal is not stable across boots; the
-location names the device. vfsd keeps each disk's location
-([services/vfsd/README.md](../services/vfsd/README.md)).
+A consumer asks where a served driver's device sits with `QUERY_DEVICE_LOCATION` on its class SEND,
+which the request gate refuses like `QUERY_DEVICE` on a SEND not of the class kind. devmgr answers
+with the PCI segment, bus, device, and function of the function it bound the driver at that ordinal
+to, `NO_LOCATION` for a driver of a platform device, and `WITHDRAWN` and `NO_DEVICE` at the ordinals
+`QUERY_DEVICE` answers them at. An ordinal is not stable across boots; the location names the
+device. vfsd keeps each disk's location ([services/vfsd/README.md](../services/vfsd/README.md)).
 
 The class's protocol (its labels, message layouts, and right positions) is the contract
 between its drivers and its consumers, and is the one artefact both compile against. It is

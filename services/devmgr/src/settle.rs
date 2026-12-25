@@ -35,10 +35,10 @@
 
 use core::time::Duration;
 
-use firmware::roster::{
-    self, DeathPost, DriverLabels, DriverReply, Roster, SettleEnd, SettleEvents, SettleWake,
-};
+use firmware::roster::{self, DeathPost, DriverReply, Roster, SettleEnd, SettleEvents, SettleWake};
 use ipc::IpcMessage;
+use ipc::devmgr_labels::DRIVER_TABLE;
+use ipc::gate::gate;
 use ipc::recv_guard::RecvGuard;
 use ipc::serve::Reply;
 
@@ -488,8 +488,8 @@ impl<T> SettleEvents<T> for BatchEvents<'_>
     }
 }
 
-/// Serve one driver call on the private endpoint: `QUERY_DEVICE_INFO` from
-/// the catalog, `DRIVER_READY` against `roster`, as the host-tested
+/// Serve one driver call on the private endpoint, once the request gate
+/// admits it ([`DRIVER_TABLE`]): `QUERY_DEVICE_INFO` from the catalog, `DRIVER_READY` against `roster`, as the host-tested
 /// [`roster::answer_driver_call`] decides, its answer set in `reply`.
 fn serve_driver<T>(
     msg: &IpcMessage,
@@ -498,22 +498,24 @@ fn serve_driver<T>(
     reply: &mut Reply,
 )
 {
-    let labels = DriverLabels {
-        device_info: ipc::devmgr_labels::QUERY_DEVICE_INFO,
-        ready: ipc::devmgr_labels::DRIVER_READY,
-        version: u64::from(ipc::DEVMGR_LABELS_VERSION),
+    let req = match gate(&DRIVER_TABLE, msg)
+    {
+        Ok(req) => req,
+        Err(refused) =>
+        {
+            reply.set(refused.reply());
+            return;
+        }
     };
-    let code = match roster::answer_driver_call(roster, labels, msg.label, msg.word(0), msg.badge)
+    let code = match roster::answer_driver_call(roster, req.op(), crate::badge_of(&req))
     {
         DriverReply::DeviceInfo =>
         {
-            crate::reply_device_info(catalog, msg, reply);
+            crate::reply_device_info(catalog, &req, reply);
             return;
         }
-        DriverReply::VersionMismatch => ipc::devmgr_errors::LABEL_VERSION_MISMATCH,
         DriverReply::ReadyAccepted => ipc::devmgr_errors::SUCCESS,
         DriverReply::ReadyRefused => ipc::devmgr_errors::INVALID_REQUEST,
-        DriverReply::UnknownLabel => ipc::devmgr_errors::UNKNOWN_OPCODE,
     };
     reply.set_status(code);
 }

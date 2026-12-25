@@ -217,7 +217,7 @@ fn serve(service_ep: u64, ipc_buf: *mut u64) -> !
             test_fault_labels::FAULT_PING
             | test_fault_labels::FAULT_EXIT
             | test_fault_labels::FAULT_WORKER => IpcMessage::new(ipc::devmgr_errors::SUCCESS),
-            _ => IpcMessage::new(ipc::devmgr_errors::UNKNOWN_OPCODE),
+            _ => IpcMessage::new(ipc::devmgr_errors::INVALID_REQUEST),
         };
         // SAFETY: ipc_buf is the registered IPC buffer page.
         let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };

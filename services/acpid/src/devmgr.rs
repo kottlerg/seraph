@@ -6,7 +6,7 @@
 //! acpid's calls to devmgr over the `devmgr.acpi` SEND: the tables, the
 //! fixed register blocks, the region grants and configuration-space
 //! accesses the evaluator asks for, and the pushes of each host bridge's
-//! results. Every call carries the compiled `DEVMGR_LABELS_VERSION`.
+//! results.
 
 use ipc::{IpcMessage, devmgr_errors, devmgr_labels};
 
@@ -53,14 +53,11 @@ impl Devmgr
         Self { registry }
     }
 
-    /// Call `label` with the version word, then `words`, from the calling
-    /// thread's IPC buffer; the reply when devmgr answers `SUCCESS`.
+    /// Call `label` with `words` from the calling thread's IPC buffer; the
+    /// reply when devmgr answers `SUCCESS`.
     pub fn call(&self, label: u64, words: &[u64]) -> Result<IpcMessage, CallError>
     {
-        let msg = IpcMessage::builder(label)
-            .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
-            .words(1, words)
-            .build();
+        let msg = IpcMessage::builder(label).words(0, words).build();
         let ipc_buf = std::os::seraph::current_ipc_buf();
         // SAFETY: `current_ipc_buf` is the calling thread's registered IPC
         // buffer.

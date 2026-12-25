@@ -20,19 +20,30 @@
 //! at least one boot function.
 //!
 //! The deny phase sends each label gated by `ACPI_AUTHORITY` on
-//! `devmgr.registry`, whose badge lacks it, and asserts `UNAUTHORIZED`: no
+//! `devmgr.registry`, whose badge lacks it, and asserts the refusal: no
 //! holder of the registry cap can take an operation region, reach a PCI
 //! function's configuration space, or replace what acpid pushed.
 //!
-//! The power deny phase resolves the public `acpid.deny`, a SEND on acpid's
-//! endpoint without `POWER_AUTHORITY`, and asserts that `SLEEP(5)`, `RESET`
-//! and `WAIT_EVENT` reply `UNAUTHORIZED`: no process but the holder of the
-//! seed-only `acpid.power` (pwrmgr) can power the platform off, reset it,
-//! or take its power-button events.
+//! The acpid gate phase sends acpid the requests its table
+//! (`ipc::acpid_labels::TABLE`) refuses. Through the public `acpid.deny`, a
+//! SEND without `POWER_AUTHORITY`, every label is refused for the missing
+//! right: no process but the holder of the seed-only `acpid.power` (pwrmgr)
+//! can power the platform off, reset it, or take its power-button events.
+//! Through `acpid.power.test`, a SEND with the right and `GRANT` that only an
+//! image staging acpid's test recipe publishes, an unknown label, a label with
+//! a word too few or too many, and one with a cap too many are refused, each
+//! cap deleted. The one refusal no cap can drive is the wrong kind's, since
+//! every SEND on the endpoint is of the client kind; the table's host tests
+//! check it.
 
 use std::time::{Duration, Instant};
 
+use ipc::acpid_labels;
+use ipc::gate::BadgeLayout;
+
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
+use crate::phases::devmgr::registry_check;
 use crate::runner::Phase;
 
 /// How long the host-bridge phase waits for devmgr to hold acpid's pushes:
@@ -60,8 +71,8 @@ pub fn phases() -> &'static [Phase]
             run: authority_deny_phase,
         },
         Phase {
-            name: "acpid_power_deny",
-            run: power_deny_phase,
+            name: "acpid_gate",
+            run: acpid_gate_phase,
         },
     ]
 }
@@ -95,8 +106,7 @@ impl Bridge
 fn query_bridge(devmgr: u64, ordinal: u64) -> Result<Bridge, u64>
 {
     let req = ipc::IpcMessage::builder(ipc::devmgr_labels::QUERY_HOST_BRIDGE)
-        .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
-        .word(1, ordinal)
+        .word(0, ordinal)
         .build();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
@@ -185,82 +195,77 @@ fn host_bridges_phase(caps: &Caps)
     std::os::seraph::log!("acpi_host_bridges: found={found:?}");
 }
 
+/// Each label gated by `ACPI_AUTHORITY` is refused on `devmgr.registry` for
+/// that right.
 fn authority_deny_phase(caps: &Caps)
 {
-    let devmgr = caps.devmgr_registry;
-    assert!(devmgr != 0, "acpi deny: no devmgr.registry cap seeded");
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    for (label, name) in [
-        (
-            ipc::devmgr_labels::QUERY_ACPI_RESOURCES,
-            "QUERY_ACPI_RESOURCES",
-        ),
-        (ipc::devmgr_labels::ACPI_REGION_GRANT, "ACPI_REGION_GRANT"),
-        (ipc::devmgr_labels::ACPI_PCI_CONFIG, "ACPI_PCI_CONFIG"),
-        (ipc::devmgr_labels::OSC_RESULT, "OSC_RESULT"),
-        (ipc::devmgr_labels::BRIDGE_WINDOWS, "BRIDGE_WINDOWS"),
-        (ipc::devmgr_labels::PRT_TABLE, "PRT_TABLE"),
-        (ipc::devmgr_labels::ACPI_HOTPLUG, "ACPI_HOTPLUG"),
+    let check = registry_check(
+        caps.devmgr_registry,
+        "devmgr.registry",
+        "acpi_authority_deny",
+    );
+    for label in [
+        ipc::devmgr_labels::QUERY_ACPI_RESOURCES,
+        ipc::devmgr_labels::ACPI_REGION_GRANT,
+        ipc::devmgr_labels::ACPI_PCI_CONFIG,
+        ipc::devmgr_labels::OSC_RESULT,
+        ipc::devmgr_labels::BRIDGE_WINDOWS,
+        ipc::devmgr_labels::PRT_TABLE,
+        ipc::devmgr_labels::ACPI_HOTPLUG,
     ]
     {
-        let req = ipc::IpcMessage::builder(label)
-            .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
-            .build();
-        // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-        let reply = unsafe { ipc::ipc_call(devmgr, &req, ipc_buf) }
-            .unwrap_or_else(|_| panic!("{name} ipc_call failed"));
-        assert_eq!(
-            reply.label,
-            ipc::devmgr_errors::UNAUTHORIZED,
-            "{name} without ACPI_AUTHORITY must reply UNAUTHORIZED"
-        );
-        assert!(reply.caps().is_empty(), "{name} deny must carry no cap");
+        check.refuses_missing_right(label);
     }
 }
 
-/// `SLEEP(5)`, `QUERY_SLEEP(5)`, `RESET` and `WAIT_EVENT` through the public
-/// `acpid.deny` reply `UNAUTHORIZED`, with no cap: `QUERY_SLEEP`'s answer
-/// carries a port block of the sleep register. acpid serves its endpoint once its start-up is
-/// done, which the host-bridge phase before this one waits for; on x86-64
-/// pwrmgr's `WAIT_EVENT` holds one of acpid's two receivers meanwhile, so
-/// these replies come from the other.
-fn power_deny_phase(_caps: &Caps)
+/// acpid's service endpoint's gate, as `send`'s badge meets it.
+fn acpid_check(send: u64) -> GateCheck<'static, acpid_labels::Op, BadgeLayout>
+{
+    GateCheck {
+        table: &acpid_labels::TABLE,
+        send,
+        server: "acpid",
+        phase: "acpid_gate",
+    }
+}
+
+/// Every label through the public `acpid.deny` is refused for its missing
+/// right, `QUERY_SLEEP` among them, whose answer carries a port block of the
+/// sleep register; and through `acpid.power.test` acpid refuses an unknown
+/// label, each label with a word or a cap too many, and each label that takes
+/// words with one too few. No request here is one acpid acts on. acpid serves
+/// its endpoint once its start-up is done, which the host-bridge phase before
+/// this one waits for; on x86-64 pwrmgr's `WAIT_EVENT` holds one of acpid's
+/// two receivers meanwhile, so these replies come from the other.
+fn acpid_gate_phase(caps: &Caps)
 {
     let deny = std::os::seraph::registry::lookup(ipc::published_names::ACPID_DENY)
-        .expect("acpid power deny: acpid.deny must resolve");
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    for (label, arg, name) in [
-        (
-            ipc::acpid_labels::SLEEP,
-            ipc::acpid_labels::STATE_S5,
-            "SLEEP(5)",
-        ),
-        (
-            ipc::acpid_labels::QUERY_SLEEP,
-            ipc::acpid_labels::STATE_S5,
-            "QUERY_SLEEP(5)",
-        ),
-        (ipc::acpid_labels::RESET, 0, "RESET"),
-        (ipc::acpid_labels::WAIT_EVENT, 0, "WAIT_EVENT"),
-    ]
+        .expect("acpid_gate: acpid.deny must resolve");
+    let denied = acpid_check(deny);
+    denied.refuses_unknown_label();
+    for label in acpid_labels::LABELS
     {
-        let req = ipc::IpcMessage::builder(label)
-            .word(0, u64::from(ipc::ACPID_LABELS_VERSION))
-            .word(1, arg)
-            .build();
-        // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-        let reply = unsafe { ipc::ipc_call(deny, &req, ipc_buf) }
-            .unwrap_or_else(|_| panic!("acpid {name} ipc_call failed"));
-        assert_eq!(
-            reply.label,
-            ipc::acpid_errors::UNAUTHORIZED,
-            "acpid {name} through acpid.deny must reply UNAUTHORIZED (got {:#x})",
-            reply.label
-        );
-        assert!(
-            reply.caps().is_empty(),
-            "acpid {name} through acpid.deny must carry no cap"
-        );
+        denied.refuses_missing_right(label);
     }
     let _ = syscall::cap_delete(deny);
+
+    assert_ne!(
+        caps.acpid_power_test, 0,
+        "acpid_gate: no acpid.power.test seed in slot 28"
+    );
+    let power = acpid_check(caps.acpid_power_test);
+    power.refuses_unknown_label();
+    for label in acpid_labels::LABELS
+    {
+        power.refuses_extra_words(label);
+        power.refuses_extra_caps(label);
+    }
+    for label in [
+        acpid_labels::SLEEP,
+        acpid_labels::RESET,
+        acpid_labels::QUERY_SLEEP,
+    ]
+    {
+        power.refuses_too_few_words(label);
+    }
 }

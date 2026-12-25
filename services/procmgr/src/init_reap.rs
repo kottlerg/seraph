@@ -45,6 +45,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::request::Request;
 use death_set::DeathSet;
 use ipc::serve::Reply;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
@@ -159,11 +160,9 @@ fn release_page(memmgr_ep: u64, page: u64, region_id: u64, ipc_buf: *mut u64)
 }
 
 /// Handle `QUERY_INIT_REAP`: reply with whether the reap has run and the
-/// release probe's outcome. The message names no caps, so procmgr deletes
-/// any it moved.
-pub fn handle_query(req: &IpcMessage, reply: &mut Reply)
+/// release probe's outcome.
+pub fn handle_query(reply: &mut Reply)
 {
-    crate::release_caps(req.caps());
     let msg = IpcMessage::builder(procmgr_errors::SUCCESS)
         .word(0, u64::from(REAPED.load(Ordering::Relaxed)))
         .word(1, PROBE_OUTCOME.load(Ordering::Relaxed))
@@ -207,7 +206,9 @@ static STATE: Mutex<InitReap<InitReapState>> = Mutex::new(InitReap::Empty);
 ///
 /// A badged sender is not init: its caps are deleted and it gets
 /// `UNAUTHORIZED`. An un-badged sender gets `INVALID_ARGUMENT`, and its caps
-/// stay in procmgr's `CSpace` while they may still be init's live ones:
+/// stay in procmgr's `CSpace` while they may still be init's live ones
+/// (a request the gate refused, whose counts no round of init's has, never
+/// reaches here, and the gate deleted its caps):
 ///   * an `AddressSpace` cap would trip `dealloc_object`'s
 ///     `inactive_everywhere()` assert — init's threads still run on it while
 ///     this IPC is in flight;
@@ -242,7 +243,7 @@ fn refuse(refusal: Refusal, caps: &[u64], reply: &mut Reply)
 ///
 /// `data[0] != 0` marks the first round (carrying the 4 kernel-object
 /// caps); subsequent rounds carry only reclaimable Memory caps. Only an
-/// un-badged cap (`req.badge == 0`: init's, or svcmgr's mint source) is
+/// un-badged cap (`req.badge() == 0`: init's, or svcmgr's mint source) is
 /// accepted, and only before the reap.
 /// On the first round, binds death-EQ observers on both init threads (main +
 /// init-logd) with `INIT_REAP_CORRELATOR`, taking the death-set lock inside
@@ -250,7 +251,7 @@ fn refuse(refusal: Refusal, caps: &[u64], reply: &mut Reply)
 /// handles the init deaths it drained ([`run_reap`]) after it releases the
 /// death-set lock.
 pub fn handle_register(
-    req: &IpcMessage,
+    req: &Request<'_>,
     ipc_buf: *mut u64,
     service_ep: u64,
     deaths: &Mutex<DeathSet>,
@@ -263,7 +264,7 @@ pub fn handle_register(
 
     if !is_first
     {
-        match guard.donation(req.badge)
+        match guard.donation(req.badge())
         {
             Ok(state) =>
             {
@@ -275,7 +276,7 @@ pub fn handle_register(
         return;
     }
 
-    if let Err(refusal) = guard.check_first_round(req.badge, caps.len())
+    if let Err(refusal) = guard.check_first_round(req.badge(), caps.len())
     {
         refuse(refusal, caps, reply);
         return;
@@ -326,18 +327,13 @@ pub fn handle_register(
 
 /// Handle `INIT_TEARDOWN_DONE`: mark the handoff armed. Only an un-badged
 /// cap (init's, or svcmgr's mint source) is accepted, once, while the
-/// handoff is open. The message names no caps, so procmgr deletes any it
-/// moved, accepted or refused.
-pub fn handle_done(req: &IpcMessage, reply: &mut Reply)
+/// handoff is open. The request gate admitted it with no cap.
+pub fn handle_done(req: &Request<'_>, reply: &mut Reply)
 {
     let mut guard = STATE.lock().expect("init-reap state poisoned");
-    match guard.done(req.badge)
+    match guard.done(req.badge())
     {
-        Ok(()) =>
-        {
-            crate::release_caps(req.caps());
-            reply.set_status(procmgr_errors::SUCCESS);
-        }
+        Ok(()) => reply.set_status(procmgr_errors::SUCCESS),
         Err(refusal) => refuse(refusal, req.caps(), reply),
     }
 }

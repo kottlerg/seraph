@@ -12,12 +12,13 @@
 //! acts on each of its members through the verb on one process.
 
 use crate::process::{CapGuard, Tables};
+use crate::request::Request;
+use ipc::procmgr_errors;
 use ipc::procmgr_labels::{
     ExitAsRequest, INTERRUPT_DEFAULT_APPLIED, INTERRUPT_POSTED, InterruptDefault, InterruptRequest,
     OBSERVE_CAUSE_JOB_ENDED, OBSERVE_CAUSE_REQUESTED, OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END,
     OBSERVE_EVENT_STOP, ObserveRequest, ObserverEvent, TakenEvents,
 };
-use ipc::{IpcMessage, procmgr_errors};
 use process_table::ProcessEntry;
 use process_table::ends::End;
 use process_table::holds::{HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted, StopCause};
@@ -316,7 +317,7 @@ pub fn start_in_job(
 
 /// Handle `STOP`, `CONTINUE` or `STOP_SELF` (`event`) on the process
 /// `badge` names: the request gate admitted it with no word and no cap
-/// (`procmgr_labels::HANDLE_TABLE`). Returns the reply code
+/// (`procmgr_labels::TABLE`). Returns the reply code
 /// (`services/procmgr/docs/ipc-interface.md` § Label 41: `STOP`, § Label 42:
 /// `CONTINUE`, § Label 46: `STOP_SELF`).
 pub fn handle_stop_or_continue(tables: &Tables, badge: u64, event: HoldEvent) -> u64
@@ -374,14 +375,14 @@ impl Interrupted
 /// one, is then the answer, and `INVALID_BADGE` when no member was left to
 /// interrupt ([`MemberAnswers::interrupt`]).
 pub fn handle_interrupt(
-    req: &IpcMessage,
+    req: &Request<'_>,
     job: Option<u64>,
     tables: &Tables,
     memmgr_ep: u64,
     ipc_buf: *mut u64,
 ) -> Interrupted
 {
-    let Some(request) = InterruptRequest::decode(req)
+    let Some(request) = InterruptRequest::decode(req.message())
     else
     {
         return Interrupted::refused(procmgr_errors::INVALID_ARGUMENT);
@@ -389,7 +390,7 @@ pub fn handle_interrupt(
     let Some(job) = job
     else
     {
-        return interrupt_one(req.badge, request, tables, memmgr_ep, ipc_buf);
+        return interrupt_one(req.badge(), request, tables, memmgr_ep, ipc_buf);
     };
     let members = tables.lock().table.job_members(job);
     let members = match members
@@ -515,9 +516,10 @@ pub fn handle_take_events(badge: u64, tables: &Tables) -> Result<TakenEvents, u6
 /// and code it states (`process::exit_as`;
 /// `services/procmgr/docs/ipc-interface.md` § Label 48: `EXIT_AS`). Returns
 /// the reply code, which reaches no caller once the sender ended.
-pub fn handle_exit_as(req: &IpcMessage, tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64) -> u64
+pub fn handle_exit_as(req: &Request<'_>, tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64)
+-> u64
 {
-    let Some(request) = ExitAsRequest::decode(req)
+    let Some(request) = ExitAsRequest::decode(req.message())
     else
     {
         return procmgr_errors::INVALID_ARGUMENT;
@@ -526,7 +528,7 @@ pub fn handle_exit_as(req: &IpcMessage, tables: &Tables, memmgr_ep: u64, ipc_buf
         reason: request.exit_reason(),
         observed: request.observed(),
     };
-    if crate::process::exit_as(req.badge, end, memmgr_ep, ipc_buf, tables)
+    if crate::process::exit_as(req.badge(), end, memmgr_ep, ipc_buf, tables)
     {
         procmgr_errors::SUCCESS
     }
@@ -545,10 +547,10 @@ pub fn handle_exit_as(req: &IpcMessage, tables: &Tables, memmgr_ep: u64, ipc_buf
 /// request gate admitted it with one or two words and one cap. Returns the
 /// reply code: `INVALID_ARGUMENT` for a cap that is no queue POST or a flag
 /// procmgr does not define. The queue of a refused request is deleted.
-pub fn handle_observe(req: &IpcMessage, job: Option<u64>, tables: &Tables) -> u64
+pub fn handle_observe(req: &Request<'_>, job: Option<u64>, tables: &Tables) -> u64
 {
-    let queue = CapGuard::new(req.caps().first().copied().unwrap_or(0));
-    let Some(request) = ObserveRequest::decode(req)
+    let queue = CapGuard::new(req.cap(0));
+    let Some(request) = ObserveRequest::decode(req.message())
     else
     {
         return procmgr_errors::INVALID_ARGUMENT;
@@ -566,11 +568,11 @@ pub fn handle_observe(req: &IpcMessage, job: Option<u64>, tables: &Tables) -> u6
         let mut state = tables.lock();
         if job.is_some()
         {
-            state.table.observe_job(req.badge, observer)
+            state.table.observe_job(req.badge(), observer)
         }
         else
         {
-            state.table.observe(req.badge, observer)
+            state.table.observe(req.badge(), observer)
         }
     };
     match bound

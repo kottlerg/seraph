@@ -16,9 +16,6 @@ pub const SUCCESS: u64 = 0;
 /// request the remapping's state or bounds refuse (`REMAP_SETUP`,
 /// `REMAP_SET`).
 pub const INVALID_REQUEST: u64 = 1;
-/// Caller's compiled `IOMMU_LABELS_VERSION`, carried in `data[0]`,
-/// does not match the driver's.
-pub const LABEL_VERSION_MISMATCH: u64 = 2;
 /// The range overlaps one already installed in the domain.
 pub const ADDRESS_IN_USE: u64 = 3;
 /// `UNMAP` names no installed range of the domain.
@@ -28,5 +25,3 @@ pub const OUT_OF_RESOURCES: u64 = 5;
 /// The unit did not complete an invalidation within the driver's bound;
 /// the unit is treated as failed and the request is refused.
 pub const HARDWARE_TIMEOUT: u64 = 6;
-/// Unknown opcode on the IOMMU endpoint.
-pub const UNKNOWN_OPCODE: u64 = 0xFF;

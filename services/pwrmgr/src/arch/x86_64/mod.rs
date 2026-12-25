@@ -86,8 +86,7 @@ pub fn shutdown(act: &Actuator, flush: Flush, ipc_buf: *mut u64)
     call(
         act,
         acpid_labels::SLEEP,
-        acpid_labels::STATE_S5,
-        flush,
+        &[acpid_labels::STATE_S5, end_of(flush)],
         "shutdown",
         ipc_buf,
     );
@@ -98,7 +97,13 @@ pub fn shutdown(act: &Actuator, flush: Flush, ipc_buf: *mut u64)
 /// resets; logs and returns otherwise.
 pub fn reboot(act: &Actuator, flush: Flush, ipc_buf: *mut u64)
 {
-    call(act, acpid_labels::RESET, 0, flush, "reboot", ipc_buf);
+    call(
+        act,
+        acpid_labels::RESET,
+        &[end_of(flush)],
+        "reboot",
+        ipc_buf,
+    );
 }
 
 /// The core-death power-off: the register acpid's
@@ -137,8 +142,7 @@ pub fn resolve_power_off(actuator: Option<&Actuator>, ipc_buf: *mut u64) -> Opti
 {
     let act = actuator?;
     let msg = IpcMessage::builder(acpid_labels::QUERY_SLEEP)
-        .word(0, u64::from(ipc::ACPID_LABELS_VERSION))
-        .word(1, acpid_labels::STATE_S5)
+        .word(0, acpid_labels::STATE_S5)
         .build();
     // SAFETY: `ipc_buf` is the kernel-registered per-thread IPC buffer.
     let reply =
@@ -374,9 +378,7 @@ fn events(act: &Actuator)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     std::os::seraph::log!("watching the power button");
-    let msg = IpcMessage::builder(acpid_labels::WAIT_EVENT)
-        .word(0, u64::from(ipc::ACPID_LABELS_VERSION))
-        .build();
+    let msg = IpcMessage::builder(acpid_labels::WAIT_EVENT).build();
     loop
     {
         // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
@@ -410,26 +412,26 @@ fn events(act: &Actuator)
     }
 }
 
-/// Call acpid's `label` with `arg` in `data[1]` and `flush`'s end
-/// (`acpid_labels::END_ORDERLY` or `END_ABRUPT`) in `data[2]`, bounded by
-/// [`ACPID_CALL_TIMEOUT_MS`]. A `SUCCESS` reply means acpid wrote the
-/// register and the platform still runs, so pwrmgr waits out
-/// [`crate::await_reset`]'s grace; any other reply, a failed call, or no
-/// answer within the bound is logged.
-fn call(act: &Actuator, label: u64, arg: u64, flush: Flush, op: &str, ipc_buf: *mut u64)
+/// The end word `flush` marks a `SLEEP` or `RESET` with: `END_ORDERLY` or
+/// `END_ABRUPT`.
+fn end_of(flush: Flush) -> u64
 {
-    let end = match flush
+    match flush
     {
         Flush::OrderlyEnd => acpid_labels::END_ORDERLY,
         // A resume follows an end and asks for none; any end it would name
         // is not orderly.
         Flush::Barrier | Flush::Resume => acpid_labels::END_ABRUPT,
-    };
-    let msg = IpcMessage::builder(label)
-        .word(0, u64::from(ipc::ACPID_LABELS_VERSION))
-        .word(1, arg)
-        .word(2, end)
-        .build();
+    }
+}
+
+/// Call acpid's `label` with `words`, bounded by [`ACPID_CALL_TIMEOUT_MS`].
+/// A `SUCCESS` reply means acpid wrote the register and the platform still
+/// runs, so pwrmgr waits out [`crate::await_reset`]'s grace; any other reply,
+/// a failed call, or no answer within the bound is logged.
+fn call(act: &Actuator, label: u64, words: &[u64], op: &str, ipc_buf: *mut u64)
+{
+    let msg = IpcMessage::builder(label).words(0, words).build();
     // SAFETY: `ipc_buf` is the kernel-registered per-thread IPC buffer.
     match unsafe { ipc::ipc_call_timeout(act.acpid, &msg, ipc_buf, ACPID_CALL_TIMEOUT_MS) }
     {

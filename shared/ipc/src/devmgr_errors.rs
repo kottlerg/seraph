@@ -10,20 +10,14 @@ pub const SUCCESS: u64 = 0;
 /// The request cannot be served: a reply-cap derivation failed, the
 /// badge indexes no catalog entry with startup info
 /// (`QUERY_DEVICE_INFO`), a `DRIVER_READY` badge names no live driver of
-/// the batch, `SET_DRIVERS_DIR` carried no cap, or a label-specific
-/// argument was rejected (see `MINT_CLASS_SEND`, `QUERY_ACPI_TABLE`, and
+/// the batch, or a label-specific argument was rejected (see
+/// `SET_DRIVERS_DIR`, `MINT_CLASS_SEND`, `QUERY_ACPI_TABLE`, and
 /// `QUERY_SHUTDOWN_DEVICE`).
 pub const INVALID_REQUEST: u64 = 1;
-/// Caller's badge lacks what the handler requires (`devmgr_labels::served_on`):
-/// a client badge's right (e.g. `CLASS_AUTHORITY` for `MINT_CLASS_SEND`), or,
-/// for `QUERY_DEVICE`, `WATCH_CLASS`, `DECLINE_RESTART` and
-/// `QUERY_DEVICE_LOCATION`, a class badge naming an interned class
+/// The class badge of a `QUERY_DEVICE`, `WATCH_CLASS`, `DECLINE_RESTART` or
+/// `QUERY_DEVICE_LOCATION` names no interned class
 /// (`devmgr_labels::class_badge`).
 pub const UNAUTHORIZED: u64 = 2;
-/// Caller's compiled `DEVMGR_LABELS_VERSION`, carried in `data[0]` of
-/// every devmgr request, does not match the receiver's: the caller was
-/// built against a different revision of `shared/ipc`.
-pub const LABEL_VERSION_MISMATCH: u64 = 3;
 /// Requested device or table is unavailable. Returned by `QUERY_DEVICE`
 /// when the requested instance ordinal is past the last served driver
 /// of the class, which it is for every ordinal while devmgr either (a)
@@ -76,5 +70,3 @@ pub const OUT_OF_RESOURCES: u64 = 8;
 /// one the firmware tables describe, which is no PCI function and so has no
 /// PCI location.
 pub const NO_LOCATION: u64 = 9;
-/// Unknown opcode on devmgr endpoint.
-pub const UNKNOWN_OPCODE: u64 = 0xFF;

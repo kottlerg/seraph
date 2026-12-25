@@ -271,8 +271,8 @@ fn call_code(va: u64) -> u32
     f()
 }
 
-/// procmgr's refusals of `MAKE_PRIVATE`: `UNAUTHORIZED` over svctest's
-/// procmgr cap, which carries no debug authority, and `NOT_ATTACHABLE` for
+/// The refusals of `MAKE_PRIVATE`: procmgr's request gate's over svctest's
+/// procmgr cap, which carries no debug authority, and procmgr's `NOT_ATTACHABLE` for
 /// svctest, which declared itself undebuggable. svctest finds its badge as
 /// the one process whose name ends in `svctest` that procmgr refuses so: a
 /// re-entry child of an earlier phase still listed would accept the request,
@@ -294,7 +294,7 @@ fn make_private_refusals(authority: u64, va: u64)
     let got = request(startup_info().procmgr_endpoint, 0);
     assert_eq!(
         got,
-        procmgr_errors::UNAUTHORIZED,
+        ipc::gate::REQUEST_REFUSED,
         "memory_object_text: MAKE_PRIVATE without the debug authority replied {got:#x}"
     );
     let named = core::cell::RefCell::new(Vec::new());

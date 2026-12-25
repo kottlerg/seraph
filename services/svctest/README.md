@@ -132,6 +132,8 @@ services/svctest/
         │                      #   concurrent logging through logd
         ├── no_receiver.rs     # A call queued on an endpoint whose last Receive right dies,
         │                      #   and the call after it, fail with `NoReceiver`
+        ├── bootstrap_rounds.rs # The bootstrap rounds' request gate, svctest the creator:
+        │                      #   refusals, each ending its round, then the round served
         ├── devmgr.rs          # Block, shutdown, bind, class-kind deny; the registry's gate;
         │                      #   input ordinal; on-demand driver bind; DMA confinement and
         │                      #   the DMA endpoint's gate; MSI delivery, forge, churn, and
@@ -916,6 +918,12 @@ The `stopsrc_gate` phase skips when the staged fixture set does not declare `sto
 requires the fixture's request gate to refuse, through `caps[32]`, an unknown label, each of the
 fixture's own labels with a word or a cap too many, those that carry a word without it, and
 `STOP_CANDIDATE` and `LIST_CANDIDATES` for the badge's kind.
+
+The `bootstrap_gate` phase uses no seed: it creates an endpoint, serves a child's bootstrap rounds
+on it from a thread of its own (`ipc::bootstrap::serve_round_watched`), and sends as the child. It
+requires the rounds' request gate to refuse an unknown label, `REQUEST` with a word or a cap too
+many, and `REQUEST` on a badge of the stop kind, each refusal to end the round it reached, and the
+child's well-formed `REQUEST` after them to be served its round.
 
 The `svcmgr_worker_fault_restart` phase skips when the staged fixture set does not declare
 `crasher-worker`; declared, it fails if `crasher.worker` is not published within 10 s. It reads the

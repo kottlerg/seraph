@@ -286,8 +286,10 @@ Attribute snapshot for the node addressed by the caller's badge.
 
 **Reply (error)** — label is the matching `NsError` code.
 
-The server MUST reject with `PermissionDenied` if the caller's badge
-lacks the `STAT` rights bit.
+The server MUST refuse the request if the caller's badge lacks the `STAT`
+rights bit: the request gate does, with its own refusal;
+`dispatch_request` rejects with `PermissionDenied` a request a table
+admitted without that check.
 
 ---
 
@@ -322,8 +324,10 @@ two protocols.
 
 **Reply (error)** — label is the matching `NsError` code.
 
-The server MUST reject with `PermissionDenied` if the caller's badge
-lacks the `READDIR` rights bit.
+The server MUST refuse the request if the caller's badge lacks the `READDIR`
+rights bit: the request gate does, with its own refusal;
+`dispatch_request` rejects with `PermissionDenied` a request a table
+admitted without that check.
 
 `NS_READDIR` returns names only; clients follow up with `NS_LOOKUP`
 to obtain a node cap for an entry of interest.

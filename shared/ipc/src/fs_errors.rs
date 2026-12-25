@@ -40,8 +40,11 @@ pub const RELEASE_TIMEOUT: u64 = 5;
 /// `FS_WRITE_MEMORY` byte range does not fit its source page (zero
 /// count, or offset plus count past the page).
 pub const BAD_MEMORY_OFFSET: u64 = 6;
-/// Caller's node-cap badge lacks a rights bit required by the
-/// requested operation (see `namespace-protocol::rights`).
+/// The handler refuses the operation for its rights: the new node's cap
+/// would carry none, say, or an `FS_CREATE` that may open an existing file
+/// found one and the badge lacks `LOOKUP`. A badge that lacks the right its
+/// label requires never reaches a handler: the request gate refuses the
+/// request with `gate::REQUEST_REFUSED`.
 pub const PERMISSION_DENIED: u64 = 7;
 /// Mutation refused: the target name already exists in the parent
 /// directory (`FS_CREATE`, `FS_MKDIR`, `FS_RENAME` destination). Code 8 is

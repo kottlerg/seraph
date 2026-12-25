@@ -46,11 +46,13 @@ have. A request that no row admits is answered
 caps deleted; so is a label no row names, a label on the wrong kind of
 cap (an open's own label on a node cap, `FS_OPEN` or a directory label
 on an open cap, any label on a session cap), a badge that lacks the
-label's right or carries no rights, and a request with a word or a
-capability more or less than its section below lists. A request the
-table admits is answered as its section says, and no section below
-repeats the gate's refusals among its errors. The kinds of cap, by the
-badge's shape:
+label's right or carries no rights, a request with a word more or less
+than its section below lists, and one with a capability more. A request
+with fewer capabilities than its section lists is admitted, since a
+request whose transfer failed arrives with none, and its handler refuses
+it as the section says. A request the table admits is answered as its
+section says, and no section below repeats the gate's refusals among its
+errors. The kinds of cap, by the badge's shape:
 
 - `badge == 0` — service-level request from vfsd (`FS_MOUNT`,
   `FS_UNMOUNT`, `FS_ADD_SESSION_ENDPOINT` and
@@ -464,9 +466,8 @@ and the session's **liveness cap**.
 | body | empty |
 | `caps[0]` | Node handle to the client's node, charge-only (`NODE_CHARGE_HANDLE`), which the driver keeps for the session's life |
 
-The badge is any node cap of the driver with a non-empty rights mask; the
-session is not tied to that node. The driver deletes every cap beyond
-`caps[0]`.
+The badge is any node cap of the driver with a non-empty rights mask;
+the session is not tied to that node.
 
 **Reply (success)**
 
@@ -664,16 +665,16 @@ sentinel).
 | `data[0]` | Byte offset (any) |
 | `data[1]` | Release cookie (non-zero, client-chosen) |
 
-The request carries no caps; the driver deletes any it carries. The
-returned page is an outstanding page of the open the badge names, and of
-no other: the open's own [`FS_RELEASE_MEMORY`](#client-to-driver-release)
-or [`FS_CLOSE`](#label-3-fs_close) releases it, and eviction sends its
+The request carries no caps. The returned page is an outstanding page of
+the open the badge names, and of no other: the open's own
+[`FS_RELEASE_MEMORY`](#client-to-driver-release) or
+[`FS_CLOSE`](#label-3-fs_close) releases it, and eviction sends its
 cooperative release to that open's release endpoint. One open holds at
 most as many outstanding pages as the cache has slots. A success reply
 whose memory cap the client's `CSpace` cannot take arrives as
-`IPC_REPLY_TRANSFER_FAILED` with no cap, and the driver then releases the
-page as `FS_RELEASE_MEMORY` would, so the open holds no page the client
-never received.
+`IPC_REPLY_TRANSFER_FAILED` with no cap, and the driver then releases
+the page as `FS_RELEASE_MEMORY` would, so the open holds no page the
+client never received.
 
 **Reply (success)**
 

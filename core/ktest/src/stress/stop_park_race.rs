@@ -35,6 +35,11 @@
 //! - IPC call: `Ok` with the server's reply label, or `Interrupted`;
 //! - sleep: `Ok` or `Interrupted`.
 //!
+//! A stop also ends a park whose wake the kernel lost, and the restarted thread
+//! then returns the genuine result. So every [`UNSTOPPED_EVERY`]th fixed round
+//! has no stop: only the genuine waker can end its park, and the result must be
+//! the genuine one.
+//!
 //! A stop lands on a committed park only when the peer's CPU runs from its
 //! announcement into its park within the controller's varying spin, and, for
 //! the IPC call, before the server's CPU answers the call, which a host that
@@ -97,8 +102,11 @@ use super::cpu_watch::CpuWatch;
 use super::elapsed_us;
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
-/// Fixed stop/start races per wait kind.
+/// Fixed rounds per wait kind.
 const CYCLES: u32 = 150;
+
+/// Every this many of the fixed rounds, one is not stopped ([`Timing::Never`]).
+const UNSTOPPED_EVERY: u32 = 10;
 
 /// The peer's CPU.
 const PEER_CPU: u32 = 1;
@@ -299,6 +307,8 @@ enum Timing
     /// announcement, or, for the IPC call, once the server has received the
     /// call and holds its reply.
     Held,
+    /// Not at all: the park is left to its genuine waker.
+    Never,
 }
 
 /// The peer's source and, for the IPC kind, the server answering it.
@@ -308,9 +318,9 @@ struct PhaseObjects
     server: Option<spawn::SpawnedChild>,
 }
 
-/// Run [`CYCLES`] stop/start races against one peer of `kind`, then held
-/// rounds ([`rounds`]), log what they saw, and fail when no stop cancelled a
-/// park in any. Everything the phase created is deleted on every path, the
+/// Run [`CYCLES`] fixed rounds against one peer of `kind`, then held rounds
+/// ([`rounds`]), log what they saw, and fail when no stop cancelled a park in
+/// any. Everything the phase created is deleted on every path, the
 /// race's own error taking precedence and logged about ([`report`]) while the
 /// peer still stands.
 fn phase(ctx: &TestContext, kind: Kind, server_cpu: u32, watch: &CpuWatch) -> TestResult
@@ -376,6 +386,10 @@ fn rounds(kind: Kind, peer: u64, source: Option<u64>, waits: &Waits) -> Result<S
         {
             seen.extra_rounds = seen.extra_rounds.saturating_add(1);
             Timing::Held
+        }
+        else if cycle.is_multiple_of(UNSTOPPED_EVERY)
+        {
+            Timing::Never
         }
         else
         {
@@ -487,10 +501,10 @@ fn teardown(peer: Option<&mut spawn::SpawnedChild>, objects: &mut PhaseObjects) 
     }
 }
 
-/// One race: wait for the peer to approach its park, stop and restart it
-/// (`timing` says when), release it if the stop missed, and check its
-/// result. Returns whether the park ended `Interrupted`; the caller consumes
-/// the result ([`ACKED`]).
+/// One round: wait for the peer to approach its park, stop and restart it
+/// (`timing` says when, or that it is left alone), release it if no stop ended
+/// the park, and check its result. Returns whether the park ended
+/// `Interrupted`; the caller consumes the result ([`ACKED`]).
 fn race_once(
     kind: Kind,
     peer: u64,
@@ -513,9 +527,14 @@ fn race_once(
             }
         }
         Timing::Held => hold(kind, cycle, waits)?,
+        Timing::Never =>
+        {}
     }
-    thread_stop(peer).map_err(|_| "stress::stop_park_race: thread_stop failed")?;
-    thread_start(peer).map_err(|_| "stress::stop_park_race: thread_start failed")?;
+    if timing != Timing::Never
+    {
+        thread_stop(peer).map_err(|_| "stress::stop_park_race: thread_stop failed")?;
+        thread_start(peer).map_err(|_| "stress::stop_park_race: thread_start failed")?;
+    }
     // A held call's server replies only now, to a caller the stop cancelled.
     REPLY_GATE.store(cycle, Ordering::Release);
     await_result(kind, source, cycle, waits)?;
@@ -523,6 +542,10 @@ fn race_once(
     match result
     {
         RESULT_GENUINE => Ok(false),
+        RESULT_INTERRUPTED if timing == Timing::Never =>
+        {
+            Err("stress::stop_park_race: a park that no stop touched returned Interrupted")
+        }
         RESULT_INTERRUPTED => Ok(true),
         _ => Err(
             "stress::stop_park_race: a stopped park returned neither its genuine result \
@@ -618,7 +641,7 @@ fn await_result(kind: Kind, source: Option<u64>, cycle: u32, waits: &Waits) -> T
             core::hint::spin_loop();
             continue;
         }
-        // The stop missed the park, or the waker needs this CPU: release the
+        // No stop ended the park, or the waker needs this CPU: release the
         // peer through its genuine waker, then yield until it reports.
         if kind == Kind::Notification && !rescued
         {

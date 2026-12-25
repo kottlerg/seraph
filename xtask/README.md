@@ -3294,7 +3294,10 @@ The three lists:
   `.claude/` or `.github/`, `markdown` for any other `.md` file, `other` for the repository
   metadata files (`LICENSE`, `.gitignore`, `.gitattributes`, `.gitkeep`, `.editorconfig`,
   `.clang-format`), and `code` for every other file.
-- `units`: one per commit `git log --first-parent <from>..<head>` lists, in its order, with `sha`,
+- `units`: one per commit `git log --first-parent <from>..<base>` lists, in its order, `<base>`
+  being the merge base of the head and `origin/master`, and before them, when the head is not on
+  `master`, one for the branch's own change (`sha` the head, `pr` 0, its files those of
+  `<base>..<head>`), so a branch that merged `master` still shows each pull request. Each has `sha`,
   `pr` (N when the subject is `Merge pull request #N ...`, else 0), `title` (a merge's first
   non-empty body line, else the subject), and `files`, every path
   `git diff --name-status -M -l0 <sha>^1 <sha>` names, as its path at the head: a path a later unit

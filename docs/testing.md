@@ -1125,9 +1125,9 @@ Any other PR owes no host-mode run before it merges. When one changes code on a 
 or IPC path in a way that can cost time (a lock, a fence, a TLB or page-table-root operation, a
 context switch, a fault, an allocation), whoever coordinates the work makes the host-mode runs, 5 of
 each boot, on `master` after the merge, when the host is free: one set for the merges since the last
-set. A measurement slower than its band is recorded as an Issue that names those merges. The set
-holds no merge and no release, and when the host's clocksource is not `tsc` it waits for the host's
-next reboot, which nobody is asked for.
+set. A measurement slower than its band is recorded as an Issue that names the set and those
+merges. The set and that Issue hold no merge and no release, and when the host's clocksource is not
+`tsc` the set waits for the host's next reboot, which nobody is asked for.
 
 The bound on the cost confinement adds to a block transfer
 ([device-management.md](device-management.md#dma-authorisation) § DMA Authorisation) is measured

@@ -15,14 +15,19 @@ maintainer.
   `Workflow({name: "release-review", args: {mode: "full", from: "<previous tag>", version:
   "<X.Y.Z>"}})`. Dispatch `gh workflow run burnin.yml --ref master` and `gh workflow run fuzz.yml
   --ref master`. Run the release host runs yourself under an exclusive grant to yourself
-  (docs/testing.md § Coverage tiers), and write every check to `host-runs.md` in the release's
-  directory: its command or run URL, its `--runs` count, its outcome, its head, and for a rerun
-  the PR that fixed it.
+  (docs/testing.md § Coverage tiers). `host-runs.md` in the release's directory opens with the time
+  the release started and holds every check: its command or run URL, its `--runs` count, its
+  outcome, its head, and for a rerun the PR that fixed it. The proofs need no start: enter the
+  `kani-fuzz.yml` run of the newest `master` commit the release PR contains once the last fix has
+  merged. A release review whose `stats.failed` names a reviewer is completed: ask for the same call
+  again, resumed from its run id.
+- **What merges meanwhile** (step 2). Hold every PR but the release fix PRs, the release PR and
+  documentation-only or comment-only ones at its gate until the tag. Its worker goes on.
 - **Fix** (steps 3 and 4). Send each confirmed defect and each failed check to a worker, split as
   you decide, as soon as it is known. Tell each worker the listed defects its PR fixes, and that the
-  PR's review is the release fix verification (the `pr-review` skill § The run). Decide each
-  contested or unverified finding from the code and save the decision on its entry of the saved
-  record as `ruling`, which the release ledger reads.
+  PR's review is the release fix verification (the `pr-review` skill § The run); list each such PR
+  and its defects in `host-runs.md`. Decide each contested or unverified finding from the code and
+  save the decision on its entry of the saved record as `ruling`, which the release ledger reads.
 - **The release PR** (step 5). Once the fixes have merged, a worker opens it from the notes draft,
   with the known issues of the review and of step 3. When its CI and review have passed and every
   check in `host-runs.md` has, ask for the workflow with `mode: "audit"`, `tree` the PR's worktree

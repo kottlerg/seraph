@@ -760,9 +760,14 @@ See [docs/releases/README.md](releases/README.md) for per-tag release notes disc
 
 Producing a release for tag `v<X>.<Y>.<Z>`:
 
-1. **Start.** The release starts once every Issue of the milestone `v<X>.<Y>.<Z>` is closed or is a
-   follow-up Issue (§ Follow-up Issues). It needs no approval, and no step before step 6 does.
-2. **Candidate checks.** These start together on `master`:
+1. **Start.** The release starts once every Issue of the milestone `v<X>.<Y>.<Z>` is closed, is a
+   follow-up Issue (§ Follow-up Issues), or records a slowdown the host-mode set after a merge
+   measured ([testing.md](testing.md#benchmarks) § Benchmarks). It needs no approval, and no step
+   before step 6 does. An Issue filed in the milestone after the start does not hold the release:
+   step 7 moves it on.
+2. **Candidate checks.** Until the tag, only release fix PRs (step 3), the release PR and
+   documentation-only or comment-only changes merge, so that the checks' results hold for the
+   release. These start together on `master`:
    - the release review: the `release-review` workflow (`.claude/workflows/release-review.js`) in
      `full` mode, from the previous release tag. It reviews the composition of the PRs merged since
      that tag: each code file two or more of them touched, the documents and instruction files, and
@@ -772,7 +777,8 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
      known issue of the release;
    - the release host runs ([testing.md](testing.md#coverage-tiers) § Coverage tiers);
    - the fuzz campaign and the burn-in, dispatches of `fuzz.yml` and `burnin.yml`;
-   - the bounded proofs: the `kani-fuzz.yml` run of `master`'s newest tip, which each push starts.
+   - the bounded proofs: the `kani-fuzz.yml` run of `master`'s newest tip, which each push starts
+     and which cancels the run of the push before it.
 
    Each check's command or run, count, outcome and head go into
    `target/xtask/review/release-v<X>.<Y>.<Z>/host-runs.md`.
@@ -783,9 +789,13 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
    ([coding-standards.md](coding-standards.md) § D. Testing Invariants), judges the fix's own hunks
    as § Rounds judges a delta run's own change, and raises no finding on the surrounding code. A
    defect whose fix is too large for the release gets an open Issue, filed without asking, and is a
-   known issue. The release review is not run again.
+   known issue. The review has passed once every reviewer of it returned and each confirmed defect
+   is fixed or a known issue; a run a reviewer failed in is completed, and no run is made over the
+   fixes.
 4. **Rerun.** A failed check is run again alone, on a `master` commit that contains its fix. Every
-   other result stands, across the fixes, the version bump and the release notes.
+   other result stands, across the fixes, the version bump and the release notes, except the
+   proofs': the run that counts is that of the newest `master` commit the release PR contains. A
+   release PR whose commit had its run cancelled by a later push syncs with `master`.
 5. **Release PR.** It bumps `[workspace.package] version` in the root `Cargo.toml` to
    `<X>.<Y>.<Z>` and adds `docs/releases/v<X>.<Y>.<Z>.md`, from the draft the release review
    returned, with every known issue. The release review in `audit` mode runs on its head: the

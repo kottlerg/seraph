@@ -13,7 +13,8 @@
 // fixes. Its reviewers report defects only
 // (docs/conventions.md § Findings).
 //
-// Scope reads the range, its first-parent units (one per merged PR), each
+// Scope reads the range, its units (one per merged PR, and one for the change
+// of a head that is not on `master`), each
 // unit's files, and the open Issues from `cargo xtask release-scope`
 // (xtask/README.md), never from an agent's own reading of git, and no model
 // reproduces them: the command writes them as data scripts this script loads
@@ -532,8 +533,8 @@ if (
     list_digest('units', units, unit_fields) !== summary.units_digest
 ) {
     return {
-        error: 'the scope\'s units do not match the ' + summary.unit_count + ' first-parent ' +
-            'commits of ' + range + ': ' + units.length + ' units arrived, or a commit or its ' +
+        error: 'the scope\'s units do not match the ' + summary.unit_count + ' units of ' +
+            'the range ' + range + ': ' + units.length + ' units arrived, or a commit or its ' +
             'files differ; no plan was made',
     }
 }

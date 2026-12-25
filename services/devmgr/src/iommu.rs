@@ -709,9 +709,12 @@ impl IommuClient
     /// it.
     ///
     /// # Errors
-    /// The driver's error label, `HARDWARE_TIMEOUT` when none serves or the
-    /// call fails, or `OUT_OF_RESOURCES` when `table` cannot be derived;
-    /// remapping stays off, and the caller keeps `table`.
+    /// The driver's error label, or `OUT_OF_RESOURCES` when `table` cannot
+    /// be derived: remapping is off, and `table` is the caller's to delete.
+    /// `HARDWARE_TIMEOUT`, also when none serves or the call fails: a unit
+    /// may be remapping from `table`, until a restarted instance, which is
+    /// given no table, turns remapping off at its commit; the caller keeps
+    /// `table` for the boot.
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "`extended` is a word of the `REMAP_SETUP` message"
@@ -734,16 +737,19 @@ impl IommuClient
 
     /// Turn interrupt remapping off again (`REMAP_SETUP` of no entries),
     /// deleting the table's cap devmgr kept. The kernel refused to switch to
-    /// the remappable formats, so no entry is in use.
+    /// the remappable formats, so no entry is in use. Refused or unanswered,
+    /// a unit may still read the table, whose pages then stay held for the
+    /// boot; a restarted instance turns remapping off at its commit.
     pub fn remap_off(&self)
     {
-        let _ = self.call::<1>(
+        let off = self.call::<1>(
             &IpcMessage::builder(iommu_labels::REMAP_SETUP)
                 .words(0, &[0, 0])
                 .build(),
         );
         let table = self.remaps().take_table();
         if let Some(cap) = table
+            && off.is_ok()
         {
             let _ = syscall::cap_delete(cap);
         }

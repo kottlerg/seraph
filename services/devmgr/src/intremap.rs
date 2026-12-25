@@ -29,14 +29,17 @@
 //! table's entries name a requester with no segment), an I/O APIC the MADT
 //! lists has no source ID in the DMAR, the table cannot be set up, or the
 //! kernel refuses the switch, remapping stays off, logged once, and a device's
-//! messages reach the local APICs unchecked, as without an IOMMU. The RISC-V
+//! messages reach the local APICs unchecked, as without an IOMMU. A setup the
+//! driver did not answer can have turned it on, which blocks every message in
+//! the format the kernel then still uses: the driver's restart turns it off
+//! (`iommu_labels::COMMIT`), and the table is kept for the boot. The RISC-V
 //! IOMMU confines messages by translation instead (`crate::dma`), so riscv64
 //! never turns this on. See `docs/device-management.md` § Interrupt Delivery.
 
 use std::sync::Arc;
 
 use firmware::acpi::IoApic;
-use ipc::iommu_labels;
+use ipc::{iommu_errors, iommu_labels};
 use syscall_abi::{
     CAP_INFO_IRQ_REMAP_ENTRY, CAP_INFO_IRQ_REMAP_HANDLES, IRQ_MODE_LEVEL, IRQ_REMAP_ON,
     IRQ_REMAP_ON_EXTENDED, PAGE_SIZE, remap_entry_unpack,
@@ -229,7 +232,12 @@ pub fn enable(
         Ok(extended) => extended,
         Err(code) =>
         {
-            let _ = syscall::cap_delete(table);
+            // After any other code no unit reads the table; after this one
+            // a unit may, so its pages stay held.
+            if code != iommu_errors::HARDWARE_TIMEOUT
+            {
+                let _ = syscall::cap_delete(table);
+            }
             std::os::seraph::log!(warn: "interrupt remapping off: table not set up, err={}", code);
             return None;
         }

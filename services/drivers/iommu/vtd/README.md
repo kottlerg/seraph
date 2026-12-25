@@ -55,8 +55,9 @@ table with its entries as they stand; `REMAP_SET` and `REMAP_CLEAR` record the e
 `COMMIT` copies each staged root entry into the anchor, one aligned 64-bit store (a legacy root
 entry's upper word is reserved zero, and the context table it names holds the same domain IDs and
 ranges), runs the context-cache and then the IOTLB global invalidations, draining reads and writes,
-and makes not present every remapping entry not set since the adoption. A boot instance builds
-directly beneath the anchor.
+and makes not present every remapping entry not set since the adoption, or, when devmgr made no
+`REMAP_SETUP` since, turns interrupt remapping off: the dead instance can have turned it on in a
+`REMAP_SETUP` it did not answer. A boot instance builds directly beneath the anchor.
 
 The translation structures live in pages the driver takes from memmgr in physically contiguous
 chunks (`REQUIRE_CONTIGUOUS`) and maps into itself, through the page store it shares with the

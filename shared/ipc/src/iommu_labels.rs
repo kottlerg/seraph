@@ -122,7 +122,9 @@ pub const MAP_MSI: u64 = 8;
 /// turns remapping off again with it when the kernel does not take the
 /// remappable formats. A restarted driver finds remapping on from the
 /// table and adopts it as it stands, interrupts still delivered through
-/// its entries.
+/// its entries. A request with no answer can have turned remapping on;
+/// devmgr then sets no table up again, and the restarted driver's
+/// [`COMMIT`] turns remapping off.
 ///
 /// Request: `data[0]` = the table's entries, a power of two from 2 to
 /// [`MAX_REMAP_ENTRIES`], or 0 to turn remapping off; `data[1]` = 1 to
@@ -170,13 +172,14 @@ pub const REMAP_CLEAR: u64 = 11;
 /// both holding the same ranges under the same domain ID), then
 /// invalidates every unit's translation caches, draining the device
 /// accesses in flight, and on VT-d makes not present every remapping
-/// entry not set since the restart. From the reply on no unit reaches a
+/// entry not set since the restart, or turns interrupt remapping off when
+/// no [`REMAP_SETUP`] was made since. From the reply on no unit reaches a
 /// page of the dead instance's.
 ///
 /// Request: no words. Reply: empty body, label `SUCCESS`, or an
 /// error code: `INVALID_REQUEST` from a driver not started to adopt or
 /// one that has committed already, `HARDWARE_TIMEOUT` when a unit does
-/// not complete an invalidation.
+/// not complete a command.
 pub const COMMIT: u64 = 12;
 
 /// Entries one remapping table holds at most ([`REMAP_SETUP`]): a

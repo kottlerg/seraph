@@ -26,7 +26,8 @@
 //! domain IDs and the same ranges. The context-cache and then the IOTLB
 //! global invalidations, draining reads and writes, follow, as § 6.6 states
 //! for a root change under translation, and every remapping entry not set
-//! since the adoption is made not present.
+//! since the adoption is made not present, or interrupt remapping turned off
+//! when devmgr set no table up again.
 
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
@@ -214,6 +215,16 @@ impl Unit
         let gsts = self.read32(regs::GSTS);
         self.write32(regs::GCMD, regs::gcmd_clear(gsts, bit));
         self.wait(|u| u.read32(regs::GSTS) & bit == 0)
+    }
+
+    /// Turn interrupt remapping off, when it is on.
+    fn remap_off(&self) -> Result<(), BackendError>
+    {
+        if self.read32(regs::GSTS) & regs::G_IRE == 0
+        {
+            return Ok(());
+        }
+        self.disable(regs::G_IRE)
     }
 
     /// Set the root table pointer from `RTADDR`.
@@ -681,14 +692,17 @@ impl Vtd
         Ok(())
     }
 
-    /// Make every present remapping entry not set or cleared since the
-    /// adoption not present, invalidating each unit's cached copy.
-    fn clear_untouched(&mut self) -> Result<(), BackendError>
+    /// Leave the units the interrupt remapping set up again since the
+    /// adoption alone: make every present entry not set or cleared since not
+    /// present, invalidating each unit's cached copy; or, with no table set
+    /// up, turn remapping off, which the dead instance can have turned on in
+    /// a `REMAP_SETUP` devmgr got no answer to.
+    fn settle_remapping(&mut self) -> Result<(), BackendError>
     {
         let Some(table) = self.remap
         else
         {
-            return Ok(());
+            return self.units.iter().try_for_each(Unit::remap_off);
         };
         for handle in (0..table.entries).filter_map(|h| u16::try_from(h).ok())
         {
@@ -807,7 +821,7 @@ impl Backend for Vtd
         {
             self.commit_unit(unit)?;
         }
-        self.clear_untouched()?;
+        self.settle_remapping()?;
         self.touched = Vec::new();
         self.committed = true;
         Ok(())
@@ -1001,10 +1015,7 @@ impl Backend for Vtd
         {
             for u in &self.units
             {
-                if u.read32(regs::GSTS) & regs::G_IRE != 0
-                {
-                    let _ = u.disable(regs::G_IRE);
-                }
+                let _ = u.remap_off();
             }
         }
         self.remap = None;

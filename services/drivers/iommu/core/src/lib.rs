@@ -152,12 +152,12 @@ pub trait Backend
     /// every unit translates through this backend's tables alone, and every
     /// later change is made to them in place (`iommu_labels::COMMIT`). On
     /// VT-d, every remapping entry not set since the adoption is made not
-    /// present too.
+    /// present too, and interrupt remapping is turned off when no table was
+    /// set up since ([`Self::remap_enable`]).
     ///
     /// # Errors
     /// [`BackendError::Invalid`] from a backend that did not adopt;
-    /// [`BackendError::Timeout`] when a unit does not complete an
-    /// invalidation.
+    /// [`BackendError::Timeout`] when a unit does not complete a command.
     fn commit(&mut self) -> Result<(), BackendError>;
 
     /// Point the function `bdf` (bus in bits 8..16, device and function
@@ -257,7 +257,8 @@ pub trait Backend
     ) -> Result<bool, BackendError>;
 
     /// Turn interrupt remapping off on every unit [`Self::remap_enable`]
-    /// turned it on for; none on units the backend adopted.
+    /// turned it on for; none on units the backend adopted, whose remapping
+    /// [`Self::commit`] settles.
     fn remap_disable(&mut self);
 
     /// Make entry `handle` of the remapping table deliver as `entry` says,

@@ -83,7 +83,8 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   `REMAP_SET` is recorded. `COMMIT` (`Backend::commit`), accepted once from a driver that
   adopted its units, copies each staged root entry into the unit's anchor by the write rule of
   `anchor.rs`, then invalidates each unit's translation caches, draining the device accesses in
-  flight; on VT-d it then makes not present each remapping entry not set since the adoption. The
+  flight; on VT-d it then makes not present each remapping entry not set since the adoption, or
+  turns interrupt remapping off when no `REMAP_SETUP` was made since. The
   rule orders each entry's stores so a unit reads the old or the new entry, both holding the same
   ranges under the same domain ID: a differing word alone is one aligned 64-bit store, a valid
   entry made not valid stores its valid word first, a new one its valid word last, and an entry

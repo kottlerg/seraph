@@ -9,8 +9,7 @@
 //! pool bounds arrive over a single bootstrap round on memmgr's creator
 //! endpoint plus one auxiliary read-only Memory cap (`caps[1]` of that round) —
 //! the "phys-table" page. This module is the single source of truth for the
-//! payload layout; init writes it and memmgr reads it. It versions with
-//! [`MEMMGR_LABELS_VERSION`](crate::MEMMGR_LABELS_VERSION).
+//! payload layout; init writes it and memmgr reads it.
 //!
 //! Round (`ipc::bootstrap` caps + data words):
 //! * `caps[0]` — memmgr's own service endpoint (full rights; its RECV side).
@@ -21,7 +20,9 @@
 //!   No protocol bound applies: memmgr reads each cap's size and physical base
 //!   from the kernel (`cap_info`), so the round carries slot numbers only.
 //! * `data[2]` — `procmgr_badge`: badge init burned into procmgr's badged
-//!   SEND on memmgr's endpoint; gates the procmgr-only labels.
+//!   SEND on memmgr's endpoint, a client badge whose one right is
+//!   [`PROCESS_AUTHORITY`](crate::memmgr_labels::PROCESS_AUTHORITY), over a
+//!   nonzero identity; memmgr keeps procmgr's process record under it.
 //!
 //! Phys-table page (`u64`-indexed; one 4 KiB page = 512 slots):
 //! * `FACTS_*` — the kernel's immutable RAM-accounting facts.

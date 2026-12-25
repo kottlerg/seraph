@@ -126,10 +126,7 @@ pub const PROVIDERS: &[Provider] = &[
     },
     Provider {
         service: "swapd",
-        kinds: &[client(&[NamedRight {
-            name: "redirect",
-            right: ipc::swapd_labels::REDIRECT_AUTHORITY,
-        }])],
+        kinds: CLIENT_ONLY,
     },
     Provider {
         service: "timed",
@@ -456,11 +453,6 @@ mod tests
                 "sessiond",
                 "s:client+operator",
                 ipc::sessiond_labels::OPERATOR_AUTHORITY,
-            ),
-            (
-                "swapd",
-                "w:client+redirect",
-                ipc::swapd_labels::REDIRECT_AUTHORITY,
             ),
         ]
         {

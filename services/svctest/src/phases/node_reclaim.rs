@@ -164,7 +164,7 @@ fn sub_node(weight: u32, what: &str) -> u64
     let reply = expect(
         startup_info().memmgr_endpoint,
         memmgr_labels::CREATE_SUB_NODE,
-        &[NO_MAX],
+        &[NO_MAX, 0],
         memmgr_errors::SUCCESS,
         &format!("CREATE_SUB_NODE of {what}"),
     );

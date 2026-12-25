@@ -55,7 +55,7 @@ fn pwrmgr_gate_phase(caps: &Caps)
 
     assert_ne!(
         caps.pwrmgr_shutdown_test, 0,
-        "pwrmgr_gate: no pwrmgr.shutdown.test seed in slot 29"
+        "pwrmgr_gate: no pwrmgr.shutdown.test seed in slot 30"
     );
     let holder = pwrmgr_check(caps.pwrmgr_shutdown_test);
     holder.refuses_unknown_label();

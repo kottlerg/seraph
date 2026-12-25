@@ -57,7 +57,7 @@ use syscall_abi::{
 // numbers are only meaningful relative to a specific endpoint.
 //
 // Each `*_LABELS_VERSION` constant declares the wire-protocol version of
-// its namespace. When it is bumped, and what each of the four categories
+// its namespace. When it is bumped, and what each of the three categories
 // below means, is specified in shared/ipc/README.md § Wire Stability; this
 // block keeps the per-namespace assignment, with the handshake each check
 // rides on. An assignment holds until the namespace's server serves its
@@ -65,41 +65,17 @@ use syscall_abi::{
 // carries a version, and its constant names nothing and is checked nowhere.
 //
 //   Handshake-checked at first contact (`data[0]` unless noted):
-//     FS_LABELS_VERSION     — fs_labels::FS_MOUNT             (vfsd ↔ fatfs),
-//                             and every fs_labels::FS_UNMOUNT and
-//                             per-session endpoint request
-//                             (fs_labels::ENDPOINT_TABLE)
-//     VFSD_LABELS_VERSION   — vfsd_labels::GET_SYSTEM_ROOT_CAP (init ↔ vfsd),
-//                             vfsd_labels::GET_SWAP_PARTITION
-//                             (swap service ↔ vfsd), and every
-//                             vfsd_labels::UNMOUNT request; its
-//                             session-minter labels are gated
-//                             (vfsd_labels::MINTER_TABLE) and carry none
 //     BLK_LABELS_VERSION    — blk_labels::REGISTER_PARTITION   (vfsd ↔ virtio-blk),
 //                             blk_labels::BLK_GET_GEOMETRY
 //                             (vfsd, fatfs ↔ virtio-blk), and every
 //                             blk_labels region request (block client ↔
 //                             virtio-blk)
-//     MEMMGR_LABELS_VERSION — memmgr_labels::REGISTER_PROCESS   (procmgr ↔ memmgr)
 //
 //   Checked on every request (`data[0]`):
 //     DEVMGR_LABELS_VERSION     — every devmgr_labels request
 //     DEVMGR_DMA_LABELS_VERSION — every devmgr_dma_labels request
 //     IOMMU_LABELS_VERSION      — every iommu_labels request (devmgr ↔ IOMMU driver)
-//     LOG_LABELS_VERSION        — every log_labels::QUERY_SLOTS, QUERY_HISTORY,
-//                                 QUERY_ORIGIN, QUERY_SLOT_IDENTITY,
-//                                 LOG_SUBSCRIBE, SINK_LIST, SINK_SET,
-//                                 LOG_FLUSH and CRASH_ORIGIN request
-//                                 (client ↔ logd), on a session's log
-//                                 endpoint too; its session-minter labels,
-//                                 and a session endpoint's stream labels
-//                                 and END_SESSION, are gated
-//                                 (log_labels::MINTER_TABLE, SESSION_TABLE)
-//                                 and carry none
 //     ACPID_LABELS_VERSION      — every acpid_labels request (pwrmgr ↔ acpid)
-//
-//   Implicitly covered by a parent-channel handshake:
-//     NS_LABELS_VERSION     — caps from vfsd_labels / fs_labels handshakes
 //
 //   Marker-only (no clean parent-channel handshake exists, and per-message
 //   inlining would conflict with existing label-bit usage or cost wire bytes
@@ -187,6 +163,8 @@ pub const MEMMGR_LABELS_VERSION: u32 = 31;
 pub mod memmgr_labels;
 
 pub mod memmgr_capture;
+
+pub mod memmgr_requests;
 
 mod memmgr_grant;
 

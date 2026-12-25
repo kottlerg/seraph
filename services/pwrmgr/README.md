@@ -103,7 +103,7 @@ When the power-off or reset then returns and the platform runs on, pwrmgr calls 
 skips the step; the core-death power-off does not take it.
 
 Before it acts on `SHUTDOWN`, `REBOOT` or the power button, pwrmgr waits on logd's flush barrier
-(`log_labels::LOG_FLUSH`, with the `ORDERLY` flag in `data[1]` for an orderly end, through its
+(`log_labels::LOG_FLUSH`, with the `ORDERLY` flag in `data[0]` for an orderly end, through its
 `logd.flush` seed; [logd IPC interface § Flush
 barrier](../logd/docs/ipc-interface.md#flush-barrier)) until logd answers that the sinks holding the
 log have written the lines it had taken, for at most 5 s (`log::LOG_CALL_TIMEOUT_MS`), so the lines

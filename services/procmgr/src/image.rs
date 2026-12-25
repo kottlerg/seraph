@@ -27,6 +27,7 @@
 use crate::loader::{ScratchMapping, map_module};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use process_table::app_read::Deadline;
+use shmem::PeerMemory;
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use syscall_abi::{MSG_DATA_WORDS_MAX, PAGE_SIZE};
 
@@ -566,13 +567,14 @@ pub fn read_module(
     let mut buffer = ImageBuffer::new(self_aspace, memmgr, len, ipc_buf, Shape::BestEffort)?;
     let dst = buffer.bytes_mut();
     // SAFETY: `module` maps the cap's `module_pages` pages read-only from
-    // `va()` and `dst.len()` (`len`) is within them; the cap's holder may
-    // write the pages while procmgr reads them, so no Rust reference is
-    // formed over them: the bytes are copied by raw pointer into the buffer,
-    // which does not overlap them, and `module` drops after the copy.
-    unsafe {
-        core::ptr::copy_nonoverlapping(module.va() as *const u8, dst.as_mut_ptr(), dst.len());
-    }
+    // `va()` until it drops, after the read, and `dst.len()` (`len`) is within
+    // them. The cap's holder may write the pages meanwhile; procmgr reaches
+    // them through this value alone.
+    let source = unsafe { PeerMemory::new(module.va() as *const u8, dst.len()) };
+    // The span is as long as `dst`, so the read is never refused.
+    source
+        .read(0, dst)
+        .map_err(|_| procmgr_errors::INVALID_ARGUMENT)?;
     drop(module);
     Ok(buffer)
 }
@@ -653,7 +655,7 @@ pub fn read_file(
                 // `copied` is below `dst.len()`.
                 let to = dst.get_mut(copied..)?;
                 let n = page.len().min(to.len());
-                Some((to.as_mut_ptr(), n))
+                to.get_mut(..n)
             },
         )?;
         // `chunk` is at most `dst.len() - copied`.
@@ -666,21 +668,21 @@ pub fn read_file(
 
 /// Read the cache page `FS_READ_MEMORY` lends for the file's byte `offset`
 /// on the open `file_cap`, and copy its valid bytes to where `target` says:
-/// `target` receives the valid range and returns the destination and how
-/// many bytes to copy (at most the range's length). Returns the bytes copied,
-/// which are never zero.
+/// `target` receives the valid range and returns the destination, whose length
+/// is the bytes to copy (at most the range's). Returns the bytes copied, which
+/// are never zero.
 ///
 /// # Errors
 /// [`vfs_read_memory`]'s code when the read fails or lends no bytes;
 /// `IO_ERROR` when the page cannot be mapped, the reply's range runs past
 /// the page, or `target` has no room.
-fn copy_cache_page(
+fn copy_cache_page<'a>(
     self_aspace: u64,
     file_cap: u64,
     ipc_buf: *mut u64,
     deadline: Deadline,
     offset: u64,
-    target: impl FnOnce(core::ops::Range<usize>) -> Option<(*mut u8, usize)>,
+    target: impl FnOnce(core::ops::Range<usize>) -> Option<&'a mut [u8]>,
 ) -> Result<usize, u64>
 {
     let (memory_cap, bytes_valid, data_offset, cookie) =
@@ -698,24 +700,21 @@ fn copy_cache_page(
             process_table::fs_reads::cache_page_range(data_offset, bytes_valid, PAGE_SIZE as usize)
                 .ok_or(procmgr_errors::IO_ERROR)?;
         let start = range.start;
-        let (dst, n) = target(range).ok_or(procmgr_errors::IO_ERROR)?;
-        if n == 0
+        let dst = target(range).ok_or(procmgr_errors::IO_ERROR)?;
+        if dst.is_empty()
         {
             return Err(procmgr_errors::IO_ERROR);
         }
-        // `start` is below the one page mapped (`cache_page_range`).
-        let src = page.va().saturating_add(start as u64) as *const u8;
-        // SAFETY: `page` maps one page read-only from `va()`, and
-        // `[start, start + n)` is within it (`n` is at most the checked
-        // range's length); `dst` has room for `n` bytes (`target`'s
-        // contract). The page is the fs driver's cache page, which the driver
-        // may write while procmgr reads it, so no Rust reference is formed
-        // over it: the bytes are copied by raw pointer into procmgr's own
-        // buffer, which does not overlap it, and `page` drops after the copy.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src, dst, n);
-        }
-        Ok(n)
+        // SAFETY: `page` maps one page read-only from `va()` until it drops,
+        // after the read. The page is the fs driver's cache page, which the
+        // driver may write meanwhile; procmgr reaches it through this value
+        // alone.
+        let lent = unsafe { PeerMemory::new(page.va() as *const u8, PAGE_SIZE as usize) };
+        // The checked range is within the page, and `dst` is at most as long,
+        // so the read is refused only when `target` breaks its contract.
+        lent.read(start, dst)
+            .map_err(|_| procmgr_errors::IO_ERROR)?;
+        Ok(dst.len())
     })();
     vfs_release_memory(file_cap, ipc_buf, deadline, cookie);
     copied

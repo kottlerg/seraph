@@ -207,22 +207,6 @@ impl SharedBuffer
     {
         self.page_count
     }
-
-    /// View the region as a mutable byte slice.
-    ///
-    /// # Safety
-    /// The buffer must have been attached in the calling program's own
-    /// address space (otherwise `vaddr` names no memory of this program).
-    /// Only one thread in this process may hold a mutable slice at a time;
-    /// the underlying memory is shared with another process via raw Memory
-    /// caps and does not enforce aliasing.
-    pub unsafe fn as_bytes_mut(&mut self) -> &mut [u8]
-    {
-        // SAFETY: the caller's contract puts the region in this program's
-        // address space, where `attach` mapped it writable and contiguous for
-        // `size` bytes; the caller upholds the aliasing discipline.
-        unsafe { core::slice::from_raw_parts_mut(self.vaddr as *mut u8, self.size()) }
-    }
 }
 
 impl Drop for SharedBuffer
@@ -616,21 +600,28 @@ impl SpscReader<'_>
         // `n <= used <= capacity`, whatever the peer wrote into `tail`.
         let n = used.min(u32::try_from(dst.len()).unwrap_or(u32::MAX));
         let (slot, first, second) = segments(head, n, self.mask);
+        let Some((front, back)) = dst
+            .get_mut(..n as usize)
+            .and_then(|dst| dst.split_at_mut_checked(first))
+        else
+        {
+            return 0;
+        };
         // Each byte of the body is copied once, into memory the peer cannot
         // reach, and nothing here reads the body again.
-        // SAFETY: `slot + first <= capacity` (`segments`), so the source lies in
+        // SAFETY: `slot + first <= capacity` (`segments`), so the span lies in
         // the ring body, which `from_raw`'s contract keeps mapped and readable
-        // for `'a`; `dst` holds `first + second = n` bytes. The caller's live
-        // `&mut [u8]` forbids any other access to its bytes, so the body bytes
-        // read here are not `dst`'s and the two do not overlap.
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.buf.wrapping_add(slot), dst.as_mut_ptr(), first);
-        }
-        // SAFETY: `second <= slot < capacity` (`segments`), so the source lies
-        // at the ring body's start; `dst` holds `first + second` bytes, so the
-        // destination lies in it; no overlap, as above.
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.buf, dst.as_mut_ptr().wrapping_add(first), second);
+        // for `'a`. Its bytes lie between `head` and `tail`, which a writer of
+        // this program does not store to until `head` moves past them below.
+        let to_end = unsafe { PeerMemory::new(self.buf.wrapping_add(slot), first) };
+        // SAFETY: as above: `second <= slot < capacity` (`segments`), so the
+        // span lies at the ring body's start, and its bytes lie between `head`
+        // and `tail` too.
+        let from_start = unsafe { PeerMemory::new(self.buf, second) };
+        // Each span is as long as its half of `dst`, so neither read is refused.
+        if to_end.read(0, front).is_err() || from_start.read(0, back).is_err()
+        {
+            return 0;
         }
         self.header
             .head

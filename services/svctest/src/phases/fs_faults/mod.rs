@@ -61,6 +61,7 @@ use crate::ipc_util::fs::{
     fs_close, fs_create, fs_mkdir, fs_open, fs_open_in, fs_read_bytes, fs_read_memory, fs_remove,
     fs_rename, fs_session, fs_write_inline,
 };
+use crate::ipc_util::gate::driver_gate;
 use crate::ipc_util::ns::{ns_lookup, ns_readdir};
 use crate::phases::fs_sessions::{charge_handle, sub_node};
 use crate::phases::node_handle::release_refused;
@@ -403,9 +404,9 @@ fn own_session(file: u64, what: &str) -> (u64, u64, u64)
 
 /// `FS_UNMOUNT` without `UNMOUNT_FORCE` while one open is live is refused
 /// `BUSY` with a count of 1, an open in a session whose client is gone not
-/// counted, and the open keeps working; an `FS_UNMOUNT` of another `FS_LABELS_VERSION` is
-/// refused before anything else. Once the open is closed, `FS_UNMOUNT`
-/// succeeds and the driver exits with `fs_labels::EXIT_UNMOUNTED`.
+/// counted, and the open keeps working; an `FS_UNMOUNT` that carries a
+/// version word is refused by the driver's request gate. Once the open is
+/// closed, `FS_UNMOUNT` succeeds and the driver exits with `fs_labels::EXIT_UNMOUNTED`.
 fn unmount_busy_while_open_live()
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -420,13 +421,12 @@ fn unmount_busy_while_open_live()
     // cap is left outside the driver.
     let _ = syscall::cap_delete(dead_liveness);
 
+    let send = fs.service_send();
+    driver_gate(send, "svctest's own fatfs", "fs_block_faults")
+        .refuses_extra_words(fs_labels::FS_UNMOUNT);
+    let _ = syscall::cap_delete(send);
     assert_eq!(
-        fs.unmount(0, ipc::FS_LABELS_VERSION.wrapping_add(1)).0,
-        fs_errors::LABEL_VERSION_MISMATCH,
-        "U1: FS_UNMOUNT of another protocol version"
-    );
-    assert_eq!(
-        fs.unmount(0, ipc::FS_LABELS_VERSION),
+        fs.unmount(0),
         (fs_errors::BUSY, 1),
         "U1: (label, live opens) of FS_UNMOUNT with one live open"
     );
@@ -442,7 +442,7 @@ fn unmount_busy_while_open_live()
         "U1: FS_CLOSE of the live open"
     );
     assert_eq!(
-        fs.unmount(0, ipc::FS_LABELS_VERSION).0,
+        fs.unmount(0).0,
         fs_errors::SUCCESS,
         "U1: FS_UNMOUNT with no live open"
     );
@@ -470,8 +470,7 @@ fn unmount_forced_releases_opens()
     assert_ne!(page, 0, "U2: FS_READ_MEMORY returned no page");
 
     assert_eq!(
-        fs.unmount(fs_labels::UNMOUNT_FORCE, ipc::FS_LABELS_VERSION)
-            .0,
+        fs.unmount(fs_labels::UNMOUNT_FORCE).0,
         fs_errors::SUCCESS,
         "U2: forced FS_UNMOUNT with a live open"
     );
@@ -1336,9 +1335,7 @@ impl OwnFatfs
 
         let send = syscall::cap_derive(service, syscall::RIGHTS_EP_SEND)
             .expect("fs_block_faults: service SEND derive failed");
-        let mount = IpcMessage::builder(ipc::fs_labels::FS_MOUNT)
-            .word(0, u64::from(ipc::FS_LABELS_VERSION))
-            .build();
+        let mount = IpcMessage::new(fs_labels::FS_MOUNT);
         // SAFETY: as above.
         let reply = unsafe { ipc::ipc_call(send, &mount, ipc_buf) }
             .expect("fs_block_faults: FS_MOUNT ipc_call failed");
@@ -1362,16 +1359,21 @@ impl OwnFatfs
         )
     }
 
-    /// Send `FS_UNMOUNT` with the label flags `flags` and `version` in
-    /// `data[0]`; returns the reply's label and `data[0]`.
-    fn unmount(&self, flags: u64, version: u32) -> (u64, u64)
+    /// An un-badged SEND on the driver's service endpoint, the caller's to
+    /// delete.
+    fn service_send(&self) -> u64
+    {
+        syscall::cap_derive(self.service, syscall::RIGHTS_EP_SEND)
+            .expect("fs_block_faults: service SEND derive failed")
+    }
+
+    /// Send `FS_UNMOUNT` with the label flags `flags`; returns the reply's
+    /// label and `data[0]`.
+    fn unmount(&self, flags: u64) -> (u64, u64)
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
-        let send = syscall::cap_derive(self.service, syscall::RIGHTS_EP_SEND)
-            .expect("fs_block_faults: service SEND derive failed");
-        let msg = IpcMessage::builder(fs_labels::FS_UNMOUNT | flags)
-            .word(0, u64::from(version))
-            .build();
+        let send = self.service_send();
+        let msg = IpcMessage::new(fs_labels::FS_UNMOUNT | flags);
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
         let reply = unsafe { ipc::ipc_call(send, &msg, ipc_buf) }
             .expect("fs_block_faults: FS_UNMOUNT ipc_call failed");

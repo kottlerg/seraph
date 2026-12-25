@@ -1438,23 +1438,15 @@ fn copy_argv_chunk(
         .total
         .saturating_sub(offset.saturating_mul(PAGE_SIZE))
         .min(chunk_bytes as u64) as usize;
-    // SAFETY: both windows map `chunk_pages` pages just above, `src`
-    // read-only and `dst` writable for procmgr alone (the child is not
-    // running and maps no page of the child's run yet), and they do not
-    // overlap; `blob_bytes` is at most `chunk_bytes`, the windows' length.
-    // The caller's bytes are read only by this raw copy, never through a
-    // reference, since the caller may write them concurrently.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            windows.src_va() as *const u8,
-            windows.dst_va() as *mut u8,
-            blob_bytes,
-        );
-    }
+    // SAFETY: the source window maps `chunk_bytes` bytes read-only until the
+    // next `map`, past which the value does not live, and `blob_bytes` is at
+    // most that. The caller may write its pages meanwhile; procmgr reaches them
+    // through this value alone.
+    let lent = unsafe { shmem::PeerMemory::new(windows.src_va() as *const u8, blob_bytes) };
     // SAFETY: the destination window maps `chunk_bytes` writable bytes for
-    // procmgr alone; the slice covers only the child's window, which nothing
-    // else writes while it lives, until the next `map`, and the copy above
-    // left no pointer into it in use.
+    // procmgr alone (the child is not running and maps no page of its run
+    // yet), apart from the source window; the slice covers only it, and
+    // nothing else writes it while the slice lives, until the next `map`.
     let dst_bytes =
         unsafe { core::slice::from_raw_parts_mut(windows.dst_va() as *mut u8, chunk_bytes) };
     // The page tail past the blobs carries no earlier owner's bytes.
@@ -1465,7 +1457,11 @@ fn copy_argv_chunk(
     {
         return Err(ArgvEnvCopyError::Reply(procmgr_errors::INVALID_ARGUMENT));
     };
+    // `blob` is as long as the span, so the read is never refused.
+    lent.read(0, blob)
+        .map_err(|_| ArgvEnvCopyError::Reply(procmgr_errors::INVALID_ARGUMENT))?;
     tail.fill(0);
+    // The tally checks the strings on the copy the child gets.
     tally.feed(blob);
     Ok(())
 }

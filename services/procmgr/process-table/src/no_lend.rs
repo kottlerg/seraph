@@ -112,7 +112,7 @@ mod tests
             Step::Unknown
         );
         assert_eq!(
-            step_of(Some(&reply(memmgr_errors::UNAUTHORIZED, [1, 0]))),
+            step_of(Some(&reply(ipc::gate::REQUEST_REFUSED, [1, 0]))),
             Step::Failed
         );
         assert_eq!(step_of(None), Step::Failed);

@@ -263,12 +263,13 @@ fn check_registry() -> usize
 }
 
 /// Check the memory floor of a session process (abi/process-abi/README.md):
-/// memmgr refuses usertest, a session's leader, the full pool status
-/// (`QUERY_POOL_STATUS`, `UNAUTHORIZED`), the machine's memory shape, and
-/// answers the coarse one (`QUERY_PRESSURE`) with a level and two flags.
+/// memmgr's request gate refuses usertest, a session's leader, the full pool
+/// status (`QUERY_POOL_STATUS`), the machine's memory shape, for the right its
+/// badge lacks, and memmgr answers the coarse one (`QUERY_PRESSURE`) with a level and two flags.
 /// Logs its verdict and returns 1 when it failed.
 fn check_floor() -> usize
 {
+    use ipc::gate::{Refusal, refusal_of};
     use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
     let memmgr = std::os::seraph::startup_info().memmgr_endpoint;
     let verdict = launch::ipc_call(
@@ -276,11 +277,12 @@ fn check_floor() -> usize
         &IpcMessage::new(memmgr_labels::QUERY_POOL_STATUS),
         "QUERY_POOL_STATUS",
     )
-    .and_then(|reply| match reply.label
+    .and_then(|reply| match refusal_of(&reply)
     {
-        memmgr_errors::UNAUTHORIZED => Ok(()),
-        label => Err(format!(
-            "QUERY_POOL_STATUS replied {label:#x}, not UNAUTHORIZED"
+        Some(Refusal::MissingRight) => Ok(()),
+        _ => Err(format!(
+            "QUERY_POOL_STATUS replied {:#x}, not a refusal for the right it lacks",
+            reply.label
         )),
     })
     .and_then(|()| {

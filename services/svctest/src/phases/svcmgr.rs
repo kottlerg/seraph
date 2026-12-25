@@ -607,7 +607,7 @@ fn check_source_contained(authority: u64, phase: &str)
     use ipc::stopsrc_labels as src;
     assert_ne!(
         authority, 0,
-        "{phase}: no debug-authority cap in slot 32 (debug_authority = yes)"
+        "{phase}: no debug-authority cap in slot 33 (debug_authority = yes)"
     );
     let fixture = provided_endpoint(src::NAME, phase);
     let before = badges_named(authority, STOPSRC_PATH);
@@ -680,7 +680,7 @@ fn svcmgr_stop_service_phase(caps: &Caps)
     let stop_cap = caps.stop_authority;
     assert_ne!(
         stop_cap, 0,
-        "{phase}: no stop-authority cap in slot 33 (stop_authority = yes)"
+        "{phase}: no stop-authority cap in slot 34 (stop_authority = yes)"
     );
 
     let staged = fixtures::staged(Fixture::CrasherWorker);
@@ -817,7 +817,7 @@ fn svcmgr_gate_phase(caps: &Caps)
 
     assert_ne!(
         caps.stop_authority, 0,
-        "{phase}: no stop-authority cap in slot 33 (stop_authority = yes)"
+        "{phase}: no stop-authority cap in slot 34 (stop_authority = yes)"
     );
     let stop = svcmgr_check(caps.stop_authority, phase);
     stop.refuses_unknown_label();
@@ -883,7 +883,7 @@ fn stopsrc_gate_phase(caps: &Caps)
     }
     assert_ne!(
         caps.stopsrc_ctl_test, 0,
-        "{phase}: no stopsrc.ctl.test seed in slot 31"
+        "{phase}: no stopsrc.ctl.test seed in slot 32"
     );
     let client = stopsrc_check(caps.stopsrc_ctl_test, phase);
     client.refuses_unknown_label();
@@ -1098,6 +1098,7 @@ const SEED_ONLY_NAMES: &[&[u8]] = &[
     ipc::published_names::LOGD_SESSIONS,
     ipc::published_names::LOGD_SESSIONS_TEST,
     ipc::published_names::ACPID_POWER_TEST,
+    ipc::published_names::SWAPD_RESTORE,
     ipc::published_names::PWRMGR_SHUTDOWN_TEST,
     ipc::published_names::TIMED_TEST,
     ipc::stopsrc_labels::GRANT_NAME,
@@ -1169,6 +1170,7 @@ fn svcmgr_seed_only_names_refused_phase(caps: &Caps)
         (caps.vfsd_sessions_test, "vfsd.sessions.test"),
         (caps.logd_sessions_test, "logd.sessions.test"),
         (caps.acpid_power_test, "acpid.power.test"),
+        (caps.swapd_restore, "swapd.restore"),
         (caps.pwrmgr_shutdown_test, "pwrmgr.shutdown.test"),
         (caps.timed_test, "timed.test"),
     ]

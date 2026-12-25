@@ -5,6 +5,7 @@
 
 //! fatfs / vfsd FS IPC surface (raw `FS_*` labels).
 
+use ipc::gate::{Refusal, refusal_of};
 use std::os::seraph::startup_info;
 
 use crate::bootstrap::Caps;
@@ -12,6 +13,7 @@ use crate::ipc_util::fs::{
     fs_close, fs_create, fs_mkdir, fs_open, fs_read_bytes, fs_read_memory, fs_release_memory,
     fs_remove, fs_rename, fs_write_inline, svctest_dir_cap,
 };
+use crate::ipc_util::gate::driver_gate;
 use crate::ipc_util::ns::ns_lookup;
 use crate::runner::Phase;
 
@@ -284,11 +286,6 @@ pub fn fs_crossover_bench_phase(_: &Caps)
     assert!(status.success(), "fsbench did not exit cleanly: {status}");
 }
 
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the `read_msg`, `unknown_msg` and `read_reply` `IpcMessage`s (568 B each) of its \
-              three calls and their replies; on the 32 KiB main-thread stack of svctest"
-)]
 pub fn fs_rights_attenuation_phase(_: &Caps)
 {
     use namespace_protocol::rights;
@@ -307,48 +304,18 @@ pub fn fs_rights_attenuation_phase(_: &Caps)
     let (stat_cap, _kind, _) = ns_lookup(data_cap, b"test.txt", stat_only, ipc_buf)
         .expect("fs_rights_attenuation: NS_LOOKUP /system/tests/data/test.txt (STAT) failed");
 
-    let read_msg = ipc::IpcMessage::builder(ipc::fs_labels::FS_READ)
-        .word(0, 0)
-        .word(1, 4)
-        .build();
-    // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    let read_reply = unsafe { ipc::ipc_call(stat_cap, &read_msg, ipc_buf) }
-        .expect("fs_rights_attenuation: FS_READ ipc_call failed");
-    assert_eq!(
-        read_reply.label,
-        ipc::fs_errors::PERMISSION_DENIED,
-        "fs_rights_attenuation: FS_READ on STAT-only cap returned {} (expected PERMISSION_DENIED={})",
-        read_reply.label,
-        ipc::fs_errors::PERMISSION_DENIED,
-    );
-    std::os::seraph::log!("fs_rights_attenuation: FS_READ rejected on STAT-only cap");
+    let gate = driver_gate(stat_cap, "fatfs", "fs_rights_attenuation");
+    gate.refuses_missing_right(ipc::fs_labels::FS_READ);
+    std::os::seraph::log!("fs_rights_attenuation: FS_READ refused on STAT-only cap");
 
     // An open of the STAT-only cap carries its rights and no more.
     let stat_open = fs_open(stat_cap, 0, ipc_buf)
         .expect("fs_rights_attenuation: FS_OPEN of the STAT-only cap failed");
-    let memory = fs_read_memory(stat_open, 0, 1, ipc_buf);
-    assert_eq!(
-        memory.err(),
-        Some(ipc::fs_errors::PERMISSION_DENIED),
-        "fs_rights_attenuation: FS_READ_MEMORY on an open of a STAT-only cap must be \
-         PERMISSION_DENIED",
-    );
+    driver_gate(stat_open, "fatfs", "fs_rights_attenuation")
+        .refuses_missing_right(ipc::fs_labels::FS_READ_MEMORY);
     let _ = fs_close(stat_open, ipc_buf);
     let _ = syscall::cap_delete(stat_open);
-    std::os::seraph::log!("fs_rights_attenuation: FS_READ_MEMORY rejected on STAT-only open");
-
-    let unknown_msg = ipc::IpcMessage::new(0x9999);
-    // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    let unknown_reply = unsafe { ipc::ipc_call(stat_cap, &unknown_msg, ipc_buf) }
-        .expect("fs_rights_attenuation: unknown-opcode ipc_call failed");
-    assert_eq!(
-        unknown_reply.label,
-        ipc::fs_errors::UNKNOWN_OPCODE,
-        "fs_rights_attenuation: unknown opcode 0x9999 returned {} (expected UNKNOWN_OPCODE={})",
-        unknown_reply.label,
-        ipc::fs_errors::UNKNOWN_OPCODE,
-    );
-    std::os::seraph::log!("fs_rights_attenuation: unknown badged label rejected");
+    std::os::seraph::log!("fs_rights_attenuation: FS_READ_MEMORY refused on STAT-only open");
 
     let _ = syscall::cap_delete(stat_cap);
 
@@ -1088,12 +1055,16 @@ pub fn fs_write_invariants_phase(_: &Caps)
             .expect_err("FS_WRITE on rights-attenuated child cap must reject");
         assert_eq!(
             write_err,
-            ipc::fs_errors::PERMISSION_DENIED,
-            "expected PERMISSION_DENIED; got {write_err}"
+            ipc::gate::REQUEST_REFUSED,
+            "expected the gate's refusal; got {write_err}"
         );
+        let _ = syscall::cap_delete(child_cap);
 
-        // A refused FS_WRITE_MEMORY hands its source page back
-        // (fs-driver-protocol.md § Label 12: in every outcome).
+        // An FS_WRITE_MEMORY the gate admits and the driver refuses, here a
+        // run past the source page's end, hands the page back
+        // (fs-driver-protocol.md § Label 12).
+        let (child_cap, _, _) = ns_lookup(svctest_full, scratch_name, 0xFFFF, ipc_buf)
+            .expect("NS_LOOKUP of the created file with every right");
         let req = ipc::IpcMessage::builder(ipc::memmgr_labels::REQUEST_MEMORY_CAPS)
             .word(0, 1)
             .build();
@@ -1107,7 +1078,7 @@ pub fn fs_write_invariants_phase(_: &Caps)
         let msg = ipc::IpcMessage::builder(ipc::fs_labels::FS_WRITE_MEMORY)
             .word(0, 0)
             .word(1, 1)
-            .word(2, 0)
+            .word(2, syscall_abi::PAGE_SIZE)
             .cap(page)
             .build();
         // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
@@ -1115,8 +1086,8 @@ pub fn fs_write_invariants_phase(_: &Caps)
             .expect("FS_WRITE_MEMORY ipc_call failed");
         assert_eq!(
             reply.label,
-            ipc::fs_errors::PERMISSION_DENIED,
-            "FS_WRITE_MEMORY on a rights-attenuated cap: expected PERMISSION_DENIED"
+            ipc::fs_errors::BAD_MEMORY_OFFSET,
+            "FS_WRITE_MEMORY of a run past its source page"
         );
         let returned = reply.caps();
         assert_eq!(
@@ -1419,12 +1390,12 @@ pub fn fs_write_size_bound_phase(_: &Caps)
     let _ = syscall::cap_delete(svctest);
 }
 
-/// fatfs keeps no cap an accepted request carries unless the label records
-/// or returns it: after more `NS_STAT` and `FS_READ` requests, each
-/// carrying a cap, than fatfs's `CSpace` could hold if it kept them, the
-/// driver still mints node caps (`NS_LOOKUP`) and page caps
-/// (`FS_READ_MEMORY`). fatfs once kept every such cap, so a client could
-/// fill its `CSpace` and break every later cap derivation.
+/// fatfs keeps no cap a refused request carries: after more `NS_STAT` and
+/// `FS_READ` requests, each refused by its request gate for the cap it
+/// carries, than fatfs's `CSpace` could hold if it kept them, the driver
+/// still mints node caps (`NS_LOOKUP`) and page caps (`FS_READ_MEMORY`).
+/// fatfs once kept every such cap, so a client could fill its `CSpace` and
+/// break every later cap derivation.
 pub fn fs_carried_caps_dropped_phase(_: &Caps)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -1478,7 +1449,12 @@ pub fn fs_carried_caps_dropped_phase(_: &Caps)
         // A cap a refused transfer left here is freed; a moved one's handle
         // is stale (docs/ipc-design.md § Message Format).
         let _ = syscall::cap_delete(extra);
-        assert_eq!(reply.label, 0, "request {i} carrying a cap: status");
+        assert_eq!(
+            refusal_of(&reply),
+            Some(Refusal::CapCount),
+            "request {i} carrying a cap: reply {:#x}",
+            reply.label
+        );
     }
 
     let (looked_up, _kind, _size) = ns_lookup(svctest, name, 0xFFFF, ipc_buf)

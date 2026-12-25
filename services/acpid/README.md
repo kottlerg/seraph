@@ -21,7 +21,7 @@ acpid/
     ├── hotplug.rs        # PCI hotplug: the `Notify` values, the slot's port, `_EJ0` and `_OST`
     ├── walk.rs           # The `_STA` / `_INI` initialization walk
     ├── bridge.rs         # Host bridges: `_HID`/`_CID`, `_SEG`, `_BBN`, `_OSC`, `_CRS`, `_PRT`
-    ├── table.rs          # Where a served table sits in its region's mapping
+    ├── table.rs          # Where a served table sits in its region's mapping, and its copy
     ├── sim.rs            # Test host over the captured QEMU tables (tests only)
     ├── main.rs           # Entry, bootstrap, the evaluation thread, the watch on acpid's threads
     ├── caps.rs           # svcmgr bootstrap: the service endpoint, the `devmgr.acpi` and

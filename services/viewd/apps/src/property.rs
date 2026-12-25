@@ -24,6 +24,7 @@
 use alloc::vec::Vec;
 
 use ipc::{IpcMessage, fs_errors, fs_labels as fs, ns_labels as ns};
+use namespace_protocol::NodeOp;
 use namespace_protocol::driver::TABLE;
 use objsig::app::tree::{self, BLOCK_LEN, Geometry, stored};
 use objsig::app::{Line, LineRole};
@@ -42,7 +43,7 @@ const MAX_WORDS: usize = 2 + MSG_DATA_WORDS_MAX;
 /// the socket and FIFO operations, which no app tree has a node for:
 /// `action` refuses each whatever rights the cap carries, though the gate
 /// admits some on an app cap (`FS_OPEN_FIFO_READ` needs only `READ`).
-const CHANGES: [u64; 14] = [
+const CHANGES: [u64; 16] = [
     fs::FS_CREATE,
     fs::FS_MKDIR,
     fs::FS_REMOVE,
@@ -52,6 +53,8 @@ const CHANGES: [u64; 14] = [
     fs::FS_TRUNCATE,
     fs::FS_MOUNT,
     fs::FS_UNMOUNT,
+    fs::FS_ADD_SESSION_ENDPOINT,
+    fs::FS_END_SESSION_ENDPOINT,
     fs::FS_BIND,
     fs::FS_CONNECT,
     fs::FS_MKFIFO,
@@ -148,7 +151,10 @@ fn request_holds(label: u64, badge: u64, data: &[u64])
     };
     let wanted = match opcode
     {
-        ns::NS_LOOKUP | ns::NS_STAT | ns::NS_READDIR | ns::NS_FORWARD => Some(Action::Namespace),
+        ns::NS_LOOKUP => Some(Action::Namespace(NodeOp::Lookup)),
+        ns::NS_STAT => Some(Action::Namespace(NodeOp::Stat)),
+        ns::NS_READDIR => Some(Action::Namespace(NodeOp::Readdir)),
+        ns::NS_FORWARD => Some(Action::Namespace(NodeOp::Forward)),
         fs::FS_SESSION => Some(on_node(Action::Session)),
         fs::FS_OPEN => Some(on_node(Action::Open)),
         fs::FS_READ => Some(Action::Read),

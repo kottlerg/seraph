@@ -60,7 +60,7 @@ use ipc::IpcMessage;
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use namespace_protocol::driver::{self, DriverOp, Holder};
-use namespace_protocol::{NamespaceRights, NodeId, OpenRef};
+use namespace_protocol::{NamespaceRights, NodeId, NodeRequest, OpenRef};
 use viewd_tmpfs::NodeRef;
 
 use self::pages::{JobScratch, OwnerStorage, Pages, Trees};
@@ -378,7 +378,6 @@ impl Tmpfs
             }
         };
         let request = Request {
-            msg,
             admitted: &admitted,
             node,
             rights,
@@ -422,13 +421,13 @@ impl Tmpfs
         let admitted = request.admitted;
         match (admitted.op(), open)
         {
-            (DriverOp::Lookup | DriverOp::Stat | DriverOp::Readdir | DriverOp::Forward, _) =>
+            (DriverOp::Node(op), _) =>
             {
                 namespace_protocol::dispatch_request(
                     &mut backend::Backend {
                         trees: &mut self.trees(),
                     },
-                    request.msg,
+                    &NodeRequest::new(op, admitted),
                     self.endpoint,
                     reply,
                 );
@@ -511,7 +510,8 @@ impl Tmpfs
                 | DriverOp::OpenFifoRead
                 | DriverOp::OpenFifoWrite
                 | DriverOp::Mount
-                | DriverOp::Unmount,
+                | DriverOp::Unmount
+                | DriverOp::Endpoint(_),
                 _,
             )
             | (DriverOp::ReadMemory | DriverOp::ReleaseMemory | DriverOp::Close, None) =>
@@ -527,7 +527,6 @@ impl Tmpfs
 /// cap's open's node) and the rights the badge carries.
 struct Request<'a, 'm>
 {
-    msg: &'a IpcMessage,
     admitted: &'a ipc::gate::Admitted<'m, DriverOp>,
     node: NodeId,
     rights: NamespaceRights,

@@ -118,7 +118,7 @@ fn timed_gate_phase(caps: &Caps)
 {
     assert_ne!(
         caps.timed_test, 0,
-        "timed_gate: no timed.test seed in slot 30"
+        "timed_gate: no timed.test seed in slot 31"
     );
     let through = |send| GateCheck::<'_, timed_labels::Op, BadgeLayout> {
         table: &timed_labels::TABLE,

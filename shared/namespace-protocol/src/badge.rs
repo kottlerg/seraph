@@ -89,17 +89,10 @@ pub const fn pack(node_id: NodeId, rights: NamespaceRights) -> u64
 /// (badge bit 48), the lowest bit [`crate::rights::DEFINED_MASK`] leaves
 /// reserved. It is a badge-kind flag, not a right. On a badge that carries
 /// it the badge holds a [`KIND_ID_BITS`]-bit server-private open
-/// identifier, not a [`NodeId`], so [`crate::gate::gate`] and the `NS_*`
-/// dispatch refuse it and only [`crate::gate::gate_open`] decodes it
+/// identifier, not a [`NodeId`], so [`crate::driver::DriverLayout`] reads it
+/// as a kind of its own, which no `NS_*` row admits
 /// (`shared/namespace-protocol/README.md` § Badge shape).
 pub const OPEN_INSTANCE: u64 = 1 << (NODE_ID_BITS + 8);
-
-/// Whether `badge` is an open-instance cap's ([`OPEN_INSTANCE`] set).
-#[must_use]
-pub const fn is_open_instance(badge: u64) -> bool
-{
-    badge & OPEN_INSTANCE != 0
-}
 
 /// Badge bit marking a **session cap**: bit 9 of the rights field (badge bit
 /// 49), a badge-kind flag like [`OPEN_INSTANCE`] and not a right. It marks a
@@ -175,21 +168,6 @@ pub const fn session_id(badge: u64) -> Option<u64>
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct OpenRef(pub u64);
 
-/// The open an open-instance badge names; `None` when `badge` is not one,
-/// including a badge that carries [`SESSION`] beside [`OPEN_INSTANCE`].
-#[must_use]
-pub(crate) const fn open_ref(badge: u64) -> Option<OpenRef>
-{
-    if badge & (SESSION | OPEN_INSTANCE) == OPEN_INSTANCE
-    {
-        Some(OpenRef(gather_id(badge)))
-    }
-    else
-    {
-        None
-    }
-}
-
 /// Pack `(open_id, rights)` into an open-instance cap's badge, with
 /// [`OPEN_INSTANCE`] set. `None` when `open_id` is zero or does not fit
 /// [`KIND_ID_BITS`].
@@ -203,9 +181,9 @@ pub const fn pack_open(open_id: u64, rights: NamespaceRights) -> Option<u64>
     Some(spread_id(open_id) | ((rights.raw() as u64) << NODE_ID_BITS) | OPEN_INSTANCE)
 }
 
-/// Unpack a node-cap badge into `(node_id, rights)`. `pub(crate)` —
-/// external callers go through [`crate::gate::gate`]. Bits beyond the
-/// defined fields are masked off.
+/// Unpack a node-cap badge into `(node_id, rights)`. `pub(crate)`: other
+/// crates read a badge through an admitted request ([`crate::driver::holder`],
+/// [`crate::NodeRequest`]). Bits beyond the defined fields are masked off.
 #[must_use]
 pub(crate) const fn unpack(badge: u64) -> (NodeId, NamespaceRights)
 {
@@ -217,7 +195,10 @@ pub(crate) const fn unpack(badge: u64) -> (NodeId, NamespaceRights)
 #[cfg(test)]
 mod tests
 {
+    use ipc::gate::Layout;
+
     use super::*;
+    use crate::driver::{self, DriverLayout};
     use crate::rights::{LOOKUP, READ, STAT};
 
     #[test]
@@ -284,11 +265,10 @@ mod tests
     {
         let rights = NamespaceRights::from_raw(READ | STAT);
         let badge = pack_open(0x12_3456, rights).expect("fits");
-        assert!(is_open_instance(badge));
-        assert!(!is_open_instance(pack(
-            NodeId::new(0x12_3456).unwrap(),
-            rights
-        )));
+        assert_eq!(
+            badge,
+            pack(NodeId::new(0x12_3456).unwrap(), rights) | OPEN_INSTANCE
+        );
         // The flag is not a right: decoding the field leaves it out.
         let (id, r) = unpack(badge);
         assert_eq!(id.raw(), 0x12_3456);
@@ -312,8 +292,7 @@ mod tests
             let badge = pack_session(id).expect("fits");
             assert_eq!(session_id(badge), Some(id));
             assert!(is_kind_flagged(badge));
-            assert!(!is_open_instance(badge));
-            assert_eq!(open_ref(badge), None);
+            assert_eq!(DriverLayout::decode(badge).kind, driver::SESSION_CAP);
             assert_eq!(unpack(badge).1, NamespaceRights::NONE);
         }
         assert_eq!(pack_session(0), None);
@@ -327,7 +306,8 @@ mod tests
         for id in [1, NODE_ID_MASK + 1, KIND_ID_MASK]
         {
             let badge = pack_open(id, rights).expect("fits");
-            assert_eq!(open_ref(badge), Some(OpenRef(id)));
+            let read = DriverLayout::decode(badge);
+            assert_eq!((read.kind, read.identity), (driver::OPEN, id));
             assert_eq!(session_id(badge), None);
             assert_eq!(unpack(badge).1, rights);
         }
@@ -338,7 +318,7 @@ mod tests
     {
         let both = pack_open(5, NamespaceRights::from_raw(READ)).expect("fits") | SESSION;
         assert!(is_kind_flagged(both));
-        assert_eq!(open_ref(both), None);
+        assert_eq!(DriverLayout::decode(both).kind, driver::NAMELESS);
         assert_eq!(session_id(both), None);
     }
 
@@ -348,7 +328,7 @@ mod tests
         let rights = NamespaceRights::from_raw(READ);
         let node = pack(NodeId::new(5).unwrap(), rights);
         assert!(!is_kind_flagged(node));
-        assert_eq!(open_ref(node), None);
+        assert_eq!(DriverLayout::decode(node).kind, driver::NODE);
         assert_eq!(session_id(node), None);
     }
 

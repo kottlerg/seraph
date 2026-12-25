@@ -31,14 +31,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
-use ipc::swapd_labels::{REDIRECT_BADGE, redirect_admitted};
+use ipc::swapd_labels::{self, REDIRECT_BADGE, SwapdOp};
 use ipc::{IpcMessage, blk_labels, memmgr_errors, memmgr_labels, vfsd_errors, vfsd_labels};
 use layout::{AfterTake, Extent, FaultReply, Geometry, Transfer};
 use std::os::seraph::thread::BuilderExt;
-use syscall_abi::{
-    FAULT_LABEL, FAULT_REDIRECT_WORD, FAULT_REPLY_FORWARD, FAULT_REPLY_RESUME, SyscallError,
-};
+use syscall_abi::{FAULT_REDIRECT_WORD, FAULT_REPLY_FORWARD, FAULT_REPLY_RESUME, SyscallError};
 
 /// Pages of a buffer: a slot, the most bytes a chunk on disk takes.
 const BUF_PAGES: u64 = memmgr_labels::DEMAND_CHUNK_BYTES / syscall_abi::PAGE_SIZE;
@@ -171,9 +170,7 @@ fn main()
 /// its budget.
 fn partition(vfsd: u64, ipc_buf: *mut u64) -> u64
 {
-    let msg = IpcMessage::builder(vfsd_labels::GET_SWAP_PARTITION)
-        .word(0, u64::from(ipc::VFSD_LABELS_VERSION))
-        .build();
+    let msg = IpcMessage::new(vfsd_labels::GET_SWAP_PARTITION);
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(vfsd, &msg, ipc_buf) }
         .unwrap_or_else(|e| fail(format_args!("GET_SWAP_PARTITION failed, err={e}")));
@@ -455,10 +452,10 @@ fn restore(swap: &Swap, word: u64, buf: &mut Buffer) -> FaultReply
     layout::fault_reply(label, decline)
 }
 
-/// The main thread's loop: receive each message on the endpoint `recv`, and
-/// restore each fault memmgr redirected ([`REDIRECT_BADGE`]), resuming or
-/// forwarding it. Any other message is answered `FAULT_REPLY_FORWARD`, its
-/// caps deleted.
+/// The main thread's loop: receive each message on the endpoint `recv`, gate
+/// it on `swapd_labels::TABLE`, which admits only a fault memmgr redirected
+/// (on [`REDIRECT_BADGE`]), and restore that fault, resuming or forwarding
+/// it.
 fn serve_faults(swap: &Swap, recv: u64, mut buf: Buffer, ipc_buf: *mut u64) -> !
 {
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
@@ -479,26 +476,29 @@ fn serve_faults(swap: &Swap, recv: u64, mut buf: Buffer, ipc_buf: *mut u64) -> !
                 continue;
             }
         };
-        let reply = if msg.label == FAULT_LABEL && redirect_admitted(msg.badge)
+        slot.set(match gate(&swapd_labels::TABLE, &msg)
         {
-            restore(swap, msg.word(FAULT_REDIRECT_WORD), &mut buf)
-        }
-        else
-        {
-            for &cap in msg.caps()
+            Ok(admitted) => match admitted.op()
             {
-                let _ = syscall::cap_delete(cap);
-            }
-            FaultReply::Forward(0)
-        };
-        let reply = match reply
-        {
-            FaultReply::Resume => IpcMessage::new(FAULT_REPLY_RESUME),
-            FaultReply::Forward(word) => IpcMessage::builder(FAULT_REPLY_FORWARD)
-                .word(0, word)
-                .build(),
-        };
-        slot.set(reply);
+                SwapdOp::Restore =>
+                {
+                    fault_answer(restore(swap, admitted.word(FAULT_REDIRECT_WORD), &mut buf))
+                }
+            },
+            Err(refused) => refused.reply(),
+        });
+    }
+}
+
+/// The message that answers a redirected fault with `reply`.
+fn fault_answer(reply: FaultReply) -> IpcMessage
+{
+    match reply
+    {
+        FaultReply::Resume => IpcMessage::new(FAULT_REPLY_RESUME),
+        FaultReply::Forward(word) => IpcMessage::builder(FAULT_REPLY_FORWARD)
+            .word(0, word)
+            .build(),
     }
 }
 

@@ -572,7 +572,8 @@ pub trait Words
     {
         self.len() == 0
     }
-    /// Word `index`; 0 past the ring.
+    /// Word `index`, loaded once; 0 past the ring. Another process may write
+    /// the ring, so two loads of a word can give two values.
     fn load(&self, index: usize) -> u64;
     /// Store `word` at `index`, as one 64-bit store; nothing past the ring.
     fn store(&mut self, index: usize, word: u64);
@@ -1387,6 +1388,77 @@ mod tests
         let mut walk = Walk::new(&bytes, &header);
         assert_eq!(walk.next_entry().unwrap().bytes, b"before");
         assert_eq!(walk.next_entry().unwrap().bytes, b"after");
+    }
+
+    /// A ring another process writes: every load gives `word` in place of what
+    /// the writer stored, and each store is checked to lie in the ring.
+    struct Rewritten
+    {
+        mem: Mem,
+        word: u64,
+        loads: core::cell::Cell<usize>,
+    }
+
+    impl Words for Rewritten
+    {
+        fn len(&self) -> usize
+        {
+            self.mem.len()
+        }
+
+        fn load(&self, index: usize) -> u64
+        {
+            assert!(index < self.len(), "word {index} is past the ring");
+            self.loads.set(self.loads.get() + 1);
+            self.word
+        }
+
+        fn store(&mut self, index: usize, word: u64)
+        {
+            assert!(index < self.len(), "word {index} is past the ring");
+            self.mem.store(index, word);
+        }
+
+        fn fence(&mut self) {}
+    }
+
+    // Defect caught: a record length another process rewrote in the ring
+    // taken as the writer's own, so `tail` passes `head`, moves by no record,
+    // or places a load or a store outside the ring.
+    #[test]
+    fn a_length_another_process_rewrote_moves_tail_within_the_writers_records()
+    {
+        let lengths = [
+            0,
+            1,
+            RECORD_HEADER_BYTES - 1,
+            RECORD_HEADER_BYTES,
+            RECORD_HEADER_BYTES + 1,
+            RECORD_BYTES_MAX,
+            RECORD_BYTES_MAX + 1,
+            0xFFFF,
+        ];
+        for (tag, oldest) in [RECORD_TAG, 0, u32::MAX]
+            .into_iter()
+            .flat_map(|tag| lengths.map(|oldest| (tag, oldest)))
+        {
+            let mut ring = Rewritten {
+                mem: Mem::new(RING),
+                word: u64::from(tag) | ((oldest as u64) << 32),
+                loads: core::cell::Cell::new(0),
+            };
+            let mut writer = Writer::open(&mut ring, 1).unwrap();
+            let mut last = writer.header();
+            for seq in 0..4000
+            {
+                assert!(writer.append(&mut ring, &text(seq, b"svc", b"a line of the journal")));
+                let now = writer.header();
+                assert!(last.tail <= now.tail && now.tail <= last.head);
+                assert!(last.head < now.head && now.head - now.tail <= writer.data_len);
+                last = now;
+            }
+            assert!(ring.loads.get() > 0, "the ring never filled");
+        }
     }
 
     // Defect caught: an entry no record holds written anyway, or a previous

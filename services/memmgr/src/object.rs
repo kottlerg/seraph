@@ -17,22 +17,18 @@
 //! (`SYS_MEMORY_COPY`; [`free_pool::MemObject::runs`]), which stay the
 //! object's while the turn runs.
 
-use free_pool::{
-    FILL_CHUNKS, FillChunk, FillPath, NodeIdx, SlotCache, chunk_for, fill_chunks, fill_path,
-};
+use free_pool::{FillPath, NodeIdx, SlotCache, chunk_for, fill_path};
+use ipc::memmgr_requests::{FILL_CHUNKS, FillChunk, decode_fill, decode_object_read};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
-use syscall_abi::{MSG_CAP_SLOTS_MAX, PAGE_SIZE};
+use syscall_abi::PAGE_SIZE;
 
 use crate::capture::Dest;
 use crate::{
-    Answer, Cuts, FaultDecline, MemLedger, back_span_with, cap_badge, delete_caps,
-    ensure_committed_slots, fault_target, release_unmapped_chunk,
+    Answer, Cuts, FaultDecline, MemLedger, Request, back_span_with, badge_of, cap_badge,
+    delete_caps, ensure_committed_slots, fault_target, release_unmapped_chunk,
 };
 
-const _: () = assert!(FILL_CHUNKS as u64 == memmgr_labels::FILL_CHUNKS);
-
-/// Words of an `OBJECT_READ` request before the destination page counts.
-const READ_WORDS: usize = 2;
+const _: () = assert!(FILL_CHUNKS == free_pool::FILL_CHUNKS);
 
 /// `OBJECT_READ`: copy the pages, from `data[0]` on, of the object whose
 /// handle is `caps[0]`, a SEND on `service_ep` read and deleted first, into
@@ -41,16 +37,15 @@ const READ_WORDS: usize = 2;
 /// Deletes every cap before the reply, whatever it is.
 pub(crate) fn handle_object_read(
     l: &mut MemLedger,
-    req: &IpcMessage,
-    caps: &[u64],
+    req: &Request<'_>,
     answer: &mut Answer,
     service_ep: u64,
 )
 {
-    let (handle, dest) = match caps.split_first()
+    let (handle, dest) = match req.caps().split_first()
     {
         Some((&cap, dest)) => (cap_badge(service_ep, cap), dest),
-        None => (None, caps),
+        None => (None, [].as_slice()),
     };
     let served = read(l, req, handle, dest);
     delete_caps(dest);
@@ -68,7 +63,7 @@ pub(crate) fn handle_object_read(
 /// `handle` and whose destination caps are `caps`, or its error label.
 fn read(
     l: &mut MemLedger,
-    req: &IpcMessage,
+    req: &Request<'_>,
     handle: Option<u64>,
     caps: &[u64],
 ) -> Result<IpcMessage, u64>
@@ -79,19 +74,11 @@ fn read(
         .ok_or(memmgr_errors::INVALID_ARGUMENT)?;
     let marked = l.object(obj).is_some_and(|o| o.checkpoint);
     let total = l.object_pages(obj);
-    let first = req.word(0);
-    let short = !caps.is_empty() && req.word_count() < READ_WORDS.saturating_add(caps.len());
-    if first > total || short
-    {
-        return Err(memmgr_errors::INVALID_ARGUMENT);
-    }
-    let mut pages = [0u64; MSG_CAP_SLOTS_MAX];
-    for (i, slot) in pages.iter_mut().enumerate().take(caps.len())
-    {
-        *slot = req.word(READ_WORDS.saturating_add(i));
-    }
-    let pages = pages.get(..caps.len()).unwrap_or(&[]);
-    let held = pages.iter().fold(0u64, |n, &p| n.saturating_add(p));
+    let read = decode_object_read(req.words(), req.caps().len())
+        .filter(|read| read.first <= total)
+        .ok_or(memmgr_errors::INVALID_ARGUMENT)?;
+    let first = read.first;
+    let held = read.pages.iter().fold(0u64, |n, &p| n.saturating_add(p));
     let count = held
         .min(total.saturating_sub(first))
         .min(memmgr_labels::OBJECT_READ_PAGES);
@@ -99,8 +86,8 @@ fn read(
     {
         let dest = Dest {
             caps,
-            offset: req.word(1),
-            pages,
+            offset: read.offset,
+            pages: read.pages,
             used: 0,
         };
         dest.write_object(0, l, obj, first, count)
@@ -177,13 +164,15 @@ pub(crate) unsafe fn write_object(
 /// the pages backed.
 pub(crate) fn handle_fill_region(
     l: &mut MemLedger,
-    req: &IpcMessage,
-    caps: &[u64],
+    req: &Request<'_>,
     answer: &mut Answer,
     service_ep: u64,
 )
 {
-    let handle = caps.first().and_then(|&cap| cap_badge(service_ep, cap));
+    let handle = req
+        .caps()
+        .first()
+        .and_then(|&cap| cap_badge(service_ep, cap));
     match fill_region(l, req, handle)
     {
         Ok(pages) =>
@@ -211,30 +200,23 @@ struct Filled
 /// check every chunk first, then back each named page that holds no data
 /// ([`fill_path`]); returns the pages backed, or the error label, the pages
 /// backed before a failure staying backed, so a repeat backs the rest.
-fn fill_region(l: &mut MemLedger, req: &IpcMessage, handle: Option<u64>) -> Result<u64, u64>
+fn fill_region(l: &mut MemLedger, req: &Request<'_>, handle: Option<u64>) -> Result<u64, u64>
 {
-    let rec = l.find(req.badge).ok_or(memmgr_errors::INVALID_ARGUMENT)?;
+    let rec = l
+        .find(badge_of(req))
+        .ok_or(memmgr_errors::INVALID_ARGUMENT)?;
     let obj = handle
         .filter(|&b| ipc::badge::Badge::from_raw(b).kind() == memmgr_labels::OBJECT_HANDLE)
         .and_then(|b| l.find_object(b))
         .ok_or(memmgr_errors::INVALID_ARGUMENT)?;
-    let mut words = [0u64; FILL_CHUNKS * 2];
-    let sent = req.word_count().saturating_sub(2).min(words.len());
-    for (i, word) in words.iter_mut().enumerate().take(sent)
-    {
-        *word = req.word(i.saturating_add(2));
-    }
-    let first = req.word(0);
-    let (chunks, taken) = fill_chunks(first, req.word(1), words.get(..sent).unwrap_or(&[]))
-        .ok_or(memmgr_errors::INVALID_ARGUMENT)?;
-    let n = usize::try_from(req.word(1)).unwrap_or(0);
+    let fill = decode_fill(req.words()).ok_or(memmgr_errors::INVALID_ARGUMENT)?;
     let aspace_cap = l.aspace_cap(rec);
-    if aspace_cap == 0 || first.saturating_add(taken) > l.object_pages(obj)
+    if aspace_cap == 0 || fill.object_end() > l.object_pages(obj)
     {
         return Err(memmgr_errors::INVALID_ARGUMENT);
     }
     let mut checked: [Option<Filled>; FILL_CHUNKS] = [None, None, None, None];
-    for (slot, chunk) in checked.iter_mut().zip(chunks.iter().take(n))
+    for (slot, chunk) in checked.iter_mut().zip(fill.chunks())
     {
         let f = check(l, rec, *chunk).ok_or(memmgr_errors::INVALID_ARGUMENT)?;
         if path(l, &f) == FillPath::Refuse
@@ -420,20 +402,19 @@ fn decline_label((reason, _): (FaultDecline, u64)) -> u64
 /// caps are read and deleted first.
 pub(crate) fn handle_mark_checkpoint(
     l: &mut MemLedger,
-    req: &IpcMessage,
-    caps: &[u64],
+    req: &Request<'_>,
     answer: &mut Answer,
-    procmgr_badge: u64,
     service_ep: u64,
 )
 {
-    let handle = caps.first().and_then(|&cap| cap_badge(service_ep, cap));
-    let account = caps.get(1).and_then(|&cap| cap_badge(service_ep, cap));
-    if req.badge != procmgr_badge
-    {
-        answer.set_status(memmgr_errors::UNAUTHORIZED);
-        return;
-    }
+    let handle = req
+        .caps()
+        .first()
+        .and_then(|&cap| cap_badge(service_ep, cap));
+    let account = req
+        .caps()
+        .get(1)
+        .and_then(|&cap| cap_badge(service_ep, cap));
     let obj = handle
         .filter(|&b| ipc::badge::Badge::from_raw(b).kind() == memmgr_labels::OBJECT_HANDLE)
         .and_then(|b| l.find_object(b));

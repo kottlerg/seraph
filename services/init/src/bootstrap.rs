@@ -1094,18 +1094,16 @@ pub fn bootstrap_memmgr(
         )
     }?;
 
-    // Mint procmgr's badged SEND cap on memmgr's endpoint. Memmgr will
-    // recognise calls bearing this badge as authorised for the
-    // procmgr-only labels. The badge is in memmgr's process-badge space, a
-    // client badge (kind 0) whose one right is the phys-class right, which
-    // procmgr must not carry, so it is a client badge with no rights over 48
-    // random bits (memmgr refuses the bootstrap otherwise) and a nonzero
-    // identity.
+    // Mint procmgr's badged SEND cap on memmgr's endpoint: a client badge
+    // (kind 0), in memmgr's process-badge space, whose one right is the
+    // process authority, which memmgr's gate requires of the procmgr-only
+    // labels, over 48 random bits with a nonzero identity (memmgr refuses the
+    // bootstrap otherwise).
     let procmgr_badge_on_mm = loop
     {
         let b = ipc::badge::Badge::with_identity_bits(
             ipc::badge::Kind::CLIENT,
-            ipc::badge::Rights::NONE,
+            ipc::memmgr_labels::PROCESS_AUTHORITY,
             mint_bootstrap_badge()?,
         );
         if b.identity() != 0

@@ -1,9 +1,8 @@
 # memmgr IPC Interface
 
 IPC interface specification for memmgr: message labels, wire shapes,
-capability transfer semantics, and the privilege model that
-distinguishes the procmgr-only labels from the universally-callable
-ones.
+capability transfer semantics, and the badge kinds and rights each label
+needs.
 
 ---
 
@@ -32,15 +31,14 @@ or, for procmgr itself, the bootstrap badge init mints and passes in
 memmgr's bootstrap round; memmgr uses it to key the per-process tracking
 table (see [`memory-pool.md`](memory-pool.md) §"Per-Process Tracking").
 
-Two privilege classes:
+The label classes:
 
 - **Procmgr-only** labels (`REGISTER_PROCESS`, `PROCESS_DIED`,
   `DONATE_MEMORY_CAPS`, `DELEGATE_ASPACE`, `MAKE_RESIDENT`,
   `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`, `MARK_NO_LEND`,
-  `QUERY_RESIDENCY`) are callable only over the cap that init transfers to procmgr at procmgr's
-  bootstrap round. memmgr
-  identifies this cap by badge and rejects procmgr-only calls received over
-  any other badged cap, replying `UNAUTHORIZED`.
+  `QUERY_RESIDENCY`) are callable only over a client badge carrying
+  `PROCESS_AUTHORITY` (right 3), which init mints into procmgr's badge and
+  no other badge carries.
 - **Universal** labels (`REQUEST_MEMORY_CAPS`, `RELEASE_MEMORY_CAPS`,
   `REGISTER_REGION`, `UNREGISTER_REGION`,
   `QUERY_MEMORY_USAGE`, `REGISTER_PRESSURE`, `EXTEND_REGION`, `SHRINK_REGION`,
@@ -69,37 +67,43 @@ Two privilege classes:
   `REGISTER_POOL_STATUS`, every process outside a session's tree (§ Label 3). A process in a session
   reads the level and the draw room's state from `QUERY_PRESSURE` (§ Label 40).
 
-memmgr tells the classes apart by the kind and rights of the badge, the pattern of
-[docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern. A client
-badge (kind 0) carries three rights, `memmgr_labels::PHYS_CLASS` (right 0),
-`memmgr_labels::SWAP_AUTHORITY` (right 1) and `memmgr_labels::POOL_STATUS` (right 2). A node
-handle is a badge of kind `memmgr_labels::NODE_HANDLE` (kind 1) with one right per node label
-(`memmgr_labels::node_label_right`) and `memmgr_labels::NODE_REGISTER`, and an object handle a badge
-of kind `memmgr_labels::OBJECT_HANDLE` (kind 2) with no rights. memmgr (`memmgr_labels::served_on`)
-serves a node label only on a `NODE_HANDLE` badge that carries its right, a swap label only on a
-client badge that carries `SWAP_AUTHORITY`, `QUERY_POOL_STATUS` only on a client badge that carries
-`POOL_STATUS`, the object label only on an `OBJECT_HANDLE` badge, and every other label on any
-client badge whatever its rights. A badge of any other kind is served
-nothing, and memmgr replies `UNAUTHORIZED` where it refuses, deleting any cap the message carries.
-The swap authority's badge, a client badge without `POOL_STATUS`, passes the gate for every label
-that is not a node, object or pool-status label, and is served as one that names no process (its
-identity is 0): a label that looks up the sender's record refuses it `INVALID_ARGUMENT`, a
-procmgr-only label `UNAUTHORIZED`, and `QUERY_PRESSURE` and `OBJECT_READ`, which read no record,
-serve it as they serve any client. memmgr draws a process badge as a client badge over 48 random
-bits of nonzero identity, carrying `PHYS_CLASS` for a phys-class process and `POOL_STATUS` for a
-process registered with `REGISTER_POOL_STATUS`, and no other right
-(`memmgr_labels::register_rights`), a node handle's key and an object
-handle's key over 48 random bits, and init mints procmgr's badge on memmgr's endpoint as a client
-badge with no rights over 48 random bits of nonzero identity.
+memmgr decides every message at its request gate
+([docs/ipc-design.md](../../../docs/ipc-design.md) § Request Contract) against one table,
+`memmgr_labels::TABLE`, before it takes a lock or reads a field. The table has a row for each
+label, which names the kind and the rights of the badge, the pattern of
+[docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern, and the
+counts of data words and of capabilities, those the label's **Request** table below lists. The gate
+refuses any other message with `ipc::gate::REQUEST_REFUSED`, `data[0]` the reason, and deletes
+every cap it carries; a `FAULT_LABEL` message it refuses is answered `FAULT_REPLY_KILL`. No
+request carries a version word.
+
+A client badge (kind 0) carries four rights, `memmgr_labels::PHYS_CLASS` (right 0),
+`memmgr_labels::SWAP_AUTHORITY` (right 1), `memmgr_labels::POOL_STATUS` (right 2) and
+`memmgr_labels::PROCESS_AUTHORITY` (right 3). A node handle is a badge of kind
+`memmgr_labels::NODE_HANDLE` (kind 1) with one right per node label (`NODE_RIGHT_*`) and
+`memmgr_labels::NODE_REGISTER`, and an object handle a badge of kind
+`memmgr_labels::OBJECT_HANDLE` (kind 2) with no rights. No row is for another kind, and none
+requires a right to be absent: the one label a right excludes a caller from, `SEAL_OBJECT` for a
+phys-class process, refuses it in its handler with `UNAUTHORIZED` (§ Label 27).
+
+The swap authority's badge is a client badge, so the gate also admits the universal labels on it,
+and memmgr serves them as from a badge that names no process (its identity is 0): a label that looks
+up the sender's record refuses it `INVALID_ARGUMENT`, and `QUERY_PRESSURE` and `OBJECT_READ`, which
+read no record, serve it as they serve any client. memmgr draws a process badge as a client badge
+over 48 random bits of nonzero identity, carrying `PHYS_CLASS` for a phys-class process and
+`POOL_STATUS` for a process registered with `REGISTER_POOL_STATUS`, and no other right
+(`memmgr_labels::register_rights`), and a node handle's key and an object handle's key over 48
+random bits. init mints procmgr's badge on memmgr's endpoint as a client badge carrying
+`PROCESS_AUTHORITY` alone over 48 random bits of nonzero identity.
 
 The badge on an ordinary IPC message is the badge of the sender's cap,
 and it cannot be forged: badges are minted by `cap_derive_badge` only
 under the kernel's derivation rules, and procmgr is the only process
-that holds memmgr's procmgr-only cap. See
+whose badge carries `PROCESS_AUTHORITY`. See
 [docs/capability-model.md](../../../docs/capability-model.md) §"Badges".
 The fault-message badge carries the same guarantee, as below.
 
-A third, kernel-origin class is the **fault message**: when a demand-paged
+The kernel sends memmgr one message, the **fault message**: when a demand-paged
 process's thread takes a page fault, the kernel synthesises an IPC to
 memmgr's endpoint with label `FAULT_LABEL` (`u64::MAX - 1`) and `badge`
 set to the derivation badge of the Endpoint cap bound by
@@ -107,7 +111,8 @@ set to the derivation badge of the Endpoint cap bound by
 process's main thread, binding the process's own badged memmgr cap
 (`ProcessInfo.pager_endpoint_cap`), and copied by the runtime onto each thread
 it spawns (`SYS_THREAD_INHERIT_FAULT_HANDLER`), so the badge is the process's memmgr
-badge. The fault endpoint is memmgr's client endpoint, so any holder of a
+badge. Its row admits a client badge, the kernel's four data words, or five for a forward or a
+redirect, and no capability. The fault endpoint is memmgr's client endpoint, so any holder of a
 badged SEND cap can also send a message labelled `FAULT_LABEL`; memmgr
 does not distinguish it from a kernel delivery, and either way the message
 carries the badge of a cap the sender holds, so it is attributed to the
@@ -161,8 +166,8 @@ state, so memmgr refuses it once that state goes, and it carries only the
 authority to charge to the node: its holder reads the node's usage with it
 (`NODE_QUERY_USAGE`), derives further charge-only handles
 (`NODE_CHARGE_HANDLE`), and has a grant of its own charged to the node by
-passing a copy with `REQUEST_CHARGE_NODE` (§ Label 1). memmgr refuses it every
-other node label with `UNAUTHORIZED`, and `REGISTER_PROCESS` takes it as no
+passing a copy with `REQUEST_CHARGE_NODE` (§ Label 1). memmgr's gate refuses it every
+other label for the right or the kind, and `REGISTER_PROCESS` takes it as no
 charge node, so its holder can neither raise the node's max nor divide, watch,
 steer or release the node, nor charge a process to it. A client hands one to a
 server so that the memory the server spends on the client is charged to the
@@ -220,15 +225,10 @@ memmgr returned to it on its own capability (§ Label 27).
 All requests use `SYS_IPC_CALL` (synchronous call/reply). The message
 label field identifies the operation. Data words and capability slots
 carry arguments; the reply carries results. Error codes below are the
-`memmgr_errors` constants in `shared/ipc`. A label memmgr does not define
-replies `INVALID_ARGUMENT`, or `UNAUTHORIZED` over a node handle or an
-object handle. Every label but the node labels also replies `UNAUTHORIZED`
-over a node handle, every label but `NODE_QUERY_USAGE` and
-`NODE_CHARGE_HANDLE` over a charge-only one, and every label but the object label
-(`OBJECT_RELEASE`) over an object handle (§ Badge Discipline); the node labels' tables
-list the refusal over any other badge, as § Labels 22 to 26 does for the swap labels and
-§ Label 29 for the object label. The swap authority sent a label that is not a swap label
-is served as a badge that names no process (§ Badge Discipline).
+`memmgr_errors` constants in `shared/ipc`, and each label's table lists the
+refusals of a request the gate admitted. A request it does not admit, for its
+label, its badge's kind or rights, its word count or its capability count, is
+refused `REQUEST_REFUSED` whatever the label (§ Badge Discipline).
 
 ### Label 1: `REQUEST_MEMORY_CAPS`
 
@@ -333,7 +333,7 @@ the node when the node's handle state goes (§ Node Handles).
 | 1 | `OUT_OF_MEMORY_CONTIGUOUS` | `REQUIRE_CONTIGUOUS` set; `want_pages` is over `GRANT_REPLY_PAGES`, no run satisfies, or the grant, charged to a node outside the system reserve, would take the growth floor |
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | Best-effort: the pool's free pages do not cover `want_pages`, no run could be taken, the grant, charged to a node outside the system reserve, would take the growth floor, or deriving the caller's copy failed |
 | 3 | `QUOTA` | Tracking-metadata arena could not grow (system RAM exhausted), the kernel's zero of a selected run failed ([`memory-pool.md`](memory-pool.md#frame-contents) § Frame contents), or the caller's region-id sequence is spent (unreachable: 2^48 − 1 grants, [docs/limits.md](../../../docs/limits.md#memmgr) § memmgr) |
-| 4 | `INVALID_ARGUMENT` | `want_pages == 0`, `flags` reserved bits set, badge unknown, or, with `REQUEST_CHARGE_NODE`, `cap[0]` missing, not a node handle, or naming no handle state |
+| 4 | `INVALID_ARGUMENT` | `want_pages == 0`, `flags` reserved bits set, badge unknown, or, with `REQUEST_CHARGE_NODE`, `cap[0]` absent, not a node handle, or naming no handle state |
 | 8 | `LIMIT` | `want_pages` would take the subtree of the node the grant is charged to, or of an ancestor, over its max |
 
 ### Label 2: `RELEASE_MEMORY_CAPS`
@@ -356,7 +356,6 @@ as the per-process tracking anchor and uses the region id to find it.
 | label | 2 |
 | data[0] | `count` (u32) |
 | data[1+i] | `region_id_i` (u64) — region id of region `i` to release |
-| cap[..] | none; memmgr deletes any cap attached (see [Capability Transfer](#capability-transfer)) |
 
 **Reply (success):**
 
@@ -374,7 +373,7 @@ as the per-process tracking anchor and uses the region id to find it.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | caller's badge is unknown |
+| 4 | `INVALID_ARGUMENT` | caller's badge is unknown, or `count` is not the count of region ids sent |
 
 For each region id, memmgr finds the caller's grant that carries it in the
 per-process tracking entry, takes it off the entry, and returns its run to the
@@ -414,14 +413,13 @@ Sharing); memmgr treats it as any record.
 | Field | Value |
 |---|---|
 | label | 3 |
-| data[0] | Caller's `MEMMGR_LABELS_VERSION` |
-| data[1] | Flags: bit 0 `REGISTER_PHYS_CLASS` registers the process phys-class; bit 1 `REGISTER_RESERVE` makes its budget node a reserve node; bit 2 `REGISTER_MAX` gives the node the max in `data[3]`; bit 3 `REGISTER_NODE_HANDLE` returns a handle to the node in `cap[1]`; bit 4 `REGISTER_CHARGE_NODE` puts the node under the node of the handle in `cap[0]`; bit 5 `REGISTER_POOL_STATUS` gives the process's badge `POOL_STATUS` (§ Badge Discipline); other bits reserved, zero |
-| data[2] | Memmgr-side badge of the process whose budget node is the new node's parent, or 0 for a top-level node; ignored with `REGISTER_CHARGE_NODE` |
-| data[3] | With `REGISTER_MAX`: the node's max in pages, `u64::MAX` for none; ignored otherwise |
+| data[0] | Flags: bit 0 `REGISTER_PHYS_CLASS` registers the process phys-class; bit 1 `REGISTER_RESERVE` makes its budget node a reserve node; bit 2 `REGISTER_MAX` gives the node the max in `data[2]`; bit 3 `REGISTER_NODE_HANDLE` returns a handle to the node in `cap[1]`; bit 4 `REGISTER_CHARGE_NODE` puts the node under the node of the handle in `cap[0]`; bit 5 `REGISTER_POOL_STATUS` gives the process's badge `POOL_STATUS` (§ Badge Discipline); other bits reserved, zero |
+| data[1] | Memmgr-side badge of the process whose budget node is the new node's parent, or 0 for a top-level node; ignored with `REGISTER_CHARGE_NODE` |
+| data[2] | With `REGISTER_MAX`: the node's max in pages, `u64::MAX` for none; ignored otherwise |
 | cap[0] | With `REGISTER_CHARGE_NODE`: a node handle (§ Node Handles), which procmgr took from the creator's `CREATE_CHARGE_NODE` request; ownership transfers to memmgr, which deletes it on every path. Absent otherwise; a cap sent without the flag is deleted |
 
 The budget node ([`memory-pool.md`](memory-pool.md) § Distribution policy)
-is created under the node of the process `data[2]` names, or with
+is created under the node of the process `data[1]` names, or with
 `REGISTER_CHARGE_NODE` under the node of the handle in `cap[0]`, so a
 creator that holds a handle charges its child to that node: two children
 charged to one sub-node share its budget. memmgr reads the handle's key with
@@ -437,8 +435,7 @@ system reserve limit it. memmgr refuses a reserve node under a parent outside
 the reserve; whether a creator may ask for a reserve child, and what max it
 asks, is procmgr's to check before it registers.
 
-The badge of the requesting endpoint identifies procmgr; memmgr verifies
-this and rejects the call otherwise. memmgr mints a fresh badge for the
+memmgr mints a fresh badge for the
 new process internally — procmgr does not supply it: a client badge (kind 0) over
 48 random bits of nonzero identity, carrying `PHYS_CLASS` for a phys-class process
 and `POOL_STATUS` with `REGISTER_POOL_STATUS`, and no other right (§ Badge Discipline).
@@ -452,9 +449,9 @@ only for a child created with `CREATE_PHYS_ACCESS`, which it accepts only from
 an un-badged or phys-class creator: init creates devmgr with it and devmgr the
 IOMMU driver (see the
 [procmgr IPC interface](../../procmgr/docs/ipc-interface.md#label-1-create_process)).
-init mints procmgr's badge on memmgr's endpoint with no kind, no rights and a nonzero
-identity, and memmgr refuses a bootstrap whose procmgr badge has any kind or rights bit
-set, so procmgr's own grants lack the right and its badge is no node handle.
+init mints procmgr's badge on memmgr's endpoint as a client badge carrying `PROCESS_AUTHORITY`
+alone and a nonzero identity, and memmgr refuses a bootstrap whose procmgr badge is any other, so
+procmgr's own grants lack `RIGHTS_MEM_PHYS` and its badge is no node handle.
 
 **Reply (success):**
 
@@ -481,10 +478,8 @@ to record alongside the cap and forward in the eventual `PROCESS_DIED`.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | Reserved `data[1]` flag bits set; `data[2]` names no process, or memmgr's or init's own boot record; with `REGISTER_CHARGE_NODE`, `cap[0]` missing, or no node handle whose key names a handle state; or `REGISTER_RESERVE` under a parent outside the reserve |
-| 5 | `UNAUTHORIZED` | Caller is not procmgr |
+| 4 | `INVALID_ARGUMENT` | Reserved `data[0]` flag bits set; `data[1]` names no process, or memmgr's or init's own boot record; with `REGISTER_CHARGE_NODE`, `cap[0]` absent, or no node handle whose key names a handle state; or `REGISTER_RESERVE` under a parent outside the reserve |
 | 6 | `TOO_MANY_PROCESSES` | The tracking table could not take a new entry (its record node, its budget node or, with `REGISTER_NODE_HANDLE`, its handle state could not be allocated: system RAM exhausted), the badge or key draw failed, or a reply cap could not be derived |
-| 7 | `LABEL_VERSION_MISMATCH` | `data[0]` is not memmgr's `MEMMGR_LABELS_VERSION` |
 | 8 | `LIMIT` | The parent node is already `MAX_NODE_DEPTH` deep |
 
 ### Label 4: `PROCESS_DIED`
@@ -536,7 +531,6 @@ IPC. Idempotent on stale badges (already-reaped or never-registered).
 
 | Code | Name | Meaning |
 |---|---|---|
-| 5 | `UNAUTHORIZED` | Caller is not procmgr |
 
 `PROCESS_DIED` for an unknown badge is not an error — memmgr returns
 success with `data[0]` `0`. Reclamation is idempotent. One call holds
@@ -602,7 +596,7 @@ AP-trampoline frame, and boot-module ELF sources. See
 | Field | Value |
 |---|---|
 | label | 5 |
-| cap[..] | Memory caps to donate; each MUST carry WRITE, EXECUTE, RETYPE, and PHYS rights |
+| cap[..] | 1 to 4 Memory caps to donate; each MUST carry WRITE, EXECUTE, RETYPE, and PHYS rights |
 
 **Reply (success):**
 
@@ -612,18 +606,6 @@ AP-trampoline frame, and boot-module ELF sources. See
 | data[0] | `accepted_caps` — number of transferred caps memmgr accepted |
 | data[1] | `accepted_pages` — total pages across the accepted caps |
 | data[2] | `pool_total_pages` — memmgr's owned page count after the donation |
-
-**Reply (error):**
-
-| Field | Value |
-|---|---|
-| label | Nonzero error code |
-
-**Error codes:**
-
-| Code | Name | Meaning |
-|---|---|---|
-| 5 | `UNAUTHORIZED` | Caller is not procmgr; every transferred cap is deleted and none is counted |
 
 A procmgr donation always succeeds. memmgr validates each cap with `cap_info`; a
 cap that is not a Memory cap or lacks a required right is deleted and not
@@ -777,12 +759,6 @@ same two counter reads and the means are exact.
 `data[3]` to `data[48]` are appended after the identity terms;
 readers needing only the identity may ignore them.
 
-**Error codes:**
-
-| Code | Name | Meaning |
-|---|---|---|
-| 5 | `UNAUTHORIZED` | The badge is not a client badge carrying `POOL_STATUS` |
-
 ### Label 7: `REGISTER_REGION`
 
 A demand-paged process registers an anonymous region it has reserved (but
@@ -880,8 +856,7 @@ memmgr stores the cap against the child's tracking entry and drops it on
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | Unknown badge or missing cap (a stray transferred cap is dropped) |
-| 5 | `UNAUTHORIZED` | Caller is not procmgr |
+| 4 | `INVALID_ARGUMENT` | Unknown badge |
 
 ### Label 9: `UNREGISTER_REGION`
 
@@ -1010,7 +985,7 @@ that fails, for a cap the client revoked, is dropped.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | Unknown badge, zero `bits`, a bit of `bits` or `draw_room_bits` above the low 32, or `cap[0]` missing or not a Notification with Notify rights; memmgr deletes the cap, and any earlier registration stays |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, zero `bits`, a bit of `bits` or `draw_room_bits` above the low 32, or a `cap[0]` that is not a Notification with Notify rights; memmgr deletes the cap, and any earlier registration stays |
 
 ### Label 12: `EXTEND_REGION`
 
@@ -1116,7 +1091,6 @@ at or below the usage signals the node's limit event (§ Label 17).
 | Code | Name | Meaning |
 |---|---|---|
 | 4 | `INVALID_ARGUMENT` | The handle's key names no handle state (released, or its owner gone) |
-| 5 | `UNAUTHORIZED` | The badge is not a node handle, or is a charge-only one |
 
 ### Label 15: `NODE_CREATE`
 
@@ -1161,7 +1135,6 @@ state, so no unnamed sub-node is left behind.
 |---|---|---|
 | 3 | `QUOTA` | The node, its handle state or its index entry could not be allocated (system RAM exhausted), the charge of the sub-node's slots would leave fewer free pages than the growth floor, the key draw failed, or the handle could not be derived |
 | 4 | `INVALID_ARGUMENT` | The handle's key names no handle state, or its owner holds no record; `data[1]` sets a bit other than `SUB_NODE_RESERVE`; or it sets `SUB_NODE_RESERVE` with `max_pages` `u64::MAX` or under a node outside the reserve |
-| 5 | `UNAUTHORIZED` | The badge is not a node handle, or is a charge-only one |
 | 8 | `LIMIT` | The charge of the sub-node's slots would take the subtree of the handle's node, or of an ancestor, over its max; or the handle's node is already `MAX_NODE_DEPTH` (256) deep ([memory-pool.md](memory-pool.md#distribution-policy) § Distribution policy) |
 
 ### Label 16: `NODE_QUERY_USAGE`
@@ -1184,7 +1157,6 @@ pages the floor is held against ([`memory-pool.md`](memory-pool.md)
 | Code | Name | Meaning |
 |---|---|---|
 | 4 | `INVALID_ARGUMENT` | The handle's key names no handle state |
-| 5 | `UNAUTHORIZED` | The badge is not a node handle |
 
 ### Label 17: `NODE_REGISTER_LIMIT`
 
@@ -1223,8 +1195,7 @@ want of free RAM, not of a max, signals no node.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | The handle's key names no handle state, zero `bits`, `cap[0]` missing or not a Notification with Notify rights, or `cap[1]` missing, not a cap on memmgr's endpoint, or a node handle, or its badge names no process; memmgr deletes both caps, and any earlier registration stays |
-| 5 | `UNAUTHORIZED` | The badge is not a node handle, or is a charge-only one; memmgr deletes the caps |
+| 4 | `INVALID_ARGUMENT` | The handle's key names no handle state, zero `bits`, `cap[0]` not a Notification with Notify rights, or `cap[1]` not a cap on memmgr's endpoint, or a node handle, or its badge names no process; memmgr deletes both caps, and any earlier registration stays |
 | 6 | `TOO_MANY_PROCESSES` | The registration's arena slot could not be allocated: system RAM exhausted; memmgr deletes both caps, and any earlier registration stays |
 
 ### Label 18: `NODE_RELEASE`
@@ -1250,7 +1221,6 @@ process's own node is refused: its handle state goes with the process.
 | Code | Name | Meaning |
 |---|---|---|
 | 4 | `INVALID_ARGUMENT` | The handle's key names no handle state, or it names a process's own node |
-| 5 | `UNAUTHORIZED` | The badge is not a node handle, or is a charge-only one |
 
 ### Label 19: `CREATE_SUB_NODE`
 
@@ -1278,7 +1248,6 @@ caller as the owner of the sub-node's handle state.
 |---|---|---|
 | 3 | `QUOTA` | As `NODE_CREATE` |
 | 4 | `INVALID_ARGUMENT` | Unknown badge, or flags `NODE_CREATE` refuses, the caller's node standing for the handle's |
-| 5 | `UNAUTHORIZED` | The badge is a node handle |
 | 8 | `LIMIT` | As `NODE_CREATE`, for the caller's node |
 
 ### Label 20: `DISCARD_RANGE`
@@ -1319,7 +1288,6 @@ a range already discarded.
 | Code | Name | Meaning |
 |---|---|---|
 | 4 | `INVALID_ARGUMENT` | Unknown badge, no region holds `va`, the region is an attachment (§ Label 28) or one an `UNREGISTER_REGION` has marked (§ Label 9), or a range that breaks the rule above or leaves the region |
-| 5 | `UNAUTHORIZED` | The badge is a node handle |
 
 ### Label 21: `MAKE_RESIDENT`
 
@@ -1385,14 +1353,12 @@ reads them as such, while the rest of the range is still made resident.
 |---|---|---|
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | A chunk could not be restored: its restore was not admitted, or a map failed; the chunks before it are resident |
 | 4 | `INVALID_ARGUMENT` | Unknown badge, zero length, or a range past the address space |
-| 5 | `UNAUTHORIZED` | The caller is not procmgr |
 
 ### Labels 22 to 26: the swap labels
 
 The swap service's interface to memmgr's disk tier
 ([`memory-pool.md`](memory-pool.md#disk-tier) § Disk tier). Privilege: the
-swap authority only (§ Badge Discipline); every other badge is refused
-`UNAUTHORIZED`, its caps deleted. memmgr performs no device I/O and waits on
+swap authority only (§ Badge Discipline). memmgr performs no device I/O and waits on
 no swap service: each label is a request the swap service makes, and the
 redirect of a fault on a chunk on disk is a fault reply (§ Kernel-origin fault
 message). `SWAP_REGISTER` gives memmgr its caps to keep; each other label that
@@ -1408,7 +1374,7 @@ holds one chunk (`DEMAND_CHUNK_BYTES`).
 |---|---|
 | label | 22 |
 | data[0] | the slots the swap service's partition holds; nonzero |
-| data[1] | with `caps[1]`, the bits memmgr sends on it; nonzero |
+| data[1] | with `caps[1]`, the bits memmgr sends on it, nonzero; ignored otherwise |
 | caps[0] | a SEND on the endpoint memmgr redirects each fault on a chunk on disk to, with any rights; memmgr keeps it |
 | caps[1] | optional: a Notification with the Notify right memmgr sends `data[1]` on when `MAKE_RESIDENT` or `CAPTURE_CHUNKS` posts a slot word for the swap service (§ Label 21, § Label 26, § Label 31); memmgr keeps it |
 
@@ -1425,7 +1391,7 @@ slot map's window ([docs/limits.md](../../../docs/limits.md) § memmgr).
 | Code | Name | Meaning |
 |---|---|---|
 | 0 | `SUCCESS` | Registered; `data[0]` the slots memmgr uses |
-| 4 | `INVALID_ARGUMENT` | `caps[0]` missing, no Endpoint cap, or a cap on memmgr's own endpoint; `caps[1]` present and no Notification with the Notify right, or `data[1]` zero with it; the count 0, or below a slot ever taken, one on the free list included; or memmgr's key draw failed at start, so the disk tier is off. memmgr deletes the caps, and any earlier registration stays |
+| 4 | `INVALID_ARGUMENT` | `caps[0]` no Endpoint cap, or a cap on memmgr's own endpoint; `caps[1]` present and no Notification with the Notify right, or `data[1]` zero with it; the count 0, or below a slot ever taken, one on the free list included; or memmgr's key draw failed at start, so the disk tier is off. memmgr deletes the caps, and any earlier registration stays |
 
 #### Label 23: `SWAP_TAKE`
 
@@ -1453,7 +1419,7 @@ The chunk is writing until `SWAP_DONE`.
 |---|---|---|
 | 0 | `SUCCESS` | `data[0]` the slot, `data[1]` its byte count, `data[2]` its slot word, the word a fault on the chunk is redirected with (§ Kernel-origin fault message) |
 | 3 | `QUOTA` | The arena or the slot map could not grow, or the chunk's store runs, or a raw chunk's runs, could not be mapped |
-| 4 | `INVALID_ARGUMENT` | No swap service is registered, or `caps[0]` missing, no Memory cap, smaller than a chunk, or one the kernel does not write (`SYS_MEMORY_WRITE`) |
+| 4 | `INVALID_ARGUMENT` | No swap service is registered, or `caps[0]` no Memory cap, smaller than a chunk, or one the kernel does not write (`SYS_MEMORY_WRITE`) |
 | 9 | `NOTHING_TO_TAKE` | The walk found no compressed or raw chunk within its bound; the next request goes on from where it stopped |
 | 10 | `SWAP_FULL` | Every registered slot is taken |
 
@@ -1506,7 +1472,7 @@ lost and frees its slot.
 | Code | Name | Meaning |
 |---|---|---|
 | 0 | `SUCCESS` | The chunk is resident |
-| 4 | `INVALID_ARGUMENT` | `caps[0]` missing, no Memory cap, smaller than the slot's bytes, or not mappable: a request the swap service corrects; the fault it holds stays held |
+| 4 | `INVALID_ARGUMENT` | `caps[0]` no Memory cap, smaller than the slot's bytes, or not mappable: a request the swap service corrects; the fault it holds stays held |
 | 11 | `RESTORE_DECLINED` | `data[0]` the fault decline word the swap service forwards the held fault with (`FAULT_REPLY_FORWARD`): code 12 with detail 1 when the tag failed and the chunk is lost, else the code of the restore memmgr could not make, the chunk staying on disk |
 | 12 | `RESTORE_STALE` | The word names no chunk on disk; nothing changed. The swap service resumes the held fault (`FAULT_REPLY_RESUME`): the thread faults again and memmgr serves the fault as the chunk now stands, mapped when another restore made it resident |
 
@@ -1572,8 +1538,8 @@ object handle to it.
 | Code | Name | Meaning |
 |---|---|---|
 | 3 | `QUOTA` | memmgr's metadata arena could not grow, or the handle could not be derived |
-| 4 | `INVALID_ARGUMENT` | Unknown badge, a count out of range or past the words sent, an id that names no grant of the caller or is named twice, a grant charged to a node handle's node, or a grant that fails the quiescence check |
-| 5 | `UNAUTHORIZED` | A phys-class caller, or a badge that is a handle |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, a count out of range or not the count of ids sent, an id that names no grant of the caller or is named twice, a grant charged to a node handle's node, or a grant that fails the quiescence check |
+| 5 | `UNAUTHORIZED` | A phys-class caller |
 
 #### Label 28: `ATTACH_OBJECT`
 
@@ -1639,7 +1605,6 @@ whose call was interrupted makes it again.
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The attachment's share of `promised`, and the metadata pages its slots add, would leave fewer of the free pages and the overcommit allowance outside `promised` than the growth floor, for a caller outside the system reserve, or than none ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit), or the zero frame of a zero-object attachment could not be taken |
 | 3 | `QUOTA` | Tracking-metadata arena could not grow (system RAM exhausted), for the region or for a new zero frame's record |
 | 4 | `INVALID_ARGUMENT` | Unknown badge, bad alignment, zero length, an unknown prot or flag bit, `MAP_EXECUTABLE` with `MAP_WRITABLE` or for the zero object, `MAP_WRITABLE` without `ATTACH_PRIVATE`, a cap that is no live object handle, pages past the object's end, a `first_page` other than 0 for the zero object, or overlap |
-| 5 | `UNAUTHORIZED` | The badge is a handle |
 | 8 | `LIMIT` | The attachment's charge, the metadata pages its slots add included, would take the subtree of the caller's budget node, or of an ancestor, over its max; or it would map a frame past the bound memmgr keeps its mappings under: the object is attached `OBJECT_MAX_ATTACHMENTS` times, or a zero-object attachment is longer than `ZERO_FRAME_SPAN` pages, the most one zero frame backs ([`memory-pool.md`](memory-pool.md#memory-objects) § Memory objects, Mapping bound) |
 
 #### Label 29: `OBJECT_RELEASE`
@@ -1665,7 +1630,6 @@ mapping or a capability other than memmgr's still reaches it
 | Code | Name | Meaning |
 |---|---|---|
 | 4 | `INVALID_ARGUMENT` | The handle's key names no live object |
-| 5 | `UNAUTHORIZED` | The badge is not an object handle |
 
 ### Label 30: `MAKE_PRIVATE`
 
@@ -1712,7 +1676,6 @@ regions visited ([docs/limits.md](../../../docs/limits.md) § memmgr).
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | A shared attachment's copy was refused its page as a committed `REGISTER_REGION` is, or a copy could not be made, mapped or recorded; the pages before it are the process's own |
 | 3 | `QUOTA` | memmgr's metadata arena could not grow |
 | 4 | `INVALID_ARGUMENT` | Unknown badge, zero length, or a range past the address space |
-| 5 | `UNAUTHORIZED` | The caller is not procmgr |
 
 ### Label 31: `CAPTURE_CHUNKS`
 
@@ -1745,8 +1708,8 @@ disk with no swap service to ask, it reports with no page written
 | data[1] | the cursor, where the walk starts: page-aligned, and inside a region a chunk's base |
 | data[2] | the end, past the cursor: page-aligned, and inside a region a chunk's base |
 | data[3] | flags: `CAPTURE_COUNT` (1), `CAPTURE_IMAGE` (2), or 0 |
-| data[4] | the page offset into `caps[0]` at which the destination starts |
-| data[5 + i] | the destination pages of `caps[i]`, from that offset for `caps[0]` |
+| data[4] | the page offset into `caps[0]` at which the destination starts; not sent with `CAPTURE_COUNT` |
+| data[5 + i] | the destination pages of `caps[i]`, from that offset for `caps[0]`: one word for each destination cap, and none with `CAPTURE_COUNT` |
 | caps | Memory caps with the map and write rights: the destination, in order; with `CAPTURE_IMAGE`, then the handle of the process's image object (`SEAL_OBJECT`, § Label 27), so at most three destination caps. memmgr deletes them once it has served the request, whatever the reply |
 
 memmgr walks the process's regions that `[cursor, end)` meets, in address order. A region whose
@@ -1764,12 +1727,12 @@ descriptors, or `CAPTURE_VISITS` (64) regions, chunks and ranges visited
 ([docs/limits.md](../../../docs/limits.md) § memmgr), never between a region and its first chunk or
 range: a walk that stops there stops at the region's base, before its descriptor.
 
-With `CAPTURE_COUNT`, the request carries no destination cap and memmgr writes nothing: it counts
-the pages it would write that no mapping of the process shows, the backed pages of the evicted
-chunks of the range, those on disk included and lost ones aside, and the pages of attachments of
-an object other than the image and the zero object with no copy of their own, so procmgr can take
-frames for them before it holds the process; and it posts each chunk on disk to the swap service,
-counting those it posted.
+With `CAPTURE_COUNT`, the request ends at `data[3]` and carries no destination cap, and memmgr
+writes nothing: it counts the pages it would write that no mapping of the process shows, the
+backed pages of the evicted chunks of the range, those on disk included and lost ones aside, and
+the pages of attachments of an object other than the image and the zero object with no copy of
+their own, so procmgr can take frames for them before it holds the process; and it posts each
+chunk on disk to the swap service, counting those it posted.
 
 **Reply (success):**
 
@@ -1807,8 +1770,7 @@ could not read.
 | Code | Name | Meaning |
 |---|---|---|
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The kernel did not write a destination page (`SYS_MEMORY_WRITE`, or `SYS_MEMORY_COPY` for an object page): a cap without the map and write rights, or a range of it the kernel refuses |
-| 4 | `INVALID_ARGUMENT` | Unknown badge, an end not past the cursor, a cursor or end not on a page or inside a region off a chunk's base, a flag bit not defined, `CAPTURE_IMAGE` without a cap or with one that names no object, or a destination page count missing for a cap |
-| 5 | `UNAUTHORIZED` | The caller is not procmgr |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, an end not past the cursor, a cursor or end not on a page or inside a region off a chunk's base, a flag bit not defined, `CAPTURE_IMAGE` without a cap or with one that names no object, or words or caps other than the flags call for: a destination page count missing for a cap or without one, or with `CAPTURE_COUNT` a word past `data[3]` or a destination cap |
 
 ### Label 32: `NODE_SET_RECLAIM`
 
@@ -1849,7 +1811,6 @@ against (§ Label 16).
 | Code | Name | Meaning |
 |---|---|---|
 | 4 | `INVALID_ARGUMENT` | The handle's key names no handle state, or the weight is outside `NODE_WEIGHT_MIN` to `NODE_WEIGHT_MAX` |
-| 5 | `UNAUTHORIZED` | The badge is not a node handle, or is a charge-only one |
 
 ### Label 33: `NODE_CHARGE_HANDLE`
 
@@ -1875,7 +1836,6 @@ names, and is refused once that state goes. A reply that does not reach the call
 |---|---|---|
 | 3 | `QUOTA` | The handle could not be derived |
 | 4 | `INVALID_ARGUMENT` | The handle's key names no handle state |
-| 5 | `UNAUTHORIZED` | The badge is not a node handle |
 
 ### Label 34: `REGISTER_DONATION_END`
 
@@ -1913,8 +1873,7 @@ is not told; its grants keep their charge until it releases them or dies.
 | Code | Name | Meaning |
 |---|---|---|
 | 3 | `QUOTA` | The registration's arena slot could not be allocated: system RAM exhausted; memmgr deletes the cap, and any earlier registration stays |
-| 4 | `INVALID_ARGUMENT` | Zero `bits`, `cap[0]` missing or not a Notification with Notify rights, or the badge names no process; memmgr deletes the cap, and any earlier registration stays |
-| 5 | `UNAUTHORIZED` | The badge is a node handle or an object handle; memmgr deletes the cap |
+| 4 | `INVALID_ARGUMENT` | Zero `bits`, `cap[0]` not a Notification with Notify rights, or the badge names no process; memmgr deletes the cap, and any earlier registration stays |
 
 ### Labels 35 to 37: checkpoint and restore
 
@@ -1967,8 +1926,7 @@ object's pages; no caps.
 | Code | Name | Meaning |
 |---|---|---|
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The kernel did not copy into a destination page (`SYS_MEMORY_COPY`): a cap without the map and write rights, or a range of it the kernel refuses |
-| 4 | `INVALID_ARGUMENT` | No cap, a `cap[0]` that is not a SEND on memmgr's endpoint carrying a live object handle (one whose state is gone included, § Label 29), `data[0]` past the object's end, or a destination page count missing for a cap |
-| 5 | `UNAUTHORIZED` | The badge is a node handle or an object handle |
+| 4 | `INVALID_ARGUMENT` | A `cap[0]` that is not a SEND on memmgr's endpoint carrying a live object handle (one whose state is gone included, § Label 29), `data[0]` past the object's end, or a destination page count missing for a cap or without one |
 
 #### Label 36: `FILL_REGION`
 
@@ -2013,8 +1971,7 @@ cannot meet does.
 |---|---|---|
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | No page of the pool could back a page, a committed region's commitment was spent, a map failed, or the request's own draws evicted a chunk it names |
 | 3 | `QUOTA` | The arena slots recording a run could not be allocated |
-| 4 | `INVALID_ARGUMENT` | The badge names no process, the process has no delegated address space (§ Label 8), `n` is out of range, a base is no chunk's base in such a region or not above the one before, a mask names a page past its chunk, `cap[0]` is missing or no live object handle, the masks name pages past the object's end, or a chunk that is not resident has a named page holding no data |
-| 5 | `UNAUTHORIZED` | The badge is a node handle or an object handle |
+| 4 | `INVALID_ARGUMENT` | The badge names no process, the process has no delegated address space (§ Label 8), `n` is out of range or not the count of chunks sent, a base is no chunk's base in such a region or not above the one before, a mask names a page past its chunk, `cap[0]` is no live object handle, the masks name pages past the object's end, or a chunk that is not resident has a named page holding no data |
 | 8 | `LIMIT` | The max of the caller's budget node or of an ancestor refused a page, as for a fault |
 
 #### Label 37: `MARK_CHECKPOINT`
@@ -2043,8 +2000,7 @@ label clears it. `OBJECT_READ` reports it (§ Label 35).
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | A cap is missing, the handle names no live object, or the account is no SEND on memmgr's endpoint or names another record than the object's sealer |
-| 5 | `UNAUTHORIZED` | The caller is not procmgr |
+| 4 | `INVALID_ARGUMENT` | The handle names no live object, or the account is no SEND on memmgr's endpoint or names another record than the object's sealer |
 
 #### Label 38: `MARK_NO_LEND`
 
@@ -2089,7 +2045,6 @@ walk unlends nothing more.
 | Code | Name | Meaning |
 |---|---|---|
 | 4 | `INVALID_ARGUMENT` | The badge names no process |
-| 5 | `UNAUTHORIZED` | The caller is not procmgr |
 
 ### Label 39: `QUERY_RESIDENCY`
 
@@ -2109,7 +2064,7 @@ sends it for a holder of its debug authority (`services/procmgr/docs/ipc-interfa
 | data[0] | the process's memmgr badge (from its `REGISTER_PROCESS` reply) |
 | data[1] | `va`, page-aligned |
 | data[2] | `len_bytes`, a nonzero multiple of the page size |
-| data[3] | optional: a NUMA node `n` as `n + 1`, whose resident pages `data[10]` of the reply counts; 0 or absent for none |
+| data[3] | a NUMA node `n` as `n + 1`, whose resident pages `data[10]` of the reply counts; 0 for none |
 
 memmgr counts under the ledger lock, taken exclusively after the process's stripe
 ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency), so the part of the range one request
@@ -2154,7 +2109,6 @@ for no node. `memmgr_labels::RESIDENCY_STOP` to `memmgr_labels::RESIDENCY_ON_NOD
 | Code | Name | Meaning |
 |---|---|---|
 | 4 | `INVALID_ARGUMENT` | Unknown badge, a `va` or a length off a page, a zero length, a range past the address space, or a node at or past the kernel's node count (`SystemInfoType::NodeCount`) |
-| 5 | `UNAUTHORIZED` | The caller is not procmgr |
 
 ### Label 40: `QUERY_PRESSURE`
 
@@ -2180,12 +2134,6 @@ The three words are read at one instant, under the ledger lock. `memmgr_labels::
 `PRESSURE_DRAW_OPEN` and `PRESSURE_DRAW_SHORT` name them, and `memmgr_labels::decode_pressure`
 reads a reply, refusing one whose words are not of that form. A `REGISTER_PRESSURE` registrant
 woken by a bit reads here the level or the opening the bit announced, or a later state (§ Label 11).
-
-**Error codes:**
-
-| Code | Name | Meaning |
-|---|---|---|
-| 5 | `UNAUTHORIZED` | The badge is not a client badge (a node handle or an object handle) |
 
 ### Kernel-origin fault message (`FAULT_LABEL`)
 
@@ -2373,20 +2321,15 @@ reclaims. `RELEASE_MEMORY_CAPS` names each region by its region id, and
 retained intermediary to the free pool; memmgr does not derive from the
 caller's cap.
 
-Only fifteen labels carry caps in their contract: `DONATE_MEMORY_CAPS`, `CAPTURE_CHUNKS` and
-`OBJECT_READ` (every attached cap), `REQUEST_MEMORY_CAPS` (`cap[0]`), `DELEGATE_ASPACE` (`cap[0]`),
-`REGISTER_PRESSURE` (`cap[0]`), `REGISTER_PROCESS` (`cap[0]`), `NODE_REGISTER_LIMIT` (`cap[0]` and
-`cap[1]`), the swap labels `SWAP_REGISTER` (`cap[0]` and `cap[1]`), `SWAP_TAKE` and `SWAP_RESTORE`
-(`cap[0]`), `ATTACH_OBJECT` (`cap[0]`), `REGISTER_DONATION_END` (`cap[0]`), `FILL_REGION`
-(`cap[0]`), and `MARK_CHECKPOINT` (`cap[0]` and `cap[1]`). memmgr deletes every other cap a message
-carries before it handles the message, whatever the label, the caller, or the reply: the caps
-attached to any other label (a `FAULT_LABEL` message, `SEAL_OBJECT`'s handed-back grants and an
-unknown label included), the caps after `cap[0]` on `REQUEST_MEMORY_CAPS`, `DELEGATE_ASPACE`,
+Sixteen labels carry caps in their contract: `DONATE_MEMORY_CAPS`, `CAPTURE_CHUNKS`,
+`OBJECT_READ` and `SEAL_OBJECT` (up to four), `REQUEST_MEMORY_CAPS`, `DELEGATE_ASPACE`,
 `REGISTER_PRESSURE`, `REGISTER_PROCESS`, `SWAP_TAKE`, `SWAP_RESTORE`, `ATTACH_OBJECT`,
-`REGISTER_DONATION_END` and `FILL_REGION`, every cap on `SWAP_DONE` and `SWAP_WANTED`, and the caps
-after `cap[1]` on `NODE_REGISTER_LIMIT`, `SWAP_REGISTER` and `MARK_CHECKPOINT`. It deletes the
-contract caps as well when a procmgr-only label's caller is not procmgr, when a label's class does
-not match the badge (§ Badge Discipline), and in the error cases the labels' sections state.
+`REGISTER_DONATION_END` and `FILL_REGION` (`cap[0]`), and `NODE_REGISTER_LIMIT`,
+`SWAP_REGISTER` and `MARK_CHECKPOINT` (`cap[0]` and `cap[1]`). The gate refuses a message with
+more or fewer than its label's row admits and deletes every cap of a message it refuses, a
+`FAULT_LABEL` message with a cap included (§ Badge Discipline), so a handler receives its label's
+contract caps and no other, and deletes them in the error cases the labels' sections state.
+`SEAL_OBJECT` deletes the caps handed back to it before it looks at the grants, and
 `CAPTURE_CHUNKS` and `OBJECT_READ` delete their caps once they have served the request, whatever the
 reply. `SWAP_REGISTER` keeps its `cap[0]` as the swap service's endpoint, and its `cap[1]`, when
 present, as the swap service's want Notification; `SWAP_TAKE` and `SWAP_RESTORE` move their `cap[0]`

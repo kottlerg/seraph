@@ -2597,8 +2597,6 @@ fn map_fs_error(reply: &ipc::IpcMessage) -> io::Error
             io::const_error!(io::ErrorKind::InvalidInput, "fs: bad frame offset"),
         fs_errors::PERMISSION_DENIED =>
             io::const_error!(io::ErrorKind::PermissionDenied, "fs: permission denied"),
-        fs_errors::LABEL_VERSION_MISMATCH =>
-            io::const_error!(io::ErrorKind::Other, "fs: label version mismatch"),
         fs_errors::EXISTS =>
             io::const_error!(io::ErrorKind::AlreadyExists, "fs: already exists"),
         fs_errors::NO_SPACE =>

@@ -111,25 +111,28 @@ pub struct Caps
     /// `SEND|GRANT` on acpid's service endpoint whose client badge carries
     /// `POWER_AUTHORITY` (`acpid.power.test`), in slot 28.
     pub acpid_power_test: u64,
+    /// `SEND|GRANT` of the client kind on swapd's endpoint (`swapd.restore`), in
+    /// slot 29, on which swapd serves nothing.
+    pub swapd_restore: u64,
     /// `SEND|GRANT` on pwrmgr's service endpoint whose client badge carries
-    /// `SHUTDOWN_AUTHORITY` (`pwrmgr.shutdown.test`), in slot 29.
+    /// `SHUTDOWN_AUTHORITY` (`pwrmgr.shutdown.test`), in slot 30.
     pub pwrmgr_shutdown_test: u64,
     /// `SEND|GRANT` on timed's service endpoint with a client badge of no right
-    /// (`timed.test`), in slot 30.
+    /// (`timed.test`), in slot 31.
     pub timed_test: u64,
     /// `SEND|GRANT` on the `stopsrc` fixture's service endpoint with a client
-    /// badge of no right (`stopsrc.ctl.test`), in slot 31; 0 in a boot that
+    /// badge of no right (`stopsrc.ctl.test`), in slot 32; 0 in a boot that
     /// stages no `stopsrc`.
     pub stopsrc_ctl_test: u64,
     /// `DEBUG_AUTHORITY`-badged `SEND|GRANT` on procmgr, which the recipe's
-    /// `debug_authority = yes` delivers in slot 32, after the seeds.
+    /// `debug_authority = yes` delivers in slot 33, after the seeds.
     pub debug_authority: u64,
     /// SEND of the stop kind on svcmgr's service endpoint (`STOP_BADGE`),
-    /// which the recipe's `stop_authority = yes` delivers in slot 33, after
+    /// which the recipe's `stop_authority = yes` delivers in slot 34, after
     /// the debug-authority slot.
     pub stop_authority: u64,
     /// A `PmuControl` copy carrying `Configure`, which the recipe's
-    /// `pmu_authority = yes` delivers in slot 34, after the stop-authority
+    /// `pmu_authority = yes` delivers in slot 35, after the stop-authority
     /// slot.
     pub pmu_authority: u64,
 }
@@ -159,7 +162,7 @@ fn request_round() -> Caps
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: IPC buffer is registered by `_start` and page-aligned by
     // the boot protocol.
-    // Thirty-two seeds and the debug-, stop- and PMU-authority slots take nine rounds; an
+    // Thirty-three seeds and the debug-, stop- and PMU-authority slots take nine rounds; an
     // absent slot decodes as `0`, and a round that does not decode leaves every slot `0`.
     let Ok(
         [
@@ -192,6 +195,7 @@ fn request_round() -> Caps
             vfsd_sessions_test,
             logd_sessions_test,
             acpid_power_test,
+            swapd_restore,
             pwrmgr_shutdown_test,
             timed_test,
             stopsrc_ctl_test,
@@ -199,7 +203,7 @@ fn request_round() -> Caps
             stop_authority,
             pmu_authority,
         ],
-    ) = (unsafe { ipc::bootstrap::request_slots::<35>(info.creator_endpoint, ipc_buf) })
+    ) = (unsafe { ipc::bootstrap::request_slots::<36>(info.creator_endpoint, ipc_buf) })
     else
     {
         return caps;
@@ -233,6 +237,7 @@ fn request_round() -> Caps
     caps.vfsd_sessions_test = vfsd_sessions_test;
     caps.logd_sessions_test = logd_sessions_test;
     caps.acpid_power_test = acpid_power_test;
+    caps.swapd_restore = swapd_restore;
     caps.pwrmgr_shutdown_test = pwrmgr_shutdown_test;
     caps.timed_test = timed_test;
     caps.stopsrc_ctl_test = stopsrc_ctl_test;

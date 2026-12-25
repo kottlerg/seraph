@@ -192,10 +192,7 @@ impl Tmpfs
             DriverOp::OpenFifoRead => self.open_fifo(request, FifoEnd::Read, reply),
             DriverOp::OpenFifoWrite => self.open_fifo(request, FifoEnd::Write, reply),
             // `Tmpfs::dispatch` sends no other operation here.
-            DriverOp::Lookup
-            | DriverOp::Stat
-            | DriverOp::Readdir
-            | DriverOp::Forward
+            DriverOp::Node(_)
             | DriverOp::Session
             | DriverOp::Open
             | DriverOp::Create
@@ -210,7 +207,8 @@ impl Tmpfs
             | DriverOp::ReleaseMemory
             | DriverOp::Close
             | DriverOp::Mount
-            | DriverOp::Unmount =>
+            | DriverOp::Unmount
+            | DriverOp::Endpoint(_) =>
             {
                 reply_keeping_none(request.admitted, ipc::fs_errors::UNKNOWN_OPCODE, reply);
             }

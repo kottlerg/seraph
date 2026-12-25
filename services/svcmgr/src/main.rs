@@ -298,7 +298,7 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
     // endpoint, endowed pre-badged by init (client badges carrying
     // `MOUNT_AUTHORITY`, no right (`DENY_BADGE`), and `SWAP_AUTHORITY`). Seed-only: svctest
     // alone seeds the first two; swapd's recipe seeds `vfsd.swap`, which
-    // svctest's seeds too, to drive only the stale-version refusal.
+    // svctest's seeds too, to drive only its request gate's refusals.
     publish_endowed_send(registry, caps.vfsd_mount, ipc::published_names::VFSD_MOUNT);
     publish_endowed_send(registry, caps.vfsd_deny, ipc::published_names::VFSD_DENY);
     publish_endowed_send(registry, caps.vfsd_swap, ipc::published_names::VFSD_SWAP);

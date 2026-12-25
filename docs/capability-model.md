@@ -878,7 +878,7 @@ number of rights it defines:
 |---|---|---|---|
 | procmgr main | client (2: death event queue, which also lists the live badges and answers a sender's app identity; debug, which also mints a process's crash-report sender); process handle (0); release token (0); launcher (11); job control (4); view installer (0); session creator (4); job root (2: list jobs, destroy a job); verified-index handle (0); tree creator (3: a session creator's but trust extension) | 10 | 11 |
 | procmgr crash endpoint | process binding (0); thread crash binding (0); debugger binding (0) | 3 | 0 |
-| memmgr | client (3: phys class, swap, pool status); node handle (8: its 7 node labels and registering a process under the node, a charge-only handle holding a subset); object handle (0) | 3 | 8 |
+| memmgr | client (4: phys class, swap, pool status, process authority); node handle (8: its 7 node labels and registering a process under the node, a charge-only handle holding a subset); object handle (0) | 3 | 8 |
 | svcmgr | client (2: publish, handover); stop (0) | 2 | 2 |
 | sessiond service endpoint | client (4: operator, shutdown, console, remote) | 1 | 4 |
 | sessiond stop endpoint (a stop source) | client (0); stop (0) | 2 | 0 |
@@ -891,7 +891,8 @@ number of rights it defines:
 | viewd request | client (0); sessiond (0); leader resolver (1: start jobs); job (2: launch, leader); volume placer (1: add a volume) | 5 | 2 |
 | devmgr registry | client (6: registry query, drivers directory, shutdown device, bind, class, ACPI); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 6 |
 | virtio-blk, and svctest's ramdisk | client, a partition or the whole disk (1: mount); region (0) | 2 | 1 |
-| pwrmgr, acpid, crashd, swapd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
+| swapd | client (0); redirect (0) | 2 | 0 |
+| pwrmgr, acpid, crashd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
 | serial | client (2: write, read) | 1 | 2 |
 | timed | client (0) | 1 | 0 |
 
@@ -899,14 +900,13 @@ The widths hold the largest of each with room: 10 kinds of 16, and 11 rights of 
 whose server defines its rights. A server session's declared endpoint is the exception: its profile
 names its rights as bits of the field, so it may take all 12, and sessiond mints only the ones the
 profile declares. A badge whose meaning its endpoint fixes is a kind 0 badge with a reserved nonzero
-identity: logd's identities 1 to 4, vfsd's `DENY_BADGE` and svcmgr's `PUBLISHED_SEND_BADGE`; swapd
-admits its right over identity 0 alone (`REDIRECT_BADGE`); virtio-blk's sweeper holds a region badge
-of a reserved region identity. procmgr's hold-release authority is the release token kind. A name a
-provider publishes through svcmgr's `provides` selects a kind on the provider's endpoint and needs
-no row of its own. `ENDPOINT_KINDS` in `shared/ipc/src/badge.rs` holds a row per row of this table,
-built from an endpoint's own kind and rights constants where it defines them, and a build-time
-assertion checks that each defines kind 0 and no kind twice; every kind and right already fits its
-field by construction.
+identity: logd's identities 1 to 4, vfsd's `DENY_BADGE` and svcmgr's `PUBLISHED_SEND_BADGE`;
+virtio-blk's sweeper holds a region badge of a reserved region identity. procmgr's hold-release
+authority is the release token kind. A name a provider publishes through svcmgr's `provides` selects
+a kind on the provider's endpoint and needs no row of its own. `ENDPOINT_KINDS` in
+`shared/ipc/src/badge.rs` holds a row per row of this table, built from an endpoint's own kind and
+rights constants where it defines them, and a build-time assertion checks that each defines kind 0
+and no kind twice; every kind and right already fits its field by construction.
 
 ---
 

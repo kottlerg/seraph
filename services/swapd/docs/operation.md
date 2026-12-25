@@ -10,7 +10,7 @@ supervises it, and its bounds. The swap labels are specified in
 ## Startup
 
 1. swapd reads its bootstrap slots: the RECV of the endpoint svcmgr provides it (`swapd.restore`,
-   seeded by no recipe), `vfsd.swap` and `memmgr.swap`.
+   which svctest's recipe alone seeds), `vfsd.swap` and `memmgr.swap`.
 2. It asks vfsd for the swap partition (`GET_SWAP_PARTITION`). `NO_MOUNT`, no swap partition on any
    disk, makes it log `no swap partition` and exit cleanly, and svcmgr does not
    restart it. Any other failure ends it with a fault, and svcmgr restarts it within its budget.
@@ -24,9 +24,10 @@ supervises it, and its bounds. The swap labels are specified in
    Failure), since a new instance would hold the same failed driver, and swapd goes on to register
    with memmgr; any other refusal ends it with a fault.
 5. It registers with memmgr (`SWAP_REGISTER`): the slot count, a SEND on its endpoint badged with
-   the redirect badge, and a Notify derivation of its Notification. A registration ends the writes
-   in flight of an earlier instance and keeps every chunk on disk, which this instance restores. It
-   logs `swap partition: <n> slots of 64 KiB, memmgr uses <m>`, `m` the slot count memmgr replies,
+   the redirect badge (`swapd_labels::REDIRECT_BADGE`, of a kind of its own), and a Notify
+   derivation of its Notification. A registration ends the writes in flight of an earlier instance
+   and keeps every chunk on disk, which this instance restores. It logs
+   `swap partition: <n> slots of 64 KiB, memmgr uses <m>`, `m` the slot count memmgr replies,
    clamped to its slot map's window.
 6. It starts the write-out thread, at level 12 (`WRITE_OUT_PRIORITY`), and the want thread, at its
    recipe's level, 20, and serves restores on its main thread, at that level too.
@@ -35,17 +36,19 @@ supervises it, and its bounds. The swap labels are specified in
 
 ## Restore
 
-The main thread receives each message on the endpoint. A fault memmgr redirected arrives as
-`FAULT_LABEL` with the redirect badge and the slot word at data word `FAULT_REDIRECT_WORD`; any
-other message is answered `FAULT_REPLY_FORWARD` with word `0` and its caps deleted, so a holder of
-svcmgr's published SEND on the endpoint reaches nothing. For a fault, swapd reads the bytes the word
-names (`BLK_READ_REGION` into its restore buffer, the slot's byte count in whole blocks) and
-hands them to memmgr with the word (`SWAP_RESTORE`). It resumes the fault (`FAULT_REPLY_RESUME`) on
-`SUCCESS` or `RESTORE_STALE`, and forwards it (`FAULT_REPLY_FORWARD`) with memmgr's decline word on
-`RESTORE_DECLINED`. A read the device fails is made again, three reads in all (`READ_TRIES`); a slot
-swapd cannot read, a word that names no slot of the partition, and swapd's own malformed request
-(`INVALID_ARGUMENT`) forward the fault with code 12 and detail 2, the slot unreadable, the chunk
-staying on disk.
+The main thread receives each message on the endpoint and passes it to the request gate
+([docs/ipc-design.md](../../../docs/ipc-design.md) § Request Contract) with `swapd_labels::TABLE`,
+whose one row admits a fault memmgr redirected: `FAULT_LABEL` with the redirect kind, five data
+words, the slot word at `FAULT_REDIRECT_WORD`, and no capability. The gate deletes the caps of any
+other message and answers it `REQUEST_REFUSED`, or `FAULT_REPLY_KILL` when it is a fault. svcmgr's
+published SEND on the endpoint carries the client kind, which no row names, so its holder reaches
+nothing. For a fault, swapd reads the bytes the word names (`BLK_READ_REGION` into its restore
+buffer, the slot's byte count in whole blocks) and hands them to memmgr with the word
+(`SWAP_RESTORE`). It resumes the fault (`FAULT_REPLY_RESUME`) on `SUCCESS` or `RESTORE_STALE`, and
+forwards it (`FAULT_REPLY_FORWARD`) with memmgr's decline word on `RESTORE_DECLINED`. A read the
+device fails is made again, three reads in all (`READ_TRIES`); a slot swapd cannot read, a word that
+names no slot of the partition, and swapd's own malformed request (`INVALID_ARGUMENT`) forward the
+fault with code 12 and detail 2, the slot unreadable, the chunk staying on disk.
 
 ## Want
 

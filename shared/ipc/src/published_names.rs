@@ -33,9 +33,11 @@
 //! [`published_names::LOGD_SESSIONS_TEST`](crate::published_names::LOGD_SESSIONS_TEST), and
 //! each provider name whose badge has a bit from 48 to 63 set (a kind or a
 //! right) or whose entry carries `:grant` (today the entries carrying a right,
-//! `pwrmgr.shutdown`, `pwrmgr.shutdown.test`, `acpid.power`, `acpid.power.test`, `swapd.restore`,
-//! `sessiond.operator`, `sessiond.console`, `sessiond.shutdown` and `crashd.core`, and the
-//! right-less `timed.test:client:grant` and `stopsrc.ctl.test:client:grant`) resolve only
+//! `pwrmgr.shutdown`, `pwrmgr.shutdown.test`, `acpid.power`, `acpid.power.test`,
+//! `sessiond.operator`, `sessiond.console`, `sessiond.shutdown` and
+//! `crashd.core`, and the right-less
+//! [`published_names::SWAPD_RESTORE`](crate::published_names::SWAPD_RESTORE),
+//! `timed.test` and `stopsrc.ctl.test`, which carry `:grant`) resolve only
 //! through a recipe's `seed = ...` line, and `QUERY_ENDPOINT` answers them
 //! `UNKNOWN_NAME`. A client-kind entry with no rights, such as
 //! `stopsrc.ctl:client` in an svctest image, is public. A name resolves to a
@@ -58,8 +60,10 @@
 //! whose seeds move a subscription's signal to logd, and `sessiond.operator`,
 //! `sessiond.console` and `crashd.core` (entries with `:grant`), whose seeds
 //! move caps to sessiond and crashd, and `acpid.power.test`,
-//! `pwrmgr.shutdown.test`, `timed.test` and `stopsrc.ctl.test`, whose seeds
-//! send the server caps its gate deletes; `QUERY_ENDPOINT` never yields `GRANT`.
+//! [`published_names::SWAPD_RESTORE`](crate::published_names::SWAPD_RESTORE),
+//! `pwrmgr.shutdown.test`, `timed.test` and `stopsrc.ctl.test`, whose test
+//! seeds send caps the provider's gate deletes; `QUERY_ENDPOINT` never
+//! yields `GRANT`.
 //! [`published_names::VFSD_DENY`](crate::published_names::VFSD_DENY) carries
 //! no authority but is seed-only too, as svctest's test twin, and so is
 //! [`published_names::SVCMGR_GRANT`](crate::published_names::SVCMGR_GRANT),
@@ -188,7 +192,7 @@ pub const SVCMGR_GRANT: &[u8] = b"svcmgr.grant";
 /// SEND on vfsd's service endpoint badged
 /// `vfsd_labels::SWAP_AUTHORITY` alone: the `GET_SWAP_PARTITION`
 /// surface. Seed-only; swapd's recipe seeds it, and
-/// svctest's recipe seeds it too, to drive only the stale-version refusal,
+/// svctest's recipe seeds it too, to drive only the request gate's refusal,
 /// which hands nothing out.
 pub const VFSD_SWAP: &[u8] = b"vfsd.swap";
 
@@ -287,7 +291,7 @@ pub const CRASHD_DENY: &[u8] = b"crashd.deny";
 /// `vfsd_labels::SESSION_MINTER_BADGE`, of vfsd's session-minter kind: the
 /// capability from which per-session namespace endpoints are to be minted
 /// (docs/capability-model.md § Kind and rights pattern). vfsd serves the
-/// session-minter labels on it (`vfsd_labels::MINTER_TABLE`). init mints it and
+/// session-minter labels on it (`vfsd_labels::TABLE`). init mints it and
 /// endows svcmgr with it. Seed-only, its seeds keeping `GRANT`, since
 /// `OPEN_SESSION` and `WATCH_OWNERS` move caps to vfsd; seeded by sessiond's
 /// recipes only (svctest seeds `VFSD_SESSIONS_TEST` in its place).
@@ -306,7 +310,7 @@ pub const VFSD_SESSIONS_TEST: &[u8] = b"vfsd.sessions.test";
 /// `log_labels::SESSION_MINTER_BADGE`, of logd's session-minter kind: the
 /// capability through which per-session log endpoints are opened
 /// (docs/capability-model.md § Kind and rights pattern). logd serves the
-/// session-minter labels on it (`log_labels::MINTER_TABLE`). svcmgr mints it
+/// session-minter labels on it (`log_labels::TABLE`). svcmgr mints it
 /// from its master-log source. Seed-only, its seeds keeping `GRANT`, since
 /// `OPEN_SESSION` moves a cap to logd; seeded by sessiond's recipes only
 /// (svctest seeds `LOGD_SESSIONS_TEST` in its place).
@@ -321,3 +325,11 @@ pub const LOGD_SESSIONS: &[u8] = b"logd.sessions";
 /// (svctest's), which a recipe seeding it is judged to be
 /// (xtask/src/layers.rs).
 pub const LOGD_SESSIONS_TEST: &[u8] = b"logd.sessions.test";
+
+/// SEND of the client kind on swapd's endpoint, which swapd's recipe provides
+/// so that svcmgr holds the endpoint across swapd's restarts. swapd's request
+/// gate admits nothing on it (`swapd_labels`). Published with `GRANT`, and so
+/// seed-only: a test recipe (svctest's) seeds it to send the gate capabilities
+/// it must delete, and no process can queue calls on swapd through
+/// `QUERY_ENDPOINT`.
+pub const SWAPD_RESTORE: &[u8] = b"swapd.restore";

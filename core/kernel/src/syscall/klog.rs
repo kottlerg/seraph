@@ -15,6 +15,8 @@
 
 #[cfg(not(test))]
 use super::UserFrame;
+use crate::mm::UserSpan;
+use crate::mm::user_span::Caller;
 #[cfg(not(test))]
 use crate::uaccess::RestartableError;
 use syscall::{KLOG_READ_MAX, KLOG_RECORD_MAX, SyscallError};
@@ -25,17 +27,15 @@ use syscall::{KLOG_READ_MAX, KLOG_RECORD_MAX, SyscallError};
 const READ_CHUNK: usize = 2 * KLOG_RECORD_MAX;
 
 /// The span `SYS_KERNEL_LOG_READ` writes, from its buffer VA `buf` and length
-/// `len`: the number of bytes, or `0` for an acknowledgement alone.
-///
-/// `user_va_top` is the first address above the user half. The checks run in
-/// the order the errors list.
+/// `len`, or `None` for an acknowledgement alone. The checks run in the order
+/// the errors list.
 ///
 /// # Errors
 /// - `InvalidArgument`: `len` past [`KLOG_READ_MAX`], or non-zero and below
 ///   [`KLOG_RECORD_MAX`], which a record can need.
-/// - `InvalidAddress`: `len > 0` and a null `buf`, or a span not wholly in
-///   the user half.
-pub fn read_span(buf: u64, len: u64, user_va_top: u64) -> Result<usize, SyscallError>
+/// - `InvalidAddress`: `len > 0` and a span not wholly in the user range
+///   ([`UserSpan::new`]).
+pub fn read_span(buf: u64, len: u64) -> Result<Option<UserSpan<Caller>>, SyscallError>
 {
     let len = usize::try_from(len)
         .ok()
@@ -43,21 +43,13 @@ pub fn read_span(buf: u64, len: u64, user_va_top: u64) -> Result<usize, SyscallE
         .ok_or(SyscallError::InvalidArgument)?;
     if len == 0
     {
-        return Ok(0);
+        return Ok(None);
     }
     if len < KLOG_RECORD_MAX
     {
         return Err(SyscallError::InvalidArgument);
     }
-    if buf == 0
-        || buf >= user_va_top
-        || buf
-            .checked_add(len as u64)
-            .is_none_or(|end| end > user_va_top)
-    {
-        return Err(SyscallError::InvalidAddress);
-    }
-    Ok(len)
+    UserSpan::new(buf, len).map(Some)
 }
 
 /// `SYS_KERNEL_LOG_READ` (75): copy log records into `[buf, buf+len)` and
@@ -66,7 +58,7 @@ pub fn read_span(buf: u64, len: u64, user_va_top: u64) -> Result<usize, SyscallE
 /// arg0 = `KernelLog` capability handle (requires `Read`), arg1 = `from_seq`
 /// (the first record wanted; `0` for the one after the committed mark),
 /// arg2 = `ack_seq` (the last record the reader has written or given up),
-/// arg3 = buffer VA (user half), arg4 = length in bytes.
+/// arg3 = buffer VA (user range), arg4 = length in bytes.
 ///
 /// The call first raises the committed mark to `ack_seq` (never past the
 /// newest record), so `from_seq` 0 starts after what the reader acknowledges.
@@ -110,7 +102,8 @@ pub fn sys_kernel_log_read(tf: UserFrame) -> Result<u64, RestartableError>
     // with interrupts disabled and no lock held.
     let _cap = unsafe { super::lookup_cap(cspace, handle, KlogRights::READ) }?;
 
-    let len = read_span(buf_ptr, len, crate::mm::user_va_top())?;
+    let buf = read_span(buf_ptr, len)?;
+    let len = buf.map_or(0, UserSpan::size);
 
     let mut next = crate::klog::read_start(from_seq, ack_seq);
     let mut done = 0usize;
@@ -128,9 +121,12 @@ pub fn sys_kernel_log_read(tf: UserFrame) -> Result<u64, RestartableError>
         // The log's lock is dropped before the copy, which takes the caller's
         // `pt_lock`. n <= room, the chunk's length.
         let records = chunk.get(..n).unwrap_or_default();
-        // SAFETY: syscall context; [buf_ptr + done, + n) lies in the user span
-        // validated above; no lock is held.
-        unsafe { crate::uaccess::copy_to_caller(buf_ptr.wrapping_add(done as u64), records)? };
+        // done + n <= len, so the part lies in the buffer.
+        let dst = buf
+            .and_then(|buf| buf.part(done, records.len()))
+            .ok_or(SyscallError::InvalidAddress)?;
+        // SAFETY: syscall context; no lock is held.
+        unsafe { crate::uaccess::copy_to_caller(dst, records)? };
         done = done.saturating_add(n);
         last = chunk_last;
         next = chunk_last.saturating_add(1);
@@ -211,30 +207,30 @@ mod tests
     const MIN: u64 = KLOG_RECORD_MAX as u64;
     const MAX: u64 = KLOG_READ_MAX as u64;
 
+    /// The size of the span [`read_span`] gives.
+    fn size(buf: u64, len: u64) -> Result<Option<usize>, SyscallError>
+    {
+        read_span(buf, len).map(|span| span.map(UserSpan::size))
+    }
+
     // Defect guarded: a length past the bound copied, or one too short for
     // a record accepted, so a reader can never make progress; either refused
     // with another error than `InvalidArgument`, which comes first.
     #[test]
     fn a_length_outside_the_bounds_is_invalid_argument_first()
     {
-        assert_eq!(
-            read_span(0, MAX + 1, TOP),
-            Err(SyscallError::InvalidArgument)
-        );
-        assert_eq!(
-            read_span(0, MIN - 1, TOP),
-            Err(SyscallError::InvalidArgument)
-        );
-        assert_eq!(read_span(0x1000, MAX, TOP), Ok(KLOG_READ_MAX));
-        assert_eq!(read_span(0x1000, MIN, TOP), Ok(KLOG_RECORD_MAX));
+        assert_eq!(read_span(0, MAX + 1), Err(SyscallError::InvalidArgument));
+        assert_eq!(read_span(0, MIN - 1), Err(SyscallError::InvalidArgument));
+        assert_eq!(size(0x1_0000, MAX), Ok(Some(KLOG_READ_MAX)));
+        assert_eq!(size(0x1_0000, MIN), Ok(Some(KLOG_RECORD_MAX)));
     }
 
     // Defect guarded: an acknowledgement alone refused for its buffer.
     #[test]
     fn a_zero_length_is_an_acknowledgement_whatever_the_buffer()
     {
-        assert_eq!(read_span(0, 0, TOP), Ok(0));
-        assert_eq!(read_span(u64::MAX, 0, TOP), Ok(0));
+        assert_eq!(read_span(0, 0), Ok(None));
+        assert_eq!(read_span(u64::MAX, 0), Ok(None));
     }
 
     // Defect guarded: a null buffer, one in the kernel half, or one whose
@@ -245,11 +241,11 @@ mod tests
         for buf in [0, TOP, TOP - 8, u64::MAX - 4]
         {
             assert_eq!(
-                read_span(buf, MIN, TOP),
+                read_span(buf, MIN),
                 Err(SyscallError::InvalidAddress),
                 "buf {buf:#x}"
             );
         }
-        assert_eq!(read_span(TOP - MIN, MIN, TOP), Ok(KLOG_RECORD_MAX));
+        assert_eq!(size(TOP - MIN, MIN), Ok(Some(KLOG_RECORD_MAX)));
     }
 }

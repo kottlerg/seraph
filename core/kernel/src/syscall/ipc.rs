@@ -36,6 +36,10 @@ use crate::cap::slot::{CapTag, EpRights, EqRights, NtfRights, WsRights};
 #[cfg(not(test))]
 use crate::ipc::message::Message;
 #[cfg(not(test))]
+use crate::mm::user_span::UserPage;
+#[cfg(not(test))]
+use crate::uaccess::{words_as_bytes, words_as_bytes_mut};
+#[cfg(not(test))]
 use syscall::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, MSG_REGS_DATA_MAX};
 
 // ── IPC buffer helpers ────────────────────────────────────────────────────────
@@ -43,13 +47,12 @@ use syscall::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, MSG_REGS_DATA_MAX};
 /// Byte offset in the IPC buffer of the capability handles a sender places
 /// (word [`syscall::MSG_CAP_HANDLES_WORD`] on).
 #[cfg(not(test))]
-const CAP_HANDLES_OFFSET: u64 =
-    (syscall::MSG_CAP_HANDLES_WORD * core::mem::size_of::<u64>()) as u64;
+const CAP_HANDLES_OFFSET: usize = syscall::MSG_CAP_HANDLES_WORD * core::mem::size_of::<u64>();
 
 /// Byte offset in the IPC buffer of the capability results a delivery writes
 /// (word `MSG_DATA_WORDS_MAX` on).
 #[cfg(not(test))]
-const CAP_RESULTS_OFFSET: u64 = (MSG_DATA_WORDS_MAX * core::mem::size_of::<u64>()) as u64;
+const CAP_RESULTS_OFFSET: usize = MSG_DATA_WORDS_MAX * core::mem::size_of::<u64>();
 
 /// The first `count` entries of `items`, or all of them when `count` exceeds
 /// their number: the clamp a message's data and capability counts take to
@@ -60,35 +63,28 @@ fn leading<T>(items: &[T], count: usize) -> &[T]
     items.get(..count).unwrap_or(items)
 }
 
+/// [`leading`], for writing.
+#[cfg(not(test))]
+fn leading_mut<T>(items: &mut [T], count: usize) -> &mut [T]
+{
+    let count = count.min(items.len());
+    items.split_at_mut(count).0
+}
+
 /// Read the thread's leading IPC buffer data words into `dst`, one per word
 /// of `dst`.
 ///
 /// Returns `Err(InvalidArgument)` if the buffer is not registered, or
 /// `Err(InvalidAddress)` if the buffer is unmapped at copy time.
-///
-/// # Safety
-/// `buf` must be a user-mode IPC buffer VA or 0. The read goes through
-/// `copy_from_user`, so an unmapped span is recovered as `InvalidAddress`
-/// rather than faulting the kernel.
 #[cfg(not(test))]
-unsafe fn read_ipc_buf(buf: u64, dst: &mut [u64]) -> Result<(), SyscallError>
+fn read_ipc_buf(buf: Option<UserPage>, dst: &mut [u64]) -> Result<(), SyscallError>
 {
-    if buf == 0
-    {
-        return Err(SyscallError::InvalidArgument);
-    }
-    let bytes = core::mem::size_of_val(dst);
-    // Read the words from the user IPC buffer with fault recovery: a buffer
-    // unmapped after SYS_IPC_BUFFER_SET returns InvalidAddress instead of
-    // faulting the kernel. A message's words (at most MSG_DATA_WORDS_MAX) lie
+    let page = buf.ok_or(SyscallError::InvalidArgument)?;
+    let dst = words_as_bytes_mut(dst);
+    // A buffer unmapped after SYS_IPC_BUFFER_SET returns InvalidAddress instead
+    // of faulting the kernel. A message's words (at most MSG_DATA_WORDS_MAX) lie
     // inside the page.
-    // SAFETY: dst is valid for its own size, `bytes`; buf is the user source
-    //         span (non-zero per the check above; page-aligned and in the user
-    //         half per SYS_IPC_BUFFER_SET).
-    unsafe {
-        crate::uaccess::copy_from_user(dst.as_mut_ptr().cast::<u8>(), buf, bytes)?;
-    }
-    Ok(())
+    crate::uaccess::copy_from_user(dst, page.part(0, dst.len()))
 }
 
 /// Write the data words `words` to the thread's IPC buffer.
@@ -96,50 +92,38 @@ unsafe fn read_ipc_buf(buf: u64, dst: &mut [u64]) -> Result<(), SyscallError>
 /// Silently skips if the buffer is not registered (caller may not want data) and
 /// silently tolerates a faulting (unmapped) buffer — see the body for why a fault
 /// here is swallowed rather than propagated.
-///
-/// # Safety
-/// `buf` must be a user-mode IPC buffer VA or 0. The write goes through
-/// `copy_to_user`, so an unmapped span is recovered rather than faulting the
-/// kernel.
 #[cfg(not(test))]
-unsafe fn write_ipc_buf(buf: u64, words: &[u64])
+fn write_ipc_buf(buf: Option<UserPage>, words: &[u64])
 {
-    if buf == 0 || words.is_empty()
+    let Some(page) = buf
+    else
     {
         return;
-    }
+    };
+    let words = words_as_bytes(words);
     // Write the words (at most MSG_DATA_WORDS_MAX, inside the page) to the user
     // IPC buffer with fault recovery. A fault (the owner unmapped its own buffer) is
     // swallowed rather than propagated: this runs during reply delivery in the
     // owner's address space where the IPC has already committed, so the only
     // consequence is that the owner reads stale words from a buffer it broke —
     // never a kernel panic.
-    // SAFETY: words is valid for its own size; buf is the user destination
-    //         span.
-    unsafe {
-        let _ = crate::uaccess::copy_to_user(
-            buf,
-            words.as_ptr().cast::<u8>(),
-            core::mem::size_of_val(words),
-        );
-    }
+    let _ = crate::uaccess::copy_to_user(page.part(0, words.len()), words);
 }
 
 /// Read a message's data words into `dst`, one per word of `dst`, by the
 /// transport their count selects (`syscall::MSG_REGS_DATA_MAX`): from the
-/// sender's message registers in `tf` when the count is at most
-/// `MSG_REGS_DATA_MAX`, a read of the thread's own frame that cannot fault,
-/// and otherwise from its IPC buffer `buf`, whose data words a register
-/// message never touches.
+/// sender's message registers in `tf`, its own frame, when the count is at most
+/// `MSG_REGS_DATA_MAX`, a read that cannot fault, and otherwise from its IPC
+/// buffer `buf`, whose data words a register message never touches.
 ///
 /// # Errors
 /// `read_ipc_buf`'s, for a message the buffer carries.
-///
-/// # Safety
-/// `tf` must be the sending thread's own frame, and `buf` its IPC buffer VA
-/// or 0, as for [`read_ipc_buf`].
 #[cfg(not(test))]
-unsafe fn read_data_words(tf: UserFrame, buf: u64, dst: &mut [u64]) -> Result<(), SyscallError>
+fn read_data_words(
+    tf: UserFrame,
+    buf: Option<UserPage>,
+    dst: &mut [u64],
+) -> Result<(), SyscallError>
 {
     if dst.len() <= MSG_REGS_DATA_MAX
     {
@@ -150,21 +134,17 @@ unsafe fn read_data_words(tf: UserFrame, buf: u64, dst: &mut [u64]) -> Result<()
         }
         return Ok(());
     }
-    // SAFETY: buf is the sender's IPC buffer VA or 0 (caller contract).
-    unsafe { read_ipc_buf(buf, dst) }
+    read_ipc_buf(buf, dst)
 }
 
-/// Deliver a message's data words `data` to the receiving thread, by the
-/// transport their count selects: into its message registers in `tf` when
-/// the count is at most `MSG_REGS_DATA_MAX`, leaving its IPC buffer's data
-/// words untouched, and otherwise into its IPC buffer `buf`, leaving its
-/// message registers as they were.
-///
-/// # Safety
-/// `tf` must be the receiving thread's own frame, running in its own address
-/// space, and `buf` its IPC buffer VA or 0, as for [`write_ipc_buf`].
+/// Deliver a message's data words `data` to the receiving thread, which runs in
+/// its own address space, by the transport their count selects: into its message
+/// registers in `tf`, its own frame, when the count is at most
+/// `MSG_REGS_DATA_MAX`, leaving its IPC buffer's data words untouched, and
+/// otherwise into its IPC buffer `buf`, leaving its message registers as they
+/// were.
 #[cfg(not(test))]
-unsafe fn deliver_data_words(tf: UserFrame, buf: u64, data: &[u64])
+fn deliver_data_words(tf: UserFrame, buf: Option<UserPage>, data: &[u64])
 {
     if data.len() <= MSG_REGS_DATA_MAX
     {
@@ -172,8 +152,7 @@ unsafe fn deliver_data_words(tf: UserFrame, buf: u64, data: &[u64])
     }
     else
     {
-        // SAFETY: buf is the receiver's IPC buffer VA or 0 (caller contract).
-        unsafe { write_ipc_buf(buf, data) };
+        write_ipc_buf(buf, data);
     }
 }
 
@@ -185,31 +164,17 @@ unsafe fn deliver_data_words(tf: UserFrame, buf: u64, data: &[u64])
 ///
 /// Returns `Err(InvalidArgument)` if the buffer is not registered, or
 /// `Err(InvalidAddress)` if it is unmapped at copy time.
-///
-/// # Safety
-/// `buf` must be a user-mode IPC buffer VA or 0, as for [`read_ipc_buf`].
 #[cfg(not(test))]
-unsafe fn read_cap_handles(buf: u64, count: usize)
--> Result<[u64; MSG_CAP_SLOTS_MAX], SyscallError>
+fn read_cap_handles(
+    buf: Option<UserPage>,
+    count: usize,
+) -> Result<[u64; MSG_CAP_SLOTS_MAX], SyscallError>
 {
-    if buf == 0
-    {
-        return Err(SyscallError::InvalidArgument);
-    }
+    let page = buf.ok_or(SyscallError::InvalidArgument)?;
     let mut handles = [0u64; MSG_CAP_SLOTS_MAX];
-    let bytes = core::mem::size_of_val(leading(handles.as_slice(), count));
-    // The registered buffer is a page-aligned user-half page, so the cap block's
-    // address cannot overflow; the check refuses one that would rather than wrap.
-    let src = buf
-        .checked_add(CAP_HANDLES_OFFSET)
-        .ok_or(SyscallError::InvalidAddress)?;
-    // SAFETY: `bytes` is the size of a prefix of handles, so handles is valid
-    //         for it; src is the user span inside the registered IPC buffer page
-    //         (non-zero per the check above; the abi const assert keeps the cap
-    //         block inside the page), read with fault recovery.
-    unsafe {
-        crate::uaccess::copy_from_user(handles.as_mut_ptr().cast::<u8>(), src, bytes)?;
-    }
+    let dst = words_as_bytes_mut(leading_mut(handles.as_mut_slice(), count));
+    // The abi const assert keeps the cap block inside the page.
+    crate::uaccess::copy_from_user(dst, page.part(CAP_HANDLES_OFFSET, dst.len()))?;
     Ok(handles)
 }
 
@@ -224,21 +189,23 @@ unsafe fn read_cap_handles(buf: u64, count: usize)
 /// ...
 /// ```
 ///
-/// Silently skips if `buf == 0`, and when no capability was delivered: the
-/// delivered count word in the return registers
+/// Silently skips with no buffer registered, and when no capability was
+/// delivered: the delivered count word in the return registers
 /// (`syscall::ipc_delivered_counts`) carries the capability count, so a
 /// receiver reads the block only when that count is non-zero, and a capless
 /// delivery touches no IPC buffer line. Matches the layout `shared/ipc` reads.
-///
-/// # Safety
-/// `buf` must be a valid, mapped IPC buffer page VA, or 0.
 #[cfg(not(test))]
-unsafe fn write_cap_results(buf: u64, handles: &[u64])
+fn write_cap_results(buf: Option<UserPage>, handles: &[u64])
 {
-    if buf == 0 || handles.is_empty()
+    if handles.is_empty()
     {
         return;
     }
+    let Some(page) = buf
+    else
+    {
+        return;
+    };
     let handles = leading(handles, MSG_CAP_SLOTS_MAX);
     // Assemble the result block [cap_count, handle0, handle1, ...] in a
     // kernel buffer, then copy it to the user IPC buffer at word offset
@@ -250,27 +217,10 @@ unsafe fn write_cap_results(buf: u64, handles: &[u64])
     {
         *word = handle;
     }
-    // The count word and the handles after it; at most the whole block.
-    let used = block.get(..=handles.len()).unwrap_or(&block);
-    // The registered buffer is a page-aligned user-half page, so the result
-    // block's address cannot overflow; one that would is skipped like an
-    // unregistered buffer.
-    let Some(dst) = buf.checked_add(CAP_RESULTS_OFFSET)
-    else
-    {
-        return;
-    };
-    // SAFETY: used is a prefix of block, valid for its own size; the IPC buffer
-    //         is page-sized, far larger than MSG_DATA_WORDS_MAX + 1 +
-    //         MSG_CAP_SLOTS_MAX words. A fault is swallowed (see write_ipc_buf)
-    //         rather than panicking.
-    unsafe {
-        let _ = crate::uaccess::copy_to_user(
-            dst,
-            used.as_ptr().cast::<u8>(),
-            core::mem::size_of_val(used),
-        );
-    }
+    // The count word and the handles after it; at most the whole block, which
+    // lies far inside the page. A fault is swallowed (see write_ipc_buf).
+    let used = words_as_bytes(block.get(..=handles.len()).unwrap_or(&block));
+    let _ = crate::uaccess::copy_to_user(page.part(CAP_RESULTS_OFFSET, used.len()), used);
 }
 
 // ── Capability transfer ───────────────────────────────────────────────────────
@@ -920,7 +870,7 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
     };
 
     // SAFETY: tcb is valid; ipc_buffer is written only by this thread's own
-    // SYS_IPC_BUFFER_SET, and is user-mapped or 0.
+    // SYS_IPC_BUFFER_SET.
     let buf = unsafe { (*tcb).ipc_buffer };
     // Stage the message in place, in this thread's own ipc_msg: endpoint_call
     // copies its valid part into a waiting server, or leaves it there for the
@@ -932,10 +882,7 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
     msg.begin(label, caller_badge);
     if data_count > 0
     {
-        // SAFETY: tf is this caller's own frame; buf is its IPC buffer VA or 0.
-        msg.fill_data(data_count, |words| unsafe {
-            read_data_words(tf, buf, words)
-        })?;
+        msg.fill_data(data_count, |words| read_data_words(tf, buf, words))?;
     }
 
     // The caller's full cap handles, copied once from its IPC buffer's cap
@@ -944,8 +891,7 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
     // immediate-delivery path when this caller queues on the send queue.
     if cap_count > 0
     {
-        // SAFETY: buf validated by read_cap_handles.
-        let handles = unsafe { read_cap_handles(buf, cap_count) }?;
+        let handles = read_cap_handles(buf, cap_count)?;
         let handles = leading(&handles, cap_count);
         // Fail-fast reject before blocking (see prevalidate_sender_caps).
         // SAFETY: cspace_ptr validated above; no CSpace lock is held.
@@ -1051,9 +997,7 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
     // disposition consumed above, and no other thread writes it until this
     // one parks again, so the shared reference lives through no write.
     let reply = unsafe { &(*tcb).ipc_msg };
-    // SAFETY: tf is this thread's own frame and buf its IPC buffer, in its own
-    // address space.
-    let counts = unsafe { deliver_message(tf, buf, reply) };
+    let counts = deliver_message(tf, buf, reply);
     tf.set_ipc_call_return(0, reply.label, counts);
     Ok(0) // primary return; set_ipc_call_return already wrote all three values
 }
@@ -1062,23 +1006,18 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
 /// that thread: its data words into its message registers or IPC buffer `buf`
 /// ([`deliver_data_words`]) and its delivered capability handles into the
 /// buffer's result block ([`write_cap_results`]). Returns the delivered count
-/// word for the return registers (`syscall::ipc_delivered_counts`).
-///
-/// # Safety
-/// `tf` must be the running thread's own frame, running in its own address
-/// space, and `buf` its IPC buffer VA or 0.
+/// word for the return registers (`syscall::ipc_delivered_counts`). `tf` is
+/// the thread's own frame.
 #[cfg(not(test))]
-unsafe fn deliver_message(tf: UserFrame, buf: u64, msg: &Message) -> u64
+fn deliver_message(tf: UserFrame, buf: Option<UserPage>, msg: &Message) -> u64
 {
     let data = msg.data();
     if !data.is_empty()
     {
-        // SAFETY: tf and buf are the receiving thread's (contract).
-        unsafe { deliver_data_words(tf, buf, data) };
+        deliver_data_words(tf, buf, data);
     }
     // The result block is written only when a cap was delivered.
-    // SAFETY: buf is the receiving thread's IPC buffer VA or 0 (contract).
-    unsafe { write_cap_results(buf, msg.caps()) };
+    write_cap_results(buf, msg.caps());
     syscall::ipc_delivered_counts(data.len() as u64, msg.caps().len() as u64)
 }
 
@@ -1384,8 +1323,8 @@ unsafe fn preallocate_receive(
 /// # Safety
 /// `tcb` must be the running thread, whose receive in this syscall opened a
 /// park episode and parked it (or had the park refused); `tf` its own frame,
-/// running in its own address space, and `server_buf` its IPC buffer VA or 0;
-/// no lock may be held. `passed`, when given, is the reservation of a
+/// running in its own address space, and `server_buf` its IPC buffer; no lock
+/// may be held. `passed`, when given, is the reservation of a
 /// [`wake_passing`](crate::sched::wake_passing) this thread made after its
 /// park committed in this syscall, with no `schedule()` since and interrupts
 /// disabled throughout.
@@ -1399,7 +1338,7 @@ unsafe fn preallocate_receive(
 unsafe fn deliver_after_park(
     tf: UserFrame,
     tcb: *mut crate::sched::thread::ThreadControlBlock,
-    server_buf: u64,
+    server_buf: Option<UserPage>,
     passed: Option<crate::sched::PassedThread>,
 ) -> Result<u64, SyscallError>
 {
@@ -1486,18 +1425,17 @@ unsafe fn take_bound_caps(
 /// # Safety
 /// `tcb` must be the running thread, whose `ipc_msg` holds the received
 /// message; `tf` its own frame, running in its own address space, and `buf`
-/// its IPC buffer VA or 0.
+/// its IPC buffer.
 #[cfg(not(test))]
 unsafe fn deliver_received(
     tf: UserFrame,
     tcb: *mut crate::sched::thread::ThreadControlBlock,
-    buf: u64,
+    buf: Option<UserPage>,
 )
 {
     // SAFETY: tcb is the running thread, which owns its ipc_msg (contract).
     let msg = unsafe { &(*tcb).ipc_msg };
-    // SAFETY: tf and buf are the receiver's own (contract).
-    let counts = unsafe { deliver_message(tf, buf, msg) };
+    let counts = deliver_message(tf, buf, msg);
     tf.set_ipc_recv_return(0, msg.label, msg.badge, counts);
 }
 
@@ -2390,9 +2328,7 @@ unsafe fn deposit_reply_word(
     }
     // An unreadable word deposits no reason: a failed fill leaves the deposit
     // with no data word.
-    // SAFETY: buf is a user IPC buffer VA or 0, read through copy_from_user
-    // (read_ipc_buf's contract).
-    let _ = deposit.fill_data(1, |word| unsafe { read_ipc_buf(buf, word) });
+    let _ = deposit.fill_data(1, |word| read_ipc_buf(buf, word));
 }
 
 /// Start a reply with `label` and no badge in `into`'s `ipc_msg`, read the
@@ -2431,15 +2367,11 @@ unsafe fn stage_reply_payload(
     msg.begin(label, 0);
     if data_count > 0
     {
-        // SAFETY: tf is the server's own frame; buf is its IPC buffer VA or 0.
-        msg.fill_data(data_count, |words| unsafe {
-            read_data_words(tf, buf, words)
-        })?;
+        msg.fill_data(data_count, |words| read_data_words(tf, buf, words))?;
     }
     if cap_count > 0
     {
-        // SAFETY: buf validated by read_cap_handles.
-        let handles = unsafe { read_cap_handles(buf, cap_count) }?;
+        let handles = read_cap_handles(buf, cap_count)?;
         // SAFETY: server is the running thread's valid TCB (caller contract).
         let cspace = unsafe { (*server).cspace };
         let handles = leading(&handles, cap_count);
@@ -2488,8 +2420,7 @@ unsafe fn stage_redirect(
     // SAFETY: server is the running thread; ipc_buffer is written only by its
     // own SYS_IPC_BUFFER_SET.
     let buf = unsafe { (*server).ipc_buffer };
-    // SAFETY: buf validated by read_cap_handles.
-    let [handle, ..] = unsafe { read_cap_handles(buf, 1) }?;
+    let [handle, ..] = read_cap_handles(buf, 1)?;
     // SAFETY: server is the running thread's valid TCB (contract).
     let cspace = unsafe { (*server).cspace };
     // SAFETY: cspace is the running thread's bound CSpace, which outlives the

@@ -1948,21 +1948,18 @@ impl Snapshot
 /// `SYS_IPC_BUFFER_SET` (42): register (or clear) the per-thread IPC buffer page.
 ///
 /// arg0 = virtual address of the IPC buffer page (0 = deregister; otherwise
-/// must be 4 KiB-aligned).
+/// must be 4 KiB-aligned, in the user range).
 #[cfg(not(test))]
 fn sys_ipc_buffer_set(tf: UserFrame) -> Result<u64, SyscallError>
 {
     let virt = tf.arg(0);
-    // A non-zero buffer must be page-aligned AND in the user half. Without the
-    // user-half check a page-aligned kernel or non-canonical VA would be stored
-    // and later copied by the IPC fast paths; SMAP/SUM do not gate kernel-half
-    // pages, so it must be rejected here rather than relying on copy-fault
-    // recovery (which only catches user-page faults).
-    // Addresses at or above the user-half top are kernel/non-canonical.
-    if virt != 0 && ((virt & 0xFFF) != 0 || virt >= crate::mm::user_va_top())
+    // The page is checked here, once: the IPC paths copy parts of it with no
+    // further check.
+    let page = match virt
     {
-        return Err(SyscallError::InvalidAddress);
-    }
+        0 => None,
+        virt => Some(crate::mm::user_span::UserPage::new(virt)?),
+    };
     // SAFETY: current_tcb() is valid from a syscall context.
     let tcb = unsafe { current_tcb() };
     if tcb.is_null()
@@ -1971,7 +1968,7 @@ fn sys_ipc_buffer_set(tf: UserFrame) -> Result<u64, SyscallError>
     }
     // SAFETY: tcb is a valid TCB.
     unsafe {
-        (*tcb).ipc_buffer = virt;
+        (*tcb).ipc_buffer = page;
     }
     Ok(0)
 }

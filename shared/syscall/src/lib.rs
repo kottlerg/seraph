@@ -225,8 +225,9 @@ pub fn process_exit(code: u32) -> !
 /// Register (or clear) the calling thread's IPC buffer page.
 ///
 /// `virt` must be 4 KiB-aligned (or 0 to deregister). The kernel checks only
-/// the alignment and that `virt` lies in the user half; it does not check that
-/// the page is mapped (`core/kernel/docs/syscalls.md` § `SYS_IPC_BUFFER_SET`).
+/// the alignment and that `virt` lies in the user range, from `USER_VA_FLOOR` to
+/// the top of the user half; it does not check that the page is mapped
+/// (`core/kernel/docs/syscalls.md` § `SYS_IPC_BUFFER_SET`).
 /// Once registered, the kernel reads the page for every `SYS_IPC_CALL`
 /// request and `SYS_IPC_REPLY` that carries more than [`MSG_REGS_DATA_MAX`]
 /// data words or any cap, and writes it on every `SYS_IPC_RECV` delivery and
@@ -234,7 +235,7 @@ pub fn process_exit(code: u32) -> !
 /// or 0.
 ///
 /// # Safety
-/// A call that registers a page (a non-zero, page-aligned, user-half `virt`;
+/// A call that registers a page (a non-zero, page-aligned, user-range `virt`;
 /// any other value registers nothing) dedicates that page to the kernel's IPC
 /// access for as long as it stays registered:
 /// - the page holds no Rust object other than the IPC buffer itself, which is
@@ -245,13 +246,13 @@ pub fn process_exit(code: u32) -> !
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidAddress` (non-zero `virt` not
-/// page-aligned, or outside the user half), or `InvalidCapability` (no current
+/// page-aligned, or outside the user range), or `InvalidCapability` (no current
 /// thread).
 #[inline]
 pub unsafe fn ipc_buffer_set(virt: u64) -> Result<(), i64>
 {
     // SAFETY: syscall2 issues the raw syscall; `virt` is a scalar the kernel
-    // validates for alignment and the user half. The caller's contract
+    // validates for alignment and the user range. The caller's contract
     // dedicates the page it registers, which is what the raw-wrapper contract's
     // IPC-buffer clause requires of every later IPC syscall on this thread.
     let ret = unsafe { syscall2(SYS_IPC_BUFFER_SET, virt, 0) };
@@ -2677,7 +2678,7 @@ pub fn aspace_harvest_flags(
 /// # Safety
 /// The span `[bitmap, bitmap + pages.div_ceil(8))` must be valid for writes
 /// and name no memory a live Rust reference covers, or the kernel must refuse
-/// the call (a span not wholly in the user half, or one whose fault no bound
+/// the call (a span not wholly in the user range, or one whose fault no bound
 /// fault handler resolves, is refused with no accessed bit changed). The call
 /// is restartable: with a fault handler bound, a fault on the span is
 /// delivered to it and the call re-executes on resume
@@ -2685,8 +2686,8 @@ pub fn aspace_harvest_flags(
 ///
 /// # Errors
 /// As [`aspace_harvest_flags`], without its length check; `InvalidAddress`
-/// also if `bitmap` is null, the span is not wholly in the user half, or a
-/// fault on it is unhandled.
+/// also if the span is not wholly in the user range, from `USER_VA_FLOOR` to the
+/// top of the user half, or a fault on it is unhandled.
 #[expect(
     clippy::cast_sign_loss,
     reason = "ret is proven non-negative in the Ok branch; it is a page count"
@@ -3615,7 +3616,7 @@ pub fn thread_set_upcall_mask(masked: bool) -> Result<bool, i64>
 /// is invalid), `InsufficientRights` (it lacks Observe), `InvalidState` (the
 /// thread is neither `Blocked` nor `Stopped` and descheduled),
 /// `InvalidArgument` (`buf` is shorter than the frame, or the thread has no
-/// register frame), or `InvalidAddress` (`buf` is not wholly in the user half,
+/// register frame), or `InvalidAddress` (`buf` is not wholly in the user range,
 /// or a fault on it is unhandled: the call is restartable, and with a fault
 /// handler bound a fault on `buf` is delivered to it and the call re-executes
 /// on resume, `core/kernel/docs/syscalls.md` § Restartable Syscalls).
@@ -3702,7 +3703,7 @@ pub unsafe fn thread_read_regs_raw(
 /// `InvalidArgument` (`buf` is shorter than the frame, the thread has no
 /// register frame, or the instruction pointer, on x86-64 also the stack
 /// pointer, is not a user address), or `InvalidAddress` (`buf` is not wholly
-/// in the user half, or a fault on it is unhandled; restartable, as
+/// in the user range, or a fault on it is unhandled; restartable, as
 /// [`thread_read_regs`] states).
 #[inline]
 pub unsafe fn thread_write_regs(thread_cap: u64, buf: &[u8]) -> Result<(), i64>
@@ -3752,7 +3753,7 @@ pub unsafe fn thread_write_regs_raw(thread_cap: u64, buf: *const u8, len: usize)
 /// thread has exited, has no address space, or its address space's teardown
 /// has begun), `InvalidArgument` (a length of 0 or above
 /// `MAX_THREAD_MEM_COPY`), or `InvalidAddress` (either range is not wholly in
-/// the user half, a page of the target range is unmapped, device memory, or
+/// the user range, a page of the target range is unmapped, device memory, or
 /// above the top of RAM, or a fault on `buf` is unhandled: the call is
 /// restartable, as [`thread_read_regs`] states).
 #[inline]
@@ -3815,7 +3816,7 @@ pub unsafe fn thread_read_mem_raw(
 /// thread has exited, has no address space, or its address space's teardown
 /// has begun), `InvalidArgument` (no runs, or more than `MAX_PAGE_RUNS`), or
 /// `InvalidAddress` (`start` is unaligned or above the top of the user half,
-/// `runs` is not wholly in the user half, or a fault on it is unhandled: the
+/// `runs` is not wholly in the user range, or a fault on it is unhandled: the
 /// call is restartable, as [`thread_read_regs`] states).
 #[inline]
 pub fn thread_list_pages(
@@ -3858,7 +3859,7 @@ pub fn thread_list_pages(
 /// thread is neither `Blocked` nor `Stopped` and descheduled),
 /// `InvalidArgument` (a length of 0 or above `MAX_THREAD_MEM_COPY`, or the
 /// thread has no extended-state area), or `InvalidAddress` (`buf` is not
-/// wholly in the user half, or a fault on it is unhandled: the call is
+/// wholly in the user range, or a fault on it is unhandled: the call is
 /// restartable, as [`thread_read_regs`] states).
 #[inline]
 pub fn thread_read_ext_regs(thread_cap: u64, offset: u64, buf: &mut [u8])
@@ -3977,7 +3978,7 @@ pub unsafe fn thread_write_mem_raw(
 /// Returns a negative `i64` error code: `InvalidArgument` if `buf.len() >
 /// MAX_GETRANDOM_LEN`, or `WouldBlock` if the pool is not yet seeded
 /// (unreachable in practice). `InvalidAddress` is unreachable: a live
-/// writable slice lies in the user half and is mapped writable.
+/// writable slice lies in the user range and is mapped writable.
 #[inline]
 pub fn getrandom(buf: &mut [u8]) -> Result<u64, i64>
 {
@@ -3996,15 +3997,16 @@ pub fn getrandom(buf: &mut [u8]) -> Result<u64, i64>
 /// The span `[buf, buf + len)` must be valid for `len` bytes of writes and
 /// name no memory a live Rust reference covers, or the kernel must refuse the
 /// call (a `len` above `MAX_GETRANDOM_LEN`, or a span not wholly in the user
-/// half, or one whose fault no bound fault handler resolves, is refused with
+/// range, or one whose fault no bound fault handler resolves, is refused with
 /// nothing written). The call is restartable: with a fault handler bound, a
 /// fault on the span is delivered to it and the call re-executes on resume
 /// (`core/kernel/docs/syscalls.md` § Restartable Syscalls).
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidArgument` if `len >
-/// MAX_GETRANDOM_LEN`, `InvalidAddress` if `buf` is null, the span is not
-/// wholly in the user half, or a fault on it is unhandled, or `WouldBlock` if
+/// MAX_GETRANDOM_LEN`, `InvalidAddress` if the span is not wholly in the
+/// user range, from `USER_VA_FLOOR` to the top of the user half, or a fault on
+/// it is unhandled, or `WouldBlock` if
 /// the pool is not yet seeded (unreachable in practice).
 #[expect(
     clippy::cast_sign_loss,
@@ -4067,7 +4069,7 @@ pub fn random_u64() -> Result<u64, i64>
 /// if it lacks `RIGHTS_ENTROPY_CONTRIBUTE`, `InvalidArgument` if `buf.len() >
 /// MAX_ENTROPY_CONTRIBUTE_LEN`, or `WouldBlock` if the pool is not yet seeded
 /// (unreachable in practice). `InvalidAddress` is unreachable: a live slice
-/// lies in the user half and is mapped readable.
+/// lies in the user range and is mapped readable.
 #[inline]
 pub fn entropy_contribute(entropy_cap: u64, buf: &[u8]) -> Result<(), i64>
 {
@@ -4085,15 +4087,15 @@ pub fn entropy_contribute(entropy_cap: u64, buf: &[u8]) -> Result<(), i64>
 /// # Safety
 /// The span `[buf, buf + len)` must be valid for `len` bytes of reads, or the
 /// kernel must refuse the call (a `len` above `MAX_ENTROPY_CONTRIBUTE_LEN`,
-/// or a span not wholly in the user half, or one whose fault no bound fault
+/// or a span not wholly in the user range, or one whose fault no bound fault
 /// handler resolves, is refused with nothing absorbed). The call is
 /// restartable: with a fault handler bound, a fault on the span is delivered
 /// to it and the call re-executes on resume (`core/kernel/docs/syscalls.md`
 /// § Restartable Syscalls).
 ///
 /// # Errors
-/// As [`entropy_contribute`]; `InvalidAddress` also if `buf` is null, the
-/// span is not wholly in the user half, or a fault on it is unhandled.
+/// As [`entropy_contribute`]; `InvalidAddress` also if the span is not wholly
+/// in the user range, as for [`getrandom_raw`], or a fault on it is unhandled.
 #[inline]
 pub unsafe fn entropy_contribute_raw(
     entropy_cap: u64,
@@ -4153,12 +4155,12 @@ pub fn kernel_log_read(
 /// # Safety
 /// The span `[buf, buf + len)` must be valid for `len` bytes of writes, or
 /// the kernel must refuse the call (see [`kernel_log_read`]; a span not
-/// wholly in the user half is refused with nothing written). The call is
+/// wholly in the user range is refused with nothing written). The call is
 /// restartable (`core/kernel/docs/syscalls.md` § Restartable Syscalls).
 ///
 /// # Errors
-/// As [`kernel_log_read`]; `InvalidAddress` also if `len > 0` and `buf` is
-/// null, the span is not wholly in the user half, or a fault on it is
+/// As [`kernel_log_read`]; `InvalidAddress` also if `len > 0` and the span is
+/// not wholly in the user range, as for [`getrandom_raw`], or a fault on it is
 /// unhandled.
 #[inline]
 pub unsafe fn kernel_log_read_raw(

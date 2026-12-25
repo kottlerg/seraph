@@ -97,7 +97,8 @@ core/kernel/
 │   │   ├── kernel_pt_pool.rs   # Cap-backed pool for intermediate PT frames
 │   │   ├── stack_guard.rs      # Kernel-stack guard pages: direct-map holes, leaf-table reserve
 │   │   ├── tag_allocator.rs    # PCID/ASID tag allocation
-│   │   └── tlb_shootdown.rs    # Cross-CPU TLB shootdown protocol (per-CPU request slots)
+│   │   ├── tlb_shootdown.rs    # Cross-CPU TLB shootdown protocol (per-CPU request slots)
+│   │   └── user_span.rs        # Checked user spans, which every copy of user memory takes
 │   ├── cap/                    # Capability subsystem
 │   │   ├── mod.rs
 │   │   ├── arena.rs            # CSpace body arena: chunk carving, span cuts
@@ -198,15 +199,15 @@ intent, not yet implemented; see
 
 ### `mm/`
 
-Physical frame allocation, the kernel's own page tables and direct map, virtual address
-space objects, the kernel page-table pool, hardware address-space tags, and TLB
-management. The buddy allocator (`buddy.rs`) is the boot-time foundation: it seeds the
-kernel's fixed reserves and is drained into userspace Memory capabilities at the Phase 7
-handoff, after which kernel objects are carved from those capabilities by retype
-(`cap/retype.rs`). The `address_space` module manages per-process virtual address space
-objects. The frame map table (`frame_map.rs`) counts the user mappings of every frame of RAM so
-a retype never carves a mapped page. `icache.rs` makes code written through a data path visible to
-instruction fetch on every CPU before it can run. See
+Physical frame allocation, the kernel's own page tables and direct map, virtual address space
+objects, the kernel page-table pool, hardware address-space tags, and TLB management. The buddy
+allocator (`buddy.rs`) is the boot-time foundation: it seeds the kernel's fixed reserves and is
+drained into userspace Memory capabilities at the Phase 7 handoff, after which kernel objects are
+carved from those capabilities by retype (`cap/retype.rs`). The `address_space` module manages
+per-process virtual address space objects. `user_span.rs` is the checked span of user memory that
+every user copy takes. The frame map table (`frame_map.rs`) counts the user mappings of every frame
+of RAM so a retype never carves a mapped page. `icache.rs` makes code written through a data path
+visible to instruction fetch on every CPU before it can run. See
 [`docs/memory-internals.md`](docs/memory-internals.md).
 
 ### `cap/`

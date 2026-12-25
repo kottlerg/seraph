@@ -2505,8 +2505,8 @@ fn record_grant(
 
 fn handle_release_memory_caps(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    // Any inner caps the caller handed back were deleted by `dispatch`: a
-    // release names regions by the region id of their grant, never by cap.
+    // A release names regions by the region id of their grant, never by cap,
+    // so its row admits none.
     let (Some(rec), Some(ids)) = (l.find(badge_of(req)), region_ids(req.words()))
     else
     {

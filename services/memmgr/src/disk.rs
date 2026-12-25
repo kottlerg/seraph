@@ -420,11 +420,11 @@ fn grow_slots(l: &mut MemLedger) -> bool
 /// its runs, stay until `SWAP_DONE`, so a fault meanwhile restores from them,
 /// or maps them back. Reply: `SUCCESS` with `data[0]` the
 /// slot, `data[1]` its byte count and `data[2]` its slot word
-/// ([`disk::slot_word`]); `INVALID_ARGUMENT` for a
-/// small cap, one the kernel does not write, or with no swap service registered;
-/// `SWAP_FULL` when every registered slot is taken; `NOTHING_TO_TAKE` when
-/// the walk finds no compressed or raw chunk within [`TAKE_STEPS`]; `QUOTA` when the
-/// arena or the slot map cannot grow.
+/// ([`disk::slot_word`]); `INVALID_ARGUMENT` for a small cap, one the kernel
+/// does not write, or with no swap service registered; `SWAP_FULL` when every
+/// registered slot is taken; `NOTHING_TO_TAKE` when the walk finds no
+/// compressed or raw chunk within [`TAKE_STEPS`]; `QUOTA` when the arena or
+/// the slot map cannot grow.
 ///
 /// Its time in memmgr's loop is bounded: a walk of at most [`TAKE_STEPS`]
 /// steps, one copy of the stream or the pages (at most a chunk's bytes), one

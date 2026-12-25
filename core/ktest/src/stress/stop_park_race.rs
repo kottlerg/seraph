@@ -35,6 +35,11 @@
 //! - IPC call: `Ok` with the server's reply label, or `Interrupted`;
 //! - sleep: `Ok` or `Interrupted`.
 //!
+//! A stop also ends a park whose wake the kernel lost, and the restarted thread
+//! then returns the genuine result. So every [`UNSTOPPED_EVERY`]th fixed round
+//! has no stop: only the genuine waker can end its park, and the result must be
+//! the genuine one.
+//!
 //! A stop lands on a committed park only when the peer's CPU runs from its
 //! announcement into its park within the controller's varying spin, and, for
 //! the IPC call, before the server's CPU answers the call, which a host that
@@ -61,40 +66,50 @@
 //! kernel's debug assertions (the spurious-resume tripwire, the pop-time
 //! sleep-list checks) are tripwires too.
 //!
-//! ## A failure's log
+//! ## Time the host took
 //!
 //! A peer that does not run in time looks the same whether the host held its
-//! CPU or the kernel left it unscheduled, so a phase whose setup or races
-//! fail, one whose race never armed included, logs what tells them apart
-//! before it is torn down ([`report`]): the handshake; for each of
-//! the CPUs the case uses, how long a woken thread took to run there, and the
-//! CPU's idle halts, its fair ticks and its late ticks with their host part
-//! since the case began, read by a thread that waited there throughout
-//! ([`watch_entry`]); and whether the peer has moved since. A tick period is
-//! 1 ms and an idle CPU takes its ticks too, so a CPU the host ran throughout
-//! shows its late seconds as halts (it found nothing to run) or fair ticks
-//! (it ran a fair thread, as every child here is; the controller is not), and
-//! a held one as late ticks.
+//! CPU or the kernel left it unscheduled. So the bounds on the peer's
+//! announcement, its result and the server's receive count the time by the
+//! ticks that the CPU of the thread waited for and the controller's have taken
+//! ([`CpuWatch::settle`]): the case fails when the kernel loses a wake or leaves
+//! a thread unscheduled for that long, not when the host does not run a CPU.
+//! The ticks count from a mark that each round, and each wait that slept, sets
+//! again once it is old ([`CpuWatch::refresh`]).
+//!
+//! ## A failure's log
+//!
+//! A phase whose setup or races fail, one whose race never armed included,
+//! logs what tells the two apart before it is torn down ([`report`]): the
+//! handshake; for each of the CPUs the case uses, how long a woken thread took
+//! to run there, and the CPU's idle halts, fair ticks and late ticks since the
+//! case began ([`CpuWatch::report`]); and whether the peer has moved since.
 //!
 //! Needs **≥ 2 CPUs**.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use ipc::IpcMessage;
 use ipc::recv_guard::RecvGuard;
 use syscall::{
     RIGHTS_ALL, cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, ipc_buffer_set,
-    late_ticks, notification_send, notification_wait, system_info, thread_exit,
-    thread_set_affinity, thread_sleep, thread_start, thread_stop,
+    notification_send, notification_wait, system_info, thread_exit, thread_set_affinity,
+    thread_sleep, thread_start, thread_stop,
 };
-use syscall_abi::{
-    LATE_TICKS_LOST, LATE_TICKS_NEXT, LATE_TICKS_SPAN, SyscallError, SystemInfoType,
-};
+use syscall_abi::{SyscallError, SystemInfoType};
 
+use super::cpu_watch::CpuWatch;
+use super::elapsed_us;
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
-/// Fixed stop/start races per wait kind.
+/// Fixed rounds per wait kind.
 const CYCLES: u32 = 150;
+
+/// Every this many of the fixed rounds, one is not stopped ([`Timing::Never`]).
+const UNSTOPPED_EVERY: u32 = 10;
+
+/// The peer's CPU.
+const PEER_CPU: u32 = 1;
 
 /// Bits the controller's rescue send delivers to a notification peer.
 const RESCUE_BITS: u64 = 0x5A;
@@ -114,9 +129,10 @@ const HELD_SLEEP_MS: u64 = 50;
 /// and its stop, in milliseconds (one `thread_sleep`).
 const HOLD_MS: u64 = 1;
 
-/// Controller spins this many rounds for a peer's result before yielding
-/// (and, for a notification peer, rescuing it).
-const RESULT_SPINS: u32 = 200_000;
+/// Controller spins this many rounds for a peer's announcement or result, only
+/// reading the handshake, before it sleeps between polls (and, for a
+/// notification peer's result, rescues it).
+const HANDSHAKE_SPINS: u32 = 200_000;
 
 /// Bound on the controller's wait for a peer's result, in microseconds;
 /// past it the peer is taken as blocked for good (a call whose server has
@@ -135,26 +151,9 @@ const RESULT_WAIT_US: u64 = 2_000_000;
 /// [`crate::UNSCALED_CPUS`] CPUs.
 const APPROACH_WAIT_US: u64 = 2_000_000;
 
-/// Spins between the controller's polls of the peer's exit and the clock
-/// (syscalls) while it waits for a park announcement; between polls it only
-/// reads the handshake.
-const POLL_SPINS: u32 = 1024;
-
-/// The CPUs the case runs on, each with a watcher: the controller's (0), the
-/// peer's (1) and, past two CPUs, the server's (2).
-const WATCHED_CPUS: usize = 3;
-
-/// Watcher `n` runs on `STRESS_STACKS[WATCH_STACK + n]`, past the peer's and
-/// the server's.
-const WATCH_STACK: usize = 2;
-
-/// Bound on the watchers' start, on their reports, and on the wait for a late
-/// peer to move after the reports, in microseconds, through
-/// [`crate::scaled_bound`].
-const WATCH_WAIT_US: u64 = 2_000_000;
-
-/// Late ticks a watcher reads at most: as many as a CPU's ring holds.
-const LATE_TICKS: usize = 32;
+/// Bound on a failure log's wait for a late peer to move, in microseconds,
+/// through [`crate::scaled_bound`].
+const MOVE_WAIT_US: u64 = 2_000_000;
 
 /// Peer result codes.
 const RESULT_GENUINE: u32 = 1;
@@ -187,53 +186,6 @@ static RECEIVED: AtomicU32 = AtomicU32::new(0);
 /// Controller → server: in a held round, the server replies to the call of
 /// cycle `n` only once this is at least `n`.
 static REPLY_GATE: AtomicU32 = AtomicU32::new(0);
-
-/// Watcher → controller: the watchers that have taken their marks.
-static WATCHING: AtomicU32 = AtomicU32::new(0);
-
-/// What a watcher read of its CPU once asked, for the controller to log: a
-/// child has no log of its own. Every other field is written before
-/// `reported` is set, and read once it is.
-struct Reading
-{
-    /// 1 once the watcher has stored the rest.
-    reported: AtomicU32,
-    /// When the watcher marked the CPU's counts, and when it ran once asked,
-    /// on the `ElapsedUs` clock.
-    marked_us: AtomicU64,
-    woke_us: AtomicU64,
-    /// The CPU's idle halts and fair ticks between the two.
-    halts: AtomicU64,
-    fair_ticks: AtomicU64,
-    /// Late ticks between the two: those read, as the words of
-    /// `LATE_TICKS_NEXT` (0 past the last) and `LATE_TICKS_SPAN`, and the
-    /// count the ring overwrote.
-    late: [[AtomicU64; 2]; LATE_TICKS],
-    overwritten: AtomicU64,
-}
-static READINGS: [Reading; WATCHED_CPUS] = [const {
-    Reading {
-        reported: AtomicU32::new(0),
-        marked_us: AtomicU64::new(0),
-        woke_us: AtomicU64::new(0),
-        halts: AtomicU64::new(0),
-        fair_ticks: AtomicU64::new(0),
-        late: [const { [const { AtomicU64::new(0) }; 2] }; LATE_TICKS],
-        overwritten: AtomicU64::new(0),
-    }
-}; WATCHED_CPUS];
-
-/// A watcher's argument.
-#[derive(Clone, Copy)]
-struct WatchArgs
-{
-    /// The notification that asks for the report, in the watcher's `CSpace`.
-    wake: u64,
-    /// The CPU it is pinned to.
-    cpu: u32,
-}
-static WATCH_ARGS: spawn::ArgBlock<WatchArgs, WATCHED_CPUS> =
-    spawn::ArgBlock::new(WatchArgs { wake: 0, cpu: 0 });
 
 /// IPC buffers for the call peer and the server (one live user each).
 #[repr(C, align(4096))]
@@ -302,7 +254,8 @@ pub fn run(ctx: &TestContext) -> TestResult
             .ok_or("stress::stop_park_race: CpuCount is zero")?,
     )
     .unwrap_or(0);
-    let result = start_watches(ctx, cpus).and_then(|w| all_phases(ctx, server_cpu, &w));
+    let result = CpuWatch::start(ctx, "stress::stop_park_race", cpus)
+        .and_then(|watch| all_phases(ctx, server_cpu, &watch));
     let restore = thread_set_affinity(ctx.thread_cap, u32::MAX)
         .map_err(|_| "stress::stop_park_race: restore controller affinity failed");
     result?;
@@ -310,13 +263,23 @@ pub fn run(ctx: &TestContext) -> TestResult
 }
 
 /// Run one phase per kind.
-fn all_phases(ctx: &TestContext, server_cpu: u32, watches: &Watches) -> TestResult
+fn all_phases(ctx: &TestContext, server_cpu: u32, watch: &CpuWatch) -> TestResult
 {
     for kind in [Kind::Notification, Kind::Call, Kind::Sleep]
     {
-        phase(ctx, kind, server_cpu, watches)?;
+        phase(ctx, kind, server_cpu, watch)?;
     }
     Ok(())
+}
+
+/// What a phase's bounded waits are judged by.
+struct Waits<'a>
+{
+    watch: &'a CpuWatch,
+    /// The CPUs a round's result and the server's receive depend on beside the
+    /// controller's, which every wait depends on ([`CpuWatch::settle`]). The
+    /// peer's announcement depends on [`PEER_CPU`] alone.
+    on: [u32; 2],
 }
 
 /// What a phase's rounds saw.
@@ -338,6 +301,8 @@ enum Timing
     /// announcement, or, for the IPC call, once the server has received the
     /// call and holds its reply.
     Held,
+    /// Not at all: the park is left to its genuine waker.
+    Never,
 }
 
 /// The peer's source and, for the IPC kind, the server answering it.
@@ -347,12 +312,12 @@ struct PhaseObjects
     server: Option<spawn::SpawnedChild>,
 }
 
-/// Run [`CYCLES`] stop/start races against one peer of `kind`, then held
-/// rounds ([`rounds`]), log what they saw, and fail when no stop cancelled a
-/// park in any. Everything the phase created is deleted on every path, the
+/// Run [`CYCLES`] fixed rounds against one peer of `kind`, then held rounds
+/// ([`rounds`]), log what they saw, and fail when no stop cancelled a park in
+/// any. Everything the phase created is deleted on every path, the
 /// race's own error taking precedence and logged about ([`report`]) while the
 /// peer still stands.
-fn phase(ctx: &TestContext, kind: Kind, server_cpu: u32, watches: &Watches) -> TestResult
+fn phase(ctx: &TestContext, kind: Kind, server_cpu: u32, watch: &CpuWatch) -> TestResult
 {
     for counter in [&PARKING, &FINISHED, &ACKED, &HELD, &RECEIVED, &REPLY_GATE]
     {
@@ -367,7 +332,13 @@ fn phase(ctx: &TestContext, kind: Kind, server_cpu: u32, watches: &Watches) -> T
     let mut peer = None;
     let result = setup(ctx, kind, server_cpu, &mut objects, &mut peer).and_then(|()| {
         let peer_th = peer.as_ref().map_or(0, |p: &spawn::SpawnedChild| p.th);
-        let seen = rounds(kind, peer_th, objects.source)?;
+        // The CPUs a result depends on: a call's server answers from its own.
+        let on = match kind
+        {
+            Kind::Call => [PEER_CPU, server_cpu],
+            Kind::Notification | Kind::Sleep => [PEER_CPU; 2],
+        };
+        let seen = rounds(kind, peer_th, objects.source, &Waits { watch, on })?;
         let labels = kind.labels();
         crate::log_u64(labels.interrupted, seen.interrupted);
         crate::log_u64(labels.extra_rounds, u64::from(seen.extra_rounds));
@@ -379,7 +350,7 @@ fn phase(ctx: &TestContext, kind: Kind, server_cpu: u32, watches: &Watches) -> T
     });
     if result.is_err()
     {
-        report(watches);
+        report(watch);
     }
     let torn_down = teardown(peer.as_mut(), &mut objects);
     result?;
@@ -391,7 +362,7 @@ fn phase(ctx: &TestContext, kind: Kind, server_cpu: u32, watches: &Watches) -> T
 /// stopping at the first round that fails. Each round's result is consumed
 /// ([`ACKED`]) only after the next round's kind is published: [`HELD`]
 /// before the first held round, [`END`] after the last round.
-fn rounds(kind: Kind, peer: u64, source: Option<u64>) -> Result<Seen, &'static str>
+fn rounds(kind: Kind, peer: u64, source: Option<u64>, waits: &Waits) -> Result<Seen, &'static str>
 {
     let mut seen = Seen {
         interrupted: 0,
@@ -400,17 +371,22 @@ fn rounds(kind: Kind, peer: u64, source: Option<u64>) -> Result<Seen, &'static s
     let mut cycle = 0u32;
     loop
     {
+        waits.watch.refresh()?;
         cycle = cycle.saturating_add(1);
         let timing = if cycle > CYCLES
         {
             seen.extra_rounds = seen.extra_rounds.saturating_add(1);
             Timing::Held
         }
+        else if cycle.is_multiple_of(UNSTOPPED_EVERY)
+        {
+            Timing::Never
+        }
         else
         {
             Timing::Raced
         };
-        if race_once(kind, peer, source, cycle, timing)?
+        if race_once(kind, peer, source, cycle, timing, waits)?
         {
             seen.interrupted = seen.interrupted.saturating_add(1);
         }
@@ -488,7 +464,7 @@ fn setup(
     let stack = unsafe { ChildStack::top_at(core::ptr::addr_of!(super::STRESS_STACKS), 0) }?;
     // SAFETY: the stack is `super::STRESS_STACKS[0]`, this test's own `ChildStack`,
     // on which no other live thread runs (`ChildStack`'s rule).
-    unsafe { spawn::configure_and_start_pinned(p, entry, stack, p_source, 1) }
+    unsafe { spawn::configure_and_start_pinned(p, entry, stack, p_source, PEER_CPU) }
         .map_err(|_| "stress::stop_park_race: start peer failed")
 }
 
@@ -516,19 +492,20 @@ fn teardown(peer: Option<&mut spawn::SpawnedChild>, objects: &mut PhaseObjects) 
     }
 }
 
-/// One race: wait for the peer to approach its park, stop and restart it
-/// (`timing` says when), release it if the stop missed, and check its
-/// result. Returns whether the park ended `Interrupted`; the caller consumes
-/// the result ([`ACKED`]).
+/// One round: wait for the peer to approach its park, stop and restart it
+/// (`timing` says when, or that it is left alone), release it if no stop ended
+/// the park, and check its result. Returns whether the park ended
+/// `Interrupted`; the caller consumes the result ([`ACKED`]).
 fn race_once(
     kind: Kind,
     peer: u64,
     source: Option<u64>,
     cycle: u32,
     timing: Timing,
+    waits: &Waits,
 ) -> Result<bool, &'static str>
 {
-    await_parking(peer, cycle)?;
+    await_parking(peer, cycle, waits.watch)?;
     match timing
     {
         Timing::Raced =>
@@ -540,17 +517,26 @@ fn race_once(
                 core::hint::spin_loop();
             }
         }
-        Timing::Held => hold(kind, cycle)?,
+        Timing::Held => hold(kind, cycle, waits)?,
+        Timing::Never =>
+        {}
     }
-    thread_stop(peer).map_err(|_| "stress::stop_park_race: thread_stop failed")?;
-    thread_start(peer).map_err(|_| "stress::stop_park_race: thread_start failed")?;
+    if timing != Timing::Never
+    {
+        thread_stop(peer).map_err(|_| "stress::stop_park_race: thread_stop failed")?;
+        thread_start(peer).map_err(|_| "stress::stop_park_race: thread_start failed")?;
+    }
     // A held call's server replies only now, to a caller the stop cancelled.
     REPLY_GATE.store(cycle, Ordering::Release);
-    await_result(kind, source, cycle)?;
+    await_result(kind, source, cycle, waits)?;
     let result = RESULT.load(Ordering::Acquire);
     match result
     {
         RESULT_GENUINE => Ok(false),
+        RESULT_INTERRUPTED if timing == Timing::Never =>
+        {
+            Err("stress::stop_park_race: a park that no stop touched returned Interrupted")
+        }
         RESULT_INTERRUPTED => Ok(true),
         _ => Err(
             "stress::stop_park_race: a stopped park returned neither its genuine result \
@@ -563,15 +549,25 @@ fn race_once(
 /// has received the call of `cycle` ([`RECEIVED`]), bounded by
 /// [`APPROACH_WAIT_US`]; it then holds its reply until the controller's
 /// [`REPLY_GATE`]. For the other kinds, a [`HOLD_MS`] sleep.
-fn hold(kind: Kind, cycle: u32) -> TestResult
+fn hold(kind: Kind, cycle: u32, waits: &Waits) -> TestResult
 {
     match kind
     {
-        Kind::Call => super::require_within(
-            crate::scaled_bound(APPROACH_WAIT_US),
-            "stress::stop_park_race: the server did not receive a held round's call",
-            || RECEIVED.load(Ordering::Acquire) == cycle,
-        ),
+        Kind::Call =>
+        {
+            let bound = crate::scaled_bound(APPROACH_WAIT_US);
+            let received = waits.watch.await_within(&waits.on, bound, || {
+                RECEIVED.load(Ordering::Acquire) == cycle
+            })?;
+            if received
+            {
+                waits.watch.refresh()
+            }
+            else
+            {
+                Err("stress::stop_park_race: the server did not receive a held round's call")
+            }
+        }
         Kind::Notification | Kind::Sleep =>
         {
             thread_sleep(HOLD_MS).map_err(|_| "stress::stop_park_race: hold sleep failed")
@@ -579,48 +575,69 @@ fn hold(kind: Kind, cycle: u32) -> TestResult
     }
 }
 
-/// Spin until the peer `peer` announces it is about to park in cycle `cycle`,
-/// for at most [`APPROACH_WAIT_US`] on the `ElapsedUs` clock. The peer's exit
-/// and the clock are polled every [`POLL_SPINS`] spins, so the reaction to
-/// the announcement stays tight; a peer that exited, or that never
-/// announced in time, fails the race.
-fn await_parking(peer: u64, cycle: u32) -> TestResult
+/// Wait until the peer `peer` announces it is about to park in cycle `cycle`:
+/// spin [`HANDSHAKE_SPINS`] rounds, so the reaction to the announcement stays
+/// tight, then poll in 1 ms sleeps, for at most [`APPROACH_WAIT_US`]. A peer
+/// that exited, or that never announced in time, fails the race.
+///
+/// The exit is asked for only between sleeps: the question takes the peer's
+/// scheduler lock, which the tick of the peer's CPU takes too. Asked in a loop
+/// while the host runs both CPUs on one of its own, each would hold the lock,
+/// or be next for it, whenever the other runs, and the peer would execute
+/// nothing.
+fn await_parking(peer: u64, cycle: u32, watch: &CpuWatch) -> TestResult
 {
     let bound = crate::scaled_bound(APPROACH_WAIT_US);
     let start = elapsed_us()?;
     let mut spins = 0u32;
-    while PARKING.load(Ordering::Acquire) != cycle
+    let announced = || PARKING.load(Ordering::Acquire) == cycle;
+    while !announced()
     {
-        spins = spins.wrapping_add(1);
-        if spins.is_multiple_of(POLL_SPINS)
-            && (spawn::is_exited(peer)? || elapsed_us()?.saturating_sub(start) > bound)
-        {
-            return Err("stress::stop_park_race: the peer never approached its park");
-        }
-        core::hint::spin_loop();
-    }
-    Ok(())
-}
-
-/// Wait for the peer to publish cycle `cycle`'s result: spin [`RESULT_SPINS`]
-/// rounds, then release a notification peer through its genuine waker
-/// (once) and yield in 1 ms sleeps, for at most [`RESULT_WAIT_US`] on the
-/// `ElapsedUs` clock.
-fn await_result(kind: Kind, source: Option<u64>, cycle: u32) -> TestResult
-{
-    let bound = crate::scaled_bound(RESULT_WAIT_US);
-    let start = elapsed_us()?;
-    let mut spins = 0u32;
-    let mut rescued = false;
-    while FINISHED.load(Ordering::Acquire) != cycle
-    {
-        if spins < RESULT_SPINS
+        if spins < HANDSHAKE_SPINS
         {
             spins = spins.saturating_add(1);
             core::hint::spin_loop();
             continue;
         }
-        // The stop missed the park, or the waker needs this CPU: release the
+        let exited = spawn::is_exited(peer)?;
+        if exited || elapsed_us()?.saturating_sub(start) > bound
+        {
+            if !exited && watch.settle(&[PEER_CPU], start, bound, announced)?
+            {
+                break;
+            }
+            return Err("stress::stop_park_race: the peer never approached its park");
+        }
+        let _ = thread_sleep(1);
+    }
+    if spins < HANDSHAKE_SPINS
+    {
+        // At once into the race, which one more system call would delay.
+        return Ok(());
+    }
+    watch.refresh()
+}
+
+/// Wait for the peer to publish cycle `cycle`'s result: spin [`HANDSHAKE_SPINS`]
+/// rounds, then release a notification peer through its genuine waker
+/// (once) and yield in 1 ms sleeps, for at most [`RESULT_WAIT_US`] on the
+/// `ElapsedUs` clock.
+fn await_result(kind: Kind, source: Option<u64>, cycle: u32, waits: &Waits) -> TestResult
+{
+    let bound = crate::scaled_bound(RESULT_WAIT_US);
+    let start = elapsed_us()?;
+    let mut spins = 0u32;
+    let mut rescued = false;
+    let finished = || FINISHED.load(Ordering::Acquire) == cycle;
+    while !finished()
+    {
+        if spins < HANDSHAKE_SPINS
+        {
+            spins = spins.saturating_add(1);
+            core::hint::spin_loop();
+            continue;
+        }
+        // No stop ended the park, or the waker needs this CPU: release the
         // peer through its genuine waker, then yield until it reports.
         if kind == Kind::Notification && !rescued
         {
@@ -630,6 +647,10 @@ fn await_result(kind: Kind, source: Option<u64>, cycle: u32) -> TestResult
         }
         if elapsed_us()?.saturating_sub(start) > bound
         {
+            if waits.watch.settle(&waits.on, start, bound, finished)?
+            {
+                return Ok(());
+            }
             return Err("stress::stop_park_race: the peer never reported its result");
         }
         let _ = thread_sleep(1);
@@ -637,82 +658,10 @@ fn await_result(kind: Kind, source: Option<u64>, cycle: u32) -> TestResult
     Ok(())
 }
 
-/// A thread that waits on one CPU from before the first phase, and reports
-/// what the CPU did since ([`watch_entry`]). Dropping it deletes both.
-struct Watch
-{
-    /// The notification that asks for the report; 0 when there is none.
-    wake: u64,
-    /// The watcher; its drop ends it.
-    child: spawn::SpawnedChild,
-}
-
-impl Drop for Watch
-{
-    fn drop(&mut self)
-    {
-        // Best-effort: a guard has no caller to report to.
-        let _ = cap_delete(self.wake);
-    }
-}
-
-/// The watchers, by CPU; `None` past the machine's last CPU.
-type Watches = [Option<Watch>; WATCHED_CPUS];
-
-/// Start a watcher on each CPU the case uses, and wait until each has taken
-/// its marks and so waits, or is about to, for [`report`].
-fn start_watches(ctx: &TestContext, cpus: u64) -> Result<Watches, &'static str>
-{
-    WATCHING.store(0, Ordering::Release);
-    for reading in &READINGS
-    {
-        reading.reported.store(0, Ordering::Release);
-    }
-    let mut watches: Watches = [const { None }; WATCHED_CPUS];
-    let mut started = 0u32;
-    for ((slot, held), cpu) in watches.iter_mut().enumerate().zip(0u32..)
-    {
-        if u64::from(cpu) >= cpus
-        {
-            break;
-        }
-        let wake = cap_create_notification(ctx.memory_base)
-            .map_err(|_| "stress::stop_park_race: create a watcher's notification failed")?;
-        // Held from here, so every return deletes both.
-        let watch = held.insert(Watch {
-            wake,
-            child: spawn::SpawnedChild::EMPTY,
-        });
-        watch.child =
-            spawn::new_child(ctx).map_err(|_| "stress::stop_park_race: spawn a watcher failed")?;
-        let wake = cap_copy(wake, watch.child.cs, RIGHTS_ALL)
-            .map_err(|_| "stress::stop_park_race: cap_copy a watcher's notification failed")?;
-        // SAFETY: `slot` is below `WATCHED_CPUS`, and its last watcher was
-        // deleted with the last run's `Watches`.
-        let arg = unsafe { WATCH_ARGS.publish(slot, WatchArgs { wake, cpu }) };
-        let index = WATCH_STACK.saturating_add(slot);
-        // SAFETY: `STRESS_STACKS` is a static array of stacks, reached only through `addr_of!`.
-        let stack =
-            unsafe { ChildStack::top_at(core::ptr::addr_of!(super::STRESS_STACKS), index) }?;
-        // SAFETY: the stack is this watcher's own `ChildStack` (`WATCH_STACK`),
-        // on which no other live thread runs (`ChildStack`'s rule).
-        unsafe { spawn::configure_and_start_pinned(&watch.child, watch_entry, stack, arg, cpu) }
-            .map_err(|_| "stress::stop_park_race: start a watcher failed")?;
-        started = started.saturating_add(1);
-    }
-    super::require_within(
-        crate::scaled_bound(WATCH_WAIT_US),
-        "stress::stop_park_race: a watcher never took its marks",
-        || WATCHING.load(Ordering::Acquire) == started,
-    )?;
-    Ok(watches)
-}
-
 /// Log what a failed phase leaves (module docs § A failure's log). Every step
 /// is best-effort and bounded: the phase has its error already.
-fn report(watches: &Watches)
+fn report(watch: &CpuWatch)
 {
-    let bound = crate::scaled_bound(WATCH_WAIT_US);
     let handshake = || {
         (
             PARKING.load(Ordering::Acquire),
@@ -727,167 +676,16 @@ fn report(watches: &Watches)
         ACKED.load(Ordering::Acquire),
         HELD.load(Ordering::Acquire)
     ));
-    // Every CPU is asked at once: what each took to answer is its own.
-    let asked_us = watches.each_ref().map(|watch| {
-        let watch = watch.as_ref()?;
-        let now = elapsed_us().ok()?;
-        notification_send(watch.wake, 1).ok().map(|()| now)
+    watch.report();
+    let moved = super::await_within(crate::scaled_bound(MOVE_WAIT_US), || {
+        handshake() != (parking, finished)
     });
-    let reported = |reading: &Reading| reading.reported.load(Ordering::Acquire) == 1;
-    let answers = || {
-        asked_us
-            .iter()
-            .zip(&READINGS)
-            .all(|(asked, reading)| asked.is_none() || reported(reading))
-    };
-    await_asleep(bound, answers);
-    let mut logged = [false; WATCHED_CPUS];
-    let mut log_new = || {
-        for (((asked, reading), logged), cpu) in
-            asked_us.iter().zip(&READINGS).zip(&mut logged).zip(0u32..)
-        {
-            if let Some(asked_us) = *asked
-                && !*logged
-                && reported(reading)
-            {
-                log_reading(cpu, asked_us, reading);
-                *logged = true;
-            }
-        }
-    };
-    log_new();
-    let moved = await_asleep(bound, || handshake() != (parking, finished));
     let (parking, finished) = handshake();
     crate::log_args(format_args!(
-        "stress::stop_park_race peer_moved={moved} after_us={} parking={parking} \
-         finished={finished}",
+        "stress::stop_park_race peer_moved={} after_us={} parking={parking} finished={finished}",
+        moved == Ok(true),
         elapsed_us().unwrap_or(0).saturating_sub(failed_us)
     ));
-    // A CPU held past the first wait can have answered since.
-    log_new();
-    for ((asked, logged), cpu) in asked_us.iter().zip(logged).zip(0u32..)
-    {
-        if asked.is_some() && !logged
-        {
-            crate::log_args(format_args!(
-                "stress::stop_park_race cpu={cpu} ran no woken thread within {} us",
-                elapsed_us().unwrap_or(0).saturating_sub(failed_us)
-            ));
-        }
-    }
-}
-
-/// Poll `done` every millisecond until it holds, for at most `bound_us`
-/// microseconds, asleep in between: the controller outranks the watcher on its
-/// own CPU, which runs only while it sleeps. Returns whether `done` held in
-/// time; a clock read that fails ends the wait.
-fn await_asleep(bound_us: u64, done: impl Fn() -> bool) -> bool
-{
-    let Ok(start) = elapsed_us()
-    else
-    {
-        return done();
-    };
-    while !done()
-    {
-        if elapsed_us().map_or(true, |now| now.saturating_sub(start) > bound_us)
-        {
-            return done();
-        }
-        let _ = thread_sleep(1);
-    }
-    true
-}
-
-/// Log one CPU's reading, asked for at `asked_us`.
-fn log_reading(cpu: u32, asked_us: u64, reading: &Reading)
-{
-    let get = |word: &AtomicU64| word.load(Ordering::Acquire);
-    let woke_us = get(&reading.woke_us);
-    crate::log_args(format_args!(
-        "stress::stop_park_race cpu={cpu} woke_after_us={} over_us={} halts={} fair_ticks={}",
-        woke_us.saturating_sub(asked_us),
-        woke_us.saturating_sub(get(&reading.marked_us)),
-        get(&reading.halts),
-        get(&reading.fair_ticks)
-    ));
-    for [due, span] in &reading.late
-    {
-        let (due, span) = (get(due), get(span));
-        if due == 0
-        {
-            break;
-        }
-        crate::log_args(format_args!(
-            "stress::stop_park_race cpu={cpu} late tick due_us={due} late_us={} host_us={}",
-            span >> 32,
-            span & u64::from(u32::MAX)
-        ));
-    }
-    crate::log_args(format_args!(
-        "stress::stop_park_race cpu={cpu} late ticks overwritten={}",
-        get(&reading.overwritten)
-    ));
-}
-
-/// Watcher: mark this CPU's idle halts, fair ticks and late ticks (a thread
-/// reads each only since its own first call on the CPU), wait to be asked, and
-/// store when it ran and what the CPU counted since in its [`READINGS`] entry. It
-/// takes no time on the CPU between, so the races run as without it.
-extern "C" fn watch_entry(arg: u64) -> !
-{
-    // SAFETY: `arg` is this watcher's entry, published before its start and
-    // rewritten only once it is deleted.
-    let WatchArgs { wake, cpu } = unsafe { spawn::child_args(arg) };
-    // Each first call sets its mark and answers `InvalidState`.
-    let _ = system_info(SystemInfoType::IdleHalts as u64);
-    let _ = system_info(SystemInfoType::FairTicks as u64);
-    let _ = late_ticks(LATE_TICKS_NEXT);
-    if let Some(reading) = usize::try_from(cpu).ok().and_then(|n| READINGS.get(n))
-    {
-        watch(wake, reading);
-    }
-    thread_exit()
-}
-
-/// [`watch_entry`] once its counts are marked. A refused wait is the
-/// notification's delete, which ends the case.
-fn watch(wake: u64, reading: &Reading)
-{
-    let put = |word: &AtomicU64, value: u64| word.store(value, Ordering::Release);
-    put(&reading.marked_us, elapsed_us().unwrap_or(0));
-    WATCHING.fetch_add(1, Ordering::AcqRel);
-    if notification_wait(wake).is_err()
-    {
-        return;
-    }
-    put(&reading.woke_us, elapsed_us().unwrap_or(0));
-    let count = |of: SystemInfoType| system_info(of as u64).unwrap_or(u64::MAX);
-    put(&reading.halts, count(SystemInfoType::IdleHalts));
-    put(&reading.fair_ticks, count(SystemInfoType::FairTicks));
-    for [due, span] in &reading.late
-    {
-        let next = late_ticks(LATE_TICKS_NEXT).unwrap_or(0);
-        put(due, next);
-        if next == 0
-        {
-            break;
-        }
-        put(span, late_ticks(LATE_TICKS_SPAN).unwrap_or(0));
-    }
-    put(
-        &reading.overwritten,
-        late_ticks(LATE_TICKS_LOST).unwrap_or(u64::MAX),
-    );
-    reading.reported.store(1, Ordering::Release);
-}
-
-/// Microseconds since boot; the clock the announcement and result waits are
-/// bounded on.
-fn elapsed_us() -> Result<u64, &'static str>
-{
-    system_info(SystemInfoType::ElapsedUs as u64)
-        .map_err(|_| "stress::stop_park_race: system_info(ElapsedUs) failed")
 }
 
 /// Peer loop: announce each cycle's park, run it, classify and publish,

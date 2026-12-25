@@ -18,12 +18,12 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use syscall::{
     RIGHTS_ALL, RIGHTS_EQ_RECV, cap_bind_sole_reference, cap_copy, cap_create_cspace,
     cap_create_notification, cap_delete, cap_derive, cap_info, cap_move,
-    event_queue_create_observed, event_recv_entry, fair_ticks, late_ticks, system_info,
-    thread_exit, thread_set_affinity, thread_yield,
+    event_queue_create_observed, event_recv_entry, fair_ticks, late_ticks, memory_merge,
+    memory_split, system_info, thread_exit, thread_set_affinity, thread_yield,
 };
 use syscall_abi::{
-    CAP_INFO_MEMORY_AVAILABLE, LATE_TICKS_LOST, LATE_TICKS_NEXT, LATE_TICKS_SPAN, SyscallError,
-    SystemInfoType,
+    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_SIZE, LATE_TICKS_LOST, LATE_TICKS_NEXT,
+    LATE_TICKS_SPAN, SyscallError, SystemInfoType,
 };
 
 use super::sysinfo::{LATE_TICKS_DRAIN, TICK_PERIOD_US};
@@ -680,8 +680,14 @@ const STAY_EMPTY: u32 = 2;
 /// it take.
 const STAY_MARGIN_US: u64 = 1000;
 
-/// Pages the case leaves the source Memory beyond a pool.
+/// Pages the case leaves `memory_base` above its retype cursor when it splits
+/// the pools' source off it ([`StaySource`]), for the attempts' queues,
+/// children and pool objects.
 const STAY_HEADROOM_PAGES: u64 = 4096;
+
+/// Splits [`StaySource::split`] tries, each for a 64th less than the last, so
+/// the last tries less than a fiftieth of the first.
+const STAY_SPLIT_TRIES: u32 = 256;
 
 // Child stack of the observer.
 static mut OBSERVER_STACK: ChildStack = ChildStack::ZERO;
@@ -1004,8 +1010,10 @@ fn tick_after_poll() -> bool
 /// the defect leaves it posted only now and then. A poll that finds none after
 /// a window its CPU took no tick in, which a loaded host makes by holding the
 /// vCPU's timer interrupt while the vCPU runs, or whose record cannot tell, is
-/// inconclusive. Memory that cannot fund that pool fails the case, as do
-/// [`STAY_ATTEMPTS`] attempts that reach no count. The case logs each
+/// inconclusive. The pools come from a Memory of their own ([`StaySource`]),
+/// so the largest one is always there to donate. [`STAY_ATTEMPTS`] attempts
+/// that reach no count fail the case, and it says so when the largest pool's
+/// delete was too short for the window. The case logs each
 /// attempt's outcome, its window and what the record showed of it, and the
 /// attempt that concluded with how many polls inside a delete found no post.
 /// Fails if the leftovers wait for the CPU that left them, or for an idle CPU.
@@ -1031,7 +1039,9 @@ pub fn leftover_posts_while_their_cpu_stays_in_the_kernel(ctx: &TestContext) -> 
             let result = thread_set_affinity(ctx.thread_cap, BUSY_CASE_CPU)
                 .map_err(|_| "stay: pin failed")
                 .and_then(|()| {
-                    let result = stay_attempts(ctx, first, rest, spinners);
+                    let result = StaySource::with(ctx, |source| {
+                        stay_attempts(ctx, source, (first, rest), spinners)
+                    });
                     let restore = thread_set_affinity(ctx.thread_cap, u32::MAX)
                         .map_err(|_| "stay: restore affinity failed");
                     result.and(restore)
@@ -1045,29 +1055,121 @@ pub fn leftover_posts_while_their_cpu_stays_in_the_kernel(ctx: &TestContext) -> 
     result
 }
 
+/// The Memory the pools of [`leftover_posts_while_their_cpu_stays_in_the_kernel`]
+/// are donated from, split off the top of `memory_base`. Nothing else is
+/// retyped from it, so a pool's delete leaves it as it was split and it funds
+/// one donation of all its pages again. On `memory_base` itself the children
+/// of an attempt lie above its pool: a deleted pool's pages stay apart from the
+/// free pages above them, and a larger pool fits neither.
+struct StaySource
+{
+    memory: u64,
+    /// Its size, and so the largest pool.
+    pages: u64,
+}
+
+impl StaySource
+{
+    /// Run `f` on a source and merge it back into `memory_base` after, the
+    /// error of `f` taking precedence.
+    fn with(ctx: &TestContext, f: impl FnOnce(&Self) -> TestResult) -> TestResult
+    {
+        let source = Self::split(ctx)?;
+        let result = f(&source);
+        let merged = memory_merge(ctx.memory_base, source.memory)
+            .map_err(|_| "stay: merging the pools' source back failed");
+        result.and(merged)
+    }
+
+    /// Split the largest source that leaves `memory_base`
+    /// [`STAY_HEADROOM_PAGES`] above its retype cursor. No call reads the
+    /// cursor, but a split below it is refused; the available pages, which
+    /// count the freed ones below it too, are where the tries start.
+    fn split(ctx: &TestContext) -> Result<Self, &'static str>
+    {
+        const PAGE: u64 = syscall_abi::PAGE_SIZE;
+        let info = |field| {
+            cap_info(ctx.memory_base, field).map_err(|_| "stay: cap_info(memory_base) failed")
+        };
+        let size = info(CAP_INFO_MEMORY_SIZE)?;
+        let mut pages =
+            (info(CAP_INFO_MEMORY_AVAILABLE)? / PAGE).saturating_sub(STAY_HEADROOM_PAGES);
+        let split_off = |pages: u64| {
+            size.checked_sub(pages.saturating_mul(PAGE))
+                .and_then(|keep| memory_split(ctx.memory_base, keep).ok())
+        };
+        for _ in 0..STAY_SPLIT_TRIES
+        {
+            if pages == 0
+            {
+                break;
+            }
+            // With the headroom, to learn that it is above the cursor.
+            if let Some(tail) = split_off(pages.saturating_add(STAY_HEADROOM_PAGES))
+            {
+                memory_merge(ctx.memory_base, tail)
+                    .map_err(|_| "stay: merging a tried split back failed")?;
+                return split_off(pages)
+                    .map(|memory| Self { memory, pages })
+                    .ok_or("stay: splitting the pools' source off failed");
+            }
+            pages = pages.saturating_sub(pages.div_ceil(64));
+        }
+        Err(STAY_NO_MEMORY)
+    }
+}
+
+/// A [`StaySource`] funds a pool of all its pages after a smaller one that had
+/// an object carved from `memory_base` beside it, as an attempt's children are,
+/// and that size is the one the attempts go on with after a late one at it.
+/// Fails if a late attempt can choose a pool the source cannot fund.
+pub fn stay_source_funds_its_largest_pool(ctx: &TestContext) -> TestResult
+{
+    StaySource::with(ctx, |source| {
+        // A delete a tenth as long as the target asks for more than there is.
+        if stay_pages_after_late(source.pages, 1, 10, source.pages) != source.pages
+        {
+            return Err("stay_source: the pool after a late one is not the largest");
+        }
+        for pages in [source.pages.div_ceil(2), source.pages]
+        {
+            let pool = cap_create_cspace(ctx.memory_base, 0, 1)
+                .map_err(|_| "stay_source: cap_create_cspace failed")?;
+            let donated = cap_create_cspace(source.memory, pool, pages);
+            let beside = cap_create_cspace(ctx.memory_base, 0, 1);
+            let deleted = cap_delete(pool);
+            let beside = beside.and_then(cap_delete);
+            donated.map_err(|_| "stay_source: the source did not fund a pool")?;
+            beside.map_err(|_| "stay_source: the object beside the pool failed")?;
+            deleted.map_err(|_| "stay_source: pool delete failed")?;
+        }
+        Ok(())
+    })
+}
+
 /// The attempts of [`leftover_posts_while_their_cpu_stays_in_the_kernel`],
 /// with its thread pinned to [`BUSY_CASE_CPU`].
-fn stay_attempts(ctx: &TestContext, first: u64, rest: u64, spinners: usize) -> TestResult
+fn stay_attempts(
+    ctx: &TestContext,
+    source: &StaySource,
+    queues: (u64, u64),
+    spinners: usize,
+) -> TestResult
 {
     reach_case_cpu()?;
     let per_ms = cycles_per_ms()?;
     OBSERVER_WINDOW.store(per_ms.saturating_mul(STAY_WINDOW_MS), Ordering::Relaxed);
     let target = per_ms.saturating_mul(STAY_TARGET_MS);
-    let available = cap_info(ctx.memory_base, CAP_INFO_MEMORY_AVAILABLE)
-        .map_err(|_| "stay: cap_info(available) failed")?;
-    // The largest pool the source Memory funds with the headroom left over;
-    // each attempt returns its pool before the next one.
-    let fundable = (available / syscall_abi::PAGE_SIZE)
-        .checked_sub(STAY_HEADROOM_PAGES + 1)
-        .filter(|&pages| pages > 0)
-        .ok_or(STAY_NO_MEMORY)?;
-    let probe = STAY_PROBE_PAGES.min(fundable);
-    let took = stay_probe(ctx, probe)?;
-    let mut pages = next_stay_pages(probe, took, target, 1).min(fundable);
+    let probe = STAY_PROBE_PAGES.min(source.pages);
+    let took = stay_probe(ctx, source, probe)?;
+    let mut pages = next_stay_pages(probe, took, target, 1).min(source.pages);
+    // Whether the last late attempt's pool was the largest and its delete
+    // still too short.
+    let mut too_short = false;
     let (mut posted, mut empty, mut unticked) = (0u32, 0u32, 0u32);
     for attempt in 1..=STAY_ATTEMPTS
     {
-        let (outcome, took) = stay_attempt(ctx, (first, rest), spinners, per_ms, pages)?;
+        let (outcome, took) = stay_attempt(ctx, source, queues, spinners, per_ms, pages)?;
         log_stay_attempt(attempt, outcome, pages);
         match outcome
         {
@@ -1095,16 +1197,21 @@ fn stay_attempts(ctx: &TestContext, first: u64, rest: u64, spinners: usize) -> T
             StayPoll::Unticked => unticked = unticked.saturating_add(1),
             StayPoll::Late =>
             {
-                let next = next_stay_pages(pages, took, target, 2);
-                if next > pages && pages >= fundable
-                {
-                    return Err(STAY_NO_MEMORY);
-                }
-                pages = next.min(fundable);
+                too_short = took < target && pages == source.pages;
+                pages = stay_pages_after_late(pages, took, target, source.pages);
             }
         }
     }
-    Err(STAY_INCONCLUSIVE)
+    Err(
+        if too_short
+        {
+            STAY_NO_MEMORY
+        }
+        else
+        {
+            STAY_INCONCLUSIVE
+        },
+    )
 }
 
 /// Where the observer's poll of one attempt of
@@ -1170,8 +1277,8 @@ fn log_stay_attempt(attempt: u32, outcome: StayPoll, pages: u64)
 }
 
 /// The failure of [`leftover_posts_while_their_cpu_stays_in_the_kernel`] when
-/// the source Memory cannot fund a pool whose delete outlasts the observer's
-/// window: a setup failure, not an inconclusive attempt.
+/// memory has no room for the pools' source, or its attempts ended with the
+/// largest pool's delete shorter than the observer's window needs.
 const STAY_NO_MEMORY: &str = "stay: memory cannot fund a pool whose delete outlasts the window";
 
 /// The pool of the attempt after a delete of `pages` that took `took` cycles:
@@ -1191,15 +1298,23 @@ fn next_stay_pages(pages: u64, took: u64, target: u64, least: u64) -> u64
     pages.saturating_mul(growth)
 }
 
-/// Donate `pages` to a fresh `CSpace` pool and delete it, with no observer
+/// The pool of the attempt after a late one of `pages` whose delete took
+/// `took` cycles: grown ([`next_stay_pages`]), at most to the source's
+/// `largest`, which a late attempt at it keeps.
+fn stay_pages_after_late(pages: u64, took: u64, target: u64, largest: u64) -> u64
+{
+    next_stay_pages(pages, took, target, 2).min(largest)
+}
+
+/// Donate `pages` of `source` to a fresh `CSpace` pool and delete it, with no observer
 /// and no spinner, on the case's pinned CPU; returns the cycles the delete took.
 /// It measures the rate [`stay_attempts`] sizes its first pool from and warms
 /// the delete path, so that no counted attempt is spent on either.
-fn stay_probe(ctx: &TestContext, pages: u64) -> Result<u64, &'static str>
+fn stay_probe(ctx: &TestContext, source: &StaySource, pages: u64) -> Result<u64, &'static str>
 {
     let pool =
         cap_create_cspace(ctx.memory_base, 0, 1).map_err(|_| "stay: cap_create_cspace failed")?;
-    if cap_create_cspace(ctx.memory_base, pool, pages).is_err()
+    if cap_create_cspace(source.memory, pool, pages).is_err()
     {
         cap_delete(pool).ok();
         return Err("stay: probe donation failed");
@@ -1216,6 +1331,7 @@ fn stay_probe(ctx: &TestContext, pages: u64) -> Result<u64, &'static str>
 /// to post once whatever the poll found.
 fn stay_attempt(
     ctx: &TestContext,
+    source: &StaySource,
     queues: (u64, u64),
     spinners: usize,
     per_ms: u64,
@@ -1247,6 +1363,7 @@ fn stay_attempt(
     OBSERVER_COVER.store(0, Ordering::Relaxed);
     let result = stay_window(
         ctx,
+        source,
         queues,
         object,
         &mut pool,
@@ -1276,7 +1393,7 @@ fn stay_attempt(
 /// Children of an attempt: the observer, then the spinners.
 const STAY_CHILDREN: usize = STAY_SPINNERS + 1;
 
-/// The window of [`stay_attempt`]: donate `pages` to `pool`, bind the
+/// The window of [`stay_attempt`]: donate `pages` of `source` to `pool`, bind the
 /// queues `(first, rest)` to `object`, start the observer and the spinners
 /// into `children`, make the fall to one, delete the pool (clearing `pool`
 /// once it is gone, and setting [`DELETE_RETURNED`]), and wait for the
@@ -1288,6 +1405,7 @@ const STAY_CHILDREN: usize = STAY_SPINNERS + 1;
 )]
 fn stay_window(
     ctx: &TestContext,
+    source: &StaySource,
     (first, rest): (u64, u64),
     object: u64,
     pool: &mut Option<u64>,
@@ -1298,8 +1416,7 @@ fn stay_window(
 ) -> Result<(u64, u64), &'static str>
 {
     let pool_cap = pool.ok_or("stay: no pool")?;
-    cap_create_cspace(ctx.memory_base, pool_cap, pages)
-        .map_err(|_| "stay: pool donation failed")?;
+    cap_create_cspace(source.memory, pool_cap, pages).map_err(|_| "stay: pool donation failed")?;
     let copy = cap_derive(object, RIGHTS_ALL).map_err(|_| "stay: derive failed")?;
     // The pass takes an object's newest bindings first and its first binding
     // last: the leftover queue's go first.

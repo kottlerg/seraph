@@ -763,9 +763,7 @@ args! {
         /// Boot N times unattended and classify each run's log as PASS, FAIL,
         /// HANG, OK, RESET (a clean exit after a guest reset), ERR or
         /// QEMU-CRASH by the `--pass` and `--fail` patterns,
-        /// failing unless every run passes (a QEMU-CRASH is tolerated beside a
-        /// PASS, never in a set with none). Without
-        /// it, `run` is one interactive boot whose serial output is the
+        /// failing unless every run passes. Without it, `run` is one interactive boot whose serial output is the
         /// terminal's.
         #[arg(long, value_name = "N")]
         pub runs: Option<u32>,

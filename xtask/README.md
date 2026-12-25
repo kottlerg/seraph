@@ -757,13 +757,9 @@ that fails is recorded as failed, and neither the record nor its failure changes
    two cannot be told apart. A watcher that cannot connect leaves the guest unstarted, so the run
    is a `HANG`, with the same warning. `RESET` fails the set as `OK` does
 8. Killed by SIGSEGV/SIGABRT with no marker → `QEMU-CRASH` — the host emulator
-   crashed. Tallied in the summary and preserved as `QEMU-CRASH-<run>.log`. Beside a `PASS` it
-   does not fail the set, as an infrastructure flake (the recurring case is the QEMU 8.2.x
-   multi-threaded-TCG segfault,
-   [QEMU gitlab #2220](https://gitlab.com/qemu-project/qemu/-/issues/2220)); a set with no
-   `PASS` fails whatever its `QEMU-CRASH` count, so a `--runs 1` boot that crashes QEMU exits
-   non-zero, since QEMU also aborts on assertions in its device models that a guest can trigger.
-   SIGKILL is excluded (the `--timeout` kill, or an OOM).
+   crashed. Tallied in the summary and preserved as `QEMU-CRASH-<run>.log`. It fails the set, since
+   QEMU also aborts on assertions in its device models that a guest can trigger. SIGKILL is
+   excluded (the `--timeout` kill, or an OOM).
 9. Other exit code → `ERR rc=<n>` (a signal death is reported as `128 + signum`,
    e.g. `139` for SIGSEGV)
 

@@ -257,8 +257,8 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
   - `svcmgr` — SEND on svcmgr's own service endpoint, badged
     `svcmgr_labels::PUBLISHED_SEND_BADGE` (client kind, no rights).
   - `devmgr.registry` — `REGISTRY_QUERY_AUTHORITY`-badged SEND minted
-    from the endowed devmgr-registry source. It carries no class slot, so
-    `QUERY_DEVICE` on it replies `UNAUTHORIZED`; it gates `QUERY_ACPI_TABLE`
+    from the endowed devmgr-registry source. Its badge is of the client kind, so
+    the request gate refuses `QUERY_DEVICE` on it; it gates `QUERY_ACPI_TABLE`
     (future: any non-init caller of devmgr's discovery surface seeds this
     name). A consumer resolving a device driver itself seeds a class
     publication instead (`devmgr.class.<stem>` below, `<stem>` being the class file's name without

@@ -824,18 +824,19 @@ init
 ```
 
 vfsd and the consumers svcmgr launches after handover (logd, pwrmgr, timed, entropyd, terminal)
-query devmgr's registry for their device endpoints and hardware caps, which devmgr serves
-only after initial enumeration and binding complete. A device endpoint is queried with
+query devmgr's registry for their device endpoints and hardware caps, which devmgr serves only after
+initial enumeration and binding complete. A device endpoint is queried with
 `devmgr_labels::QUERY_DEVICE`, where its device sits with `devmgr_labels::QUERY_DEVICE_LOCATION`,
-and a class's changes are watched with `devmgr_labels::WATCH_CLASS`, each sent on a class SEND:
-a SEND on devmgr's registry endpoint whose badge is of the class kind and names a class slot and
-the rights the reply carries. The class and the rights come from the badge, never the message, and
-a registry SEND not of the class kind gets `UNAUTHORIZED`.
-svcmgr mints each class SEND (`devmgr_labels::MINT_CLASS_SEND`, gated on `CLASS_AUTHORITY`) from
-a class file and publishes it seed-only as `devmgr.class.<stem>` (the class file's name without
-`.class`) ([driver-binding.md](driver-binding.md) § Device Classes). The dependency ordering is
-fixed by init's bootstrap sequence (devmgr before vfsd) and by svcmgr launching those consumers only
-after handover; devmgr and vfsd are `restart = never`, so no restart ordering exists.
+and a class's changes are watched with `devmgr_labels::WATCH_CLASS`, each sent on a class SEND: a
+SEND on devmgr's registry endpoint whose badge is of the class kind and names a class slot and the
+rights the reply carries. The class and the rights come from the badge, never the message, and the
+request gate refuses a registry SEND not of the class kind ([ipc-design.md](ipc-design.md) § Request
+Contract). svcmgr mints each class SEND (`devmgr_labels::MINT_CLASS_SEND`, gated on
+`CLASS_AUTHORITY`) from a class file and publishes it seed-only as `devmgr.class.<stem>` (the class
+file's name without `.class`) ([driver-binding.md](driver-binding.md) § Device Classes). The
+dependency ordering is fixed by init's bootstrap sequence (devmgr before vfsd) and by svcmgr
+launching those consumers only after handover; devmgr and vfsd are `restart = never`, so no restart
+ordering exists.
 
 devmgr binds each PCI device the most specific driver declaration matches
 ([driver-binding.md](driver-binding.md) § Matching), each driver with its own service endpoint; a

@@ -175,9 +175,10 @@ version word, and procmgr checks the release each binary declares when it create
 Until its server serves its requests through the request gate
 ([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract), each module keeps a
 `*_LABELS_VERSION` constant, bumped on any breaking change: a label added, removed, or repurposed,
-or a payload shape changed. The change that moves a server to the gate removes its constants and
-their checks, as the move of sessiond removed `SESSIOND_LABELS_VERSION`. The constants fall into
-four categories.
+or a payload shape changed. The change that moves a server to the gate removes the constant's checks
+and the version words its clients send. The constant of a protocol served through the gate names
+nothing and is checked nowhere: no code reads it, and it is no longer bumped. The constants fall
+into four categories, which describe a protocol until its server's move.
 Handshake-checked namespaces carry the version in their first-contact handshake, and the receiver
 rejects a mismatch; `devmgr_labels` and `devmgr_dma_labels` instead carry it in `data[0]` of every
 request, which devmgr checks each time, and `iommu_labels` does the same, checked by the IOMMU

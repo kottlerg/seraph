@@ -21,6 +21,13 @@ use core::prelude::rust_2024::*;
 
 use crate::IpcMessage;
 
+/// How long a fatal service waits for a filesystem driver's answer to one
+/// call (`docs/supervision.md` § Fatal Services, rule 2): far above what a
+/// lookup, a listing or a page read takes on a driver whose disk answers. A
+/// disk that stalls for longer fails the call, which the service takes as the
+/// driver's failure and, where a later call can outlive it, makes again.
+pub const FS_ANSWER_TIMEOUT_MS: u32 = 10_000;
+
 /// Read from a file node cap or open cap (driver-side). Inline reply:
 /// `data[0]` = bytes read, payload follows starting at word 1. Drivers
 /// cap per-call payload at the IPC inline ceiling; callers iterate.

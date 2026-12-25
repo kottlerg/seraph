@@ -297,13 +297,23 @@ fn read_table(
     let path = format!("{PLATFORM_TABLES_PATH}/{entry}");
     let requested_rights = u64::from(namespace_protocol::rights::READ);
     // SAFETY: `ipc_buf` is devmgr's registered IPC buffer.
-    let walked =
-        unsafe { ns_client::walk_to_file(dir_cap, entry.as_bytes(), requested_rights, ipc_buf) };
-    let Some(walked) = walked
-    else
+    let walked = unsafe {
+        ns_client::walk_to_file(
+            dir_cap,
+            entry.as_bytes(),
+            requested_rights,
+            ipc::fs_labels::FS_ANSWER_TIMEOUT_MS,
+            ipc_buf,
+        )
+    };
+    let walked = match walked
     {
-        std::os::seraph::log!(warn: "platform table {}: not opened", path);
-        return None;
+        Ok(walked) => walked,
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "platform table {}: not opened, err={e:?}", path);
+            return None;
+        }
     };
     let data = match std::os::seraph::read_verified(
         walked.file_cap,

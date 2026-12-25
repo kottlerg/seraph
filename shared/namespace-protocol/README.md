@@ -15,7 +15,7 @@ decode of an `NS_FORWARD` rights word (`forward_start`) and its build of a
 relayed one (`relay_rights_word`), its decode of an `NS_LOOKUP` path
 (`validate_name` on each component), its answer to the reply of a forwarded
 walk (`ForwardedWalk`), and a client's decode of a lookup reply
-(`PathWalk::advance`). Its drivers are the fuzz target `namespace-protocol`
+(`PathWalk::take_reply`). Its drivers are the fuzz target `namespace-protocol`
 (`xtask/fuzz/targets`), which starts from the seeds under
 `fuzz/namespace-protocol/seeds/`; the replay of those seeds and any
 `fuzz/namespace-protocol/regressions/` in the crate's tests; and the Kani
@@ -211,7 +211,10 @@ continues from the returned cap with the components the reply did not
 consume, until none are left. It refuses a reply whose consumed count is
 zero or more than the request carried, and one that reached a file with
 components after it. `client::PathWalk` holds that state, for std's walk
-and `shared/ns-client`'s alike.
+and `shared/ns-client`'s alike. `PathWalk::take_reply` decodes the whole
+reply first: it refuses a success with other than the three words and one
+cap above or with an unknown kind, and an error with a cap or a label no
+error has, and the client deletes every cap of a reply it refuses.
 
 ---
 

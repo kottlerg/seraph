@@ -23,13 +23,17 @@
 //! server composes each component's rights from its parent's, the entry,
 //! and the request (`shared/namespace-protocol/README.md` § `NS_LOOKUP`), so
 //! the returned cap carries at most `requested_rights` on every bit.
-//! `0xFFFF` requests everything the caller is allowed.
+//! `0xFFFF` requests everything the caller is allowed. The server is trusted
+//! with neither the caller's thread nor its capability slots: each request
+//! waits at most `timeout_ms`, and each reply is decoded whole
+//! ([`PathWalk::take_reply`]) before the walk uses any of it, every cap of one
+//! that does not continue the walk deleted.
 
 #![no_std]
 
 use ipc::IpcMessage;
-use namespace_protocol::client::PathWalk;
-use namespace_protocol::validate_name;
+use namespace_protocol::client::{PathWalk, Reached};
+use namespace_protocol::{NodeKind, NsError, validate_name};
 
 /// Result of [`walk_to_file`].
 pub struct WalkedFile
@@ -44,94 +48,112 @@ pub struct WalkedFile
 /// Walk `path` from `root_cap` requesting `requested_rights` at every
 /// component and return the resolved file cap.
 ///
-/// Each non-final component must resolve to a directory; the final one
-/// must resolve to a file (kind 0).
-///
 /// - `root_cap`: badged SEND addressing the directory the walk starts from.
 /// - `path`: `/`-separated components, resolved by as few `NS_LOOKUP`s as
 ///   the servers that own them allow.
 /// - `requested_rights`: the rights word sent on every request (`0xFFFF` asks
 ///   for everything the server allows).
+/// - `timeout_ms`: how long each request waits for its reply, `0` without
+///   end. Each reply consumes a component, so a walk makes at most as many
+///   requests as `path` has components.
 /// - `ipc_buf`: the calling thread's registered IPC buffer.
 ///
-/// Returns `None` on any failure. On error, any partially-derived cap
-/// the helper owns is `cap_delete`d before returning.
+/// On an error every cap the walk took is deleted.
+///
+/// # Errors
+/// [`NsError::InvalidName`] for an empty path or a component that fails
+/// [`validate_name`], before any request; the server's error when it refuses
+/// a request; [`NsError::NotADirectory`] for an entry with components after it
+/// that is not a directory; [`NsError::IoError`] when a request is not
+/// answered in time or at all, or its reply is not one the protocol allows;
+/// [`NsError::IsADirectory`] when `path` ends at a directory, and
+/// [`NsError::NotSupported`] at a socket or a FIFO.
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer page
 /// as registered via `syscall::ipc_buffer_set` (the contract of
-/// `ipc::ipc_call`, which each request is issued through).
+/// `ipc::ipc_call_timeout`, which each request is issued through).
 pub unsafe fn walk_to_file(
     root_cap: u64,
     path: &[u8],
     requested_rights: u64,
+    timeout_ms: u32,
     ipc_buf: *mut u64,
-) -> Option<WalkedFile>
+) -> Result<WalkedFile, NsError>
 {
     // SAFETY: the caller's contract makes `ipc_buf` the registered IPC page.
-    let WalkResult { cap, kind, size } =
-        unsafe { walk(root_cap, path, requested_rights, ipc_buf) }?;
-    if kind != 0
+    let end = unsafe { walk(root_cap, path, requested_rights, timeout_ms, ipc_buf) }?;
+    let error = match end.kind
     {
-        let _ = syscall::cap_delete(cap);
-        return None;
-    }
-    Some(WalkedFile {
-        file_cap: cap,
-        size,
-    })
+        NodeKind::File =>
+        {
+            return Ok(WalkedFile {
+                file_cap: end.cap,
+                size: end.size,
+            });
+        }
+        NodeKind::Dir => NsError::IsADirectory,
+        NodeKind::Socket | NodeKind::Fifo => NsError::NotSupported,
+    };
+    let _ = syscall::cap_delete(end.cap);
+    Err(error)
 }
 
 /// Walk `path` from `root_cap` requesting `requested_rights` at every
-/// component and return the resolved directory cap.
-///
-/// Every component (including the final) must resolve to a directory
-/// (kind 1). Used to derive attenuated subtree / cwd caps for
-/// `CONFIGURE_NAMESPACE`.
+/// component and return the resolved directory cap. Used to derive attenuated
+/// subtree / cwd caps for `CONFIGURE_NAMESPACE`.
 ///
 /// - `root_cap`: badged SEND addressing the directory the walk starts from.
 /// - `path`: `/`-separated components, resolved by as few `NS_LOOKUP`s as
 ///   the servers that own them allow.
 /// - `requested_rights`: the rights word sent on every request (`0xFFFF` asks
 ///   for everything the server allows).
+/// - `timeout_ms`: how long each request waits for its reply, `0` without
+///   end. Each reply consumes a component, so a walk makes at most as many
+///   requests as `path` has components.
 /// - `ipc_buf`: the calling thread's registered IPC buffer.
 ///
-/// Returns `None` on any failure. On error, any partially-derived cap
-/// the helper owns is `cap_delete`d before returning.
+/// On an error every cap the walk took is deleted.
+///
+/// # Errors
+/// [`NsError::InvalidName`] for an empty path or a component that fails
+/// [`validate_name`], before any request; the server's error when it refuses
+/// a request; [`NsError::NotADirectory`] for an entry with components after it
+/// that is not a directory; [`NsError::IoError`] when a request is not
+/// answered in time or at all, or its reply is not one the protocol allows;
+/// [`NsError::NotADirectory`] when `path` ends at another entry than a
+/// directory too.
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer page
 /// as registered via `syscall::ipc_buffer_set` (the contract of
-/// `ipc::ipc_call`, which each request is issued through).
+/// `ipc::ipc_call_timeout`, which each request is issued through).
 pub unsafe fn walk_to_dir(
     root_cap: u64,
     path: &[u8],
     requested_rights: u64,
+    timeout_ms: u32,
     ipc_buf: *mut u64,
-) -> Option<u64>
+) -> Result<u64, NsError>
 {
     // SAFETY: the caller's contract makes `ipc_buf` the registered IPC page.
-    let WalkResult { cap, kind, .. } = unsafe { walk(root_cap, path, requested_rights, ipc_buf) }?;
-    if kind != 1
+    let end = unsafe { walk(root_cap, path, requested_rights, timeout_ms, ipc_buf) }?;
+    if end.kind != NodeKind::Dir
     {
-        let _ = syscall::cap_delete(cap);
-        return None;
+        let _ = syscall::cap_delete(end.cap);
+        return Err(NsError::NotADirectory);
     }
-    Some(cap)
+    Ok(end.cap)
 }
 
-struct WalkResult
-{
-    cap: u64,
-    kind: u64,
-    size: u64,
-}
-
-/// Shared walk used by [`walk_to_file`] and [`walk_to_dir`]. Returns the
-/// cap, kind, and size hint the final reply reports. Refuses an empty path
-/// (an empty walk would hand back the caller's own input cap, which the
-/// helper does not own) and a component that fails [`validate_name`],
-/// before any request.
+/// Shared walk used by [`walk_to_file`] and [`walk_to_dir`]: the entry the
+/// final reply reports, whose cap the caller owns. Refuses an empty path (an
+/// empty walk would hand back the caller's own input cap, which the helper
+/// does not own) and a component that fails [`validate_name`], before any
+/// request.
+///
+/// # Errors
+/// Those of [`walk_to_file`], but for the kind of the last entry.
 ///
 /// # Safety
 /// The contract of [`walk_to_file`] for `ipc_buf`.
@@ -144,62 +166,49 @@ unsafe fn walk(
     root_cap: u64,
     path: &[u8],
     requested_rights: u64,
+    timeout_ms: u32,
     ipc_buf: *mut u64,
-) -> Option<WalkResult>
+) -> Result<Reached, NsError>
 {
     let mut walk = PathWalk::new(path);
-    if walk.is_finished() || walk.components().any(|name| validate_name(name).is_err())
+    if walk.components().any(|name| validate_name(name).is_err())
     {
-        return None;
+        return Err(NsError::InvalidName);
     }
-
-    let mut current = WalkResult {
-        cap: root_cap,
-        kind: 0,
-        size: 0,
-    };
-    // `current.cap` is the caller's `root_cap` until the first reply, and
-    // a cap this walk owns from then on.
-    let mut current_owns = false;
+    // The entry the last reply reached, whose cap this walk owns; `None`
+    // while the walk still stands at the caller's `root_cap`.
+    let mut reached: Option<Reached> = None;
     while let Some(request) = walk.request()
     {
         let msg = IpcMessage::builder(request.label())
             .word(0, requested_rights)
             .bytes(1, request.path())
             .build();
-
+        let from = reached.map_or(root_cap, |entry| entry.cap);
         // SAFETY: the caller's contract makes ipc_buf this thread's
         // registered IPC buffer page.
-        let reply = unsafe { ipc::ipc_call(current.cap, &msg, ipc_buf) }
-            .ok()
-            .filter(|reply| reply.label == 0);
-        let next_cap = reply
-            .as_ref()
-            .and_then(|reply| reply.caps().first().copied());
-        if current_owns
+        let called = unsafe { ipc::ipc_call_timeout(from, &msg, ipc_buf, timeout_ms) };
+        if let Some(passed) = reached.take()
         {
-            let _ = syscall::cap_delete(current.cap);
+            let _ = syscall::cap_delete(passed.cap);
         }
-        let (Some(reply), Some(next_cap)) = (reply, next_cap)
-        else
+        // An expired call takes no reply: one sent later fails at the server,
+        // which keeps its caps.
+        let reply = called.map_err(|_| NsError::IoError)?;
+        match walk.take_reply(&request, reply.label, reply.words(), reply.caps())
         {
-            return None;
-        };
-        current = WalkResult {
-            cap: next_cap,
-            kind: reply.word(0),
-            size: reply.word(1),
-        };
-        current_owns = true;
-        // A malformed consumed count, or a file with components after it.
-        if walk.advance(&request, reply.word(2), current.kind).is_err()
-        {
-            let _ = syscall::cap_delete(current.cap);
-            return None;
+            Ok(entry) => reached = Some(entry),
+            Err(error) =>
+            {
+                for &cap in reply.caps()
+                {
+                    let _ = syscall::cap_delete(cap);
+                }
+                return Err(error);
+            }
         }
     }
-
-    // Every component passed `validate_name`, so each fits a request and
-    // the loop ends only with the walk finished, after one reply at least.
-    Some(current)
+    // Every component passed `validate_name`, so each fits a request: the
+    // loop ends without a reply only for a path of no component.
+    reached.ok_or(NsError::InvalidName)
 }

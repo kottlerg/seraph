@@ -45,6 +45,7 @@ use driver_binding::DRIVER_NOTE_SECTION;
 use driver_binding::decl::DriverDecl;
 use firmware::platform::{ModuleError, PlatformTable};
 use ipc::IpcMessage;
+use namespace_protocol::NsError;
 use process_abi::{NT_SERAPH_DRIVER, SERAPH_NOTE_OWNER};
 use syscall_abi::PAGE_SIZE;
 
@@ -691,6 +692,24 @@ pub enum IndexUnread
     Final,
 }
 
+/// Why a file of the directory was not read, when the walk to it failed with
+/// `error`: an error a later walk can outlive (the server did not answer in
+/// time, failed or was short of a resource) is transient, any other final.
+pub fn walk_unread(error: NsError) -> IndexUnread
+{
+    if matches!(
+        error,
+        NsError::IoError | NsError::OutOfResources | NsError::Busy
+    )
+    {
+        IndexUnread::Transient
+    }
+    else
+    {
+        IndexUnread::Final
+    }
+}
+
 impl DirIndex
 {
     /// Read the index of the drivers directory at `dir_path`, whose cap is
@@ -728,12 +747,19 @@ impl DirIndex
         };
         let rights = u64::from(namespace_protocol::rights::READ);
         // SAFETY: `ipc_buf` is devmgr's registered IPC buffer.
-        let walked = unsafe { ns_client::walk_to_file(dir_cap, INDEX_NAME, rights, ipc_buf) };
-        let Some(walked) = walked
-        else
-        {
-            return Err(not_read(ErrorKind::NotFound));
+        let walked = unsafe {
+            ns_client::walk_to_file(
+                dir_cap,
+                INDEX_NAME,
+                rights,
+                ipc::fs_labels::FS_ANSWER_TIMEOUT_MS,
+                ipc_buf,
+            )
         };
+        let walked = walked.map_err(|e| {
+            std::os::seraph::log!(warn: "{label} not opened, err={e:?}");
+            walk_unread(e)
+        })?;
         let data = match std::os::seraph::read_verified(
             walked.file_cap,
             walked.size,

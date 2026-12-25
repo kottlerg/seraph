@@ -214,7 +214,7 @@ fn configure_child_namespace(
     {
         // SAFETY: `ipc_buf` is init's main-thread IPC buffer (`INIT_IPC_BUF_VA`,
         // registered in `run`), passed down unchanged.
-        let Some(c) = (unsafe { walk::walk_to_dir(system_root_cap, path, rights, ipc_buf) })
+        let Ok(c) = (unsafe { walk::walk_to_dir(system_root_cap, path, rights, 0, ipc_buf) })
         else
         {
             log(LEVEL_ERROR, "phase 3: cwd walk for child failed");
@@ -1353,7 +1353,8 @@ pub fn create_svcmgr_from_file(
 {
     // SAFETY: `ipc_buf` is init's main-thread IPC buffer (`INIT_IPC_BUF_VA`,
     // registered in `run`), passed down unchanged.
-    let walked = unsafe { walk::walk_to_file(system_root_cap, SVCMGR_PATH, 0xFFFF, ipc_buf) }?;
+    let walked =
+        unsafe { walk::walk_to_file(system_root_cap, SVCMGR_PATH, 0xFFFF, 0, ipc_buf) }.ok()?;
 
     let (badged_creator, child_badge) = derive_badged_creator(bootstrap_ep)?;
     // SAFETY: `info.aspace_cap` is init's own address space, whose scratch

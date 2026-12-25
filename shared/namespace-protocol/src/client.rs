@@ -19,7 +19,7 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::{MAX_LOOKUP_PATH_LEN, NodeKind};
+use crate::{MAX_LOOKUP_PATH_LEN, NodeKind, NsError};
 
 /// A path being walked by `NS_LOOKUP` requests: the components not yet
 /// consumed by a reply. Empty components (a leading, trailing or doubled
@@ -79,6 +79,64 @@ pub enum StepError
     /// The reply reached an entry that is not a directory while components
     /// remain after it.
     NotADirectory,
+}
+
+/// The entry an `NS_LOOKUP` reply reached ([`PathWalk::take_reply`]).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct Reached
+{
+    /// The reply's one cap, a badged SEND on the entry, which the client owns.
+    pub cap: u64,
+    /// The entry's kind.
+    pub kind: NodeKind,
+    /// The entry's size hint in bytes, the server's claim.
+    pub size: u64,
+}
+
+/// What a success reply to an `NS_LOOKUP` carries, as [`decode_reply`] reads
+/// it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) struct LookupReply
+{
+    pub(crate) reached: Reached,
+    /// The components consumed: 1 to the number the request carried.
+    pub(crate) consumed: u64,
+}
+
+/// Decode the reply to an `NS_LOOKUP` of `carried` components: its label, its
+/// data words and its caps (`shared/namespace-protocol/README.md`
+/// § `NS_LOOKUP`).
+///
+/// # Errors
+///
+/// The server's error for a refusal; [`NsError::IoError`] for a reply the
+/// protocol does not allow: a label no error has, a refusal that carries a
+/// cap, or a success with other than its three words and one cap, an unknown
+/// kind, or a consumed count outside 1 to `carried`.
+pub(crate) fn decode_reply(
+    label: u64,
+    words: &[u64],
+    caps: &[u64],
+    carried: u64,
+) -> Result<LookupReply, NsError>
+{
+    if label != 0
+    {
+        return Err(NsError::from_label(label)
+            .filter(|_| caps.is_empty())
+            .unwrap_or(NsError::IoError));
+    }
+    let (&[kind, size, consumed], &[cap]) = (words, caps)
+    else
+    {
+        return Err(NsError::IoError);
+    };
+    let kind = NodeKind::from_word(kind).ok_or(NsError::IoError)?;
+    consumed_in_range(consumed, carried).map_err(|_| NsError::IoError)?;
+    Ok(LookupReply {
+        reached: Reached { cap, kind, size },
+        consumed,
+    })
 }
 
 impl<'a> PathWalk<'a>
@@ -186,6 +244,37 @@ impl<'a> PathWalk<'a>
             self.rest = skip_separators(after);
         }
         self.may_stop_at(kind)
+    }
+
+    /// Decode the server's whole reply to `request`, its label, its data
+    /// `words` and its `caps`, and advance past the components it consumed.
+    ///
+    /// On success the client owns [`Reached::cap`], the reply's only cap. On
+    /// an error the walk is over and the client deletes every cap the reply
+    /// carries.
+    ///
+    /// # Errors
+    ///
+    /// The server's error for a refusal; [`NsError::NotADirectory`] when the
+    /// reply reached an entry that is not a directory with components left;
+    /// [`NsError::IoError`] for a reply the protocol does not allow.
+    pub fn take_reply(
+        &mut self,
+        request: &LookupRequest,
+        label: u64,
+        words: &[u64],
+        caps: &[u64],
+    ) -> Result<Reached, NsError>
+    {
+        let LookupReply { reached, consumed } =
+            decode_reply(label, words, caps, request.components)?;
+        self.advance(request, consumed, reached.kind as u64)
+            .map_err(|error| match error
+            {
+                StepError::ConsumedOutOfRange => NsError::IoError,
+                StepError::NotADirectory => NsError::NotADirectory,
+            })?;
+        Ok(reached)
     }
 
     /// Whether the walk, as it stands after a reply, may have reached an entry
@@ -323,13 +412,73 @@ mod tests
         walk.advance(&request, 2, NodeKind::File as u64).unwrap();
         assert!(walk.is_finished());
     }
+
+    // Defect caught: a reply taken with a cap the client neither uses nor
+    // deletes, or acted on before its words and caps were judged.
+    #[test]
+    fn a_reply_is_taken_only_with_its_three_words_and_one_cap()
+    {
+        let path = PathWalk::new(b"a/b");
+        let request = path.request().unwrap();
+        let take = |label, words: &[u64], caps: &[u64]| {
+            let mut walk = path;
+            walk.take_reply(&request, label, words, caps)
+        };
+        let file = NodeKind::File as u64;
+        assert_eq!(
+            take(0, &[file, 9, 2], &[5]),
+            Ok(Reached {
+                cap: 5,
+                kind: NodeKind::File,
+                size: 9
+            })
+        );
+        for (words, caps) in [
+            (&[file, 9, 2][..], &[][..]),
+            (&[file, 9, 2], &[5, 6]),
+            (&[file, 9], &[5]),
+            (&[file, 9, 2, 0], &[5]),
+            (&[4, 9, 2], &[5]),
+            (&[file, 9, 0], &[5]),
+            (&[file, 9, 3], &[5]),
+        ]
+        {
+            assert_eq!(take(0, words, caps), Err(NsError::IoError));
+        }
+        assert_eq!(
+            take(0, &[file, 9, 1], &[5]),
+            Err(NsError::NotADirectory),
+            "a file with a component after it"
+        );
+    }
+
+    // Defect caught: a refusal's cap left for no one, or a label no error has
+    // passed on as one.
+    #[test]
+    fn a_refusal_is_the_server_s_error_and_carries_no_cap()
+    {
+        let path = PathWalk::new(b"a");
+        let request = path.request().unwrap();
+        let not_found = NsError::NotFound.as_label();
+        for (label, caps, error) in [
+            (not_found, &[][..], NsError::NotFound),
+            (not_found, &[5], NsError::IoError),
+            (u64::MAX, &[], NsError::IoError),
+        ]
+        {
+            let mut walk = path;
+            assert_eq!(walk.take_reply(&request, label, &[0], caps), Err(error));
+        }
+    }
 }
 
 /// Proofs of the client's check of a server's `NS_LOOKUP` reply
 /// (docs/testing.md § Bounded verification, Parser proofs).
 ///
 /// The reply's words, the consumed count and the kind, are a server's and
-/// may be hostile; the path is the client's own. [`PathWalk::advance`] checks
+/// may be hostile; the path is the client's own. `decode_reply` judges the
+/// whole reply, its label, words and caps, before [`PathWalk::take_reply`]
+/// moves the walk; the reply proof covers it. [`PathWalk::advance`] checks
 /// the count with `consumed_in_range` before it moves, skips that many
 /// components of the client's path, and checks the kind with
 /// `PathWalk::may_stop_at`. The count proof proves the count check on every
@@ -343,6 +492,24 @@ mod tests
 mod proofs
 {
     use crate::property;
+
+    /// Every reply of up to 4 data words and 4 caps is decoded or refused as
+    /// the protocol says, for every label and component count: a success
+    /// carries 3 words, so 4 hold every one and one word past it, and 4 is the
+    /// most caps a message carries. No loop.
+    #[kani::proof]
+    fn every_reply_is_judged_whole()
+    {
+        let (words, caps): ([u64; 4], [u64; 4]) = (kani::any(), kani::any());
+        let (word_count, cap_count): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(word_count <= words.len() && cap_count <= caps.len());
+        property::lookup_reply_holds(
+            kani::any(),
+            &words[..word_count],
+            &caps[..cap_count],
+            kani::any(),
+        );
+    }
 
     /// Every reply's count is taken exactly when it is 1 to the request's
     /// component count, for every count and component count. No loop.

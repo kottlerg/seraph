@@ -37,7 +37,7 @@ use syscall_abi::{MSG_DATA_WORDS_MAX, PAGE_SIZE};
 /// so a server that never answers fails the create with `IO_ERROR` once the
 /// bound passes instead of holding the request worker for good
 /// (services/procmgr/README.md § Concurrency).
-const FILE_CAP_CALL_TIMEOUT_MS: u32 = 10_000;
+const FILE_CAP_CALL_TIMEOUT_MS: u32 = ipc::fs_labels::FS_ANSWER_TIMEOUT_MS;
 
 /// Region ids one `RELEASE_MEMORY_CAPS` names: every data word after the
 /// count.

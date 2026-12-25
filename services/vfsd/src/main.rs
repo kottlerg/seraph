@@ -92,7 +92,7 @@ const SERVICE_THREAD_COUNT: usize = 4;
 /// `NsError::IoError`. The walk that finds a fall-through directory after an
 /// unmount (`walk_root_mount_path`) takes the same bound, since it can run
 /// on the watch thread.
-const FALLTHROUGH_TIMEOUT_MS: u32 = 10_000;
+const FALLTHROUGH_TIMEOUT_MS: u32 = ipc::fs_labels::FS_ANSWER_TIMEOUT_MS;
 
 // Every path the storage statement names is one vfsd mounts at.
 const _: () = assert!(storage_statement::MAX_PATH_LEN <= MAX_MOUNT_PATH);
@@ -1595,14 +1595,23 @@ fn read_statement(root_cap: u64, ipc_buf: *mut u64) -> storage_statement::Statem
             root_cap,
             path.trim_start_matches('/').as_bytes(),
             rights,
+            FALLTHROUGH_TIMEOUT_MS,
             ipc_buf,
         )
     };
-    let Some(walked) = walked
-    else
+    let walked = match walked
     {
-        std::os::seraph::log!("storage statement {path}: none");
-        return storage_statement::Statement::new();
+        Ok(walked) => walked,
+        Err(NsError::NotFound) =>
+        {
+            std::os::seraph::log!("storage statement {path}: none");
+            return storage_statement::Statement::new();
+        }
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "storage statement {path}: not opened, err={e:?}");
+            return storage_statement::Statement::new();
+        }
     };
     let data = match std::os::seraph::read_verified(
         walked.file_cap,
@@ -2563,84 +2572,46 @@ pub(crate) fn next_instance() -> u64
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Walk `root_mount_cap` to `path` (a `/`-prefixed slash-separated
-/// component list) via per-component `NS_LOOKUP`. Each intermediate
-/// cap is dropped as the walk descends; only the final cap survives,
-/// returned to the caller. Each lookup is bounded by
+/// Walk `root_mount_cap` to the directory at `path` (a `/`-prefixed
+/// slash-separated component list) and return its cap, which the caller owns
+/// ([`ns_client::walk_to_dir`]). Each request is bounded by
 /// [`FALLTHROUGH_TIMEOUT_MS`], since the walk also runs on the watch thread
 /// (`finish_unmount` of a driver's teardown), which a root fs that stops
 /// answering must not hold.
 ///
 /// # Errors
 ///
-/// `NotFound` for an empty path, or when a component names a file; the
-/// driver's own error when it refuses a lookup; `IoError` when a lookup is
-/// not answered, or answered with no cap or no known code.
+/// `NotFound` for an empty path, or when a component names another entry than
+/// a directory; the driver's own error when it refuses a request; `IoError`
+/// when a request is not answered, or its reply is not one the protocol
+/// allows.
 fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64)
 -> Result<u64, NsError>
 {
-    let stripped = path.trim_prefix(b"/");
-    if stripped.is_empty()
+    if path.iter().all(|&b| b == b'/')
     {
         return Err(NsError::NotFound);
     }
-    let mut current_cap: u64 = root_mount_cap;
-    let mut current_owned = false;
-    for component in stripped.split(|&b| b == b'/')
-    {
-        if component.is_empty()
+    // SAFETY: ipc_buf is the thread-registered IPC buffer page.
+    let walked = unsafe {
+        ns_client::walk_to_dir(
+            root_mount_cap,
+            path,
+            0xFFFF,
+            FALLTHROUGH_TIMEOUT_MS,
+            ipc_buf,
+        )
+    };
+    walked.map_err(|error| {
+        if error == NsError::NotADirectory
         {
-            continue;
+            NsError::NotFound
         }
-        // Components are bounded by `namespace_protocol::MAX_NAME_LEN`
-        // (255), which `install` enforces, so the length fits the label's
-        // 16-bit name-length field and the request's data words.
-        let name_len = component.len() as u64;
-        let label = ns_labels::NS_LOOKUP | (name_len << 16);
-        let msg = IpcMessage::builder(label)
-            .word(0, 0xFFFF)
-            .bytes(1, component)
-            .build();
-        // SAFETY: ipc_buf is the thread-registered IPC buffer page.
-        let reply =
-            unsafe { ipc::ipc_call_timeout(current_cap, &msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) };
-        if current_owned
-        {
-            let _ = syscall::cap_delete(current_cap);
-        }
-        let Ok(reply) = reply
         else
         {
-            return Err(NsError::IoError);
-        };
-        if reply.label != 0
-        {
-            return Err(NsError::from_label(reply.label).unwrap_or(NsError::IoError));
+            error
         }
-        // word(0) is the entry kind; word(1) the size hint. We require
-        // a directory at every walk step; a file at an intermediate
-        // path means the install is structurally inconsistent.
-        let kind = reply.word(0);
-        if kind != namespace_protocol::NodeKind::Dir as u64
-        {
-            if let Some(&cap) = reply.caps().first()
-            {
-                let _ = syscall::cap_delete(cap);
-            }
-            return Err(NsError::NotFound);
-        }
-        let &next = reply.caps().first().ok_or(NsError::IoError)?;
-        current_cap = next;
-        current_owned = true;
-    }
-    if current_owned
-    {
-        Ok(current_cap)
-    }
-    else
-    {
-        Err(NsError::NotFound)
-    }
+    })
 }
 
 /// Register a partition bound with the block driver of the disk that holds

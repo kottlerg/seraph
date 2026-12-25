@@ -263,27 +263,30 @@ mod proofs
     }
 
     /// The ids of every request of up to 4 words are read exactly. The longest
-    /// loop is the compare of 3 ids, so an unwind bound of 5 covers it.
+    /// loop is the compare of 3 ids, byte by byte (`memcmp`), so an unwind
+    /// bound of 26 covers it.
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(26)]
     fn every_id_list_is_read_exactly()
     {
         any_words::<4>(property::memmgr::region_ids_hold);
     }
 
     /// Every `CAPTURE_CHUNKS` request of up to 10 words and any capability
-    /// count is read exactly. No loop but the compare of 6 page counts.
+    /// count is read exactly. The longest loop is the compare of 5 page counts,
+    /// byte by byte (`memcmp`), so an unwind bound of 42 covers it.
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(42)]
     fn every_capture_request_is_read_exactly()
     {
         any_words::<10>(|words| property::memmgr::capture_request_holds(words, kani::any()));
     }
 
     /// Every `OBJECT_READ` request of up to 6 words and any capability count
-    /// is read exactly. No loop but the compare of 4 page counts.
+    /// is read exactly. The longest loop is the compare of 4 page counts, byte
+    /// by byte (`memcmp`), so an unwind bound of 34 covers it.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(34)]
     fn every_object_read_is_read_exactly()
     {
         any_words::<6>(|words| property::memmgr::object_read_holds(words, kani::any()));

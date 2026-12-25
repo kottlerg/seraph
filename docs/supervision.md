@@ -478,7 +478,7 @@ Each item below is specified above or in the document it names, and is not yet i
 
 - procmgr tears down the processes a dead pager other than memmgr served: #229.
 - Every fatal service meets the four input rules of § Fatal Services: the request gate's
-  conversions (#1911 to #1915), #1921 and #1922; the gaps are listed in [Threat Model §
+  conversions (#1911 to #1915) and #1922; the gaps are listed in [Threat Model §
   IPC Handlers](threat-model.md#ipc-handlers).
 - The enumeration of USB devices runs in a restartable process, and devmgr parses no USB
   descriptor: #1985.

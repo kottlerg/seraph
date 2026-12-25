@@ -128,11 +128,12 @@ procmgr's ELF identically to memmgr. Before starting procmgr's thread,
 init:
 
 1. Mints a badged `SEND|GRANT` cap on memmgr's endpoint (`cap_derive_badge`
-   with a client badge (kind 0) over 48 random bits of nonzero identity and
-   without the `memmgr_labels::PHYS_CLASS` right, so procmgr's own grants
-   lack the Memory `Phys` right) identifying procmgr, and passes that badge to
-   memmgr in memmgr's bootstrap round so memmgr gates the procmgr-only
-   labels on it.
+   with a client badge (kind 0) over 48 random bits of nonzero identity whose
+   one right is `memmgr_labels::PROCESS_AUTHORITY`, which memmgr's gate
+   requires of its procmgr-only labels; without `memmgr_labels::PHYS_CLASS`,
+   procmgr's own grants lack the Memory `Phys` right) identifying procmgr, and
+   passes that badge to memmgr in memmgr's bootstrap round, so memmgr keeps
+   procmgr's process record under it.
 2. Installs that cap into procmgr's `ProcessInfo.memmgr_endpoint_cap`
    so procmgr's std `_start` finds memmgr on its first IPC.
 3. Starts procmgr's thread. Procmgr's heap-bootstrap path issues

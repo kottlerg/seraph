@@ -26,9 +26,59 @@ use crate::arch::Arch;
 use crate::context::Context;
 use crate::firmware;
 use crate::sysroot;
+use crate::util::require_tool;
 
 /// QEMU virt machine requires pflash images to be exactly 32 MiB.
 const PFLASH_SIZE: u64 = 32 * 1024 * 1024;
+
+/// The oldest QEMU a launch accepts, as (major, minor)
+/// (docs/build-system.md § QEMU and Firmware, "Minimum QEMU version").
+const MIN_QEMU: (u32, u32) = (10, 2);
+
+/// The (major, minor) version `qemu-system-<arch> --version` prints first:
+/// `QEMU emulator version 10.2.1 (Debian ...)`.
+fn parse_qemu_version(output: &str) -> Option<(u32, u32)>
+{
+    let (_, version) = output.lines().next()?.split_once("version ")?;
+    let mut numbers = version
+        .split(|c: char| !c.is_ascii_digit())
+        .map(str::parse::<u32>);
+    Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+}
+
+/// Refuse a QEMU whose `--version` output is `output` when it is older than
+/// [`MIN_QEMU`] or states no version.
+fn check_qemu_version(qemu: &Path, output: &str) -> Result<()>
+{
+    let (major, minor) = MIN_QEMU;
+    match parse_qemu_version(output)
+    {
+        Some(version) if version >= MIN_QEMU => Ok(()),
+        Some((found_major, found_minor)) => bail!(
+            "{} is QEMU {found_major}.{found_minor}; QEMU {major}.{minor} or newer is required \
+             (docs/build-system.md § QEMU and Firmware)",
+            qemu.display()
+        ),
+        None => bail!(
+            "{} --version states no QEMU version (it printed {:?}); QEMU {major}.{minor} or newer \
+             is required (docs/build-system.md § QEMU and Firmware)",
+            qemu.display(),
+            output.lines().next().unwrap_or_default()
+        ),
+    }
+}
+
+/// Refuse `arch`'s QEMU when it is missing or older than [`MIN_QEMU`].
+fn require_minimum_qemu(arch: Arch) -> Result<()>
+{
+    let qemu = require_tool(arch.qemu_binary())?;
+    let output = Command::new(&qemu)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running {} --version", qemu.display()))?;
+    check_qemu_version(&qemu, &String::from_utf8_lossy(&output.stdout))
+}
 
 /// GDB stub exposure for a QEMU launch.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,15 +102,16 @@ crate::argparse::value_enum! {
     ///
     /// Selects which `svNN` satp modes the guest CPU advertises (DTB `mmu-type`
     /// plus the satp write-probe both follow it); the kernel negotiates the
-    /// highest advertised mode it supports at boot. QEMU >= 8.0 defaults the
-    /// rv64 CPU to sv57, so the sv48 default here pins the guest to the
-    /// project's standing Sv48 baseline rather than QEMU's.
+    /// highest advertised mode it supports at boot. QEMU's `rva23s64` CPU
+    /// offers Sv39 alone unless told otherwise, so the sv48 default here
+    /// pins the guest to the project's standing Sv48 baseline rather than
+    /// QEMU's.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum RiscvMmu
     {
         /// Cap the guest at Sv39 (`sv57=off,sv48=off`).
         Sv39,
-        /// Cap the guest at Sv48 (`sv57=off`) — the default.
+        /// Cap the guest at Sv48 (`sv48=on,sv57=off`) — the default.
         Sv48,
         /// Enable Sv57 (`sv57=on`, explicit against QEMU default drift).
         Sv57,
@@ -75,7 +126,7 @@ impl RiscvMmu
         match self
         {
             Self::Sv39 => ",sv57=off,sv48=off",
-            Self::Sv48 => ",sv57=off",
+            Self::Sv48 => ",sv48=on,sv57=off",
             Self::Sv57 => ",sv57=on",
         }
     }
@@ -1792,45 +1843,38 @@ fn extend_riscv(args: &mut Vec<String>, spec: &QemuLaunchSpec, execution: Execut
     // IMSIC IPI device cannot clear it, and the hart spins in OpenSBI's M-mode
     // trap loop, so the kernel reports it as an AP that did not come online.
     args.extend(["-machine".into(), "virt,aia=aplic-imsic,aclint=on".into()]);
-    // Pin the CPU model to a baseline that advertises the RVA23 features the
-    // system requires: V (Vector) plus the Zba/Zbb/Zbs bitmanip set for
-    // userspace, the supervisor paging extensions Svpbmt/Svinval/Svnapot, and
-    // the AIA CSRs Ssaia (and Smaia, which the firmware's machine-level IMSIC
-    // use needs), and Smstateen, whose S-mode part Ssstateen gives the kernel
-    // the `sstateen0` it writes on every hart (the firmware, OpenSBI, grants
-    // S-mode the CSR when the hart has Smstateen, which the rv64 model leaves
-    // off), that the kernel's boot gate refuses to run without (explicit `=on`
-    // pins against QEMU default drift). RVA23 also mandates Zfa, Zfhmin,
-    // Zihintntl, Zicond, Zimop, Zcmop, Zcb, Zvfhmin, Zvbb, Zvkt, Zkt — those
-    // land as QEMU coverage broadens. Which QEMU versions this string targets,
-    // and why the named `-cpu rva23s64` model is not used, are specified in
-    // docs/build-system.md § QEMU and Firmware.
+    // The CPU is the RVA23S64 profile, the platform floor
+    // (docs/platform-requirements.md), and the properties below are where the
+    // guest differs from it, so a boot shows a dependence on an extension the
+    // platform does not promise, but for the few docs/build-system.md § QEMU
+    // and Firmware lists. What the kernel's boot gate requires is in it: V and
+    // Zba/Zbb/Zbs for userspace, Svpbmt/Svinval/Svnapot, Sstc, and Ssstateen,
+    // whose `sstateen0` the kernel writes on every hart. So are the Svade A/D
+    // scheme, without Svadu, so the kernel's software A/D update
+    // (`user_fault_is_spurious`) runs, and Sscofpmf, with which QEMU describes
+    // its programmable counters' events to the firmware (OpenSBI), so the SBI
+    // PMU extension configures them and the kernel offers user counters
+    // (core/kernel/docs/perfmon.md).
+    //
+    // The profile leaves AIA out: `ssaia` gives the hart the CSRs the kernel
+    // requires, and `smaia` those the firmware's machine-level IMSIC use
+    // needs.
     //
     // The `zkr` property (`RiscvZkr::cpu_zkr_prop`, on by default) gives the
     // hart the Zkr entropy source, whose `seed` CSR the firmware (OpenSBI)
     // grants S-mode when the hart has it, so the kernel's hardware RNG draws
     // from it; the source is optional, and `--riscv-zkr off` boots without it.
     //
-    // `svadu=off,svade=on` pins the Svade A/D scheme the kernel requires: the
-    // rv64 model enables Svadu, under which the hart sets A and D itself and
-    // the kernel's software A/D update (`user_fault_is_spurious`) never runs.
-    //
-    // `sscofpmf=on` gives the hart Sscofpmf, with which QEMU describes its
-    // programmable counters' events to the firmware (OpenSBI), so the SBI PMU
-    // extension configures them and the kernel offers user counters
-    // (core/kernel/docs/perfmon.md); without it no programmable counter counts
-    // an event, and the kernel reports no counters.
-    //
-    // The `zawrs` property (`IdleWait::riscv_cpu_prop`, off by default) gives
-    // the hart Zawrs, whose `WRS.NTO` the kernel's idle loop waits in.
+    // The `zawrs` property (`IdleWait::riscv_cpu_prop`, off by default, the
+    // one mandate of the profile the guest leaves out) gives the hart Zawrs,
+    // whose `WRS.NTO` the kernel's idle loop waits in.
     //
     // The trailing satp-mode properties (`RiscvMmu::cpu_satp_props`) pin the
     // paging-mode ceiling the guest advertises via DTB `mmu-type`.
     args.extend([
         "-cpu".into(),
         format!(
-            "rv64,v=true,zba=true,zbb=true,zbs=true,svpbmt=on,svinval=on,svnapot=on,\
-             ssaia=on,smaia=on,smstateen=on,svadu=off,svade=on,sscofpmf=on{}{}{}",
+            "rva23s64,ssaia=on,smaia=on{}{}{}",
             spec.riscv_zkr.cpu_zkr_prop(),
             spec.idle_wait.riscv_cpu_prop(),
             spec.riscv_mmu.cpu_satp_props()
@@ -2019,10 +2063,12 @@ impl Firmware
     /// The firmware of the pair `source` and `vars` found for `arch`: on
     /// riscv64 both padded under `target/xtask/firmware/riscv/`, named
     /// `RISCV_VIRT_CODE<tag>.32M.fd` and `RISCV_VIRT_VARS<tag>.32M.fd`;
-    /// launched without SMM.
+    /// launched without SMM. Every launch prepares its firmware here, so this
+    /// is where a QEMU below the minimum is refused ([`MIN_QEMU`]).
     fn from_pair(ctx: &Context, arch: Arch, source: PathBuf, vars: &Path, tag: &str)
     -> Result<Self>
     {
+        require_minimum_qemu(arch)?;
         let vars_dir = launch_vars_dir(ctx);
         std::fs::create_dir_all(&vars_dir)
             .with_context(|| format!("creating {}", vars_dir.display()))?;
@@ -2269,7 +2315,7 @@ mod tests
     fn argv_reflects_riscv_mmu()
     {
         let argv = build_qemu_argv(&riscv_spec(1, 512)).unwrap();
-        assert!(cpu_arg(&argv).ends_with(",sv57=off"));
+        assert!(cpu_arg(&argv).ends_with(",sv48=on,sv57=off"));
 
         let mut spec = riscv_spec(1, 512);
         spec.riscv_mmu = RiscvMmu::Sv39;
@@ -2378,15 +2424,40 @@ mod tests
     }
 
     #[test]
-    fn riscv_cpu_advertises_required_paging_extensions()
+    fn riscv_cpu_is_the_platform_floor()
     {
-        // The kernel's boot gate refuses to run without these; losing them
-        // from the -cpu string would kill every riscv64 QEMU run at boot.
+        // The profile carries the extensions the kernel's boot gate requires,
+        // Svade without Svadu, and the counter events; another model could
+        // drop one, or add one the platform does not promise.
         let argv = build_qemu_argv(&riscv_spec(1, 512)).unwrap();
-        let cpu = cpu_arg(&argv);
-        assert!(cpu.contains(",svpbmt=on"));
-        assert!(cpu.contains(",svinval=on"));
-        assert!(cpu.contains(",svnapot=on"));
+        assert!(cpu_arg(&argv).starts_with("rva23s64,"));
+    }
+
+    #[test]
+    fn a_qemu_below_the_minimum_is_refused()
+    {
+        let check = |output: &str| check_qemu_version(Path::new("qemu"), output);
+        for accepted in [
+            "QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.3)\nCopyright",
+            "QEMU emulator version 10.2.0",
+            "QEMU emulator version 11.0.50 (v11.0.0-12-gabcdef)",
+        ]
+        {
+            check(accepted).unwrap();
+        }
+        for refused in [
+            "QEMU emulator version 10.1.5",
+            "QEMU emulator version 9.2.0",
+        ]
+        {
+            let message = check(refused).unwrap_err().to_string();
+            assert!(message.contains("QEMU 10.2 or newer"), "{message}");
+        }
+        for unread in ["", "QEMU emulator version", "QEMU emulator version ten"]
+        {
+            let message = check(unread).unwrap_err().to_string();
+            assert!(message.contains("states no QEMU version"), "{message}");
+        }
     }
 
     #[test]
@@ -2404,33 +2475,6 @@ mod tests
         let cpu = cpu_arg(&argv);
         assert!(cpu.contains(",ssaia=on"));
         assert!(cpu.contains(",smaia=on"));
-    }
-
-    #[test]
-    fn riscv_cpu_presents_state_enables()
-    {
-        // The kernel writes sstateen0 on every hart and halts the boot when
-        // the hart has no Ssstateen; QEMU's rv64 model leaves Smstateen off.
-        let argv = build_qemu_argv(&riscv_spec(1, 512)).unwrap();
-        assert!(cpu_arg(&argv).contains(",smstateen=on"));
-    }
-
-    #[test]
-    fn riscv_cpu_pins_svade()
-    {
-        // The rv64 model enables Svadu, so without the pin the hart sets A
-        // and D itself and the kernel's Svade A/D update is never exercised.
-        let argv = build_qemu_argv(&riscv_spec(1, 512)).unwrap();
-        assert!(cpu_arg(&argv).contains(",svadu=off,svade=on"));
-    }
-
-    #[test]
-    fn riscv_cpu_presents_counter_events()
-    {
-        // Without Sscofpmf QEMU describes no programmable counter's events to
-        // the firmware, and the kernel offers no user counters.
-        let argv = build_qemu_argv(&riscv_spec(1, 512)).unwrap();
-        assert!(cpu_arg(&argv).contains(",sscofpmf=on"));
     }
 
     #[test]

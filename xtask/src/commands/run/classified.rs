@@ -85,11 +85,9 @@ enum Status
     Err(i32),
     /// QEMU itself was killed by a crash signal (SIGSEGV/SIGABRT) with no
     /// guest-side pass/fail marker — a *host-emulator* crash, not a guest
-    /// failure. The recurring instance is the QEMU 8.2.x multi-threaded-TCG
-    /// segfault (issue #350 / QEMU gitlab #2220), which is TCG-only and fixed
-    /// in newer QEMU. Tallied and preserved; it fails the classified boot only
-    /// when no run of the set passed ([`set_failure`]), since a guest can
-    /// also make QEMU abort, and a set with no PASS tested nothing.
+    /// failure by itself, though a guest can make QEMU abort. Named apart from
+    /// `Err` so a report says which program died; it fails the classified
+    /// boot as every outcome but `Pass` does ([`set_failure`]).
     /// The `i32` is the `128 + signum` code.
     QemuCrash(i32),
 }
@@ -562,10 +560,7 @@ struct Summary
 }
 
 /// Whether a set of runs with the outcomes `summary` counts fails: any run
-/// that is neither a PASS nor a QEMU-CRASH fails it, and so does a set with no
-/// PASS at all, whatever its QEMU-CRASH count. A QEMU-CRASH beside a PASS is
-/// tolerated as a host-emulator flake; alone it shows only that no test ran,
-/// and a guest can make QEMU abort, so it is not taken for a pass.
+/// that is not a PASS fails it, and so does a set with no PASS at all.
 fn set_failure(summary: &Summary) -> bool
 {
     let failures = summary
@@ -573,7 +568,8 @@ fn set_failure(summary: &Summary) -> bool
         .saturating_add(summary.reset)
         .saturating_add(summary.fail)
         .saturating_add(summary.hang)
-        .saturating_add(summary.err);
+        .saturating_add(summary.err)
+        .saturating_add(summary.qemu_crash);
     failures > 0 || summary.pass == 0
 }
 
@@ -1456,14 +1452,10 @@ fn read_log(path: &Path) -> Result<String>
 /// Normalised exit code for the child: its exit code, or — when terminated by
 /// a signal — `128 + signum` (shell convention), so a signal death is legible
 /// (e.g. `139` = SIGSEGV, `134` = SIGABRT, `137` = SIGKILL) instead of
-/// collapsing to `-1`. Legibility is separate from tolerance: only SIGSEGV /
-/// SIGABRT are later classified as a host-emulator crash (`classify` via
-/// `RC_SIGSEGV`/`RC_SIGABRT`), tolerated only beside a passing run
-/// ([`set_failure`]); SIGKILL is reported but always
-/// gates (it is our own timeout kill, or an OOM — never a tolerated flake).
-/// This distinguishes a host-emulator crash (the QEMU 8.2.x mttcg segfault —
-/// issue #350 / QEMU gitlab #2220) from a guest fault, which is otherwise
-/// indistinguishable in a `rc=-1` report.
+/// collapsing to `-1`. Only SIGSEGV and SIGABRT are later classified as a
+/// host-emulator crash (`classify` via `RC_SIGSEGV`/`RC_SIGABRT`), which a
+/// `rc=-1` report could not tell from a guest fault; SIGKILL is our own
+/// timeout kill, or an OOM.
 fn exit_status_rc(status: std::process::ExitStatus) -> i32
 {
     if let Some(code) = status.code()
@@ -1483,8 +1475,7 @@ fn exit_status_rc(status: std::process::ExitStatus) -> i32
 
 /// `128 + signum` codes for the host-emulator crash signals. Only SIGSEGV and
 /// SIGABRT are treated as QEMU crashes; SIGKILL (137) is deliberately excluded
-/// (it is our own timeout kill, or an OOM — neither should be silently
-/// tolerated as a known QEMU flake).
+/// (it is our own timeout kill, or an OOM, neither of them a crash of QEMU).
 const RC_SIGSEGV: i32 = 128 + 11;
 const RC_SIGABRT: i32 = 128 + 6;
 
@@ -1553,7 +1544,7 @@ fn classify(exit_rc: i32, hung: bool, log: &str, markers: &Markers) -> (Status, 
     // host emulator died, not the guest. A guest fault prints a marker (→ Fail
     // above) and a guest hang trips our timeout (→ Hang above), so neither can
     // reach here. The last guest line is captured for the report (it pinpoints
-    // where the guest was when QEMU crashed — e.g. PCI ECAM enumeration, #350).
+    // where the guest was when QEMU crashed).
     if !hung && (exit_rc == RC_SIGSEGV || exit_rc == RC_SIGABRT)
     {
         let last = log
@@ -1878,15 +1869,9 @@ fn print_summary(args: &RunArgs, runs: u32, workdir: &Path, outcomes: &[RunOutco
     );
     if summary.qemu_crash > 0
     {
-        // Visible, never silent: the rate stays trackable even where it does
-        // not gate the run. The recurring case is the QEMU 8.2.x mttcg
-        // host-emulator crash (issue #350 / QEMU gitlab #2220), TCG-only and
-        // fixed in newer QEMU.
         println!(
             "note: {} run(s) crashed the QEMU emulator (SIGSEGV/SIGABRT) with no guest \
-             marker; tolerated beside a passing run, a failure of the set when no run passed \
-             (the recurring case is the QEMU 8.2.x flake, #350 / QEMU gitlab #2220: use a \
-             QEMU build newer than 8.2.x).",
+             marker.",
             summary.qemu_crash,
         );
     }
@@ -2172,7 +2157,7 @@ mod tests
     }
 
     // Defect caught: a QEMU abort after the handover line, whose own message
-    // is no userspace line, gating as FAIL instead of the tolerated
+    // is no userspace line, reported as a FAIL of the guest instead of a
     // QEMU-CRASH.
     #[test]
     fn a_qemu_crash_after_the_handover_stays_a_qemu_crash()
@@ -2796,11 +2781,11 @@ mod tests
         assert!(set_failure(&reset));
     }
 
-    // Defect caught: a set whose only run crashed QEMU exiting 0, so a CI
-    // cell is green with no test run; or a crash beside a pass failing the
-    // set the tolerance exists for.
+    // Defect caught: a set with a run that crashed QEMU exiting 0, alone, so
+    // a CI cell is green with no test run, or beside a pass, so a crash the
+    // guest provokes goes unseen.
     #[test]
-    fn a_set_fails_without_a_pass_whatever_its_qemu_crashes()
+    fn a_set_fails_on_any_qemu_crash()
     {
         let summary = |pass, qemu_crash, hang| Summary {
             pass,
@@ -2813,7 +2798,7 @@ mod tests
         };
         assert!(set_failure(&summary(0, 1, 0)));
         assert!(set_failure(&summary(0, 3, 0)));
-        assert!(!set_failure(&summary(1, 1, 0)));
+        assert!(set_failure(&summary(1, 1, 0)));
         assert!(!set_failure(&summary(1, 0, 0)));
         assert!(set_failure(&summary(1, 1, 1)));
     }
@@ -2956,7 +2941,7 @@ mod tests
         assert!(!full.is_match("[2.0] [ktest] SELECTED TESTS PASSED"));
     }
 
-    // The #350 signature: QEMU killed by SIGSEGV (rc=139) with the guest log
+    // QEMU killed by SIGSEGV (rc=139) with the guest log
     // ending at the devmgr ECAM line and no pass/fail marker → QemuCrash, and
     // the last guest line is captured for the report.
     #[test]
@@ -3092,7 +3077,7 @@ mod tests
         assert_eq!(run.clocksource.as_deref(), Some("tsc"));
     }
 
-    // SIGKILL (our own timeout kill, or OOM) is NOT a tolerated QEMU crash.
+    // SIGKILL (our own timeout kill, or OOM) is not a QEMU crash.
     #[test]
     fn sigkill_is_not_qemu_crash()
     {

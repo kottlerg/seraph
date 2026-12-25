@@ -2903,8 +2903,7 @@ nothing on that account.
 head that covers the merge head. For every local and release host run, only a `PASS` outcome of
 `run --runs` ([xtask/README.md](../xtask/README.md)) passes; a `QEMU-CRASH` run, a crash of the
 host emulator, is run again and the re-run's outcome stands (`run --runs` exits non-zero on a set
-with no `PASS`, whatever its `QEMU-CRASH` count, and tolerates a `QEMU-CRASH` only beside a
-`PASS`); a run that ran beside another QEMU and
+with one); a run that ran beside another QEMU and
 HANGs or fails a timing check is run again once with no other QEMU beside it (`--alone`), and the
 re-run's outcome stands; `OK`, `RESET` and `ERR` count as failures. The
 PR's own diff at a head is the diff from that head's merge base with the fetched `master` to the

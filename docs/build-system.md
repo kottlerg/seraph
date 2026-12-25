@@ -730,7 +730,7 @@ the fix, such as the images of Arch's `edk2-ovmf` 202608-1, which CI pins.
 **RISC-V:** Requires `edk2-riscv64` firmware. `cargo xtask run` searches
 per-platform default paths and pads `RISCV_VIRT_CODE.fd` / `RISCV_VIRT_VARS.fd`
 to 32 MiB in cached copies under `target/xtask/firmware/riscv/`, regenerated only when
-stale; QEMU virt ≥ 9.0 requires exactly 32 MiB. `SERAPH_RISCV_CODE` and `SERAPH_RISCV_VARS`
+stale; QEMU's `virt` machine requires exactly 32 MiB. `SERAPH_RISCV_CODE` and `SERAPH_RISCV_VARS`
 override discovery; they are an all-or-nothing pair (setting only one is rejected).
 
 **Variable store:** every launch, on both architectures, boots on a writable variable store of
@@ -780,32 +780,35 @@ NetBSD, or TCG elsewhere. Cross-arch guests (riscv64 on x86, etc.) always
 resolve to TCG. The user-facing command reference plus the full env-var
 table lives in [`xtask/README.md`](../xtask/README.md#environment-variables).
 
-**Minimum QEMU version:** QEMU ≥ 9.0 is required: 8.0 brought V extension support, and 9.0
-the non-experimental `ssaia` and `smaia` CPU properties. `xtask/src/qemu.rs` passes
-`-machine virt,aia=aplic-imsic,aclint=on` and
-`-cpu rv64,v=true,zba=true,zbb=true,zbs=true,svpbmt=on,svinval=on,svnapot=on,ssaia=on,smaia=on`
-followed by `,smstateen=on,svadu=off,svade=on,sscofpmf=on`, the `--idle-wait` suffix (default
-`,zawrs=off`), the `--riscv-zkr` suffix (default `,zkr=on`) and the `--riscv-mmu` satp-mode
-suffix (default `,sv57=off`) for RISC-V and `-cpu max,migratable=no` on x86-64 TCG, plus the
-`--idle-wait` `monitor` suffix (default `,monitor=off`, appended to every x86-64 accelerator's
-`-cpu` model; `on` appends `,monitor=on` under TCG and passes `-overcommit cpu-pm=on` under
-KVM), the `--x86-paging` `la57` suffix (default `,la57=off`, appended to every x86-64
-accelerator's `-cpu` model) and the
-`--x86-shadow-stack` `cet-ss` suffix (default `,cet-ss=off`, appended likewise when the QEMU's
-`-cpu help` lists the `cet-ss` flag; a QEMU without the flag, the 10.2 of the CI image among
-them, cannot offer CET shadow stacks, so the default appends nothing there and `on` is refused
-before launch). The explicit feature string is the source of truth on every supported QEMU,
-including the 10.2 the pinned CI image ships (§ Continuous Integration); the supervisor paging
-extensions (Svpbmt, Svinval, Svnapot) are required by the kernel, whose paging subsystem refuses
-CPUs that lack them during boot, before the first userspace mapping, and so are AIA (Ssaia, with
-the machine's APLIC and IMSIC), without
-which its interrupt initialisation halts the boot, and Ssstateen, whose `sstateen0` the kernel
-writes on every hart and without which it halts the boot (see
-[platform-requirements.md](platform-requirements.md)). QEMU's `rv64` model leaves Smstateen off,
-so `smstateen=on` gives the hart the state-enable CSRs, and the bundled OpenSBI grants S-mode
-`sstateen0` and `senvcfg` (`mstateen0.SE0` and `mstateen0.ENVCFG`) on a hart that has them, and
-the AIA CSRs (`mstateen0.CSRIND` and `mstateen0.IMSIC`) on a hart with Smaia; the property is
-present from QEMU 9.0.
+**Minimum QEMU version:** QEMU ≥ 10.2 is required, the version the pinned CI image ships
+(§ Continuous Integration), so no launch runs on a QEMU older than those the project tests. Every
+command that launches a guest reads the QEMU's `--version` first and refuses an older one, naming
+the minimum (`MIN_QEMU` in `xtask/src/qemu.rs`). `xtask/src/qemu.rs` passes
+`-machine virt,aia=aplic-imsic,aclint=on` and `-cpu rva23s64,ssaia=on,smaia=on` followed by the
+`--riscv-zkr` suffix (default `,zkr=on`), the `--idle-wait` suffix (default `,zawrs=off`) and the
+`--riscv-mmu` satp-mode suffix (default `,sv48=on,sv57=off`) for RISC-V and
+`-cpu max,migratable=no` on x86-64 TCG, plus the `--idle-wait` `monitor` suffix (default
+`,monitor=off`, appended to every x86-64 accelerator's `-cpu` model; `on` appends `,monitor=on`
+under TCG and passes `-overcommit cpu-pm=on` under KVM), the `--x86-paging` `la57` suffix (default
+`,la57=off`, appended to every x86-64 accelerator's `-cpu` model) and the `--x86-shadow-stack`
+`cet-ss` suffix (default `,cet-ss=off`, appended likewise when the QEMU's `-cpu help` lists the
+`cet-ss` flag; a QEMU without the flag, the 10.2 of the CI image among them, cannot offer CET
+shadow stacks, so the default appends nothing there and `on` is refused before launch).
+
+`rva23s64` is QEMU's model of the RVA23S64 profile, whose mandatory set is the riscv64 floor
+([platform-requirements.md](platform-requirements.md)). The guest has each extension the profile
+mandates but Zawrs (below), and beyond them what xtask names, Sdtrig, Ssstrict, and the M-mode
+Smstateen and Smnpm. A boot does not catch a dependence on one of those; a dependence on any other
+extension outside the floor fails in it. QEMU's generic `rv64` model leaves out mandatory
+extensions (Zicond, Zimop, Zcmop, Zfhmin, Zvbb and Supm among them) and adds others (Zbc, Svvptc,
+Svadu). The kernel requires part of the set and refuses to boot without it: the supervisor paging
+extensions (Svpbmt, Svinval, Svnapot), Sstc, and Ssstateen, whose `sstateen0` it writes on every
+hart. The model implements Ssstateen with Smstateen, so the hart has the M-mode state-enable CSRs
+too, and the bundled OpenSBI grants S-mode `sstateen0` and `senvcfg` (`mstateen0.SE0` and
+`mstateen0.ENVCFG`) on a hart that has them, and the AIA CSRs (`mstateen0.CSRIND` and
+`mstateen0.IMSIC`) on a hart with Smaia. AIA is outside the profile: `ssaia=on`, with the machine's
+APLIC and IMSIC, is what the kernel's interrupt initialisation requires, and `smaia=on` what the
+firmware's machine-level IMSIC use needs.
 `aclint=on` gives the machine the ACLINT in place of the SiFive CLINT, and under AIA QEMU builds
 only the ACLINT's MTIMER, so the machine has no MSWI and the IMSIC is the bundled OpenSBI's only
 IPI device, as on an AIA platform. With both an MSWI and an IMSIC, OpenSBI (from its commit
@@ -814,14 +817,13 @@ each device, and the hart clears both only once, in its warm init: an MSWI write
 that clear stays pending, the IMSIC device cannot clear it, and the hart spins in OpenSBI's M-mode
 trap loop, which the kernel reports as an AP that did not come online. The property is TCG-only,
 and every riscv64 launch runs under TCG.
-The `rv64` model enables Svadu and leaves Svade off, which with the bundled OpenSBI turns on
-hardware A/D updating (`menvcfg.ADUE`). `svadu=off,svade=on` boots the Svade baseline instead, so
-an access that finds A clear faults and the kernel's fault path sets the bit
-([platform-requirements.md](platform-requirements.md); both properties are present from QEMU 9.0).
-`sscofpmf=on` gives the hart Sscofpmf, with which QEMU describes the events of its programmable
-counters to the bundled OpenSBI, so the SBI PMU extension configures them and the kernel offers
-user performance counters ([core/kernel/docs/perfmon.md](../core/kernel/docs/perfmon.md)); without
-it no programmable counter counts an event and the kernel reports none.
+The profile has Svade and not Svadu, so an access that finds A clear faults and the kernel's fault
+path sets the bit ([platform-requirements.md](platform-requirements.md)). The bundled OpenSBI turns
+on hardware A/D updating (`menvcfg.ADUE`) only on a hart with Svadu and without Svade.
+With the profile's Sscofpmf, QEMU describes the events of its programmable counters to the bundled
+OpenSBI, so the SBI PMU extension configures them and the kernel offers user performance counters
+([core/kernel/docs/perfmon.md](../core/kernel/docs/perfmon.md)); without it no programmable counter
+counts an event and the kernel reports none.
 `zkr=on` gives the hart the Zkr entropy source, whose `seed` CSR the bundled OpenSBI grants
 S-mode when the hart implements it, so the kernel's pool seeds from it beside the firmware boot
 seed and the boot log shows
@@ -831,9 +833,7 @@ degradation). `zawrs=off` and `monitor=off` leave out the monitored wait the ker
 takes where every CPU has it ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md)
 § Idle Thread): under TCG, `WRS.NTO`, and `MWAIT` with more than one vCPU, return at once, so
 an idle vCPU offered them spins on its host thread, and a boot takes the wait only with
-`--idle-wait on` ([xtask/README.md](../xtask/README.md#cargo-xtask-run)). The named
-`-cpu rva23s64` model (QEMU ≥ 10.0, 2025-04) adds the remaining RVA23 mandates; `xtask` does not
-expose it, and the explicit string stays so the 9.0 minimum holds.
+`--idle-wait on` ([xtask/README.md](../xtask/README.md#cargo-xtask-run)).
 
 ---
 

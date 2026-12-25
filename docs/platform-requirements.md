@@ -267,8 +267,8 @@ Each feature is classified per architecture as one of:
   kernel uses: `siselect` and `sireg` through `mstateen0.CSRIND`, and `stopei` and the IMSIC file
   behind `sireg` through `mstateen0.IMSIC`. Each hart's first access to them recovers from a trap
   and halts the boot with a message naming both bits (`aia::init_hart`); OpenSBI grants both on a
-  hart with Smaia. Under emulation this needs QEMU ≥ 9.0, the first release whose `ssaia` and
-  `smaia` CPU properties are not experimental, and `-machine virt,aia=aplic-imsic`
+  hart with Smaia. Under emulation this needs the `ssaia` and `smaia` CPU properties and
+  `-machine virt,aia=aplic-imsic`
   ([build-system.md](build-system.md) § QEMU and Firmware).
 - **Sstc — `stimecmp`** — the supervisor timer.
 - **Svpbmt, Svinval, Svnapot** — page-based memory types, fine-grained fence invalidation, and
@@ -278,8 +278,8 @@ Each feature is classified per architecture as one of:
   through `SYS_ASPACE_HARVEST`. Absent Svadu, it sets A (and D on a store) in its fault path when
   an access finds the bit clear
   ([memory-internals.md](../core/kernel/docs/memory-internals.md#accessed-bits) § Accessed Bits).
-  Under emulation the CPU model enables Svade and disables Svadu (`svade=on,svadu=off`,
-  [build-system.md](build-system.md) § QEMU and Firmware), so CI runs that fault path.
+  Under emulation the CPU model has Svade and not Svadu
+  ([build-system.md](build-system.md) § QEMU and Firmware), so CI runs that fault path.
 - **Ssstateen — `sstateen0`, granted to S-mode** — the state-enable CSR through which the kernel
   keeps U-mode from every state it does not save and restore on a context switch: state a process
   could reach and the kernel does not switch would persist into the next process on the hart, a
@@ -294,7 +294,7 @@ Each feature is classified per architecture as one of:
   `mstateen0.ENVCFG`, since Smstateen gates S-mode's `senvcfg` too; OpenSBI grants both on a hart
   with Smstateen, the M-mode part of the extension, which the firmware alone uses. The RVA23 floor
   mandates Ssstateen, so requiring it excludes no in-floor hardware. Under emulation the CPU model
-  must enable Smstateen (`smstateen=on`, [build-system.md](build-system.md) § QEMU and Firmware).
+  has Smstateen ([build-system.md](build-system.md) § QEMU and Firmware).
 - **`time` CSR (Zicntr)** — the timestamp source.
 - **Address translation**: one of Sv39/Sv48/Sv57, negotiated at boot (DTB
   `mmu-type` claim, confirmed by a `satp` write-probe that falls back to the next-narrower mode;
@@ -339,9 +339,9 @@ Each feature is classified per architecture as one of:
   hart that lacks the extension, Sscofpmf or the delegation has no user counters: `SYS_PMU_INFO`
   answers `NotSupported` on that CPU (each CPU reports its own description), and where it is
   the boot CPU the kernel logs `pmu: no counters`; the hardlockup detector needs them too (SBI
-  SSE, below), and nothing else depends on them. Under emulation the CPU model must enable Sscofpmf
-  (`sscofpmf=on`, [build-system.md](build-system.md) § QEMU and Firmware), with which QEMU
-  describes the events of its programmable counters.
+  SSE, below), and nothing else depends on them. Under emulation the CPU model must have Sscofpmf
+  ([build-system.md](build-system.md) § QEMU and Firmware), with which QEMU describes the events of
+  its programmable counters.
 - **SBI Supervisor Software Events (SSE)** — the hardlockup detector
   ([core/kernel/docs/scheduling-internals.md](../core/kernel/docs/scheduling-internals.md)
   § Softlockup Watchdog), which reports a hart wedged in the kernel with interrupts masked when no

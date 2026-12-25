@@ -21,7 +21,9 @@ and by the code it names. The trust boundaries are:
 - the boot chain's signatures, between storage and the code that runs;
 - sessions and apps, between an app and the person, the owner and the other apps of its session;
 - owners and provisioning, between the owners of one machine, and between the machine's
-  configuration and sessiond.
+  configuration and sessiond;
+- system sleep, between the kernel and what runs or reaches memory while it does not (design
+  intent).
 
 Each boundary's section names its **Attacker**, its **Assets**, its **Assumptions**, its
 **Mitigations** with the files that implement them, its **Fuzz targets and proof harnesses**
@@ -1428,6 +1430,64 @@ configuration role ([signing.md](signing.md)).
 
 ---
 
+## System Sleep
+
+Implementation status: design intent, not yet implemented. No path suspends the system today, and
+the kernel's firmware-call floor rejects SBI System Suspend (`core/kernel/src/syscall/sbi.rs`).
+[power-management.md](power-management.md) is authoritative for this boundary; this section
+summarizes what it defends. The work is Issues
+[#1932](https://github.com/kottlerg/seraph/issues/1932) (the kernel's entry),
+[#1935](https://github.com/kottlerg/seraph/issues/1935) and
+[#1937](https://github.com/kottlerg/seraph/issues/1937) (the PCI configuration and the IOMMU) and
+[#1941](https://github.com/kottlerg/seraph/issues/1941) (the request).
+
+**Attacker.** A process that holds the authority to sleep, or that asks for a sleep without it; and
+a device that tries to reach memory while no IOMMU translates.
+
+**Assets.** The kernel's control flow at the wake; the memory of every process, which stays powered
+and unencrypted across the sleep; the availability of the machine.
+
+**Assumptions.** The system-wide assumptions above, on which a sleep leans harder than a boot does:
+firmware runs before the kernel on every wake, with all of memory readable and writable, and
+nothing verifies memory afterwards. The kernel trusts firmware to jump to the address the kernel
+gave it, to leave alone the memory its own map gives to the system, and to start no DMA of its own
+that outlives it.
+
+**Mitigations.** All planned, with the Issues above.
+
+- Only the kernel chooses where it resumes. The sleep call takes no address, no capability is
+  minted over the startup page or the FACS, and `SYS_SBI_CALL` goes on rejecting System Suspend
+  ([power-management.md](power-management.md) § The Sleep Entry).
+- The authority is held by three processes. On x86-64 it is the capability over the sleep register,
+  which acpid and pwrmgr hold and which already lets its holder power the machine off; on riscv64 it
+  is an `SbiControl` right that pwrmgr holds. devmgr keeps the wider capability each is derived
+  from, on both. A client asks pwrmgr, under a badge right of its own. What a misuse costs is
+  availability until something wakes the machine.
+- Bus mastering is off on every function and bridge from before the sleep until the IOMMU translates
+  again, or until devmgr has failed closed and withdrawn every confined device. A RISC-V IOMMU's own
+  function and the bridges above it are excepted. A function that was confined before the sleep is
+  confined again or refused, under either value of `dma-confinement`
+  ([power-management.md](power-management.md) § DMA until the IOMMU is back).
+- A wake event that arrives as the machine goes to sleep refuses the entry, and the kernel checks
+  for one last ([power-management.md](power-management.md) § An event that arrives before the
+  sleep).
+
+**Fuzz targets and proof harnesses.** None.
+
+**Gaps.**
+
+- Memory is readable by whoever has physical access to the sleeping machine, as it is while the
+  machine runs, and for as long as the sleep lasts (§ Attackers Out of Scope).
+- From the wake until the IOMMU driver commits its tables no unit translates. A device that masters
+  the bus with Bus Master Enable clear, and DMA the firmware starts, reach any memory in that time,
+  as they do at boot before the first commit.
+- No person is asked to prove who they are after a wake: a session open before the sleep is open
+  after it. Identity enters with v0.5.0 (§ Attackers Out of Scope).
+- Firmware whose memory map omits memory it writes at a wake corrupts that memory unseen. One build
+  of OVMF does so ([power-management.md](power-management.md) § Evidence).
+
+---
+
 ## Attackers Out of Scope
 
 No section above is held against these attackers yet. Each enters with the milestone named.
@@ -1440,7 +1500,7 @@ No section above is held against these attackers yet. Each enters with the miles
 | A co-resident process attacking another through shared microarchitectural state; capability isolation does not stop it ([capability-model.md](capability-model.md) § Microarchitectural Isolation) | v0.5.0, security domains ([#1086](https://github.com/kottlerg/seraph/issues/1086)) |
 | A supplier of the toolchain, a dependency or the build host | v0.13.0, whose audit covers the build chain ([#686](https://github.com/kottlerg/seraph/issues/686)) |
 | An attacker with the storage while the system is off, against confidentiality | v0.2.7, an encrypted data volume ([#1999](https://github.com/kottlerg/seraph/issues/1999), [#2000](https://github.com/kottlerg/seraph/issues/2000)); v0.2.11, encrypted per-owner datasets ([#2013](https://github.com/kottlerg/seraph/issues/2013)); v0.5.0, per-account unlock at login ([#152](https://github.com/kottlerg/seraph/issues/152)); v0.13.0, root-volume encryption ([#686](https://github.com/kottlerg/seraph/issues/686)) |
-| An attacker with physical access to memory or buses | No milestone yet |
+| An attacker with physical access to memory or buses, a sleeping machine's included | No milestone yet |
 | Malicious firmware | None: firmware is in the trusted base |
 
 ---

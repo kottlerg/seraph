@@ -1032,6 +1032,7 @@ sealed, and no class SEND holder can switch off a driver's restart once restarts
 [Device Tree Parsing](../../../core/boot/docs/dtb.md),
 [Capability Model](../../../docs/capability-model.md),
 [Device Management](../../../docs/device-management.md),
+[Power Management](../../../docs/power-management.md),
 [Supervision](../../../docs/supervision.md), [services/devmgr/README.md](../README.md),
 [services/drivers/README.md](../../drivers/README.md),
 [services/drivers/cmos/README.md](../../drivers/cmos/README.md),

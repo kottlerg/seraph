@@ -518,9 +518,11 @@ the Debug Console (DBCN), since their arguments name physical addresses: a Syste
 address at which the hart resumes in S-mode with translation off, so its caller would choose the
 code the kernel's privilege runs, and the Debug Console's buffer functions name the address the
 firmware reads or writes with S-mode access, so its caller would read or write any memory the kernel
-can. No path suspends the system today; one would be a sleep entry the kernel owns, which saves its
-own state and resumes at its own address. Bits 1, 2, 4 and 5 of the `SbiControl` rights space are
-reserved, and no right takes them. Admitting a further function adds one row to the kernel's floor
+can. No path suspends the system today; the design is a sleep entry the kernel owns, which saves its
+own state and resumes at its own address, under a `Suspend` right that no forwarded call takes
+(design intent; not yet implemented; [power-management.md](power-management.md) § The Sleep Entry).
+Bits 1, 2, 4 and 5 of the `SbiControl` rights space are reserved, and no right takes them until
+that one does. Admitting a further function adds one row to the kernel's floor
 (`sbi_floor` in [core/kernel/src/syscall/sbi.rs](../core/kernel/src/syscall/sbi.rs)), reviewed
 against the contract of the kernel's firmware-call wrapper, with its host test and its row in the
 table above; a function of a further extension also adds one `SbiControl` right.
@@ -1414,6 +1416,7 @@ The kernel does not provide:
 [Architecture Overview](architecture.md), [System Bootstrap](bootstrap.md),
 [Device Management](device-management.md), [IPC Design](ipc-design.md),
 [Memory Model](memory-model.md), [Namespace Model](namespace-model.md),
+[Power Management](power-management.md),
 [Process Lifecycle](process-lifecycle.md), [Storage](storage.md), [Supervision](supervision.md),
 [Threat Model](threat-model.md), [runtime/ruststd/README.md](../runtime/ruststd/README.md),
 [services/fixtures/program-modes/README.md](../services/fixtures/program-modes/README.md),

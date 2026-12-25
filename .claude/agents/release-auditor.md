@@ -73,8 +73,9 @@ Production requires before its tag, not code quality: the reviewers own that.
    documentation or comments only. The release review is judged by its
    record, the `full-<head>.json` beside the report: FAIL when
    `stats.failed` names a reviewer (`lens:<name>` or a shard), or when
-   an entry of `findings` is neither fixed by a PR the report lists nor
-   a known issue.
+   an entry of `findings`, or an entry of `undecided` whose `ruling`
+   does not reject it, is neither fixed by a PR the report lists nor a
+   known issue, or when an entry of `undecided` has no `ruling`.
 
 ## Output
 

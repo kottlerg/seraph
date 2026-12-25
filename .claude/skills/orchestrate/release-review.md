@@ -22,7 +22,9 @@ maintainer.
   merged. A release review whose `stats.failed` names a reviewer is completed: ask for the same call
   again, resumed from its run id.
 - **What merges meanwhile** (step 2). Hold every PR but the release fix PRs, the release PR and
-  documentation-only or comment-only ones at its gate until the tag. Its worker goes on.
+  documentation-only or comment-only ones at its gate until the tag; work on them, and on the next
+  milestone, goes on up to that gate. The fix of a defect a composition check or `master`'s CI finds
+  in a merge made since the start is a release fix PR too.
 - **Fix** (steps 3 and 4). Send each confirmed defect and each failed check to a worker, split as
   you decide, as soon as it is known. Tell each worker the listed defects its PR fixes, and that the
   PR's review is the release fix verification (the `pr-review` skill § The run); list each such PR

@@ -767,7 +767,8 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
    step 7 moves it on.
 2. **Candidate checks.** Until the tag, only release fix PRs (step 3), the release PR and
    documentation-only or comment-only changes merge, so that the checks' results hold for the
-   release. These start together on `master`:
+   release. Work on every other PR, those of the next milestone included, goes on up to its gate.
+   These start together on `master`:
    - the release review: the `release-review` workflow (`.claude/workflows/release-review.js`) in
      `full` mode, from the previous release tag. It reviews the composition of the PRs merged since
      that tag: each code file two or more of them touched, the documents and instruction files, and
@@ -783,15 +784,16 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
    Each check's command or run, count, outcome and head go into
    `target/xtask/review/release-v<X>.<Y>.<Z>/host-runs.md`.
 3. **Fixes.** Every confirmed defect of the review and every failed check is fixed, minor ones
-   included, through the normal PR workflow. Who coordinates the release decides the contested and
-   unverified findings and the split into PRs. The review of a release fix PR checks that each
-   listed defect is fixed with a test
+   included, through the normal PR workflow, in release fix PRs. So is a defect that a composition
+   check (§ Composition check) or `master`'s CI finds in a merge made since the start. Who
+   coordinates the release decides the contested and unverified findings and the split into PRs. The
+   review of a release fix PR checks that each listed defect is fixed with a test
    ([coding-standards.md](coding-standards.md) § D. Testing Invariants), judges the fix's own hunks
    as § Rounds judges a delta run's own change, and raises no finding on the surrounding code. A
    defect whose fix is too large for the release gets an open Issue, filed without asking, and is a
-   known issue. The review has passed once every reviewer of it returned and each confirmed defect
-   is fixed or a known issue; a run a reviewer failed in is completed, and no run is made over the
-   fixes.
+   known issue. The review has passed once every reviewer of it returned, each contested or
+   unverified finding is decided, and each defect, confirmed or so decided, is fixed or a known
+   issue; a run a reviewer failed in is completed, and no run is made over the fixes.
 4. **Rerun.** A failed check is run again alone, on a `master` commit that contains its fix. Every
    other result stands, across the fixes, the version bump and the release notes, except the
    proofs': the run that counts is that of the newest `master` commit the release PR contains. A

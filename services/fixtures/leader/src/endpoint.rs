@@ -6,8 +6,9 @@
 //! The leader's side of a server-session endpoint
 //! (services/sessiond/README.md § Server endpoints): it serves
 //! [`SERVED`] when its granted table holds one, and its `call`, `give`,
-//! `probe`, `view` and `job` commands call an endpoint the table holds a
-//! SEND on, or the SEND its `resolve` command last resolved under the name.
+//! `probe`, `view`, `job` and `refused` commands call an endpoint the table
+//! holds a SEND on, or the SEND its `resolve` command last resolved under the
+//! name.
 //!
 //! The endpoint's protocol, which only this fixture speaks, each request on a
 //! client's badge, any rights, and through the request gate ([`TABLE`]), which
@@ -35,7 +36,7 @@ use std::sync::Mutex;
 use std::thread;
 
 use ipc::badge::{Badge, Kind};
-use ipc::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL, gate};
+use ipc::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL, gate, refusal_of};
 use ipc::{IpcMessage, viewd_labels};
 use std::os::seraph::current_ipc_buf;
 
@@ -57,6 +58,8 @@ const VIEW: u64 = 4;
 /// How the server's view service resolves the server's own app on a job
 /// badge.
 const JOB: u64 = 5;
+/// A label the endpoint does not serve.
+const UNSERVED: u64 = 6;
 
 /// The operations of the endpoint, one for each label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,6 +422,94 @@ pub fn job_line(name: &str) -> String
         Ok(code) => format!("{name} job resolve={code:#x}"),
         Err(line) => line,
     }
+}
+
+/// Bound, in ms, on the call that checks an endpoint has no Receive right
+/// left, which fails at once with `NoReceiver` and waits the bound out only
+/// when the server kept the Receive right.
+const DELETED_CHECK_MS: u32 = 30_000;
+
+/// How `endpoint` answers `label` with `words` zero words and `cap`: the name
+/// of the gate's refusal, the label of any other reply, or the call's error.
+/// Its own frame holds the message.
+#[inline(never)]
+fn refusal(endpoint: u64, label: u64, words: &[u64], cap: Option<u64>) -> String
+{
+    let mut builder = IpcMessage::builder(label).words(0, words);
+    if let Some(cap) = cap
+    {
+        builder = builder.cap(cap);
+    }
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+    match unsafe { ipc::ipc_call(endpoint, &builder.build(), current_ipc_buf()) }
+    {
+        Ok(reply) =>
+        {
+            job::delete_caps(&reply);
+            refusal_of(&reply).map_or_else(
+                || format!("{:#x}", reply.label),
+                |refusal| format!("{refusal:?}"),
+            )
+        }
+        Err(e) => format!("failed({e})"),
+    }
+}
+
+/// How `endpoint` answers an [`ECHO`] that carries the Receive right of a
+/// fresh endpoint ([`refusal`]), and whether that right is gone once it has;
+/// `None` when the fresh endpoint cannot be made.
+fn refusal_of_extra_cap(endpoint: u64) -> Option<(String, bool)>
+{
+    let carried = std::os::seraph::create_endpoint()?;
+    let Ok(send) = syscall::cap_derive(carried, syscall::RIGHTS_EP_SEND)
+    else
+    {
+        let _ = syscall::cap_delete(carried);
+        return None;
+    };
+    let refused = refusal(endpoint, ECHO, &[], Some(carried));
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+    let answer = unsafe {
+        ipc::ipc_call_timeout(
+            send,
+            &IpcMessage::new(0),
+            current_ipc_buf(),
+            DELETED_CHECK_MS,
+        )
+    };
+    let _ = syscall::cap_delete(send);
+    let deleted = answer.is_err_and(|e| e == syscall_abi::SyscallError::NoReceiver as i64);
+    Some((refused, deleted))
+}
+
+/// `refused <name>`: send that endpoint a request of each shape its table
+/// ([`TABLE`]) refuses on the badge the leader calls it on: an unserved label,
+/// a [`PROBE`] without its word, an [`ECHO`] with a word, a [`KEEP`] without its
+/// capability and an [`ECHO`] with one; `<name> refused unserved=<how>
+/// no-word=<how> extra-word=<how> no-cap=<how> extra-cap=<how> deleted=<0|1>`,
+/// each `<how>` what [`refusal`] gives, and `deleted` whether the extra
+/// capability was deleted.
+pub fn refused_line(name: &str) -> String
+{
+    let Some(endpoint) = endpoint_of(name)
+    else
+    {
+        return format!("{name} missing");
+    };
+    let Some((extra_cap, deleted)) = refusal_of_extra_cap(endpoint)
+    else
+    {
+        return format!("{name} no endpoint to carry");
+    };
+    format!(
+        "{name} refused unserved={} no-word={} extra-word={} no-cap={} extra-cap={extra_cap} \
+         deleted={}",
+        refusal(endpoint, UNSERVED, &[], None),
+        refusal(endpoint, PROBE, &[], None),
+        refusal(endpoint, ECHO, &[0], None),
+        refusal(endpoint, KEEP, &[], None),
+        u8::from(deleted)
+    )
 }
 
 /// `probe <name> <index>`: `<name> kept <index> alive` or `... dead`.

@@ -3,7 +3,9 @@
 
 // shared/ipc/src/procmgr_errors.rs
 
-//! Error replies from procmgr.
+//! Error replies from procmgr to a request its request gate admitted
+//! (`crate::procmgr_labels::TABLE`); the gate refuses any other with
+//! `crate::gate::REQUEST_REFUSED`.
 
 /// Request handled.
 pub const SUCCESS: u64 = 0;
@@ -38,11 +40,11 @@ pub const MAP_FAILED: u64 = 11;
 /// Cap rights derivation failed (e.g. `derive_memory_for_prot`)
 /// during ELF page load.
 pub const INSUFFICIENT_RIGHTS: u64 = 12;
-/// Caller's cap lacks the required authority badge for a gated
-/// label (`REGISTER_DEATH_EQ` requires `DEATH_EQ_AUTHORITY`,
-/// `RELEASE_HOLD` requires a `RELEASE_TOKEN` badge), or the caller's
-/// signature policy does not load the role a `READ_VERIFIED` request names
-/// (`READ_VERIFIED_DRIVER` from a process that loads no driver).
+/// The sender may not make the request its badge admits: what procmgr
+/// records of it (its signature policy, its recorded identity, its place in
+/// the process tree, its tree's marks), or the rights of a handle the
+/// request carries, do not reach what it asks for. Each label's section of
+/// `services/procmgr/docs/ipc-interface.md` says when.
 pub const UNAUTHORIZED: u64 = 13;
 /// A create with `procmgr_labels::CREATE_ARGV_ENV` failed because procmgr
 /// could not unmap a window it copied the argv and env through, so it may
@@ -185,5 +187,3 @@ pub const TRUST_REFUSED: u64 = 34;
 /// `log_send_cap` by default, so none of its lines takes an origin its
 /// creator did not state. Nothing was started.
 pub const LOG_SOURCE_UNSET: u64 = 35;
-/// Unknown opcode on procmgr endpoint.
-pub const UNKNOWN_OPCODE: u64 = 0xFFFF;

@@ -33,6 +33,7 @@
 use crate::app_read::{AppRead, FileLine};
 use crate::client_wait::ClientWait;
 use crate::process::CapGuard;
+use crate::request::Request;
 use crate::trust::SetHold;
 use crate::{CreateRequest, Object, ProcmgrCtx, image, process, release_caps, retained};
 use ipc::serve::Reply;
@@ -155,11 +156,7 @@ impl LoadedApp
 
 /// Handle `CREATE_FROM_APP` (wire layout:
 /// [`procmgr_labels::CREATE_FROM_APP`]), once procmgr's request gate admitted
-/// it, `req` carrying the badge it is served under
-/// (`process_table::request_badge`), `sender` the badge as received, or the
-/// session creator's a tree creator stands for, and `given` that tree
-/// creator's set (`crate::trust::tree_create`).
-/// procmgr owns every transferred cap: the directories are deleted once
+/// it. procmgr owns every transferred cap: the directories are deleted once
 /// the executable is found, and the rest as for `CREATE_FROM_FILE`
 /// (`crate::handle_create`); every cap of a refused request is deleted here,
 /// but those of a `BUSY` refusal, which carries them back
@@ -170,15 +167,13 @@ impl LoadedApp
 /// (`xtask/src/commands/test/shutdown/core_death.rs`).
 #[inline(never)]
 pub fn handle_create_from_app(
-    req: &IpcMessage,
-    sender: u64,
-    given: Option<u64>,
+    req: &Request<'_>,
     ipc_buf: *mut u64,
     ctx: &ProcmgrCtx,
     reply: &mut Reply,
 )
 {
-    let label = req.label;
+    let label = req.label();
     let all_caps = req.caps();
     let split = if process_table::app_create::label_refused(label)
     {
@@ -195,7 +190,7 @@ pub fn handle_create_from_app(
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let checked = match check(req, sender, given, caps.argv_env, ctx)
+    let checked = match check(req, caps.argv_env, ctx)
     {
         Ok(checked) => checked,
         Err(code) =>
@@ -229,9 +224,7 @@ pub fn handle_create_from_app(
     release_caps(caps.extra);
     let mut sched = checked.sched;
     sched.budget.charge = caps.charge;
-    sched.on = crate::create_on(sender);
     sched.sign_roles = process_table::sign_policy::create_roles(sched.sign_roles, sched.on);
-    sched.trust_set = given;
     let request = CreateRequest {
         label,
         object: Object::App(AppObject {
@@ -274,10 +267,10 @@ struct CheckedApp<'a>
 /// holds the app role; for a program of the creator's own app, a recorded
 /// identity of the creator's and no interpreter; and the argv/env header
 /// against the cap that holds it. The creator's recorded identity is read
-/// under the table lock once; `sender` is the request's badge as received,
-/// whose kind and rights decide with that identity whether a hidden entry may
-/// start ([`hidden_admitted`]); the child's set is the one `given` names, a
-/// tree creator's, or else the creator's own.
+/// under the table lock once; the kind and rights of the badge the request came
+/// on decide with that identity whether a hidden entry may start
+/// ([`hidden_admitted`]); the child's set is the tree creator's the create
+/// came on, or else the creator's own.
 ///
 /// # Errors
 ///
@@ -285,15 +278,11 @@ struct CheckedApp<'a>
 /// other than the next two; `UNAUTHORIZED` for a creator whose policy lacks
 /// the app role, or a program path from a creator with no recorded identity;
 /// `OUT_OF_MEMORY` when the heap cannot hold the child's identity.
-fn check<'a>(
-    req: &'a IpcMessage,
-    sender: u64,
-    given: Option<u64>,
-    argv_env_cap: u64,
-    ctx: &ProcmgrCtx,
-) -> Result<CheckedApp<'a>, u64>
+fn check<'a>(req: &Request<'a>, argv_env_cap: u64, ctx: &ProcmgrCtx)
+-> Result<CheckedApp<'a>, u64>
 {
-    let target = procmgr_labels::AppTarget::decode(req).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
+    let target =
+        procmgr_labels::AppTarget::decode(req.message()).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
     let (sched, source, set) = {
         let tables = ctx.tables.lock();
         let table = &tables.table;
@@ -308,7 +297,7 @@ fn check<'a>(
         {
             return Err(procmgr_errors::UNAUTHORIZED);
         }
-        let creator = table.app_of(req.badge);
+        let creator = table.app_of(req.badge());
         let source = match target
         {
             procmgr_labels::AppTarget::Entry {
@@ -327,12 +316,18 @@ fn check<'a>(
                     seal_hash,
                     identifier,
                     entry,
-                    may_start_hidden: hidden_admitted(sender, creator, &pin, identifier),
+                    may_start_hidden: hidden_admitted(
+                        req.sender().raw(),
+                        creator,
+                        &pin,
+                        identifier,
+                    ),
                 }
             }
             procmgr_labels::AppTarget::OwnProgram { path } =>
             {
-                if !ident::is_path(path) || req.label & procmgr_labels::CREATE_APP_INTERPRETER != 0
+                if !ident::is_path(path)
+                    || req.label() & procmgr_labels::CREATE_APP_INTERPRETER != 0
                 {
                     return Err(procmgr_errors::INVALID_ARGUMENT);
                 }
@@ -342,17 +337,17 @@ fn check<'a>(
                 AppSource::OwnProgram { path, identity }
             }
         };
-        let set = table.trust_set_for(req.badge, given);
+        let set = table.trust_set_for(req.badge(), req.tree_set());
         drop(tables);
         (sched, source, set)
     };
-    let argv_env = if req.label & procmgr_labels::CREATE_ARGV_ENV == 0
+    let argv_env = if req.label() & procmgr_labels::CREATE_ARGV_ENV == 0
     {
         None
     }
     else
     {
-        let checked = process::check_argv_env(req, 0, argv_env_cap);
+        let checked = process::check_argv_env(req.message(), 0, argv_env_cap);
         Some(checked.map_err(|refusal| {
             std::os::seraph::log!(warn: "app create argv/env refused: {refusal:?}");
             procmgr_errors::INVALID_ARGUMENT
@@ -610,13 +605,13 @@ fn held_set<'h>(hold: Option<&'h SetHold<'_>>) -> Result<AnchorSet<'h>, u64>
 /// which no app started, has none. `INVALID_BADGE` when no live process has
 /// the badge, `INVALID_ARGUMENT` for an unknown selector.
 pub fn handle_query_identity(
-    req: &IpcMessage,
+    req: &Request<'_>,
     ipc_buf: *mut u64,
     ctx: &ProcmgrCtx,
     reply: &mut Reply,
 )
 {
-    let hold = SetHold::of_process(ctx, req.badge, ipc_buf);
+    let hold = SetHold::of_process(ctx, req.badge(), ipc_buf);
     let set = match held_set(hold.as_ref())
     {
         Ok(set) => set,
@@ -636,7 +631,7 @@ pub fn handle_query_identity(
     let mut words = [0u64; procmgr_labels::IDENTITY_REPLY_MAX_WORDS];
     // The answer borrows the entry's record, so it is written under the lock.
     let tables = ctx.tables.lock();
-    let identity = if req.badge == 0
+    let identity = if req.badge() == 0
     {
         Some(None)
     }
@@ -644,7 +639,7 @@ pub fn handle_query_identity(
     {
         tables
             .table
-            .find_by_badge(req.badge)
+            .find_by_badge(req.badge())
             .map(|entry| entry.app.as_ref())
     };
     let count = identity.map(|identity| {
@@ -675,9 +670,9 @@ pub fn handle_query_identity(
 /// scope recorded at its create. It reads no set and allocates nothing, under
 /// one hold of the table lock. `INVALID_BADGE` when no process procmgr knows
 /// of held the badge then.
-pub fn handle_query_sender_identity(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &mut Reply)
+pub fn handle_query_sender_identity(req: &Request<'_>, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    let Some(request) = procmgr_labels::SenderIdentityRequest::decode(req)
+    let Some(request) = procmgr_labels::SenderIdentityRequest::decode(req.message())
     else
     {
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
@@ -710,9 +705,9 @@ pub fn handle_query_sender_identity(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &
 /// reads no other tree's set and allocates nothing. `UNAUTHORIZED` when the
 /// sender's signature policy does not hold the app role ([`reads_apps`]),
 /// `INVALID_BADGE` when no live process has the badge.
-pub fn handle_query_root(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+pub fn handle_query_root(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    let Some(request) = procmgr_labels::QueryRootRequest::decode(req)
+    let Some(request) = procmgr_labels::QueryRootRequest::decode(req.message())
     else
     {
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
@@ -722,7 +717,7 @@ pub fn handle_query_root(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, 
         .tables
         .lock()
         .table
-        .find_by_badge(req.badge)
+        .find_by_badge(req.badge())
         .map(|entry| entry.sign_roles);
     match policy
     {
@@ -739,7 +734,7 @@ pub fn handle_query_root(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, 
         Some(_) =>
         {}
     }
-    let hold = SetHold::of_process(ctx, req.badge, ipc_buf);
+    let hold = SetHold::of_process(ctx, req.badge(), ipc_buf);
     let answer = held_set(hold.as_ref()).and_then(|set| {
         let scoped = Scoped {
             store: ctx.trust_store,

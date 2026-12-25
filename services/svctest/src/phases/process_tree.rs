@@ -344,6 +344,14 @@ fn only_child(handle: u64, what: &str) -> u64
     }
 }
 
+/// A `LIST_CHILDREN` request of cursor mode `mode`.
+fn list_request(mode: u64) -> IpcMessage
+{
+    IpcMessage::builder(procmgr_labels::LIST_CHILDREN)
+        .word(0, mode)
+        .build()
+}
+
 /// A `DESTROY_CHILD` request for the child `badge`.
 fn destroy_child(badge: u64) -> IpcMessage
 {
@@ -417,13 +425,13 @@ pub fn subtree_destroy_phase(_: &Caps)
     expect_reply(
         procmgr,
         &destroy_child(child_badge),
-        procmgr_errors::UNAUTHORIZED,
+        ipc::gate::REQUEST_REFUSED,
         "DESTROY_CHILD on svctest's own procmgr cap",
     );
     expect_reply(
         procmgr,
-        &IpcMessage::new(procmgr_labels::LIST_CHILDREN),
-        procmgr_errors::UNAUTHORIZED,
+        &list_request(0),
+        ipc::gate::REQUEST_REFUSED,
         "LIST_CHILDREN on svctest's own procmgr cap",
     );
     expect_reply(
@@ -434,9 +442,7 @@ pub fn subtree_destroy_phase(_: &Caps)
     );
     expect_reply(
         root.handle,
-        &IpcMessage::builder(procmgr_labels::LIST_CHILDREN)
-            .word(0, 2)
-            .build(),
+        &list_request(2),
         procmgr_errors::INVALID_ARGUMENT,
         "LIST_CHILDREN with cursor mode 2",
     );
@@ -453,7 +459,7 @@ pub fn subtree_destroy_phase(_: &Caps)
     expect_create_refused(grandchild.handle, "the destroyed grandchild");
     expect_reply(
         root.handle,
-        &IpcMessage::new(procmgr_labels::LIST_CHILDREN),
+        &list_request(0),
         procmgr_errors::INVALID_BADGE,
         "LIST_CHILDREN of the destroyed root",
     );
@@ -712,7 +718,7 @@ fn end_queue_child_main() -> !
         // SAFETY: as above.
         unsafe { ipc::ipc_call(procmgr, &msg, ipc_buf) }.map_or(u64::MAX, |reply| reply.label)
     };
-    if register(None) != procmgr_errors::INVALID_ARGUMENT
+    if register(None) != ipc::gate::REQUEST_REFUSED
     {
         exit(END_CHILD_NO_CAP_ACCEPTED);
     }
@@ -875,9 +881,10 @@ pub fn end_queue_phase(_: &Caps)
         expect_reply(
             child.process_handle(),
             &IpcMessage::builder(procmgr_labels::REGISTER_END_QUEUE)
+                .word(0, 0)
                 .cap(post_cap(queue))
                 .build(),
-            procmgr_errors::UNAUTHORIZED,
+            ipc::gate::REQUEST_REFUSED,
             "REGISTER_END_QUEUE on a process handle",
         );
         if mode == "park"

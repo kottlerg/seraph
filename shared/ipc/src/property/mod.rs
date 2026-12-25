@@ -627,7 +627,10 @@ pub(crate) fn reply_is_taken_whole<const WORDS: usize, const CAPS: usize>(
     match got
     {
         Ok((words, caps)) => assert!(
-            shaped && deleted.count == 0 && same_words(&words, msg.words()) && caps == *msg.caps(),
+            shaped
+                && deleted.count == 0
+                && same_words(&words, msg.words())
+                && same_words(&caps, msg.caps()),
             "a reply was taken that has another shape, or not as delivered"
         ),
         Err(fault) =>
@@ -713,7 +716,10 @@ fn carries_no_result(msg: &IpcMessage, refusals: &[u64], fault: Fault, deleted: 
         "a reply was refused for another reason than its own"
     );
     assert!(
-        deleted.caps.get(..deleted.count) == Some(msg.caps()),
+        deleted
+            .caps
+            .get(..deleted.count)
+            .is_some_and(|caps| same_words(caps, msg.caps())),
         "a reply that carries no result kept a capability"
     );
 }

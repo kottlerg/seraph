@@ -698,11 +698,12 @@ mod proofs
     }
 
     /// Every `NS_READDIR` reply of up to 40 data bytes, so of a name of up to
-    /// 16 bytes and one word past it, and up to 4 caps is decoded or refused
-    /// as the protocol says, for every label. The longest loop compares the
-    /// two readings of the name, so an unwind bound of 18 covers it.
+    /// 24 bytes, or a shorter one and the words past it, and up to 4 caps is
+    /// decoded or refused as the protocol says, for every label. The longest
+    /// loop compares the two readings of the name a byte at a time, so an
+    /// unwind bound of 25 covers it.
     #[kani::proof]
-    #[kani::unwind(18)]
+    #[kani::unwind(25)]
     fn every_readdir_reply_is_judged_whole()
     {
         let (data, caps): ([u8; 40], [u64; 4]) = (kani::any(), kani::any());
@@ -725,9 +726,10 @@ mod proofs
 
     /// Every reply of up to 4 data words and 4 caps to an `NS_FORWARD` with no
     /// path is decoded or refused as the protocol says, for every label: a
-    /// success carries 3 words, so 4 hold every one and one word past it. No
-    /// loop.
+    /// success carries 3 words, so 4 hold every one and one word past it. The
+    /// one loop walks those words, so an unwind bound of 5 covers it.
     #[kani::proof]
+    #[kani::unwind(5)]
     fn every_remint_reply_is_judged_whole()
     {
         let (words, caps): ([u64; 4], [u64; 4]) = (kani::any(), kani::any());

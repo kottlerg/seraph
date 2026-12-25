@@ -149,26 +149,49 @@ mod proofs
 
     use crate::property;
 
-    /// Every reply of up to 3 data words is taken with exactly its words and
+    /// Any reply of up to 3 data words is taken with exactly its words and
     /// capabilities, refused with its code, or malformed, by its label and
     /// counts alone, and its capabilities are deleted exactly when it is not
-    /// taken (`property::reply_is_taken_whole`), for each shape a fatal
-    /// service takes from a block, IOMMU or file server and from a memmgr a
-    /// client names, and any 3 refusal codes. The longest loop is the
-    /// walk of the 4 capabilities, so an unwind bound of 10 covers it.
-    #[kani::proof]
-    #[kani::unwind(10)]
-    fn every_reply_is_taken_whole_or_not_at_all()
+    /// taken (`property::reply_is_taken_whole`), for a request whose success
+    /// reply carries `WORDS` words and `CAPS` capabilities, and any 3 refusal
+    /// codes. The proofs below call it with each shape a fatal service takes
+    /// from a block, IOMMU or file server and from a memmgr a client names,
+    /// two or three shapes to a proof, since the seven together pass the
+    /// memory a proof is given. The longest loop walks the 4 capabilities, so
+    /// an unwind bound of 5 covers it.
+    fn taken_whole<const WORDS: usize, const CAPS: usize>()
     {
         let msg = property::any_message::<3>();
         let refusals: [u64; 3] = kani::any();
-        property::reply_is_taken_whole::<0, 0>(&msg, &refusals);
-        property::reply_is_taken_whole::<0, 1>(&msg, &refusals);
-        property::reply_is_taken_whole::<0, 2>(&msg, &refusals);
-        property::reply_is_taken_whole::<1, 0>(&msg, &refusals);
-        property::reply_is_taken_whole::<2, 0>(&msg, &refusals);
-        property::reply_is_taken_whole::<1, 1>(&msg, &refusals);
-        property::reply_is_taken_whole::<3, 1>(&msg, &refusals);
+        property::reply_is_taken_whole::<WORDS, CAPS>(&msg, &refusals);
+    }
+
+    /// The shapes that carry no data word ([`taken_whole`]).
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_reply_of_capabilities_is_taken_whole_or_not_at_all()
+    {
+        taken_whole::<0, 0>();
+        taken_whole::<0, 1>();
+        taken_whole::<0, 2>();
+    }
+
+    /// The shapes that carry no capability ([`taken_whole`]).
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_reply_of_words_is_taken_whole_or_not_at_all()
+    {
+        taken_whole::<1, 0>();
+        taken_whole::<2, 0>();
+    }
+
+    /// The shapes that carry both ([`taken_whole`]).
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_reply_of_words_and_capabilities_is_taken_whole_or_not_at_all()
+    {
+        taken_whole::<1, 1>();
+        taken_whole::<3, 1>();
     }
 
     /// Every reply of up to 5 data words, read as a count and items of two

@@ -785,15 +785,16 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
    `target/xtask/review/release-v<X>.<Y>.<Z>/host-runs.md`.
 3. **Fixes.** Every confirmed defect of the review and every failed check is fixed, minor ones
    included, through the normal PR workflow, in release fix PRs. So is a defect that a composition
-   check (§ Composition check) or `master`'s CI finds in a merge made since the start. Who
-   coordinates the release decides the contested and unverified findings and the split into PRs. The
-   review of a release fix PR checks that each listed defect is fixed with a test
-   ([coding-standards.md](coding-standards.md) § D. Testing Invariants), judges the fix's own hunks
-   as § Rounds judges a delta run's own change, and raises no finding on the surrounding code. A
-   defect whose fix is too large for the release gets an open Issue, filed without asking, and is a
-   known issue. The review has passed once every reviewer of it returned, each contested or
-   unverified finding is decided, and each defect, confirmed or so decided, is fixed or a known
-   issue; a run a reviewer failed in is completed, and no run is made over the fixes.
+   check (§ Composition check) or `master`'s CI finds before the tag, in any merge since the
+   previous release tag. Who coordinates the release decides the contested and unverified findings
+   and the split into PRs. The review of a release fix PR checks that each listed defect is fixed
+   with a test ([coding-standards.md](coding-standards.md) § D. Testing Invariants), judges the
+   fix's own hunks as § Rounds judges a delta run's own change, and raises no finding on the
+   surrounding code. A defect whose fix is too large for the release gets an open Issue, filed
+   without asking, and is a known issue. The review has passed once every reviewer of it returned,
+   each contested or unverified finding is decided, and each defect, confirmed or so decided, is
+   fixed or a known issue; a run a reviewer failed in is completed, and no run is made over the
+   fixes.
 4. **Rerun.** A failed check is run again alone, on a `master` commit that contains its fix. Every
    other result stands, across the fixes, the version bump and the release notes, except the
    proofs': the run that counts is that of the newest `master` commit the release PR contains. A

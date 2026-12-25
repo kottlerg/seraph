@@ -1562,12 +1562,12 @@ passed home in the window so waits behind the thread only when that was itself p
 (host-tested). b's return to user mode takes the request (`displace` swapped to null, after the
 Acquire take of the return-work word) when no queued thread outranks the running one, and displaces
 that thread with `schedule(Requeue::Displaced)` only when the request names it and its recorded
-level is fair and not stale ([scheduler.md](scheduler.md) § Wake Preemption). A hold, an exit or an
-affinity change of the displaced thread is handled by `schedule()`'s outgoing requeue as for any
-requeue: `Requeue::Displaced` links only a thread that requeue would link, on this CPU in the front
-segment behind the passes there (`PerCpuScheduler::enqueue_displaced`), and a move its affinity
-makes at the tail of the CPU it names. A request the caller's link found b idle for is not made: the
-idle loop dispatches the caller.
+level is fair ([scheduler.md](scheduler.md) § Wake Preemption). A hold, an exit or an affinity
+change of the displaced thread is handled by `schedule()`'s outgoing requeue as for any requeue:
+`Requeue::Displaced` links only a thread that requeue would link, on this CPU in the front segment
+behind the passes there (`PerCpuScheduler::enqueue_displaced`), and a move its affinity makes at the
+tail of the CPU it names. A request the caller's link found b idle for is not made: the idle loop
+dispatches the caller.
 
 ### Target CPU selection (`select_target_cpu`)
 

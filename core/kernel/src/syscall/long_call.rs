@@ -65,11 +65,11 @@ pub(super) enum End
 /// on a bit of [`STOP_WORK`], or on `PREEMPT` when `outranked`, consulted only
 /// then, says a thread queued on this CPU outranks the caller
 /// (`PerCpuScheduler::outranked`, the test the return's preemption decision makes
-/// first, true for any queued thread while the level is stale), a home pass, a
-/// pull, or a tick that found a tail thread due, or a passed one waiting past its
-/// quantum, asks this CPU to displace it (`PerCpuScheduler::owes_displacement`), or
-/// a tick expired its slice in a window with a thread queued in its run queue or a
-/// higher one (`PerCpuScheduler::slice_owed`), and otherwise goes on.
+/// first), a home pass, a pull, or a tick that found a tail thread due, or a
+/// passed one waiting past its quantum, asks this CPU to displace it
+/// (`PerCpuScheduler::owes_displacement`), or a tick expired its slice in a window
+/// with a thread queued in its run queue or a higher one
+/// (`PerCpuScheduler::slice_owed`), and otherwise goes on.
 pub(super) fn end_after_batch(
     pending: u32,
     outranked: impl FnOnce() -> bool,

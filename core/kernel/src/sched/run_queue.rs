@@ -3543,8 +3543,7 @@ mod tests
 
     // Defect caught: a waiting test that counts a thread which outranks the
     // running one (it runs at the next return, where it is), misses one queued
-    // at the running level or below, counts a fair thread, or reads a stale
-    // level as a real one.
+    // at the running level or below, or counts a fair thread.
     #[test]
     fn a_queued_rt_thread_waits_exactly_when_it_does_not_outrank_the_running_one()
     {

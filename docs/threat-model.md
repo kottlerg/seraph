@@ -529,8 +529,8 @@ service executes as built, since procmgr verified it.
   device record, a stop source's candidates, procmgr's process and child list entries, a PCI
   function word, a `MINT_CLASS_SEND`, `SET_DRIVERS_DIR` or `BIND_DRIVERS` request's block, an input
   event word, the reason a `QUERY_PROCESS` answer gives, the request gate's decision on
-  sessiond's four tables, memmgr's `memmgr_labels::TABLE`, logd's session-minter and
-  session-endpoint tables (`log_labels::MINTER_TABLE`, `SESSION_TABLE`) and logd's read of each
+  sessiond's four tables, memmgr's `memmgr_labels::TABLE`, logd's master-endpoint and
+  session-endpoint tables (`log_labels::TABLE`, `SESSION_TABLE`) and logd's read of each
   minter request, devmgr's, acpid's and the IOMMU drivers' tables, procmgr's tables of its service
   and crash endpoints (`procmgr_labels::TABLE`, `CRASH_TABLE`), a filesystem driver's
   `ENDPOINT_TABLE` and the view service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the

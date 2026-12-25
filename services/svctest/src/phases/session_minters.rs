@@ -16,17 +16,19 @@
 //!   outside its rights:
 //!   `GET_SYSTEM_ROOT_CAP` and `GET_SWAP_PARTITION` through `vfsd.mount`, and
 //!   `MOUNT` through `vfsd.swap`, reply `UNAUTHORIZED` too.
-//! - `logd_session_minter`: logd's query, subscription and sink-control
-//!   labels through `logd.sessions.test` reply `QUERY_DENIED`, its flush
-//!   `FLUSH_DENIED`, and a well-formed record `RECORD_REJECTED`. The minter is
-//!   no log sender: once a name, a line and a record are sent through it,
-//!   `QUERY_SLOTS` through `logd.query` lists no slot under its badge.
+//! - `logd_session_minter`: every label of logd's master log endpoint but the
+//!   minter's own, the stream labels among them, through
+//!   `logd.sessions.test` is refused by logd's request gate for the badge's
+//!   kind, and the minter's own with a data word or a capability more than
+//!   they take. The minter is no log sender: `QUERY_SLOTS` through
+//!   `logd.query` then lists no slot under its badge.
 
 use ipc::IpcMessage;
-use ipc::log_query::{QUERY_DENIED, QUERY_OK, reply_more, reply_status, slot_entry, slots_request};
+use ipc::log_query::{QUERY_OK, reply_more, reply_status, slot_entry, slots_request};
 
 use super::unmount::{UNFORCED, unmount};
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -137,26 +139,6 @@ fn vfsd_session_minter_phase(caps: &Caps)
     std::os::seraph::log!("{phase}: vfsd refused its session minter every client label");
 }
 
-/// The name the phase registers through `logd.sessions.test`, which no slot may
-/// show.
-const MINTER_NAME: &[u8] = b"svctest-session-minter";
-
-/// A stream message of `id` carrying `bytes`, at the info level.
-fn stream(id: u64, bytes: &[u8]) -> IpcMessage
-{
-    use ipc::stream_labels::{LEVEL_INFO, length_bits, level_bits};
-    let label = id | length_bits(bytes.len()) | level_bits(LEVEL_INFO);
-    IpcMessage::builder(label).bytes(0, bytes).build()
-}
-
-/// A request of `label` carrying the current `LOG_LABELS_VERSION`.
-fn log_versioned(label: u64) -> IpcMessage
-{
-    IpcMessage::builder(label)
-        .word(0, u64::from(ipc::LOG_LABELS_VERSION))
-        .build()
-}
-
 /// The badges of every slot logd's table holds, read through `query`, a
 /// `logd.query` cap, across every `QUERY_SLOTS` page.
 fn slot_badges(query: u64, phase: &str) -> Vec<u64>
@@ -186,61 +168,37 @@ fn slot_badges(query: u64, phase: &str) -> Vec<u64>
     }
 }
 
-/// A builder of one request message.
-type Request = fn() -> IpcMessage;
-
 /// Check logd's refusals of its session minter (see the module
 /// documentation).
 fn logd_session_minter_phase(caps: &Caps)
 {
-    use ipc::log_labels::{LOG_SUBSCRIBE, QUERY_HISTORY, SINK_SET};
-    use ipc::stream_labels::{RECORD_REJECTED, STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME};
+    use ipc::log_labels::{LABELS, OPEN_SESSION, RESET_SESSIONS, TABLE};
 
     let phase = "logd_session_minter";
-    let minter = caps.logd_sessions_test;
-    assert_ne!(minter, 0, "{phase}: no logd.sessions.test seed in slot 27");
+    assert_ne!(
+        caps.logd_sessions_test, 0,
+        "{phase}: no logd.sessions.test seed in slot 27"
+    );
     assert_ne!(caps.logd_query, 0, "{phase}: no logd.query seed");
 
-    // Each request is built inside the loop, so the frame holds one message
-    // at a time.
-    let requests: [(Request, &str); 5] = [
-        (|| slots_request(None), "QUERY_SLOTS"),
-        (|| log_versioned(QUERY_HISTORY), "QUERY_HISTORY"),
-        (|| log_versioned(LOG_SUBSCRIBE), "LOG_SUBSCRIBE"),
-        (|| ipc::log_control::list_request(0), "SINK_LIST"),
-        (|| log_versioned(SINK_SET), "SINK_SET"),
-    ];
-    for (request, shown) in requests
-    {
-        let (label, _) = call(minter, &request(), phase);
-        assert_eq!(
-            reply_status(label),
-            QUERY_DENIED,
-            "{phase}: {shown} through logd.sessions.test replied {label:#x}"
-        );
-    }
-    let flush = ipc::log_flush::request(None, ipc::log_flush::Flush::Barrier);
-    let (label, _) = call(minter, &flush, phase);
-    assert_eq!(
-        label,
-        ipc::log_flush::FLUSH_DENIED,
-        "{phase}: LOG_FLUSH through logd.sessions.test replied {label:#x}"
-    );
-
-    let (label, _) = call(minter, &stream(STREAM_REGISTER_NAME, MINTER_NAME), phase);
-    assert_eq!(label, 0, "{phase}: STREAM_REGISTER_NAME replied {label:#x}");
-    let (label, _) = call(
-        minter,
-        &stream(STREAM_BYTES, b"session minter line\n"),
+    let minter = GateCheck {
+        table: &TABLE,
+        send: caps.logd_sessions_test,
+        server: "logd",
         phase,
-    );
-    assert_eq!(label, 0, "{phase}: STREAM_BYTES replied {label:#x}");
-    let record = ipc::log_record::RecordWriter::new(format_args!("session minter record"));
-    let (label, _) = call(minter, &stream(STREAM_RECORD, record.as_bytes()), phase);
-    assert_eq!(
-        label, RECORD_REJECTED,
-        "{phase}: a well-formed STREAM_RECORD through logd.sessions.test replied {label:#x}"
-    );
+    };
+    for label in LABELS
+    {
+        if label == OPEN_SESSION || label == RESET_SESSIONS
+        {
+            minter.refuses_extra_words(label);
+            minter.refuses_extra_caps(label);
+        }
+        else
+        {
+            minter.refuses_wrong_kind(label);
+        }
+    }
 
     let badges = slot_badges(caps.logd_query, phase);
     assert!(
@@ -249,7 +207,8 @@ fn logd_session_minter_phase(caps: &Caps)
         ipc::log_labels::SESSION_MINTER_TEST_BADGE
     );
     std::os::seraph::log!(
-        "{phase}: logd refused its session minter every label and made it no slot ({} slots)",
+        "{phase}: logd refused its session minter every other label and made it no slot ({} \
+         slots)",
         badges.len()
     );
 }

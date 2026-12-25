@@ -883,16 +883,16 @@ All of these are answered by the owner thread from logd's state, with no call
 out, as the queries are today.
 
 All of these are served on SENDs that may carry `GRANT`, so any holder can move logd any
-capability with any label. The owner thread deletes every capability that arrives with a message,
-whatever its label, but the two a `LOG_SUBSCRIBE` it accepts keeps, so no sender can fill logd's
-capability space.
+capability with any label. The request gate deletes the capabilities of a request it refuses, and
+the owner thread those of a request it serves but an accepted `LOG_SUBSCRIBE`'s signal and an opened
+session's receive side, so no sender can fill logd's capability space.
 
 ### Reads
 
-- `QUERY_HISTORY` gains two request flags in `data[1]`: bit 2, an ascending walk from the `seq` in
-  `data[3]`, that entry included (0: from the oldest entry), so a reader asks for the `seq` after
-  the last one it read; bit 3, a severity filter, `data[4]` the least severe level
-  returned. With bit 2, `data[5]` carries the instance epoch the caller follows; logd answers
+- `QUERY_HISTORY` gains two request flags in `data[0]`: bit 2, an ascending walk from the `seq` in
+  `data[2]`, that entry included (0: from the oldest entry), so a reader asks for the `seq` after
+  the last one it read; bit 3, a severity filter, `data[3]` the least severe level
+  returned. With bit 2, `data[4]` carries the instance epoch the caller follows; logd answers
   `QUERY_STALE` (4) when it is not its own, and 0 asks no check.
 - An entry in the reply carries its slot serial in word 2, in place of the badge, which the slot's
   `QUERY_SLOTS` row carries, so an entry keeps its four header words and the longest still fits one
@@ -902,7 +902,7 @@ capability space.
   word and the name generation in an eleventh, so `SLOTS_PAGE` is 5.
 - `QUERY_SLOTS` lists the previous slots (§ Persistent store), state `SLOT_PREVIOUS` (3), after
   every live and retired slot, in ascending slot serial, since several can share a badge. A resume
-  whose `data[3]` is `SLOT_PREVIOUS` takes `data[2]` as the slot serial of the last previous slot
+  whose `data[2]` is `SLOT_PREVIOUS` takes `data[1]` as the slot serial of the last previous slot
   read, not its badge, and goes on from the next serial.
 - A `QUERY_HISTORY` badge filter never matches a `previous` entry: its badge is the previous boot's,
   which can name another sender in this one.
@@ -987,8 +987,8 @@ capability space.
 - `SINK_SET` carries a sink's name and a settings string in the recipe's syntax (§ Settings), parsed
   by the same type; a string that does not parse is refused and changes nothing.
 - Both are served only on a client badge carrying the control right, `LOG_CONTROL_AUTHORITY`, which
-  svcmgr mints and publishes seed-only as `logd.control`; any other badge is refused with
-  `QUERY_DENIED`.
+  svcmgr mints and publishes seed-only as `logd.control`; the request gate refuses them on any
+  other badge.
 
 ---
 

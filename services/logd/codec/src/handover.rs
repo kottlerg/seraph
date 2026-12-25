@@ -16,19 +16,15 @@
 
 use core::fmt::Write;
 
-use ipc::log_flush::{FLUSH_DENIED, FlushAnswer};
+use ipc::IpcMessage;
+use ipc::gate::REQUEST_REFUSED;
+use ipc::log_flush::FlushAnswer;
 use ipc::log_labels::{
-    CRASH_ORIGIN, HANDOVER_PULL, HANDOVER_RELEASE, LOG_FLUSH, LOG_SUBSCRIBE, OPEN_SESSION,
-    QUERY_HISTORY, QUERY_ORIGIN, QUERY_SLOT_IDENTITY, QUERY_SLOTS, RESET_SESSIONS,
-    SESSION_NOT_SERVED, SINK_LIST, SINK_SET, served_on,
+    GET_LOG_CAP, HANDOVER_PULL, HANDOVER_RELEASE, LogOp, SESSION_NOT_SERVED, TABLE,
 };
-use ipc::log_query::{
-    CrashOrigin, QUERY_DENIED, QUERY_STALE, QUERY_VERSION_MISMATCH, crash_origin_reply,
-    decode_crash_origin_request,
-};
+use ipc::log_query::{CrashOrigin, QUERY_STALE, crash_origin_reply};
 use ipc::log_record::RECORD_MAX_BYTES;
 use ipc::stream_labels::{length_bits, level_bits, level_of};
-use ipc::{IpcMessage, LOG_LABELS_VERSION};
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
 use crate::{BoundedStr, LINE_BUF_SIZE};
@@ -104,15 +100,16 @@ pub const DRAINING_FLUSH_RETRY_MS: u32 = 10;
 /// before the release). Each of logd's protocols gets the answer it reads
 /// as a refusal, never the empty reply that reads as success in every one:
 ///
-/// * `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `QUERY_SLOT_IDENTITY` and `LOG_SUBSCRIBE`,
-///   and `SINK_LIST` and `SINK_SET`: `QUERY_DENIED` on a badge logd does not serve the label on,
-///   `QUERY_VERSION_MISMATCH` for another version, and otherwise
+/// * `HANDOVER_PULL` and `HANDOVER_RELEASE`: [`HANDOVER_REFUSED`].
+/// * `GET_LOG_CAP`: the empty reply, in which its caller finds no
+///   capability.
+/// * A request logd's request gate refuses (`ipc::log_labels::TABLE`), an
+///   unknown label among them: the gate's refusal, as logd answers it.
+/// * A query, a `LOG_SUBSCRIBE`, a `SINK_LIST` or a `SINK_SET`:
 ///   `QUERY_STALE`, which a follower reads as the end of the logd instance it
 ///   reached and subscribes again.
-/// * `LOG_FLUSH`: `FLUSH_DENIED` on a badge that is not a client badge
-///   carrying `LOG_FLUSH_AUTHORITY`,
-///   the request's own refusal for one that does not decode, and otherwise,
-///   before `drain_begun` (real-logd's first `HANDOVER_PULL` or
+/// * `LOG_FLUSH`: the request's own refusal for one that does not decode, and
+///   otherwise, before `drain_begun` (real-logd's first `HANDOVER_PULL` or
 ///   `HANDOVER_RELEASE`), `FLUSHED`, the answer that holds: init-logd
 ///   writes each line it takes before it answers the sender, and holds no
 ///   persistent store. Once the drain has begun real-logd may have opened its
@@ -121,15 +118,13 @@ pub const DRAINING_FLUSH_RETRY_MS: u32 = 10;
 ///   retry hint of [`DRAINING_FLUSH_RETRY_MS`]: the client asks again, for a
 ///   new flush, until real-logd's owner thread takes the call, so real-logd
 ///   marks the token itself.
-/// * `HANDOVER_PULL` and `HANDOVER_RELEASE`: [`HANDOVER_REFUSED`].
+/// * `CRASH_ORIGIN`: the system's origin, the answer that holds: every sender
+///   init-logd receives from is on the master log endpoint.
 /// * `OPEN_SESSION` and `RESET_SESSIONS`: `SESSION_NOT_SERVED`, which a
 ///   session minter reads as no logd serving it yet, and asks again.
-/// * `CRASH_ORIGIN`: `QUERY_DENIED` on a badge that is no crash report's,
-///   `QUERY_VERSION_MISMATCH` for another version, and otherwise the system's
-///   origin, the answer that holds: every sender init-logd receives from is on
-///   the master log endpoint.
-/// * Any other label, `GET_LOG_CAP` included, the empty reply: no protocol
-///   is spoken with it, and `GET_LOG_CAP`'s caller finds no capability in it.
+///
+/// The caller serves the stream labels itself, and deletes the capabilities
+/// the request moved.
 #[must_use]
 #[expect(
     clippy::fn_params_excessive_bools,
@@ -140,60 +135,41 @@ pub fn unserved_reply(drain_begun: bool, msg: &IpcMessage) -> IpcMessage
 {
     match msg.label & STATUS_MASK
     {
-        label @ (QUERY_SLOTS | QUERY_HISTORY | QUERY_ORIGIN | QUERY_SLOT_IDENTITY
-        | LOG_SUBSCRIBE | SINK_LIST | SINK_SET) => query_refusal(label, msg),
-        LOG_FLUSH =>
+        HANDOVER_PULL | HANDOVER_RELEASE => return IpcMessage::new(HANDOVER_REFUSED),
+        GET_LOG_CAP => return IpcMessage::new(0),
+        _ =>
+        {}
+    }
+    let admission = match TABLE.admit(msg.label, msg.badge, msg.word_count(), msg.caps().len())
+    {
+        Ok(admission) => admission,
+        Err(refusal) =>
         {
-            if !served_on(LOG_FLUSH, msg.badge)
-            {
-                return ipc::log_flush::refusal(FLUSH_DENIED);
-            }
-            match ipc::log_flush::decode_request(msg)
-            {
-                Ok(_) if drain_begun => FlushAnswer::Pending {
-                    token: 0,
-                    retry_ms: DRAINING_FLUSH_RETRY_MS,
-                }
-                .reply(),
-                Ok(request) => FlushAnswer::Flushed {
-                    token: request.token.unwrap_or(0),
-                }
-                .reply(),
-                Err(status) => ipc::log_flush::refusal(status),
-            }
+            return IpcMessage::builder(REQUEST_REFUSED)
+                .word(0, refusal.code())
+                .build();
         }
-        HANDOVER_PULL | HANDOVER_RELEASE => IpcMessage::new(HANDOVER_REFUSED),
-        OPEN_SESSION | RESET_SESSIONS => IpcMessage::new(SESSION_NOT_SERVED),
-        CRASH_ORIGIN if !served_on(CRASH_ORIGIN, msg.badge) =>
-        {
-            ipc::log_query::refusal(QUERY_DENIED)
-        }
-        CRASH_ORIGIN => decode_crash_origin_request(msg)
-            .map_or_else(ipc::log_query::refusal, |()| {
-                crash_origin_reply(&CrashOrigin::System)
-            }),
-        _ => IpcMessage::new(0),
-    }
-}
-
-/// The refusal of a request of `label`, one of the `ipc::log_query`
-/// statuses' labels: as logd refuses it (`log_labels::served_on`), and
-/// `QUERY_STALE` where logd would serve it.
-fn query_refusal(label: u64, msg: &IpcMessage) -> IpcMessage
-{
-    let status = if !served_on(label, msg.badge)
-    {
-        QUERY_DENIED
-    }
-    else if msg.word(0) != u64::from(LOG_LABELS_VERSION)
-    {
-        QUERY_VERSION_MISMATCH
-    }
-    else
-    {
-        QUERY_STALE
     };
-    ipc::log_query::refusal(status)
+    match admission.op
+    {
+        LogOp::Read(_) | LogOp::SinkList | LogOp::SinkSet => ipc::log_query::refusal(QUERY_STALE),
+        LogOp::Flush => match ipc::log_flush::decode_request(msg)
+        {
+            Ok(_) if drain_begun => FlushAnswer::Pending {
+                token: 0,
+                retry_ms: DRAINING_FLUSH_RETRY_MS,
+            }
+            .reply(),
+            Ok(request) => FlushAnswer::Flushed {
+                token: request.token.unwrap_or(0),
+            }
+            .reply(),
+            Err(status) => ipc::log_flush::refusal(status),
+        },
+        LogOp::CrashOrigin => crash_origin_reply(&CrashOrigin::System),
+        LogOp::Minter(_) => IpcMessage::new(SESSION_NOT_SERVED),
+        LogOp::Stream(_) => IpcMessage::new(0),
+    }
 }
 
 /// `HANDOVER_RELEASE` reply status: released; init-logd exits.
@@ -766,8 +742,8 @@ mod tests
     {
         use ipc::log_labels::{LOG_FOLLOW_AUTHORITY, LOG_QUERY_AUTHORITY, QUERY_HISTORY};
         use ipc::log_query::{
-            QUERY_DENIED, QUERY_STALE, QUERY_VERSION_MISMATCH, Subscribed, reply_status,
-            slots_request, subscribe_request,
+            QUERY_NOT_ADMITTED, QUERY_STALE, Subscribed, reply_status, slots_request,
+            subscribe_request,
         };
 
         for badge in [
@@ -780,7 +756,7 @@ mod tests
             let reply = super::unserved_reply(false, &badged(slots_request(None), badge));
             assert_eq!(reply_status(reply.label), QUERY_STALE);
             let history = ipc::IpcMessage::builder(QUERY_HISTORY)
-                .word(0, u64::from(ipc::LOG_LABELS_VERSION))
+                .words(0, &[0; 5])
                 .build();
             let reply = super::unserved_reply(false, &badged(history, badge));
             assert_eq!(reply_status(reply.label), QUERY_STALE);
@@ -789,13 +765,47 @@ mod tests
             false,
             &badged(subscribe_request(5), ipc::log_badges::LOG_BADGE_FIRST_CHILD),
         );
-        assert_eq!(Subscribed::decode(&reply).err(), Some(QUERY_DENIED));
-        let other = ipc::IpcMessage::builder(ipc::log_labels::QUERY_SLOTS)
-            .word(0, u64::from(ipc::LOG_LABELS_VERSION) + 1)
-            .build();
-        let reply =
-            super::unserved_reply(false, &badged(other, authority_badge(LOG_QUERY_AUTHORITY)));
-        assert_eq!(reply_status(reply.label), QUERY_VERSION_MISMATCH);
+        assert_eq!(Subscribed::decode(&reply).err(), Some(QUERY_NOT_ADMITTED));
+    }
+
+    /// Defect caught: a request logd's gate refuses, answered before the
+    /// handover as one logd would serve or with the empty reply, which reads
+    /// as success.
+    #[test]
+    fn init_logd_refuses_a_request_logds_gate_refuses()
+    {
+        use ipc::gate::{Refusal, refusal_of};
+        use ipc::log_labels::{
+            LOG_FLUSH_AUTHORITY, LOG_QUERY_AUTHORITY, QUERY_SLOTS, SESSION_MINTER_BADGE,
+        };
+        use ipc::log_query::slots_request;
+
+        let reader = authority_badge(LOG_QUERY_AUTHORITY);
+        let short = ipc::IpcMessage::new(QUERY_SLOTS);
+        for (msg, refusal) in [
+            (
+                badged(ipc::IpcMessage::new(0x77), reader),
+                Refusal::UnknownLabel,
+            ),
+            (
+                badged(slots_request(None), SESSION_MINTER_BADGE),
+                Refusal::WrongKind,
+            ),
+            (
+                badged(slots_request(None), authority_badge(LOG_FLUSH_AUTHORITY)),
+                Refusal::MissingRight,
+            ),
+            (badged(short, reader), Refusal::WordCount),
+        ]
+        {
+            for drain_begun in [false, true]
+            {
+                assert_eq!(
+                    refusal_of(&super::unserved_reply(drain_begun, &msg)),
+                    Some(refusal)
+                );
+            }
+        }
     }
 
     #[test]
@@ -803,7 +813,7 @@ mod tests
     {
         use ipc::log_control::{decode_list_reply, list_request};
         use ipc::log_labels::{LOG_CONTROL_AUTHORITY, LOG_QUERY_AUTHORITY, SINK_SET};
-        use ipc::log_query::{QUERY_DENIED, QUERY_STALE, reply_status};
+        use ipc::log_query::{QUERY_NOT_ADMITTED, QUERY_STALE, reply_status};
 
         let reply = super::unserved_reply(
             false,
@@ -814,10 +824,8 @@ mod tests
             false,
             &badged(list_request(0), authority_badge(LOG_QUERY_AUTHORITY)),
         );
-        assert_eq!(decode_list_reply(&reply).err(), Some(QUERY_DENIED));
-        let set = ipc::IpcMessage::builder(SINK_SET)
-            .word(0, u64::from(ipc::LOG_LABELS_VERSION))
-            .build();
+        assert_eq!(decode_list_reply(&reply).err(), Some(QUERY_NOT_ADMITTED));
+        let set = ipc::IpcMessage::builder(SINK_SET).word(0, 0).build();
         let reply =
             super::unserved_reply(false, &badged(set, authority_badge(LOG_CONTROL_AUTHORITY)));
         assert_eq!(reply_status(reply.label), QUERY_STALE);
@@ -828,9 +836,7 @@ mod tests
     #[test]
     fn init_logd_answers_an_authorised_flush_flushed()
     {
-        use ipc::log_flush::{
-            FLUSH_DENIED, FLUSH_INVALID, FLUSH_VERSION_MISMATCH, Flush, FlushAnswer, request,
-        };
+        use ipc::log_flush::{FLUSH_INVALID, Flush, FlushAnswer, request};
         use ipc::log_labels::{LOG_FLUSH, LOG_FLUSH_AUTHORITY, LOG_QUERY_AUTHORITY};
 
         for kind in [Flush::Barrier, Flush::OrderlyEnd, Flush::Resume]
@@ -859,16 +865,10 @@ mod tests
                 authority_badge(LOG_QUERY_AUTHORITY),
             ),
         );
-        assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_DENIED));
-        let other = ipc::IpcMessage::builder(LOG_FLUSH)
-            .word(0, u64::from(ipc::LOG_LABELS_VERSION) + 1)
-            .build();
-        let reply =
-            super::unserved_reply(false, &badged(other, authority_badge(LOG_FLUSH_AUTHORITY)));
-        assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_VERSION_MISMATCH));
+        assert_eq!(FlushAnswer::decode(&reply), Err(REQUEST_REFUSED));
         let unknown = ipc::IpcMessage::builder(LOG_FLUSH)
-            .word(0, u64::from(ipc::LOG_LABELS_VERSION))
-            .word(1, 8)
+            .word(0, 8)
+            .word(1, 0)
             .build();
         let reply = super::unserved_reply(
             false,
@@ -885,7 +885,7 @@ mod tests
     #[test]
     fn init_logd_defers_a_flush_once_the_drain_has_begun()
     {
-        use ipc::log_flush::{FLUSH_DENIED, Flush, FlushAnswer, request};
+        use ipc::log_flush::{Flush, FlushAnswer, request};
         use ipc::log_labels::{LOG_FLUSH_AUTHORITY, LOG_QUERY_AUTHORITY};
 
         for kind in [Flush::Barrier, Flush::OrderlyEnd, Flush::Resume]
@@ -930,7 +930,7 @@ mod tests
                 authority_badge(LOG_QUERY_AUTHORITY),
             ),
         );
-        assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_DENIED));
+        assert_eq!(FlushAnswer::decode(&reply), Err(REQUEST_REFUSED));
     }
 
     /// Defect caught: a session minter's `RESET_SESSIONS` and `OPEN_SESSION`
@@ -946,7 +946,7 @@ mod tests
             SESSION_OK, minter_message,
         };
         use ipc::log_query::{
-            QUERY_DENIED, QUERY_OK, QUERY_STALE, origin_request, reply_status,
+            QUERY_NOT_ADMITTED, QUERY_OK, QUERY_STALE, origin_request, reply_status,
             slot_identity_request,
         };
 
@@ -955,7 +955,9 @@ mod tests
         assert_eq!(reply.label, SESSION_NOT_SERVED);
         assert_ne!(reply.label, SESSION_OK);
         let open = badged(
-            ipc::IpcMessage::new(ipc::log_labels::OPEN_SESSION),
+            ipc::IpcMessage::builder(ipc::log_labels::OPEN_SESSION)
+                .words(0, &[0; 4])
+                .build(),
             SESSION_MINTER_BADGE,
         );
         assert_eq!(super::unserved_reply(true, &open).label, SESSION_NOT_SERVED);
@@ -974,7 +976,7 @@ mod tests
             authority_badge(LOG_CONTROL_AUTHORITY),
         );
         let status = reply_status(super::unserved_reply(false, &unserved).label);
-        assert_eq!(status, QUERY_DENIED);
+        assert_eq!(status, QUERY_NOT_ADMITTED);
     }
 
     /// Defect caught: a crash report's `CRASH_ORIGIN` got the empty reply, from
@@ -985,7 +987,7 @@ mod tests
     {
         use ipc::log_labels::crash_report_badge;
         use ipc::log_query::{
-            QUERY_DENIED, QUERY_VERSION_MISMATCH, crash_origin, crash_origin_request, reply_status,
+            QUERY_NOT_ADMITTED, crash_origin, crash_origin_request, reply_status,
         };
 
         let child = ipc::log_badges::LOG_BADGE_FIRST_CHILD;
@@ -999,13 +1001,7 @@ mod tests
         }
         let other = badged(crash_origin_request(), child);
         let status = reply_status(super::unserved_reply(false, &other).label);
-        assert_eq!(status, QUERY_DENIED);
-        let old = badged(
-            ipc::IpcMessage::new(ipc::log_labels::CRASH_ORIGIN),
-            crash_report_badge(child),
-        );
-        let status = reply_status(super::unserved_reply(false, &old).label);
-        assert_eq!(status, QUERY_VERSION_MISMATCH);
+        assert_eq!(status, QUERY_NOT_ADMITTED);
     }
 
     /// Defect caught: a log sender's `HANDOVER_RELEASE` got the empty reply,

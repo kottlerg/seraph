@@ -284,7 +284,7 @@ pub const VFSD_SESSIONS_TEST: &[u8] = b"vfsd.sessions.test";
 /// `log_labels::SESSION_MINTER_BADGE`, of logd's session-minter kind: the
 /// capability through which per-session log endpoints are opened
 /// (docs/capability-model.md § Kind and rights pattern). logd serves the
-/// session-minter labels on it (`log_labels::MINTER_TABLE`). svcmgr mints it
+/// session-minter labels on it (`log_labels::TABLE`). svcmgr mints it
 /// from its master-log source. Seed-only, its seeds keeping `GRANT`, since
 /// `OPEN_SESSION` moves a cap to logd; seeded by sessiond's recipes only
 /// (svctest seeds `LOGD_SESSIONS_TEST` in its place).

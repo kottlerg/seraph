@@ -79,7 +79,8 @@ lifetime.
 The endpoint's badges use the kind and rights layout
 ([docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern):
 identity bits 0 to 47, rights bits 48 to 59, kind bits 60 to 63. logd serves a label only on a badge
-of the label's kind that carries the label's rights (`log_labels::served_on`).
+of the label's kind that carries the label's rights, which its request gate decides
+(§ Request gate).
 
 | Kind | Code | Rights | Served |
 |---|---|---|---|
@@ -107,13 +108,32 @@ of the label's kind that carries the label's rights (`log_labels::served_on`).
   session-minter kind over identities 0 and 1. svcmgr mints them from its master-log source and
   publishes them seed-only, their seeds keeping `GRANT`, as `logd.sessions`, which sessiond's
   recipes seed, and `logd.sessions.test`, which svctest's seeds. logd serves only the minter labels
-  on them, checked by the request gate (`log_labels::MINTER_TABLE`), and any other label as on a
-  badge that does not serve it.
-- A stream label on a badge of another kind makes no slot: a `STREAM_RECORD` is answered
-  `RECORD_REJECTED`, and `STREAM_BYTES` and `STREAM_REGISTER_NAME` get an empty reply (label 0)
-  and are dropped.
-- A query, subscribe, sink or `CRASH_ORIGIN` label on a badge that does not serve it is refused
-  `QUERY_DENIED`, a `LOG_FLUSH` `FLUSH_DENIED`.
+  on them.
+
+### Request gate
+
+logd's owner thread serves every request on the master log endpoint through the request gate ([IPC
+Design](../../../docs/ipc-design.md) § Request Contract), which checks the label, the badge's kind,
+its rights, the data word count and the capability count against `log_labels::TABLE` before any
+handler reads the request; the session thread serves the sessions' endpoints through
+`log_labels::SESSION_TABLE` (§ Session endpoints), and the owner its own threads' calls through a
+table of theirs (§ Owner thread). A refused request is answered `REQUEST_REFUSED` with the reason in
+`data[0]`, its capabilities deleted, and changes nothing: a stream label on a badge of another kind
+makes no slot. No request carries a version word.
+
+| Label | Data words | Capabilities |
+|---|---|---|
+| `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME` | any count | none |
+| `QUERY_SLOTS` | 3 | none |
+| `QUERY_HISTORY` | 5 | none |
+| `QUERY_ORIGIN`, `QUERY_SLOT_IDENTITY` | 1 | none |
+| `LOG_SUBSCRIBE` | none | the signal; none is refused `QUERY_INVALID` |
+| `SINK_LIST` | 1 | none |
+| `SINK_SET` | 1 to 35: the lengths, a name of `SINK_NAME_MAX` bytes and settings of `SETTINGS_TEXT_MAX` | none |
+| `LOG_FLUSH` | 2 | none |
+| `CRASH_ORIGIN` | none | none |
+| `OPEN_SESSION` | 4 to 27 | the receive side; none is refused `SESSION_INVALID` |
+| `RESET_SESSIONS`, `END_SESSION` | none | none |
 
 ## Labels accepted
 
@@ -396,9 +416,8 @@ cap, sends no bit and is never refused.
 
 One-shot init-logd → real-logd state transfer. Documented in
 [`handover-protocol.md`](handover-protocol.md). real-logd is the caller,
-not a handler: its owner thread does not serve this label, and gives it the
-empty reply it gives every label it does not serve. init-logd is the only
-receiver of the label.
+not a handler: its request gate has no row for this label, and refuses it as
+unknown. init-logd is the only receiver of the label.
 
 ### `log_labels::GET_LOG_CAP` (12) — legacy
 
@@ -407,9 +426,8 @@ compatibility but no caller in the current codebase issues it
 (every spawn receives a pre-installed badged SEND cap in
 `ProcessInfo.log_send_cap`, per
 [`docs/process-lifecycle.md`](../../../docs/process-lifecycle.md) § ProcessInfo / InitInfo
-Handover Discipline). logd replies empty if it ever
-arrives, so an out-of-tree v0 caller fails closed without crashing
-logd.
+Handover Discipline). logd's request gate has no row for it and refuses it as
+unknown, with no capability in the reply.
 
 ## History
 
@@ -503,33 +521,33 @@ endpoint with each badge from its master-log source and publishes them seed-only
 only a recipe that seeds a name holds it. The two differ only in the pool a subscription on them
 draws from (§ Subscriptions). No sender's badge carries a right: a process badge procmgr draws is 48
 bits of identity, below every rights bit ([`log_badges`](../../../shared/ipc/src/log_badges.rs)),
-and `LOG_BADGE_INIT` and `LOG_BADGE_PROCMGR` carry none. A query on any other badge is refused with
-`QUERY_DENIED`.
+and `LOG_BADGE_INIT` and `LOG_BADGE_PROCMGR` carry none. The request gate refuses a query on any
+other badge.
 
 The owner thread answers a query, a subscription (§ Subscriptions) and a sink
 control request (§ Sink control) from the table, the history and the sinks' state
 it owns, as it serves the stream labels (§ Owner thread), and calls no other
 service to answer it, so none of them waits on another service (§ Death-queue
 resync gives the deadlock a call to procmgr would risk). The wire format is
-defined in `ipc::log_query` and `ipc::log_control`. Every request carries
-`ipc::LOG_LABELS_VERSION` (18) in `data[0]`, which logd checks on every request.
+defined in `ipc::log_query` and `ipc::log_control`.
 The reply's label carries the status in bits 0-15, the reply's entry count in
-bits 16-31, and in bit 32 whether more entries follow this page:
+bits 16-31, and in bit 32 whether more entries follow this page, but on a request the gate refuses
+(§ Request gate), whose reply `ipc::log_query` reads as the status `QUERY_NOT_ADMITTED`:
 
 | Status | Value | Meaning |
 |---|---|---|
 | `QUERY_OK` | 0 | the page follows |
-| `QUERY_DENIED` | 1 | the badge carries no authority the label is served on |
-| `QUERY_VERSION_MISMATCH` | 2 | `data[0]` is not logd's `LOG_LABELS_VERSION` |
-| `QUERY_INVALID` | 3 | a request word holds a value the label does not define, or a capability the label does not take |
+| `QUERY_DENIED` | 1 | the request arrived on the endpoint of a session logd no longer serves (§ Session readers, § Crash reports) |
+| `QUERY_INVALID` | 3 | a request word holds a value the label does not define, or a `LOG_SUBSCRIBE` carries no signal logd can use |
 | `QUERY_STALE` | 4 | an ascending walk names another logd instance's epoch (§ Subscriptions), a `QUERY_ORIGIN` names an origin logd no longer keeps, a `QUERY_SLOT_IDENTITY` names a serial no live or retired slot holds, or init-logd answered, before the handover |
 | `QUERY_FULL` | 5 | the subscription pool the badge draws from is full |
 | `QUERY_NO_SINK` | 6 | `SINK_SET` names no sink logd has |
 
 `logd.query` and `logd.follow` carry `GRANT`, so any holder can move logd any
-capability with any label. The owner deletes every capability that
-arrives with a request, whatever its label, but the two a `LOG_SUBSCRIBE` it
-accepts keeps, so no sender can fill logd's capability space.
+capability with any label. The request gate deletes every capability of a request
+it refuses, and the owner those of a request it serves but refuses, so logd keeps none but an
+accepted subscription's signal and an opened session's receive side, and no sender
+can fill its capability space.
 
 A refused query's reply carries no entries. A page is a snapshot of the moment
 logd answers it; a caller walks the pages by resuming after the last entry it
@@ -574,10 +592,9 @@ one. A previous slot is listed while it holds an entry.
 
 | Request word | Content |
 |---|---|
-| `data[0]` | `LOG_LABELS_VERSION` |
-| `data[1]` | 0 to start the walk, 1 to resume after the entry in `data[2]` and `data[3]`; any other value: `QUERY_INVALID` |
-| `data[2]` | the badge of the last entry read; for a previous slot (`data[3]` = `SLOT_PREVIOUS`), its slot serial |
-| `data[3]` | the state of the last entry read |
+| `data[0]` | 0 to start the walk, 1 to resume after the entry in `data[1]` and `data[2]`; any other value: `QUERY_INVALID` |
+| `data[1]` | the badge of the last entry read; for a previous slot (`data[2]` = `SLOT_PREVIOUS`), its slot serial |
+| `data[2]` | the state of the last entry read |
 
 The reply carries up to `SLOTS_PAGE` (5) entries of `SLOT_ENTRY_WORDS` (11) data
 words each, from `data[0]`:
@@ -599,12 +616,11 @@ a level and the more severe.
 
 | Request word | Content |
 |---|---|
-| `data[0]` | `LOG_LABELS_VERSION` |
-| `data[1]` | bit 0: one badge's entries only; bit 1: newest first, resume before the `seq` in `data[3]`; bit 2: oldest first, from the `seq` in `data[3]`, that entry included; bit 3: only entries at the level in `data[4]` or more severe; bits 1 and 2 both set, or any other bit set: `QUERY_INVALID` |
-| `data[2]` | the badge, with bit 0 of `data[1]` |
-| `data[3]` | with bit 1, the `seq` of the last entry read; with bit 2, the first `seq` to read (0: from the oldest), which a reader sets to the `seq` after the last one it read |
-| `data[4]` | with bit 3, the least severe level returned, an `ipc::stream_labels::LEVEL_*` code; past 7: `QUERY_INVALID` |
-| `data[5]` | with bit 2, the instance epoch the reader follows (§ Subscriptions): another instance's is refused `QUERY_STALE`, and 0 asks no check |
+| `data[0]` | bit 0: one badge's entries only; bit 1: newest first, resume before the `seq` in `data[2]`; bit 2: oldest first, from the `seq` in `data[2]`, that entry included; bit 3: only entries at the level in `data[3]` or more severe; bits 1 and 2 both set, or any other bit set: `QUERY_INVALID` |
+| `data[1]` | the badge, with bit 0 of `data[0]` |
+| `data[2]` | with bit 1, the `seq` of the last entry read; with bit 2, the first `seq` to read (0: from the oldest), which a reader sets to the `seq` after the last one it read |
+| `data[3]` | with bit 3, the least severe level returned, an `ipc::stream_labels::LEVEL_*` code; past 7: `QUERY_INVALID` |
+| `data[4]` | with bit 2, the instance epoch the reader follows (§ Subscriptions): another instance's is refused `QUERY_STALE`, and 0 asks no check |
 
 With neither bit 1 nor bit 2 the walk starts at the newest entry. The badge of bit 0 never
 matches a `previous` entry: that entry's badge is the previous boot's, which can name another
@@ -639,8 +655,7 @@ name.
 
 | Request word | Content |
 |---|---|
-| `data[0]` | `LOG_LABELS_VERSION` |
-| `data[1]` | the session reference, 1 to `u32::MAX`; 0, the system's origin, or a larger value: `QUERY_INVALID` |
+| `data[0]` | the session reference, 1 to `u32::MAX`; 0, the system's origin, or a larger value: `QUERY_INVALID` |
 
 The reply is `QUERY_OK` with one entry, or `QUERY_STALE` for a reference logd keeps no origin of:
 
@@ -662,8 +677,7 @@ pending; it calls no other service.
 
 | Request word | Content |
 |---|---|
-| `data[0]` | `LOG_LABELS_VERSION` |
-| `data[1]` | the slot serial; 0, which no slot has: `QUERY_INVALID` |
+| `data[0]` | the slot serial; 0, which no slot has: `QUERY_INVALID` |
 
 The reply is `QUERY_OK` with one entry, or `QUERY_STALE` for a serial no live or retired slot the
 caller's scope shows holds, a previous slot's among them:
@@ -687,7 +701,6 @@ the last one it read. The request moves one capability to logd:
 
 | Request | Content |
 |---|---|
-| `data[0]` | `LOG_LABELS_VERSION` |
 | capability 0 | the signal: a capability, with the notify right, to a Notification of the subscriber's |
 
 The subscriber moves a copy and keeps its own capability to the Notification.
@@ -695,9 +708,9 @@ Every holder of a name shares its one badge, so a subscriber is not told apart
 by its badge, and the death cascade cannot end its subscription; the token the
 reply carries ends it (below).
 
-logd answers `QUERY_DENIED` on a badge with neither `LOG_QUERY_AUTHORITY` nor
-`LOG_FOLLOW_AUTHORITY`, nor a session's reader badge (§ Session readers),
-`QUERY_INVALID` for a request with other than one capability or a signal that is
+logd serves it on a badge with `LOG_QUERY_AUTHORITY` or `LOG_FOLLOW_AUTHORITY`,
+and on a session's reader badge (§ Session readers), and answers
+`QUERY_INVALID` for a request with no capability or a signal that is
 not a Notification or lacks the notify right, and `QUERY_FULL` when the badge's
 pool has no free subscription or a session's readers hold their quota. A refused request
 leaves logd holding none of its capabilities. Subscriptions come from three pools, kept apart
@@ -780,14 +793,12 @@ Two labels read and change logd's device sinks (§ Output sinks) and their
 settings ([sinks.md](sinks.md) § Settings). They are served only on a badge
 carrying `log_labels::LOG_CONTROL_AUTHORITY` (§ Badge kinds), a right svcmgr
 mints on a SEND, without `GRANT`, from its master-log source and publishes
-seed-only as `logd.control`; any other badge is refused `QUERY_DENIED`. The
-wire format is defined in `ipc::log_control`.
+seed-only as `logd.control`. The wire format is defined in `ipc::log_control`.
 
 ### `log_labels::SINK_LIST` (20)
 
-One sink per request, by its index from 0: `data[0]` `LOG_LABELS_VERSION`,
-`data[1]` the index. The reply carries one entry, with bit 32 of its label set
-when another sink follows, or none past the last sink:
+One sink per request, by its index from 0, in `data[0]`. The reply carries one entry, with bit 32 of
+its label set when another sink follows, or none past the last sink:
 
 | Reply word | Content |
 |---|---|
@@ -800,9 +811,8 @@ when another sink follows, or none past the last sink:
 
 | Request word | Content |
 |---|---|
-| `data[0]` | `LOG_LABELS_VERSION` |
-| `data[1]` | the name's length in bits 0-15, the settings string's length in bits 16-31; bits 32-63 0 |
-| `data[2]` on | the sink's name, zero-padded to a word, then the settings string |
+| `data[0]` | the name's length in bits 0-15, the settings string's length in bits 16-31; bits 32-63 0 |
+| `data[1]` on | the sink's name, zero-padded to a word, then the settings string |
 
 The string is a list of `key=value` items in the recipe's syntax, applied over
 the sink's current settings by the parser that reads the recipe, so a key it
@@ -819,11 +829,10 @@ other entry.
 A session minter opens a log endpoint for each session with logd. logd serves its two labels on the
 master endpoint, on a badge of the session-minter kind (§ Badge kinds) whose identity names a
 minter: 0 sessiond, 1 svctest's test minter; another identity is refused `SESSION_UNAUTHORIZED` (4).
-A minter's sessions are its own: no minter ends another's. Each label is checked by the request gate
-against `log_labels::MINTER_TABLE`; the wire format is `ipc::log_labels`'s `minter_message` and
-`decode_minter`. The reply's label is the status, `SESSION_OK` (0) on success. Before the handover
-init-logd answers both labels `SESSION_NOT_SERVED` (5), on which the minter asks again
-([`handover-protocol.md`](handover-protocol.md) § Answers before the release).
+A minter's sessions are its own: no minter ends another's. The wire format is `ipc::log_labels`'s
+`minter_message` and `decode_minter`. The reply's label is the status, `SESSION_OK` (0) on success.
+Before the handover init-logd answers both labels `SESSION_NOT_SERVED` (5), on which the minter asks
+again ([`handover-protocol.md`](handover-protocol.md) § Answers before the release).
 
 - **`OPEN_SESSION` (24).** `caps[0]`, its one capability, the endpoint's receive side; `data[0]` the
   class (0 interactive, 1 server) in bits 0-7 and the profile name's length in bits 8-15, the
@@ -867,7 +876,7 @@ each message against the request gate's `log_labels::SESSION_TABLE`:
 | Label | Served on |
 |---|---|
 | `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME` | a client badge with no rights, which procmgr mints for each of the session's processes, a badge of the session-service kind, which it mints for the session's view service, or a crash report's badge, which it mints for a holder of the debug authority (§ Crash reports) |
-| `CRASH_ORIGIN` (27) | a crash report's badge, its one data word the version (§ Crash reports) |
+| `CRASH_ORIGIN` (27) | a crash report's badge (§ Crash reports) |
 | `END_SESSION` (26) | `log_labels::END_BADGE`, the session-minter kind over identity 0, which the minter mints on the endpoint's original |
 | `QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`, `QUERY_SLOT_IDENTITY`, `LOG_SUBSCRIBE` | `log_labels::READER_BADGE`, the session-reader kind over identity 0, which the minter mints on the session's `SEND|GRANT` parent (§ Session readers) |
 
@@ -1001,21 +1010,15 @@ The origin a crash report's lines are kept under, asked on a crash report's badg
 endpoint: the system's on the master endpoint, the session's class and owner on a session's
 endpoint. It tells the holder the owner whose readers see the crash report.
 
-| Request word | Content |
-|---|---|
-| `data[0]` | `LOG_LABELS_VERSION`; another version: `QUERY_VERSION_MISMATCH` |
-
-The request carries no cap and, on a session's endpoint, no other word, which the request gate
-checks. The reply is `QUERY_OK` with one entry:
+The request carries no data word and no cap. The reply is `QUERY_OK` with one entry:
 
 | Word | Content |
 |---|---|
 | 0 | 0 for the system's origin; for a session's origin, 1 more than the class's code (1 interactive, 2 server) |
 | 1-2 | the session's owner's id, 16 bytes little-endian; 0 for the system's origin |
 
-On the master endpoint a badge of another kind is refused `QUERY_DENIED`; on a session's endpoint
-the request gate refuses it, and a request of a session that ended meanwhile is refused
-`QUERY_DENIED`. `ipc::log_query::crash_origin` reads the reply.
+The request gate of each endpoint refuses it on a badge of another kind, and a request of a session
+that ended meanwhile is refused `QUERY_DENIED`. `ipc::log_query::crash_origin` reads the reply.
 
 ## Owner thread
 
@@ -1026,7 +1029,8 @@ log's read cursor. It holds them with no lock. Every other thread of logd's reac
 by a call to the owner on logd's own endpoint (`services/logd/src/internal.rs`), on a copy of the
 SEND procmgr seeded logd with: the call carries logd's own process badge, which no other sender's
 SEND carries, and the owner serves a message under that badge as one of these calls and any other as
-a client's request. The owner receives on its own IPC buffer page and keeps
+a client's request, and checks each against its own gate table (`internal::TABLE`), which a client's
+label has no row in. The owner receives on its own IPC buffer page and keeps
 [IPC Design](../../../docs/ipc-design.md) § Multi-threaded servers: it drains the death queue
 (§ Wait-set) before a client's request, serves the message, and replies with its next receive.
 
@@ -1217,8 +1221,8 @@ The label is served only on a badge carrying `log_labels::LOG_FLUSH_AUTHORITY` (
 svcmgr mints a SEND on the master log endpoint with that badge from its master-log source and
 publishes it seed-only as `logd.flush`
 ([`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md) § `seed`). The recipes of
-the holders above seed it, and no other. A request on any other badge, `logd.query`'s included, is
-refused `FLUSH_DENIED`, and a query on `logd.flush` is refused `QUERY_DENIED` (§ Queries).
+the holders above seed it, and no other. The request gate refuses the label on any other badge,
+`logd.query`'s included, and a query on `logd.flush`.
 
 The owner answers at once and waits on nothing. It reads the `hold` sinks' cursors, the history's
 next `seq` and the writers' state, and calls no service. A flush
@@ -1226,9 +1230,8 @@ does not wait inside logd: the caller asks again. The wire format is defined in 
 
 | Request word | Content |
 |---|---|
-| `data[0]` | `LOG_LABELS_VERSION`, checked on every request |
-| `data[1]` | flags: bit 0 (`AGAIN`) set to ask again for the token in `data[2]`, clear for a new flush; bit 1 (`ORDERLY`) set for a flush before an orderly end of the system; bit 2 (`RESUME`) set for one after an orderly end that did not happen; any other bit, or both `ORDERLY` and `RESUME`, set: `FLUSH_INVALID` |
-| `data[2]` | the token of an earlier answer, with `AGAIN` |
+| `data[0]` | flags: bit 0 (`AGAIN`) set to ask again for the token in `data[1]`, clear for a new flush; bit 1 (`ORDERLY`) set for a flush before an orderly end of the system; bit 2 (`RESUME`) set for one after an orderly end that did not happen; any other bit, or both `ORDERLY` and `RESUME`, set: `FLUSH_INVALID` |
+| `data[1]` | the token of an earlier answer, with `AGAIN`; 0 otherwise |
 
 The reply's label is its status:
 
@@ -1236,9 +1239,7 @@ The reply's label is its status:
 |---|---|---|
 | `FLUSHED` | 0 | `data[0]`: the token |
 | `FLUSH_PENDING` | 1 | `data[0]`: the token; `data[1]`: the retry hint, in milliseconds |
-| `FLUSH_DENIED` | 2 | none: the badge carries no `LOG_FLUSH_AUTHORITY` |
-| `FLUSH_VERSION_MISMATCH` | 3 | none: `data[0]` is not logd's `LOG_LABELS_VERSION` |
-| `FLUSH_INVALID` | 4 | none: `data[1]` sets a bit other than `AGAIN`, `ORDERLY` and `RESUME`, or both of the last two |
+| `FLUSH_INVALID` | 4 | none: `data[0]` sets a bit other than `AGAIN`, `ORDERLY` and `RESUME`, or both of the last two |
 
 - **Token.** A new flush's token marks the end of the log as logd holds it when it answers: the
   `seq` the next retained entry takes (§ History). A client never reads the token. It hands it

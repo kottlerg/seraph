@@ -198,7 +198,7 @@ Until its server serves its requests through the request gate
 or a payload shape changed. The change that moves a server to the gate removes the constant's checks
 and the version words its clients send. The constant of a protocol served through the gate names
 nothing and is checked nowhere: no code reads it, and it is no longer bumped. The constants fall
-into three categories, which describe a protocol until its server's move. Handshake-checked
+into two categories, which describe a protocol until its server's move. Handshake-checked
 namespaces carry the version in their first-contact handshake, and the receiver rejects a mismatch.
 The remaining constants are markers that exist for the bump discipline. `STREAM_LABELS_VERSION` is
 in practice marker-only: every process that holds a stream cap has it pre-installed, in

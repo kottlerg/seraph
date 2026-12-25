@@ -57,7 +57,7 @@ use syscall_abi::{
 // numbers are only meaningful relative to a specific endpoint.
 //
 // Each `*_LABELS_VERSION` constant declares the wire-protocol version of
-// its namespace. When it is bumped, and what each of the three categories
+// its namespace. When it is bumped, and what each of the two categories
 // below means, is specified in shared/ipc/README.md § Wire Stability; this
 // block keeps the per-namespace assignment, with the handshake each check
 // rides on. An assignment holds until the namespace's server serves its
@@ -70,12 +70,6 @@ use syscall_abi::{
 //                             (vfsd, fatfs ↔ virtio-blk), and every
 //                             blk_labels region request (block client ↔
 //                             virtio-blk)
-//
-//   Checked on every request (`data[0]`):
-//     DEVMGR_LABELS_VERSION     — every devmgr_labels request
-//     DEVMGR_DMA_LABELS_VERSION — every devmgr_dma_labels request
-//     IOMMU_LABELS_VERSION      — every iommu_labels request (devmgr ↔ IOMMU driver)
-//     ACPID_LABELS_VERSION      — every acpid_labels request (pwrmgr ↔ acpid)
 //
 //   Marker-only (no clean parent-channel handshake exists, and per-message
 //   inlining would conflict with existing label-bit usage or cost wire bytes

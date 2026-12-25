@@ -2591,12 +2591,12 @@ report below (`--save-logs`).
 
 ```sh
 # Boundary CPU counts, riscv64 (TCG on the 16-core reference host: the 16-hart
-# run, at 1x, takes ~50 s; the 128-hart run ~340 s at 8x hart
+# run, at 1x, takes ~61 s; the 128-hart run ~334 s at 8x hart
 # oversubscription; each budget is for HANG classification, see below):
 T=target/xtask/ktest-timing
 cargo xtask build --arch riscv64
 cargo xtask mkdisk --harness ktest --arch riscv64
-cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 180 \
+cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 240 \
     --save-logs $T
 cargo xtask run --arch riscv64 --cpus 128 --runs 1 --timeout 1020 \
     --save-logs $T
@@ -2608,26 +2608,26 @@ cargo xtask run --arch riscv64 --cpus 128 --runs 1 --timeout 1020 \
 # follows a debug-profile build, never the release boots above it):
 cargo xtask build --arch riscv64 --release
 cargo xtask mkdisk --harness ktest --arch riscv64
-cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 180
+cargo xtask run --arch riscv64 --cpus 16 --runs 1 --timeout 240
 cargo xtask run --arch riscv64 --cpus 128 --runs 1 --timeout 1020
 
 # Boundary CPU counts, x86_64 (KVM on the 16-core reference host: the 16-vCPU
-# run, at 1x, takes ~40 s; the 128-vCPU run, at 8x vCPU oversubscription,
-# ~57 s, since idle vCPUs halt; each budget is for HANG classification, see
+# run, at 1x, takes ~51 s; the 128-vCPU run, at 8x vCPU oversubscription,
+# ~65 s, since idle vCPUs halt; each budget is for HANG classification, see
 # below):
 cargo xtask clean
 cargo xtask build
 cargo xtask mkdisk --harness ktest
-cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 120 \
+cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 180 \
     --save-logs $T
-cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 540 \
+cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 600 \
     --save-logs $T
 
 # Release-profile boundary boots, x86_64 (release host runs only, as above):
 cargo xtask build --release
 cargo xtask mkdisk --harness ktest
-cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 120
-cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 540
+cargo xtask run --arch x86_64 --cpus 16 --runs 1 --timeout 180
+cargo xtask run --arch x86_64 --cpus 128 --runs 1 --timeout 600
 
 # Timing report (report only; see below):
 B=xtask/baselines/ktest-timing

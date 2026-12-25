@@ -115,7 +115,8 @@ const NUM_PAIRS: usize = 16;
 /// tripwire in ~6% of x86 KVM boots (real-parallelism only — TCG's atomic
 /// translation blocks never expose the still-`current` window), which the
 /// burn-in matrix repetition amplifies to near-certain detection, while the
-/// cell stays ~2–3 s on riscv64 TCG, well inside ktest's 180 s suite budget.
+/// cell stays ~2–3 s on riscv64 TCG, well inside the budget of a 16-hart run
+/// (docs/testing.md § Coverage tiers).
 const ITERS: u32 = 16000;
 
 /// Sample `CurrentCpu` every this many round-trips (bounds the witness syscall

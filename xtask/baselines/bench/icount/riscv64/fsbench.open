@@ -1,5 +1,5 @@
 # bench baseline, written by `cargo xtask bench-baseline`
 # Format: xtask/README.md (`cargo xtask bench-check`).
-depth=3 cpus=1 unit=cycles p50=113758
-depth=3 cpus=4 unit=cycles p50=123337
-depth=3 affinity=any cpus=4 unit=cycles p50=1828551
+depth=3 cpus=1 unit=cycles p50=114454
+depth=3 cpus=4 unit=cycles p50=124313
+depth=3 affinity=any cpus=4 unit=cycles p50=1843641

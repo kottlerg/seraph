@@ -2429,8 +2429,8 @@ naming each crate that failed.
 
 CI's `kani` jobs (`.github/workflows/kani.yml`) run the command. Their `plan` job runs `--plan` with
 `--github-output`, and with `--skip-passed` unless a dispatch's `kani-prove-all` input asks for
-every job, and with no `--since`: in `kani-fuzz.yml`, on every push to `master`, each tag push and
-each manual dispatch, a run that gates nothing (docs/conventions.md § CI Gating). No pull request's
+every job, and with no `--since`: in `kani-fuzz.yml`, on every push to `master` and each manual
+dispatch, a run that gates no merge (docs/conventions.md § CI Gating). No pull request's
 run and no `build-test.yml` run calls them.
 When the plan holds no job it says so in a notice on the run and no `prove` job runs; otherwise each
 `prove` job installs the release `--pin` prints, runs `--component <package> --shard <K/N>
@@ -2439,7 +2439,6 @@ line to the job's summary, and uploads the record as the artifact `kani-pass-<ke
 or, when the job failed or was cancelled, its part as the artifact `kani-part-<key>`, kept 90 days,
 and `kani-result` judges them
 ([docs/build-system.md](../docs/build-system.md#continuous-integration) § Continuous Integration).
-The release host runs run the command with no option, which reads no stored pass.
 
 The development host carries the pinned release, which the maintainer installs, and an assistant
 session runs `cargo xtask kani` there. A session installs nothing (`cargo install` is outside the
@@ -2875,8 +2874,7 @@ from every configuration traced with `cargo xtask path-account write` (`cargo xt
 between architectures). A trace runs every instruction of the boot through the plugin and takes
 several minutes. The userspace rows of both architectures take about 30 minutes of the host,
 builds included: per architecture two builds, the reference boot and the trace, each boot of
-one vCPU and so needing no grant. Which PRs regenerate an account, and the regeneration of both
-at each release, are stated in
+one vCPU and so needing no grant. Which PRs regenerate an account is stated in
 [hot-path-account.md](../core/kernel/docs/hot-path-account.md#regenerating-it)
 § Regenerating It.
 
@@ -3155,7 +3153,7 @@ It runs every `commit-check` rule on the PR's commits (`origin/<base>..<head>`),
 | `pr-validated-sync` | warning | No merge of the base branch lies between a validated head that passes `pr-validated-head` and the PR head. After one the body states that the incoming diff touches none of the PR's files, or that its change to them is comment-only (§ Syncing with `master`, which judges the incoming diff restricted to the PR's files); a reader decides the overlap and the kind of that restricted diff, the command cannot. |
 | `pr-milestone` | error | The pull request carries no milestone (§ Milestones). |
 | `pr-closes-rolling` | error | The PR closes no rolling follow-up Issue (§ Follow-up Issues). |
-| `pr-refs-rolling` | error | Every rolling follow-up Issue the body references with `Refs` is open and carries the current milestone: it is the rolling Issue of its scope in that milestone, not a rolling Issue of an earlier milestone with the same title, which step 8 of § Release Production closed after moving its open items on. |
+| `pr-refs-rolling` | error | Every rolling follow-up Issue the body references with `Refs` is open and carries the current milestone: it is the rolling Issue of its scope in that milestone, not a rolling Issue of an earlier milestone with the same title, which step 7 of § Release Production closed after moving its open items on. |
 | `issue-acceptance` | error | Every Issue the PR closes has no unticked box under its `## Acceptance` (§ Acceptance checklist discipline). |
 | `issue-milestone` | error | Every Issue the PR closes carries the current milestone, the lowest-versioned open one. |
 | `issue-marker-unticked` | error | On every Issue the PR closes or references with `Refs #N`, each item carrying `(fixed by PR #<N>)` is ticked. |
@@ -3185,7 +3183,7 @@ fails the gate.
 | `record-run-kind` | error | The last run record for the PR head, when it is a `full` or `delta` record of the defect form, has no audit section of another run kind (§ `cargo xtask review-ledger`). |
 | `gate-review-record` | error | The last run record for the PR head in `target/xtask/review/pr<N>/` is well-formed and has `AUDIT PASS`, no failed agent, and the reviewer verdict `READY TO MERGE` (or, in a record of the earlier form, `NON-BLOCKING ISSUES ONLY`). The last run at a head is the record there with the greatest `stats.run`; an earlier passing run does not count. When that record is an `audit` record that completes a run of the reviewer alone (the latest `NOT RUN` record at the head with only `audit` records after it), that run must have no failed agent and a passing verdict too. Every record at the head must be well-formed, since a malformed one cannot be placed, and two with one `stats.run` are refused. A record is at the head when its name states the head's first digits; one whose `stats.head` names another commit is refused. |
 | `gate-added-files` | error | The files the PR adds can be read from the clone, which the next rule needs. |
-| `gate-release-approval` | warning | The PR adds no `docs/releases/v<X>.<Y>.<Z>.md`. One that does is the release PR of § Release Production, whose merge needs the maintainer's approval (§ Pre-merge review); the command cannot read an approval, so it names the PR for its reader. |
+| `gate-release-approval` | warning | The PR adds no `docs/releases/v<X>.<Y>.<Z>.md`. One that does is the release PR of § Release Production, whose merge is the maintainer's approval of the release (step 6 there); the command cannot read an approval, so it names the PR for its reader. |
 | `gate-findings-recorded` | warning | A record of the earlier form with the verdict `NON-BLOCKING ISSUES ONLY` leaves no finding on the surface that needs a reader: one an Issue had to record (a class other than `style`, or a MUST violation), or one of any class whose `status` is `contested`. When the last record is an `audit` record that completes a run of the reviewer alone, that run's verdict and findings count too. The reader confirms each counted finding is recorded and none is contested; the command cannot. |
 | `gate-defects-recorded` | warning | No defect-form record of the PR lists a defect off the surface (`recorded`). The reader confirms that each one it counts is recorded on its Issue before the merge (§ Findings); the command cannot. |
 
@@ -3264,12 +3262,11 @@ pull request a first-parent merge `Merge pull request #N` of `<previous tag>..HE
 those of the release's own records in `target/xtask/review/release-v<X.Y.Z>/`, sorted and
 without duplicates, limited to the files `--file` names when it is given. A release record's
 finding the workflow left undecided (one in its `undecided` list, or a `contested` one, whose
-refuters split, in its `findings`) enters only once the maintainer's decision is saved on it as
-`ruling`. Only run records are read (`<mode>-<head>[-<n>].json`); a pull request without
-records adds nothing. A record that is not a JSON object fails the command, which then prints no
-ledger; the record shape above is not applied, since a release record has its own and an older
-pull request's record has the form of its time. The count goes to stderr, so stdout holds the
-JSON alone.
+refuters split, in its `findings`) enters only once the decision on it is saved as its `ruling`.
+Only run records are read (`<mode>-<head>[-<n>].json`); a pull request without records adds
+nothing. A record that is not a JSON object fails the command, which then prints no ledger; the
+record shape above is not applied, since a release record has its own and an older pull request's
+record has the form of its time. The count goes to stderr, so stdout holds the JSON alone.
 
 ### `cargo xtask release-scope`
 
@@ -3559,7 +3556,7 @@ assignments, and the wrappers `nice`, `timeout`, `env`, `ionice`, `stdbuf`, `noh
 | `cargo <subcommand>` other than `xtask`, `fmt`, `metadata`, `tree`, `version`, `help`, `locate-project`, and `pkgid` | Refused (`.claude/CLAUDE.md` § Tooling constraints). A toolchain selector, cargo's own options, and a path to `cargo` do not hide the subcommand. |
 | `gh pr merge`, `gh issue create`, or `cargo xtask issue-file`, inside a subagent that is not the `orchestrator` | Refused: a worker neither merges nor files an Issue. A subagent is an event that carries `agent_id`. |
 | `gh pr merge` that names no pull request number | Refused, since the gate cannot be checked. |
-| `gh pr merge <N>` (not `gh pr merge --help`) | Runs `cargo xtask pr-check <N> --gate`. An error refuses the merge and gives the error lines. The `gate-release-approval` warning asks the maintainer, and so does a gate that could not be checked (no network, a `gh` failure). Otherwise nothing is printed. |
+| `gh pr merge <N>` (not `gh pr merge --help`) | Runs `cargo xtask pr-check <N> --gate`. An error refuses the merge and gives the error lines. The `gate-release-approval` warning asks the maintainer to approve the release, and so does a gate that could not be checked (no network, a `gh` failure). Otherwise nothing is printed. |
 
 The split is a scan without a shell grammar: the command guards against a mistake, not against a
 command line written to pass it. A hook must not stop a session, so the command always exits

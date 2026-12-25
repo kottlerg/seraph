@@ -14,8 +14,8 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData
 **What this is for.** A batch is a milestone run to its release. The maintainer names its goal and
 workload at its start, and approves its major changes (§ Ownership). From then on you run the work
 in parallel, at the lowest cost in tokens and wall-clock time the rules allow, until every design
-and defect Issue of the milestone is closed and the release is reviewed, tested and tagged. A
-rolling Issue stays open as its scope's recording sink for the milestone; step 8 of
+and defect Issue of the milestone is closed and the release is published. A
+rolling Issue stays open as its scope's recording sink for the milestone; step 7 of
 docs/conventions.md § Release Production closes it and never moves it to the next milestone,
 after moving each item still open, or ticked by a PR the tag lacks, to a new Issue there.
 Progress should be visible at a glance at any time. You consult the maintainer on a major blocker, a
@@ -66,21 +66,20 @@ after its session ended, a history rewrite the maintainer asked for, the release
 This file applies `.claude/CLAUDE.md`, docs/conventions.md and docs/testing.md and grants no
 authority those documents reserve to the maintainer. You merge a PR that meets the merge
 condition of docs/conventions.md § Pre-merge review, on a gate you have verified yourself (§
-Merge order and the gate), without asking. Four steps of a
-release each need the maintainer's approval before you carry them out: the merge of the
-release PR, the tag, the publishing of the Release, and the milestone work (§ Release
-review). One decision is the maintainer's. Ask it in your first message, with its default, and
-keep the answer in the record:
+Merge order and the gate), without asking. The release PR is the exception: its merge is where
+the maintainer approves the release, once, for every step after it, in the prompt the merge
+command opens and not in chat (§ Release review). One decision is the maintainer's. Ask it in your
+first message, with its default, and keep the answer in the record:
 
 1. **Issue filing.** The rolling follow-up Issue of a scope that has none needs no approval
-   (docs/conventions.md § Follow-up Issues). Any other new Issue needs the maintainer's
+   (docs/conventions.md § Follow-up Issues), nor does an Issue § Release Production there or
+   docs/testing.md § Benchmarks has you file. Any other new Issue needs the maintainer's
    approval (`.claude/CLAUDE.md` § Completeness). Default to propose: approved in advance for a
    standalone Issue for a defect found off a PR's surface.
 
 Three standing rules need no question. Outside the milestone moves of docs/conventions.md
-§ Release Production (those of step 1, as the maintainer decides them, and those of step 8),
-move an Issue to a later milestone only on a hard dependency on an Issue of that milestone, or
-to the planned milestone a planning Issue assigns it.
+§ Release Production, step 7, move an Issue to a later milestone only on a hard dependency on an
+Issue of that milestone, or to the planned milestone a planning Issue assigns it.
 File an Issue without a milestone only when it cannot be worked on now: it needs hardware the
 project does not have, it is not possible yet, or whether it belongs in the project is itself
 undecided (`cargo xtask issue-file --unscheduled --reason`, its body stating which, as
@@ -89,7 +88,7 @@ depends on an Issue of that milestone, or the planned milestone a planning Issue
 size of a milestone and the date of a release are not reasons for a later milestone or for none.
 No PR closes a rolling `<scope>: defects found by review` Issue
 (docs/conventions.md § Follow-up Issues): it stays open as the scope's recording sink of its
-milestone, even with every item ticked, until that step 8 closes it, and PRs reference it with
+milestone, even with every item ticked, until that step 7 closes it, and PRs reference it with
 `Refs` only. The rolling Issue of a scope is the open one of the current milestone; earlier
 milestones' carry the same title.
 
@@ -143,6 +142,11 @@ Send `main` by `SendMessage`, for the maintainer, only:
 3. a decision you made on their behalf, in one line each;
 4. a rule breach or an anomaly;
 5. what they ask for.
+
+A question holds only an irreversible step, or one the documents reserve to the maintainer's
+approval. Everything else goes on, on your recommendation, and you report it. Send the open
+questions as one message, each with the default you are following, and do not repeat an open
+question in a later one.
 
 Verdict lines, findings and the state of each round stay in the run records
 (`target/xtask/review/pr<N>/`) and in the record, and you give them when asked. A worker records
@@ -259,9 +263,6 @@ may predate the merge, so it reads the file with `git show origin/master:<path>`
   `SKILL.md` changed, which is the supervisor's, send the supervisor its path in one line to
   read again.
 - Log the merge and what it restarted (`orch log`). The supervisor's session continues.
-
-The release review keeps its own constraint on a changed `pr-reviewer`, `release-auditor` or
-`release-verifier` definition (`.claude/skills/orchestrate/release-review.md`).
 
 ## Liveness
 
@@ -393,6 +394,9 @@ vCPUs and any timing-sensitive measurement take the exclusive grant:
   (docs/conventions.md § Syncing with `master`); any other merges without one. Say it only when no
   merge that changes its files will land before its gate; otherwise hold the worker and let the
   pending merge land first.
+- After a merge that docs/testing.md § Benchmarks names as one that can cost time, the host-mode
+  set is yours to run, under a timing grant when the host is free. Keep in the record the merges
+  that wait for a set and the head of the last one.
 - You MAY run a boundary set, or direct a worker to, for a PR that does not owe one, when you
   judge that the change warrants it (docs/testing.md § Coverage tiers, Boundary surface).
   Nothing schedules such a run; the release host runs are the backstop. The PR body reports it
@@ -420,7 +424,7 @@ A worker's gate report is a claim. Verify the gate yourself before a merge:
    defect a run recorded off the surface is on its Issue (docs/conventions.md § Findings); for
    records of the earlier form, when it prints `gate-findings-recorded`, that each finding it
    counts is recorded and none is contested; for the release PR, which the command names with
-   `gate-release-approval`, that the maintainer has approved its merge; that the
+   `gate-release-approval`, that § Release review's steps before its merge are done; that the
    Issues the command prints as closed are the ones the PR means to close; and that the
    worker's worktree sits on its branch (`git -C <worktree> status -sb`).
 
@@ -517,8 +521,9 @@ never a worker's own (`.claude/agents/worker.md` § Review).
 
 ## Issues
 
-File the rolling follow-up Issue of a scope that has none without asking. File any other Issue
-only with the maintainer's approval, per Issue or as the batch's advance approval of the
+File the rolling follow-up Issue of a scope that has none without asking, and an Issue
+docs/conventions.md § Release Production or docs/testing.md § Benchmarks has you file. File any
+other Issue only with the maintainer's approval, per Issue or as the batch's advance approval of the
 routine cases. The worker drafts the body in the scratchpad; file it with
 `cargo xtask issue-file`, which checks the labels and milestone docs/conventions.md requires
 and verifies them after filing. Before filing, search the open follow-up Issues of the scope: an
@@ -536,9 +541,10 @@ checks and the command.
 
 ## Release review
 
-When the current milestone is ready to close, run the release review of docs/conventions.md
-§ Release Production. Read `.claude/skills/orchestrate/release-review.md` first: it has the workflow
-calls, the record names, and what each verdict leads to.
+When every planned Issue of the current milestone is closed, start the release of
+docs/conventions.md § Release Production at once, without asking. Read
+`.claude/skills/orchestrate/release-review.md` first: it has the workflow calls and the record
+names.
 
 ## Hand-over
 

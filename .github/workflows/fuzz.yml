@@ -8,10 +8,10 @@
 # (docs/testing.md § Fuzzing). This workflow's cache carries each target's
 # working corpus only between runs made within the cache's lifetime, so a
 # run may start from the checked-in inputs alone; what lasts is in the
-# tree, each target's seeds and regressions. It gates no merge; the run
-# the release host runs dispatch gates the tag. A failing input it finds is
-# uploaded, and its fix lands with the minimized input under the target's
-# regressions/.
+# tree, each target's seeds and regressions. It gates no merge; each release
+# needs a passing one on master (docs/conventions.md § Release Production,
+# step 2). A failing input it finds is uploaded, and its fix lands with the
+# minimized input under the target's regressions/.
 
 name: fuzz
 

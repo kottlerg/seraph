@@ -76,7 +76,7 @@ better, or a test the surrounding pattern would add.
     naming both merges.
 
     A release fix verification (`docs/conventions.md` § Release Production
-    step 2) names the list of defects the PR fixes. Report a listed defect
+    step 3) names the list of defects the PR fixes. Report a listed defect
     the head does not fix, a listed fix without the test
     `docs/coding-standards.md` § D. Testing Invariants requires, and a
     defect in the fix's own hunks or in a caller they break, as a `delta`

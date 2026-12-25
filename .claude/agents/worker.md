@@ -433,9 +433,7 @@ inside one script
 the gate report with its result line, passing or failing: a red or cancelled run is the
 orchestrator's to act on. A passing gate report carries the merge command
 `gh pr merge <N> --merge --delete-branch`. The merge is the orchestrator's, on a gate it has
-verified; standalone, it is made on the maintainer's instruction. The release PR, which the command
-names with `gate-release-approval`, also needs the maintainer's approval of its merge; say so in the
-gate report.
+verified; standalone, it is made on the maintainer's instruction.
 
 ## Composition check
 

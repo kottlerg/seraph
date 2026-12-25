@@ -20,23 +20,18 @@ Production requires before its tag, not code quality: the reviewers own that.
 2. The parent names the target version `X.Y.Z`, the previous release, the
    candidate head, the workspace version at both ends, whether the head
    carries the bump to `X.Y.Z` (a bumped head) or predates it, the units of
-   the range, and the release host-run report when one exists. Take every
+   the range, and the report of the candidate checks when one exists. Take every
    diff from the local tree (`git diff <previous> <head>`), never from
    `gh pr diff`.
 
 3. Milestone state: `gh issue list --milestone vX.Y.Z --state all --limit
    500 --json number,title,state,labels,body`. FAIL a closed Issue with an
    unticked acceptance item that § Acceptance checklist discipline does not
-   reconcile. FAIL an open Issue that is not a follow-up Issue (title
+   reconcile. FAIL an open Issue that is neither a follow-up Issue (title
    `<scope>: defects found by review`, or beginning `<scope>: defects found
-   by PR #<N>'s review`), per the precondition of § Release Production
-   step 1. List each closed Issue no commit in the range closed, as one
-   step 8 settles; each open rolling Issue, as one step 8 closes in this
-   milestone and never moves, after moving each item still open, or ticked
-   by a PR the tag lacks, to a new Issue of the next milestone; and each
-   open follow-up Issue of the earlier pattern, as one step 8 moves. FAIL
-   an Issue a PR of the range closed that carries no milestone or another
-   one (§ Milestones).
+   by PR #<N>'s review`) nor, at a bumped head, an entry of the notes' Known
+   Issues (§ Release Production, steps 1 and 3). FAIL an Issue a PR of the
+   range closed that carries no milestone or another one (§ Milestones).
 
 4. Version: FAIL when a pre-bump head's workspace version is not the
    previous release's, when a bumped head's is not `X.Y.Z`, or when `X.Y.Z`
@@ -51,7 +46,7 @@ Production requires before its tag, not code quality: the reviewers own that.
 
 6. Known issues: every known-issue candidate the parent lists (a defect
    the release review found that an open Issue names, § Release Production
-   steps 1 and 2, or, in audit mode, an entry of the Known Issues section
+   step 2, or, in audit mode, an entry of the Known Issues section
    of the notes at the head) whose defect is present at the head, every open Issue
    labelled `bug` or `security`, in any milestone, whose defect is present at
    the head, and every known issue the previous release's notes list whose
@@ -61,17 +56,15 @@ Production requires before its tag, not code quality: the reviewers own that.
 
 7. Host runs: before the bump, nothing is owed; say so. At a bumped head,
    read the report the parent names and FAIL when it is missing, when a
-   run Release host runs requires is absent or below its count, when an
-   outcome is anything but `PASS`, when the host-mode boots' `bench-check
-   --mode host` report is absent (its verdicts block nothing), or when a
-   run's head is neither the candidate head, the commit to be tagged, nor
-   an earlier commit that contains the bump from which the change to the
-   candidate head is documentation or comments only (`git diff --name-only
-   <run head> <head>` names only Markdown, and `git diff <run head>
-   <head>` alters only comment lines of any other file, text a build
-   embeds such as an `include_str!`, `include_bytes!`, or `global_asm!`
-   input counting as build input, as `docs/testing.md` § Coverage tiers
-   says; § Release Production step 4).
+   candidate check of § Release Production step 2 other than the release
+   review is absent or below its count (each boot `docs/testing.md` § Coverage
+   tiers lists under Release host runs, the fuzz campaign, the burn-in, and
+   the proofs), when the last run of a check did not pass, when a run's head
+   is not an ancestor of the candidate head, or when the rerun of a failed
+   check is at a head without its fix (step 4). Confirm each workflow run by
+   its URL (`gh run view <id> --json conclusion,headSha,workflowName`); the
+   `kani-fuzz.yml` run is of the newest `master` commit the head contains.
+   An earlier `master` commit is no reason to fail any other run.
 
 ## Output
 

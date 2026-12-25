@@ -3,18 +3,16 @@
 
 # .github/workflows/burnin.yml
 
-# The burn-in tier: each canonical boot repeated, on a tag push or a manual
-# dispatch (docs/testing.md § Coverage tiers). The bounded proofs of a tag
-# run in kani-fuzz.yml.
+# The burn-in tier: each canonical boot repeated, on a manual dispatch
+# (docs/testing.md § Coverage tiers).
 
 name: burn-in
 
 on:
-  push:
-    tags: ['v*.*.*']
-  # Intentionally unguarded for branch refs (unlike release.yml): a manual
-  # dispatch stress-tests whatever ref it targets and mints no version-named
-  # artifacts. Release certification reads the tag-push run only.
+  # Unguarded for branch refs (unlike release.yml): a dispatch stress-tests
+  # whatever ref it targets and mints no version-named artifacts. Each
+  # release needs a passing one on master (docs/conventions.md § Release
+  # Production, step 2).
   workflow_dispatch:
 
 concurrency:

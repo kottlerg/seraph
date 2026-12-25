@@ -52,11 +52,9 @@ symbols store ([build-system.md](../build-system.md#symbols-store)
 generates `SHA256SUMS` over all of them, and creates a draft GitHub Release
 whose body is `docs/releases/<tag>.md`.
 
-No workflow publishes the draft. It is published on the maintainer's
-approval, once the runs of `.github/workflows/burnin.yml` and
-`.github/workflows/kani-fuzz.yml` for the same tag have completed
-successfully (per
-[conventions.md](../conventions.md#release-production)).
+No workflow publishes the draft. It is published as
+[conventions.md](../conventions.md#release-production) § Release Production,
+step 7, says.
 
 ## Post-Publish Edits
 

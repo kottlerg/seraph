@@ -1333,10 +1333,9 @@ mod tests
             .and_then(|rest| rest.split("\nconcurrency:\n").next())
             .unwrap();
         assert!(
-            on.contains("  push:\n    branches: [master]\n    tags: ['v*.*.*']\n"),
+            on.contains("  push:\n    branches: [master]\n  workflow_dispatch:\n"),
             "{on}"
         );
-        assert!(on.contains("  workflow_dispatch:\n"), "{on}");
         assert!(!deep.contains("schedule"), "{on}");
         assert!(!deep.contains("pull_request"), "{on}");
         assert!(
@@ -1352,6 +1351,12 @@ mod tests
         );
         assert!(deep.contains("run: cargo xtask fuzz --all\n"), "{deep}");
         assert!(read("kani.yml").contains("      max-parallel: 4\n"));
+        // Only release.yml runs on a tag.
+        for name in ["kani-fuzz.yml", "burnin.yml", "fuzz.yml"]
+        {
+            assert!(!read(name).contains("tags:"), "{name}");
+        }
+        assert!(read("release.yml").contains("    tags: ['v*.*.*']\n"));
         assert!(!read("burnin.yml").contains("workflows/kani.yml"));
     }
 

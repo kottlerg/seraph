@@ -719,8 +719,9 @@ fn answer_merge(number: Option<u64>, gate: &dyn Fn(u64) -> Gate) -> Answer
              meets the merge condition"
         )),
         Gate::Passed { release: true } => Answer::Ask(format!(
-            "PR #{number} is the release PR: its merge needs the maintainer's approval \
-             (docs/conventions.md § Pre-merge review)"
+            "PR #{number} is the release PR: approving its merge approves the release, its notes \
+             with their Known Issues, the tag, the publishing and the milestone work \
+             (docs/conventions.md § Release Production, step 6)"
         )),
         Gate::Passed { release: false } => Answer::Pass,
     }

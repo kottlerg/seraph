@@ -4,8 +4,8 @@
 // services/svctest/src/phases/vfsd_caps.rs
 
 //! Caps that pass through vfsd's namespace endpoint: vfsd deletes every cap a
-//! request on it carries, whatever the request's label and whatever it
-//! answers (services/vfsd/docs/namespace-composition.md § Two endpoints, one
+//! request on it carries that the driver a node belongs to does not take
+//! (services/vfsd/docs/namespace-composition.md § Two endpoints, one
 //! process), and the node cap of a fall-through lookup reply its caller
 //! cannot take.
 //!
@@ -13,7 +13,10 @@
 //! synthetic intermediate directory, `SEND_GRANT`; the system root is `SEND`
 //! alone. The phase mounts the data partition over [`SHADOWED_DIR`], which
 //! makes `/system/config` such a directory, with a fall-through to the root
-//! filesystem's `/system/config`. Each request carries the Receive right of fresh
+//! filesystem's `/system/config`. There the request gate refuses a request
+//! that carries more caps than its label takes, and vfsd answers the `FS_*`
+//! labels that take caps, which none of its own nodes serves,
+//! `fs_errors::UNKNOWN_OPCODE`. Each request carries the Receive right of fresh
 //! endpoints, and once it is answered a call on each endpoint must fail with
 //! `NoReceiver`: the kernel fails it at once when no capability with the
 //! Receive right is left (docs/ipc-design.md § Endpoints), and queues it while
@@ -24,14 +27,13 @@
 
 use std::os::seraph::{current_ipc_buf, startup_info};
 
-use ipc::{IpcMessage, IpcMessageBuilder};
-use namespace_protocol::{NamespaceRights, NsError, forward_rights_word};
-use syscall_abi::MSG_CAP_SLOTS_MAX;
+use ipc::{IpcMessage, ns_labels};
 
 use super::unmount::{
     SHADOWED_DIR, UNFORCED, data_named_for_data_path, force_unmount_data, mount_data, unmount,
 };
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::driver_gate;
 use crate::ipc_util::ns::ns_lookup;
 use crate::runner::Phase;
 
@@ -67,75 +69,20 @@ pub fn reentry_main(role: &str)
 /// waits it out only when vfsd no longer receives.
 const PROBE_BOUND_MS: u32 = 30_000;
 
-/// `NS_FORWARD` of `path` (none for a re-mint of the node itself) asking
-/// every right, within a bound of every right.
-fn forward_request(path: &[u8]) -> IpcMessageBuilder
-{
-    let all = NamespaceRights::ALL;
-    IpcMessage::builder(ipc::ns_labels::NS_FORWARD | ((path.len() as u64) << 16))
-        .word(0, forward_rights_word(all, all))
-        .bytes(1, path)
-}
-
 /// `NS_LOOKUP` of `name` asking every right the parent allows.
-fn lookup_request(name: &[u8]) -> IpcMessageBuilder
+fn lookup_request(name: &[u8]) -> IpcMessage
 {
-    IpcMessage::builder(ipc::ns_labels::NS_LOOKUP | ((name.len() as u64) << 16))
+    IpcMessage::builder(ns_labels::NS_LOOKUP | ((name.len() as u64) << 16))
         .word(0, 0xFFFF)
         .bytes(1, name)
+        .build()
 }
 
-/// One request sent with stray caps, and the reply label vfsd must give.
-struct Case
-{
-    what: &'static str,
-    request: fn() -> IpcMessageBuilder,
-    expected: u64,
-}
-
-/// The requests on `/system/config`: a label outside `NS_*` (`FS_SESSION`, which
-/// std's create sends through a parent directory's cap), and each path of the
-/// namespace dispatcher: a lookup, a forwarded walk and a listing served by the
-/// fall-through to the root filesystem, and a lookup, a re-mint and a stat
-/// served by vfsd's own tree.
-const CASES: [Case; 7] = [
-    Case {
-        what: "FS_SESSION",
-        request: || IpcMessage::builder(ipc::fs_labels::FS_SESSION),
-        expected: NsError::NotSupported.as_label(),
-    },
-    Case {
-        what: "NS_LOOKUP of devmgr (fall-through)",
-        request: || lookup_request(b"devmgr"),
-        expected: 0,
-    },
-    Case {
-        what: "NS_FORWARD of devmgr (fall-through relay)",
-        request: || forward_request(b"devmgr"),
-        expected: 0,
-    },
-    Case {
-        // Index 0 is the local child `svcmgr`; index 1 is the root
-        // filesystem's first entry it does not shadow.
-        what: "NS_READDIR at index 1 (fall-through)",
-        request: || IpcMessage::builder(ipc::ns_labels::NS_READDIR).word(0, 1),
-        expected: 0,
-    },
-    Case {
-        what: "NS_LOOKUP of svcmgr (local child)",
-        request: || lookup_request(b"svcmgr"),
-        expected: 0,
-    },
-    Case {
-        what: "NS_FORWARD with no path (re-mint)",
-        request: || forward_request(b""),
-        expected: 0,
-    },
-    Case {
-        what: "NS_STAT",
-        request: || IpcMessage::builder(ipc::ns_labels::NS_STAT),
-        expected: 0,
-    },
+/// The labels of the driver protocol that take caps with no data word, and the
+/// most each takes: vfsd serves none on its own nodes.
+const UNSERVED: [(u64, usize); 2] = [
+    (ipc::fs_labels::FS_SESSION, 1),
+    (ipc::fs_labels::FS_OPEN, 2),
 ];
 
 /// A new endpoint, whose cap holds its only Receive right.
@@ -144,15 +91,14 @@ fn new_endpoint() -> u64
     std::os::seraph::create_endpoint().expect("vfsd_namespace_stray_caps: endpoint creation failed")
 }
 
-/// Send `case`'s request on `dir` carrying the Receive rights of
-/// `MSG_CAP_SLOTS_MAX` fresh endpoints, check its reply label, and check that
-/// none of the endpoints has a Receive right left once it is answered.
-fn send_with_stray_caps(dir: u64, case: &Case, ipc_buf: *mut u64)
+/// Send `label` on `dir` carrying the Receive rights of `caps` fresh
+/// endpoints, check that it is answered `fs_errors::UNKNOWN_OPCODE`, and check
+/// that none of the endpoints has a Receive right left once it is.
+fn send_unserved(dir: u64, label: u64, caps: usize, ipc_buf: *mut u64)
 {
-    let what = case.what;
-    let mut probes = Vec::with_capacity(MSG_CAP_SLOTS_MAX);
-    let mut builder = (case.request)();
-    for _ in 0..MSG_CAP_SLOTS_MAX
+    let mut probes = Vec::with_capacity(caps);
+    let mut builder = IpcMessage::builder(label);
+    for _ in 0..caps
     {
         let ep = new_endpoint();
         probes.push(
@@ -163,14 +109,11 @@ fn send_with_stray_caps(dir: u64, case: &Case, ipc_buf: *mut u64)
     }
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(dir, &builder.build(), ipc_buf) }
-        .unwrap_or_else(|e| panic!("vfsd_namespace_stray_caps: {what}: ipc_call failed: {e}"));
-    for &cap in reply.caps()
-    {
-        let _ = syscall::cap_delete(cap);
-    }
+        .unwrap_or_else(|e| panic!("vfsd_namespace_stray_caps: call of {label:#x} failed: {e}"));
     assert_eq!(
-        reply.label, case.expected,
-        "vfsd_namespace_stray_caps: {what}: reply label"
+        (reply.label, reply.caps().len()),
+        (ipc::fs_errors::UNKNOWN_OPCODE, 0),
+        "vfsd_namespace_stray_caps: (label, caps) of the reply to {label:#x}"
     );
     for (slot, probe) in probes.into_iter().enumerate()
     {
@@ -180,15 +123,16 @@ fn send_with_stray_caps(dir: u64, case: &Case, ipc_buf: *mut u64)
         assert_eq!(
             answer.err(),
             Some(syscall_abi::SyscallError::NoReceiver as i64),
-            "vfsd_namespace_stray_caps: {what}: vfsd kept caps[{slot}], an endpoint's \
+            "vfsd_namespace_stray_caps: vfsd kept caps[{slot}] of {label:#x}, an endpoint's \
              Receive right"
         );
         let _ = syscall::cap_delete(probe);
     }
 }
 
-/// Mount the data partition over [`SHADOWED_DIR`], send each of [`CASES`]
-/// with stray caps on the synthetic `/system/config`, then mount the partition at
+/// Mount the data partition over [`SHADOWED_DIR`]; on the synthetic
+/// `/system/config`, send each `NS_*` label and `FS_SESSION` with a cap more than
+/// it takes, and each of [`UNSERVED`] with the caps it takes; then mount the partition at
 /// `/data/owners` again and set the cwd to it. With the data partition named for
 /// `/data/owners` alone ([`data_named_for_data_path`]) nothing can make `/system/config`
 /// synthetic, and the phase is skipped.
@@ -226,9 +170,20 @@ fn stray_caps_phase(caps: &Caps)
         kind, 1,
         "vfsd_namespace_stray_caps: /system/config must be a directory"
     );
-    for case in &CASES
+    let gate = driver_gate(config, "vfsd", "vfsd_namespace_stray_caps");
+    for label in [
+        ns_labels::NS_LOOKUP,
+        ns_labels::NS_FORWARD,
+        ns_labels::NS_STAT,
+        ns_labels::NS_READDIR,
+        ipc::fs_labels::FS_SESSION,
+    ]
     {
-        send_with_stray_caps(config, case, ipc_buf);
+        gate.refuses_extra_caps(label);
+    }
+    for (label, caps) in UNSERVED
+    {
+        send_unserved(config, label, caps, ipc_buf);
     }
     let _ = syscall::cap_delete(config);
 
@@ -242,8 +197,7 @@ fn stray_caps_phase(caps: &Caps)
     mount_data(caps, super::unmount::OWNERS);
     super::unmount::set_cwd_to_owners();
     std::os::seraph::log!(
-        "vfsd_namespace_stray_caps: vfsd deleted the caps of {} requests on /system/config",
-        CASES.len()
+        "vfsd_namespace_stray_caps: vfsd deleted the caps of each request on /system/config"
     );
 }
 
@@ -273,7 +227,7 @@ const UNDELIVERED_LOOKUPS: u32 = 4096;
 /// for none), `None` when the call fails.
 fn fallthrough_lookup(root: u64, ipc_buf: *mut u64) -> Option<(u64, usize, u64)>
 {
-    let msg = lookup_request(FALLTHROUGH_NAME).build();
+    let msg = lookup_request(FALLTHROUGH_NAME);
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call_timeout(root, &msg, ipc_buf, PROBE_BOUND_MS) }.ok()?;
     Some((

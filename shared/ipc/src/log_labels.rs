@@ -12,11 +12,11 @@
 //! transfer. The master log endpoint's badges are in the kind and rights
 //! layout (`crate::badge`): a sender's is a client badge, its identity the
 //! sender's, and the query, flush, control and follow authorities are rights
-//! of a client badge ([`CLIENT_RIGHTS`]); [`served_on`] is the gate.
-//! logd's session minter, `logd.sessions`, is a kind of its own on the
-//! master endpoint ([`SESSION_MINTER`]), whose labels are rows of the
-//! request gate's [`MINTER_TABLE`] (`crate::gate`); a session's log endpoint
-//! is served by [`SESSION_TABLE`] (§ Session minter).
+//! of a client badge ([`CLIENT_RIGHTS`]). logd's session minter,
+//! `logd.sessions`, is a kind of its own there ([`SESSION_MINTER`]). Every
+//! label logd serves on the master endpoint is a row of the request gate's
+//! [`TABLE`] (`crate::gate`), and every label of a session's log endpoint one
+//! of [`SESSION_TABLE`].
 //!
 //! Every process receives a pre-installed badged SEND cap in
 //! `ProcessInfo.log_send_cap` (init derives its own) and never calls
@@ -32,17 +32,19 @@ use syscall_abi::MSG_DATA_WORDS_MAX;
 use crate::IpcMessage;
 use crate::badge::{Badge, Kind, Rights};
 use crate::gate::{Admitted, BadgeLayout, Count, Need, Row, SHARED_LABELS, Table, WHOLE_LABEL};
+use crate::log_control::SET_WORDS_MAX;
 pub use crate::session_minter::{Minter, OwnerId, SessionId};
 use crate::stream_labels::{STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME};
 
 /// Legacy discovery label, reserved and not served.
 ///
-/// Formerly requested a freshly minted badged SEND cap on the log
-/// endpoint (`word(0) = LOG_LABELS_VERSION`). No caller issues it:
-/// every process's badged cap arrives pre-installed in
-/// `ProcessInfo.log_send_cap`. Init-logd and real-logd answer it
-/// with an empty reply carrying no cap, so an out-of-tree caller
-/// fails closed (see `services/logd/docs/ipc-interface.md`).
+/// The number is kept for a request for a freshly minted badged SEND cap on
+/// the log endpoint, which no caller issues: every process's badged cap
+/// arrives pre-installed in `ProcessInfo.log_send_cap`. Neither [`TABLE`],
+/// real-logd's, nor `crate::init_log::TABLE`, init-logd's, holds a row of it,
+/// so the request gate of either refuses it as an unknown label, with no cap
+/// in the reply, and an out-of-tree caller fails closed (see
+/// `services/logd/docs/ipc-interface.md`).
 pub const GET_LOG_CAP: u64 = 12;
 
 /// Handover drain: real-logd pulls init-logd's captured state.
@@ -232,8 +234,8 @@ pub const CLIENT_RIGHTS: Rights = LOG_QUERY_AUTHORITY
 /// ([`crate::published_names::LOGD_SESSIONS_TEST`]); on a session's log
 /// endpoint the badge sessiond sends [`END_SESSION`] with
 /// ([`END_BADGE`]). The badge's identity names the [`Minter`] on the master
-/// endpoint. [`served_on`] refuses it every label; its labels are
-/// [`MINTER_TABLE`]'s and [`SESSION_TABLE`]'s.
+/// endpoint, where the labels served on it are [`MinterOp`]'s and no other
+/// kind is served them.
 pub const SESSION_MINTER: Kind = Kind::new::<1>();
 
 /// Kind of a service of a session on a session's log endpoint, kind 2 with no
@@ -295,13 +297,13 @@ pub const fn is_crash_report(badge: u64) -> bool
 }
 
 /// Ask the origin a crash report's lines land under, on a crash report's
-/// badge ([`CRASH_REPORT`]) alone: `data[0]` the version, no cap
+/// badge ([`CRASH_REPORT`]) alone: no data word, no cap
 /// (`crate::log_query::crash_origin_request`). logd replies `QUERY_OK` with
 /// the origin of the endpoint the request arrives on
 /// (`crate::log_query::crash_origin_reply`): the system's on the master log
 /// endpoint, and the session's class and owner on a session's log endpoint;
-/// `QUERY_VERSION_MISMATCH` for another version, and `QUERY_DENIED` on a
-/// session's endpoint whose session logd no longer serves. The crash service
+/// `QUERY_DENIED` on a session's endpoint whose session logd no longer
+/// serves. The crash service
 /// asks it to file a process's core under the owner its crash report's lines
 /// are kept under. Specified in `services/logd/docs/ipc-interface.md`
 /// § `CRASH_ORIGIN`.
@@ -326,52 +328,6 @@ pub const SESSION_MINTER_TEST_BADGE: u64 =
 pub const fn authority_badge(rights: Rights) -> u64
 {
     Badge::with_identity_bits(Kind::CLIENT, rights, 0).raw()
-}
-
-/// Whether logd serves label `label_id` (the label's low 16 bits) on a
-/// request badged `badge`, by the badge's kind and rights: the stream labels
-/// (`STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME`) on any client
-/// badge, whatever its rights, since a sender's badge is the key of its slot,
-/// and on a crash report's badge ([`CRASH_REPORT`]), which [`CRASH_ORIGIN`]
-/// is served on alone;
-/// [`QUERY_SLOTS`], [`QUERY_HISTORY`], [`QUERY_ORIGIN`], [`QUERY_SLOT_IDENTITY`]
-/// and [`LOG_SUBSCRIBE`] on a client badge carrying [`LOG_QUERY_AUTHORITY`] or
-/// [`LOG_FOLLOW_AUTHORITY`];
-/// [`SINK_LIST`] and [`SINK_SET`] on one carrying [`LOG_CONTROL_AUTHORITY`];
-/// and [`LOG_FLUSH`] on one carrying [`LOG_FLUSH_AUTHORITY`]. Every other
-/// label on a crash report's badge, every label on a badge of another kind
-/// ([`SESSION_MINTER`] among them), and every label not named here (the
-/// session-minter labels among them, [`MINTER_TABLE`]) is served nothing. Specified in
-/// `services/logd/docs/ipc-interface.md` § Endpoint.
-#[must_use]
-pub const fn served_on(label_id: u64, badge: u64) -> bool
-{
-    let badge = Badge::from_raw(badge);
-    match label_id
-    {
-        STREAM_BYTES | STREAM_RECORD | STREAM_REGISTER_NAME =>
-        {
-            badge.grants(Kind::CLIENT, Rights::NONE) || badge.grants(CRASH_REPORT, Rights::NONE)
-        }
-        CRASH_ORIGIN => badge.grants(CRASH_REPORT, Rights::NONE),
-        QUERY_SLOTS | QUERY_HISTORY | QUERY_ORIGIN | QUERY_SLOT_IDENTITY | LOG_SUBSCRIBE =>
-        {
-            badge.grants(Kind::CLIENT, LOG_QUERY_AUTHORITY)
-                || badge.grants(Kind::CLIENT, LOG_FOLLOW_AUTHORITY)
-        }
-        SINK_LIST | SINK_SET => badge.grants(Kind::CLIENT, LOG_CONTROL_AUTHORITY),
-        LOG_FLUSH => badge.grants(Kind::CLIENT, LOG_FLUSH_AUTHORITY),
-        _ => false,
-    }
-}
-
-/// Whether `badge` draws a [`LOG_SUBSCRIBE`] from the external sinks' pool:
-/// a client badge carrying [`LOG_FOLLOW_AUTHORITY`]. A client badge carrying
-/// [`LOG_QUERY_AUTHORITY`] without it draws from the interactive pool.
-#[must_use]
-pub const fn follows(badge: u64) -> bool
-{
-    Badge::from_raw(badge).grants(Kind::CLIENT, LOG_FOLLOW_AUTHORITY)
 }
 
 // ── Session minter ─────────────────────────────────────────────────────────
@@ -629,8 +585,8 @@ impl ProfileName
     }
 }
 
-/// The operations of the session-minter kind on the master log endpoint,
-/// one per label.
+/// The operations of the session-minter kind on the master log endpoint, one
+/// per label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MinterOp
 {
@@ -656,70 +612,6 @@ const OPEN_HEAD_BITS: u64 = 0xFFFF | OPEN_SCOPE_SYSTEM | OPEN_SCOPE_ALL | (0xFF 
 const OPEN_SCOPE_SYSTEM: u64 = 1 << 16;
 /// [`OPEN_SESSION`]'s `data[0]` bit of the scope's `all`.
 const OPEN_SCOPE_ALL: u64 = 1 << 17;
-
-/// The session-minter rows. [`OPEN_SESSION`] admits no cap, though it takes
-/// one, since the kernel delivers a request whose transfer failed after the
-/// sender was committed with none (docs/ipc-design.md § Receive-Failure
-/// Policy): [`decode_minter`] then refuses it [`SESSION_INVALID`].
-const MINTER_ROWS: [Row<MinterOp>; 2] = [
-    Row {
-        op: MinterOp::Open,
-        opcode: OPEN_SESSION,
-        mask: WHOLE_LABEL,
-        kind: SESSION_MINTER,
-        rights: Need::Nothing,
-        words: Count::between(4, OPEN_MAX_WORDS),
-        caps: Count::between(0, 1),
-    },
-    Row {
-        op: MinterOp::Reset,
-        opcode: RESET_SESSIONS,
-        mask: WHOLE_LABEL,
-        kind: SESSION_MINTER,
-        rights: Need::Nothing,
-        words: Count::exactly(0),
-        caps: Count::exactly(0),
-    },
-];
-
-/// The table logd checks every session-minter label against, on the master
-/// log endpoint: a minter label on a badge of any other kind is refused
-/// `crate::gate::Refusal::WrongKind`.
-pub const MINTER_TABLE: Table<MinterOp, BadgeLayout> = Table::new(&MINTER_ROWS);
-
-/// Every session-minter label.
-pub const MINTER_LABELS: [u64; 2] = [OPEN_SESSION, RESET_SESSIONS];
-
-const _: () = core::assert!(
-    MINTER_TABLE.serves_labels(&MINTER_LABELS),
-    "a session-minter label has no row, or a row no label"
-);
-
-/// Whether the label `label` is a session-minter label, which logd checks
-/// against [`MINTER_TABLE`] rather than [`served_on`].
-#[must_use]
-pub const fn is_minter_label(label: u64) -> bool
-{
-    label == OPEN_SESSION || label == RESET_SESSIONS
-}
-
-const _: () = core::assert!(
-    !is_minter_label(GET_LOG_CAP)
-        && !is_minter_label(HANDOVER_PULL)
-        && !is_minter_label(HANDOVER_RELEASE)
-        && !is_minter_label(QUERY_SLOTS)
-        && !is_minter_label(QUERY_HISTORY)
-        && !is_minter_label(QUERY_ORIGIN)
-        && !is_minter_label(QUERY_SLOT_IDENTITY)
-        && !is_minter_label(LOG_FLUSH)
-        && !is_minter_label(LOG_SUBSCRIBE)
-        && !is_minter_label(SINK_LIST)
-        && !is_minter_label(SINK_SET)
-        && !is_minter_label(STREAM_BYTES)
-        && !is_minter_label(STREAM_RECORD)
-        && !is_minter_label(STREAM_REGISTER_NAME),
-    "a session-minter label is a master-endpoint label"
-);
 
 /// What an [`OPEN_SESSION`] carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -752,8 +644,8 @@ pub enum MinterRequest
     Reset,
 }
 
-/// Read a request [`MINTER_TABLE`] admitted: its minter, from the badge's
-/// identity, and the request.
+/// Read a session-minter request of the operation `op` that [`TABLE`]
+/// admitted: its minter, from the badge's identity, and the request.
 ///
 /// # Errors
 /// [`SESSION_UNAUTHORIZED`] when the identity names no [`Minter`];
@@ -762,10 +654,13 @@ pub enum MinterRequest
 /// words, a bit of `data[0]` it does not define, or more owners than
 /// [`LOG_SCOPE_OWNERS_MAX`] or than its words hold. The caller deletes the
 /// request's cap on an error.
-pub fn decode_minter(admitted: &Admitted<'_, MinterOp>) -> Result<(Minter, MinterRequest), u64>
+pub fn decode_minter(
+    op: MinterOp,
+    admitted: &Admitted<'_, LogOp>,
+) -> Result<(Minter, MinterRequest), u64>
 {
     let minter = Minter::from_identity(admitted.identity()).ok_or(SESSION_UNAUTHORIZED)?;
-    let request = match admitted.op()
+    let request = match op
     {
         MinterOp::Open =>
         {
@@ -867,47 +762,7 @@ pub fn minter_message(request: &MinterRequest) -> IpcMessage
     }
 }
 
-// ── A session's log endpoint ───────────────────────────────────────────────
-
-/// The operations of a session's log endpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SessionOp
-{
-    /// `STREAM_BYTES` from a process of the session.
-    Bytes,
-    /// `STREAM_RECORD` from a process of the session.
-    Record,
-    /// `STREAM_REGISTER_NAME` from a process of the session.
-    RegisterName,
-    /// [`END_SESSION`] from the minter.
-    End,
-    /// [`QUERY_SLOTS`] from the session's reader.
-    Slots,
-    /// [`QUERY_HISTORY`] from the session's reader.
-    History,
-    /// [`QUERY_ORIGIN`] from the session's reader.
-    Origin,
-    /// [`QUERY_SLOT_IDENTITY`] from the session's reader.
-    SlotIdentity,
-    /// [`LOG_SUBSCRIBE`] from the session's reader.
-    Subscribe,
-    /// [`CRASH_ORIGIN`] from a crash report's sender.
-    CrashOrigin,
-}
-
-impl SessionOp
-{
-    /// Whether the operation is a reader's request, which logd answers
-    /// through the session's scope.
-    #[must_use]
-    pub const fn reads(self) -> bool
-    {
-        matches!(
-            self,
-            Self::Slots | Self::History | Self::Origin | Self::SlotIdentity | Self::Subscribe
-        )
-    }
-}
+// ── The operations and their rows ──────────────────────────────────────────
 
 /// The mask of a stream row: the label's low 16 bits name the operation, and
 /// no stream label sets a bit of [`SHARED_LABELS`], which the row's opcode
@@ -919,68 +774,326 @@ const STREAM_MASK: u64 = 0xFFFF | SHARED_LABELS;
 const STREAM_WORDS: Count = Count::between(0, MSG_DATA_WORDS_MAX as u8);
 const _: () = core::assert!(MSG_DATA_WORDS_MAX <= u8::MAX as usize);
 
-/// The row of stream label `opcode` on badges of `kind`.
-const fn stream(op: SessionOp, opcode: u64, kind: Kind) -> Row<SessionOp>
+/// A sender's message, one operation per stream label, on the master log
+/// endpoint and on a session's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamOp
+{
+    /// `STREAM_BYTES`.
+    Bytes,
+    /// `STREAM_RECORD`.
+    Record,
+    /// `STREAM_REGISTER_NAME`.
+    RegisterName,
+}
+
+impl StreamOp
+{
+    /// The operation's label.
+    #[must_use]
+    pub const fn opcode(self) -> u64
+    {
+        match self
+        {
+            Self::Bytes => STREAM_BYTES,
+            Self::Record => STREAM_RECORD,
+            Self::RegisterName => STREAM_REGISTER_NAME,
+        }
+    }
+
+    /// The operation's row on badges of `kind`, as the operation `op` of its
+    /// table: whatever the badge's rights, since a sender's badge is the key
+    /// of its slot.
+    const fn row<Op: Copy>(self, op: Op, kind: Kind) -> Row<Op>
+    {
+        Row {
+            op,
+            opcode: self.opcode(),
+            mask: STREAM_MASK,
+            kind,
+            rights: Need::Nothing,
+            words: STREAM_WORDS,
+            caps: Count::exactly(0),
+        }
+    }
+}
+
+/// A read of the log, one operation per label, on the master log endpoint and
+/// on a session's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOp
+{
+    /// [`QUERY_SLOTS`].
+    Slots,
+    /// [`QUERY_HISTORY`].
+    History,
+    /// [`QUERY_ORIGIN`].
+    Origin,
+    /// [`QUERY_SLOT_IDENTITY`].
+    SlotIdentity,
+    /// [`LOG_SUBSCRIBE`].
+    Subscribe,
+}
+
+impl ReadOp
+{
+    /// The operation's label.
+    #[must_use]
+    pub const fn opcode(self) -> u64
+    {
+        match self
+        {
+            Self::Slots => QUERY_SLOTS,
+            Self::History => QUERY_HISTORY,
+            Self::Origin => QUERY_ORIGIN,
+            Self::SlotIdentity => QUERY_SLOT_IDENTITY,
+            Self::Subscribe => LOG_SUBSCRIBE,
+        }
+    }
+
+    /// The operation's row on badges of `kind` that meet `rights`, as the
+    /// operation `op` of its table, with the words and caps
+    /// `crate::log_query` builds its request of. [`LOG_SUBSCRIBE`] admits no
+    /// cap too, though it takes one, since the kernel delivers a request whose
+    /// transfer failed after the sender was committed with none
+    /// (docs/ipc-design.md § Receive-Failure Policy):
+    /// `crate::log_query::decode_subscribe_request` then refuses it.
+    const fn row<Op: Copy>(self, op: Op, kind: Kind, rights: Need) -> Row<Op>
+    {
+        let (words, caps) = match self
+        {
+            Self::Slots => (3, Count::exactly(0)),
+            Self::History => (5, Count::exactly(0)),
+            Self::Origin | Self::SlotIdentity => (1, Count::exactly(0)),
+            Self::Subscribe => (0, Count::between(0, 1)),
+        };
+        Row {
+            op,
+            opcode: self.opcode(),
+            mask: WHOLE_LABEL,
+            kind,
+            rights,
+            words: Count::exactly(words),
+            caps,
+        }
+    }
+}
+
+/// The row of [`CRASH_ORIGIN`] on a crash report's badge, as the operation
+/// `op` of its table.
+const fn crash_origin<Op: Copy>(op: Op) -> Row<Op>
 {
     Row {
         op,
-        opcode,
-        mask: STREAM_MASK,
-        kind,
+        opcode: CRASH_ORIGIN,
+        mask: WHOLE_LABEL,
+        kind: CRASH_REPORT,
         rights: Need::Nothing,
-        words: STREAM_WORDS,
+        words: Count::exactly(0),
         caps: Count::exactly(0),
     }
 }
 
-/// The row of a reader's request `opcode`, whole, with `words` data words,
-/// the first the version, and `caps` caps.
-const fn reader(op: SessionOp, opcode: u64, words: Count, caps: Count) -> Row<SessionOp>
+// ── The master log endpoint ────────────────────────────────────────────────
+
+/// The operations of the master log endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogOp
+{
+    /// A stream label from a sender or a crash report's sender.
+    Stream(StreamOp),
+    /// A read of the log on the query or the follow authority.
+    Read(ReadOp),
+    /// [`SINK_LIST`].
+    SinkList,
+    /// [`SINK_SET`].
+    SinkSet,
+    /// [`LOG_FLUSH`].
+    Flush,
+    /// [`CRASH_ORIGIN`] from a crash report's sender.
+    CrashOrigin,
+    /// A session-minter label.
+    Minter(MinterOp),
+}
+
+/// The rights either of which authorises a read of the log.
+const READ_RIGHTS: Rights = LOG_QUERY_AUTHORITY.union(LOG_FOLLOW_AUTHORITY);
+
+/// The row of a stream label on badges of `kind`.
+const fn log_stream(op: StreamOp, kind: Kind) -> Row<LogOp>
+{
+    op.row(LogOp::Stream(op), kind)
+}
+
+/// The row of a read on a client badge carrying either of [`READ_RIGHTS`].
+const fn log_read(op: ReadOp) -> Row<LogOp>
+{
+    op.row(LogOp::Read(op), Kind::CLIENT, Need::Any(READ_RIGHTS))
+}
+
+/// The row of a label served on a client badge carrying `right`, which takes
+/// no cap.
+const fn client(op: LogOp, opcode: u64, right: Rights, words: Count) -> Row<LogOp>
 {
     Row {
         op,
         opcode,
         mask: WHOLE_LABEL,
-        kind: SESSION_READER,
+        kind: Kind::CLIENT,
+        rights: Need::Every(right),
+        words,
+        caps: Count::exactly(0),
+    }
+}
+
+/// The row of a session-minter label.
+const fn minter(op: MinterOp, opcode: u64, words: Count, caps: Count) -> Row<LogOp>
+{
+    Row {
+        op: LogOp::Minter(op),
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: SESSION_MINTER,
         rights: Need::Nothing,
         words,
         caps,
     }
 }
 
+const _: () = core::assert!(SET_WORDS_MAX <= u8::MAX as usize);
+
+/// The rows of the master log endpoint: the stream labels on any client badge
+/// and on a crash report's ([`CRASH_REPORT`]), which [`CRASH_ORIGIN`] is
+/// served on alone, the reads, the sink control and the flush each on a client
+/// badge carrying its right, and the session minter's labels, last, on its
+/// kind. [`OPEN_SESSION`] admits no cap, though it takes one, since the
+/// kernel delivers a request whose transfer failed after the sender was
+/// committed with none (docs/ipc-design.md § Receive-Failure Policy):
+/// [`decode_minter`] then refuses it [`SESSION_INVALID`].
+const ROWS: [Row<LogOp>; 17] = [
+    log_stream(StreamOp::Bytes, Kind::CLIENT),
+    log_stream(StreamOp::Record, Kind::CLIENT),
+    log_stream(StreamOp::RegisterName, Kind::CLIENT),
+    log_stream(StreamOp::Bytes, CRASH_REPORT),
+    log_stream(StreamOp::Record, CRASH_REPORT),
+    log_stream(StreamOp::RegisterName, CRASH_REPORT),
+    crash_origin(LogOp::CrashOrigin),
+    log_read(ReadOp::Slots),
+    log_read(ReadOp::History),
+    log_read(ReadOp::Origin),
+    log_read(ReadOp::SlotIdentity),
+    log_read(ReadOp::Subscribe),
+    client(
+        LogOp::SinkList,
+        SINK_LIST,
+        LOG_CONTROL_AUTHORITY,
+        Count::exactly(1),
+    ),
+    client(
+        LogOp::SinkSet,
+        SINK_SET,
+        LOG_CONTROL_AUTHORITY,
+        Count::between(1, SET_WORDS_MAX as u8),
+    ),
+    client(
+        LogOp::Flush,
+        LOG_FLUSH,
+        LOG_FLUSH_AUTHORITY,
+        Count::exactly(2),
+    ),
+    minter(
+        MinterOp::Open,
+        OPEN_SESSION,
+        Count::between(4, OPEN_MAX_WORDS),
+        Count::between(0, 1),
+    ),
+    minter(
+        MinterOp::Reset,
+        RESET_SESSIONS,
+        Count::exactly(0),
+        Count::exactly(0),
+    ),
+];
+
+/// The table logd checks every request on the master log endpoint against
+/// before it serves it. A label with no row ([`GET_LOG_CAP`] among them, and
+/// [`HANDOVER_PULL`] and [`HANDOVER_RELEASE`], which init-logd alone serves,
+/// by `crate::init_log::TABLE`) is refused `crate::gate::Refusal::UnknownLabel`, and a
+/// label on a badge of another kind than its rows'
+/// `crate::gate::Refusal::WrongKind`. Specified in
+/// `services/logd/docs/ipc-interface.md` § Endpoint.
+pub const TABLE: Table<LogOp, BadgeLayout> = Table::new(&ROWS);
+
+/// Every label logd serves on the master log endpoint.
+pub const LABELS: [u64; 14] = [
+    STREAM_BYTES,
+    STREAM_RECORD,
+    STREAM_REGISTER_NAME,
+    CRASH_ORIGIN,
+    QUERY_SLOTS,
+    QUERY_HISTORY,
+    QUERY_ORIGIN,
+    QUERY_SLOT_IDENTITY,
+    LOG_SUBSCRIBE,
+    SINK_LIST,
+    SINK_SET,
+    LOG_FLUSH,
+    OPEN_SESSION,
+    RESET_SESSIONS,
+];
+
+const _: () = core::assert!(
+    TABLE.serves_labels(&LABELS),
+    "a label of the master log endpoint has no row, or a row no label"
+);
+
+// ── A session's log endpoint ───────────────────────────────────────────────
+
+/// The operations of a session's log endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionOp
+{
+    /// A stream label from a process or a service of the session, or from a
+    /// crash report's sender.
+    Stream(StreamOp),
+    /// A read of the log from the session's reader, which logd answers
+    /// through the session's scope.
+    Read(ReadOp),
+    /// [`END_SESSION`] from the minter.
+    End,
+    /// [`CRASH_ORIGIN`] from a crash report's sender.
+    CrashOrigin,
+}
+
+/// The row of a stream label on badges of `kind`.
+const fn session_stream(op: StreamOp, kind: Kind) -> Row<SessionOp>
+{
+    op.row(SessionOp::Stream(op), kind)
+}
+
+/// The row of a read on the reader's badge.
+const fn session_read(op: ReadOp) -> Row<SessionOp>
+{
+    op.row(SessionOp::Read(op), SESSION_READER, Need::Nothing)
+}
+
 /// The rows of a session's log endpoint: the three stream labels on a
 /// process's client badge, on a session service's badge
 /// ([`SESSION_SERVICE`]) and on a crash report's ([`CRASH_REPORT`]), each
-/// with no right, [`CRASH_ORIGIN`] on a crash report's with its version word,
-/// [`END_SESSION`] on the minter's ([`END_BADGE`]), and the reader's requests
-/// on its badge
-/// ([`READER_BADGE`]), each with the words its request carries at most, as
-/// `crate::log_query` builds it. [`LOG_SUBSCRIBE`] admits no cap too, since
-/// the kernel delivers a request whose transfer failed with none, which
-/// `crate::log_query::decode_subscribe_request` then refuses.
+/// with no right, [`CRASH_ORIGIN`] on a crash report's, [`END_SESSION`] on
+/// the minter's ([`END_BADGE`]), and the reads on the reader's
+/// ([`READER_BADGE`]).
 const SESSION_ROWS: [Row<SessionOp>; 16] = [
-    stream(SessionOp::Bytes, STREAM_BYTES, Kind::CLIENT),
-    stream(SessionOp::Record, STREAM_RECORD, Kind::CLIENT),
-    stream(SessionOp::RegisterName, STREAM_REGISTER_NAME, Kind::CLIENT),
-    stream(SessionOp::Bytes, STREAM_BYTES, SESSION_SERVICE),
-    stream(SessionOp::Record, STREAM_RECORD, SESSION_SERVICE),
-    stream(
-        SessionOp::RegisterName,
-        STREAM_REGISTER_NAME,
-        SESSION_SERVICE,
-    ),
-    stream(SessionOp::Bytes, STREAM_BYTES, CRASH_REPORT),
-    stream(SessionOp::Record, STREAM_RECORD, CRASH_REPORT),
-    stream(SessionOp::RegisterName, STREAM_REGISTER_NAME, CRASH_REPORT),
-    Row {
-        op: SessionOp::CrashOrigin,
-        opcode: CRASH_ORIGIN,
-        mask: WHOLE_LABEL,
-        kind: CRASH_REPORT,
-        rights: Need::Nothing,
-        words: Count::exactly(1),
-        caps: Count::exactly(0),
-    },
+    session_stream(StreamOp::Bytes, Kind::CLIENT),
+    session_stream(StreamOp::Record, Kind::CLIENT),
+    session_stream(StreamOp::RegisterName, Kind::CLIENT),
+    session_stream(StreamOp::Bytes, SESSION_SERVICE),
+    session_stream(StreamOp::Record, SESSION_SERVICE),
+    session_stream(StreamOp::RegisterName, SESSION_SERVICE),
+    session_stream(StreamOp::Bytes, CRASH_REPORT),
+    session_stream(StreamOp::Record, CRASH_REPORT),
+    session_stream(StreamOp::RegisterName, CRASH_REPORT),
+    crash_origin(SessionOp::CrashOrigin),
     Row {
         op: SessionOp::End,
         opcode: END_SESSION,
@@ -990,36 +1103,11 @@ const SESSION_ROWS: [Row<SessionOp>; 16] = [
         words: Count::exactly(0),
         caps: Count::exactly(0),
     },
-    reader(
-        SessionOp::Slots,
-        QUERY_SLOTS,
-        Count::between(1, 4),
-        Count::exactly(0),
-    ),
-    reader(
-        SessionOp::History,
-        QUERY_HISTORY,
-        Count::between(1, 6),
-        Count::exactly(0),
-    ),
-    reader(
-        SessionOp::Origin,
-        QUERY_ORIGIN,
-        Count::between(1, 2),
-        Count::exactly(0),
-    ),
-    reader(
-        SessionOp::SlotIdentity,
-        QUERY_SLOT_IDENTITY,
-        Count::between(1, 2),
-        Count::exactly(0),
-    ),
-    reader(
-        SessionOp::Subscribe,
-        LOG_SUBSCRIBE,
-        Count::exactly(1),
-        Count::between(0, 1),
-    ),
+    session_read(ReadOp::Slots),
+    session_read(ReadOp::History),
+    session_read(ReadOp::Origin),
+    session_read(ReadOp::SlotIdentity),
+    session_read(ReadOp::Subscribe),
 ];
 
 /// The table logd checks every message on a session's log endpoint against
@@ -1045,32 +1133,34 @@ const _: () = core::assert!(
 #[cfg(kani)]
 mod proofs
 {
-    //! The contract of logd's request gate (`crate::property`) on every label,
-    //! badge and added rights.
+    //! The contract of logd's tables and of its session minter's decoder
+    //! (`crate::property`) on every request up to the stated bounds.
 
+    use super::{BadgeLayout, LogOp, MinterOp, ROWS, Table};
     use crate::property;
 
-    /// The gate serves each label on a client badge with its right alone,
-    /// never on the session minter, and adding a right to a badge never
-    /// refuses a label. No loop.
-    #[kani::proof]
-    fn the_gate_serves_by_kind_and_additive_rights()
-    {
-        property::log::log_gate_holds(kani::any(), kani::any(), kani::any());
-    }
+    /// The session-minter rows of [`super::TABLE`], its last two, whose
+    /// requests `log_labels::decode_minter` reads.
+    const MINTER_ROWS: Table<LogOp, BadgeLayout> = Table::new(ROWS.split_at(ROWS.len() - 2).1);
+    const _: () = assert!(matches!(
+        MINTER_ROWS.rows(),
+        [open, reset]
+            if matches!(open.op, LogOp::Minter(MinterOp::Open))
+                && matches!(reset.op, LogOp::Minter(MinterOp::Reset))
+    ));
 
     /// Every label, badge, capability set and request of up to 6 data words is
-    /// decided by the first check of logd's session-minter table that fails
+    /// decided by the first check of the master log endpoint's table that fails
     /// (`property::request_gate_holds`). The longest loop is the byte compare
     /// of the admitted request's 6 data words with the message's, 48 bytes, so
     /// an unwind bound of 50 covers it, the search of the table's rows and the
     /// walks of the 4 capabilities.
     #[kani::proof]
     #[kani::unwind(50)]
-    fn every_log_minter_request_is_decided_by_the_first_failing_check()
+    fn every_log_request_is_decided_by_the_first_failing_check()
     {
         property::request_gate_holds(
-            &super::MINTER_TABLE,
+            &super::TABLE,
             &property::any_message::<6>(),
             kani::any(),
             kani::any(),
@@ -1096,7 +1186,7 @@ mod proofs
     }
 
     /// Every logd session-minter request of up to 4 data words, on any
-    /// badge, that the minter table admits is read by
+    /// badge, that the table's session-minter rows admit is read by
     /// `log_labels::decode_minter` as its badge's minter, its profile name of
     /// the name form, or refused with one of the decoder's codes
     /// (`property::log::log_minter_request_decodes`). 4 words hold every
@@ -1105,7 +1195,7 @@ mod proofs
     /// read-back of each request as it was built, the fuzz target and
     /// the host tests reach. The longest loops are the name's check (at most
     /// 8 bytes) and the read of the scope's owners (at most 8); the search of
-    /// the minter table's 2 rows and the copy of the name's word are shorter.
+    /// the 2 rows and the copy of the name's word are shorter.
     /// An unwind bound of 9 covers them and no more, since each loop of a
     /// symbolic bound is unrolled to the bound.
     #[kani::proof]
@@ -1113,7 +1203,7 @@ mod proofs
     fn every_log_minter_request_is_read_as_its_minters()
     {
         let msg = property::any_message::<4>();
-        let _ = property::log::log_minter_request_decodes(&msg, kani::any());
+        let _ = property::log::log_minter_request_decodes(&MINTER_ROWS, &msg, kani::any());
     }
 
     /// Every message of up to 4 data words, on any badge, that a session's
@@ -1136,21 +1226,37 @@ mod proofs
 mod tests
 {
     use super::*;
+    use crate::gate::Refusal;
 
-    // Defect caught: a gate that serves a label on the session minter or on a
-    // badge without the label's right (a sender querying, a query holder
-    // setting a sink), or refuses a sender its stream.
+    /// The refusal of a request of `label` on `badge` with the least counts
+    /// its row takes, or `None` when it is admitted.
+    fn refusal(label: u64, badge: u64) -> Option<Refusal>
+    {
+        let row = TABLE.rows().iter().find(|row| row.matches(label)).unwrap();
+        TABLE
+            .admit(
+                label,
+                badge,
+                usize::from(row.words.least()),
+                usize::from(row.caps.least()),
+            )
+            .err()
+    }
+
+    // Defect caught: a table that serves a label on a badge without the
+    // label's right (a sender querying, a query holder setting a sink), on the
+    // session minter or on a crash report's badge, or refuses a sender its
+    // stream.
     #[test]
-    fn the_gate_serves_each_label_on_its_kind_and_right()
+    fn the_table_serves_each_label_on_its_kind_and_right()
     {
         let sender = Badge::new(Kind::CLIENT, Rights::NONE, 0x40).unwrap().raw();
-        let query = authority_badge(LOG_QUERY_AUTHORITY);
-        let follow = authority_badge(LOG_FOLLOW_AUTHORITY);
-        let control = authority_badge(LOG_CONTROL_AUTHORITY);
-        let flush = authority_badge(LOG_FLUSH_AUTHORITY);
         let crash = crash_report_badge(0x40);
+        let minter = Badge::new(SESSION_MINTER, Rights::first::<12>(), 0)
+            .unwrap()
+            .raw();
         let streams = [STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME];
-        let queries = [
+        let reads = [
             QUERY_SLOTS,
             QUERY_HISTORY,
             QUERY_ORIGIN,
@@ -1158,51 +1264,159 @@ mod tests
             LOG_SUBSCRIBE,
         ];
         let sinks = [SINK_LIST, SINK_SET];
-        for op in 0..=0x100
+        for label in LABELS
         {
-            let stream = streams.contains(&op);
-            let read = queries.contains(&op);
-            let sink = sinks.contains(&op);
-            assert_eq!(served_on(op, sender), stream, "label {op}");
+            let stream = streams.contains(&label);
+            let opens_or_resets = [OPEN_SESSION, RESET_SESSIONS].contains(&label);
+            for (rights, served) in [
+                (Rights::NONE, false),
+                (LOG_QUERY_AUTHORITY, reads.contains(&label)),
+                (LOG_FOLLOW_AUTHORITY, reads.contains(&label)),
+                (LOG_CONTROL_AUTHORITY, sinks.contains(&label)),
+                (LOG_FLUSH_AUTHORITY, label == LOG_FLUSH),
+                (CLIENT_RIGHTS, !opens_or_resets && label != CRASH_ORIGIN),
+            ]
+            {
+                let expected = if stream || served
+                {
+                    None
+                }
+                else if opens_or_resets || label == CRASH_ORIGIN
+                {
+                    Some(Refusal::WrongKind)
+                }
+                else
+                {
+                    Some(Refusal::MissingRight)
+                };
+                let badge = authority_badge(rights);
+                assert_eq!(refusal(label, badge), expected, "{label} on {badge:#x}");
+            }
+            assert_eq!(refusal(label, sender).is_none(), stream, "label {label}");
             assert_eq!(
-                served_on(op, crash),
-                stream || op == CRASH_ORIGIN,
-                "label {op}"
+                refusal(label, crash),
+                (!stream && label != CRASH_ORIGIN).then_some(Refusal::WrongKind),
+                "label {label}"
             );
-            assert_eq!(served_on(op, query), stream || read, "label {op}");
-            assert_eq!(served_on(op, follow), stream || read, "label {op}");
-            assert_eq!(served_on(op, control), stream || sink, "label {op}");
+            for badge in [SESSION_MINTER_BADGE, minter]
+            {
+                assert_eq!(
+                    refusal(label, badge),
+                    (!opens_or_resets).then_some(Refusal::WrongKind),
+                    "label {label}"
+                );
+            }
+        }
+    }
+
+    // Defect caught: a label the master endpoint does not serve (one init-logd
+    // alone answers, or a session endpoint's) admitted there, or a stream
+    // label refused for its packed length, level or age.
+    #[test]
+    fn a_label_outside_the_table_is_refused_as_unknown()
+    {
+        use crate::stream_labels::{LEVEL_WARN, age_bits, length_bits, level_bits};
+        let badge = authority_badge(CLIENT_RIGHTS);
+        for label in [
+            0,
+            GET_LOG_CAP,
+            HANDOVER_PULL,
+            HANDOVER_RELEASE,
+            END_SESSION,
+            QUERY_SLOTS | (1 << 16),
+            STREAM_BYTES | SHARED_LABELS,
+        ]
+        {
             assert_eq!(
-                served_on(op, flush),
-                stream || op == LOG_FLUSH,
-                "label {op}"
-            );
-            assert!(!served_on(op, SESSION_MINTER_BADGE), "label {op}");
-            assert!(
-                !served_on(
-                    op,
-                    Badge::new(SESSION_MINTER, Rights::first::<12>(), 7)
-                        .unwrap()
-                        .raw()
-                ),
-                "label {op}"
+                TABLE.admit(label, badge, 0, 0).err(),
+                Some(Refusal::UnknownLabel),
+                "label {label:#x}"
             );
         }
-        assert!(follows(follow));
-        assert!(!follows(query));
-        assert!(!follows(
-            Badge::new(SESSION_MINTER, LOG_FOLLOW_AUTHORITY, 0)
-                .unwrap()
-                .raw()
-        ));
+        let packed = STREAM_BYTES | length_bits(8) | level_bits(LEVEL_WARN) | age_bits(1 << 30);
+        assert_eq!(
+            TABLE
+                .admit(packed, badge, 1, 0)
+                .map(|admission| admission.op),
+            Ok(LogOp::Stream(StreamOp::Bytes))
+        );
+    }
+
+    // Defect caught: a row whose counts are not those of the request the
+    // codecs build, so the table refuses logd's own clients, or admits a
+    // request with a word more.
+    #[test]
+    fn every_built_request_is_admitted_and_a_word_more_is_not()
+    {
+        use crate::log_control::{SETTINGS_TEXT_MAX, SINK_NAME_MAX, SetRequest, list_request};
+        use crate::log_flush::{self, Flush};
+        use crate::log_query::{
+            HistoryRequest, crash_origin_request, origin_request, slot_identity_request,
+            slots_request, subscribe_request,
+        };
+        let badge = authority_badge(CLIENT_RIGHTS);
+        let crash = crash_report_badge(0x40);
+        let read = |op| LogOp::Read(op);
+        for (msg, badge, op) in [
+            (slots_request(None), badge, read(ReadOp::Slots)),
+            (
+                HistoryRequest::default().message(),
+                badge,
+                read(ReadOp::History),
+            ),
+            (origin_request(1), badge, read(ReadOp::Origin)),
+            (slot_identity_request(1), badge, read(ReadOp::SlotIdentity)),
+            (subscribe_request(0x31), badge, read(ReadOp::Subscribe)),
+            (list_request(0), badge, LogOp::SinkList),
+            (
+                SetRequest {
+                    name: &[b'n'; SINK_NAME_MAX],
+                    settings: &[b's'; SETTINGS_TEXT_MAX],
+                }
+                .message()
+                .unwrap(),
+                badge,
+                LogOp::SinkSet,
+            ),
+            (
+                log_flush::request(None, Flush::Barrier),
+                badge,
+                LogOp::Flush,
+            ),
+            (crash_origin_request(), crash, LogOp::CrashOrigin),
+        ]
+        {
+            let (words, caps) = (msg.word_count(), msg.caps().len());
+            assert_eq!(
+                TABLE
+                    .admit(msg.label, badge, words, caps)
+                    .map(|admission| admission.op),
+                Ok(op)
+            );
+            assert_eq!(
+                TABLE.admit(msg.label, badge, words + 1, caps).err(),
+                Some(Refusal::WordCount),
+                "{op:?}"
+            );
+            assert_eq!(
+                TABLE.admit(msg.label, badge, words, caps + 1).err(),
+                Some(Refusal::CapCount),
+                "{op:?}"
+            );
+        }
     }
 
     fn admit(msg: &IpcMessage, badge: u64) -> Result<(Minter, MinterRequest), u64>
     {
         let msg = IpcMessage { badge, ..*msg };
-        let admitted = crate::gate::gate_with(&MINTER_TABLE, &msg, |_| {})
+        let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {})
             .map_err(|refused| refused.refusal().code())?;
-        decode_minter(&admitted)
+        let LogOp::Minter(op) = admitted.op()
+        else
+        {
+            panic!("a client label reached the minter's decoder");
+        };
+        decode_minter(op, &admitted)
     }
 
     fn open() -> Open
@@ -1214,58 +1428,6 @@ mod tests
             profile: ProfileName::new(b"svc-test.1").unwrap(),
             scope: Scope::new(&[OwnerId([7; 16])]).unwrap(),
         }
-    }
-
-    // Defect caught: a label logd serves that the gate property does not
-    // define (QUERY_ORIGIN), which the ipc fuzz target and the gate's proof
-    // report as a panic.
-    #[test]
-    fn every_label_logd_serves_is_one_the_property_defines()
-    {
-        for rights in [
-            Rights::NONE,
-            LOG_QUERY_AUTHORITY,
-            LOG_FOLLOW_AUTHORITY,
-            LOG_CONTROL_AUTHORITY,
-            LOG_FLUSH_AUTHORITY,
-        ]
-        {
-            let badge = authority_badge(rights);
-            for label in 0..64
-            {
-                crate::property::log::log_gate_holds(label, badge, 0);
-            }
-        }
-        for label in 0..64
-        {
-            crate::property::log::log_gate_holds(label, crash_report_badge(0x40), 0);
-        }
-        assert!(served_on(
-            QUERY_ORIGIN,
-            authority_badge(LOG_QUERY_AUTHORITY)
-        ));
-    }
-
-    // Defect caught: a minter label served on a client badge (logd.query), or
-    // a master label taken for a minter label.
-    #[test]
-    fn minter_labels_are_served_on_the_minter_kind_alone()
-    {
-        let query = authority_badge(LOG_QUERY_AUTHORITY);
-        for label in MINTER_LABELS
-        {
-            assert!(is_minter_label(label));
-            assert!(!served_on(label, query));
-            assert!(!served_on(label, SESSION_MINTER_BADGE));
-            let msg = minter_message(&MinterRequest::Reset);
-            let msg = IpcMessage { label, ..msg };
-            assert_eq!(
-                admit(&msg, query),
-                Err(crate::gate::Refusal::WrongKind.code()),
-                "label {label}"
-            );
-        }
-        assert!(!is_minter_label(END_SESSION));
     }
 
     // Defect caught: an OPEN_SESSION or a RESET_SESSIONS that is not read back
@@ -1445,48 +1607,45 @@ mod tests
             .unwrap()
             .raw();
         let reads = [
-            (QUERY_SLOTS, SessionOp::Slots, 4),
-            (QUERY_HISTORY, SessionOp::History, 6),
-            (QUERY_ORIGIN, SessionOp::Origin, 2),
-            (QUERY_SLOT_IDENTITY, SessionOp::SlotIdentity, 2),
-            (LOG_SUBSCRIBE, SessionOp::Subscribe, 1),
+            (ReadOp::Slots, 3),
+            (ReadOp::History, 5),
+            (ReadOp::Origin, 1),
+            (ReadOp::SlotIdentity, 1),
+            (ReadOp::Subscribe, 0),
         ];
-        for (label, op, most) in reads
+        for (op, words) in reads
         {
-            assert!(op.reads(), "{op:?}");
-            assert_eq!(gate(label, READER_BADGE, 1, &[]), Some(op), "{op:?}");
-            assert_eq!(gate(label, READER_BADGE, most, &[]), Some(op), "{op:?}");
-            assert_eq!(gate(label, READER_BADGE, most + 1, &[]), None, "{op:?}");
-            assert_eq!(gate(label, READER_BADGE, 0, &[]), None, "{op:?}");
-            assert_eq!(gate(label, process, 1, &[]), None, "{op:?}");
-            assert_eq!(gate(label, service, 1, &[]), None, "{op:?}");
-            assert_eq!(gate(label, END_BADGE, 1, &[]), None, "{op:?}");
+            let label = op.opcode();
+            assert_eq!(
+                gate(label, READER_BADGE, words, &[]),
+                Some(SessionOp::Read(op)),
+                "{op:?}"
+            );
+            assert_eq!(gate(label, READER_BADGE, words + 1, &[]), None, "{op:?}");
+            if let Some(fewer) = words.checked_sub(1)
+            {
+                assert_eq!(gate(label, READER_BADGE, fewer, &[]), None, "{op:?}");
+            }
+            assert_eq!(gate(label, process, words, &[]), None, "{op:?}");
+            assert_eq!(gate(label, service, words, &[]), None, "{op:?}");
+            assert_eq!(gate(label, END_BADGE, words, &[]), None, "{op:?}");
         }
         assert_eq!(
-            gate(LOG_SUBSCRIBE, READER_BADGE, 1, &[0x31]),
-            Some(SessionOp::Subscribe)
+            gate(LOG_SUBSCRIBE, READER_BADGE, 0, &[0x31]),
+            Some(SessionOp::Read(ReadOp::Subscribe))
         );
-        assert_eq!(gate(LOG_SUBSCRIBE, READER_BADGE, 1, &[0x31, 0x32]), None);
-        assert_eq!(gate(QUERY_SLOTS, READER_BADGE, 1, &[0x31]), None);
-        for label in [
-            STREAM_BYTES,
-            STREAM_RECORD,
-            STREAM_REGISTER_NAME,
-            END_SESSION,
-            SINK_LIST,
-            LOG_FLUSH,
+        assert_eq!(gate(LOG_SUBSCRIBE, READER_BADGE, 0, &[0x31, 0x32]), None);
+        assert_eq!(gate(QUERY_SLOTS, READER_BADGE, 3, &[0x31]), None);
+        for (label, words) in [
+            (STREAM_BYTES, 1),
+            (STREAM_RECORD, 1),
+            (STREAM_REGISTER_NAME, 1),
+            (END_SESSION, 0),
+            (SINK_LIST, 1),
+            (LOG_FLUSH, 2),
         ]
         {
-            assert_eq!(gate(label, READER_BADGE, 1, &[]), None, "label {label}");
-        }
-        for op in [
-            SessionOp::Bytes,
-            SessionOp::Record,
-            SessionOp::RegisterName,
-            SessionOp::End,
-        ]
-        {
-            assert!(!op.reads(), "{op:?}");
+            assert_eq!(gate(label, READER_BADGE, words, &[]), None, "label {label}");
         }
     }
 
@@ -1513,34 +1672,29 @@ mod tests
                 .ok()
                 .map(|admitted| admitted.op())
         };
-        assert_eq!(gate(STREAM_BYTES, crash, 1), Some(SessionOp::Bytes));
-        assert_eq!(gate(STREAM_RECORD, crash, 1), Some(SessionOp::Record));
-        assert_eq!(
-            gate(STREAM_REGISTER_NAME, crash, 1),
-            Some(SessionOp::RegisterName)
-        );
-        assert_eq!(gate(CRASH_ORIGIN, crash, 1), Some(SessionOp::CrashOrigin));
-        assert_eq!(gate(CRASH_ORIGIN, crash, 0), None);
-        assert_eq!(gate(CRASH_ORIGIN, crash, 2), None);
+        for op in [StreamOp::Bytes, StreamOp::Record, StreamOp::RegisterName]
+        {
+            assert_eq!(gate(op.opcode(), crash, 1), Some(SessionOp::Stream(op)));
+        }
+        assert_eq!(gate(CRASH_ORIGIN, crash, 0), Some(SessionOp::CrashOrigin));
+        assert_eq!(gate(CRASH_ORIGIN, crash, 1), None);
         let service = Badge::new(SESSION_SERVICE, Rights::NONE, 0x40)
             .unwrap()
             .raw();
         for badge in [process, service, READER_BADGE, END_BADGE]
         {
-            assert_eq!(gate(CRASH_ORIGIN, badge, 1), None, "badge {badge:#x}");
+            assert_eq!(gate(CRASH_ORIGIN, badge, 0), None, "badge {badge:#x}");
         }
-        for label in [
-            QUERY_SLOTS,
-            QUERY_HISTORY,
-            QUERY_ORIGIN,
-            QUERY_SLOT_IDENTITY,
-            LOG_SUBSCRIBE,
-            END_SESSION,
+        for (label, words) in [
+            (QUERY_SLOTS, 3),
+            (QUERY_ORIGIN, 1),
+            (QUERY_SLOT_IDENTITY, 1),
+            (LOG_SUBSCRIBE, 0),
+            (END_SESSION, 0),
         ]
         {
-            assert_eq!(gate(label, crash, 1), None, "label {label}");
+            assert_eq!(gate(label, crash, words), None, "label {label}");
         }
-        assert!(!SessionOp::CrashOrigin.reads());
     }
 
     // Defect caught: a session endpoint that serves a stream label on the
@@ -1565,14 +1719,23 @@ mod tests
         let packed = STREAM_BYTES | length_bits(8) | level_bits(LEVEL_WARN) | age_bits(1 << 30);
         for badge in [process, service]
         {
-            assert_eq!(gate(packed, badge, &[]), Some(SessionOp::Bytes));
-            assert_eq!(gate(STREAM_RECORD, badge, &[]), Some(SessionOp::Record));
+            assert_eq!(
+                gate(packed, badge, &[]),
+                Some(SessionOp::Stream(StreamOp::Bytes))
+            );
+            assert_eq!(
+                gate(STREAM_RECORD, badge, &[]),
+                Some(SessionOp::Stream(StreamOp::Record))
+            );
             assert_eq!(
                 gate(STREAM_REGISTER_NAME, badge, &[]),
-                Some(SessionOp::RegisterName)
+                Some(SessionOp::Stream(StreamOp::RegisterName))
             );
             assert_eq!(gate(packed, badge, &[0x31]), None);
-            assert_eq!(gate(END_SESSION, badge, &[]), None);
+            assert_eq!(
+                SESSION_TABLE.admit(END_SESSION, badge, 0, 0).err(),
+                Some(Refusal::WrongKind)
+            );
             assert_eq!(gate(STREAM_BYTES | SHARED_LABELS, badge, &[]), None);
             assert_eq!(gate(QUERY_SLOTS, badge, &[]), None);
         }

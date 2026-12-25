@@ -32,14 +32,15 @@ use free_pool::{
 };
 use ipc::memmgr_capture::{
     Chunk, DESCRIPTOR_WORDS, DESCRIPTORS_MAX, Descriptor, REGION_COMMITTED, REGION_NO_EVICT,
-    REGION_PRIVATE, REPLY_WORDS, REQUEST_WORDS, Region, RegionClass, dest_spans,
+    REGION_PRIVATE, REPLY_WORDS, Region, RegionClass, dest_spans,
 };
+use ipc::memmgr_requests::{CaptureRequest, decode_capture};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
-use syscall_abi::{MSG_CAP_SLOTS_MAX, PAGE_SIZE};
+use syscall_abi::PAGE_SIZE;
 
 use crate::{
-    Answer, MemLedger, cap_badge, chunk_space::ChunkSpace, delete_caps, disk, evict, object,
-    write_pages,
+    Answer, MemLedger, Request, cap_badge, chunk_space::ChunkSpace, delete_caps, disk, evict,
+    object, write_pages,
 };
 
 /// Chunks one request supplies at most: a tuning value that bounds the
@@ -54,37 +55,35 @@ const CAPTURE_VISITS: u32 = 64;
 /// Bytes of a page, as a `usize`.
 const PAGE_BYTES: usize = PAGE_SIZE as usize;
 
-/// Serve a `CAPTURE_CHUNKS` request whose contract caps are `caps`, and
-/// delete them before the reply, whatever it is. With `CAPTURE_IMAGE` the
-/// last cap is the image's handle, a SEND on `service_ep`, read and deleted
-/// first.
+/// Serve a `CAPTURE_CHUNKS` request, and delete its caps before the reply,
+/// whatever it is. With `CAPTURE_IMAGE` the last cap is the image's handle, a
+/// SEND on `service_ep`, read and deleted first.
 pub(crate) fn handle_capture_chunks(
     l: &mut MemLedger,
-    req: &IpcMessage,
-    caps: &[u64],
+    req: &Request<'_>,
     answer: &mut Answer,
-    procmgr_badge: u64,
     service_ep: u64,
 )
 {
-    let (dest, image) = if req.word(3) & memmgr_labels::CAPTURE_IMAGE == 0
-    {
-        (caps, Ok(None))
-    }
+    let Some(capture) = decode_capture(req.words(), req.caps().len())
     else
     {
-        match caps.split_last()
-        {
-            Some((&image, dest)) => (
-                dest,
-                cap_badge(service_ep, image)
-                    .map(Some)
-                    .ok_or(memmgr_errors::INVALID_ARGUMENT),
-            ),
-            None => (caps, Err(memmgr_errors::INVALID_ARGUMENT)),
-        }
+        delete_caps(req.caps());
+        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
+        return;
     };
-    let served = serve(l, req, dest, image, procmgr_badge, answer.space());
+    // A request with `CAPTURE_IMAGE` carries a cap (`decode_capture`).
+    let (dest, image) = match req.caps().split_last()
+    {
+        Some((&cap, dest)) if capture.image => (
+            dest,
+            cap_badge(service_ep, cap)
+                .map(Some)
+                .ok_or(memmgr_errors::INVALID_ARGUMENT),
+        ),
+        _ => (req.caps(), Ok(None)),
+    };
+    let served = serve(l, &capture, dest, image, answer.space());
     delete_caps(dest);
     match served
     {
@@ -98,31 +97,20 @@ pub(crate) fn handle_capture_chunks(
 
 /// The reply to `req`, whose destination caps are `caps` and whose image
 /// handle's badge, with `CAPTURE_IMAGE`, is `image` (an error label for a
-/// handle that is missing or no SEND on memmgr), or the error label. Each
-/// chunk's pages are put together in the chunk buffer of the receive
-/// thread's chunk space `space` ([`chunk`]).
+/// handle that is no SEND on memmgr), or the error label. Each chunk's pages
+/// are put together in the chunk buffer of the receive thread's chunk space
+/// `space` ([`chunk`]).
 fn serve(
     l: &mut MemLedger,
-    req: &IpcMessage,
+    req: &CaptureRequest<'_>,
     caps: &[u64],
     image: Result<Option<u64>, u64>,
-    procmgr_badge: u64,
     space: &mut ChunkSpace,
 ) -> Result<IpcMessage, u64>
 {
-    if req.badge != procmgr_badge
-    {
-        return Err(memmgr_errors::UNAUTHORIZED);
-    }
-    let (cursor, end, flags) = (req.word(1), req.word(2), req.word(3));
-    let rec = l.find(req.word(0)).ok_or(memmgr_errors::INVALID_ARGUMENT)?;
-    let known = memmgr_labels::CAPTURE_COUNT | memmgr_labels::CAPTURE_IMAGE;
-    if end <= cursor
-        || flags & !known != 0
-        || !cursor.is_multiple_of(PAGE_SIZE)
-        || !end.is_multiple_of(PAGE_SIZE)
-        || !at_boundary(l, rec, cursor)
-        || !at_boundary(l, rec, end)
+    let (cursor, end) = (req.cursor, req.end);
+    let rec = l.find(req.process).ok_or(memmgr_errors::INVALID_ARGUMENT)?;
+    if !at_boundary(l, rec, cursor) || !at_boundary(l, rec, end)
     {
         return Err(memmgr_errors::INVALID_ARGUMENT);
     }
@@ -137,23 +125,14 @@ fn serve(
                 .ok_or(memmgr_errors::INVALID_ARGUMENT)?,
         ),
     };
-    if flags & memmgr_labels::CAPTURE_COUNT != 0
+    if req.count
     {
         return Ok(count(l, rec, image, cursor, end));
     }
-    if req.word_count() < REQUEST_WORDS.saturating_add(caps.len())
-    {
-        return Err(memmgr_errors::INVALID_ARGUMENT);
-    }
-    let mut pages = [0u64; MSG_CAP_SLOTS_MAX];
-    for (i, slot) in pages.iter_mut().enumerate().take(caps.len())
-    {
-        *slot = req.word(REQUEST_WORDS.saturating_add(i));
-    }
     let dest = Dest {
         caps,
-        offset: req.word(4),
-        pages: pages.get(..caps.len()).unwrap_or(&[]),
+        offset: req.offset,
+        pages: req.pages,
         used: 0,
     };
     copy(l, rec, image, cursor, end, dest, space)

@@ -61,7 +61,7 @@ use ipc::IpcMessage;
 use ipc::gate::{Admitted, gate};
 use ipc::serve::{Reply, next_request};
 use namespace_protocol::driver::{self, DriverOp, Holder};
-use namespace_protocol::{NamespaceRights, NodeId, OpenRef};
+use namespace_protocol::{NamespaceRights, NodeId, NodeRequest, OpenRef};
 use viewd_apps::{Action, AppNode, Held};
 
 use self::files::OpenFile;
@@ -311,7 +311,6 @@ impl Apps
             }
         };
         let request = Request {
-            msg,
             admitted: &admitted,
             node,
             rights,
@@ -323,11 +322,11 @@ impl Apps
                 reply_keeping_none(&admitted, code, reply);
                 None
             }
-            (Action::Namespace, _) =>
+            (Action::Namespace(op), _) =>
             {
                 namespace_protocol::dispatch_request(
                     &mut backend::Backend { apps: self },
-                    msg,
+                    &NodeRequest::new(op, &admitted),
                     self.endpoint,
                     reply,
                 );
@@ -430,7 +429,6 @@ fn reply_keeping_none(admitted: &Admitted<'_, DriverOp>, code: u64, reply: &mut 
 /// cap's open's node) and the rights the badge carries.
 struct Request<'a, 'm>
 {
-    msg: &'a IpcMessage,
     admitted: &'a Admitted<'m, DriverOp>,
     node: NodeId,
     rights: NamespaceRights,

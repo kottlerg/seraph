@@ -26,6 +26,7 @@ mod concurrent_map_unmap;
 mod concurrent_notification;
 mod configure_start_race;
 mod copy_source_delete;
+mod cpu_watch;
 mod cspace_recycle;
 mod cspace_registry_arena;
 mod double_enqueue_storm;
@@ -212,6 +213,7 @@ pub fn run_all(ctx: &TestContext)
         configure_start_race::run(ctx)
     );
     run_integration_test!("stress::sleep_list_wide", sleep_list_wide::run(ctx));
+    run_integration_test!("stress::cpu_watch", cpu_watch::run(ctx));
     run_integration_test!("stress::upcall_park_race", upcall_park_race::run(ctx));
     run_integration_test!("stress::fault_bind_race", fault_bind_race::run(ctx));
     run_irq(ctx);

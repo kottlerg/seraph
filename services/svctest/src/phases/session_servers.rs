@@ -63,6 +63,12 @@ const REVOKE_USED: &str = "revoke-server:echo";
 /// grant, is found.
 const SERVER_VIEW: &str = "view listed=0 files=not-found temp=found";
 
+/// What `app-server`'s leader answers the requests its gate refuses on a
+/// client's badge, by the `refused` command
+/// (services/fixtures/leader/README.md § Behaviour).
+const SERVER_REFUSALS: &str = "refused unserved=UnknownLabel no-word=WordCount \
+                               extra-word=WordCount no-cap=CapCount extra-cap=CapCount deleted=1";
+
 /// The identity `keep-client`'s call of `app-server:echo` was answered with,
 /// which the `sessiond_restart` phase compares a later instance's with.
 static KEEP_IDENTITY: AtomicU64 = AtomicU64::new(0);
@@ -126,7 +132,9 @@ pub(super) fn keep_across_restart(operator: u64, send: u64, phase: &str)
 /// A client of `app-server` asks the server's leader what its view holds:
 /// only what the profile's asks and the image grants allow
 /// ([`SERVER_VIEW`]); and to resolve its own app on a job badge it mints,
-/// which its view service answers from the server session's view.
+/// which its view service answers from the server session's view. It then
+/// sends the leader each request its gate refuses on a client's badge
+/// ([`SERVER_REFUSALS`]).
 pub(super) fn server_view(operator: u64, phase: &str)
 {
     let mut client = Session::open_profile(operator, CLIENT_PROFILE, phase);
@@ -139,6 +147,12 @@ pub(super) fn server_view(operator: u64, phase: &str)
     assert_eq!(
         resolved, "job resolve=0x0",
         "{phase}: app-server's leader resolved its own app on a job badge otherwise"
+    );
+    client.send(&format!("refused {USED}"), phase);
+    let refused = client.line_after(&format!("{USED} "), phase);
+    assert_eq!(
+        refused, SERVER_REFUSALS,
+        "{phase}: app-server's gate answered a request it refuses otherwise"
     );
     client.close(phase);
 }

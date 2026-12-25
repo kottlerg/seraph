@@ -5250,6 +5250,30 @@ pub const CRASH_TABLE: crate::gate::Table<CrashOp, crate::gate::BadgeLayout> =
 
 const _: () = core::assert!(CRASH_TABLE.serves_labels(&[CRASH_PARK]));
 
+/// The operations of the endpoint a debugger binds the threads of its target
+/// to, as its request gate admits them ([`DEBUGGER_TABLE`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebuggerOp
+{
+    /// A fault or an upcall of a bound thread, which the kernel delivers.
+    Stop,
+}
+
+/// The gate row of a debugger's endpoint: a fault on a debugger's binding
+/// ([`DEBUGGER_BINDING`]).
+const DEBUGGER_ROWS: [crate::gate::Row<DebuggerOp>; 1] = [crate::gate::fault_row(
+    DebuggerOp::Stop,
+    DEBUGGER_BINDING,
+    crate::gate::Need::Nothing,
+)];
+
+/// The table a debugger checks every message on the endpoint it binds its
+/// target's threads to against (docs/ipc-design.md § Fault endpoints).
+pub const DEBUGGER_TABLE: crate::gate::Table<DebuggerOp, crate::gate::BadgeLayout> =
+    crate::gate::Table::new(&DEBUGGER_ROWS);
+
+const _: () = core::assert!(DEBUGGER_TABLE.serves_labels(&[]));
+
 /// Right of a client badge on procmgr's main endpoint, right 1 of kind 0,
 /// that authorises [`REGISTER_CRASH_SERVICE`], [`ATTACH_PROCESS`], [`LIST_PROCESSES`],
 /// [`DETACH_PROCESS`], [`MAKE_RESIDENT`], [`MAKE_PRIVATE`], [`SNAPSHOT`],
@@ -5855,6 +5879,20 @@ mod proofs
             kani::any(),
         );
     }
+
+    /// As [`every_crash_message_is_decided_by_the_first_failing_check`], over
+    /// the table of a debugger's endpoint.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_debugger_message_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::DEBUGGER_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6271,6 +6309,35 @@ mod tests
             decide(&request(CRASH_PARK, 0, 1, 0)),
             Err((Refusal::WordCount, crate::gate::REQUEST_REFUSED))
         );
+    }
+
+    // Defect caught: a stop of a thread the debugger bound refused, which
+    // would kill the thread under the debugger; or a message that is no
+    // fault, or a fault of another binding's, taken as a stop.
+    #[test]
+    fn the_debugger_table_admits_a_stop_of_its_binding_alone()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::gate::Refusal;
+        use procmgr_labels::{DEBUGGER_BINDING, DEBUGGER_TABLE, THREAD_CRASH_BINDING};
+        use syscall_abi::FAULT_LABEL;
+        let decide = |label, kind: Kind, words| {
+            let badge = Badge::new(kind, Rights::NONE, 1).unwrap().raw();
+            DEBUGGER_TABLE.admit(label, badge, words, 0).map(|_| ())
+        };
+        for words in [4, 5]
+        {
+            assert_eq!(decide(FAULT_LABEL, DEBUGGER_BINDING, words), Ok(()));
+        }
+        assert_eq!(
+            decide(FAULT_LABEL, DEBUGGER_BINDING, 3),
+            Err(Refusal::WordCount)
+        );
+        for kind in [Kind::CLIENT, THREAD_CRASH_BINDING]
+        {
+            assert_eq!(decide(FAULT_LABEL, kind, 4), Err(Refusal::WrongKind));
+        }
+        assert_eq!(decide(1, DEBUGGER_BINDING, 4), Err(Refusal::UnknownLabel));
     }
 
     // Defect caught: a stop, continue or observe served on a job-control

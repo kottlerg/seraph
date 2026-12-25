@@ -125,11 +125,12 @@ procmgr's ELF identically to memmgr. Before starting procmgr's thread,
 init:
 
 1. Mints a badged `SEND|GRANT` cap on memmgr's endpoint (`cap_derive_badge`
-   with a client badge (kind 0) over 48 random bits of nonzero identity and
-   without the `memmgr_labels::PHYS_CLASS` right, so procmgr's own grants
-   lack the Memory `Phys` right) identifying procmgr, and passes that badge to
-   memmgr in memmgr's bootstrap round so memmgr gates the procmgr-only
-   labels on it.
+   with a client badge (kind 0) over 48 random bits of nonzero identity whose
+   one right is `memmgr_labels::PROCESS_AUTHORITY`, which memmgr's gate
+   requires of its procmgr-only labels; without `memmgr_labels::PHYS_CLASS`,
+   procmgr's own grants lack the Memory `Phys` right) identifying procmgr, and
+   passes that badge to memmgr in memmgr's bootstrap round, so memmgr keeps
+   procmgr's process record under it.
 2. Installs that cap into procmgr's `ProcessInfo.memmgr_endpoint_cap`
    so procmgr's std `_start` finds memmgr on its first IPC.
 3. Starts procmgr's thread. Procmgr's heap-bootstrap path issues
@@ -192,10 +193,10 @@ installs devmgr's `/system/services/drivers/` cap via
 `devmgr_labels::SET_DRIVERS_DIR`.
 The provider names (`timed`, `pwrmgr.shutdown`, `acpid.power`, and, only in an image that stages
 pwrmgr's and acpid's test recipes, an svctest image or a test image, `pwrmgr.deny`, `acpid.deny`
-and the seed-only `acpid.power.test`, and only in an svctest or ubench image, `sessiond.deny`) are
-published by svcmgr's provider path on each provider's launch.
-Recipes for all svcmgr-supervised services live on disk at
-`/system/config/svcmgr/services/<name>.svc`, not on the wire — see
+and the seed-only `pwrmgr.shutdown.test` and `acpid.power.test`, and only in an svctest or ubench
+image, `sessiond.deny`) are published by svcmgr's provider path on each provider's launch. Recipes
+for all svcmgr-supervised services live on disk at `/system/config/svcmgr/services/<name>.svc`, not
+on the wire — see
 [`services/svcmgr/docs/service-definitions.md`](../services/svcmgr/docs/service-definitions.md).
 
 A boot module runs only during bootstrap: devmgr starts its driver modules in its IOMMU and boot

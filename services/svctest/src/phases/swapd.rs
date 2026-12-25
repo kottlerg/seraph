@@ -10,6 +10,9 @@
 //! RAM slot store, and reuses `memmgr_swap`'s fixture and hog (`super::swap`),
 //! whose failure messages name that phase.
 //!
+//! The phase first checks the refusals of swapd's request gate through the
+//! `swapd.restore` seed ([`refusals`]).
+//!
 //! Each part first holds the level at `LOW` until memmgr holds chunks of the
 //! fixture's main region swapped. Part A then makes every other range of every
 //! process resident, so every chunk swapped, and later on disk, is the
@@ -82,6 +85,7 @@ use super::swap_client::{
     Buffer, Slots, await_normal, disk_and_free, done, isolate, restore, stored, take,
 };
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 use crate::suspend::Suspended;
 
@@ -437,12 +441,30 @@ fn part_c(
     );
 }
 
+/// The request gate of swapd's endpoint, through `send`, svctest's
+/// `swapd.restore` seed of the client kind, which the table admits nothing on:
+/// a label it does not serve, and a forged fault, which only the redirect kind
+/// may deliver, are refused, and the caps each carried deleted.
+fn refusals(send: u64)
+{
+    assert_ne!(send, 0, "{PHASE}: no swapd.restore seed");
+    let gate = GateCheck {
+        table: &ipc::swapd_labels::TABLE,
+        send,
+        server: "swapd",
+        phase: PHASE,
+    };
+    gate.refuses_unknown_label();
+    gate.refuses_fault();
+}
+
 /// The phase (see the module documentation).
 fn swapd_phase(caps: &Caps)
 {
     let authority = caps.debug_authority;
     assert_ne!(authority, 0, "{PHASE}: no debug authority");
     assert_ne!(caps.memmgr_swap, 0, "{PHASE}: no memmgr.swap seed");
+    refusals(caps.swapd_restore);
 
     let mut hog = Hog::new();
     let _ = settle_resident(authority, PHASE, None);

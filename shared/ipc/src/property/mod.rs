@@ -45,6 +45,7 @@ pub(crate) mod crashd;
 pub(crate) mod devmgr;
 pub(crate) mod drivers;
 pub(crate) mod fs;
+pub(crate) mod init_log;
 pub(crate) mod iommu;
 pub(crate) mod log;
 pub(crate) mod memmgr;
@@ -54,6 +55,7 @@ pub(crate) mod sessiond;
 pub(crate) mod snapshot;
 pub(crate) mod svcmgr;
 pub(crate) mod swapd;
+pub(crate) mod timed;
 pub(crate) mod vfsd;
 pub(crate) mod viewd;
 
@@ -151,13 +153,6 @@ impl<'a> Input<'a>
         u16::from_le_bytes([self.shape_byte(i), self.shape_byte(i.saturating_add(1))])
     }
 
-    /// Rights byte `i` of the shape word names, for a check that a badge
-    /// carrying more rights is served too.
-    fn more_rights(&self, i: usize) -> u16
-    {
-        u16::from(self.shape_byte(i)) << 4
-    }
-
     /// The count of capabilities the shape word names.
     fn cap_count(&self) -> usize
     {
@@ -182,10 +177,16 @@ impl<'a> Input<'a>
         self.data().get(i).copied().unwrap_or(0)
     }
 
-    /// The badge the gates' checks read the message on: its first data word.
+    /// The badge the gates' checks read the message on: its first data word,
+    /// or, for a message with none, the last word before its data words, so a
+    /// row that asks a right and admits no data word is reached too.
     fn badge(&self) -> u64
     {
-        self.datum(0)
+        self.data()
+            .first()
+            .or_else(|| self.words.get(META_WORDS - 1))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// [`request_gate_holds`] of `table` on the message, badged
@@ -228,6 +229,7 @@ pub fn ipc_holds(input: &[u8])
     devmgr::holds(&input);
     drivers::holds(&input);
     fs::holds(&input);
+    init_log::holds(&input);
     iommu::holds(&input);
     log::holds(&input);
     memmgr::holds(&input);
@@ -237,6 +239,7 @@ pub fn ipc_holds(input: &[u8])
     snapshot::holds(&input);
     svcmgr::holds(&input);
     swapd::holds(&input);
+    timed::holds(&input);
     vfsd::holds(&input);
     viewd::holds(&input);
 }
@@ -399,60 +402,6 @@ pub(crate) fn name_block_holds(req: &IpcMessage, at: usize, max: usize)
             "a name block's bytes were misplaced"
         );
     }
-}
-
-/// Whether a badge with more rights of its kind is still served `opcode` by
-/// `gate`, the additive half of each kind-and-rights gate's contract.
-fn wider_still_served(gate: fn(u64, u64) -> bool, opcode: u64, badge: Badge, more: u16)
-{
-    let Some(more) = Rights::from_raw(more)
-    else
-    {
-        return;
-    };
-    let wider =
-        Badge::with_identity_bits(badge.kind(), badge.rights().union(more), badge.identity());
-    assert!(
-        gate(opcode, wider.raw()),
-        "a badge with more rights was refused a label"
-    );
-}
-
-/// `gate` serves each label of `labels` on a client badge carrying the
-/// label's right; no other label, and no label on another kind; and a badge
-/// carrying more rights of its kind is served every label the badge is.
-fn client_gate_holds(
-    gate: fn(u64, u64) -> bool,
-    labels: &[(&[u64], Rights)],
-    opcode: u64,
-    raw: u64,
-    more: u16,
-)
-{
-    if !gate(opcode, raw)
-    {
-        return;
-    }
-    let badge = Badge::from_raw(raw);
-    let right = labels
-        .iter()
-        .find(|(defined, _)| defined.contains(&opcode))
-        .map(|&(_, right)| right);
-    assert!(right.is_some(), "a gate served a label it does not define");
-    let Some(right) = right
-    else
-    {
-        return;
-    };
-    assert!(
-        badge.kind() == Kind::CLIENT,
-        "a label was served on another kind"
-    );
-    assert!(
-        badge.rights().contains(right),
-        "a label was served without its right"
-    );
-    wider_still_served(gate, opcode, badge, more);
 }
 
 /// The request gate ([`crate::gate`], docs/ipc-design.md § Admission) decides
@@ -738,6 +687,7 @@ mod seeds
 
     use super::{Input, MAX_WORDS};
     use crate::IpcMessage;
+    use crate::gate::{Layout, Table, gate_with};
 
     /// The checked-in inputs of the fuzz target `ipc` of the `kinds` given
     /// (`seeds`, `regressions`).
@@ -791,6 +741,32 @@ mod seeds
     pub(super) fn input_message(input: &[u8]) -> IpcMessage
     {
         *Input::read(input, &mut [0; MAX_WORDS]).message()
+    }
+
+    /// Each seed's message on the badge the gate's checks read it on
+    /// ([`Input::badge`]).
+    pub(super) fn badged_seeds() -> Vec<IpcMessage>
+    {
+        named_seeds()
+            .iter()
+            .map(|(_, bytes)| {
+                let mut words = [0; MAX_WORDS];
+                let input = Input::read(bytes, &mut words);
+                IpcMessage {
+                    badge: input.badge(),
+                    ..*input.message()
+                }
+            })
+            .collect()
+    }
+
+    /// Whether `table` admits a seed, so the search starts past its
+    /// refusals.
+    pub(super) fn reach<Op: Copy, L: Layout>(table: &Table<Op, L>) -> bool
+    {
+        badged_seeds()
+            .iter()
+            .any(|msg| gate_with(table, msg, |_| {}).is_ok())
     }
 }
 

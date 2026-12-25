@@ -48,12 +48,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
-use ipc::viewd_labels::{self as vl, Endpoint};
-use ipc::{IpcMessage, viewd_errors};
+use ipc::viewd_errors;
+use ipc::viewd_labels::{self as vl, ViewOp};
 use namespace_protocol::rights::{EXEC, LOOKUP, MUTATE_DIR, READ, READDIR, STAT, WRITE};
 use namespace_protocol::{
     EntryName, EntryTarget, EntryView, MemoryReply, NamespaceBackend, NamespaceRights, NodeId,
-    NodeKind, NodeStat, NsError,
+    NodeKind, NodeOp, NodeRequest, NodeStat, NsError,
 };
 use syscall_abi::SyscallError;
 use viewd_compose::forwards::{self, Forwards};
@@ -911,11 +911,11 @@ impl Viewd
         ))
     }
 
-    /// Serve the namespace request `msg`, the gate having admitted it, and
-    /// leave its reply in `reply`. A walk forwarded to an entry whose cap
+    /// Serve the admitted namespace request `request` and leave its reply in
+    /// `reply`. A walk forwarded to an entry whose cap
     /// is stale (`InvalidCapability`, `NoReceiver`) is walked again once,
     /// to the entry's cap walked to anew.
-    fn serve_node(&self, msg: &IpcMessage, ipc_buf: *mut u64, reply: &mut Reply)
+    fn serve_node(&self, request: &NodeRequest<'_>, ipc_buf: *mut u64, reply: &mut Reply)
     {
         for pass in 0..2
         {
@@ -928,7 +928,7 @@ impl Viewd
             };
             let Some(walk) = namespace_protocol::dispatch_request_or_forward(
                 &mut tree,
-                msg,
+                request,
                 self.namespace,
                 reply,
             )
@@ -1457,6 +1457,34 @@ impl NamespaceBackend for Tree<'_>
     fn close(&mut self, _node: NodeId) {}
 }
 
+/// The namespace operation `op` is; `None` for an operation of another of
+/// viewd's endpoints (`ViewOp::served_on`).
+const fn node_op(op: ViewOp) -> Option<NodeOp>
+{
+    match op
+    {
+        ViewOp::Lookup => Some(NodeOp::Lookup),
+        ViewOp::Stat => Some(NodeOp::Stat),
+        ViewOp::Readdir => Some(NodeOp::Readdir),
+        ViewOp::Forward => Some(NodeOp::Forward),
+        ViewOp::Init
+        | ViewOp::Resolve
+        | ViewOp::ResolveApp
+        | ViewOp::JobBadge
+        | ViewOp::LaunchView
+        | ViewOp::AdoptLeader
+        | ViewOp::Referrals
+        | ViewOp::Ticket
+        | ViewOp::VolumePlacer
+        | ViewOp::AddVolume
+        | ViewOp::InheritView
+        | ViewOp::ResolveInJob
+        | ViewOp::ResolveAppInJob
+        | ViewOp::NamedCaps
+        | ViewOp::Spaces => None,
+    }
+}
+
 /// Serve the namespace endpoint `namespace` on `viewd`'s view for viewd's
 /// lifetime, beside the other receivers. A receive that keeps failing exits
 /// viewd (`ipc::recv_guard`), and sessiond ends the session.
@@ -1482,12 +1510,18 @@ pub(crate) fn serve_namespace(viewd: &'static Viewd, namespace: u64) -> !
         match gate(&vl::TABLE, &msg)
         {
             Err(refused) => reply.set(refused.reply()),
-            Ok(admitted) if !admitted.op().served_on(Endpoint::Namespace) =>
+            Ok(admitted) =>
             {
-                crate::delete_caps(admitted.caps());
-                reply.set(crate::wrong_kind());
+                if let Some(op) = node_op(admitted.op())
+                {
+                    viewd.serve_node(&NodeRequest::new(op, &admitted), ipc_buf, &mut reply);
+                }
+                else
+                {
+                    crate::delete_caps(admitted.caps());
+                    reply.set(crate::wrong_kind());
+                }
             }
-            Ok(_) => viewd.serve_node(&msg, ipc_buf, &mut reply),
         }
     }
 }

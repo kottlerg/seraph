@@ -277,24 +277,6 @@ fn bind_fault_observer(
     }
 }
 
-/// Draw a fresh non-zero driver-child bootstrap badge: a random `u64` from the
-/// kernel entropy pool, redrawn off the reserved `0` value (an unbadged SEND
-/// carries badge 0). Random rather than monotonic so the driver-spawn count it
-/// would otherwise leak stays unguessable; both spawn paths match the bootstrap
-/// round by badge value, not index. Returns `None` if the entropy draw fails.
-/// The loop is unbounded but redraws only on a zero draw, at 2^-64 per draw.
-fn mint_bootstrap_badge() -> Option<u64>
-{
-    loop
-    {
-        let b = syscall::random_u64().ok()?;
-        if b != 0
-        {
-            return Some(b);
-        }
-    }
-}
-
 /// The argv and env a driver is created with: its create `name` (its bundle
 /// entry name or install path) as its one argument, under which procmgr lists
 /// it to a debugger (`procmgr_labels::LIST_PROCESSES`); and devmgr's own
@@ -601,7 +583,7 @@ pub fn spawn_bound_driver(config: &BoundSpawnConfig, ipc_buf: *mut u64) -> Drive
         std::os::seraph::log!(warn: "driver spawn: IOMMU units out of order or past their bound");
         return DriverSpawn::Failed;
     }
-    let Some(child_badge) = mint_bootstrap_badge()
+    let Some(child_badge) = ipc::bootstrap::draw_child_badge()
     else
     {
         std::os::seraph::log!(warn: "driver spawn: entropy draw failed");

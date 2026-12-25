@@ -22,7 +22,8 @@
 //!   loops on `ipc_recv` over the master log endpoint. Each
 //!   `STREAM_BYTES` message carries a badge (delivered by the kernel
 //!   from the badged SEND cap they hold) and a length-prefixed payload.
-//!   The thread maintains a per-badge line buffer; on `\n` it emits
+//!   The thread serves only what the request gate admits
+//!   (`ipc::init_log::TABLE`). It maintains a per-badge line buffer; on `\n` it emits
 //!   `[sec.usfrac] LEVEL  [name] <line>\r\n` (`logd_codec::prefix`) to the
 //!   serial port AND records the line in a bounded
 //!   history ring for handover to real-logd. A `STREAM_RECORD` message is
@@ -50,12 +51,14 @@ use crate::bootstrap::BootArena;
 use init_protocol::InitInfo;
 use init_sender_table::{SenderSlot, SenderTable};
 
-use ipc::log_labels::{HANDOVER_PULL, HANDOVER_RELEASE};
+use ipc::gate::gate;
+use ipc::init_log::InitLogOp;
+use ipc::log_labels::{LogOp, StreamOp};
 use ipc::log_record::{RECORD_MAX_BYTES, Record};
 use ipc::serve::{Reply, next_request};
 use ipc::stream_labels::{
     LEVEL_CRITICAL, LEVEL_EMERGENCY, LEVEL_INFO, LEVEL_WARN, RECORD_ACCEPTED, RECORD_REJECTED,
-    STREAM_BYTES, STREAM_RECORD, age_of, length_bits, length_of, level_bits, level_of,
+    STREAM_BYTES, age_of, length_bits, length_of, level_bits, level_of,
 };
 use logd_codec::LINE_BUF_SIZE;
 use logd_codec::handover::{self, NameResend};
@@ -464,7 +467,9 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, _err: i64)
 
 /// Receive byte-stream messages from services and write them to the serial
 /// port, prefixing each line with the sender's `[name]` (extracted from the
-/// per-message kernel-delivered badge). Also services real-logd's
+/// per-message kernel-delivered badge). The request gate decides each message
+/// first (`ipc::init_log::TABLE`), and one it refuses is answered its refusal,
+/// so only a sender real-logd serves gets a slot. Also services real-logd's
 /// `HANDOVER_PULL` data drain and its terminal `HANDOVER_RELEASE`; an
 /// acknowledged release sets `HANDOVER_COMPLETE`, and the next loop
 /// iteration self-terminates the thread. Every reply ends its turn and goes
@@ -548,63 +553,95 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
         };
         guard.on_success();
 
-        let label_id = recv.label & 0xFFFF;
-        let byte_len = length_of(recv.label);
-        if label_id == STREAM_BYTES
+        let request = match gate(&ipc::init_log::TABLE, &recv)
         {
-            consume_bytes(senders, history, &recv, recv.badge, byte_len);
-            reply.set_status(0);
+            Ok(request) => request,
+            Err(refused) =>
+            {
+                reply.set(refused.reply());
+                continue;
+            }
+        };
+        match request.op()
+        {
+            InitLogOp::Log(LogOp::Stream(op)) =>
+            {
+                reply.set_status(take_stream(op, senders, history, &mut drain, &recv));
+            }
+            InitLogOp::HandoverPull =>
+            {
+                // The first pull ends the kernel log reading: the kernel's lines
+                // so far are written and in the history this drain sends, and
+                // real-logd reads the rest after the release.
+                kernel.stop(history);
+                drain_begun = true;
+                reply.set(drain.next_chunk(senders, history));
+            }
+            InitLogOp::HandoverRelease =>
+            {
+                // Real-logd's terminal release: the sole init-logd exit trigger,
+                // independent of the data drain's progress (`release_status`). On
+                // an ack the next loop iteration self-terminates the thread.
+                drain_begun = true;
+                let status = release_status(&mut drain, &mut kernel, history);
+                reply.set_status(status);
+                if status == handover::RELEASE_ACK
+                {
+                    // The thread exits at the loop's top and receives no more, so
+                    // the acknowledgement goes alone. No flush of this slot binds
+                    // a call (one sends alone, and the other loop makes none), so
+                    // none is held to refuse.
+                    // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
+                    unsafe { reply.send_last(|_| 0, ipc_buf_raw) };
+                    HANDOVER_COMPLETE.store(true, core::sync::atomic::Ordering::Release);
+                }
+            }
+            InitLogOp::Log(
+                op @ (LogOp::Read(_)
+                | LogOp::SinkList
+                | LogOp::SinkSet
+                | LogOp::Flush
+                | LogOp::CrashOrigin
+                | LogOp::Minter(_)),
+            ) =>
+            {
+                // A label only real-logd serves: the answer its protocol reads as
+                // no logd serving it yet, or that holds of init-logd.
+                reply.set(handover::unserved_reply(drain_begun, op, &recv));
+            }
         }
-        else if label_id == STREAM_RECORD
+        delete_moved_caps(&recv);
+    }
+}
+
+/// Take an admitted stream message, and return the status to answer it with:
+/// the lines and names go to the sender's slot, which the message's badge
+/// names.
+fn take_stream(
+    op: StreamOp,
+    senders: &mut SenderTable<MAX_SENDERS>,
+    history: &mut HistoryRing<HISTORY_RING_BYTES>,
+    drain: &mut HandoverDrain,
+    recv: &ipc::IpcMessage,
+) -> u64
+{
+    let byte_len = length_of(recv.label);
+    match op
+    {
+        StreamOp::Bytes =>
         {
-            let status = consume_record(senders, history, &recv, recv.badge, byte_len);
-            reply.set_status(status);
+            consume_bytes(senders, history, recv, recv.badge, byte_len);
+            0
         }
-        else if label_id == ipc::stream_labels::STREAM_REGISTER_NAME
+        StreamOp::Record => consume_record(senders, history, recv, recv.badge, byte_len),
+        StreamOp::RegisterName =>
         {
-            if let Some(slot_idx) = register_sender_name(senders, &recv, recv.badge, byte_len)
+            if let Some(slot_idx) = register_sender_name(senders, recv, recv.badge, byte_len)
             {
                 drain.name_resend.note_name_change(slot_idx);
             }
-            reply.set_status(0);
+            0
         }
-        else if label_id == HANDOVER_PULL && handover::drives_handover(recv.badge)
-        {
-            // The first pull ends the kernel log reading: the kernel's lines
-            // so far are written and in the history this drain sends, and
-            // real-logd reads the rest after the release.
-            kernel.stop(history);
-            drain_begun = true;
-            reply.set(drain.next_chunk(senders, history));
-        }
-        else if label_id == HANDOVER_RELEASE && handover::drives_handover(recv.badge)
-        {
-            // Real-logd's terminal release: the sole init-logd exit trigger,
-            // independent of the data drain's progress (`release_status`). On
-            // an ack the next loop iteration self-terminates the thread.
-            drain_begun = true;
-            let status = release_status(&mut drain, &mut kernel, history);
-            reply.set_status(status);
-            if status == handover::RELEASE_ACK
-            {
-                // The thread exits at the loop's top and receives no more, so
-                // the acknowledgement goes alone. No flush of this slot binds
-                // a call (one sends alone, and the other loop makes none), so
-                // none is held to refuse.
-                // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
-                unsafe { reply.send_last(|_| 0, ipc_buf_raw) };
-                HANDOVER_COMPLETE.store(true, core::sync::atomic::Ordering::Release);
-            }
-        }
-        else
-        {
-            // A label init-logd does not serve, a handover label from a log
-            // sender rather than real-logd's unbadged SEND among them: the
-            // refusal its protocol reads as one, the drain and the release
-            // untouched.
-            reply.set(handover::unserved_reply(drain_begun, &recv));
-        }
-        delete_moved_caps(&recv);
     }
 }
 

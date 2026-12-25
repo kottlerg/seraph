@@ -296,20 +296,11 @@ services it with the ordinary receive/reply cycle. See [Fault Handling](fault-ha
 
 ## Request Contract
 
-Implementation status: the gate, its table type, the refusal reply and the capability-deletion
-rule below are implemented in `shared/ipc` (`ipc::gate`), and the servers and requests
-[shared/ipc/README.md](../shared/ipc/README.md) § Serving lists are served through them. Every other
-request moving to them is design intent; not yet implemented
-([#1911](https://github.com/kottlerg/seraph/issues/1911) to
-[#1918](https://github.com/kottlerg/seraph/issues/1918)). Until its labels move, a protocol's
-dispatcher checks its own labels, word counts and badges
-([threat-model.md](threat-model.md) § IPC Handlers), and the namespace protocol checks its badged
-labels against its rights table
-([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)).
-
 Every server checks each request it receives against one constant table before any handler runs,
-through one generic gate in `shared/ipc`. A request the table does not admit is refused by the gate
-with one reply, and no handler sees it.
+through one generic gate in `shared/ipc` (`ipc::gate`). A request the table does not admit is
+refused by the gate with one reply, and no handler sees it.
+[shared/ipc/README.md](../shared/ipc/README.md) § Serving lists each server's table, and the
+receives that have none and why, test stand-ins among them.
 
 ### Gate table
 
@@ -330,16 +321,19 @@ says. The table has no version column: no request carries a version word.
 
 ### Badge decode
 
-The gate reads a badge's kind and rights through the layout its table names. A verb-gated
-endpoint's badge uses the shared badge type of `shared/ipc`
-([#2113](https://github.com/kottlerg/seraph/issues/2113)): an identity, a rights field and a kind.
-A namespace endpoint's badge keeps the namespace layout, whose node, open and session forms, told
+The gate reads a badge's kind and rights through the layout its table names. A verb-gated endpoint's
+badge uses the shared badge type of `shared/ipc`
+([#2113](https://github.com/kottlerg/seraph/issues/2113)): an identity, a rights field and a kind. A
+namespace endpoint's badge keeps the namespace layout, whose node, open and session forms, told
 apart by its kind flags, are its kinds: a node badge's rights field is its bits 40 to 63, an open
 badge's its bits 40 to 47, and a session badge has none; the kind flags and the identifier bits are
 never read as rights ([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)
 § Badge shape). An un-badged capability's badge, 0, has no rights; it is kind 0 on a verb-gated
 endpoint, and on a namespace endpoint, whose kind 0 is a node capability, a service kind of its own
-(`namespace_protocol::driver::SERVICE`).
+(`namespace_protocol::driver::SERVICE`). On the master log endpoint, while init-logd serves it, it
+is a kind of its own too (`ipc::init_log::HANDOVER`), since the un-badged capability real-logd takes
+the handover through is authority there that no log sender's badge carries
+([handover-protocol.md](../services/logd/docs/handover-protocol.md) § Answers before the release).
 
 ### Admission
 
@@ -393,10 +387,6 @@ fault again.
 ---
 
 ## Interface Versions
-
-Until its server serves its requests through the request gate (§ Request Contract), a protocol
-keeps its version constant and its check, as [shared/ipc/README.md](../shared/ipc/README.md)
-§ Wire Stability lists them.
 
 The rules are [conventions.md](conventions.md) § ABI / wire-protocol versions: a released label
 keeps its request shape, reply shape and meaning, and from v1.0.0 a change adds a label and retires

@@ -15,13 +15,18 @@
 //! node or the open the badge carries. The table checks the label, the badge's
 //! kind and rights, and the word and capability counts; the decoders check
 //! the fields inside the words. What a request names (a live node, an open, a
-//! session) stays the driver's to check. The per-session endpoint requests,
-//! un-badged on the service endpoint, have their own table
-//! (`ipc::fs_labels::ENDPOINT_TABLE`).
+//! session) stays the driver's to check. A `NS_*` request, [`DriverOp::Node`], goes to
+//! the dispatcher ([`crate::dispatch_request`]) as a
+//! [`crate::NodeRequest`]; a per-session endpoint request,
+//! [`DriverOp::Endpoint`], is read by `ipc::fs_labels::decode_endpoint`.
 //!
-//! The rows ask the rights [`crate::gate`]'s `RIGHTS_TABLE` asks of each
-//! label, which a test compares, so a driver on either gate gives a label the
-//! same rights.
+//! A server that keeps no opens and serves no `FS_*` label (vfsd's
+//! synthetic tree) gates on this table too, and answers the operations it
+//! does not serve from its match on the operation.
+//!
+//! A new label takes a [`DriverOp`], a row in `ROWS` for each kind of cap
+//! it is sent on, and an entry in [`LABELS`]; the gate refuses a label with
+//! no row.
 
 // Under `rustc-dep-of-std` the crate root is `no_core`, and a submodule needs
 // its own prelude import.
@@ -29,10 +34,12 @@
 use core::prelude::rust_2024::*;
 
 use ipc::badge::{Kind, Rights};
+use ipc::fs_labels::EndpointOp;
 use ipc::gate::{Admitted, Count, Decoded, Layout, Need, Row, Table, WHOLE_LABEL};
 use ipc::{fs_errors, fs_labels, ns_labels};
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
+use crate::NodeOp;
 use crate::badge::{
     NODE_ID_BITS, NODE_ID_MASK, NodeId, OPEN_INSTANCE, OpenRef, SESSION, gather_id,
 };
@@ -92,18 +99,15 @@ impl Layout for DriverLayout
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverOp
 {
-    /// `ns_labels::NS_LOOKUP`.
-    Lookup,
-    /// `ns_labels::NS_STAT`.
-    Stat,
-    /// `ns_labels::NS_READDIR`.
-    Readdir,
-    /// `ns_labels::NS_FORWARD`.
-    Forward,
+    /// A `NS_*` label, which [`crate::dispatch_request`] serves.
+    Node(NodeOp),
     /// `fs_labels::FS_MOUNT`.
     Mount,
     /// `fs_labels::FS_UNMOUNT`.
     Unmount,
+    /// `fs_labels::FS_ADD_SESSION_ENDPOINT` or
+    /// `fs_labels::FS_END_SESSION_ENDPOINT`.
+    Endpoint(EndpointOp),
     /// `fs_labels::FS_SESSION`.
     Session,
     /// `fs_labels::FS_OPEN`.
@@ -209,7 +213,13 @@ const fn row(
 /// The stateless file labels are served on a node cap and on an open cap,
 /// with the rights the badge carries; `FS_CLOSE`, `FS_READ_MEMORY` and
 /// `FS_RELEASE_MEMORY` only on an open cap.
-const ROWS: [Row<DriverOp>; 28] = {
+///
+/// The gate takes the first row of a request's label and kind, and no two
+/// rows match one request, so the order decides only how many rows a request
+/// passes: a program's reads come first, then its walks and opens, and
+/// `FS_SESSION` and the un-badged service labels, sent once a session or a
+/// mount, last.
+const ROWS: [Row<DriverOp>; 30] = {
     use DriverOp as Op;
     let none = Count::exactly(0);
     let name = Count::between(0, NAME_WORDS);
@@ -219,92 +229,10 @@ const ROWS: [Row<DriverOp>; 28] = {
     let write = Need::Every(right(rights::WRITE));
     [
         row(
-            Op::Lookup,
-            ns_labels::NS_LOOKUP,
-            LENGTH_MASK,
-            NODE,
-            Need::Every(right(rights::LOOKUP)),
-            walk,
-            none,
-        ),
-        row(
-            Op::Stat,
-            ns_labels::NS_STAT,
-            WHOLE_LABEL,
-            NODE,
-            Need::Every(right(rights::STAT)),
-            none,
-            none,
-        ),
-        row(
-            Op::Readdir,
-            ns_labels::NS_READDIR,
-            WHOLE_LABEL,
-            NODE,
-            Need::Every(right(rights::READDIR)),
-            Count::exactly(1),
-            none,
-        ),
-        // The walk checks LOOKUP itself, within the request's bound.
-        row(
-            Op::Forward,
-            ns_labels::NS_FORWARD,
-            LENGTH_MASK,
-            NODE,
-            ANY_RIGHT,
-            walk,
-            none,
-        ),
-        row(
-            Op::Mount,
-            fs_labels::FS_MOUNT,
-            WHOLE_LABEL,
-            SERVICE,
-            Need::Nothing,
-            Count::exactly(1),
-            none,
-        ),
-        row(
-            Op::Unmount,
-            fs_labels::FS_UNMOUNT,
-            UNMOUNT_MASK,
-            SERVICE,
-            Need::Nothing,
-            Count::exactly(1),
-            none,
-        ),
-        row(
-            Op::Session,
-            fs_labels::FS_SESSION,
-            WHOLE_LABEL,
-            NODE,
-            ANY_RIGHT,
-            none,
-            Count::between(0, 1),
-        ),
-        row(
-            Op::Open,
-            fs_labels::FS_OPEN,
-            WHOLE_LABEL,
-            NODE,
-            ANY_RIGHT,
-            none,
-            Count::between(0, 2),
-        ),
-        row(
-            Op::Close,
-            fs_labels::FS_CLOSE,
-            WHOLE_LABEL,
-            OPEN,
-            ANY_RIGHT,
-            none,
-            none,
-        ),
-        row(
             Op::Read,
             fs_labels::FS_READ,
             WHOLE_LABEL,
-            NODE,
+            OPEN,
             read,
             Count::exactly(2),
             none,
@@ -313,7 +241,7 @@ const ROWS: [Row<DriverOp>; 28] = {
             Op::Read,
             fs_labels::FS_READ,
             WHOLE_LABEL,
-            OPEN,
+            NODE,
             read,
             Count::exactly(2),
             none,
@@ -337,12 +265,58 @@ const ROWS: [Row<DriverOp>; 28] = {
             none,
         ),
         row(
-            Op::Write,
-            fs_labels::FS_WRITE,
+            Op::Node(NodeOp::Lookup),
+            ns_labels::NS_LOOKUP,
             LENGTH_MASK,
             NODE,
-            write,
+            Need::Every(right(rights::LOOKUP)),
             walk,
+            none,
+        ),
+        // The walk checks LOOKUP itself, within the request's bound.
+        row(
+            Op::Node(NodeOp::Forward),
+            ns_labels::NS_FORWARD,
+            LENGTH_MASK,
+            NODE,
+            ANY_RIGHT,
+            walk,
+            none,
+        ),
+        row(
+            Op::Node(NodeOp::Stat),
+            ns_labels::NS_STAT,
+            WHOLE_LABEL,
+            NODE,
+            Need::Every(right(rights::STAT)),
+            none,
+            none,
+        ),
+        row(
+            Op::Node(NodeOp::Readdir),
+            ns_labels::NS_READDIR,
+            WHOLE_LABEL,
+            NODE,
+            Need::Every(right(rights::READDIR)),
+            Count::exactly(1),
+            none,
+        ),
+        row(
+            Op::Open,
+            fs_labels::FS_OPEN,
+            WHOLE_LABEL,
+            NODE,
+            ANY_RIGHT,
+            none,
+            Count::between(0, 2),
+        ),
+        row(
+            Op::Close,
+            fs_labels::FS_CLOSE,
+            WHOLE_LABEL,
+            OPEN,
+            ANY_RIGHT,
+            none,
             none,
         ),
         row(
@@ -355,10 +329,19 @@ const ROWS: [Row<DriverOp>; 28] = {
             none,
         ),
         row(
+            Op::Write,
+            fs_labels::FS_WRITE,
+            LENGTH_MASK,
+            NODE,
+            write,
+            walk,
+            none,
+        ),
+        row(
             Op::WriteMemory,
             fs_labels::FS_WRITE_MEMORY,
             WHOLE_LABEL,
-            NODE,
+            OPEN,
             write,
             Count::exactly(3),
             Count::between(0, 1),
@@ -367,7 +350,7 @@ const ROWS: [Row<DriverOp>; 28] = {
             Op::WriteMemory,
             fs_labels::FS_WRITE_MEMORY,
             WHOLE_LABEL,
-            OPEN,
+            NODE,
             write,
             Count::exactly(3),
             Count::between(0, 1),
@@ -376,7 +359,7 @@ const ROWS: [Row<DriverOp>; 28] = {
             Op::Truncate,
             fs_labels::FS_TRUNCATE,
             WHOLE_LABEL,
-            NODE,
+            OPEN,
             write,
             Count::exactly(1),
             none,
@@ -385,7 +368,7 @@ const ROWS: [Row<DriverOp>; 28] = {
             Op::Truncate,
             fs_labels::FS_TRUNCATE,
             WHOLE_LABEL,
-            OPEN,
+            NODE,
             write,
             Count::exactly(1),
             none,
@@ -471,6 +454,51 @@ const ROWS: [Row<DriverOp>; 28] = {
             none,
             none,
         ),
+        row(
+            Op::Session,
+            fs_labels::FS_SESSION,
+            WHOLE_LABEL,
+            NODE,
+            ANY_RIGHT,
+            none,
+            Count::between(0, 1),
+        ),
+        row(
+            Op::Mount,
+            fs_labels::FS_MOUNT,
+            WHOLE_LABEL,
+            SERVICE,
+            Need::Nothing,
+            none,
+            none,
+        ),
+        row(
+            Op::Unmount,
+            fs_labels::FS_UNMOUNT,
+            UNMOUNT_MASK,
+            SERVICE,
+            Need::Nothing,
+            none,
+            none,
+        ),
+        row(
+            Op::Endpoint(EndpointOp::Add),
+            fs_labels::FS_ADD_SESSION_ENDPOINT,
+            WHOLE_LABEL,
+            SERVICE,
+            Need::Nothing,
+            Count::exactly(1),
+            Count::between(0, 2),
+        ),
+        row(
+            Op::Endpoint(EndpointOp::End),
+            fs_labels::FS_END_SESSION_ENDPOINT,
+            WHOLE_LABEL,
+            SERVICE,
+            Need::Nothing,
+            Count::exactly(1),
+            none,
+        ),
     ]
 };
 
@@ -481,13 +509,15 @@ pub const TABLE: Table<DriverOp, DriverLayout> = Table::new(&ROWS);
 /// Every label [`TABLE`] serves: every request label a driver answers on
 /// its namespace endpoint. `FS_RELEASE_ACK` and `END_OF_DIR` are reply
 /// labels, never a driver's request.
-pub const LABELS: [u64; 24] = [
+pub const LABELS: [u64; 26] = [
     ns_labels::NS_LOOKUP,
     ns_labels::NS_STAT,
     ns_labels::NS_READDIR,
     ns_labels::NS_FORWARD,
     fs_labels::FS_MOUNT,
     fs_labels::FS_UNMOUNT,
+    fs_labels::FS_ADD_SESSION_ENDPOINT,
+    fs_labels::FS_END_SESSION_ENDPOINT,
     fs_labels::FS_SESSION,
     fs_labels::FS_OPEN,
     fs_labels::FS_CLOSE,
@@ -589,7 +619,7 @@ pub fn decode_read_memory(admitted: &Admitted<'_, DriverOp>) -> Result<(u64, u64
 ///
 /// `fs_errors::INVALID_ARGUMENT` for a length of zero, past [`WRITE_MAX`] or
 /// past the words the request carries.
-pub fn decode_write<'a>(admitted: &'a Admitted<'_, DriverOp>) -> Result<(u64, &'a [u8]), u64>
+pub fn decode_write<'a>(admitted: &Admitted<'a, DriverOp>) -> Result<(u64, &'a [u8]), u64>
 {
     let payload = write_payload(admitted.label(), admitted.data_bytes())?;
     Ok((admitted.word(0), payload))
@@ -673,8 +703,7 @@ pub enum CreateOpen
 /// `fs_errors::INVALID_ARGUMENT` for a name `validate_name` refuses or the
 /// words do not hold, `CREATE_OPEN_EXISTING` without `CREATE_OPEN`, or a
 /// create flag on an `FS_MKDIR`.
-pub fn decode_named<'a>(admitted: &'a Admitted<'_, DriverOp>)
--> Result<(&'a [u8], CreateOpen), u64>
+pub fn decode_named<'a>(admitted: &Admitted<'a, DriverOp>) -> Result<(&'a [u8], CreateOpen), u64>
 {
     named_of(admitted.op(), admitted.label(), admitted.data_bytes())
 }
@@ -709,8 +738,7 @@ fn named_of(op: DriverOp, label: u64, data: &[u8]) -> Result<(&[u8], CreateOpen)
 /// `fs_errors::INVALID_ARGUMENT` for names longer together than
 /// [`RENAME_NAMES_MAX`] or than the words hold, or a name `validate_name`
 /// refuses.
-pub fn decode_rename<'a>(admitted: &'a Admitted<'_, DriverOp>)
--> Result<(&'a [u8], &'a [u8]), u64>
+pub fn decode_rename<'a>(admitted: &Admitted<'a, DriverOp>) -> Result<(&'a [u8], &'a [u8]), u64>
 {
     let names = admitted.data_bytes().get(16..).unwrap_or_default();
     rename_of(admitted.word(0), admitted.word(1), names)
@@ -847,19 +875,87 @@ mod tests
             ),
             Err(Refusal::UnknownLabel)
         );
-        assert_eq!(admit(fs_labels::FS_MOUNT, 0, 1, 0), Ok(DriverOp::Mount));
+        assert_eq!(admit(fs_labels::FS_MOUNT, 0, 0, 0), Ok(DriverOp::Mount));
         assert_eq!(
-            admit(fs_labels::FS_UNMOUNT | fs_labels::UNMOUNT_FORCE, 0, 1, 0),
+            admit(fs_labels::FS_UNMOUNT | fs_labels::UNMOUNT_FORCE, 0, 0, 0),
             Ok(DriverOp::Unmount)
         );
         assert_eq!(
-            admit(fs_labels::FS_MOUNT, node(rights::READ), 1, 0),
+            admit(fs_labels::FS_MOUNT, node(rights::READ), 0, 0),
             Err(Refusal::WrongKind)
         );
         assert_eq!(
             admit(fs_labels::FS_RELEASE_ACK, open(rights::READ), 0, 0),
             Err(Refusal::UnknownLabel)
         );
+    }
+
+    #[test]
+    fn the_node_labels_are_served_on_a_node_cap_with_their_right()
+    {
+        for (label, op, right, words) in [
+            (
+                ns_labels::NS_LOOKUP | (1 << 16),
+                NodeOp::Lookup,
+                rights::LOOKUP,
+                2,
+            ),
+            (ns_labels::NS_STAT, NodeOp::Stat, rights::STAT, 0),
+            (ns_labels::NS_READDIR, NodeOp::Readdir, rights::READDIR, 1),
+        ]
+        {
+            assert_eq!(admit(label, node(right), words, 0), Ok(DriverOp::Node(op)));
+            assert_eq!(
+                admit(label, node(rights::DEFINED_MASK & !right), words, 0),
+                Err(Refusal::MissingRight)
+            );
+            // An open's or a session's id read as a node would act on
+            // whichever node shares the number.
+            for badge in [open(right), pack_session(7).unwrap(), 0]
+            {
+                assert_eq!(admit(label, badge, words, 0), Err(Refusal::WrongKind));
+            }
+            assert_eq!(admit(label, node(right), words, 1), Err(Refusal::CapCount));
+        }
+        // A forward's right is the walk's to check, within its bound.
+        for right in [rights::STAT, rights::ADMIN]
+        {
+            assert_eq!(
+                admit(ns_labels::NS_FORWARD, node(right), 1, 0),
+                Ok(DriverOp::Node(NodeOp::Forward))
+            );
+        }
+    }
+
+    #[test]
+    fn session_endpoint_labels_are_served_unbadged_only()
+    {
+        let add = fs_labels::FS_ADD_SESSION_ENDPOINT;
+        let end = fs_labels::FS_END_SESSION_ENDPOINT;
+        // A request whose transfer failed arrives with no capability.
+        for caps in 0..=2
+        {
+            assert_eq!(
+                admit(add, 0, 1, caps),
+                Ok(DriverOp::Endpoint(EndpointOp::Add))
+            );
+        }
+        assert_eq!(admit(add, 0, 1, 3), Err(Refusal::CapCount));
+        assert_eq!(admit(end, 0, 1, 0), Ok(DriverOp::Endpoint(EndpointOp::End)));
+        assert_eq!(admit(end, 0, 1, 1), Err(Refusal::CapCount));
+        for label in [add, end]
+        {
+            assert_eq!(admit(label, 0, 0, 0), Err(Refusal::WordCount));
+            assert_eq!(admit(label, 0, 2, 0), Err(Refusal::WordCount));
+            for badge in [
+                node(rights::DEFINED_MASK),
+                open(rights::READ),
+                pack_session(3).unwrap(),
+            ]
+            {
+                assert_eq!(admit(label, badge, 1, 0), Err(Refusal::WrongKind));
+            }
+        }
     }
 
     #[test]
@@ -1010,6 +1106,18 @@ mod proofs
 {
     use super::*;
     use crate::badge::{pack, pack_open, pack_session};
+    use crate::property;
+
+    /// Every request, of any label, badge and counts, is decided as README
+    /// § Request gate says. The longest loop is the search of
+    /// [`ROWS`], so an unwind bound of 31 covers it.
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn every_request_is_gated_by_its_label_badge_and_counts()
+    {
+        const _: () = assert!(ROWS.len() < 31);
+        property::gate_holds(kani::any(), kani::any(), kani::any(), kani::any());
+    }
 
     /// A node cap's badge reads as its node and rights; badge 0, the
     /// un-badged SEND's, as the service kind.

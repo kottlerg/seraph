@@ -25,8 +25,11 @@ SEND, only the seeds of `svcmgr.grant` hold a `SEND|GRANT` on the endpoint.
 
 svcmgr's service endpoint reads a badge as the kind and rights pattern defines it: identity in bits
 0..=47, rights in bits 48..=59, kind in bits 60..=63 ([Capability Model § Kind and rights
-pattern](../../../docs/capability-model.md#kind-and-rights-pattern)). svcmgr serves a label only on
-a badge of the label's kind carrying the label's rights (`svcmgr_labels::served_on`).
+pattern](../../../docs/capability-model.md#kind-and-rights-pattern)). svcmgr takes every request
+through the request gate ([IPC Design § Request
+Contract](../../../docs/ipc-design.md#request-contract)) against one constant table,
+`svcmgr_labels::TABLE`, which states the badge kind, the right, the word count and the capability
+count of each label.
 
 | Kind | Code | Rights | Identity |
 |---|---|---|---|
@@ -35,12 +38,12 @@ a badge of the label's kind carrying the label's rights (`svcmgr_labels::served_
 
 The stop kind has the same code on svcmgr's endpoint and on every stop source's endpoint.
 
-| Label | Served on |
-|---|---|
-| `HANDOVER_COMPLETE` (2) | a client badge carrying handover |
-| `PUBLISH_ENDPOINT` (3) | a client badge carrying publish |
-| `QUERY_ENDPOINT` (4) | any client badge, whatever its rights |
-| `STOP_CANDIDATE` (5), `LIST_CANDIDATES` (6), `LIST_STOP_SOURCES` (7) | a stop-kind badge only |
+| Label | Served on | Data words | Caps |
+|---|---|---|---|
+| `HANDOVER_COMPLETE` (2) | a client badge carrying handover | 0 | 0 |
+| `PUBLISH_ENDPOINT` (3) | a client badge carrying publish | 1 to 8 | 1 |
+| `QUERY_ENDPOINT` (4) | any client badge, whatever its rights | 1 to 8 | 0 |
+| `STOP_CANDIDATE` (5), `LIST_CANDIDATES` (6), `LIST_STOP_SOURCES` (7) | a stop-kind badge only | 1 | 0 |
 
 Every badge is minted by the server or one of its trusted minters, never by a holder:
 
@@ -52,11 +55,9 @@ Every badge is minted by the server or one of its trusted minters, never by a ho
 | a process badge (client, no rights, a process identity) | procmgr | each process's `service_registry_cap` |
 | `stop_labels::STOP_BADGE` (stop, no rights, identity 0) | svcmgr | a `stop_authority = yes` service's SEND, and each [`LIST_STOP_SOURCES`](#label-7-list_stop_sources) entry's SEND |
 
-A refusal changes nothing. A label svcmgr knows but does not serve on the caller's badge, on any
-badge of another kind included, replies `svcmgr_errors::UNAUTHORIZED`, and the stop labels
-`stop_labels::UNAUTHORIZED` (1). A label svcmgr does not know replies
-`svcmgr_errors::UNKNOWN_OPCODE`. A stop-kind SEND therefore serves neither `QUERY_ENDPOINT` nor
-`PUBLISH_ENDPOINT`.
+Any other request, a label the table does not hold included, replies `REQUEST_REFUSED` with the
+reason in `data[0]`, and changes nothing. A stop-kind SEND therefore serves neither
+`QUERY_ENDPOINT` nor `PUBLISH_ENDPOINT`.
 
 ---
 
@@ -98,9 +99,8 @@ no change to the encoding.
 | slot 11 | `vfsd_sessions_test`: SEND on vfsd's service endpoint badged `vfsd_labels::SESSION_MINTER_TEST_BADGE` (a session-minter kind, no rights, identity 1), minted by init like slot 10 (published seed-only, its seeds keeping `GRANT`, as `vfsd.sessions.test`; absent if its derive fails) |
 | caps[..] | the present slots of the round's window, in slot order |
 | data[0] | `1` (`CAPS`) |
-| data[1] | `SVCMGR_LABELS_VERSION` (currently `21`) handshake, in every `CAPS` round |
-| data[2] | presence word, relative to the round's window: bit `i` is set when window slot `i` is present |
-| data[3] | rounds left: the number of `CAPS` rounds after this one (`0` on the last) |
+| data[1] | presence word, relative to the round's window: bit `i` is set when window slot `i` is present |
+| data[2] | rounds left: the number of `CAPS` rounds after this one (`0` on the last) |
 
 svcmgr mints the `devmgr.registry` publish cap
 (`REGISTRY_QUERY_AUTHORITY`), the `devmgr.shutdown`, `devmgr.bind` and `devmgr.acpi` publish caps
@@ -110,8 +110,7 @@ svcmgr mints the `devmgr.registry` publish cap
 ([service-definitions.md § Device class files](service-definitions.md#device-class-files)), and
 the `SET_DRIVERS_DIR` cap (`DRIVERS_DIR_AUTHORITY`) from the devmgr-registry source, and publishes
 the five vfsd SENDs as they arrive (their badges ride through to the
-seeding recipe unchanged). A version
-mismatch in `data[1]`, or a malformed `CAPS` round (including one past the
+seeding recipe unchanged). A malformed `CAPS` round (including one past the
 rounds the list takes, one whose rounds-left word disagrees with them, one
 that carries a slot past the list, or a last round that leaves a required
 endpoint absent), aborts bootstrap (svcmgr exits).
@@ -181,9 +180,12 @@ when either is dead ([restart-protocol.md § Death detection](restart-protocol.m
 All requests use `SYS_IPC_CALL` (synchronous call/reply). The message
 label field identifies the operation.
 
-A request's caps arrive in svcmgr's `CSpace` before svcmgr serves it. svcmgr deletes every cap a
-request carries, whatever its label or badge, a label it does not serve (`UNKNOWN_OPCODE`)
-included, apart from `PUBLISH_ENDPOINT`'s `caps[0]`, which it stores or deletes (§ Label 3).
+A request's caps arrive in svcmgr's `CSpace` before svcmgr serves it. Only `PUBLISH_ENDPOINT` takes
+one, its `caps[0]`, which svcmgr stores or deletes (§ Label 3); the gate deletes every cap of a
+request it refuses, whatever its label or badge.
+
+A request that carries a name packs it eight bytes a word, first byte lowest, in exactly the words
+its `name_len` needs, the last one padded with zero bytes.
 
 ### Label 2: `HANDOVER_COMPLETE`
 
@@ -195,8 +197,8 @@ and deletes it after. Only svcmgr and its trusted minters hold an unbadged SEND 
 devmgr's with `PUBLISH_BADGE`, each stop-authority holder's with `stop_labels::STOP_BADGE`, the
 published `svcmgr` name's with `svcmgr_labels::PUBLISHED_SEND_BADGE`, and each per-process
 `service_registry_cap` with a client badge procmgr mints with no rights (see [Capability
-Model](../../../docs/capability-model.md#kind-and-rights-pattern)). Any other caller, and any
-repeat, gets `UNAUTHORIZED` and triggers nothing. The decision is `svcmgr_defs::handover_permitted`.
+Model](../../../docs/capability-model.md#kind-and-rights-pattern)). The gate refuses any other
+caller, and a repeat gets `UNAUTHORIZED`; neither triggers anything.
 On the honoured call svcmgr replies `SUCCESS` immediately (so init can proceed to teardown), then
 runs [`definitions::reconcile::reconcile_and_launch`](../src/definitions/reconcile.rs):
 
@@ -222,14 +224,14 @@ authoritative reconciliation table.
 | Field | Value |
 |---|---|
 | label | `2` |
-| badge | MUST be a client badge carrying `HANDOVER_AUTHORITY`; rejected with `UNAUTHORIZED` otherwise. |
+| badge | MUST be a client badge carrying `HANDOVER_AUTHORITY`; refused by the gate otherwise. |
 
 **Reply:**
 
 | label value | Meaning |
 |---|---|
 | `0` (`SUCCESS`) | Handover accepted; reconciliation runs after the reply. |
-| `UNAUTHORIZED` | Caller's badge is not a client badge carrying `HANDOVER_AUTHORITY`, or the handover already ran. |
+| `UNAUTHORIZED` | The handover already ran. |
 
 ### Label 3: `PUBLISH_ENDPOINT`
 
@@ -245,16 +247,15 @@ publisher MUST NOT publish through this label a cap whose badge carries a kind o
 | label | `3 \| (name_len << 16)` |
 | words 0.. | `name` bytes |
 | caps[0] | The endpoint the name resolves to (transferred to svcmgr). |
-| badge | MUST be a client badge carrying [`PUBLISH_AUTHORITY`](#publish-authority); rejected with `UNAUTHORIZED` otherwise. |
+| badge | MUST be a client badge carrying [`PUBLISH_AUTHORITY`](#publish-authority); refused by the gate otherwise. |
 
 **Reply:**
 
 | label value | Meaning |
 |---|---|
 | `0` (`SUCCESS`) | Stored |
-| `UNAUTHORIZED` | Caller's badge is not a client badge carrying `PUBLISH_AUTHORITY` |
-| `INVALID_NAME` | `name_len` is 0 or exceeds `svcmgr_labels::NAME_MAX` (64), or the message carries fewer name words than `name_len` needs |
-| `INSUFFICIENT_CAPS` | `caps[0]` missing or zero |
+| `INVALID_NAME` | `name_len` is 0 or exceeds `svcmgr_labels::NAME_MAX` (64), the message carries more or fewer words than `name_len` needs, or a byte past the name is not zero |
+| `INSUFFICIENT_CAPS` | `caps[0]` is zero |
 | `REGISTER_REJECTED` | Name already registered, or svcmgr's heap cannot grow the registry |
 
 ### Label 4: `QUERY_ENDPOINT`
@@ -268,29 +269,31 @@ Only public names resolve. A name whose cap carries authority is published seed-
 `devmgr.acpi` included), `vfsd.mount`, `vfsd.swap`, `vfsd.sessions`, `vfsd.sessions.test`,
 `memmgr.swap`, `logd.query`, `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`,
 `logd.sessions.test`, and each provider name whose badge carries a kind or rights bit, or whose SEND
-carries `GRANT` (today `pwrmgr.shutdown`, `acpid.power`, `acpid.power.test`, `swapd.restore`,
-`sessiond.operator`, `sessiond.console`, `sessiond.shutdown` and `crashd.core`). `vfsd.deny` and
-`svcmgr.grant` carry no authority but are seed-only too: they are svctest's test twins, reached only
-through svctest's recipe. `vfsd.sessions` and `logd.sessions` are SENDs of the session-minter kind
-of vfsd and logd; sessiond's recipes seed both, and `timed` besides, and svctest's seeds
-`vfsd.sessions.test` and `logd.sessions.test`. vfsd and logd serve their session-minter labels on
-their minter kinds ([vfsd's IPC interface](../../vfsd/docs/vfs-ipc-interface.md) § Session minter;
-[logd's IPC interface](../../logd/docs/ipc-interface.md) § Session minter), on which sessiond opens
-every session's vfsd endpoint and log endpoint. `svcmgr.grant` is a `SEND|GRANT` on svcmgr's own
-service endpoint under the published `svcmgr` badge, through which svctest sends requests that carry
-caps, which svcmgr deletes. A seed-only name reaches a process only through a recipe's `seed = ...`
-line, which svcmgr resolves itself, so its authority stays with the recipes that seed it
+carries `GRANT` (today `pwrmgr.shutdown`, `pwrmgr.shutdown.test`, `acpid.power`, `acpid.power.test`,
+`timed.test`, `stopsrc.ctl.test`, `swapd.restore`, `sessiond.operator`, `sessiond.console`,
+`sessiond.shutdown` and `crashd.core`). `vfsd.deny` and `svcmgr.grant` carry no authority but are
+seed-only too: they are svctest's test twins, reached only through svctest's recipe. `vfsd.sessions`
+and `logd.sessions` are SENDs of the session-minter kind of vfsd and logd; sessiond's recipes seed
+both, and `timed` besides, and svctest's seeds `vfsd.sessions.test` and `logd.sessions.test`. vfsd
+and logd serve their session-minter labels on their minter kinds ([vfsd's IPC
+interface](../../vfsd/docs/vfs-ipc-interface.md) § Session minter; [logd's IPC
+interface](../../logd/docs/ipc-interface.md) § Session minter), on which sessiond opens every
+session's vfsd endpoint and log endpoint. `svcmgr.grant` is a `SEND|GRANT` on svcmgr's own service
+endpoint under the published `svcmgr` badge, through which svctest sends requests that carry caps,
+which svcmgr deletes. A seed-only name reaches a process only through a recipe's `seed = ...` line,
+which svcmgr resolves itself, so its authority stays with the recipes that seed it
 ([service-definitions.md § `seed`](service-definitions.md#seed)). A seed is `SEND` except
 `devmgr.bind`, `memmgr.swap`, `logd.query`, `logd.follow`, `svcmgr.grant`, the four session-minter
 names (`vfsd.sessions`, `logd.sessions` and their `.test` twins) and each `:grant` entry
-(`sessiond.operator`, `sessiond.console`, `crashd.core`), which are `SEND|GRANT`: `BIND_DRIVERS`
+(`sessiond.operator`, `sessiond.console`, `crashd.core`, and the test twins `acpid.power.test`,
+`pwrmgr.shutdown.test`, `timed.test` and `stopsrc.ctl.test`), which are `SEND|GRANT`: `BIND_DRIVERS`
 moves a directory cap and the kernel requires `GRANT` for that, the swap labels move caps to memmgr,
 `LOG_SUBSCRIBE` moves a signal to logd, `OPEN_SESSION` moves a session's caps to vfsd or logd, and a
 `:grant` name's seeds move caps to its provider. The public names are `svcmgr`, `timed`, any name
 published through [`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, only in an image that stages
 pwrmgr's and acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and
-`acpid.deny`, and only in an image that stages sessiond's test recipe (an svctest or ubench image),
-`sessiond.deny`.
+`acpid.deny`, only in an image that stages sessiond's test recipe (an svctest or ubench image),
+`sessiond.deny`, and only in an svctest image, which stages crashd's test recipe, `crashd.deny`.
 
 **Request:**
 
@@ -327,8 +330,8 @@ past it leaves the service permanently down. The reply precedes the restart, so 
 not wait on it. A death post of the destroyed instance that arrives later names the old instance
 and is dropped, and the restarted instance has a new key.
 
-Each refusal is logged with its reason and changes nothing. A request delivers no cap, and svcmgr
-deletes any it carries. The reply labels are the stop labels' codes, not `svcmgr_errors`.
+Each refusal is logged with its reason and changes nothing. The reply labels are the stop labels'
+codes, not `svcmgr_errors`.
 
 **Request:**
 
@@ -336,13 +339,12 @@ deletes any it carries. The reply labels are the stop labels' codes, not `svcmgr
 |---|---|
 | label | `5` |
 | data[0] | The key: `(instance << 32) \| slot` |
-| badge | MUST be of the [stop kind](#stop-authority); rejected with `UNAUTHORIZED` otherwise. |
+| badge | MUST be of the [stop kind](#stop-authority); refused by the gate otherwise. |
 
 **Reply**, the first that applies, in this order:
 
 | label value | Meaning |
 |---|---|
-| `UNAUTHORIZED` (1) | Caller's badge is not of the stop kind (`STOP_AUTHORITY`) |
 | `NO_CANDIDATE` (2) | The slot holds no service, the eligibility rule refuses the service (a `restart = never` service among them, which svcmgr never restarts), no instance runs (it is restarting, waits for memory, or is permanently down; a death the kernel shows that svcmgr has not yet routed is routed after the reply), or the key's instance is not the one that runs |
 | `UNAVAILABLE` (3) | memmgr or procmgr is dead, so a destroy would not be answered, or procmgr did not destroy the process |
 | `0` (`SUCCESS`) | The instance is destroyed; its death is routed after the reply |
@@ -379,14 +381,13 @@ gives the session's profile, 0 when it gives none; `RANK_JOB` is `rank_job(0)` (
 |---|---|
 | label | `6` |
 | data[0] | Cursor: `0`, or the `data[1]` of the previous reply |
-| badge | MUST be of the [stop kind](#stop-authority); rejected with `UNAUTHORIZED` otherwise. |
+| badge | MUST be of the [stop kind](#stop-authority); refused by the gate otherwise. |
 
 **Reply:**
 
 | label value | Meaning |
 |---|---|
 | `0` (`SUCCESS`) | One page, laid out below |
-| `UNAUTHORIZED` (1) | Caller's badge is not of the stop kind (`STOP_AUTHORITY`) |
 | `UNAVAILABLE` (3) | memmgr or procmgr is dead, so no usage can be read |
 
 | Field | Value |
@@ -420,8 +421,7 @@ The walk is in svcmgr's table order, from a slot cursor, as
 [`LIST_CANDIDATES`](#label-6-list_candidates)' is. A page holds at most
 `svcmgr_labels::LIST_STOP_SOURCES_PAGE` (4) entries, one per cap a message carries
 (`MSG_CAP_SLOTS_MAX`), and a page of fewer ends the walk. The reply moves each SEND out of
-svcmgr's CSpace into the caller's; a reply that does not deliver deletes them. A request delivers
-no cap, and svcmgr deletes any it carries.
+svcmgr's CSpace into the caller's; a reply that does not deliver deletes them.
 
 **Request:**
 
@@ -429,14 +429,13 @@ no cap, and svcmgr deletes any it carries.
 |---|---|
 | label | `7` |
 | data[0] | Slot cursor: `0`, or the `data[1]` of the previous reply |
-| badge | MUST be of the [stop kind](#stop-authority); rejected with `UNAUTHORIZED` otherwise. |
+| badge | MUST be of the [stop kind](#stop-authority); refused by the gate otherwise. |
 
 **Reply:**
 
 | label value | Caps | Meaning |
 |---|---|---|
 | `0` (`SUCCESS`) | `[send_0, …, send_(n-1)]` | One page of `n` entries, laid out below; `caps[i]` is entry `i`'s SEND |
-| `UNAUTHORIZED` | — | Caller's badge is not of the stop kind (`STOP_AUTHORITY`) |
 
 | Field | Value |
 |---|---|
@@ -488,7 +487,8 @@ which services it may stop and stops one; it never holds a process handle or any
 authority, and a service the eligibility rule refuses stays out of its reach.
 
 The stop kind has the same code on a SEND to a stop source's endpoint, where it authorises that
-source's stop labels; a source tests it with `stop_labels::is_stop_badge`. svcmgr mints such a SEND
+source's stop labels; a source's gate table holds a row of that kind for each
+(`stop_labels::rows`). svcmgr mints such a SEND
 (`STOP_BADGE`) only in a [`LIST_STOP_SOURCES`](#label-7-list_stop_sources) reply, to a holder
 of its own stop authority. The parser accepts `stop_source` only on a recipe whose every provided
 name is badged ([service-definitions.md § `stop_source`](service-definitions.md#stop_source)), so

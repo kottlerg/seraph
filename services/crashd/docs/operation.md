@@ -343,10 +343,12 @@ time, between faults, and deletes every cap the request carried before it replie
 
 Its steps, in order, under the dump's bound ([Bounds](#bounds)):
 
-1. It refuses an unknown label (`UNKNOWN_OPCODE`), a badge without the authority
-   (`UNAUTHORIZED`), a missing, empty or too long name, or a `caps[0]` that is not an endpoint
-   `SEND` (`INVALID_ARGUMENT`), and any request while memory is short, as for a crash core, or
-   while memmgr's level reads `CRITICAL` (`MEMORY_CRITICAL`).
+1. Its request gate ([IPC Design](../../../docs/ipc-design.md) § Request Contract) refuses every
+   request `crashd_labels::TABLE` does not admit: another label, a badge without the authority, a
+   request without its one cap, or one of fewer than 2 or more than 9 words. It then refuses an
+   empty or too long name, words that are not exactly the name's, or a `caps[0]` that is not an
+   endpoint `SEND` (`INVALID_ARGUMENT`), and any request while memory is short, as for a crash core,
+   or while memmgr's level reads `CRITICAL` (`MEMORY_CRITICAL`).
 2. It finds the first live process, in badge order, that the name names (`LIST_PROCESSES`), or
    replies `NOT_FOUND`.
 3. It attaches the process (`ATTACH_PROCESS`), asking for no thread from an index past every

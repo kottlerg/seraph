@@ -20,7 +20,9 @@
 //!   another owner's session and `QUERY_SLOT_IDENTITY` of its slot answer
 //!   `QUERY_STALE` through reader A, and `QUERY_ORIGIN` of A's own reads its
 //!   owner. A process's badge sending `QUERY_SLOTS` and a reader sending
-//!   `STREAM_BYTES` are each refused with the gate's `WrongKind`. Reader A's
+//!   `STREAM_BYTES` are each refused with the gate's `WrongKind`, and each of a
+//!   reader's requests with a data word or a capability more than it takes,
+//!   for its count. Reader A's
 //!   subscriber is not signalled for a line of B's and is for a line of A's.
 //!   A reader holds two subscriptions, the third answers `QUERY_FULL`, and a
 //!   subscription is accepted again once logd has ended the others. A step
@@ -36,7 +38,8 @@ use std::time::{Duration, Instant};
 use ipc::IpcMessage;
 use ipc::badge::Kind;
 use ipc::log_labels::{
-    Class, END_BADGE, END_SESSION, OwnerId, READER_BADGE, SESSION_OK, Scope, SessionId,
+    Class, END_BADGE, END_SESSION, LOG_SUBSCRIBE, OwnerId, QUERY_HISTORY, QUERY_ORIGIN,
+    QUERY_SLOT_IDENTITY, QUERY_SLOTS, READER_BADGE, SESSION_OK, SESSION_TABLE, Scope, SessionId,
 };
 use ipc::log_query::{
     OriginEntry, QUERY_FULL, QUERY_OK, QUERY_STALE, SLOT_LIVE, SlotEntry, origin_entry,
@@ -51,6 +54,7 @@ use super::logd_sessions::{
 };
 use super::procmgr::{logd_query_call, try_logd_history_of};
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -420,7 +424,7 @@ fn check_hidden(members: &[Member; 3], master: &Master, phase: &str)
 }
 
 /// Step 5: the endpoint's table refuses each badge the labels of another
-/// kind.
+/// kind, a label it has no row for, and a reader's request of another count.
 fn check_gate(members: &[Member; 3], phase: &str)
 {
     let [a, _, _] = members;
@@ -442,6 +446,24 @@ fn check_gate(members: &[Member; 3], phase: &str)
         "step 5: END_SESSION on a reader",
         phase,
     );
+    let gate = GateCheck {
+        table: &SESSION_TABLE,
+        send: a.reader,
+        server: "logd's session endpoint",
+        phase,
+    };
+    gate.refuses_unknown_label();
+    for label in [
+        QUERY_SLOTS,
+        QUERY_HISTORY,
+        QUERY_ORIGIN,
+        QUERY_SLOT_IDENTITY,
+        LOG_SUBSCRIBE,
+    ]
+    {
+        gate.refuses_extra_words(label);
+        gate.refuses_extra_caps(label);
+    }
 }
 
 /// Step 6: reader A's subscriber wakes for a line of A's and not for one of

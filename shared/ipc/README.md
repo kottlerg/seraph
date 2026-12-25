@@ -48,7 +48,7 @@ shared/ipc/
 ├── README.md
 ├── fuzz/ipc/seeds/          # Checked-in inputs of the fuzz target ipc
 └── src/
-    ├── lib.rs                  # IpcMessage, call/recv/reply wrappers, version constants, modules
+    ├── lib.rs                  # IpcMessage, call/recv/reply wrappers, modules
     ├── bootstrap.rs            # Creator-to-child bootstrap rounds; slot and named-round codecs
     ├── log_control.rs          # Wire format of logd's SINK_LIST and SINK_SET labels
     ├── log_query.rs            # Wire format of logd's QUERY_SLOTS and QUERY_HISTORY labels
@@ -80,8 +80,7 @@ shared/ipc/
 
 A label, error or table module is declared in `lib.rs` as `pub mod <name>;` and lives in
 `src/<name>.rs`; the three client files are private modules whose items `lib.rs` re-exports at
-the crate root. A change to one protocol's labels edits its own file (and, for a version bump, its
-constant in `lib.rs`).
+the crate root. A change to one protocol's labels edits its own file.
 
 ---
 
@@ -147,22 +146,50 @@ has deleted and whose `reply` the loop sends: `REQUEST_REFUSED` with the reason,
 from `stop_labels::rows`. The requests served this way are:
 
 - sessiond's, a table for each kind of its endpoints (`sessiond_labels::SERVICE_TABLE`,
-  `STOP_TABLE`, `RESOLVE_TABLE` and `BOOTSTRAP_TABLE`, the last on its round endpoints);
+  `STOP_TABLE`, `RESOLVE_TABLE`);
+- a creator's on the endpoint it serves its child's bootstrap rounds on (`bootstrap::TABLE`);
+- svcmgr's on its service endpoint (`svcmgr_labels::TABLE`), pwrmgr's (`pwrmgr_labels::TABLE`) and
+  timed's (`timed_labels::TABLE`);
+- crashd's on its live-core endpoint (`crashd_labels::TABLE`), and the faults it receives
+  (`FAULT_TABLE`);
+- a debugger's, the faults of the threads it binds (`procmgr_labels::DEBUGGER_TABLE`);
+- the `stopsrc`, `memhog` and `crasher` test fixtures' (`stopsrc_labels::TABLE`,
+  `memhog_labels::TABLE`, `restart_probe_labels::TABLE`), and the `leader` fixture's (a table of its
+  own);
+- memmgr's, on its one endpoint (`memmgr_labels::TABLE`), a fault message included;
 - the view service's on its request, jobs and namespace endpoints (`viewd_labels::TABLE`), and on
   its tmpfs and apps endpoints (`namespace_protocol::driver::TABLE`);
 - procmgr's (`procmgr_labels::TABLE`), and the faults of its crash endpoint while no crash service
   is registered (`CRASH_TABLE`);
-- logd's on its session minter and its sessions' endpoints (`log_labels::MINTER_TABLE`,
-  `SESSION_TABLE`);
-- vfsd's on its session minter (`vfsd_labels::MINTER_TABLE`);
-- a filesystem driver's on its per-session endpoints (`fs_labels::ENDPOINT_TABLE`);
+- logd's on the master log endpoint and its sessions' endpoints (`log_labels::TABLE`,
+  `SESSION_TABLE`), and init-logd's on the master endpoint before the handover
+  (`init_log::TABLE`);
+- vfsd's on its service endpoint (`vfsd_labels::TABLE`), and on its namespace endpoint and its
+  sessions' endpoints (`namespace_protocol::driver::TABLE`);
+- a filesystem driver's on its service endpoint and its per-session endpoints
+  (`namespace_protocol::driver::TABLE`);
+- a filesystem driver's on a process's release endpoint, which std's release handler serves
+  (`fs_release::TABLE`);
+- the faults memmgr redirects to swapd (`swapd_labels::TABLE`);
 - devmgr's on its registry, its drivers' query endpoints and its DMA endpoint
   (`devmgr_labels::REGISTRY_TABLE`, `DRIVER_TABLE`, `devmgr_dma_labels::TABLE`);
 - acpid's on its service endpoint (`acpid_labels::TABLE`);
-- an IOMMU driver's on its service endpoint (`iommu_labels::TABLE`).
+- an IOMMU driver's on its service endpoint (`iommu_labels::TABLE`);
+- the other device drivers', each on its service endpoint: the serial and virtio-console drivers'
+  (`serial_labels::TABLE`), the framebuffer driver's (`fb_labels::TABLE`), the virtio-input driver's
+  (`input_labels::TABLE`), the RTC drivers' (`rtc_labels::TABLE`), the virtio-rng and TPM drivers'
+  (`hwrng_protocol::TABLE`), virtio-blk's (`blk_labels::TABLE`, and `virtio_blk::SWEEP_TABLE` for
+  the call its own sweep thread makes), and the `test-fault` and `test-dma` fixtures'
+  (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`).
 
-Every other request moves to the gate in [#1911](https://github.com/kottlerg/seraph/issues/1911) to
-[#1918](https://github.com/kottlerg/seraph/issues/1918).
+A receive that serves no protocol has no table. devmgr answers every call queued on a dead IOMMU
+driver's endpoint with one status, and reads none of them (`drain` in
+`services/devmgr/src/iommu.rs`). The other receives with no table are in test programs and in
+`ubench`, whose server answers a benchmark's calls. Most take a fault message or a label the test
+defines. Some stand in for a file server, a release endpoint or a memory account, and answer labels
+of those protocols: the component under test is their only caller, the badges are the test's own,
+and the test checks or withholds each answer itself. svctest's ramdisk stands in for a whole block
+driver and serves by `blk_labels::TABLE`.
 
 ---
 
@@ -176,25 +203,10 @@ peer: a released label keeps its request shape, reply shape and meaning, no requ
 version word, and procmgr checks the release each binary declares when it creates the process
 (`RELEASE_NOT_SERVED`).
 
-Until its server serves its requests through the request gate
-([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract), each module keeps a
-`*_LABELS_VERSION` constant, bumped on any breaking change: a label added, removed, or repurposed,
-or a payload shape changed. The change that moves a server to the gate removes the constant's checks
-and the version words its clients send. The constant of a protocol served through the gate names
-nothing and is checked nowhere: no code reads it, and it is no longer bumped. The constants fall
-into four categories, which describe a protocol until its server's move.
-Handshake-checked namespaces carry the version in their first-contact handshake, and the receiver
-rejects a mismatch; `log_labels` instead carries it in `data[0]` of each request of its labels
-`QUERY_SLOTS`, `QUERY_HISTORY`, `QUERY_ORIGIN`,
-`QUERY_SLOT_IDENTITY`, `LOG_FLUSH`, `LOG_SUBSCRIBE`, `SINK_LIST`, `SINK_SET` and
-`CRASH_ORIGIN`, checked by logd.
-Only `ns_labels` is implicitly covered: its caps descend from the `vfsd_labels::GET_SYSTEM_ROOT_CAP`
-and `fs_labels::FS_MOUNT` handshakes, so
-the parent channel stands in for the version check. The remaining constants are markers that exist
-for the bump discipline. `STREAM_LABELS_VERSION` is in practice marker-only: every process that
-holds a stream cap has it pre-installed, in `ProcessInfo.log_send_cap` or, for init, derived by init
-itself, and no caller issues the `log_labels::GET_LOG_CAP` handshake. The block comment above the
-label modules in `src/lib.rs` lists which namespace falls in which category.
+No label module has a version constant. The gate checks a request's label, badge and counts against
+the table of the running image, so a request of another shape is refused (`gate::REQUEST_REFUSED`),
+and no server compares a version. A `devmgr_labels::QUERY_DEVICE_INFO` reply carries the version of
+its payload's layout, which the driver compares with that payload's constant before it reads it.
 
 ---
 

@@ -155,6 +155,10 @@ pub struct PerCpuScheduler
     /// refill, and a tail link for the running thread's share of a due point.
     current_level: AtomicU8,
 
+    /// The fair ticks `current` has run since the threads queued here last went ahead of
+    /// it, owned by `lock` (§ Run Queue Structure, "The count of ticks run").
+    current_ran: AtomicU8,
+
     /// The `non_empty` bits of the queues above `current_level`'s, stored with it
     /// by every record but the dispatch's first under `lock`, which `outranked`
     /// ANDs with `non_empty` for the wake preemption.
@@ -304,14 +308,24 @@ due:
 
 **The count of ticks run.** A thread that serves callers runs on their turns, which its slice does
 not bound, so a server that finds a request queued at each reply could run on past any quantum. Each
-thread therefore counts the fair ticks it has run, on whatever turns (`FairLink::ran`, advanced by
-`fair_tick`), and at the tick that finds the count at its level's quantum with a passed thread
-waiting, or one that gave way and is due, it leaves for that thread as it leaves for a due tail
-thread. The count starts again when the thread links at the tail, as a pass, or by a displacement,
-and at a direct switch: from there on the threads queued before it go ahead of it. It is kept where
-the thread goes back to the head, preempted by RT work or handed back before it ran, since it then
+thread therefore counts the fair ticks it has run, on whatever turns (`fair_tick`), and at the tick
+that finds the count at its level's quantum with a passed thread waiting, or one that gave way and
+is due, it leaves for that thread as it leaves for a due tail thread. The count starts again when
+the thread links at the tail, as a pass, or by a displacement, and at a direct switch: from there on
+the threads queued before it go ahead of it. It is kept where the thread goes back to the head,
+preempted by RT work, handed back before it ran, or woken home before its CPU left it, since it then
 runs on ahead of the threads that already waited for it: a server that RT work preempts at every
-tick leaves after its quantum all the same.
+tick leaves after its quantum all the same. Only the fair class counts: a dispatch from an RT queue
+starts the count again too.
+
+The count has one owner at a time. While the thread runs, it is its CPU's (`current_ran`), and the
+tick counts there; while the thread is queued, it is in its `FairLink` (`ran`), which the lock of
+the CPU that queues it owns. A link that keeps the count saves it from the first to the second, and
+a dispatch loads it back. A thread can be queued on one CPU while another still names it current
+([scheduling-internals.md](scheduling-internals.md) § ThreadState Transitions, "Hard-affinity wake
+in the voluntary-block window"): a tick on the second counts for that CPU alone, and the thread's
+place on the first starts at 0. A tick that finds its current thread woken and queued at the head of
+its own CPU's fair queue, where it runs on, adds to the count saved there as well.
 
 Due points do not rise along the tail: a thread linked behind another is due first when the queue
 held less at its link, as when it emptied between the two links. The tail is due when the least due
@@ -475,8 +489,8 @@ pub struct ThreadControlBlock
     /// Intrusive run-queue link (next TCB in the same run queue).
     run_queue_next: Option<*mut ThreadControlBlock>,
 
-    /// The quantum it counts in its CPU's fair queue, its due point and its due-chain
-    /// links (§ Run Queue Structure); owned by that CPU's lock.
+    /// The quantum it counts in its CPU's fair queue, the ticks it ran before its link, its
+    /// due point and its due-chain links (§ Run Queue Structure); owned by that CPU's lock.
     fair: FairLink,
 
     // === Run limit (§ Run Limit) ===

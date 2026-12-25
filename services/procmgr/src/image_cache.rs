@@ -259,7 +259,7 @@ pub fn attach(
     {
         Ok(memmgr_errors::SUCCESS) => Ok(()),
         Ok(memmgr_errors::LIMIT) => Err(procmgr_errors::LIMIT),
-        Ok(memmgr_errors::INVALID_ARGUMENT | memmgr_errors::UNAUTHORIZED) =>
+        Ok(memmgr_errors::INVALID_ARGUMENT | ipc::gate::REQUEST_REFUSED) =>
         {
             Err(procmgr_errors::MAP_FAILED)
         }

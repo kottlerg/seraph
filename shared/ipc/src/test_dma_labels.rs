@@ -9,7 +9,18 @@
 //! The fixture drives QEMU's `edu` device, whose DMA engine copies between
 //! a 4 KiB buffer inside the device and a device address the driver
 //! programs. A harness reaches it through the `test-dma` class
-//! (`devmgr_labels::QUERY_DEVICE`). No badge bit is checked.
+//! (`devmgr_labels::QUERY_DEVICE`). The fixture's request gate admits a
+//! request by [`TABLE`], which asks a client badge and no right, and refuses
+//! any other with [`crate::gate::REQUEST_REFUSED`], deleting its
+//! capabilities.
+
+// Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
+// defines a type, imports the prelude the crate root imports.
+#[cfg(feature = "rustc-dep-of-std")]
+use core::prelude::rust_2024::*;
+
+use crate::badge::Kind;
+use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 
 /// Run the DMA probe: map one page of the driver's memory for the
 /// device (`devmgr_dma_labels::DMA_MAP`), copy a pattern from it into
@@ -148,3 +159,136 @@ pub const DMA_STREAM_STOP: u64 = 8;
 /// Reply: `SUCCESS` with `caps[0]` = the copy; any other reply label is a
 /// failed derivation.
 pub const DMA_SEND_COPY: u64 = 9;
+
+/// The operations of the test-dma protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op
+{
+    /// [`DMA_PROBE`].
+    Probe,
+    /// [`INTERRUPT_PROBE`].
+    InterruptProbe,
+    /// [`INTERRUPT_CHURN`].
+    InterruptChurn,
+    /// [`FIXTURE_EXIT`].
+    Exit,
+    /// [`MSI_FORGE`].
+    MsiForge,
+    /// [`DMA_STREAM_START`].
+    StreamStart,
+    /// [`DMA_STREAM_COUNT`].
+    StreamCount,
+    /// [`DMA_STREAM_STOP`].
+    StreamStop,
+    /// [`DMA_SEND_COPY`].
+    SendCopy,
+}
+
+/// A row of the test-dma protocol: `op` on the whole label `opcode`, from a client
+/// badge, with no data word and no capability.
+const fn row(op: Op, opcode: u64) -> Row<Op>
+{
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: Need::Nothing,
+        words: Count::exactly(0),
+        caps: Count::exactly(0),
+    }
+}
+
+/// The endpoint's gate rows.
+const ROWS: [Row<Op>; 9] = [
+    row(Op::Probe, DMA_PROBE),
+    row(Op::InterruptProbe, INTERRUPT_PROBE),
+    row(Op::InterruptChurn, INTERRUPT_CHURN),
+    row(Op::Exit, FIXTURE_EXIT),
+    row(Op::MsiForge, MSI_FORGE),
+    row(Op::StreamStart, DMA_STREAM_START),
+    row(Op::StreamCount, DMA_STREAM_COUNT),
+    row(Op::StreamStop, DMA_STREAM_STOP),
+    row(Op::SendCopy, DMA_SEND_COPY),
+];
+
+/// The table the fixture checks every request on its service endpoint
+/// against.
+pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
+
+/// Every label the fixture's service endpoint serves.
+pub const LABELS: [u64; 9] = [
+    DMA_PROBE,
+    INTERRUPT_PROBE,
+    INTERRUPT_CHURN,
+    FIXTURE_EXIT,
+    MSI_FORGE,
+    DMA_STREAM_START,
+    DMA_STREAM_COUNT,
+    DMA_STREAM_STOP,
+    DMA_SEND_COPY,
+];
+
+const _: () = core::assert!(
+    TABLE.serves_labels(&LABELS),
+    "a test-dma label has no row, or a row no label"
+);
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The endpoint's gate table, through `property::request_gate_holds`.
+
+    use crate::property;
+
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the table's first check that fails, its badge decoded at its
+    /// bits, its capabilities deleted when it is refused, and its reply the
+    /// refusal's. The longest loop is the byte compare of the admitted
+    /// request's 6 data words with the message's, 48 bytes, so an unwind
+    /// bound of 50 covers it, the search of the table's rows and the walks of
+    /// the 4 capabilities.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+    use crate::badge::{Badge, Rights};
+    use crate::gate::Refusal;
+
+    // Defect caught: a label admitted with a word or a cap, which the fixture
+    // reads nowhere and never deletes, or on a badge its class does not mint.
+    #[test]
+    fn each_label_is_admitted_from_a_client_with_no_word_or_cap()
+    {
+        let client = crate::devmgr_labels::driver_badge(Rights::NONE);
+        let other_kind = Badge::new(Kind::new::<1>(), Rights::first::<12>(), 1)
+            .unwrap()
+            .raw();
+        for row in &ROWS
+        {
+            let decide = |badge, words, caps| {
+                TABLE
+                    .admit(row.opcode, badge, words, caps)
+                    .map(|admitted| admitted.op)
+            };
+            assert_eq!(decide(client, 0, 0), Ok(row.op));
+            assert_eq!(decide(other_kind, 0, 0), Err(Refusal::WrongKind));
+            assert_eq!(decide(client, 1, 0), Err(Refusal::WordCount));
+            assert_eq!(decide(client, 0, 1), Err(Refusal::CapCount));
+        }
+        assert_eq!(TABLE.admit(0, client, 0, 0), Err(Refusal::UnknownLabel));
+    }
+}

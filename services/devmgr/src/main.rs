@@ -46,7 +46,7 @@ use firmware::served::{Lookup, Served};
 use ipc::IpcMessage;
 use ipc::badge::{Badge, Rights};
 use ipc::devmgr_labels::{DriverOp, MintRequest, RegistryOp};
-use ipc::gate::{Admitted, gate};
+use ipc::gate::Admitted;
 use ipc::serve::Reply;
 use std::os::seraph::{reserve_pages, startup_info, unreserve_pages};
 use syscall_abi::PAGE_SIZE;
@@ -352,8 +352,9 @@ fn now_ns() -> u64
 
 /// Start the registry's workers and let them receive: the
 /// [`REGISTRY_WORKERS`] threads of a [`recv_pool::RecvPool`] on the registry
-/// endpoint, each serving its requests with [`Registry::handle`], which first
-/// holds devmgr's `CSpace` headroom ([`headroom::hold`]). Exits,
+/// endpoint, each serving the requests the request gate admits
+/// (`ipc::devmgr_labels::REGISTRY_TABLE`) with [`Registry::handle`], which
+/// first holds devmgr's `CSpace` headroom ([`headroom::hold`]). Exits,
 /// logged, when none can be started; fewer serve, logged, when some cannot.
 fn start_registry_workers(registry: &Arc<Registry>)
 {
@@ -361,9 +362,10 @@ fn start_registry_workers(registry: &Arc<Registry>)
         let shared = Arc::clone(registry);
         recv_pool::RecvPool::new(
             registry.endpoint,
+            ipc::devmgr_labels::REGISTRY_TABLE,
             recv_pool::log_recv_failure,
-            move |msg, buf, reply| {
-                shared.handle(msg, buf.as_ptr(), reply);
+            move |req, buf, reply| {
+                shared.handle(req, buf.as_ptr(), reply);
             },
         )
     };
@@ -1283,24 +1285,15 @@ impl Registry
 
 impl Registry
 {
-    /// Serve one registry request on a worker whose IPC buffer page is
-    /// `ipc_buf`, replying before it returns. The request gate decides it
-    /// first (`ipc::devmgr_labels::REGISTRY_TABLE`). Of an admitted request's
+    /// Serve one registry request the request gate admitted
+    /// (`ipc::devmgr_labels::REGISTRY_TABLE`), on a worker whose IPC buffer
+    /// page is `ipc_buf`, replying before it returns. Of the request's
     /// caps, `SET_DRIVERS_DIR`'s and `BIND_DRIVERS`'s handlers own the release;
-    /// no other label admits one. devmgr then holds its `CSpace` headroom
+    /// no other label admits one. devmgr first holds its `CSpace` headroom
     /// ([`headroom::hold`]); when that is refused, a request that would keep
     /// slots is refused (`firmware::headroom::registry_refusal`).
-    fn handle(&self, msg: &IpcMessage, ipc_buf: *mut u64, reply: &mut Reply)
+    fn handle(&self, req: &Admitted<'_, RegistryOp>, ipc_buf: *mut u64, reply: &mut Reply)
     {
-        let req = match gate(&ipc::devmgr_labels::REGISTRY_TABLE, msg)
-        {
-            Ok(req) => req,
-            Err(refused) =>
-            {
-                reply.set(refused.reply());
-                return;
-            }
-        };
         if !headroom::hold()
             && let Some(code) = firmware::headroom::registry_refusal(req.op())
         {
@@ -1309,10 +1302,10 @@ impl Registry
         }
         match req.op()
         {
-            RegistryOp::Device => self.query_device(&req, ipc_buf, reply),
-            RegistryOp::MintClassSend => self.mint_class_send(&req, reply),
-            RegistryOp::SetDriversDir => self.set_drivers_dir(&req, ipc_buf, reply),
-            RegistryOp::AcpiTable => query_acpi_table(&self.firmware, &req, reply),
+            RegistryOp::Device => self.query_device(req, ipc_buf, reply),
+            RegistryOp::MintClassSend => self.mint_class_send(req, reply),
+            RegistryOp::SetDriversDir => self.set_drivers_dir(req, ipc_buf, reply),
+            RegistryOp::AcpiTable => query_acpi_table(&self.firmware, req, reply),
             // devmgr runs no shutdown logic: it serves pwrmgr the platform's
             // firmware shutdown authority, derived on every call, so a
             // pwrmgr restart acquires it again.
@@ -1334,11 +1327,11 @@ impl Registry
             | RegistryOp::BridgeWindows
             | RegistryOp::PrtTable
             | RegistryOp::Hotplug
-            | RegistryOp::HostBridge => self.acpi_request(&req, reply),
-            RegistryOp::BindDrivers => self.bind_drivers(&req, ipc_buf, reply),
-            RegistryOp::WatchClass => self.watch_class(&req, reply),
-            RegistryOp::DeclineRestart => self.decline_restart(&req, reply),
-            RegistryOp::DeviceLocation => self.query_device_location(&req, reply),
+            | RegistryOp::HostBridge => self.acpi_request(req, reply),
+            RegistryOp::BindDrivers => self.bind_drivers(req, ipc_buf, reply),
+            RegistryOp::WatchClass => self.watch_class(req, reply),
+            RegistryOp::DeclineRestart => self.decline_restart(req, reply),
+            RegistryOp::DeviceLocation => self.query_device_location(req, reply),
         }
     }
 

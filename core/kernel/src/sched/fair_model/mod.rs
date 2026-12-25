@@ -475,8 +475,11 @@ impl Model
         });
     }
 
+    /// Link `t` in its RT queue on `cpu`. Only the fair class counts what a
+    /// thread runs, so its count starts again.
     fn link_rt(&mut self, t: Tid, cpu: usize, end: End)
     {
+        self.threads[t].ran = 0;
         let level = self.threads[t].level;
         let at = self.cpus[cpu]
             .rt

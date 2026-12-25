@@ -30,27 +30,28 @@
 # phase lists them through; both ride after
 # logd.flush.
 # devmgr.class.serial and devmgr.class.input are the class SENDs the
-# drivers stray-cap phase and the devmgr ordinal phase query devices on.
+# drivers request-gate and rx-notify flood phases and the devmgr ordinal
+# phase query devices on.
 # devmgr.class.test-dma and devmgr.class.test-fault reach the test-only
 # fixtures, and devmgr.class.{serial,input,framebuffer}-deny are SENDs on
 # those classes granting their client kind with no right, which the
-# drivers deny phase sends the gated labels on; the drivers stray-cap
-# phase floods the framebuffer driver through framebuffer-deny, and the
+# drivers deny phase sends the gated labels on; the drivers request-gate
+# phase reaches the framebuffer driver through framebuffer-deny, and the
 # logd_sinks phase waits on it for the killed framebuffer driver's
 # withdrawal. Their class files live in
 # /system/config/devmgr/tests/, which svcmgr does not scan, and are copied into
 # /system/config/devmgr/classes/ with this recipe; the fixtures' devices are
 # attached by `cargo xtask run --test-devices`.
-# vfsd.swap is the SWAP_AUTHORITY SEND on vfsd's service endpoint on
-# which the vfsd_swap_partition phase drives GET_SWAP_PARTITION. svctest
-# seeds it, as swapd's recipe does, to drive only the stale-version
-# refusal of GET_SWAP_PARTITION (LABEL_VERSION_MISMATCH), which hands
-# nothing out: a hand-out to svctest would revoke swapd's partition cap.
+# vfsd.swap is the SWAP_AUTHORITY SEND on vfsd's service endpoint. svctest
+# seeds it, as swapd's recipe does, to send only what vfsd's request gate
+# refuses on it, a GET_SWAP_PARTITION with a data word (the vfsd_gate phase)
+# and the client labels it has no right for (the vfsd_session_minter phase): a
+# hand-out to svctest would revoke swapd's partition cap.
 # sessiond.operator is the OPERATOR_AUTHORITY SEND on sessiond's service
 # endpoint, through which the sessiond_operator and oom_policy phases open
 # operator sessions as an interface.
 # devmgr.class.hwrng is the class SEND the drivers hwrng read phase and
-# the drivers stray-cap phase read the hardware RNG driver through, and
+# the drivers request-gate phase reach the hardware RNG driver through, and
 # devmgr.class.hwrng-deny its twin granting the client kind with no right,
 # which the drivers deny phase sends READ on; its class
 # file lives in /system/config/devmgr/tests/ with the other deny classes.
@@ -62,8 +63,8 @@
 # registration would replace swapd's.
 # devmgr.class.rtc is the class SEND the rtc_create_retry phase queries
 # for devmgr's service of the RTC driver its create retry started, before
-# the timed_rtc_restart phase kills that driver, and the drivers stray-cap
-# phase floods the RTC driver through.
+# the timed_rtc_restart phase kills that driver, and the drivers
+# request-gate phase reaches the RTC driver through.
 # svcmgr.grant is a SEND|GRANT on svcmgr's own service endpoint with no
 # right, svctest's test twin: the svcmgr_stray_cap_flood phase sends
 # requests carrying caps through it, which svcmgr must delete.
@@ -97,6 +98,17 @@
 # power right, which only acpid's test recipe publishes: the acpid_gate phase
 # sends malformed requests alone through it. It rides after
 # logd.sessions.test.
+# swapd.restore is the SEND|GRANT svcmgr publishes on swapd's endpoint, of the
+# client kind, on which swapd serves nothing: the swapd phase checks through it
+# that swapd's request gate refuses a request and a forged fault and deletes
+# their caps. It rides after acpid.power.test, and no other recipe seeds it.
+# pwrmgr.shutdown.test, timed.test and stopsrc.ctl.test are the same for
+# pwrmgr's, timed's and the stopsrc fixture's service endpoints: a SEND|GRANT
+# with the badge of pwrmgr.shutdown, or a client badge of no right, which only
+# the test recipes of the three publish, and through which the pwrmgr_gate,
+# timed_gate and stopsrc_gate phases send malformed requests alone. They ride
+# after swapd.restore; stopsrc.ctl.test stays zero in a boot that stages no
+# stopsrc.
 # stop_authority = yes delivers svcmgr's stop-kind SEND in the slot
 # after that, through which the svcmgr_stop_service phase stops and lists
 # services and lists the stop sources. pmu_authority = yes delivers svcmgr's
@@ -124,7 +136,7 @@ restart   = never
 critical  = no
 namespace = universal
 cwd       = /data/owners
-seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny logd.query devmgr.class.serial devmgr.class.input devmgr.class.test-dma devmgr.class.test-fault devmgr.class.serial-deny devmgr.class.input-deny devmgr.class.framebuffer-deny vfsd.swap sessiond.operator devmgr.class.hwrng devmgr.class.hwrng-deny memmgr.swap devmgr.class.rtc svcmgr.grant crashd.core logd.flush logd.follow logd.control devmgr.class.block vfsd.sessions.test logd.sessions.test acpid.power.test
+seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny logd.query devmgr.class.serial devmgr.class.input devmgr.class.test-dma devmgr.class.test-fault devmgr.class.serial-deny devmgr.class.input-deny devmgr.class.framebuffer-deny vfsd.swap sessiond.operator devmgr.class.hwrng devmgr.class.hwrng-deny memmgr.swap devmgr.class.rtc svcmgr.grant crashd.core logd.flush logd.follow logd.control devmgr.class.block vfsd.sessions.test logd.sessions.test acpid.power.test swapd.restore pwrmgr.shutdown.test timed.test stopsrc.ctl.test
 debug_authority = yes
 stop_authority  = yes
 pmu_authority   = yes

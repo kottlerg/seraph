@@ -10,7 +10,10 @@
 //! carries). The child calls [`request_round`] in a loop on that cap; the
 //! creator serves each request with [`reply_round`] or [`reply_error`],
 //! transferring up to `MSG_CAP_SLOTS_MAX` caps plus payload words per round.
-//! When the creator sets the `done` flag, the child stops.
+//! When the creator sets the `done` flag, the child stops. Every creator's
+//! bootstrap endpoint admits a request through the request gate by one table,
+//! [`TABLE`], and refuses any other message with
+//! [`crate::gate::REQUEST_REFUSED`], deleting its capabilities.
 //!
 //! Per-(creator, child-type) payload formats are defined in each child's
 //! crate. Beside the generic protocol, this module owns one shared payload
@@ -37,13 +40,58 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
+use crate::badge::{Badge, Kind};
+use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL, gate_with};
 use crate::{IpcMessage, bootstrap_errors};
 use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, SyscallError};
 
 // ── Protocol labels ─────────────────────────────────────────────────────────
 
-/// Child → creator: request the next batch of startup caps.
+/// Child → creator: request the next batch of startup caps, on the client
+/// badge the creator minted for the child, with no data word and no capability.
 pub const REQUEST: u64 = 1;
+
+/// The operations of a creator's bootstrap endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op
+{
+    /// [`REQUEST`].
+    Request,
+}
+
+/// A bootstrap endpoint's gate row: a child's request for its next round, on
+/// a client badge; no word and no cap.
+const ROWS: [Row<Op>; 1] = [Row {
+    op: Op::Request,
+    opcode: REQUEST,
+    mask: WHOLE_LABEL,
+    kind: Kind::CLIENT,
+    rights: Need::Nothing,
+    words: Count::exactly(0),
+    caps: Count::exactly(0),
+}];
+
+/// The table every creator's bootstrap endpoint checks every request against.
+/// Which child a request is from, by its badge, is the creator's to check.
+pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
+
+/// Every label a bootstrap endpoint serves.
+pub const LABELS: [u64; 1] = [REQUEST];
+
+const _: () = core::assert!(
+    TABLE.serves_labels(&LABELS),
+    "the bootstrap request has no row, or a row no label"
+);
+
+/// Draw the badge a creator mints for one child on its bootstrap endpoint: the
+/// badge [`TABLE`] admits, a client badge with no right over a random nonzero
+/// identity ([`Badge::draw_client`]), by which the creator tells its
+/// children's requests apart. `None` when the kernel's entropy draw fails.
+#[must_use]
+pub fn draw_child_badge() -> Option<u64>
+{
+    Badge::draw_client().map(Badge::raw)
+}
 
 /// Creator → child: caps delivered; more rounds pending.
 pub const MORE: u64 = 0;
@@ -346,10 +394,11 @@ impl<const N: usize> SlotAccumulator<N>
 /// # Errors
 /// * `Err(code)` with the low byte of any reply label other than
 ///   [`MORE`] / [`DONE`]: the creator's [`bootstrap_errors::NO_CHILD`],
-///   [`bootstrap_errors::EXHAUSTED`], or [`bootstrap_errors::INVALID`], or
-///   `0xFF` when the kernel's reply-cap transfer failed
-///   (`IPC_REPLY_TRANSFER_FAILED`). Any caps such a reply delivered are
-///   deleted.
+///   [`bootstrap_errors::EXHAUSTED`], or [`bootstrap_errors::INVALID`],
+///   `0xFD` when the creator's request gate refused the request
+///   ([`crate::gate::REQUEST_REFUSED`]), or `0xFF` when the kernel's
+///   reply-cap transfer failed (`IPC_REPLY_TRANSFER_FAILED`). Any caps such
+///   a reply delivered are deleted.
 /// * `Err(bootstrap_errors::INVALID)` if the underlying IPC fails, or if
 ///   the reply's label disagrees with its payload: the delivered cap count
 ///   differs from the count the label declares, or the label declares more
@@ -615,10 +664,11 @@ pub enum RoundEnd<X>
 }
 
 /// Receive one bootstrap request on `bootstrap_ep` and answer it with the
-/// round (caps, data and the `done` flag) when its badge is `expected_badge`
-/// and its label [`REQUEST`]. A request with another badge is answered
-/// [`bootstrap_errors::NO_CHILD`], and one with another label
-/// [`bootstrap_errors::INVALID`]; either fails the round.
+/// round (caps, data and the `done` flag) when the request gate admits it by
+/// [`TABLE`] and its badge is `expected_badge`, a client badge. A message the
+/// gate refuses is answered its refusal, its capabilities deleted, and a
+/// request with another badge [`bootstrap_errors::NO_CHILD`]; either fails the
+/// round.
 ///
 /// The child can die before its request, so the wait for the request is a
 /// receive bounded at `poll_ms` milliseconds, and after each one that expires
@@ -776,9 +826,8 @@ fn failure(code: u64, child_death: &mut impl FnMut() -> Option<u64>) -> ServeFai
     child_death().map_or(ServeFailure::Refused(code), ServeFailure::ChildDied)
 }
 
-/// Answer a received `request`: [`bootstrap_errors::NO_CHILD`] to a badge
-/// other than `expected_badge`, [`bootstrap_errors::INVALID`] to a label
-/// other than [`REQUEST`], and the round otherwise.
+/// Answer a received `request`: the refusal [`request_refusal`] gives it, its
+/// capabilities deleted when the gate refused it, and the round otherwise.
 ///
 /// # Safety
 /// `ipc_buf` must point to the caller thread's registered IPC buffer page.
@@ -795,33 +844,47 @@ unsafe fn answer_request(
     data: &[u64],
 ) -> Result<(), u64>
 {
-    if let Some(code) = request_refusal(request, expected_badge)
+    let refusal = request_refusal(request, expected_badge, |cap| {
+        // A delete that fails leaves nothing to act on, as in `gate::gate`.
+        let _ = syscall::cap_delete(cap);
+    });
+    if let Some((reply, code)) = refusal
     {
         // SAFETY: caller guarantees `ipc_buf` is the registered IPC buffer.
-        let _ = unsafe { reply_error(code, ipc_buf) };
+        let _ = unsafe { crate::ipc_reply(&reply, ipc_buf) };
         return Err(code);
     }
     // SAFETY: same invariant.
     unsafe { reply_round(done, caps, data, ipc_buf) }.map_err(|_| bootstrap_errors::INVALID)
 }
 
-/// The refusal a creator answers a received bootstrap `request` with:
-/// [`bootstrap_errors::NO_CHILD`] when its badge is not `expected_badge`,
-/// [`bootstrap_errors::INVALID`] when the low 16 bits of its label are not
-/// [`REQUEST`], and `None` for the request it serves.
-pub(crate) fn request_refusal(request: &IpcMessage, expected_badge: u64) -> Option<u64>
+/// The refusal a creator answers a received bootstrap `request` with, and the
+/// code the round fails with; `None` for the request it serves. A message
+/// [`TABLE`] does not admit gets the gate's refusal, each capability it
+/// carries passed to `delete`, and an admitted request whose badge is not
+/// `expected_badge` [`bootstrap_errors::NO_CHILD`]. The code is `NO_CHILD`
+/// whenever the badge is not `expected_badge`, so the creator knows its
+/// child's request is still to come, and [`bootstrap_errors::INVALID`] for a
+/// refused message of the child's own.
+pub(crate) fn request_refusal(
+    request: &IpcMessage,
+    expected_badge: u64,
+    delete: impl FnMut(u64),
+) -> Option<(IpcMessage, u64)>
 {
-    if request.badge != expected_badge
+    let code = if request.badge == expected_badge
     {
-        Some(bootstrap_errors::NO_CHILD)
-    }
-    else if request.label & 0xFFFF != REQUEST
-    {
-        Some(bootstrap_errors::INVALID)
+        bootstrap_errors::INVALID
     }
     else
     {
-        None
+        bootstrap_errors::NO_CHILD
+    };
+    match gate_with(&TABLE, request, delete)
+    {
+        Err(refused) => Some((refused.reply(), code)),
+        Ok(_) if request.badge != expected_badge => Some((IpcMessage::new(code), code)),
+        Ok(_) => None,
     }
 }
 
@@ -1385,12 +1448,32 @@ mod proofs
         property::bootstrap::named_table_of_holds(&names, &caps);
     }
 
-    /// Every request is judged exactly.
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the bootstrap table's first check that fails, its badge
+    /// decoded at its bits, its capabilities deleted when it is refused, and
+    /// its reply the refusal's. The longest loop is the byte compare of the
+    /// admitted request's 6 data words with the message's, 48 bytes, so an
+    /// unwind bound of 50 covers it and the walks of the 4 capabilities.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// Every request of up to one data word is answered as its table and the
+    /// badge expected of it say. The longest loops are the walks of the 4
+    /// capabilities, which an unwind bound of 6 covers.
     #[kani::proof]
     #[kani::unwind(6)]
     fn every_request_is_judged_exactly()
     {
-        let mut request = property::any_message::<0>();
+        let mut request = property::any_message::<1>();
         request.badge = kani::any();
         property::bootstrap::request_refusal_holds(&request, kani::any());
     }
@@ -1701,6 +1784,63 @@ mod tests
     {
         let got = await_request(script(&[Ok(REQUEST)]), &mut || None, &mut || Some(()));
         assert_eq!(got.map(|m| m.label), Ok(REQUEST));
+    }
+
+    // Defect caught: a bootstrap endpoint admitting a request with words or
+    // caps, whose caps would stay in the creator's CSpace, on another kind, or
+    // under another label; or a message of another child's failing the round
+    // as the expected child's.
+    #[test]
+    fn a_bootstrap_endpoint_answers_the_expected_child_alone()
+    {
+        use crate::gate::{REQUEST_REFUSED, Refusal};
+        let decide = |label, badge, words, caps| {
+            let mut request = IpcMessage::builder(label);
+            for i in 0..words
+            {
+                request = request.word(i, 7);
+            }
+            for cap in 0..caps
+            {
+                request = request.cap(0x41 + cap);
+            }
+            let request = IpcMessage {
+                badge,
+                ..request.build()
+            };
+            let mut deleted = 0;
+            let refusal = request_refusal(&request, 9, |_| deleted += 1);
+            (
+                refusal.map(|(reply, code)| (reply.label, reply.word(0), code)),
+                deleted,
+            )
+        };
+        let refused = |why: Refusal, code| Some((REQUEST_REFUSED, why.code(), code));
+        let (invalid, no_child) = (bootstrap_errors::INVALID, bootstrap_errors::NO_CHILD);
+        assert_eq!(decide(REQUEST, 9, 0, 0), (None, 0));
+        assert_eq!(decide(REQUEST, 8, 0, 0), (Some((no_child, 0, no_child)), 0));
+        for (label, badge, words, caps, why, code) in [
+            (REQUEST + 1, 9, 0, 2, Refusal::UnknownLabel, invalid),
+            (REQUEST | (1 << 16), 9, 0, 0, Refusal::UnknownLabel, invalid),
+            (REQUEST, 9, 1, 1, Refusal::WordCount, invalid),
+            (REQUEST, 9, 0, 1, Refusal::CapCount, invalid),
+            (REQUEST, 8, 0, 1, Refusal::CapCount, no_child),
+            (
+                REQUEST,
+                crate::stop_labels::STOP_BADGE,
+                0,
+                0,
+                Refusal::WrongKind,
+                no_child,
+            ),
+        ]
+        {
+            assert_eq!(
+                decide(label, badge, words, caps),
+                (refused(why, code), caps),
+                "label {label:#x} on {badge:#x}, {words} words, {caps} caps"
+            );
+        }
     }
 
     #[test]

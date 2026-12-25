@@ -3,90 +3,121 @@
 
 // shared/ipc/src/property/drivers.rs
 
-//! The device drivers' protocols: the gates of the framebuffer's, input's, the
-//! RTC's and serial's labels, and an input client's read of an event word
-//! ([`unpack_event`]).
+//! The device drivers' protocols: the request gates of the block, framebuffer,
+//! input, RTC and serial drivers and of the two driver fixtures, the reads of a
+//! byte write and of the framebuffer's colours, and an input client's read of
+//! an event word ([`unpack_event`]).
 
-use super::{Input, client_gate_holds};
+use super::{Input, same, word_of};
+use crate::gate::gate_with;
 use crate::keysym::{pack_event, unpack_event};
-use crate::{fb_labels, input_labels, rtc_labels, serial_labels};
+use crate::{
+    IpcMessage, blk_labels, fb_errors, fb_labels, input_labels, rtc_labels, serial_errors,
+    serial_labels, test_dma_labels, test_fault_labels,
+};
 
 /// The checks of the device drivers' protocols on `input`, each data word read
-/// as an input event word.
+/// as an input event word and as the framebuffer's colours.
 pub(super) fn holds(input: &Input<'_>)
 {
-    let (opcode, raw, more) = (input.label(), input.badge(), input.more_rights(1));
-    fb_gate_holds(opcode, raw, more);
-    input_gate_holds(opcode, raw, more);
-    rtc_gate_holds(opcode, raw, more);
-    serial_gate_holds(opcode, raw, more);
+    input.gate_holds(&blk_labels::TABLE);
+    input.gate_holds(&fb_labels::TABLE);
+    input.gate_holds(&input_labels::TABLE);
+    input.gate_holds(&rtc_labels::TABLE);
+    input.gate_holds(&serial_labels::TABLE);
+    input.gate_holds(&test_dma_labels::TABLE);
+    input.gate_holds(&test_fault_labels::TABLE);
+    let badged = IpcMessage {
+        badge: input.badge(),
+        ..*input.message()
+    };
+    serial_write_holds(&badged);
+    fb_write_holds(&badged);
     for &word in input.data()
     {
         event_holds(word);
+        attrs_holds(word);
     }
 }
 
-/// [`fb_labels::served_on`] serves its labels as [`client_gate_holds`] says.
-pub(crate) fn fb_gate_holds(opcode: u64, raw: u64, more: u16)
+/// The bytes a byte write `msg` names (`serial_labels::SERIAL_WRITE_BYTES`,
+/// `fb_labels::FB_WRITE_BYTES`): as many as bits 16 to 31 of its label say, from the front of its
+/// data words; `None` when they carry fewer.
+fn written(msg: &IpcMessage) -> Option<&[u8]>
 {
-    client_gate_holds(
-        fb_labels::served_on,
-        &[(
-            &[fb_labels::FB_WRITE_BYTES, fb_labels::FB_SET_ATTRS],
-            fb_labels::WRITE_AUTHORITY,
-        )],
-        opcode,
-        raw,
-        more,
-    );
+    msg.data_bytes()
+        .get(..usize::from((msg.label >> 16) as u16))
 }
 
-/// [`input_labels::served_on`] serves its labels as [`client_gate_holds`] says.
-pub(crate) fn input_gate_holds(opcode: u64, raw: u64, more: u16)
+/// A write `got`, decoded of `msg`, is the bytes [`written`] names, or
+/// `refusal` when the words carry fewer.
+fn write_is_its_bytes(msg: &IpcMessage, got: Result<&[u8], u64>, refusal: u64)
 {
-    client_gate_holds(
-        input_labels::served_on,
-        &[(
-            &[input_labels::INPUT_READ_EVENTS],
-            input_labels::READ_AUTHORITY,
-        )],
-        opcode,
-        raw,
-        more,
+    let expected = written(msg);
+    assert!(
+        got.is_ok() == expected.is_some(),
+        "a write was read past its words, or one its words carry was refused"
     );
+    match (got, expected)
+    {
+        (Ok(got), Some(expected)) => assert!(
+            same(got, expected),
+            "a write's bytes were not its label's length of its words"
+        ),
+        (Err(code), None) => assert!(code == refusal, "a short write was refused by another code"),
+        (Ok(_), None) | (Err(_), Some(_)) => (),
+    }
 }
 
-/// [`rtc_labels::served_on`] serves its labels as [`client_gate_holds`] says.
-pub(crate) fn rtc_gate_holds(opcode: u64, raw: u64, more: u16)
+/// [`serial_labels::decode_write`] of `msg`, when the gate admits it as a
+/// write, is the bytes [`written`] names and the label's bit 32.
+pub(crate) fn serial_write_holds(msg: &IpcMessage)
 {
-    client_gate_holds(
-        rtc_labels::served_on,
-        &[(
-            &[rtc_labels::RTC_GET_EPOCH_TIME],
-            rtc_labels::READ_AUTHORITY,
-        )],
-        opcode,
-        raw,
-        more,
-    );
+    if let Ok(admitted) = gate_with(&serial_labels::TABLE, msg, |_| {})
+        && admitted.op() == serial_labels::Op::Write
+    {
+        let write = serial_labels::decode_write(&admitted);
+        write_is_its_bytes(msg, write.map(|w| w.bytes), serial_errors::BAD_LENGTH);
+        assert!(
+            write.is_ok_and(|w| w.sent == (msg.label >> 32 == 1)) || write.is_err(),
+            "a write's wait was misread"
+        );
+    }
 }
 
-/// [`serial_labels::served_on`] serves its labels as [`client_gate_holds`] says.
-pub(crate) fn serial_gate_holds(opcode: u64, raw: u64, more: u16)
+/// [`fb_labels::decode_write`] of `msg`, when the gate admits it as a write,
+/// is the bytes [`written`] names; [`fb_labels::decode_attrs`] of an admitted
+/// colour request is those of its one word.
+pub(crate) fn fb_write_holds(msg: &IpcMessage)
 {
-    use serial_labels as s;
-    client_gate_holds(
-        s::served_on,
-        &[
-            (&[s::SERIAL_WRITE_BYTES], s::WRITE_AUTHORITY),
-            (
-                &[s::SERIAL_READ_BYTES, s::SERIAL_REGISTER_RX_NOTIFY],
-                s::READ_AUTHORITY,
-            ),
-        ],
-        opcode,
-        raw,
-        more,
+    let Ok(admitted) = gate_with(&fb_labels::TABLE, msg, |_| {})
+    else
+    {
+        return;
+    };
+    match admitted.op()
+    {
+        fb_labels::Op::Write => write_is_its_bytes(
+            msg,
+            fb_labels::decode_write(&admitted),
+            fb_errors::BAD_LENGTH,
+        ),
+        fb_labels::Op::SetAttrs => assert!(
+            fb_labels::decode_attrs(&admitted) == fb_labels::attrs_of(word_of(msg, 0)),
+            "a colour request was read from another word"
+        ),
+    }
+}
+
+/// [`fb_labels::attrs_of`] reads a word's bytes 0 to 2 as the foreground and
+/// 3 to 5 as the background.
+pub(crate) fn attrs_holds(word: u64)
+{
+    let colour = |low: u64| [low, low >> 8, low >> 16].map(|bits| bits as u8);
+    let read = fb_labels::attrs_of(word);
+    assert!(
+        read.foreground == colour(word) && read.background == colour(word >> 24),
+        "a colour's bytes were misplaced"
     );
 }
 
@@ -107,4 +138,48 @@ pub(crate) fn event_holds(word: u64)
         word,
         "an input event does not round-trip"
     );
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::super::seeds::{badged_seeds, reach};
+    use super::*;
+
+    // Defect caught: no seed that reaches a row of each table, so the search
+    // starts from no input its gate admits.
+    #[test]
+    fn a_seed_reaches_a_row_of_each_table()
+    {
+        assert!(reach(&blk_labels::TABLE));
+        assert!(reach(&fb_labels::TABLE));
+        assert!(reach(&input_labels::TABLE));
+        assert!(reach(&rtc_labels::TABLE));
+        assert!(reach(&serial_labels::TABLE));
+        assert!(reach(&test_dma_labels::TABLE));
+        assert!(reach(&test_fault_labels::TABLE));
+    }
+
+    // Defect caught: seeds that reach a write's row and no payload, or no
+    // refusal of a short one, so the search starts on one side of the check.
+    #[test]
+    fn the_seeds_hold_a_whole_write_and_a_short_one()
+    {
+        let read = |whole: bool| {
+            badged_seeds().iter().any(|msg| {
+                gate_with(&serial_labels::TABLE, msg, |_| {}).is_ok_and(|a| {
+                    a.op() == serial_labels::Op::Write
+                        && serial_labels::decode_write(&a)
+                            .map_or(!whole, |w| whole && !w.bytes.is_empty())
+                })
+            }) && badged_seeds().iter().any(|msg| {
+                gate_with(&fb_labels::TABLE, msg, |_| {}).is_ok_and(|a| {
+                    a.op() == fb_labels::Op::Write
+                        && fb_labels::decode_write(&a)
+                            .map_or(!whole, |bytes| whole && !bytes.is_empty())
+                })
+            })
+        };
+        assert!(read(true) && read(false));
+    }
 }

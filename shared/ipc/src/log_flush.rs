@@ -7,14 +7,14 @@
 //! [`LOG_FLUSH`](crate::log_labels::LOG_FLUSH)
 //! (`services/logd/docs/ipc-interface.md` § Flush barrier).
 //!
-//! A request carries [`LOG_LABELS_VERSION`](crate::LOG_LABELS_VERSION) in
-//! `data[0]`, three flags in `data[1]` (bit 0 set to ask again for a token,
-//! clear for a new flush; bit 1 set for a flush before an orderly end,
+//! A request carries three flags in `data[0]` (bit 0 set to ask again for a
+//! token, clear for a new flush; bit 1 set for a flush before an orderly end,
 //! [`Flush::OrderlyEnd`]; bit 2 set for one after an orderly end that did
-//! not happen, [`Flush::Resume`]), and that token in `data[2]`. A reply's label is its
+//! not happen, [`Flush::Resume`]), and that token in `data[1]`. A reply's label is its
 //! status alone: [`FLUSHED`] or [`FLUSH_PENDING`] with the token in `data[0]`
-//! and, for [`FLUSH_PENDING`], the retry hint in milliseconds in `data[1]`, or
-//! a refusal with no data. The token is logd's: a client hands it back
+//! and, for [`FLUSH_PENDING`], the retry hint in milliseconds in `data[1]`,
+//! [`FLUSH_INVALID`] with no data, or the request gate's refusal
+//! (`crate::gate::REQUEST_REFUSED`). The token is logd's: a client hands it back
 //! unread, and it holds only for the logd instance that issued it. An
 //! instance reads every token as its own number, so one from before a logd
 //! restart is answered [`FLUSHED`] while it is above every number the new
@@ -25,8 +25,8 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
+use crate::IpcMessage;
 use crate::log_labels::LOG_FLUSH;
-use crate::{IpcMessage, LOG_LABELS_VERSION};
 
 /// Reply status: every line before the token is written, or no sink holds
 /// the log for it. `0`, so an empty reply reads as flushed.
@@ -37,24 +37,18 @@ pub const FLUSHED: u64 = 0;
 /// flush instead: init-logd's answer once real-logd's drain has begun
 /// (`services/logd/docs/handover-protocol.md` § Answers before the release).
 pub const FLUSH_PENDING: u64 = 1;
-/// Reply status: the request's badge is not a client badge carrying
-/// [`LOG_FLUSH_AUTHORITY`](crate::log_labels::LOG_FLUSH_AUTHORITY).
-pub const FLUSH_DENIED: u64 = 2;
-/// Reply status: `data[0]` is not the receiver's
-/// [`LOG_LABELS_VERSION`](crate::LOG_LABELS_VERSION).
-pub const FLUSH_VERSION_MISMATCH: u64 = 3;
-/// Reply status: `data[1]` sets a bit other than [`AGAIN`], [`ORDERLY`]
+/// Reply status: `data[0]` sets a bit other than [`AGAIN`], [`ORDERLY`]
 /// and [`RESUME`], or sets both [`ORDERLY`] and [`RESUME`].
 pub const FLUSH_INVALID: u64 = 4;
 
-/// The bit of `data[1]` set in a request that asks again for the token in
-/// `data[2]`.
+/// The bit of `data[0]` set in a request that asks again for the token in
+/// `data[1]`.
 pub const AGAIN: u64 = 1;
 
-/// The bit of `data[1]` set in a request of [`Flush::OrderlyEnd`].
+/// The bit of `data[0]` set in a request of [`Flush::OrderlyEnd`].
 pub const ORDERLY: u64 = 2;
 
-/// The bit of `data[1]` set in a request of [`Flush::Resume`].
+/// The bit of `data[0]` set in a request of [`Flush::Resume`].
 pub const RESUME: u64 = 4;
 
 /// What a flush asks of logd beside the barrier.
@@ -103,25 +97,18 @@ pub fn request(token: Option<u64>, kind: Flush) -> IpcMessage
         Flush::Resume => RESUME,
     };
     IpcMessage::builder(LOG_FLUSH)
-        .word(0, u64::from(LOG_LABELS_VERSION))
-        .word(1, again | end)
-        .word(2, token)
+        .words(0, &[again | end, token])
         .build()
 }
 
 /// Read a [`LOG_FLUSH`] request, or the refusal status.
 ///
 /// # Errors
-/// [`FLUSH_VERSION_MISMATCH`] for another version, [`FLUSH_INVALID`] for a
-/// `data[1]` that sets a bit other than [`AGAIN`], [`ORDERLY`] and
-/// [`RESUME`], or both of the last two.
+/// [`FLUSH_INVALID`] for a `data[0]` that sets a bit other than [`AGAIN`],
+/// [`ORDERLY`] and [`RESUME`], or both of the last two.
 pub fn decode_request(msg: &IpcMessage) -> Result<FlushRequest, u64>
 {
-    if msg.word(0) != u64::from(LOG_LABELS_VERSION)
-    {
-        return Err(FLUSH_VERSION_MISMATCH);
-    }
-    let flags = msg.word(1);
+    let flags = msg.word(0);
     if flags & !(AGAIN | ORDERLY | RESUME) != 0
     {
         return Err(FLUSH_INVALID);
@@ -134,7 +121,7 @@ pub fn decode_request(msg: &IpcMessage) -> Result<FlushRequest, u64>
         _ => return Err(FLUSH_INVALID),
     };
     Ok(FlushRequest {
-        token: (flags & AGAIN != 0).then(|| msg.word(2)),
+        token: (flags & AGAIN != 0).then(|| msg.word(1)),
         kind,
     })
 }
@@ -334,6 +321,7 @@ mod tests
     use core::cell::Cell;
 
     use super::*;
+    use crate::gate::REQUEST_REFUSED;
 
     #[test]
     fn request_round_trips()
@@ -363,9 +351,7 @@ mod tests
     fn the_orderly_flag_is_its_own_bit()
     {
         let msg = IpcMessage::builder(LOG_FLUSH)
-            .word(0, u64::from(LOG_LABELS_VERSION))
-            .word(1, ORDERLY)
-            .word(2, 9)
+            .words(0, &[ORDERLY, 9])
             .build();
         assert_eq!(
             decode_request(&msg),
@@ -374,9 +360,9 @@ mod tests
                 kind: Flush::OrderlyEnd
             })
         );
-        assert_eq!(request(Some(5), Flush::Barrier).word(1), AGAIN);
-        assert_eq!(request(None, Flush::OrderlyEnd).word(1), ORDERLY);
-        assert_eq!(request(None, Flush::Resume).word(1), RESUME);
+        assert_eq!(request(Some(5), Flush::Barrier).word(0), AGAIN);
+        assert_eq!(request(None, Flush::OrderlyEnd).word(0), ORDERLY);
+        assert_eq!(request(None, Flush::Resume).word(0), RESUME);
     }
 
     // Defect caught: a resume read as an orderly end, which would clear the
@@ -385,13 +371,7 @@ mod tests
     #[test]
     fn the_resume_flag_is_its_own_bit_and_excludes_orderly()
     {
-        let flagged = |flags| {
-            IpcMessage::builder(LOG_FLUSH)
-                .word(0, u64::from(LOG_LABELS_VERSION))
-                .word(1, flags)
-                .word(2, 3)
-                .build()
-        };
+        let flagged = |flags| IpcMessage::builder(LOG_FLUSH).words(0, &[flags, 3]).build();
         assert_eq!(
             decode_request(&flagged(RESUME | AGAIN)),
             Ok(FlushRequest {
@@ -408,20 +388,11 @@ mod tests
     #[test]
     fn request_refuses_bad_words()
     {
-        let msg = IpcMessage::builder(LOG_FLUSH)
-            .word(0, u64::from(LOG_LABELS_VERSION) + 1)
-            .build();
-        assert_eq!(decode_request(&msg), Err(FLUSH_VERSION_MISMATCH));
-        let msg = IpcMessage::builder(LOG_FLUSH)
-            .word(0, u64::from(LOG_LABELS_VERSION))
-            .word(1, 8)
-            .build();
-        assert_eq!(decode_request(&msg), Err(FLUSH_INVALID));
-        let msg = IpcMessage::builder(LOG_FLUSH)
-            .word(0, u64::from(LOG_LABELS_VERSION))
-            .word(1, u64::MAX)
-            .build();
-        assert_eq!(decode_request(&msg), Err(FLUSH_INVALID));
+        for flags in [8, u64::MAX]
+        {
+            let msg = IpcMessage::builder(LOG_FLUSH).word(0, flags).build();
+            assert_eq!(decode_request(&msg), Err(FLUSH_INVALID));
+        }
     }
 
     #[test]
@@ -458,7 +429,7 @@ mod tests
     #[test]
     fn refusals_decode_as_their_status()
     {
-        for status in [FLUSH_DENIED, FLUSH_VERSION_MISMATCH, FLUSH_INVALID]
+        for status in [FLUSH_INVALID, REQUEST_REFUSED]
         {
             assert_eq!(FlushAnswer::decode(&refusal(status)), Err(status));
         }
@@ -493,7 +464,7 @@ mod tests
     {
         let flushed = FlushAnswer::Flushed { token: 9 }.reply();
         assert_eq!(next(Some(&flushed), 0, 1000), Next::Done);
-        assert_eq!(next(Some(&refusal(FLUSH_DENIED)), 0, 1000), Next::Done);
+        assert_eq!(next(Some(&refusal(REQUEST_REFUSED)), 0, 1000), Next::Done);
         assert_eq!(next(None, 0, 1000), Next::Done);
     }
 

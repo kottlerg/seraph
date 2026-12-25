@@ -691,8 +691,8 @@ pub struct ProcessInfo
     /// as the system-wide service-discovery handle. The cap's badge is the
     /// child's per-process badge, a client badge with no rights — without
     /// `svcmgr_labels::PUBLISH_AUTHORITY` — so svcmgr accepts
-    /// `QUERY_ENDPOINT` from it but rejects `PUBLISH_ENDPOINT` with
-    /// `svcmgr_errors::UNAUTHORIZED`. See `docs/capability-model.md`
+    /// `QUERY_ENDPOINT` from it but its request gate refuses it
+    /// `PUBLISH_ENDPOINT`. See `docs/capability-model.md`
     /// § Kind and rights pattern.
     ///
     /// A process outside every session's tree reads this slot and uses it

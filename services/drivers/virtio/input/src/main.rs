@@ -21,6 +21,7 @@
 mod decode;
 mod input;
 
+use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{
     IpcMessage, devmgr_labels, input_errors, input_labels, keysym, memmgr_errors, memmgr_labels,
@@ -696,23 +697,13 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, rt: &mut InputRuntime) -> !
         };
         guard.on_success();
 
-        // No label takes a cap: delete every cap the request carries, which
-        // would otherwise take a slot of this driver's `CSpace` for good.
-        for &cap in msg.caps()
+        match gate(&input_labels::TABLE, &msg)
         {
-            let _ = syscall::cap_delete(cap);
-        }
-        if !virtio_input::authorized(msg.label, msg.badge)
-        {
-            reply.set_status(input_errors::UNAUTHORIZED);
-        }
-        else if msg.label == input_labels::INPUT_READ_EVENTS
-        {
-            handle_read_events(rt, &mut reply);
-        }
-        else
-        {
-            reply.set_status(input_errors::UNKNOWN_OPCODE);
+            Ok(admitted) => match admitted.op()
+            {
+                input_labels::Op::ReadEvents => handle_read_events(rt, &mut reply),
+            },
+            Err(refused) => reply.set(refused.reply()),
         }
     }
 }

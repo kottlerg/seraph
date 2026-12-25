@@ -205,10 +205,10 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     derives the [`pmu_authority`](../../svcmgr/docs/service-definitions.md#pmu_authority) service's
     copy from and deletes when no recipe it keeps sets the key, and a `SEND|GRANT` init mints on
     `memmgr_service_ep` badged with a client badge carrying `memmgr_labels::SWAP_AUTHORITY` over
-    identity 0 (published seed-only as `memmgr.swap`). `data[1]` carries
-    `SVCMGR_LABELS_VERSION`. An absent source is left off its round and its bit in the `data[2]`
-    presence word clear, since the kernel refuses a null cap slot (the encoding is in the
-    [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md#handover-endowment-bootstrap-rounds)).
+    identity 0 (published seed-only as `memmgr.swap`). An absent source is left off its round and
+    its bit in the `data[1]` presence word clear, since the kernel refuses a null cap slot (the
+    encoding is in the [svcmgr IPC
+    interface](../../svcmgr/docs/ipc-interface.md#handover-endowment-bootstrap-rounds)).
   - **`SUBSTRATE` rounds** (after the `CAPS` rounds) — one `(name, thread_cap, observer)` per
     init-bootstrapped substrate service: `memmgr`, `procmgr`, `devmgr`,
     `vfsd`. The observer is a Control-only address-space cap for memmgr and procmgr, and the
@@ -286,10 +286,9 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     `DENY_BADGE`-badged SENDs on vfsd's service endpoint, published as
     they arrive; svctest is the only recipe seeding them.
   - `vfsd.swap` — the endowed `SWAP_AUTHORITY`-badged SEND on vfsd's service endpoint, the
-    `GET_SWAP_PARTITION` surface, published as it arrives; swapd's recipe seeds it, and
-    svctest's recipe seeds it too, to drive only the stale-version refusal of
-    `GET_SWAP_PARTITION`, which hands nothing out, since a hand-out to svctest would revoke
-    swapd's partition cap.
+    `GET_SWAP_PARTITION` surface, published as it arrives; swapd's recipe seeds it, and svctest's
+    recipe seeds it too, to drive only the request gate's refusal of `GET_SWAP_PARTITION`, which
+    hands nothing out, since a hand-out to svctest would revoke swapd's partition cap.
   - `memmgr.swap` — the endowed `SWAP_AUTHORITY`-badged `SEND|GRANT` on memmgr's endpoint, the
     swap labels of memmgr's disk tier, published as it arrives with `GRANT` kept for its seeds; the
     swapd's recipe seeds it, and svctest's recipe seeds it too, as a second swap client beside
@@ -337,9 +336,9 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
 
   `pwrmgr.shutdown`, `acpid.power`, `timed`, and, only in an image that stages pwrmgr's and acpid's
   test recipes (an svctest image or a test image), `pwrmgr.deny`, `acpid.deny` and the seed-only
-  `acpid.power.test` are published by svcmgr's provider path on each provider's launch (see
-  [`provides`](../../svcmgr/docs/service-definitions.md#provides)). Name constants are centralised
-  in `ipc::published_names`.
+  `pwrmgr.shutdown.test` and `acpid.power.test` are published by svcmgr's provider path on each
+  provider's launch (see [`provides`](../../svcmgr/docs/service-definitions.md#provides)). Name
+  constants are centralised in `ipc::published_names`.
 - The wallclock chain and pwrmgr are **not** spawned by init. `timed`
   and `pwrmgr` are svcmgr-launched providers (`timed.svc` / `pwrmgr.svc`),
   brought up post-handover; each resolves its authority from devmgr at

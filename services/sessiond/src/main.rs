@@ -57,7 +57,7 @@
 //!
 //! Every request passes the request gate (`ipc::gate`) on its endpoint's
 //! table before a handler sees it: `sessiond_labels::SERVICE_TABLE` or
-//! `STOP_TABLE`, `BOOTSTRAP_TABLE` on the endpoints the view services'
+//! `STOP_TABLE`, `bootstrap::TABLE` on the endpoints the view services'
 //! and the configuration reader's named rounds are served on, and
 //! `RESOLVE_TABLE` on the resolve endpoint.
 //!

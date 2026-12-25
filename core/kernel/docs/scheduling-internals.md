@@ -89,8 +89,8 @@ skipping levels, risks deadlock.
    guards any TCB's `state`; it guards only that CPU's run-queue list structure (head/tail/
    `non_empty`/load, and each linked TCB's `run_queue_next` link, `queued_on` tag and `fair`
    bookkeeping, which a neighbour's link and `schedule()`'s dequeue write without that TCB's
-   `sched_lock`). See
-   § Cross-CPU TCB Ownership.
+   `sched_lock`; a CPU never writes the `fair` bookkeeping of a TCB another CPU links, its
+   `current` included). See § Cross-CPU TCB Ownership.
 
 2. **At most one source IPC lock at a time.** A code path holding `sig.lock` MUST NOT acquire
    `ep.lock`, `eq.lock`, or `ws.lock`. The exceptions are `waitset_notify`, `waitset_add`,
@@ -497,28 +497,31 @@ same-thread re-mark under the running thread's, the idle level when it switches 
 thread's `priority` without that thread's `sched_lock`, by a link at the tail of its fair queue on
 any CPU, under `lock`, for the due point ([scheduler.md](scheduler.md) § Run Queue Structure), and,
 as a placement hint, by an RT wake's placement on any CPU (`PerCpuScheduler::ranks`, § Target CPU
-selection, "The RT rule"). `outranking`, the `non_empty` bits of the queues above `current_level`'s,
-is written with it by the same CPU at every record but the dispatch's first under `lock`, which
-leaves it as it was until the flip; it is read by `outranked`, by its own CPU at its returns to user
-mode ([scheduler.md](scheduler.md) § Wake Preemption) and between two batches of a
-`SYS_MEMORY_ZERO`, a `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY`, and by the CPU that links a thread
-on it (`link`), under its `lock` (§ Return Work). `saved_lock_flags` is the interrupt word an
-all-CPU-locks holder parks while it holds that CPU's lock (`lock_saving_flags`,
-`unlock_saved_flags`). `idle_pull_candidate`, the idle pull's confirmation sample,
-`idle_pull_episode`, the backlog episode that sample read, `idle_pull_held`, whether the previous
-idle tick held it for a busy SMT sibling, `idle_pull_cursor`, where its scan starts, and
-`balance_cursor`, where a busy CPU's empty-queue scan starts ([scheduler.md](scheduler.md) § Load
-Balancing, § SMT Awareness), are written and read only by their own CPU's `timer_tick`, after
-`sched::init` sets the cursors at boot. `wake_cursor`, where the placement scans of the wakes a CPU
-makes start, is written and read only by the placements of wakes made on that CPU. The CPU's idle
-wake word, which sits in its own per-CPU slab (`sched::IDLE_WAKES_PTR`, read through
-`sched::idle_wake_for`) beside the scheduler rather than in it, is owned by no lock: its idle thread
-sets and clears its flag, and any CPU's `wake_idle_cpu` clears it, each with a read-modify-write (§
-Wake Protocol Invariants, invariant 4). `backlog_episode`, the CPU's backlog episode, is owned by
-`lock`: written only by `link` and `remove_from_queue`, under it, and read under it by a pull's
-re-check and without it by an idle CPU's sample, which the pull re-decides. `non_empty`, `load`,
-`backlog_episode`, `idle_pull_candidate`, `idle_pull_episode`, `idle_pull_held`, the scan cursors
-and the deferred-reclaim head are atomics with their own orderings (§ Atomic Ordering Invariants).
+selection, "The RT rule"). `current_ran`, the fair ticks `current` has run
+([scheduler.md](scheduler.md) § Run Queue Structure, "The count of ticks run"), is owned by `lock`:
+the CPU's dispatch and tick write it under it, and a link that keeps the running thread's count
+reads it under it. `outranking`, the `non_empty` bits of the queues above `current_level`'s, is
+written with it by the same CPU at every record but the dispatch's first under `lock`, which leaves
+it as it was until the flip; it is read by `outranked`, by its own CPU at its returns to user mode
+([scheduler.md](scheduler.md) § Wake Preemption) and between two batches of a `SYS_MEMORY_ZERO`, a
+`SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY`, and by the CPU that links a thread on it (`link`), under
+its `lock` (§ Return Work). `saved_lock_flags` is the interrupt word an all-CPU-locks holder parks
+while it holds that CPU's lock (`lock_saving_flags`, `unlock_saved_flags`). `idle_pull_candidate`,
+the idle pull's confirmation sample, `idle_pull_episode`, the backlog episode that sample read,
+`idle_pull_held`, whether the previous idle tick held it for a busy SMT sibling, `idle_pull_cursor`,
+where its scan starts, and `balance_cursor`, where a busy CPU's empty-queue scan starts
+([scheduler.md](scheduler.md) § Load Balancing, § SMT Awareness), are written and read only by their
+own CPU's `timer_tick`, after `sched::init` sets the cursors at boot. `wake_cursor`, where the
+placement scans of the wakes a CPU makes start, is written and read only by the placements of wakes
+made on that CPU. The CPU's idle wake word, which sits in its own per-CPU slab
+(`sched::IDLE_WAKES_PTR`, read through `sched::idle_wake_for`) beside the scheduler rather than in
+it, is owned by no lock: its idle thread sets and clears its flag, and any CPU's `wake_idle_cpu`
+clears it, each with a read-modify-write (§ Wake Protocol Invariants, invariant 4).
+`backlog_episode`, the CPU's backlog episode, is owned by `lock`: written only by `link` and
+`remove_from_queue`, under it, and read under it by a pull's re-check and without it by an idle
+CPU's sample, which the pull re-decides. `non_empty`, `load`, `backlog_episode`,
+`idle_pull_candidate`, `idle_pull_episode`, `idle_pull_held`, the scan cursors and the
+deferred-reclaim head are atomics with their own orderings (§ Atomic Ordering Invariants).
 
 **Lock primitive.** All locks above except the derivation tree lock are `crate::sync::Spinlock`
 (IRQ-disabling); the derivation tree lock is a bare spin lock (below). Hold-time MUST be bounded

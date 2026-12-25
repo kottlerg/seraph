@@ -31,7 +31,7 @@
 
 use std::os::seraph::process::ArgvEnvCap;
 
-use ipc::{FS_LABELS_VERSION, IpcMessage, fs_labels, procmgr_labels};
+use ipc::{IpcMessage, fs_labels, procmgr_labels};
 
 use crate::VfsdCaps;
 use crate::worker_pool::{
@@ -315,12 +315,9 @@ fn probe_driver(endpoint: u64, ipc_buf: *mut u64) -> Option<u64>
     // in `do_mount`.
     let send = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT).ok()?;
 
-    // Probe the driver with FS_MOUNT: fatfs validates the FS_LABELS_VERSION
-    // handshake and the BPB in its handler and replies with
-    // fs_errors::SUCCESS or an error label.
-    let mount_msg = IpcMessage::builder(fs_labels::FS_MOUNT)
-        .word(0, u64::from(FS_LABELS_VERSION))
-        .build();
+    // Probe the driver with FS_MOUNT: fatfs validates the BPB in its handler
+    // and replies with fs_errors::SUCCESS or an error label.
+    let mount_msg = IpcMessage::new(fs_labels::FS_MOUNT);
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let mount_reply =
         match unsafe { ipc::ipc_call_timeout(send, &mount_msg, ipc_buf, PROBE_TIMEOUT_MS) }
@@ -357,17 +354,10 @@ fn new_bootstrap_order(
 {
     let child_endpoint = syscall::cap_derive(endpoint, syscall::RIGHTS_ALL).ok()?;
 
-    // Allocate a bootstrap badge — a random `u64` from the kernel entropy pool,
-    // redrawn off the reserved `0` value (an unbadged SEND carries badge 0) — and
-    // a badged SEND on the worker-owned bootstrap endpoint. The child receives the
-    // badged cap as its `creator_endpoint` and uses it to fetch its caps via the
-    // bootstrap protocol; the bootstrap worker matches by badge value, not index,
-    // so a random badge keeps the fatfs-spawn count unguessable.
-    let mut badge = syscall::random_u64().ok()?;
-    while badge == 0
-    {
-        badge = syscall::random_u64().ok()?;
-    }
+    // A SEND on the worker-owned bootstrap endpoint with a fresh badge. The child
+    // receives it as its `creator_endpoint` and fetches its caps through it by the
+    // bootstrap protocol; the bootstrap worker finds the order by the badge value.
+    let badge = ipc::bootstrap::draw_child_badge()?;
     let badged_creator =
         syscall::cap_derive_badge(caps.bootstrap_ep, syscall::RIGHTS_EP_SEND, badge).ok()?;
     let bootstrap = BootstrapOrder {

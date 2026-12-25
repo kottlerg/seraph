@@ -6,7 +6,8 @@
 //! Worker thread loops driven by [`crate::worker_pool::WorkerPool`].
 //!
 //! * [`bootstrap_loop`] — long-lived recv loop on the worker-owned bootstrap
-//!   endpoint. Matches inbound child REQUESTs against the shared
+//!   endpoint. Admits a child's REQUEST through the request gate
+//!   (`bootstrap::TABLE`), matches it against the shared
 //!   [`BootstrapState`] registry and delivers caps via
 //!   `bootstrap::reply_round`. Keeps vfsd's main thread's `reply_tcb`
 //!   intact while servicing nested bootstrap rounds.
@@ -18,6 +19,7 @@
 use std::os::seraph::process::ArgvEnvCap;
 use std::sync::{Mutex, PoisonError};
 
+use ipc::gate::gate;
 use ipc::{IpcMessage, bootstrap, bootstrap_errors, procmgr_labels};
 
 use crate::worker_pool::{
@@ -50,21 +52,13 @@ pub fn bootstrap_loop(bootstrap_ep: u64, state: &Mutex<BootstrapState>) -> !
             }
         };
         guard.on_success();
-        let label = recv.label;
         let badge = recv.badge;
 
-        if badge == 0
-        {
-            // SAFETY: ipc_buf is the thread-registered IPC buffer page.
-            let _ = unsafe { bootstrap::reply_error(bootstrap_errors::NO_CHILD, ipc_buf) };
-            continue;
-        }
-
-        if (label & 0xFFFF) != bootstrap::REQUEST
+        if let Err(refused) = gate(&bootstrap::TABLE, &recv)
         {
             let pending = take_pending_by_badge(state, badge);
             // SAFETY: ipc_buf is the thread-registered IPC buffer page.
-            let _ = unsafe { bootstrap::reply_error(bootstrap_errors::INVALID, ipc_buf) };
+            let _ = unsafe { ipc::ipc_reply(&refused.reply(), ipc_buf) };
             if let Some(p) = pending
             {
                 // The order is spent undelivered; its caps are this

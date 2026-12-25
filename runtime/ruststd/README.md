@@ -1207,14 +1207,14 @@ process's log sender (§ Held log lines), which waits for messages to send. `Com
 child's death bridge for a child with any piped standard stream (`bridge_main` in
 `src/sys/process/seraph.rs`): it waits on the child's end, then marks the pipes' peer dead, rings
 their notifications, and completes `Child::wait` (§ Pipes). The process's first `std::fs::File` open
-starts the fs release handler, which serves the filesystem drivers' `FS_RELEASE_MEMORY`
-(`src/sys/fs/release_handler.rs`). All three are spawned through `thread::runtime_spawn`
-(`src/os/seraph.rs`), which leaves them out of the application's thread count (§ Checkpoint) and
-returns only once the new thread is at its wait: the thread's main signals its spawner right before
-its first blocking wait, and runs nothing between the signal and the wait but the signal's own store
-and wake. What the wait itself needs it makes before the signal: the log sender, which waits on a
-condition variable, makes its park notification (§ Synchronization primitives) by a park of no time,
-so the wait takes no memory from the heap.
+starts the fs release handler, which serves the filesystem drivers' `FS_RELEASE_MEMORY`, each
+checked through the request gate first (`src/sys/fs/release_handler.rs`, `ipc::fs_release`). All
+three are spawned through `thread::runtime_spawn` (`src/os/seraph.rs`), which leaves them out of the
+application's thread count (§ Checkpoint) and returns only once the new thread is at its wait: the
+thread's main signals its spawner right before its first blocking wait, and runs nothing between the
+signal and the wait but the signal's own store and wake. What the wait itself needs it makes before
+the signal: the log sender, which waits on a condition variable, makes its park notification (§
+Synchronization primitives) by a park of no time, so the wait takes no memory from the heap.
 
 Every page a runtime thread touches on its way to its wait is therefore charged to the process
 before `Command::spawn`, the first open, or `send_from_thread` returns: its demand stack's top chunk

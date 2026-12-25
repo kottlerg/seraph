@@ -11,10 +11,10 @@
 //! path through a real slot are swapd's own phase's.
 //!
 //! The phase reuses `memmgr_swap`'s fixture and hog (`super::swap`), whose
-//! failure messages name that phase. It first requires the swap labels to
-//! refuse a process badge, and the swap authority, which names no process,
-//! to be refused a label that looks up the sender's record and a
-//! procmgr-only label.
+//! failure messages name that phase. It first requires memmgr's request gate to
+//! refuse the swap authority every label but its own and a process's, and the
+//! authority, which names no process, to be refused a label that looks up the
+//! sender's record.
 //! The hog then holds the level at `LOW` until memmgr holds chunks of the
 //! fixture's main region swapped, and is released; with the level back at
 //! `NORMAL`, where memmgr evicts nothing, the phase makes every other range
@@ -55,9 +55,11 @@ use std::collections::HashMap;
 use std::os::seraph::{current_ipc_buf, startup_info};
 use std::time::{Duration, Instant};
 
+use ipc::badge::Kind;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use syscall_abi::{MAP_READ, MAP_WRITABLE, PAGE_SIZE};
 
+use super::memmgr::refuses_by_table;
 use super::swap::{
     CHUNK_LEN, CHUNK_PAGES, Fill, HOG_TICK, Hog, Ready, attach, await_swapped, detach,
     listed_badges, main_pages, make_resident, page_present, phase_baseline, pool, settle_resident,
@@ -294,47 +296,25 @@ pub(super) fn disk_and_free() -> (u64, u64)
     (status.on_disk / PAGE_SIZE, status.free_slots)
 }
 
-/// The swap labels refuse svctest's own memmgr SEND, a process badge, with
-/// `UNAUTHORIZED`; the swap authority, a client badge that names no process,
-/// is refused a label that looks up the sender's record with
-/// `INVALID_ARGUMENT` and a procmgr-only label with `UNAUTHORIZED`.
+/// memmgr's gate refuses the swap authority, a client badge with that right
+/// alone, every request its table has no row for, procmgr's labels among them
+/// (the `memmgr_request_gate` phase sends the swap labels on a process badge).
+/// The authority names no process, so a label any client badge may send that
+/// looks up the sender's record is refused `INVALID_ARGUMENT`.
 fn require_refusals(swap: u64)
 {
-    for label in [
-        memmgr_labels::SWAP_REGISTER,
-        memmgr_labels::SWAP_TAKE,
-        memmgr_labels::SWAP_DONE,
-        memmgr_labels::SWAP_RESTORE,
-    ]
-    {
-        let reply = super::swap::memmgr_call(&IpcMessage::new(label), "a swap label");
-        assert_eq!(
-            reply.label,
-            memmgr_errors::UNAUTHORIZED,
-            "{PHASE}: swap label {label} on a process badge replied {:#x}",
-            reply.label
-        );
-    }
-    for (label, expected, what) in [
-        (
-            memmgr_labels::QUERY_MEMORY_USAGE,
-            memmgr_errors::INVALID_ARGUMENT,
-            "QUERY_MEMORY_USAGE",
-        ),
-        (
-            memmgr_labels::PROCESS_DIED,
-            memmgr_errors::UNAUTHORIZED,
-            "PROCESS_DIED",
-        ),
-    ]
-    {
-        let reply = swap_call(swap, &IpcMessage::new(label), what);
-        assert_eq!(
-            reply.label, expected,
-            "{PHASE}: {what} on the swap authority replied {:#x}",
-            reply.label
-        );
-    }
+    refuses_by_table(swap, Kind::CLIENT, memmgr_labels::SWAP_AUTHORITY, PHASE);
+    let reply = swap_call(
+        swap,
+        &IpcMessage::new(memmgr_labels::QUERY_MEMORY_USAGE),
+        "QUERY_MEMORY_USAGE",
+    );
+    assert_eq!(
+        reply.label,
+        memmgr_errors::INVALID_ARGUMENT,
+        "{PHASE}: QUERY_MEMORY_USAGE on the swap authority replied {:#x}",
+        reply.label
+    );
 }
 
 /// The chi-square of `bytes`' counts over the 256 byte values, rounded

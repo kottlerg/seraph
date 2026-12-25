@@ -7,11 +7,11 @@
 
 use ipc::{fs_labels, ns_labels};
 
-/// The name of the label with opcode `opcode`, or `None` for one fatfs does
-/// not serve on any cap, which its dispatch answers `UNKNOWN_OPCODE` before
-/// it reads the cap's kind or rights: the shared rights table
-/// (`namespace_protocol::gate`) lists labels other filesystem servers serve
-/// too, so it cannot tell them apart.
+/// The name of the label with opcode `opcode`, for the log line of a request
+/// held too long, or `None` for one fatfs does not serve: the request gate
+/// refuses a label with no row in `namespace_protocol::driver::TABLE`, and
+/// the dispatch answers the socket and FIFO labels, which the table lists for
+/// the view service's tmpfs, `UNKNOWN_OPCODE`.
 #[must_use]
 pub fn label_name(opcode: u64) -> Option<&'static str>
 {
@@ -47,10 +47,8 @@ mod tests
 {
     use super::*;
 
-    // Defect caught: a label of the shared rights table that only another
-    // filesystem server serves, taken for one of fatfs's: a cap without its
-    // right is then answered `PERMISSION_DENIED` in place of
-    // `UNKNOWN_OPCODE`.
+    // Defect caught: a label only another filesystem server serves, named as
+    // one of fatfs's.
     #[test]
     fn the_rendezvous_labels_are_not_served()
     {
@@ -73,7 +71,10 @@ mod tests
     #[test]
     fn the_session_endpoint_labels_are_served()
     {
-        for opcode in fs_labels::ENDPOINT_LABELS
+        for opcode in [
+            fs_labels::FS_ADD_SESSION_ENDPOINT,
+            fs_labels::FS_END_SESSION_ENDPOINT,
+        ]
         {
             assert!(label_name(opcode).is_some(), "opcode {opcode}");
         }

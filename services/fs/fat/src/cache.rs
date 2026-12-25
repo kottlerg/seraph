@@ -1661,10 +1661,9 @@ fn region_transfer(
         return false;
     }
     let msg = IpcMessage::builder(label)
-        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
-        .word(1, lba)
-        .word(2, sectors)
-        .word(3, 0)
+        .word(0, lba)
+        .word(1, sectors)
+        .word(2, 0)
         .build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
     unsafe { block_call(region, &msg, ipc_buf) }
@@ -1691,8 +1690,7 @@ fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> 
         return Err(fs_errors::IO_ERROR);
     };
     let msg = IpcMessage::builder(blk_labels::BLK_REGISTER_REGION)
-        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
-        .word(1, blk_labels::REGION_DEVICE_READS_WRITES)
+        .word(0, blk_labels::REGION_DEVICE_READS_WRITES)
         .cap(lent)
         .build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer.

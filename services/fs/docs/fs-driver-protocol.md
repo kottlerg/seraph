@@ -35,13 +35,30 @@ this document covers the labels that remain fs-driver-specific:
   in a directory, and open its read or write end.
 - `END_OF_DIR` — readdir terminator, reused by `NS_READDIR`.
 
-A driver runs as a separate process. After `FS_MOUNT` succeeds, the
-driver dispatches incoming requests by their badge shape:
+A driver runs as a separate process. It passes every request it
+receives, on the service endpoint and on a per-session endpoint alike,
+to the request gate (`ipc::gate`) with
+`namespace_protocol::driver::TABLE`, before any handler runs. The table
+has a row for each label and each kind of cap the label is sent on, with
+the rights, the word counts and the capability counts the request may
+have. A request that no row admits is answered
+`ipc::gate::REQUEST_REFUSED` with the refusal's code in `data[0]`, its
+caps deleted; so is a label no row names, a label on the wrong kind of
+cap (an open's own label on a node cap, `FS_OPEN` or a directory label
+on an open cap, any label on a session cap), a badge that lacks the
+label's right or carries no rights, a request with a word more or less
+than its section below lists, and one with a capability more. A request
+with fewer capabilities than its section lists is admitted, since a
+request whose transfer failed arrives with none, and its handler refuses
+it as the section says. A request the table admits is answered as its
+section says, and no section below repeats the gate's refusals among its
+errors. The kinds of cap, by the badge's shape:
 
 - `badge == 0` — service-level request from vfsd (`FS_MOUNT`,
-  `FS_UNMOUNT`, `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT`),
-  on the service endpoint alone. An un-badged request on a per-session
-  endpoint is answered `fs_errors::UNKNOWN_OPCODE`, its caps deleted.
+  `FS_UNMOUNT`, `FS_ADD_SESSION_ENDPOINT` and
+  `FS_END_SESSION_ENDPOINT`), on the service endpoint alone. One the
+  table admits on a per-session endpoint is answered
+  `fs_errors::UNKNOWN_OPCODE`, its caps deleted.
 - `badge != 0` carrying namespace rights in bits 40..64, with the
   `OPEN_INSTANCE` (48) and `SESSION` (49) bits clear — node-cap request (badge layout per
   [`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md)
@@ -61,23 +78,15 @@ driver dispatches incoming requests by their badge shape:
   `FS_OPEN`, and `FS_CREATE` with `CREATE_OPEN`, carry a copy of it as a
   capability.
 
-A badge with both kind bits names nothing. A label sent on such a badge
-or on the wrong kind of cap (an open's own label on a node cap, `FS_OPEN`
-or a directory label on an open cap, any label on a session cap) is
-answered `fs_errors::INVALID_BADGE`, as is any request on an open cap
-whose open is closed, whose node was freed, or whose session ended. `NS_*`
-on an open cap or a session cap is answered `NsError::NotSupported` by the
-namespace dispatch.
+A badge with both kind bits names nothing, and no row admits it. A
+request on an open cap whose open is closed, whose node was freed, or
+whose session ended is answered `fs_errors::INVALID_BADGE`.
 
-A server that serves these labels through the request gate on
-`namespace_protocol::driver::TABLE`, the view service's tmpfs backend
-([services/viewd/docs/tmpfs.md](../../viewd/docs/tmpfs.md)), answers a
-request that no row of the table admits (its label, its badge's kind, its
-rights, its word count or its capability count) `ipc::gate::REQUEST_REFUSED`
-with the refusal's code in `data[0]`, its caps deleted, before any handler
-runs; a request the table admits is answered as this document says. The
-tmpfs backend is no driver vfsd mounts: it serves no un-badged request, and
-answers `FS_MOUNT` and `FS_UNMOUNT` `UNKNOWN_OPCODE`.
+vfsd's namespace endpoints and the view service's drivers gate on the
+same table. The view service's tmpfs backend
+([services/viewd/docs/tmpfs.md](../../viewd/docs/tmpfs.md)) is no driver
+vfsd mounts: it serves no un-badged request, and answers the four
+service-level labels `UNKNOWN_OPCODE`.
 
 ---
 
@@ -166,21 +175,19 @@ its block device endpoint and reply success or a typed error.
 | Field | Value |
 |---|---|
 | `label` | `10` |
-| `data[0]` | Caller's `ipc::FS_LABELS_VERSION` |
+| body | empty |
 
 **Reply (success)**: `label = 0`, empty body.
 
-**Reply (error)**: `label = ipc::fs_errors::*`:
-`LABEL_VERSION_MISMATCH` when `data[0]` differs from the driver's
-`FS_LABELS_VERSION` (checked before the BPB is read), else e.g.
-`IO_ERROR` (the block device's `BLK_GET_GEOMETRY`, a registration of the
-driver's transfer buffers, or the BPB read failed), `LIMIT` (the block device
-refused a registration at its region bound, `REGION_LIMIT`),
-or `NOT_FOUND` for a malformed BPB, one whose sector size is not the
-device's logical block size (the driver reads one block per sector, 512 to
-4096 bytes), one whose sectors per cluster are not a power of two, one
-that declares more sectors than the partition holds, or one with fewer
-than 4085 clusters (FAT12, which the driver does not read).
+**Reply (error)**: `label = ipc::fs_errors::*`, e.g. `IO_ERROR` (the
+block device's `BLK_GET_GEOMETRY`, a registration of the driver's
+transfer buffers, or the BPB read failed), `LIMIT` (the block device
+refused a registration at its region bound, `REGION_LIMIT`), or
+`NOT_FOUND` for a malformed BPB, one whose sector size is not the
+device's logical block size (the driver reads one block per sector, 512
+to 4096 bytes), one whose sectors per cluster are not a power of two,
+one that declares more sectors than the partition holds, or one with
+fewer than 4085 clusters (FAT12, which the driver does not read).
 
 The block device endpoint arrives in the driver's bootstrap round;
 see [Bootstrap caps](#bootstrap-caps).
@@ -200,14 +207,11 @@ request.
 | Field | Value |
 |---|---|
 | `label` | `19`, with the flag bits below |
-| `data[0]` | Caller's `ipc::FS_LABELS_VERSION` |
+| body | empty |
 
 | Label bit | Flag |
 |---|---|
 | 16 | `fs_labels::UNMOUNT_FORCE`: unmount although opens are live, releasing them |
-
-The request carries no caps; the driver deletes any it carries. The label
-on a node cap or an open cap is answered `UNKNOWN_OPCODE`.
 
 The driver first ends every session whose client is gone, as the sweep of
 [§ Label 23](#label-23-fs_session) does, which releases the opens made in
@@ -239,10 +243,9 @@ process, so a driver that does not exit is killed
 
 **Reply (success)**: `label = 0`, empty body; the driver then exits.
 
-**Reply (error)**: `label = ipc::fs_errors::*`: `LABEL_VERSION_MISMATCH`
-when `data[0]` differs from the driver's `FS_LABELS_VERSION` (checked
-before anything else), or `BUSY` (live opens remain and `UNMOUNT_FORCE` is
-clear; `data[0]` is their number). The driver serves on after either.
+**Reply (error)**: `label = ipc::fs_errors::*`: `BUSY` (live opens
+remain and `UNMOUNT_FORCE` is clear; `data[0]` is their number). The
+driver serves on after it.
 
 ---
 
@@ -296,8 +299,7 @@ endpoint.
 | Field | Value |
 |---|---|
 | `label` | `25` |
-| `data[0]` | Caller's `ipc::FS_LABELS_VERSION` |
-| `data[1]` | vfsd's key for the endpoint, nonzero |
+| `data[0]` | vfsd's key for the endpoint, nonzero |
 | `caps[0]` | The endpoint's receive side |
 | `caps[1]` | An un-badged `SEND` with `GRANT` and `IDENTIFY` on the same endpoint, from which the driver mints; a session cap minted from it carries `IDENTIFY` only when it does |
 
@@ -305,15 +307,12 @@ endpoint.
 the endpoint from then on.
 
 **Reply (error)**: `label = ipc::fs_errors::*`, and both caps deleted:
-`LABEL_VERSION_MISMATCH` when `data[0]` differs from the driver's
-`FS_LABELS_VERSION`; `INVALID_ARGUMENT` for a zero key, a cap missing, or
-two caps that are not a receive side and an un-badged SEND on one endpoint
-(`SYS_ENDPOINT_BADGE` of the second through the first); `EXISTS` when the
-key names an endpoint the driver serves; `TOO_MANY_OPEN` when the driver
-serves its most per-session endpoints; `OUT_OF_MEMORY` when the wait set or
-its receive thread could not be made. The request gate refuses a request
-with another word count or more than two caps
-(`ipc::fs_labels::ENDPOINT_TABLE`).
+`INVALID_ARGUMENT` for a zero key, a cap missing, or two caps that are
+not a receive side and an un-badged SEND on one endpoint
+(`SYS_ENDPOINT_BADGE` of the second through the first); `EXISTS` when
+the key names an endpoint the driver serves; `TOO_MANY_OPEN` when the
+driver serves its most per-session endpoints; `OUT_OF_MEMORY` when the
+wait set or its receive thread could not be made.
 
 ---
 
@@ -327,18 +326,15 @@ endpoint, after it revoked the parent of the SEND it handed the driver.
 | Field | Value |
 |---|---|
 | `label` | `26` |
-| `data[0]` | Caller's `ipc::FS_LABELS_VERSION` |
-| `data[1]` | The key `FS_ADD_SESSION_ENDPOINT` named |
+| `data[0]` | The key `FS_ADD_SESSION_ENDPOINT` named |
 
 **Reply (success)**: `label = 0`, empty body, no cap. The receive side is
 out of its wait set, both caps are deleted, and every filesystem session
 started on the endpoint has ended, its opens closed and its pages given
 back.
 
-**Reply (error)**: `label = ipc::fs_errors::*`: `LABEL_VERSION_MISMATCH`,
-`INVALID_ARGUMENT` for a zero key, `NOT_FOUND` when no endpoint has the
-key. The request gate refuses a request with another word count or any
-cap.
+**Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_ARGUMENT` for a
+zero key, `NOT_FOUND` when no endpoint has the key.
 
 ---
 
@@ -370,14 +366,14 @@ refused.
 | `caps[1]` | Optional release-endpoint SEND for the open's cooperative [`FS_RELEASE_MEMORY`](#driver-to-client-release) |
 
 The badge must carry a non-empty rights mask and name a file. The driver
-reads the badge of `caps[0]` on its own endpoint and deletes the cap once
-read. No `caps[0]`, or a capability on any other endpoint, is refused
-`INVALID_ARGUMENT`; a capability on the driver's endpoint whose badge names
-no live session (an ended session's cap, an open cap, a node cap) is refused
-`INVALID_BADGE`. The driver records the release SEND on the open and deletes
-every cap beyond those; a client that omits it opts out of cooperative
-release for this open, and eviction then revokes the open's pages without
-the round trip.
+reads the badge of `caps[0]` on its own endpoint and deletes the cap
+once read. No `caps[0]`, or a capability on any other endpoint, is
+refused `INVALID_ARGUMENT`; a capability on the driver's endpoint whose
+badge names no live session (an ended session's cap, an open cap, a node
+cap) is refused `INVALID_BADGE`. The driver records the release SEND on
+the open; a client that omits it opts out of cooperative release for
+this open, and eviction then revokes the open's pages without the round
+trip.
 
 **Reply (success)**
 
@@ -394,22 +390,22 @@ file labels ([`FS_READ`](#label-2-fs_read), [`FS_WRITE`](#label-4-fs_write),
 [`FS_TRUNCATE`](#label-17-fs_truncate)) accept either the node cap or the
 open cap, with the rights its badge carries.
 
-**Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (the badge
-names no node, or a directory, or is an open or session cap; or `caps[0]` is
-a capability on the driver's endpoint that names no live session),
-`PERMISSION_DENIED` (the badge carries no rights), `INVALID_ARGUMENT` (no
-`caps[0]`, or one on another endpoint; or the open's record needs another
-page and memmgr refuses the session's handle, as it does once the node's
-handle state has ended), `LIMIT` (the open's record needs another page and
-the max of the session's node or of an ancestor refuses it),
-`TOO_MANY_OPEN` (the open ids are spent, the driver's window for
+**Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (the
+badge names no node, or a directory; or `caps[0]` is a capability on the
+driver's endpoint that names no live session), `INVALID_ARGUMENT` (no
+`caps[0]`, or one on another endpoint; or the open's record needs
+another page and memmgr refuses the session's handle, as it does once
+the node's handle state has ended), `LIMIT` (the open's record needs
+another page and the max of the session's node or of an ancestor refuses
+it), `TOO_MANY_OPEN` (the open ids are spent, the driver's window for
 session pages is full, or its `CSpace` takes no more capabilities),
-`OUT_OF_MEMORY` (the open's record needs another page and memmgr refuses it
-for want of memory: the free pool is at a floor the session's node may not
-take; or the driver's own memory for the open is refused: its heap, or the
-page tables the page's map needs), `IO_ERROR` (the driver could not mint the cap,
-memmgr's call fails or its reply carries no usable page, or the kernel
-refuses the page's map otherwise). Every refusal deletes the carried caps
+`OUT_OF_MEMORY` (the open's record needs another page and memmgr refuses
+it for want of memory: the free pool is at a floor the session's node
+may not take; or the driver's own memory for the open is refused: its
+heap, or the page tables the page's map needs), `IO_ERROR` (the driver
+could not mint the cap, memmgr's call fails or its reply carries no
+usable page, or the kernel refuses the page's map otherwise). Every
+refusal deletes the carried caps
 ([Refusals](#refusals-memory-bounds-and-failures)).
 
 **Lifetime and bounds of an open.** It lives until its
@@ -470,9 +466,8 @@ and the session's **liveness cap**.
 | body | empty |
 | `caps[0]` | Node handle to the client's node, charge-only (`NODE_CHARGE_HANDLE`), which the driver keeps for the session's life |
 
-The badge is any node cap of the driver with a non-empty rights mask; the
-session is not tied to that node. The driver deletes every cap beyond
-`caps[0]`.
+The badge is any node cap of the driver with a non-empty rights mask;
+the session is not tied to that node.
 
 **Reply (success)**
 
@@ -482,37 +477,37 @@ session is not tied to that node. The driver deletes every cap beyond
 | `caps[0]` | Session cap (`SEND` and `IDENTIFY`, no namespace rights): its badge sets the `SESSION` kind bit (49) and carries the session's 54-bit id ([`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md) § Badge shape) |
 | `caps[1]` | Liveness cap (a Notification cap with no rights) |
 
-**Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (an open cap
-or a session cap, or a node cap whose node the driver no longer holds, as
-after an [`FS_REMOVE`](#label-14-fs_remove) of its entry; the mount's root
-cap is always accepted), `PERMISSION_DENIED` (the badge carries no rights),
-`INVALID_ARGUMENT` (`caps[0]` is missing, or memmgr refuses it as a node
-handle), `LIMIT` (the max of the node or of an ancestor refuses the
-session's first page), `OUT_OF_MEMORY` (memmgr refuses that page for want of
-memory: the free pool is at a floor the node may not take, as outside the
-system reserve while memory is critical; or the driver's own memory for the
-session is refused: the liveness Notification's object, its heap, or the
-page tables the page's map needs), `IO_ERROR` (the call to memmgr fails,
-its reply carries no usable page, the driver could not mint the session
-cap, or the kernel refuses the page's map otherwise), `TOO_MANY_OPEN` (the
-session ids are spent, the driver's window for session pages is full, its
-session index cannot have its first page, or its `CSpace` takes no more
-capabilities). Every refusal
-deletes the handle ([Refusals](#refusals-memory-bounds-and-failures)).
+**Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (a node
+cap whose node the driver no longer holds, as after an
+[`FS_REMOVE`](#label-14-fs_remove) of its entry; the mount's root cap is
+always accepted), `INVALID_ARGUMENT` (`caps[0]` is missing, or memmgr
+refuses it as a node handle), `LIMIT` (the max of the node or of an
+ancestor refuses the session's first page), `OUT_OF_MEMORY` (memmgr
+refuses that page for want of memory: the free pool is at a floor the
+node may not take, as outside the system reserve while memory is
+critical; or the driver's own memory for the session is refused: the
+liveness Notification's object, its heap, or the page tables the page's
+map needs), `IO_ERROR` (the call to memmgr fails, its reply carries no
+usable page, the driver could not mint the session cap, or the kernel
+refuses the page's map otherwise), `TOO_MANY_OPEN` (the session ids are
+spent, the driver's window for session pages is full, its session index
+cannot have its first page, or its `CSpace` takes no more capabilities).
+Every refusal deletes the handle
+([Refusals](#refusals-memory-bounds-and-failures)).
 
-**Session cap.** A session cap names its session to `FS_OPEN` and carries no
-request of its own: a filesystem label sent on it is answered
-`INVALID_BADGE`, and an `NS_*` label `NsError::NotSupported`. Whoever holds
-a copy can open in the session, charged to the session's node, with any file
-node cap it holds on the endpoint the session was started on. A node cap of
-the same driver on another endpoint
-([§ Per-session endpoints](#per-session-endpoints)) needs a session started
-through a cap on that one. The session cap's `IDENTIFY` right lets the client
-ask the kernel whether a node cap it holds is on the same endpoint
-(`SYS_ENDPOINT_IDENTIFY`,
-[core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md#sys_endpoint_identify-73)), so
-a client with several sessions finds the one a file's node cap opens in without asking any
-server; the copy an `FS_OPEN` carries needs only `SEND`.
+**Session cap.** A session cap names its session to `FS_OPEN` and
+carries no request of its own: the request gate refuses any label sent
+on it. Whoever holds a copy can open in the session, charged to the
+session's node, with any file node cap it holds on the endpoint the
+session was started on. A node cap of the same driver on another
+endpoint ([§ Per-session endpoints](#per-session-endpoints)) needs a
+session started through a cap on that one. The session cap's `IDENTIFY`
+right lets the client ask the kernel whether a node cap it holds is on
+the same endpoint (`SYS_ENDPOINT_IDENTIFY`,
+[core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md#sys_endpoint_identify-73)),
+so a client with several sessions finds the one a file's node cap opens
+in without asking any server; the copy an `FS_OPEN` carries needs only
+`SEND`.
 
 **Pages and records.** A session's pages hold its records and nothing of the
 driver's own. Each page is 64 slots of 64 bytes, the first a header. The
@@ -602,10 +597,8 @@ one the session's end revokes.
 
 ## Label 2: `FS_READ`
 
-Inline read against a file node cap or open cap. The kernel delivers the
-badge to the driver via `ipc_recv.badge`; the driver MUST verify the
-`READ` rights bit and reject with `fs_errors::PERMISSION_DENIED`
-otherwise.
+Inline read against a file node cap or open cap, whose badge must carry
+the `READ` namespace right.
 
 Used for short reads (≤ 504 bytes that fit within the current page);
 larger or page-straddling reads use
@@ -632,28 +625,26 @@ request for more than 504 bytes with a short read of at most 504; see
 
 A read at or past end of file succeeds with `data[0] = 0`.
 
-**Reply (error)**: `label = ipc::fs_errors::*`: `PERMISSION_DENIED`
-(the badge lacks `READ`), `INVALID_BADGE` (the badge names no node, a
-directory, or a closed open), `IO_ERROR` (the file's cluster chain is
-corrupt, a block read failed, or every cache page is held; the client MAY
-retry, since the driver queues a held page for eviction whenever a request
-finds the cache full).
+**Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (the
+badge names no node, a directory, or a closed open), `IO_ERROR` (the
+file's cluster chain is corrupt, a block read failed, or every cache
+page is held; the client MAY retry, since the driver queues a held page
+for eviction whenever a request finds the cache full).
 
 ---
 
 ## Label 7: `FS_READ_MEMORY`
 
 Memory-cap read. The driver returns a single-page Memory cap with
-attenuated rights (`MAP` only: read-only mapping authority) covering
-the cached page that contains the requested byte. The client maps the
-memory cap, reads up to `bytes_valid` bytes starting at
-`memory_data_offset`, then releases the page either synchronously after
-the read, by sending [`FS_RELEASE_MEMORY`](#client-to-driver-release)
-on the open cap, or in response to a driver-initiated
-[`FS_RELEASE_MEMORY`](#driver-to-client-release) arriving on the
-release endpoint the open's [`FS_OPEN`](#label-18-fs_open) carried. The
-request MUST be sent on an open cap; a node cap is answered
-`INVALID_BADGE`.
+attenuated rights (`MAP` only: read-only mapping authority) covering the
+cached page that contains the requested byte. The client maps the memory
+cap, reads up to `bytes_valid` bytes starting at `memory_data_offset`,
+then releases the page either synchronously after the read, by sending
+[`FS_RELEASE_MEMORY`](#client-to-driver-release) on the open cap, or in
+response to a driver-initiated
+[`FS_RELEASE_MEMORY`](#driver-to-client-release) arriving on the release
+endpoint the open's [`FS_OPEN`](#label-18-fs_open) carried. The request
+MUST be sent on an open cap whose badge carries `READ`.
 
 The request `offset` has no alignment requirement; the driver reports
 where the file's content for `offset` lives within the returned memory cap
@@ -674,16 +665,16 @@ sentinel).
 | `data[0]` | Byte offset (any) |
 | `data[1]` | Release cookie (non-zero, client-chosen) |
 
-The request carries no caps; the driver deletes any it carries. The
-returned page is an outstanding page of the open the badge names, and of
-no other: the open's own [`FS_RELEASE_MEMORY`](#client-to-driver-release)
-or [`FS_CLOSE`](#label-3-fs_close) releases it, and eviction sends its
+The request carries no caps. The returned page is an outstanding page of
+the open the badge names, and of no other: the open's own
+[`FS_RELEASE_MEMORY`](#client-to-driver-release) or
+[`FS_CLOSE`](#label-3-fs_close) releases it, and eviction sends its
 cooperative release to that open's release endpoint. One open holds at
 most as many outstanding pages as the cache has slots. A success reply
 whose memory cap the client's `CSpace` cannot take arrives as
-`IPC_REPLY_TRANSFER_FAILED` with no cap, and the driver then releases the
-page as `FS_RELEASE_MEMORY` would, so the open holds no page the client
-never received.
+`IPC_REPLY_TRANSFER_FAILED` with no cap, and the driver then releases
+the page as `FS_RELEASE_MEMORY` would, so the open holds no page the
+client never received.
 
 **Reply (success)**
 
@@ -695,21 +686,19 @@ never received.
 | `data[2]` | `memory_data_offset` |
 | `caps[0]` | Memory cap (`MAP` rights, single page; omitted on EOF) |
 
-**Reply (error)**: `label = ipc::fs_errors::*`: `PERMISSION_DENIED`
-(the badge lacks `READ`), `INVALID_BADGE` (a node cap, a closed open, or
-an open whose node was freed), `BAD_MEMORY_OFFSET` (cookie zero),
-`TOO_MANY_OPEN` (the open's outstanding-page table is full, the driver's
-`CSpace` takes no more capabilities, or, in a session, the page's record
-needs another session page and the driver's window for session pages is
-full), `LIMIT` and `INVALID_ARGUMENT` (in a session: the page's record
-needs another session page, refused as for
+**Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (a
+closed open, or an open whose node was freed), `BAD_MEMORY_OFFSET`
+(cookie zero), `TOO_MANY_OPEN` (the open's outstanding-page table is
+full, the driver's `CSpace` takes no more capabilities, or, in a
+session, the page's record needs another session page and the driver's
+window for session pages is full), `LIMIT` and `INVALID_ARGUMENT` (in a
+session: the page's record needs another session page, refused as for
 [`FS_OPEN`](#label-18-fs_open)), `OUT_OF_MEMORY` (in a session, the
 page's record needs another session page, refused as for `FS_OPEN`),
-`IO_ERROR`
-(the file's cluster chain is corrupt, a block read failed, every cache
-page is held, or, in a session, another session page fails as for
-`FS_OPEN`; the client MAY retry a held cache, since the driver queues a
-held page for eviction).
+`IO_ERROR` (the file's cluster chain is corrupt, a block read failed,
+every cache page is held, or, in a session, another session page fails
+as for `FS_OPEN`; the client MAY retry a held cache, since the driver
+queues a held page for eviction).
 
 ---
 
@@ -812,6 +801,11 @@ for the receive-side state machine.
 | `label` | `8` |
 | `data[0]` | Release cookie identifying the Memory cap |
 
+The release endpoint serves this request alone. The client checks it through the request gate
+against `ipc::fs_release::TABLE` ([IPC Design](../../../docs/ipc-design.md) § Request Contract): any
+other label, another word count or a capability is refused `REQUEST_REFUSED`, which the driver takes
+as any reply.
+
 The client unmaps the matching Memory cap and replies with
 [`FS_RELEASE_ACK`](#label-9-fs_release_ack). The release arrives on the
 SEND of the open that read the page, whose badge the client chose, so the
@@ -875,9 +869,8 @@ page-cache slot.
 **Reply (success)**: `label = 0`, empty body. A cookie that matches
 no outstanding page of the open is a no-op success.
 
-**Reply (error)**: `label = fs_errors::*`: `PERMISSION_DENIED` when the
-badge carries no namespace rights, `INVALID_BADGE` on a node cap or a
-closed open.
+**Reply (error)**: `label = fs_errors::*`: `INVALID_BADGE` on a closed
+open.
 
 ---
 
@@ -928,9 +921,8 @@ end).
 
 **Reply (success)**: `label = 0`, empty body.
 
-**Reply (error)**: `label = fs_errors::*`: `INVALID_BADGE` on a node cap
-or a session cap, or on an open already closed, released with its node, or
-ended with its session.
+**Reply (error)**: `label = fs_errors::*`: `INVALID_BADGE` on an open
+already closed, released with its node, or ended with its session.
 
 ---
 
@@ -960,11 +952,10 @@ data, or a block past the old end.
 **Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `INVALID_ARGUMENT` (a
 `byte_len` of zero, or one past the payload bytes the message carries),
 `IO_ERROR` (a failed block access, or a corrupt chain), `OUT_OF_MEMORY`
-(the driver's heap cannot hold a buffer the write needs; the sector being
-written is left as it was, cached and on the device),
-`PERMISSION_DENIED`, `NO_SPACE` (no free cluster, or the write would end
-past `u32::MAX` bytes, the largest FAT file size; the driver refuses
-the latter before allocating).
+(the driver's heap cannot hold a buffer the write needs; the sector
+being written is left as it was, cached and on the device), `NO_SPACE`
+(no free cluster, or the write would end past `u32::MAX` bytes, the
+largest FAT file size; the driver refuses the latter before allocating).
 
 ---
 
@@ -990,20 +981,23 @@ crossover Issue tracks per-arch tuning.
 
 The driver mem-maps the source memory cap read-only into its own address
 space for the duration of the copy. The cap returns to the caller in
-every outcome (mirror of the read-memory ownership discipline). The
-driver MUST NOT keep a mapping of the source page, or any capability to
-it, past its reply: once the reply arrives the caller may write the page
-again and lend it for its next write, or return it to memmgr's pool,
-which another process can then be granted.
+every reply of the driver's (mirror of the read-memory ownership
+discipline); only a request the request gate refuses loses it, since the
+gate deletes what it refuses. The driver MUST NOT keep a mapping of the
+source page, or any capability to it, past its reply: once the reply
+arrives the caller may write the page again and lend it for its next
+write, or return it to memmgr's pool, which another process can then be
+granted.
 
 A write whose offset lies past the file's end leaves the gap reading as zeros, as for
 [`FS_WRITE`](#label-4-fs_write).
 
 **Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `IO_ERROR` and
-`OUT_OF_MEMORY` (as for [`FS_WRITE`](#label-4-fs_write); `OUT_OF_MEMORY` also
-when the page tables the map of the source page needs are refused),
-`PERMISSION_DENIED`, `NO_SPACE` (as for `FS_WRITE`),
-`BAD_MEMORY_OFFSET`.
+`OUT_OF_MEMORY` (as for [`FS_WRITE`](#label-4-fs_write); `OUT_OF_MEMORY`
+also when the page tables the map of the source page needs are refused),
+`NO_SPACE` (as for `FS_WRITE`), `IO_ERROR` too for no `caps[0]` or one
+that is not a Memory cap with `MAP`, `BAD_MEMORY_OFFSET` (a count of
+zero, or bytes past the page).
 
 ---
 
@@ -1060,15 +1054,16 @@ and the entry stays, as after a plain `FS_CREATE` whose client died.
 **Errors**, in the order the driver checks them; each refusal deletes the
 carried caps:
 
-- `INVALID_BADGE` (the badge names no directory), `PERMISSION_DENIED` (the
-  badge lacks `MUTATE_DIR`, or it carries none of `STAT`, `READ`, `WRITE`,
-  and `EXEC`, so the new file's cap would carry no rights).
-- `INVALID_ARGUMENT`: `CREATE_OPEN_EXISTING` without `CREATE_OPEN`; or, with
-  `CREATE_OPEN`, no `caps[0]` or one on another endpoint. `INVALID_BADGE`:
-  a `caps[0]` on the driver's endpoint that names no live session.
-- `INVALID_ARGUMENT`: an empty name, one longer than the message, an invalid
-  name (one `namespace_protocol::validate_name` refuses), or one no FAT long
-  name can hold (holding U+FFFF, or longer than 255 UTF-16 code units).
+- `INVALID_ARGUMENT`: `CREATE_OPEN_EXISTING` without `CREATE_OPEN`; an
+  empty name, one longer than the message, an invalid name (one
+  `namespace_protocol::validate_name` refuses), or one no FAT long name
+  can hold (holding U+FFFF, or longer than 255 UTF-16 code units).
+- `PERMISSION_DENIED`: the badge carries none of `STAT`, `READ`, `WRITE`
+  and `EXEC`, so the new file's cap would carry no rights.
+- With `CREATE_OPEN`, `INVALID_ARGUMENT`: no `caps[0]`, or one on
+  another endpoint; and `INVALID_BADGE`: a `caps[0]` on the driver's
+  endpoint that names no live session.
+- `INVALID_BADGE`: the badge names no directory.
 - With `CREATE_OPEN`, the open's refusals as `FS_OPEN` lists them (`LIMIT`,
   `OUT_OF_MEMORY`, `INVALID_ARGUMENT`, `TOO_MANY_OPEN`, `IO_ERROR`), and
   `IO_ERROR` when the driver cannot mint the open cap.
@@ -1109,11 +1104,12 @@ Unlink a file or empty directory. Badge = parent-directory cap with
 
 **Reply (success)**: `label = 0`, empty body.
 
-**Errors**: `INVALID_ARGUMENT` (an empty name, or one longer than the
-message), `NOT_FOUND`, `NOT_EMPTY` (directory has entries other than `.`
-and `..`), `IO_ERROR`, `OUT_OF_MEMORY` (the driver's heap cannot hold a
-buffer the directory's walk or a slot's write needs), `PERMISSION_DENIED`,
-`INVALID_BADGE` (the badge is not a directory node).
+**Errors**: `INVALID_ARGUMENT` (an empty name, one longer than the
+message, or one `namespace_protocol::validate_name` refuses),
+`NOT_FOUND`, `NOT_EMPTY` (directory has entries other than `.` and
+`..`), `IO_ERROR`, `OUT_OF_MEMORY` (the driver's heap cannot hold a
+buffer the directory's walk or a slot's write needs), `INVALID_BADGE`
+(the badge is not a directory node).
 
 `FS_REMOVE` is not atomic: the driver marks the entry's LFN slots, then
 its 8.3 slot, each with its own block write (see
@@ -1163,9 +1159,9 @@ rights.
 It takes neither `FS_CREATE` flag: a request carrying `CREATE_OPEN` or
 `CREATE_OPEN_EXISTING` is refused `INVALID_ARGUMENT`.
 
-**Errors**: as `FS_CREATE` without `CREATE_OPEN`, except that
-`PERMISSION_DENIED` means only a missing `MUTATE_DIR`: a directory's cap
-keeps every parent right, so it is never empty.
+**Errors**: as `FS_CREATE` without `CREATE_OPEN`, except that it is
+never refused `PERMISSION_DENIED`: a directory's cap keeps every parent
+right, so it is never empty.
 
 ---
 
@@ -1227,16 +1223,16 @@ the source's 8.3 slot, as `FS_REMOVE` does:
   anything and drops the
   source's node. Both names may remain.
 
-**Errors**: `INVALID_ARGUMENT` (malformed name lengths, an invalid source or
-destination name, or a destination no FAT long name can hold, as `FS_CREATE`
-refuses them), `NOT_FOUND` (source missing), `EXISTS` (destination
-occupied), `NO_SPACE`, `IO_ERROR` (a failed block access, or a corrupt
-directory), `PERMISSION_DENIED`, `INVALID_BADGE` (the badge is not a
-directory node), `TOO_MANY_OPEN` (the node table is full) and
-`OUT_OF_MEMORY` (its new page is refused for want of memory, as `FS_CREATE`
-says, or the driver's heap cannot hold a buffer the rename needs). None of
-the `INVALID_ARGUMENT` and `TOO_MANY_OPEN` refusals, nor an
-`OUT_OF_MEMORY` for the node table's page, writes anything.
+**Errors**: `INVALID_ARGUMENT` (malformed name lengths, an invalid
+source or destination name, or a destination no FAT long name can hold,
+as `FS_CREATE` refuses them), `NOT_FOUND` (source missing), `EXISTS`
+(destination occupied), `NO_SPACE`, `IO_ERROR` (a failed block access,
+or a corrupt directory), `INVALID_BADGE` (the badge is not a directory
+node), `TOO_MANY_OPEN` (the node table is full) and `OUT_OF_MEMORY` (its
+new page is refused for want of memory, as `FS_CREATE` says, or the
+driver's heap cannot hold a buffer the rename needs). None of the
+`INVALID_ARGUMENT` and `TOO_MANY_OPEN` refusals, nor an `OUT_OF_MEMORY`
+for the node table's page, writes anything.
 
 ---
 
@@ -1262,10 +1258,10 @@ from freeing the chain arrives after the patch: the file is already
 empty and its old clusters are orphaned, as
 [`crash-safety.md`](../fat/docs/crash-safety.md) states.
 
-**Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `PERMISSION_DENIED`,
-`IO_ERROR` (directory-entry write or chain walk failure, or non-zero
-`new_len` until the v2 extend path lands), `OUT_OF_MEMORY` (the driver's
-heap cannot hold a buffer the directory-entry write or the chain's freeing
+**Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `IO_ERROR`
+(directory-entry write or chain walk failure, or non-zero `new_len`
+until the v2 extend path lands), `OUT_OF_MEMORY` (the driver's heap
+cannot hold a buffer the directory-entry write or the chain's freeing
 needs).
 
 ---
@@ -1306,7 +1302,7 @@ narrowed to the socket's; `caps[1]` = a receive cap on the socket's
 endpoint. No other request hands out a receive cap on it: the binder
 alone answers the socket's connections.
 
-**Errors**: as `FS_MKDIR`'s; `PERMISSION_DENIED` too when the badge
+**Errors**: as `FS_MKDIR`'s; and `PERMISSION_DENIED` when the badge
 carries neither `STAT` nor `WRITE`, so the socket's cap would carry no
 rights, no socket made; and `IO_ERROR` when the reply's caps cannot be
 made, the socket then removed again.
@@ -1338,9 +1334,9 @@ Make a FIFO, with its pipe. Same shape as `FS_MKDIR`.
 `caps[0]` = node cap for the FIFO, carrying the parent cap's rights
 narrowed to the FIFO's.
 
-**Errors**: as `FS_MKDIR`'s; `PERMISSION_DENIED` too when the badge
-carries none of `STAT`, `READ` and `WRITE`, so the FIFO's cap would carry
-no rights, no FIFO made.
+**Errors**: as `FS_MKDIR`'s; and `PERMISSION_DENIED` when the badge
+carries none of `STAT`, `READ` and `WRITE`, so the FIFO's cap would
+carry no rights, no FIFO made.
 
 ---
 

@@ -21,8 +21,7 @@ framebuffer/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── authority.rs             # WRITE_AUTHORITY right gate (host-tested)
-    ├── lib.rs                   # Library root exposing authority and render (host-tested)
+    ├── lib.rs                   # Library root exposing render (host-tested)
     ├── main.rs                  # Driver entry, bootstrap, write service loop
     ├── render.rs                # FramebufferWriter (geometry checks, cursor, glyph blit, scroll)
     └── arch/
@@ -60,9 +59,8 @@ is a device, not a service. Devmgr answers
 `devmgr_labels::QUERY_DEVICE` by minting a
 `fb_labels::WRITE_AUTHORITY`-badged `SEND_GRANT` cap on the driver's
 service endpoint. The caller sends it on the `framebuffer` class SEND, whose
-badge carries the `WRITE` right. Both labels below
-are gated by `WRITE_AUTHORITY`: a request whose badge lacks it is answered
-`UNAUTHORIZED` and has no effect.
+badge carries the `WRITE` right. Both labels below ask
+`WRITE_AUTHORITY` of the badge.
 
 The driver is debuggable, and a fault of it reaches the crash service like any driver's. logd writes
 the log lines at or above its framebuffer sink's level to it from that sink's writer thread, the
@@ -79,9 +77,12 @@ its `argv[0]`, under which procmgr's `LIST_PROCESSES` names it to a debugger.
 ## Messages
 
 Two synchronous operations. Labels are defined in `shared/ipc::fb_labels`;
-error codes in `shared/ipc::fb_errors`. No label takes a cap: the driver deletes every cap a
-request carries, which the client's `SEND_GRANT` lets it carry, before it serves the request,
-whatever the label or badge.
+error codes in `shared/ipc::fb_errors`. The driver's request gate
+([docs/ipc-design.md](../../../docs/ipc-design.md) § Request Contract) checks every request
+against `fb_labels::TABLE`: a request whose label is neither, whose badge lacks
+`WRITE_AUTHORITY`, whose data words are not the label's or that carries a cap, which the client's
+`SEND_GRANT` lets it carry, is answered `ipc::gate::REQUEST_REFUSED`, its caps deleted, and has
+no effect.
 
 ### Label 1: `FB_WRITE_BYTES`
 
@@ -117,13 +118,13 @@ There is one decoder per driver process, alongside the single cursor.
 | Field | Value |
 |---|---|
 | label | `1 \| (byte_len << 16)` — opcode in bits 0-15, payload byte length in bits 16-31 (`0..=512`) |
-| data[0..] | `byte_len` payload bytes (UTF-8), packed contiguously (`.bytes(0, …)`) |
+| data[0..] | `byte_len` payload bytes (UTF-8), packed contiguously (`.bytes(0, …)`); the words must carry them all |
 
 **Reply:**
 
 | Field | Value |
 |---|---|
-| label | `0` (`SUCCESS`), `4` (`UNAUTHORIZED` — badge lacks `WRITE_AUTHORITY`), or `2` (`UNKNOWN_OPCODE`) |
+| label | `0` (`SUCCESS`), or `2` (`BAD_LENGTH`: `byte_len` is past the bytes the data words carry; nothing is drawn) |
 
 The driver's UTF-8 / font output is exercised by
 [`apps/fb-charset`](../../../apps/fb-charset/README.md), a
@@ -148,14 +149,14 @@ unchanged.
 
 | Field | Value |
 |---|---|
-| label | `2 \| (6 << 16)` — opcode in bits 0-15, payload byte length (`6`) in bits 16-31 |
-| data[0..6] | `[fg_r, fg_g, fg_b, bg_r, bg_g, bg_b]`, packed via `.bytes(0, …)` |
+| label | `2` |
+| data[0] | the six bytes `[fg_r, fg_g, fg_b, bg_r, bg_g, bg_b]`, packed via `.bytes(0, …)`; the word's two high bytes are ignored |
 
 **Reply:**
 
 | Field | Value |
 |---|---|
-| label | `0` (`SUCCESS`), `4` (`UNAUTHORIZED` — badge lacks `WRITE_AUTHORITY`), or `2` (`UNKNOWN_OPCODE`) |
+| label | `0` (`SUCCESS`) |
 
 The terminal owns ANSI SGR parsing (`ESC[…m` → `FB_SET_ATTRS`); the driver
 never sees `ESC`. See [docs/console-model.md](../../../docs/console-model.md).

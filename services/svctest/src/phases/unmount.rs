@@ -35,6 +35,8 @@ use std::os::seraph::{current_ipc_buf, startup_info};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use ipc::gate::{Refusal, refusal_of};
+
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{fs_open, fs_read_memory};
 use crate::ipc_util::ns::ns_lookup;
@@ -147,25 +149,19 @@ const FORCED: u64 = ipc::vfsd_labels::UNMOUNT_FORCE;
 pub(super) const UNFORCED: u64 = 0;
 
 /// An `UNMOUNT` request for `path` with the label flags `flags`
-/// ([`FORCED`] or [`UNFORCED`]), carrying `version` and `path_len` as stated.
-fn unmount_request(path: &[u8], path_len: u64, version: u64, flags: u64) -> ipc::IpcMessage
+/// ([`FORCED`] or [`UNFORCED`]), carrying `path_len` as stated.
+fn unmount_request(path: &[u8], path_len: u64, flags: u64) -> ipc::IpcMessage
 {
     ipc::IpcMessage::builder(ipc::vfsd_labels::UNMOUNT | flags)
-        .word(0, version)
-        .word(1, path_len)
-        .bytes(2, path)
+        .word(0, path_len)
+        .bytes(1, path)
         .build()
 }
 
 /// Send `UNMOUNT` of `path` on `cap` and return the reply.
 pub(super) fn unmount(cap: u64, path: &str, flags: u64) -> ipc::IpcMessage
 {
-    let msg = unmount_request(
-        path.as_bytes(),
-        path.len() as u64,
-        u64::from(ipc::VFSD_LABELS_VERSION),
-        flags,
-    );
+    let msg = unmount_request(path.as_bytes(), path.len() as u64, flags);
     call(cap, &msg, "UNMOUNT")
 }
 
@@ -306,11 +302,11 @@ fn assert_stale<T: std::fmt::Debug>(result: std::io::Result<T>, what: &str)
     }
 }
 
-/// `UNMOUNT` refusals, none of which unmounts anything: on `vfsd.deny`
-/// (`UNAUTHORIZED`), of `/` (`UNAUTHORIZED`: the root is never unmounted), of
-/// a path no mount is at (`NO_MOUNT`), with another label version
-/// (`LABEL_VERSION_MISMATCH`), and with a path length past the bytes the
-/// request carries (`NOT_FOUND`).
+/// `UNMOUNT` refusals, none of which unmounts anything: forced and not on
+/// `vfsd.deny`, whose badge the request gate finds without the right; of `/`
+/// (`UNAUTHORIZED`: the root is never unmounted); of a path no mount is at
+/// (`NO_MOUNT`); and with a path length past the bytes the request carries
+/// (`NOT_FOUND`).
 fn unmount_refusals_phase(caps: &Caps)
 {
     assert_ne!(
@@ -324,18 +320,14 @@ fn unmount_refusals_phase(caps: &Caps)
     let expected = std::fs::read(DATA_FILE).expect("read the data file");
     assert_decoy_unreachable("with the data partition mounted");
 
-    let label = unmount(caps.vfsd_deny, OWNERS, UNFORCED).label;
-    assert_eq!(
-        label,
-        ipc::vfsd_errors::UNAUTHORIZED,
-        "UNMOUNT without MOUNT_AUTHORITY must reply UNAUTHORIZED (got {label:#x})"
-    );
-    let label = unmount(caps.vfsd_deny, OWNERS, FORCED).label;
-    assert_eq!(
-        label,
-        ipc::vfsd_errors::UNAUTHORIZED,
-        "forced UNMOUNT without MOUNT_AUTHORITY must reply UNAUTHORIZED (got {label:#x})"
-    );
+    for flags in [UNFORCED, FORCED]
+    {
+        assert_eq!(
+            refusal_of(&unmount(caps.vfsd_deny, OWNERS, flags)),
+            Some(Refusal::MissingRight),
+            "UNMOUNT (flags {flags:#x}) without MOUNT_AUTHORITY"
+        );
+    }
     let label = unmount(caps.vfsd_mount, "/", FORCED).label;
     assert_eq!(
         label,
@@ -351,25 +343,8 @@ fn unmount_refusals_phase(caps: &Caps)
             "UNMOUNT of {path}, no mount point, must reply NO_MOUNT (got {label:#x})"
         );
     }
-    let wrong = unmount_request(
-        OWNERS.as_bytes(),
-        OWNERS.len() as u64,
-        u64::from(ipc::VFSD_LABELS_VERSION).wrapping_add(1),
-        FORCED,
-    );
-    let label = call(caps.vfsd_mount, &wrong, "UNMOUNT (version)").label;
-    assert_eq!(
-        label,
-        ipc::vfsd_errors::LABEL_VERSION_MISMATCH,
-        "UNMOUNT with another VFSD_LABELS_VERSION must be refused (got {label:#x})"
-    );
     // Two data words of path bytes (16), against a stated length of 28.
-    let short = unmount_request(
-        OWNERS.as_bytes(),
-        28,
-        u64::from(ipc::VFSD_LABELS_VERSION),
-        FORCED,
-    );
+    let short = unmount_request(OWNERS.as_bytes(), 28, FORCED);
     let label = call(caps.vfsd_mount, &short, "UNMOUNT (short path)").label;
     assert_eq!(
         label,

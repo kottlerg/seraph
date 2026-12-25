@@ -44,6 +44,7 @@ mod trust_store;
 mod unsealed;
 mod view_install;
 
+use ipc::gate::Admitted;
 use ipc::procmgr_labels::ProcmgrOp;
 use ipc::serve::Reply;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
@@ -62,8 +63,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// Init → procmgr bootstrap plan (one round on procmgr's creator endpoint):
 ///   caps[0]: service endpoint (procmgr receives requests on this)
 ///   caps[1]: un-badged SEND copy of the system log endpoint. Procmgr
-///            `cap_copy`s this into every child's
-///            `ProcessInfo.log_send_cap` at `CREATE_PROCESS` time.
+///            keeps it and derives from it the badged SEND it installs as
+///            a child's `ProcessInfo.log_send_cap`, at the child's create,
+///            or at its start for a child on a session or tree creator
+///            whose log source is this endpoint. No child gets the
+///            un-badged SEND itself, which on this endpoint is the
+///            authority to end init's log service
+///            (`ipc::init_log::HANDOVER`).
 ///            Zero means no log endpoint is available yet; children
 ///            born in that window receive zero and silent-drop
 ///            `std::os::seraph::log!`.
@@ -212,6 +218,7 @@ fn main() -> !
 
     let pool = recv_pool::RecvPool::new(
         boot.service_ep,
+        procmgr_labels::TABLE,
         recv_pool::log_recv_failure,
         move |req, buf, reply| {
             dispatch_ipc(req, buf.as_ptr(), ctx, reply);
@@ -415,10 +422,9 @@ pub fn register_with_memmgr(
         return process::MemmgrRegistration::NONE;
     }
     let mut msg = IpcMessage::builder(memmgr_labels::REGISTER_PROCESS)
-        .word(0, u64::from(ipc::MEMMGR_LABELS_VERSION))
-        .word(1, budget.register_flags())
-        .word(2, budget.parent)
-        .word(3, budget.max.unwrap_or(0));
+        .word(0, budget.register_flags())
+        .word(1, budget.parent)
+        .word(2, budget.max.unwrap_or(0));
     if budget.charge != 0
     {
         msg = msg.cap(budget.charge);
@@ -690,33 +696,30 @@ fn hold_cspace_headroom(self_cspace: u64) -> process_table::Headroom
 }
 
 /// Serve one request a worker received on the service endpoint, on that
-/// worker's IPC buffer `ipc_buf`. The request gate
-/// (`procmgr_labels::TABLE`) admits it first ([`Request::admit`]), so an arm
-/// runs only for a label its table serves on the request's badge, with the
-/// rights and the word and cap counts of its row. Each arm takes the table
-/// lock only for its own reads and writes of the table, and makes its IPC
-/// calls with no lock held (services/procmgr/README.md § Concurrency).
+/// worker's IPC buffer `ipc_buf`. The worker's request gate
+/// (`procmgr_labels::TABLE`) admitted it, so an arm runs only for a label its
+/// table serves on the request's badge, with the rights and the word and cap
+/// counts of its row. Each arm takes the table lock only for its own reads and
+/// writes of the table, and makes its IPC calls with no lock held
+/// (services/procmgr/README.md § Concurrency).
 #[expect(
     clippy::too_many_lines,
     reason = "one match arm per procmgr label, each a few lines that hand the request to its \
               handler; splitting the match would scatter the dispatch table"
 )]
-fn dispatch_ipc(msg: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+fn dispatch_ipc(
+    admitted: &Admitted<'_, ProcmgrOp>,
+    ipc_buf: *mut u64,
+    ctx: &ProcmgrCtx,
+    reply: &mut Reply,
+)
 {
     let headroom = hold_cspace_headroom(ctx.self_cspace);
     // A crash service or a debugger watch that is a thread other than its
     // process's main thread posts no death when it exits, so every request
     // makes the checks before it is served, as the reaper does on a death.
     reap_checks(ctx);
-    let req = match Request::admit(msg)
-    {
-        Ok(req) => req,
-        Err(refused) =>
-        {
-            reply.set(refused.reply());
-            return;
-        }
-    };
+    let req = Request::new(admitted);
     if headroom == process_table::Headroom::Short
         && let Some(code) = process_table::headroom_refusal(req.op())
     {

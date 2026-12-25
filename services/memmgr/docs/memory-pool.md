@@ -868,8 +868,8 @@ again in neither.
 
 Per-process exclusion is a stripe: one of `STRIPES` (256) ticket locks
 (`free_pool::lock::Stripes`), picked by a mix of the key of the process a request acts for
-(`free_pool::lock::acted_for`). That is the child a procmgr label names by its memmgr badge in
-`data[0]` (`PROCESS_DIED`, `DELEGATE_ASPACE`, `MAKE_RESIDENT`, `MAKE_PRIVATE`,
+(`stripe_key` in `src/main.rs`). That is the child a procmgr label names by its memmgr badge
+in `data[0]` (`PROCESS_DIED`, `DELEGATE_ASPACE`, `MAKE_RESIDENT`, `MAKE_PRIVATE`,
 `CAPTURE_CHUNKS`, `MARK_NO_LEND`, `QUERY_RESIDENCY`), and the caller's badge otherwise; a fault's
 badge names the faulting process.
 A thread takes its request's stripe before G and holds it until the request's reply is settled:

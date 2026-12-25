@@ -98,8 +98,11 @@ receive). The debug port's
 same wire shapes; its README states where its behaviour differs (a write waits for the device,
 and a registration takes any notification cap, where this driver refuses a cap that is not a
 notification with the `NOTIFY` right).
-The driver deletes every cap a request carries that it does not keep, before it replies; it keeps
-only the notification of an accepted `SERIAL_REGISTER_RX_NOTIFY`.
+Every request passes the request gate ([docs/ipc-design.md](../../../docs/ipc-design.md) § Request
+Contract) before the driver reads it: one that `serial_labels::TABLE` does not admit, on a badge
+without the right each label names below, or with another number of data words or capabilities than
+the label's, is answered `ipc::gate::REQUEST_REFUSED`, its caps deleted. The driver keeps no cap but
+the notification of an accepted `SERIAL_REGISTER_RX_NOTIFY`, and deletes that of a refused one.
 
 ### Label 1: `SERIAL_WRITE_BYTES`
 
@@ -137,7 +140,7 @@ flag `SERIAL_WRITE_SENT` in bit 32; the bytes are packed into the data words. Ga
 
 | Field | Value |
 |---|---|
-| label | `0` (`SUCCESS`), `6` (`STALLED` — the transmitter took no byte for `TX_STALL_MS`), `5` (`UNAUTHORIZED` — badge lacks `WRITE_AUTHORITY`), or `2` (`UNKNOWN_OPCODE`) |
+| label | `0` (`SUCCESS`), `6` (`STALLED` — the transmitter took no byte for `TX_STALL_MS`), or `2` (`BAD_LENGTH` — the label's length is past the bytes the data words carry) |
 | data[0] | with `STALLED`, the count of the call's bytes the driver took (**Stall.** above), at most `byte_len`; no data otherwise |
 
 ### Label 2: `SERIAL_READ_BYTES`
@@ -159,7 +162,7 @@ Gated by `READ_AUTHORITY`.
 
 | Field | Value |
 |---|---|
-| label | `0 \| (n << 16)` — `SUCCESS` in bits 0-15, byte count `n` in bits 16-31 (`0..=512`); or `5` (`UNAUTHORIZED` — badge lacks `READ_AUTHORITY`) |
+| label | `0 \| (n << 16)` — `SUCCESS` in bits 0-15, byte count `n` in bits 16-31 (`0..=512`) |
 | data[0..] | `n` received bytes, packed contiguously (`.bytes(0, …)`) |
 
 ### Label 3: `SERIAL_REGISTER_RX_NOTIFY`
@@ -182,7 +185,7 @@ binding in place. Gated by `READ_AUTHORITY`.
 
 | Field | Value |
 |---|---|
-| label | `0` (`SUCCESS`), `4` (`REGISTER_FAILED` — the driver is polled, no cap supplied, or a cap that is not a notification with the `NOTIFY` right), or `5` (`UNAUTHORIZED` — badge lacks `READ_AUTHORITY`) |
+| label | `0` (`SUCCESS`), or `4` (`REGISTER_FAILED` — the driver is polled, no cap supplied, or a cap that is not a notification with the `NOTIFY` right) |
 
 ---
 

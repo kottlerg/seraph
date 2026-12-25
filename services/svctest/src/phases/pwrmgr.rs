@@ -3,44 +3,68 @@
 
 // services/svctest/src/phases/pwrmgr.rs
 
-//! pwrmgr service surface: cap-deny enforcement, terminal shutdown, and the
+//! pwrmgr service surface: its request gate, terminal shutdown, and the
 //! `reboot` re-entry role the `shutdown` case's reboot boot stages.
 
+use ipc::gate::BadgeLayout;
+use ipc::pwrmgr_labels;
+
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
-/// Only the deny-cap phase is registry-resident. The shutdown phase is
+/// Only the gate phase is registry-resident. The shutdown phase is
 /// terminal and invoked from `main` explicitly after the runner
 /// completes and `ALL TESTS PASSED` has been logged.
-pub fn deny_only() -> &'static [Phase]
+pub fn gate_only() -> &'static [Phase]
 {
     &[Phase {
-        name: "pwrmgr_cap_deny",
-        run: pwrmgr_cap_deny_phase,
+        name: "pwrmgr_gate",
+        run: pwrmgr_gate_phase,
     }]
 }
 
-pub fn pwrmgr_cap_deny_phase(caps: &Caps)
+/// The refusals of pwrmgr's gate through `send`, a SEND on its service
+/// endpoint.
+fn pwrmgr_check(send: u64) -> GateCheck<'static, pwrmgr_labels::Op, BadgeLayout>
 {
-    let pwrmgr_noauth_cap = caps.pwrmgr_noauth;
-    if pwrmgr_noauth_cap == 0
+    GateCheck {
+        table: &pwrmgr_labels::TABLE,
+        send,
+        server: "pwrmgr",
+        phase: "pwrmgr_gate",
+    }
+}
+
+/// pwrmgr's gate: each label through the public `pwrmgr.deny` is refused for
+/// its missing right; and through `pwrmgr.shutdown.test` pwrmgr refuses an
+/// unknown label, each label with a word or a cap too many, and `SHUTDOWN`
+/// without its word. No request here is one pwrmgr acts on.
+fn pwrmgr_gate_phase(caps: &Caps)
+{
+    assert_ne!(
+        caps.pwrmgr_noauth, 0,
+        "pwrmgr_gate: pwrmgr.deny must resolve"
+    );
+    let denied = pwrmgr_check(caps.pwrmgr_noauth);
+    denied.refuses_unknown_label();
+    for label in pwrmgr_labels::LABELS
     {
-        std::os::seraph::log!("phase=pwrmgr_cap_deny skipped: no no-authority cap");
-        return;
+        denied.refuses_missing_right(label);
     }
 
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-
-    let msg = ipc::IpcMessage::new(ipc::pwrmgr_labels::SHUTDOWN);
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(pwrmgr_noauth_cap, &msg, ipc_buf) }
-        .expect("pwrmgr SHUTDOWN ipc_call (no-auth) must return a reply");
-    assert_eq!(
-        reply.label,
-        ipc::pwrmgr_errors::UNAUTHORIZED,
-        "pwrmgr SHUTDOWN through no-authority cap must reply UNAUTHORIZED (got {:#x})",
-        reply.label
+    assert_ne!(
+        caps.pwrmgr_shutdown_test, 0,
+        "pwrmgr_gate: no pwrmgr.shutdown.test seed in slot 30"
     );
+    let holder = pwrmgr_check(caps.pwrmgr_shutdown_test);
+    holder.refuses_unknown_label();
+    for label in pwrmgr_labels::LABELS
+    {
+        holder.refuses_extra_words(label);
+        holder.refuses_extra_caps(label);
+    }
+    holder.refuses_too_few_words(pwrmgr_labels::SHUTDOWN);
 }
 
 /// The `reboot` role, run by the `reboot` test recipe
@@ -110,7 +134,9 @@ pub fn request_shutdown(pwrmgr_auth_cap: u64)
 
     let ipc_buf = std::os::seraph::current_ipc_buf();
 
-    let msg = ipc::IpcMessage::new(ipc::pwrmgr_labels::SHUTDOWN);
+    let msg = ipc::IpcMessage::builder(ipc::pwrmgr_labels::SHUTDOWN)
+        .word(0, 0)
+        .build();
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { ipc::ipc_call(pwrmgr_auth_cap, &msg, ipc_buf) };
     match reply

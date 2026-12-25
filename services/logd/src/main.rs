@@ -38,26 +38,27 @@ use core::cell::RefCell;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use death_set::OverflowWatch;
+use ipc::badge::Rights;
+use ipc::gate::{Admitted, gate};
 use ipc::log_badges::LOG_BADGE_LOGD;
 use ipc::log_control::{SINK_SERVED, SINK_STALLED, SINK_UNSERVED, SetRequest, SinkView};
-use ipc::log_flush::{FLUSH_DENIED, Flush, FlushAnswer};
+use ipc::log_flush::{Flush, FlushAnswer};
 use ipc::log_labels::{
-    CRASH_ORIGIN, LOG_FLUSH, LOG_SUBSCRIBE, PROFILE_NAME_MAX, QUERY_HISTORY, QUERY_ORIGIN,
-    QUERY_SLOT_IDENTITY, QUERY_SLOTS, SINK_LIST, SINK_SET, follows, is_minter_label, served_on,
+    LOG_FOLLOW_AUTHORITY, LogOp, PROFILE_NAME_MAX, ReadOp, SessionOp, StreamOp, TABLE,
 };
 use ipc::log_query::{
     CrashOrigin, HistoryRequest, QUERY_DENIED, QUERY_FULL, QUERY_INVALID, QUERY_NO_SINK, QUERY_OK,
     QUERY_STALE, SlotIdentity, Subscribed, Walk as HistoryWalk, crash_origin_reply,
-    decode_crash_origin_request, decode_origin_request, decode_slot_identity_request,
-    decode_slots_request, decode_subscribe_request, origin_reply, refusal,
+    decode_origin_request, decode_slot_identity_request, decode_slots_request,
+    decode_subscribe_request, origin_reply, refusal,
 };
 use ipc::log_record::{RECORD_MAX_BYTES, Record};
 use ipc::recv_guard::RecvGuard;
 use ipc::serve::{Reply, next_request};
 use ipc::stream_labels::{
     LEVEL_EMERGENCY, LEVEL_INFO, LEVEL_NOTICE, LEVEL_WARN, NAME_REFUSED, NAME_UNKNOWN,
-    RECORD_ACCEPTED, RECORD_REJECTED, STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME,
-    WINDOW_FULL, age_of, length_of, level_of, level_or_info, sender_named,
+    RECORD_ACCEPTED, RECORD_REJECTED, WINDOW_FULL, age_of, length_of, level_of, level_or_info,
+    sender_named,
 };
 use ipc::{IpcMessage, memmgr_labels, procmgr_errors, procmgr_labels};
 use logd_codec::history::ENTRY_MAX_BYTES;
@@ -1251,7 +1252,7 @@ impl Asks
 /// kernel's and logd's own among them) has no app from its slot's making and
 /// is never asked; with no asker, or with
 /// the queue full, the slot is unknown, the latter until a
-/// `QUERY_SLOT_IDENTITY` of it queues the ask ([`answer_slot_identity`]).
+/// `QUERY_SLOT_IDENTITY` of it queues the ask ([`slot_identity_answer`]).
 fn ask_identity(st: &mut LogdState, badge: u64)
 {
     let LogdState { table, asks, .. } = st;
@@ -1321,27 +1322,13 @@ fn store_identity(table: &mut SlotTable, ask: internal::Ask, reply: Option<&IpcM
     };
 }
 
-/// Answer a `QUERY_SLOT_IDENTITY` request (`services/logd/docs/ipc-interface.md`
-/// § Queries) from the slot table in the state `st`: the identity of the live
-/// or retired slot the request names by its serial. A slot whose ask found
-/// the queue full is queued now, and answered pending when it fits. Served
-/// on the badges `QUERY_SLOTS` is, which lists every such slot to its
-/// caller: `QUERY_DENIED` for a badge that is not a client badge carrying
-/// `LOG_QUERY_AUTHORITY` or `LOG_FOLLOW_AUTHORITY`, `QUERY_STALE` for a
-/// serial no live or retired slot holds.
-fn answer_slot_identity(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
-{
-    if !served_on(QUERY_SLOT_IDENTITY, msg.badge)
-    {
-        return refusal(QUERY_DENIED);
-    }
-    slot_identity_answer(st, msg, &|_| true)
-}
-
-/// Answer the `QUERY_SLOT_IDENTITY` request `msg` of a caller shown the
-/// slots whose owner `shows` takes, as [`answer_slot_identity`] does once
-/// the badge is served: a slot it does not show is answered `QUERY_STALE`,
-/// as one no live or retired slot holds.
+/// Answer the `QUERY_SLOT_IDENTITY` request `msg`
+/// (`services/logd/docs/ipc-interface.md` § Queries) of a caller shown the
+/// slots whose owner `shows` takes, from the slot table in the state `st`:
+/// the identity of the live or retired slot the request names by its serial.
+/// A slot whose ask found the queue full is queued now, and answered pending
+/// when it fits. `QUERY_STALE` for a serial no live or retired slot holds,
+/// or whose slot `shows` does not take.
 fn slot_identity_answer(
     st: &mut LogdState,
     msg: &IpcMessage,
@@ -1745,124 +1732,77 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
         serve_internal(st, logd, msg, reply);
         return;
     }
-    st.sessions.reap();
-    drain_deaths(st, logd);
-    let label_id = msg.label & 0xFFFF;
-    if is_minter_label(label_id)
+    // A refusal of the table's deletes the caps the request moved.
+    let admitted = match gate(&TABLE, msg)
     {
-        // The minter keeps the caps an opened session moved, and deletes
-        // those of a refused request itself.
-        sessions::serve_minter(&mut st.sessions, &mut st.table, msg, reply);
-        revoke_ended_readers(st);
-        return;
-    }
-    let stream =
-        label_id == STREAM_BYTES || label_id == STREAM_RECORD || label_id == STREAM_REGISTER_NAME;
-    if stream && !served_on(label_id, msg.badge)
-    {
-        // A badge of another kind than the client kind (a session minter's)
-        // is no log sender: its message makes no slot and is dropped,
-        // answered as an evicted sender's is.
-        reply.set_status(
-            if label_id == STREAM_RECORD
-            {
-                RECORD_REJECTED
-            }
-            else
-            {
-                0
-            },
-        );
-    }
-    else if stream
-    {
-        serve_stream(st, msg.badge, SlotOrigin::SYSTEM, msg, reply);
-    }
-    else if label_id == QUERY_SLOTS || label_id == QUERY_HISTORY || label_id == QUERY_ORIGIN
-    {
-        reply.set(answer_query(st, msg));
-    }
-    else if label_id == QUERY_SLOT_IDENTITY
-    {
-        reply.set(answer_slot_identity(st, msg));
-    }
-    else if label_id == LOG_SUBSCRIBE
-    {
-        if answer_subscribe(st, msg, reply)
+        Ok(admitted) => admitted,
+        Err(refused) =>
         {
+            reply.set(refused.reply());
             return;
         }
-    }
-    else if label_id == SINK_LIST
+    };
+    st.sessions.reap();
+    drain_deaths(st, logd);
+    // Only a `LOG_SUBSCRIBE` and an `OPEN_SESSION` are admitted with a cap:
+    // `answer_subscribe` and `sessions::serve_minter` keep or delete it.
+    match admitted.op()
     {
-        reply.set(answer_sink_list(st, msg));
-    }
-    else if label_id == SINK_SET
-    {
-        reply.set(answer_sink_set(st, msg));
-    }
-    else if label_id == LOG_FLUSH
-    {
-        reply.set(answer_flush(st, msg));
-    }
-    else if label_id == CRASH_ORIGIN
-    {
+        LogOp::Stream(op) => serve_stream(st, op, msg.badge, SlotOrigin::SYSTEM, msg, reply),
+        LogOp::Read(ReadOp::Slots) => reply.set(slots_answer(st, msg, &|_| true)),
+        LogOp::Read(ReadOp::History) => reply.set(history_answer(st, msg, &|_| true)),
+        LogOp::Read(ReadOp::Origin) => reply.set(origin_answer(st, msg, &|_| true)),
+        LogOp::Read(ReadOp::SlotIdentity) =>
+        {
+            reply.set(slot_identity_answer(st, msg, &|_| true));
+        }
+        LogOp::Read(ReadOp::Subscribe) => answer_subscribe(st, admitted.rights(), msg, reply),
+        LogOp::SinkList => reply.set(answer_sink_list(st, msg)),
+        LogOp::SinkSet => reply.set(answer_sink_set(st, msg)),
+        LogOp::Flush => reply.set(answer_flush(st, msg)),
         // On the master log endpoint a crash report's lines land under the
         // system's origin.
-        reply.set(
-            if served_on(CRASH_ORIGIN, msg.badge)
-            {
-                decode_crash_origin_request(msg)
-                    .map_or_else(refusal, |()| crash_origin_reply(&CrashOrigin::System))
-            }
-            else
-            {
-                refusal(QUERY_DENIED)
-            },
-        );
+        LogOp::CrashOrigin => reply.set(crash_origin_reply(&CrashOrigin::System)),
+        LogOp::Minter(op) =>
+        {
+            sessions::serve_minter(&mut st.sessions, &mut st.table, op, &admitted, reply);
+            revoke_ended_readers(st);
+        }
     }
-    else
-    {
-        // Unknown / legacy label (e.g. GET_LOG_CAP from a hypothetical
-        // pre-pivot caller). Reply empty so the sender unblocks.
-        reply.set_status(0);
-    }
-    // A SEND with GRANT lets any holder move logd capabilities with any label:
-    // only an accepted `LOG_SUBSCRIBE` keeps them, so no sender fills logd's
-    // capability space.
-    for &cap in msg.caps()
+}
+
+/// Delete each of `caps` from logd's capability space.
+fn delete_caps(caps: &[u64])
+{
+    for &cap in caps
     {
         let _ = syscall::cap_delete(cap);
     }
 }
 
-/// Serve the stream message `msg` (`STREAM_BYTES`, `STREAM_RECORD` or
-/// `STREAM_REGISTER_NAME`) of the sender `badge` of `origin`, leaving its
+/// Serve the stream message `msg`, admitted as `op`, of the sender `badge` of `origin`, leaving its
 /// reply in `reply`: on the master log endpoint, a sender of the system's
 /// origin under its badge; on a session's, one of the session's origin under
 /// its badge's identity ([`sessions::sender`]).
 fn serve_stream(
     st: &mut LogdState,
+    op: StreamOp,
     badge: u64,
     origin: SlotOrigin,
     msg: &IpcMessage,
     reply: &mut Reply,
 )
 {
-    let label_id = msg.label & 0xFFFF;
     let byte_len = length_of(msg.label);
-    if label_id == STREAM_BYTES
+    match op
     {
-        consume_bytes(st, badge, origin, msg, byte_len).reply(reply);
-    }
-    else if label_id == STREAM_RECORD
-    {
-        consume_record(st, badge, origin, msg, byte_len).reply(reply);
-    }
-    else
-    {
-        let taken = register_name(st, badge, origin, msg, byte_len);
-        reply.set_status(if taken { 0 } else { NAME_REFUSED });
+        StreamOp::Bytes => consume_bytes(st, badge, origin, msg, byte_len).reply(reply),
+        StreamOp::Record => consume_record(st, badge, origin, msg, byte_len).reply(reply),
+        StreamOp::RegisterName =>
+        {
+            let taken = register_name(st, badge, origin, msg, byte_len);
+            reply.set_status(if taken { 0 } else { NAME_REFUSED });
+        }
     }
     // The sender's call is still blocked on the reply, which is sent with the
     // owner's next receive.
@@ -1877,7 +1817,8 @@ fn serve_stream(
 fn serve_session_line(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
 {
     st.sessions.reap_in_call();
-    let Some((slot, msg)) = internal::SESSION_MESSAGE.owner().map(|lent| *lent)
+    let Some((slot, SessionOp::Stream(op), msg)) =
+        internal::SESSION_MESSAGE.owner().map(|lent| *lent)
     else
     {
         reply.set_status(0);
@@ -1887,7 +1828,7 @@ fn serve_session_line(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
     else
     {
         reply.set_status(
-            if msg.label & 0xFFFF == STREAM_REGISTER_NAME
+            if op == StreamOp::RegisterName
             {
                 0
             }
@@ -1899,7 +1840,7 @@ fn serve_session_line(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
         return;
     };
     drain_deaths(st, logd);
-    serve_stream(st, badge, origin, &msg, reply);
+    serve_stream(st, op, badge, origin, &msg, reply);
 }
 
 /// Serve the session thread's [`internal::SESSION_READ`] call: the session
@@ -1914,7 +1855,7 @@ fn serve_session_line(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
 /// chunk to make; the session thread lends the chunk in
 /// [`internal::GROWN`], which this call installs before it serves the
 /// request again. Answers 0 when the buffer is held, which it is only outside
-/// the call.
+/// the call, or holds no request of a reader's or a crash report's.
 fn serve_session_read(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
 {
     st.sessions.reap_in_call();
@@ -1934,36 +1875,52 @@ fn serve_session_read(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
         reply.set_status(0);
         return;
     };
-    let (slot, msg) = *lent;
-    drain_deaths(st, logd);
-    let mut kept = false;
-    let answer = match st
-        .sessions
-        .reader(slot)
-        .map(|(generation, scope)| (generation, *scope))
+    let (slot, op, msg) = *lent;
+    let op = match op
     {
+        SessionOp::Read(op) => Some(op),
         // The session table admits it on a crash report's badge alone, which
         // no reader scope governs.
-        _ if msg.label == CRASH_ORIGIN => crash_origin_answer(st, slot, &msg),
-        None => refusal(QUERY_DENIED),
-        Some((generation, scope)) =>
+        SessionOp::CrashOrigin => None,
+        SessionOp::Stream(_) | SessionOp::End =>
+        {
+            reply.set_status(0);
+            return;
+        }
+    };
+    drain_deaths(st, logd);
+    let reader = st
+        .sessions
+        .reader(slot)
+        .map(|(generation, scope)| (generation, *scope));
+    let answer = match (op, reader)
+    {
+        (None, _) => crash_origin_answer(st, slot),
+        (Some(_), None) =>
+        {
+            delete_caps(msg.caps());
+            refusal(QUERY_DENIED)
+        }
+        (Some(op), Some((generation, scope))) =>
         {
             let shows = |owner: &OwnerKey| owner.shown_by(&scope);
-            match msg.label
+            match op
             {
-                QUERY_SLOTS | QUERY_HISTORY | QUERY_ORIGIN => query_answer(st, &msg, &shows),
-                QUERY_SLOT_IDENTITY => slot_identity_answer(st, &msg, &shows),
-                LOG_SUBSCRIBE =>
+                ReadOp::Slots => slots_answer(st, &msg, &shows),
+                ReadOp::History => history_answer(st, &msg, &shows),
+                ReadOp::Origin => origin_answer(st, &msg, &shows),
+                ReadOp::SlotIdentity => slot_identity_answer(st, &msg, &shows),
+                ReadOp::Subscribe =>
                 {
                     let reader = Reader { slot, generation };
                     match subscribe(st, &msg, Pool::Reader, Some(reader))
                     {
-                        Ok(answer) =>
+                        Ok(answer) => answer,
+                        Err(NotSubscribed::Refused(code)) =>
                         {
-                            kept = true;
-                            answer
+                            delete_caps(msg.caps());
+                            refusal(code)
                         }
-                        Err(NotSubscribed::Refused(code)) => refusal(code),
                         Err(NotSubscribed::Grow { chunk, len }) =>
                         {
                             reply.set(
@@ -1976,31 +1933,19 @@ fn serve_session_read(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
                         }
                     }
                 }
-                _ => refusal(QUERY_DENIED),
             }
         }
     };
-    if !kept
-    {
-        for &cap in msg.caps()
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-    }
-    lent.1 = answer;
+    lent.2 = answer;
     reply.set_status(internal::READ_ANSWERED);
 }
 
-/// Answer a crash report's `CRASH_ORIGIN` `msg` on session slot `slot`'s
-/// endpoint: the session's origin, its class and its owner, under which the
-/// crash report's lines land; `QUERY_DENIED` when the slot has no open
-/// session or the table keeps no record of its origin.
-fn crash_origin_answer(st: &LogdState, slot: u16, msg: &IpcMessage) -> IpcMessage
+/// Answer a crash report's `CRASH_ORIGIN` on session slot `slot`'s endpoint:
+/// the session's origin, its class and its owner, under which the crash
+/// report's lines land; `QUERY_DENIED` when the slot has no open session or
+/// the table keeps no record of its origin.
+fn crash_origin_answer(st: &LogdState, slot: u16) -> IpcMessage
 {
-    if let Err(code) = decode_crash_origin_request(msg)
-    {
-        return refusal(code);
-    }
     st.sessions
         .origin_of(slot)
         .and_then(|session| st.table.origin(session))
@@ -2016,33 +1961,40 @@ fn crash_origin_answer(st: &LogdState, slot: u16, msg: &IpcMessage) -> IpcMessag
 }
 
 /// Serve a call of one of logd's own threads ([`internal`]), leaving its
-/// answer in `reply`. A call names a sink by its index; one that names none,
-/// or finds its lender's buffer held, is answered as having nothing to do.
+/// answer in `reply`. A call that finds its lender's buffer held is answered
+/// as having nothing to do.
 fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut Reply)
 {
-    let sink = usize::try_from(msg.word(0))
-        .ok()
-        .and_then(|index| SINKS.get(index));
-    let status = match (msg.label, sink)
+    use internal::InternalOp;
+    let admitted = match gate(&internal::TABLE, msg)
     {
-        (internal::OWN_LINE, _) =>
+        Ok(admitted) => admitted,
+        Err(refused) =>
+        {
+            reply.set(refused.reply());
+            return;
+        }
+    };
+    let status = match admitted.op()
+    {
+        InternalOp::OwnLine =>
         {
             let (level, text) = internal::decode_own_line(msg);
             st.retain_own(level, text);
             0
         }
-        (internal::DRAIN_DEATHS, _) =>
+        InternalOp::DrainDeaths =>
         {
             drain_deaths(st, logd);
             0
         }
-        (internal::END_SUBSCRIPTIONS, _) =>
+        InternalOp::EndSubscriptions =>
         {
-            end_subscriptions(st, msg.word(0));
+            end_subscriptions(st, admitted.word(0));
             0
         }
-        (internal::RESYNC_SNAPSHOT, _) => u64::from(!take_snapshot(st)),
-        (internal::IDENTITY_TAKE, _) =>
+        InternalOp::ResyncSnapshot => u64::from(!take_snapshot(st)),
+        InternalOp::IdentityTake =>
         {
             if let Some(mut lent) = internal::ASKS.owner()
             {
@@ -2050,7 +2002,7 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
             }
             0
         }
-        (internal::IDENTITY_ANSWER, _) =>
+        InternalOp::IdentityAnswer =>
         {
             if let Some(lent) = internal::ANSWER.owner()
             {
@@ -2058,7 +2010,7 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
             }
             0
         }
-        (internal::RESYNC_EVICT, _) =>
+        InternalOp::ResyncEvict =>
         {
             if let Some(live) = internal::LIVE.owner()
             {
@@ -2066,58 +2018,85 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
             }
             0
         }
-        (internal::KERNEL_PULL, _) =>
+        InternalOp::KernelPull =>
         {
             reply.set(pull_kernel(st));
             return;
         }
-        (internal::KERNEL_PASSED, _) => u64::from(hold_passed(st, msg.word(0))),
-        (internal::SESSION_LINE, _) =>
+        InternalOp::KernelPassed => u64::from(hold_passed(st, admitted.word(0))),
+        InternalOp::SessionLine =>
         {
             serve_session_line(st, logd, reply);
             return;
         }
-        (internal::SESSION_READ, _) =>
+        InternalOp::SessionRead =>
         {
             serve_session_read(st, logd, reply);
             return;
         }
-        (internal::SESSION_END, _) =>
+        InternalOp::SessionEnd =>
         {
             st.sessions.reap_in_call();
-            st.sessions.end(&mut st.table, msg.word(0));
+            st.sessions.end(&mut st.table, admitted.word(0));
             revoke_ended_readers(st);
             0
         }
-        (internal::WRITER_NEXT, Some(sink)) =>
+        InternalOp::Writer(op) =>
         {
-            reply.set(sink.serve_next(st));
+            serve_writer(st, op, &admitted, reply);
             return;
         }
-        (internal::WRITER_ATTACH, Some(sink)) =>
-        {
-            if msg.word(1) != 0
-            {
-                sink.advance(st, msg.word(2), settled(msg.word(3)));
-            }
-            sink.attach(st);
-            0
-        }
-        (internal::WRITER_ENTRY, Some(sink)) => u64::from(sink.copy_entry(st, msg.word(1))),
-        (internal::WRITER_DONE, Some(sink)) =>
-        {
-            sink.advance(st, msg.word(1), settled(msg.word(2)));
-            reply.set(sink.serve_next(st));
-            return;
-        }
-        (internal::WRITER_RELEASE, Some(sink)) =>
-        {
-            sink.release_taken(st);
-            0
-        }
-        _ => 0,
     };
     reply.set_status(status);
+}
+
+/// Serve the call `admitted`, of `op`, of the writer of the sink its word 0
+/// names, leaving its answer in `reply`; one that names no sink is answered
+/// as having nothing to do.
+fn serve_writer(
+    st: &mut LogdState,
+    op: internal::WriterOp,
+    admitted: &Admitted<'_, internal::InternalOp>,
+    reply: &mut Reply,
+)
+{
+    use internal::WriterOp;
+    let Some(sink) = usize::try_from(admitted.word(0))
+        .ok()
+        .and_then(|index| SINKS.get(index))
+    else
+    {
+        reply.set_status(0);
+        return;
+    };
+    match op
+    {
+        WriterOp::Next => reply.set(sink.serve_next(st)),
+        WriterOp::Attach =>
+        {
+            if admitted.word(1) != 0
+            {
+                sink.advance(st, admitted.word(2), settled(admitted.word(3)));
+            }
+            sink.attach(st);
+            reply.set_status(0);
+        }
+        WriterOp::Entry =>
+        {
+            let copied = sink.copy_entry(st, admitted.word(1));
+            reply.set_status(u64::from(copied));
+        }
+        WriterOp::Done =>
+        {
+            sink.advance(st, admitted.word(1), settled(admitted.word(2)));
+            reply.set(sink.serve_next(st));
+        }
+        WriterOp::Release =>
+        {
+            sink.release_taken(st);
+            reply.set_status(0);
+        }
+    }
 }
 
 /// The write a writer settled, from its call's word that is 1 when the driver
@@ -2191,105 +2170,76 @@ fn slowest_entry_us(holding: [bool; MARKS]) -> u64
         .unwrap_or(0)
 }
 
-/// Answer a `QUERY_SLOTS`, `QUERY_HISTORY` or `QUERY_ORIGIN` request from the slot table
-/// and history logd owns (`services/logd/docs/ipc-interface.md` § Queries),
-/// from the owner's state `st`. It reads only that state and calls
-/// no other service, so a query never waits on one. `QUERY_DENIED` for a badge
-/// that is not a client badge carrying `LOG_QUERY_AUTHORITY` or
-/// `LOG_FOLLOW_AUTHORITY` (`log_labels::served_on`);
-/// `QUERY_STALE` for an ascending walk that names another instance's epoch.
-fn answer_query(st: &LogdState, msg: &IpcMessage) -> IpcMessage
+/// Answer the `QUERY_SLOTS` request `msg`
+/// (`services/logd/docs/ipc-interface.md` § Queries) of a caller shown the
+/// slots whose owner `shows` takes: a page carries only those. Like every
+/// query's answer, it reads only the owner's state `st` and calls no other
+/// service, so a query never waits on one.
+fn slots_answer(st: &LogdState, msg: &IpcMessage, shows: &dyn Fn(&OwnerKey) -> bool) -> IpcMessage
 {
-    if !served_on(msg.label & 0xFFFF, msg.badge)
+    match decode_slots_request(msg)
     {
-        return refusal(QUERY_DENIED);
-    }
-    query_answer(st, msg, &|_| true)
-}
-
-/// Answer the `QUERY_SLOTS`, `QUERY_HISTORY` or `QUERY_ORIGIN` request `msg`
-/// of a caller shown the slots, the entries and the origins whose owner
-/// `shows` takes, as [`answer_query`] does once the badge is served: a page
-/// carries only those, and an origin it does not show is answered
-/// `QUERY_STALE`, as one the table keeps no record of.
-fn query_answer(st: &LogdState, msg: &IpcMessage, shows: &dyn Fn(&OwnerKey) -> bool) -> IpcMessage
-{
-    let table = &st.table;
-    if msg.label & 0xFFFF == QUERY_ORIGIN
-    {
-        return match decode_origin_request(msg)
+        Ok(after) =>
         {
-            Ok(session) => table
-                .origin(session)
-                .filter(|origin| shows(&OwnerKey::of_session(origin.class, origin.owner)))
-                .map_or_else(|| refusal(QUERY_STALE), origin_reply),
-            Err(status) => refusal(status),
-        };
-    }
-    if msg.label & 0xFFFF == QUERY_SLOTS
-    {
-        match decode_slots_request(msg)
-        {
-            Ok(after) =>
-            {
-                let rows = || {
-                    table
-                        .owned_slot_rows()
-                        .filter(|(owner, _)| shows(owner))
-                        .map(|(_, row)| row)
-                };
-                let (page, more) = logd_codec::query::slot_page(rows, after);
-                page.reply(more)
-            }
-            Err(status) => refusal(status),
+            let rows = || {
+                st.table
+                    .owned_slot_rows()
+                    .filter(|(owner, _)| shows(owner))
+                    .map(|(_, row)| row)
+            };
+            let (page, more) = logd_codec::query::slot_page(rows, after);
+            page.reply(more)
         }
-    }
-    else
-    {
-        let req = match HistoryRequest::decode(msg)
-        {
-            Ok(req) => req,
-            Err(status) => return refusal(status),
-        };
-        let (page, more) = match req.walk
-        {
-            HistoryWalk::Down { before } =>
-            {
-                let walk = table.history_down(before).filter(|r| shows(&r.owner));
-                logd_codec::query::history_page(walk, &req)
-            }
-            HistoryWalk::Up { epoch, .. } if epoch != 0 && epoch != st.epoch =>
-            {
-                return refusal(QUERY_STALE);
-            }
-            HistoryWalk::Up { from, .. } =>
-            {
-                let walk = table.history_up(from).filter(|r| shows(&r.owner));
-                logd_codec::query::history_page(walk, &req)
-            }
-        };
-        page.reply(more)
+        Err(status) => refusal(status),
     }
 }
 
-/// The pool a `LOG_SUBSCRIBE` on `badge` draws from; `None` for a badge
-/// logd does not serve the label on (`log_labels::served_on`). A session
-/// reader's arrives through the session thread, and draws from the readers'
-/// pool ([`serve_session_read`]).
-fn subscription_pool(badge: u64) -> Option<Pool>
+/// Answer the `QUERY_ORIGIN` request `msg` of a caller shown the origins
+/// whose owner `shows` takes: `QUERY_STALE` for one it does not show, as for
+/// one the table keeps no record of.
+fn origin_answer(st: &LogdState, msg: &IpcMessage, shows: &dyn Fn(&OwnerKey) -> bool)
+-> IpcMessage
 {
-    if !served_on(LOG_SUBSCRIBE, badge)
+    match decode_origin_request(msg)
     {
-        None
+        Ok(session) => st
+            .table
+            .origin(session)
+            .filter(|origin| shows(&OwnerKey::of_session(origin.class, origin.owner)))
+            .map_or_else(|| refusal(QUERY_STALE), origin_reply),
+        Err(status) => refusal(status),
     }
-    else if follows(badge)
+}
+
+/// Answer the `QUERY_HISTORY` request `msg` of a caller shown the entries
+/// whose owner `shows` takes: a page carries only those. `QUERY_STALE` for an
+/// ascending walk that names another instance's epoch.
+fn history_answer(st: &LogdState, msg: &IpcMessage, shows: &dyn Fn(&OwnerKey) -> bool)
+-> IpcMessage
+{
+    let req = match HistoryRequest::decode(msg)
     {
-        Some(Pool::Follow)
-    }
-    else
+        Ok(req) => req,
+        Err(status) => return refusal(status),
+    };
+    let (page, more) = match req.walk
     {
-        Some(Pool::Query)
-    }
+        HistoryWalk::Down { before } =>
+        {
+            let walk = st.table.history_down(before).filter(|r| shows(&r.owner));
+            logd_codec::query::history_page(walk, &req)
+        }
+        HistoryWalk::Up { epoch, .. } if epoch != 0 && epoch != st.epoch =>
+        {
+            return refusal(QUERY_STALE);
+        }
+        HistoryWalk::Up { from, .. } =>
+        {
+            let walk = st.table.history_up(from).filter(|r| shows(&r.owner));
+            logd_codec::query::history_page(walk, &req)
+        }
+    };
+    page.reply(more)
 }
 
 /// Whether `cap` names a Notification and carries `rights`.
@@ -2301,41 +2251,38 @@ fn is_notification(cap: u64, rights: u64) -> bool
 }
 
 /// Answer a `LOG_SUBSCRIBE` request (`services/logd/docs/ipc-interface.md`
-/// § Subscriptions) on `logd.query` or `logd.follow`: take the request's
-/// signal into a free index of the pool its badge draws from
-/// ([`take_subscription`]), and answer a copy of the index's token, the
-/// index, the epoch, and the oldest and next `seq`. The signal must be a
-/// Notification with the notify right. Leaves the answer in `reply`, and
-/// returns whether the request's signal is kept; a refusal keeps none. A
-/// reply that does not reach the subscriber deletes the token's copy, which
-/// ends the subscription.
-fn answer_subscribe(st: &mut LogdState, msg: &IpcMessage, reply: &mut Reply) -> bool
+/// § Subscriptions) on a client badge of `rights`: take the request's signal
+/// into a free index ([`take_subscription`]) of the `logd.follow` pool for a
+/// badge with `LOG_FOLLOW_AUTHORITY`, and of the `logd.query` one otherwise,
+/// and answer a copy of the index's token, the index, the epoch, and the
+/// oldest and next `seq`. The signal must be a Notification with the notify
+/// right. Leaves the answer in `reply`; a refusal deletes the signal. A reply
+/// that does not reach the subscriber deletes the token's copy, which ends the
+/// subscription. A session reader's request arrives through the session
+/// thread, and draws from the readers' pool ([`serve_session_read`]).
+fn answer_subscribe(st: &mut LogdState, rights: Rights, msg: &IpcMessage, reply: &mut Reply)
 {
-    let Some(pool) = subscription_pool(msg.badge)
+    let pool = if rights.contains(LOG_FOLLOW_AUTHORITY)
+    {
+        Pool::Follow
+    }
     else
     {
-        reply.set(refusal(QUERY_DENIED));
-        return false;
+        Pool::Query
     };
-    match subscribe(st, msg, pool, None)
+    let code = match subscribe(st, msg, pool, None)
     {
         Ok(answer) =>
         {
             reply.set_or_delete_caps(answer);
-            true
+            return;
         }
+        Err(NotSubscribed::Refused(code)) => code,
         // These pools are made at start and never grow.
-        Err(NotSubscribed::Refused(code)) =>
-        {
-            reply.set(refusal(code));
-            false
-        }
-        Err(NotSubscribed::Grow { .. }) =>
-        {
-            reply.set(refusal(QUERY_FULL));
-            false
-        }
-    }
+        Err(NotSubscribed::Grow { .. }) => QUERY_FULL,
+    };
+    delete_caps(msg.caps());
+    reply.set(refusal(code));
 }
 
 /// Why a `LOG_SUBSCRIBE` took no subscription.
@@ -2595,20 +2542,9 @@ fn revoke_ended_readers(st: &mut LogdState)
 
 /// Answer a `SINK_LIST` request (`services/logd/docs/ipc-interface.md`
 /// § Sink control) from the sink's settings and cursor in the state `st`.
-/// `QUERY_DENIED` for a badge that is not a client badge carrying
-/// `LOG_CONTROL_AUTHORITY`.
 fn answer_sink_list(st: &LogdState, msg: &IpcMessage) -> IpcMessage
 {
-    if !served_on(SINK_LIST, msg.badge)
-    {
-        return refusal(QUERY_DENIED);
-    }
-    let index = match ipc::log_control::decode_list_request(msg)
-    {
-        Ok(index) => index,
-        Err(status) => return refusal(status),
-    };
-    let Ok(index) = usize::try_from(index)
+    let Ok(index) = usize::try_from(ipc::log_control::list_index(msg))
     else
     {
         return ipc::log_control::list_end();
@@ -2656,16 +2592,11 @@ const PSTORE_NAME: &str = "pstore";
 /// Answer a `SINK_SET` request (`services/logd/docs/ipc-interface.md`
 /// § Sink control): parse its settings string over the named sink's settings
 /// and, when it parses, make them the sink's, and wake the writers and the
-/// kernel reader, whose sinks may hold differently now.
-/// `QUERY_DENIED` for a badge that is not a client badge carrying
-/// `LOG_CONTROL_AUTHORITY`, `QUERY_NO_SINK` for a name no sink has,
-/// `QUERY_INVALID` for a string that does not parse, which changes nothing.
+/// kernel reader, whose sinks may hold differently now. `QUERY_NO_SINK` for a
+/// name no sink has, `QUERY_INVALID` for a string that does not parse, which
+/// changes nothing.
 fn answer_sink_set(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
 {
-    if !served_on(SINK_SET, msg.badge)
-    {
-        return refusal(QUERY_DENIED);
-    }
     let req = match SetRequest::decode(msg)
     {
         Ok(req) => req,
@@ -2727,14 +2658,9 @@ fn answer_sink_set(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
 /// § Flush barrier) from the `hold` sink's cursor in the state `st`, at
 /// once, so a flush waits on nothing; one that marks an orderly end first
 /// clears the persistent store ([`pstore::end`]), and one that marks the
-/// end's failure reopens it ([`pstore::resume`]). `FLUSH_DENIED` for a badge
-/// that is not a client badge carrying `LOG_FLUSH_AUTHORITY`.
+/// end's failure reopens it ([`pstore::resume`]).
 fn answer_flush(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
 {
-    if !served_on(LOG_FLUSH, msg.badge)
-    {
-        return ipc::log_flush::refusal(FLUSH_DENIED);
-    }
     match ipc::log_flush::decode_request(msg)
     {
         Ok(request) =>
@@ -4433,7 +4359,7 @@ impl Sink
                 &attrs(colour),
                 ipc_buf,
                 bound,
-                Step2::Chunk,
+                Step2::Colour,
             ),
         ];
         if let Some(&failed) = steps.iter().find(|&&w| w != Wrote::All)
@@ -4448,7 +4374,7 @@ impl Sink
             &attrs(logd_codec::level::DEFAULT_COLOUR),
             ipc_buf,
             bound,
-            Step2::Chunk,
+            Step2::Colour,
         );
         if wrote != Wrote::All
         {
@@ -4862,6 +4788,8 @@ enum Step2
     /// A chunk of the entry's bytes: an interrupted one may have been taken,
     /// so it is not written again.
     Chunk,
+    /// A colour change ([`Sink::attrs`]), whose label carries no length.
+    Colour,
     /// The zero-length barrier, which only waits: an interrupted one is asked
     /// again.
     Barrier,
@@ -4882,7 +4810,12 @@ fn call_step(cap: u64, op: u64, chunk: &[u8], ipc_buf: *mut u64, bound: Bound, s
         {
             return Wrote::Lost;
         };
-        match call_chunk(cap, op, rest, ipc_buf, ms)
+        let label = match step
+        {
+            Step2::Chunk | Step2::Barrier => op | ((rest.len() as u64) << 16),
+            Step2::Colour => op,
+        };
+        match call_chunk(cap, label, rest, ipc_buf, ms)
         {
             Answer::Taken => return Wrote::All,
             Answer::Stalled(taken) =>
@@ -4892,7 +4825,7 @@ fn call_step(cap: u64, op: u64, chunk: &[u8], ipc_buf: *mut u64, bound: Bound, s
                 {
                     return Wrote::Lost;
                 };
-                if left.is_empty() && step == Step2::Chunk
+                if left.is_empty() && step != Step2::Barrier
                 {
                     return Wrote::All;
                 }
@@ -4937,12 +4870,11 @@ enum Answer
     Failed,
 }
 
-/// One `op` call of `chunk` to the driver behind `cap`, bounded by
-/// `timeout_ms` (0: no bound), and how the driver answered it
+/// One call of `label` with the data `chunk` to the driver behind `cap`,
+/// bounded by `timeout_ms` (0: no bound), and how the driver answered it
 /// ([`write_line`] says what each answer means of the bytes).
-fn call_chunk(cap: u64, op: u64, chunk: &[u8], ipc_buf: *mut u64, timeout_ms: u32) -> Answer
+fn call_chunk(cap: u64, label: u64, chunk: &[u8], ipc_buf: *mut u64, timeout_ms: u32) -> Answer
 {
-    let label = op | ((chunk.len() as u64) << 16);
     let msg = IpcMessage::builder(label).bytes(0, chunk).build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer page, on
     // which the thread holds no request: a writer, the main thread's halt

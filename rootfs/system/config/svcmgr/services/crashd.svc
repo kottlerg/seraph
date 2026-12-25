@@ -26,7 +26,10 @@
 # process that keeps running (services/crashd/docs/operation.md § Live
 # Core). It carries `:grant` because the
 # request moves the memmgr account the capture is charged to. No recipe here
-# seeds it; a recipe that seeds it can copy any live process's memory.
+# seeds it; a recipe that seeds it can copy any live process's memory. The
+# svctest images stage tests/crashd.svc over this recipe, which also publishes
+# crashd.deny:client, a twin carrying no right that the endpoint's request gate
+# refuses.
 #
 # `CORE_DUMP` names the processes whose faults leave an ELF core in /data/machine/crash:
 # `no` (the default) writes none, a comma-separated list of process names

@@ -256,7 +256,7 @@ mod tests
             }
             if self.fails.contains(&"retire")
             {
-                return Step::of_retire(Ok(ipc::blk_errors::LABEL_VERSION_MISMATCH));
+                return Step::of_retire(Ok(ipc::gate::REQUEST_REFUSED));
             }
             Step::of_retire(Ok(self.serve_retire(cap)))
         }

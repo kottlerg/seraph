@@ -6,35 +6,10 @@
 //! Host-testable logic of the `VirtIO` console driver.
 //!
 //! The driver binary (`main.rs`) owns the device, its two virtqueues, and the
-//! IPC loop. This library holds the service endpoint's gate on the client
-//! kind and its rights, which is the serial protocol's ([`authorized`]), and the byte queue received
-//! bytes wait in between the device's receive buffers and a client's read
-//! ([`RxQueue`]).
+//! IPC loop. This library holds the byte queue received bytes wait in between
+//! the device's receive buffers and a client's read ([`RxQueue`]).
 
 #![no_std]
-
-use ipc::serial_labels;
-
-/// Whether a request with label `label` from a caller badged `badge` may be
-/// served: [`serial_labels::SERIAL_WRITE_BYTES`] needs a client badge
-/// carrying [`serial_labels::WRITE_AUTHORITY`],
-/// [`serial_labels::SERIAL_READ_BYTES`] and
-/// [`serial_labels::SERIAL_REGISTER_RX_NOTIFY`] one carrying
-/// [`serial_labels::READ_AUTHORITY`] ([`serial_labels::served_on`]). The
-/// opcode is the label's low 16 bits; a write's length rides the bits above.
-/// Every other opcode carries no gate and is answered `UNKNOWN_OPCODE`.
-#[must_use]
-pub fn authorized(label: u64, badge: u64) -> bool
-{
-    let op = label & 0xFFFF;
-    let gated = matches!(
-        op,
-        serial_labels::SERIAL_WRITE_BYTES
-            | serial_labels::SERIAL_READ_BYTES
-            | serial_labels::SERIAL_REGISTER_RX_NOTIFY
-    );
-    !gated || serial_labels::served_on(op, badge)
-}
 
 /// A first-in, first-out queue of `N` received bytes.
 ///
@@ -153,40 +128,6 @@ impl<const N: usize> RxQueue<N>
 mod tests
 {
     use super::*;
-
-    // Defect caught: a label served on the other label's right, on another
-    // kind, or on the un-badged 0.
-    #[test]
-    fn each_verb_needs_its_own_right()
-    {
-        use ipc::badge::{Badge, Kind};
-        let client = |r| Badge::new(Kind::CLIENT, r, 0).unwrap().raw();
-        let write_right = client(serial_labels::WRITE_AUTHORITY);
-        let read_right = client(serial_labels::READ_AUTHORITY);
-        let other_kind = Badge::new(Kind::new::<1>(), serial_labels::CLIENT_RIGHTS, 0)
-            .unwrap()
-            .raw();
-        let write = serial_labels::SERIAL_WRITE_BYTES | (5 << 16);
-        assert!(authorized(write, write_right));
-        assert!(!authorized(write, read_right));
-        assert!(!authorized(write, other_kind));
-        for read in [
-            serial_labels::SERIAL_READ_BYTES,
-            serial_labels::SERIAL_REGISTER_RX_NOTIFY,
-        ]
-        {
-            assert!(authorized(read, read_right));
-            assert!(!authorized(read, write_right));
-            assert!(!authorized(read, other_kind));
-            assert!(!authorized(read, 0));
-        }
-    }
-
-    #[test]
-    fn an_unknown_opcode_is_not_gated()
-    {
-        assert!(authorized(0xFFFF, 0));
-    }
 
     #[test]
     fn bytes_leave_in_the_order_they_arrived_across_the_wrap()

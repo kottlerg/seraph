@@ -316,9 +316,9 @@ pub unsafe fn select_next<const PASS: bool>(
             // The passed thread is taken with no dequeue, so no tail pick
             // names it, and its level is recorded here as the running level,
             // under this lock, as a dequeue records a dequeued thread's.
-            // SAFETY: this CPU's run-queue lock is held; passed is a valid
-            // thread linked nowhere (contract).
-            unsafe { sched.record_direct_pass(passed, passed_level) };
+            // SAFETY: this CPU's run-queue lock is held, and it runs passed, a
+            // thread linked nowhere (contract), next.
+            unsafe { sched.record_direct_pass(passed_level) };
             return passed;
         }
         // SAFETY: this CPU's run-queue lock is held.

@@ -7,7 +7,8 @@
 //! just past FAT12's cluster count, formatted at run time and held sparsely,
 //! served over the `BLK_GET_GEOMETRY` request and the registered-region
 //! labels fatfs issues (`BLK_REGISTER_REGION`, `BLK_READ_REGION`,
-//! `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`; [`Regions`]), with block faults
+//! `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`; [`Regions`]), through the
+//! gate of virtio-blk's table, with block faults
 //! armed by sector and attempt, or every request failed at once ([`RamDisk::fail_all`]).
 //! The device keeps a log of the reads and of the writes it served
 //! ([`RamDisk::take_reads`], [`RamDisk::take_writes`]). The volume fills
@@ -29,6 +30,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use ipc::blk_labels::Op;
+use ipc::gate::{Admitted, gate};
 use ipc::{IpcMessage, blk_errors, blk_labels};
 
 /// Bytes per sector, the only size fatfs reads.
@@ -395,10 +398,10 @@ struct Regions
 
 impl Regions
 {
-    /// The region a request's badge names.
-    fn get(&self, badge: u64) -> Option<&Region>
+    /// The region of `identity`, a region badge's.
+    fn get(&self, identity: u64) -> Option<&Region>
     {
-        let slot = usize::try_from(blk_labels::region_identity(badge)?).ok()?;
+        let slot = usize::try_from(identity).ok()?;
         self.slots.get(slot)?.as_ref()
     }
 
@@ -451,21 +454,19 @@ impl Regions
         (blk_errors::SUCCESS, Some((region_cap, child)))
     }
 
-    /// `BLK_UNREGISTER_REGION` on `badge`: revoke every copy of the
-    /// region's caps and delete the device's. The reply label.
-    fn unregister(&mut self, badge: u64) -> u64
+    /// `BLK_UNREGISTER_REGION` of the region of `identity`: revoke every
+    /// copy of its caps and delete the device's. The reply label.
+    fn unregister(&mut self, identity: u64) -> u64
     {
-        if self.get(badge).is_none()
+        let Some(region) = usize::try_from(identity)
+            .ok()
+            .and_then(|slot| self.slots.get_mut(slot))
+            .and_then(Option::take)
+        else
         {
             return blk_errors::OUT_OF_BOUNDS;
-        }
-        let slot = blk_labels::region_identity(badge)
-            .and_then(|id| usize::try_from(id).ok())
-            .expect("region slot checked by get");
-        if let Some(region) = self.slots.get_mut(slot).and_then(Option::take)
-        {
-            Self::release(&region);
-        }
+        };
+        Self::release(&region);
         blk_errors::SUCCESS
     }
 
@@ -493,9 +494,7 @@ impl Regions
 /// [`STOP_BADGE`] or [`GONE_BADGE`]; the latter first revokes every
 /// capability derived from `ep`. A region transfer maps the pages of its
 /// region it spans (at most [`RUN_PAGES`] and one more, for a run that starts
-/// inside a page) at a scratch range for the copy, and unmaps them. A label
-/// the device does not serve is answered `UNKNOWN_OPCODE`, as virtio-blk
-/// answers it, and its cap deleted.
+/// inside a page) at a scratch range for the copy, and unmaps them.
 pub fn serve(ep: u64, disk: &SharedDisk)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -527,107 +526,80 @@ pub fn serve(ep: u64, disk: &SharedDisk)
             let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(0), ipc_buf) };
             return;
         }
-        let cap = msg.caps().first().copied().unwrap_or(0);
-        for &extra in msg.caps().iter().skip(1)
-        {
-            let _ = syscall::cap_delete(extra);
-        }
-        if region_request(ep, disk, aspace, va, &mut regions, &msg, cap)
-        {
-            continue;
-        }
-        let reply = if msg.label & 0xFFFF != blk_labels::BLK_GET_GEOMETRY
-        {
-            IpcMessage::new(blk_errors::UNKNOWN_OPCODE)
-        }
-        else if msg.word(0) == u64::from(ipc::BLK_LABELS_VERSION)
-        {
-            IpcMessage::builder(blk_errors::SUCCESS)
-                .word(0, SECTOR as u64)
-                .word(1, TOTAL_SECTORS as u64)
-                .build()
-        }
-        else
-        {
-            IpcMessage::new(blk_errors::LABEL_VERSION_MISMATCH)
-        };
-        if cap != 0
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-        // SAFETY: as above.
-        let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+        answer(ep, disk, aspace, va, &mut regions, &msg);
     }
 }
 
-/// Serve a registered-region request `msg` (`BLK_REGISTER_REGION`,
-/// `BLK_READ_REGION`, `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`), which
-/// carried `cap` in `caps[0]` (`0` for none), and reply to it: the device
-/// keeps a registered region's Memory cap and deletes every other. Returns
-/// `false` for any other label, `cap` then left to the caller.
+/// Answer the block request `msg` through the gate of virtio-blk's table
+/// (`blk_labels::TABLE`).
 ///
 /// Kept out of line so its reply messages take no room in [`serve`]'s frame.
 #[inline(never)]
-fn region_request(
+fn answer(ep: u64, disk: &SharedDisk, aspace: u64, va: u64, regions: &mut Regions, msg: &IpcMessage)
+{
+    let reply = match gate(&blk_labels::TABLE, msg)
+    {
+        Ok(admitted) => admitted_reply(ep, disk, aspace, va, regions, &admitted),
+        Err(refused) => refused.reply(),
+    };
+    // SAFETY: `serve`'s thread, whose registered IPC buffer page this is.
+    let _ = unsafe { ipc::ipc_reply(&reply, std::os::seraph::current_ipc_buf()) };
+}
+
+/// The reply to the admitted block request `request`. The device keeps a
+/// registered region's Memory cap, the only cap the table admits, and deletes
+/// one it registers no region of. It registers no partition and answers the
+/// whole volume on any partition cap, so it refuses the two partition labels as
+/// virtio-blk refuses a range it does not take and a grant it does not hold.
+fn admitted_reply(
     ep: u64,
     disk: &SharedDisk,
     aspace: u64,
     va: u64,
     regions: &mut Regions,
-    msg: &IpcMessage,
-    cap: u64,
-) -> bool
+    request: &Admitted<'_, Op>,
+) -> IpcMessage
 {
-    let label = msg.label & 0xFFFF;
-    let current = msg.word(0) == u64::from(ipc::BLK_LABELS_VERSION);
-    if label == blk_labels::BLK_REGISTER_REGION
+    let status = match request.op()
     {
-        let (status, caps) = if current && lock(disk).refusing_regions
+        Op::ReadRegion => region_transfer(disk, aspace, va, regions, request, Direction::Read),
+        Op::WriteRegion => region_transfer(disk, aspace, va, regions, request, Direction::Write),
+        Op::GetGeometry =>
         {
-            (blk_errors::REGION_LIMIT, None)
+            return IpcMessage::builder(blk_errors::SUCCESS)
+                .word(0, SECTOR as u64)
+                .word(1, TOTAL_SECTORS as u64)
+                .build();
         }
-        else if current
+        Op::RegisterRegion =>
         {
-            regions.register(ep, cap, msg.word(1))
+            let memory = request.caps().first().copied().unwrap_or(0);
+            let (status, caps) = if lock(disk).refusing_regions
+            {
+                (blk_errors::REGION_LIMIT, None)
+            }
+            else
+            {
+                regions.register(ep, memory, request.word(0))
+            };
+            if let Some((region_cap, liveness_cap)) = caps
+            {
+                return IpcMessage::builder(status)
+                    .cap(region_cap)
+                    .cap(liveness_cap)
+                    .build();
+            }
+            if memory != 0
+            {
+                let _ = syscall::cap_delete(memory);
+            }
+            status
         }
-        else
-        {
-            (blk_errors::LABEL_VERSION_MISMATCH, None)
-        };
-        let mut reply = IpcMessage::builder(status);
-        if let Some((region_cap, liveness_cap)) = caps
-        {
-            reply = reply.cap(region_cap).cap(liveness_cap);
-        }
-        else if cap != 0
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-        // SAFETY: `serve`'s thread, whose registered IPC buffer page this is.
-        let _ = unsafe { ipc::ipc_reply(&reply.build(), std::os::seraph::current_ipc_buf()) };
-        return true;
-    }
-    let status = match label
-    {
-        blk_labels::BLK_READ_REGION =>
-        {
-            region_transfer(disk, aspace, va, regions, msg, Direction::Read)
-        }
-        blk_labels::BLK_WRITE_REGION =>
-        {
-            region_transfer(disk, aspace, va, regions, msg, Direction::Write)
-        }
-        blk_labels::BLK_UNREGISTER_REGION if current => regions.unregister(msg.badge),
-        blk_labels::BLK_UNREGISTER_REGION => blk_errors::LABEL_VERSION_MISMATCH,
-        _ => return false,
+        Op::UnregisterRegion => regions.unregister(request.identity()),
+        Op::RegisterPartition => blk_errors::REGISTER_REJECTED,
+        Op::RetirePartition => blk_errors::OUT_OF_BOUNDS,
     };
-    if cap != 0
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-    // SAFETY: as above.
-    let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(status), std::os::seraph::current_ipc_buf()) };
-    true
+    IpcMessage::new(status)
 }
 
 /// The reply label for a request whose Memory cap the block server's map
@@ -648,8 +620,8 @@ fn map_refusal_label(error: i64) -> u64
     }
 }
 
-/// A `BLK_READ_REGION` or `BLK_WRITE_REGION` request `msg` on the region its
-/// badge names: `data[1]` LBA, `data[2]` count, `data[3]` byte offset in the
+/// The `BLK_READ_REGION` or `BLK_WRITE_REGION` `request` on the region its
+/// badge names: `data[0]` LBA, `data[1]` count, `data[2]` byte offset in the
 /// region. Returns the reply label, with virtio-blk's checks: the offset a
 /// sector multiple, the run inside the region, a read into a writable region.
 fn region_transfer(
@@ -657,20 +629,16 @@ fn region_transfer(
     aspace: u64,
     va: u64,
     regions: &Regions,
-    msg: &IpcMessage,
+    request: &Admitted<'_, Op>,
     direction: Direction,
 ) -> u64
 {
-    if msg.word(0) != u64::from(ipc::BLK_LABELS_VERSION)
-    {
-        return blk_errors::LABEL_VERSION_MISMATCH;
-    }
-    let Some(region) = regions.get(msg.badge)
+    let Some(region) = regions.get(request.identity())
     else
     {
         return blk_errors::OUT_OF_BOUNDS;
     };
-    let (count, offset) = (msg.word(2), msg.word(3));
+    let (count, offset) = (request.word(1), request.word(2));
     let end = count
         .checked_mul(SECTOR as u64)
         .and_then(|bytes| bytes.checked_add(offset));
@@ -685,7 +653,7 @@ fn region_transfer(
         aspace,
         va,
         region.memory,
-        msg.word(1),
+        request.word(0),
         count,
         direction,
         offset,

@@ -14,7 +14,7 @@
 
 use core::sync::atomic::Ordering;
 
-use super::super::run_queue::{self, CpuRanks, PerCpuScheduler, Puller};
+use super::super::run_queue::{self, CpuRanks, PerCpuScheduler, Puller, on_fair_queue};
 use super::super::thread::{TCB_MAGIC, ThreadControlBlock, ThreadState};
 use super::super::turn::{self, ClaimPoint, Returned};
 use super::super::{
@@ -71,7 +71,8 @@ struct CpuState
 struct ThreadState_
 {
     level: u8,
-    /// To the end of the kernel's range.
+    /// To the end of the kernel's range; 0 for a thread that neither runs nor
+    /// is queued, whose next link or dispatch starts it again.
     ran: u8,
     slice: u32,
     turn: Turn,
@@ -121,7 +122,14 @@ impl State
                 .iter()
                 .map(|t| ThreadState_ {
                     level: t.level,
-                    ran: u8::try_from(t.ran).unwrap_or(u8::MAX),
+                    ran: if matches!(t.place, Place::Runs(_) | Place::Queued(_))
+                    {
+                        u8::try_from(t.ran).unwrap_or(u8::MAX)
+                    }
+                    else
+                    {
+                        0
+                    },
                     slice: t.slice,
                     turn: t.turn,
                     place: t.place,
@@ -329,8 +337,20 @@ impl Kernel
                     // SAFETY: as above.
                     let slice = unsafe { (*tcb).slice_remaining };
                     let lender = usize::try_from(word >> 32).expect("a small id");
-                    // SAFETY: as above.
-                    let ran = unsafe { (*tcb).fair.ran };
+                    let ran = if let Place::Runs(cpu) = self.places[t]
+                    {
+                        self.scheds[cpu].view().ran
+                    }
+                    else if matches!(self.places[t], Place::Queued(_))
+                        && on_fair_queue(self.level(t))
+                    {
+                        // SAFETY: as above.
+                        unsafe { (*tcb).fair.ran }
+                    }
+                    else
+                    {
+                        0
+                    };
                     ThreadState_ {
                         level: self.level(t),
                         ran,

@@ -18,6 +18,8 @@
 //! once per cookie, removes the matching outstanding mapping (race-safe
 //! against the local read path's immediate-release cleanup), unmaps the
 //! page, drops the memory cap, and replies [`fs_labels::FS_RELEASE_ACK`].
+//! The request gate decides every message on the endpoint first
+//! ([`fs_release::TABLE`]); one it refuses is answered its refusal.
 //! The VA returns to the reservation arena only once the unmap succeeds
 //! (see [`discard_mapping`]). A failed unmap or a copy still running at the
 //! end of the wait is answered with [`fs_errors::IO_ERROR`], no ack. After
@@ -47,6 +49,8 @@ use crate::sync::{Arc, Condvar, Mutex, PoisonError};
 use crate::time::Duration;
 use crate::vec::Vec;
 
+use ipc::fs_release::{self, Op};
+use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, fs_errors, fs_labels};
 
@@ -203,23 +207,12 @@ pub(super) fn release_endpoint(state: &ReleaseState) -> u64
     state.release_ep
 }
 
-/// Allocate a fresh non-zero per-`File` release-endpoint badge: a random `u64`
-/// from the kernel entropy pool, redrawn off the reserved `0` value (an
-/// unbadged SEND carries badge 0). Random rather than monotonic so the
-/// file-open count it would otherwise leak to the fs driver — which receives
-/// the badged SEND and echoes the badge in `FS_RELEASE_MEMORY` — stays
-/// unguessable; the handler keys its registry by badge value, not index.
-/// Returns `None` if the entropy draw fails (a kernel-contract violation).
+/// Allocate a per-`File` release-endpoint badge, one the handler's gate admits
+/// ([`fs_release::draw_file_badge`]); the handler keys its registry by the
+/// badge. `None` if the entropy draw fails (a kernel-contract violation).
 pub(super) fn allocate_badge() -> Option<u64>
 {
-    loop
-    {
-        let t = syscall::random_u64().ok()?;
-        if t != 0
-        {
-            return Some(t);
-        }
-    }
+    fs_release::draw_file_badge()
 }
 
 /// Register a `File` and its open cap with the handler, returning its
@@ -463,16 +456,19 @@ fn handler_main(state: &ReleaseState, started: crate::os::seraph::thread::StartS
         };
         guard.on_success();
 
-        if msg.label != fs_labels::FS_RELEASE_MEMORY
+        let request = match gate(&fs_release::TABLE, &msg)
         {
-            // Unknown opcode — reply with label zero (cheap empty ack)
-            // so the sender's blocking ipc_call returns and we don't
-            // wedge the endpoint queue.
-            slot.set_status(0);
-            continue;
-        }
-
-        let cookie = msg.word(0);
+            Ok(request) => request,
+            Err(refused) =>
+            {
+                slot.set(refused.reply());
+                continue;
+            }
+        };
+        let cookie = match request.op()
+        {
+            Op::ReleaseMemory => request.word(0),
+        };
 
         // The registry lock is dropped before the wait and the unmap, so
         // local reads keep registering mappings meanwhile.

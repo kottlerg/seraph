@@ -67,8 +67,9 @@ layer and the layers below and nothing above.
   services-layer image when svctest or ubench is staged, a test image, the whole system with its
   test features, when a staged recipe names a test feature (sessiond's usertest-image recipe, a
   case's fixture's) or publishes a negative-test twin (a `provides` name of the form
-  `<provider>.deny`, which only a refusal test resolves: pwrmgr's, acpid's and sessiond's test
-  recipes publish `pwrmgr.deny`, `acpid.deny` and `acpid.power.test`, and `sessiond.deny`), and the
+  `<provider>.deny`, which only a refusal test resolves: pwrmgr's test recipe publishes
+  `pwrmgr.deny` and `pwrmgr.shutdown.test`, acpid's `acpid.deny` and `acpid.power.test`,
+  sessiond's `sessiond.deny`, and crashd's `crashd.deny`), and the
   default image, the whole system without any test feature, otherwise. Every pack reads its images
   back and fails when they hold a file their kind does not
   ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
@@ -206,9 +207,9 @@ one exception, and only a test image carries it:
 - **The seeds.** sessiond's usertest-image recipe, a test feature, is seeded `pwrmgr.shutdown`,
   `pwrmgr.deny`, `logd.query` and `logd.control` (`sessiond_labels::TEST_SEEDS`), and takes the
   argument `test-seeds`. No other recipe of sessiond's carries any of them, the services layer's
-  included. `pwrmgr.deny`, `acpid.deny` and `acpid.power.test` are published only in images that
-  hold test features, by pwrmgr's and acpid's test recipes, which the svctest and usertest stagings
-  stage.
+  included. `pwrmgr.deny`, `pwrmgr.shutdown.test`, `acpid.deny` and `acpid.power.test` are published
+  only in images that hold test features, by pwrmgr's and acpid's test recipes, which the svctest
+  and usertest stagings stage.
 - **The shutdown key.** The test profile's `on_exit = shutdown` has sessiond invoke
   `pwrmgr.shutdown` when the session's leader exits: after usertest prints its marker, and on any
   other end of usertest, so a usertest that dies before its marker still ends the boot, without the
@@ -507,10 +508,12 @@ rootfs/system/config/svcmgr/
 │   ├── memhog.svc            # out-of-memory policy fixture; co-staged with svctest
 │   ├── reserve-creator.svc   # reserve-creator fixture; co-staged with svctest
 │   ├── stopsrc.svc           # stop-source fixture; co-staged with svctest
-│   ├── crashd.svc            # crashd naming crashme; co-staged with svctest
+│   ├── crashd.svc            # crashd naming crashme, crashd.deny; co-staged with svctest
 │   ├── oomd.svc              # oomd with a 1000 ms cooldown; co-staged with svctest
 │   ├── logdisk.svc           # logdisk with 32 KiB files; co-staged with svctest
-│   ├── pwrmgr.svc            # pwrmgr publishing pwrmgr.deny; co-staged with svctest, usertest
+│   ├── pwrmgr.svc            # pwrmgr publishing pwrmgr.deny, pwrmgr.shutdown.test; co-staged
+│   │                         #   with svctest, usertest
+│   ├── timed.svc             # timed publishing timed.test; co-staged with svctest
 │   ├── acpid.svc             # acpid publishing acpid.deny, acpid.power.test; co-staged
 │   ├── debug-echo.svc        # debug-port fixture; staged by `debug-port` case
 │   ├── hotplug-check.svc     # hotplug fixture; staged by `hotplug` case
@@ -2325,7 +2328,7 @@ surface.
     bootloader draws the pool seed and the KASLR words through its `EFI_RNG_PROTOCOL`: the
     `kaslr` case's boots of the ktest cells, and svctest's random phase; and at run time through the
     virtio-rng driver: svctest's hwrng checks (the drivers phases' hwrng read, restart, deny, and
-    stray-cap cases);
+    request-gate cases);
   - DMA confinement: the machine's IOMMU (`intel-iommu` on `q35`, `riscv-iommu-pci` on `virt`),
     through the iommu-vtd and iommu-riscv drivers: svctest's DMA confinement phase, and, for the
     message writes the riscv-iommu translates, its MSI delivery and MSI forge phases;
@@ -2818,9 +2821,9 @@ the cells of every surface a non-inert line of its own diff is on.
 | virtio-blk | `services/drivers/virtio/blk/` | every storage cell, and no-iommu |
 | fatfs | `services/fs/fat/` and `services/fs/session/` | 4kn |
 | virtio-input | `services/drivers/virtio/input/` | no-iommu |
-| virtio-rng and the `hwrng` class | `services/drivers/virtio/rng/`, its class protocol crate (`shared/hwrng-protocol/`), and svctest's hwrng checks, which drive it (by definition alone: `hwrng_read_phase`, `hwrng_restart_phase`, `hwrng_read`, and `hwrng_denied`) | no-iommu |
+| virtio-rng and the `hwrng` class | `services/drivers/virtio/rng/`, its class protocol crate (`shared/hwrng-protocol/`), and svctest's hwrng checks, which drive it (by definition alone: `hwrng_read_phase`, `hwrng_restart_phase`, `hwrng_read`, `hwrng_denied`, and `hwrng_refusals`) | no-iommu |
 | virtio-console, the debug port, and the GDB stub | `services/drivers/virtio/console/`, the fixture and the host test that drive it (`services/fixtures/debug-echo/` and `xtask/src/commands/test/debug_port/echo.rs`), the protocol crate both ends of that test frame with (`shared/gdb-rsp/`), and the launchers' debug-port attachment (`debug_port_args` and `DEBUG_PORT_CHARDEV`); the GDB stub, its target, and the host test that drives them (`services/gdbstub/`, `xtask/src/debug_stub.rs`, and `xtask/src/commands/test/debug_port/gdb.rs`; by definition alone: the `debugger` fixture's `gdb_target`, `gdb_target_tick`, and `gdb_target_worker_step`); and procmgr's side of a debugger's attach that only that test drives (by definition alone: `handle_list_processes`, `handle_detach_process`, `restore_crash_bindings`, `watch_debugger`, and `check_debuggers`) | debug-port |
-| test-dma | `services/drivers/test-dma/`, its protocol module, a file (`shared/ipc/src/test_dma_labels.rs`), the launchers' `edu` attachment (`EDU_DEVICE`), and svctest's DMA confinement, MSI delivery, MSI forge, MSI churn and MSI release checks, which drive it (by definition alone: `dma_confinement_phase`, `msi_delivery_phase`, `msi_forge_phase`, `msi_churn_phase`, `msi_release_phase`, `iommu_restart_phase`, and `call_test_dma`) | no-iommu, and hotplug |
+| test-dma | `services/drivers/test-dma/`, its protocol module, a file (`shared/ipc/src/test_dma_labels.rs`), the launchers' `edu` attachment (`EDU_DEVICE`), and svctest's DMA confinement, MSI delivery, MSI forge, MSI churn and MSI release checks, which drive it (by definition alone: `dma_confinement_phase`, `msi_delivery_phase`, `msi_forge_phase`, `msi_churn_phase`, `msi_release_phase`, `iommu_restart_phase`, `call_test_dma`, and `served_test_dma`) | no-iommu, and hotplug |
 | PCI Express hotplug | the fixture and the host test that drive it (`services/fixtures/hotplug-check/` and `xtask/src/commands/test/hotplug.rs`), and the launchers' hotplug ports (`hotplug_port_args`, `HOTPLUG_PORT_DEVICE`, `HOTPLUG_PORT_ID`, `HOTPLUG_DISK_PORT_DEVICE`, `HOTPLUG_DISK_PORT_ID`, `X86_NATIVE_HOTPLUG_GLOBAL`, `HotplugControl`, `HotplugPort`, `PortDisk`, `PORT_DISK_ID`, `PORT_DISK_NODE`, `PORT_DISK_LOCATION`, `port_disk_properties`, `port_disk_block_size`, `boot_disk_behind_port`, and `EDU_DMA_MASK`) and QMP's `blockdev-add`, `device_add` and `device_del` (`blockdev_add_raw`, `blockdev_add_raw_message`, `device_add`, `device_add_message`, `Property`, `device_del`, `device_del_message`, `device_del_request`, and `device_deleted`); and acpid's side of the firmware's ACPI PCI hotplug, which only the hotplug cell's firmware boot drives: its hotplug module (`services/acpid/src/hotplug.rs`), whose `HotplugSlots`, `HotplugJob`, and `HotplugNote` the server and the host hold, and the slots start-up hands to the evaluation thread (`hotplug_slots`); the hotplug thread and the evaluation thread's handling of a hotplug `Notify` and of a hotplug job's end (`HotplugServer`, `start_hotplug`, `route_hotplug_notes`, `ask_hotplug`, `end_hotplug_job`, `run_hotplug_methods`, and `Work::Hotplug`); the host's keeping of a hotplug `Notify` (`take_hotplug_notes`, and by definition alone: `notify` in `services/acpid/src/platform.rs`); and the `ACPI_HOTPLUG` call (`acpi_hotplug`) | hotplug |
 | framebuffer, and the GOP framebuffer's path to it | `services/drivers/framebuffer/`, `core/boot/src/framebuffer.rs`, and `core/kernel/src/framebuffer.rs`, and the glyph chain every framebuffer renderer resolves through, `shared/text/` and `shared/font/`; the bootloader's GOP query and boot console (`query_gop` and `init_framebuffer`), the boot-protocol and init-protocol framebuffer records (`FramebufferInfo` and `InitFramebufferInfo`), and the kernel's console rebase and direct-map placement of the framebuffer (`rebase_framebuffer` and `framebuffer_above`), whose present-framebuffer paths only a boot with a GOP takes; and the launchers' display attachment (`QemuDisplay` and `display_args`) | framebuffer |
 | serial, the RTC drivers, the IOMMU drivers, and the other test-only drivers | `services/drivers/serial/`, `services/drivers/cmos/`, `services/drivers/goldfish-rtc/`, `services/drivers/iommu/`, and `services/drivers/test-fault/` | none: the canonical cells boot their devices (Driver coverage above), and the no-iommu cell runs no IOMMU driver |
@@ -2879,8 +2882,8 @@ D="$D|InterruptObject|dispatch_external|init_eid_storage|M(IN|AX)_IRQ_ID"
 D="$D|Iommu|virtio_property|RISCV_IOMMU_DEVICE"
 D="$D|X86_IOMMU_DEVICE(_DMA_ONLY)?|InterruptRemapping|X86Irqchip"
 D="$D|X86_MACHINE_(SPLIT|KVM)_IRQCHIP|EDU_DEVICE"
-D="$D|dma_confinement_phase|msi_(delivery|forge|churn|release)_phase|call_test_dma"
-D="$D|hwrng_re(ad|start)_phase|hwrng_read|hwrng_denied"
+D="$D|dma_confinement_phase|msi_(delivery|forge|churn|release)_phase|(call|served)_test_dma"
+D="$D|hwrng_re(ad|start)_phase|hwrng_read|hwrng_(denied|refusals)"
 D="$D|QemuDisplay|display_args|query_gop|init_framebuffer|(Init)?FramebufferInfo"
 D="$D|rebase_framebuffer|framebuffer_above|debug_port_args|DEBUG_PORT_CHARDEV"
 D="$D|hotplug_port_args|HOTPLUG_(DISK_)?PORT_(DEVICE|ID)|X86_NATIVE_HOTPLUG_GLOBAL|HotplugControl"

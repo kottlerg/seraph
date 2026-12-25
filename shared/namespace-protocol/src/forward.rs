@@ -31,7 +31,6 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::badge::unpack;
 use crate::rights::{self, NamespaceRights, RIGHTS_MASK};
 use crate::{NodeKind, NsError, WalkEnd, WalkError, decode_caller_requested};
 
@@ -71,8 +70,9 @@ pub(crate) const fn decode_forward_word(word: u64) -> Option<(NamespaceRights, N
 }
 
 /// The `data[0]` with which a server relays the request `label`, received
-/// on a cap of badge `badge` with `data[0]` `word0`, as an `NS_FORWARD`
-/// carrying the same path to another server's cap.
+/// on a cap of rights `held` with `data[0]` `word0`, as an `NS_FORWARD`
+/// carrying the same path to another server's cap
+/// ([`crate::NodeRequest::relay`]).
 ///
 /// The bound is the caller's rights: the badge's, within the request's own
 /// bound for an `NS_FORWARD`. The requested rights are the request's, the
@@ -85,9 +85,12 @@ pub(crate) const fn decode_forward_word(word: u64) -> Option<(NamespaceRights, N
 ///
 /// [`NsError::NotSupported`] when `label` is neither `NS_LOOKUP` nor
 /// `NS_FORWARD`, or is an `NS_FORWARD` whose `word0` sets a reserved bit.
-pub fn relay_rights_word(label: u64, badge: u64, word0: u64) -> Result<u64, NsError>
+pub(crate) fn relay_rights_word(
+    label: u64,
+    held: NamespaceRights,
+    word0: u64,
+) -> Result<u64, NsError>
 {
-    let (_, held) = unpack(badge);
     match label & 0xFFFF
     {
         ipc::ns_labels::NS_LOOKUP => Ok(forward_rights_word(decode_caller_requested(word0), held)),
@@ -100,8 +103,8 @@ pub fn relay_rights_word(label: u64, badge: u64, word0: u64) -> Result<u64, NsEr
     }
 }
 
-/// How an `NS_FORWARD` request starts, decided from its label, badge and
-/// `data[0]` alone.
+/// How an `NS_FORWARD` request starts, decided from its label, the badge's
+/// rights and `data[0]` alone.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum ForwardStart
 {
@@ -118,7 +121,8 @@ pub(crate) enum ForwardStart
     },
 }
 
-/// Decide how an `NS_FORWARD` request starts (`README.md` § `NS_FORWARD`).
+/// Decide how an `NS_FORWARD` request on a node cap of rights `held` starts
+/// (`README.md` § `NS_FORWARD`).
 ///
 /// # Errors
 ///
@@ -126,10 +130,13 @@ pub(crate) enum ForwardStart
 /// [`NsError::PermissionDenied`] when the request has no path and the
 /// badge's rights within the bound and the request are empty, or has a path
 /// and the badge's rights within the bound lack `LOOKUP`.
-pub(crate) fn forward_start(label: u64, badge: u64, word0: u64) -> Result<ForwardStart, NsError>
+pub(crate) fn forward_start(
+    label: u64,
+    held: NamespaceRights,
+    word0: u64,
+) -> Result<ForwardStart, NsError>
 {
     let (requested, bound) = decode_forward_word(word0).ok_or(NsError::NotSupported)?;
-    let (_, held) = unpack(badge);
     let acting = held & bound;
     let path_len = (label >> 16) & 0xFFFF;
     if path_len == 0

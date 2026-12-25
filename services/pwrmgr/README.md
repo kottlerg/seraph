@@ -253,11 +253,13 @@ system continues degraded
 
 Out of scope for v0.1.0; deferred until concrete consumers exist:
 
-- **Suspend** (ACPI S3) and **hibernate** (ACPI S4) — RAM-image
-  persistence, driver quiescence protocol, BSP/AP resume vector. RISC-V
-  deep sleep via the SBI System Suspend (SUSP) extension needs a kernel-owned
-  sleep entry first: `SYS_SBI_CALL` does not forward SUSP, whose caller would
-  choose the S-mode resume address.
+- **Suspend** (ACPI S3, and SBI System Suspend on RISC-V): a `SUSPEND` request
+  under a right of its own, which pwrmgr drives through devmgr's device phase
+  and the kernel's sleep entry. It is planned for v0.1.9
+  ([#1941](https://github.com/kottlerg/seraph/issues/1941)); the design is
+  [docs/power-management.md](../../docs/power-management.md) (design intent;
+  not yet implemented).
+- **Hibernate** (ACPI S4): RAM-image persistence.
 - **Runtime power management** — per-device D-states, CPU C-states / idle
   governors, frequency scaling.
 - **Battery and thermal monitoring** — ACPI `_BST` / `_TZ`, RISC-V
@@ -290,6 +292,7 @@ There is no shared crate and no cross-reference between the two trees.
 | Document | Content |
 |---|---|
 | [docs/architecture.md](../../docs/architecture.md) | System-wide service inventory; pwrmgr's role |
+| [docs/power-management.md](../../docs/power-management.md) | The system sleep design (design intent; not yet implemented) |
 | [docs/supervision.md](../../docs/supervision.md) | Supervision hierarchy; pwrmgr as the observer of the core set |
 | [docs/testing.md](../../docs/testing.md) | Cross-harness completion convention; harnesses request pwrmgr shutdown when they finish |
 | [shared/ipc/src/pwrmgr_labels.rs](../../shared/ipc/src/pwrmgr_labels.rs) | Authoritative IPC label definitions (`pwrmgr_labels`) |

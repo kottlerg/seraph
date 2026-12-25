@@ -955,7 +955,7 @@ specified in [`docs/storage.md`](storage.md).
 [Architecture Overview](architecture.md), [Capability Model](capability-model.md),
 [Console Model](console-model.md),
 [Memory Model](memory-model.md), [Platform Requirements](platform-requirements.md),
-[Storage](storage.md),
+[Power Management](power-management.md), [Storage](storage.md),
 [Supervision](supervision.md), [Threat Model](threat-model.md),
 [services/devmgr/README.md](../services/devmgr/README.md),
 [devmgr Responsibilities and Capabilities](../services/devmgr/docs/responsibilities.md),

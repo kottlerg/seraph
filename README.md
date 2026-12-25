@@ -110,6 +110,8 @@ Overall project design documents live in [`docs/`](docs/):
   driver binding, DMA safety
 - [Driver Binding](docs/driver-binding.md) — data-driven device enumeration, driver
   declarations, matching, and the device-class registry query (design intent)
+- [Power Management](docs/power-management.md) — system sleep: the kernel's sleep entry, the clock,
+  the device order, wake sources, and what QEMU does on a wake (design intent)
 - [Platform Requirements](docs/platform-requirements.md) — per-arch
   required/opportunistic/unsupported CPU and platform feature baseline; boot-time feature-gate
 - [Signing and Chain of Trust](docs/signing.md) — threat model, signed-object, certificate and

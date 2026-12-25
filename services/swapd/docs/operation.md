@@ -133,4 +133,5 @@ off a system that can run.
 
 ## Summarized By
 
+[Power Management](../../../docs/power-management.md),
 [services/swapd/README.md](../README.md)

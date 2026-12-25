@@ -294,5 +294,6 @@ boot. The checks are [docs/devmgr.md](docs/devmgr.md) § Pushes.
 [Firmware Parsing](../../core/boot/docs/firmware-parsing.md),
 [Architecture Overview](../../docs/architecture.md),
 [Driver Binding](../../docs/driver-binding.md),
+[Power Management](../../docs/power-management.md),
 [services/pwrmgr/README.md](../pwrmgr/README.md),
 [shared/aml/README.md](../../shared/aml/README.md)

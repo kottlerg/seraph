@@ -66,7 +66,7 @@
 //! A peer that does not run in time looks the same whether the host held its
 //! CPU or the kernel left it unscheduled. So the bounds on the peer's
 //! announcement, its result and the server's receive count the time by the
-//! ticks that the CPU of the thread waited for has taken
+//! ticks that the CPU of the thread waited for and the controller's have taken
 //! ([`CpuWatch::settle`]): the case fails when the kernel loses a wake or leaves
 //! a thread unscheduled for that long, not when the host does not run a CPU.
 //! The ticks count from a mark set every [`MARK_ROUNDS`] rounds
@@ -103,8 +103,9 @@ const CYCLES: u32 = 150;
 /// The peer's CPU.
 const PEER_CPU: u32 = 1;
 
-/// Rounds between two marks of the CPUs' ticks. The rounds take a few hundred
-/// ticks, far under the bounds on the waits, and a mark wakes a thread on each
+/// Rounds between two marks of the CPUs' ticks ([`CpuWatch::mark`]). A round's
+/// wakes add a few idle halts to the timer's ticks, so this many add a few
+/// hundred, far under the bounds on the waits, and a mark wakes a thread on each
 /// CPU, so few rounds see one.
 const MARK_ROUNDS: u32 = 100;
 
@@ -273,7 +274,8 @@ fn all_phases(ctx: &TestContext, server_cpu: u32, watch: &CpuWatch) -> TestResul
 struct Waits<'a>
 {
     watch: &'a CpuWatch,
-    /// The CPUs a round's result and the server's receive depend on. The
+    /// The CPUs a round's result and the server's receive depend on beside the
+    /// controller's, which every wait depends on ([`CpuWatch::settle`]). The
     /// peer's announcement depends on [`PEER_CPU`] alone.
     on: [u32; 2],
 }

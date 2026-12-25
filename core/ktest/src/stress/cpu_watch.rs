@@ -13,15 +13,15 @@
 //! no time on its CPU, so the rounds run as without it.
 //!
 //! - [`CpuWatch::settle`] judges a wait whose bound has run out by the ticks
-//!   the CPUs it depends on have taken. A CPU the host runs takes one every
-//!   [`TICK_US`], as an idle halt when it finds nothing to run and as a fair
-//!   tick when it runs a fair thread, as every child is; a CPU the host does not
-//!   run takes at most one for each time the host runs it. So a wait the kernel
-//!   never ends, a wake it lost or a thread it left queued, is charged all of
-//!   its time and fails, and one whose CPU was held goes on, to
-//!   [`HOLD_LIMIT_US`] at the latest. A thread that moves only once a watcher's
-//!   wake has made its CPU schedule fails too: the ticks before the wake are
-//!   charged.
+//!   the CPUs it depends on, the controller's among them, have taken. A CPU the
+//!   host runs takes one every [`TICK_US`], as an idle halt when it finds
+//!   nothing to run and as a fair tick when it runs a fair thread, as every
+//!   child is; a CPU the host does not run takes at most one for each time the
+//!   host runs it. So a wait the kernel never ends, a wake it lost or a thread
+//!   it left queued, is charged all of its time and fails, and one whose CPU was
+//!   held goes on, to [`HOLD_LIMIT_US`] at the latest. A thread that moves only
+//!   once a watcher's wake has made its CPU schedule fails too: the ticks before
+//!   the wake are charged.
 //! - [`CpuWatch::report`] logs the readings of a cell that failed.
 //!
 //! The host part of a late tick (core/kernel/docs/scheduler.md § Late Ticks) is
@@ -37,7 +37,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use syscall::{
     RIGHTS_ALL, cap_copy, cap_create_notification, cap_delete, late_ticks, notification_send,
-    notification_wait, system_info, thread_exit, thread_sleep,
+    notification_wait, system_info, thread_exit, thread_set_affinity, thread_sleep,
 };
 use syscall_abi::{LATE_TICKS_LOST, LATE_TICKS_NEXT, LATE_TICKS_SPAN, SystemInfoType};
 
@@ -51,13 +51,17 @@ const WATCHED_CPUS: usize = 3;
 /// with a watch uses the ones below.
 const WATCH_STACK: usize = super::MAX_STRESS_THREADS - WATCHED_CPUS;
 
-/// Bound on the watchers' start and on their answers to a report, in
-/// microseconds, through [`crate::scaled_bound`].
+/// Bound on the watchers' answers to a report, in microseconds, through
+/// [`crate::scaled_bound`].
 const WATCH_WAIT_US: u64 = 2_000_000;
 
 /// How long past its start a wait may last, whatever the host took of it, in
 /// microseconds, through [`crate::scaled_bound`].
 const HOLD_LIMIT_US: u64 = 60_000_000;
+
+/// The CPU of the controller, which every cell with a watch pins itself to: each
+/// wait needs it, to act for the thread waited for and to see the wait end.
+const CONTROLLER_CPU: u32 = 0;
 
 /// The timer's period, in microseconds: every CPU's, idle ones included.
 const TICK_US: u64 = 1000;
@@ -185,6 +189,8 @@ pub struct CpuWatch
 {
     /// The cell's log name.
     cell: &'static str,
+    /// When the last [`mark`](Self::mark) began, on the `ElapsedUs` clock.
+    mark_us: AtomicU64,
     watchers: [Option<Watcher>; WATCHED_CPUS],
 }
 
@@ -198,6 +204,7 @@ impl CpuWatch
         WATCHING.store(0, Ordering::Release);
         let mut watch = Self {
             cell,
+            mark_us: AtomicU64::new(0),
             watchers: [const { None }; WATCHED_CPUS],
         };
         let mut started = 0u32;
@@ -249,22 +256,25 @@ impl CpuWatch
             .map_err(|_| "cpu_watch: start a watcher failed")?;
             started = started.saturating_add(1);
         }
-        super::require_within(
-            crate::scaled_bound(WATCH_WAIT_US),
-            "cpu_watch: a watcher never took its marks",
-            || WATCHING.load(Ordering::Acquire) == started,
-        )?;
+        let limit_us = elapsed_us()?.saturating_add(crate::scaled_bound(HOLD_LIMIT_US));
+        if !await_asleep(limit_us, || WATCHING.load(Ordering::Acquire) == started)
+        {
+            return Err("cpu_watch: a watcher never took its marks");
+        }
         Ok(watch)
     }
 
-    /// Begin the ticks a wait is charged ([`settle`](Self::settle)) from here. A
-    /// cell calls it often enough that its CPUs take far fewer ticks between a
-    /// call and a wait than the wait's bound holds: they are charged to the wait
-    /// as well.
+    /// Begin the count of the ticks a wait is charged by
+    /// ([`settle`](Self::settle)). The timer's own ticks between here and a
+    /// wait are left out of its charge, but not the further idle halts that the
+    /// cell's wakes add ([`charge`]): a cell calls it often enough that these
+    /// stay far fewer than the ticks of the wait's bound.
     pub fn mark(&self) -> TestResult
     {
+        let mark_us = elapsed_us()?;
+        self.mark_us.store(mark_us, Ordering::Release);
         let asked = self.ask();
-        let limit_us = elapsed_us()?.saturating_add(crate::scaled_bound(HOLD_LIMIT_US));
+        let limit_us = mark_us.saturating_add(crate::scaled_bound(HOLD_LIMIT_US));
         if !await_asleep(limit_us, || answered(&asked))
         {
             return Err("cpu_watch: a CPU ran no woken thread");
@@ -300,7 +310,8 @@ impl CpuWatch
     /// [`mark`](Self::mark), and has lasted longer than `bound_us`: go on
     /// waiting, asleep between polls, until the wait has ended or has been charged
     /// more than `bound_us` ([`charge`]) for each of the CPUs `on` that `done`
-    /// depends on. Returns whether it ended before that. A CPU that has not
+    /// depends on, and for the controller's, [`CONTROLLER_CPU`], which each wait
+    /// does. Returns whether it ended before that. A CPU that has not
     /// answered by [`HOLD_LIMIT_US`] fails it.
     pub fn settle(
         &self,
@@ -311,6 +322,7 @@ impl CpuWatch
     ) -> Result<bool, &'static str>
     {
         let limit_us = start_us.saturating_add(crate::scaled_bound(HOLD_LIMIT_US));
+        let before_us = start_us.saturating_sub(self.mark_us.load(Ordering::Acquire));
         let mut ended_us = None;
         loop
         {
@@ -333,7 +345,7 @@ impl CpuWatch
             // The CPU that ran least, since the wait needs them all.
             let ticks = (0u32..)
                 .zip(&READINGS)
-                .filter(|(cpu, _)| on.contains(cpu))
+                .filter(|(cpu, _)| *cpu == CONTROLLER_CPU || on.contains(cpu))
                 .map(|(_, reading)| {
                     reading
                         .ticks()
@@ -341,10 +353,11 @@ impl CpuWatch
                 })
                 .min()
                 .unwrap_or(u64::MAX);
-            let charged_us = charge(lasted_us, ticks);
+            let charged_us = charge(lasted_us, before_us, ticks);
             crate::log_args(format_args!(
-                "{} wait past its bound: lasted_us={lasted_us} ticks={ticks} \
-                 charged_us={charged_us} bound_us={bound_us} ended={} answered={all_answered}",
+                "{} wait past its bound: lasted_us={lasted_us} before_us={before_us} \
+                 ticks={ticks} charged_us={charged_us} bound_us={bound_us} ended={} \
+                 answered={all_answered}",
                 self.cell,
                 ended_us.is_some()
             ));
@@ -451,12 +464,16 @@ fn answered(asked: &AskedAt) -> bool
 }
 
 /// What a wait that lasted `lasted_us` is charged when its CPU took `ticks`
-/// ticks: a period and a quarter each, at most the time it lasted. The quarter
-/// is for a CPU that runs throughout and takes its ticks somewhat over a period
-/// apart, each being armed only once the one before it is taken.
-fn charge(lasted_us: u64, ticks: u64) -> u64
+/// ticks since a mark `before_us` ahead of the wait: a period and a quarter
+/// each, at most the time it lasted. A tick for each period ahead of the wait is
+/// taken off first. The CPU may have taken fewer there, which only makes a wait
+/// that nothing ends run out later, by `before_us` at most. The quarter is for a
+/// CPU that runs throughout and takes its ticks somewhat over a period apart,
+/// each being armed only once the one before it is taken.
+fn charge(lasted_us: u64, before_us: u64, ticks: u64) -> u64
 {
-    lasted_us.min(ticks.saturating_mul(TICK_US.saturating_add(TICK_US / 4)))
+    let own = ticks.saturating_sub(before_us.div_ceil(TICK_US));
+    lasted_us.min(own.saturating_mul(TICK_US.saturating_add(TICK_US / 4)))
 }
 
 /// Poll `done` every millisecond until it holds, at most until `until_us` on
@@ -558,14 +575,28 @@ const SELF_BOUND_US: u64 = 50_000;
 /// and little of it on one that was held.
 pub fn run(ctx: &TestContext) -> TestResult
 {
-    // A CPU that ran through 2 s, one that ran a tick in four, and one with
-    // more ticks than periods.
-    if charge(2_000_000, 1_700) != 2_000_000
-        || charge(2_000_000, 500) != 625_000
-        || charge(1_000, 9) != 1_000
+    // A CPU that ran through 2 s, one that ran a tick in four, one with more
+    // ticks than periods, and one that ran through the 5 s before a wait and was
+    // held but for ten ticks in it.
+    if charge(2_000_000, 0, 1_700) != 2_000_000
+        || charge(2_000_000, 0, 500) != 625_000
+        || charge(1_000, 0, 9) != 1_000
+        || charge(2_000_000, 5_000_000, 5_010) != 12_500
     {
         return Err("stress::cpu_watch: a wait was charged wrongly");
     }
+    thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
+        .map_err(|_| "stress::cpu_watch: pin controller failed")?;
+    let result = waits(ctx);
+    let restore = thread_set_affinity(ctx.thread_cap, u32::MAX)
+        .map_err(|_| "stress::cpu_watch: restore controller affinity failed");
+    result?;
+    restore
+}
+
+/// The waits of [`run`]: one that has ended and one that nothing ends.
+fn waits(ctx: &TestContext) -> TestResult
+{
     let cpus = system_info(SystemInfoType::CpuCount as u64)
         .map_err(|_| "stress::cpu_watch: system_info(CpuCount) failed")?;
     let watch = CpuWatch::start(ctx, "stress::cpu_watch", cpus)?;

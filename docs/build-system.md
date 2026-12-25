@@ -780,8 +780,9 @@ NetBSD, or TCG elsewhere. Cross-arch guests (riscv64 on x86, etc.) always
 resolve to TCG. The user-facing command reference plus the full env-var
 table lives in [`xtask/README.md`](../xtask/README.md#environment-variables).
 
-**Minimum QEMU version:** QEMU ≥ 10.2 is required, the version the pinned CI image ships
-(§ Continuous Integration), so no launch runs on a QEMU older than those the project tests. Every
+**Minimum QEMU version:** QEMU ≥ 11.1 is required, the release CI runs (§ Continuous Integration),
+so no launch runs on a QEMU older than those the project tests. Ubuntu 26.04 packages an older one
+(10.2), so a host on it needs QEMU from another source; CI takes Debian's packages. Every
 command that launches a guest reads the QEMU's `--version` first and refuses an older one, naming
 the minimum (`MIN_QEMU` in `xtask/src/qemu.rs`). `xtask/src/qemu.rs` passes
 `-machine virt,aia=aplic-imsic,aclint=on` and `-cpu rva23s64,ssaia=on,smaia=on` followed by the
@@ -791,9 +792,7 @@ the minimum (`MIN_QEMU` in `xtask/src/qemu.rs`). `xtask/src/qemu.rs` passes
 `,monitor=off`, appended to every x86-64 accelerator's `-cpu` model; `on` appends `,monitor=on`
 under TCG and passes `-overcommit cpu-pm=on` under KVM), the `--x86-paging` `la57` suffix (default
 `,la57=off`, appended to every x86-64 accelerator's `-cpu` model) and the `--x86-shadow-stack`
-`cet-ss` suffix (default `,cet-ss=off`, appended likewise when the QEMU's `-cpu help` lists the
-`cet-ss` flag; a QEMU without the flag, the 10.2 of the CI image among them, cannot offer CET
-shadow stacks, so the default appends nothing there and `on` is refused before launch).
+`cet-ss` suffix (default `,cet-ss=off`, appended likewise).
 
 `rva23s64` is QEMU's model of the RVA23S64 profile, whose mandatory set is the riscv64 floor
 ([platform-requirements.md](platform-requirements.md)). The guest has each extension the profile
@@ -915,24 +914,29 @@ request, a tag, or a manual dispatch, so a test runs where a change requires it.
 
 The jobs that boot under QEMU (`validate` and `bench` in `build-test.yml`
 and `burnin` in `burnin.yml`), and `build-test.yml`'s `build` job, which boots nothing but packs
-and so needs the image check's dosfstools, install it and run on the `ubuntu-26.04` runner label,
-whose archive ships `qemu-system-riscv64` in the `qemu-system-riscv`
-package (QEMU 10.2). The label names an image, not a version of it: while
+and so needs the image check's dosfstools, install it and run on the `ubuntu-26.04` runner label.
+Their QEMU is not Ubuntu's 10.2, which is below the project's minimum
+(§ QEMU and Firmware), but a pinned release of Debian's packages
+(below, "The QEMU pin"). The label names an image, not a version of it: while
 GitHub rolls out a new version, the label resolves to more than one
 `ImageVersion` within one run, so two cells of one run can run on different
 image versions. The composite action
-`.github/actions/qemu-packages/action.yml` holds the install list (QEMU,
-Ubuntu's riscv64 firmware, dosfstools, whose `fsck.fat` every pack runs,
+`.github/actions/qemu-packages/action.yml` holds the pins of the QEMU
+packages, the install list from Ubuntu's archive (the riscv64 firmware,
+dosfstools, whose `fsck.fat` every pack runs,
 and the `secureboot` case's sbsigntool, openssl and python3-virt-firmware;
 no `ovmf`, so no x86_64 launch can fall back on Ubuntu's 2025.11 build),
 the apt flags (no recommends), and the pins of the firmware packages once;
-its `mode` input selects `cache` or `install`. The action keeps two
+its `mode` input selects `cache` or `install`, and `install` ends by logging
+the version of both QEMU binaries, so each job's log names the QEMU it ran.
+The action keeps two
 `actions/cache` entries:
 
 - The `.deb` set, keyed `qemu-debs-<ImageOS>-<ImageVersion>-<action hash>`
   (the runner image's version variables and the first 16 hex digits of the
-  action file's `hashFiles` digest), in the `qemu-debs` directory. The set
-  is resolved against the installed packages of the image version it was
+  action file's `hashFiles` digest), in the `qemu-debs` directory: the pinned
+  QEMU packages, and the install list and everything both depend on from
+  Ubuntu's archive. The set is resolved against the installed packages of the image version it was
   downloaded on, and a set from another version can fail to install, so
   each version has its own entry.
 - The firmware packages, Arch's `edk2-ovmf` and `edk2-riscv64`
@@ -945,8 +949,10 @@ Every booting cell comes after its workflow's `qemu-debs` job (a `build-test.yml
 `build` job it `needs:`, which `needs:` `qemu-debs`), which runs the
 action in `cache` mode on the same label: it looks both entries up and
 downloads and saves each one that is absent, the `.deb` set for the version
-it runs on. The `.deb` download fetches the list's resolved set from the
-image's apt mirror; a fetch that fails or exceeds 120 s rewrites the apt
+it runs on. The `.deb` download fetches the pinned QEMU packages first, as
+the firmware packages below, from `snapshot.debian.org` and then
+`deb.debian.org`, and then the rest of the resolved set from the image's apt
+mirror; a fetch that fails or exceeds 120 s rewrites the apt
 sources, the image's `/etc/apt/apt-mirrors.txt` mirror list included, from
 `azure.archive.ubuntu.com` to `archive.ubuntu.com` and retries once,
 bounded at 1200 s. The firmware download, for each package, tries the
@@ -959,15 +965,17 @@ fails.
 
 Each booting cell runs the action in `install` mode. It computes the key
 of the image version it runs on itself, restores that `.deb` entry and the
-firmware entry, and installs the set with apt's sources disabled, so a cell
-whose version has an entry fetches nothing. When the entry is absent, or
-its set does not install, the cell runs the same bounded `.deb` download
+firmware entry, checks each QEMU package against its pin, and installs the
+set with apt's sources disabled, so a cell whose version has an entry
+fetches nothing. When the entry is absent, a package in it does not match
+its pin, or its set does not install, the cell runs the same bounded `.deb` download
 itself, installs offline from it, and saves the entry under its own key
 when the restore missed, so the next run on that version restores it. The
 `.deb` fallback leaves the firmware packages alone: the cell checks each
 restored package's SHA-256 against its pin and keeps it, and fetches it
 from Arch's sources only when it is absent or the hash differs, so a cell
-needs only the Ubuntu mirror while the firmware entry exists. It then
+needs only Debian's archive and the Ubuntu mirror while the firmware entry
+exists. It then
 checks each hash again, extracts the images outside the checkout, and sets
 `SERAPH_OVMF_CODE`, `SERAPH_OVMF_VARS`, `SERAPH_OVMF_SECURE_CODE`,
 `SERAPH_OVMF_SECURE_VARS`, `SERAPH_RISCV_SECURE_CODE` and
@@ -989,6 +997,37 @@ install list and the keys move together: the `.deb` key derives from the
 image version and the action, and the firmware key from the pins, so a
 change to the list, the flags, a pin or the image version yields a new
 entry.
+
+**The QEMU pin.** CI's QEMU is release 11.1.4 as Debian's trixie-backports builds it: the
+packages `qemu-system-x86`, `qemu-system-riscv`, `qemu-system-common` and `qemu-system-data`, and
+Debian's `libjpeg62-turbo`, the one library they need that Ubuntu does not ship under that name.
+`action.yml` pins each by file name and SHA-256. A package whose hash differs is never installed,
+and a job that finds no source with the pinned file fails. What the pin costs:
+
+- They are Debian binaries on an Ubuntu image. apt resolves their other dependencies against
+  Ubuntu's archive, so a new image version, or a move of the pin, can leave a dependency
+  unmet, which fails the `qemu-debs` job. The riscv64 machine's OpenSBI is Ubuntu's `opensbi`
+  package.
+- No security or bug fix reaches CI's QEMU until the pin moves. The guests are the project's own
+  images, on runners discarded with their job.
+- A contributor's Ubuntu 26.04 host does not get this QEMU from its own archive (§ QEMU and
+  Firmware).
+
+To move the pin, take the new version's packages from Debian's archive (`pool/main/q/qemu`, the
+`trixie-backports` build), and in `action.yml`:
+
+1. Set `qemu` to the new package version, and `snapshot` to a timestamp of
+   `https://snapshot.debian.org/archive/debian/` at which its archive holds that version.
+2. Set the SHA-256 of each `.deb`, as the `Packages` index of the suite states it. Check that
+   index against its signed `InRelease`.
+3. Change the `libjpeg62-turbo` line only when the packages' `Depends` asks for another version,
+   and add a line for each further library Ubuntu does not ship.
+
+The pull request that moves it needs every cell of `build-test.yml` green: the change to the action
+gives the `.deb` set a new key, so its run downloads and installs the new set. A move to a release
+whose counts differ under icount also rewrites the benchmark baselines
+([testing.md](testing.md#benchmarks-bench-cell) § Benchmarks). The minimum (`MIN_QEMU`) rises only
+by a decision of its own.
 
 The `host-tests` job installs its own packages, the riscv64 user-mode emulator, cross compiler
 and C library and dosfstools, through the same action with its `set` input `host-tests`: a

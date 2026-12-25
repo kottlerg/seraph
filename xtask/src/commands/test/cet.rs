@@ -9,17 +9,16 @@
 //! a control-protection fault instead of being followed
 //! (core/kernel/docs/return-address-integrity.md).
 //!
-//! Neither the CI runners nor TCG emulate CET, so only a host whose CPU has
-//! CET shadow stacks (`CET_SS`) and enhanced or Automatic IBRS, under KVM,
-//! can run the enabled path: without either IBRS the kernel takes the
-//! retpoline sequence and keeps shadow stacks off, and the case fails,
-//! naming that cause. The
-//! guest CPU is `-cpu host,cet-ss=on,enforce`: QEMU refuses to start when KVM
-//! cannot give the guest the feature, and the case then fails, naming
-//! it. It never passes on a host that did not run the shadow stacks. Every
-//! other launch pins the feature off, or runs a QEMU that cannot offer it
-//! ([`X86ShadowStack`]), so this case is where shadow stacks are
-//! booted: the cet cell (docs/testing.md "Coverage tiers").
+//! TCG does not emulate CET, and no CI runner tried gives a guest both CET
+//! shadow stacks (`CET_SS`) and enhanced or Automatic IBRS, so only a host
+//! whose CPU has both, under KVM, can run the enabled path: without either IBRS
+//! the kernel takes the retpoline sequence and keeps shadow stacks off, and the
+//! case fails, naming that cause. The guest CPU is
+//! `-cpu host,cet-ss=on,enforce`: QEMU refuses to start when KVM cannot give
+//! the guest the feature, and the case then fails, naming it. It never passes
+//! on a host that did not run the shadow stacks. Every other launch pins the feature
+//! off ([`X86ShadowStack`]), so this case is where shadow stacks are booted:
+//! the cet cell (docs/testing.md "Coverage tiers").
 //!
 //! Two boots of the current sysroot, which must hold the composed ktest
 //! bundle (`cargo xtask mkdisk --harness ktest`):

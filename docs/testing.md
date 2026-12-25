@@ -62,15 +62,15 @@ layer and the layers below and nothing above.
   `/system/config/` and `/data/` that the services read from their own directories. Nothing but a
   program installs in the sysroot's `programs/`, which no image holds: the pack seals each into a
   base app.
-- **The default image holds no test feature.** The pack composes four kinds of image from the
-  record ([`xtask/src/disk.rs`](../xtask/src/disk.rs)): the kernel layer's for the ktest bundle,
-  a services-layer image when svctest or ubench is staged, a test image, the whole system with its
+- **The default image holds no test feature.** The pack composes four kinds of image from the record
+  ([`xtask/src/disk.rs`](../xtask/src/disk.rs)): the kernel layer's for the ktest bundle, a
+  services-layer image when svctest or ubench is staged, a test image, the whole system with its
   test features, when a staged recipe names a test feature (sessiond's usertest-image recipe, a
   case's fixture's) or publishes a negative-test twin (a `provides` name of the form
   `<provider>.deny`, which only a refusal test resolves: pwrmgr's, acpid's and sessiond's test
-  recipes publish `pwrmgr.deny`, `acpid.deny` and `sessiond.deny`), and the default image, the whole
-  system without any test feature, otherwise. Every pack reads its
-  images back and fails when they hold a file their kind does not
+  recipes publish `pwrmgr.deny`, `acpid.deny` and `acpid.power.test`, and `sessiond.deny`), and the
+  default image, the whole system without any test feature, otherwise. Every pack reads its images
+  back and fails when they hold a file their kind does not
   ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
 - The layers have directories: `core/` is the kernel layer, `services/` the services layer, and
   `apps/` the programs layer; `abi/` is the kernel layer, `runtime/` the services layer,
@@ -205,10 +205,10 @@ one exception, and only a test image carries it:
 
 - **The seeds.** sessiond's usertest-image recipe, a test feature, is seeded `pwrmgr.shutdown`,
   `pwrmgr.deny`, `logd.query` and `logd.control` (`sessiond_labels::TEST_SEEDS`), and takes the
-  argument `test-seeds`. No other recipe of sessiond's carries any of
-  them, the services layer's included. `pwrmgr.deny` and `acpid.deny` are published only in images
-  that hold test features, by pwrmgr's and acpid's test recipes, which the svctest and usertest
-  stagings stage.
+  argument `test-seeds`. No other recipe of sessiond's carries any of them, the services layer's
+  included. `pwrmgr.deny`, `acpid.deny` and `acpid.power.test` are published only in images that
+  hold test features, by pwrmgr's and acpid's test recipes, which the svctest and usertest stagings
+  stage.
 - **The shutdown key.** The test profile's `on_exit = shutdown` has sessiond invoke
   `pwrmgr.shutdown` when the session's leader exits: after usertest prints its marker, and on any
   other end of usertest, so a usertest that dies before its marker still ends the boot, without the
@@ -511,7 +511,7 @@ rootfs/system/config/svcmgr/
 │   ├── oomd.svc              # oomd with a 1000 ms cooldown; co-staged with svctest
 │   ├── logdisk.svc           # logdisk with 32 KiB files; co-staged with svctest
 │   ├── pwrmgr.svc            # pwrmgr publishing pwrmgr.deny; co-staged with svctest, usertest
-│   ├── acpid.svc             # acpid publishing acpid.deny; co-staged with svctest, usertest
+│   ├── acpid.svc             # acpid publishing acpid.deny, acpid.power.test; co-staged
 │   ├── debug-echo.svc        # debug-port fixture; staged by `debug-port` case
 │   ├── hotplug-check.svc     # hotplug fixture; staged by `hotplug` case
 │   ├── hotplug-check-disk.svc # hotplug fixture's disk mode; staged by `hotplug` case
@@ -1833,20 +1833,21 @@ virtual PMU and otherwise skip with `no-counter`.
 
 The riscv64 spin boots run under icount, at `-icount shift=3,sleep=on,align=off` (eight nanoseconds
 of the guest's clock per retired instruction, where `cargo xtask run --icount` runs at `shift=0`),
-because of a property of the emulator. QEMU (the lines are 10.2's, CI's) counts the riscv64 cycle
-event in host time-stamp-counter ticks (`target/riscv/csr.c:1239-1267`,
+because of a property of the emulator. QEMU (the lines are 11.1.4's, CI's) counts the riscv64 cycle
+event in host time-stamp-counter ticks (`target/riscv/tcg/csr.c:1281-1307`,
 `riscv_pmu_ctr_get_fixed_counters_val`, which reads `cpu_get_host_ticks()`) but schedules its
-overflow as if the counter ran at the 10 MHz timebase (`target/riscv/pmu.c:366-377`,
-`pmu_icount_ticks_to_ns`, called from `riscv_pmu_setup_timer` at 532-563). By that reading, a period
+overflow as if the counter ran at the 10 MHz timebase (`target/riscv/tcg/pmu.c:284-295`,
+`pmu_icount_ticks_to_ns`, called from `riscv_pmu_setup_timer` at 429-477). By that reading, a period
 the kernel measured at a few GHz of host ticks overflows some 600 s after it is armed, not 2 s, on
 the spinning harts these boots check. Under icount the counter reads the guest's clock in
-nanoseconds (`icount_get()`, at `target/riscv/csr.c:1264-1265`) and the overflow is scheduled at its
-count of ticks converted to nanoseconds by the shift (`icount_to_ns`, at `target/riscv/pmu.c:371`
-and 562), so at `shift=0` both count instructions and agree, and at `shift=3` a period lasts eight
-times its count: the kernel's 2 s period lasts 16 s of guest time. The detector reports at the first
-check after the CPU's heartbeat is more than 16 s old (twice `heartbeat_stall_ticks`), so the longer
-period only places the report between 16 and 32 s of the heartbeat's age, 2 to 4 billion
-instructions at `shift=3`, where `shift=0` takes at least 16 billion. On hardware the counter and
+nanoseconds (`icount_get()`, at `target/riscv/tcg/csr.c:1300-1301`) and the overflow is scheduled at
+its count of ticks converted to nanoseconds by the shift (`icount_to_ns`, at
+`target/riscv/tcg/pmu.c:289` and 459), so at `shift=0` both count instructions and agree, and at
+`shift=3` a period lasts eight times its count: the kernel's 2 s period lasts 16 s of guest time.
+The detector reports at the first check after the CPU's heartbeat is more than 16 s old (twice
+`heartbeat_stall_ticks`), so the longer period only places the report between 16 and 32 s of the
+heartbeat's age, 2 to 4 billion instructions at `shift=3`, where `shift=0` takes at least 16
+billion. On hardware the counter and
 its overflow are one. A hart halted in `wfi` does not follow that reading: the halt boots' wedged
 hart takes its checks within about a period in CI. On a plain TCG boot, the halt boots' and every
 other cell's, the detector arms and fires no earlier than on hardware: a fire needs the interrupted
@@ -1876,13 +1877,13 @@ On x86_64 the kernel runs on CET supervisor shadow stacks when the CPU reports t
 transient-execution selection rewrites no return (it does on a CPU that takes the retpoline
 sequence, one without enhanced IBRS, Automatic IBRS or IBRS on entry), so a corrupted return
 address faults instead of being followed
-([return-address-integrity.md](../core/kernel/docs/return-address-integrity.md)). Neither the CI
-runners nor TCG offer the feature, so CI boots only the kernel without them. Every launcher pins the
-guest CPU's `cet-ss` property off unless the run asks for it (`--x86-shadow-stack on`), and a QEMU
-without the property, the CI image's among them, cannot offer the feature, so no boot
-runs on shadow stacks because its host offers them, and these boots are where they are tested. No
-harness can corrupt a kernel return address either, and the kernel carries no test hooks.
-`cargo xtask test cet` (x86_64) runs both checks under KVM with the guest CPU
+([return-address-integrity.md](../core/kernel/docs/return-address-integrity.md)). CI boots only the
+kernel without them: TCG has no CET, and no CI runner tried gives a guest both the feature and
+enhanced or Automatic IBRS (the same document, § Verification Record, check 7). Every launcher pins
+the guest CPU's `cet-ss` property off unless the run asks for it (`--x86-shadow-stack on`), so no
+boot runs on shadow stacks because its host offers them, and these boots are where they are tested.
+No harness can corrupt a kernel return address either, and the kernel carries no test hooks. `cargo
+xtask test cet` (x86_64) runs both checks under KVM with the guest CPU
 `-cpu host,cet-ss=on,enforce`, on a sysroot holding the composed ktest bundle:
 
 1. Boot once and run ktest to its pass marker, with the kernel's `shadow stacks: on` line before
@@ -2234,9 +2235,9 @@ run --riscv-zkr off` are manual, same posture), the idle wait (the halting idle,
 debug ktest cells' boots on the monitored wait, see Idle wait above), x86_64 paging depth
 (4-level — 5-level runs via `cargo xtask run --x86-paging 5`, under TCG (`SERAPH_ACCEL=tcg`) on a
 host whose CPU lacks LA57, are manual, same posture), x86_64 CET shadow stacks (off: the
-launchers pin `cet-ss=off` on a QEMU that has the property, and neither the CI runners nor TCG
-offer them; the boots on them, the `cet` case, are the cet device cell, see CET cell below, and
-other boots on them, via `cargo xtask run --x86-shadow-stack on` under KVM, are manual, same
+launchers pin `cet-ss=off`, and neither a CI runner nor TCG runs the kernel on them; the boots on
+them, the `cet` case, are the cet device cell, see CET cell below, and other boots on them, via
+`cargo xtask run --x86-shadow-stack on` under KVM, are manual, same
 posture), disk logical block size (512 bytes —
 the 4Kn boot, a 4096-byte-block image on a 4096-byte-block device, is a storage cell, see Device
 surfaces and Disk variations below), and disk count (one — the second-disk boots are storage cells
@@ -2825,7 +2826,7 @@ the cells of every surface a non-inert line of its own diff is on.
 | serial, the RTC drivers, the IOMMU drivers, and the other test-only drivers | `services/drivers/serial/`, `services/drivers/cmos/`, `services/drivers/goldfish-rtc/`, `services/drivers/iommu/`, and `services/drivers/test-fault/` | none: the canonical cells boot their devices (Driver coverage above), and the no-iommu cell runs no IOMMU driver |
 | TPM 2.0, and the bootloader's seed of its registers | `services/drivers/tpm/`, its class protocol crate (`shared/hwrng-protocol/`), which the virtio-rng row lists too, the host test that drives it (`xtask/src/commands/test/tpm.rs`), and the launchers' TPM attachment (`Tpm`, `TpmInterface`, and `tpm_args`); and the bootloader's `TPM2` table seed, which only a boot with a TPM takes (`tpm2_register_window`, `tpm_register_window`, `TPM2_OFF_CONTROL_AREA`, `TPM2_OFF_START_METHOD`, `TPM2_MIN_LEN`, `TPM2_START_FIFO`, and `TPM2_START_CRB`) | tpm |
 | The boot-entropy path of `virtio-rng-pci` | the bootloader's draw (`step5c_fetch_boot_entropy`, `BootEntropy`, and `take_rng_seed`) | none: the canonical cells boot it (Driver coverage above) |
-| The CPU's CET shadow stacks, the kernel's x86_64 shadow-stack path | `core/kernel/src/arch/x86_64/shadow_stack.rs`, the host test that drives it and its gdbstub client (`xtask/src/commands/test/cet.rs` and `xtask/src/qemu_gdb.rs`), and the launchers' pin of the guest CPU's `cet-ss` property (`X86ShadowStack` and `qemu_knows_cet_ss`); every use of the module (`shadow_stack`) and of the Thread slot's shadow-stack page (`shadow_page`, `shadow_offset`, and `set_shadow_stack_pages`); the per-CPU and boot shadow-stack pages (`shadow_on_boot_cpu`, `make_cpu_shadow_pages`, `idle_shadow_pages`, `cpu_shadow_pages`, and `idle_saved_state`); the direct-map encoding and its retry (`shadow_direct_map_page`, `new_shadow_stack_page`, and `kernel_write_fault_is_spurious`); the code that runs on the supervisor shadow stack at every entry from user mode, or decides whether shadow stacks are on (`seraph_enter_from_user`, `__x86_indirect_thunk_r11`, `rewrites_returns`, and `RETURN_REWRITING`); and the paths shadow stacks check or switch (by definition alone: the x86_64 `switch`, `syscall_entry`, and `page_fault_handler`, and `mm::stack_guard`'s `hole` and `close`) | cet |
+| The CPU's CET shadow stacks, the kernel's x86_64 shadow-stack path | `core/kernel/src/arch/x86_64/shadow_stack.rs`, the host test that drives it and its gdbstub client (`xtask/src/commands/test/cet.rs` and `xtask/src/qemu_gdb.rs`), and the launchers' pin of the guest CPU's `cet-ss` property (`X86ShadowStack`); every use of the module (`shadow_stack`) and of the Thread slot's shadow-stack page (`shadow_page`, `shadow_offset`, and `set_shadow_stack_pages`); the per-CPU and boot shadow-stack pages (`shadow_on_boot_cpu`, `make_cpu_shadow_pages`, `idle_shadow_pages`, `cpu_shadow_pages`, and `idle_saved_state`); the direct-map encoding and its retry (`shadow_direct_map_page`, `new_shadow_stack_page`, and `kernel_write_fault_is_spurious`); the code that runs on the supervisor shadow stack at every entry from user mode, or decides whether shadow stacks are on (`seraph_enter_from_user`, `__x86_indirect_thunk_r11`, `rewrites_returns`, and `RETURN_REWRITING`); and the paths shadow stacks check or switch (by definition alone: the x86_64 `switch`, `syscall_entry`, and `page_fault_handler`, and `mm::stack_guard`'s `hole` and `close`) | cet |
 
 The 4kn cell runs the virtio-blk and fatfs drivers at 4096-byte blocks; the second-disk,
 shared-line, and oversize-block cells vary the disks virtio-blk serves, and none of them varies what
@@ -2833,8 +2834,8 @@ fatfs reads. The no-iommu cell boots devmgr, the test-dma driver, and svctest's 
 MSI delivery, forge, churn, and release checks unconfined, and every VirtIO driver without
 `VIRTIO_F_ACCESS_PLATFORM`, which the launchers have a device offer only with the IOMMU attached, so
 the shared surface (the launchers' IOMMU attachment among it), virtio-blk, virtio-input, virtio-rng,
-and test-dma owe it. The cet cell runs the kernel on the CPU's CET shadow stacks, which neither the
-CI runners nor TCG offer, so the canonical cells boot every path the CET row lists only with shadow
+and test-dma owe it. The cet cell runs the kernel on the CPU's CET shadow stacks, which neither a CI
+runner nor TCG does, so the canonical cells boot every path the CET row lists only with shadow
 stacks off; the shared surface owes it too, since the IRQ entry and exit run on the shadow stack
 when it is on. A PR that adds a driver adds its row, with its directory and the cells that
 exercise its device, and a PR that adds a cell names the surfaces that owe it. `cargo xtask

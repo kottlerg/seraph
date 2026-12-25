@@ -89,7 +89,10 @@ then ordered by segment, bus, device, and function.
      MSI's vector count and its 64-bit address and per-vector masking bits,
      and MSI-X's table size and the BAR and offset of its table and of its
      Pending Bit Array. An MSI-X capability whose table or Pending Bit Array
-     does not lie inside a sized MMIO BAR is not recorded.
+     does not lie inside a sized MMIO BAR is not recorded. A walk ends at a
+     pointer below 0x40, which names no capability but the standard header,
+     and after 48 entries, as many as a list without a cycle holds
+     (`firmware::pci::CapabilityWalk`).
    - For a function of the VirtIO vendor ID (`0x1AF4`), walk its capability
      list for the VirtIO register regions (§ Per-Device Capability Creation,
      step 1).

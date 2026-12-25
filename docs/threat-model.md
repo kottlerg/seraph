@@ -183,6 +183,16 @@ service executes as built, since procmgr verified it.
   request whose label, badge kind, rights, word count or capability count no row admits is refused
   with one reply, and its capabilities deleted, so a label of one endpoint sent on the other is
   refused as one it does not serve ([ipc-design.md](ipc-design.md) § Request Contract).
+- devmgr, acpid and the IOMMU drivers check every request through the same gate before any handler
+  runs: devmgr's registry endpoint against `devmgr_labels::REGISTRY_TABLE`, the endpoint its
+  drivers query it on against `DRIVER_TABLE`, and its DMA endpoint against
+  `devmgr_dma_labels::TABLE` (`services/devmgr/src/main.rs`, `settle.rs`, `dma.rs`); acpid's
+  service endpoint against `acpid_labels::TABLE` (`services/acpid/src/server.rs`); an IOMMU driver's
+  endpoint against `iommu_labels::TABLE` (`services/drivers/iommu/core`). Each table states the
+  badge kind and right of each label, so a class SEND reaches no registry label, a registry SEND no
+  driver, and a driver no label of another's. The variable-length registry requests are decoded by
+  `devmgr_labels::decode_dir_path` and `decode_mint` and by `devmgr-firmware`'s `acpid_request`,
+  each held to its layout under the parser rule.
 - `READ_STATEMENT`, which has sessiond make one read of the provisioning statement, is a test hook:
   sessiond serves it only under the services-layer hold and refuses it `INVALID_ARGUMENT` in any
   other image, so no session of a default image can ask for a read (`services/sessiond`;
@@ -193,6 +203,18 @@ service executes as built, since procmgr verified it.
   buffer, so no writer lives at decode, by `sessiond_config::record::decode`, which refuses a
   record unless every byte is its profile's one encoding, under the parser rule (§ Fuzz targets and
   proof harnesses, `sessiond-records`; `services/sessiond/config/src/record.rs`).
+- procmgr checks every request on its service endpoint against one constant table,
+  `procmgr_labels::TABLE`, through the same gate before any handler runs: each label is served on
+  the badge kinds, with the right and the word and capability counts of its rows, and any other
+  request is refused with one reply, and its capabilities deleted, so no handle, token or creator
+  procmgr hands out is served a label of another kind, and no process is served a label of an
+  authority its badge does not carry. The init-reap labels, whose un-badged sender the badge layout
+  does not tell from a client badge with no right, procmgr then refuses to any badge but 0
+  (`services/procmgr/src/init_reap.rs`). While no crash service is registered procmgr receives the
+  faults of its crash endpoint itself and checks each against `procmgr_labels::CRASH_TABLE`; a fault
+  no row admits is answered `FAULT_REPLY_KILL`, as every fault the thread declines is
+  (`services/procmgr/src/crash.rs`;
+  [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Messages).
 - The view service checks every request on its namespace, request and jobs endpoints against one
   constant table, `viewd_labels::TABLE`, through the same gate before any handler runs: the
   namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT` and
@@ -406,11 +428,13 @@ service executes as built, since procmgr verified it.
   `shared/namespace-protocol` listed below, procmgr's decoders of a create request's argv, env and
   memory max (`decode_header`, `checked_total` and `ArgvEnvTally` in
   `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
-  `services/procmgr/process-table/src/lib.rs`), and vfsd's partition-table decoder
-  (`services/vfsd/gpt`, § Disk Images). (2) Each wait on a less-trusted server is bounded: vfsd's
-  mount probe (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`), its fall-through calls and its
-  `FS_UNMOUNT` (`FALLTHROUGH_TIMEOUT_MS`, `FS_UNMOUNT_TIMEOUT_MS` in `services/vfsd/src/main.rs`),
-  and its `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`FALLTHROUGH_TIMEOUT_MS`,
+  `services/procmgr/process-table/src/lib.rs`), vfsd's partition-table decoder
+  (`services/vfsd/gpt`, § Disk Images), devmgr's decoder of acpid's requests
+  (`services/devmgr/firmware/src/acpid_request.rs`), and its PCI scan (§ Devices). (2) Each wait on
+  a less-trusted server is bounded: vfsd's mount probe (`PROBE_TIMEOUT_MS` in
+  `services/vfsd/src/driver.rs`), its fall-through calls and its `FS_UNMOUNT`
+  (`FALLTHROUGH_TIMEOUT_MS`, `FS_UNMOUNT_TIMEOUT_MS` in `services/vfsd/src/main.rs`), and its
+  `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`FALLTHROUGH_TIMEOUT_MS`,
   `services/vfsd/src/sessions/drivers.rs`); procmgr's calls on a caller-supplied file capability
   (`FILE_CAP_CALL_TIMEOUT_MS` in `services/procmgr/src/image.rs`), within one deadline for a file
   create or a verified read of a sender other than the fatal services (`FILE_REQUEST_DEADLINE_MS`
@@ -488,25 +512,26 @@ service executes as built, since procmgr verified it.
   `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT` and `EXIT_AS` requests
   (`InterruptRequest::decode`, `ExitAsRequest::decode`), its `OBSERVE` request
   (`ObserveRequest::decode`), a `START_PROCESS` request's numbers (`start_numbers`), its
-  `INSTALL_VIEW` round (`InstallRound::decode`), its `CONFIGURE_TREE` round
-  (`TreeRound::decode`) and `LIST_JOBS` request (`list_jobs_after`), a job root holder's decode of a
-  `LIST_JOBS` reply (`unpack_job_entry`), a
-  process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an observer's decode of its
-  events (`ObserverEvent::decode`), logd's sink control and flush requests and a client's decode of
-  their replies, memmgr's grant reply and label classes, a stream label, vfsd's boot device record,
-  a stop source's candidates, procmgr's process and child list entries, a PCI function word, a
-  `MINT_CLASS_SEND` request's class name, an input event word, the reason a `QUERY_PROCESS` answer
-  gives, the request gate's decision on sessiond's four tables, logd's session-minter and
-  session-endpoint tables (`log_labels::MINTER_TABLE`, `SESSION_TABLE`) and logd's read of each
-  minter request, procmgr's app and handle tables, a filesystem driver's `ENDPOINT_TABLE` and the
-  view service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its
+  `INSTALL_VIEW` round (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`)
+  and `LIST_JOBS` request (`list_jobs_after`), a job root holder's decode of a `LIST_JOBS` reply
+  (`unpack_job_entry`), a process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an
+  observer's decode of its events (`ObserverEvent::decode`), logd's sink control and flush requests
+  and a client's decode of their replies, memmgr's grant reply and label classes, a stream label,
+  vfsd's boot device record, a stop source's candidates, procmgr's process and child list entries, a
+  PCI function word, a `MINT_CLASS_SEND`, `SET_DRIVERS_DIR` or `BIND_DRIVERS` request's block, an
+  input event word, the reason a `QUERY_PROCESS` answer gives, the request gate's decision on
+  sessiond's four tables, logd's session-minter and session-endpoint tables
+  (`log_labels::MINTER_TABLE`, `SESSION_TABLE`) and logd's read of each minter request, devmgr's,
+  acpid's and the IOMMU drivers' tables, procmgr's tables of its service and crash endpoints
+  (`procmgr_labels::TABLE`, `CRASH_TABLE`), a filesystem driver's `ENDPOINT_TABLE` and the view
+  service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its
   `INIT`, `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and
   sessiond's, a resolver's and the leader's of their answers (`viewd_labels`), a filesystem driver's
   decode of `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`)
   and vfsd's of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall
   wrappers: a creator's bootstrap round, its positional slots, its named entries and a child's
-  request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
-  (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
+  request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA
+  calls (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a pull
   request whose change can affect it runs it locally (`cargo xtask fuzz ipc`), as it runs
   `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
@@ -532,6 +557,14 @@ service executes as built, since procmgr verified it.
   refusals on every header, cap and region, and the tally and the name by their steps (a chunk from
   any state) and whole to a short bound ([testing.md](testing.md) § Bounded verification); CI's
   `kani` jobs run them.
+- `devmgr-acpid` (`xtask/fuzz/targets/src/bin/devmgr-acpid.rs`) drives
+  `devmgr_firmware::property::acpid_holds` over a label and the data words of a message, from the
+  seeds in `services/devmgr/firmware/fuzz/devmgr-acpid/seeds/`, one or more of each request acpid
+  sends devmgr's control thread; a pull request whose change can affect it runs it locally
+  (`cargo xtask fuzz devmgr-acpid`), and `kani-fuzz.yml`'s `fuzz` job runs it on each push to
+  `master`. The `proofs` modules of `services/devmgr/firmware/src/acpid_request.rs` and
+  `services/devmgr/firmware/src/acpid.rs` prove the same decoder ([testing.md](testing.md) §
+  Bounded verification); CI's `kani` jobs run them.
 
 **Gaps.**
 
@@ -545,14 +578,11 @@ service executes as built, since procmgr verified it.
 - The fatal services do not yet meet the four rules everywhere. Requests are decoded by each
   dispatcher, under no shared property, until the request gate's conversions
   ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
-  [#1915](https://github.com/kottlerg/seraph/issues/1915)); devmgr's PCI scan, message-capability
-  and acpid request decoders ([#1920](https://github.com/kottlerg/seraph/issues/1920)) carry no
-  property, fuzz target or proof. Every call of a fatal service to a less-trusted server,
-  and every per-client resource, that the Mitigations above do not name is a gap until the inventory
-  of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; no reply from
-  a less-trusted server is
-  yet decoded whole under rule 1. The calls known to wait unbounded and to decode their replies in
-  place are vfsd's to the block driver
+  [#1915](https://github.com/kottlerg/seraph/issues/1915)). Every call of a fatal service to a
+  less-trusted server, and every per-client resource, that the Mitigations above do not name is a
+  gap until the inventory of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with
+  its bound; no reply from a less-trusted server is yet decoded whole under rule 1. The calls known
+  to wait unbounded and to decode their replies in place are vfsd's to the block driver
   (`services/vfsd/src/partition.rs`, and `BLK_RETIRE_PARTITION` and `REGISTER_PARTITION` in
   `services/vfsd/src/main.rs`), devmgr's to the IOMMU driver (`call_on` in
   `services/devmgr/src/iommu.rs`) and its listing of the drivers directory (`list_dir` in
@@ -913,6 +943,12 @@ describes the remapping units truly.
   Discovery and Programming, § Interrupt Delivery; `carve_pci_device` and `give_msix` in
   `services/devmgr/src/bind.rs`, `services/devmgr/src/intremap.rs`, `reach_interrupt_file` in
   `services/devmgr/src/dma.rs`).
+- devmgr's scan of PCI configuration space ends whatever a device answers, and records only values
+  in range: each loop has a fixed bound, a capability list ends at a pointer into the standard
+  header or after as many entries as it has slots, and an MSI-X table, its Pending Bit Array and a
+  `VirtIO` structure are recorded only inside an MMIO BAR the scan sized (`scan` in
+  `services/devmgr/firmware/src/scan.rs`; `CapabilityWalk`, `Msi::decode` and `Msix::decode` in
+  `services/devmgr/firmware/src/pci.rs`).
 - A driver takes a used-ring element only for a chain it has outstanding, with its length clamped
   to the chain's device-writable buffers, and refuses a used index past its outstanding chains,
   freeing nothing on a refusal; it reads each device-written field once and never reads back the
@@ -938,6 +974,19 @@ describes the remapping units truly.
   chain submitted and every used element taken keeps the queue's bookkeeping consistent and frees
   only an outstanding chain, and the placement of a configuration word and the settling of a 64-bit
   read ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
+- `devmgr-pci` (`xtask/fuzz/targets/src/bin/devmgr-pci.rs`) drives
+  `devmgr_firmware::property::pci_holds` over the scan of a configuration space of up to 8 functions
+  of any header, BARs and capability list, each record judged against a second reading of the
+  header, and over the scan of a device that answers each read with any bytes, from the seeds in
+  `services/devmgr/firmware/fuzz/devmgr-pci/seeds/`; a pull request whose change can affect it runs
+  it locally (`cargo xtask fuzz devmgr-pci`), and `kani-fuzz.yml`'s `fuzz` job runs it on each push
+  to `master`.
+- The `proofs` modules of `services/devmgr/firmware/src/pci.rs` and
+  `services/devmgr/firmware/src/scan.rs` prove the start and each step of the capability-list walk
+  by induction, the decode of an MSI and of an MSI-X capability of any registers, and the scan's
+  steps over a function of any image: the functions probed, a function's identity, its BARs, and the
+  message capability or `VirtIO` structure at any slot ([testing.md](testing.md) § Bounded
+  verification); CI's `kani` jobs run them.
 - The booted `dma-confinement` and `hotplug` cases test the confinement policy and hot-add
   ([testing.md](testing.md) § Gating).
 - svctest's `blk_regions` phase tests the hold: a registered region's frames whose lender revoked

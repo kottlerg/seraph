@@ -88,10 +88,10 @@ feature (§ x86-64 Mechanism, Decision):
   Zicfiss enabled they enforce, and without it they do nothing. The path is testable under the
   emulator CI uses.
 - **x86-64: CET supervisor shadow stacks (SHSTK)**, tracked in
-  [#1083](https://github.com/kottlerg/seraph/issues/1083). CI can
-  validate only the path without CET: TCG does not emulate CET, and the QEMU of the CI image
-  cannot offer it to the ktest cell's KVM boot. A local KVM boot on CET hardware validates the
-  enabled path.
+  [#1083](https://github.com/kottlerg/seraph/issues/1083). CI can validate only the path without
+  CET: TCG does not emulate CET, and no CI runner tried gives a guest both `CET_SS` and an IBRS the
+  kernel takes in place of the retpoline sequence (check 7). A local KVM boot on CET hardware
+  validates the enabled path.
 - **No software ShadowCallStack on either architecture.** On riscv64 it is a compile-time
   alternative to Zicfiss, not a complement: both instrument the same prologues and epilogues, and
   the software form protects less (§ Options). On x86-64 the toolchain does not offer it.
@@ -348,7 +348,7 @@ throwaway and are not in the tree.
      feature); it was open, so no nightly carries it.
 2. **The OpenSBI in the boot path implements FWFT `SHADOW_STACK`.** QEMU's `-machine virt`
    runs its bundled OpenSBI below the EDK2 firmware. The CI boot log (the riscv64 ktest cells
-   on `ubuntu-26.04`, QEMU 10.2) prints `OpenSBI v1.8`, `Runtime SBI Version : 3.0`, and `fwft`
+   on `ubuntu-26.04`, QEMU 11.1.4) prints `OpenSBI v1.8`, `Runtime SBI Version : 3.0`, and `fwft`
    among the standard SBI extensions; QEMU 11.1.3 as packaged on the development host bundles
    OpenSBI v1.8.1. OpenSBI v1.8's `lib/sbi/sbi_fwft.c` implements `SHADOW_STACK` as
    `menvcfg.SSE`, reported as supported only on a hart with Zicfiss, and `lib/sbi/sbi_hart.c`
@@ -371,15 +371,14 @@ throwaway and are not in the tree.
    - The gap: with `ssp` on an ordinary readable and writable page, `sspush` stored and
      decremented `ssp` without a fault, and `sspopchk` raised the software-check exception
      instead of the store/AMO access fault the privileged specification requires. QEMU's page
-     walk (`get_physical_address` in `target/riscv/cpu_helper.c` at v10.2.0, the same code in
-     `target/riscv/tcg/cpu_helper.c` on its development branch) refuses a shadow-stack access
-     only to a read-only page. Under TCG a test can therefore rely on the mismatch fault and on
-     the protection of SS pages from ordinary stores, and not on the fault of a shadow-stack
-     access outside an SS page.
+     walk (`get_physical_address` in `target/riscv/tcg/cpu_helper.c` at 11.1.4) refuses a
+     shadow-stack access only to a read-only page. Under TCG a test can therefore rely on the
+     mismatch fault and on the protection of SS pages from ordinary stores, and not on the fault of
+     a shadow-stack access outside an SS page.
 
-   The program was not run on the QEMU 10.2 and OpenSBI v1.8 of the CI image; their sources
-   were read as checks 2 and 3 cite them. QEMU 11.1.3 under TCG also refuses the x86-64
-   `cet-ss` and `cet-ibt` CPU properties ("TCG doesn't support requested feature").
+   The program was not run on the QEMU 11.1.4 and OpenSBI v1.8 of the CI image; their sources were
+   read as checks 2 and 3 cite them. QEMU 11.1.3 under TCG also refuses the x86-64 `cet-ss` and
+   `cet-ibt` CPU properties ("TCG doesn't support requested feature").
 4. **Zicfiss is optional in RVA23.** The RVA23 profile text lists Zicfiss under RVA23U64
    Optional Extensions, Expansion Options, and states that RVA23S64 has the same unprivileged
    options as RVA23U64. It lists Zimop and Zcmop among the RVA23U64 mandatory extensions, which
@@ -400,13 +399,24 @@ throwaway and are not in the tree.
    lost outside the kernel, and the `cet` case counts such a boot as inconclusive on a host that is
    itself a guest (§ x86-64 Mechanism, Test). The kernel has not run on shadow stacks on a host
    that is not a guest ([#1160](https://github.com/kottlerg/seraph/issues/1160)).
+7. **No CI runner tried runs the kernel on shadow stacks.** The runners are GitHub's `ubuntu-26.04`
+   ones, themselves guests, tried in December 2026 with QEMU 11.1.4 under KVM. The AMD ones (EPYC
+   7763, 9V74 and 9V45) give the guest `cet-ss` and report no Automatic IBRS (CPUID leaf
+   0x80000021, EAX bit 8, is clear): the 7763, a Zen 3 part, has none, and the hypervisor hides it
+   on the later two. On all six jobs that booted the kernel as it is, on a 7763 or a 9V74, it
+   logged `shadow stacks: off, CET_SS reported but the retpoline sequence is selected`. The Intel
+   one (Xeon 6975P-C) has enhanced IBRS, and its KVM does not give the guest `cet-ss`, so QEMU
+   refused to start. A throwaway build whose selection left the retpoline sequence out ran on
+   shadow stacks on two 9V45 runners and one 7763: `cargo xtask test cet` passed on each, and of 21
+   ktest boots none lost the CET state as check 6 describes and one failed, in a test case's Memory
+   donation. On the AMD runners the missing IBRS, not CET, keeps the enabled path out of CI.
 
 Sources read: the CFI chapters of the RISC-V ISA manual (`src/unpriv/cfi.adoc` and
 `src/priv/cfi.adoc` of `riscv/riscv-isa-manual`), the Firmware Features extension of the SBI
 specification (`src/ext-firmware-features.adoc` of `riscv-non-isa/riscv-sbi-doc`), the RVA23
 profile (`src/rva23-profile.adoc` of `riscv/riscv-profiles`), OpenSBI at tag v1.8, and QEMU's
 `target/riscv` at tags v9.0.0, v9.1.0, v9.2.0 and v10.2.0 and on its development branch, each as
-published in November 2026.
+published in November 2026, and at release 11.1.4, read in December 2026.
 
 ---
 

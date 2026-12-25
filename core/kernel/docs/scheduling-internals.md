@@ -2786,28 +2786,27 @@ is opportunistic: SBI SSE and Sscofpmf are optional, and so is an x86-64 PMU
 leaves the all-CPU wedge to the next row of **Does NOT catch** below.
 
 Under QEMU's TCG without icount the riscv64 detector's checks do not come at its period, and it
-fires no earlier than on hardware. QEMU (the lines are 10.2's, the CI image's) counts the cycle
-event in host time-stamp-counter ticks (`target/riscv/csr.c:1239-1267`,
+fires no earlier than on hardware. QEMU (the lines are 11.1.4's, CI's) counts the cycle event in
+host time-stamp-counter ticks (`target/riscv/tcg/csr.c:1281-1307`,
 `riscv_pmu_ctr_get_fixed_counters_val` reads `cpu_get_host_ticks()`) but schedules the overflow as
-if the counter ran at the 10 MHz timebase (`target/riscv/pmu.c:366-377`, `pmu_icount_ticks_to_ns`,
-which `riscv_pmu_setup_timer` at 532-563 uses), so by that reading a period measured at a few GHz
-overflows some 600 s after it is armed rather than 2 s; the wedge case's spin boots run under icount
-for that reason. A hart halted in `wfi` does not follow that reading: the wedge case's halt boots
-leave one, and in CI it takes its checks within about a period, so its detector reports it after
-the heartbeat check's report. That order rests on `hardlockup::stall_ticks` alone, never on when
-the overflow comes. Under icount at `shift=0` (`cargo xtask run --icount`) the counter and its
-overflow agree, since both count instructions, and on hardware they are one: the mismatch is the
-emulator's. The wedge case's spin boots run at `shift=3`, where the overflow comes after eight
-times the period's count, which delays the check and leaves its verdict as it is. It
-moves only the time of the check, never its verdict, which reads the interrupted mode, the
-interrupt mask and the CPU's own heartbeat at the moment the check runs: a late check sees a wedge
-that is still there late, and a CPU that recovered, or never stalled, unmasked or with a fresh
-heartbeat, as it is. QEMU
-also counts each event on one counter alone, the first claimed for it (`target/riscv/pmu.c:379-418`,
-`riscv_pmu_update_event_map`), so a user configuration (`SYS_PMU_CONFIGURE`) releases the kernel
-counter before it claims its own and claims the kernel counter again after ([perfmon.md](perfmon.md)
-§ The kernel counter): under QEMU the detector is blind on a CPU while a configuration there counts
-cycles.
+if the counter ran at the 10 MHz timebase (`target/riscv/tcg/pmu.c:284-295`,
+`pmu_icount_ticks_to_ns`, which `riscv_pmu_setup_timer` at 429-477 uses), so by that reading a
+period measured at a few GHz overflows some 600 s after it is armed rather than 2 s; the wedge
+case's spin boots run under icount for that reason. A hart halted in `wfi` does not follow that
+reading: the wedge case's halt boots leave one, and in CI it takes its checks within about a period,
+so its detector reports it after the heartbeat check's report. That order rests on
+`hardlockup::stall_ticks` alone, never on when the overflow comes. Under icount at `shift=0` (`cargo
+xtask run --icount`) the counter and its overflow agree, since both count instructions, and on
+hardware they are one: the mismatch is the emulator's. The wedge case's spin boots run at `shift=3`,
+where the overflow comes after eight times the period's count, which delays the check and leaves its
+verdict as it is. It moves only the time of the check, never its verdict, which reads the
+interrupted mode, the interrupt mask and the CPU's own heartbeat at the moment the check runs: a
+late check sees a wedge that is still there late, and a CPU that recovered, or never stalled,
+unmasked or with a fresh heartbeat, as it is. QEMU also counts each event on one counter alone, the
+first claimed for it (`target/riscv/tcg/pmu.c:297-339`, `riscv_pmu_update_event_map`), so a user
+configuration (`SYS_PMU_CONFIGURE`) releases the kernel counter before it claims its own and claims
+the kernel counter again after ([perfmon.md](perfmon.md) § The kernel counter): under QEMU the
+detector is blind on a CPU while a configuration there counts cycles.
 
 Tripwires outside the latch: the two `wake_pending` clears in `schedule()`
 (the same-thread re-mark and the dispatch flip) print a single-shot line

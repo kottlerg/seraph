@@ -320,14 +320,6 @@ jobs:
         with:
           mode: install
 
-      - name: Log QEMU versions
-        # A missing binary fails here rather than at the first boot. The
-        # version floor and the pinned image's QEMU are in
-        # docs/build-system.md § QEMU and Firmware and § Continuous Integration.
-        run: |
-          qemu-system-x86_64 --version
-          qemu-system-riscv64 --version
-
       - name: Report the runner's performance counters
         # Reported only: CI boots x86-64 under TCG, which offers the guest no
         # PMU, but for the ktest cell's KVM boot (below), so in every other

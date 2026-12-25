@@ -40,8 +40,8 @@
 //!   disk one of them and every page swapped one on disk, and the fixture
 //!   reading every page of its main region, each chunk on disk faulted,
 //!   redirected to swapd, and restored intact, and none left on disk;
-//! * `QUERY_RESIDENCY` refused `UNAUTHORIZED` over svctest's procmgr cap,
-//!   which carries no debug authority, and `INVALID_BADGE` for the fixture
+//! * `QUERY_RESIDENCY` refused by procmgr's request gate over svctest's
+//!   procmgr cap, which carries no debug authority, and `INVALID_BADGE` for the fixture
 //!   once it has exited;
 //! * and once the fixture is gone, the end of `memmgr_swap`, as
 //!   `memmgr_swap_client` requires it.
@@ -306,7 +306,7 @@ fn written_by_swapd(
     );
     assert_eq!(
         unauthorized.label,
-        procmgr_errors::UNAUTHORIZED,
+        ipc::gate::REQUEST_REFUSED,
         "{PHASE}: QUERY_RESIDENCY without the debug authority replied {:#x}",
         unauthorized.label
     );

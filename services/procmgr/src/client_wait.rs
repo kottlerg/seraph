@@ -19,6 +19,7 @@
 //! refusal carries back every cap the request delivered.
 
 use crate::ProcmgrCtx;
+use crate::request::Request;
 use ipc::serve::Reply;
 use ipc::{IpcMessage, procmgr_errors};
 use process_table::app_read::Deadline;
@@ -42,7 +43,7 @@ impl<'c> ClientWait<'c>
     /// `req.caps()` in their order, which leaves procmgr none of them
     /// (`process_table::client_waits::refuse_busy`), and return `None`.
     pub fn admit(
-        req: &IpcMessage,
+        req: &Request<'_>,
         ctx: &'c ProcmgrCtx,
         ipc_buf: *mut u64,
         reply: &mut Reply,
@@ -52,17 +53,17 @@ impl<'c> ClientWait<'c>
         // its tree when it is not, read under the table lock and before the
         // count's lock is taken; badge 0, init's and svcmgr's un-badged cap,
         // is a fatal service (`process_table::Creator::UNBADGED`).
-        let standing = ctx.tables.lock().table.wait_standing(req.badge);
+        let standing = ctx.tables.lock().table.wait_standing(req.badge());
         let entered = ctx
             .client_waits
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .enter(req.badge, standing, crate::now_ns());
+            .enter(req.badge(), standing, crate::now_ns());
         if entered.is_ok()
         {
             return Some(Self {
                 waits: &ctx.client_waits,
-                badge: req.badge,
+                badge: req.badge(),
                 standing,
             });
         }

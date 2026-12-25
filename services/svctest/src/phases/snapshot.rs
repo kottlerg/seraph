@@ -44,8 +44,7 @@
 //! Notification to reply `OUT_OF_MEMORY` and procmgr to log the step that
 //! failed, the account's grant request, with the call's error
 //! ([`refused_account`]), and then the refusals ([`refusals`]):
-//! `UNAUTHORIZED` without the debug authority, `INVALID_ARGUMENT` without an
-//! account, and `INVALID_BADGE` for the badge of the child once it has exited.
+//! the request gate's without the debug authority and without an account, and `INVALID_BADGE` for the badge of the child once it has exited.
 //!
 //! Last, a delegate ([`delegate`]): a `snapshot-delegator` child, created on
 //! an endpoint of the phase, passes the phase a `RIGHTS_ALL` derive of its own
@@ -1123,8 +1122,8 @@ fn refused_account(logd_query: u64, authority: u64, badge: u64)
     super::logd_restart::await_line_after(logd_query, ACCOUNT_CALL_FAILED, sent_us, PHASE);
 }
 
-/// The refusals: `UNAUTHORIZED` over svctest's procmgr cap, which carries no
-/// debug authority; `INVALID_ARGUMENT` without an account; `INVALID_BADGE`
+/// The refusals: the request gate's over svctest's procmgr cap, which
+/// carries no debug authority, and without an account; `INVALID_BADGE`
 /// for `gone`, the badge of a process that has exited.
 fn refusals(authority: u64, gone: u64)
 {
@@ -1133,13 +1132,13 @@ fn refusals(authority: u64, gone: u64)
         (
             procmgr,
             Some(account()),
-            procmgr_errors::UNAUTHORIZED,
+            ipc::gate::REQUEST_REFUSED,
             "without the debug authority",
         ),
         (
             authority,
             None,
-            procmgr_errors::INVALID_ARGUMENT,
+            ipc::gate::REQUEST_REFUSED,
             "without an account",
         ),
         (

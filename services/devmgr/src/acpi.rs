@@ -28,81 +28,21 @@ use std::sync::mpsc;
 
 use firmware::acpi::{FixedRegister, ResetRegister, SleepRegister};
 use firmware::acpid::{
-    Address, ConfigAccess, ConfigError, ConfigOp, Disagreement, Grants, Osc, PrtMode, PrtTable,
-    Push, Range, Space, Window,
+    Address, ConfigAccess, ConfigError, ConfigOp, Disagreement, Grants, Osc, PrtMode, Push, Range,
+    Space,
 };
+use firmware::acpid_request::Request;
 use firmware::resource::CarveError;
 use ipc::IpcMessage;
 use ipc::devmgr_errors as errors;
 use ipc::devmgr_labels as labels;
 
 use crate::caps::{DevmgrCaps, Firmware};
-use crate::hotplug::{Event, Hotplug};
+use crate::hotplug::Hotplug;
 use crate::{IrqRangeAllocator, arch, bind, tables};
 
 /// The data words of the longest reply, `QUERY_HOST_BRIDGE`'s.
 const REPLY_WORDS: usize = 9;
-
-/// One acpid request the control thread runs, decoded.
-pub enum Request
-{
-    /// `ACPI_REGION_GRANT`.
-    Region
-    {
-        space: Space, base: u64, len: u64
-    },
-    /// `ACPI_PCI_CONFIG`.
-    Config
-    {
-        op: ConfigOp,
-        function: Address,
-        offset: u64,
-        width: u64,
-        value: u64,
-    },
-    /// `OSC_RESULT`.
-    Osc
-    {
-        segment: u16,
-        bus: u8,
-        osc: Osc,
-        asked: u32,
-    },
-    /// `BRIDGE_WINDOWS`.
-    Windows
-    {
-        segment: u16,
-        bus: u8,
-        windows: Vec<Window>,
-    },
-    /// `PRT_TABLE`; `bridge` is the PCI-to-PCI bridge whose table it is,
-    /// `None` for the host bridge's root bus.
-    Prt
-    {
-        segment: u16,
-        bus: u8,
-        bridge: Option<Address>,
-        mode: PrtMode,
-        table: Box<PrtTable>,
-    },
-    /// `QUERY_HOST_BRIDGE`.
-    HostBridge
-    {
-        ordinal: u64
-    },
-    /// `QUERY_ACPI_RESOURCES` of `ACPI_SCI`.
-    Sci,
-    /// `QUERY_ACPI_RESOURCES` of `ACPI_SLEEP_CONTROL` or
-    /// `ACPI_SLEEP_STATUS`.
-    Sleep(SleepRegister),
-    /// `QUERY_ACPI_RESOURCES` of `ACPI_RESET`.
-    Reset,
-    /// `ACPI_HOTPLUG`: `event` at the slot of the port at `port`.
-    Hotplug
-    {
-        event: Event, port: Address
-    },
-}
 
 /// What the control thread hands back for a worker to reply with.
 pub struct Reply
@@ -157,158 +97,6 @@ pub struct Job
 
 /// The worker's end of the control thread's job channel.
 pub type Jobs = mpsc::Sender<Job>;
-
-/// Decode an acpid request a worker posts to the control thread, its gate
-/// and version checked. `Err` with the reply label otherwise:
-/// `INVALID_REQUEST` for a malformed request, `UNKNOWN_OPCODE` for a label
-/// that is not one.
-pub fn decode(msg: &IpcMessage) -> Result<Request, u64>
-{
-    let invalid = errors::INVALID_REQUEST;
-    let bridge = |msg: &IpcMessage| {
-        Ok::<_, u64>((
-            u16::try_from(msg.word(1)).map_err(|_| invalid)?,
-            u8::try_from(msg.word(2)).map_err(|_| invalid)?,
-        ))
-    };
-    let dword = |word: u64| u32::try_from(word).map_err(|_| invalid);
-    if firmware::acpid::request_words(msg.label, msg.word(3)).is_some_and(|n| msg.word_count() < n)
-    {
-        return Err(invalid);
-    }
-    Ok(match msg.label
-    {
-        labels::ACPI_REGION_GRANT => Request::Region {
-            space: match msg.word(1)
-            {
-                labels::ACPI_SPACE_MEMORY => Space::Memory,
-                labels::ACPI_SPACE_IO => Space::Io,
-                _ => return Err(invalid),
-            },
-            base: msg.word(2),
-            len: msg.word(3),
-        },
-        labels::ACPI_PCI_CONFIG => Request::Config {
-            op: match msg.word(1)
-            {
-                labels::ACPI_CONFIG_READ => ConfigOp::Read,
-                labels::ACPI_CONFIG_WRITE => ConfigOp::Write,
-                _ => return Err(invalid),
-            },
-            function: unpack_function(msg.word(2)).ok_or(invalid)?,
-            offset: msg.word(3),
-            width: msg.word(4),
-            value: msg.word(5),
-        },
-        labels::OSC_RESULT =>
-        {
-            let (segment, bus) = bridge(msg)?;
-            let evaluated = match msg.word(3)
-            {
-                0 => false,
-                1 => true,
-                _ => return Err(invalid),
-            };
-            Request::Osc {
-                segment,
-                bus,
-                osc: Osc {
-                    evaluated,
-                    status: dword(msg.word(4))?,
-                    control: dword(msg.word(5))?,
-                },
-                asked: dword(msg.word(6))?,
-            }
-        }
-        labels::BRIDGE_WINDOWS =>
-        {
-            let (segment, bus) = bridge(msg)?;
-            let count = usize::try_from(msg.word(3))
-                .ok()
-                .filter(|&c| c <= labels::MAX_BRIDGE_WINDOWS)
-                .ok_or(invalid)?;
-            let words: Vec<u64> = (0..count.saturating_mul(3))
-                .map(|i| msg.word(i.saturating_add(4)))
-                .collect();
-            Request::Windows {
-                segment,
-                bus,
-                windows: firmware::acpid::windows_from_words(&words).ok_or(invalid)?,
-            }
-        }
-        labels::PRT_TABLE =>
-        {
-            let (segment, bus) = bridge(msg)?;
-            prt_request(msg, segment, bus).ok_or(invalid)?
-        }
-        labels::QUERY_HOST_BRIDGE => Request::HostBridge {
-            ordinal: msg.word(1),
-        },
-        labels::QUERY_ACPI_RESOURCES => resources_request(msg.word(1)).ok_or(invalid)?,
-        labels::ACPI_HOTPLUG => hotplug_request(msg)?,
-        _ => return Err(errors::UNKNOWN_OPCODE),
-    })
-}
-
-/// The `QUERY_ACPI_RESOURCES` the control thread serves, by its `data[1]`;
-/// `None` for one a registry worker answers or none.
-fn resources_request(which: u64) -> Option<Request>
-{
-    match which
-    {
-        labels::ACPI_SCI => Some(Request::Sci),
-        labels::ACPI_RESET => Some(Request::Reset),
-        labels::ACPI_SLEEP_CONTROL => Some(Request::Sleep(SleepRegister::Control)),
-        labels::ACPI_SLEEP_STATUS => Some(Request::Sleep(SleepRegister::Status)),
-        _ => None,
-    }
-}
-
-/// `PRT_TABLE` of the host bridge `(segment, bus)`, decoded; `None` for an
-/// unknown mode or a malformed bridge or table.
-fn prt_request(msg: &IpcMessage, segment: u16, bus: u8) -> Option<Request>
-{
-    let mode = match msg.word(3)
-    {
-        labels::PRT_ROUTES => PrtMode::Routes,
-        labels::PRT_PIC_MODE => PrtMode::PicMode,
-        _ => return None,
-    };
-    let bridge = match msg.word(4)
-    {
-        labels::PRT_ROOT_BUS => None,
-        word => Some(unpack_function(word)?),
-    };
-    let words: Vec<u64> = (5..labels::PRT_TABLE_WORDS).map(|i| msg.word(i)).collect();
-    Some(Request::Prt {
-        segment,
-        bus,
-        bridge,
-        mode,
-        table: Box::new(firmware::acpid::prt_from_words(&words)?),
-    })
-}
-
-/// `ACPI_HOTPLUG`, decoded; `Err(INVALID_REQUEST)` for an unknown event or
-/// a malformed address.
-fn hotplug_request(msg: &IpcMessage) -> Result<Request, u64>
-{
-    let event = match msg.word(1)
-    {
-        labels::HOTPLUG_ADDED => Event::Added,
-        labels::HOTPLUG_REMOVED => Event::Removed,
-        _ => return Err(errors::INVALID_REQUEST),
-    };
-    let port = unpack_function(msg.word(2)).ok_or(errors::INVALID_REQUEST)?;
-    Ok(Request::Hotplug { event, port })
-}
-
-/// The address `labels::pci_function` packed into `word`; `None` when a
-/// bit above the segment is set.
-fn unpack_function(word: u64) -> Option<Address>
-{
-    labels::PciLocation::from_word(word).map(|at| (at.segment, at.bus, at.device, at.function))
-}
 
 /// Post `request` to the control thread through `jobs`, wake it with
 /// `signal`, wait for its reply, and leave that in `reply`. A reply that
@@ -369,14 +157,14 @@ pub const fn on_control(block: u64) -> bool
     )
 }
 
-/// `QUERY_ACPI_RESOURCES`, past its gate and version check: reply with a
-/// narrow `IoPort` over the FADT's fixed register block `msg` names, its
+/// `QUERY_ACPI_RESOURCES`, admitted by its gate: reply with a narrow
+/// `IoPort` over the FADT's fixed register block `block` names, its
 /// first port, its port count, the value the FADT gives with it and its
 /// space, the I/O space.
-pub fn query_resources(firmware: &Firmware, msg: &IpcMessage, reply: &mut ipc::serve::Reply)
+pub fn query_resources(firmware: &Firmware, block: u64, reply: &mut ipc::serve::Reply)
 {
     use firmware::acpi::FadtBlock;
-    let block = match msg.word(1)
+    let block = match block
     {
         labels::ACPI_PM1A_EVT => FadtBlock::Pm1aEvt,
         labels::ACPI_PM1A_CNT => FadtBlock::Pm1aCnt,

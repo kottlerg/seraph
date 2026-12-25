@@ -64,8 +64,9 @@ acpid is a provider: its recipe's `provides = acpid.power:client+power` makes sv
 service endpoint and publish on it the seed-only `acpid.power`, carrying the `POWER_AUTHORITY`
 right, which only pwrmgr seeds. An svctest image and a test image stage acpid's test recipe, whose
 `provides` adds `acpid.deny:client`, so svcmgr also publishes the public `acpid.deny`, a SEND
-without that right. Once its start-up ends, two receiver threads serve the power requests on that
-endpoint (§ Power requests); a request sent during start-up waits in the endpoint's queue.
+without that right, and the seed-only `acpid.power.test`, a `SEND|GRANT` with the right, which
+svctest's recipe alone seeds. Once its start-up ends, two receiver threads serve the power requests
+on that endpoint (§ Power requests); a request sent during start-up waits in the endpoint's queue.
 
 ---
 
@@ -73,13 +74,13 @@ endpoint (§ Power requests); a request sent during start-up waits in the endpoi
 
 acpid serves `ipc::acpid_labels` on its endpoint from two receiver threads, which hand each
 `SLEEP`, `QUERY_SLEEP` and `RESET` to the evaluation thread and wait for its answer, so every
-evaluation runs in
-turn on the one thread that owns the namespace. A request is checked in order: the label
-(`UNKNOWN_OPCODE`), the badge's `POWER_AUTHORITY` (`UNAUTHORIZED`), `ACPID_LABELS_VERSION` in
-`data[0]` (`LABEL_VERSION_MISMATCH`), then the argument.
+evaluation runs in turn on the one thread that owns the namespace. Every request passes the request
+gate first ([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract), with the table
+`acpid_labels::TABLE`: every label needs the badge's `POWER_AUTHORITY` and its exact word count,
+and a refused request's capabilities are deleted. The handler then checks the arguments' values.
 
-- `SLEEP`, with the state in `data[1]`, of which only S5 (soft-off) is served, and the end in
-  `data[2]` (`acpid_labels::END_ORDERLY` or `END_ABRUPT`; `INVALID_REQUEST` for another state or
+- `SLEEP`, with the state in `data[0]`, of which only S5 (soft-off) is served, and the end in
+  `data[1]` (`acpid_labels::END_ORDERLY` or `END_ABRUPT`; `INVALID_REQUEST` for another state or
   another end): acpid evaluates `\_S5_` for `SLP_TYPa` (its first element,
   at most 7), runs `\_PTS(5)` when the tables define it (a fault is logged and the sleep goes
   on), then, with the events armed (§ Events), takes and hands on, as the event thread does,
@@ -102,7 +103,7 @@ turn on the one thread that owns the namespace. A request is checked in order: t
   it again, and the power button is left as the quiesce left it: a press taken before or during the
   sleep is delivered once, by the `WAIT_EVENT` it is posted to, which enables the button again. So
   each event is handled once.
-- `QUERY_SLEEP`, with the state in `data[1]`, of which only S5 is served (`INVALID_REQUEST` for
+- `QUERY_SLEEP`, with the state in `data[0]`, of which only S5 is served (`INVALID_REQUEST` for
   another): acpid evaluates `\_S5_` for `SLP_TYPa` as `SLEEP` does and replies `SUCCESS` with a
   derivation of its capability over the register `SLEEP` writes in `caps[0]`, that register's
   port or physical address in `data[0]`, `SLP_TYPa` in `data[1]` and which register it is in
@@ -116,7 +117,7 @@ turn on the one thread that owns the namespace. A request is checked in order: t
   at its start, for its power-off on the death of a core service
   ([pwrmgr](../pwrmgr/README.md#responsibilities)). The derivation is an object of its own, so
   acpid's death, which deletes acpid's capability, leaves the caller's standing.
-- `RESET`, with the end in `data[2]` (`END_ORDERLY` or `END_ABRUPT`; `INVALID_REQUEST` for another):
+- `RESET`, with the end in `data[0]` (`END_ORDERLY` or `END_ABRUPT`; `INVALID_REQUEST` for another):
   acpid writes the FADT's `RESET_VALUE` to its `RESET_REG`, a port, or a byte of memory with a
   volatile byte store, and logs `resetting, RESET_REG=...` before the write (§ The last line).
 - `WAIT_EVENT`: the receiver holds the call, with no bound, until an event is pending, and
@@ -284,7 +285,7 @@ boot. The checks are [docs/devmgr.md](docs/devmgr.md) § Pushes.
 | [services/devmgr/README.md](../devmgr/README.md) | The hardware authority that grants acpid's regions and keeps its results |
 | [services/svcmgr/README.md](../svcmgr/README.md) | Launcher and supervisor; mints the `devmgr.acpi` and `logd.flush` seeds and publishes `acpid.power` and `acpid.deny` |
 | [services/logd/docs/ipc-interface.md](../logd/docs/ipc-interface.md) | The flush barrier acpid waits on before a sleep or reset register write |
-| [services/svctest/README.md](../svctest/README.md) | Services harness; checks what devmgr holds from acpid, the `ACPI_AUTHORITY` gate, and the `POWER_AUTHORITY` gate through `acpid.deny` |
+| [services/svctest/README.md](../svctest/README.md) | Services harness; checks what devmgr holds from acpid, the `ACPI_AUTHORITY` gate, and acpid's request gate through `acpid.deny` and `acpid.power.test` |
 
 ---
 

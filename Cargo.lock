@@ -1313,6 +1313,7 @@ dependencies = [
  "elf",
  "fatfs-parse",
  "hwrng-protocol",
+ "iommu-core",
  "ipc",
  "log",
  "logd-codec",

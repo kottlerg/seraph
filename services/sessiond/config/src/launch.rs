@@ -152,7 +152,7 @@ impl LeaderCreate
     #[must_use]
     pub const fn app_label(self) -> u64
     {
-        (self.label() & !procmgr_labels::CREATE_APP_OPCODE_MASK & !procmgr_labels::CREATE_ARGV_ENV)
+        (self.label() & !procmgr_labels::CREATE_OPCODE_MASK & !procmgr_labels::CREATE_ARGV_ENV)
             | procmgr_labels::CREATE_FROM_APP
     }
 
@@ -263,14 +263,12 @@ mod tests
         );
         let app = both.app_label();
         assert_eq!(
-            app & procmgr_labels::CREATE_APP_OPCODE_MASK,
+            app & procmgr_labels::CREATE_OPCODE_MASK,
             procmgr_labels::CREATE_FROM_APP
         );
         assert_eq!(
-            app & !procmgr_labels::CREATE_APP_OPCODE_MASK,
-            both.label()
-                & !procmgr_labels::CREATE_APP_OPCODE_MASK
-                & !procmgr_labels::CREATE_ARGV_ENV
+            app & !procmgr_labels::CREATE_OPCODE_MASK,
+            both.label() & !procmgr_labels::CREATE_OPCODE_MASK & !procmgr_labels::CREATE_ARGV_ENV
         );
         assert_eq!(app & procmgr_labels::CREATE_APP_REFUSED, 0);
         assert_eq!(

@@ -31,7 +31,7 @@
 //! svctest's own creator, the create flag that asks for the kind is refused
 //! on `CREATE_FROM_APP`. What only a holder of the kind reaches, a label the
 //! kind does not serve and the view installer's own refusals, is decided by
-//! procmgr's request gate (`ipc::procmgr_labels::HANDLE_TABLE`) and its view
+//! procmgr's request gate (`ipc::procmgr_labels::TABLE`) and its view
 //! table (`process_table::view`), whose host tests show it.
 
 use ipc::badge::Rights;
@@ -1069,7 +1069,7 @@ fn refused_labels(handle: u64)
     expect_refusal(
         handle,
         &IpcMessage::builder(CONFIGURE_NAMESPACE).cap(root).build(),
-        Refusal::UnknownLabel,
+        Refusal::WrongKind,
         "CONFIGURE_NAMESPACE on a launcher",
     );
     for (label, what) in [
@@ -1084,7 +1084,7 @@ fn refused_labels(handle: u64)
         expect_refusal(
             handle,
             &IpcMessage::new(label),
-            Refusal::UnknownLabel,
+            Refusal::WrongKind,
             &format!("{what} on a launcher"),
         );
     }

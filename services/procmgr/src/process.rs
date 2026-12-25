@@ -362,8 +362,8 @@ fn forward_death_to_logd(badge: u64, exit_reason: u64)
 // handlers, resolve through this module.
 pub use process_table::{
     ArgvEnvRefusal, CreateTailCaps, ImageSpan, ProcessEntry, ProcessTable, QueryState, RecentExits,
-    ReleaseRefusal, draw_process_badge, release_token_badge, resolve_spawn_sched,
-    resync_exit_reason, split_create_caps,
+    draw_process_badge, release_token_badge, resolve_spawn_sched, resync_exit_reason,
+    split_create_caps,
 };
 
 // ── Process table (impure operations) ─────────────────────────────────────────
@@ -2680,8 +2680,7 @@ fn bind_death_observers(
 /// names this process on its later `START_PROCESS`, `CONFIGURE_*`,
 /// `QUERY_PROCESS`, and `DESTROY_PROCESS` calls; its kind tells it from the
 /// child's own procmgr cap, so `DECLARE_NO_DEBUG` and `REGISTER_THREAD`,
-/// which name their sender, are refused on it
-/// (`process_table::served_on_handle`, `procmgr_labels::HANDLE_TABLE`).
+/// which name their sender, are refused on it (`procmgr_labels::TABLE`).
 ///
 /// # Errors
 /// `procmgr_errors::OUT_OF_MEMORY` when either cannot be derived; none is
@@ -4641,28 +4640,23 @@ pub fn reap_dead(badge: u64, exit_reason: u64, memmgr_ep: u64, ipc_buf: *mut u64
 }
 
 /// Send memmgr the held-back `PROCESS_DIED` of the torn-down
-/// `CREATE_DMA_HOLD` child the release token `sender` names (`RELEASE_HOLD`),
-/// then drop procmgr's badged memmgr SEND for it.
-///
-/// # Errors
-/// [`ReleaseRefusal::Unauthorized`] when `sender` is not a release token, the
-/// hold staying; [`ReleaseRefusal::NotHeld`] when the table keeps no reclaim
-/// for the token's child.
-pub fn release_hold(
-    sender: u64,
-    memmgr_ep: u64,
-    ipc_buf: *mut u64,
-    tables: &Tables,
-) -> Result<(), ReleaseRefusal>
+/// `CREATE_DMA_HOLD` child `badge` (`RELEASE_HOLD`), then drop procmgr's
+/// badged memmgr SEND for it. Returns whether the table kept a reclaim for it.
+pub fn release_hold(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables) -> bool
 {
     // The hold is taken under the table lock; memmgr is told after it.
-    let held = tables.lock().table.holds_mut().release(sender)?;
+    let held = tables.lock().table.holds_mut().release(badge);
+    let Some(held) = held
+    else
+    {
+        return false;
+    };
     notify_memmgr_died(memmgr_ep, held.memmgr_badge, ipc_buf);
     if held.memmgr_send_cap != 0
     {
         let _ = syscall::cap_delete(held.memmgr_send_cap);
     }
-    Ok(())
+    true
 }
 
 /// Have memmgr make the range `[va, va + len)` of the process its badge

@@ -88,9 +88,7 @@ fn bootstrap(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<PlatformDeliver
 /// deserialising.
 fn query_framebuffer_info(devmgr_ep: u64, ipc_buf: *mut u64) -> Option<FramebufferInfo>
 {
-    let request = IpcMessage::builder(devmgr_labels::QUERY_DEVICE_INFO)
-        .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
-        .build();
+    let request = IpcMessage::new(devmgr_labels::QUERY_DEVICE_INFO);
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { ipc::ipc_call(devmgr_ep, &request, ipc_buf) }.ok()?;
     if reply.label != 0

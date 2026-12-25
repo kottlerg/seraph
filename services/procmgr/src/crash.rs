@@ -20,7 +20,7 @@
 //! The decliner is a thread of its own so that a receive on the endpoint
 //! never waits behind procmgr's request workers. The handover is a message on
 //! the endpoint itself: the worker serving the registration calls the
-//! endpoint with [`PARK_LABEL`], which the decliner receives only after every
+//! endpoint with [`CRASH_PARK`], which the decliner receives only after every
 //! fault queued ahead of it, so it parks holding none. No stop is involved,
 //! and no fault is ever left with a receiver that does not run.
 //!
@@ -36,15 +36,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::IpcMessage;
+use ipc::procmgr_labels::{CRASH_PARK, CRASH_TABLE, CrashOp};
 use ipc::serve::{Reply, next_request};
 use process_table::crash_registrant::Registrant;
-use syscall_abi::{FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_LABEL, FAULT_REPLY_KILL};
-
-/// The label of the handover message a procmgr request worker sends the
-/// decliner on the crash endpoint, un-badged. Every fault the kernel delivers
-/// carries `FAULT_LABEL` and the badge of a process's binding, never zero, and
-/// only procmgr holds a `SEND` on the endpoint, so nothing else carries it.
-const PARK_LABEL: u64 = 0;
+use syscall_abi::{FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_REPLY_KILL};
 
 /// The crash endpoint (procmgr's full cap on it); 0 when it could not be
 /// created, and no process is then bound to it.
@@ -110,7 +105,8 @@ pub fn start()
     ENDPOINT.store(ep, Ordering::Release);
 }
 
-/// The decliner: receive each fault on the crash endpoint and decline it;
+/// The decliner: receive each message on the crash endpoint and check it
+/// against [`CRASH_TABLE`]; decline a fault, and refuse what no row admits;
 /// on the handover message, answer it and park on `wake` until procmgr takes
 /// the endpoint back. It is the endpoint's one receiving thread while it
 /// serves ([`Reply::new`]): a decline ends its turn and rides the next
@@ -136,10 +132,20 @@ fn decline_loop(ep: u64, wake: u64) -> !
                 continue;
             }
         };
-        if msg.label == FAULT_LABEL
+        match ipc::gate::gate(&CRASH_TABLE, &msg).map(|admitted| admitted.op())
         {
-            slot.set(decline(&msg));
-            continue;
+            Ok(CrashOp::Fault) =>
+            {
+                slot.set(decline(&msg));
+                continue;
+            }
+            Ok(CrashOp::Park) =>
+            {}
+            Err(refused) =>
+            {
+                slot.set(refused.reply());
+                continue;
+            }
         }
         // The handover: answer it, then wait for the endpoint back. A wait
         // the kernel cancels is waited again; only `take_back`'s signal
@@ -247,7 +253,7 @@ fn register_locked(
     // The decliner answers once it has declined every fault queued ahead of
     // the call, and then receives no more.
     // SAFETY: ipc_buf is the serving worker's registered IPC buffer page.
-    if unsafe { ipc::ipc_call(ep, &IpcMessage::new(PARK_LABEL), ipc_buf) }.is_err()
+    if unsafe { ipc::ipc_call(ep, &IpcMessage::new(CRASH_PARK), ipc_buf) }.is_err()
     {
         let _ = syscall::cap_delete(recv);
         delete_nonzero(thread_cap);

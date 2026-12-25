@@ -11,9 +11,9 @@
 //! The phase spawns a `checkpoint-child` and requires:
 //!
 //! - a `CHECKPOINT` of the child before it quiesces is refused
-//!   `NOT_QUIESCED`, one without an account `INVALID_ARGUMENT`, and one on
-//!   svctest's own procmgr cap, which is no process handle, `UNAUTHORIZED`;
-//!   a `QUIESCE` on the child's process handle is refused `UNAUTHORIZED`;
+//!   `NOT_QUIESCED`, and procmgr's request gate refuses one without an
+//!   account, one on svctest's own procmgr cap, which is no process handle,
+//!   and a `QUIESCE` on the child's process handle;
 //! - the child's quiesce with a `std::fs::File` open is refused
 //!   `ResourceBusy`, and once the file is closed the fs release handler, the
 //!   runtime's own thread, does not refuse it;
@@ -388,18 +388,18 @@ fn refusals(handle: u64)
     );
     assert_eq!(
         raw_checkpoint(handle, None),
-        procmgr_errors::INVALID_ARGUMENT,
+        ipc::gate::REQUEST_REFUSED,
         "{PHASE}: a CHECKPOINT without an account"
     );
     assert_eq!(
         raw_checkpoint(startup_info().procmgr_endpoint, Some(account())),
-        procmgr_errors::UNAUTHORIZED,
+        ipc::gate::REQUEST_REFUSED,
         "{PHASE}: a CHECKPOINT on a cap that is no process handle"
     );
     let quiesce = IpcMessage::builder(procmgr_labels::QUIESCE).build();
     assert_eq!(
         call(handle, &quiesce, "QUIESCE").label,
-        procmgr_errors::UNAUTHORIZED,
+        ipc::gate::REQUEST_REFUSED,
         "{PHASE}: a QUIESCE on a process handle"
     );
 }

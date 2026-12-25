@@ -440,8 +440,8 @@ what QEMU's machines do:
 
 - **x86-64: a real loss of state.** QEMU resets every CPU and every device, so the case proves the
   resume of the CPUs, the interrupt controllers, the IOMMU, the PCI configuration, the drivers and
-  the clock. It proves nothing about real firmware or real devices. It is written for QEMU 10.2 and
-  later, and boots the default OVMF build, not the Secure Boot one (§ Evidence).
+  the clock. It proves nothing about real firmware or real devices. It boots the default OVMF
+  build, not the Secure Boot one (§ Evidence).
 - **riscv64: the kernel's path and the wake.** OpenSBI's test device powers nothing down. The case
   proves the call, the stop and restart of every hart, the restore of the hart's own state, which
   SUSP does lose, the wake by a device's interrupt through the APLIC and IMSIC, and the order of

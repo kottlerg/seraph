@@ -8,8 +8,8 @@ What devmgr gives acpid, what it refuses, and what it keeps of acpid's results.
 
 svcmgr mints acpid's one capability on devmgr, the `devmgr.acpi` seed: a SEND on devmgr's registry
 endpoint badged `REGISTRY_QUERY_AUTHORITY | ACPI_AUTHORITY`, published seed-only, and seeded
-by acpid's recipe alone. `ACPI_AUTHORITY` gates every label acpid alone calls; devmgr replies
-`UNAUTHORIZED` to them on any other badge. Through the seed acpid acquires:
+by acpid's recipe alone. `ACPI_AUTHORITY` gates every label acpid alone calls; devmgr's request
+gate refuses them on any other badge. Through the seed acpid acquires:
 
 - the DSDT and the SSDTs, each a read-only `Memory` capability over the reclaimable region that
   holds it (`QUERY_ACPI_TABLE`);

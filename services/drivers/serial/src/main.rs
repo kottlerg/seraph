@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 
 use arch::current::{Uart, serial_init};
 use driver_binding::resources::{self, PlatformDelivery};
+use ipc::gate::{Admitted, gate};
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, serial_errors, serial_labels};
 use serial::ring::{self, Consumer, Producer, RX_RING_BYTES, Ring, TX_RING_BYTES};
@@ -158,81 +159,26 @@ fn create_notification() -> Option<u64>
 
 // ── Requests ───────────────────────────────────────────────────────────────
 
-/// A request, read from its message by [`parse`].
-enum Request<'a>
+/// The status and the bytes taken of the write `admitted` asks for, made by
+/// `write`, which takes the bytes and whether to wait until they have left the
+/// UART (`SERIAL_WRITE_SENT`); a refusal to read the request takes none.
+fn serve_write(
+    admitted: &Admitted<'_, serial_labels::Op>,
+    write: impl FnOnce(&[u8], bool) -> (u64, usize),
+) -> IpcMessage
 {
-    /// `SERIAL_WRITE_BYTES`: the bytes, and whether the reply waits until
-    /// they have left the UART (`SERIAL_WRITE_SENT`).
-    Write
+    write_reply(match serial_labels::decode_write(admitted)
     {
-        bytes: &'a [u8], sent: bool
-    },
-    /// `SERIAL_READ_BYTES`.
-    Read,
-    /// `SERIAL_REGISTER_RX_NOTIFY` with the notification it carried, 0 when
-    /// none.
-    RegisterRxNotify(u64),
-    /// A label the driver does not serve.
-    Unknown,
-    /// A served label the caller's badge grants no right to.
-    Unauthorized,
+        Ok(request) => write(request.bytes, request.sent),
+        Err(code) => (code, 0),
+    })
 }
 
-/// Read `msg` as a request. Every cap it carries that the request does not
-/// keep (all of them but the notification of an authorized RX-notify
-/// registration, which [`Request::RegisterRxNotify`] hands on) is deleted
-/// here, so no request leaves a slot of the driver's `CSpace` taken.
-fn parse(msg: &IpcMessage) -> Request<'_>
+/// The notification an RX-notify registration `admitted` carries, 0 when its
+/// transfer delivered none.
+fn rx_notification(admitted: &Admitted<'_, serial_labels::Op>) -> u64
 {
-    // Label encoding (`serial_labels::SERIAL_WRITE_BYTES`): opcode in bits
-    // 0-15, payload byte length in bits 16-31.
-    let op = msg.label & 0xFFFF;
-    // Gate (docs/capability-model.md § Kind and rights pattern): writes need a
-    // client badge carrying WRITE_AUTHORITY, reads and RX-notify one carrying
-    // READ_AUTHORITY (`serial_labels::served_on`). Unknown opcodes carry no
-    // gate and fall through to UNKNOWN_OPCODE.
-    let gated = matches!(
-        op,
-        serial_labels::SERIAL_WRITE_BYTES
-            | serial_labels::SERIAL_READ_BYTES
-            | serial_labels::SERIAL_REGISTER_RX_NOTIFY
-    );
-    let authorized = !gated || serial_labels::served_on(op, msg.badge);
-    // Only an authorized RX-notify request keeps a cap, its first one. A
-    // client may deliver a cap on an unauthorized request, since every driver
-    // SEND devmgr mints carries GRANT and a class may grant fewer of this
-    // driver's rights (`serial-deny` grants none); the `authorized` term
-    // keeps such a request's notification from staying here.
-    let kept = usize::from(authorized && op == serial_labels::SERIAL_REGISTER_RX_NOTIFY);
-    for &cap in msg.caps().iter().skip(kept)
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-    if !authorized
-    {
-        return Request::Unauthorized;
-    }
-    match op
-    {
-        serial_labels::SERIAL_WRITE_BYTES =>
-        {
-            // The mask bounds the length to 16 bits, so the conversion cannot
-            // fail; 16 bits exceed the bytes one message's data words carry,
-            // and the write stops at those bytes.
-            let byte_len = usize::try_from((msg.label >> 16) & 0xFFFF).unwrap_or(0);
-            let data = msg.data_bytes();
-            Request::Write {
-                bytes: data.get(..byte_len).unwrap_or(data),
-                sent: msg.label & serial_labels::SERIAL_WRITE_SENT != 0,
-            }
-        }
-        serial_labels::SERIAL_READ_BYTES => Request::Read,
-        serial_labels::SERIAL_REGISTER_RX_NOTIFY =>
-        {
-            Request::RegisterRxNotify(msg.caps().first().copied().unwrap_or(0))
-        }
-        _ => Request::Unknown,
-    }
+    admitted.caps().first().copied().unwrap_or(0)
 }
 
 /// The reply to a read that took `bytes`.
@@ -573,15 +519,28 @@ impl Server
                 }
             };
             guard.on_success();
-            let answer = match parse(&msg)
+            reply.set(match gate(&serial_labels::TABLE, &msg)
             {
-                Request::Write { bytes, sent } => write_reply(self.write(bytes, sent)),
-                Request::Read => self.read(),
-                Request::RegisterRxNotify(notification) => self.register_rx_notify(notification),
-                Request::Unknown => IpcMessage::new(serial_errors::UNKNOWN_OPCODE),
-                Request::Unauthorized => IpcMessage::new(serial_errors::UNAUTHORIZED),
-            };
-            reply.set(answer);
+                Ok(admitted) => self.serve(&admitted),
+                Err(refused) => refused.reply(),
+            });
+        }
+    }
+
+    /// Serve the request `admitted`, and return its reply.
+    fn serve(&self, admitted: &Admitted<'_, serial_labels::Op>) -> IpcMessage
+    {
+        match admitted.op()
+        {
+            serial_labels::Op::Write =>
+            {
+                serve_write(admitted, |bytes, sent| self.write(bytes, sent))
+            }
+            serial_labels::Op::Read => self.read(),
+            serial_labels::Op::RegisterRxNotify =>
+            {
+                self.register_rx_notify(rx_notification(admitted))
+            }
         }
     }
 
@@ -892,36 +851,47 @@ fn polled_loop(uart: Uart, service_ep: u64, ipc_buf: *mut u64) -> !
             }
         };
         guard.on_success();
-        let answer = match parse(&msg)
+        reply.set(match gate(&serial_labels::TABLE, &msg)
         {
-            Request::Write { bytes, sent } => write_reply(poll_write(uart, bytes, sent)),
-            Request::Read =>
-            {
-                let mut buf = [0u8; MAX_MESSAGE_BYTES];
-                // Fill `buf` from the front until the UART holds no byte or
-                // `buf` is full.
-                let n = buf
-                    .iter_mut()
-                    .map_while(|slot| {
-                        (uart.read(uart::LSR) & uart::LSR_DATA_READY != 0).then(|| {
-                            *slot = uart.read(uart::DATA);
-                        })
+            Ok(admitted) => serve_polled(uart, &admitted),
+            Err(refused) => refused.reply(),
+        });
+    }
+}
+
+/// Serve the request `admitted` on the polled `uart`, and return its reply.
+fn serve_polled(uart: Uart, admitted: &Admitted<'_, serial_labels::Op>) -> IpcMessage
+{
+    match admitted.op()
+    {
+        serial_labels::Op::Write =>
+        {
+            serve_write(admitted, |bytes, sent| poll_write(uart, bytes, sent))
+        }
+        serial_labels::Op::Read =>
+        {
+            let mut buf = [0u8; MAX_MESSAGE_BYTES];
+            // Fill `buf` from the front until the UART holds no byte or
+            // `buf` is full.
+            let n = buf
+                .iter_mut()
+                .map_while(|slot| {
+                    (uart.read(uart::LSR) & uart::LSR_DATA_READY != 0).then(|| {
+                        *slot = uart.read(uart::DATA);
                     })
-                    .count();
-                read_reply(buf.get(..n).unwrap_or_default())
-            }
-            Request::RegisterRxNotify(notification) =>
+                })
+                .count();
+            read_reply(buf.get(..n).unwrap_or_default())
+        }
+        serial_labels::Op::RegisterRxNotify =>
+        {
+            let notification = rx_notification(admitted);
+            if notification != 0
             {
-                if notification != 0
-                {
-                    let _ = syscall::cap_delete(notification);
-                }
-                IpcMessage::new(serial_errors::REGISTER_FAILED)
+                let _ = syscall::cap_delete(notification);
             }
-            Request::Unknown => IpcMessage::new(serial_errors::UNKNOWN_OPCODE),
-            Request::Unauthorized => IpcMessage::new(serial_errors::UNAUTHORIZED),
-        };
-        reply.set(answer);
+            IpcMessage::new(serial_errors::REGISTER_FAILED)
+        }
     }
 }
 

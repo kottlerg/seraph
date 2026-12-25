@@ -49,66 +49,94 @@
 //! answers this single label and binding it through devmgr's per-board
 //! discovery path under the `rtc` class; clients reach it via the same
 //! `rtc` class SEND. `timed` itself never sees the chip-specific details.
+//!
+//! An RTC driver's request gate admits a request by [`TABLE`] and refuses any
+//! other with [`crate::gate::REQUEST_REFUSED`], deleting its capabilities.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
-// defines functions, imports the prelude the crate root imports.
+// defines a type, imports the prelude the crate root imports.
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::badge::{Badge, Kind, Rights};
+use crate::badge::{Kind, Rights};
+use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 
 /// Request the current wall-clock time.
 ///
-/// Wire format: empty body (no data words, no caps). Reply:
+/// Wire format: no data word and no capability. Reply:
 /// `data[0]` is `u64` microseconds since the Unix epoch. Reply
 /// label carries a status code in the lower 16 bits. Caller's
 /// badge must carry [`READ_AUTHORITY`] (devmgr stamps it on every
-/// SEND its `rtc` class `QUERY_DEVICE` replies carry); the driver replies
-/// [`rtc_errors::UNAUTHORIZED`] otherwise.
+/// SEND its `rtc` class `QUERY_DEVICE` replies carry).
 pub const RTC_GET_EPOCH_TIME: u64 = 1;
 
 /// Right of a client badge on an RTC driver's service endpoint, right 0 of
 /// kind 0 (docs/capability-model.md § Kind and rights pattern). devmgr mints
 /// it on the SEND a [`devmgr_labels::QUERY_DEVICE`] on the `rtc` class
 /// returns, as the class file grants; it gates [`RTC_GET_EPOCH_TIME`]. The
-/// cmos and goldfish-rtc drivers check it at the service loop
-/// (defence-in-depth alongside the upstream gate: only a holder of the
-/// `rtc` class SEND reaches the driver through devmgr).
+/// check is defence in depth: only a holder of the `rtc` class SEND reaches
+/// a driver through devmgr.
 pub const READ_AUTHORITY: Rights = Rights::bit::<0>();
 
 /// Every right a client badge on an RTC driver's endpoint may carry:
 /// [`READ_AUTHORITY`].
 pub const CLIENT_RIGHTS: Rights = READ_AUTHORITY;
 
-/// Whether an RTC driver serves the label whose ID is `label` on `badge`:
-/// [`RTC_GET_EPOCH_TIME`] on a client badge carrying [`READ_AUTHORITY`]; no
-/// other label.
-#[must_use]
-pub const fn served_on(label: u64, badge: u64) -> bool
+/// The operations of the RTC protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op
 {
-    let badge = Badge::from_raw(badge);
-    match label
-    {
-        RTC_GET_EPOCH_TIME => badge.grants(Kind::CLIENT, READ_AUTHORITY),
-        _ => false,
-    }
+    /// [`RTC_GET_EPOCH_TIME`].
+    GetEpochTime,
 }
+
+/// The endpoint's gate row.
+const ROWS: [Row<Op>; 1] = [Row {
+    op: Op::GetEpochTime,
+    opcode: RTC_GET_EPOCH_TIME,
+    mask: WHOLE_LABEL,
+    kind: Kind::CLIENT,
+    rights: Need::Every(READ_AUTHORITY),
+    words: Count::exactly(0),
+    caps: Count::exactly(0),
+}];
+
+/// The table an RTC driver checks every request on its service endpoint
+/// against.
+pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
+
+/// Every label an RTC driver's service endpoint serves.
+pub const LABELS: [u64; 1] = [RTC_GET_EPOCH_TIME];
+
+const _: () = core::assert!(
+    TABLE.serves_labels(&LABELS),
+    "an RTC label has no row, or a row no label"
+);
 
 #[cfg(kani)]
 mod proofs
 {
-    //! The contract of the endpoint's gate (`crate::property`) on every label,
-    //! badge and added rights.
+    //! The endpoint's gate table, through `property::request_gate_holds`.
 
     use crate::property;
 
-    /// The gate serves each label on a client badge with its right alone, and
-    /// adding a right to a badge never refuses a label. Loops only over the
-    /// fixed label table.
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the table's first check that fails, its badge decoded at its
+    /// bits, its capabilities deleted when it is refused, and its reply the
+    /// refusal's. The longest loop is the byte compare of the admitted
+    /// request's 6 data words with the message's, 48 bytes, so an unwind
+    /// bound of 50 covers it, the search of the table's rows and the walks of
+    /// the 4 capabilities.
     #[kani::proof]
-    fn the_gate_serves_by_kind_and_additive_rights()
+    #[kani::unwind(50)]
+    fn every_request_is_decided_by_the_first_failing_check()
     {
-        property::drivers::rtc_gate_holds(kani::any(), kani::any(), kani::any());
+        property::request_gate_holds(
+            &super::TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
     }
 }
 
@@ -116,31 +144,37 @@ mod proofs
 mod tests
 {
     use super::*;
+    use crate::badge::Badge;
+    use crate::gate::Refusal;
 
-    // Defect caught: a gate that serves a label on a badge without its right,
-    // on another kind or on the un-badged 0, or refuses one its right admits,
-    // or serves a label the endpoint does not define.
+    // Defect caught: a row that serves the label without its right, on another
+    // kind or on the un-badged 0, or one that admits a word or a cap, which
+    // would stay in the driver's CSpace.
     #[test]
-    fn the_gate_serves_each_label_on_its_kind_and_right()
+    fn the_label_is_admitted_on_its_right_with_no_word_or_cap()
     {
-        let holder = Badge::new(Kind::CLIENT, READ_AUTHORITY, 1).unwrap().raw();
-        let other_kind = Badge::new(Kind::new::<1>(), Rights::first::<12>(), 1)
-            .unwrap()
-            .raw();
-        let without = Badge::new(
-            Kind::CLIENT,
-            Rights::from_raw(Rights::first::<12>().raw() & !READ_AUTHORITY.raw()).unwrap(),
-            1,
-        )
-        .unwrap()
-        .raw();
-        for label in 0..=0x40
-        {
-            let gated = label == RTC_GET_EPOCH_TIME;
-            assert_eq!(served_on(label, holder), gated, "label {label}");
-            assert!(!served_on(label, other_kind), "label {label}");
-            assert!(!served_on(label, without), "label {label}");
-            assert!(!served_on(label, 0), "label {label}");
-        }
+        let badge = |kind, rights| Badge::new(kind, rights, 1).unwrap().raw();
+        let holder = badge(Kind::CLIENT, READ_AUTHORITY);
+        let decide = |badge, words, caps| {
+            TABLE
+                .admit(RTC_GET_EPOCH_TIME, badge, words, caps)
+                .map(|admitted| admitted.op)
+        };
+        assert_eq!(decide(holder, 0, 0), Ok(Op::GetEpochTime));
+        assert_eq!(
+            decide(badge(Kind::CLIENT, Rights::bit::<1>()), 0, 0),
+            Err(Refusal::MissingRight)
+        );
+        assert_eq!(decide(0, 0, 0), Err(Refusal::MissingRight));
+        assert_eq!(
+            decide(badge(Kind::new::<1>(), Rights::first::<12>()), 0, 0),
+            Err(Refusal::WrongKind)
+        );
+        assert_eq!(decide(holder, 1, 0), Err(Refusal::WordCount));
+        assert_eq!(decide(holder, 0, 1), Err(Refusal::CapCount));
+        assert_eq!(
+            TABLE.admit(RTC_GET_EPOCH_TIME + 1, holder, 0, 0),
+            Err(Refusal::UnknownLabel)
+        );
     }
 }

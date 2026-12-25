@@ -12,9 +12,10 @@
 //! whose blocks it reads first and writes back before it unregisters its
 //! regions. On that partition:
 //!
-//! - `REGISTER_PARTITION` on the partition cap, a client badge with no right,
-//!   and on a region cap, a badge of the region kind, is refused
-//!   `REGISTER_REJECTED`;
+//! - the driver's request gate refuses, on the partition cap and on a region
+//!   cap, an unknown label, a request on a cap of the other kind,
+//!   `REGISTER_PARTITION` without the mount right, and a data word or a
+//!   capability too many or too few ([`gate_refusals`]);
 //! - a pattern written from one page of a region reads back into another page
 //!   of it;
 //! - a run past the region's end, an offset that is not a multiple of the
@@ -49,8 +50,8 @@
 //!   and the retire run included; every later request on the retired cap is
 //!   refused `OUT_OF_BOUNDS`, a registration, a geometry request and a second
 //!   retire among them, also once the range is registered again as a new
-//!   grant, which registers a region; a retire on a region cap is refused
-//!   `OUT_OF_BOUNDS`, and the phase retires the new grant at its end.
+//!   grant, which registers a region; the phase retires the new grant at its
+//!   end.
 
 use std::os::seraph::{current_ipc_buf, startup_info};
 use std::sync::Arc;
@@ -60,6 +61,7 @@ use std::time::{Duration, Instant};
 use ipc::{IpcMessage, blk_errors, blk_labels};
 
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -138,19 +140,11 @@ fn call(cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
         .unwrap_or_else(|e| panic!("blk_regions: {what}: ipc_call failed ({e})"))
 }
 
-/// The caller's `BLK_LABELS_VERSION`, as the first word of every request.
-fn version() -> u64
-{
-    u64::from(ipc::BLK_LABELS_VERSION)
-}
-
 /// `BLK_GET_GEOMETRY` on `cap`: the logical block size and the caller's
 /// length in blocks.
 fn geometry(cap: u64, what: &str) -> (u64, u64)
 {
-    let msg = IpcMessage::builder(blk_labels::BLK_GET_GEOMETRY)
-        .word(0, version())
-        .build();
+    let msg = IpcMessage::new(blk_labels::BLK_GET_GEOMETRY);
     let reply = call(cap, &msg, what);
     assert_eq!(
         reply.label,
@@ -163,9 +157,7 @@ fn geometry(cap: u64, what: &str) -> (u64, u64)
 /// The reply label of `BLK_GET_GEOMETRY` on `cap`.
 fn geometry_label(cap: u64) -> u64
 {
-    let msg = IpcMessage::builder(blk_labels::BLK_GET_GEOMETRY)
-        .word(0, version())
-        .build();
+    let msg = IpcMessage::new(blk_labels::BLK_GET_GEOMETRY);
     call(cap, &msg, "BLK_GET_GEOMETRY").label
 }
 
@@ -222,8 +214,7 @@ impl Region
         let lent = syscall::cap_derive(grant, rights)
             .unwrap_or_else(|e| panic!("blk_regions: {what}: deriving the lent cap failed ({e})"));
         let msg = IpcMessage::builder(blk_labels::BLK_REGISTER_REGION)
-            .word(0, version())
-            .word(1, access)
+            .word(0, access)
             .cap(lent)
             .build();
         let reply = call(partition, &msg, what);
@@ -264,10 +255,9 @@ impl Region
     fn transfer(&self, label: u64, lba: u64, count: u64, offset: u64, what: &str) -> u64
     {
         let msg = IpcMessage::builder(label)
-            .word(0, version())
-            .word(1, lba)
-            .word(2, count)
-            .word(3, offset)
+            .word(0, lba)
+            .word(1, count)
+            .word(2, offset)
             .build();
         call(self.cap, &msg, what).label
     }
@@ -322,9 +312,7 @@ impl Region
     /// region and liveness caps; then release the grant.
     fn unregister(self, what: &str)
     {
-        let msg = IpcMessage::builder(blk_labels::BLK_UNREGISTER_REGION)
-            .word(0, version())
-            .build();
+        let msg = IpcMessage::new(blk_labels::BLK_UNREGISTER_REGION);
         assert_eq!(
             call(self.cap, &msg, what).label,
             blk_errors::SUCCESS,
@@ -399,7 +387,7 @@ fn blk_regions_phase(caps: &Caps)
     );
     let saved = a.get(0, page().checked_mul(2).expect("two pages fit a usize"));
 
-    register_refused(partition, a.cap);
+    gate_refusals(partition, a.cap);
     round_trip(&a, per_page);
     refusals(&a, per_page, blocks);
     let (b, read_only) = own_regions(&a, partition, per_page);
@@ -448,9 +436,8 @@ fn scratch_partition(disk: u64) -> (u64, u64, u64)
         "blk_regions: the disk's {disk_blocks} blocks end before the scratch range"
     );
     let msg = IpcMessage::builder(blk_labels::REGISTER_PARTITION)
-        .word(0, version())
-        .word(1, in_blocks(SCRATCH_BASE))
-        .word(2, blocks)
+        .word(0, in_blocks(SCRATCH_BASE))
+        .word(1, blocks)
         .build();
     let reply = call(disk, &msg, "REGISTER_PARTITION");
     let partition = match (reply.label, reply.caps())
@@ -469,25 +456,62 @@ fn scratch_partition(disk: u64) -> (u64, u64, u64)
     (partition, block, blocks)
 }
 
-/// `REGISTER_PARTITION`, gated on the client kind with the mount right, is
-/// refused `REGISTER_REJECTED` with no cap on `partition`, a client badge
-/// with no right, and on `region`, a badge of the region kind.
-fn register_refused(partition: u64, region: u64)
+/// The refusals of the driver's gate, on `partition`, a client badge with no
+/// right whose cap carries `GRANT`, and on `region`, a badge of the region kind
+/// whose cap carries none: a label the driver does not serve, among them the two
+/// numbers its table leaves unassigned; a request on a cap of the other kind;
+/// `REGISTER_PARTITION` without the mount right; and a data word or a capability
+/// more or fewer than the label asks. The gate refuses each before a handler
+/// reads the request, so none of them needs the region or the partition again.
+fn gate_refusals(partition: u64, region: u64)
 {
-    let msg = IpcMessage::builder(blk_labels::REGISTER_PARTITION)
-        .word(0, version())
-        .word(1, 0)
-        .word(2, 1)
-        .build();
-    for (cap, what) in [(partition, "a partition cap"), (region, "a region cap")]
+    let gate = |send, server| GateCheck {
+        table: &blk_labels::TABLE,
+        send,
+        server,
+        phase: "blk_regions",
+    };
+    let on_partition = gate(partition, "virtio-blk, on a partition cap");
+    on_partition.refuses_unknown_label();
+    on_partition.refuses_other_label(3);
+    on_partition.refuses_other_label(4);
+    on_partition.refuses_fault();
+    on_partition.refuses_missing_right(blk_labels::REGISTER_PARTITION);
+    for label in [
+        blk_labels::BLK_READ_REGION,
+        blk_labels::BLK_WRITE_REGION,
+        blk_labels::BLK_UNREGISTER_REGION,
+    ]
     {
-        let reply = call(cap, &msg, "REGISTER_PARTITION");
-        assert_eq!(
-            (reply.label, reply.caps().len()),
-            (blk_errors::REGISTER_REJECTED, 0),
-            "blk_regions: REGISTER_PARTITION on {what}"
-        );
+        on_partition.refuses_wrong_kind(label);
     }
+    for label in [
+        blk_labels::BLK_GET_GEOMETRY,
+        blk_labels::BLK_REGISTER_REGION,
+        blk_labels::BLK_RETIRE_PARTITION,
+    ]
+    {
+        on_partition.refuses_extra_words(label);
+        on_partition.refuses_extra_caps(label);
+    }
+    on_partition.refuses_too_few_words(blk_labels::BLK_REGISTER_REGION);
+
+    let on_region = gate(region, "virtio-blk, on a region cap");
+    for label in [
+        blk_labels::REGISTER_PARTITION,
+        blk_labels::BLK_GET_GEOMETRY,
+        blk_labels::BLK_REGISTER_REGION,
+        blk_labels::BLK_RETIRE_PARTITION,
+    ]
+    {
+        on_region.refuses_wrong_kind(label);
+    }
+    for label in [blk_labels::BLK_READ_REGION, blk_labels::BLK_WRITE_REGION]
+    {
+        on_region.refuses_too_few_words(label);
+        on_region.refuses_extra_words(label);
+    }
+    on_region.refuses_extra_words(blk_labels::BLK_UNREGISTER_REGION);
 }
 
 /// With three regions on `partition`, a fourth registers and a fifth is
@@ -580,10 +604,9 @@ fn unregistration(a: &Region, b: Region, per_page: u64)
     let b_cap = b.cap;
     b.unregister("region b");
     let dead = IpcMessage::builder(blk_labels::BLK_READ_REGION)
-        .word(0, version())
-        .word(1, 0)
-        .word(2, per_page)
-        .word(3, 0)
+        .word(0, 0)
+        .word(1, per_page)
+        .word(2, 0)
         .build();
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
     let after = unsafe { ipc::ipc_call(b_cap, &dead, current_ipc_buf()) };
@@ -846,10 +869,9 @@ fn released_while_mapped(partition: u64)
          ({held} bytes deferred, {baseline} before)"
     );
     let read = IpcMessage::builder(blk_labels::BLK_READ_REGION)
-        .word(0, version())
-        .word(1, 0)
-        .word(2, 1)
-        .word(3, 0)
+        .word(0, 0)
+        .word(1, 1)
+        .word(2, 0)
         .build();
     assert_eq!(
         call(cap, &read, what).label,
@@ -893,9 +915,7 @@ fn retype_while_mapped(partition: u64)
         syscall::cap_create_endpoint(region.grant).is_err(),
         "blk_regions: {what}: an endpoint was retyped from frames a device mapping reaches"
     );
-    let unregister = IpcMessage::builder(blk_labels::BLK_UNREGISTER_REGION)
-        .word(0, version())
-        .build();
+    let unregister = IpcMessage::new(blk_labels::BLK_UNREGISTER_REGION);
     assert_eq!(
         call(region.cap, &unregister, what).label,
         blk_errors::SUCCESS,
@@ -907,8 +927,7 @@ fn retype_while_mapped(partition: u64)
     let lent = syscall::cap_derive(region.grant, syscall::RIGHTS_MEM_MAP_RW)
         .unwrap_or_else(|e| panic!("blk_regions: {what}: deriving the lent cap failed ({e})"));
     let register = IpcMessage::builder(blk_labels::BLK_REGISTER_REGION)
-        .word(0, version())
-        .word(1, blk_labels::REGION_DEVICE_READS_WRITES)
+        .word(0, blk_labels::REGION_DEVICE_READS_WRITES)
         .cap(lent)
         .build();
     let reply = call(partition, &register, what);
@@ -1012,11 +1031,6 @@ fn retire_after_revoke(disk: u64, partition: u64)
         "region on the new grant",
     )
     .unwrap_or_else(|label| panic!("blk_regions: a region on the new grant refused ({label:#x})"));
-    retire(
-        region.cap,
-        blk_errors::OUT_OF_BOUNDS,
-        "a retire on a region cap",
-    );
     region.unregister("region on the new grant");
     retire(again, blk_errors::SUCCESS, "the retire of the new grant");
     let _ = syscall::cap_delete(again);
@@ -1025,9 +1039,7 @@ fn retire_after_revoke(disk: u64, partition: u64)
 /// `BLK_RETIRE_PARTITION` on `cap`, whose reply label must be `want`.
 fn retire(cap: u64, want: u64, what: &str)
 {
-    let msg = IpcMessage::builder(blk_labels::BLK_RETIRE_PARTITION)
-        .word(0, version())
-        .build();
+    let msg = IpcMessage::new(blk_labels::BLK_RETIRE_PARTITION);
     assert_eq!(call(cap, &msg, what).label, want, "blk_regions: {what}");
 }
 
@@ -1059,8 +1071,7 @@ fn register_until_cut_off(holder: u64, made: &AtomicUsize) -> Vec<Registered>
         let lent = syscall::cap_derive(grant, syscall::RIGHTS_MEM_MAP_RW)
             .unwrap_or_else(|e| panic!("blk_regions: racer lent cap failed ({e})"));
         let msg = IpcMessage::builder(blk_labels::BLK_REGISTER_REGION)
-            .word(0, version())
-            .word(1, blk_labels::REGION_DEVICE_READS_WRITES)
+            .word(0, blk_labels::REGION_DEVICE_READS_WRITES)
             .cap(lent)
             .build();
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
@@ -1108,9 +1119,7 @@ fn register_until_cut_off(holder: u64, made: &AtomicUsize) -> Vec<Registered>
                 .checked_sub(live)
                 .and_then(|i| all.get(i))
                 .expect("blk_regions: the racer's oldest live region");
-            let end = IpcMessage::builder(blk_labels::BLK_UNREGISTER_REGION)
-                .word(0, version())
-                .build();
+            let end = IpcMessage::new(blk_labels::BLK_UNREGISTER_REGION);
             // SAFETY: as above. The end may already have taken the region, so
             // the call's outcome is not checked; its caps are, after the end.
             let _ = unsafe { ipc::ipc_call(oldest.cap, &end, ipc_buf) };
@@ -1142,8 +1151,7 @@ fn region_child_main() -> !
         std::process::exit(3)
     };
     let register = IpcMessage::builder(blk_labels::BLK_REGISTER_REGION)
-        .word(0, version())
-        .word(1, blk_labels::REGION_DEVICE_READS_WRITES)
+        .word(0, blk_labels::REGION_DEVICE_READS_WRITES)
         .cap(grant)
         .build();
     // SAFETY: as above.

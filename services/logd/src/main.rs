@@ -4359,7 +4359,7 @@ impl Sink
                 &attrs(colour),
                 ipc_buf,
                 bound,
-                Step2::Chunk,
+                Step2::Colour,
             ),
         ];
         if let Some(&failed) = steps.iter().find(|&&w| w != Wrote::All)
@@ -4374,7 +4374,7 @@ impl Sink
             &attrs(logd_codec::level::DEFAULT_COLOUR),
             ipc_buf,
             bound,
-            Step2::Chunk,
+            Step2::Colour,
         );
         if wrote != Wrote::All
         {
@@ -4788,6 +4788,8 @@ enum Step2
     /// A chunk of the entry's bytes: an interrupted one may have been taken,
     /// so it is not written again.
     Chunk,
+    /// A colour change ([`Sink::attrs`]), whose label carries no length.
+    Colour,
     /// The zero-length barrier, which only waits: an interrupted one is asked
     /// again.
     Barrier,
@@ -4808,7 +4810,12 @@ fn call_step(cap: u64, op: u64, chunk: &[u8], ipc_buf: *mut u64, bound: Bound, s
         {
             return Wrote::Lost;
         };
-        match call_chunk(cap, op, rest, ipc_buf, ms)
+        let label = match step
+        {
+            Step2::Chunk | Step2::Barrier => op | ((rest.len() as u64) << 16),
+            Step2::Colour => op,
+        };
+        match call_chunk(cap, label, rest, ipc_buf, ms)
         {
             Answer::Taken => return Wrote::All,
             Answer::Stalled(taken) =>
@@ -4818,7 +4825,7 @@ fn call_step(cap: u64, op: u64, chunk: &[u8], ipc_buf: *mut u64, bound: Bound, s
                 {
                     return Wrote::Lost;
                 };
-                if left.is_empty() && step == Step2::Chunk
+                if left.is_empty() && step != Step2::Barrier
                 {
                     return Wrote::All;
                 }
@@ -4863,12 +4870,11 @@ enum Answer
     Failed,
 }
 
-/// One `op` call of `chunk` to the driver behind `cap`, bounded by
-/// `timeout_ms` (0: no bound), and how the driver answered it
+/// One call of `label` with the data `chunk` to the driver behind `cap`,
+/// bounded by `timeout_ms` (0: no bound), and how the driver answered it
 /// ([`write_line`] says what each answer means of the bytes).
-fn call_chunk(cap: u64, op: u64, chunk: &[u8], ipc_buf: *mut u64, timeout_ms: u32) -> Answer
+fn call_chunk(cap: u64, label: u64, chunk: &[u8], ipc_buf: *mut u64, timeout_ms: u32) -> Answer
 {
-    let label = op | ((chunk.len() as u64) << 16);
     let msg = IpcMessage::builder(label).bytes(0, chunk).build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer page, on
     // which the thread holds no request: a writer, the main thread's halt

@@ -34,6 +34,7 @@
 
 use driver_binding::decl::{Declaration, Interrupt, Match, Reset, Tier};
 use driver_binding::resources::{Resource, ResourceList};
+use ipc::gate::gate;
 use ipc::{IpcMessage, test_fault_labels};
 use std::os::seraph::startup_info;
 
@@ -208,28 +209,25 @@ fn serve(service_ep: u64, ipc_buf: *mut u64) -> !
             }
         };
         guard.on_success();
-        for &c in msg.caps()
+        let admitted = gate(&test_fault_labels::TABLE, &msg);
+        let reply = match &admitted
         {
-            let _ = syscall::cap_delete(c);
-        }
-        let reply = match msg.label
-        {
-            test_fault_labels::FAULT_PING
-            | test_fault_labels::FAULT_EXIT
-            | test_fault_labels::FAULT_WORKER => IpcMessage::new(ipc::devmgr_errors::SUCCESS),
-            _ => IpcMessage::new(ipc::devmgr_errors::INVALID_REQUEST),
+            Ok(_) => IpcMessage::new(ipc::devmgr_errors::SUCCESS),
+            Err(refused) => refused.reply(),
         };
         // SAFETY: ipc_buf is the registered IPC buffer page.
         let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
-        if msg.label == test_fault_labels::FAULT_EXIT
+        match admitted.map(|request| request.op())
         {
-            let _ = syscall::thread_sleep(test_fault_labels::FAULT_EXIT_DELAY_MS);
-            std::os::seraph::log!("exiting on FAULT_EXIT");
-            syscall::thread_exit();
-        }
-        if msg.label == test_fault_labels::FAULT_WORKER
-        {
-            fault_worker();
+            Ok(test_fault_labels::Op::Exit) =>
+            {
+                let _ = syscall::thread_sleep(test_fault_labels::FAULT_EXIT_DELAY_MS);
+                std::os::seraph::log!("exiting on FAULT_EXIT");
+                syscall::thread_exit();
+            }
+            Ok(test_fault_labels::Op::Worker) => fault_worker(),
+            Ok(test_fault_labels::Op::Ping) | Err(_) =>
+            {}
         }
     }
 }

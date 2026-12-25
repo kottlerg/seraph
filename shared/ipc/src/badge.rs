@@ -567,7 +567,7 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         },
     ],
     // virtio-blk, and svctest's ramdisk: the client (a partition or the whole
-    // disk) and the region.
+    // disk), the region and the driver's own threads.
     &[
         KindRights {
             kind: Kind::CLIENT,
@@ -575,6 +575,10 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
         },
         KindRights {
             kind: blk_labels::REGION,
+            rights: Rights::NONE,
+        },
+        KindRights {
+            kind: blk_labels::DRIVER,
             rights: Rights::NONE,
         },
     ],

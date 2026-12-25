@@ -22,6 +22,7 @@
 //! hardware) can stand in for it, so the consumer never learns the
 //! transport.
 
+use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, devmgr_labels, memmgr_errors, memmgr_labels, serial_errors, serial_labels};
 use std::os::seraph::{StartupInfo, reserve_pages, startup_info};
@@ -574,53 +575,52 @@ impl Console
         }
     }
 
-    /// Serve one request. Every cap the request carries and the driver does
-    /// not keep (all of them but an accepted RX notification) is deleted
-    /// before the reply, so no request leaves a slot taken.
+    /// Serve the request `msg` the gate admits, or refuse it, and leave the
+    /// reply in `out`.
     fn handle(&mut self, msg: &IpcMessage, out: &mut Reply)
     {
-        let op = msg.label & 0xFFFF;
-        let authorized = virtio_console::authorized(msg.label, msg.badge);
-        let kept = usize::from(authorized && op == serial_labels::SERIAL_REGISTER_RX_NOTIFY);
-        for &cap in msg.caps().iter().skip(kept)
+        let admitted = match gate(&serial_labels::TABLE, msg)
         {
-            let _ = syscall::cap_delete(cap);
-        }
-        let reply = if !authorized
-        {
-            IpcMessage::new(serial_errors::UNAUTHORIZED)
-        }
-        else if op == serial_labels::SERIAL_WRITE_BYTES
-        {
-            // The mask bounds the length to 16 bits; it clamps to the bytes
-            // the message carries.
-            let byte_len = usize::try_from((msg.label >> 16) & 0xFFFF).unwrap_or(0);
-            let bytes = msg.data_bytes();
-            self.write(bytes.get(..byte_len).unwrap_or(bytes));
-            IpcMessage::new(serial_errors::SUCCESS)
-        }
-        else if op == serial_labels::SERIAL_READ_BYTES
-        {
-            self.drain_rx();
-            let mut buf = [0u8; MAX_MESSAGE_BYTES];
-            let n = self.received.pop(&mut buf);
-            // A read may have left buffers the queue had no room for; take
-            // them now that it has.
-            self.drain_rx();
-            // `n` is at most MAX_MESSAGE_BYTES, so the length fits its 16 bits.
-            IpcMessage::builder(serial_errors::SUCCESS | ((n as u64) << 16))
-                .bytes(0, buf.get(..n).unwrap_or(&buf))
-                .build()
-        }
-        else if op == serial_labels::SERIAL_REGISTER_RX_NOTIFY
-        {
-            self.register_rx_notify(msg.caps().first().copied().unwrap_or(0))
-        }
-        else
-        {
-            IpcMessage::new(serial_errors::UNKNOWN_OPCODE)
+            Ok(admitted) => admitted,
+            Err(refused) =>
+            {
+                out.set(refused.reply());
+                return;
+            }
         };
-        out.set(reply);
+        out.set(match admitted.op()
+        {
+            serial_labels::Op::Write => match serial_labels::decode_write(&admitted)
+            {
+                // The write waits until the device has taken the bytes, so
+                // it answers a request that asks for that
+                // (`SERIAL_WRITE_SENT`) as any other.
+                Ok(request) =>
+                {
+                    self.write(request.bytes);
+                    IpcMessage::new(serial_errors::SUCCESS)
+                }
+                Err(code) => IpcMessage::new(code),
+            },
+            serial_labels::Op::Read =>
+            {
+                self.drain_rx();
+                let mut buf = [0u8; MAX_MESSAGE_BYTES];
+                let n = self.received.pop(&mut buf);
+                // A read may have left buffers the queue had no room for; take
+                // them now that it has.
+                self.drain_rx();
+                // `n` is at most MAX_MESSAGE_BYTES, so the length fits its 16 bits.
+                IpcMessage::builder(serial_errors::SUCCESS | ((n as u64) << 16))
+                    .bytes(0, buf.get(..n).unwrap_or(&buf))
+                    .build()
+            }
+            // 0 when the request's transfer delivered no notification.
+            serial_labels::Op::RegisterRxNotify =>
+            {
+                self.register_rx_notify(admitted.caps().first().copied().unwrap_or(0))
+            }
+        });
     }
 
     /// Have the interrupt-service thread signal `notification` on each

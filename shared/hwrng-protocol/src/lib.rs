@@ -13,6 +13,8 @@
 //! [`READ`]: the consumer asks for up to `n` bytes, and the driver answers
 //! with at most `n` bytes the device produced, never more than
 //! [`MAX_READ_BYTES`], the bytes one reply's data words carry beside the count.
+//! A driver's request gate admits a request by [`TABLE`] and refuses any other
+//! with `ipc::gate::REQUEST_REFUSED`, deleting its capabilities.
 //!
 //! The protocol says nothing of the quality of the bytes. A consumer mixes
 //! them into a pool that credits them with no entropy, as the kernel's
@@ -20,26 +22,18 @@
 
 #![cfg_attr(not(test), no_std)]
 
-use ipc::badge::{Badge, Kind, KindRights, Rights, kinds_hold};
+use ipc::badge::{Kind, KindRights, Rights, kinds_hold};
+use ipc::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
 
-/// Wire-protocol version of the class. Marker-only, as the RTC class's is:
-/// no request carries it, and `PROCESS_ABI_VERSION`, checked at process
-/// start, covers the driver and its consumers, which build together. Bumped
-/// on any breaking change (a label added, removed, or repurposed, or a
-/// payload shape changed), per docs/conventions.md § ABI / wire-protocol
-/// versions.
-pub const HWRNG_LABELS_VERSION: u32 = 2;
-
 /// Read random bytes from the device.
 ///
-/// Request: `data[0]` is `n`, the most bytes the caller takes; a request
-/// with no data word asks for 0. Caps the request carries are deleted by the
-/// driver, never kept. The caller's badge must carry [`READ_AUTHORITY`];
-/// the driver replies [`errors::UNAUTHORIZED`] otherwise.
+/// Request: `data[0]` is `n`, the most bytes the caller takes, its one data
+/// word, which [`requested_len`] reads; no capability. The caller's badge must
+/// carry [`READ_AUTHORITY`].
 ///
 /// Reply [`errors::SUCCESS`]: `data[0]` is the byte count `k`, at most
 /// `min(n, MAX_READ_BYTES)`, and the `k` bytes follow from `data[1]`, packed
@@ -66,13 +60,36 @@ const _: () = assert!(kinds_hold(&[KindRights {
     rights: CLIENT_RIGHTS,
 }]));
 
-/// Whether a driver of the class serves `label` on `badge`: [`READ`] on a
-/// client badge carrying [`READ_AUTHORITY`]; no other label.
-#[must_use]
-pub const fn served_on(label: u64, badge: u64) -> bool
+/// The operations of the class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op
 {
-    label == READ && Badge::from_raw(badge).grants(Kind::CLIENT, READ_AUTHORITY)
+    /// [`READ`].
+    Read,
 }
+
+/// The endpoint's gate row.
+const ROWS: [Row<Op>; 1] = [Row {
+    op: Op::Read,
+    opcode: READ,
+    mask: WHOLE_LABEL,
+    kind: Kind::CLIENT,
+    rights: Need::Every(READ_AUTHORITY),
+    words: Count::exactly(1),
+    caps: Count::exactly(0),
+}];
+
+/// The table a driver of the class checks every request on its service
+/// endpoint against.
+pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
+
+/// Every label a driver of the class serves on its service endpoint.
+pub const LABELS: [u64; 1] = [READ];
+
+const _: () = assert!(
+    TABLE.serves_labels(&LABELS),
+    "an hwrng label has no row, or a row no label"
+);
 
 /// Most bytes one [`READ`] reply carries: every data word of a message but
 /// the count word, eight bytes each.
@@ -83,22 +100,24 @@ pub mod errors
 {
     /// The request was served.
     pub const SUCCESS: u64 = 0;
-    /// The driver does not implement the label.
-    pub const UNKNOWN_OPCODE: u64 = 1;
-    /// The caller's badge lacks [`READ_AUTHORITY`](crate::READ_AUTHORITY).
-    pub const UNAUTHORIZED: u64 = 2;
     /// The device produced no bytes within the driver's wait bound.
     pub const NOT_READY: u64 = 3;
 }
 
-/// The byte count a [`READ`] request asks for, from its data words: `data[0]`,
-/// or 0 when the request carries no word, capped at [`MAX_READ_BYTES`].
+/// The byte count `admitted`, an [`Op::Read`], asks for: its data word, capped
+/// at [`MAX_READ_BYTES`].
 #[must_use]
-pub fn requested_len(words: &[u64]) -> usize
+pub fn requested_len(admitted: &Admitted<'_, Op>) -> usize
 {
-    words
-        .first()
-        .map_or(0, |&n| usize::try_from(n).unwrap_or(usize::MAX))
+    capped_len(admitted.word(0))
+}
+
+/// The byte count a [`READ`] request's data word `asked` asks for.
+/// [`requested_len`] reads a request with it.
+fn capped_len(asked: u64) -> usize
+{
+    usize::try_from(asked)
+        .unwrap_or(usize::MAX)
         .min(MAX_READ_BYTES)
 }
 
@@ -253,11 +272,45 @@ mod tests
     }
 
     #[test]
-    fn requested_len_caps_at_the_protocol_bound_and_defaults_to_zero()
+    fn a_request_is_capped_at_the_protocol_bound()
     {
-        assert_eq!(requested_len(&[]), 0);
-        assert_eq!(requested_len(&[17]), 17);
-        assert_eq!(requested_len(&[u64::MAX]), MAX_READ_BYTES);
+        assert_eq!(capped_len(0), 0);
+        assert_eq!(capped_len(17), 17);
+        assert_eq!(capped_len(u64::MAX), MAX_READ_BYTES);
+    }
+
+    // Defect caught: a row that serves the read without its right, on another
+    // kind or on the un-badged 0, or one that admits a second word or a cap,
+    // which would stay in the driver's CSpace.
+    #[test]
+    fn a_read_is_admitted_on_its_right_with_one_word_and_no_cap()
+    {
+        use ipc::badge::Badge;
+        use ipc::gate::Refusal;
+        let badge = |kind, rights| Badge::new(kind, rights, 1).unwrap().raw();
+        let holder = badge(Kind::CLIENT, READ_AUTHORITY);
+        let decide = |badge, words, caps| {
+            TABLE
+                .admit(READ, badge, words, caps)
+                .map(|admitted| admitted.op)
+        };
+        assert_eq!(decide(holder, 1, 0), Ok(Op::Read));
+        assert_eq!(
+            decide(badge(Kind::CLIENT, Rights::bit::<1>()), 1, 0),
+            Err(Refusal::MissingRight)
+        );
+        assert_eq!(decide(0, 1, 0), Err(Refusal::MissingRight));
+        assert_eq!(
+            decide(badge(Kind::new::<1>(), Rights::first::<12>()), 1, 0),
+            Err(Refusal::WrongKind)
+        );
+        assert_eq!(decide(holder, 0, 0), Err(Refusal::WordCount));
+        assert_eq!(decide(holder, 2, 0), Err(Refusal::WordCount));
+        assert_eq!(decide(holder, 1, 1), Err(Refusal::CapCount));
+        assert_eq!(
+            TABLE.admit(READ + 1, holder, 1, 0),
+            Err(Refusal::UnknownLabel)
+        );
     }
 
     /// The checked-in inputs of the fuzz target `hwrng-protocol` of the `kinds`
@@ -317,13 +370,30 @@ mod tests
         });
         assert!(decoded, "no seed decodes as a reply of a partial last word");
     }
+
+    // Defect caught: seeds that no longer reach the gate's row, so the fuzz
+    // target starts from its refusals alone.
+    #[test]
+    fn a_seed_reaches_the_gates_row()
+    {
+        assert!(fuzz_inputs(&["seeds"]).iter().any(|bytes| {
+            let words: Vec<u64> = bytes[2..]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|w| u64::from_le_bytes(*w))
+                .collect();
+            let (label, badge, count, caps) = property::request_of(&words);
+            TABLE.admit(label, badge, count, caps).is_ok()
+        }));
+    }
 }
 
 /// Proofs of the parsers' contract (docs/testing.md § Bounded verification,
 /// Parser proofs), in the induction form over a reply's words.
 ///
-/// The request proof covers every request: `requested_len` reads the first
-/// word alone. The decoder checks a reply's count word with `reply_count`,
+/// The gate proof covers every label, badge and count, and the request proof
+/// every data word. The decoder checks a reply's count word with `reply_count`,
 /// then walks the counted bytes of the caller's buffer eight at a time beside
 /// the words after the count, and unpacks each word into its chunk with
 /// `unpack_word`; the encoder walks the bytes eight at a time beside the
@@ -358,15 +428,22 @@ mod proofs
     /// bytes `WORDS_AFTER_COUNT` words carry.
     const OUT_BOUND: usize = WORDS_AFTER_COUNT * 8 + 1;
 
-    /// The request contract holds on every request: none, or a first word of
-    /// any value. No loop.
+    /// Every request, of any label, badge and counts, is decided as the README
+    /// § Label 1: `READ` says. The longest loop is the search of the table's
+    /// one row, so an unwind bound of 2 covers it.
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn every_request_is_gated_by_its_label_badge_and_counts()
+    {
+        const _: () = assert!(super::ROWS.len() < 2);
+        property::gate_holds(kani::any(), kani::any(), kani::any(), kani::any());
+    }
+
+    /// The request contract holds on every data word. No loop.
     #[kani::proof]
     fn every_request_holds_the_request_contract()
     {
-        let words: [u64; 1] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= words.len());
-        property::request_holds(&words[..len]);
+        property::request_holds(kani::any());
     }
 
     /// The decoder's check of a reply's count holds on every count word,

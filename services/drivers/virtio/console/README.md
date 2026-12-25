@@ -14,7 +14,7 @@ virtio/console/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs                 # Serial-protocol right gate, received-byte queue (host-tested)
+    ├── lib.rs                 # Received-byte queue (host-tested)
     └── main.rs                # Driver entry, PCI bring-up, queues, interrupt service, IPC loop
 ```
 
@@ -59,12 +59,13 @@ intent; not yet implemented.
 
 ## Messages
 
-The three operations of the serial protocol, with the labels, wire shapes, and right gates
-[services/drivers/serial/README.md](../../serial/README.md) § Messages specifies:
+The three operations of the serial protocol, with the labels, wire shapes, and request gate
+(`serial_labels::TABLE`) [services/drivers/serial/README.md](../../serial/README.md) § Messages
+specifies:
 
 - `SERIAL_WRITE_BYTES` sends the bytes through the transmit queue and replies once the device
-  has taken them, with `SERIAL_WRITE_SENT` or without: the driver reads the opcode and the length
-  and ignores the flag, since its reply already waits for the device. The wait has no bound of its
+  has taken them, with `SERIAL_WRITE_SENT` or without: the driver ignores the flag, since its
+  reply already waits for the device. The wait has no bound of its
   own, so it never replies `STALLED`, as a UART's wait for its transmit register
   has none. QEMU's `virtconsole` port completes each transmission at once and drops the bytes
   its host end cannot take then (no client connected, or the client's socket buffer full),

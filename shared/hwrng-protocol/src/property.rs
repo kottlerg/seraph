@@ -9,14 +9,17 @@
 //! test of the checked-in inputs under `fuzz/hwrng-protocol/` runs on every
 //! `cargo xtask test`, and the proofs of `lib.rs` check on every input up to
 //! their bounds (docs/testing.md § Fuzzing, § Bounded verification). A driver
-//! runs [`requested_len`] on a consumer's request, and a consumer runs
+//! gates a consumer's request by [`TABLE`] and runs
+//! [`requested_len`](crate::requested_len) on it, and a consumer runs
 //! [`decode_reply`] on a driver's reply: each the other's words, across an
 //! IPC boundary.
 
+use ipc::gate::Refusal;
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
 use crate::{
-    MAX_READ_BYTES, decode_reply, encode_reply, pack_word, reply_count, requested_len, unpack_word,
+    MAX_READ_BYTES, TABLE, capped_len, decode_reply, encode_reply, pack_word, reply_count,
+    unpack_word,
 };
 
 /// The most words an input is read as: one past what a message carries,
@@ -36,8 +39,9 @@ const UNWRITTEN: u8 = 0xA5;
 /// Check the parsers' contract on `input`: its first two bytes name the
 /// length of the caller's buffer (little-endian, modulo `MAX_OUT + 1`), and
 /// the bytes after them are read as up to [`MAX_WORDS`] little-endian words,
-/// a last partial word zero-padded, as a request and as a reply; and as the
-/// bytes a reply carries.
+/// a last partial word zero-padded: as a request for the gate
+/// ([`request_of`]), each as a request's data word, and as a reply; and as
+/// the bytes a reply carries.
 ///
 /// # Panics
 ///
@@ -61,7 +65,8 @@ pub fn hwrng_protocol_holds(input: &[u8])
     let words = words
         .get(..body.len().div_ceil(8).min(MAX_WORDS))
         .unwrap_or_default();
-    request_holds(words);
+    let (label, badge, count, caps) = request_of(words);
+    gate_holds(label, badge, count, caps);
     reply_holds(words, out_len);
     if let Some((&count, payload)) = words.split_first()
     {
@@ -69,6 +74,7 @@ pub fn hwrng_protocol_holds(input: &[u8])
     }
     for &word in words
     {
+        request_holds(word);
         for len in 0..=8
         {
             unpack_holds(word, len);
@@ -87,14 +93,58 @@ pub fn hwrng_protocol_holds(input: &[u8])
     encode_holds(body);
 }
 
-/// [`requested_len`] of a request's `words` is its first word, or 0
-/// without one, capped at [`MAX_READ_BYTES`] (its doc).
-pub(crate) fn request_holds(words: &[u64])
+/// The label, badge, data-word count and capability count an input's `words`
+/// name, in that order, a word it lacks read as 0.
+pub(crate) fn request_of(words: &[u64]) -> (u64, u64, usize, usize)
 {
-    let asked = words.first().map_or(0, |&n| u128::from(n));
-    let expected = usize::try_from(asked.min(MAX_READ_BYTES as u128)).unwrap_or(MAX_READ_BYTES);
+    let at = |i: usize| words.get(i).copied().unwrap_or(0);
+    let count = |i: usize| usize::try_from(at(i)).unwrap_or(usize::MAX);
+    (at(0), at(1), count(2), count(3))
+}
+
+/// [`TABLE`] admits exactly a [`READ`](crate::READ) from a badge of kind 0
+/// (bits 60 to 63) holding right 0 (bit 48) with one data word and no
+/// capability, and refuses any other for the first of its label, kind, right,
+/// word count and capability count that is wrong.
+pub(crate) fn gate_holds(label: u64, badge: u64, words: usize, caps: usize)
+{
+    let expected = if label != 1
+    {
+        Err(Refusal::UnknownLabel)
+    }
+    else if badge >> 60 != 0
+    {
+        Err(Refusal::WrongKind)
+    }
+    else if (badge >> 48) & 1 == 0
+    {
+        Err(Refusal::MissingRight)
+    }
+    else if words != 1
+    {
+        Err(Refusal::WordCount)
+    }
+    else if caps != 0
+    {
+        Err(Refusal::CapCount)
+    }
+    else
+    {
+        Ok(())
+    };
+    assert!(
+        TABLE.admit(label, badge, words, caps).map(|_| ()) == expected,
+        "a request was admitted, or refused, against its table"
+    );
+}
+
+/// [`requested_len`](crate::requested_len) of a request whose data word is
+/// `asked` is that word, capped at [`MAX_READ_BYTES`] (its doc).
+pub(crate) fn request_holds(asked: u64)
+{
+    let expected = usize::try_from(asked.min(MAX_READ_BYTES as u64)).unwrap_or(MAX_READ_BYTES);
     assert_eq!(
-        requested_len(words),
+        capped_len(asked),
         expected,
         "a request was read as another length"
     );

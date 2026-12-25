@@ -841,11 +841,10 @@ fields:
   authority names nothing beyond itself carries that authority as rights of
   kind 0, not as a kind of its own.
 - Rights are the labels within a kind. A server serves a label only on a badge
-  of the label's kind carrying the label's rights (`Badge::grants`). A server
-  that serves through the request gate refuses any other with
-  `REQUEST_REFUSED` and the wrong-kind or missing-right reason
-  ([IPC Design § Request Contract](ipc-design.md#request-contract)); any other
-  server replies `UNAUTHORIZED`.
+  of the label's kind carrying the label's rights (`Badge::grants`). Its
+  request gate refuses any other with `REQUEST_REFUSED` and the wrong-kind or
+  missing-right reason
+  ([IPC Design § Request Contract](ipc-design.md#request-contract)).
 - Only the server and its trusted minters mint a badge of a kind other than
   0, or one carrying rights: the set-once rule above means a holder of a
   badged cap cannot re-derive one. An un-badged SEND on a gated endpoint stays
@@ -890,7 +889,7 @@ number of rights it defines:
 | vfsd | client (3: mount, seed, swap); session minter (0) | 2 | 3 |
 | viewd request | client (0); sessiond (0); leader resolver (1: start jobs); job (2: launch, leader); volume placer (1: add a volume) | 5 | 2 |
 | devmgr registry | client (6: registry query, drivers directory, shutdown device, bind, class, ACPI); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 6 |
-| virtio-blk, and svctest's ramdisk | client, a partition or the whole disk (1: mount); region (0) | 2 | 1 |
+| virtio-blk, and svctest's ramdisk | client, a partition or the whole disk (1: mount); region (0); the driver's own threads (0) | 3 | 1 |
 | swapd | client (0); redirect (0) | 2 | 0 |
 | pwrmgr, acpid, crashd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
 | serial | client (2: write, read) | 1 | 2 |
@@ -900,13 +899,13 @@ The widths hold the largest of each with room: 10 kinds of 16, and 11 rights of 
 whose server defines its rights. A server session's declared endpoint is the exception: its profile
 names its rights as bits of the field, so it may take all 12, and sessiond mints only the ones the
 profile declares. A badge whose meaning its endpoint fixes is a kind 0 badge with a reserved nonzero
-identity: logd's identities 1 to 4, vfsd's `DENY_BADGE` and svcmgr's `PUBLISHED_SEND_BADGE`;
-virtio-blk's sweeper holds a region badge of a reserved region identity. procmgr's hold-release
-authority is the release token kind. A name a provider publishes through svcmgr's `provides` selects
-a kind on the provider's endpoint and needs no row of its own. `ENDPOINT_KINDS` in
-`shared/ipc/src/badge.rs` holds a row per row of this table, built from an endpoint's own kind and
-rights constants where it defines them, and a build-time assertion checks that each defines kind 0
-and no kind twice; every kind and right already fits its field by construction.
+identity: logd's identities 1 to 4, vfsd's `DENY_BADGE` and svcmgr's `PUBLISHED_SEND_BADGE`.
+procmgr's hold-release authority is the release token kind. A name a provider publishes through
+svcmgr's `provides` selects a kind on the provider's endpoint and needs no row of its own.
+`ENDPOINT_KINDS` in `shared/ipc/src/badge.rs` holds a row per row of this table, built from an
+endpoint's own kind and rights constants where it defines them, and a build-time assertion checks
+that each defines kind 0 and no kind twice; every kind and right already fits its field by
+construction.
 
 ---
 

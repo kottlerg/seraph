@@ -370,7 +370,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(process_tree::phases());
     out.extend_from_slice(startup::late());
     out.extend_from_slice(fs_ipc::relative_only());
-    out.extend_from_slice(pwrmgr::deny_only());
+    out.extend_from_slice(pwrmgr::gate_only());
     out.extend_from_slice(svcmgr::phases());
     out.extend_from_slice(sessiond::phases());
     out.extend_from_slice(crash_origin::phases());

@@ -12,8 +12,7 @@
 //! argv/env wire-blob encoder ([`build_blob`]) whose output the parser
 //! bounds by the child's argv/env region, and the policies svcmgr applies at
 //! runtime: the deadline of a child's bootstrap rounds ([`boot_round`]), the
-//! rights of a recipe's `cwd` cap ([`cwd_rights`]), the
-//! `HANDOVER_COMPLETE` gate ([`handover_permitted`]), whether a restarted log
+//! rights of a recipe's `cwd` cap ([`cwd_rights`]), whether a restarted log
 //! sink is owed the handover SEND ([`log_sink_handover_owed`]), the
 //! death-observer correlator and the rule that routes a death post by it
 //! ([`death_tag`]), the reading of a service's death from the caps svcmgr holds
@@ -85,24 +84,6 @@ pub fn cwd_rights(subtree_rights: Option<u32>) -> u32
 {
     let wanted = ns_rights::LOOKUP | ns_rights::READDIR | ns_rights::STAT | ns_rights::READ;
     subtree_rights.map_or(wanted, |mask| wanted & mask)
-}
-
-/// Whether svcmgr honours a `HANDOVER_COMPLETE` from a caller whose cap
-/// carries `badge`, given whether an earlier call was honoured
-/// (`handover_done`): only the first call, and only through a SEND the
-/// request gate serves it on (`ipc::svcmgr_labels::served_on`), a client
-/// badge carrying the
-/// [`HANDOVER_AUTHORITY`](ipc::svcmgr_labels::HANDOVER_AUTHORITY) right, which
-/// init alone mints.
-#[must_use]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "`handover_done` is whether an earlier handover was honoured, which the check \
-              compares"
-)]
-pub fn handover_permitted(badge: u64, handover_done: bool) -> bool
-{
-    ipc::svcmgr_labels::served_on(ipc::svcmgr_labels::HANDOVER_COMPLETE, badge) && !handover_done
 }
 
 /// Whether a restarted log sink is minted the `HANDOVER_PULL` SEND, from
@@ -925,27 +906,6 @@ mod tests
     }
 
     #[test]
-    fn handover_needs_the_authority_bit()
-    {
-        use ipc::badge::{Badge, Kind, Rights};
-        use ipc::svcmgr_labels::{HANDOVER_AUTHORITY, HANDOVER_BADGE, PUBLISH_BADGE};
-        assert!(handover_permitted(HANDOVER_BADGE, false));
-        assert!(handover_permitted(HANDOVER_BADGE | 0x10, false));
-        assert!(!handover_permitted(0, false));
-        assert!(!handover_permitted(PUBLISH_BADGE, false));
-        // The right on another kind (the stop kind) is no handover authority.
-        assert!(!handover_permitted(
-            Badge::with_identity_bits(ipc::stop_labels::STOP_AUTHORITY, HANDOVER_AUTHORITY, 0)
-                .raw(),
-            false
-        ));
-        assert!(!handover_permitted(
-            Badge::with_identity_bits(Kind::CLIENT, Rights::NONE, u64::MAX).raw(),
-            false
-        ));
-    }
-
-    #[test]
     fn only_a_reaped_init_ends_the_log_sinks_handover()
     {
         use ipc::procmgr_errors::SUCCESS;
@@ -1034,14 +994,5 @@ mod tests
         {
             assert_eq!(core_death_correlator(name), None, "{name}");
         }
-    }
-
-    #[test]
-    fn handover_is_honoured_only_once()
-    {
-        assert!(!handover_permitted(
-            ipc::svcmgr_labels::HANDOVER_BADGE,
-            true
-        ));
     }
 }

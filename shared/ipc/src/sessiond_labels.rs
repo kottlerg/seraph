@@ -23,7 +23,7 @@
 //! [`STOP_TABLE`]: only the SEND svcmgr hands a stop-authority holder carries
 //! it, and one thread of sessiond's alone receives on it. Its two round
 //! endpoints, which it creates, serve [`crate::bootstrap::REQUEST`] on a
-//! client badge with no right, by [`BOOTSTRAP_TABLE`]: the view services'
+//! client badge with no right, by [`crate::bootstrap::TABLE`]: the view services'
 //! and the configuration reader's, on which each such process holds a SEND and
 //! asks for its named rounds ([`crate::bootstrap::pack_named`]). The identity
 //! of a view service's badge names its session; that of the configuration
@@ -61,7 +61,7 @@ use core::prelude::rust_2024::*;
 use crate::badge::{Kind, Rights};
 use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 use crate::stop_labels;
-use crate::svcmgr_labels::{NAME_MAX, NAME_WORDS, pack_name, unpack_name};
+use crate::svcmgr_labels::{NAME_MAX, NAME_WORDS, pack_name, unpack_name_block};
 
 /// Right of a client badge on sessiond's endpoint, right 0 of kind 0
 /// (docs/capability-model.md § Kind and rights pattern): the authority to
@@ -275,20 +275,9 @@ pub fn pack_open(nonce: u64, profile: &[u8]) -> Option<([u64; OPEN_WORDS_MAX], u
 #[must_use]
 pub fn unpack_open(words: &[u64]) -> Option<(u64, [u8; NAME_MAX], usize)>
 {
-    let (&nonce, rest) = words.split_first()?;
-    let (&len, name) = rest.split_first()?;
-    let len = usize::try_from(len).ok()?;
-    if name.len() != len.div_ceil(8)
-    {
-        return None;
-    }
-    let bytes = unpack_name(name, len)?;
-    let tail_bits = (len % 8).saturating_mul(8);
-    if tail_bits != 0 && name.last().is_some_and(|&last| last >> tail_bits != 0)
-    {
-        return None;
-    }
-    Some((nonce, bytes, len))
+    let (&nonce, block) = words.split_first()?;
+    let (name, len) = unpack_name_block(block)?;
+    Some((nonce, name, len))
 }
 
 /// The nonce of the held interface, in a services-layer image only: there
@@ -532,14 +521,6 @@ pub enum ResolveOp
     Resolve,
 }
 
-/// The operations of sessiond's round endpoints.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BootstrapOp
-{
-    /// [`crate::bootstrap::REQUEST`].
-    Request,
-}
-
 /// The row of a service label: a client badge carrying `right`.
 const fn client(op: ServiceOp, opcode: u64, right: Rights, words: u8, caps: Count)
 -> Row<ServiceOp>
@@ -648,25 +629,6 @@ const STOP_ROWS: [Row<StopOp>; 2] = stop_labels::rows(StopOp::Stop, StopOp::List
 /// The table sessiond's stop endpoint checks every request against.
 pub const STOP_TABLE: Table<StopOp, BadgeLayout> = Table::new(&STOP_ROWS);
 
-/// The round endpoints' gate row: a view service's or the configuration
-/// reader's request for its next round, on the client badge sessiond minted
-/// for it, which carries no right; no word and no cap.
-const BOOTSTRAP_ROWS: [Row<BootstrapOp>; 1] = [Row {
-    op: BootstrapOp::Request,
-    opcode: crate::bootstrap::REQUEST,
-    mask: WHOLE_LABEL,
-    kind: Kind::CLIENT,
-    rights: Need::Nothing,
-    words: Count::exactly(0),
-    caps: Count::exactly(0),
-}];
-
-/// The table sessiond's round endpoints check every request against.
-pub const BOOTSTRAP_TABLE: Table<BootstrapOp, BadgeLayout> = Table::new(&BOOTSTRAP_ROWS);
-
-/// Every label the round endpoints serve.
-pub const BOOTSTRAP_LABELS: [u64; 1] = [crate::bootstrap::REQUEST];
-
 /// The resolve endpoint's gate row: a resolver's request, on the client badge
 /// sessiond minted for the session's `uses` entry, whose one right the
 /// handler reads as the entry's index; no word and no cap.
@@ -689,11 +651,6 @@ pub const RESOLVE_LABELS: [u64; 1] = [RESOLVE_ENDPOINT];
 const _: () = core::assert!(
     RESOLVE_TABLE.serves_labels(&RESOLVE_LABELS),
     "RESOLVE_ENDPOINT has no row on sessiond's resolve endpoint, or a row no label"
-);
-
-const _: () = core::assert!(
-    BOOTSTRAP_TABLE.serves_labels(&BOOTSTRAP_LABELS),
-    "the bootstrap request has no row on sessiond's round endpoints, or a row no label"
 );
 
 const _: () = core::assert!(
@@ -877,45 +834,6 @@ mod tests
             );
         }
     }
-
-    // Defect caught: a round endpoint admitting a request with words or
-    // caps, on the stop kind, or on the un-badged 0 a SEND sessiond did not
-    // mint carries, or serving a service label, so a view service or the
-    // reader reaches the session operations or a stray cap lands in
-    // sessiond's CSpace.
-    #[test]
-    fn a_round_endpoint_admits_its_request_alone()
-    {
-        let creator = client(Rights::from_raw(0).unwrap());
-        assert_eq!(
-            BOOTSTRAP_TABLE
-                .admit(crate::bootstrap::REQUEST, creator, 0, 0)
-                .map(|admitted| admitted.op),
-            Ok(BootstrapOp::Request)
-        );
-        assert_eq!(
-            BOOTSTRAP_TABLE.admit(crate::bootstrap::REQUEST, creator, 1, 0),
-            Err(Refusal::WordCount)
-        );
-        assert_eq!(
-            BOOTSTRAP_TABLE.admit(crate::bootstrap::REQUEST, creator, 0, 1),
-            Err(Refusal::CapCount)
-        );
-        assert_eq!(
-            BOOTSTRAP_TABLE.admit(crate::bootstrap::REQUEST, stop_labels::STOP_BADGE, 0, 0),
-            Err(Refusal::WrongKind)
-        );
-        for label in SERVICE_LABELS
-        {
-            if label != crate::bootstrap::REQUEST
-            {
-                assert_eq!(
-                    BOOTSTRAP_TABLE.admit(label, client(CLIENT_RIGHTS), 0, 0),
-                    Err(Refusal::UnknownLabel)
-                );
-            }
-        }
-    }
 }
 
 #[cfg(kani)]
@@ -984,20 +902,6 @@ mod proofs
     {
         property::request_gate_holds(
             &super::RESOLVE_TABLE,
-            &property::any_message::<6>(),
-            kani::any(),
-            kani::any(),
-        );
-    }
-
-    /// As [`every_service_request_is_decided_by_the_first_failing_check`],
-    /// over the bootstrap table.
-    #[kani::proof]
-    #[kani::unwind(50)]
-    fn every_bootstrap_request_is_decided_by_the_first_failing_check()
-    {
-        property::request_gate_holds(
-            &super::BOOTSTRAP_TABLE,
             &property::any_message::<6>(),
             kani::any(),
             kani::any(),

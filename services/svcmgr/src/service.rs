@@ -426,11 +426,6 @@ pub fn bootstrap_caps(
                             pstore_memory_source: 0,
                         });
                     }
-                    Err(DecodeError::VersionMismatch) =>
-                    {
-                        crate::log!(error: "bootstrap: endowment version mismatch");
-                        return None;
-                    }
                     Err(DecodeError::Malformed) =>
                     {
                         crate::log!(error: "bootstrap: malformed endowment CAPS round");

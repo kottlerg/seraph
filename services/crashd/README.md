@@ -49,11 +49,11 @@ declared itself on the core path gets none.
 
 svcmgr starts crashd from `rootfs/system/config/svcmgr/services/crashd.svc`, which sets
 `debug_authority = yes`, `provides = crashd.core:client+live-core:grant`, which no shipped
-recipe seeds, `seed = logd.flush`, and
-`reserve = yes`, which creates it inside memmgr's system reserve
-([`.svc` Service Definitions](../svcmgr/docs/service-definitions.md)).
-Whether a system reports crashes is a staging decision: an image without the recipe has no crash
-service, and a faulting process dies as it does with no handler bound.
+recipe seeds (svctest's crashd recipe adds the no-right twin `crashd.deny:client`), `seed =
+logd.flush`, and `reserve = yes`, which creates it inside memmgr's system reserve ([`.svc` Service
+Definitions](../svcmgr/docs/service-definitions.md)). Whether a system reports crashes is a staging
+decision: an image without the recipe has no crash service, and a faulting process dies as it does
+with no handler bound.
 
 How crashd registers with procmgr, handles each fault under a 2 s bound, holds a fault declined
 for want of memory, writes a core under a 60 s bound of its own, writes a live core under the same

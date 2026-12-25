@@ -7,6 +7,9 @@
 //! through the per-process `service_registry_cap` → svcmgr
 //! `QUERY_ENDPOINT` → timed `GET_WALL_TIME` → kernel monotonic + offset.
 //!
+//! The gate phase checks that timed's request gate refuses a request of the
+//! wrong shape, before the restart phases.
+//!
 //! The RTC restart phase kills the RTC driver through the debug authority,
 //! with a fault at an unmapped address, and waits for devmgr's restart of
 //! it, which devmgr serves at the `rtc` class's next ordinal
@@ -57,10 +60,12 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
+use ipc::gate::BadgeLayout;
+use ipc::{IpcMessage, procmgr_errors, procmgr_labels, timed_labels};
 
 use crate::arch::current::RTC_DRIVER_NAME;
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::ipc_util::time::epoch_to_ymdhms;
 use crate::runner::Phase;
 
@@ -77,6 +82,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "system_time",
             run: system_time_phase,
+        },
+        Phase {
+            name: "timed_gate",
+            run: timed_gate_phase,
         },
         Phase {
             name: "rtc_create_retry",
@@ -98,6 +107,45 @@ const RESTART_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long the RTC restart phase waits between looks.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// timed's gate. Through `timed.test`, a `SEND|GRANT` with a client badge, it
+/// refuses an unknown label, and `GET_WALL_TIME` with a word or a cap too
+/// many. The public name `timed` is an unbadged SEND, which its holder can
+/// badge: through one badged of the stop kind, the gate refuses the label for
+/// its kind. The table's one row takes no word and asks for no right, so
+/// neither other refusal can be reached.
+fn timed_gate_phase(caps: &Caps)
+{
+    assert_ne!(
+        caps.timed_test, 0,
+        "timed_gate: no timed.test seed in slot 30"
+    );
+    let through = |send| GateCheck::<'_, timed_labels::Op, BadgeLayout> {
+        table: &timed_labels::TABLE,
+        send,
+        server: "timed",
+        phase: "timed_gate",
+    };
+    let check = through(caps.timed_test);
+    check.refuses_unknown_label();
+    for label in timed_labels::LABELS
+    {
+        check.refuses_extra_words(label);
+        check.refuses_extra_caps(label);
+    }
+
+    let public =
+        std::os::seraph::registry::lookup(TIMED_NAME).expect("timed_gate: timed must resolve");
+    let stop = syscall::cap_derive_badge(
+        public,
+        syscall::RIGHTS_EP_SEND,
+        ipc::stop_labels::STOP_BADGE,
+    )
+    .expect("timed_gate: badging the unbadged SEND of timed failed");
+    through(stop).refuses_wrong_kind(timed_labels::GET_WALL_TIME);
+    let _ = syscall::cap_delete(stop);
+    let _ = syscall::cap_delete(public);
+}
 
 pub fn system_time_phase(_: &Caps)
 {

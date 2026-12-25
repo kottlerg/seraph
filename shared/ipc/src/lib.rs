@@ -81,8 +81,6 @@ use syscall_abi::{
 //                             blk_labels region request (block client ↔
 //                             virtio-blk)
 //     MEMMGR_LABELS_VERSION — memmgr_labels::REGISTER_PROCESS   (procmgr ↔ memmgr)
-//     SVCMGR_LABELS_VERSION — every svcmgr handover endowment `CAPS` round,
-//                             in `data[1]` after the round kind (init ↔ svcmgr)
 //
 //   Checked on every request (`data[0]`):
 //     DEVMGR_LABELS_VERSION     — every devmgr_labels request

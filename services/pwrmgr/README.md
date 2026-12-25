@@ -51,7 +51,7 @@ its two seeds and deletes the other at startup:
 It exposes a small IPC surface (`shared/ipc/src/pwrmgr_labels.rs`):
 
 - `SHUTDOWN` — power off the platform (ACPI S5 through acpid on x86-64, SBI SRST type 0
-  on RISC-V). `data[0]` carries its flags: 0, an empty body, for an orderly end, or
+  on RISC-V). `data[0]`, which every request carries, is its flags: 0 for an orderly end, or
   `SHUTDOWN_AFTER_FAILURE` for a power-off that follows a failure, which svcmgr's graceful
   shutdown sets. Any other flag is refused with `pwrmgr_errors::INVALID_REQUEST`, never read as
   an orderly end. The flag needs no authority beyond `SHUTDOWN_AUTHORITY`: a caller that holds
@@ -72,7 +72,7 @@ has no ACPI power button, and no such thread runs.
 
 For both labels, on the success path the platform powers off or resets and
 no reply is delivered. A reply only arrives when the request is rejected (see
-the authority gate below), when pwrmgr cannot act on it (no actuator was
+the request gate below), when pwrmgr cannot act on it (no actuator was
 resolved at startup, so it serves degraded), when acpid refuses it or does not answer it within
 30 s (`ACPID_CALL_TIMEOUT_MS`, so an acpid that is down or blocked fails the request instead of
 holding pwrmgr and svcmgr's graceful shutdown), or when the platform
@@ -119,8 +119,10 @@ failure that follows is kept for the next boot. A `SHUTDOWN` with `SHUTDOWN_AFTE
 its flush is a plain one, without `ORDERLY`, so logd keeps its persistent store and the next boot
 shows the failure that led to it, and its `SLEEP` carries `acpid_labels::END_ABRUPT`.
 
-Both labels are gated by `pwrmgr_labels::SHUTDOWN_AUTHORITY` (right 0 of the client
-kind). Calls without the right reply `pwrmgr_errors::UNAUTHORIZED`.
+pwrmgr takes every request through the request gate against `pwrmgr_labels::TABLE`
+([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract): both labels need
+`pwrmgr_labels::SHUTDOWN_AUTHORITY` (right 0 of the client kind), `SHUTDOWN` carries one word and
+`REBOOT` none, and neither carries a cap. Any other request is refused `REQUEST_REFUSED`.
 
 pwrmgr owns the death of the core set, svcmgr, memmgr and procmgr
 ([docs/supervision.md](../../docs/supervision.md#core-set-and-system-death) § Core Set and System
@@ -177,9 +179,10 @@ its power-off is armed, and checks the power-off
    service endpoint, serve its RECV as bootstrap `cap[0]`, and publish the
    `SHUTDOWN_AUTHORITY`-carrying SEND `pwrmgr.shutdown` into the discovery
    registry. An svctest image and a test image stage pwrmgr's test recipe,
-   whose `provides` adds `pwrmgr.deny:client`, so svcmgr also publishes
-   `pwrmgr.deny`, a no-right twin. The endpoint persists across restarts.
-   Both behaviours are specified in
+   whose `provides` adds `pwrmgr.deny:client` and
+   `pwrmgr.shutdown.test:client+shutdown:grant`, so svcmgr also publishes
+   `pwrmgr.deny`, a no-right twin, and the seed-only `pwrmgr.shutdown.test`. The endpoint persists
+   across restarts. Both behaviours are specified in
    [`provides`](../svcmgr/docs/service-definitions.md#provides).
 2. `seed = devmgr.shutdown acpid.power logd.flush sessiond.shutdown` delivers, per
    [`seed`](../svcmgr/docs/service-definitions.md#seed), a
@@ -201,7 +204,8 @@ its power-off is armed, and checks the power-off
    `shutdown_actuator = pwrmgr.shutdown`
    ([`shutdown_actuator`](../svcmgr/docs/service-definitions.md#shutdown_actuator)). svctest
    also resolves the public `pwrmgr.deny`, the negative-test twin its test recipe publishes, to
-   assert the gate rejects an unauthorised cap
+   assert the gate refuses a cap without the right, and seeds `pwrmgr.shutdown.test`, which carries
+   the right and `GRANT`, to assert it refuses a request of the wrong shape
    ([`provides`](../svcmgr/docs/service-definitions.md#provides);
    [svctest Capabilities](../svctest/README.md#capabilities)).
 4. svcmgr creates pwrmgr, the recognised shutdown actuator, pinned, and serves

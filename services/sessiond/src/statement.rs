@@ -373,11 +373,11 @@ impl Owed
     }
 
     /// The round's reply to the request `msg`: the gate refuses what
-    /// `BOOTSTRAP_TABLE` does not admit, and an admitted request of the
+    /// `bootstrap::TABLE` does not admit, and an admitted request of the
     /// run's `identity` takes the caps, once.
     fn answer(&mut self, msg: &IpcMessage, identity: u64) -> IpcMessage
     {
-        let request = match gate(&sl::BOOTSTRAP_TABLE, msg)
+        let request = match gate(&bootstrap::TABLE, msg)
         {
             Ok(request) => request,
             Err(refused) => return refused.reply(),

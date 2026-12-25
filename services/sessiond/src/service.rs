@@ -2023,7 +2023,10 @@ impl Sessiond
             return;
         }
         std::os::seraph::log!(notice: "powering off: its profile's on_exit is shutdown");
-        let reply = calls::call(seed, &IpcMessage::new(ipc::pwrmgr_labels::SHUTDOWN));
+        let request = IpcMessage::builder(ipc::pwrmgr_labels::SHUTDOWN)
+            .word(0, 0)
+            .build();
+        let reply = calls::call(seed, &request);
         match reply
         {
             Ok(reply) => std::os::seraph::log!(

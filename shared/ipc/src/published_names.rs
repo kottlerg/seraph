@@ -33,8 +33,9 @@
 //! [`published_names::LOGD_SESSIONS_TEST`](crate::published_names::LOGD_SESSIONS_TEST), and
 //! each provider name whose badge has a bit from 48 to 63 set (a kind or a
 //! right) or whose entry carries `:grant` (today the entries carrying a right,
-//! `pwrmgr.shutdown`, `acpid.power`, `acpid.power.test`, `swapd.restore`,
-//! `sessiond.operator`, `sessiond.console`, `sessiond.shutdown` and `crashd.core`) resolve only
+//! `pwrmgr.shutdown`, `pwrmgr.shutdown.test`, `acpid.power`, `acpid.power.test`, `swapd.restore`,
+//! `sessiond.operator`, `sessiond.console`, `sessiond.shutdown` and `crashd.core`, and the
+//! right-less `timed.test:client:grant` and `stopsrc.ctl.test:client:grant`) resolve only
 //! through a recipe's `seed = ...` line, and `QUERY_ENDPOINT` answers them
 //! `UNKNOWN_NAME`. A client-kind entry with no rights, such as
 //! `stopsrc.ctl:client` in an svctest image, is public. A name resolves to a
@@ -56,16 +57,18 @@
 //! [`published_names::LOGD_FOLLOW`](crate::published_names::LOGD_FOLLOW),
 //! whose seeds move a subscription's signal to logd, and `sessiond.operator`,
 //! `sessiond.console` and `crashd.core` (entries with `:grant`), whose seeds
-//! move caps to sessiond and crashd, and `acpid.power.test`, whose seed sends
-//! acpid caps its gate deletes; `QUERY_ENDPOINT` never yields `GRANT`.
+//! move caps to sessiond and crashd, and `acpid.power.test`,
+//! `pwrmgr.shutdown.test`, `timed.test` and `stopsrc.ctl.test`, whose seeds
+//! send the server caps its gate deletes; `QUERY_ENDPOINT` never yields `GRANT`.
 //! [`published_names::VFSD_DENY`](crate::published_names::VFSD_DENY) carries
 //! no authority but is seed-only too, as svctest's test twin, and so is
 //! [`published_names::SVCMGR_GRANT`](crate::published_names::SVCMGR_GRANT),
 //! whose seeds keep `GRANT`. `svcmgr`, `timed`, any name published through
 //! [`svcmgr_labels::PUBLISH_ENDPOINT`](crate::svcmgr_labels::PUBLISH_ENDPOINT),
 //! and `pwrmgr.deny` and `acpid.deny`, which only an svctest image or a test
-//! image publishes, and `sessiond.deny`, which only an svctest or ubench image
-//! publishes, are public (services/svcmgr/docs/ipc-interface.md § Label 4).
+//! image publishes, `sessiond.deny`, which only an svctest or ubench image
+//! publishes, and `crashd.deny`, which only an svctest image publishes, are
+//! public (services/svcmgr/docs/ipc-interface.md § Label 4).
 
 /// Badged SEND on vfsd's namespace endpoint at its synthetic root:
 /// the namespace root, which crosses mounts. The fs drivers behind
@@ -79,10 +82,23 @@ pub const ROOTFS_ROOT: &[u8] = b"rootfs.root";
 pub const PWRMGR_SHUTDOWN: &[u8] = b"pwrmgr.shutdown";
 
 /// No-authority SEND on pwrmgr's service endpoint: a client badge with no
-/// right. Used by negative tests (e.g. svctest's `pwrmgr_cap_deny`) that
+/// right. Used by negative tests (e.g. svctest's `pwrmgr_gate`) that
 /// need a cap pointing at pwrmgr without the shutdown right to verify the
 /// authority gate rejects it.
 pub const PWRMGR_DENY: &[u8] = b"pwrmgr.deny";
+
+/// `SEND|GRANT` on pwrmgr's service endpoint with the badge of
+/// [`PWRMGR_SHUTDOWN`]: the test twin through which svctest sends requests that
+/// pwrmgr's gate refuses for their words or capabilities, checks it makes only
+/// of a badge carrying the right. Published only by pwrmgr's test recipe, in an
+/// svctest or test image; seed-only, and seeded only by svctest.
+pub const PWRMGR_SHUTDOWN_TEST: &[u8] = b"pwrmgr.shutdown.test";
+
+/// `SEND|GRANT` on timed's service endpoint with a client badge carrying no
+/// right: the test twin through which svctest sends requests whose
+/// capabilities timed's gate deletes. Published only by timed's test recipe, in
+/// an svctest image; seed-only, and seeded only by svctest.
+pub const TIMED_TEST: &[u8] = b"timed.test";
 
 /// SEND on svcmgr's own service endpoint. Consumers resolve this
 /// when they need to call into svcmgr beyond the per-process
@@ -260,6 +276,12 @@ pub const SESSIOND_DENY: &[u8] = b"sessiond.deny";
 /// Core), whose request moves the account the snapshot is charged to.
 /// Seed-only; seeded only by svctest's recipe, for its `crashd_live_core` phase.
 pub const CRASHD_CORE: &[u8] = b"crashd.core";
+
+/// SEND on crashd's live-core endpoint whose client badge carries no right:
+/// the negative-test twin of [`CRASHD_CORE`], which crashd's test recipe
+/// publishes in an svctest image and svctest resolves through
+/// `QUERY_ENDPOINT`.
+pub const CRASHD_DENY: &[u8] = b"crashd.deny";
 
 /// SEND on vfsd's service endpoint badged
 /// `vfsd_labels::SESSION_MINTER_BADGE`, of vfsd's session-minter kind: the

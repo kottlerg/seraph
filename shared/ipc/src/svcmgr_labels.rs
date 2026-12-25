@@ -4,6 +4,12 @@
 // shared/ipc/src/svcmgr_labels.rs
 
 //! IPC labels for the service manager (`svcmgr`).
+//!
+//! svcmgr's request gate admits a request by [`TABLE`], which holds each
+//! label's badge kind, right, data words and capabilities, and refuses any
+//! other with [`crate::gate::REQUEST_REFUSED`], deleting its capabilities. The
+//! refusals a label's own documentation names are svcmgr's, of a request the
+//! gate admitted.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
@@ -11,6 +17,8 @@
 use core::prelude::rust_2024::*;
 
 use crate::badge::{Badge, Kind, Rights};
+use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
+use crate::stop_labels;
 
 /// The one name limit of the svcmgr protocol, in bytes: a service name
 /// (a `.svc` file's stem and a `SUBSTRATE` round's name), a published
@@ -69,6 +77,50 @@ pub fn unpack_name(words: &[u64], len: usize) -> Option<[u8; NAME_MAX]>
     Some(out)
 }
 
+/// Unpack the `len`-byte name `words` hold and nothing else, zero-padded to
+/// [`NAME_MAX`]: [`unpack_name`], and `None` as well unless `words` are
+/// exactly the words [`pack_name`] uses for it, the bytes past `len` in the
+/// last one zero. The decoder of a request's name, whose words end its body, so
+/// one name has one encoding.
+#[must_use]
+pub fn unpack_exact_name(words: &[u64], len: usize) -> Option<[u8; NAME_MAX]>
+{
+    let name = unpack_name(words, len)?;
+    if words.len() != len.div_ceil(8)
+    {
+        return None;
+    }
+    let tail_bits = (len % 8).saturating_mul(8);
+    if tail_bits != 0 && words.last().is_some_and(|&last| last >> tail_bits != 0)
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// The name in the name block `words`, zero-padded to [`NAME_MAX`], with its
+/// length: `words[0]` the length in bytes and the words after it exactly the
+/// name's ([`unpack_exact_name`]), as [`crate::with_name_block`] writes it at
+/// the end of a request. `None` for any other words.
+#[must_use]
+pub fn unpack_name_block(words: &[u64]) -> Option<([u8; NAME_MAX], usize)>
+{
+    let (&len, name) = words.split_first()?;
+    let len = usize::try_from(len).ok()?;
+    Some((unpack_exact_name(name, len)?, len))
+}
+
+/// The name of an admitted [`PUBLISH_ENDPOINT`] or [`QUERY_ENDPOINT`] of label
+/// `label` and data words `words`, zero-padded to [`NAME_MAX`], with its
+/// length, which the label's bits 16 to 31 carry; `None` unless the words are
+/// exactly the name's ([`unpack_exact_name`]).
+#[must_use]
+pub fn unpack_named_request(label: u64, words: &[u64]) -> Option<([u8; NAME_MAX], usize)>
+{
+    let len = usize::try_from((label & NAME_LEN_FIELD) >> 16).ok()?;
+    Some((unpack_exact_name(words, len)?, len))
+}
+
 // The services init started before svcmgr existed (memmgr, procmgr,
 // devmgr, vfsd) are handed to svcmgr over init's bootstrap-round
 // endowment, not a dedicated label (svcmgr launches logd itself, from
@@ -77,8 +129,7 @@ pub fn unpack_name(words: &[u64], len: usize) -> Option<[u8; NAME_MAX]>
 // devmgr-registry `SEND|GRANT` source, `vfsd.mount`, `vfsd.deny`, and
 // `vfsd.swap` SENDs), the `EntropyControl` source it gives the
 // `entropy_authority` service a copy of, the `PmuControl` source it gives
-// the `pmu_authority` service a copy of, and `SVCMGR_LABELS_VERSION` in
-// `data[1]`; each `SUBSTRATE` round carries one `(name, thread_cap, observer)`
+// the `pmu_authority` service a copy of; each `SUBSTRATE` round carries one `(name, thread_cap, observer)`
 // triple svcmgr parks in its pending-registration table; a final
 // `LOGD_SOURCES` round carries the master-log, procmgr death-auth,
 // `KernelLog` and persistent-store `Memory` sources svcmgr launches logd
@@ -96,7 +147,7 @@ pub fn unpack_name(words: &[u64], len: usize) -> Option<[u8; NAME_MAX]>
 // `MSG_CAP_SLOTS_MAX`, one round each, carrying only the present caps
 // and a presence word in `data[0]` (`bootstrap::slot_rounds` /
 // `bootstrap::request_slots`); the endowment's `CAPS` slot list spans
-// rounds the same way. That layout is part of this version.
+// rounds the same way.
 
 /// Internal namespace-policy descriptor stored on `ServiceEntry`
 /// (one of the values below). Parsed by svcmgr from each
@@ -121,10 +172,9 @@ pub const NS_POLICY_NONE: u8 = 1;
 /// line in `/system/config/svcmgr/services/<name>.svc` so attenuation survives a
 /// crash-restart cycle.
 pub const NS_POLICY_SUBTREE: u8 = 2;
-/// Notification that init handover is complete. Honoured once, and
-/// only from a client badge carrying [`HANDOVER_AUTHORITY`]
-/// ([`served_on`]); svcmgr replies [`svcmgr_errors::UNAUTHORIZED`] to any
-/// other caller and to a repeat.
+/// Notification that init handover is complete, from a client badge carrying
+/// [`HANDOVER_AUTHORITY`]; no data word and no capability. Honoured once:
+/// svcmgr replies [`svcmgr_errors::UNAUTHORIZED`] to a repeat.
 pub const HANDOVER_COMPLETE: u64 = 2;
 /// Right of a client badge on svcmgr's service endpoint, right 1 of kind 0,
 /// authorising [`HANDOVER_COMPLETE`]. init alone mints it, as
@@ -155,9 +205,10 @@ const _: () = core::assert!(
 /// Publish a named endpoint into the discovery registry.
 ///
 /// Label bits 16..31 carry `name_len`; data words from 0 carry the name
-/// bytes packed little-endian. `caps[0]` is the endpoint the name
-/// resolves to. The 16-bit field exceeds [`NAME_MAX`], so that
-/// constant, not the field width, bounds a name.
+/// bytes packed little-endian, exactly the name's words with the bytes past
+/// it zero ([`unpack_named_request`]), and label bits 32 and up are zero.
+/// `caps[0]` is the endpoint the name resolves to. The 16-bit field exceeds
+/// [`NAME_MAX`], so that constant, not the field width, bounds a name.
 pub const PUBLISH_ENDPOINT: u64 = 3;
 /// Look up a named public endpoint; on success the reply carries a
 /// freshly derived SEND cap.
@@ -167,8 +218,8 @@ pub const PUBLISH_ENDPOINT: u64 = 3;
 /// is the reference encoder). Reply attaches a freshly derived SEND cap
 /// on success. On failure it carries no cap and returns
 /// `svcmgr_errors::INVALID_NAME` if `name_len` is 0 or exceeds
-/// [`NAME_MAX`], or the message carries fewer data words than `name_len`
-/// needs; `svcmgr_errors::UNKNOWN_NAME` on miss and for a seed-only name
+/// [`NAME_MAX`], or the data words are not exactly the name's
+/// ([`unpack_named_request`]); `svcmgr_errors::UNKNOWN_NAME` on miss and for a seed-only name
 /// (one whose cap carries authority, or
 /// [`crate::published_names::VFSD_DENY`] or
 /// [`crate::published_names::SVCMGR_GRANT`], svctest's test twins, which
@@ -193,8 +244,7 @@ pub const QUERY_ENDPOINT: u64 = 4;
 /// The SEND distributed to every process outside a session's tree via
 /// `ProcessInfo.service_registry_cap` carries the child's per-process badge,
 /// a client badge with no rights, so it is accepted for `QUERY_ENDPOINT`
-/// only; svcmgr rejects publish attempts whose badge lacks the right with
-/// [`svcmgr_errors::UNAUTHORIZED`]. See `docs/capability-model.md`
+/// only; svcmgr's gate refuses a publish whose badge lacks the right. See `docs/capability-model.md`
 /// § Kind and rights pattern.
 ///
 /// Per-publisher attenuation (e.g. name-prefix restrictions in the badge's
@@ -211,43 +261,110 @@ pub const PUBLISH_BADGE: u64 = Badge::with_identity_bits(Kind::CLIENT, PUBLISH_A
 /// (docs/capability-model.md § Kind and rights pattern).
 pub const CLIENT_RIGHTS: Rights = PUBLISH_AUTHORITY.union(HANDOVER_AUTHORITY);
 
-/// Whether svcmgr serves label `opcode` (the label's low 16 bits) on a
-/// request badged `badge`, by the badge's kind and rights:
-/// [`HANDOVER_COMPLETE`] on a client badge carrying [`HANDOVER_AUTHORITY`],
-/// [`PUBLISH_ENDPOINT`] on one carrying [`PUBLISH_AUTHORITY`],
-/// [`QUERY_ENDPOINT`] on any client badge, whatever its rights, and
-/// [`LIST_STOP_SOURCES`], `stop_labels::STOP_CANDIDATE` and
-/// `stop_labels::LIST_CANDIDATES` on a badge of the stop kind
-/// ([`crate::stop_labels::STOP_AUTHORITY`]) alone. Every other label, and
-/// every label on a badge of any other kind, is served nothing; svcmgr refuses
-/// a known label it does not serve with `UNAUTHORIZED` (`svcmgr_errors` or
-/// `stop_labels`) and an unknown one with `svcmgr_errors::UNKNOWN_OPCODE`.
-/// Specified in `services/svcmgr/docs/ipc-interface.md` § Badge discipline.
-#[must_use]
-pub const fn served_on(opcode: u64, badge: u64) -> bool
+/// The packed field of a [`PUBLISH_ENDPOINT`] or [`QUERY_ENDPOINT`] label: bits
+/// 16 to 31, the name's length in bytes.
+const NAME_LEN_FIELD: u64 = 0xFFFF << 16;
+
+/// The operations of svcmgr's service endpoint, one for each label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op
 {
-    let badge = Badge::from_raw(badge);
-    match opcode
-    {
-        HANDOVER_COMPLETE => badge.grants(Kind::CLIENT, HANDOVER_AUTHORITY),
-        PUBLISH_ENDPOINT => badge.grants(Kind::CLIENT, PUBLISH_AUTHORITY),
-        QUERY_ENDPOINT => badge.grants(Kind::CLIENT, Rights::NONE),
-        LIST_STOP_SOURCES
-        | crate::stop_labels::STOP_CANDIDATE
-        | crate::stop_labels::LIST_CANDIDATES =>
-        {
-            badge.grants(crate::stop_labels::STOP_AUTHORITY, Rights::NONE)
-        }
-        _ => false,
+    /// [`HANDOVER_COMPLETE`].
+    HandoverComplete,
+    /// [`PUBLISH_ENDPOINT`].
+    PublishEndpoint,
+    /// [`QUERY_ENDPOINT`].
+    QueryEndpoint,
+    /// [`LIST_STOP_SOURCES`].
+    ListStopSources,
+    /// [`stop_labels::STOP_CANDIDATE`].
+    StopCandidate,
+    /// [`stop_labels::LIST_CANDIDATES`].
+    ListCandidates,
+}
+
+const _: () = core::assert!(
+    NAME_WORDS == 8,
+    "a name request's row admits 1 to NAME_WORDS words"
+);
+
+/// The row of a client label that carries a name, its length in the label's
+/// [`NAME_LEN_FIELD`]: a client badge meeting `rights`, 1 to [`NAME_WORDS`]
+/// data words and `caps` capabilities.
+const fn named(op: Op, opcode: u64, rights: Need, caps: u8) -> Row<Op>
+{
+    Row {
+        op,
+        opcode,
+        mask: !NAME_LEN_FIELD,
+        kind: Kind::CLIENT,
+        rights,
+        words: Count::between(1, 8),
+        caps: Count::exactly(caps),
     }
 }
+
+/// The service endpoint's gate rows: the client labels, the list of stop
+/// sources on the stop kind, and the stop protocol's as every stop source
+/// serves them.
+const ROWS: [Row<Op>; 6] = {
+    let [stop, list] = stop_labels::rows(Op::StopCandidate, Op::ListCandidates);
+    [
+        Row {
+            op: Op::HandoverComplete,
+            opcode: HANDOVER_COMPLETE,
+            mask: WHOLE_LABEL,
+            kind: Kind::CLIENT,
+            rights: Need::Every(HANDOVER_AUTHORITY),
+            words: Count::exactly(0),
+            caps: Count::exactly(0),
+        },
+        named(
+            Op::PublishEndpoint,
+            PUBLISH_ENDPOINT,
+            Need::Every(PUBLISH_AUTHORITY),
+            1,
+        ),
+        named(Op::QueryEndpoint, QUERY_ENDPOINT, Need::Nothing, 0),
+        Row {
+            op: Op::ListStopSources,
+            opcode: LIST_STOP_SOURCES,
+            mask: WHOLE_LABEL,
+            kind: stop_labels::STOP_AUTHORITY,
+            rights: Need::Nothing,
+            words: Count::exactly(1),
+            caps: Count::exactly(0),
+        },
+        stop,
+        list,
+    ]
+};
+
+/// The table svcmgr's service endpoint checks every request against
+/// (`services/svcmgr/docs/ipc-interface.md` § Badge discipline).
+pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
+
+/// Every label svcmgr's service endpoint serves.
+pub const LABELS: [u64; 6] = [
+    HANDOVER_COMPLETE,
+    PUBLISH_ENDPOINT,
+    QUERY_ENDPOINT,
+    LIST_STOP_SOURCES,
+    stop_labels::STOP_CANDIDATE,
+    stop_labels::LIST_CANDIDATES,
+];
+
+const _: () = core::assert!(
+    TABLE.serves_labels(&LABELS),
+    "a svcmgr label has no row, or a row no label"
+);
 
 /// List the stop sources: the running services whose recipes set
 /// `stop_source`, each with its class and a SEND, on its stop endpoint when its
 /// recipe sets `stop_endpoint` and on its service endpoint otherwise,
 /// badged [`crate::stop_labels::STOP_BADGE`], of the stop kind, through which
 /// the holder lists and stops that source's candidates. Served only on a badge
-/// of the stop kind (`svcmgr_errors::UNAUTHORIZED` otherwise).
+/// of the stop kind.
 ///
 /// `data[0]` is the cursor: 0 starts the walk, and each reply's `data[1]`
 /// is the cursor that resumes it. The reply carries the page's count in
@@ -339,58 +456,188 @@ fn stop_source_base(index: usize) -> Option<usize>
 mod tests
 {
     use crate::badge::{Badge, Kind, Rights};
+    use crate::gate::Refusal;
     use crate::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, stop_labels, svcmgr_labels};
 
-    // Defect caught: a gate that serves a label on a badge of the wrong kind
+    /// The badge of kind `kind` carrying `rights`.
+    fn badge(kind: Kind, rights: Rights) -> u64
+    {
+        Badge::new(kind, rights, 0x40).unwrap().raw()
+    }
+
+    // Defect caught: a row that serves a label on a badge of the wrong kind
     // or without its right (a stop holder publishing, a process badge
     // completing the handover), or refuses one a badge's kind and rights admit.
     #[test]
-    fn the_gate_serves_each_label_on_its_kind_and_right()
+    fn each_label_is_admitted_on_its_kind_and_right()
     {
         use svcmgr_labels::{
-            HANDOVER_AUTHORITY, HANDOVER_COMPLETE, LIST_STOP_SOURCES, PUBLISH_AUTHORITY,
-            PUBLISH_ENDPOINT, QUERY_ENDPOINT, served_on,
+            CLIENT_RIGHTS, HANDOVER_AUTHORITY, HANDOVER_BADGE, HANDOVER_COMPLETE,
+            LIST_STOP_SOURCES, PUBLISH_AUTHORITY, PUBLISH_BADGE, PUBLISH_ENDPOINT,
+            PUBLISHED_SEND_BADGE, QUERY_ENDPOINT, TABLE,
         };
-        let badge = |kind, rights| Badge::new(kind, rights, 0x40).unwrap().raw();
         let process = badge(Kind::CLIENT, Rights::NONE);
-        let publish = svcmgr_labels::PUBLISH_BADGE;
-        let handover = svcmgr_labels::HANDOVER_BADGE;
-        let stop = stop_labels::STOP_BADGE;
-        let other_kind = badge(Kind::new::<2>(), svcmgr_labels::CLIENT_RIGHTS);
-        let stop_labels_all = [
+        let both = badge(Kind::CLIENT, PUBLISH_AUTHORITY.union(HANDOVER_AUTHORITY));
+        // A stop-kind badge carrying a client right gains no client label.
+        let stop_with_rights = badge(stop_labels::STOP_AUTHORITY, CLIENT_RIGHTS);
+        let other = badge(Kind::new::<2>(), CLIENT_RIGHTS);
+        let (right, kind) = (Err(Refusal::MissingRight), Err(Refusal::WrongKind));
+        // Each label with its words and caps, then its decision on a process
+        // badge, the published SEND's, the publish and the handover badge, and
+        // both rights.
+        let client = [
+            (
+                HANDOVER_COMPLETE,
+                0,
+                0,
+                [right, right, right, Ok(()), Ok(())],
+            ),
+            (
+                PUBLISH_ENDPOINT | (5 << 16),
+                1,
+                1,
+                [right, right, Ok(()), right, Ok(())],
+            ),
+            (QUERY_ENDPOINT | (5 << 16), 1, 0, [Ok(()); 5]),
+        ];
+        for (label, words, caps, decisions) in client
+        {
+            let decide = |badge| TABLE.admit(label, badge, words, caps).map(|_| ());
+            let badges = [
+                process,
+                PUBLISHED_SEND_BADGE,
+                PUBLISH_BADGE,
+                HANDOVER_BADGE,
+                both,
+            ];
+            for (badge, decision) in badges.into_iter().zip(decisions)
+            {
+                assert_eq!(decide(badge), decision, "label {label:#x} on {badge:#x}");
+            }
+            for badge in [stop_labels::STOP_BADGE, stop_with_rights, other]
+            {
+                assert_eq!(decide(badge), kind, "label {label:#x} on {badge:#x}");
+            }
+        }
+        for label in [
             LIST_STOP_SOURCES,
             stop_labels::STOP_CANDIDATE,
             stop_labels::LIST_CANDIDATES,
-        ];
-        for op in 0..=0x40
+        ]
         {
-            let is_stop = stop_labels_all.contains(&op);
-            assert_eq!(served_on(op, process), op == QUERY_ENDPOINT, "label {op}");
-            assert_eq!(
-                served_on(op, svcmgr_labels::PUBLISHED_SEND_BADGE),
-                op == QUERY_ENDPOINT,
-                "label {op}"
-            );
-            assert_eq!(
-                served_on(op, publish),
-                op == QUERY_ENDPOINT || op == PUBLISH_ENDPOINT,
-                "label {op}"
-            );
-            assert_eq!(
-                served_on(op, handover),
-                op == QUERY_ENDPOINT || op == HANDOVER_COMPLETE,
-                "label {op}"
-            );
-            assert_eq!(served_on(op, stop), is_stop, "label {op}");
-            assert!(!served_on(op, other_kind), "label {op}");
+            let decide = |badge| TABLE.admit(label, badge, 1, 0).map(|_| ());
+            assert_eq!(decide(stop_labels::STOP_BADGE), Ok(()), "label {label}");
+            for badge in [process, PUBLISH_BADGE, HANDOVER_BADGE, both, other]
+            {
+                assert_eq!(decide(badge), kind, "label {label} on {badge:#x}");
+            }
         }
-        // A stop-kind badge carrying a client right gains no client label.
-        let stop_with_publish = badge(stop_labels::STOP_AUTHORITY, PUBLISH_AUTHORITY);
-        assert!(!served_on(PUBLISH_ENDPOINT, stop_with_publish));
-        assert!(served_on(
-            HANDOVER_COMPLETE,
-            badge(Kind::CLIENT, PUBLISH_AUTHORITY.union(HANDOVER_AUTHORITY))
-        ));
+    }
+
+    // Defect caught: a row that admits a request without the words or the cap
+    // its handler reads, or with some it does not read, whose caps would stay
+    // in svcmgr's CSpace; or one that reads a label's stray high bits as the
+    // label.
+    #[test]
+    fn each_label_is_admitted_with_its_words_and_caps_alone()
+    {
+        use svcmgr_labels::{
+            HANDOVER_BADGE, HANDOVER_COMPLETE, LIST_STOP_SOURCES, NAME_WORDS, PUBLISH_BADGE,
+            PUBLISH_ENDPOINT, QUERY_ENDPOINT, TABLE,
+        };
+        let stop = stop_labels::STOP_BADGE;
+        let shapes = [
+            (HANDOVER_COMPLETE, HANDOVER_BADGE, 0..=0, 0),
+            (PUBLISH_ENDPOINT, PUBLISH_BADGE, 1..=NAME_WORDS, 1),
+            (QUERY_ENDPOINT, 1, 1..=NAME_WORDS, 0),
+            (LIST_STOP_SOURCES, stop, 1..=1, 0),
+            (stop_labels::STOP_CANDIDATE, stop, 1..=1, 0),
+            (stop_labels::LIST_CANDIDATES, stop, 1..=1, 0),
+        ];
+        for (label, badge, words, caps) in shapes
+        {
+            for sent_words in 0..=NAME_WORDS + 1
+            {
+                for sent_caps in 0..=2
+                {
+                    let decision = if !words.contains(&sent_words)
+                    {
+                        Err(Refusal::WordCount)
+                    }
+                    else if sent_caps != caps
+                    {
+                        Err(Refusal::CapCount)
+                    }
+                    else
+                    {
+                        Ok(())
+                    };
+                    assert_eq!(
+                        TABLE.admit(label, badge, sent_words, sent_caps).map(|_| ()),
+                        decision,
+                        "label {label}, {sent_words} words, {sent_caps} caps"
+                    );
+                }
+            }
+            assert_eq!(
+                TABLE.admit(label | (1 << 32), badge, *words.start(), caps),
+                Err(Refusal::UnknownLabel)
+            );
+        }
+        // Only a name request's label carries a length.
+        assert_eq!(
+            TABLE.admit(HANDOVER_COMPLETE | (1 << 16), HANDOVER_BADGE, 0, 0),
+            Err(Refusal::UnknownLabel)
+        );
+    }
+
+    // Defect caught: a name read past its words, at another length, or with
+    // stray bytes, so an endpoint is published or found under a name the
+    // caller did not send, or one name has two encodings.
+    #[test]
+    fn a_name_request_carries_exactly_its_name()
+    {
+        use svcmgr_labels::{
+            NAME_MAX, NAME_WORDS, QUERY_ENDPOINT, pack_name, unpack_name_block,
+            unpack_named_request,
+        };
+        for name in [&b"logd.flush"[..], b"timed", b"sessiond", &[b'n'; NAME_MAX]]
+        {
+            // The name's words after a length word, which the block carries.
+            let mut words = [0u64; NAME_WORDS + 2];
+            let mut packed = [0u64; NAME_WORDS];
+            let used = pack_name(name, &mut packed).unwrap();
+            words[0] = name.len() as u64;
+            words[1..=NAME_WORDS].copy_from_slice(&packed);
+            let label = QUERY_ENDPOINT | ((name.len() as u64) << 16);
+            let named = |words: &[u64]| {
+                unpack_named_request(label, &words[1..]).map(|(n, len)| n[..len].to_vec())
+            };
+            let block = |words: &[u64]| unpack_name_block(words).map(|(n, len)| n[..len].to_vec());
+            let exact = &words[..=used];
+            assert_eq!(named(exact).as_deref(), Some(name));
+            assert_eq!(block(exact).as_deref(), Some(name));
+            for wrong in [&words[..used], &words[..used + 2]]
+            {
+                assert_eq!(named(wrong), None, "{} words", wrong.len());
+                assert_eq!(block(wrong), None, "{} words", wrong.len());
+            }
+            if name.len() % 8 != 0
+            {
+                let mut dirty = words;
+                dirty[used] |= 1 << 63;
+                assert_eq!(named(&dirty[..=used]), None, "a padding byte set");
+                assert_eq!(block(&dirty[..=used]), None, "a padding byte set");
+            }
+        }
+        assert_eq!(unpack_named_request(QUERY_ENDPOINT, &[]), None);
+        assert_eq!(
+            unpack_named_request(QUERY_ENDPOINT | ((NAME_MAX as u64 + 1) << 16), &[0; 9]),
+            None
+        );
+        assert_eq!(unpack_name_block(&[]), None);
+        assert_eq!(unpack_name_block(&[0]), None);
+        assert_eq!(unpack_name_block(&[u64::MAX, 0]), None);
     }
 
     #[test]
@@ -475,12 +722,50 @@ mod proofs
     use super::{NAME_MAX, NAME_WORDS, STOP_SOURCE_WORDS, STOP_SOURCES_HEADER_WORDS};
     use crate::property;
 
-    /// The request gate serves each label on its own kind with its right
-    /// alone, and adding a right to a badge never refuses a label. No loop.
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the table's first check that fails, its badge decoded at its
+    /// bits, its capabilities deleted when it is refused, and its reply the
+    /// refusal's. The longest loop is the byte compare of the admitted
+    /// request's 6 data words with the message's, 48 bytes, so an unwind
+    /// bound of 50 covers it, the search of the table's rows and the walks of
+    /// the 4 capabilities.
     #[kani::proof]
-    fn the_gate_serves_by_kind_and_additive_rights()
+    #[kani::unwind(50)]
+    fn every_request_is_decided_by_the_first_failing_check()
     {
-        property::svcmgr::svcmgr_gate_holds(kani::any(), kani::any(), kani::any());
+        property::request_gate_holds(
+            &super::TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// A name request's or a name block's name of any length is read from any
+    /// words of up to one past [`NAME_WORDS`], and refused unless they are
+    /// exactly its own. Unwind bound as for the read.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_exact_name_is_read_exactly()
+    {
+        let words: [u64; NAME_WORDS + 1] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::svcmgr::exact_name_holds(&words[..count], kani::any());
+    }
+
+    /// Every name request's label gives its bits 16 to 31 as the length of the
+    /// name the words hold, and every name block its first word. Unwind bound
+    /// as for the read.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_named_request_is_read_at_its_length()
+    {
+        let words: [u64; NAME_WORDS + 1] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::svcmgr::named_request_holds(kani::any(), &words[..count]);
+        property::svcmgr::name_block_words_hold(&words[..count]);
     }
 
     /// The longest reply the stop-source harness reads: the header, one

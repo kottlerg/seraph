@@ -131,6 +131,10 @@ pub const PROVIDERS: &[Provider] = &[
             right: ipc::swapd_labels::REDIRECT_AUTHORITY,
         }])],
     },
+    Provider {
+        service: "timed",
+        kinds: CLIENT_ONLY,
+    },
 ];
 
 /// The name of the stop kind, refused in every entry.

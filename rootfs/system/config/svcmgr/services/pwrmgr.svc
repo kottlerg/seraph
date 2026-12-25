@@ -6,9 +6,10 @@
 # client kind carrying SHUTDOWN_AUTHORITY, for consumers permitted to power
 # the platform off; seed-only, so only recipes that seed it hold it. The
 # svctest and test images stage tests/pwrmgr.svc over this recipe, which also
-# publishes pwrmgr.deny:client, a twin carrying no right that the
-# SHUTDOWN/REBOOT gate rejects, for svctest and the hello tester to assert the
-# deny path; the default image publishes no such name.
+# publishes pwrmgr.deny:client, a twin carrying no right that pwrmgr's request
+# gate refuses, for svctest and the hello tester to assert the deny path, and
+# the seed-only pwrmgr.shutdown.test, a SEND|GRANT with the right, for svctest
+# to assert the gate's other refusals; the default image publishes neither.
 # `seed = devmgr.shutdown acpid.power logd.flush sessiond.shutdown` delivers
 # cap[1] to cap[4]:
 #   * devmgr.shutdown — the SEND on devmgr's registry whose client badge

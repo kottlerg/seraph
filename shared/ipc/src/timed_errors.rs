@@ -13,9 +13,3 @@ pub const SUCCESS: u64 = 0;
 /// offset out of band (an operator or NTP path) is design intent; not
 /// yet implemented.
 pub const WALL_CLOCK_UNAVAILABLE: u64 = 1;
-/// Unknown opcode on timed's endpoint.
-pub const UNKNOWN_OPCODE: u64 = 2;
-/// Reserved for a future per-message version handshake. Unused
-/// today — `TIMED_LABELS_VERSION` is marker-only and covered by
-/// `PROCESS_ABI_VERSION` at process startup.
-pub const LABEL_VERSION_MISMATCH: u64 = 3;

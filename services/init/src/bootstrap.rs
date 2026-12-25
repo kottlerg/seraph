@@ -1743,22 +1743,13 @@ pub struct ProcmgrBootstrap
     pub arena_cap: u64,
 }
 
-/// Mint a fresh init-side bootstrap badge: a random `u64` from the kernel
-/// entropy pool, redrawn off the reserved `0` value (an unbadged SEND carries
-/// badge 0). Random rather than monotonic so the service-bringup count it would
-/// otherwise leak stays unguessable; each child matches its bootstrap round by
-/// badge value, not index. Returns `None` if the entropy draw fails (a
-/// kernel-contract violation), aborting the affected bringup step.
+/// Draw the badge of a child init creates on init's bootstrap endpoint
+/// ([`ipc::bootstrap::draw_child_badge`]), by whose exact value init tells its
+/// children's bootstrap requests apart. Returns `None` if the entropy draw
+/// fails (a kernel-contract violation), aborting the affected bringup step.
 pub fn mint_bootstrap_badge() -> Option<u64>
 {
-    loop
-    {
-        let b = syscall::random_u64().ok()?;
-        if b != 0
-        {
-            return Some(b);
-        }
-    }
+    ipc::bootstrap::draw_child_badge()
 }
 
 /// Create and start procmgr from its boot module ELF image.

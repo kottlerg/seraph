@@ -14,10 +14,10 @@
 //! SEND on that endpoint badged [`STOP_BADGE`], of the stop kind
 //! [`STOP_AUTHORITY`] (`svcmgr_labels::LIST_STOP_SOURCES`).
 //!
-//! A source serves both labels only on a badge of the stop kind
-//! ([`is_stop_badge`]), and its own labels avoid [`STOP_CANDIDATE`] and
-//! [`LIST_CANDIDATES`]. A key names one candidate and no other across the
-//! source's instances: the endpoint persists across the source's restarts, and
+//! A source serves both labels only on a badge of the stop kind, by the rows
+//! its request gate's table takes from here ([`rows`]), and its own labels
+//! avoid [`STOP_CANDIDATE`] and [`LIST_CANDIDATES`]. A key names one candidate
+//! and no other across the source's instances: the endpoint persists across the source's restarts, and
 //! a stopper can hold a key it listed past one, so a source draws its keys
 //! from a value of each instance's own (svcmgr's carry the service's instance;
 //! sessiond seeds its slot generations, and a job's key is a random value
@@ -53,22 +53,12 @@ pub const STOP_AUTHORITY: Kind = Kind::new::<1>();
 /// rights over identity 0, which names nothing.
 pub const STOP_BADGE: u64 = Badge::with_identity_bits(STOP_AUTHORITY, Rights::NONE, 0).raw();
 
-/// Whether `badge` is of the stop kind ([`STOP_AUTHORITY`]): the test each
-/// source makes before it serves [`STOP_CANDIDATE`] or [`LIST_CANDIDATES`].
-#[must_use]
-pub const fn is_stop_badge(badge: u64) -> bool
-{
-    Badge::from_raw(badge).grants(STOP_AUTHORITY, Rights::NONE)
-}
-
 /// Stop the candidate whose key is `data[0]`, through the authority the
 /// source holds over it. The reply is [`SUCCESS`] once it is stopped,
 /// [`NO_CANDIDATE`] when the key names no current candidate (it is gone,
-/// never was one, or still runs under the key of a later listing),
-/// [`UNAVAILABLE`] when the source cannot stop it now, and [`UNAUTHORIZED`] on
-/// a badge of another kind than [`STOP_AUTHORITY`], or the request gate's
-/// `REQUEST_REFUSED` from a source that serves through it ([`rows`]). A
-/// refusal changes nothing.
+/// never was one, or still runs under the key of a later listing), and
+/// [`UNAVAILABLE`] when the source cannot stop it now. A refusal changes
+/// nothing.
 pub const STOP_CANDIDATE: u64 = 5;
 
 /// List the candidates the source would stop, one page per call.
@@ -79,19 +69,16 @@ pub const STOP_CANDIDATE: u64 = 5;
 /// its memory budget subtree holds, its name's length, and the name's
 /// bytes ([`pack_candidate`]); at most [`LIST_CANDIDATES_PAGE`] entries,
 /// and a page shorter than that ends the walk. [`UNAVAILABLE`] when the
-/// source cannot read its candidates now, [`UNAUTHORIZED`] on a badge
-/// of another kind than [`STOP_AUTHORITY`], or the gate's refusal as for
-/// [`STOP_CANDIDATE`].
+/// source cannot read its candidates now.
 pub const LIST_CANDIDATES: u64 = 6;
 
 /// The stop protocol's labels.
 pub const LABELS: [u64; 2] = [STOP_CANDIDATE, LIST_CANDIDATES];
 
 /// The request gate's rows of the stop protocol (`crate::gate`), which a
-/// source that serves through the gate puts in its table, with its own
-/// operations `stop` for [`STOP_CANDIDATE`] and `list` for
-/// [`LIST_CANDIDATES`]: each label on the stop kind with no right, one data
-/// word and no capability.
+/// source puts in its table, with its own operations `stop` for
+/// [`STOP_CANDIDATE`] and `list` for [`LIST_CANDIDATES`]: each label on the
+/// stop kind with no right, one data word and no capability.
 #[must_use]
 pub const fn rows<Op: Copy>(stop: Op, list: Op) -> [Row<Op>; 2]
 {
@@ -173,8 +160,6 @@ const _: () = core::assert!(rank_session(u32::MAX) < RANK_ABOVE_SESSIONS);
 
 /// The reply label of a handled request.
 pub const SUCCESS: u64 = 0;
-/// The caller's badge is not of the stop kind ([`STOP_AUTHORITY`]).
-pub const UNAUTHORIZED: u64 = 1;
 /// [`STOP_CANDIDATE`]: the key names no current candidate; nothing
 /// changed.
 pub const NO_CANDIDATE: u64 = 2;
@@ -315,27 +300,30 @@ mod tests
     use crate::badge::{Badge, Kind, Rights};
     use crate::{MSG_DATA_WORDS_MAX, stop_labels, svcmgr_labels};
 
-    // Defect caught: a stop source that serves its stop labels on a badge of
-    // another kind (a client badge carrying a right), or
-    // refuses svcmgr's stop badge.
+    // Defect caught: rows that serve a stop label on a badge of another kind
+    // (a client badge carrying every right), or refuse svcmgr's stop badge.
     #[test]
-    fn only_a_badge_of_the_stop_kind_is_a_stop_badge()
+    fn the_rows_serve_each_stop_label_on_the_stop_kind_alone()
     {
-        use stop_labels::{STOP_AUTHORITY, STOP_BADGE, is_stop_badge};
-        assert!(is_stop_badge(STOP_BADGE));
-        assert!(is_stop_badge(
-            Badge::new(STOP_AUTHORITY, Rights::NONE, 9).unwrap().raw()
-        ));
-        assert!(!is_stop_badge(0));
-        assert!(!is_stop_badge(1u64 << 61));
-        assert!(!is_stop_badge(
-            Badge::new(Kind::CLIENT, Rights::first::<12>(), 9)
-                .unwrap()
-                .raw()
-        ));
-        assert!(!is_stop_badge(
-            Badge::new(Kind::new::<2>(), Rights::NONE, 0).unwrap().raw()
-        ));
+        use crate::gate::{BadgeLayout, Refusal, Row, Table};
+        use stop_labels::{LABELS, LIST_CANDIDATES, STOP_AUTHORITY, STOP_BADGE, STOP_CANDIDATE};
+        const ROWS: [Row<u64>; 2] = stop_labels::rows(STOP_CANDIDATE, LIST_CANDIDATES);
+        const TABLE: Table<u64, BadgeLayout> = Table::new(&ROWS);
+        let badge = |kind, rights, identity| Badge::new(kind, rights, identity).unwrap().raw();
+        for label in LABELS
+        {
+            let decide = |badge| TABLE.admit(label, badge, 1, 0).map(|admitted| admitted.op);
+            assert_eq!(decide(STOP_BADGE), Ok(label));
+            assert_eq!(decide(badge(STOP_AUTHORITY, Rights::NONE, 9)), Ok(label));
+            for other in [
+                0,
+                badge(Kind::CLIENT, Rights::first::<12>(), 9),
+                badge(Kind::new::<2>(), Rights::NONE, 0),
+            ]
+            {
+                assert_eq!(decide(other), Err(Refusal::WrongKind), "{other:#x}");
+            }
+        }
     }
 
     #[test]

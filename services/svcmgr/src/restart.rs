@@ -91,22 +91,15 @@ pub struct CreatedProcess
     pub session_creator: u64,
 }
 
-/// Allocate a fresh bootstrap badge — a random `u64` from the kernel entropy
-/// pool, redrawn off the reserved `0` value (an unbadged SEND carries badge 0)
-/// — and mint a badged SEND on `bootstrap_ep` for a soon-to-spawn child. Every
-/// child that receives its bootstrap rounds on svcmgr's `bootstrap_ep` gets a
-/// distinct badge so svcmgr can correlate each round to the right service entry.
-/// Random rather than monotonic so the service-spawn count it would otherwise
-/// leak stays unguessable; svcmgr matches each round by exact badge value, never
-/// by index. The `u64` width is the kernel badge word, so the space never runs
-/// out. Returns `None` if the entropy draw or cap derivation fails.
+/// Draw a fresh bootstrap badge ([`ipc::bootstrap::draw_child_badge`]) and mint
+/// a SEND on `bootstrap_ep` with it for a soon-to-spawn child, as the badge
+/// and the cap. Every child that receives its bootstrap rounds on svcmgr's
+/// `bootstrap_ep` gets its own badge, and svcmgr matches each round to its
+/// service by the exact badge value, never by index. Returns `None` if the
+/// entropy draw or the cap derivation fails.
 pub fn mint_child_creator(bootstrap_ep: u64) -> Option<(u64, u64)>
 {
-    let mut badge = syscall::random_u64().ok()?;
-    while badge == 0
-    {
-        badge = syscall::random_u64().ok()?;
-    }
+    let badge = ipc::bootstrap::draw_child_badge()?;
     let badged = syscall::cap_derive_badge(bootstrap_ep, syscall::RIGHTS_EP_SEND, badge).ok()?;
     Some((badge, badged))
 }

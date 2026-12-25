@@ -35,21 +35,22 @@ of its own:
   the client kind with no right and the session's bootstrap identity, which procmgr installs as the
   view service's creator endpoint (`CONFIGURE_CREATOR`, protocol `CREATOR_ROUNDS_NAMED`); sessiond
   revokes each once the view service's `INIT` is answered or has failed. The view service's one
-  request, gated by `BOOTSTRAP_TABLE`, is answered with a copy at receive, send and grant rights of
-  each of its four endpoints, the request endpoint (`viewd_labels::REQUEST_NAME`), the namespace
-  endpoint (`viewd_labels::NAMESPACE_NAME`), the tmpfs endpoint (`viewd_labels::TMPFS_NAME`) and the
-  apps endpoint (`viewd_labels::APPS_NAME`), its one round, marked `DONE`; a request whose badge
-  names no round owed is answered `bootstrap_errors::NO_CHILD`.
+  request, gated by `ipc::bootstrap::TABLE`, is answered with a copy at receive, send and grant
+  rights of each of its four endpoints, the request endpoint (`viewd_labels::REQUEST_NAME`), the
+  namespace endpoint (`viewd_labels::NAMESPACE_NAME`), the tmpfs endpoint
+  (`viewd_labels::TMPFS_NAME`) and the apps endpoint (`viewd_labels::APPS_NAME`), its one round,
+  marked `DONE`; a request whose badge names no round owed is answered `bootstrap_errors::NO_CHILD`.
 - **The reader round endpoint**, which sessiond creates at start and the thread that makes a read
   receives on, through a wait set of its own with the reader's death queue
   ([docs/session-supervision.md](../../../docs/session-supervision.md#the-configuration-reader)
   § The configuration reader). Its only SEND of a read is the one sessiond derives for that run's
   reader, of the client kind with no right and the run's identity, which procmgr installs as the
   reader's creator endpoint (`CONFIGURE_CREATOR`, protocol `CREATOR_ROUNDS_NAMED`); sessiond
-  revokes and deletes it when the run ends. The reader's one request, gated by `BOOTSTRAP_TABLE`,
-  is answered with a copy of the verified-index handle (`READER_INDEX_NAME`) and the record
-  buffer's cap with map and write rights (`READER_RECORDS_NAME`), its one round, marked `DONE`; a
-  request of another identity, or after the round, is answered `bootstrap_errors::NO_CHILD`.
+  revokes and deletes it when the run ends. The reader's one request, gated by
+  `ipc::bootstrap::TABLE`, is answered with a copy of the verified-index handle
+  (`READER_INDEX_NAME`) and the record buffer's cap with map and write rights
+  (`READER_RECORDS_NAME`), its one round, marked `DONE`; a request of another identity, or after the
+  round, is answered `bootstrap_errors::NO_CHILD`.
 - **The resolve endpoint**, which sessiond creates at start when it holds the key it draws clients'
   identities under, and the resolve thread, its one receiver, serves. Its only SENDs are the
   resolvers sessiond derives for a client session of a server whose profile sets
@@ -67,14 +68,14 @@ keep. Both endpoints persist across sessiond's restarts, so a SEND that is held 
 instance.
 
 sessiond checks every request against its endpoint's gate table, `sessiond_labels::SERVICE_TABLE` on
-the service endpoint, `STOP_TABLE` on the stop endpoint, `BOOTSTRAP_TABLE` on the view round and
-reader round endpoints and `RESOLVE_TABLE` on the resolve endpoint, before any handler runs, through
-the request gate of `shared/ipc` ([IPC Design](../../../docs/ipc-design.md) § Request Contract).
-Each row admits one label on one badge kind with the data words and caps below; the gate refuses any
-other request with `REQUEST_REFUSED` and its reason in `data[0]`, deletes its caps, and changes
-nothing, so a gate refusal at any step of § Opening a session leaves the session as it was. A label
-of one endpoint sent on the other is refused as a label that endpoint does not serve. The reply
-codes of each label below answer the refusals sessiond makes on a request's content.
+the service endpoint, `STOP_TABLE` on the stop endpoint, `ipc::bootstrap::TABLE` on the view round
+and reader round endpoints and `RESOLVE_TABLE` on the resolve endpoint, before any handler runs,
+through the request gate of `shared/ipc` ([IPC Design](../../../docs/ipc-design.md) § Request
+Contract). Each row admits one label on one badge kind with the data words and caps below; the gate
+refuses any other request with `REQUEST_REFUSED` and its reason in `data[0]`, deletes its caps, and
+changes nothing, so a gate refusal at any step of § Opening a session leaves the session as it was.
+A label of one endpoint sent on the other is refused as a label that endpoint does not serve. The
+reply codes of each label below answer the refusals sessiond makes on a request's content.
 
 | Endpoint | Label | Badge | Data words | Caps |
 |---|---|---|---|---|
@@ -262,8 +263,7 @@ sessiond sends the leader `START_PROCESS` alone: its view was installed at its c
 ## Label 5: `STOP_CANDIDATE`
 
 On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md)
-§ Label 5 specifies the label for every source; the gate refuses a badge of another kind with
-`REQUEST_REFUSED`, where svcmgr replies `UNAUTHORIZED`. `data[0]` is the key:
+§ Label 5 specifies the label for every source. `data[0]` is the key:
 
 - A session's key, of a started session: sessiond destroys the leader, procmgr destroys every
   process below it and posts the relay, and sessiond releases the session's nodes. `SUCCESS`. The

@@ -39,12 +39,13 @@
 //! [`oom_hold`]'s, host-tested.
 
 use core_file::policy::Policy;
-use ipc::IpcMessage;
+use ipc::gate::gate;
 use ipc::recv_guard::RecvGuard;
 use ipc::serve::Reply;
+use ipc::{IpcMessage, crashd_labels};
 use oom_hold::{Admit, Ended, Found, Held, Holds, Key, Refusal, Room, Rooms, SLOTS, Waits, Why};
 use syscall_abi::{
-    FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_LABEL, FAULT_REPLY_KILL, FAULT_REPLY_REDIRECT,
+    FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_LABEL, FAULT_REPLY_REDIRECT,
     FAULT_REPLY_RESUME, PAGE_SIZE, SyscallError,
 };
 
@@ -343,7 +344,9 @@ impl Hold
         }
     }
 
-    /// Answer the fault `msg` from the crash endpoint: hold a holdable one,
+    /// Answer `msg` from the crash endpoint: a message the request gate does
+    /// not admit (`crashd_labels::FAULT_TABLE`) with its refusal; hold a
+    /// holdable fault,
     /// or resume it at once when the memory it waits for came back since
     /// memmgr declined it; report and decline every other.
     fn dispatch(
@@ -355,12 +358,9 @@ impl Hold
         reply: &mut Slot,
     )
     {
-        if msg.label != FAULT_LABEL
+        if let Err(refused) = gate(&crashd_labels::FAULT_TABLE, msg)
         {
-            // Only procmgr holds a SEND on the endpoint, and it sends crashd
-            // none; answer anything else without acting on it, the turn's
-            // last act.
-            reply.set(&IpcMessage::new(FAULT_REPLY_KILL));
+            reply.set(&refused.reply());
             return;
         }
         self.refresh_rooms();
@@ -528,6 +528,36 @@ impl Hold
         }
     }
 
+    /// Receive the held fault from its slot's endpoint `target` without waiting:
+    /// whether it was queued there, or `None` when the receive settled nothing
+    /// and the hold stays. A message the gate refuses is answered its refusal
+    /// through `reply` and is not the held fault, which may still come.
+    fn receive(&mut self, target: u64, ipc_buf: *mut u64, reply: &mut Slot) -> Option<Found>
+    {
+        // SAFETY: ipc_buf is the registered IPC buffer page.
+        match unsafe { ipc::ipc_try_recv(target, ipc_buf) }
+        {
+            Ok(msg) =>
+            {
+                self.guard.on_success();
+                if let Err(refused) = gate(&crashd_labels::FAULT_TABLE, &msg)
+                {
+                    let _ = reply.send_now(&refused.reply(), ipc_buf);
+                    return None;
+                }
+                Some(Found::Fault)
+            }
+            Err(e) if e == SyscallError::WouldBlock as i64 => Some(Found::Nothing),
+            // A receive that failed says nothing of the fault, which may
+            // still be queued, and a failure that keeps repeating ends crashd.
+            Err(e) =>
+            {
+                self.guard.on_failure(e);
+                None
+            }
+        }
+    }
+
     /// End the hold in `slot` because `why`: receive its fault from the slot's
     /// endpoint, and resume it, or report and decline it, or, when it is no
     /// longer queued there, free the slot, or, when it has not arrived by its
@@ -555,23 +585,10 @@ impl Hold
         {
             return;
         };
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        let found = match unsafe { ipc::ipc_try_recv(target, ipc_buf) }
+        let Some(found) = self.receive(target, ipc_buf, reply)
+        else
         {
-            Ok(_) =>
-            {
-                self.guard.on_success();
-                Found::Fault
-            }
-            Err(e) if e == SyscallError::WouldBlock as i64 => Found::Nothing,
-            // A receive that failed says nothing of the fault, which may
-            // still be queued: the hold stays, and a failure that keeps
-            // repeating ends crashd.
-            Err(e) =>
-            {
-                self.guard.on_failure(e);
-                return;
-            }
+            return;
         };
         let Some(ended) = self.holds.end(slot, why, found)
         else

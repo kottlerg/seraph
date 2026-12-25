@@ -893,6 +893,7 @@ number of rights it defines:
 | virtio-blk, and svctest's ramdisk | client, a partition or the whole disk (1: mount); region (0) | 2 | 1 |
 | pwrmgr, acpid, crashd, swapd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
 | serial | client (2: write, read) | 1 | 2 |
+| timed | client (0) | 1 | 0 |
 
 The widths hold the largest of each with room: 10 kinds of 16, and 11 rights of 12 on an endpoint
 whose server defines its rights. A server session's declared endpoint is the exception: its profile

@@ -373,7 +373,7 @@ as the per-process tracking anchor and uses the region id to find it.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | caller's badge is unknown |
+| 4 | `INVALID_ARGUMENT` | caller's badge is unknown, or `count` is not the count of region ids sent |
 
 For each region id, memmgr finds the caller's grant that carries it in the
 per-process tracking entry, takes it off the entry, and returns its run to the
@@ -1374,7 +1374,7 @@ holds one chunk (`DEMAND_CHUNK_BYTES`).
 |---|---|
 | label | 22 |
 | data[0] | the slots the swap service's partition holds; nonzero |
-| data[1] | with `caps[1]`, the bits memmgr sends on it; nonzero |
+| data[1] | with `caps[1]`, the bits memmgr sends on it, nonzero; ignored otherwise |
 | caps[0] | a SEND on the endpoint memmgr redirects each fault on a chunk on disk to, with any rights; memmgr keeps it |
 | caps[1] | optional: a Notification with the Notify right memmgr sends `data[1]` on when `MAKE_RESIDENT` or `CAPTURE_CHUNKS` posts a slot word for the swap service (§ Label 21, § Label 26, § Label 31); memmgr keeps it |
 
@@ -1538,7 +1538,7 @@ object handle to it.
 | Code | Name | Meaning |
 |---|---|---|
 | 3 | `QUOTA` | memmgr's metadata arena could not grow, or the handle could not be derived |
-| 4 | `INVALID_ARGUMENT` | Unknown badge, a count out of range or past the words sent, an id that names no grant of the caller or is named twice, a grant charged to a node handle's node, or a grant that fails the quiescence check |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, a count out of range or not the count of ids sent, an id that names no grant of the caller or is named twice, a grant charged to a node handle's node, or a grant that fails the quiescence check |
 | 5 | `UNAUTHORIZED` | A phys-class caller |
 
 #### Label 28: `ATTACH_OBJECT`
@@ -1708,8 +1708,8 @@ disk with no swap service to ask, it reports with no page written
 | data[1] | the cursor, where the walk starts: page-aligned, and inside a region a chunk's base |
 | data[2] | the end, past the cursor: page-aligned, and inside a region a chunk's base |
 | data[3] | flags: `CAPTURE_COUNT` (1), `CAPTURE_IMAGE` (2), or 0 |
-| data[4] | the page offset into `caps[0]` at which the destination starts |
-| data[5 + i] | the destination pages of `caps[i]`, from that offset for `caps[0]` |
+| data[4] | the page offset into `caps[0]` at which the destination starts; not sent with `CAPTURE_COUNT` |
+| data[5 + i] | the destination pages of `caps[i]`, from that offset for `caps[0]`: one word for each destination cap, and none with `CAPTURE_COUNT` |
 | caps | Memory caps with the map and write rights: the destination, in order; with `CAPTURE_IMAGE`, then the handle of the process's image object (`SEAL_OBJECT`, § Label 27), so at most three destination caps. memmgr deletes them once it has served the request, whatever the reply |
 
 memmgr walks the process's regions that `[cursor, end)` meets, in address order. A region whose
@@ -1727,12 +1727,12 @@ descriptors, or `CAPTURE_VISITS` (64) regions, chunks and ranges visited
 ([docs/limits.md](../../../docs/limits.md) § memmgr), never between a region and its first chunk or
 range: a walk that stops there stops at the region's base, before its descriptor.
 
-With `CAPTURE_COUNT`, the request carries no destination cap and memmgr writes nothing: it counts
-the pages it would write that no mapping of the process shows, the backed pages of the evicted
-chunks of the range, those on disk included and lost ones aside, and the pages of attachments of
-an object other than the image and the zero object with no copy of their own, so procmgr can take
-frames for them before it holds the process; and it posts each chunk on disk to the swap service,
-counting those it posted.
+With `CAPTURE_COUNT`, the request ends at `data[3]` and carries no destination cap, and memmgr
+writes nothing: it counts the pages it would write that no mapping of the process shows, the
+backed pages of the evicted chunks of the range, those on disk included and lost ones aside, and
+the pages of attachments of an object other than the image and the zero object with no copy of
+their own, so procmgr can take frames for them before it holds the process; and it posts each
+chunk on disk to the swap service, counting those it posted.
 
 **Reply (success):**
 
@@ -1770,7 +1770,7 @@ could not read.
 | Code | Name | Meaning |
 |---|---|---|
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The kernel did not write a destination page (`SYS_MEMORY_WRITE`, or `SYS_MEMORY_COPY` for an object page): a cap without the map and write rights, or a range of it the kernel refuses |
-| 4 | `INVALID_ARGUMENT` | Unknown badge, an end not past the cursor, a cursor or end not on a page or inside a region off a chunk's base, a flag bit not defined, `CAPTURE_IMAGE` without a cap or with one that names no object, or a destination page count missing for a cap |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, an end not past the cursor, a cursor or end not on a page or inside a region off a chunk's base, a flag bit not defined, `CAPTURE_IMAGE` without a cap or with one that names no object, or words or caps other than the flags call for: a destination page count missing for a cap or without one, or with `CAPTURE_COUNT` a word past `data[3]` or a destination cap |
 
 ### Label 32: `NODE_SET_RECLAIM`
 
@@ -1926,7 +1926,7 @@ object's pages; no caps.
 | Code | Name | Meaning |
 |---|---|---|
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The kernel did not copy into a destination page (`SYS_MEMORY_COPY`): a cap without the map and write rights, or a range of it the kernel refuses |
-| 4 | `INVALID_ARGUMENT` | A `cap[0]` that is not a SEND on memmgr's endpoint carrying a live object handle (one whose state is gone included, § Label 29), `data[0]` past the object's end, or a destination page count missing for a cap |
+| 4 | `INVALID_ARGUMENT` | A `cap[0]` that is not a SEND on memmgr's endpoint carrying a live object handle (one whose state is gone included, § Label 29), `data[0]` past the object's end, or a destination page count missing for a cap or without one |
 
 #### Label 36: `FILL_REGION`
 
@@ -1971,7 +1971,7 @@ cannot meet does.
 |---|---|---|
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | No page of the pool could back a page, a committed region's commitment was spent, a map failed, or the request's own draws evicted a chunk it names |
 | 3 | `QUOTA` | The arena slots recording a run could not be allocated |
-| 4 | `INVALID_ARGUMENT` | The badge names no process, the process has no delegated address space (§ Label 8), `n` is out of range, a base is no chunk's base in such a region or not above the one before, a mask names a page past its chunk, `cap[0]` is no live object handle, the masks name pages past the object's end, or a chunk that is not resident has a named page holding no data |
+| 4 | `INVALID_ARGUMENT` | The badge names no process, the process has no delegated address space (§ Label 8), `n` is out of range or not the count of chunks sent, a base is no chunk's base in such a region or not above the one before, a mask names a page past its chunk, `cap[0]` is no live object handle, the masks name pages past the object's end, or a chunk that is not resident has a named page holding no data |
 | 8 | `LIMIT` | The max of the caller's budget node or of an ancestor refused a page, as for a fault |
 
 #### Label 37: `MARK_CHECKPOINT`

@@ -730,11 +730,11 @@ pub const RESIDENT_PENDING: u64 = 1;
 /// `caps[0`] is a SEND on the endpoint memmgr redirects each fault on an
 /// on-disk chunk to; `data[0]` the swap slots the service's partition holds,
 /// each [`DEMAND_CHUNK_BYTES`]; `caps[1]`, optional, a Notification with the
-/// Notify right memmgr sends `data[1]` (nonzero) on when [`MAKE_RESIDENT`]
-/// posts a slot word for the swap service to take with [`SWAP_WANTED`]. A
-/// registration replaces the one before it and ends every write in flight,
-/// each writing chunk staying in memmgr, compressed on its store runs or raw
-/// on its runs.
+/// Notify right memmgr sends `data[1]` on when [`MAKE_RESIDENT`] posts a slot
+/// word for the swap service to take with [`SWAP_WANTED`]; `data[1]` is always
+/// sent, nonzero with `caps[1]` and ignored without it. A registration
+/// replaces the one before it and ends every write in flight, each writing
+/// chunk staying in memmgr, compressed on its store runs or raw on its runs.
 /// Reply: `SUCCESS` with `data[0]` the slots memmgr uses; `INVALID_ARGUMENT`
 /// when `caps[0]` is no endpoint cap, the count is 0 or below a slot ever
 /// taken, or `caps[1]` is present and no Notification with the Notify right or
@@ -796,9 +796,9 @@ pub const SWAP_WANTED_WORDS: u64 = 8;
 /// refuses the seal whole. The frames stay charged to the caller's budget
 /// node until the object is freed. Reply: `SUCCESS` with `data[0]` the
 /// object's pages and `caps[0]` an object handle ([`OBJECT_HANDLE`]);
-/// `INVALID_ARGUMENT` (unknown badge, a count out of range, an id that names
-/// no grant of the caller or is named twice, a grant charged to a node
-/// handle's node, or a grant still held, mapped or retyped);
+/// `INVALID_ARGUMENT` (unknown badge, a count out of range or not that of the
+/// ids sent, an id that names no grant of the caller or is named twice, a grant
+/// charged to a node handle's node, or a grant still held, mapped or retyped);
 /// `UNAUTHORIZED` (a phys-class caller); or `QUOTA` (memmgr's metadata or
 /// `CSpace` is full). The seal maps nothing. A reply that does not reach the
 /// caller undoes the seal.
@@ -1080,8 +1080,8 @@ pub const OBJECT_CHECKPOINT: u64 = 1 << 0;
 /// failure part way or a reply that did not arrive, backs only the named
 /// pages still holding none. Reply: `SUCCESS` with
 /// `data[0]` the pages backed; `INVALID_ARGUMENT` (unknown badge, no
-/// delegated address space, a count out of range, a base off a chunk of such
-/// a region or not above the one before, mask bits past a chunk, a cap that
+/// delegated address space, a count out of range or not that of the chunks
+/// sent, a base off a chunk of such a region or not above the one before, mask bits past a chunk, a cap that
 /// is no live object handle, object pages past its end, or a named page
 /// holding no data in a chunk that is not resident); `LIMIT`,
 /// `OUT_OF_MEMORY_BEST_EFFORT` or `QUOTA` as for the fault that would back

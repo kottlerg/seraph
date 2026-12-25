@@ -113,16 +113,37 @@ impl<S> UserSpan<S>
 
     /// The `size` bytes of the span from byte `offset`; `None` when they do
     /// not all lie in it.
+    ///
+    /// The part is clamped to the span as data, as [`new`](Self::new) clamps
+    /// the span to the user half: on a path past a mispredicted check it is
+    /// empty, at the span's first address.
     pub fn part(self, offset: usize, size: usize) -> Option<Self>
+    {
+        self.cut(offset, size, nospec::index_mask)
+    }
+
+    /// [`part`](Self::part)'s check and clamp, with `nospec::index_mask`'s
+    /// contract given by `index_mask`, as for [`admit`](Self::admit).
+    fn cut(
+        self,
+        offset: usize,
+        size: usize,
+        index_mask: impl FnOnce(usize, usize) -> usize,
+    ) -> Option<Self>
     {
         if offset.checked_add(size)? > self.size
         {
             return None;
         }
+        // A span ends in the user half, so its size is below `u64::MAX`, as the
+        // clamp asks.
+        let (offset, size) =
+            nospec::mask_span_with(offset as u64, size as u64, self.size as u64, index_mask);
         Some(Self {
             // Inside the span, which does not wrap.
-            base: self.base.wrapping_add(offset as u64),
-            size,
+            base: self.base.wrapping_add(offset),
+            // Exact: at most the `usize` it came from.
+            size: usize::try_from(size).unwrap_or(0),
             space: PhantomData,
         })
     }
@@ -362,7 +383,7 @@ mod proofs
         let (span, top) = any_span();
         let (offset, size): (usize, usize) = (kani::any(), kani::any());
         let inside = offset as u128 + size as u128 <= span.size() as u128;
-        match span.part(offset, size)
+        match span.cut(offset, size, index_mask)
         {
             Some(part) =>
             {

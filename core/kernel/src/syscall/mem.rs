@@ -2480,8 +2480,8 @@ pub fn sys_memory_write(tf: UserFrame) -> Result<Progress, crate::uaccess::Resta
         let Some(batch) = batch
         else
         {
-            // A batch lies in the source architecturally; on a path past a
-            // mispredicted check nothing is walked.
+            // A batch lies in the source architecturally. Past a mispredicted
+            // check the source is empty, and so is its part.
             return (pins, Err((0, SourceStop::NotRam)));
         };
         // SAFETY: aspace is the caller's and stays allocated for the call

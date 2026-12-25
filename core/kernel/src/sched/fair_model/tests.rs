@@ -362,6 +362,25 @@ fn the_kernel_follows_the_model_through_random_runs_of_refilled_servers()
     assert!(random_runs(2, FED, 2, 40) > 50, "due turns taken");
 }
 
+// Defect caught: a thread taken from the tail and handed back before it ran kept
+// a due point later than that of the thread a reply linked behind it meanwhile,
+// on one side alone. The tail is due with its least due point.
+#[test]
+fn a_thread_handed_back_to_the_tail_is_due_with_the_thread_behind_it()
+{
+    let threads = &[(3, Some(0)), (2, Some(1)), (2, Some(1)), (10, Some(1))];
+    let mut run = Pair::new(2, threads);
+    run.apply_all(&[Event::Wake(0, 0), Event::Dispatch(0), Event::Receive(0)]);
+    // The caller's turn runs out in the server, so its reply sends it to a tail.
+    run.apply_all(&[Event::Wake(1, 1), Event::Dispatch(1), Event::Call(1, 0)]);
+    run.apply_all(&[Event::Dispatch(0), Event::Tick(0), Event::Tick(0)]);
+    // One thread waits, given the quantum of another that then exits.
+    run.apply_all(&[Event::Wake(3, 1), Event::Wake(2, 1), Event::Exit(3)]);
+    assert_eq!(run.model.cpus[1].tail, [(2, 10)]);
+    run.apply(Event::Deferred(1, Some(0)));
+    assert_eq!(run.model.cpus[1].tail, [(2, 2), (1, 2)]);
+}
+
 /// Reach every state that the events of a machine lead to within `depth` of
 /// them, on the model and on the kernel's steps. Returns how many there are.
 fn every_state(cpus: usize, threads: Threads, depth: usize) -> usize

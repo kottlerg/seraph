@@ -1198,7 +1198,8 @@ impl Model
 
     /// An idle CPU's selection, undone: the thread returns to where it stood,
     /// with its promise and its due point, whatever the reply on `amid` linked
-    /// meanwhile.
+    /// meanwhile. One taken from the tail is due no later than the thread
+    /// behind it, as [`link_due`] keeps the tail.
     fn deferred(&mut self, cpu: usize, amid: Option<usize>, place: PlaceTail<'_>)
     {
         let tail = self.cpus[cpu].tail.front().copied();
@@ -1225,7 +1226,11 @@ impl Model
         let c = &mut self.cpus[cpu];
         match tail
         {
-            Some((q, due)) if q == t => c.tail.push_front((t, due)),
+            Some((q, due)) if q == t =>
+            {
+                let behind = c.tail.front().map_or(u64::MAX, |&(_, due)| due);
+                c.tail.push_front((t, due.min(behind)));
+            }
             _ => c.passes.push_front(t),
         }
         self.promises[t] = promise;

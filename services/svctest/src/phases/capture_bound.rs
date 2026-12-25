@@ -141,7 +141,7 @@ impl AccountStall
                 refuse_rx
                     .recv()
                     .unwrap_or_else(|_| panic!("{PHASE}: {what}: the account's release failed"));
-                let refusal = IpcMessage::new(memmgr_errors::UNAUTHORIZED);
+                let refusal = IpcMessage::new(ipc::gate::REQUEST_REFUSED);
                 // procmgr bounds its call on the account; a refusal that
                 // finds no caller came past that bound.
                 // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.

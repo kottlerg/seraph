@@ -37,8 +37,8 @@ use syscall_abi::PAGE_SIZE;
 
 use crate::chunk_space::{ChunkSpace, Window};
 use crate::{
-    Answer, FaultDecline, Held, MemLedger, RestoreClock, ensure_slots, evict, map_self,
-    return_taken, select, write_pages,
+    Answer, FaultDecline, Held, MemLedger, Request, RestoreClock, cap_of, ensure_slots, evict,
+    map_self, return_taken, select, write_pages,
 };
 
 /// Base of the swap slot map's words ([`free_pool::SwapSlots`]), grown one
@@ -144,28 +144,6 @@ pub(crate) fn init()
         })
     });
     state().key = drawn.then_some(key);
-}
-
-/// Hand a swap label's request to its handler, with the caps its contract
-/// keeps (`crate::dispatch`).
-pub(crate) fn route(
-    held: &mut Held,
-    opcode: u64,
-    req: &IpcMessage,
-    kept: &[u64],
-    answer: &mut Answer,
-    service_ep: u64,
-)
-{
-    match opcode
-    {
-        memmgr_labels::SWAP_REGISTER => handle_register(held, req, kept, answer, service_ep),
-        memmgr_labels::SWAP_TAKE => handle_take(held, kept, answer),
-        memmgr_labels::SWAP_DONE => handle_done(held, req, answer),
-        memmgr_labels::SWAP_RESTORE => handle_restore(held, req, kept, answer),
-        memmgr_labels::SWAP_WANTED => handle_wanted(answer),
-        _ => answer.set_status(memmgr_errors::INVALID_ARGUMENT),
-    }
 }
 
 /// Whether a swap service is registered.
@@ -343,21 +321,15 @@ fn is_memory_of(cap: u64, bytes: u64) -> bool
 /// every write in flight ([`free_pool::Ledger::end_writes`]): a new swap
 /// service knows nothing of its predecessor's. The reply's `data[0]` is the
 /// slots memmgr uses, the count clamped to [`MAX_SLOTS`].
-fn handle_register(
+pub(crate) fn handle_register(
     l: &mut MemLedger,
-    req: &IpcMessage,
-    caps: &[u64],
+    req: &Request<'_>,
     answer: &mut Answer,
     service_ep: u64,
 )
 {
-    let Some(&cap) = caps.first()
-    else
-    {
-        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
-        return;
-    };
-    let want = caps.get(1).copied().unwrap_or(0);
+    let cap = cap_of(req, 0);
+    let want = cap_of(req, 1);
     let want_bits = req.word(1);
     let total = req.word(0).min(MAX_SLOTS);
     let ours = syscall::endpoint_badge(service_ep, cap).is_ok();
@@ -448,7 +420,7 @@ fn grow_slots(l: &mut MemLedger) -> bool
 /// its runs, stay until `SWAP_DONE`, so a fault meanwhile restores from them,
 /// or maps them back. Reply: `SUCCESS` with `data[0]` the
 /// slot, `data[1]` its byte count and `data[2]` its slot word
-/// ([`disk::slot_word`]); `INVALID_ARGUMENT` for a missing or
+/// ([`disk::slot_word`]); `INVALID_ARGUMENT` for a
 /// small cap, one the kernel does not write, or with no swap service registered;
 /// `SWAP_FULL` when every registered slot is taken; `NOTHING_TO_TAKE` when
 /// the walk finds no compressed or raw chunk within [`TAKE_STEPS`]; `QUOTA` when the
@@ -457,14 +429,9 @@ fn grow_slots(l: &mut MemLedger) -> bool
 /// Its time in memmgr's loop is bounded: a walk of at most [`TAKE_STEPS`]
 /// steps, one copy of the stream or the pages (at most a chunk's bytes), one
 /// seal of it, and one copy of the sealed bytes out.
-fn handle_take(l: &mut MemLedger, caps: &[u64], answer: &mut Answer)
+pub(crate) fn handle_take(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let Some(&cap) = caps.first()
-    else
-    {
-        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
-        return;
-    };
+    let cap = cap_of(req, 0);
     let (label, words) = take(l, cap, &mut answer.space().window());
     reply_with_cap(answer, label, &words, cap);
 }
@@ -588,7 +555,7 @@ fn take(l: &mut MemLedger, cap: u64, window: &mut Window<'_>) -> (u64, [u64; 3])
 /// raw, again on them ([`free_pool::Ledger::abandon_write`]); a write a restore or a
 /// teardown cancelled meanwhile frees its slot either way. Reply: `SUCCESS`,
 /// or `INVALID_ARGUMENT` for a slot that holds no write in flight.
-fn handle_done(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+pub(crate) fn handle_done(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
     let done = u32::try_from(req.word(0)).is_ok_and(|slot| {
         if req.word(1) == 0
@@ -616,7 +583,7 @@ fn handle_done(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
 /// slot words `MAKE_RESIDENT` posted for the swap service, oldest first, and
 /// empty the list. The words name uses of slots that may have ended since: a
 /// `SWAP_RESTORE` of one replies `RESTORE_STALE` then, and changes nothing.
-fn handle_wanted(answer: &mut Answer)
+pub(crate) fn handle_wanted(answer: &mut Answer)
 {
     let mut words = [0u64; WANT_WORDS];
     let n = state().wants.take(&mut words);
@@ -653,15 +620,10 @@ fn handle_wanted(answer: &mut Answer)
 /// released, its slot freed. A restore memmgr cannot make replies
 /// `RESTORE_DECLINED` with that restore's decline word, the chunk staying on
 /// disk. Reply: `SUCCESS`; `RESTORE_DECLINED`; `RESTORE_STALE`; or
-/// `INVALID_ARGUMENT` for a missing or small cap, or one memmgr cannot map.
-fn handle_restore(held: &mut Held, req: &IpcMessage, caps: &[u64], answer: &mut Answer)
+/// `INVALID_ARGUMENT` for a small cap, or one memmgr cannot map.
+pub(crate) fn handle_restore(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
 {
-    let Some(&cap) = caps.first()
-    else
-    {
-        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
-        return;
-    };
+    let cap = cap_of(req, 0);
     let mut clock = RestoreClock::start();
     let (label, word) = restore(held, req.word(0), cap, answer, &mut clock);
     // A restore that reached the chunk is counted (`crate::RESTORES`).

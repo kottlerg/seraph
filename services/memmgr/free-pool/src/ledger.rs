@@ -20607,9 +20607,8 @@ mod tests
         use std::thread;
         use std::time::{Duration, Instant};
 
-        use crate::lock::{SpinRwLock, Stripes, acted_for};
+        use crate::lock::{SpinRwLock, Stripes};
 
-        const PROCMGR: u64 = 3;
         let sealer = 1;
         // A faulting process on a stripe other than the sealer's.
         let faulter = (2..64)
@@ -20642,7 +20641,7 @@ mod tests
                 Arc::clone(&died),
             );
             thread::spawn(move || {
-                let _stripe = stripes.lock(acted_for(faulter, PROCMGR, None));
+                let _stripe = stripes.lock(faulter);
                 let mut g = ledger.write();
                 let source = g.object_frame(obj, 1).map(|(f, off)| (f.cap_slot, off));
                 let died_during = g.unlocked(|| {
@@ -20667,7 +20666,7 @@ mod tests
             let (ledger, stripes, died) =
                 (Arc::clone(&ledger), Arc::clone(&stripes), Arc::clone(&died));
             thread::spawn(move || {
-                let _stripe = stripes.lock(acted_for(PROCMGR, PROCMGR, Some(faulter)));
+                let _stripe = stripes.lock(faulter);
                 let mut g = ledger.write();
                 assert!(g.remove_process(faulter, pool_all, |_| {}).is_some());
                 let retired = retire_waiting(&mut g, pool_all);
@@ -20676,7 +20675,7 @@ mod tests
             })
         };
         let seen = {
-            let _stripe = stripes.lock(acted_for(sealer, PROCMGR, None));
+            let _stripe = stripes.lock(sealer);
             let mut g = ledger.write();
             assert!(g.release_object(obj));
             let retired = retire_waiting(&mut g, pool_all);

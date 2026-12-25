@@ -29,6 +29,7 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labe
 
 use crate::bootstrap::Caps;
 use crate::phases::budget;
+use crate::phases::memmgr::refuses_by_table;
 use crate::phases::node_handle::{
     call, expect, handle_copy, handle_of, node_usage, notification, release_refused,
 };
@@ -101,18 +102,10 @@ fn charge_node_phase(_: &Caps)
 }
 
 /// Register `notify` as svctest's donation-end Notification with
-/// [`DONATION_END_BIT`], after checking that zero bits and a missing cap are
-/// refused.
+/// [`DONATION_END_BIT`], after checking that zero bits are refused.
 fn register_donation_end(notify: u64)
 {
     let memmgr = startup_info().memmgr_endpoint;
-    expect(
-        memmgr,
-        memmgr_labels::REGISTER_DONATION_END,
-        &[DONATION_END_BIT],
-        memmgr_errors::INVALID_ARGUMENT,
-        "REGISTER_DONATION_END without a cap",
-    );
     let spare = syscall::cap_derive(notify, syscall::RIGHTS_NTF_NOTIFY).expect("cap_derive");
     let reply = call(
         memmgr,
@@ -159,7 +152,7 @@ fn sub_node(target: u64, max: u64, what: &str) -> u64
     {
         memmgr_labels::NODE_CREATE
     };
-    let reply = expect(target, label, &[max], memmgr_errors::SUCCESS, what);
+    let reply = expect(target, label, &[max, 0], memmgr_errors::SUCCESS, what);
     assert_eq!(reply.word(0), max, "{what}: the sub-node took another max");
     handle_of(&reply, what)
 }
@@ -319,27 +312,16 @@ fn charged_on_one_node(top: u64, sig: u64)
 }
 
 /// The charge-only handle `charge` is served `NODE_QUERY_USAGE` and
-/// `NODE_CHARGE_HANDLE` and refused every other node label, and procmgr
-/// takes it as no charge node.
+/// `NODE_CHARGE_HANDLE` and refused every other label by memmgr's gate, and
+/// procmgr takes it as no charge node.
 fn charge_only_refusals(charge: u64)
 {
-    for (label, what) in [
-        (memmgr_labels::NODE_SET_MAX, "NODE_SET_MAX"),
-        (memmgr_labels::NODE_CREATE, "NODE_CREATE"),
-        (memmgr_labels::NODE_REGISTER_LIMIT, "NODE_REGISTER_LIMIT"),
-        (memmgr_labels::NODE_RELEASE, "NODE_RELEASE"),
-        (memmgr_labels::NODE_SET_RECLAIM, "NODE_SET_RECLAIM"),
-        (memmgr_labels::QUERY_MEMORY_USAGE, "QUERY_MEMORY_USAGE"),
-    ]
-    {
-        expect(
-            charge,
-            label,
-            &[NO_MAX],
-            memmgr_errors::UNAUTHORIZED,
-            &format!("{what} over a charge-only handle"),
-        );
-    }
+    refuses_by_table(
+        charge,
+        memmgr_labels::NODE_HANDLE,
+        memmgr_labels::NODE_CHARGE_ONLY,
+        "memmgr_charge_node",
+    );
     let again = charge_handle(charge, "NODE_CHARGE_HANDLE over a charge-only handle");
     let (grant, id) = request_charged(again, GRANT_PAGES)
         .unwrap_or_else(|l| panic!("a grant charged through a second charge-only handle ({l})"));

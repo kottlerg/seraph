@@ -2409,6 +2409,7 @@ pub(crate) unsafe fn register_rw_region(
         .word(0, va)
         .word(1, len)
         .word(2, syscall_abi::MAP_WRITABLE)
+        .word(3, 0)
         .build();
     let mut interrupted = false;
     loop {

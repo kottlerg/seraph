@@ -4801,7 +4801,7 @@ mod tests
             memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT,
             memmgr_errors::QUOTA,
             memmgr_errors::INVALID_ARGUMENT,
-            memmgr_errors::UNAUTHORIZED,
+            ipc::gate::REQUEST_REFUSED,
         ]
         {
             assert_eq!(

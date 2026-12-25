@@ -14,11 +14,14 @@ use std::os::seraph::{current_ipc_buf, startup_info};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use ipc::{fs_labels, ns_labels};
+
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{
-    fs_close, fs_create, fs_open, fs_open_in, fs_read_bytes, fs_read_memory, fs_release_memory,
-    fs_remove, fs_session, svctest_dir_cap,
+    fs_close, fs_open, fs_open_in, fs_read_bytes, fs_read_memory, fs_release_memory, fs_remove,
+    fs_session, svctest_dir_cap,
 };
+use crate::ipc_util::gate::driver_gate;
 use crate::ipc_util::ns::{ns_lookup, ns_stat};
 use crate::phases::fs_sessions::{charge_handle, sub_node};
 use crate::phases::node_handle::release_refused;
@@ -120,46 +123,15 @@ pub fn fs_close_isolates_opens_phase(_: &Caps)
     assert_eq!(fs_release_memory(c, 3, ipc_buf), ipc::fs_errors::SUCCESS);
 
     // The kind of cap decides which labels it takes.
-    assert_eq!(
-        fs_read_memory(node, 0, 4, ipc_buf).err(),
-        Some(ipc::fs_errors::INVALID_BADGE),
-        "FS_READ_MEMORY on a node cap"
-    );
-    assert_eq!(
-        fs_close(node, ipc_buf),
-        ipc::fs_errors::INVALID_BADGE,
-        "FS_CLOSE on a node cap"
-    );
-    assert_eq!(
-        fs_open(b, 0, ipc_buf).err(),
-        Some(ipc::fs_errors::INVALID_BADGE),
-        "FS_OPEN on an open cap"
-    );
-    assert_eq!(
-        ns_stat(b, ipc_buf).err(),
-        Some(namespace_protocol::NsError::NotSupported.as_label()),
-        "NS_STAT on an open cap"
-    );
-    // The cap kind is checked before the rights: a wrong-kind request whose
-    // badge also lacks the label's right is still INVALID_BADGE.
-    let (stat_only, _kind, _size) = ns_lookup(
-        svctest,
-        name.as_bytes(),
-        u64::from(namespace_protocol::rights::STAT),
-        ipc_buf,
-    )
-    .expect("fs_close_isolates_opens: STAT-only lookup");
-    assert_eq!(
-        fs_read_memory(stat_only, 0, 5, ipc_buf).err(),
-        Some(ipc::fs_errors::INVALID_BADGE),
-        "FS_READ_MEMORY on a node cap without READ"
-    );
-    let _ = syscall::cap_delete(stat_only);
-    assert_eq!(
-        fs_create(b, b"x.bin", ipc_buf).err(),
-        Some(ipc::fs_errors::INVALID_BADGE),
-        "FS_CREATE on an open cap, which carries no MUTATE_DIR"
-    );
+    let phase = "fs_close_isolates_opens";
+    let on_node = driver_gate(node, "fatfs", phase);
+    on_node.refuses_wrong_kind(fs_labels::FS_READ_MEMORY);
+    on_node.refuses_wrong_kind(fs_labels::FS_CLOSE);
+    let on_open = driver_gate(b, "fatfs", phase);
+    on_open.refuses_wrong_kind(fs_labels::FS_OPEN);
+    on_open.refuses_wrong_kind(ns_labels::NS_STAT);
+    // An open cap never carries MUTATE_DIR; the kind is checked first.
+    on_open.refuses_wrong_kind(fs_labels::FS_CREATE);
 
     for cap in [page_a, page_b, page_c]
     {

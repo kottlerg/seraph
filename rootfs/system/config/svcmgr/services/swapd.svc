@@ -11,10 +11,10 @@
 # each fault on a chunk on disk to; svcmgr holds it across restarts, so a
 # fault queued while swapd is down is served by the next instance, which
 # registers again and keeps every chunk on disk. swapd mints the SEND it
-# registers with memmgr itself, of the redirect kind. The published name is
-# of the client kind, of which swapd's gate admits no request; svctest's
-# recipe alone seeds it, to check that, and the entry exists so the endpoint
-# is svcmgr's.
+# registers with memmgr itself, of the redirect kind. The entry exists so the
+# endpoint is svcmgr's. Its name is of the client kind, of which swapd's gate
+# admits no request, and `:grant` keeps it from `QUERY_ENDPOINT`: svctest's
+# recipe alone seeds it, to check the gate's refusals.
 #
 # `restart = on_failure`, `critical = no`: while swapd is down nothing is
 # written to disk and each fault on a chunk on disk waits; once it is
@@ -30,6 +30,6 @@ sched_max = 20
 restart   = on_failure
 critical  = no
 namespace = none
-provides  = swapd.restore:client
+provides  = swapd.restore:client:grant
 seed      = vfsd.swap memmgr.swap
 reserve   = yes

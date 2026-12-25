@@ -311,7 +311,6 @@ impl Apps
             }
         };
         let request = Request {
-            msg,
             admitted: &admitted,
             node,
             rights,
@@ -430,7 +429,6 @@ fn reply_keeping_none(admitted: &Admitted<'_, DriverOp>, code: u64, reply: &mut 
 /// cap's open's node) and the rights the badge carries.
 struct Request<'a, 'm>
 {
-    msg: &'a IpcMessage,
     admitted: &'a Admitted<'m, DriverOp>,
     node: NodeId,
     rights: NamespaceRights,

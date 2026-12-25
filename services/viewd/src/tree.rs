@@ -1510,18 +1510,18 @@ pub(crate) fn serve_namespace(viewd: &'static Viewd, namespace: u64) -> !
         match gate(&vl::TABLE, &msg)
         {
             Err(refused) => reply.set(refused.reply()),
-            Ok(admitted) => match node_op(admitted.op())
+            Ok(admitted) =>
             {
-                Some(op) =>
+                if let Some(op) = node_op(admitted.op())
                 {
                     viewd.serve_node(&NodeRequest::new(op, &admitted), ipc_buf, &mut reply);
                 }
-                None =>
+                else
                 {
                     crate::delete_caps(admitted.caps());
                     reply.set(crate::wrong_kind());
                 }
-            },
+            }
         }
     }
 }

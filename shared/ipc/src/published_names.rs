@@ -33,8 +33,10 @@
 //! [`published_names::LOGD_SESSIONS_TEST`](crate::published_names::LOGD_SESSIONS_TEST), and
 //! each provider name whose badge has a bit from 48 to 63 set (a kind or a
 //! right) or whose entry carries `:grant` (today the entries carrying a right,
-//! `pwrmgr.shutdown`, `acpid.power`, `swapd.restore`, `sessiond.operator`,
-//! `sessiond.console`, `sessiond.shutdown` and `crashd.core`) resolve only
+//! `pwrmgr.shutdown`, `acpid.power`, `sessiond.operator`,
+//! `sessiond.console`, `sessiond.shutdown` and `crashd.core`, and
+//! [`published_names::SWAPD_RESTORE`](crate::published_names::SWAPD_RESTORE),
+//! which carries `:grant` alone) resolve only
 //! through a recipe's `seed = ...` line, and `QUERY_ENDPOINT` answers them
 //! `UNKNOWN_NAME`. A client-kind entry with no rights, such as
 //! `stopsrc.ctl:client` in an svctest image, is public. A name resolves to a
@@ -56,7 +58,9 @@
 //! [`published_names::LOGD_FOLLOW`](crate::published_names::LOGD_FOLLOW),
 //! whose seeds move a subscription's signal to logd, and `sessiond.operator`,
 //! `sessiond.console` and `crashd.core` (entries with `:grant`), whose seeds
-//! move caps to sessiond and crashd; `QUERY_ENDPOINT` never yields `GRANT`.
+//! move caps to sessiond and crashd, and
+//! [`published_names::SWAPD_RESTORE`](crate::published_names::SWAPD_RESTORE),
+//! whose test seed sends caps swapd deletes; `QUERY_ENDPOINT` never yields `GRANT`.
 //! [`published_names::VFSD_DENY`](crate::published_names::VFSD_DENY) carries
 //! no authority but is seed-only too, as svctest's test twin, and so is
 //! [`published_names::SVCMGR_GRANT`](crate::published_names::SVCMGR_GRANT),
@@ -291,3 +295,11 @@ pub const LOGD_SESSIONS: &[u8] = b"logd.sessions";
 /// (svctest's), which a recipe seeding it is judged to be
 /// (xtask/src/layers.rs).
 pub const LOGD_SESSIONS_TEST: &[u8] = b"logd.sessions.test";
+
+/// SEND of the client kind on swapd's endpoint, which swapd's recipe provides
+/// so that svcmgr holds the endpoint across swapd's restarts. swapd's request
+/// gate admits nothing on it (`swapd_labels`). Published with `GRANT`, and so
+/// seed-only: a test recipe (svctest's) seeds it to send the gate capabilities
+/// it must delete, and no process can queue calls on swapd through
+/// `QUERY_ENDPOINT`.
+pub const SWAPD_RESTORE: &[u8] = b"swapd.restore";

@@ -1116,18 +1116,32 @@ fn serve_service(
             reply.set_status(code);
             false
         }
-        DriverOp::Unmount =>
-        {
-            let force = admitted.label() & fs_labels::UNMOUNT_FORCE != 0;
-            handle_unmount(force, state, &sh.opens, sh.cache, ipc_buf, reply)
-        }
+        DriverOp::Unmount => handle_unmount(admitted, state, &sh.opens, sh.cache, ipc_buf, reply),
         DriverOp::Endpoint(op) =>
         {
             handle_session_endpoint(op, admitted, &mut d.endpoints, &mut d.sets, sh, reply);
             false
         }
-        // The table admits no other label on the un-badged SEND.
-        _ =>
+        // The table admits none of these on the un-badged SEND.
+        DriverOp::Node(_)
+        | DriverOp::Session
+        | DriverOp::Open
+        | DriverOp::Close
+        | DriverOp::Read
+        | DriverOp::ReadMemory
+        | DriverOp::ReleaseMemory
+        | DriverOp::Write
+        | DriverOp::WriteMemory
+        | DriverOp::Truncate
+        | DriverOp::Create
+        | DriverOp::Remove
+        | DriverOp::Mkdir
+        | DriverOp::Rename
+        | DriverOp::Bind
+        | DriverOp::Connect
+        | DriverOp::Mkfifo
+        | DriverOp::OpenFifoRead
+        | DriverOp::OpenFifoWrite =>
         {
             reply_dropping_caps(admitted, ipc::fs_errors::UNKNOWN_OPCODE, reply);
             false
@@ -1805,7 +1819,7 @@ fn open_in_session(
 /// `FS_UNMOUNT` (services/fs/docs/fs-driver-protocol.md § Label 19): sweep
 /// the sessions whose client is gone, then refuse with `BUSY` and the count
 /// of live opens, unless none is left or
-/// `force` is set (the request carries `UNMOUNT_FORCE`); a session with no open does not
+/// the request carries `UNMOUNT_FORCE`; a session with no open does not
 /// count. Otherwise release every open as `FS_CLOSE` would and end every
 /// session, which revokes the client's liveness and page caps and gives the
 /// session pages back, write the `FSInfo` hints of a mounted
@@ -1817,7 +1831,7 @@ fn open_in_session(
 /// next takes
 /// their lock.
 fn handle_unmount(
-    force: bool,
+    admitted: &Admitted<'_, DriverOp>,
     state: &mut FatState,
     opens: &Mutex<Opens>,
     cache: &PageCache,
@@ -1828,7 +1842,7 @@ fn handle_unmount(
     let mut opens_g = opens.lock().unwrap_or_else(PoisonError::into_inner);
     opens_g.sweep_sessions(cache);
     let live = opens_g.live_opens();
-    if live != 0 && !force
+    if live != 0 && admitted.label() & fs_labels::UNMOUNT_FORCE == 0
     {
         drop(opens_g);
         reply.set(
@@ -1894,21 +1908,30 @@ fn handle_read_memory_open_cap(
             return None;
         }
     };
-    let opens = &mut *opens_g;
     let Some(node) = nodes.get(node_id)
     else
     {
         reply_err(ipc::fs_errors::INVALID_BADGE, reply);
         return None;
     };
-    if node.kind != NodeKind::File || opens.node(open).is_none()
+    if node.kind != NodeKind::File || opens_g.node(open).is_none()
     {
         reply_err(ipc::fs_errors::INVALID_BADGE, reply);
         return None;
     }
-    read_memory_for_open(
-        admitted, &node, open, state, opens, cache, ipc_buf, eviction, reply,
-    )
+    let read = read_memory_for_open(
+        admitted,
+        &node,
+        open,
+        state,
+        &mut opens_g,
+        cache,
+        ipc_buf,
+        eviction,
+        reply,
+    );
+    drop(opens_g);
+    read
 }
 
 /// Reply `code` to a request the gate admitted, holding none of the caps it
@@ -1945,8 +1968,11 @@ fn handle_release_memory_open_cap(
     reply: &mut Reply,
 )
 {
-    let mut opens = opens.lock().unwrap_or_else(PoisonError::into_inner);
-    let code = if opens.release_held(open, admitted.word(0), cache)
+    let released = opens
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .release_held(open, admitted.word(0), cache);
+    let code = if released
     {
         ipc::fs_errors::SUCCESS
     }
@@ -1964,8 +1990,11 @@ fn handle_release_memory_open_cap(
 /// cap reference is dropped by the caller's paired `cap_delete`.
 fn handle_close_open_cap(open: OpenRef, opens: &Mutex<Opens>, cache: &PageCache, reply: &mut Reply)
 {
-    let mut opens = opens.lock().unwrap_or_else(PoisonError::into_inner);
-    let code = if opens.close(open, cache)
+    let closed = opens
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .close(open, cache);
+    let code = if closed
     {
         ipc::fs_errors::SUCCESS
     }
@@ -2105,7 +2134,10 @@ fn device_gone_refusal(call: &IpcMessage) -> u64
 {
     if matches!(
         call.label & 0xFFFF,
-        ns_labels::NS_LOOKUP | ns_labels::NS_FORWARD | ns_labels::NS_STAT | ns_labels::NS_READDIR
+        ipc::ns_labels::NS_LOOKUP
+            | ipc::ns_labels::NS_FORWARD
+            | ipc::ns_labels::NS_STAT
+            | ipc::ns_labels::NS_READDIR
     )
     {
         namespace_protocol::NsError::IoError.as_label()
@@ -3367,18 +3399,11 @@ fn handle_rename_node_cap(
     service: u64,
 )
 {
-    let parent_cluster = match resolve_dir_cluster(node_id, state, nodes)
+    let request = resolve_dir_cluster(node_id, state, nodes)
+        .and_then(|parent| rename_names(admitted).map(|names| (parent, names)));
+    let (parent_cluster, (src_name, dst_name)) = match request
     {
-        Ok(cluster) => cluster,
-        Err(code) =>
-        {
-            reply_err_now(code, reply, service, ipc_buf);
-            return;
-        }
-    };
-    let (src_name, dst_name) = match rename_names(admitted)
-    {
-        Ok(names) => names,
+        Ok(request) => request,
         Err(code) =>
         {
             reply_err_now(code, reply, service, ipc_buf);

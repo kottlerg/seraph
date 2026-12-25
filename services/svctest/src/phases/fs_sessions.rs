@@ -34,13 +34,14 @@
 use std::os::seraph::{current_ipc_buf, startup_info};
 use std::time::{Duration, Instant};
 
-use ipc::{IpcMessage, fs_errors, memmgr_errors, memmgr_labels};
+use ipc::{IpcMessage, fs_errors, fs_labels, memmgr_errors, memmgr_labels};
 
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{
     fs_close, fs_open, fs_open_in, fs_read_bytes, fs_read_memory, fs_release_memory, fs_remove,
     fs_session, svctest_dir_cap,
 };
+use crate::ipc_util::gate::driver_gate;
 use crate::ipc_util::ns::ns_lookup;
 use crate::phases::budget;
 use crate::phases::node_handle::{expect, handle_copy, handle_of, node_usage, release_refused};
@@ -348,21 +349,10 @@ fn refusals(top: u64, node: u64, ipc_buf: *mut u64)
 
     // A session cap names a session and takes no request of its own; an
     // open cap is no session to open in.
-    assert_eq!(
-        open_carrying(session, &[], ipc_buf),
-        fs_errors::INVALID_BADGE,
-        "FS_OPEN sent on a session cap"
-    );
-    assert_eq!(
-        fs_close(session, ipc_buf),
-        fs_errors::INVALID_BADGE,
-        "FS_CLOSE on a session cap"
-    );
-    assert_eq!(
-        fs_session(session, 0, ipc_buf).err(),
-        Some(fs_errors::INVALID_BADGE),
-        "FS_SESSION sent on a session cap"
-    );
+    let on_session = driver_gate(session, "fatfs", "fs_sessions");
+    on_session.refuses_wrong_kind(fs_labels::FS_OPEN);
+    on_session.refuses_wrong_kind(fs_labels::FS_CLOSE);
+    on_session.refuses_wrong_kind(fs_labels::FS_SESSION);
 
     // Every open is made in a session: none, or a cap on another endpoint,
     // is no session; a node or open cap of the driver's names none.

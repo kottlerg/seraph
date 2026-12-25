@@ -894,6 +894,26 @@ cargo xtask run --arch riscv64 --idle-wait on --runs 1 --timeout <seconds> \
     --require 'idle: wait wrs\.nto'
 ```
 
+### KVM boot (ktest cell)
+
+The x86_64 debug ktest cell boots its ktest image a second time under KVM, on the runner's own CPU,
+right after its TCG boot and with the same checks. It runs the kernel on what TCG does not model: a
+vendor's instruction rules, a real TLB, and a real memory order. TCG's `SYSRET`, for one, follows
+Intel's selector rule whatever vendor its CPU model names, so a kernel that breaks on AMD's rule
+passes every TCG boot.
+
+- KVM is required. The step fails when the runner has no `/dev/kvm`, and it never falls back to
+  TCG. It opens the device's mode for its own boot and restores it, so the cell's other boots stay
+  under TCG.
+- A pass covers only the vendor its log names. A job cannot request the runner's CPU, so one run
+  boots on an Intel part and the next on an AMD one. The step's log gives `vendor_id` and the
+  model name, and the kernel's log its `x86 cpu: vendor=` line. A failure on one vendor alone can
+  therefore be a defect the change did not make.
+- riscv64 has no such boot, by decision: the hosted runners have no riscv64 hardware. Tests on
+  riscv64 machines are to run outside CI.
+
+Locally, on an x86_64 host with KVM, every x86_64 boot is one, on the host's vendor.
+
 ### Benchmarks (`bench` cell)
 
 Each kernel benchmark of ktest's Tier 3 ([core/ktest/README.md](../core/ktest/README.md)) logs one
@@ -2250,7 +2270,7 @@ registry runs it on (its `md-test-cells` rule).
 |---|---|---|---|---|---|
 | `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
-| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
+| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot of the same image under KVM and a third, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)), and on x86_64 debug the kernel on the runner's own CPU ([KVM boot](#kvm-boot-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface in the crates the ktest bundle builds (Boundary surface below) |
 | userspace-boundary | Local and release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, with the test devices, usertest staged as Gating stages it, or the launch of the cell that runs the changed code, each at riscv64 16 harts and at x86_64 16 and 128 vCPUs on the architectures its cell boots (the TPM cell's on x86_64 alone) | none | the CPU-count surface in the code the userspace images run (Userspace boundary boots below) |
@@ -2268,11 +2288,13 @@ registry runs it on (its `md-test-cells` rule).
 | cet | Local and release host runs | x86_64; debug | KVM on CET shadow stacks, the ktest bundle | `cet` | CET shadow stacks (CET cell below) |
 | tpm | Local and release host runs | x86_64; debug | a TPM 2.0 backed by `swtpm`, behind `tpm-tis` then `tpm-crb` | `tpm` | the TPM driver (TPM cell below) |
 
-**Why local-only.** Hosted CI runners are ~4-vCPU TCG-only machines; a
-16-vCPU guest is a ~4× thread oversubscription and a 128-vCPU guest a
-~32×. High `-smp` coverage is local by design, not an oversight. The local
-host runs below are procedurally REQUIRED for the PRs that owe them, and the
-release host runs for each release — binding the same way the
+**Why local-only.** Hosted CI runners are ~4-vCPU machines whose boots run
+under TCG, but for the ktest cell's one KVM boot at 4 vCPUs
+([KVM boot](#kvm-boot-ktest-cell)); a 16-vCPU guest is a ~4× thread
+oversubscription and a 128-vCPU guest a ~32×. High `-smp` coverage is local
+by design, not an oversight. The local host runs below are procedurally
+REQUIRED for the PRs that owe them, and the release host runs for each
+release — binding the same way the
 [pre-merge review](conventions.md#branch-and-pr-workflow) is, with no CI
 surface.
 

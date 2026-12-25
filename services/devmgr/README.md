@@ -26,12 +26,14 @@ devmgr/
 │                                   #   and resource-template decoder), platform device
 │                                   #   records, the platform description table parser,
 │                                   #   PCI device records (states, appends, INTx routes),
-│                                   #   acpid's side (region policy, configuration access,
-│                                   #   per-bridge results), PCI Express hotplug (slots,
-│                                   #   control grant, poller decisions, BAR placement),
-│                                   #   the driver restart policy, the firmware-table
-│                                   #   decoders' fuzz property (`src/property/`) and its
-│                                   #   checked-in inputs (`fuzz/devmgr-firmware/`)
+│                                   #   acpid's side (request decode, region policy,
+│                                   #   configuration access, per-bridge results), PCI
+│                                   #   Express hotplug (slots, control grant, poller
+│                                   #   decisions, BAR placement), the driver restart
+│                                   #   policy, the fuzz properties of the firmware-table,
+│                                   #   PCI scan and acpid request decoders
+│                                   #   (`src/property/`) and their checked-in inputs
+│                                   #   (`fuzz/<target>/`)
 ├── platform/                       # Platform description tables, one `<machine>.platform` each
 ├── src/
 │   ├── main.rs                     # Bootstrap, the registry's workers and control thread,

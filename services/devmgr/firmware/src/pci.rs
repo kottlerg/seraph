@@ -133,10 +133,16 @@ pub const STATUS: u16 = 0x06;
 pub const STATUS_CAPABILITIES_LIST: u16 = 1 << 4;
 /// Offset of the capability list's head pointer in a type-0 header.
 pub const CAPABILITIES_POINTER: u16 = 0x34;
+/// Offset of the first byte past the standard configuration header: no
+/// capability starts below it (PCI Local Bus Specification r3.0 § 6.7).
+pub const CAPABILITIES_START: u8 = 0x40;
 /// Capability slots a function's capability list can hold: capabilities are
-/// dword-aligned in the 192 bytes above the 64-byte standard header, so a
+/// dword-aligned in the 192 bytes from [`CAPABILITIES_START`] to 256, so a
 /// longer list loops, and the walk stops there.
 pub const MAX_CAPABILITIES: u32 = 48;
+/// Capability ID of a vendor-specific capability, the form of the `VirtIO`
+/// structures' locations (`VirtIO` 1.2 § 4.1.4).
+pub const CAP_ID_VENDOR_SPECIFIC: u8 = 0x09;
 /// Capability ID of the PCI Express capability.
 pub const CAP_ID_PCI_EXPRESS: u8 = 0x10;
 /// Offset of Device Capabilities in the PCI Express capability; bit 28 is
@@ -154,32 +160,84 @@ pub const PCIE_DEVCTL_INITIATE_FLR: u16 = 1 << 15;
 /// the function again (§ 6.6.2): 100 ms.
 pub const FLR_COMPLETION_MS: u64 = 100;
 
-/// Offset of the capability with ID `id` in a function's configuration
-/// header, which `read8` reads a byte of. Walks the capability list from
-/// [`CAPABILITIES_POINTER`] when the Status register's Capabilities List bit
-/// is set (`status`), at most [`MAX_CAPABILITIES`] entries, so a cyclic list
-/// ends; `None` when the function has no list or none of its entries has
-/// that ID.
+/// An entry of a function's capability list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capability
+{
+    /// The capability's offset in the configuration header: a multiple of 4,
+    /// from [`CAPABILITIES_START`] to 0xFC.
+    pub offset: u16,
+    /// Its capability ID.
+    pub id: u8,
+}
+
+/// The state of a walk of a function's capability list between two entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapabilityWalk
+{
+    /// The next entry's offset, its reserved low 2 bits clear; one below
+    /// [`CAPABILITIES_START`] ends the list.
+    pub(crate) next: u8,
+    /// Entries the walk may still take.
+    pub(crate) left: u32,
+}
+
+impl CapabilityWalk
+{
+    /// The walk of the list of a function whose Status register reads
+    /// `status` and whose configuration header `read8` reads a byte of: from
+    /// [`CAPABILITIES_POINTER`] when Capabilities List is set, over no entry
+    /// otherwise.
+    #[must_use]
+    pub fn start(status: u16, read8: impl Fn(u16) -> u8) -> Self
+    {
+        Self {
+            next: if status & STATUS_CAPABILITIES_LIST == 0
+            {
+                0
+            }
+            else
+            {
+                read8(CAPABILITIES_POINTER) & !3
+            },
+            left: MAX_CAPABILITIES,
+        }
+    }
+
+    /// Take the next entry; `None` at the list's end: a pointer into the
+    /// standard header, the terminating 0 among them, or
+    /// [`MAX_CAPABILITIES`] entries taken, which ends a cyclic list.
+    pub fn step(&mut self, read8: impl Fn(u16) -> u8) -> Option<Capability>
+    {
+        if self.next < CAPABILITIES_START
+        {
+            return None;
+        }
+        self.left = self.left.checked_sub(1)?;
+        let offset = u16::from(self.next);
+        let id = read8(offset);
+        self.next = read8(offset.saturating_add(1)) & !3;
+        Some(Capability { offset, id })
+    }
+}
+
+/// The entries of a function's capability list, as [`CapabilityWalk`] takes
+/// them, each read when the iterator reaches it.
+pub fn capabilities(status: u16, read8: impl Fn(u16) -> u8) -> impl Iterator<Item = Capability>
+{
+    let mut walk = CapabilityWalk::start(status, &read8);
+    core::iter::from_fn(move || walk.step(&read8))
+}
+
+/// Offset of the first capability with ID `id` in the list of a function
+/// whose Status register reads `status` and whose configuration header
+/// `read8` reads a byte of ([`capabilities`]); `None` when the function has
+/// no list or none of its entries has that ID.
 pub fn find_capability(status: u16, id: u8, read8: impl Fn(u16) -> u8) -> Option<u16>
 {
-    if status & STATUS_CAPABILITIES_LIST == 0
-    {
-        return None;
-    }
-    // The pointer's low 2 bits are reserved.
-    let mut ptr = read8(CAPABILITIES_POINTER) & !3;
-    let mut walked = 0u32;
-    while ptr != 0 && walked < MAX_CAPABILITIES
-    {
-        walked = walked.saturating_add(1);
-        let at = u16::from(ptr);
-        if read8(at) == id
-        {
-            return Some(at);
-        }
-        ptr = read8(at.saturating_add(1)) & !3;
-    }
-    None
+    capabilities(status, read8)
+        .find(|c| c.id == id)
+        .map(|c| c.offset)
 }
 
 /// Whether a function whose PCI Express Device Capabilities register reads
@@ -882,6 +940,7 @@ pub fn io_bar_size(sized: u32) -> u64
 mod tests
 {
     use super::*;
+    use crate::property::pci as property;
 
     fn msix(table_bar: u8, table_offset: u32, entries: u16, pba_bar: u8, pba_offset: u32) -> Msix
     {
@@ -1265,6 +1324,51 @@ mod tests
         );
     }
 
+    // Defect caught: a device that points its list into the standard header has
+    // its own header fields (a BAR, the subsystem ID) read, and written, as a
+    // capability.
+    #[test]
+    fn every_state_of_a_capability_walk_steps_as_its_contract_states()
+    {
+        for byte in 0..=u8::MAX
+        {
+            for status in [0, STATUS_CAPABILITIES_LIST, 0xFFFF]
+            {
+                property::walk_start_holds(status, byte);
+            }
+            for (next, left) in (0..=u8::MAX)
+                .step_by(4)
+                .flat_map(|next| (0..=MAX_CAPABILITIES).map(move |left| (next, left)))
+            {
+                property::walk_step_holds(CapabilityWalk { next, left }, CAP_ID_MSI, byte);
+            }
+        }
+    }
+
+    #[test]
+    fn the_capability_walk_ends_at_a_pointer_into_the_standard_header()
+    {
+        let mut head = header(&[(0x40, 0x05, 0x2C)]);
+        head[0x2C] = CAP_ID_PCI_EXPRESS;
+        let read = |at: u16| head[usize::from(at)];
+        assert_eq!(
+            find_capability(STATUS_CAPABILITIES_LIST, CAP_ID_PCI_EXPRESS, read),
+            None
+        );
+        assert_eq!(
+            find_capability(STATUS_CAPABILITIES_LIST, CAP_ID_MSI, read),
+            Some(0x40)
+        );
+        head[usize::from(CAPABILITIES_POINTER)] = 0x3C;
+        head[0x3C] = CAP_ID_MSI;
+        assert_eq!(
+            find_capability(STATUS_CAPABILITIES_LIST, CAP_ID_MSI, |at| {
+                head[usize::from(at)]
+            }),
+            None
+        );
+    }
+
     #[test]
     fn msi_decode_reads_the_vector_count_and_the_layout_the_address_width_sets()
     {
@@ -1563,5 +1667,66 @@ mod tests
             FileUnreached::of_map_msi(Some(HARDWARE_TIMEOUT)),
             FileUnreached::Unknown
         );
+    }
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The walk of a capability list is proven by induction: it starts at the
+    //! function's pointer with [`MAX_CAPABILITIES`] entries left, and each
+    //! step takes the entry its pointer names, inside the 256 bytes and past
+    //! the standard header, with one fewer left, or ends the walk. So a walk
+    //! ends after at most [`MAX_CAPABILITIES`] entries, each at a slot a
+    //! capability can start at, whatever the device answers. The loop that
+    //! drives the steps ([`capabilities`]) is left to the fuzz target
+    //! `devmgr-pci`. The decoders are proven whole.
+
+    use super::{CapabilityWalk, MAX_CAPABILITIES};
+    use crate::property::pci as property;
+
+    /// The walk of a function of any Status and pointer. No loop.
+    #[kani::proof]
+    fn every_capability_walk_starts_at_the_pointer()
+    {
+        property::walk_start_holds(kani::any(), kani::any());
+    }
+
+    /// A step from any state a walk reaches, a pointer whose low 2 bits are
+    /// clear and at most [`MAX_CAPABILITIES`] entries left, over any entry.
+    /// No loop.
+    #[kani::proof]
+    fn every_capability_walk_step_takes_its_entry_or_ends()
+    {
+        let walk = CapabilityWalk {
+            next: kani::any::<u8>() & !3,
+            left: kani::any(),
+        };
+        kani::assume(walk.left <= MAX_CAPABILITIES);
+        property::walk_step_holds(walk, kani::any(), kani::any());
+    }
+
+    /// Any slot of a capability list.
+    fn slot() -> u16
+    {
+        let at: u16 = kani::any();
+        kani::assume((0x40..0x100).contains(&at) && at % 4 == 0);
+        at
+    }
+
+    /// An MSI capability at any slot with any Message Control. No loop.
+    #[kani::proof]
+    fn every_msi_capability_reads_as_its_control()
+    {
+        let _ = property::msi_holds(slot(), kani::any());
+    }
+
+    /// An MSI-X capability at any slot with any registers. The loop is the
+    /// property's over the table and the Pending Bit Array.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn every_msix_capability_reads_as_its_registers()
+    {
+        let _ = property::msix_holds(slot(), kani::any(), kani::any(), kani::any());
     }
 }

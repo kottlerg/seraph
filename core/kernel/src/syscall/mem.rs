@@ -2515,8 +2515,9 @@ pub fn sys_memory_write(tf: UserFrame) -> Result<Progress, crate::uaccess::Resta
                 // freed until it drops (pin_source_frames); `to` is
                 // PAGE_SIZE writable bytes of the destination span (store_batch's
                 // contract). The two are the same frame or share no byte, both
-                // being whole frames, and `ptr::copy` admits the first.
-                unsafe { core::ptr::copy(from, to, PAGE_SIZE) };
+                // being whole frames, and copy_once admits both, and a user
+                // thread's writes of either frame meanwhile.
+                unsafe { crate::arch::current::cpu::copy_once(to, from, PAGE_SIZE) };
             }
             drop(pins);
             walked.map_err(|(stored, stop)| BatchFailure {
@@ -2929,10 +2930,12 @@ unsafe fn copy_batch(
     // below its cursor while the thread lives, and the others are never
     // handed out (memory-internals.md § Kernel Stack Guards). The
     // destination is writable RAM, as a store batch's span is. The two spans
-    // share no frame (copy_spans_check); `ptr::copy` would admit one
-    // regardless. User code may access either span through a mapping
-    // meanwhile, as through any mapping of them.
-    unsafe { core::ptr::copy(from.cast_const(), to, src_len.min(dst_len)) };
+    // share no frame (copy_spans_check). User code may access either span
+    // through a mapping meanwhile, as through any mapping of them, which
+    // copy_once admits.
+    unsafe {
+        crate::arch::current::cpu::copy_once(to, from.cast_const(), src_len.min(dst_len));
+    }
 
     drop(dst_pins);
     drop(src_pins);

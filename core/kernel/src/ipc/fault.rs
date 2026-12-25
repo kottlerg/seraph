@@ -1308,29 +1308,11 @@ unsafe fn claim_received_fault(tcb: *mut ThreadControlBlock, blocked_on: *mut u8
             && (*tcb).ipc_state == IpcThreadState::BlockedOnFault
             && core::ptr::eq((*tcb).blocked_on_object, blocked_on)
     };
-    if bound
-    {
-        // The redelivered faulter gets its turn back, before the claim: after
-        // it nothing keeps the server live (sched::turn::reclaim_turn).
-        // SAFETY: the binding re-read above under tcb's held sched_lock keeps
-        // both live (CLOSURE LEMMA).
-        unsafe { crate::sched::turn::reclaim_turn(server, tcb) };
-    }
-    // SAFETY: the server is live for the CAS by the CLOSURE LEMMA, behind the
-    // re-read of the binding above under this client's sched_lock; the CAS is
-    // the last access to it.
-    let won = bound
-        && unsafe {
-            (*server)
-                .reply_tcb
-                .compare_exchange(
-                    tcb,
-                    core::ptr::null_mut(),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-        };
+    // The redelivered faulter gets its turn back and claims the binding, the
+    // last access to the server.
+    // SAFETY: the binding of tcb to server is re-read above under tcb's held
+    // sched_lock.
+    let won = bound && unsafe { crate::sched::turn::claim_as_caller(server, tcb) };
     if won
     {
         // SAFETY: tcb's sched_lock is held, and the CAS win is the park's

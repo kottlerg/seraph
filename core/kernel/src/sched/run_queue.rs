@@ -28,6 +28,7 @@
 //! held simultaneously.
 
 use super::thread::ThreadControlBlock;
+use super::turn::TickCharge;
 use super::{IDLE_PRIORITY, NUM_PRIORITY_LEVELS, RT_PRIORITY_MIN, WakeLink};
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
@@ -258,27 +259,12 @@ pub const fn level_rank(level: u8) -> u32
 /// queue's.
 const LEVEL_STALE: u32 = u32::MAX;
 
-/// A level whose threads link on run queue `index`: the inverse of
-/// [`queue_index`], giving the lowest fair level for the fair queue.
-/// [`PerCpuScheduler::find_runnable`] reports it, so the caller's
-/// `remove_from_queue` and re-`enqueue` resolve to the queue the TCB is on.
-const fn queue_level(index: usize) -> u8
-{
-    if index == FAIR_QUEUE
-    {
-        syscall::PRIORITY_MIN
-    }
-    else
-    {
-        level_of_queue(index)
-    }
-}
-
 /// The level of the threads a run queue other than the fair queue links:
 /// `IDLE_PRIORITY` for the idle queue and its level for an RT queue.
 /// [`PerCpuScheduler::dequeue_highest`] records it as the running level of a
-/// thread it takes from such a queue; a fair thread's level is the quantum
-/// the fair queue counted it at, which no function of the queue gives.
+/// thread it takes from such a queue, and [`PerCpuScheduler::find_runnable`]
+/// reports it; a fair thread's level is the quantum the fair queue counted it
+/// at, which no function of the queue gives.
 const fn level_of_queue(index: usize) -> u8
 {
     if index == IDLE_QUEUE
@@ -1563,16 +1549,19 @@ impl PerCpuScheduler
     /// The fair clock's part of a timer tick on this CPU, under `lock`: advance
     /// the clock when `current` runs at a fair level, and report whether
     /// `current` is to be displaced for a due tail thread. It is, unless it was
-    /// taken from the tail and runs a turn of its own, which its slice bounds
-    /// at the quantum it was counted at (`tail_pick`, which a record of a level
-    /// above the one recorded before clears): a thread passed ahead of the
-    /// tail, and one on a caller's turn, which the slice does not bound, are
-    /// displaced into the front segment, keeping their turns
-    /// (core/kernel/docs/scheduler.md § Timer-Driven Preemption).
+    /// taken from the tail and ran the tick on a turn or slice of its own, which
+    /// its slice bounds at the quantum it was counted at (`tail_pick`, which a
+    /// record of a level above the one recorded before clears): a thread passed
+    /// ahead of the tail, and one whose tick `charge` took from a caller's turn,
+    /// which the slice does not bound, are displaced into the front segment,
+    /// keeping their turns (core/kernel/docs/scheduler.md § Timer-Driven
+    /// Preemption). The last tick of a caller's turn counts as the others do: a
+    /// server whose callers each lend it one tick runs out one of their turns at
+    /// every tick.
     ///
     /// # Safety
     /// The caller holds `lock`; `current` is this CPU's running thread.
-    pub unsafe fn fair_tick(&self, current: *mut ThreadControlBlock) -> bool
+    pub unsafe fn fair_tick(&self, current: *mut ThreadControlBlock, charge: TickCharge) -> bool
     {
         if !super::is_fair_level(self.current_level()) || core::ptr::eq(current, self.idle())
         {
@@ -1589,10 +1578,8 @@ impl PerCpuScheduler
         {
             return false;
         }
-        // SAFETY: current is a valid TCB (contract); lent_turn is atomic.
-        let word = unsafe { (*current).lent_turn.load(Ordering::Relaxed) };
-        !core::ptr::eq(self.tail_pick.load(Ordering::Relaxed), current)
-            || super::turn::holds_callers_turn(word)
+        charge == TickCharge::Callers
+            || !core::ptr::eq(self.tail_pick.load(Ordering::Relaxed), current)
     }
 
     /// Name `word` as this CPU's `PerCpuData::return_work`. Called once per
@@ -2932,9 +2919,9 @@ impl PerCpuScheduler
 
     /// Scan the run queues whose `non_empty` bits `within` names, from highest
     /// to lowest, and return the first queued TCB whose pointer satisfies
-    /// `pred`, along with a level of the queue it is on: its RT level, or the
-    /// lowest fair level for a fair thread, which `remove_from_queue` and
-    /// `enqueue` resolve to the same fair queue.
+    /// `pred`, along with the level it is linked at: its queue's for an RT
+    /// thread, and for a fair one the level the fair queue counted it at, which
+    /// the queue it moves to counts it at again.
     ///
     /// Used by the cross-CPU load balancer to pick a migratable (unpinned)
     /// thread from a busier CPU's queue, over every queue, and by the RT push
@@ -2983,7 +2970,17 @@ impl PerCpuScheduler
                 .get(q)
                 .and_then(|queue| queue.find_first_where(front, &mut pred))
             {
-                return Some((tcb, queue_level(q)));
+                let level = if q == FAIR_QUEUE
+                {
+                    // SAFETY: tcb is linked on this queue, so a valid TCB,
+                    // counted at its link.
+                    unsafe { (*tcb).fair.quantum }
+                }
+                else
+                {
+                    level_of_queue(q)
+                };
+                return Some((tcb, level));
             }
             ne &= !(1 << q);
         }
@@ -3163,6 +3160,82 @@ impl PerCpuScheduler
     {
         0
     }
+
+    /// The queues and the running thread's record as `fair_model` states them:
+    /// each fair tail thread with the clock past which it is due, which is the
+    /// least due point of the thread and those behind it.
+    #[cfg(test)]
+    pub fn view(&self) -> QueueView
+    {
+        // SAFETY: a test's scheduler, which no other thread reaches.
+        let queues = unsafe { self.queues.as_ref_unchecked() };
+        let threads = |queue: &RunQueue| {
+            let mut at = queue.head;
+            std::iter::from_fn(|| {
+                let tcb = at?;
+                // SAFETY: tcb is linked on this queue, so a valid TCB.
+                at = unsafe { (*tcb).run_queue_next };
+                Some(tcb)
+            })
+            .collect::<Vec<_>>()
+        };
+        let fair = &queues[FAIR_QUEUE];
+        let mut front = threads(fair);
+        let segment = fair.front.map_or(0, |end| {
+            1 + front
+                .iter()
+                .position(|&t| t == end)
+                .expect("the segment ends in the queue")
+        });
+        let behind = front.split_off(segment);
+        let mut due = None;
+        let mut tail: Vec<_> = behind
+            .into_iter()
+            .rev()
+            .map(|tcb| {
+                if fair.in_due_chain(tcb)
+                {
+                    // SAFETY: tcb is linked on this queue, so a valid TCB.
+                    due = Some(unsafe { fair_link(tcb) }.due);
+                }
+                (tcb, due.expect("the last tail thread is in the due chain"))
+            })
+            .collect();
+        tail.reverse();
+        QueueView {
+            clock: self.fair_clock.load(Ordering::Relaxed),
+            front,
+            tail,
+            rt: (FAIR_QUEUE + 1..NUM_RUN_QUEUES)
+                .rev()
+                .flat_map(|q| threads(&queues[q]))
+                .collect(),
+            from_tail: self.tail_pick.load(Ordering::Relaxed),
+            displaces: self.displace.load(Ordering::Relaxed),
+            owes: self.slice_owed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// What a host model compares of a CPU's queues ([`PerCpuScheduler::view`]).
+#[cfg(test)]
+pub struct QueueView
+{
+    /// The fair clock.
+    pub clock: u64,
+    /// The front segment, first to run first.
+    pub front: Vec<*mut ThreadControlBlock>,
+    /// The fair tail, first to run first, each with the clock past which it is
+    /// due.
+    pub tail: Vec<(*mut ThreadControlBlock, u64)>,
+    /// The queued RT threads, first to run first.
+    pub rt: Vec<*mut ThreadControlBlock>,
+    /// The thread the last dispatch took from the tail.
+    pub from_tail: *mut ThreadControlBlock,
+    /// The thread a displacement request names.
+    pub displaces: *mut ThreadControlBlock,
+    /// The thread that owes an expired slice.
+    pub owes: *mut ThreadControlBlock,
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -3240,7 +3313,10 @@ mod tests
         {
             let q = queue_index(level);
             assert!(q < NUM_RUN_QUEUES, "level {level} -> queue {q}");
-            assert_eq!(queue_index(queue_level(q)), q, "level {level}");
+            if q != FAIR_QUEUE
+            {
+                assert_eq!(level_of_queue(q), level, "level {level}");
+            }
             assert!(q >= last, "queue map not monotone at level {level}");
             if level > RT_PRIORITY_MIN
             {
@@ -3314,9 +3390,11 @@ mod tests
 
     // Defect caught: `find_runnable` reporting a level that resolves to
     // another queue than the TCB's, so the balancer's `remove_from_queue`
-    // misses and the pull is lost (or unlinks from the wrong list).
+    // misses and the pull is lost (or unlinks from the wrong list); and one
+    // that names the fair queue but not the thread, so the CPU it moves to
+    // counts it at another quantum than its own.
     #[test]
-    fn find_runnable_reports_a_level_whose_queue_holds_the_thread()
+    fn find_runnable_reports_the_level_the_thread_is_linked_at()
     {
         let sched = PerCpuScheduler::new();
         let mut fair = make_tcb();
@@ -3329,13 +3407,8 @@ mod tests
         // SAFETY: single-threaded test.
         let found =
             unsafe { sched.find_runnable(u32::MAX, Puller::Busy, |t| core::ptr::eq(t, pf)) };
-        let Some((tcb, level)) = found
-        else
-        {
-            panic!("fair thread not found");
-        };
-        assert_eq!(tcb, pf);
-        assert!(rm(&sched, pf, level));
+        assert_eq!(found, Some((pf, 12)));
+        assert!(rm(&sched, pf, 12));
         // SAFETY: single-threaded test.
         let found =
             unsafe { sched.find_runnable(u32::MAX, Puller::Busy, |t| core::ptr::eq(t, pr)) };
@@ -4872,7 +4945,7 @@ mod tests
                 .expect("a fair thread's slice is never zero");
             slice = left;
             // SAFETY: single-threaded test; current is the running thread.
-            let displaced = unsafe { s.fair_tick(current) } && !expired;
+            let displaced = unsafe { s.fair_tick(current, TickCharge::Slice) } && !expired;
             if expired || displaced
             {
                 return ran;
@@ -5182,14 +5255,14 @@ mod tests
         for _ in 0..5
         {
             // SAFETY: single-threaded test; running is the current thread.
-            assert!(!unsafe { sched.fair_tick(running) });
+            assert!(!unsafe { sched.fair_tick(running, TickCharge::Slice) });
         }
         // Due now: a running thread not taken from the tail is displaced.
         // SAFETY: as above.
-        assert!(unsafe { sched.fair_tick(running) });
+        assert!(unsafe { sched.fair_tick(running, TickCharge::Slice) });
         sched.set_current_level(RT_PRIORITY_MIN);
         // SAFETY: as above.
-        assert!(!unsafe { sched.fair_tick(running) });
+        assert!(!unsafe { sched.fair_tick(running, TickCharge::Slice) });
         assert_eq!(sched.fair_clock.load(Ordering::Relaxed), 6);
         assert_eq!(deq(&sched), waiting);
     }
@@ -5930,7 +6003,7 @@ mod tests
                 .expect("a fair thread's slice is never zero");
             self.slice[i] = left;
             // SAFETY: single-threaded test; current is the running thread.
-            let displaced = unsafe { self.sched.fair_tick(current) } && !expired;
+            let displaced = unsafe { self.sched.fair_tick(current, TickCharge::Slice) } && !expired;
             if i == EXTRA
             {
                 self.extra_work -= 1;

@@ -4,8 +4,8 @@
 // core/kernel/src/arch/x86_64/cpu.rs
 
 //! x86-64 CPU control primitives: CPUID and the core key it gives, CR4 and MSR
-//! access, the fault-recoverable user-copy routine, SMEP/SMAP enablement and
-//! the other ring-3 controls of CR4, the ring-3 controls held in MSRs
+//! access, the fault-recoverable user-copy routine, the read-once copy,
+//! SMEP/SMAP enablement and the other ring-3 controls of CR4, the ring-3 controls held in MSRs
 //! (`set_user_msr_controls`), PCID enablement, the boot-time baseline feature
 //! gate, per-CPU GS-base install and lookup, the kernel trap stack, interrupt
 //! control and halt, the fence ahead of an x2APIC MSR write, and the
@@ -18,7 +18,7 @@
 //! `#[cfg(not(test))]` (`copy_user` and `verify_baseline` have host stubs). `cpuid`, `cpuid_subleaf`, `smt_core_key`, `core_key`,
 //! `current_cpu` (which returns 0 under test), `halt_until_interrupt`,
 //! `disable_interrupts`, `halt_loop`, and the no-op
-//! `disable_unswitched_user_state` are also built for host tests.
+//! `disable_unswitched_user_state` are also built for host tests, as is `copy_once`.
 
 // ── CPUID ─────────────────────────────────────────────────────────────────────
 
@@ -373,6 +373,41 @@ pub fn in_user_copy(pc: u64) -> bool
     let lo = core::ptr::addr_of!(__copy_user_fault_start) as u64;
     let hi = core::ptr::addr_of!(__copy_user_fault_end) as u64;
     pc >= lo && pc < hi
+}
+
+// ── Read-once copy ────────────────────────────────────────────────────────────
+
+/// Copy `len` bytes from `src` to `dst`, loading each byte of `src` once: the
+/// kernel's copy of memory another party can write meanwhile, through the
+/// direct map (docs/coding-standards.md § Peer-Writable Memory). The compiler
+/// neither repeats an assembly block nor reads `src` again in place of `dst`,
+/// as it may for `copy_nonoverlapping`.
+///
+/// Whole 8-byte words, then the tail in bytes; every kernel entry clears DF,
+/// so both run forward.
+///
+/// # Safety
+/// `src` must be valid for `len` bytes of reads and `dst` for `len` bytes of
+/// writes, whatever another party writes to either meanwhile, and neither may
+/// fault: this copy has no recovery, unlike `copy_user`. The two ranges share
+/// no byte, or `src == dst`.
+pub unsafe fn copy_once(dst: *mut u8, src: *const u8, len: usize)
+{
+    // SAFETY: src and dst are valid for len bytes (contract), which the two
+    // string moves cover exactly, forward: DF is clear by the ABI. Ranges that
+    // share no byte, or are one range, copy the same whatever the unit.
+    unsafe {
+        core::arch::asm!(
+            "rep movsq",
+            "mov ecx, {tail:e}",
+            "rep movsb",
+            tail = in(reg) len % 8,
+            inout("rcx") len / 8 => _,
+            inout("rdi") dst => _,
+            inout("rsi") src => _,
+            options(nostack, preserves_flags),
+        );
+    }
 }
 
 // ── SMEP / SMAP ───────────────────────────────────────────────────────────────
@@ -1283,7 +1318,47 @@ pub fn halt_loop() -> !
 #[cfg(test)]
 mod tests
 {
-    use super::smt_core_key;
+    use super::{copy_once, smt_core_key};
+
+    // Defect guarded: a copy that drops, repeats or misplaces a byte at the
+    // boundary between its words and its tail, at any alignment of either side,
+    // or that writes past its length. The riscv64 copy runs only in the
+    // kernel; ktest's thread_memory case makes the same check there.
+    #[test]
+    fn copy_once_moves_exactly_its_bytes_at_any_alignment_and_length()
+    {
+        let src: [u8; 96] = core::array::from_fn(|i| i.to_le_bytes()[0] ^ 0xA0);
+        for from in 0..8
+        {
+            for to in 0..8
+            {
+                for len in 0..=80
+                {
+                    let mut dst = [0u8; 96];
+                    let (at, of) = (dst[to..].as_mut_ptr(), src[from..].as_ptr());
+                    // SAFETY: from + len and to + len are at most 87, inside
+                    // the two distinct arrays.
+                    unsafe { copy_once(at, of, len) };
+                    let mut want = [0u8; 96];
+                    want[to..to + len].copy_from_slice(&src[from..from + len]);
+                    assert_eq!(dst, want, "from {from} to {to} len {len}");
+                }
+            }
+        }
+    }
+
+    // Defect guarded: a copy of a range onto itself, which SYS_MEMORY_WRITE
+    // makes of a page written from its own mapping, that changes it.
+    #[test]
+    fn copy_once_of_a_range_onto_itself_leaves_it()
+    {
+        let mut bytes: [u8; 77] = core::array::from_fn(|i| i.to_le_bytes()[0]);
+        let before = bytes;
+        let at = bytes.as_mut_ptr();
+        // SAFETY: the array's own bytes, as both ranges.
+        unsafe { copy_once(at, at.cast_const(), bytes.len()) };
+        assert_eq!(bytes, before);
+    }
 
     /// A CPUID stub over `leaves` ((leaf, sub-leaf), [EAX, EBX, ECX, EDX]);
     /// an absent pair reads as zero, as a terminating topology level does.

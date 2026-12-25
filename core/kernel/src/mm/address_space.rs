@@ -2338,6 +2338,7 @@ impl AddressSpace
         mut copy: UserCopy<'_>,
     ) -> Result<(), SyscallError>
     {
+        use crate::arch::current::cpu::copy_once;
         use crate::arch::current::paging::{translate_user_page, user_leaf_flags, user_leaf_grant};
 
         let (buffer, write) = match &copy
@@ -2392,7 +2393,7 @@ impl AddressSpace
                 // space, which pt_lock keeps mapped and so unfreed;
                 // in_page + n <= PAGE_SIZE, and the buffer offset + n <= len,
                 // by page_spans.
-                match &mut copy
+                let (from, to) = match &mut copy
                 {
                     UserCopy::Read(dst) =>
                     {
@@ -2402,10 +2403,7 @@ impl AddressSpace
                         // SAFETY: offset + n <= len, the buffer's length
                         // (page_spans), so the offset stays in dst.
                         let to = unsafe { dst.as_mut_ptr().add(span.offset) };
-                        // SAFETY: from is n readable bytes of the mapped,
-                        // unfreed write-back frame and to n writable bytes of
-                        // dst (above).
-                        unsafe { core::ptr::copy_nonoverlapping(from.cast_const(), to, span.len) };
+                        (from.cast_const(), to)
                     }
                     UserCopy::Write { src, .. } =>
                     {
@@ -2415,12 +2413,15 @@ impl AddressSpace
                         // SAFETY: in_page < PAGE_SIZE (page_spans), so the
                         // offset stays in the frame's page.
                         let to = unsafe { frame.add(span.in_page) };
-                        // SAFETY: from is n readable bytes of src and to n
-                        // writable bytes of the mapped, unfreed write-back
-                        // frame (above).
-                        unsafe { core::ptr::copy_nonoverlapping(from, to, span.len) };
+                        (from, to)
                     }
-                }
+                };
+                // SAFETY: one side is n bytes of the mapped, unfreed frame and
+                // the other n bytes of the kernel buffer, which no user mapping
+                // names, so the two are disjoint and neither faults (above).
+                // User code may write the frame meanwhile, which copy_once
+                // admits.
+                unsafe { copy_once(to, from, span.len) };
             }
         }
         self.pt_unlock();
@@ -2459,6 +2460,7 @@ impl AddressSpace
         mut copy: CallerCopy<'_>,
     ) -> Result<(), crate::uaccess::RestartableError>
     {
+        use crate::arch::current::cpu::copy_once;
         use crate::arch::current::paging::{translate_user_page, user_leaf_flags};
         use crate::uaccess::{RestartableError, UserCopyFault};
 
@@ -2512,7 +2514,7 @@ impl AddressSpace
                 // copy_user_bytes. The frame is mapped in this space, which
                 // pt_lock keeps mapped and so unfreed; in_page + n <=
                 // PAGE_SIZE, and the buffer offset + n <= len, by page_spans.
-                match &mut copy
+                let (from, to) = match &mut copy
                 {
                     CallerCopy::From(dst) =>
                     {
@@ -2522,10 +2524,7 @@ impl AddressSpace
                         // SAFETY: offset + n <= len, the buffer's length
                         // (page_spans), so the offset stays in dst.
                         let to = unsafe { dst.as_mut_ptr().add(span.offset) };
-                        // SAFETY: from is n readable bytes of the mapped,
-                        // unfreed write-back frame and to n writable bytes of
-                        // dst (above).
-                        unsafe { core::ptr::copy_nonoverlapping(from.cast_const(), to, span.len) };
+                        (from.cast_const(), to)
                     }
                     CallerCopy::To(src) =>
                     {
@@ -2535,12 +2534,15 @@ impl AddressSpace
                         // SAFETY: in_page < PAGE_SIZE (page_spans), so the
                         // offset stays in the frame's page.
                         let to = unsafe { frame.add(span.in_page) };
-                        // SAFETY: from is n readable bytes of src and to n
-                        // writable bytes of the mapped, unfreed write-back
-                        // frame (above).
-                        unsafe { core::ptr::copy_nonoverlapping(from, to, span.len) };
+                        (from, to)
                     }
-                }
+                };
+                // SAFETY: one side is n bytes of the mapped, unfreed frame and
+                // the other n bytes of the kernel buffer, which no user mapping
+                // names, so the two are disjoint and neither faults (above).
+                // User code may write the frame meanwhile, which copy_once
+                // admits.
+                unsafe { copy_once(to, from, span.len) };
             }
         }
         self.pt_unlock();

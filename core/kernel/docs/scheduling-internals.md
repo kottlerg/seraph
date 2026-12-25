@@ -1045,10 +1045,10 @@ release), `schedule()`'s outgoing requeue, `schedule()`'s deferred-dispatch re-l
 `relocate_ready_thread`'s destination link (`migrate_ready_thread` and the load balancer's
 `pull_unpinned_ready`) — funnels through `PerCpuScheduler::enqueue` (the deferred re-link through
 `enqueue_handed_back`; a wake and the destination link through `enqueue_woken`, which links a pass,
-or a pulled thread that keeps its pass, into the front segment, a wake through its two
-forms: `enqueue_at_fair_tail` for a fair thread at the tail, `enqueue_woken_off_fair_tail` for
-every other link). That chokepoint refuses a double-link via the per-TCB `queued_on` tag: the priority level the TCB is
-currently linked at (the level its linker passed, which names its run queue), or
+or a pulled thread that keeps its pass, into the front segment, a wake through its two forms:
+`enqueue_at_fair_tail` for a fair thread at the tail, `enqueue_woken_off_fair_tail` for every other
+link). That chokepoint refuses a double-link via the per-TCB `queued_on` tag: the priority level
+the TCB is currently linked at (the level its linker passed, which names its run queue), or
 `-1` when unlinked, written only under the owning
 `scheduler.lock` (set on link, cleared in `dequeue_highest` /
 `remove_from_queue`). If `queued_on >= 0` the TCB is already linked on *some*

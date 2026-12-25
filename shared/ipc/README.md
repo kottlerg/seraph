@@ -48,7 +48,7 @@ shared/ipc/
 ├── README.md
 ├── fuzz/ipc/seeds/          # Checked-in inputs of the fuzz target ipc
 └── src/
-    ├── lib.rs                  # IpcMessage, call/recv/reply wrappers, version constants, modules
+    ├── lib.rs                  # IpcMessage, call/recv/reply wrappers, modules
     ├── bootstrap.rs            # Creator-to-child bootstrap rounds; slot and named-round codecs
     ├── log_control.rs          # Wire format of logd's SINK_LIST and SINK_SET labels
     ├── log_query.rs            # Wire format of logd's QUERY_SLOTS and QUERY_HISTORY labels
@@ -80,8 +80,7 @@ shared/ipc/
 
 A label, error or table module is declared in `lib.rs` as `pub mod <name>;` and lives in
 `src/<name>.rs`; the three client files are private modules whose items `lib.rs` re-exports at
-the crate root. A change to one protocol's labels edits its own file (and, for a version bump, its
-constant in `lib.rs`).
+the crate root. A change to one protocol's labels edits its own file.
 
 ---
 

@@ -300,7 +300,7 @@ impl RegionId
     }
 }
 
-/// The device's access to a region, as `BLK_REGISTER_REGION`'s `data[1]`
+/// The device's access to a region, as `BLK_REGISTER_REGION`'s `data[0]`
 /// names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionAccess

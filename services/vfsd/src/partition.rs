@@ -38,7 +38,7 @@ use ipc::{
 use syscall_abi::MAP_WRITABLE;
 
 /// Byte offset in the scratch page's region where each GPT block read lands
-/// (`BLK_READ_REGION`'s `data[3]`).
+/// (`BLK_READ_REGION`'s `data[2]`).
 const SECTOR_OFFSET_IN_MEMORY: u64 = 0;
 
 /// One block device vfsd holds: devmgr's whole-disk cap on its driver, the
@@ -305,7 +305,7 @@ enum BlockDeviceReply
     /// A reply other than `SUCCESS` or `WITHDRAWN`, as
     /// [`ClassCallError::Refused`] with its label: past the last driver, or
     /// devmgr's refusal at a live ordinal (a failed badge derivation, an
-    /// unauthorized caller, a label-version mismatch). Discovery ends.
+    /// unauthorized caller). Discovery ends.
     End(ClassCallError),
     /// `WITHDRAWN`: the driver at this ordinal died after devmgr served it;
     /// discovery continues at the next ordinal.

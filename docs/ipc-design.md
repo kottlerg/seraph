@@ -392,10 +392,6 @@ fault again.
 
 ## Interface Versions
 
-Until its server serves its requests through the request gate (§ Request Contract), a protocol
-keeps its version constant and its check, as [shared/ipc/README.md](../shared/ipc/README.md)
-§ Wire Stability lists them.
-
 The rules are [conventions.md](conventions.md) § ABI / wire-protocol versions: a released label
 keeps its request shape, reply shape and meaning, and from v1.0.0 a change adds a label and retires
 the old one only at a release whose notes announce it; every binary declares the release it was

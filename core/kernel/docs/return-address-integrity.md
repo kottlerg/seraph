@@ -127,10 +127,14 @@ Downsides of the direction:
   (`experimental-zicfiss`). The image check fails the build when any of them stops protecting a
   function.
 - Each unit of the riscv64 kernel build is compiled twice, and the debug kernel as one codegen unit.
-- On riscv64 another hart that had the page cached can write a new thread's shadow stack until that
-  hart's next timer tick, and longer while it runs with interrupts masked, where x86-64 sends a TLB
-  shootdown at each thread's creation. A riscv64 hart that is behind the guard epoch flushes its
-  whole TLB at the tick ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages).
+- On both architectures another CPU that had the page cached can write a new thread's shadow stack
+  until that CPU's next timer tick, at most 1 ms later, and longer while it runs with interrupts
+  masked. A TLB shootdown at each thread's creation would end that sooner. It interrupts every
+  online CPU, and measured on x86-64 it costs 2.6 times the rest of the thread's life at 4 CPUs and
+  14 times at 16, on a host where an interrupt between CPUs is dearer than on bare metal (check 9).
+- While shadow stacks are on, a CPU that is behind the guard epoch flushes its whole TLB at the
+  tick, at most once a tick. What the refill after it costs was not measured
+  ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages).
 
 ---
 
@@ -200,10 +204,10 @@ Features (FWFT) extension, as § Verification Record cites them.
   other mapping of the page exists. Only shadow-stack instructions write it. An ordinary load may
   read it, and an ordinary store raises a store/AMO access fault. When a thread is created, another
   hart that had the page cached as ordinary memory can still write it until that hart's next timer
-  tick, and longer while it runs with interrupts masked ([memory-internals.md](memory-internals.md)
-  § Shadow-Stack Pages). A chain deeper than the page runs into the page below, an ordinary page,
-  where the push raises the same fault ([memory-internals.md](memory-internals.md) § Shadow-Stack
-  Pages).
+  tick, at most 1 ms later, and longer while it runs with interrupts masked
+  ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages). A chain deeper than the page
+  runs into the page below, an ordinary page, where the push raises the same fault
+  ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages).
 - **`ssp`.** The top word of a thread that is switched out is the address it resumes at.
   - `context::switch` pushes its return address, saves `ssp` in `SavedState::ssp`, loads the
     incoming thread's, and checks the address it is about to return to against the word there. Both
@@ -290,14 +294,18 @@ shadow stacks on or off.
   fault, and shadow-stack accesses succeed, since every table entry above the leaf is
   writable. The 2 MiB direct-map leaf is split first, from the guard-page reserve of
   `mm/stack_guard.rs` ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages). A
-  Thread's page gets the encoding in `stack_guard::hole`, under the same hold as its guard,
-  and every online CPU drops its translation of the page before thread creation continues (a
-  kernel-page shootdown), so no CPU keeps a writable alias of a live shadow stack. Thread
-  destruction (`stack_guard::close`) maps the page read-write again and flushes only its own
-  CPU: a CPU that kept the read-only translation and writes the page faults, and the page-fault
-  handler's spurious-write retry (a supervisor write to a kernel-half page whose live leaf is
-  present and writable) flushes the entry and re-executes the store. The per-CPU and handoff
-  pages get the encoding while only the boot CPU runs, and keep it.
+  Thread's page gets the encoding in `stack_guard::hole`, under the same hold as its guard.
+  The creating CPU drops its translation of the page there, and every other CPU at its next timer
+  tick, or before it runs the thread. Until that tick, at most 1 ms later and longer while the CPU
+  runs with interrupts masked, a CPU that had the page cached can still write it through that
+  translation, which no correct store does. A shootdown at creation, which would end the window
+  sooner, costs 44,000 cycles a thread at 4 CPUs and 259,000 at 16 (check 9, with what those
+  figures leave out; [memory-internals.md](memory-internals.md) § Shadow-Stack Pages). Thread
+  destruction (`stack_guard::close`) maps the page read-write again, flushes only its own CPU and
+  advances the guard epoch: a CPU that kept the read-only translation and writes the page faults,
+  and the page-fault handler's spurious-write retry (a supervisor write to a kernel-half page whose
+  live leaf is present and writable) flushes the entry and re-executes the store. The per-CPU and
+  handoff pages get the encoding while only the boot CPU runs, and keep it.
 - **Tokens and the switch.** A fresh shadow stack whose top is `T` holds three words
   (`shadow_stack::fresh_words`): the supervisor token at `T - 8` (its own address, busy bit
   clear), the address the thread first runs at at `T - 16`, and a restore token at `T - 24`
@@ -368,7 +376,8 @@ shadow stacks on or off.
 ## Verification Record
 
 The four facts the riscv64 implementation depends on (checks 1 to 4), the x86-64 mechanism on
-hardware (checks 5 to 7), and the riscv64 mechanism under TCG (check 8), each verified as stated.
+hardware (checks 5 to 7), the riscv64 mechanism under TCG (check 8), and the cost of a shootdown at
+thread creation (check 9), each verified as stated.
 Probes were throwaway and are not in the tree.
 
 1. **The pinned toolchain does not emit Zicfiss instructions.** A two-function `no_core` crate
@@ -462,6 +471,25 @@ Probes were throwaway and are not in the tree.
    without Zicfiss. No hart in silicon with Zicfiss has run the kernel, and TCG does not fault a
    shadow-stack access outside an SS page (check 3), so that the page below a shadow stack stops an
    overflow of it rests on the specification alone.
+9. **A TLB shootdown at each thread's creation costs more than the rest of the thread's life.** On
+   the host of check 6, ktest's `thread_lifecycle` benchmark (create, start, exit and delete one
+   thread), in a release build raised to 1000 iterations a boot, timed two x86-64 kernels on shadow
+   stacks: one whose other CPUs drop their translation of the new shadow page at their next tick, as
+   § x86-64 Mechanism describes, and one that shoots the page down on every online CPU at creation.
+   A third set of boots ran with shadow stacks off. Each figure is the lowest median of five boots
+   under KVM, in cycles of a 3.199 GHz TSC, with the other CPUs idle:
+
+   | CPUs | Shadow stacks off | On, dropped at the tick | On, shootdown |
+   |---|---|---|---|
+   | 4 | 13,342 | 16,920 | 60,874 |
+   | 8 | 13,656 | 17,479 | 108,139 |
+   | 16 | 14,462 | 17,875 | 276,513 |
+
+   With a user-mode spinner on each other CPU the figures were within a fifth of these. The host is
+   itself a guest without interrupt virtualization, so each interrupt between CPUs exits through two
+   hypervisors, and the shootdown costs less on bare metal, by an amount not measured. That it
+   interrupts every online CPU, and so grows with their number, holds on any host. The refill after
+   the whole-TLB flush at a tick was not measured: the spinners touch almost no memory.
 
 Sources read: the CFI chapters of the RISC-V ISA manual (`src/unpriv/cfi.adoc` and
 `src/priv/cfi.adoc` of `riscv/riscv-isa-manual`), the Firmware Features extension of the SBI

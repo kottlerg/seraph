@@ -12238,14 +12238,14 @@ unsafe fn current_marked_to_leave(
 /// uncharged does not hold it there. A thread queued
 /// here that outranks the running one is not the tick's to decide: the
 /// interrupt's return to user mode does ([`preempt_if_outranked`]).
-/// Also flushes the TLB of a CPU behind the guard epoch (riscv64 with shadow
-/// stacks on; `mm::stack_guard::flush_if_behind`), expires this CPU's sleep
-/// list, runs the BSP's watchdog checks and the per-CPU load balancer, and posts this CPU's `SOLE_REF` return-work bit while the
-/// sole-reference table has work, whichever CPU left it, so the next return to
-/// user mode of any CPU a tick reaches makes a pass
-/// (core/kernel/docs/capability-internals.md § Sole-Reference Observers). This
-/// function is called from the timer interrupt handler on each CPU
-/// independently.
+/// Also, with shadow stacks on, flushes the TLB of a CPU behind the guard epoch
+/// (`mm::stack_guard::flush_if_behind`), expires this CPU's sleep list, runs the
+/// BSP's watchdog checks and the per-CPU load balancer, and posts this CPU's
+/// `SOLE_REF` return-work bit while the sole-reference table has work,
+/// whichever CPU left it, so the next return to user mode of any CPU a tick
+/// reaches makes a pass (core/kernel/docs/capability-internals.md
+/// § Sole-Reference Observers). This function is called from the timer
+/// interrupt handler on each CPU independently.
 ///
 /// # Safety
 /// Must be called from interrupt context on the local CPU only.
@@ -12261,8 +12261,7 @@ pub unsafe fn timer_tick()
 
     // Bounds how long this CPU can keep a writable translation of a page that
     // became another thread's shadow stack (`mm::stack_guard::hole`).
-    if crate::arch::current::paging::SHADOW_STACKS_BY_EPOCH
-        && crate::arch::current::shadow_stack::enabled()
+    if crate::arch::current::shadow_stack::enabled()
     {
         // SAFETY: an interrupt handler, so interrupts are disabled, on a CPU
         // whose per-CPU pointer is installed.

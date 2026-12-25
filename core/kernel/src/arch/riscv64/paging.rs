@@ -2704,14 +2704,6 @@ pub unsafe fn flush_all_contexts()
 /// without Svvptc, which the kernel does not require.
 pub const CACHES_NOT_PRESENT_ENTRIES: bool = true;
 
-/// Whether the guard epoch, not a shootdown, ends the other CPUs' stale
-/// translations of a thread's shadow page (`mm::stack_guard`): true on RISC-V.
-/// A hart compares its record with the epoch at every timer tick. A store
-/// through a stale shadow-stack entry raises a store/AMO access fault, which a
-/// physical memory attribute's refusal raises too, so the trap handler retries
-/// one only on a hart that is behind the epoch.
-pub const SHADOW_STACKS_BY_EPOCH: bool = true;
-
 /// Invalidate this hart's cached translations of the kernel address `virt`
 /// in every address space: `sfence.vma virt, zero` covers every ASID.
 ///

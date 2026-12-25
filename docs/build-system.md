@@ -377,7 +377,7 @@ under icount, with the ring reading through `PeerMemory`'s read-once loop:
 | Package | Images that change | Icount, x86_64 | Icount, riscv64 | Host time, x86_64 | Cost |
 |---|---|---|---|---|---|
 | `framebuffer` | The driver alone | `console_write` 5.7% fewer instructions at both sizes | `console_write` 0.56% fewer, inside the band | `console_write` within the boot-to-boot spread (lowest p50 0.7% above `opt-level = 2`'s at 4096 bytes; the five boots of one build spread by 10% to 20%) | `.text` 9.4% larger on x86_64 and 7.4% on riscv64; on riscv64 the service loop's frame gains vector register spills, a size that grows with the hardware's vector length |
-| `shmem` | Every image that links `std`, and those that link `shmem` directly | `shmem_ring bytes=64 wrap=yes` 14 instructions (3.8%) fewer, and `ipc_rt words=0` 37 (1.3%) more; no other row moves past its band | No row moves past its band; `shmem_ring bytes=64 wrap=yes` 6 instructions (1.7%) fewer | Not measured on the read-once loop | `.text` at most 0.06% larger in any image |
+| `shmem` | Every image that links `std`, and those that link `shmem` directly | `shmem_ring bytes=64 wrap=yes` 14 instructions (3.8%) fewer, and `ipc_rt words=0` 37 (1.3%) more; no other gated row moves past its band | No gated row moves past its band; `shmem_ring bytes=64 wrap=yes` 6 instructions (1.7%) fewer | Not measured on the read-once loop | `.text` at most 0.06% larger in any image |
 
 Neither is kept. `framebuffer`'s win is past the band on x86_64 alone, does not show as time,
 and costs more `.text` than the bound allows. `shmem`'s is one row of its eight, on x86_64 alone,

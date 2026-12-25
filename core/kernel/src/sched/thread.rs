@@ -912,9 +912,13 @@ pub struct ThreadControlBlock
     /// The turn this thread runs on before its slice, tagged with whose turn
     /// it is ([`sched::turn`](super::turn)): its own, moved out of its slice
     /// at its call, or the caller's whose call it serves. Zero when it holds
-    /// none. Written by atomic read-modify-writes only: by the thread's own
-    /// call and receive, the bind that takes a caller's turn, the reply or the claimant
-    /// that gives one back, and the tick of the CPU running the thread.
+    /// none. Another CPU writes it by an atomic read-modify-write only: the
+    /// bind that takes a caller's turn, the reply or the claimant that gives
+    /// one back, the wake that starts one. So does the tick of the CPU running
+    /// the thread. The thread's own call and receive read the word and then
+    /// store it, with interrupts masked, only when it holds no caller's turn:
+    /// no other CPU writes such a word while its thread runs, since each move
+    /// goes by a caller's tag or to a thread that is blocked.
     pub lent_turn: core::sync::atomic::AtomicU64,
 
     /// Hard CPU affinity (`AFFINITY_ANY` = `0xFFFF_FFFF` means no hard affinity).

@@ -138,7 +138,8 @@ pub(crate) fn print<'a>(
         // SAFETY: ipc_buf is svcmgr's main thread's registered IPC buffer.
         match unsafe { ipc::ipc_call_timeout(driver, &msg, ipc_buf, ms) }
         {
-            Ok(reply) if reply.label == ipc::serial_errors::SUCCESS =>
+            Ok(reply)
+                if ipc::reply::take::<0, 0>(&reply, &[ipc::serial_errors::BAD_LENGTH]).is_ok() =>
             {}
             _ => break,
         }

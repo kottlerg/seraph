@@ -49,6 +49,9 @@ use pwrmgr::power_off::{Target, page_and_offset};
 /// blocked (on a dead devmgr, say) fails the request after it.
 const ACPID_CALL_TIMEOUT_MS: u32 = 30_000;
 
+/// The most a power-off's platform call takes: one call to acpid.
+pub(crate) const ACTUATION_BOUND_MS: u32 = ACPID_CALL_TIMEOUT_MS;
+
 /// How long the event thread waits before it calls `WAIT_EVENT` again
 /// after a call that failed in transit: acpid died holding it, and svcmgr
 /// restarts acpid on the same endpoint.

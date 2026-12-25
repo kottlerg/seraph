@@ -23,6 +23,10 @@ const SRST_TYPE_SHUTDOWN: u64 = 0;
 const SRST_TYPE_COLD_REBOOT: u64 = 1;
 const SRST_REASON_NONE: u64 = 0;
 
+/// The most a power-off's platform call takes: it is a system call, which
+/// waits on no process.
+pub(crate) const ACTUATION_BOUND_MS: u32 = 0;
+
 /// Resolved shutdown actuation state: a Reset-only derivation of devmgr's
 /// `SbiControl` cap, acquired once at startup and held for pwrmgr's
 /// lifetime.

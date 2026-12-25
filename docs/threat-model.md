@@ -482,46 +482,51 @@ service executes as built, since procmgr verified it.
   `shared/namespace-protocol` listed below, procmgr's decoders of a create request's argv, env and
   memory max (`decode_header`, `checked_total` and `ArgvEnvTally` in
   `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
-  `services/procmgr/process-table/src/lib.rs`), vfsd's partition-table decoder
-  (`services/vfsd/gpt`, § Disk Images), devmgr's decoder of acpid's requests
+  `services/procmgr/process-table/src/lib.rs`), vfsd's partition-table decoder (`services/vfsd/gpt`,
+  § Disk Images), devmgr's decoder of acpid's requests
   (`services/devmgr/firmware/src/acpid_request.rs`), and its PCI scan (§ Devices). (2) Each wait on
-  a less-trusted server is bounded: vfsd's mount probe (`PROBE_TIMEOUT_MS` in
-  `services/vfsd/src/driver.rs`), its fall-through calls and its `FS_UNMOUNT`
-  (`FALLTHROUGH_TIMEOUT_MS`, `FS_UNMOUNT_TIMEOUT_MS` in `services/vfsd/src/main.rs`), and its
-  `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`FALLTHROUGH_TIMEOUT_MS`,
-  `services/vfsd/src/sessions/drivers.rs`); procmgr's calls on a caller-supplied file capability
-  (`FILE_CAP_CALL_TIMEOUT_MS` in `services/procmgr/src/image.rs`), within one deadline for a file
-  create or a verified read of a sender other than the fatal services (`FILE_REQUEST_DEADLINE_MS`
-  in `services/procmgr/process-table/src/client_waits.rs`), each app request's calls on the
-  app's directories, a read's or a create's, and each signed statement request's calls on the
-  statement's directory, within one deadline for the request
-  (`APP_REQUEST_DEADLINE_MS` in `services/procmgr/process-table/src/app_read.rs`), and its calls on
-  a snapshot's account (`ACCOUNT_CALL_TIMEOUT_MS` in `services/procmgr/src/snapshot.rs`); svcmgr's
-  emergency writes to the serial driver (`services/svcmgr/src/emergency.rs`); and every log call
-  (`LOG_CALL_TIMEOUT_MS` in `shared/log/src/lib.rs`). (3) Each per-client resource is bounded: a
-  process's registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
-  `services/procmgr/process-table/src/threads.rs`), its requests in flight that wait on servers its
-  sender chose, file creates, verified reads, reads and creates from an app, a statement's reads
-  and trust extensions, and snapshots and checkpoints, which call an account the sender presents,
-  one per sender and three in all, so they never hold every request worker, of which senders
-  other than the fatal services (system-reserve drivers and services among them) hold two at most,
-  so they never hold off a fatal service, which procmgr records at its create (`WAITS_MAX` and
-  `OTHERS_MAX` in `services/procmgr/process-table/src/client_waits.rs`), and the senders of one
-  process tree, a session or a process a fatal service created with all it creates, one, a freed
-  place going to the trees refused one oldest first, so no tree holds another's request off past one
-  request of each
+  a less-trusted server is bounded, by a time derived from the server's own bounds or from an honest
+  server's slowest answer: a request of devmgr's, vfsd's or procmgr's to a filesystem driver
+  (`FS_ANSWER_TIMEOUT_MS` in `shared/ipc/src/fs_labels.rs`), devmgr's listing of a directory
+  (`LIST_TIMEOUT` in `services/devmgr/src/decls.rs`), vfsd's mount probe and its `FS_UNMOUNT`
+  (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`, `FS_UNMOUNT_TIMEOUT_MS` in
+  `services/vfsd/src/main.rs`) and its requests to a block driver, a disk's whole partition read
+  together (`BLK_ANSWER_TIMEOUT_MS` in `shared/ipc/src/blk_labels.rs`), devmgr's requests to the
+  IOMMU driver (`IOMMU_ANSWER_TIMEOUT_MS` in `shared/ipc/src/iommu_labels.rs`), a child's bootstrap
+  rounds (`ROUNDS_BOUND_MS` in `shared/ipc/src/bootstrap.rs`), svcmgr's file operations
+  (`FILE_OP_BOUND_MS` in `services/svcmgr/svc-defs/src/file_ops.rs`), its `SHUTDOWN`
+  (`SHUTDOWN_ANSWER_TIMEOUT_MS` in `shared/ipc/src/pwrmgr_labels.rs`) and its emergency writes to
+  the serial driver (`services/svcmgr/src/emergency.rs`), and every log call (`LOG_CALL_TIMEOUT_MS`
+  in `shared/log/src/lib.rs`). procmgr also gives each request that waits on a server its sender
+  chose one deadline in all: a file create or a verified read (`file_deadline` in
+  `services/procmgr/process-table/src/client_waits.rs`), an app's or a signed statement's request
+  (`APP_REQUEST_DEADLINE_MS` in `services/procmgr/process-table/src/app_read.rs`), and a capture's
+  calls on its account (`ACCOUNT_WAIT_MS` in `services/procmgr/src/snapshot.rs`). (3) Each
+  per-client resource is bounded: a process's registered threads in procmgr
+  (`REGISTERED_THREADS_MAX`, refused in `services/procmgr/process-table/src/threads.rs`), its
+  requests in flight that wait on servers its sender chose, file creates, verified reads, reads and
+  creates from an app, a statement's reads and trust extensions, and snapshots and checkpoints,
+  which call an account the sender presents, one per sender and three in all, so they never hold
+  every request worker, of which senders other than the fatal services (system-reserve drivers and
+  services among them) hold two at most, so they never hold off a fatal service, which procmgr
+  records at its create (`WAITS_MAX` and `OTHERS_MAX` in
+  `services/procmgr/process-table/src/client_waits.rs`), and the senders of one process tree, a
+  session or a process a fatal service created with all it creates, one, a freed place going to the
+  trees refused one oldest first, so no tree holds another's request off past one request of each
   tree queued before it (`ClientWaits` in the same file), a device's DMA mappings in devmgr
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the drivers a session
   reaches on endpoints of its own in vfsd (`MAX_SESSION_DRIVERS` in
   `services/vfsd/session/src/drivers.rs`), the per-session endpoints a filesystem driver serves
-  (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), the observers procmgr
-  binds of one process (`OBSERVERS_MAX` in `services/procmgr/process-table/src/observers.rs`), and
-  the interrupt codes procmgr queues for one process, held in its entry with the oldest dropped and
-  counted (`QUEUE_MAX` in `services/procmgr/process-table/src/events.rs`). (4) A
-  reply from a less-trusted server decodes under rule 1: no reply decode meets it whole yet; the
-  nearest is a lookup reply's consumed count and kind (`PathWalk::advance` in
-  `shared/namespace-protocol/src/client.rs`), which `walk` in `shared/ns-client/src/lib.rs` runs for
-  devmgr and vfsd (Gaps).
+  (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), the observers procmgr binds
+  of one process (`OBSERVERS_MAX` in `services/procmgr/process-table/src/observers.rs`), and the
+  interrupt codes procmgr queues for one process, held in its entry with the oldest dropped and
+  counted (`QUEUE_MAX` in `services/procmgr/process-table/src/events.rs`). (4) A reply from a
+  less-trusted server is taken whole or not at all, and every capability of one not taken is
+  deleted: a filesystem driver's lookup, listing, `NS_STAT` and re-mint replies by the decoders of
+  `shared/namespace-protocol/src/client.rs`, which the runtime's walks and listings also run, its
+  unmount and session endpoint replies by `unmount_reply` and `endpoint_reply` in
+  `shared/ipc/src/fs_labels.rs`, a memory grant's by `memmgr_grant_layout`, and every other by the
+  reply gate, `take` and `take_items` in `shared/ipc/src/reply.rs`.
 
 **Fuzz targets and proof harnesses.**
 
@@ -540,17 +545,19 @@ service executes as built, since procmgr verified it.
   `decode_write`, `decode_write_memory`, `decode_named`, `decode_rename`), its decode of an
   `NS_FORWARD` rights word (`forward_start`) and its build of a relayed one (`relay_rights_word`),
   its decode of an `NS_LOOKUP` path (`validate_name` on each component), its answer to the reply of
-  a forwarded walk (`ForwardedWalk`), and a client's decode of a lookup reply (`PathWalk::advance`),
-  from the seeds in `shared/namespace-protocol/fuzz/namespace-protocol/seeds/`; a pull request whose
-  change can affect it runs it locally (`cargo xtask fuzz namespace-protocol`), as it runs
-  `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
+  a forwarded walk (`ForwardedWalk`), and a client's decode of the replies it takes
+  (`PathWalk::take_reply`, `readdir_reply`, `stat_reply`, `remint_reply`), from the seeds in
+  `shared/namespace-protocol/fuzz/namespace-protocol/seeds/`; a pull request whose change can affect
+  it runs it locally (`cargo xtask fuzz namespace-protocol`), as it runs `hwrng-protocol`, and
+  `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
 - The `proofs` modules of `shared/namespace-protocol` prove the badge decode on every badge, the
   fs-driver table's reading of a badge and its decoders' bounds on every request up to their bounds,
   the `NS_FORWARD` rights word on every label, badge and word, the answer to every upstream reply of
   a forwarded walk, the path's cut on every request, the name and path checks by their steps (each
-  character from any scan state, and every name and path to a short bound), and a reply's count on
-  every count and its kind on every kind ([testing.md](testing.md) § Bounded verification); CI's
-  `kani` jobs run them.
+  character from any scan state, and every name and path to a short bound), a lookup reply's count
+  on every count and its kind on every kind, and that a lookup, listing, stat or re-mint reply is
+  taken only whole, on every label, word count and capability count up to their bounds
+  ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 - `ipc` (`xtask/fuzz/targets/src/bin/ipc.rs`) drives `ipc::property::ipc_holds` over a log record's
   payload and a snapshot object's bytes, and over a received message's words, from the seeds in
   `shared/ipc/fuzz/ipc/seeds/`: logd's decode of a `STREAM_RECORD` payload and of its query
@@ -592,8 +599,10 @@ service executes as built, since procmgr verified it.
   `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and sessiond's, a resolver's and
   the leader's of their answers (`viewd_labels`), a filesystem driver's decode of
   `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's
-  of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a
-  creator's bootstrap round, its positional slots, its named entries and a child's request
+  of their reply (`fs_labels::endpoint_reply`) and of an `FS_UNMOUNT`'s
+  (`fs_labels::unmount_reply`), the reply gate on the shapes the fatal services take
+  (`shared/ipc/src/reply.rs`), and the decoders inside the syscall wrappers: a creator's bootstrap
+  round, its positional slots, its named entries and a child's request
   (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
   (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a pull
@@ -634,22 +643,12 @@ service executes as built, since procmgr verified it.
 
 - No review has yet covered every label of every service against this attacker. The audit of this
   section ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.
-- The fatal services do not yet meet the four rules everywhere. Every call of a fatal service to a
-  less-trusted server, and every per-client resource, that the Mitigations above do not name is a
-  gap until the inventory of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with
-  its bound; no reply from a less-trusted server is yet decoded whole under rule 1. The calls known
-  to wait unbounded and to decode their replies in place are vfsd's to the block driver
-  (`services/vfsd/src/partition.rs`, and `BLK_RETIRE_PARTITION` and `REGISTER_PARTITION` in
-  `services/vfsd/src/main.rs`), devmgr's to the IOMMU driver (`call_on` in
-  `services/devmgr/src/iommu.rs`) and its listing of the drivers directory (`list_dir` in
-  `services/devmgr/src/decls.rs`), procmgr's park call to the crash service
-  (`services/procmgr/src/crash.rs`), svcmgr's `SHUTDOWN` to the shutdown actuator
-  (`services/svcmgr/src/main.rs`), and every path walk of devmgr and vfsd into a filesystem driver
-  through `walk` in `shared/ns-client/src/lib.rs`, which checks the reply's label and takes its
-  first capability in place and leaves its capability count unchecked. vfsd's `walk_root_mount_path`
-  (`services/vfsd/src/main.rs`) bounds each lookup (`FALLTHROUGH_TIMEOUT_MS`) but walks with no
-  `PathWalk`: it checks the reply's label, reads its kind word and takes its first capability in
-  place, leaves its capability count unchecked, and deletes no capability of a refused reply.
+- A crash service's authority outlives its registration by one fault. procmgr revokes the service's
+  receive capability when the registered thread dies, but a receive another thread of the service
+  was already waiting in does not end with it: that thread can take one fault more, and the faulting
+  thread waits until it answers or ends (`services/procmgr/src/crash.rs`). No fatal service waits on
+  it. The service could hold the same fault while it was registered, and its debug authority stops
+  any process it can hold a fault of.
 
 ---
 

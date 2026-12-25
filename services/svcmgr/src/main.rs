@@ -43,6 +43,7 @@ macro_rules! log {
 pub(crate) use log;
 
 mod arch;
+mod bounded_file;
 mod classes;
 mod config;
 mod death_queues;
@@ -674,7 +675,8 @@ impl drivers_dir::Calls for DriversDirCalls<'_>
                 | namespace_protocol::rights::READ
                 | namespace_protocol::rights::READDIR,
         );
-        std::os::seraph::namespace_lookup_dir(self.root_cap, path, rights)
+        let root = self.root_cap;
+        crate::bounded_file::persisted(|| std::os::seraph::namespace_lookup_dir(root, path, rights))
     }
 
     fn send(&mut self, drivers: u64, tables: Option<u64>) -> drivers_dir::Sent
@@ -1955,8 +1957,10 @@ pub(crate) fn substrate_alive(state: &SvcmgrState) -> bool
 /// (entry active, thread not exited). With no actuator recorded, or the
 /// actuator down (its own permanent death included), svcmgr logs the
 /// degraded state and returns: the actuator's endpoint outlives it, so a call
-/// would block svcmgr with no receiver to answer. An actuator that dies
-/// during the call still leaves svcmgr blocked. No fallback raw-shutdown path
+/// would wait with no receiver to answer. The call waits at most
+/// `pwrmgr_labels::SHUTDOWN_ANSWER_TIMEOUT_MS`, which an actuator that hangs or
+/// dies during it uses up; svcmgr then logs that the system is not powered off
+/// and goes on supervising what still runs. No fallback raw-shutdown path
 /// exists.
 ///
 /// While serial clients wait to launch and no actuator is recorded, the
@@ -2044,12 +2048,25 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
     let shutdown_msg = IpcMessage::builder(ipc::pwrmgr_labels::SHUTDOWN)
         .word(0, ipc::pwrmgr_labels::SHUTDOWN_AFTER_FAILURE)
         .build();
+    let bound_ms = ipc::pwrmgr_labels::SHUTDOWN_ANSWER_TIMEOUT_MS;
     // SAFETY: `ctx.ipc_buf` is the registered IPC buffer.
-    let _ = unsafe { ipc::ipc_call(shutdown_cap, &shutdown_msg, ctx.ipc_buf) };
+    let reply =
+        unsafe { ipc::ipc_call_timeout(shutdown_cap, &shutdown_msg, ctx.ipc_buf, bound_ms) };
     // On the success path the actuator powers off and this never returns.
-    // On a failure path we surface the cap leak rather than ignore it.
     let _ = syscall::cap_delete(shutdown_cap);
-    crate::log!(alert: "graceful shutdown impossible: SHUTDOWN call returned");
+    match reply
+        .map(|reply| ipc::reply::take::<0, 0>(&reply, &[ipc::pwrmgr_errors::INVALID_REQUEST]))
+    {
+        Ok(Ok(_)) => crate::log!(
+            alert: "graceful shutdown impossible: the shutdown actuator answered and the system runs on"
+        ),
+        Ok(Err(fault)) => crate::log!(
+            alert: "graceful shutdown impossible: shutdown actuator: {fault}"
+        ),
+        Err(e) => crate::log!(
+            alert: "graceful shutdown impossible: no answer of the shutdown actuator within {bound_ms} ms, err={e}"
+        ),
+    }
 }
 
 /// Whether `entry`'s service is running: the entry is active, holds an

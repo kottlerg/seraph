@@ -29,6 +29,8 @@ use std::os::seraph::{VerifiedData, VerifiedRole, namespace_lookup_file, read_ve
 
 use objsig::{INDEX_NAME, Index};
 
+use crate::bounded_file;
+
 /// A configuration directory whose index procmgr verified.
 pub struct IndexedDir
 {
@@ -106,7 +108,11 @@ impl IndexedDir
     /// it: it is not read. A directory that cannot be listed is logged once.
     pub fn report_unnamed(&self)
     {
-        let entries = match fs::read_dir(self.dir)
+        // Collected under one bound, so a driver that names entries slowly or
+        // without end holds svcmgr no longer than that.
+        let listed =
+            bounded_file::persisted(|| fs::read_dir(self.dir)?.collect::<io::Result<Vec<_>>>());
+        let entries = match listed
         {
             Ok(entries) => entries,
             Err(e) =>
@@ -120,7 +126,7 @@ impl IndexedDir
         {
             return;
         };
-        for entry in entries.flatten()
+        for entry in entries
         {
             let name = entry.file_name_ref().as_encoded_bytes();
             if name == INDEX_NAME || name == b"." || name == b".." || index.contains(name)
@@ -146,6 +152,7 @@ fn read(dir: &str, name: &str) -> io::Result<VerifiedData>
     path.push_str(dir);
     path.push('/');
     path.push_str(name);
-    let (cap, size) = namespace_lookup_file(std::os::seraph::root_dir_cap(), &path)?;
+    let (cap, size) =
+        bounded_file::persisted(|| namespace_lookup_file(std::os::seraph::root_dir_cap(), &path))?;
     read_verified(cap, size, &path, VerifiedRole::Configuration)
 }

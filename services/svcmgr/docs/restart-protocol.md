@@ -379,19 +379,22 @@ with the badge of the provides entry it names, and issues
 `pwrmgr_labels::SHUTDOWN` through it. An actuator whose entry is active but
 whose current instance the kernel shows dead has its own death routed first, so it restarts or
 ends down before svcmgr calls it. Edge case: with no actuator recorded, or
-the actuator not running (its entry inactive, its own permanent death
-included), graceful shutdown is impossible; svcmgr logs the degraded state
-and returns without calling (see
-[service-definitions.md](service-definitions.md#critical)).
+the actuator not running (its entry inactive, its own permanent death included), graceful shutdown
+is impossible; svcmgr logs the degraded state and returns without calling (see
+[service-definitions.md](service-definitions.md#critical)). The reply says that the machine still
+runs, so svcmgr waits for it at most `SHUTDOWN_ANSWER_TIMEOUT_MS` (90 s, twice what the actuator's
+own steps may take); a refusal, a reply the protocol does not allow and an expired wait are each
+logged, and svcmgr goes on supervising. An expired call leaves the request with the actuator, which
+may still power the machine off.
 
 ---
 
 ## Launch retry
 
 A file server that stalls or fails a read (slow hardware, error recovery, a loaded host) fails a
-create that a later one can outlive, so svcmgr makes again a launch whose create failed because
-the service's binary was not read, a first launch or a restart, within a bound of its own. The
-bound, the delays and the hold of a launch behind its provider are `svcmgr_defs::launch_retry`,
+create that a later one can outlive, so svcmgr makes again a launch whose create failed because the
+service's binary was not read, a first launch or a restart, within a bound of its own. The bound,
+the delays and the hold of a launch behind its provider are `svcmgr_defs::launch_retry`,
 host-tested; `restart.rs`, `definitions/reconcile.rs` and the main loop drive them.
 
 A create's binary was not read (`CreateFailure::NotRead`, the class `CreateCause::failure` gives)
@@ -406,6 +409,14 @@ when:
   know, to `Other`;
 - procmgr refused the create with `IO_ERROR`, its read of the file having failed
   ([procmgr IPC interface](../../procmgr/docs/ipc-interface.md) § Label 1).
+
+svcmgr bounds its own part of a file operation, since past vfsd the filesystem driver of the path's
+partition serves it, which svcmgr does not trust: the calls of one operation end within
+`FILE_OP_BOUND_MS` (20 s) in all, and one the bound ends fails with `TimedOut`. A create's walk is
+made once, since these retries make the whole create again. An operation no retry follows, the walk
+to a drivers directory or a recipe, a recipe directory's listing, and the walk to a service's
+subtree, working directory or state directory, is made up to 3 times (`FILE_OP_TRIES`), so a driver
+that never answers holds the main loop for 60 s per operation at most (`svcmgr_defs::file_ops`).
 
 The same answers come from a failure no retry outlives, a corrupt directory entry or a device gone.
 Such a launch is retried within the bound all the same and given up at its end, about a minute
@@ -802,11 +813,12 @@ loop past the report or the kill: a line the deadline cuts is dropped, and once 
 line is not sent until the main loop has read the open Notification. That holds for an instance
 init-logd stood beside at its start too, since past its owner step its handover may have released
 init-logd; before that step init-logd answers at once, and the bound costs nothing. The kill's own
-lines are written once the kill is taken, under its `PRINT_BOUND_MS` alone. Its other calls, the
-namespace walk and the create of a restart among them, keep their own bounds, and the bootstrap
+lines are written once the kill is taken, under its `PRINT_BOUND_MS` alone. Its other calls keep
+their own bounds: the create of a restart procmgr's, the file operations of a launch
+`FILE_OP_BOUND_MS` a try (§ Launch retry), a `SHUTDOWN` `SHUTDOWN_ANSWER_TIMEOUT_MS`. The bootstrap
 round of another service's instance holds its thread for up to `BOOTSTRAP_ROUND_BOUND_MS` (§ Shared
-spawn primitives), by which the report and the kill can come later than their deadlines. svcmgr
-watches its gate
+spawn primitives), by which, as by those bounds, the report and the kill can come later than their
+deadlines. svcmgr watches its gate
 (`SinkStart::poll`):
 its main loop's wait is bounded by the time left, beside the memory wait's timer and the serial
 clients' wait. When `SINK_OPEN_BOUND_MS` (8000 ms) have passed since the instance's round, svcmgr
@@ -947,12 +959,13 @@ printed, which is made only when the report was not), the destroy's bound, and t
 ms, the measured worst rounded up): 19 s. A log call svcmgr makes before the gate adds nothing to
 it, since the watch's next deadline bounds it (§ Log sink start and emergency print). A bootstrap
 round of another service's instance does: svcmgr's thread serves it for up to
-`BOOTSTRAP_ROUND_BOUND_MS` (12000 ms), and the watch's deadlines pass unread meanwhile. The 19 s
-and the counts below hold while no other service hangs before its bootstrap request; each one that
-does delays the log sink's kills by at most its own rounds before its budget ends it down, `2 x
+`BOOTSTRAP_ROUND_BOUND_MS` (12000 ms), and the watch's deadlines pass unread meanwhile. The 19 s and
+the counts below hold while no other service hangs before its bootstrap request; each one that does
+delays the log sink's kills by at most its own rounds before its budget ends it down, `2 x
 RESTART_BURST - 1` (5) rounds by the same arithmetic, 60 s and their creates, and only while it
-hangs.
-`RESTART_BURST` (3) such kills fit in one `RESTART_WINDOW` (60 s), which a host test asserts
+hangs. A file operation of svcmgr's that a filesystem driver does not answer delays them too, by up
+to 60 s each (§ Launch retry); the counts hold while every driver answers. `RESTART_BURST` (3) such
+kills fit in one `RESTART_WINDOW` (60 s), which a host test asserts
 (`sink_watch::restart_burst_kills_fit_in_one_restart_window`), so a window a kill opens is spent at
 the fourth death. The window opens at the first restart after the last one passed, so a window the
 restarts before the hang opened can take one kill and pass before the next: a hang that persists

@@ -991,14 +991,14 @@ pub struct ThreadControlBlock
     pub run_queue_next: Option<*mut ThreadControlBlock>,
 
     /// The TCB's fair-queue bookkeeping ([`FairLink`](super::run_queue::FairLink)):
-    /// the quantum it counts in the queue's sum, the ticks it has run, its due
-    /// point, and its due-chain links. Owned by the `scheduler.lock` of the CPU
-    /// whose fair queue links it, or that runs it;
+    /// the quantum it counts in the queue's sum, the ticks it ran before its link,
+    /// its due point, and its due-chain links. Owned by the `scheduler.lock` of the
+    /// CPU whose fair queue links it, and written by no other: the CPU that runs it
+    /// counts its ticks in its own `PerCpuScheduler`;
     /// [`FairLink::OUT`](super::run_queue::FairLink::OUT) until a fair queue first
     /// links it. Out of a fair queue it holds what its last one wrote, which the
-    /// next link rewrites, and only two fields are used: the tick counts the ticks
-    /// a running TCB runs, and a TCB taken from a tail keeps its due point for a
-    /// hand-back to that tail.
+    /// next link rewrites, and only one field is used: a TCB taken from a tail
+    /// keeps its due point for a hand-back to that tail.
     pub fair: super::run_queue::FairLink,
 
     /// Global single-link tag: the priority level this TCB is currently linked

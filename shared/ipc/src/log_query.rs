@@ -1996,7 +1996,7 @@ mod proofs
     #[kani::proof]
     fn every_reply_label_reads_its_fields()
     {
-        property::reply_label_holds(kani::any(), kani::any(), kani::any());
+        property::log::reply_label_holds(kani::any(), kani::any(), kani::any());
     }
 
     /// Every `QUERY_SLOTS` request is read exactly and round-trips. The
@@ -2006,7 +2006,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_slots_request_is_read_exactly()
     {
-        property::slots_request_holds(&any_message::<REQUEST_WORDS>());
+        property::log::slots_request_holds(&any_message::<REQUEST_WORDS>());
     }
 
     /// Every `QUERY_SLOT_IDENTITY` request is read exactly and round-trips.
@@ -2015,7 +2015,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_slot_identity_request_is_read_exactly()
     {
-        property::slot_identity_request_holds(&any_message::<REQUEST_WORDS>());
+        property::log::slot_identity_request_holds(&any_message::<REQUEST_WORDS>());
     }
 
     /// Every `QUERY_HISTORY` request is read exactly and round-trips. Unwind
@@ -2024,7 +2024,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_history_request_is_read_exactly()
     {
-        property::history_request_holds(&any_message::<REQUEST_WORDS>());
+        property::log::history_request_holds(&any_message::<REQUEST_WORDS>());
     }
 
     /// Every `QUERY_SUBSCRIBE` request is read exactly and round-trips.
@@ -2033,7 +2033,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_subscribe_request_is_read_exactly()
     {
-        property::subscribe_request_holds(&any_message::<REQUEST_WORDS>());
+        property::log::subscribe_request_holds(&any_message::<REQUEST_WORDS>());
     }
 
     /// Every `CRASH_ORIGIN` request is read by its version alone, and every
@@ -2043,7 +2043,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_crash_origin_is_read_exactly()
     {
-        property::crash_origin_wire_holds(&any_message::<REQUEST_WORDS>());
+        property::log::crash_origin_wire_holds(&any_message::<REQUEST_WORDS>());
     }
 
     /// Every `QUERY_SUBSCRIBE` reply is read exactly and round-trips; it
@@ -2053,7 +2053,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_subscribe_reply_is_read_exactly()
     {
-        property::subscribed_holds(&any_message::<REQUEST_WORDS>());
+        property::log::subscribed_holds(&any_message::<REQUEST_WORDS>());
     }
 
     /// Every entry index of every `QUERY_SLOTS` reply of up to `SLOT_BASE`
@@ -2067,7 +2067,7 @@ mod proofs
     #[kani::unwind(10)]
     fn every_slot_entry_is_read_exactly()
     {
-        property::slot_entry_holds(&any_message::<SLOT_BASE>(), kani::any());
+        property::log::slot_entry_holds(&any_message::<SLOT_BASE>(), kani::any());
     }
 
     /// Every slot entry's fields, with a name of any length up to one byte
@@ -2083,7 +2083,7 @@ mod proofs
         let name: [u8; SLOT_NAME_MAX + 1] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= name.len());
-        property::slot_push_holds(&SlotFields {
+        property::log::slot_push_holds(&SlotFields {
             badge: kani::any(),
             state: kani::any(),
             exit_reason: kani::any(),
@@ -2107,7 +2107,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_history_walk_step_is_exact()
     {
-        property::history_step_holds(
+        property::log::history_step_holds(
             &any_message::<MSG_DATA_WORDS_MAX>(),
             kani::any(),
             kani::any(),
@@ -2123,6 +2123,6 @@ mod proofs
     #[kani::unwind(6)]
     fn every_short_history_reply_is_walked_whole()
     {
-        property::history_holds(&any_message::<HISTORY_BASE>());
+        property::log::history_holds(&any_message::<HISTORY_BASE>());
     }
 }

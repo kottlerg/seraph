@@ -1056,7 +1056,79 @@ mod proofs
     #[kani::proof]
     fn the_gate_serves_by_kind_and_additive_rights()
     {
-        property::log_gate_holds(kani::any(), kani::any(), kani::any());
+        property::log::log_gate_holds(kani::any(), kani::any(), kani::any());
+    }
+
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the first check of logd's session-minter table that fails
+    /// (`property::request_gate_holds`). The longest loop is the byte compare
+    /// of the admitted request's 6 data words with the message's, 48 bytes, so
+    /// an unwind bound of 50 covers it, the search of the table's rows and the
+    /// walks of the 4 capabilities.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_log_minter_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::MINTER_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the first check of the table of a session's log endpoint
+    /// that fails (`property::request_gate_holds`). The longest loop is the
+    /// byte compare of the admitted request's 6 data words with the message's,
+    /// 48 bytes, so an unwind bound of 50 covers it, the search of the table's
+    /// rows and the walks of the 4 capabilities.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_log_session_message_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::SESSION_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// Every logd session-minter request of up to 4 data words, on any
+    /// badge, that the minter table admits is read by
+    /// `log_labels::decode_minter` as its badge's minter, its profile name of
+    /// the name form, or refused with one of the decoder's codes
+    /// (`property::log::log_minter_request_decodes`). 4 words hold every
+    /// `OPEN_SESSION` whose profile name is at most 8 bytes and whose read
+    /// scope names no owner; the longer names, the scopes' owners, and the
+    /// read-back of each request as it was built, the fuzz target and
+    /// the host tests reach. The longest loops are the name's check (at most
+    /// 8 bytes) and the read of the scope's owners (at most 8); the search of
+    /// the minter table's 2 rows and the copy of the name's word are shorter.
+    /// An unwind bound of 9 covers them and no more, since each loop of a
+    /// symbolic bound is unrolled to the bound.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_log_minter_request_is_read_as_its_minters()
+    {
+        let msg = property::any_message::<4>();
+        let _ = property::log::log_minter_request_decodes(&msg, kani::any());
+    }
+
+    /// Every message of up to 4 data words, on any badge, that a session's
+    /// log endpoint admits is a stream label, a reader's query or
+    /// subscription on the session-reader kind, a crash report's
+    /// `CRASH_ORIGIN`, or `END_SESSION`, each of its kind and shape
+    /// (`property::log::log_session_endpoint_holds`). Apart from the minter's
+    /// harness above, whose solver memory the two together pass. The longest
+    /// loop is the search of the session table's 16 rows, so an unwind bound
+    /// of 17 covers it and no more.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn every_log_session_message_is_read_as_its_kind()
+    {
+        property::log::log_session_endpoint_holds(&property::any_message::<4>(), kani::any());
     }
 }
 
@@ -1161,12 +1233,12 @@ mod tests
             let badge = authority_badge(rights);
             for label in 0..64
             {
-                crate::property::log_gate_holds(label, badge, 0);
+                crate::property::log::log_gate_holds(label, badge, 0);
             }
         }
         for label in 0..64
         {
-            crate::property::log_gate_holds(label, crash_report_badge(0x40), 0);
+            crate::property::log::log_gate_holds(label, crash_report_badge(0x40), 0);
         }
         assert!(served_on(
             QUERY_ORIGIN,

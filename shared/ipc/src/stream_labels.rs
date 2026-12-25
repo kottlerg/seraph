@@ -333,7 +333,7 @@ mod proofs
     #[kani::proof]
     fn every_stream_label_is_read_exactly()
     {
-        property::stream_label_holds(kani::any());
+        property::log::stream_label_holds(kani::any());
     }
 }
 

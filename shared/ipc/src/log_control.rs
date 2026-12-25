@@ -292,7 +292,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_sink_list_request_is_read_exactly()
     {
-        property::list_request_holds(&property::any_message::<2>());
+        property::log::list_request_holds(&property::any_message::<2>());
     }
 
     /// Every `SINK_LIST` reply of up to its three fixed words, a whole name
@@ -304,7 +304,7 @@ mod proofs
     fn every_sink_list_reply_is_read_exactly()
     {
         const _: () = assert!(SINK_NAME_MAX == 2 * 8);
-        property::list_reply_holds(&property::any_message::<7>());
+        property::log::list_reply_holds(&property::any_message::<7>());
     }
 
     /// Every `SINK_SET` request of up to its two fixed words, a whole name and
@@ -313,7 +313,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_sink_set_request_is_read_exactly()
     {
-        property::set_request_holds(&property::any_message::<6>());
+        property::log::set_request_holds(&property::any_message::<6>());
     }
 }
 

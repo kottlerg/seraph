@@ -1980,7 +1980,7 @@ pub fn decode_spaces(admitted: &Admitted<'_, ViewOp>)
 
 /// The window of a named round of [`NAMED_CAPS`] or [`SPACES`], as
 /// [`decode_named_caps`] states: the one read of both decoders, and of
-/// `property::viewd_requests_hold_on`.
+/// `property::viewd::viewd_requests_hold_on`.
 #[expect(
     clippy::large_stack_frames,
     reason = "the request's `BootstrapRound` copy (568 B) and the `NamedWindow` read from it \
@@ -2311,19 +2311,19 @@ fn padding_is_zero(msg: &IpcMessage, at: usize, len: usize) -> bool
 mod proofs
 {
     //! The contract of the view service's gate and decoders
-    //! (`crate::property::viewd_requests_hold`), of its replies' readers
-    //! (`crate::property::viewd_replies_hold`,
-    //! `crate::property::viewd_referral_replies_hold`) and of a `RESOLVE_COMMAND`'s
-    //! round trip (`crate::property::viewd_resolve_round_trip_holds`), each
+    //! (`crate::property::viewd::viewd_requests_hold`), of its replies' readers
+    //! (`crate::property::viewd::viewd_replies_hold`,
+    //! `crate::property::viewd::viewd_referral_replies_hold`) and of a `RESOLVE_COMMAND`'s
+    //! round trip (`crate::property::viewd::viewd_resolve_round_trip_holds`), each
     //! on every input up to the bounds its harness states. An `INIT`'s round
-    //! trip (`crate::property::viewd_init_round_trip_holds`) and a
-    //! `RESOLVE_APP`'s (`crate::property::viewd_resolve_app_round_trip_holds`)
+    //! trip (`crate::property::viewd::viewd_init_round_trip_holds`) and a
+    //! `RESOLVE_APP`'s (`crate::property::viewd::viewd_resolve_app_round_trip_holds`)
     //! lie outside them: a harness of two one-word set paths, or of an
     //! identifier of up to two words and an entry name of one byte, passes
     //! the 12 GiB memory limit. The in-place harness proves every `INIT` and
     //! `RESOLVE_APP` the decoders read, and the properties' fuzz target and
     //! the host tests check the round trips. A `ReferralAnswer`'s round trip
-    //! (`crate::property::viewd_referral_answer_round_trip_holds`) lies
+    //! (`crate::property::viewd::viewd_referral_answer_round_trip_holds`) lies
     //! outside them too: a harness of names of up to one word passes the
     //! memory limit, and one of fixed names over any ticket and masks takes
     //! 10 GiB and five minutes. The referral replies' harness proves every
@@ -2333,7 +2333,7 @@ mod proofs
     //! The gate's decision on the whole table is
     //! `crate::property::request_gate_holds`'s; the decoders are proven on
     //! tables of its rows, whose gates search fewer rows, as
-    //! `crate::property::viewd_requests_hold_on` states: the namespace and
+    //! `crate::property::viewd::viewd_requests_hold_on` states: the namespace and
     //! session rows, one table for each job row or pair of rows, and the
     //! adopt and volume rows, and the `NAMED_CAPS` row, each proof checking
     //! the reading of its own table's requests alone.
@@ -2444,7 +2444,7 @@ mod proofs
 
     /// Any request of up to eight words, on any label and badge, that
     /// [`NODE_AND_SESSION`] admits, as [`super::TABLE`] does
-    /// (`property::viewd_requests_hold_on`), is read in place or refused with
+    /// (`property::viewd::viewd_requests_hold_on`), is read in place or refused with
     /// `INVALID_ARGUMENT`: eight words reach an `INIT` of three one-word set
     /// paths, a name of up to 56 bytes, a `RESOLVE_APP` of one-word names, by
     /// an entry's name or an executable's path, and every refusal. The longest loop is the harness's fill of the 8 words,
@@ -2455,18 +2455,18 @@ mod proofs
     fn every_request_is_decided_and_read_in_place()
     {
         let msg = property::any_message::<8>();
-        property::viewd_requests_hold_on(
+        property::viewd::viewd_requests_hold_on(
             &NODE_AND_SESSION,
             &msg,
             kani::any(),
-            property::VIEW_READS_SESSION,
+            property::viewd::VIEW_READS_SESSION,
         );
     }
 
     /// Any `INIT` of up to thirteen words on sessiond's badge that sets
     /// [`super::VIEW_GRANTS`] or [`super::VIEW_MACHINE_GRANTS`] and names no
     /// set, with any other flags and caps, is read in place or refused with
-    /// `INVALID_ARGUMENT` (`property::viewd_requests_hold_on`): thirteen
+    /// `INVALID_ARGUMENT` (`property::viewd::viewd_requests_hold_on`): thirteen
     /// words reach the machine-set mark, the profile's name block of up to
     /// one word and either digest's eight words, a block or a digest past the
     /// words, and a word after the digest, which the eight-word harness above
@@ -2494,11 +2494,11 @@ mod proofs
         let count: usize = kani::any();
         kani::assume(count <= crate::MSG_CAP_SLOTS_MAX);
         let msg = property::message(super::INIT, &caps[..count], &words[..len]);
-        property::viewd_requests_hold_on(
+        property::viewd::viewd_requests_hold_on(
             &NODE_AND_SESSION,
             &msg,
             super::SESSIOND_BADGE,
-            property::VIEW_READS_SESSION,
+            property::viewd::VIEW_READS_SESSION,
         );
     }
 
@@ -2513,11 +2513,11 @@ mod proofs
     fn every_job_request_is_read_in_place()
     {
         let msg = property::any_message::<8>();
-        property::viewd_requests_hold_on(
+        property::viewd::viewd_requests_hold_on(
             &JOB_BADGES,
             &msg,
             kani::any(),
-            property::VIEW_READS_JOB_BADGE,
+            property::viewd::VIEW_READS_JOB_BADGE,
         );
     }
 
@@ -2533,7 +2533,12 @@ mod proofs
     fn every_launch_request_is_read_in_place()
     {
         let msg = property::any_message::<8>();
-        property::viewd_requests_hold_on(&LAUNCHES, &msg, kani::any(), property::VIEW_READS_LAUNCH);
+        property::viewd::viewd_requests_hold_on(
+            &LAUNCHES,
+            &msg,
+            kani::any(),
+            property::viewd::VIEW_READS_LAUNCH,
+        );
     }
 
     /// Any request of up to eight words, on any label and badge, that
@@ -2546,7 +2551,12 @@ mod proofs
     fn every_adopt_request_is_read_in_place()
     {
         let msg = property::any_message::<8>();
-        property::viewd_requests_hold_on(&ADOPT, &msg, kani::any(), property::VIEW_READS_ADOPT);
+        property::viewd::viewd_requests_hold_on(
+            &ADOPT,
+            &msg,
+            kani::any(),
+            property::viewd::VIEW_READS_ADOPT,
+        );
     }
 
     /// Any request of up to two words, on any label and badge, that
@@ -2561,11 +2571,11 @@ mod proofs
     fn every_referral_request_is_read_in_place()
     {
         let msg = property::any_message::<2>();
-        property::viewd_requests_hold_on(
+        property::viewd::viewd_requests_hold_on(
             &REFERRAL,
             &msg,
             kani::any(),
-            property::VIEW_READS_REFERRALS,
+            property::viewd::VIEW_READS_REFERRALS,
         );
     }
 
@@ -2582,7 +2592,12 @@ mod proofs
     fn every_volume_request_is_read_in_place()
     {
         let msg = property::any_message::<9>();
-        property::viewd_requests_hold_on(&VOLUMES, &msg, kani::any(), property::VIEW_READS_VOLUMES);
+        property::viewd::viewd_requests_hold_on(
+            &VOLUMES,
+            &msg,
+            kani::any(),
+            property::viewd::VIEW_READS_VOLUMES,
+        );
     }
 
     /// Any request of up to eight words, on any label and badge, that
@@ -2595,11 +2610,11 @@ mod proofs
     fn every_inherit_request_is_read_in_place()
     {
         let msg = property::any_message::<8>();
-        property::viewd_requests_hold_on(
+        property::viewd::viewd_requests_hold_on(
             &INHERITS,
             &msg,
             kani::any(),
-            property::VIEW_READS_INHERIT,
+            property::viewd::VIEW_READS_INHERIT,
         );
     }
 
@@ -2615,11 +2630,11 @@ mod proofs
     fn every_job_resolve_is_read_in_place()
     {
         let msg = property::any_message::<8>();
-        property::viewd_requests_hold_on(
+        property::viewd::viewd_requests_hold_on(
             &JOB_RESOLVES,
             &msg,
             kani::any(),
-            property::VIEW_READS_JOB_RESOLVE,
+            property::viewd::VIEW_READS_JOB_RESOLVE,
         );
     }
 
@@ -2636,7 +2651,12 @@ mod proofs
     fn every_named_caps_request_is_read_in_place()
     {
         let msg = property::any_message::<3>();
-        property::viewd_requests_hold_on(&NAMED, &msg, kani::any(), property::VIEW_READS_NAMED);
+        property::viewd::viewd_requests_hold_on(
+            &NAMED,
+            &msg,
+            kani::any(),
+            property::viewd::VIEW_READS_NAMED,
+        );
     }
 
     /// Any `RESOLVE_COMMAND` name of up to 17 bytes is built exactly when it
@@ -2651,7 +2671,7 @@ mod proofs
         let name: [u8; 17] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= name.len());
-        property::viewd_resolve_round_trip_holds(&name[..len]);
+        property::viewd::viewd_resolve_round_trip_holds(&name[..len]);
     }
 
     /// Every reply of up to 21 words labelled `SUCCESS` that a
@@ -2667,7 +2687,7 @@ mod proofs
     {
         let mut reply = property::any_message::<21>();
         reply.label = crate::viewd_errors::SUCCESS;
-        property::viewd_resolve_answer_in_place_holds(&reply);
+        property::viewd::viewd_resolve_answer_in_place_holds(&reply);
     }
 
     /// Any reply of up to eight words that an answer reads is the reply of
@@ -2678,7 +2698,7 @@ mod proofs
     #[kani::unwind(9)]
     fn every_reply_is_read_exactly()
     {
-        property::viewd_replies_hold(&property::any_message::<8>());
+        property::viewd::viewd_replies_hold(&property::any_message::<8>());
     }
 
     /// Any reply of up to seven words that a `ReferralAnswer` or
@@ -2691,7 +2711,7 @@ mod proofs
     #[kani::unwind(10)]
     fn every_referral_reply_is_read_exactly()
     {
-        property::viewd_referral_replies_hold(&property::any_message::<7>());
+        property::viewd::viewd_referral_replies_hold(&property::any_message::<7>());
     }
 }
 

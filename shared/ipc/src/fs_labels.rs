@@ -537,6 +537,60 @@ pub fn endpoint_reply(reply: &IpcMessage) -> Option<EndpointReply>
         .then_some(EndpointReply::Refused(reply.label))
 }
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of a per-session endpoint's request table, requests and
+    //! replies (`crate::property`).
+
+    use crate::property;
+
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the first check of an fs driver's per-session endpoint table
+    /// that fails (`property::request_gate_holds`). The longest loop is the
+    /// byte compare of the admitted request's 6 data words with the message's,
+    /// 48 bytes, so an unwind bound of 50 covers it, the search of the table's
+    /// rows and the walks of the 4 capabilities.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_endpoint_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::ENDPOINT_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// Every un-badged per-session endpoint request of up to 2 data words
+    /// that the table admits is read by `fs_labels::decode_endpoint` with
+    /// its nonzero key and this build's version, or refused with one of the
+    /// decoder's two codes, and read back as `fs_labels::endpoint_message`
+    /// builds it (`property::fs::fs_endpoint_request_reads_back`). 2 words hold
+    /// every request. The longest loop is the byte compare of the 2 data
+    /// words, 16 bytes, so an unwind bound of 20 covers it and the search of
+    /// the 2 rows.
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn every_endpoint_request_reads_back()
+    {
+        property::fs::fs_endpoint_request_reads_back(&property::any_message::<2>());
+    }
+
+    /// Every message read as a driver's reply to a per-session endpoint
+    /// request is done, refused or failed by its label, its data words and
+    /// its caps alone (`property::fs::fs_endpoint_reply_reads_what_it_carries`).
+    /// The longest loop is the search of the 6 refusal codes, so an unwind
+    /// bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_endpoint_reply_reads_what_it_carries()
+    {
+        property::fs::fs_endpoint_reply_reads_what_it_carries(&property::any_message::<4>());
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

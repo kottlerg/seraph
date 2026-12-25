@@ -1327,7 +1327,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_round_is_read_exactly()
     {
-        property::round_holds(&property::any_message::<4>());
+        property::bootstrap::round_holds(&property::any_message::<4>());
     }
 
     /// Every named round of up to 2 data words, a length word and 8 bytes
@@ -1339,7 +1339,7 @@ mod proofs
     #[kani::unwind(10)]
     fn every_named_round_is_read_exactly()
     {
-        property::named_read_holds(&property::any_message::<2>());
+        property::bootstrap::named_read_holds(&property::any_message::<2>());
     }
 
     /// Every round of `MSG_CAP_SLOTS_MAX` caps, each named by one byte, is
@@ -1361,7 +1361,7 @@ mod proofs
         {
             *name = byte;
         }
-        property::named_pack_round_trip_holds(&names, &caps);
+        property::bootstrap::named_pack_round_trip_holds(&names, &caps);
     }
 
     /// A table of 2 entries takes the window of `MSG_CAP_SLOTS_MAX` caps,
@@ -1382,7 +1382,7 @@ mod proofs
         {
             *name = byte;
         }
-        property::named_table_of_holds(&names, &caps);
+        property::bootstrap::named_table_of_holds(&names, &caps);
     }
 
     /// Every request is judged exactly.
@@ -1392,7 +1392,7 @@ mod proofs
     {
         let mut request = property::any_message::<0>();
         request.badge = kani::any();
-        property::request_refusal_holds(&request, kani::any());
+        property::bootstrap::request_refusal_holds(&request, kani::any());
     }
 
     /// Every window spreads exactly, and a 6-slot accumulator takes it twice
@@ -1405,7 +1405,7 @@ mod proofs
         let caps: [u64; syscall_abi::MSG_CAP_SLOTS_MAX] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= syscall_abi::MSG_CAP_SLOTS_MAX);
-        property::spread_holds(&caps[..count], kani::any());
+        property::bootstrap::spread_holds(&caps[..count], kani::any());
     }
 }
 

@@ -315,7 +315,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_flush_request_is_read_exactly()
     {
-        property::flush_request_holds(&property::any_message::<4>());
+        property::log::flush_request_holds(&property::any_message::<4>());
     }
 
     /// Every answer is read exactly and round-trips, and the wait takes the
@@ -324,7 +324,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_flush_answer_is_read_exactly()
     {
-        property::flush_answer_holds(&property::any_message::<3>(), kani::any(), kani::any());
+        property::log::flush_answer_holds(&property::any_message::<3>(), kani::any(), kani::any());
     }
 }
 

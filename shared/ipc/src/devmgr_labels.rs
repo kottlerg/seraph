@@ -963,7 +963,7 @@ mod proofs
     #[kani::proof]
     fn every_pci_word_is_read_exactly()
     {
-        property::pci_location_holds(kani::any());
+        property::devmgr::pci_location_holds(kani::any());
     }
 
     /// The registry's gate serves each client label on a client badge with
@@ -973,7 +973,7 @@ mod proofs
     #[kani::proof]
     fn the_registry_gate_serves_by_kind_and_additive_rights()
     {
-        property::devmgr_gate_holds(kani::any(), kani::any(), kani::any());
+        property::devmgr::devmgr_gate_holds(kani::any(), kani::any(), kani::any());
     }
 }
 

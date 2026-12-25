@@ -193,7 +193,7 @@ mod proofs
         let words: [u64; BOOT_DEVICE_WORDS + 1] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
-        property::boot_device_holds(&words[..count]);
+        property::vfsd::boot_device_holds(&words[..count]);
     }
 }
 

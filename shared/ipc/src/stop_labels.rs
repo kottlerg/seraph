@@ -293,7 +293,7 @@ mod proofs
         let words: [u64; BASE] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
-        property::candidate_holds(&words[..count], kani::any());
+        property::svcmgr::candidate_holds(&words[..count], kani::any());
     }
 
     /// A candidate read from any reply up to `BASE` words round-trips. Unwind
@@ -305,7 +305,7 @@ mod proofs
         let words: [u64; BASE] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
-        property::candidate_round_trip_holds(&words[..count], kani::any());
+        property::svcmgr::candidate_round_trip_holds(&words[..count], kani::any());
     }
 }
 

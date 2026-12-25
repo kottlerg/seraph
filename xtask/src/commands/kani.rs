@@ -329,7 +329,7 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ("ipc", "bootstrap::proofs::every_round_is_read_exactly", 63),
     (
         "ipc",
-        "gate::proofs::every_log_minter_request_is_read_as_its_minters",
+        "log_labels::proofs::every_log_minter_request_is_read_as_its_minters",
         101,
     ),
     (

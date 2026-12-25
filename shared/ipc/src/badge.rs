@@ -761,13 +761,4 @@ mod proofs
     {
         property::rights_intersect_holds(kani::any(), kani::any());
     }
-
-    /// Each gate of a client-kind endpoint serves each label on a client
-    /// badge with its right alone, and adding a right never refuses a label.
-    /// Loops only over the fixed label tables.
-    #[kani::proof]
-    fn the_client_gates_serve_by_kind_and_additive_rights()
-    {
-        property::client_gates_hold(kani::any(), kani::any(), kani::any());
-    }
 }

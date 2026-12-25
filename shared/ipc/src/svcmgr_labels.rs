@@ -480,7 +480,7 @@ mod proofs
     #[kani::proof]
     fn the_gate_serves_by_kind_and_additive_rights()
     {
-        property::svcmgr_gate_holds(kani::any(), kani::any(), kani::any());
+        property::svcmgr::svcmgr_gate_holds(kani::any(), kani::any(), kani::any());
     }
 
     /// The longest reply the stop-source harness reads: the header, one
@@ -499,7 +499,7 @@ mod proofs
         let words: [u64; NAME_WORDS + 1] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
-        property::name_holds(&words[..count], kani::any());
+        property::svcmgr::name_holds(&words[..count], kani::any());
     }
 
     /// A name of any length read from any words of up to one past
@@ -512,7 +512,7 @@ mod proofs
         let words: [u64; NAME_WORDS + 1] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
-        property::name_round_trip_holds(&words[..count], kani::any());
+        property::svcmgr::name_round_trip_holds(&words[..count], kani::any());
     }
 
     /// Every name of up to one byte past [`NAME_MAX`] is packed exactly or
@@ -525,7 +525,7 @@ mod proofs
         let name: [u8; NAME_MAX + 1] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= name.len());
-        property::pack_holds(&name[..len]);
+        property::svcmgr::pack_holds(&name[..len]);
     }
 
     /// An entry of any index of any reply of up to `STOP_BASE` words is read
@@ -542,7 +542,7 @@ mod proofs
         let words: [u64; STOP_BASE] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
-        property::stop_source_holds(&words[..count], kani::any());
+        property::svcmgr::stop_source_holds(&words[..count], kani::any());
     }
 
     /// Every entry a reply's first entry can hold is written to an entry that
@@ -554,6 +554,6 @@ mod proofs
     fn every_stop_source_round_trips()
     {
         let words: [u64; STOP_SOURCES_HEADER_WORDS + STOP_SOURCE_WORDS] = kani::any();
-        property::stop_source_round_trip_holds(&words, 0);
+        property::svcmgr::stop_source_round_trip_holds(&words, 0);
     }
 }

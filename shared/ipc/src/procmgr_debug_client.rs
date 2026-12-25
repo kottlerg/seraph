@@ -540,7 +540,7 @@ mod proofs
     #[kani::unwind(6)]
     fn every_debug_reply_is_read_exactly()
     {
-        property::debug_replies_hold(
+        property::procmgr::debug_replies_hold(
             &property::any_message::<3>(),
             kani::any(),
             kani::any(),

@@ -795,7 +795,55 @@ mod proofs
     #[kani::proof]
     fn the_gate_serves_by_kind_and_additive_rights()
     {
-        property::vfsd_gate_holds(kani::any(), kani::any(), kani::any());
+        property::vfsd::vfsd_gate_holds(kani::any(), kani::any(), kani::any());
+    }
+
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the first check of vfsd's session-minter table that fails
+    /// (`property::request_gate_holds`). The longest loop is the byte compare
+    /// of the admitted request's 6 data words with the message's, 48 bytes, so
+    /// an unwind bound of 50 covers it, the search of the table's rows and the
+    /// walks of the 4 capabilities.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_minter_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::MINTER_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// Every session-minter request of up to 4 data words, on any badge, that
+    /// the minter table admits is read by `vfsd_labels::decode_minter` as
+    /// its badge's minter, or refused with one of the decoder's codes
+    /// (`property::vfsd::minter_request_decodes`). 4 words hold every request but
+    /// a `PATH_ROOT` path past its first word, whose longer paths, and the
+    /// read-back of each request as it was built, the fuzz target and the
+    /// host tests reach. The longest loop is the byte compare of the 4 data
+    /// words, 32 bytes, so an unwind bound of 40 covers it and the search of
+    /// the 8 rows.
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn every_minter_request_is_read_as_its_minters()
+    {
+        let _ = property::vfsd::minter_request_decodes(&property::any_message::<4>(), kani::any());
+    }
+
+    /// An owner id's name, from any two words, is 32 lower-case hexadecimal
+    /// digits that spell its bytes, and an owners notice and state read
+    /// what they carry (`property::vfsd::owner_name_spells_its_bytes`,
+    /// `property::vfsd::owners_wire_reads_what_it_carries`). The longest loop is
+    /// the name's 32 digits, so an unwind bound of 40 covers it.
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn every_owner_name_and_owners_word_reads_back()
+    {
+        let msg = property::any_message::<4>();
+        property::vfsd::owner_name_spells_its_bytes(&msg);
+        property::vfsd::owners_wire_reads_what_it_carries(&msg);
     }
 }
 

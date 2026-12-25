@@ -205,7 +205,8 @@ version word, and procmgr checks the release each binary declares when it create
 
 No label module has a version constant. The gate checks a request's label, badge and counts against
 the table of the running image, so a request of another shape is refused (`gate::REQUEST_REFUSED`),
-and nothing compares a version.
+and no server compares a version. A `devmgr_labels::QUERY_DEVICE_INFO` reply carries the version of
+its payload's layout, which the driver compares with that payload's constant before it reads it.
 
 ---
 

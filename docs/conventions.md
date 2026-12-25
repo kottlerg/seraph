@@ -72,8 +72,9 @@ and the kernel's fault messages. It changes under the rules below, which
   note, or from one that declares a release newer than the image's or older than the oldest release
   the image serves (`MIN_SERVED_RELEASE`). Before v1.0.0 the oldest release served is the image's
   own. From v1.0.0 it rises only at a release whose notes announce it.
-- No request carries a version word, no badge carries a version, and no protocol has a version
-  constant.
+- No request carries a version word, no badge carries a version, and no label module has a version
+  constant. The payload of a `QUERY_DEVICE_INFO` reply carries the version of its layout, which the
+  driver that reads it checks (`shared/ipc/src/devmgr_labels.rs`).
 - These versions are independent of Cargo crate versions; the release a binary declares is a
   project version.
 

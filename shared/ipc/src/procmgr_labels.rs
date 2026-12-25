@@ -361,10 +361,11 @@ pub const CREATE_SESSION_CREATOR: u64 = 1 << 41;
 /// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`
 /// (**Named-rounds flag**).
 pub const CREATE_CREATOR_NAMED: u64 = 1 << 42;
-/// Still-reserved bits of a create label: `38`, `39` and `[43..64]`. Procmgr rejects
-/// labels with any of these set (`INVALID_ARGUMENT`), so a future field
-/// addition is provably additive: existing senders are known to send
-/// zeros.
+/// Still-reserved bits of a create label: `38`, `39` and `[43..64]`. A
+/// label with any of these set is refused, by procmgr's request gate for bits
+/// 48 to 63 (`REQUEST_REFUSED`, an unknown label) and by procmgr for the
+/// others (`INVALID_ARGUMENT`), so a future field addition is provably
+/// additive: existing senders are known to send zeros.
 pub const CREATE_RESERVED_MASK: u64 =
     !((1 << 38) - 1) & !CREATE_FATAL & !CREATE_SESSION_CREATOR & !CREATE_CREATOR_NAMED;
 
@@ -602,11 +603,11 @@ pub const DESTROY_CHILD: u64 = 28;
 /// correlator. procmgr posts the process's end to the queue once, as the
 /// entry `(reason, correlator)` a death observer receives: the fault class,
 /// the exit reason, or the reason a destroy tore it down with, whoever ended
-/// it. Replies `SUCCESS`; `INVALID_ARGUMENT` without a queue cap;
+/// it. Replies `SUCCESS`; `INVALID_ARGUMENT` for a null `caps[0]`;
 /// `INVALID_BADGE` when the badge names no live process; `END_QUEUE_PRESENT`
 /// when the process registered one before, so no process replaces the queue
-/// another holder watches its end through. Caps past `caps[0]`, and the queue
-/// of a refused request, are deleted. Specified in
+/// another holder watches its end through. The queue of a refused request is
+/// deleted. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 29: `REGISTER_END_QUEUE`.
 pub const REGISTER_END_QUEUE: u64 = 29;
 /// Install one direction's shmem-backed stdio pipe on a child
@@ -669,7 +670,7 @@ pub const PIPE_DIR_STDERR: u64 = 2;
 /// Ordering: valid only between create and `START_PROCESS`.
 /// Replies `ALREADY_STARTED` if the target is running.
 /// `INVALID_BADGE` if the `process_handle` is unknown.
-/// `INVALID_ARGUMENT` if no cap was provided in `caps[0]`.
+/// `INVALID_ARGUMENT` for a null `caps[0]`.
 /// Idempotent before start; later calls overwrite the previous
 /// caps (the prior caps are `cap_delete`'d procmgr-side).
 pub const CONFIGURE_NAMESPACE: u64 = 12;
@@ -684,7 +685,7 @@ pub const CONFIGURE_NAMESPACE: u64 = 12;
 /// creator endpoint, and they exclude each other: a creator whose create has
 /// no room for cap[1] sends this request instead. Replies `SUCCESS`;
 /// `INVALID_BADGE` when the handle names no live process; `ALREADY_STARTED`
-/// once the child runs; `INVALID_ARGUMENT` without a cap, for a cap that is
+/// once the child runs; `INVALID_ARGUMENT` for a `caps[0]` that is
 /// not an endpoint SEND, an unknown protocol, `CREATOR_ROUNDS_NAMED` on a
 /// restored child ([`CREATE_RESTORE`]), which resumes past the startup that
 /// reads its rounds, or a child that holds a creator endpoint; `OUT_OF_MEMORY`
@@ -856,7 +857,8 @@ pub const THREAD_CRASH_BINDING: Kind = Kind::new::<1>();
 /// `INVALID_BADGE` when the badge names no live process; `NOT_ATTACHABLE`
 /// when the process sent [`DECLARE_NO_DEBUG`], after unbinding the thread as
 /// the declaration does when the cap carries the rights above;
-/// `INVALID_ARGUMENT` without a Thread cap carrying those rights;
+/// `INVALID_ARGUMENT` for a `caps[0]` that is no Thread cap carrying those
+/// rights;
 /// `THREAD_LIMIT` at [`REGISTERED_THREADS_MAX`]; `OUT_OF_MEMORY` when the
 /// heap cannot hold the entry. At those two refusals a debugger's binding on
 /// the thread is bound back to the crash endpoint under the process badge,

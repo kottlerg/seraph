@@ -45,6 +45,7 @@ pub(crate) mod crashd;
 pub(crate) mod devmgr;
 pub(crate) mod drivers;
 pub(crate) mod fs;
+pub(crate) mod init_log;
 pub(crate) mod iommu;
 pub(crate) mod log;
 pub(crate) mod memmgr;
@@ -54,6 +55,7 @@ pub(crate) mod sessiond;
 pub(crate) mod snapshot;
 pub(crate) mod svcmgr;
 pub(crate) mod swapd;
+pub(crate) mod timed;
 pub(crate) mod vfsd;
 pub(crate) mod viewd;
 
@@ -228,6 +230,7 @@ pub fn ipc_holds(input: &[u8])
     devmgr::holds(&input);
     drivers::holds(&input);
     fs::holds(&input);
+    init_log::holds(&input);
     iommu::holds(&input);
     log::holds(&input);
     memmgr::holds(&input);
@@ -237,6 +240,7 @@ pub fn ipc_holds(input: &[u8])
     snapshot::holds(&input);
     svcmgr::holds(&input);
     swapd::holds(&input);
+    timed::holds(&input);
     vfsd::holds(&input);
     viewd::holds(&input);
 }
@@ -736,8 +740,9 @@ mod seeds
     use std::string::String;
     use std::vec::Vec;
 
-    use super::{Input, MAX_WORDS};
+    use super::{Input, MAX_WORDS, word_of};
     use crate::IpcMessage;
+    use crate::gate::{Layout, Table, gate_with};
 
     /// The checked-in inputs of the fuzz target `ipc` of the `kinds` given
     /// (`seeds`, `regressions`).
@@ -791,6 +796,31 @@ mod seeds
     pub(super) fn input_message(input: &[u8]) -> IpcMessage
     {
         *Input::read(input, &mut [0; MAX_WORDS]).message()
+    }
+
+    /// Each seed's message on the badge the gate's checks read it on, its
+    /// first data word.
+    pub(super) fn badged_seeds() -> Vec<IpcMessage>
+    {
+        named_seeds()
+            .iter()
+            .map(|(_, bytes)| {
+                let msg = input_message(bytes);
+                IpcMessage {
+                    badge: word_of(&msg, 0),
+                    ..msg
+                }
+            })
+            .collect()
+    }
+
+    /// Whether `table` admits a seed, so the search starts past its
+    /// refusals.
+    pub(super) fn reach<Op: Copy, L: Layout>(table: &Table<Op, L>) -> bool
+    {
+        badged_seeds()
+            .iter()
+            .any(|msg| gate_with(table, msg, |_| {}).is_ok())
     }
 }
 

@@ -7,9 +7,10 @@
 //! § Session minter; `services/vfsd/docs/namespace-composition.md` § Session
 //! endpoints).
 //!
-//! A minter's requests arrive on the service endpoint and are checked against
-//! `vfsd_labels::MINTER_TABLE` and read by `vfsd_labels::decode_minter`
-//! before a handler here sees them ([`serve_minter`]). An opened session's
+//! A minter's requests arrive on the service endpoint, whose table
+//! (`vfsd_labels::TABLE`) admits them, and are read by
+//! `vfsd_labels::decode_minter` before a handler here sees them
+//! ([`serve_minter`]). An opened session's
 //! receive side joins one of vfsd's session wait sets before any request or
 //! receive thread can find the session ([`open`]), and that set's receive
 //! thread serves every request on it ([`set_loop`]): on a synthetic node,
@@ -43,15 +44,16 @@
 
 use std::os::seraph::{mem_map_funded, reserve_pages, startup_info};
 
+use ipc::gate::{Admitted, gate};
 use ipc::serve::Reply;
 use ipc::vfsd_labels::{
-    self, MAX_ANCHORS, MINTER_TABLE, Minter, MinterRequest, OWNERS_LOST, OWNERS_RETURNED, OwnerId,
-    RootPath, SessionId,
+    self, MAX_ANCHORS, Minter, MinterOp, MinterRequest, OWNERS_LOST, OWNERS_RETURNED, OwnerId,
+    RootPath, SessionId, VfsdOp,
 };
 use ipc::{IpcMessage, fs_errors, fs_labels, memmgr_errors, memmgr_labels, ns_labels, vfsd_errors};
+use namespace_protocol::driver::{self as fs_driver, DriverOp, Holder};
 use namespace_protocol::{
-    NamespaceBackend, NamespaceRights, NodeId, NsError, forward_rights_word, gate,
-    relay_rights_word,
+    NamespaceBackend, NamespaceRights, NodeId, NodeOp, NodeRequest, NsError, forward_rights_word,
 };
 use root_backend::{SessionRoot, SessionTree, VfsdRootBackend, WalkStart};
 use session::drivers::Drivers;
@@ -63,7 +65,7 @@ use session::{
 use syscall_abi::{MAP_WRITABLE, PAGE_SIZE, SyscallError};
 
 use crate::lock::{Held, Locked};
-use crate::{FALLTHROUGH_TIMEOUT_MS, OWNERS_PATH, VfsdRuntime};
+use crate::{FALLTHROUGH_TIMEOUT_MS, OWNERS_PATH, VfsdRuntime, delete_caps};
 
 mod drivers;
 
@@ -227,30 +229,22 @@ pub fn owners_follow(rt: &VfsdRuntime, tree: &VfsdRootBackend)
 
 // ── Minter requests ────────────────────────────────────────────────────────
 
-/// Serve a session-minter label received on the service endpoint: the gate
-/// table and the decoder first, then its handler, which replies.
+/// Serve the session-minter request `op`, which the service endpoint's table
+/// admitted: the decoder first, then its handler, which replies.
 pub fn serve_minter(
     rt: &'static VfsdRuntime,
-    recv: &IpcMessage,
+    op: MinterOp,
+    admitted: &Admitted<'_, VfsdOp>,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
 {
-    let admitted = match ipc::gate::gate(&MINTER_TABLE, recv)
-    {
-        Ok(admitted) => admitted,
-        Err(refused) =>
-        {
-            reply.set(refused.reply());
-            return;
-        }
-    };
-    let (minter, request) = match vfsd_labels::decode_minter(&admitted)
+    let (minter, request) = match vfsd_labels::decode_minter(op, admitted)
     {
         Ok(decoded) => decoded,
         Err(code) =>
         {
-            delete_caps(recv.caps());
+            delete_caps(admitted.caps());
             reply.set_status(code);
             return;
         }
@@ -282,17 +276,6 @@ pub fn serve_minter(
     {
         Ok(msg) => reply.set_or_delete_caps(msg),
         Err(code) => reply.set_status(code),
-    }
-}
-
-fn delete_caps(caps: &[u64])
-{
-    for &cap in caps
-    {
-        if cap != 0
-        {
-            let _ = syscall::cap_delete(cap);
-        }
     }
 }
 
@@ -1267,22 +1250,32 @@ fn serve_session(
     reply: &mut Reply,
 )
 {
-    let node = recv.badge & namespace_protocol::NODE_ID_MASK;
-    if !namespace_protocol::is_kind_flagged(recv.badge)
-        && let Some(index) = anchor_index(node)
+    let admitted = match gate(&fs_driver::TABLE, recv)
     {
-        serve_anchor(rt, id, index, mint, recv, ipc_buf, reply);
+        Ok(admitted) => admitted,
+        Err(refused) =>
+        {
+            reply.set(refused.reply());
+            return;
+        }
+    };
+    if let Holder::Node(node, rights) = fs_driver::holder(&admitted)
+        && let Some(index) = anchor_index(node.raw())
+    {
+        serve_anchor(rt, id, index, rights, mint, &admitted, ipc_buf, reply);
         return;
     }
-    // No request on a synthetic node takes a cap (as on vfsd's namespace
-    // endpoint, `crate::namespace_loop`).
-    delete_caps(recv.caps());
-    if crate::try_forward_lookup_fallthrough(rt, Some(id), recv, ipc_buf, reply)
-        || crate::try_forward_readdir_fallthrough(rt, recv, ipc_buf, reply)
+    let Some(request) = crate::node_request(&admitted, reply)
+    else
+    {
+        return;
+    };
+    if crate::try_forward_lookup_fallthrough(rt, Some(id), &request, ipc_buf, reply)
+        || crate::try_forward_readdir_fallthrough(rt, &request, ipc_buf, reply)
     {
         return;
     }
-    serve_tree(rt, id, mint, recv, ipc_buf, reply);
+    serve_tree(rt, id, mint, &request, ipc_buf, reply);
 }
 
 /// Serve a request on a synthetic node of session `id`'s endpoint from the
@@ -1294,7 +1287,7 @@ fn serve_tree(
     rt: &'static VfsdRuntime,
     id: SessionId,
     mint: u64,
-    recv: &IpcMessage,
+    request: &NodeRequest<'_>,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -1306,7 +1299,7 @@ fn serve_tree(
             let state = rt.sessions.lock();
             let endpoint_to = |instance| state.drivers.live(id, instance).map(Endpoint::parent);
             let mut tree = SessionTree::new(&mut backend, &endpoint_to);
-            namespace_protocol::dispatch_request(&mut tree, recv, mint, reply);
+            namespace_protocol::dispatch_request(&mut tree, request, mint, reply);
             let wanted = tree.wanted();
             drop(state);
             let mount = wanted.and_then(|idx| backend.mounted(idx));
@@ -1401,20 +1394,28 @@ impl NamespaceBackend for NoEntries
     fn close(&mut self, _node: NodeId) {}
 }
 
-/// Serve a request on anchor `index` of session `id`: its own
-/// `NS_FORWARD` with no path, and an `NS_LOOKUP` with none, which names
-/// nothing, here; a walk relayed to the held cap as an
-/// `NS_FORWARD` bounded by the caller's rights; an `NS_STAT` or
-/// `NS_READDIR` the caller's rights admit relayed as it came; any other label
-/// relayed as it came, caps included, only from a cap of the anchor's whole
-/// rights. vfsd's own refusal is in the codes of the request's protocol
+/// Serve a request on anchor `index` of session `id`, received on a node
+/// cap of `rights`: its own `NS_FORWARD` with no path, and a walk whose path
+/// length or rights word the dispatcher refuses, here; every other walk
+/// relayed to the held cap as an `NS_FORWARD` bounded by the caller's rights
+/// ([`NodeRequest::relay`]), its components unchecked, so the driver answers a
+/// malformed one `InvalidName`; an `NS_STAT` or `NS_READDIR`, whose right the
+/// table checked, relayed as it came; any other operation relayed as it
+/// came, caps included, only from a cap of the anchor's whole rights. vfsd's
+/// own refusal is in the codes of the request's protocol
 /// ([`refusal_label`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the anchor's session, index, rights and SEND, as serve_session holds them, with the \
+              request and its reply"
+)]
 fn serve_anchor(
     rt: &VfsdRuntime,
     id: SessionId,
     index: usize,
+    rights: NamespaceRights,
     mint: u64,
-    recv: &IpcMessage,
+    admitted: &Admitted<'_, DriverOp>,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -1437,76 +1438,46 @@ fn serve_anchor(
     let Some(anchor) = anchor
     else
     {
-        delete_caps(recv.caps());
-        reply.set_status(refusal_label(recv.label, NsError::NotFound));
+        delete_caps(admitted.caps());
+        reply.set_status(refusal_label(admitted.label(), NsError::NotFound));
         return;
     };
-    let opcode = recv.label & 0xFFFF;
-    let path_len = (recv.label >> 16) & 0xFFFF;
     let mut lent = Lent::default();
-    let relayed = match opcode
+    let relayed = if let DriverOp::Node(op) = admitted.op()
     {
-        ns_labels::NS_LOOKUP | ns_labels::NS_FORWARD if path_len == 0 =>
+        match op
         {
-            delete_caps(recv.caps());
-            namespace_protocol::dispatch_request(&mut NoEntries, recv, mint, reply);
+            NodeOp::Lookup | NodeOp::Forward =>
+            {
+                let request = NodeRequest::new(op, admitted);
+                let Some(walk) = request.relay()
+                else
+                {
+                    namespace_protocol::dispatch_request(&mut NoEntries, &request, mint, reply);
+                    return;
+                };
+                walk
+            }
+            NodeOp::Stat | NodeOp::Readdir => copy_of(admitted, &[]),
+        }
+    }
+    else
+    {
+        if rights.raw() != anchor.rights
+        {
+            delete_caps(admitted.caps());
+            reply.set_status(refusal_label(admitted.label(), NsError::PermissionDenied));
             return;
         }
-        ns_labels::NS_LOOKUP | ns_labels::NS_FORWARD =>
+        let Some(caps) = Lent::of(admitted.caps())
+        else
         {
-            delete_caps(recv.caps());
-            let path = usize::try_from(path_len)
-                .ok()
-                .and_then(|len| recv.data_bytes().get(8..)?.get(..len));
-            if let (Ok(_), Ok(word), Some(path)) = (
-                gate(recv.label, recv.badge),
-                relay_rights_word(recv.label, recv.badge, recv.word(0)),
-                path,
-            )
-            {
-                IpcMessage::builder((recv.label & 0xFFFF_0000) | ns_labels::NS_FORWARD)
-                    .word(0, word)
-                    .bytes(1, path)
-                    .build()
-            }
-            else
-            {
-                // The dispatch answers it as a local walk would be refused.
-                namespace_protocol::dispatch_request(&mut NoEntries, recv, mint, reply);
-                return;
-            }
-        }
-        ns_labels::NS_STAT | ns_labels::NS_READDIR =>
-        {
-            delete_caps(recv.caps());
-            if gate(recv.label, recv.badge).is_err()
-            {
-                namespace_protocol::dispatch_request(&mut NoEntries, recv, mint, reply);
-                return;
-            }
-            copy_of(recv, &[])
-        }
-        _ =>
-        {
-            // The badge's rights field (namespace-protocol's § Badge shape).
-            let rights = (recv.badge >> namespace_protocol::NODE_ID_BITS)
-                & u64::from(namespace_protocol::RIGHTS_MASK);
-            if namespace_protocol::is_kind_flagged(recv.badge) || rights != u64::from(anchor.rights)
-            {
-                delete_caps(recv.caps());
-                reply.set_status(refusal_label(recv.label, NsError::PermissionDenied));
-                return;
-            }
-            let Some(caps) = Lent::of(recv.caps())
-            else
-            {
-                delete_caps(recv.caps());
-                reply.set_status(refusal_label(recv.label, NsError::IoError));
-                return;
-            };
-            lent = caps;
-            copy_of(recv, &lent.sent)
-        }
+            delete_caps(admitted.caps());
+            reply.set_status(refusal_label(admitted.label(), NsError::IoError));
+            return;
+        };
+        lent = caps;
+        copy_of(admitted, &lent.sent)
     };
     answer_relay(rt, id, index, anchor, &relayed, &lent, ipc_buf, reply);
 }
@@ -1544,10 +1515,11 @@ fn answer_relay(
     });
 }
 
-/// `recv`'s label and data words, with `caps`, as a relay sends them on.
-fn copy_of(recv: &IpcMessage, caps: &[u64]) -> IpcMessage
+/// The label and data words of `admitted`, with `caps`, as a relay sends
+/// them on.
+fn copy_of(admitted: &Admitted<'_, DriverOp>, caps: &[u64]) -> IpcMessage
 {
-    let mut msg = IpcMessage::builder(recv.label).words(0, recv.words());
+    let mut msg = IpcMessage::builder(admitted.label()).words(0, admitted.words());
     for &cap in caps
     {
         msg = msg.cap(cap);

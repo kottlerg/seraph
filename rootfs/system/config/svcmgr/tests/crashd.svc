@@ -1,4 +1,4 @@
-# /system/config/svcmgr/tests/crashd.svc — crashd with core dumps on for crashme.
+# /system/config/svcmgr/tests/crashd.svc — crashd with core dumps on for crashme, and crashd.deny.
 #
 # Recipe lives under /system/config/svcmgr/tests/, which svcmgr does NOT scan.
 # `cargo xtask mkdisk --svctest <set>` stages it over
@@ -7,7 +7,10 @@
 # fixture in /data/machine/crash (services/fixtures/crashme/README.md). See
 # docs/testing.md § Gating.
 #
-# The same recipe as services/crashd.svc but for its `env` line:
+# The same recipe as services/crashd.svc but for its `provides` line, which
+# adds `crashd.deny:client`, a twin carrying no right that the live-core
+# endpoint's request gate refuses, for svctest's crashd gate phase, and its
+# `env` line:
 # `CORE_DUMP` names crashme, `CORE_DIR_BYTES` is 4 MiB against the default
 # `CORE_DIR_BYTES_MAX` of 64 MiB, and `CRASHD_OOM_STALL_MS` is 5000 ms
 # against the default's 10000.
@@ -34,7 +37,7 @@ binary          = /system/services/crashd
 priority        = 20
 restart         = on_failure
 critical        = no
-provides        = crashd.core:client+live-core:grant
+provides        = crashd.core:client+live-core:grant crashd.deny:client
 seed            = logd.flush
 env             = CORE_DUMP=crashme CORE_DIR_BYTES=4194304 CRASHD_OOM_STALL_MS=5000
 namespace       = subtree:/data/machine/crash:LOOKUP+READDIR+STAT+WRITE+MUTATE_DIR

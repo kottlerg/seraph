@@ -3,34 +3,41 @@
 
 // shared/ipc/src/property/svcmgr.rs
 
-//! svcmgr's protocol, and the stop protocol its sources serve: svcmgr reads a
-//! client's name ([`unpack_name`]) and gates its labels
-//! ([`svcmgr_labels::served_on`]), and a stop holder reads svcmgr's stop-source
+//! svcmgr's protocol, and the stop protocol its sources serve: svcmgr gates a
+//! request by its table ([`svcmgr_labels::TABLE`]) and reads a client's name
+//! ([`unpack_named_request`]), and a stop holder reads svcmgr's stop-source
 //! list ([`unpack_stop_source`]) and a stop source's candidates
 //! ([`unpack_candidate`]).
 
-use super::{Input, WORD, byte, packs_name, same_bytes, same_words, wider_still_served};
-use crate::badge::{Badge, Kind, Rights};
+use super::{Input, WORD, byte, packs_name, same_bytes, same_words};
 use crate::stop_labels::{
     CANDIDATE_WORDS, Candidate, HEADER_WORDS, LIST_CANDIDATES_PAGE, pack_candidate,
     unpack_candidate,
 };
 use crate::svcmgr_labels::{
     LIST_STOP_SOURCES_PAGE, NAME_MAX, NAME_WORDS, STOP_SOURCE_WORDS, STOP_SOURCES_HEADER_WORDS,
-    pack_name, pack_stop_source, unpack_name, unpack_stop_source,
+    pack_name, pack_stop_source, unpack_exact_name, unpack_name, unpack_name_block,
+    unpack_named_request, unpack_stop_source,
 };
-use crate::{stop_labels, svcmgr_labels};
+use crate::{memhog_labels, restart_probe_labels, stopsrc_labels, svcmgr_labels};
 
-/// The checks of svcmgr's protocol and of the stop protocol on `input`.
+/// The checks of svcmgr's protocol, of the stop protocol and of the fixtures
+/// svcmgr supervises on `input`.
 pub(super) fn holds(input: &Input<'_>)
 {
     let data = input.data();
-    svcmgr_gate_holds(input.label(), input.badge(), input.more_rights(5));
+    input.gate_holds(&svcmgr_labels::TABLE);
+    input.gate_holds(&stopsrc_labels::TABLE);
+    input.gate_holds(&memhog_labels::TABLE);
+    input.gate_holds(&restart_probe_labels::TABLE);
+    named_request_holds(input.label(), data);
+    name_block_words_hold(data);
     pack_holds(input.body());
     for len in 0..=NAME_MAX.saturating_add(1)
     {
         name_holds(data, len);
         name_round_trip_holds(data, len);
+        exact_name_holds(data, len);
     }
     for index in 0..=LIST_STOP_SOURCES_PAGE
     {
@@ -68,6 +75,72 @@ pub(crate) fn name_holds(words: &[u64], len: usize)
             assert_eq!(b, expected, "a name's bytes were misread");
         }
     }
+}
+
+/// Whether `words` are exactly the words of a `len`-byte name: a length of 1
+/// to [`NAME_MAX`], its words and no more, and every byte past it zero.
+fn exactly_named(words: &[u64], len: usize) -> bool
+{
+    (1..=NAME_MAX).contains(&len)
+        && words.len() == len.div_ceil(WORD)
+        && words.iter().enumerate().all(|(w, &word)| {
+            (0..WORD).all(|j| w.saturating_mul(WORD).saturating_add(j) < len || byte(word, j) == 0)
+        })
+}
+
+/// Whether `got`, a name decoder's answer, is the `len`-byte name `words` are
+/// exactly ([`exactly_named`]), with its length, each eight bytes of it one
+/// word and zero past the last; or a refusal when they are no such name.
+fn reads_exact_name(got: Option<([u8; NAME_MAX], usize)>, words: &[u64], len: usize) -> bool
+{
+    let Some((name, got_len)) = got
+    else
+    {
+        return !exactly_named(words, len);
+    };
+    exactly_named(words, len)
+        && got_len == len
+        && name
+            .chunks(WORD)
+            .enumerate()
+            .all(|(w, chunk)| same_bytes(chunk, &words.get(w).copied().unwrap_or(0).to_le_bytes()))
+}
+
+/// [`unpack_exact_name`] reads a `len`-byte name from words that are exactly
+/// the name's, and refuses any other ([`reads_exact_name`]).
+pub(crate) fn exact_name_holds(words: &[u64], len: usize)
+{
+    let got = unpack_exact_name(words, len).map(|name| (name, len));
+    assert!(reads_exact_name(got, words, len), "a name was misread");
+}
+
+/// [`unpack_named_request`] reads the name of a request of label `label` from
+/// words that are exactly the name's at the length in the label's bits 16 to
+/// 31, and refuses any other ([`reads_exact_name`]).
+pub(crate) fn named_request_holds(label: u64, words: &[u64])
+{
+    let len = usize::from(u16::from_le_bytes([byte(label, 2), byte(label, 3)]));
+    assert!(
+        reads_exact_name(unpack_named_request(label, words), words, len),
+        "a request's name was misread"
+    );
+}
+
+/// [`unpack_name_block`] reads a name block's name from the words after its
+/// first, which are exactly the name's at the length the first holds, and
+/// refuses any other block ([`reads_exact_name`]) and one with no length word.
+pub(crate) fn name_block_words_hold(words: &[u64])
+{
+    let got = unpack_name_block(words);
+    let holds = match words.split_first()
+    {
+        None => got.is_none(),
+        Some((&len, name)) =>
+        {
+            usize::try_from(len).map_or(got.is_none(), |len| reads_exact_name(got, name, len))
+        }
+    };
+    assert!(holds, "a name block was misread");
 }
 
 /// A name [`unpack_name`] reads, which [`name_holds`] holds to its
@@ -204,46 +277,6 @@ pub(crate) fn stop_source_round_trip_holds(words: &[u64], index: usize)
     );
 }
 
-/// [`svcmgr_labels::served_on`] serves the stop labels on the stop kind
-/// alone, and the client labels on a client badge carrying the label's right:
-/// handover on [`svcmgr_labels::HANDOVER_AUTHORITY`], publish on
-/// [`svcmgr_labels::PUBLISH_AUTHORITY`], query on any; no other label is
-/// served; and a badge carrying more rights of its kind is served every label
-/// the badge is (`services/svcmgr/docs/ipc-interface.md` § Badge discipline).
-pub(crate) fn svcmgr_gate_holds(opcode: u64, raw: u64, more: u16)
-{
-    let badge = Badge::from_raw(raw);
-    if !svcmgr_labels::served_on(opcode, raw)
-    {
-        return;
-    }
-    let defined = match opcode
-    {
-        svcmgr_labels::HANDOVER_COMPLETE => Some((Kind::CLIENT, svcmgr_labels::HANDOVER_AUTHORITY)),
-        svcmgr_labels::PUBLISH_ENDPOINT => Some((Kind::CLIENT, svcmgr_labels::PUBLISH_AUTHORITY)),
-        svcmgr_labels::QUERY_ENDPOINT => Some((Kind::CLIENT, Rights::NONE)),
-        svcmgr_labels::LIST_STOP_SOURCES
-        | stop_labels::STOP_CANDIDATE
-        | stop_labels::LIST_CANDIDATES => Some((stop_labels::STOP_AUTHORITY, Rights::NONE)),
-        _ => None,
-    };
-    assert!(
-        defined.is_some(),
-        "svcmgr served a label it does not define"
-    );
-    let Some((kind, right)) = defined
-    else
-    {
-        return;
-    };
-    assert!(badge.kind() == kind, "a label was served on another kind");
-    assert!(
-        badge.rights().contains(right),
-        "a label was served without its right"
-    );
-    wider_still_served(svcmgr_labels::served_on, opcode, badge, more);
-}
-
 /// Whether two read candidates are the same, their names compared a word at
 /// a time.
 fn same_candidate(a: Option<Candidate>, b: Option<Candidate>) -> bool
@@ -326,9 +359,27 @@ pub(crate) fn candidate_round_trip_holds(words: &[u64], index: usize)
 #[cfg(test)]
 mod tests
 {
-    use super::super::seeds::seed_messages;
+    use super::super::seeds::{badged_seeds, reach, seed_messages};
     use crate::IpcMessage;
+    use crate::gate::gate_with;
     use crate::stop_labels::unpack_candidate;
+    use crate::{memhog_labels, restart_probe_labels, stopsrc_labels, svcmgr_labels};
+
+    // Defect caught: no seed that reaches a row of svcmgr's table with a name
+    // its decoder reads, or a row of a fixture's, so the search starts from no
+    // input past the refusal.
+    #[test]
+    fn the_seeds_reach_each_table_and_a_name()
+    {
+        assert!(badged_seeds().iter().any(|msg| {
+            gate_with(&svcmgr_labels::TABLE, msg, |_| {}).is_ok_and(|request| {
+                svcmgr_labels::unpack_named_request(request.label(), request.words()).is_some()
+            })
+        }));
+        assert!(reach(&stopsrc_labels::TABLE));
+        assert!(reach(&memhog_labels::TABLE));
+        assert!(reach(&restart_probe_labels::TABLE));
+    }
 
     // Defect caught: seeds that no longer reach a stop source's candidate (a
     // changed format leaves each refused at its first check), so the search

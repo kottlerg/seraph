@@ -12,20 +12,28 @@
 //! grants on ends, as it does when a client's process exits. The
 //! donation-end thread waits on it, marks a sweep pending ([`take_sweep`]),
 //! and wakes the service loop with a [`LOOP_WAKE`] call ([`wake_loop`]),
-//! which the loop refuses with `UNKNOWN_OPCODE`; the next dispatching thread takes
+//! which the loop's request gate refuses; the next dispatching thread takes
 //! the mark after its turn's reply and sweeps ([`crate::request::sweep_sessions`]).
 
 use std::os::seraph::startup_info;
 use std::os::seraph::thread::BuilderExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ipc::{IpcMessage, fs_labels};
+use ipc::IpcMessage;
+use namespace_protocol::driver::LABELS;
 
 /// Label of a helper thread's wake call, sent unbadged on the service
-/// endpoint. No service-level request uses it, so the service loop refuses
-/// it with `UNKNOWN_OPCODE`; the turn the call costs the loop is the wake.
+/// endpoint. No request uses it, so the service loop's request gate refuses
+/// it; the turn the call costs the loop is the wake.
 pub const LOOP_WAKE: u64 = 0;
-const _: () = assert!(LOOP_WAKE != fs_labels::FS_MOUNT && LOOP_WAKE != fs_labels::FS_UNMOUNT);
+const _: () = {
+    let mut labels = LABELS.as_slice();
+    while let Some((label, rest)) = labels.split_first()
+    {
+        assert!(LOOP_WAKE != *label, "a request uses the wake's label");
+        labels = rest;
+    }
+};
 
 /// Set by the donation-end thread when memmgr signals the end of a donation;
 /// a dispatching thread takes it after its turn's reply ([`take_sweep`]).

@@ -8,9 +8,8 @@
 //! init serves vfsd's bootstrap in two rounds on vfsd's creator endpoint
 //! (`services/init/docs/bootstrap.md`). This module is the single source of
 //! truth for the data words of round 1, the boot device record; init writes
-//! them and vfsd reads them. It versions with
-//! [`VFSD_LABELS_VERSION`](crate::VFSD_LABELS_VERSION), which init's
-//! `vfsd_labels::GET_SYSTEM_ROOT_CAP` handshake checks.
+//! them and vfsd reads them. Both ship in the one image, so the record
+//! carries no version.
 //!
 //! Round 1 (`ipc::bootstrap` caps + data words):
 //! * `caps[0]` — vfsd's service endpoint (full rights; its RECV side).

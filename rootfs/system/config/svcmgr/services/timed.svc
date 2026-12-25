@@ -3,7 +3,9 @@
 # svcmgr launches timed post-handover and owns its service endpoint.
 # `provides = timed` makes svcmgr create the endpoint, serve its RECV as
 # bootstrap cap[0], and publish a SEND under the name `timed` so consumers
-# resolve `SystemTime::now()` through the discovery registry.
+# resolve `SystemTime::now()` through the discovery registry. The svctest
+# image stages tests/timed.svc over this recipe, which also publishes the
+# seed-only timed.test for svctest's check of timed's request gate.
 # `seed = devmgr.class.rtc` delivers the rtc class SEND on devmgr's
 # registry that timed sends `QUERY_DEVICE` on. The two together are timed's
 # bootstrap round (caps[0] = own service endpoint, caps[1] = the rtc class

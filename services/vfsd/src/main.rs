@@ -38,11 +38,13 @@ use std::os::seraph::startup_info;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ipc::gate::{Admitted, gate};
 use ipc::serve::{Reply, next_request};
-use ipc::vfsd_labels::SessionId;
+use ipc::vfsd_labels::{MAX_MOUNT_PATH, MountRole, SessionId, VfsdOp};
 use ipc::{IpcMessage, blk_labels, ns_labels};
 use lock::Locked;
-use namespace_protocol::{GateError, NsError, gate, relay_rights_word};
+use namespace_protocol::driver::{self as fs_driver, DriverOp};
+use namespace_protocol::{NodeOp, NodeRequest, NsError};
 use root_backend::{Mount, VfsdRootBackend};
 use worker_pool::WorkerPool;
 
@@ -92,14 +94,8 @@ const SERVICE_THREAD_COUNT: usize = 4;
 /// on the watch thread.
 const FALLTHROUGH_TIMEOUT_MS: u32 = 10_000;
 
-/// Longest mount path a `MOUNT` or `UNMOUNT` request can name: the bytes
-/// the request's data words carry after its first two words. Set by the IPC
-/// message size, not a table; vfsd's only path limit, with each component
-/// bounded by `namespace_protocol::MAX_NAME_LEN`.
-const MAX_MOUNT_PATH_LEN: usize = (syscall_abi::MSG_DATA_WORDS_MAX - 2) * 8;
-
 // Every path the storage statement names is one vfsd mounts at.
-const _: () = assert!(storage_statement::MAX_PATH_LEN <= MAX_MOUNT_PATH_LEN);
+const _: () = assert!(storage_statement::MAX_PATH_LEN <= MAX_MOUNT_PATH);
 
 // ── Data structures ────────────────────────────────────────────────────────
 
@@ -685,10 +681,10 @@ fn service_loop(rt: &'static VfsdRuntime) -> !
     }
 }
 
-/// Serves one request received on the service endpoint: gates it on its
-/// badge's kind and rights (`vfsd_labels::served_on`), then hands it to its
-/// label's handler, which replies. A known label the badge does not reach,
-/// a session minter's included, is `UNAUTHORIZED`.
+/// Serves one request received on the service endpoint: gates it on
+/// `vfsd_labels::TABLE`, which refuses a label, word count, badge kind,
+/// right or capability count no row admits, then hands it to its operation's
+/// handler, which replies.
 fn dispatch_service_request(
     recv: &IpcMessage,
     ipc_buf: *mut u64,
@@ -696,101 +692,26 @@ fn dispatch_service_request(
     reply: &mut Reply,
 )
 {
-    let opcode = recv.label & 0xFFFF;
-    // A session-minter label is gated by its own table, which refuses it on
-    // a badge of any other kind (`vfsd_labels::MINTER_TABLE`).
-    if ipc::vfsd_labels::is_minter_label(recv.label)
+    let admitted = match gate(&ipc::vfsd_labels::TABLE, recv)
     {
-        sessions::serve_minter(rt, recv, ipc_buf, reply);
-        return;
-    }
-    let served = ipc::vfsd_labels::served_on(opcode, recv.badge);
-
-    match opcode
+        Ok(admitted) => admitted,
+        Err(refused) =>
+        {
+            std::os::seraph::log!(
+                warn: "service request refused: label={:#x} {:?}",
+                recv.label, refused.refusal()
+            );
+            reply.set(refused.reply());
+            return;
+        }
+    };
+    match admitted.op()
     {
-        ipc::vfsd_labels::MOUNT =>
-        {
-            // Kind and rights gate (docs/capability-model.md): MOUNT spawns a
-            // driver and installs a mount, so only a client badge carrying
-            // MOUNT_AUTHORITY reaches the handler.
-            if served
-            {
-                handle_mount_request(recv, ipc_buf, rt, reply);
-            }
-            else
-            {
-                std::os::seraph::log!(warn: "MOUNT rejected: badge lacks MOUNT_AUTHORITY");
-                reply.set_status(ipc::vfsd_errors::UNAUTHORIZED);
-            }
-        }
-        ipc::vfsd_labels::UNMOUNT =>
-        {
-            // Who may mount may unmount: the same right gates it.
-            if served
-            {
-                handle_unmount_request(recv, ipc_buf, rt, reply);
-            }
-            else
-            {
-                std::os::seraph::log!(warn: "UNMOUNT rejected: badge lacks MOUNT_AUTHORITY");
-                reply.set_status(ipc::vfsd_errors::UNAUTHORIZED);
-            }
-        }
-        ipc::vfsd_labels::GET_SYSTEM_ROOT_CAP =>
-        {
-            if !served
-            {
-                std::os::seraph::log!(
-                    warn: "GET_SYSTEM_ROOT_CAP rejected: badge lacks SEED_AUTHORITY"
-                );
-                reply.set_status(ipc::vfsd_errors::UNAUTHORIZED);
-            }
-            else if recv.word(0) != u64::from(ipc::VFSD_LABELS_VERSION)
-            {
-                std::os::seraph::log!(
-                    warn: "GET_SYSTEM_ROOT_CAP rejected: caller VFSD_LABELS_VERSION={} \
-                     expected {}",
-                    recv.word(0),
-                    ipc::VFSD_LABELS_VERSION
-                );
-                reply.set_status(ipc::vfsd_errors::LABEL_VERSION_MISMATCH);
-            }
-            else
-            {
-                handle_get_system_root_cap(rt, reply);
-            }
-        }
-        ipc::vfsd_labels::GET_SWAP_PARTITION =>
-        {
-            // Kind and rights gate: the hand-out revokes the previous
-            // holder's cap, so only the swap service's client badge carrying
-            // SWAP_AUTHORITY reaches it.
-            if !served
-            {
-                std::os::seraph::log!(
-                    warn: "GET_SWAP_PARTITION rejected: badge lacks SWAP_AUTHORITY"
-                );
-                reply.set_status(ipc::vfsd_errors::UNAUTHORIZED);
-            }
-            else if recv.word(0) != u64::from(ipc::VFSD_LABELS_VERSION)
-            {
-                std::os::seraph::log!(
-                    warn: "GET_SWAP_PARTITION rejected: caller VFSD_LABELS_VERSION={} \
-                     expected {}",
-                    recv.word(0),
-                    ipc::VFSD_LABELS_VERSION
-                );
-                reply.set_status(ipc::vfsd_errors::LABEL_VERSION_MISMATCH);
-            }
-            else
-            {
-                handle_get_swap_partition(ipc_buf, rt, reply);
-            }
-        }
-        _ =>
-        {
-            reply.set_status(ipc::vfsd_errors::UNKNOWN_OPCODE);
-        }
+        VfsdOp::Mount => handle_mount_request(&admitted, ipc_buf, rt, reply),
+        VfsdOp::Unmount => handle_unmount_request(&admitted, ipc_buf, rt, reply),
+        VfsdOp::GetSystemRootCap => handle_get_system_root_cap(rt, reply),
+        VfsdOp::GetSwapPartition => handle_get_swap_partition(ipc_buf, rt, reply),
+        VfsdOp::Minter(op) => sessions::serve_minter(rt, op, &admitted, ipc_buf, reply),
     }
 }
 
@@ -838,15 +759,20 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
         };
         guard.on_success();
 
-        // No request on this endpoint takes a cap: an `NS_*` request carries
-        // none, and a fall-through call forwards none. Every cap a request
-        // carries is deleted here, before it is served or refused, whatever
-        // its label, so a caller cannot fill vfsd's `CSpace` with them
-        // (`dispatch_request` neither reads nor deletes them).
-        for &cap in recv.caps()
+        let admitted = match gate(&fs_driver::TABLE, &recv)
         {
-            let _ = syscall::cap_delete(cap);
-        }
+            Ok(admitted) => admitted,
+            Err(refused) =>
+            {
+                reply.set(refused.reply());
+                continue;
+            }
+        };
+        let Some(request) = node_request(&admitted, &mut reply)
+        else
+        {
+            continue;
+        };
 
         // Fall-through delegation: an `NS_LOOKUP` or `NS_FORWARD` on any
         // synthetic tree node (the synthetic root or a multi-component
@@ -856,7 +782,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
         // filesystem, captured at install time. This preserves the
         // namespace-model invariant that root-fs entries remain
         // reachable unless explicitly shadowed by a registered mount.
-        if try_forward_lookup_fallthrough(rt, None, &recv, ipc_buf, &mut reply)
+        if try_forward_lookup_fallthrough(rt, None, &request, ipc_buf, &mut reply)
         {
             continue;
         }
@@ -865,7 +791,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
         // with a `fallthrough_cap` lists its local children first, then
         // the underlying root-fs directory's entries, so a listing shows
         // both mounts and root-fs contents (mirroring lookup fall-through).
-        if try_forward_readdir_fallthrough(rt, &recv, ipc_buf, &mut reply)
+        if try_forward_readdir_fallthrough(rt, &request, ipc_buf, &mut reply)
         {
             continue;
         }
@@ -873,11 +799,45 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
         let mut backend = rt.root_backend.lock();
         // rt.namespace_ep is the un-badged source for child caps minted by
         // the protocol crate's `cap_derive_badge` calls.
-        namespace_protocol::dispatch_request(&mut *backend, &recv, rt.namespace_ep, &mut reply);
+        namespace_protocol::dispatch_request(&mut *backend, &request, rt.namespace_ep, &mut reply);
     }
 }
 
-/// If `recv` is an `NS_LOOKUP`, or an `NS_FORWARD` with a path, whose
+/// The namespace request the fs-driver protocol's table admitted as
+/// `admitted`. A request of another operation (`FS_*`), which only a
+/// filesystem driver serves, is answered `fs_errors::UNKNOWN_OPCODE` with its
+/// caps deleted, and is `None`.
+///
+/// The gate deletes the caps of a request it refuses and no `NS_*` row
+/// admits one, so with the deletion here a caller cannot fill vfsd's
+/// `CSpace` with the caps of its requests.
+pub(crate) fn node_request<'m>(
+    admitted: &Admitted<'m, DriverOp>,
+    reply: &mut Reply,
+) -> Option<NodeRequest<'m>>
+{
+    if let DriverOp::Node(op) = admitted.op()
+    {
+        return Some(NodeRequest::new(op, admitted));
+    }
+    delete_caps(admitted.caps());
+    reply.set_status(ipc::fs_errors::UNKNOWN_OPCODE);
+    None
+}
+
+/// Delete each capability of `caps`, those of a request vfsd does not take.
+pub(crate) fn delete_caps(caps: &[u64])
+{
+    for &cap in caps
+    {
+        if cap != 0
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+}
+
+/// If `request` is an `NS_LOOKUP`, or an `NS_FORWARD` with a path, whose
 /// parent `NodeId` resolves to a synthetic tree node that has no local
 /// child matching the first component of the requested path, relay the
 /// request to that node's `fallthrough_cap` and reply with the upstream
@@ -895,8 +855,8 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
 /// its own.
 ///
 /// The request is relayed as an `NS_FORWARD` carrying the same path, whose
-/// rights word ([`relay_rights_word`]) bounds the walk by the caller's
-/// rights (`recv.badge`'s, within the request's own bound for an
+/// rights word ([`NodeRequest::relay`]) bounds the walk by the caller's
+/// rights (the badge's, within the request's own bound for an
 /// `NS_FORWARD`) and asks for the caller's requested rights. The root fs
 /// then walks as the caller's own cap would: a relayed `NS_LOOKUP` would be
 /// walked with the fall-through cap's full rights instead, which would widen
@@ -920,48 +880,27 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
 fn try_forward_lookup_fallthrough(
     rt: &'static VfsdRuntime,
     session: Option<SessionId>,
-    recv: &IpcMessage,
+    request: &NodeRequest<'_>,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> bool
 {
-    let opcode = recv.label & 0xFFFF;
-    if opcode != ns_labels::NS_LOOKUP && opcode != ns_labels::NS_FORWARD
-    {
-        return false;
-    }
-    // Gate the request through namespace-protocol's per-label rights
-    // table. On `Err`, fall through to the main path: `dispatch_request`
-    // will produce the matching `NsError` reply (PermissionDenied or
-    // NotSupported). Forwarding a request the caller could not have
-    // issued locally would launder authority across the mount.
-    let parent = match gate(recv.label, recv.badge)
-    {
-        Ok((node, _)) => node,
-        Err(GateError::PermissionDenied | GateError::UnknownLabel | GateError::WrongKind) =>
-        {
-            return false;
-        }
-    };
-    // Cast is range-safe: path_len lives in bits 16..32 of the label.
-    let path_len = ((recv.label >> 16) & 0xFFFF) as usize;
-    let data_bytes = recv.data_bytes();
-    if path_len == 0
-    {
-        return false;
-    }
-    let Some(path) = data_bytes.get(8..).and_then(|d| d.get(..path_len))
+    // The table admitted the request with the right its label asks, so a
+    // relay launders no authority across the mount. A request that is no
+    // walk, and a path of a length the dispatcher refuses, go to normal
+    // dispatch.
+    let Some(path) = request.walk()
     else
     {
         return false;
     };
-    // `split` yields at least one item; an empty first component (a
-    // malformed path) matches no local child and is forwarded, and the
-    // driver answers it `InvalidName` as the local dispatch would.
+    // `split` yields at least one item. A name `validate_name` refuses
+    // matches no local child, and the driver answers the relayed walk
+    // `InvalidName` as normal dispatch would.
     let first = path.split(|&b| b == b'/').next().unwrap_or(path);
 
     let backend = rt.root_backend.lock();
-    let Some(parent_idx) = backend.resolve(parent)
+    let Some(parent_idx) = backend.resolve(request.node())
     else
     {
         return false;
@@ -984,15 +923,11 @@ fn try_forward_lookup_fallthrough(
     // fs walks as the caller's cap would and not as the fall-through cap's
     // full-rights badge would. A word with a reserved bit set goes to normal
     // dispatch, which refuses it.
-    let Ok(rights_word) = relay_rights_word(recv.label, recv.badge, recv.word(0))
+    let Some(forward) = request.relay()
     else
     {
         return false;
     };
-    let forward = IpcMessage::builder((recv.label & 0xFFFF_0000) | ns_labels::NS_FORWARD)
-        .word(0, rights_word)
-        .bytes(1, path)
-        .build();
 
     // A session's lookup goes on its own endpoint to the root driver, so the
     // cap the driver answers with is the session's.
@@ -1045,7 +980,7 @@ fn fallthrough_call(fallthrough: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Op
     }
 }
 
-/// If `recv` is an `NS_READDIR` on a synthetic tree node that carries a
+/// If `request` is an `NS_READDIR` on a synthetic tree node that carries a
 /// `fallthrough_cap`, serve the merged enumeration and return `true`
 /// (caller skips normal dispatch). The node's local children occupy
 /// indices `0..local_count` and are served by normal dispatch; this
@@ -1059,7 +994,7 @@ fn fallthrough_call(fallthrough: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Op
 ///
 /// `NS_READDIR` surfaces names only — no caps — so, unlike lookup
 /// fall-through, there is no authority to launder: the caller's
-/// `READDIR` right is checked via [`gate`], and the fall-through probe
+/// `READDIR` right was checked by the request gate, and the fall-through probe
 /// rides vfsd's own full-rights root cap.
 ///
 /// Assumption: the probe applies no per-entry visibility filter (the
@@ -1073,31 +1008,19 @@ fn fallthrough_call(fallthrough: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Op
 /// enumeration with `NsError::IoError`.
 fn try_forward_readdir_fallthrough(
     rt: &'static VfsdRuntime,
-    recv: &IpcMessage,
+    request: &NodeRequest<'_>,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> bool
 {
-    let opcode = recv.label & 0xFFFF;
-    if opcode != ns_labels::NS_READDIR
+    if request.op() != NodeOp::Readdir
     {
         return false;
     }
-    // Enforce the caller's READDIR right and resolve the directory node.
-    // On `Err`, fall through to normal dispatch, which emits the matching
-    // error reply.
-    let dir = match gate(recv.label, recv.badge)
-    {
-        Ok((node, _)) => node,
-        Err(GateError::PermissionDenied | GateError::UnknownLabel | GateError::WrongKind) =>
-        {
-            return false;
-        }
-    };
     // An index beyond u32 cannot name an entry; answer `END_OF_DIR` as
     // namespace-protocol's `handle_readdir` does for the local children,
     // so both readdir paths agree.
-    let Ok(idx) = u32::try_from(recv.word(0))
+    let Ok(idx) = u32::try_from(request.first_word())
     else
     {
         let end = IpcMessage::new(ipc::fs_labels::END_OF_DIR);
@@ -1106,7 +1029,7 @@ fn try_forward_readdir_fallthrough(
     };
 
     let backend = rt.root_backend.lock();
-    let Some(parent_idx) = backend.resolve(dir)
+    let Some(parent_idx) = backend.resolve(request.node())
     else
     {
         return false;
@@ -1336,41 +1259,14 @@ fn handle_get_swap_partition(ipc_buf: *mut u64, rt: &VfsdRuntime, reply: &mut Re
 
 // ── MOUNT handler ──────────────────────────────────────────────────────────
 
-/// Mount role decoded from the MOUNT IPC wire byte. The holder of the
-/// `vfsd.mount` SEND, a test fixture, names the role it wants a partition of; vfsd resolves it to a partition with
-/// [`resolve_role`] (docs/storage.md § GPT Role-GUID Discovery).
-#[derive(Clone, Copy, Debug)]
-enum MountRole
+/// What a mount of the role a `MOUNT` request names, at `path`, asks
+/// [`resolve_role`] for (docs/storage.md § GPT Role-GUID Discovery).
+const fn want(role: MountRole, path: &[u8]) -> Want<'_>
 {
-    /// The Seraph root partition (`role_guids::SERAPH_ROOT`), on the boot
-    /// disk.
-    Root,
-    /// A Seraph data partition (`role_guids::SERAPH_DATA`) at the request's
-    /// path: the one the storage statement names for that path, else the
-    /// boot disk's by type and priority.
-    Data,
-}
-
-impl MountRole
-{
-    fn from_wire(byte: u8) -> Option<Self>
+    match role
     {
-        match byte
-        {
-            0 => Some(MountRole::Root),
-            1 => Some(MountRole::Data),
-            _ => None,
-        }
-    }
-
-    /// What a mount of the role at `path` asks [`resolve_role`] for.
-    fn want(self, path: &[u8]) -> Want<'_>
-    {
-        match self
-        {
-            MountRole::Root => Want::Root,
-            MountRole::Data => Want::Data(path),
-        }
+        MountRole::Root => Want::Root,
+        MountRole::Data => Want::Data(path),
     }
 }
 
@@ -1791,41 +1687,30 @@ fn decline_root_disk_restart(rt: &VfsdRuntime, ipc_buf: *mut u64)
 /// vfsd self-mounts the root, `/esp` and the data partitions at startup
 /// ([`self_mount`]); `MOUNT` mounts the root or the data role at a path at
 /// runtime. Its in-tree callers are test fixtures alone: svctest and the
-/// `hotplug-check` disk fixture. The service loop admits a request here
-/// only when the caller's badge is a client badge carrying
-/// `vfsd_labels::MOUNT_AUTHORITY`.
+/// `hotplug-check` disk fixture. The request's layout is
+/// services/vfsd/docs/vfs-ipc-interface.md's (`MOUNT`).
 ///
-/// IPC data layout (services/vfsd/docs/vfs-ipc-interface.md, `MOUNT`):
-/// - `data[0]` low byte: [`MountRole`] discriminant
-/// - `data[1]`: mount path length
-/// - `data[2..]`: mount path bytes (packed into u64 words)
-///
-/// Decodes the wire payload and delegates to [`do_mount`] for the
-/// real work. When the requested role is [`MountRole::Root`], vfsd
-/// then reads the storage statement and auto-mounts as the self-mount does
-/// ([`after_root_mount`]).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the role byte is the low byte of data[0] by wire contract, so the `as` keeps the \
-              whole value the handler accepts"
-)]
-fn handle_mount_request(recv: &IpcMessage, ipc_buf: *mut u64, rt: &VfsdRuntime, reply: &mut Reply)
+/// Delegates to [`do_mount`] for the real work. When the requested role is
+/// [`MountRole::Root`], vfsd then reads the storage statement and
+/// auto-mounts as the self-mount does ([`after_root_mount`]).
+fn handle_mount_request(
+    admitted: &Admitted<'_, VfsdOp>,
+    ipc_buf: *mut u64,
+    rt: &VfsdRuntime,
+    reply: &mut Reply,
+)
 {
-    let role_byte = recv.word(0) as u8;
-    let Some(role) = MountRole::from_wire(role_byte)
-    else
-    {
-        std::os::seraph::log!(warn: "MOUNT rejected: unknown role byte {role_byte}");
-        reply.set_status(ipc::vfsd_errors::NOT_FOUND);
-        return;
-    };
-
-    let Some(path) = request_path(recv, "MOUNT")
-    else
-    {
-        reply.set_status(ipc::vfsd_errors::NOT_FOUND);
-        return;
-    };
+    let ipc::vfsd_labels::MountRequest { role, path } =
+        match ipc::vfsd_labels::decode_mount(admitted)
+        {
+            Ok(request) => request,
+            Err(code) =>
+            {
+                std::os::seraph::log!(warn: "MOUNT rejected: no known role or no mount path");
+                reply.set_status(code);
+                return;
+            }
+        };
 
     let answer = match do_mount(rt, ipc_buf, role, path)
     {
@@ -1850,76 +1735,27 @@ fn handle_mount_request(recv: &IpcMessage, ipc_buf: *mut u64, rt: &VfsdRuntime, 
     reply.set_or_delete_caps(answer);
 }
 
-/// The path a `MOUNT` or `UNMOUNT` request names: `data[1]` bytes from
-/// `data[2]` on. `None`, logged under `what`, when the length is zero,
-/// longer than [`MAX_MOUNT_PATH_LEN`], or longer than the data words
-/// carry; the caller replies `NOT_FOUND`.
-fn request_path<'a>(recv: &'a IpcMessage, what: &str) -> Option<&'a [u8]>
+/// Handle an `UNMOUNT` request
+/// (`services/vfsd/docs/vfs-ipc-interface.md` § Label 11).
+fn handle_unmount_request(
+    admitted: &Admitted<'_, VfsdOp>,
+    ipc_buf: *mut u64,
+    rt: &VfsdRuntime,
+    reply: &mut Reply,
+)
 {
-    let Ok(path_len) = usize::try_from(recv.word(1))
-    else
+    let answer = match ipc::vfsd_labels::decode_unmount(admitted)
     {
-        std::os::seraph::log!(warn: "{what} rejected: invalid path length");
-        return None;
-    };
-    if path_len == 0 || path_len > MAX_MOUNT_PATH_LEN
-    {
-        std::os::seraph::log!(warn: "{what} rejected: invalid path length");
-        return None;
-    }
-    // The path bytes start at word 2 (byte offset 16).
-    let path = recv
-        .data_bytes()
-        .get(2 * 8..)
-        .and_then(|d| d.get(..path_len));
-    if path.is_none()
-    {
-        // The data words carry fewer path bytes than `data[1]` claims;
-        // acting on the bytes that are there would name a different path.
-        std::os::seraph::log!(warn: "{what} rejected: path shorter than its stated length");
-    }
-    path
-}
-
-/// Handle an `UNMOUNT` request from an authorized client
-/// (`services/vfsd/docs/vfs-ipc-interface.md` § Label 11). The service
-/// loop admits a request here only when the caller's badge is a client badge
-/// carrying `vfsd_labels::MOUNT_AUTHORITY`.
-///
-/// IPC data layout:
-/// - `data[0]`: the caller's `VFSD_LABELS_VERSION`
-/// - `data[1]`: mount path length
-/// - `data[2..]`: mount path bytes (packed into u64 words)
-/// - label bit 16: `vfsd_labels::UNMOUNT_FORCE`
-fn handle_unmount_request(recv: &IpcMessage, ipc_buf: *mut u64, rt: &VfsdRuntime, reply: &mut Reply)
-{
-    let answer = if recv.word(0) == u64::from(ipc::VFSD_LABELS_VERSION)
-    {
-        if let Some(path) = request_path(recv, "UNMOUNT")
+        Ok(request) =>
         {
-            let force = if recv.label & ipc::vfsd_labels::UNMOUNT_FORCE == 0
-            {
-                Force::No
-            }
-            else
-            {
-                Force::Yes
-            };
-            do_unmount(rt, ipc_buf, path, force)
+            let force = if request.force { Force::Yes } else { Force::No };
+            do_unmount(rt, ipc_buf, request.path, force)
         }
-        else
+        Err(code) =>
         {
-            IpcMessage::new(ipc::vfsd_errors::NOT_FOUND)
+            std::os::seraph::log!(warn: "UNMOUNT rejected: no mount path");
+            IpcMessage::new(code)
         }
-    }
-    else
-    {
-        std::os::seraph::log!(
-            warn: "UNMOUNT rejected: caller VFSD_LABELS_VERSION={} expected {}",
-            recv.word(0),
-            ipc::VFSD_LABELS_VERSION
-        );
-        IpcMessage::new(ipc::vfsd_errors::LABEL_VERSION_MISMATCH)
     };
     reply.set(answer);
 }
@@ -2098,9 +1934,7 @@ fn driver_unmount(endpoint: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmou
         Force::No => ipc::fs_labels::FS_UNMOUNT,
         Force::Yes => ipc::fs_labels::FS_UNMOUNT | ipc::fs_labels::UNMOUNT_FORCE,
     };
-    let msg = IpcMessage::builder(label)
-        .word(0, u64::from(ipc::FS_LABELS_VERSION))
-        .build();
+    let msg = IpcMessage::new(label);
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { ipc::ipc_call_timeout(send, &msg, ipc_buf, FS_UNMOUNT_TIMEOUT_MS) };
     log_cap_delete("FS_UNMOUNT send", send);
@@ -2246,7 +2080,7 @@ pub(crate) fn do_mount(
     path: &[u8],
 ) -> Result<u64, u64>
 {
-    do_mount_internal(rt, ipc_buf, role.want(path), path, Discover::First)
+    do_mount_internal(rt, ipc_buf, want(role, path), path, Discover::First)
 }
 
 /// Whether a mount's role lookup first discovers the disks devmgr served
@@ -2477,7 +2311,7 @@ fn do_mount_internal(
     //   - Root mount (`/`): a *badged* full-rights SEND on the root fs,
     //     kept as the synthetic root's `fallthrough_cap`. The
     //     fall-through relays each request as an `NS_FORWARD` bounded by
-    //     the caller's own rights (`relay_rights_word`), so a full-rights
+    //     the caller's own rights (`NodeRequest::relay`), so a full-rights
     //     badge here cannot over-grant; `driver_ep` is
     //     not retained, and is deleted once the badged caps exist (they
     //     stay derived from `fatfs.endpoint`).

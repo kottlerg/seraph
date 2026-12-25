@@ -61,6 +61,7 @@ pub(super) fn holds(input: &Input<'_>)
     let (msg, data) = (input.message(), input.data());
     input.gate_holds(&procmgr_labels::TABLE);
     input.gate_holds(&procmgr_labels::CRASH_TABLE);
+    input.gate_holds(&procmgr_labels::DEBUGGER_TABLE);
     procmgr_names_hold(msg);
     verified_requests_hold(msg);
     procmgr_replies_hold(msg, input.caps(), data, input.datum(0), input.shape());
@@ -1954,13 +1955,14 @@ mod tests
 
     // Defect caught: seeds that no longer reach the crash endpoint's rows of
     // a fault and of the handover, or the refusal of a fault on a binding
-    // procmgr's decliner never receives, so the search starts from no message
-    // of that endpoint past the gate's kind check.
+    // procmgr's decliner never receives, which a debugger's table admits, so
+    // the search starts from no message of either endpoint past the gate's
+    // kind check.
     #[test]
     fn the_seeds_reach_the_crash_rows()
     {
         use crate::gate::{Refusal, gate_with};
-        use crate::procmgr_labels::{CRASH_TABLE, CrashOp};
+        use crate::procmgr_labels::{CRASH_TABLE, CrashOp, DEBUGGER_TABLE};
         let decided: Vec<Result<CrashOp, Refusal>> = named_seeds()
             .iter()
             .map(|(_, bytes)| {
@@ -1977,6 +1979,9 @@ mod tests
         {
             assert!(decided.contains(&reached), "no seed reaches {reached:?}");
         }
+        assert!(named_seeds().iter().any(|(_, bytes)| {
+            gate_with(&DEBUGGER_TABLE, &badged(&input_message(bytes)), |_| {}).is_ok()
+        }));
     }
 
     // Defect caught: seeds that no longer reach the launcher's

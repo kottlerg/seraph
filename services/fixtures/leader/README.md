@@ -64,6 +64,7 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 | `resolve <name>` | Asks sessiond, on the resolver its granted table holds under `<name>` for an endpoint whose server renews it at each restart, for a SEND on the endpoint's current original (`RESOLVE_ENDPOINT`, [services/sessiond/docs/ipc-interface.md](../../sessiond/docs/ipc-interface.md)), which the endpoint commands then call under `<name>` in place of the one the last `resolve` gave, deleted; prints `<name> resolved`, `<name> resolve refused <code>` or `<name> resolve failed <error>` |
 | `view <name>` | Asks the server of that endpoint what its view holds and prints `<name> view listed=<0 or 1> files=<how> temp=<how>`: whether its root lists `files`, and how a lookup of `/files` and of `/temp` answered, each `found`, `not-found` or `other` |
 | `job <name>` | Asks the server of that endpoint how its view service resolves the server's own app on a job badge the server mints with the ceiling `/temp`, an entry its view holds (`RESOLVE_APP`, [services/viewd/docs/ipc-interface.md](../../viewd/docs/ipc-interface.md)), and prints `<name> job resolve=<hex>`, the view service's code, `0x0` for an app the badge's view lists |
+| `refused <name>` | Sends that endpoint a request of each shape its gate refuses on the leader's badge: a label it does not serve, label 3 without its word, label 1 with a word, label 2 without its capability, and label 1 with one; prints `<name> refused unserved=<how> no-word=<how> extra-word=<how> no-cap=<how> extra-cap=<how> deleted=<0 or 1>`, each `<how>` the refusal's name (`UnknownLabel`, `WordCount`, `CapCount`), the reply's label or the call's error, and `deleted` whether the capability the last one carried was deleted |
 | `look <path>` | Prints `look <path>: found`, or `look <path>: ` and the kind of the error a lookup of the path answered, such as `NotFound` |
 | `identity` | Asks procmgr its own identity (`QUERY_IDENTITY` on its procmgr cap, [services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 40) and prints `identity: <identifier> <entry> <scope> <label>`, the scope `system`, `machine`, `owner` or `none`; or `identity: none` for a leader created from no app, `identity: refused <code>`, or `identity: malformed` |
 | `log <args>` | Writes its arguments, separated by single spaces, as one line to its log capability, the session's log endpoint ([services/logd/docs/sinks.md](../../logd/docs/sinks.md) § Session origin), and prints `log: sent` once the write has returned |
@@ -78,11 +79,12 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 | a word containing `/` | Starts the app executable at that path (`/apps/<identifier>/bin/<exec>`, such as `/apps/test.seraph.crashme/bin/crashme`) as a job, with the rest of the line as its arguments, launched as the shell launches a command: the leader mints a job badge on its resolver (`viewd.resolver`) with the ceiling `/`, charged to a sub-node of its own memory node made on first use, for each job, and spawns on it. Its stdout and stderr are copied to the leader's, and each later line is forwarded to its stdin until it ends, after which the leader prompts again. A failed mint or start prints `leader: <path>: <error>` to stderr |
 | anything else | Prints `leader: command not found: <cmd>` to stderr |
 
-The endpoint `echo` it serves under `:echo` answers five requests, which only this fixture speaks:
-label 1 replies the caller's badge, label 2 keeps the one capability the message carries and
-replies its index, label 3 replies whether the capability kept at the index its word gives still
-names an object, label 4 replies what the server's own view holds of `/files` and `/temp`, and
-label 5 replies the code its view service answers a `RESOLVE_APP` of the server's own app
+The endpoint `echo` it serves under `:echo` answers five requests, which only this fixture speaks,
+and refuses any other through the request gate ([IPC Design](../../../docs/ipc-design.md) § Request
+Contract): label 1 replies the caller's badge, label 2 keeps the one capability the message carries
+and replies its index, label 3 replies whether the capability kept at the index its word gives still
+names an object, label 4 replies what the server's own view holds of `/files` and `/temp`, and label
+5 replies the code its view service answers a `RESOLVE_APP` of the server's own app
 (`test.seraph.server`) with on a job badge, or is refused when no answer comes within 5 s
 (`src/endpoint.rs`).
 
@@ -131,7 +133,9 @@ sessions through sessiond's operator interface and drives their leader. It asser
   other client's SEND is gone (`services/svctest/src/phases/session_endpoints.rs`);
 - a `keep-client` session's `view app-server:echo` prints that the `app-server` leader's root
   lists no `files`, that `/files` is not found and that `/temp` is, and its `job app-server:echo`
-  that the leader's own app resolves on a job badge it mints; a `revoke-client` session's
+  that the leader's own app resolves on a job badge it mints; its `refused app-server:echo` prints
+  that the `app-server` leader's gate refused each request for its reason and deleted the extra
+  capability; a `revoke-client` session's
   `resolve revoke-server:echo` resolves a SEND, which a restart of `revoke-server` revokes, and a
   second `resolve` gives a SEND answered under a new identity
   (`services/svctest/src/phases/session_servers.rs`).

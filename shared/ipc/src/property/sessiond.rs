@@ -5,7 +5,8 @@
 
 //! sessiond's protocols: an open's profile name
 //! ([`sessiond_labels::unpack_open`]), and the request tables of its service,
-//! stop, resolve and round endpoints.
+//! stop and resolve endpoints; its round endpoints' is
+//! [`super::bootstrap`]'s.
 
 use super::{Input, WORD, byte};
 use crate::sessiond_labels;
@@ -22,7 +23,6 @@ pub(super) fn holds(input: &Input<'_>)
     input.gate_holds(&sessiond_labels::SERVICE_TABLE);
     input.gate_holds(&sessiond_labels::STOP_TABLE);
     input.gate_holds(&sessiond_labels::RESOLVE_TABLE);
-    input.gate_holds(&sessiond_labels::BOOTSTRAP_TABLE);
 }
 
 /// [`sessiond_labels::unpack_open`] reads an `OPEN_SESSION`'s data words

@@ -19,6 +19,10 @@
 //! the illegal instruction, for the modes that execute it) and a stack pointer in one, and, for
 //! `worker`, more than one thread.
 //!
+//! The gate phase (`crashd_gate`) checks that the live-core endpoint's request gate refuses an
+//! unknown label, a request with a word or a cap too few or too many, and one through
+//! `crashd.deny`, which carries no right.
+//!
 //! The live-core phase (`crashd_live_core`) first checks that a spawn returns with its runtime
 //! thread's pages charged ([`check_spawn_charge`]). It then asks the crash service for a live core
 //! of `crashme live` ([`check_live`]) through `caps.crashd_core`, and checks the fixture ran on
@@ -41,7 +45,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use ipc::crashd_labels;
+use ipc::gate::BadgeLayout;
+
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
 /// The fault, core and live-core phases.
@@ -55,6 +63,10 @@ pub fn faults_and_cores() -> &'static [Phase]
         Phase {
             name: "crashd_cores",
             run: crashd_cores_phase,
+        },
+        Phase {
+            name: "crashd_gate",
+            run: crashd_gate_phase,
         },
         Phase {
             name: "crashd_live_core",
@@ -200,6 +212,39 @@ fn crashd_faults_phase(_: &Caps)
     check("exception");
     check("worker");
     check_declare();
+}
+
+/// The refusals of the gate of crashd's live-core endpoint through `send`, a
+/// SEND on it.
+fn crashd_check(send: u64) -> GateCheck<'static, crashd_labels::Op, BadgeLayout>
+{
+    GateCheck {
+        table: &crashd_labels::TABLE,
+        send,
+        server: "crashd",
+        phase: "crashd_gate",
+    }
+}
+
+fn crashd_gate_phase(caps: &Caps)
+{
+    let deny = std::os::seraph::registry::lookup(ipc::published_names::CRASHD_DENY)
+        .expect("crashd_gate: crashd.deny must resolve");
+    let denied = crashd_check(deny);
+    denied.refuses_unknown_label();
+    denied.refuses_missing_right(crashd_labels::LIVE_CORE);
+    let _ = syscall::cap_delete(deny);
+
+    assert_ne!(
+        caps.crashd_core, 0,
+        "crashd_gate: no crashd.core authority delivered"
+    );
+    let holder = crashd_check(caps.crashd_core);
+    holder.refuses_unknown_label();
+    holder.refuses_too_few_words(crashd_labels::LIVE_CORE);
+    holder.refuses_extra_words(crashd_labels::LIVE_CORE);
+    holder.refuses_too_few_caps(crashd_labels::LIVE_CORE);
+    holder.refuses_extra_caps(crashd_labels::LIVE_CORE);
 }
 
 fn crashd_live_core_phase(caps: &Caps)

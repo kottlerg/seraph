@@ -28,12 +28,15 @@
 use std::os::seraph::{current_ipc_buf, startup_info};
 use std::time::{Duration, Instant};
 
+use ipc::badge::Rights;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use syscall_abi::{MAP_EXECUTABLE, MAP_READ, MAP_WRITABLE, PAGE_SIZE};
 
 use crate::bootstrap::Caps;
 use crate::phases::heap_commit::{CHUNK_PAGES, expect_region_reply, own_usage, pool_totals};
-use crate::phases::memmgr::{recheck_deferred, release_grant, try_request_contiguous};
+use crate::phases::memmgr::{
+    recheck_deferred, refuses_by_table, release_grant, try_request_contiguous,
+};
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -373,16 +376,20 @@ pub(super) fn seal() -> (u64, u64)
 
 /// The refusals of the labels' contracts: a writable executable attachment,
 /// a writable shared one, one past the object's end, a zero-object one off
-/// page 0 or executable ([`attach_refusals`]), `OBJECT_RELEASE` over a process badge,
-/// `SEAL_OBJECT` and `ATTACH_OBJECT` over an object handle
-/// ([`class_refusals`]), and a resize or a discard of an attachment
+/// page 0 or executable ([`attach_refusals`]), every request on an object handle
+/// that memmgr's request gate has no row for, and a resize or a discard of an attachment
 /// ([`resize_refusals`]).
 fn refusals(handle: u64)
 {
     let range = reserve(OBJECT_PAGES);
     let va = range.va_start();
     attach_refusals(handle, va);
-    class_refusals(handle, va);
+    refuses_by_table(
+        handle,
+        memmgr_labels::OBJECT_HANDLE,
+        Rights::NONE,
+        "memmgr_memory_objects",
+    );
     resize_refusals(handle, va);
     std::os::seraph::unreserve_pages(range);
 }
@@ -440,44 +447,6 @@ fn attach_refusals(handle: u64, va: u64)
         let got = attach(va, pages, prot, first_page, flags, object);
         assert_eq!(got, invalid, "memory_objects: {what} replied {got:#x}");
     }
-}
-
-/// The labels memmgr refuses with `UNAUTHORIZED` for the badge's class:
-/// `OBJECT_RELEASE` over svctest's own badge, and `SEAL_OBJECT` and
-/// `ATTACH_OBJECT` at `va` over an object handle.
-fn class_refusals(handle: u64, va: u64)
-{
-    let memmgr = startup_info().memmgr_endpoint;
-    let unauthorized = memmgr_errors::UNAUTHORIZED;
-    let got = call(
-        memmgr,
-        &IpcMessage::new(memmgr_labels::OBJECT_RELEASE),
-        "OBJECT_RELEASE over svctest's badge",
-    )
-    .label;
-    assert_eq!(
-        got, unauthorized,
-        "memory_objects: OBJECT_RELEASE over a process badge replied {got:#x}"
-    );
-    let seal = IpcMessage::builder(memmgr_labels::SEAL_OBJECT)
-        .word(0, 1)
-        .word(1, 0)
-        .build();
-    let got = call(handle, &seal, "SEAL_OBJECT over the handle").label;
-    assert_eq!(
-        got, unauthorized,
-        "memory_objects: SEAL_OBJECT over an object handle replied {got:#x}"
-    );
-    let got = call(
-        handle,
-        &attach_msg(va, 1, MAP_READ, 0, 0, None),
-        "ATTACH_OBJECT over the handle",
-    )
-    .label;
-    assert_eq!(
-        got, unauthorized,
-        "memory_objects: ATTACH_OBJECT over an object handle replied {got:#x}"
-    );
 }
 
 /// A private attachment at `va` that memmgr admits, then refuses to extend,

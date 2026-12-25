@@ -53,6 +53,10 @@ timed started after an RTC driver restart finds the new instance there.
 
 ## IPC Interface
 
+timed takes every request through the request gate against `timed_labels::TABLE`
+([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract): one label, on a client badge
+whatever its rights, with no data word and no cap. Any other request is refused `REQUEST_REFUSED`.
+
 * **`timed_labels::GET_WALL_TIME`** — no payload. Reply label is a
   [`timed_errors`](../../shared/ipc/src/timed_errors.rs) status code; on
   `SUCCESS`, `data[0]` is `u64` microseconds since the Unix epoch.

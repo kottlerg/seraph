@@ -8,9 +8,9 @@
 //! [`SINK_SET`](crate::log_labels::SINK_SET)
 //! (`services/logd/docs/ipc-interface.md` § Sink control).
 //!
-//! A request carries [`LOG_LABELS_VERSION`](crate::LOG_LABELS_VERSION) in
-//! `data[0]`. A reply's label is a [`crate::log_query`] reply label: its
-//! status, its entry count and whether more entries follow
+//! The count of a request's words is held by its row of the request gate
+//! (`crate::log_labels::TABLE`). A reply's label is a [`crate::log_query`]
+//! reply label: its status, its entry count and whether more entries follow
 //! ([`reply_label`]). A sink's name and a settings string travel as bytes
 //! after the fixed words, the name padded to a whole word, their lengths in
 //! one word before them.
@@ -22,12 +22,11 @@ use core::prelude::rust_2024::*;
 
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
+use crate::IpcMessage;
 use crate::log_labels::{SINK_LIST, SINK_SET};
 use crate::log_query::{
-    QUERY_INVALID, QUERY_OK, QUERY_VERSION_MISMATCH, reply_count, reply_label, reply_more,
-    reply_status,
+    QUERY_INVALID, QUERY_OK, reply_count, reply_label, reply_more, reply_status,
 };
-use crate::{IpcMessage, LOG_LABELS_VERSION};
 
 /// Sink state: its driver is resolved and its writes are answered.
 pub const SINK_SERVED: u8 = 0;
@@ -49,13 +48,16 @@ pub const SETTINGS_TEXT_MAX: usize = 256;
 /// cursor, and the drop count.
 const LIST_FIXED_WORDS: usize = 3;
 
-/// Fixed words of a [`SINK_SET`] request: the version and the two lengths.
-const SET_FIXED_WORDS: usize = 2;
+/// Fixed words of a [`SINK_SET`] request: the two lengths' word.
+const SET_FIXED_WORDS: usize = 1;
+
+/// The data words of the longest [`SINK_SET`] request.
+pub(crate) const SET_WORDS_MAX: usize = SET_FIXED_WORDS + SINK_NAME_MAX / 8 + SETTINGS_TEXT_MAX / 8;
 
 // The longest entry and the longest request fit one message.
 const _: () = assert!(
     LIST_FIXED_WORDS + SINK_NAME_MAX / 8 + SETTINGS_TEXT_MAX / 8 <= MSG_DATA_WORDS_MAX
-        && SET_FIXED_WORDS + SINK_NAME_MAX / 8 + SETTINGS_TEXT_MAX / 8 <= MSG_DATA_WORDS_MAX
+        && SET_WORDS_MAX <= MSG_DATA_WORDS_MAX
         && SINK_NAME_MAX % 8 == 0
         && SETTINGS_TEXT_MAX % 8 == 0
         && SETTINGS_TEXT_MAX <= 0xFFFF
@@ -65,23 +67,15 @@ const _: () = assert!(
 #[must_use]
 pub fn list_request(index: u64) -> IpcMessage
 {
-    IpcMessage::builder(SINK_LIST)
-        .word(0, u64::from(LOG_LABELS_VERSION))
-        .word(1, index)
-        .build()
+    IpcMessage::builder(SINK_LIST).word(0, index).build()
 }
 
-/// Read a [`SINK_LIST`] request: the index it asks for.
-///
-/// # Errors
-/// [`QUERY_VERSION_MISMATCH`] for another version.
-pub fn decode_list_request(msg: &IpcMessage) -> Result<u64, u64>
+/// The index a [`SINK_LIST`] request asks for: any value, since an index past
+/// the last sink is answered [`list_end`].
+#[must_use]
+pub fn list_index(msg: &IpcMessage) -> u64
 {
-    if msg.word(0) != u64::from(LOG_LABELS_VERSION)
-    {
-        return Err(QUERY_VERSION_MISMATCH);
-    }
-    Ok(msg.word(1))
+    msg.word(0)
 }
 
 /// One device sink, as a [`SINK_LIST`] reply carries it.
@@ -199,10 +193,7 @@ impl<'a> SetRequest<'a>
         }
         let mut words = [0u64; MSG_DATA_WORDS_MAX];
         let (fixed, rest) = words.split_at_mut(SET_FIXED_WORDS);
-        fixed.copy_from_slice(&[
-            u64::from(LOG_LABELS_VERSION),
-            (self.name.len() as u64) | ((self.settings.len() as u64) << 16),
-        ]);
+        fixed.copy_from_slice(&[(self.name.len() as u64) | ((self.settings.len() as u64) << 16)]);
         let used = pack_two(rest, self.name, self.settings)?;
         Some(
             IpcMessage::builder(SINK_SET)
@@ -214,15 +205,10 @@ impl<'a> SetRequest<'a>
     /// Read a request message.
     ///
     /// # Errors
-    /// [`QUERY_VERSION_MISMATCH`] for another version, [`QUERY_INVALID`] for
-    /// lengths past their limits or the message's words.
+    /// [`QUERY_INVALID`] for lengths past their limits or the message's words.
     pub fn decode(msg: &'a IpcMessage) -> Result<Self, u64>
     {
-        if msg.word(0) != u64::from(LOG_LABELS_VERSION)
-        {
-            return Err(QUERY_VERSION_MISMATCH);
-        }
-        let lengths = msg.word(1);
+        let lengths = msg.word(0);
         let name_len = usize::try_from(lengths & 0xFFFF).map_err(|_| QUERY_INVALID)?;
         let settings_len = usize::try_from((lengths >> 16) & 0xFFFF).map_err(|_| QUERY_INVALID)?;
         if lengths >> 32 != 0 || name_len > SINK_NAME_MAX || settings_len > SETTINGS_TEXT_MAX
@@ -274,10 +260,10 @@ mod proofs
 {
     //! The contract of logd's sink control labels (`crate::property`) on every
     //! message of up to the words below, which hold a name of up to
-    //! [`SINK_NAME_MAX`] bytes and a settings string of up to two words, and cut
-    //! both at every word. The round trip of a sink and of a `SINK_SET`
-    //! request through their encoders is fuzzed and not proved here: a proof
-    //! of it builds a message of up to
+    //! [`SINK_NAME_MAX`] bytes and a settings string of two words in a reply and
+    //! three in a `SINK_SET` request, and cut both at every word. The round
+    //! trip of a sink and of a `SINK_SET` request through their encoders is
+    //! fuzzed and not proved here: a proof of it builds a message of up to
     //! [`MSG_DATA_WORDS_MAX`](super::MSG_DATA_WORDS_MAX) words from symbolic
     //! lengths, which takes more than the 12 GiB a harness may hold; the
     //! decoders themselves are proved.
@@ -307,8 +293,8 @@ mod proofs
         property::log::list_reply_holds(&property::any_message::<7>());
     }
 
-    /// Every `SINK_SET` request of up to its two fixed words, a whole name and
-    /// two words of settings is read exactly. Unwind bound as for the reply.
+    /// Every `SINK_SET` request of up to its fixed word, a whole name and three
+    /// words of settings is read exactly. Unwind bound as for the reply.
     #[kani::proof]
     #[kani::unwind(6)]
     fn every_sink_set_request_is_read_exactly()
@@ -326,9 +312,7 @@ mod tests
     #[test]
     fn list_request_round_trips()
     {
-        assert_eq!(decode_list_request(&list_request(3)), Ok(3));
-        let old = IpcMessage::builder(SINK_LIST).word(1, 3).build();
-        assert_eq!(decode_list_request(&old), Err(QUERY_VERSION_MISMATCH));
+        assert_eq!(list_index(&list_request(3)), 3);
     }
 
     #[test]
@@ -418,7 +402,6 @@ mod tests
             settings: b"",
         };
         assert!(over.message().is_none());
-        let version = u64::from(LOG_LABELS_VERSION);
         for lengths in [
             (SINK_NAME_MAX as u64) + 1,
             ((SETTINGS_TEXT_MAX as u64) + 1) << 16,
@@ -427,13 +410,8 @@ mod tests
             6 | (40 << 16),
         ]
         {
-            let msg = IpcMessage::builder(SINK_SET)
-                .word(0, version)
-                .word(1, lengths)
-                .build();
+            let msg = IpcMessage::builder(SINK_SET).word(0, lengths).build();
             assert_eq!(SetRequest::decode(&msg), Err(QUERY_INVALID));
         }
-        let msg = IpcMessage::builder(SINK_SET).word(0, version + 1).build();
-        assert_eq!(SetRequest::decode(&msg), Err(QUERY_VERSION_MISMATCH));
     }
 }

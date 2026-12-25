@@ -11,7 +11,9 @@
 //! clock, and serves [`timed_labels::GET_WALL_TIME`] from `offset +
 //! system_info(ElapsedUs)` thereafter.
 
+use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
+use ipc::timed_labels::Op;
 use ipc::{IpcMessage, rtc_errors, rtc_labels, timed_errors, timed_labels};
 use std::os::seraph::startup_info;
 use syscall_abi::SystemInfoType;
@@ -66,14 +68,24 @@ fn kernel_elapsed_us() -> u64
     syscall::system_info(SystemInfoType::ElapsedUs as u64).unwrap_or(0)
 }
 
-/// Answer a single request, leaving the reply for the loop's next receive.
+/// Answer a single request, once the request gate admits it
+/// (`timed_labels::TABLE`), leaving the reply for the loop's next receive.
 /// `offset` is `Some` once the RTC has been successfully sampled; `None`
 /// means the boot-time lookup failed.
 fn handle_request(msg: &IpcMessage, offset: Option<u64>, reply: &mut Reply)
 {
-    let answer = match (msg.label, offset)
+    let request = match gate(&timed_labels::TABLE, msg)
     {
-        (timed_labels::GET_WALL_TIME, Some(off)) =>
+        Ok(request) => request,
+        Err(refused) =>
+        {
+            reply.set(refused.reply());
+            return;
+        }
+    };
+    let answer = match (request.op(), offset)
+    {
+        (Op::GetWallTime, Some(off)) =>
         {
             // `GET_WALL_TIME` replies one `u64` of microseconds since the
             // Unix epoch, which spans about 584 000 years.
@@ -82,11 +94,7 @@ fn handle_request(msg: &IpcMessage, offset: Option<u64>, reply: &mut Reply)
                 .word(0, now)
                 .build()
         }
-        (timed_labels::GET_WALL_TIME, None) =>
-        {
-            IpcMessage::new(timed_errors::WALL_CLOCK_UNAVAILABLE)
-        }
-        _ => IpcMessage::new(timed_errors::UNKNOWN_OPCODE),
+        (Op::GetWallTime, None) => IpcMessage::new(timed_errors::WALL_CLOCK_UNAVAILABLE),
     };
     reply.set(answer);
 }
@@ -127,7 +135,7 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, offset: Option<u64>) -> !
 /// ordinal devmgr answers `WITHDRAWN`. devmgr serves a restarted driver at
 /// the class's next ordinal, so a timed started after an RTC driver restart
 /// finds the new instance there. Returns `0` when devmgr replies anything
-/// other than success (label-version mismatch, no RTC driver served).
+/// other than success (no RTC driver served, a refused request).
 fn resolve_rtc_cap(rtc_class: u64, ipc_buf: *mut u64) -> u64
 {
     if rtc_class == 0

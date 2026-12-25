@@ -26,25 +26,20 @@ pub const OUT_OF_MEMORY_BEST_EFFORT: u64 = 2;
 /// or `OUT_OF_MEMORY_BEST_EFFORT`, and the pages they record bound its
 /// frames.
 pub const QUOTA: u64 = 3;
-/// A malformed request: the per-label cases are listed in
+/// A request the gate admitted whose content is malformed: the per-label cases are listed in
 /// `services/memmgr/docs/ipc-interface.md` (for example `want_pages == 0`
 /// or reserved flag bits on `REQUEST_MEMORY_CAPS`, an unregistered badge,
 /// or a bad region on `REGISTER_REGION`).
 pub const INVALID_ARGUMENT: u64 = 4;
-/// Procmgr-only label called over a non-procmgr badge, a node label
-/// called over a badge that is no node handle, a node label other than
-/// `NODE_QUERY_USAGE` and `NODE_CHARGE_HANDLE` called over a charge-only
-/// node handle, or another label called over a node handle.
+/// `SEAL_OBJECT` called over a badge carrying
+/// `memmgr_labels::PHYS_CLASS`, whose holder may program a device to write
+/// the frames. The request gate answers a badge whose kind or rights a label
+/// is not served on ([`crate::gate::REQUEST_REFUSED`]).
 pub const UNAUTHORIZED: u64 = 5;
 /// `REGISTER_PROCESS` could not complete: the tracking table could not
 /// take a new entry, the badge draw failed, or the reply cap could not
 /// be derived. Procmgr handles this as a process-creation failure.
 pub const TOO_MANY_PROCESSES: u64 = 6;
-/// Caller's compiled `MEMMGR_LABELS_VERSION` does not match the receiver's.
-/// `REGISTER_PROCESS` is the handshake entry point and carries the
-/// caller's version as `data[0]`; mismatch here means the caller was
-/// built against a different revision of `shared/ipc`.
-pub const LABEL_VERSION_MISMATCH: u64 = 7;
 /// The request would take the subtree of the budget node it is charged to,
 /// or of an ancestor, over its max: the caller's own node, or for a
 /// `REQUEST_MEMORY_CAPS` with `memmgr_labels::REQUEST_CHARGE_NODE` the node

@@ -17,25 +17,28 @@
 //!   object's three pages into the pages after the offset, leaving the first
 //!   grant's page 0 as it was ([`read_split`]); it is refused
 //!   `INVALID_ARGUMENT` from a page past the object's end, with a grant and
-//!   no page count for it, without a handle, and with a SEND on an endpoint
-//!   of svctest's own in the handle's place, which memmgr cannot read; and
-//!   `UNAUTHORIZED` sent on the object handle itself ([`object_read`]);
+//!   no page count for it, and with a SEND on an endpoint of svctest's own in
+//!   the handle's place, which memmgr cannot read ([`object_read`]);
 //! - `FILL_REGION` into a two-chunk demand region of svctest's backs the
 //!   pages the masks name, three, with object pages 0 to 2 in mask order,
 //!   grows svctest's usage by at least those pages, and leaves a page no mask
 //!   names zero; a repeat backs nothing; it is refused `INVALID_ARGUMENT`
-//!   without a handle, with no chunk, with chunks out of order, a base off a chunk, masks
-//!   past the object's end or a chunk of an attachment of the object, and
-//!   `UNAUTHORIZED` over the object handle, each refusal backing nothing
-//!   ([`fill_region`]);
-//! - `MARK_CHECKPOINT` from svctest is refused `UNAUTHORIZED` and leaves the
-//!   object unmarked ([`mark_refused`]).
+//!   with chunks out of order, a base off a chunk, masks past the object's
+//!   end or a chunk of an attachment of the object, each refusal backing
+//!   nothing ([`fill_region`]);
+//! - `MARK_CHECKPOINT` from svctest is refused by memmgr's request gate for
+//!   the right it lacks and leaves the object unmarked ([`mark_refused`]).
+//!
+//! What the gate refuses of the three labels otherwise (a missing handle, no
+//! chunk, a request on the object handle) the `memmgr_request_gate` and
+//! `memmgr_memory_objects` phases check.
 //!
 //! The `procmgr_checkpoint` phase requires the mark on a checkpoint's object,
 //! and `procmgr_snapshot` none on a `SNAPSHOT`'s ([`object_flags`]).
 
 use std::os::seraph::{ReservedRange, startup_info, unreserve_pages};
 
+use ipc::gate::{Refusal, refusal_of};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use syscall_abi::{MAP_READ, MAP_WRITABLE, PAGE_SIZE};
 
@@ -89,6 +92,7 @@ pub(super) fn object_flags(handle: u64, phase: &str) -> (u64, u64)
     let reply = call(
         startup_info().memmgr_endpoint,
         &IpcMessage::builder(memmgr_labels::OBJECT_READ)
+            .words(0, &[0, 0])
             .cap(handle_copy(handle))
             .build(),
         "OBJECT_READ",
@@ -155,17 +159,17 @@ impl Drop for Foreign
     }
 }
 
-/// `OBJECT_READ` sent on `target` with the words `words` and the caps
+/// `OBJECT_READ` on svctest's own memmgr cap with the words `words` and the caps
 /// `caps`, which memmgr deletes: the reply's label and its first three
 /// words.
-fn read_on(target: u64, words: &[u64], caps: &[u64]) -> (u64, u64, u64, u64)
+fn read_with(words: &[u64], caps: &[u64]) -> (u64, u64, u64, u64)
 {
     let mut b = IpcMessage::builder(memmgr_labels::OBJECT_READ).words(0, words);
     for &cap in caps
     {
         b = b.cap(cap);
     }
-    let reply = call(target, &b.build(), "OBJECT_READ");
+    let reply = call(startup_info().memmgr_endpoint, &b.build(), "OBJECT_READ");
     (reply.label, reply.word(0), reply.word(1), reply.word(2))
 }
 
@@ -173,11 +177,10 @@ fn read_on(target: u64, words: &[u64], caps: &[u64]) -> (u64, u64, u64, u64)
 /// of `handle` and, when given, the destination cap `cap`.
 fn read(handle: u64, words: &[u64], cap: Option<u64>) -> (u64, u64, u64, u64)
 {
-    let own = startup_info().memmgr_endpoint;
     match cap
     {
-        Some(cap) => read_on(own, words, &[handle_copy(handle), cap]),
-        None => read_on(own, words, &[handle_copy(handle)]),
+        Some(cap) => read_with(words, &[handle_copy(handle), cap]),
+        None => read_with(words, &[handle_copy(handle)]),
     }
 }
 
@@ -189,31 +192,18 @@ fn object_read(handle: u64)
         (0, OBJECT_PAGES),
         "{PHASE}: OBJECT_READ of a sealed object"
     );
-    let past = read(handle, &[OBJECT_PAGES.saturating_add(1)], None);
+    let past = read(handle, &[OBJECT_PAGES.saturating_add(1), 0], None);
     assert_eq!(
         past.0,
         memmgr_errors::INVALID_ARGUMENT,
         "{PHASE}: OBJECT_READ from a page past the object's end"
     );
-    let own = startup_info().memmgr_endpoint;
-    let unnamed = read_on(own, &[], &[]);
-    assert_eq!(
-        unnamed.0,
-        memmgr_errors::INVALID_ARGUMENT,
-        "{PHASE}: OBJECT_READ without a handle"
-    );
     let foreign = Foreign::new(PHASE);
-    let forged = read_on(own, &[], &[foreign.send()]);
+    let forged = read_with(&[0, 0], &[foreign.send()]);
     assert_eq!(
         forged.0,
         memmgr_errors::INVALID_ARGUMENT,
         "{PHASE}: OBJECT_READ with a SEND on svctest's own endpoint as the handle"
-    );
-    let unauthorized = read_on(handle, &[], &[]);
-    assert_eq!(
-        unauthorized.0,
-        memmgr_errors::UNAUTHORIZED,
-        "{PHASE}: OBJECT_READ sent on the object handle"
     );
 
     let (grant, id) = try_request_contiguous(2)
@@ -275,8 +265,7 @@ fn read_split(handle: u64)
     // SAFETY: the first grant's page 0 is mapped read-write above; no
     // reference points into it.
     unsafe { std::ptr::write_volatile(va as *mut u64, UNWRITTEN_MARK) };
-    let split = read_on(
-        startup_info().memmgr_endpoint,
+    let split = read_with(
         &[0, 1, 1, 2],
         &[handle_copy(handle), memory_copy(first), memory_copy(second)],
     );
@@ -301,10 +290,10 @@ fn read_split(handle: u64)
     release_grant(second, second_id);
 }
 
-/// `FILL_REGION` over `target` from object page `first` over the chunks
-/// `chunks`, each its base and its mask, carrying `cap` when given: the
-/// reply's label and its first word.
-fn fill_on(target: u64, first: u64, chunks: &[(u64, u64)], cap: Option<u64>) -> (u64, u64)
+/// `FILL_REGION` over svctest's own memmgr cap from object page `first` over
+/// the chunks `chunks`, each its base and its mask, with a copy of `handle`:
+/// the reply's label and its first word.
+fn fill(first: u64, chunks: &[(u64, u64)], handle: u64) -> (u64, u64)
 {
     let mut b = IpcMessage::builder(memmgr_labels::FILL_REGION)
         .word(0, first)
@@ -315,24 +304,9 @@ fn fill_on(target: u64, first: u64, chunks: &[(u64, u64)], cap: Option<u64>) -> 
             .word(2usize.saturating_add(i.saturating_mul(2)), va)
             .word(3usize.saturating_add(i.saturating_mul(2)), mask);
     }
-    let msg = match cap
-    {
-        Some(cap) => b.cap(cap).build(),
-        None => b.build(),
-    };
-    let reply = call(target, &msg, "FILL_REGION");
+    let msg = b.cap(handle_copy(handle)).build();
+    let reply = call(startup_info().memmgr_endpoint, &msg, "FILL_REGION");
     (reply.label, reply.word(0))
-}
-
-/// `FILL_REGION` over svctest's own memmgr cap with a copy of `handle`.
-fn fill(first: u64, chunks: &[(u64, u64)], handle: u64) -> (u64, u64)
-{
-    fill_on(
-        startup_info().memmgr_endpoint,
-        first,
-        chunks,
-        Some(handle_copy(handle)),
-    )
 }
 
 /// A fresh demand region of `pages` pages, writable, registered with
@@ -436,17 +410,6 @@ fn fill_region(handle: u64)
 fn fill_refusals(handle: u64, va: u64, next: u64)
 {
     let invalid = memmgr_errors::INVALID_ARGUMENT;
-    let memmgr = startup_info().memmgr_endpoint;
-    assert_eq!(
-        fill_on(memmgr, 0, &[(va, 1)], None).0,
-        invalid,
-        "{PHASE}: FILL_REGION without a handle"
-    );
-    assert_eq!(
-        fill(0, &[], handle).0,
-        invalid,
-        "{PHASE}: FILL_REGION of no chunk"
-    );
     assert_eq!(
         fill(0, &[(next, 1), (va, 1)], handle).0,
         invalid,
@@ -461,11 +424,6 @@ fn fill_refusals(handle: u64, va: u64, next: u64)
         fill(2, &[(va, 0b11)], handle).0,
         invalid,
         "{PHASE}: FILL_REGION past the object's end"
-    );
-    assert_eq!(
-        fill_on(handle, 0, &[(va, 1)], None).0,
-        memmgr_errors::UNAUTHORIZED,
-        "{PHASE}: FILL_REGION over the object handle"
     );
     let attached = reserve(OBJECT_PAGES);
     let attached_va = attached.va_start();
@@ -496,11 +454,12 @@ fn mark_refused(handle: u64)
         .cap(handle_copy(handle))
         .cap(account)
         .build();
-    let got = memmgr_label(&msg, "MARK_CHECKPOINT");
+    let reply = call(startup_info().memmgr_endpoint, &msg, "MARK_CHECKPOINT");
     assert_eq!(
-        got,
-        memmgr_errors::UNAUTHORIZED,
-        "{PHASE}: MARK_CHECKPOINT from svctest replied {got:#x}"
+        refusal_of(&reply),
+        Some(Refusal::MissingRight),
+        "{PHASE}: MARK_CHECKPOINT from svctest replied {:#x}",
+        reply.label
     );
     assert_eq!(
         object_flags(handle, PHASE).0,

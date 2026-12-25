@@ -10,6 +10,20 @@
 //! cap installed in `ProcessInfo.memmgr_endpoint_cap`. Procmgr is the
 //! privileged caller that registers and retires process badges.
 //!
+//! memmgr serves one endpoint, on which every request passes the request gate
+//! ([`crate::gate`]) and [`TABLE`] before its handler runs: a node label on a
+//! node handle ([`NODE_HANDLE`]) carrying the label's right,
+//! [`OBJECT_RELEASE`] on an object handle ([`OBJECT_HANDLE`]), and every other
+//! label, and the kernel's fault message, on a client badge (kind 0): the
+//! process-management labels on one carrying [`PROCESS_AUTHORITY`], the swap
+//! labels on one carrying [`SWAP_AUTHORITY`], [`QUERY_POOL_STATUS`] on one
+//! carrying [`POOL_STATUS`], and the rest on any. The gate refuses every other
+//! request, one of the wrong word or capability count among them, with
+//! [`crate::gate::REQUEST_REFUSED`] and deletes its capabilities; the error
+//! codes below answer the refusals the handlers make on a request's content.
+//! The words of a request of a variable length are read by its decoder in
+//! [`crate::memmgr_requests`].
+//!
 //! See `services/memmgr/docs/ipc-interface.md` for the authoritative wire
 //! shape.
 
@@ -19,69 +33,70 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::badge::{Badge, Kind, Rights};
+use crate::badge::{Kind, Rights};
+use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL, fault_row};
 
 /// Allocate one or more Memory caps covering `want_pages` pages, or fewer
 /// for a best-effort partial grant, whose caller requests the remainder
 /// again; with `REQUIRE_CONTIGUOUS`, exactly one cap covering all
-/// `want_pages`, or a failure. Callable from any badged cap but a node
-/// handle, the swap authority or an object handle;
-/// [`super::memmgr_grant_layout`] checks the reply shape. Specified in
+/// `want_pages`, or a failure. Served on any client badge a process record
+/// carries; [`super::memmgr_grant_layout`] checks the reply shape. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 1:
 /// `REQUEST_MEMORY_CAPS`. With [`REQUEST_CHARGE_NODE`] the grant is
 /// charged to the node of the node handle in `caps[0]`.
 pub const REQUEST_MEMORY_CAPS: u64 = 1;
 /// Return previously granted regions to the pool mid-life, named by the
-/// opaque region id the grant reply reported, from any badged cap but a
-/// node handle, the swap authority or an object handle. Specified in
+/// opaque region id the grant reply reported: `data[0]` their count, 0 to
+/// recheck memmgr's deferred list alone, and the ids after it
+/// ([`crate::memmgr_requests::region_ids`]). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 2:
 /// `RELEASE_MEMORY_CAPS`.
 pub const RELEASE_MEMORY_CAPS: u64 = 2;
 /// Procmgr-only: register a new process and receive the badged SEND cap
 /// procmgr installs in the new process's `ProcessInfo.memmgr_endpoint_cap`.
-/// `data[1]` carries the flags ([`REGISTER_PHYS_CLASS`],
-/// [`REGISTER_RESERVE`], [`REGISTER_MAX`]), `data[2]` the memmgr badge of
-/// the process whose budget node is the new node's parent (0 for a
-/// top-level node), and `data[3]` the max in pages with [`REGISTER_MAX`].
+/// `data[0]` carries the flags ([`REGISTER_FLAGS`]), `data[1]` the memmgr
+/// badge of the process whose budget node is the new node's parent (0 for a
+/// top-level node), and `data[2]` the max in pages, read with
+/// [`REGISTER_MAX`] alone.
 /// The reply carries the badge in `data[0]` and the max the node took, after
 /// memmgr's clamp, in `data[1]`, the process's SEND in `caps[0]`, and with
 /// [`REGISTER_NODE_HANDLE`] the new node's handle in `caps[1]`. With
 /// [`REGISTER_CHARGE_NODE`] the request's `caps[0]` is a node handle whose
-/// node is the parent in place of `data[2]`'s. Specified in
+/// node is the parent in place of `data[1]`'s. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 3:
 /// `REGISTER_PROCESS`. [`register_rights`] reads the flags.
 pub const REGISTER_PROCESS: u64 = 3;
-/// [`REGISTER_PROCESS`] flag (`data[1]` bit 0): register the process
+/// [`REGISTER_PROCESS`] flag (`data[0]` bit 0): register the process
 /// phys-class, so its grants keep `RIGHTS_MEM_PHYS`. procmgr sets it only
 /// for a child created with
 /// [`CREATE_PHYS_ACCESS`](super::procmgr_labels::CREATE_PHYS_ACCESS)
 /// (devmgr and the IOMMU drivers).
 pub const REGISTER_PHYS_CLASS: u64 = 1 << 0;
-/// [`REGISTER_PROCESS`] flag (`data[1]` bit 1): the new budget node is in
+/// [`REGISTER_PROCESS`] flag (`data[0]` bit 1): the new budget node is in
 /// the system reserve. memmgr refuses it under a parent outside the
 /// reserve.
 pub const REGISTER_RESERVE: u64 = 1 << 1;
-/// [`REGISTER_PROCESS`] flag (`data[1]` bit 2): `data[3]` carries the new
+/// [`REGISTER_PROCESS`] flag (`data[0]` bit 2): `data[2]` carries the new
 /// budget node's max in pages, which memmgr clamps to what the parent and
 /// every ancestor have left. Without it the node has no max.
 pub const REGISTER_MAX: u64 = 1 << 2;
-/// [`REGISTER_PROCESS`] flag (`data[1]` bit 3): the reply carries a node
+/// [`REGISTER_PROCESS`] flag (`data[0]` bit 3): the reply carries a node
 /// handle ([`NODE_HANDLE`]) to the new process's budget node in
 /// `caps[1]`.
 pub const REGISTER_NODE_HANDLE: u64 = 1 << 3;
-/// [`REGISTER_PROCESS`] flag (`data[1]` bit 4): the request's `caps[0]` is
+/// [`REGISTER_PROCESS`] flag (`data[0]` bit 4): the request's `caps[0]` is
 /// a node handle ([`NODE_HANDLE`]), and the new budget node is made
-/// under the node it names, `data[2]` being ignored. memmgr reads the
+/// under the node it names, `data[1]` being ignored. memmgr reads the
 /// handle's badge with `SYS_ENDPOINT_BADGE` and refuses a cap that is not
 /// a SEND on its endpoint carrying a live node handle's key.
 pub const REGISTER_CHARGE_NODE: u64 = 1 << 4;
-/// [`REGISTER_PROCESS`] flag (`data[1]` bit 5): the process's badge carries
+/// [`REGISTER_PROCESS`] flag (`data[0]` bit 5): the process's badge carries
 /// [`POOL_STATUS`], so it may read the full pool status
 /// ([`QUERY_POOL_STATUS`]). procmgr sets it for every process outside a
 /// session's tree and for none inside one.
 pub const REGISTER_POOL_STATUS: u64 = 1 << 5;
 /// Every [`REGISTER_PROCESS`] flag; memmgr refuses a request setting another
-/// bit of `data[1]` with `INVALID_ARGUMENT`.
+/// bit of `data[0]` with `INVALID_ARGUMENT`.
 pub const REGISTER_FLAGS: u64 = REGISTER_PHYS_CLASS
     | REGISTER_RESERVE
     | REGISTER_MAX
@@ -93,7 +108,8 @@ pub const REGISTER_FLAGS: u64 = REGISTER_PHYS_CLASS
 /// whose flags word is `flags`: [`PHYS_CLASS`] with
 /// [`REGISTER_PHYS_CLASS`] and [`POOL_STATUS`] with
 /// [`REGISTER_POOL_STATUS`], and no other; `None` when `flags` sets a bit
-/// outside [`REGISTER_FLAGS`]. No process badge carries [`SWAP_AUTHORITY`].
+/// outside [`REGISTER_FLAGS`]. No process badge it gives rights for carries
+/// [`SWAP_AUTHORITY`] or [`PROCESS_AUTHORITY`].
 #[must_use]
 pub const fn register_rights(flags: u64) -> Option<Rights>
 {
@@ -124,15 +140,13 @@ pub const fn register_rights(flags: u64) -> Option<Rights>
 /// `RIGHTS_MEM_PHYS`. memmgr mints each process badge of kind 0 over 48
 /// random bits, carrying this right for a phys-class process alone; the only
 /// other right it can carry is [`POOL_STATUS`] ([`register_rights`]). init
-/// mints procmgr's badge on memmgr's endpoint of kind 0 with no right, so
-/// procmgr's own grants lack `RIGHTS_MEM_PHYS`.
+/// mints procmgr's badge on memmgr's endpoint without it, so procmgr's own
+/// grants lack `RIGHTS_MEM_PHYS`.
 pub const PHYS_CLASS: Rights = Rights::bit::<0>();
 /// Right of a client badge on memmgr's endpoint, right 1 of kind 0: the
 /// authority to serve the swap labels ([`SWAP_REGISTER`] to
 /// [`SWAP_WANTED`]), the swap service's interface to memmgr's disk tier.
-/// init mints it over identity 0, and no process badge carries it, so memmgr
-/// serves the swap labels only on a client badge carrying it, and refuses
-/// them with `UNAUTHORIZED` otherwise. Specified in
+/// init mints it over identity 0, and no process badge carries it. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
 pub const SWAP_AUTHORITY: Rights = Rights::bit::<1>();
 /// Right of a client badge on memmgr's endpoint, right 2 of kind 0: the
@@ -140,22 +154,33 @@ pub const SWAP_AUTHORITY: Rights = Rights::bit::<1>();
 /// machine's memory shape. memmgr mints it into the badge of a process
 /// registered with [`REGISTER_POOL_STATUS`], which procmgr asks for every
 /// process outside a session's tree; init mints procmgr's badge without it.
-/// memmgr serves `QUERY_POOL_STATUS` only on a client badge carrying it, and
-/// refuses it with `UNAUTHORIZED` otherwise; every client badge may read the
-/// coarse status ([`QUERY_PRESSURE`]). Specified in
+/// Every client badge may read the coarse status ([`QUERY_PRESSURE`]).
+/// Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
 pub const POOL_STATUS: Rights = Rights::bit::<2>();
+/// Right of a client badge on memmgr's endpoint, right 3 of kind 0: the
+/// authority over processes, which the labels only procmgr sends need:
+/// [`REGISTER_PROCESS`], [`PROCESS_DIED`], [`DONATE_MEMORY_CAPS`],
+/// [`DELEGATE_ASPACE`], [`MAKE_RESIDENT`], [`MAKE_PRIVATE`],
+/// [`CAPTURE_CHUNKS`], [`MARK_CHECKPOINT`], [`MARK_NO_LEND`] and
+/// [`QUERY_RESIDENCY`]. init mints it into procmgr's badge, and memmgr mints
+/// no badge that carries it ([`register_rights`]). Specified in
+/// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
+pub const PROCESS_AUTHORITY: Rights = Rights::bit::<3>();
 /// Every right a client badge on memmgr's endpoint may carry: [`PHYS_CLASS`],
-/// [`SWAP_AUTHORITY`] and [`POOL_STATUS`] (docs/capability-model.md § Kind
-/// and rights pattern).
-pub const CLIENT_RIGHTS: Rights = PHYS_CLASS.union(SWAP_AUTHORITY).union(POOL_STATUS);
+/// [`SWAP_AUTHORITY`], [`POOL_STATUS`] and [`PROCESS_AUTHORITY`]
+/// (docs/capability-model.md § Kind and rights pattern).
+pub const CLIENT_RIGHTS: Rights = PHYS_CLASS
+    .union(SWAP_AUTHORITY)
+    .union(POOL_STATUS)
+    .union(PROCESS_AUTHORITY);
 
 /// Kind of a node handle on memmgr's endpoint, kind 1: a SEND whose
-/// identity is a random key naming one budget node, and whose rights are the
-/// node labels ([`node_label_right`]) it may be served and
+/// identity is a random key naming one budget node, and whose rights are
+/// those of the node labels it may be served, one a label, and
 /// [`NODE_REGISTER`]. memmgr serves a node label only on a badge of this
-/// kind carrying the label's right, and no other label on one, and refuses
-/// the rest with `UNAUTHORIZED`. A full handle carries
+/// kind carrying the label's right, and no other label on one ([`TABLE`]). A
+/// full handle carries
 /// [`NODE_HANDLE_RIGHTS`], a charge-only one [`NODE_CHARGE_ONLY`].
 /// Specified in `services/memmgr/docs/ipc-interface.md` § Node Handles.
 pub const NODE_HANDLE: Kind = Kind::new::<1>();
@@ -195,32 +220,6 @@ pub const NODE_HANDLE_RIGHTS: Rights = NODE_RIGHT_SET_MAX
 /// `REGISTER_PROCESS` ([`REGISTER_CHARGE_NODE`]). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Node Handles.
 pub const NODE_CHARGE_ONLY: Rights = NODE_RIGHT_QUERY_USAGE.union(NODE_RIGHT_CHARGE_HANDLE);
-/// The right of a node handle that node label `opcode` needs: one per
-/// label, [`NODE_SET_MAX`] to [`NODE_RELEASE`], [`NODE_SET_RECLAIM`] and
-/// [`NODE_CHARGE_HANDLE`]; `None` for every other label. Specified in
-/// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
-#[must_use]
-pub const fn node_label_right(opcode: u64) -> Option<Rights>
-{
-    match opcode
-    {
-        NODE_SET_MAX => Some(NODE_RIGHT_SET_MAX),
-        NODE_CREATE => Some(NODE_RIGHT_CREATE),
-        NODE_QUERY_USAGE => Some(NODE_RIGHT_QUERY_USAGE),
-        NODE_REGISTER_LIMIT => Some(NODE_RIGHT_REGISTER_LIMIT),
-        NODE_RELEASE => Some(NODE_RIGHT_RELEASE),
-        NODE_SET_RECLAIM => Some(NODE_RIGHT_SET_RECLAIM),
-        NODE_CHARGE_HANDLE => Some(NODE_RIGHT_CHARGE_HANDLE),
-        _ => None,
-    }
-}
-/// Whether `opcode` is a node label, which memmgr serves only on a node
-/// handle ([`NODE_HANDLE`]) carrying its right ([`node_label_right`]).
-#[must_use]
-pub const fn is_node_label(opcode: u64) -> bool
-{
-    node_label_right(opcode).is_some()
-}
 
 /// Kind of an object handle on memmgr's endpoint, kind 2 with no rights: a
 /// SEND whose identity is a random key naming one memory object
@@ -228,10 +227,11 @@ pub const fn is_node_label(opcode: u64) -> bool
 /// ([`ATTACH_OBJECT`]), to read its pages ([`OBJECT_READ`]) and to back the
 /// caller's own pages with copies of them ([`FILL_REGION`]), each of which
 /// is sent on the caller's own memmgr SEND and takes the handle as a cap, and
-/// to release the object's handle state ([`OBJECT_RELEASE`], the object label
-/// of [`is_object_label`]), which is sent on the handle itself. memmgr serves
-/// the object label only on a badge of this kind, and no other label on one,
-/// and refuses the rest with `UNAUTHORIZED`. Specified in
+/// to release the object's handle state ([`OBJECT_RELEASE`]), which is sent on
+/// the handle itself, the one label memmgr serves on a badge of this kind
+/// ([`TABLE`]): every other label about an object takes its handle as a cap on
+/// the caller's own memmgr SEND, so a process never relies on an answer from a
+/// cap another party handed it. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Object Handles.
 pub const OBJECT_HANDLE: Kind = Kind::new::<2>();
 /// Procmgr-only: notify process death. `data[0]` carries the dead process's
@@ -262,9 +262,8 @@ pub const TEARDOWN_WAIT: u64 = 2;
 /// `DONATE_MEMORY_CAPS`.
 pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// Read-only query of the all-RAM-accounted identity, the machine's memory
-/// shape. Served only on a client badge carrying [`POOL_STATUS`], refused
-/// `UNAUTHORIZED` on any other; returns aggregate counts only — no caps, no
-/// state change. A process without the right reads the level and the draw
+/// shape. Served only on a client badge carrying [`POOL_STATUS`]; returns
+/// aggregate counts only — no caps, no state change. A process without the right reads the level and the draw
 /// room's state from [`QUERY_PRESSURE`].
 ///
 /// Wire format: request carries no words. Reply (`SUCCESS`):
@@ -481,9 +480,8 @@ pub const REGION_NO_EVICT: u64 = 1 << 1;
 /// * `caps[0]` — the child `AddressSpace` cap (MAP rights); ownership
 ///   transfers to memmgr.
 ///
-/// Reply: `memmgr_errors::SUCCESS`; `UNAUTHORIZED` (caller is not
-/// procmgr); or `INVALID_ARGUMENT` (unknown badge or missing cap — a
-/// stray transferred cap is dropped).
+/// Reply: `memmgr_errors::SUCCESS`; or `INVALID_ARGUMENT` (unknown badge; the
+/// cap is deleted).
 pub const DELEGATE_ASPACE: u64 = 8;
 
 /// Unregister a demand-paged region previously [`REGISTER_REGION`]'d,
@@ -543,8 +541,8 @@ pub const QUERY_MEMORY_USAGE: u64 = 10;
 /// registers every process at start.
 ///
 /// Reply: `memmgr_errors::SUCCESS`; or `INVALID_ARGUMENT` (unknown badge,
-/// zero level bits, a bit of either mask above the low 32, or `caps[0]` missing or not a Notification with Notify; the
-/// cap is deleted). Specified in `services/memmgr/docs/ipc-interface.md`
+/// zero level bits, a bit of either mask above the low 32, or `caps[0]` not a
+/// Notification with Notify; the cap is deleted). Specified in `services/memmgr/docs/ipc-interface.md`
 /// § Label 11: `REGISTER_PRESSURE`.
 pub const REGISTER_PRESSURE: u64 = 11;
 
@@ -687,7 +685,7 @@ pub const DEMAND_CHUNK_BYTES: u64 = 64 * 1024;
 /// pages discarded (also for a range already discarded);
 /// `INVALID_ARGUMENT` (unknown badge, no region holding `va`, a region an
 /// `UNREGISTER_REGION` has marked, or a range that breaks the rule above or
-/// leaves the region); or `UNAUTHORIZED` (a node handle). Specified in
+/// leaves the region). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 20: `DISCARD_RANGE`.
 pub const DISCARD_RANGE: u64 = 20;
 
@@ -719,7 +717,6 @@ pub const DISCARD_RANGE: u64 = 20;
 /// `0`; and `data[2]` where the walk stopped: `data[0]` when not pending,
 /// else past every chunk on disk memmgr posted, from which a reader that will
 /// wait no longer asks again, passing those chunks over;
-/// `UNAUTHORIZED` (caller is not procmgr);
 /// `INVALID_ARGUMENT` (unknown badge, zero length, or a range
 /// past the address space); or `OUT_OF_MEMORY_BEST_EFFORT` (a chunk could
 /// not be restored, for want of free RAM or a map). Specified in
@@ -733,11 +730,11 @@ pub const RESIDENT_PENDING: u64 = 1;
 /// `caps[0`] is a SEND on the endpoint memmgr redirects each fault on an
 /// on-disk chunk to; `data[0]` the swap slots the service's partition holds,
 /// each [`DEMAND_CHUNK_BYTES`]; `caps[1]`, optional, a Notification with the
-/// Notify right memmgr sends `data[1]` (nonzero) on when [`MAKE_RESIDENT`]
-/// posts a slot word for the swap service to take with [`SWAP_WANTED`]. A
-/// registration replaces the one before it and ends every write in flight,
-/// each writing chunk staying in memmgr, compressed on its store runs or raw
-/// on its runs.
+/// Notify right memmgr sends `data[1]` on when [`MAKE_RESIDENT`] posts a slot
+/// word for the swap service to take with [`SWAP_WANTED`]; `data[1]` is always
+/// sent, nonzero with `caps[1]` and ignored without it. A registration
+/// replaces the one before it and ends every write in flight, each writing
+/// chunk staying in memmgr, compressed on its store runs or raw on its runs.
 /// Reply: `SUCCESS` with `data[0]` the slots memmgr uses; `INVALID_ARGUMENT`
 /// when `caps[0]` is no endpoint cap, the count is 0 or below a slot ever
 /// taken, or `caps[1]` is present and no Notification with the Notify right or
@@ -789,18 +786,19 @@ pub const SWAP_WANTED_WORDS: u64 = 8;
 /// Seal grants of the caller, attributed by `recv.badge`, into an immutable
 /// memory object. `data[0]` is the count of grants, 1 to
 /// [`SEAL_OBJECT_MAX_GRANTS`], and the words after it name each by the region
-/// id its grant reply reported, in the order of the object's pages. The caller
-/// hands back the grants' Memory caps with the request, as for
-/// [`RELEASE_MEMORY_CAPS`], and has unmapped them: memmgr seals only grants
+/// id its grant reply reported, in the order of the object's pages
+/// ([`crate::memmgr_requests::region_ids`]). The caller
+/// may hand back the grants' Memory caps with the request, which memmgr
+/// deletes, and has unmapped them: memmgr seals only grants
 /// no process holds a cap to, maps or has retyped, and otherwise changes
 /// nothing. A grant charged to a node handle's node ([`REQUEST_CHARGE_NODE`]),
 /// whose charge the object, which outlives the caller, could not return,
 /// refuses the seal whole. The frames stay charged to the caller's budget
 /// node until the object is freed. Reply: `SUCCESS` with `data[0]` the
 /// object's pages and `caps[0]` an object handle ([`OBJECT_HANDLE`]);
-/// `INVALID_ARGUMENT` (unknown badge, a count out of range, an id that names
-/// no grant of the caller or is named twice, a grant charged to a node
-/// handle's node, or a grant still held, mapped or retyped);
+/// `INVALID_ARGUMENT` (unknown badge, a count out of range or not that of the
+/// ids sent, an id that names no grant of the caller or is named twice, a grant
+/// charged to a node handle's node, or a grant still held, mapped or retyped);
 /// `UNAUTHORIZED` (a phys-class caller); or `QUOTA` (memmgr's metadata or
 /// `CSpace` is full). The seal maps nothing. A reply that does not reach the
 /// caller undoes the seal.
@@ -868,7 +866,7 @@ pub const OBJECT_RELEASE: u64 = 29;
 /// Reply: `memmgr_errors::SUCCESS` with `data[0]` where memmgr stopped:
 /// `va + len_bytes` when the whole range is done, else the address to send
 /// the request again from, memmgr making at most a few copies per request;
-/// `UNAUTHORIZED` (caller is not procmgr); `INVALID_ARGUMENT` (unknown badge,
+/// `INVALID_ARGUMENT` (unknown badge,
 /// zero length, or a range past the address space); `QUOTA` (memmgr's
 /// metadata is full); or `OUT_OF_MEMORY_BEST_EFFORT` (a shared attachment's
 /// copy is refused a page, as a committed `REGISTER_REGION` is, or a copy
@@ -894,14 +892,17 @@ pub const MAKE_PRIVATE: u64 = 30;
 /// cannot read (its stored bytes fail to decode, or its frames or store runs
 /// cannot be mapped) it reports with its backed pages unwritten.
 ///
-/// Wire format (`crate::memmgr_capture`):
+/// Wire format (`crate::memmgr_requests::decode_capture`,
+/// `crate::memmgr_capture`):
 /// * `data[0]` — the process's memmgr badge (from its `REGISTER_PROCESS`
 ///   reply).
 /// * `data[1]` — the cursor, where the walk starts: page-aligned, and the
 ///   base of a chunk when it lies in a region.
 /// * `data[2]` — the end, past the cursor, aligned as the cursor is.
 /// * `data[3]` — flags: [`CAPTURE_COUNT`], [`CAPTURE_IMAGE`], or 0.
-/// * `data[4]` — the page offset into `caps[0]` where the destination starts.
+/// * `data[4]` — the page offset into `caps[0]` where the destination starts;
+///   a [`CAPTURE_COUNT`] request, which carries no destination cap, ends at
+///   `data[3]`.
 /// * `data[5 + i]` — the destination pages of `caps[i]`, from that offset for
 ///   `caps[0]`.
 /// * `caps` — Memory caps with the map and write rights, then, with
@@ -916,9 +917,10 @@ pub const MAKE_PRIVATE: u64 = 30;
 /// (`memmgr_capture::Descriptor`). With [`CAPTURE_COUNT`]: `data[0]` the
 /// cursor, `data[1]` the pages a copy request would write that the process
 /// does not map, and `data[2]` the chunks on disk walked whose slot word
-/// memmgr posted. `UNAUTHORIZED` (caller is not procmgr); `INVALID_ARGUMENT`
+/// memmgr posted. `INVALID_ARGUMENT`
 /// (unknown badge, an end not past the cursor, a cursor or an end inside a
-/// chunk, a flag bit not defined, a page count missing for a cap, or an image
+/// chunk, a flag bit not defined, words or caps that do not match
+/// the flags, or an image
 /// handle that names no live object); `OUT_OF_MEMORY_BEST_EFFORT` (the
 /// kernel did not write a destination page). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 31: `CAPTURE_CHUNKS`.
@@ -1044,10 +1046,9 @@ pub const REGISTER_DONATION_END: u64 = 34;
 /// destination, at most [`OBJECT_READ_PAGES`] of them and none past the
 /// object's end. Reply: `SUCCESS` with `data[0]` the pages copied,
 /// `data[1]` the object's flags ([`OBJECT_CHECKPOINT`]) and `data[2]` its
-/// pages; `INVALID_ARGUMENT` (no cap, a cap that is no live object handle,
-/// a first page past the object's end, or a destination page count missing
-/// for a cap); `UNAUTHORIZED` (a badge that is a node handle or an object
-/// handle); or `OUT_OF_MEMORY_BEST_EFFORT` (the kernel did not write a
+/// pages; `INVALID_ARGUMENT` (a cap that is no live object handle, a first
+/// page past the object's end, or page counts that do not match the
+/// destination caps one for one); or `OUT_OF_MEMORY_BEST_EFFORT` (the kernel did not write a
 /// destination page). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 35: `OBJECT_READ`.
 pub const OBJECT_READ: u64 = 35;
@@ -1079,11 +1080,10 @@ pub const OBJECT_CHECKPOINT: u64 = 1 << 0;
 /// failure part way or a reply that did not arrive, backs only the named
 /// pages still holding none. Reply: `SUCCESS` with
 /// `data[0]` the pages backed; `INVALID_ARGUMENT` (unknown badge, no
-/// delegated address space, a count out of range, a base off a chunk of such
-/// a region or not above the one before, mask bits past a chunk, a cap that
+/// delegated address space, a count out of range or not that of the chunks
+/// sent, a base off a chunk of such a region or not above the one before, mask bits past a chunk, a cap that
 /// is no live object handle, object pages past its end, or a named page
-/// holding no data in a chunk that is not resident); `UNAUTHORIZED`
-/// (a badge that is a node handle or an object handle); `LIMIT`,
+/// holding no data in a chunk that is not resident); `LIMIT`,
 /// `OUT_OF_MEMORY_BEST_EFFORT` or `QUOTA` as for the fault that would back
 /// the page, and `OUT_OF_MEMORY_BEST_EFFORT` when the request's own draws
 /// evicted a chunk it names, the pages before staying backed; the
@@ -1099,10 +1099,9 @@ pub const FILL_CHUNKS: u64 = 4;
 /// memmgr deletes both. memmgr marks the object when the handle names a live
 /// object and the account's badge is that of the process record that sealed
 /// it; the mark stays with the object for its life, and [`OBJECT_READ`]
-/// reports it. Reply: `SUCCESS`; `INVALID_ARGUMENT` (a cap missing, a
-/// handle that names no live object, or an account that is not memmgr's or
-/// names another record than the object's sealer); or `UNAUTHORIZED` (the
-/// caller is not procmgr). Specified in
+/// reports it. Reply: `SUCCESS`; or `INVALID_ARGUMENT` (a handle that names no
+/// live object, or an account that is not memmgr's or names another record
+/// than the object's sealer). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 37: `MARK_CHECKPOINT`.
 pub const MARK_CHECKPOINT: u64 = 37;
 
@@ -1123,8 +1122,8 @@ pub const MARK_CHECKPOINT: u64 = 37;
 /// The first request sets the mark, which stays with the record for its life.
 /// Each request unlends the lent chunks it reaches, visiting a bounded number
 /// of regions and chunks. Reply: `SUCCESS` with `data[0]` 1 when the walk is
-/// done, else 0 with `data[1]` the address to ask again from; `UNAUTHORIZED`
-/// (caller is not procmgr); or `INVALID_ARGUMENT` (unknown badge). Specified in
+/// done, else 0 with `data[1]` the address to ask again from; or
+/// `INVALID_ARGUMENT` (unknown badge). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 38: `MARK_NO_LEND`.
 pub const MARK_NO_LEND: u64 = 38;
 
@@ -1139,7 +1138,7 @@ pub const MARK_NO_LEND: u64 = 38;
 /// * `data[1]` — `va`, page-aligned.
 /// * `data[2]` — `len_bytes`, a nonzero multiple of the page size.
 /// * `data[3]` — a NUMA node `n` as `n + 1`, whose resident pages
-///   [`RESIDENCY_ON_NODE`] counts; 0 (or absent) for none.
+///   [`RESIDENCY_ON_NODE`] counts; 0 for none.
 ///
 /// memmgr walks a bounded number of regions and chunks per request, and for a
 /// node reads the node of a bounded number of resident frames, each
@@ -1151,7 +1150,7 @@ pub const MARK_NO_LEND: u64 = 38;
 /// the address to send the request again from; and the words
 /// [`RESIDENCY_RESIDENT`] to [`RESIDENCY_UNREGISTERED`] the pages from `va`
 /// to there in each state, which sum to those pages, and [`RESIDENCY_ON_NODE`];
-/// `UNAUTHORIZED` (caller is not procmgr); or `INVALID_ARGUMENT` (unknown
+/// or `INVALID_ARGUMENT` (unknown
 /// badge, a `va` or length off a page, a zero length, a range past the
 /// address space, or a node at or past the kernel's node count). Specified
 /// in `services/memmgr/docs/ipc-interface.md` § Label 39: `QUERY_RESIDENCY`.
@@ -1278,82 +1277,557 @@ pub fn decode_pressure(words: &[u64]) -> Option<Pressure>
     })
 }
 
-/// Whether `opcode` is an object label, served only over an object handle
-/// ([`OBJECT_HANDLE`]): [`OBJECT_RELEASE`] alone. The labels that
-/// answer about an object (`OBJECT_READ`, `FILL_REGION`) take its handle
-/// as a cap on the caller's own memmgr SEND instead, so a process never
-/// relies on an answer from a cap another party handed it.
-#[must_use]
-pub const fn is_object_label(opcode: u64) -> bool
+/// The operations memmgr serves on its endpoint, one per label, and the
+/// kernel's fault message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemmgrOp
 {
-    opcode == OBJECT_RELEASE
+    /// `syscall_abi::FAULT_LABEL`: a fault of a process's thread.
+    Fault,
+    /// [`REQUEST_MEMORY_CAPS`].
+    Request,
+    /// [`RELEASE_MEMORY_CAPS`].
+    Release,
+    /// [`REGISTER_REGION`].
+    RegisterRegion,
+    /// [`EXTEND_REGION`].
+    ExtendRegion,
+    /// [`SHRINK_REGION`].
+    ShrinkRegion,
+    /// [`UNREGISTER_REGION`].
+    UnregisterRegion,
+    /// [`DISCARD_RANGE`].
+    DiscardRange,
+    /// [`ATTACH_OBJECT`].
+    AttachObject,
+    /// [`FILL_REGION`].
+    FillRegion,
+    /// [`OBJECT_READ`].
+    ObjectRead,
+    /// [`SEAL_OBJECT`].
+    SealObject,
+    /// [`QUERY_PRESSURE`].
+    QueryPressure,
+    /// [`QUERY_MEMORY_USAGE`].
+    QueryUsage,
+    /// [`REGISTER_PRESSURE`].
+    RegisterPressure,
+    /// [`CREATE_SUB_NODE`].
+    CreateSubNode,
+    /// [`REGISTER_DONATION_END`].
+    RegisterDonationEnd,
+    /// [`QUERY_POOL_STATUS`].
+    QueryPoolStatus,
+    /// [`REGISTER_PROCESS`].
+    RegisterProcess,
+    /// [`PROCESS_DIED`].
+    ProcessDied,
+    /// [`DONATE_MEMORY_CAPS`].
+    DonateMemory,
+    /// [`DELEGATE_ASPACE`].
+    DelegateAspace,
+    /// [`MAKE_RESIDENT`].
+    MakeResident,
+    /// [`MAKE_PRIVATE`].
+    MakePrivate,
+    /// [`CAPTURE_CHUNKS`].
+    CaptureChunks,
+    /// [`MARK_CHECKPOINT`].
+    MarkCheckpoint,
+    /// [`MARK_NO_LEND`].
+    MarkNoLend,
+    /// [`QUERY_RESIDENCY`].
+    QueryResidency,
+    /// [`SWAP_REGISTER`].
+    SwapRegister,
+    /// [`SWAP_TAKE`].
+    SwapTake,
+    /// [`SWAP_DONE`].
+    SwapDone,
+    /// [`SWAP_RESTORE`].
+    SwapRestore,
+    /// [`SWAP_WANTED`].
+    SwapWanted,
+    /// [`NODE_SET_MAX`].
+    NodeSetMax,
+    /// [`NODE_CREATE`].
+    NodeCreate,
+    /// [`NODE_QUERY_USAGE`].
+    NodeQueryUsage,
+    /// [`NODE_REGISTER_LIMIT`].
+    NodeRegisterLimit,
+    /// [`NODE_RELEASE`].
+    NodeRelease,
+    /// [`NODE_SET_RECLAIM`].
+    NodeSetReclaim,
+    /// [`NODE_CHARGE_HANDLE`].
+    NodeChargeHandle,
+    /// [`OBJECT_RELEASE`].
+    ObjectRelease,
 }
 
-/// Whether `opcode` is a swap label, [`SWAP_REGISTER`] to [`SWAP_WANTED`],
-/// served only on a client badge carrying [`SWAP_AUTHORITY`].
-#[must_use]
-pub const fn is_swap_label(opcode: u64) -> bool
+impl MemmgrOp
 {
-    opcode >= SWAP_REGISTER && opcode <= SWAP_WANTED
+    /// Whether data word 0 of a request of this operation is the memmgr badge
+    /// of the process it acts for, a child of procmgr's, in place of its
+    /// caller. Each such operation needs [`PROCESS_AUTHORITY`], so no other
+    /// caller acts for a process by naming it.
+    #[must_use]
+    pub const fn names_child(self) -> bool
+    {
+        matches!(
+            self,
+            Self::ProcessDied
+                | Self::DelegateAspace
+                | Self::MakeResident
+                | Self::MakePrivate
+                | Self::CaptureChunks
+                | Self::MarkNoLend
+                | Self::QueryResidency
+        )
+    }
 }
 
-/// Whether memmgr's request gate serves label `opcode` on a request badged
-/// `badge`, by the badge's kind and rights: a node label on a node handle
-/// ([`NODE_HANDLE`]) carrying its right ([`node_label_right`]), a swap label
-/// on a client badge carrying [`SWAP_AUTHORITY`], [`QUERY_POOL_STATUS`] on a
-/// client badge carrying [`POOL_STATUS`], the object label on an object
-/// handle ([`OBJECT_HANDLE`]), and every other label on a client badge (kind
-/// 0), whatever its rights. A badge of any other kind is served nothing.
-/// The gate refuses the rest `UNAUTHORIZED`; a served label still looks the
-/// badge's record or state up. Specified in
-/// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
-#[must_use]
-pub const fn served_on(opcode: u64, badge: u64) -> bool
+/// The row of `op`, whose label is `opcode` whole, on a badge of `kind` whose
+/// rights meet `rights`.
+const fn row(
+    op: MemmgrOp,
+    opcode: u64,
+    kind: Kind,
+    rights: Need,
+    words: Count,
+    caps: Count,
+) -> Row<MemmgrOp>
 {
-    let badge = Badge::from_raw(badge);
-    if let Some(right) = node_label_right(opcode)
-    {
-        badge.grants(NODE_HANDLE, right)
-    }
-    else if is_swap_label(opcode)
-    {
-        badge.grants(Kind::CLIENT, SWAP_AUTHORITY)
-    }
-    else if opcode == QUERY_POOL_STATUS
-    {
-        badge.grants(Kind::CLIENT, POOL_STATUS)
-    }
-    else if is_object_label(opcode)
-    {
-        badge.grants(OBJECT_HANDLE, Rights::NONE)
-    }
-    else
-    {
-        badge.grants(Kind::CLIENT, Rights::NONE)
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind,
+        rights,
+        words,
+        caps,
     }
 }
+
+/// memmgr's gate rows. A fault arrives on the badge its thread's binding
+/// carries, a process's own memmgr SEND, so its row is of the client kind,
+/// first, before the grants and the region labels, which are the most frequent
+/// after it. A request of a variable length has the bounds its decoder reads
+/// within: [`RELEASE_MEMORY_CAPS`] and [`SEAL_OBJECT`] a count and as many ids
+/// as a message holds, [`CAPTURE_CHUNKS`] and [`OBJECT_READ`] a page count for
+/// each destination cap, and [`FILL_REGION`] two words for each chunk. A
+/// phys-class caller of [`SEAL_OBJECT`] is refused by the handler, since no
+/// row requires a right to be absent.
+const ROWS: [Row<MemmgrOp>; 41] = [
+    fault_row(MemmgrOp::Fault, Kind::CLIENT, Need::Nothing),
+    row(
+        MemmgrOp::Request,
+        REQUEST_MEMORY_CAPS,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::exactly(1),
+        Count::between(0, 1),
+    ),
+    row(
+        MemmgrOp::Release,
+        RELEASE_MEMORY_CAPS,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::between(1, 64),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::RegisterRegion,
+        REGISTER_REGION,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::exactly(4),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::ExtendRegion,
+        EXTEND_REGION,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::exactly(2),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::ShrinkRegion,
+        SHRINK_REGION,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::exactly(2),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::UnregisterRegion,
+        UNREGISTER_REGION,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::exactly(2),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::DiscardRange,
+        DISCARD_RANGE,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::exactly(2),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::AttachObject,
+        ATTACH_OBJECT,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::exactly(5),
+        Count::between(0, 1),
+    ),
+    row(
+        MemmgrOp::FillRegion,
+        FILL_REGION,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::between(4, 10),
+        Count::exactly(1),
+    ),
+    row(
+        MemmgrOp::ObjectRead,
+        OBJECT_READ,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::between(2, 5),
+        Count::between(1, 4),
+    ),
+    row(
+        MemmgrOp::SealObject,
+        SEAL_OBJECT,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::between(2, 64),
+        Count::between(0, 4),
+    ),
+    row(
+        MemmgrOp::QueryPressure,
+        QUERY_PRESSURE,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::exactly(0),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::QueryUsage,
+        QUERY_MEMORY_USAGE,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::exactly(0),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::RegisterPressure,
+        REGISTER_PRESSURE,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::exactly(2),
+        Count::exactly(1),
+    ),
+    row(
+        MemmgrOp::CreateSubNode,
+        CREATE_SUB_NODE,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::exactly(2),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::RegisterDonationEnd,
+        REGISTER_DONATION_END,
+        Kind::CLIENT,
+        Need::Nothing,
+        Count::exactly(1),
+        Count::exactly(1),
+    ),
+    row(
+        MemmgrOp::QueryPoolStatus,
+        QUERY_POOL_STATUS,
+        Kind::CLIENT,
+        Need::Every(POOL_STATUS),
+        Count::exactly(0),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::RegisterProcess,
+        REGISTER_PROCESS,
+        Kind::CLIENT,
+        Need::Every(PROCESS_AUTHORITY),
+        Count::exactly(3),
+        Count::between(0, 1),
+    ),
+    row(
+        MemmgrOp::ProcessDied,
+        PROCESS_DIED,
+        Kind::CLIENT,
+        Need::Every(PROCESS_AUTHORITY),
+        Count::exactly(1),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::DonateMemory,
+        DONATE_MEMORY_CAPS,
+        Kind::CLIENT,
+        Need::Every(PROCESS_AUTHORITY),
+        Count::exactly(0),
+        Count::between(1, 4),
+    ),
+    row(
+        MemmgrOp::DelegateAspace,
+        DELEGATE_ASPACE,
+        Kind::CLIENT,
+        Need::Every(PROCESS_AUTHORITY),
+        Count::exactly(1),
+        Count::exactly(1),
+    ),
+    row(
+        MemmgrOp::MakeResident,
+        MAKE_RESIDENT,
+        Kind::CLIENT,
+        Need::Every(PROCESS_AUTHORITY),
+        Count::exactly(3),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::MakePrivate,
+        MAKE_PRIVATE,
+        Kind::CLIENT,
+        Need::Every(PROCESS_AUTHORITY),
+        Count::exactly(3),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::CaptureChunks,
+        CAPTURE_CHUNKS,
+        Kind::CLIENT,
+        Need::Every(PROCESS_AUTHORITY),
+        Count::between(4, 9),
+        Count::between(0, 4),
+    ),
+    row(
+        MemmgrOp::MarkCheckpoint,
+        MARK_CHECKPOINT,
+        Kind::CLIENT,
+        Need::Every(PROCESS_AUTHORITY),
+        Count::exactly(0),
+        Count::exactly(2),
+    ),
+    row(
+        MemmgrOp::MarkNoLend,
+        MARK_NO_LEND,
+        Kind::CLIENT,
+        Need::Every(PROCESS_AUTHORITY),
+        Count::exactly(2),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::QueryResidency,
+        QUERY_RESIDENCY,
+        Kind::CLIENT,
+        Need::Every(PROCESS_AUTHORITY),
+        Count::exactly(4),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::SwapRegister,
+        SWAP_REGISTER,
+        Kind::CLIENT,
+        Need::Every(SWAP_AUTHORITY),
+        Count::exactly(2),
+        Count::between(1, 2),
+    ),
+    row(
+        MemmgrOp::SwapTake,
+        SWAP_TAKE,
+        Kind::CLIENT,
+        Need::Every(SWAP_AUTHORITY),
+        Count::exactly(0),
+        Count::exactly(1),
+    ),
+    row(
+        MemmgrOp::SwapDone,
+        SWAP_DONE,
+        Kind::CLIENT,
+        Need::Every(SWAP_AUTHORITY),
+        Count::exactly(2),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::SwapRestore,
+        SWAP_RESTORE,
+        Kind::CLIENT,
+        Need::Every(SWAP_AUTHORITY),
+        Count::exactly(1),
+        Count::exactly(1),
+    ),
+    row(
+        MemmgrOp::SwapWanted,
+        SWAP_WANTED,
+        Kind::CLIENT,
+        Need::Every(SWAP_AUTHORITY),
+        Count::exactly(0),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::NodeSetMax,
+        NODE_SET_MAX,
+        NODE_HANDLE,
+        Need::Every(NODE_RIGHT_SET_MAX),
+        Count::exactly(1),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::NodeCreate,
+        NODE_CREATE,
+        NODE_HANDLE,
+        Need::Every(NODE_RIGHT_CREATE),
+        Count::exactly(2),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::NodeQueryUsage,
+        NODE_QUERY_USAGE,
+        NODE_HANDLE,
+        Need::Every(NODE_RIGHT_QUERY_USAGE),
+        Count::exactly(0),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::NodeRegisterLimit,
+        NODE_REGISTER_LIMIT,
+        NODE_HANDLE,
+        Need::Every(NODE_RIGHT_REGISTER_LIMIT),
+        Count::exactly(1),
+        Count::exactly(2),
+    ),
+    row(
+        MemmgrOp::NodeRelease,
+        NODE_RELEASE,
+        NODE_HANDLE,
+        Need::Every(NODE_RIGHT_RELEASE),
+        Count::exactly(0),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::NodeSetReclaim,
+        NODE_SET_RECLAIM,
+        NODE_HANDLE,
+        Need::Every(NODE_RIGHT_SET_RECLAIM),
+        Count::exactly(2),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::NodeChargeHandle,
+        NODE_CHARGE_HANDLE,
+        NODE_HANDLE,
+        Need::Every(NODE_RIGHT_CHARGE_HANDLE),
+        Count::exactly(0),
+        Count::exactly(0),
+    ),
+    row(
+        MemmgrOp::ObjectRelease,
+        OBJECT_RELEASE,
+        OBJECT_HANDLE,
+        Need::Nothing,
+        Count::exactly(0),
+        Count::exactly(0),
+    ),
+];
+
+/// The table memmgr checks every request on its endpoint against.
+pub const TABLE: Table<MemmgrOp, BadgeLayout> = Table::new(&ROWS);
+
+/// Every label memmgr serves.
+pub const LABELS: [u64; 40] = [
+    REQUEST_MEMORY_CAPS,
+    RELEASE_MEMORY_CAPS,
+    REGISTER_PROCESS,
+    PROCESS_DIED,
+    DONATE_MEMORY_CAPS,
+    QUERY_POOL_STATUS,
+    REGISTER_REGION,
+    DELEGATE_ASPACE,
+    UNREGISTER_REGION,
+    QUERY_MEMORY_USAGE,
+    REGISTER_PRESSURE,
+    EXTEND_REGION,
+    SHRINK_REGION,
+    NODE_SET_MAX,
+    NODE_CREATE,
+    NODE_QUERY_USAGE,
+    NODE_REGISTER_LIMIT,
+    NODE_RELEASE,
+    CREATE_SUB_NODE,
+    DISCARD_RANGE,
+    MAKE_RESIDENT,
+    SWAP_REGISTER,
+    SWAP_TAKE,
+    SWAP_DONE,
+    SWAP_RESTORE,
+    SWAP_WANTED,
+    SEAL_OBJECT,
+    ATTACH_OBJECT,
+    OBJECT_RELEASE,
+    MAKE_PRIVATE,
+    CAPTURE_CHUNKS,
+    NODE_SET_RECLAIM,
+    NODE_CHARGE_HANDLE,
+    REGISTER_DONATION_END,
+    OBJECT_READ,
+    FILL_REGION,
+    MARK_CHECKPOINT,
+    MARK_NO_LEND,
+    QUERY_RESIDENCY,
+    QUERY_PRESSURE,
+];
+
+const _: () = core::assert!(
+    TABLE.serves_labels(&LABELS),
+    "a memmgr label has no row, or a row no label"
+);
+
+const _: () = core::assert!(
+    SEAL_OBJECT_MAX_GRANTS as usize + 1 == syscall_abi::MSG_DATA_WORDS_MAX
+        && syscall_abi::MSG_DATA_WORDS_MAX == 64
+        && syscall_abi::MSG_CAP_SLOTS_MAX == 4
+        && crate::memmgr_capture::REQUEST_WORDS + syscall_abi::MSG_CAP_SLOTS_MAX == 9
+        && FILL_CHUNKS * 2 + 2 == 10,
+    "a row's counts are not its request's"
+);
 
 #[cfg(kani)]
 mod proofs
 {
-    //! The contract of the badge discipline's label classes (`crate::property`)
-    //! on every label.
+    //! The contract of memmgr's gate table and its decoders
+    //! (`crate::property`).
 
     use crate::property;
 
-    /// Every label is classed exactly. No loop.
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by the first check of memmgr's table that fails
+    /// (`property::request_gate_holds`). The longest loop is the byte compare
+    /// of the admitted request's 6 data words with the message's, 48 bytes, so
+    /// an unwind bound of 50 covers it, the search of the table's 41 rows and
+    /// the walks of the 4 capabilities.
     #[kani::proof]
-    fn every_label_is_classed_exactly()
+    #[kani::unwind(50)]
+    fn every_request_is_decided_by_the_first_failing_check()
     {
-        property::memmgr::memmgr_label_holds(kani::any());
-    }
-
-    /// The request gate serves each label on its own kind alone, and adding a
-    /// right to a badge never refuses a label. No loop.
-    #[kani::proof]
-    fn the_gate_serves_by_kind_and_additive_rights()
-    {
-        property::memmgr::memmgr_gate_holds(kani::any(), kani::any(), kani::any());
+        property::request_gate_holds(
+            &super::TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
     }
 
     /// Each register flag mints its own right alone, an unknown flag is
@@ -1377,7 +1851,12 @@ mod proofs
 #[cfg(test)]
 mod tests
 {
+    extern crate std;
+
     use super::*;
+
+    use crate::badge::Badge;
+    use crate::gate::Refusal;
 
     /// The badge of `kind` carrying `rights` over identity 0x40.
     fn badge(kind: Kind, rights: Rights) -> u64
@@ -1385,157 +1864,178 @@ mod tests
         Badge::new(kind, rights, 0x40).unwrap().raw()
     }
 
-    // Defect caught: a gate that serves a label on a badge of the wrong kind
-    // or without its right, or refuses one a badge's kind and rights admit.
-    #[test]
-    fn the_gate_serves_each_label_on_its_kind_and_right()
+    /// The gate's decision on `label` badged `badge`, with the least words and
+    /// capabilities its row admits.
+    fn decide(label: u64, badge: u64) -> Result<MemmgrOp, Refusal>
     {
-        let full = badge(NODE_HANDLE, NODE_HANDLE_RIGHTS);
-        let charge_only = badge(NODE_HANDLE, NODE_CHARGE_ONLY);
-        let object = badge(OBJECT_HANDLE, Rights::NONE);
-        let swap = badge(Kind::CLIENT, SWAP_AUTHORITY);
-        let phys = badge(Kind::CLIENT, PHYS_CLASS);
-        let pool = badge(Kind::CLIENT, POOL_STATUS);
-        let client = badge(Kind::CLIENT, CLIENT_RIGHTS);
-        let other_kind = badge(Kind::new::<3>(), Rights::NONE);
-        for op in 0..=QUERY_PRESSURE
-        {
-            let node = is_node_label(op);
-            let swap_label = is_swap_label(op);
-            let object_label = is_object_label(op);
-            let pool_label = op == QUERY_POOL_STATUS;
-            let universal = !node && !swap_label && !object_label && !pool_label;
-            assert_eq!(served_on(op, full), node, "label {op}");
-            assert_eq!(
-                served_on(op, charge_only),
-                op == NODE_QUERY_USAGE || op == NODE_CHARGE_HANDLE,
-                "label {op}"
-            );
-            assert_eq!(served_on(op, object), object_label, "label {op}");
-            assert_eq!(served_on(op, swap), swap_label || universal, "label {op}");
-            assert_eq!(served_on(op, phys), universal, "label {op}");
-            assert_eq!(served_on(op, pool), pool_label || universal, "label {op}");
-            assert_eq!(
-                served_on(op, client),
-                pool_label || swap_label || universal,
-                "label {op}"
-            );
-            assert_eq!(served_on(op, 0), universal, "label {op}");
-            assert!(!served_on(op, other_kind), "label {op}");
-        }
-        // A node handle lacking one label's right is refused that label alone.
-        let no_release = badge(
-            NODE_HANDLE,
-            Rights::from_raw(NODE_HANDLE_RIGHTS.raw() & !NODE_RIGHT_RELEASE.raw()).unwrap(),
-        );
-        assert!(!served_on(NODE_RELEASE, no_release));
-        assert!(served_on(NODE_SET_MAX, no_release));
+        let row = ROWS.iter().find(|r| r.opcode == label).unwrap();
+        TABLE
+            .admit(
+                label,
+                badge,
+                usize::from(row.words.least()),
+                usize::from(row.caps.least()),
+            )
+            .map(|admission| admission.op)
     }
 
-    #[test]
-    fn the_node_labels_are_node_set_max_to_node_release_node_set_reclaim_and_node_charge_handle()
+    /// The labels served on `badge`.
+    fn served(badge: u64) -> std::vec::Vec<u64>
     {
-        for op in NODE_SET_MAX..=NODE_RELEASE
-        {
-            assert!(is_node_label(op), "label {op}");
-        }
-        assert!(is_node_label(NODE_SET_RECLAIM));
-        assert!(is_node_label(NODE_CHARGE_HANDLE));
-        for op in [
-            NODE_SET_MAX - 1,
-            CREATE_SUB_NODE,
-            SWAP_REGISTER,
-            OBJECT_RELEASE,
-            REGISTER_DONATION_END,
-        ]
-        {
-            assert!(!is_node_label(op), "label {op}");
-        }
+        LABELS
+            .into_iter()
+            .filter(|&label| decide(label, badge).is_ok())
+            .collect()
     }
 
-    // Defect guarded: a label that answers about an object served over a
-    // handle another party handed the caller, which may be a SEND on that
-    // party's own endpoint answering in memmgr's place.
+    // Defect caught: a label served to a process without the authority it
+    // needs: a process-management label to any client, the swap labels to a
+    // process, the machine's memory shape to a session's process.
     #[test]
-    fn the_only_object_label_is_object_release()
+    fn each_client_right_admits_its_own_labels_and_no_right_the_rest()
     {
-        assert!(is_object_label(OBJECT_RELEASE));
-        for op in [
-            OBJECT_READ,
-            SEAL_OBJECT,
-            ATTACH_OBJECT,
-            FILL_REGION,
-            MARK_CHECKPOINT,
+        const PROCESS: [u64; 10] = [
+            REGISTER_PROCESS,
+            PROCESS_DIED,
+            DONATE_MEMORY_CAPS,
+            DELEGATE_ASPACE,
+            MAKE_RESIDENT,
             MAKE_PRIVATE,
+            CAPTURE_CHUNKS,
+            MARK_CHECKPOINT,
+            MARK_NO_LEND,
+            QUERY_RESIDENCY,
+        ];
+        const SWAP: [u64; 5] = [
+            SWAP_REGISTER,
+            SWAP_TAKE,
+            SWAP_DONE,
+            SWAP_RESTORE,
+            SWAP_WANTED,
+        ];
+        for (right, labels) in [
+            (PROCESS_AUTHORITY, &PROCESS[..]),
+            (SWAP_AUTHORITY, &SWAP[..]),
+            (POOL_STATUS, &[QUERY_POOL_STATUS][..]),
         ]
         {
-            assert!(!is_object_label(op), "label {op}");
-        }
-    }
-
-    // Defect caught: a charge-only handle served a node label beyond reading
-    // usage and returning a charge-only handle, or a full handle missing a
-    // node label's right.
-    #[test]
-    fn a_charge_only_handle_is_served_node_query_usage_and_node_charge_handle_alone()
-    {
-        for op in 0..=QUERY_PRESSURE
-        {
-            let served = op == NODE_QUERY_USAGE || op == NODE_CHARGE_HANDLE;
-            let charge_only = node_label_right(op).is_some_and(|r| NODE_CHARGE_ONLY.contains(r));
-            assert_eq!(charge_only, served, "label {op}");
-            if let Some(right) = node_label_right(op)
+            let others = Rights::from_raw(CLIENT_RIGHTS.raw() & !right.raw()).unwrap();
+            for &label in labels
             {
-                assert!(NODE_HANDLE_RIGHTS.contains(right), "label {op}");
+                assert!(decide(label, badge(Kind::CLIENT, right)).is_ok(), "{label}");
+                assert_eq!(
+                    decide(label, badge(Kind::CLIENT, others)),
+                    Err(Refusal::MissingRight),
+                    "label {label}"
+                );
             }
         }
-        assert!(!NODE_CHARGE_ONLY.contains(NODE_REGISTER));
-        assert!(NODE_HANDLE_RIGHTS.contains(NODE_REGISTER));
+        // Every process may use its own memory, and read the coarse status.
+        let any = served(badge(Kind::CLIENT, Rights::NONE));
+        assert_eq!(
+            any,
+            [
+                REQUEST_MEMORY_CAPS,
+                RELEASE_MEMORY_CAPS,
+                REGISTER_REGION,
+                UNREGISTER_REGION,
+                QUERY_MEMORY_USAGE,
+                REGISTER_PRESSURE,
+                EXTEND_REGION,
+                SHRINK_REGION,
+                CREATE_SUB_NODE,
+                DISCARD_RANGE,
+                SEAL_OBJECT,
+                ATTACH_OBJECT,
+                REGISTER_DONATION_END,
+                OBJECT_READ,
+                FILL_REGION,
+                QUERY_PRESSURE,
+            ]
+        );
     }
 
-    // Defect caught: two node labels sharing one right, so a handle granted
-    // one is served the other.
+    // Defect caught: a request that names the process it acts for admitted from
+    // a caller other than procmgr, so any process takes another's stripe, or
+    // admitted without the word that names it.
     #[test]
-    fn each_node_label_needs_a_right_of_its_own()
+    fn only_procmgr_acts_for_a_process_it_names()
     {
-        let mut seen = Rights::NONE;
-        for op in 0..=QUERY_PRESSURE
+        let mut named = 0;
+        for row in ROWS.iter().filter(|row| row.op.names_child())
         {
-            if let Some(right) = node_label_right(op)
-            {
-                assert_eq!(right.raw().count_ones(), 1, "label {op}");
-                assert!(!seen.contains(right), "label {op}");
-                seen = seen.union(right);
-            }
+            assert_eq!(row.kind, Kind::CLIENT);
+            assert_eq!(row.rights, Need::Every(PROCESS_AUTHORITY));
+            assert!(row.words.least() >= 1);
+            named += 1;
         }
-        assert_eq!(seen.union(NODE_REGISTER), NODE_HANDLE_RIGHTS);
+        assert_eq!(named, 7);
     }
 
-    // Defect caught: a process without the pool-status right served the
-    // machine's memory shape, or one refused the coarse status it needs to
-    // follow the pressure signal.
+    // Defect caught: a handle served a label of another kind, two node labels
+    // sharing one right, or a charge-only handle served more than reading the
+    // usage and returning a charge-only handle.
     #[test]
-    fn only_the_pool_status_right_reads_the_full_status_and_every_client_the_coarse()
+    fn a_handle_is_served_the_labels_of_its_kind_and_rights_alone()
     {
-        for rights in 0..=CLIENT_RIGHTS.raw()
+        const NODE: [u64; 7] = [
+            NODE_SET_MAX,
+            NODE_CREATE,
+            NODE_QUERY_USAGE,
+            NODE_REGISTER_LIMIT,
+            NODE_RELEASE,
+            NODE_SET_RECLAIM,
+            NODE_CHARGE_HANDLE,
+        ];
+        assert_eq!(served(badge(NODE_HANDLE, NODE_HANDLE_RIGHTS)), NODE);
+        assert_eq!(
+            served(badge(NODE_HANDLE, NODE_CHARGE_ONLY)),
+            [NODE_QUERY_USAGE, NODE_CHARGE_HANDLE]
+        );
+        assert_eq!(served(badge(NODE_HANDLE, NODE_REGISTER)), [0u64; 0]);
+        for bit in 0..12
         {
-            let rights = Rights::from_raw(rights).unwrap();
-            let b = badge(Kind::CLIENT, rights);
+            let right = Rights::from_raw(1 << bit).unwrap();
+            let count = served(badge(NODE_HANDLE, right)).len();
+            let label = NODE_HANDLE_RIGHTS.contains(right) && right != NODE_REGISTER;
+            assert_eq!(count, usize::from(label), "right {bit}");
+        }
+        assert_eq!(served(badge(OBJECT_HANDLE, Rights::NONE)), [OBJECT_RELEASE]);
+        let unused = badge(Kind::new::<3>(), Rights::from_raw(0xFFF).unwrap());
+        assert_eq!(served(unused), [0u64; 0]);
+    }
+
+    // Defect caught: a forged fault carrying capabilities reaching the fault
+    // handler, or a fault on a handle's badge.
+    #[test]
+    fn a_fault_is_served_on_a_client_badge_with_no_capability()
+    {
+        let fault = syscall_abi::FAULT_LABEL;
+        let client = badge(Kind::CLIENT, Rights::NONE);
+        for words in [4, 5]
+        {
             assert_eq!(
-                served_on(QUERY_POOL_STATUS, b),
-                rights.contains(POOL_STATUS)
+                TABLE.admit(fault, client, words, 0).map(|a| a.op),
+                Ok(MemmgrOp::Fault)
             );
-            assert!(served_on(QUERY_PRESSURE, b));
         }
-        for kind in [NODE_HANDLE, OBJECT_HANDLE]
+        let node = badge(NODE_HANDLE, NODE_HANDLE_RIGHTS);
+        for (badge, words, caps, refusal) in [
+            (client, 4, 1, Refusal::CapCount),
+            (client, 3, 0, Refusal::WordCount),
+            (node, 4, 0, Refusal::WrongKind),
+        ]
         {
-            assert!(!served_on(QUERY_PRESSURE, badge(kind, Rights::NONE)));
+            assert_eq!(
+                TABLE.admit(fault, badge, words, caps).map(|a| a.op),
+                Err(refusal)
+            );
         }
     }
 
     // Defect caught: a register flag minting a right it does not name, an
     // unknown flag registered rather than refused, or a process badge minted
-    // with the swap authority.
+    // with the swap or the process authority.
     #[test]
     fn register_flags_mint_their_rights_alone()
     {
@@ -1560,7 +2060,8 @@ mod tests
             let flag = 1u64 << bit;
             let rights = register_rights(flag);
             assert_eq!(rights.is_some(), REGISTER_FLAGS & flag != 0, "bit {bit}");
-            assert!(!rights.unwrap_or(Rights::NONE).contains(SWAP_AUTHORITY));
+            let rights = rights.unwrap_or(Rights::NONE);
+            assert!(!rights.intersects(SWAP_AUTHORITY.union(PROCESS_AUTHORITY)));
         }
     }
 

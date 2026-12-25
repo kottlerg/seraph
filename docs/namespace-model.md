@@ -47,11 +47,12 @@ addressed node:
   that keeps sockets and FIFOs, `FS_BIND` and `FS_MKFIFO`.
 - **File capability** — references a file node. Operations: `NS_STAT`,
   `FS_OPEN`, and the stateless file labels `FS_READ`, `FS_WRITE`,
-  `FS_WRITE_MEMORY`, and `FS_TRUNCATE`; `namespace_protocol::gate` checks
-  each request label against the caller's namespace rights. `FS_OPEN`
-  mints an **open capability**, a cap of its own kind on the same server
-  that names one open of the file and carries the file cap's rights; the
-  open's `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, and `FS_CLOSE` go to it
+  `FS_WRITE_MEMORY`, and `FS_TRUNCATE`; the request gate checks each
+  request label against the caller's namespace rights
+  (`namespace_protocol::driver::TABLE`). `FS_OPEN` mints an **open
+  capability**, a cap of its own kind on the same server that names one
+  open of the file and carries the file cap's rights; the open's
+  `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, and `FS_CLOSE` go to it
   ([services/fs/docs/fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md)
   § Label 18).
 - **Socket and FIFO capabilities** — reference a rendezvous node, which
@@ -266,13 +267,13 @@ specified in
 
 ## Backends and Composition
 
-A namespace server is any process that implements the
-`NamespaceBackend` trait and serves a namespace endpoint. The protocol
-crate ([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md))
-owns per-message dispatch (`dispatch_request`), the per-label rights
-gate (`gate`), name validation, rights composition, visibility
-filtering, and capability minting; each backend runs its own receive
-loop and owns only its storage layer.
+A namespace server is any process that implements the `NamespaceBackend`
+trait and serves a namespace endpoint. The protocol crate
+([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md))
+owns the request table that gates every request (`driver::TABLE`), the
+`NS_*` dispatch (`dispatch_request`), name validation, rights
+composition, visibility filtering, and capability minting; each backend
+runs its own receive loop and owns only its storage layer.
 
 This isolates the security-relevant code in a single place. Adding a
 new filesystem driver is an exercise in implementing

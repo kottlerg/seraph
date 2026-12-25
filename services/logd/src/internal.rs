@@ -10,14 +10,17 @@
 //! Each call goes to logd's own endpoint on a copy of the SEND procmgr seeded
 //! logd with, so it carries logd's own process badge, which no other sender's
 //! SEND carries (`ipc::log_badges`): the owner serves a message under that
-//! badge as one of these calls, and any other as a client's request. The
-//! owner never makes one, since it would wait on itself; [`call`] asserts
-//! that in a debug build.
+//! badge as one of these calls, checked by a request gate of their own
+//! ([`TABLE`]), and any other as a client's request. The owner never makes
+//! one, since it would wait on itself; [`call`] asserts that in a debug build.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use ipc::IpcMessage;
+use ipc::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
+use ipc::log_labels::SessionOp;
+use syscall_abi::MSG_DATA_WORDS_MAX;
 
 /// Retain a line of logd's (word 0: its level, word 1: its length, then its
 /// bytes from word 2): a thread that does not own the state logs this way.
@@ -80,6 +83,130 @@ pub const IDENTITY_TAKE: u64 = 15;
 /// Store procmgr's answer to one identity ask, which the asker lends in
 /// [`ANSWER`], on the slot it was asked for.
 pub const IDENTITY_ANSWER: u64 = 16;
+
+/// A writer's call, whose word 0 is its sink's index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WriterOp
+{
+    /// [`WRITER_ATTACH`].
+    Attach,
+    /// [`WRITER_NEXT`].
+    Next,
+    /// [`WRITER_ENTRY`].
+    Entry,
+    /// [`WRITER_DONE`].
+    Done,
+    /// [`WRITER_RELEASE`].
+    Release,
+}
+
+/// A call of one of logd's own threads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InternalOp
+{
+    /// [`OWN_LINE`].
+    OwnLine,
+    /// [`DRAIN_DEATHS`].
+    DrainDeaths,
+    /// [`END_SUBSCRIPTIONS`].
+    EndSubscriptions,
+    /// [`RESYNC_SNAPSHOT`].
+    ResyncSnapshot,
+    /// [`RESYNC_EVICT`].
+    ResyncEvict,
+    /// A writer's.
+    Writer(WriterOp),
+    /// [`KERNEL_PULL`].
+    KernelPull,
+    /// [`KERNEL_PASSED`].
+    KernelPassed,
+    /// [`SESSION_LINE`].
+    SessionLine,
+    /// [`SESSION_END`].
+    SessionEnd,
+    /// [`SESSION_READ`].
+    SessionRead,
+    /// [`IDENTITY_TAKE`].
+    IdentityTake,
+    /// [`IDENTITY_ANSWER`].
+    IdentityAnswer,
+}
+
+/// The row of `op`, whose label is `opcode` and whose calls carry `words`
+/// data words and no cap: on logd's own process badge, which is of the
+/// client kind and carries no right.
+const fn row(op: InternalOp, opcode: u64, words: Count) -> Row<InternalOp>
+{
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: ipc::badge::Kind::CLIENT,
+        rights: Need::Nothing,
+        words,
+        caps: Count::exactly(0),
+    }
+}
+
+/// The rows of the calls.
+const ROWS: [Row<InternalOp>; 17] = {
+    use InternalOp as Op;
+    const fn writer(op: WriterOp, opcode: u64, words: u8) -> Row<InternalOp>
+    {
+        row(Op::Writer(op), opcode, Count::exactly(words))
+    }
+    const NONE: Count = Count::exactly(0);
+    const ONE: Count = Count::exactly(1);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`MSG_DATA_WORDS_MAX` is asserted to fit a `u8`"
+    )]
+    const WORDS_MAX: u8 = MSG_DATA_WORDS_MAX as u8;
+    const _: () = assert!(MSG_DATA_WORDS_MAX <= u8::MAX as usize);
+    [
+        row(Op::OwnLine, OWN_LINE, Count::between(2, WORDS_MAX)),
+        row(Op::DrainDeaths, DRAIN_DEATHS, NONE),
+        row(Op::EndSubscriptions, END_SUBSCRIPTIONS, ONE),
+        row(Op::ResyncSnapshot, RESYNC_SNAPSHOT, NONE),
+        row(Op::ResyncEvict, RESYNC_EVICT, NONE),
+        writer(WriterOp::Attach, WRITER_ATTACH, 4),
+        writer(WriterOp::Next, WRITER_NEXT, 1),
+        writer(WriterOp::Entry, WRITER_ENTRY, 2),
+        writer(WriterOp::Done, WRITER_DONE, 3),
+        writer(WriterOp::Release, WRITER_RELEASE, 1),
+        row(Op::KernelPull, KERNEL_PULL, NONE),
+        row(Op::KernelPassed, KERNEL_PASSED, ONE),
+        row(Op::SessionLine, SESSION_LINE, NONE),
+        row(Op::SessionEnd, SESSION_END, ONE),
+        row(Op::SessionRead, SESSION_READ, NONE),
+        row(Op::IdentityTake, IDENTITY_TAKE, NONE),
+        row(Op::IdentityAnswer, IDENTITY_ANSWER, NONE),
+    ]
+};
+
+/// The request gate of the calls, on logd's own process badge.
+pub const TABLE: Table<InternalOp, BadgeLayout> = Table::new(&ROWS);
+
+// Every call's label has a row, and no other label does.
+const _: () = assert!(TABLE.serves_labels(&[
+    OWN_LINE,
+    DRAIN_DEATHS,
+    END_SUBSCRIPTIONS,
+    RESYNC_SNAPSHOT,
+    RESYNC_EVICT,
+    WRITER_ATTACH,
+    WRITER_NEXT,
+    WRITER_ENTRY,
+    WRITER_DONE,
+    WRITER_RELEASE,
+    KERNEL_PULL,
+    KERNEL_PASSED,
+    SESSION_LINE,
+    SESSION_END,
+    SESSION_READ,
+    IDENTITY_TAKE,
+    IDENTITY_ANSWER,
+]));
 
 /// [`SESSION_READ`]: the lent buffer holds the answer.
 pub const READ_ANSWERED: u64 = 1;
@@ -166,7 +293,7 @@ pub fn call_words(label: u64, words: &[u64]) -> Option<IpcMessage>
 /// The [`OWN_LINE`] call of `text` at `level`, cut at what one message holds.
 pub fn own_line(level: u64, text: &[u8])
 {
-    const MAX: usize = (syscall_abi::MSG_DATA_WORDS_MAX - 2) * 8;
+    const MAX: usize = (MSG_DATA_WORDS_MAX - 2) * 8;
     let text = text.get(..text.len().min(MAX)).unwrap_or_default();
     let msg = IpcMessage::builder(OWN_LINE)
         .word(0, level)
@@ -260,7 +387,9 @@ pub static ANSWER: Lent<(Ask, Option<IpcMessage>)> = Lent::new((
 pub static GROWN: Lent<Option<(usize, logd_slot_table::subscriptions::Chunk)>> = Lent::new(None);
 
 /// The message the session thread received, with the slot of the session
-/// endpoint it arrived on, which the thread lends the owner for its
+/// endpoint it arrived on and the operation the session table admitted it as,
+/// which the thread lends the owner for its
 /// [`SESSION_LINE`] and [`SESSION_READ`] calls; after a `SESSION_READ`
 /// answered [`READ_ANSWERED`], the answer in place of the message.
-pub static SESSION_MESSAGE: Lent<(u16, IpcMessage)> = Lent::new((0, IpcMessage::new(0)));
+pub static SESSION_MESSAGE: Lent<(u16, SessionOp, IpcMessage)> =
+    Lent::new((0, SessionOp::End, IpcMessage::new(0)));

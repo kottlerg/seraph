@@ -15,8 +15,8 @@ init (`services/init/src/service.rs`, `endow_svcmgr`) drives the encoders and sv
 syscall and no IPC, so both ends keep the IPC calls and the codec stays host-reachable, per
 [coding-standards.md § D](../../../docs/coding-standards.md#d-testing-invariants).
 
-`no_std`; depends on `shared/ipc` (`SVCMGR_LABELS_VERSION` and the `bootstrap` slot-round
-codec) and `abi/syscall` (`MSG_CAP_SLOTS_MAX`).
+`no_std`; depends on `shared/ipc` (the `bootstrap` slot-round codec) and `abi/syscall`
+(`MSG_CAP_SLOTS_MAX`).
 
 ---
 

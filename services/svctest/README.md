@@ -56,7 +56,8 @@ services/svctest/
     └── phases/
         ├── mod.rs             # Ordered phase registry; one module per surface under test
         ├── startup.rs         # argv, env, stack envelope, TLS at entry; unset cwd path
-        ├── memmgr.rs          # Heap; donation; stray caps; retyped grant; CSpace funding;
+        ├── memmgr.rs          # Heap; the request gate's refusals; donation; stray caps;
+        │                      # retyped grant; CSpace funding;
         │                      # CSpace low-water hold; CSpace funded from no free slot;
         │                      # object-slab release; deferred
         │                      # reclaim; identity; physical base withheld; frames
@@ -128,9 +129,11 @@ services/svctest/
         │                      #   through `bench::EventCounters`, or the open refused
         ├── recv_guard.rs      # Shared `RecvGuard` recv-loop failure policy
         ├── recv_pool.rs       # Worker-pool receive helper under concurrent nested IPC;
-        │                      #   concurrent logging through logd
+        │                      #   the pool's request gate; concurrent logging through logd
         ├── no_receiver.rs     # A call queued on an endpoint whose last Receive right dies,
         │                      #   and the call after it, fail with `NoReceiver`
+        ├── bootstrap_rounds.rs # The bootstrap rounds' request gate, svctest the creator:
+        │                      #   refusals, each ending its round, then the round served
         ├── devmgr.rs          # Block, shutdown, bind, class-kind deny; the registry's gate;
         │                      #   input ordinal; on-demand driver bind; DMA confinement and
         │                      #   the DMA endpoint's gate; MSI delivery, forge, churn, and
@@ -150,7 +153,7 @@ services/svctest/
         │                      #   process per CPU
         ├── budget.rs          # Create-time memory max: clamp, grants to it, LIMIT, decline 10,
         │                      #   pages back after the destroy; reserve and max refusals
-        ├── node_handle.rs     # memmgr node handles: class refusals, sub-node clamp, a max set
+        ├── node_handle.rs     # memmgr node handles: gate refusals, sub-node clamp, a max set
         │                      #   while the child runs, LIMIT, limit event, lowering reclaims
         │                      #   nothing, released and dead handles refused; two children
         │                      #   charged to one sub-node share its budget; a sub-node chain
@@ -232,8 +235,8 @@ services/svctest/
         ├── swapd.rs           # swapd's disk tier end to end: memmgr serving with a write and a
         │                      #   restore in flight and swapd's threads stopped, write-out at
         │                      #   `CRITICAL`, the storage path's stacks never evicted, the want
-        │                      #   path, swapd killed and restarted, the fault path through the
-        │                      #   next instance; all-RAM-accounted identity
+        │                      #   path, its request gate, swapd killed and restarted, the fault
+        │                      #   path through the next instance; all-RAM-accounted identity
         ├── swap_commit.rs     # Commitment backed by swap slots: admitted past the free pages by
         │                      #   the overcommit allowance and refused past it; with crashd's
         │                      #   hold, a child writes a commitment past the draw room and reads
@@ -244,7 +247,8 @@ services/svctest/
         ├── std_runtime.rs     # std's runtime in children: `Command::output` past the rings and of
         │                      #   a stdin reader, two writers of one stdout, a closed stdout, the
         │                      #   caps a `Command` holds, a quiesce and restore with a log sender
-        ├── namespace.rs       # vfsd namespace protocol, sandboxing, startup cwd
+        ├── namespace.rs       # vfsd namespace protocol, sandboxing, startup cwd; the driver
+        │                      #   table's gate on vfsd and fatfs (`ns_gate`)
         ├── fs_ipc.rs          # Raw `FS_*` IPC against vfsd and fatfs
         ├── fs_opens.rs        # Per-open fatfs state: dead-open reclaim, close, eviction routing
         ├── fs_sessions.rs     # fatfs sessions: charge on the client's node, LIMIT, return
@@ -289,9 +293,9 @@ services/svctest/
         │                      #   charged while held, the build's root pin reported; another
         │                      #   name, another role, a flipped byte, no signature, past the
         │                      #   bound, and no length refused
-        ├── pwrmgr.rs          # Shutdown cap-deny check, terminal shutdown, `reboot` role
-        ├── svcmgr.rs          # Handover refused; publish gate; badged SEND; seed-only; round 2;
-        │                      #   stray caps
+        ├── pwrmgr.rs          # Request gate, terminal shutdown, `reboot` role
+        ├── svcmgr.rs          # Request gate, and the stopsrc fixture's; badged SEND; seed-only;
+        │                      #   round 2; stray caps
         ├── sessiond.rs        # sessiond's profiles loaded and started at boot; its operator
         │                      #   interface: profile bindings, restarts, the opt-out, private
         │                      #   images, gate and registration refusals, a session's leader,
@@ -355,7 +359,8 @@ services/svctest/
         ├── unmount.rs         # vfsd `UNMOUNT`: refusals, busy then forced, stale handles,
         │                      #   fall-through, remount, a mapped page across the unmount,
         │                      #   a killed fs driver, its death's reason from a worker's exit
-        ├── vfsd.rs            # `MOUNT` gate: deny, mounted-path and short-path rejections
+        ├── vfsd.rs            # The service endpoint's request gate; `MOUNT`'s mounted-path and
+        │                      #   short-path rejections
         ├── session_minters.rs # The session-minter SENDs `vfsd.sessions.test` and
         │                      #   `logd.sessions.test`: vfsd refuses every client label on its
         │                      #   minter kind, and logd serves no query label on its own
@@ -426,42 +431,44 @@ fault in svctest's own process (a stray access, a stack overflow) kills it witho
 hook, so it logs neither marker; svcmgr then logs `service died: svctest`, which `cargo xtask run`
 reads, before the pass marker, as a FAIL, and ends the boot at its fail grace window
 ([xtask/README.md § `cargo xtask run`](../../xtask/README.md#cargo-xtask-run)). The `ns` phase
-(`caps[0]`) and the pwrmgr cap-deny phase (the queried `pwrmgr.deny` cap) log the skip and return
-when their cap is zero; the devmgr class-deny phase (`caps[2]` and `caps[3]`), the bind-deny phase
-(`caps[2]`), the registry gate phase (`caps[3]` and `caps[7]`), the acpid gate phase (`caps[28]`),
-the input-ordinal phase (`caps[8]`), the device-location phase (`caps[7]` and
-`caps[8]`), the on-demand-bind phase (`caps[3]`, `caps[8]`, and `caps[10]`), the DMA confinement and
-the DMA endpoint's gate, MSI delivery, forge, churn, and release phases (`caps[9]`), the drivers
-stray-cap phases (`caps[7]`,
-`caps[8]`, `caps[13]`, `caps[16]`, and `caps[19]`), the drivers hwrng read phase (`caps[16]`), the
-drivers hwrng restart phase (`caps[16]` and `caps[29]`), the drivers deny phase (`caps[11]` to
-`caps[13]` and `caps[17]`), the `logd_sinks` phase's framebuffer-killed and framebuffer-restarted
-cases (`caps[13]`), the svcmgr seed-only phase (every seed-only seed, plus the public `svcmgr`,
-`pwrmgr.deny`, `acpid.deny` and `sessiond.deny` names it resolves), the svcmgr second-seed-round
-phase (`caps[4]` and `caps[5]`), the svcmgr stray-cap phase (`caps[20]`), the vfsd and vfsd unmount
-phases (`caps[4]`, `caps[5]`), the `vfsd_namespace_stray_caps` phase (`caps[4]`), the
-`logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`,
-`entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`,
-`oom_policy`, `memmgr_swap_commit` and `memmgr_commit_lend` phases (`caps[6]`), the `logd_follow`
-phase (`caps[6]`, `caps[23]`, and `caps[24]`), the `logd_control` phase (`caps[6]` and `caps[24]`),
-the `logd_flood`, `logd_sinks` and `logd_flush` phases (`caps[22]` and `caps[24]`), the
-`rtc_create_retry` phase (`caps[19]`), the vfsd swap-partition phase (`caps[14]`), the `blk_regions`
-phase (`caps[25]`), the `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases (`caps[18]`), the
-`sessiond_operator` phase and the `oom_policy` phase's session case (`caps[15]` and `caps[30]`), the
-`crash_report_badges` phase (`caps[6]`, `caps[15]`, `caps[27]` and `caps[29]`), the `crash_origin`
-phase (`caps[6]` and `caps[15]`), the `logd_restart` phase's session (`caps[15]`), the
-`sessiond_restart` phase (`caps[15]`, `caps[29]` and `caps[30]`), the `vfsd_unmount_remount` phase's
-`owner-server` case (`caps[30]`), the `crash_endpoint`, `logd_reserve`, `logd_restart`,
-`logd_sinks`, `logd_flush`, `memmgr_swap`,
-`memmgr_node_reclaim`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`, `swapd`,
-`vfsd_driver_death`, `vfsd_session_driver_restart`, `rtc_create_retry`, `procmgr_snapshot`, and
-`timed_rtc_restart` and `logdisk`
-phases, and the drivers hwrng restart phase (`caps[29]`), the `svcmgr_stop_service` phase
-(`caps[30]`, and `caps[29]` with `stopsrc` staged), and the no-stop cases of the `oom_policy`,
-`logd_reserve` and `rtc_create_retry` phases (`caps[30]`), and the `pmu_authority` phase
-(`caps[31]`), instead fail their assertions. The seed-only phase thus fails the run on a zero
-`caps[1]` before the terminal pwrmgr shutdown phase, so that phase's own zero-cap skip is not
-reached; the panic hook's `SHUTDOWN` is then skipped for the same zero cap, and the run ends idle.
+(`caps[0]`) logs the skip and returns when its cap is zero; the devmgr class-deny phase (`caps[2]`
+and `caps[3]`), the bind-deny phase (`caps[2]`), the registry gate phase (`caps[3]` and `caps[7]`),
+the acpid gate phase (`caps[28]`), the pwrmgr gate phase (the queried `pwrmgr.deny` cap and
+`caps[30]`), the timed gate phase (`caps[31]`), the crashd gate phase (`caps[21]`), the svcmgr gate
+phase (`caps[20]` and `caps[34]`), the stopsrc gate phase (`caps[32]`, with `stopsrc` staged), the
+input-ordinal phase (`caps[8]`), the device-location phase (`caps[7]` and `caps[8]`), the
+on-demand-bind phase (`caps[3]`, `caps[8]`, and `caps[10]`), the DMA confinement and the DMA
+endpoint's gate, MSI delivery, forge, churn, and release phases (`caps[9]`), the drivers stray-cap
+phases (`caps[7]`, `caps[8]`, `caps[13]`, `caps[16]`, and `caps[19]`), the drivers hwrng read phase
+(`caps[16]`), the drivers hwrng restart phase (`caps[16]` and `caps[33]`), the drivers deny phase
+(`caps[11]` to `caps[13]` and `caps[17]`), the `logd_sinks` phase's framebuffer-killed and
+framebuffer-restarted cases (`caps[13]`), the svcmgr seed-only phase (every seed-only seed, plus the
+public `svcmgr`, `pwrmgr.deny`, `acpid.deny`, `sessiond.deny` and `crashd.deny` names it resolves),
+the svcmgr second-seed-round phase (`caps[4]` and `caps[5]`), the svcmgr stray-cap phase
+(`caps[20]`), the vfsd and vfsd unmount phases (`caps[4]`, `caps[5]`), the
+`vfsd_namespace_stray_caps` phase (`caps[4]`), the `logd_death_forward`, `logd_concurrent`,
+`logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`,
+`devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit` and
+`memmgr_commit_lend` phases (`caps[6]`), the `logd_follow` phase (`caps[6]` and `caps[23]`), the
+`logd_gate` phase (`caps[6]`, `caps[22]` and `caps[24]`), the `logd_control` phase (`caps[6]` and
+`caps[24]`), the `logd_flood`, `logd_sinks` and `logd_flush` phases (`caps[22]` and `caps[24]`), the
+`rtc_create_retry` phase (`caps[19]`), the `vfsd_gate` phase (`caps[4]`, `caps[5]`, `caps[14]` and
+`caps[26]`), the `blk_regions` phase (`caps[25]`), the `memmgr_swap_client`, `memmgr_swap_raw` and
+`swapd` phases (`caps[18]`), the `swapd` phase (`caps[29]`), the `sessiond_operator` phase and the
+`oom_policy` phase's session case (`caps[15]` and `caps[34]`), the `crash_report_badges` phase
+(`caps[6]`, `caps[15]`, `caps[27]` and `caps[33]`), the `crash_origin` phase (`caps[6]` and
+`caps[15]`), the `logd_restart` phase's session (`caps[15]`), the `sessiond_restart` phase
+(`caps[15]`, `caps[33]` and `caps[34]`), the `vfsd_unmount_remount` phase's `owner-server` case
+(`caps[34]`), the `crash_endpoint`, `logd_reserve`, `logd_restart`, `logd_sinks`, `logd_flush`,
+`memmgr_swap`, `memmgr_node_reclaim`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`,
+`swapd`, `vfsd_driver_death`, `vfsd_session_driver_restart`, `rtc_create_retry`, `procmgr_snapshot`,
+and `timed_rtc_restart` and `logdisk` phases, and the drivers hwrng restart phase (`caps[33]`), the
+`svcmgr_stop_service` phase (`caps[34]`, and `caps[33]` with `stopsrc` staged), and the no-stop
+cases of the `oom_policy`, `logd_reserve` and `rtc_create_retry` phases (`caps[34]`), and the
+`pmu_authority` phase (`caps[35]`), instead fail their assertions. The seed-only phase thus fails
+the run on a zero `caps[1]` before the terminal pwrmgr shutdown phase, so that phase's own zero-cap
+skip is not reached; the panic hook's `SHUTDOWN` is then skipped for the same zero cap, and the run
+ends idle.
 
 The startup phases assert the recipe's launch surface: argv is exactly `svctest run`, walked from
 the front, from the back, and from both ends at once, and env carries `SERAPH_TEST=1` and
@@ -472,12 +479,12 @@ the front, from the back, and from both ends at once, and env carries `SERAPH_TE
 ## Capabilities
 
 The bootstrap rounds from the creator endpoint deliver the recipe's seeds in this order, four slots
-to a round (`caps[0]` to `caps[3]`, `caps[4]` to `caps[7]`, `caps[8]` to `caps[11]`,
-`caps[12]` to `caps[15]`, `caps[16]` to `caps[19]`, `caps[20]` to `caps[23]`, `caps[24]` to
-`caps[27]`, and `caps[28]` to `caps[31]`), `caps[26]` and `caps[27]` being the session-minter SENDs
-of `vfsd.sessions.test` and `logd.sessions.test`, and the last three (`caps[29]` to `caps[31]`) the
-debug-authority cap the recipe's `debug_authority = yes` grants, the stop-authority cap its
-`stop_authority = yes` grants and the `PmuControl` copy its `pmu_authority = yes` grants;
+to a round (`caps[0]` to `caps[3]`, `caps[4]` to `caps[7]`, `caps[8]` to `caps[11]`, `caps[12]` to
+`caps[15]`, `caps[16]` to `caps[19]`, `caps[20]` to `caps[23]`, `caps[24]` to `caps[27]`, `caps[28]`
+to `caps[31]`, and `caps[32]` to `caps[35]`), `caps[26]` and `caps[27]` being the session-minter
+SENDs of `vfsd.sessions.test` and `logd.sessions.test`, and the last three (`caps[33]` to
+`caps[35]`) the debug-authority cap the recipe's `debug_authority = yes` grants, the stop-authority
+cap its `stop_authority = yes` grants and the `PmuControl` copy its `pmu_authority = yes` grants;
 [service-definitions.md § `seed`](../svcmgr/docs/service-definitions.md#seed) defines each name's
 cap shape and the zero slot an unresolved name leaves. With no creator endpoint, every slot stays
 zero.
@@ -488,9 +495,9 @@ zero.
 | `caps[1]` | `pwrmgr.shutdown` | Authority cap for the final `SHUTDOWN` |
 | `caps[2]` | `devmgr.registry` | devmgr class-deny, shutdown-deny, bind-deny and `acpi_authority_deny` phases |
 | `caps[3]` | `devmgr.bind`     | devmgr class-deny, `devmgr_registry_gate`, and on-demand-bind phases: the `SEND\|GRANT` registry cap `BIND_DRIVERS` needs |
-| `caps[4]` | `vfsd.mount`      | vfsd `MOUNT` rejection phases; vfsd unmount phases: `UNMOUNT`, the remounts, and the fs-driver death phase's remount; `vfsd_namespace_stray_caps` phase: its `UNMOUNT` and both its `MOUNT`s |
-| `caps[5]` | `vfsd.deny`       | vfsd `MOUNT` deny phase; `UNMOUNT` deny case |
-| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot`, `sessiond_profiles`, `sessiond_operator` phases: read logd's slots and history; `logd_restart` phase: `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of its session leader's slot; `logd_flush` phase: the `logd.query` SEND `LOG_FLUSH` must refuse; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: `SINK_LIST` and `SINK_SET` must refuse `QUERY_DENIED`; `crash_report_badges` phase: the crash-report slots of svctest and of an operator session's leader, and the origin of the latter; `crash_origin` phase: the crash-report and job slots of an operator session's jobs, their origin, and their history |
+| `caps[4]` | `vfsd.mount`      | `vfsd_gate` phase: the request gate's refusals on a mount-authority badge; vfsd `MOUNT` rejection phases; vfsd unmount phases: `UNMOUNT`, the remounts, and the fs-driver death phase's remount; `vfsd_namespace_stray_caps` phase: its `UNMOUNT` and both its `MOUNT`s |
+| `caps[5]` | `vfsd.deny`       | `vfsd_gate` phase: each client label refused for its right; `UNMOUNT` deny case |
+| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot`, `sessiond_profiles`, `sessiond_operator` phases: read logd's slots and history; `logd_restart` phase: `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of its session leader's slot; `logd_gate` phase: logd's request gate must refuse each request on it the gate's table does not admit; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: the lines logged while a sink is off, and the slots of a previous boot; `crash_report_badges` phase: the crash-report slots of svctest and of an operator session's leader, and the origin of the latter; `crash_origin` phase: the crash-report and job slots of an operator session's jobs, their origin, and their history |
 | `caps[7]` | `devmgr.class.serial` | device-location and drivers stray-cap phases, and the `serial_transmit` phase: the `serial` class SEND |
 | `caps[8]` | `devmgr.class.input` | input-ordinal, device-location, and drivers stray-cap phases: the `input` class SEND |
 | `caps[9]` | `devmgr.class.test-dma` | DMA confinement and MSI delivery, forge, churn, and release phases: the `test-dma` class SEND |
@@ -498,24 +505,28 @@ zero.
 | `caps[11]` | `devmgr.class.serial-deny` | drivers deny phase: a `serial` class SEND without the driver's rights |
 | `caps[12]` | `devmgr.class.input-deny` | drivers deny phase: an `input` class SEND without the driver's rights |
 | `caps[13]` | `devmgr.class.framebuffer-deny` | drivers deny phase: a `framebuffer` class SEND without the driver's rights; `logd_sinks` phase: the class it waits on for the killed framebuffer driver's withdrawal and queries for the restarted instance at ordinal 1; drivers stray-cap phase: the SEND its framebuffer case floods |
-| `caps[14]` | `vfsd.swap`      | vfsd `GET_SWAP_PARTITION` phase: the stale-version refusal only, swapd holding the partition |
+| `caps[14]` | `vfsd.swap`      | `vfsd_gate` phase: `GET_SWAP_PARTITION` refused for a data word it does not take, swapd holding the partition; `vfsd_session_minter` phase: every other client label refused for its right |
 | `caps[15]` | `sessiond.operator` (`SEND\|GRANT`) | `sessiond_operator` phase: `OPEN_SESSION`, `REGISTER_INTERFACE`; `oom_policy` phase: opens the operator session whose leader runs the large job; `logd_restart` phase: opens the operator session whose leader logs a line to each logd instance; `crash_report_badges` phase: opens the operator session whose leader's crash report it checks; `crash_origin` phase: opens the operator session whose jobs fault, and the job-leader session whose app it interrupts |
 | `caps[16]` | `devmgr.class.hwrng` | drivers hwrng read, hwrng restart, and stray-cap phases: the `hwrng` class SEND |
 | `caps[17]` | `devmgr.class.hwrng-deny` | drivers deny phase: an `hwrng` class SEND without the driver's rights |
 | `caps[18]` | `memmgr.swap` (`SEND\|GRANT`) | `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases: memmgr's swap labels, as a second swap client beside swapd, registering nothing, over a RAM slot store |
 | `caps[19]` | `devmgr.class.rtc` | `rtc_create_retry` phase: the `rtc` class SEND, on which it waits for devmgr to serve the RTC driver its create retry started; drivers stray-cap phase: the SEND its RTC cases flood |
-| `caps[20]` | `svcmgr.grant` | svcmgr stray-cap phase: the `SEND\|GRANT` on svcmgr's service endpoint, under the published `svcmgr` SEND's badge, on which it sends requests that carry caps |
-| `caps[21]` | `crashd.core` (`SEND\|GRANT`) | `crashd_live_core` phase: `LIVE_CORE` of `crashme live`, `crashme live-no-core` and `crashme live-declare`; zero in a boot that stages no crashd |
-| `caps[22]` | `logd.flush`      | `logd_flush` phase: checks logd's flush barrier; `logd_sinks` phase: waits on it before its framebuffer cases, before its serial case and after it; `logd_flood` phase: its probe waits on it for room in its hold window, beside `SINK_LIST` on `caps[24]`; svcmgr seed-only check |
+| `caps[20]` | `svcmgr.grant` | `svcmgr_gate` phase: svcmgr's gate refuses `QUERY_ENDPOINT` of a wrong shape through it; svcmgr stray-cap phase: the `SEND\|GRANT` on svcmgr's service endpoint, under the published `svcmgr` SEND's badge, on which it sends requests that carry caps |
+| `caps[21]` | `crashd.core` (`SEND\|GRANT`) | `crashd_gate` phase: crashd's gate refuses `LIVE_CORE` of a wrong shape through it, caps deleted; `crashd_live_core` phase: `LIVE_CORE` of `crashme live`, `crashme live-no-core` and `crashme live-declare`; zero in a boot that stages no crashd |
+| `caps[22]` | `logd.flush`      | `logd_flush` phase: checks logd's flush barrier; `logd_gate` phase: the refusals of logd's request gate on it; `logd_sinks` phase: waits on it before its framebuffer cases, before its serial case and after it; `logd_flood` phase: its probe waits on it for room in its hold window, beside `SINK_LIST` on `caps[24]`; svcmgr seed-only check |
 | `caps[23]` | `logd.follow` (`SEND\|GRANT`) | `logd_follow` phase: `LOG_FOLLOW_AUTHORITY`-badged cap on the master log endpoint; fills the external sinks' subscription pool beside the subscription logdisk holds, requires one more refused `QUERY_FULL`, and a subscription accepted once logd has ended one whose token was deleted; svcmgr seed-only check |
-| `caps[24]` | `logd.control` (`SEND`) | `logd_control` phase: `SINK_LIST` and `SINK_SET`, which sets the framebuffer sink's level and back and turns it off and on again; `logd_follow` phase: `LOG_SUBSCRIBE` on it must refuse `QUERY_DENIED`; `logd_flood` phase: `SINK_LIST`, to read whether the `hold` sinks are served; `logd_sinks` and `logd_flush` phases: `SINK_LIST`, to log the burst before each flush of their running case only while the `hold` sinks are served; svcmgr seed-only check |
+| `caps[24]` | `logd.control` (`SEND`) | `logd_control` phase: `SINK_LIST` and `SINK_SET`, which sets the framebuffer sink's level and back and turns it off and on again; `logd_gate` phase: the refusals of logd's request gate on it; `logd_flood` phase: `SINK_LIST`, to read whether the `hold` sinks are served; `logd_sinks` and `logd_flush` phases: `SINK_LIST`, to log the burst before each flush of their running case only while the `hold` sinks are served; svcmgr seed-only check |
 | `caps[25]` | `devmgr.class.block` | `blk_regions` phase: the `block` class SEND, on which `QUERY_DEVICE` answers with the first live device's `MOUNT_AUTHORITY`-badged whole-disk cap, to register a scratch partition in the GPT gap |
-| `caps[26]` | `vfsd.sessions.test` | `vfsd_session_minter` phase: every client label of vfsd's service endpoint through it replies `UNAUTHORIZED`; `vfsd_session_open_end`, `vfsd_session_roots`, `vfsd_session_reset` and `vfsd_owners_watch` phases: the session-minter labels; svcmgr seed-only check |
-| `caps[27]` | `logd.sessions.test` (identity 1) | `logd_session_minter` phase: logd's query, subscription, sink-control and flush labels through it are refused and a record is rejected; `logd_sessions` phase: its session-minter labels open, end and reset a test session; `logd_readers` phase: it opens the sessions whose readers it checks; `crash_report_badges` phase: it opens the two sessions on whose endpoint it derives a crash report's SEND; svcmgr seed-only check |
+| `caps[26]` | `vfsd.sessions.test` | `vfsd_gate` phase: a request with a capability too many refused, the capability deleted; `vfsd_session_minter` phase: every client label of vfsd's service endpoint through it refused for its kind; `vfsd_session_open_end`, `vfsd_session_roots`, `vfsd_session_reset` and `vfsd_owners_watch` phases: the session-minter labels; svcmgr seed-only check |
+| `caps[27]` | `logd.sessions.test` (identity 1) | `logd_session_minter` phase: logd's request gate refuses every label through it but the minter's own; `logd_sessions` phase: its session-minter labels open, end and reset a test session; `logd_readers` phase: it opens the sessions whose readers it checks; `crash_report_badges` phase: it opens the two sessions on whose endpoint it derives a crash report's SEND; svcmgr seed-only check |
 | `caps[28]` | `acpid.power.test` (`SEND\|GRANT`) | `acpid_gate` phase: acpid's gate refuses requests of a wrong shape through it, caps deleted; svcmgr seed-only check |
-| `caps[29]` | (`debug_authority`) | `crash_endpoint` phase; `logd_reserve` and `logd_restart` phases: find and attach to logd, and the `logd_reserve` phase to the `fatfs:/` and `fatfs:/data/owners` drivers; `logd_flush` phase: finds, attaches to, stops, and starts the serial driver; `logd_sinks` phase: finds, attaches to, stops, and kills the sink drivers, and finds, attaches to, and stops the restarted framebuffer driver; `serial_transmit` phase: finds and attaches to the serial driver, and stops and starts its transmitter thread; drivers hwrng restart phase: kills the virtio-rng driver; `rtc_create_retry` phase: finds devmgr and the RTC driver, attaches to devmgr, stops and starts its main thread, and kills the RTC driver; `timed_rtc_restart` phase: finds and kills the RTC driver and timed; `logdisk` phase: finds and kills logdisk; `vfsd_driver_death` phase: finds and kills the `/data/owners` fatfs driver, `RESTART_BURST` plus one times, the first time by pointing two of its threads at exit syscalls; `vfsd_session_driver_restart` phase: finds and kills that driver, and finds vfsd, attaches to it, and stops and starts its two threads that create a filesystem driver; `memmgr_swap` phase: finds the fixture child and attaches to it and to logd, reads their memory, and sends `MAKE_RESIDENT` for every process; `memmgr_node_reclaim` phase: sends `MAKE_RESIDENT` for every process; `memmgr_swap_client` phase: the same for its fixture child, and every other process's ranges; `memmgr_swap_raw` phase: the same, and `MAKE_RESIDENT` of one chunk of its fixture child, and `QUERY_RESIDENCY` of its main region, and for its badge once it has exited; `memmgr_superpage` phase: finds its fixture child, attaches to it and reads its memory, and sends `MAKE_RESIDENT` for every process; `swapd` phase: the same, and attaches to, stops, and reads the stacks of swapd, devmgr, virtio-blk, and the IOMMU driver, and kills swapd; `devmgr_iommu_restart` phase: finds and kills the IOMMU driver; `svcmgr_stop_service` phase: `LIST_PROCESSES` for `stopsrc`'s job; `memmgr_memory_object_text` phase: finds its child and svctest itself, and sends `MAKE_PRIVATE` for each; `procmgr_image_sharing` phase: finds its children, and sends `MAKE_RESIDENT` and `MAKE_PRIVATE` for them; `procmgr_snapshot` phase: finds its children and sends `SNAPSHOT` for them, and for the first one's badge once it has exited; `memmgr_swap` and `swapd` phases: send `SNAPSHOT` for the fixture child; `procmgr_capture_bound` phase: finds its child and sends `SNAPSHOT` for it; `memmgr_numa_refill` phase: finds its fixture child and sends `QUERY_RESIDENCY` of its regions by node; `sessiond_operator` phase: finds the leaders of a private and an operator session and their jobs, attaches to each and writes a page of its text; `crash_report_badges` phase: finds svctest itself and an operator session's leader, and sends `CRASH_REPORTER` for each and for a badge no process carries; svctest declares itself undebuggable at startup |
-| `caps[30]` | (`stop_authority`) | `svcmgr_stop_service` phase: svcmgr's `STOP_CANDIDATE`, `LIST_CANDIDATES` and `LIST_STOP_SOURCES`; `sessiond_operator` and `oom_policy` phases: `LIST_STOP_SOURCES` for sessiond's stop SEND; `oom_policy`, `logd_reserve` and `rtc_create_retry` phases, no-stop case: `LIST_CANDIDATES` and `STOP_CANDIDATE` of memhog |
-| `caps[31]` | (`pmu_authority`) | `pmu_authority` phase: checks the copy carries `Configure` alone, refuses an event set a reading cannot hold, and, pinned, counts a loop's instructions and core cycles through `bench::EventCounters` where the CPU has counters (riscv64 under QEMU), or requires the open refused `NotSupported` where it has none (x86-64 under QEMU) |
+| `caps[29]` | `swapd.restore` (`SEND\|GRANT`) | `swapd` phase: the refusals of swapd's request gate, which admits nothing on its badge; svcmgr seed-only check |
+| `caps[30]` | `pwrmgr.shutdown.test` (`SEND\|GRANT`) | `pwrmgr_gate` phase: pwrmgr's gate refuses requests of a wrong shape through it, caps deleted; svcmgr seed-only check |
+| `caps[31]` | `timed.test` (`SEND\|GRANT`) | `timed_gate` phase: timed's gate refuses requests of a wrong shape through it, caps deleted; svcmgr seed-only check |
+| `caps[32]` | `stopsrc.ctl.test` (`SEND\|GRANT`) | `stopsrc_gate` phase: the fixture's gate refuses requests of a wrong shape and the stop labels through it, caps deleted; zero in a boot that does not stage `stopsrc` |
+| `caps[33]` | (`debug_authority`) | `crash_endpoint` phase; `logd_reserve` and `logd_restart` phases: find and attach to logd, and the `logd_reserve` phase to the `fatfs:/` and `fatfs:/data/owners` drivers; `logd_flush` phase: finds, attaches to, stops, and starts the serial driver; `logd_sinks` phase: finds, attaches to, stops, and kills the sink drivers, and finds, attaches to, and stops the restarted framebuffer driver; `serial_transmit` phase: finds and attaches to the serial driver, and stops and starts its transmitter thread; drivers hwrng restart phase: kills the virtio-rng driver; `rtc_create_retry` phase: finds devmgr and the RTC driver, attaches to devmgr, stops and starts its main thread, and kills the RTC driver; `timed_rtc_restart` phase: finds and kills the RTC driver and timed; `logdisk` phase: finds and kills logdisk; `vfsd_driver_death` phase: finds and kills the `/data/owners` fatfs driver, `RESTART_BURST` plus one times, the first time by pointing two of its threads at exit syscalls; `vfsd_session_driver_restart` phase: finds and kills that driver, and finds vfsd, attaches to it, and stops and starts its two threads that create a filesystem driver; `memmgr_swap` phase: finds the fixture child and attaches to it and to logd, reads their memory, and sends `MAKE_RESIDENT` for every process; `memmgr_node_reclaim` phase: sends `MAKE_RESIDENT` for every process; `memmgr_swap_client` phase: the same for its fixture child, and every other process's ranges; `memmgr_swap_raw` phase: the same, and `MAKE_RESIDENT` of one chunk of its fixture child, and `QUERY_RESIDENCY` of its main region, and for its badge once it has exited; `memmgr_superpage` phase: finds its fixture child, attaches to it and reads its memory, and sends `MAKE_RESIDENT` for every process; `swapd` phase: the same, and attaches to, stops, and reads the stacks of swapd, devmgr, virtio-blk, and the IOMMU driver, and kills swapd; `devmgr_iommu_restart` phase: finds and kills the IOMMU driver; `svcmgr_stop_service` phase: `LIST_PROCESSES` for `stopsrc`'s job; `memmgr_memory_object_text` phase: finds its child and svctest itself, and sends `MAKE_PRIVATE` for each; `procmgr_image_sharing` phase: finds its children, and sends `MAKE_RESIDENT` and `MAKE_PRIVATE` for them; `procmgr_snapshot` phase: finds its children and sends `SNAPSHOT` for them, and for the first one's badge once it has exited; `memmgr_swap` and `swapd` phases: send `SNAPSHOT` for the fixture child; `procmgr_capture_bound` phase: finds its child and sends `SNAPSHOT` for it; `memmgr_numa_refill` phase: finds its fixture child and sends `QUERY_RESIDENCY` of its regions by node; `sessiond_operator` phase: finds the leaders of a private and an operator session and their jobs, attaches to each and writes a page of its text; `crash_report_badges` phase: finds svctest itself and an operator session's leader, and sends `CRASH_REPORTER` for each and for a badge no process carries; svctest declares itself undebuggable at startup |
+| `caps[34]` | (`stop_authority`) | `svcmgr_gate` phase: svcmgr's gate refuses the client labels on the stop badge and the stop labels of a wrong shape; `svcmgr_stop_service` phase: svcmgr's `STOP_CANDIDATE`, `LIST_CANDIDATES` and `LIST_STOP_SOURCES`; `sessiond_operator` and `oom_policy` phases: `LIST_STOP_SOURCES` for sessiond's stop SEND; `oom_policy`, `logd_reserve` and `rtc_create_retry` phases, no-stop case: `LIST_CANDIDATES` and `STOP_CANDIDATE` of memhog |
+| `caps[35]` | (`pmu_authority`) | `pmu_authority` phase: checks the copy carries `Configure` alone, refuses an event set a reading cannot hold, and, pinned, counts a loop's instructions and core cycles through `bench::EventCounters` where the CPU has counters (riscv64 under QEMU), or requires the open refused `NotSupported` where it has none (x86-64 under QEMU) |
 
 No shipped service definition seeds `devmgr.class.block`, which hands its holder every block
 device's whole-disk cap; svctest's test recipe alone does, for the `blk_regions` phase.
@@ -555,14 +566,14 @@ stands for every label, since the driver checks the badge before the label; on a
 no framebuffer driver, that case logs `framebuffer case skipped`, and the phase goes on to the
 serial and input cases. `caps[11]` to `caps[13]` are the `serial-deny`, `input-deny`, and
 `framebuffer-deny` class SENDs, and `caps[17]` the `hwrng-deny` class SEND, each published from a
-class file of `/system/config/devmgr/tests/` that names its class with `class =` and carries `grants
-= client`, the client kind with no right; a `QUERY_DEVICE` on one hands the drivers deny phase a
-SEND on the serial, input, framebuffer, or hwrng driver's endpoint badged with none of the driver's
-rights. That phase requires an `UNAUTHORIZED` reply to `SERIAL_WRITE_BYTES`, `SERIAL_READ_BYTES`,
-`SERIAL_REGISTER_RX_NOTIFY`, and `INPUT_READ_EVENTS` (at once, without blocking for a key), and
-`READ` on the `hwrng-deny` SEND, and to `FB_WRITE_BYTES` and `FB_SET_ATTRS` when a framebuffer
-driver runs; on a headless boot (CI's debug svctest cells) devmgr runs none and the framebuffer case
-logs a skip, which fails CI's release svctest cells and the framebuffer device cell
+class file of `/system/config/devmgr/tests/` that names its class with `class =` and carries
+`grants = client`, the client kind with no right; a `QUERY_DEVICE` on one hands the drivers deny
+phase a SEND on the serial, input, framebuffer, or hwrng driver's endpoint badged with none of the
+driver's rights. That phase requires an `UNAUTHORIZED` reply to `SERIAL_WRITE_BYTES`,
+`SERIAL_READ_BYTES`, `SERIAL_REGISTER_RX_NOTIFY`, and `INPUT_READ_EVENTS` (at once, without blocking
+for a key), and `READ` on the `hwrng-deny` SEND, and to `FB_WRITE_BYTES` and `FB_SET_ATTRS` when a
+framebuffer driver runs; on a headless boot (CI's debug svctest cells) devmgr runs none and the
+framebuffer case logs a skip, which fails CI's release svctest cells and the framebuffer device cell
 ([docs/testing.md](../../docs/testing.md#coverage-tiers) § Coverage tiers), both of which boot a
 framebuffer. The `logd_sinks` phase's framebuffer cases log the same skip on such a boot
 ([`logd_sinks.rs`](src/phases/logd_sinks.rs) states its cases). The drivers hwrng read phase waits
@@ -570,13 +581,13 @@ framebuffer. The `logd_sinks` phase's framebuffer cases log the same skip on suc
 `MAX_READ_BYTES` (504) each to answer `SUCCESS` with at least 16 and at most 504 bytes, the two
 answers to differ, and `READ(0)` to answer zero bytes; a `NOT_READY` reply, which the driver gives
 when its device fills nothing within its wait, is asked again for up to 10 s (`HWRNG_READY_BOUND`).
-The drivers hwrng restart phase kills the virtio-rng driver through `caps[29]`, requires its ordinal
+The drivers hwrng restart phase kills the virtio-rng driver through `caps[33]`, requires its ordinal
 on `caps[16]` to answer `WITHDRAWN` and the class's next ordinal to answer with a new instance, and
 requires a `READ` through that instance to answer with bytes. The `rtc_create_retry` phase runs just
 before `timed_rtc_restart`; it skips when the staged fixture set does not declare memhog, or, when
 oomd stops memhog, does not declare [stopsrc](../fixtures/service-modes/README.md#stopsrc), and logs
 the skip line ([docs/testing.md § Gating](../../docs/testing.md#gating)). It stops devmgr's main
-thread, which runs every driver restart, through `caps[29]`, kills the RTC driver and waits until
+thread, which runs every driver restart, through `caps[33]`, kills the RTC driver and waits until
 procmgr no longer lists it, then has [memhog](../fixtures/service-modes/README.md#memhog) fill the
 pool down to the growth floor and, once the level reads `CRITICAL`, starts devmgr's main thread
 again, so devmgr's restart of the driver makes its create while no page is left to a driver outside
@@ -592,34 +603,36 @@ counts the answers that named the dead driver, which shows whether such a query 
 phase alone does not reliably catch a reply sent outside devmgr's registry hold. It then queries the
 next ordinal, which devmgr answers once the restart's job is done: `NO_DEVICE` when the create was
 refused, and a driver served there fails the phase. The phase then withdraws the gate, and oomd's
-next act stops memhog, or svctest stops it through `caps[30]` when no oomd stops it. It requires
+next act stops memhog, or svctest stops it through `caps[34]` when no oomd stops it. It requires
 devmgr's line for the refusal and its first retry in logd's history through `caps[6]`, stamped after
 the kill; once the window has ended, devmgr serving the retried driver at the `rtc` class's next
 ordinal on `caps[19]` within 90 s, before the next phase kills it, since devmgr restarts no driver
 that dies before its batch settles and serves it, and that driver a new process; and devmgr's line
 for a retry of its create ([devmgr
 responsibilities](../devmgr/docs/responsibilities.md#create-retry)). The `timed_rtc_restart` phase
-kills the RTC driver (`cmos-rtc` on x86-64, `goldfish-rtc` on riscv64) through `caps[29]` and waits
+kills the RTC driver (`cmos-rtc` on x86-64, `goldfish-rtc` on riscv64) through `caps[33]` and waits
 for devmgr's restart of it, then kills timed (its recipe's `argv = timed` names it), and requires
 `SystemTime::now()` to give a time between 2024 and 2100 again within 30 s: the restarted timed
 resolves the RTC past the withdrawn ordinal ([services/timed/README.md](../timed/README.md)).
 
 The `logd_sinks` phase's framebuffer-restarted case queries the framebuffer class's ordinal 1
-through `caps[13]`, finds, attaches to, and stops the instance devmgr restarted through `caps[29]`,
+through `caps[13]`, finds, attaches to, and stops the instance devmgr restarted through `caps[33]`,
 sends as many lines at critical as the stopped case, each answered within half logd's stall bound,
 starts the instance, and requires through `caps[6]` a notice of the framebuffer's drops that logd's
 history did not hold before the stop: a new one, or one logd updated in place with a new count.
 
-The `logd_follow` and `logd_control` phases ([`logd_follow.rs`](src/phases/logd_follow.rs) states
-their cases) run right after `logd_sinks`'s phases. `logd_follow` subscribes through `caps[6]`,
-reads the signalled lines oldest first with and without the severity filter, requires `QUERY_STALE`
-on another epoch, fills the `caps[23]` pool and requires one more subscription refused `QUERY_FULL`
-and one accepted once logd has ended a subscription whose token was deleted. `logd_control` requires
-`SINK_LIST` and `SINK_SET` on `caps[6]` refused `QUERY_DENIED`, lists the sinks through
-`caps[24]`, and sets the framebuffer sink's level and back, and turns it `off` and on again, which
-must start its cursor past a line logged while it was off. `logd_follow` also requires a
-subscription whose signal lacks the notify right, or whose request moves two capabilities, refused
-`QUERY_INVALID` with logd keeping neither.
+The `logd_follow`, `logd_gate` and `logd_control` phases
+([`logd_follow.rs`](src/phases/logd_follow.rs) states their cases) run right after `logd_sinks`'s
+phases. `logd_follow` subscribes through `caps[6]`, reads the signalled lines oldest first with and
+without the severity filter, requires `QUERY_STALE` on another epoch, fills the `caps[23]` pool and
+requires one more subscription refused `QUERY_FULL` and one accepted once logd has ended a
+subscription whose token was deleted; it also requires a subscription whose signal lacks the notify
+right refused `QUERY_INVALID` with logd keeping no copy. `logd_gate` requires logd's request gate to
+refuse, on `caps[6]`, `caps[22]` and `caps[24]`, a label it has no row for, another badge kind's
+label, a label whose right the badge lacks, and a data word or a capability too many or too few, and
+to keep no capability of a refused request. `logd_control` lists the sinks through `caps[24]`, and
+sets the framebuffer sink's level and back, and turns it `off` and on again, which must start its
+cursor past a line logged while it was off.
 
 The `logdisk` phase ([`logdisk.rs`](src/phases/logdisk.rs) states its cases) runs right after
 `logd_follow`, whose pool count holds logdisk's subscription. It sends 320 numbered lines at debug,
@@ -627,64 +640,62 @@ past svctest's own level, a batch at a time, each batch awaited in `/data/machin
 them in the files in the order logged, any one missing after a drop line; the files' numbers
 consecutive and at most 64; each file within its 32 KiB bound and, but for the newest, a run of
 whole lines left only for a line past the bound, or at a failed write, which the drop line opening
-the next file counts; each file the running logdisk wrote opening with its layout line, `# logdisk
-layout 2`, which the other checks read past; and the first and the last line in different files. It
-then kills logdisk through `caps[29]` and requires svcmgr's restart of it, whose start line, written
-to the files alone and never through logd, opens the first file past the killed one's start file
-that opens with one after its layout line, the file before it, the killed one's last, unchanged
-unless the count kept deleted it, and a line sent after the restart in the files.
+the next file counts; each file the running logdisk wrote opening with its layout line,
+`# logdisk layout 2`, which the other checks read past; and the first and the last line in different
+files. It then kills logdisk through `caps[33]` and requires svcmgr's restart of it, whose start
+line, written to the files alone and never through logd, opens the first file past the killed one's
+start file that opens with one after its layout line, the file before it, the killed one's last,
+unchanged unless the count kept deleted it, and a line sent after the restart in the files.
 
 The `logd_flush` phase ([`logd_sinks.rs`](src/phases/logd_sinks.rs) states its cases) checks logd's
-flush barrier through `caps[22]`: `LOG_FLUSH` on `caps[6]` and `QUERY_SLOTS` on `caps[22]` are
-refused, and a flush is answered `FLUSHED` with the serial driver running, after a burst of lines
-logged only while `SINK_LIST` on `caps[24]` reports every `hold` sink served, since a sink that a
-stop of its driver stalled paces no burst. With the serial driver stopped through `caps[29]`, a
-flush is answered `FLUSH_PENDING` before the stall bound has passed and `FLUSHED` within twice
-it. After each serial stop, this phase's and `logd_sinks`'s, the phase that stopped the driver
-waits on the barrier with the driver running before it judges the case: the stop leaves the serial
-sink stalled, and a power-off does not wait on a stalled sink, so a failure's marker would not
-reach serial.
+flush barrier through `caps[22]`: a flush is answered `FLUSHED` with the serial driver running,
+after a burst of lines logged only while `SINK_LIST` on `caps[24]` reports every `hold` sink served,
+since a sink that a stop of its driver stalled paces no burst. With the serial driver stopped
+through `caps[33]`, a flush is answered `FLUSH_PENDING` before the stall bound has passed and
+`FLUSHED` within twice it. After each serial stop, this phase's and `logd_sinks`'s, the phase that
+stopped the driver waits on the barrier with the driver running before it judges the case: the stop
+leaves the serial sink stalled, and a power-off does not wait on a stalled sink, so a failure's
+marker would not reach serial.
 
 `caps[4]` and `caps[5]` are SENDs on vfsd's service endpoint, badged `MOUNT_AUTHORITY` and the
 no-authority `DENY_BADGE` (services/vfsd/docs/vfs-ipc-interface.md § Endpoint). The vfsd phases
-require an `UNAUTHORIZED` reply to `MOUNT` on `caps[5]` with nothing mounted; a `TABLE_FULL` reply
-on `caps[4]` to `MOUNT` of the root role at `/` and of the data role at `/esp`, both already
-mounted, in each of six rounds (vfsd checks the mount point before it registers a partition or
-spawns a driver, so a rejection that started a spawn first would change a later reply); a
-`NOT_FOUND` reply to a `MOUNT` whose path length exceeds the path bytes it carries; and that the
-mounted filesystems still answer afterwards. The vfsd unmount phases require an `UNAUTHORIZED` reply
-to `UNMOUNT` on `caps[5]`, forced or not, and on `caps[4]` of `/`; `NO_MOUNT` for a path with no
-mount; `LABEL_VERSION_MISMATCH` and `NOT_FOUND` for a wrong version and a short path; then, on
-`caps[4]`, `BUSY` with svctest's open files counted, a forced unmount of `/data/owners`, and the
-mounts and unmounts of the data partition below; services/vfsd/docs/vfs-ipc-interface.md § Label 11
-owns the wire shape. Once the forced unmount, and the teardown after the fs-driver death phase's
-spent restart budget, have removed the mount at `/data/owners`, sessiond must answer an
-`OPEN_SESSION` of the `operator` profile, which uses owner storage, within 10 s with a session of
-the services layer's recovery console, `scratch` (`recovery.remote`), its reply carrying
-`OPENED_RECOVERY`, whose leader echoes and writes and reads back a file of its in-memory `/files`,
-and so must a second open beside it and an open of `needs-server`, whose required server uses owner
-storage too; every other open of a named profile must reply `OPENED_ASKED`; a session of the
-operator profile opened before the forced unmount must be hung up, its relay giving an end its
-leader's `exit` did not; and once the data partition is mounted there again it must open one, whose
-leader echoes, within 10 s ([sessiond](../sessiond/README.md)). `caps[14]` is a SEND on the same
-endpoint badged `SWAP_AUTHORITY`; the `vfsd_swap_partition` phase, which runs after the short-path
-phase, requires `UNAUTHORIZED` to `GET_SWAP_PARTITION` on `caps[4]` and `caps[5]`, and
-`LABEL_VERSION_MISMATCH` on `caps[14]` for a stale version; no hand-out is made, since a hand-out
-would revoke the partition cap swapd holds. The `vfsd.mount` and `vfsd.deny` seeds ride in a second
-bootstrap round, so every svctest boot receives a seed list longer than one round, and the svcmgr
-second-seed-round phase fails the run when either arrives empty. The `vfsd_session_minter` and
-`logd_session_minter` phases, registered right after vfsd's phases
-([`session_minters.rs`](src/phases/session_minters.rs)), check the session minters, `caps[26]` and
-`caps[27]`, each a SEND of its server's session-minter kind, on which vfsd serves only its
-session-minter labels (the `vfsd_sessions` phases) and logd only its (the `logd_sessions` phase,
-[`logd_sessions.rs`](src/phases/logd_sessions.rs)). The first requires every client label of vfsd's
-service endpoint through `vfsd.sessions.test` to reply `UNAUTHORIZED` with no cap, the `MOUNT` it
-asks for not made, and a client SEND to reach no label outside its rights: `GET_SYSTEM_ROOT_CAP` and
-`GET_SWAP_PARTITION` through `vfsd.mount`, and `MOUNT` through `vfsd.swap`, reply `UNAUTHORIZED`
-too. The second requires logd's query, subscription and sink-control labels through
-`logd.sessions.test` to reply `QUERY_DENIED`, its flush `FLUSH_DENIED` and a well-formed record
-`RECORD_REJECTED`; the minter is no log sender, so `QUERY_SLOTS` through `logd.query` lists no slot
-under its badge once a name, a line and a record are sent through it. The `logd_sessions` phase
+require the request gate to refuse a label it does not serve, a `MOUNT` of too few data words, a
+session-minter label on a client badge, a capability too many on `caps[26]`, and each client label
+on a badge without its right (`vfsd_gate`); a `TABLE_FULL` reply on `caps[4]` to `MOUNT` of the root
+role at `/` and of the data role at `/esp`, both already mounted, in each of six rounds (vfsd checks
+the mount point before it registers a partition or spawns a driver, so a rejection that started a
+spawn first would change a later reply); a `NOT_FOUND` reply to a `MOUNT` whose path length exceeds
+the path bytes it carries; and that the mounted filesystems still answer afterwards. The vfsd
+unmount phases require the gate's refusal of `UNMOUNT` on `caps[5]`, forced or not, and
+`UNAUTHORIZED` on `caps[4]` of `/`; `NO_MOUNT` for a path with no mount; `NOT_FOUND` for a short
+path; then, on `caps[4]`, `BUSY` with svctest's open files counted, a forced unmount of
+`/data/owners`, and the mounts and unmounts of the data partition below;
+services/vfsd/docs/vfs-ipc-interface.md § Label 11 owns the wire shape. Once the forced unmount, and
+the teardown after the fs-driver death phase's spent restart budget, have removed the mount at
+`/data/owners`, sessiond must answer an `OPEN_SESSION` of the `operator` profile, which uses owner
+storage, within 10 s with a session of the services layer's recovery console, `scratch`
+(`recovery.remote`), its reply carrying `OPENED_RECOVERY`, whose leader echoes and writes and reads
+back a file of its in-memory `/files`, and so must a second open beside it and an open of
+`needs-server`, whose required server uses owner storage too; every other open of a named profile
+must reply `OPENED_ASKED`; a session of the operator profile opened before the forced unmount must
+be hung up, its relay giving an end its leader's `exit` did not; and once the data partition is
+mounted there again it must open one, whose leader echoes, within 10 s
+([sessiond](../sessiond/README.md)). `caps[14]` is a SEND on the same endpoint badged
+`SWAP_AUTHORITY`; the `vfsd_gate` phase requires the gate to refuse `GET_SWAP_PARTITION` on
+`caps[4]` and `caps[5]` for the right, and on `caps[14]` for a data word it does not take; no
+hand-out is made, since a hand-out would revoke the partition cap swapd holds. The `vfsd.mount` and
+`vfsd.deny` seeds ride in a second bootstrap round, so every svctest boot receives a seed list
+longer than one round, and the svcmgr second-seed-round phase fails the run when either arrives
+empty. The `vfsd_session_minter` and `logd_session_minter` phases, registered right after vfsd's
+phases ([`session_minters.rs`](src/phases/session_minters.rs)), check the session minters,
+`caps[26]` and `caps[27]`, each a SEND of its server's session-minter kind, on which vfsd serves
+only its session-minter labels (the `vfsd_sessions` phases) and logd only its (the `logd_sessions`
+phase, [`logd_sessions.rs`](src/phases/logd_sessions.rs)). The first requires every client label of
+vfsd's service endpoint through `vfsd.sessions.test` to be refused by the request gate for the
+badge's kind, and every client label but `GET_SWAP_PARTITION` through `vfsd.swap` for the right it
+lacks. The second requires logd's request gate to refuse every label of the master log endpoint but
+the minter's own, the stream labels among them, through `logd.sessions.test` for the badge's kind,
+and `QUERY_SLOTS` through `logd.query` to list no slot under its badge. The `logd_sessions` phase
 opens a session through `logd.sessions.test` and requires logd to show the lines of a process and a
 service of the session under its origin, `QUERY_ORIGIN` to read its class, owner and profile, ended
 once the session ends, and the endpoint's table to refuse its labels outside their badge's kind. It
@@ -692,36 +703,34 @@ then ends a session in sessiond's order while a thread sends lines on the SEND o
 session's processes: once logd has answered seventeen lines, one past its hold window, or refused
 one `WINDOW_FULL`, which the thread sends again after its retry hint, it revokes every SEND derived
 from the session's parent SEND, then sends `END_SESSION`; past 24 answered lines, fewer than logd
-keeps of one sender, the thread waits for the revoke before its next line. The sending thread's
-last call must fail within the unserved bound, every line logd answered must be in the history of
-the process's badge, and a SEND derived from the session's endpoint after the end must go
-unanswered: the endpoint is drained and dead. The
-`logd_readers` phase ([`logd_readers.rs`](src/phases/logd_readers.rs)) opens three sessions whose
-read scopes are their own owner's, their own and the system's, and another session's owner's, and
-requires each session's reader to list only the slots and lines its scope shows, `QUERY_ORIGIN`
-and `QUERY_SLOT_IDENTITY` of what it hides to answer `QUERY_STALE`, a reader's subscriber to be
-signalled for a line its scope shows and not for one it hides, a session's third subscription to
-be refused `QUERY_FULL`, and its reader to die with the session's parent SEND. The
-`crash_report_badges` phase ([`crash_reports.rs`](src/phases/crash_reports.rs)) opens two sessions
-of different owners through `logd.sessions.test` and, on the first one's endpoint, derives a
-process's SEND and its crash report's (`ipc::log_labels::crash_report_badge`). It requires the
-crash report's name registration refused `NAME_REFUSED`, its `CRASH_ORIGIN` to read the session's
-class and owner and the process's to be refused by the endpoint's table, and the first session's
-reader to list the two slots apart, the crash report's flagged and named `crash-report` and the
-process's, whose line is shaped as a crash report's, not flagged; the second session's reader lists
-neither. Through `caps[29]` it then asks procmgr's `CRASH_REPORTER` for svctest itself, a system
-process that declared itself undebuggable, whose crash report's `CRASH_ORIGIN` must read the
-system's origin and whose slot is flagged and of no session, and for the leader of an operator
-session it opens through `caps[15]`, whose crash report's `CRASH_ORIGIN` must read the class and
-owner `QUERY_ORIGIN` reads of its slot's session, with the operator profile, and whose slot must be
-evicted by the leader's death once the session ends. For a child it kills (`crashme live`), the
-crash report's line must be taken while the child lives and, once the death has evicted the slot, be
-refused `CRASH_REPORT_ENDED`, reported not taken by `std::os::seraph::log::emit_line_on`, and be in
-no history. `CRASH_REPORTER` on svctest's own procmgr
-SEND must be refused by procmgr's request gate, and for a badge no process carries
-`INVALID_BADGE`. The
-`crash_origin` phase ([`crash_origin.rs`](src/phases/crash_origin.rs)), with crashd's test recipe
-staged, requires a line it sends on its log `SEND` past a call deadline
+keeps of one sender, the thread waits for the revoke before its next line. The sending thread's last
+call must fail within the unserved bound, every line logd answered must be in the history of the
+process's badge, and a SEND derived from the session's endpoint after the end must go unanswered:
+the endpoint is drained and dead. The `logd_readers` phase
+([`logd_readers.rs`](src/phases/logd_readers.rs)) opens three sessions whose read scopes are their
+own owner's, their own and the system's, and another session's owner's, and requires each session's
+reader to list only the slots and lines its scope shows, `QUERY_ORIGIN` and `QUERY_SLOT_IDENTITY` of
+what it hides to answer `QUERY_STALE`, a reader's subscriber to be signalled for a line its scope
+shows and not for one it hides, a session's third subscription to be refused `QUERY_FULL`, and its
+reader to die with the session's parent SEND. The `crash_report_badges` phase
+([`crash_reports.rs`](src/phases/crash_reports.rs)) opens two sessions of different owners through
+`logd.sessions.test` and, on the first one's endpoint, derives a process's SEND and its crash
+report's (`ipc::log_labels::crash_report_badge`). It requires the crash report's name registration
+refused `NAME_REFUSED`, its `CRASH_ORIGIN` to read the session's class and owner and the process's
+to be refused by the endpoint's table, and the first session's reader to list the two slots apart,
+the crash report's flagged and named `crash-report` and the process's, whose line is shaped as a
+crash report's, not flagged; the second session's reader lists neither. Through `caps[33]` it then
+asks procmgr's `CRASH_REPORTER` for svctest itself, a system process that declared itself
+undebuggable, whose crash report's `CRASH_ORIGIN` must read the system's origin and whose slot is
+flagged and of no session, and for the leader of an operator session it opens through `caps[15]`,
+whose crash report's `CRASH_ORIGIN` must read the class and owner `QUERY_ORIGIN` reads of its slot's
+session, with the operator profile, and whose slot must be evicted by the leader's death once the
+session ends. For a child it kills (`crashme live`), the crash report's line must be taken while the
+child lives and, once the death has evicted the slot, be refused `CRASH_REPORT_ENDED`, reported not
+taken by `std::os::seraph::log::emit_line_on`, and be in no history. `CRASH_REPORTER` on svctest's
+own procmgr SEND must be refused by procmgr's request gate, and for a badge no process carries
+`INVALID_BADGE`. The `crash_origin` phase ([`crash_origin.rs`](src/phases/crash_origin.rs)), with
+crashd's test recipe staged, requires a line it sends on its log `SEND` past a call deadline
 (`std::os::seraph::log::emit_line_on`, crashd's call) to be reported not taken and absent from the
 history, then opens an operator session through `caps[15]` and requires: a fault of its job
 (`crashme vm`) to leave one new slot flagged and named `crash-report`, keyed by the crash-report
@@ -730,33 +739,32 @@ whose history read through `caps[6]` holds the block from `CRASH-BEGIN` to `CRAS
 core whose name carries the session's owner; a complete block its job writes on its own log cap
 (`crashme forge`) to sit only in unflagged slots; faults of svctest's own `crashme vm` children,
 processes of the system, until a system core is evicted, then faults of its jobs, under the recipe's
-`CORE_DIR_BYTES`, to leave after each dump the listing before it less what
-`core_file::store::evict` chooses, until a system core and then a core of the session's owner have
-been evicted, the system keeping a core throughout; and crashme in its `oom-hold` mode, created by
-a job-leader session's host and ended by `INTERRUPT` with the destroy default, to leave no new core
-and no new flagged slot. The
-svcmgr stray-cap phase floods svcmgr, through `caps[20]`, with 512 calls of each of seven cases,
-every call carrying `MSG_CAP_SLOTS_MAX` caps: an unknown label (`UNKNOWN_OPCODE`),
-`HANDOVER_COMPLETE`, `PUBLISH_ENDPOINT`, `STOP_CANDIDATE`, `LIST_CANDIDATES`, and
-`LIST_STOP_SOURCES` (`UNAUTHORIZED`, since the badge is a client badge, not a stop one), and
-`QUERY_ENDPOINT` of an unpublished name (`UNKNOWN_NAME`). It requires each call's reply, with no
-cap, and each cap to leave svctest's `CSpace`. A svcmgr that kept the caps exhausts its `CSpace`
-within one case, its failing receive ends it, and its death is a system death, so the boot ends
-without the pass marker. `caps[6]` is a `SEND|GRANT` on the master log endpoint badged
-`LOG_QUERY_AUTHORITY` ([logd IPC interface](../logd/docs/ipc-interface.md) § Queries); the
-`logd_death_forward` phase reads the retired slots and history of its two dead children, which
-register one name, through it, requires their instance numbers to be 1 and 2, and requires
-`QUERY_DENIED` for a query on svctest's own log cap. The `logd_restart` phase kills logd through
-`caps[29]`: it finds logd by name (`LIST_PROCESSES`), attaches to it, requires the attach to report
-logd on the core path (`ATTACH_FLAG_NO_CORE`), stops its main thread, sets the thread's instruction
-pointer to 0, and starts it, so the thread faults and the fault takes the path any fault of logd
-takes, to crashd when the boot stages it, else to procmgr's decliner, and svcmgr restarts logd. It
-writes no log line until it finds, through `caps[6]`, svcmgr's `service died: logd` and `service
-restarted: logd` lines in the new instance's history, which holds only lines written after the
-respawn, and fails when they do not arrive within 30 s. It then requires svcmgr's open line of the
-new instance, `log sink open: logd`, stamped after its `service restarted: logd` line: svcmgr logs
-it once it reads the instance's gate bit, so the bit reached svcmgr and ended its watch of the
-instance's gate (Restart Protocol, [§ Log sink start and emergency
+`CORE_DIR_BYTES`, to leave after each dump the listing before it less what `core_file::store::evict`
+chooses, until a system core and then a core of the session's owner have been evicted, the system
+keeping a core throughout; and crashme in its `oom-hold` mode, created by a job-leader session's
+host and ended by `INTERRUPT` with the destroy default, to leave no new core and no new flagged
+slot. The svcmgr stray-cap phase floods svcmgr, through `caps[20]`, with 512 calls of each of seven
+cases, every call carrying `MSG_CAP_SLOTS_MAX` caps, each refused `REQUEST_REFUSED` for its own
+reason: an unknown label, `HANDOVER_COMPLETE` and `PUBLISH_ENDPOINT` for their missing right,
+`STOP_CANDIDATE`, `LIST_CANDIDATES` and `LIST_STOP_SOURCES` for the badge's kind, a client one, and
+`QUERY_ENDPOINT` for its cap count. It requires each call's reply, with no cap, and each cap to
+leave svctest's `CSpace`. A svcmgr that kept the caps exhausts its `CSpace` within one case, its
+failing receive ends it, and its death is a system death, so the boot ends without the pass marker.
+`caps[6]` is a `SEND|GRANT` on the master log endpoint badged `LOG_QUERY_AUTHORITY` ([logd IPC
+interface](../logd/docs/ipc-interface.md) § Queries); the `logd_death_forward` phase reads the
+retired slots and history of its two dead children, which register one name, through it, requires
+their instance numbers to be 1 and 2, and requires logd's request gate to refuse a query on
+svctest's own log cap. The `logd_restart` phase kills logd through `caps[33]`: it finds logd by name
+(`LIST_PROCESSES`), attaches to it, requires the attach to report logd on the core path
+(`ATTACH_FLAG_NO_CORE`), stops its main thread, sets the thread's instruction pointer to 0, and
+starts it, so the thread faults and the fault takes the path any fault of logd takes, to crashd when
+the boot stages it, else to procmgr's decliner, and svcmgr restarts logd. It writes no log line
+until it finds, through `caps[6]`, svcmgr's `service died: logd` and `service restarted: logd` lines
+in the new instance's history, which holds only lines written after the respawn, and fails when they
+do not arrive within 30 s. It then requires svcmgr's open line of the new instance, `log sink open:
+logd`, stamped after its `service restarted: logd` line: svcmgr logs it once it reads the instance's
+gate bit, so the bit reached svcmgr and ended its watch of the instance's gate (Restart Protocol, [§
+Log sink start and emergency
 print](../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)); the `logd_reserve`
 phase requires it too. It logs how long the restart took, as svctest's first line to the new
 instance, whose table holds no name for svctest, and requires that line retained once, in a live
@@ -806,7 +814,7 @@ of the next instance enters, counts its retries (one a second) at `CRITICAL` too
 down after 10 ([Restart Protocol](../svcmgr/docs/restart-protocol.md) § Decision tree), so the
 window ends with two of them left for a restart once the level has fallen. Only then does the window
 end: the phase withdraws the gate and oomd's next act stops memhog, or svctest stops it through
-`caps[30]` when no oomd stops it. The phase, not the timing, thus orders the restart before the
+`caps[34]` when no oomd stops it. The phase, not the timing, thus orders the restart before the
 stop. oomd's own stop, its grace after the level reads `CRITICAL`, would race logd's death, which
 reaches svcmgr only once crashd, which every svctest set but `crash-endpoint` stages, has reported
 the fault, within its `FAULT_BOUND` (2 s): svcmgr, serving a stop that came first while no logd
@@ -822,14 +830,13 @@ line in the new instance's history, and the line checks the order end to end. No
 order: every line of svcmgr's the new instance holds is stamped after its creation. A stop line
 written before the gate waits for it within a log call's bound, since svcmgr tells its log client
 that the receiver restarted when it creates the instance (the same document, § Log sink start and
-emergency print).
-The phase's report dates the restart by the instance's creation: the stamp of svcmgr's
-`log sink open: logd` line less its gate time. A create of the next instance that fails in any way,
-procmgr's refusal for want of memory or any other failure, moves the restart into the log sink's
-memory wait, whose timed retry at `CRITICAL` can restart logd inside the window, and whose retry
-once the level has fallen restarts it after a wait that outlasted the window, the stop line, written
-while no logd received, dropped. So before the order check the phase fails naming the wait when the
-new instance holds svcmgr's
+emergency print). The phase's report dates the restart by the instance's creation: the stamp of
+svcmgr's `log sink open: logd` line less its gate time. A create of the next instance that fails in
+any way, procmgr's refusal for want of memory or any other failure, moves the restart into the log
+sink's memory wait, whose timed retry at `CRITICAL` can restart logd inside the window, and whose
+retry once the level has fallen restarts it after a wait that outlasted the window, the stop line,
+written while no logd received, dropped. So before the order check the phase fails naming the wait
+when the new instance holds svcmgr's
 `restart of logd waited <n> timed retries, first_failure=<failure> <cause>` line stamped after the
 kill: it reports the failure the line names, `out-of-memory` for procmgr's refusal for want of
 memory, `not-read` for a create whose binary was not read, and `other` for any other, with the cause
@@ -883,12 +890,49 @@ walk in that gap would take its page from them whatever its node. The phase's li
 Every seed is seed-only in svcmgr's registry. The no-authority `pwrmgr.deny` cap, which pwrmgr's
 test recipe publishes in the svctest images, is public, so svctest resolves it through
 `QUERY_ENDPOINT` on its per-process `service_registry_cap` and spends no seed slot on it; it drives
-the pwrmgr cap-deny phase, which requires an `UNAUTHORIZED` reply to `SHUTDOWN`. The public
+the `pwrmgr_gate` phase, which requires pwrmgr's request gate to refuse each of pwrmgr's labels
+through it for the missing right, and through `caps[30]` to refuse an unknown label, each label with
+a word or a cap too many, and `SHUTDOWN` without its word. The public
 `acpid.deny` is resolved the same way and drives the `acpid_gate` phase, which requires acpid's
 request gate to refuse each of acpid's labels through it for the missing right, and through
 `caps[28]` to refuse an unknown label and requests with a word or a cap too few or too many. The
 public `sessiond.deny`, which sessiond's test recipe publishes, is resolved the same way by the
-`sessiond_operator` phase.
+`sessiond_operator` phase. The public `crashd.deny`, which svctest's crashd recipe publishes, is
+resolved the same way and drives the `crashd_gate` phase, which requires crashd's request gate to
+refuse `LIVE_CORE` through it for the missing right, and through `caps[21]` to refuse an unknown
+label and `LIVE_CORE` with a word or a cap too few or too many. The `timed_gate` phase requires
+timed's to refuse, through `caps[31]`, an unknown label and `GET_WALL_TIME` with a word or a cap too
+many, and through the public `timed` SEND, which svctest badges of the stop kind, `GET_WALL_TIME`
+for the badge's kind.
+
+The `svcmgr_gate` phase requires svcmgr's request gate to refuse, through the per-process
+`service_registry_cap`, `HANDOVER_COMPLETE` and `PUBLISH_ENDPOINT` for their missing right and
+`STOP_CANDIDATE`, `LIST_CANDIDATES` and `LIST_STOP_SOURCES` for the badge's kind; through
+`caps[34]`, the handover, the publish and `QUERY_ENDPOINT` for the badge's kind, and each stop label
+without its word or with one too many; through `caps[20]`, `QUERY_ENDPOINT` with a word too few or
+too many or with a cap; and through each, an unknown label. The `svcmgr_published_send_badged` phase
+requires the published `svcmgr` SEND to be badged and the gate to refuse the publish and the
+handover through it for their missing right.
+
+Two phases, and `bootstrap_gate` below, check the gate of an endpoint svctest or its child serves
+with the shared code a service serves its own with. `recv_pool` requires a `RecvPool` to refuse an
+unknown label, a request with a word too few, one with a cap, one for a missing right and one for
+the badge's kind. `std_release_matched_by_open` has its fake file server send a `File`'s release
+SEND an unknown label, another label of the driver's and a release without its cookie or with a word
+too many, all that the SEND, which carries no `GRANT` and one badge, lets a driver send that std's
+release handler must refuse. init-logd has exited before svctest starts, so host tests check its
+table (`shared/ipc/src/init_log.rs`).
+
+The `stopsrc_gate` phase skips when the staged fixture set does not declare `stopsrc`; declared, it
+requires the fixture's request gate to refuse, through `caps[32]`, an unknown label, each of the
+fixture's own labels with a word or a cap too many, those that carry a word without it, and
+`STOP_CANDIDATE` and `LIST_CANDIDATES` for the badge's kind.
+
+The `bootstrap_gate` phase uses no seed: it creates an endpoint, serves a child's bootstrap rounds
+on it from a thread of its own (`ipc::bootstrap::serve_round_watched`), and sends as the child. It
+requires the rounds' request gate to refuse an unknown label, `REQUEST` with a word or a cap too
+many, and `REQUEST` on a badge of the stop kind, each refusal to end the round it reached, and the
+child's well-formed `REQUEST` after them to be served its round.
 
 The `svcmgr_worker_fault_restart` phase skips when the staged fixture set does not declare
 `crasher-worker`; declared, it fails if `crasher.worker` is not published within 10 s. It reads the
@@ -911,39 +955,38 @@ case.
 
 The `svcmgr_one_shot_death` phase, which runs right after it, skips when the staged fixture set does
 not declare `crasher-once`; declared, it fails if `crasher.once` is not published within 10 s. It
-reads the instance's nonce with `PROBE_INSTANCE`, sends `PROBE_FAULT_WORKER` so a worker thread of
+reads the instance's nonce with `PROBE_INSTANCE`, checks that the fixture's request gate refuses a
+label it does not serve and a word too many, sends `PROBE_FAULT_WORKER` so a worker thread of
 the fixture faults, and requires svcmgr's `service died: crasher-once` line and then its `not
 restarted by policy: crasher-once` line in logd's history ([restart
 protocol](../svcmgr/docs/restart-protocol.md)).
 
 The `svcmgr_stop_service` phase checks the stop authority ([svcmgr IPC
-Interface](../svcmgr/docs/ipc-interface.md) § Stop authority). Through the per-process
-`service_registry_cap`, `STOP_CANDIDATE`, `LIST_CANDIDATES` and `LIST_STOP_SOURCES` must reply
-`UNAUTHORIZED`. Through `caps[30]`, the whole `LIST_CANDIDATES` walk must list exactly the staged
-fixtures whose recipes set `oom_stop = yes` (`crasher-worker` and `memhog`, each when the staged set
-declares it), each with a non-zero usage and the service rank, and nothing when it declares neither;
-`STOP_CANDIDATE` must reply `NO_CANDIDATE` for the first instance's key of every svcmgr table slot
-below 32 it does not list, which covers svctest itself (`restart = never`), the services init
-started, logd (`critical = yes`), pwrmgr, entropyd and `stopsrc` (core roles), timed (no `oom_stop`)
-and the slots past the table. The whole `LIST_STOP_SOURCES` walk must list exactly
-[sessiond](../sessiond/README.md), and [stopsrc](../fixtures/service-modes/README.md#stopsrc) when
-the staged set declares it, both with the program class; through the SEND it carries, the fixture's
-`LIST_CANDIDATES` must reply `SUCCESS`, `STOP_CANDIDATE` of a key it never gave `NO_CANDIDATE`, and
-stopsrc's `PROBE` `SUCCESS`, and through the fixture's `:client` SEND, which `QUERY_ENDPOINT`
-resolves, both must reply `UNAUTHORIZED`. `QUERY_ENDPOINT` and `PUBLISH_ENDPOINT` through the stop
-SEND (`caps[30]`) must reply `UNAUTHORIZED` too. With `stopsrc` declared, the phase also checks
-that svcmgr creates the source contained: through `caps[29]`, `LIST_PROCESSES` must list one new
-process named `/system/tests/fixtures/service-modes`, the job's first argv word, after
-`START_JOB`; once the fixture has exited (`EXIT`, which leaves the job running) and its next
-instance answers `PROBE` with a new nonce, the job's badge must leave the list within 2 s. With
-`crasher-worker` declared, `STOP_CANDIDATE` of its listed key must reply `SUCCESS`, the fixture
-must then answer `PROBE_INSTANCE` with a new instance's nonce, the restart its `on_failure` policy
-makes of the `EXIT_KILLED` death, and the same key must then reply `NO_CANDIDATE`; without it, the
-phase logs the skip line for that part after the checks above.
+Interface](../svcmgr/docs/ipc-interface.md) § Stop authority). Through `caps[34]`, the whole
+`LIST_CANDIDATES` walk must list exactly the staged fixtures whose recipes set `oom_stop = yes`
+(`crasher-worker` and `memhog`, each when the staged set declares it), each with a non-zero usage
+and the service rank, and nothing when it declares neither; `STOP_CANDIDATE` must reply
+`NO_CANDIDATE` for the first instance's key of every svcmgr table slot below 32 it does not list,
+which covers svctest itself (`restart = never`), the services init started, logd (`critical = yes`),
+pwrmgr, entropyd and `stopsrc` (core roles), timed (no `oom_stop`) and the slots past the table. The
+whole `LIST_STOP_SOURCES` walk must list exactly [sessiond](../sessiond/README.md), and
+[stopsrc](../fixtures/service-modes/README.md#stopsrc) when the staged set declares it, both with
+the program class; through the SEND it carries, the fixture's `LIST_CANDIDATES` must reply
+`SUCCESS`, `STOP_CANDIDATE` of a key it never gave `NO_CANDIDATE`, and the fixture's request gate
+must refuse its own labels for the badge's kind. With `stopsrc` declared, the phase also checks that
+svcmgr creates the source contained: through `caps[33]`, `LIST_PROCESSES` must list one new process
+named `/system/tests/fixtures/service-modes`, the job's first argv word, after `START_JOB`; once the
+fixture has exited (`EXIT`, which leaves the job running) and its next instance answers `PROBE` with
+a new nonce, the job's badge must leave the list within 2 s. With `crasher-worker` declared,
+`STOP_CANDIDATE` of its listed key must reply `SUCCESS`, the fixture must then answer
+`PROBE_INSTANCE` with a new instance's nonce, the restart its `on_failure` policy makes of the
+`EXIT_KILLED` death, and the same key must then reply `NO_CANDIDATE`; without it, the phase logs the
+skip line for that part after the checks above.
 
 The `oom_policy` phase (`phases/oom.rs`, registered after the svcmgr phases) skips when the staged
 fixture set does not declare `memhog`. It waits for the pressure level to read `NORMAL`, sends
-`PROBE` to [memhog](../fixtures/service-modes/README.md#memhog) (a nonce, 0 pages) and then `HOG`,
+`PROBE` to [memhog](../fixtures/service-modes/README.md#memhog) (a nonce, 0 pages), checks that its
+request gate refuses a label it does not serve and a word too many, and then sends `HOG`,
 which fills memory until the level reads `CRITICAL`. With oomd's `OOMD_STOP=yes`, it waits for the
 level to fall to `NORMAL` and checks that oomd logged exactly one `stopped memhog: ` line after at
 least its grace critical, and no advice line. The phase also opens, through `caps[15]`, an operator
@@ -969,13 +1012,13 @@ what another process frees before the next one, and one write is always declined
 checks that crashd's stall outlasts what oomd takes from the gate's withdrawal to memhog's stop: the
 longer of its grace and its cooldown, the grace when the level fell below `CRITICAL` after the last
 stop. With crashd staged but `stopsrc` not, the phase skips the held write and logs
-`phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`,
-it checks that memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and
-2000 ms, that oomd logged at least one `would stop ` line, which names the operator session while
-one is open, and no stop, and then stops memhog itself through `caps[30]`, by the key svcmgr listed
-it under before the fill. In every case memhog's next instance answers `PROBE` with a new nonce and
-0 pages ([oomd](../oomd/README.md)). The phase also shows procmgr's release of the app bodies it
-retains: before the fill it has procmgr retain the identity app's body, so a create of
+`phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`, it checks that
+memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and 2000 ms, that
+oomd logged at least one `would stop ` line, which names the operator session while one is open, and
+no stop, and then stops memhog itself through `caps[34]`, by the key svcmgr listed it under before
+the fill. In every case memhog's next instance answers `PROBE` with a new nonce and 0 pages
+([oomd](../oomd/README.md)). The phase also shows procmgr's release of the app bodies it retains:
+before the fill it has procmgr retain the identity app's body, so a create of
 `test.seraph.refuse.changed-shared` succeeds; after the level has fallen that create is refused
 `FILE_MISMATCH`, since it reads the file, until a create of the identity app has the body retained
 again.
@@ -1089,7 +1132,9 @@ endpoint originals kept), calls it; a stop of `app-server`'s session, found by i
 is answered with the same identity; before it, the `app-server` leader, asked by the client, finds
 that its root lists no `files` and that `/files` is not found, an ask its image grants leave out,
 and that `/temp`, one they grant, is found, and resolves its own app on a job badge it mints, which
-its view service answers from the server session's view. A session of `revoke-client` resolves a
+its view service answers from the server session's view; the leader's request gate refuses the
+client a label it does not serve, a word too few and too many, and a capability too few and too
+many, and deletes that capability. A session of `revoke-client` resolves a
 SEND on `revoke-server`'s `echo` (`endpoint_restart = revoke`) and calls it; once a stop of
 `revoke-server`'s session, found by `rank_session(11)`, is followed by a session under a new key,
 the SEND fails, and a SEND resolved again is answered under a new identity
@@ -1114,7 +1159,7 @@ with the same restarts left, and after the remount its session is listed (`rank_
 way after its remount, so `vfsd_unmount_busy_then_forced` finds the server started.
 
 The `sessiond_restart` phase (`phases/session_restart.rs`, after the unmount and vfsd phases)
-records the keys of the sessions sessiond lists, kills sessiond through `caps[29]`, and waits for
+records the keys of the sessions sessiond lists, kills sessiond through `caps[33]`, and waits for
 svcmgr's restart and for sessiond's `started at boot` lines of `app-server`, `revoke-server` and
 `owner-server`, `app-server` among them though the first instance had closed it; no older key is
 listed, and a new `keep-client` session's call is answered with another identity than the one the
@@ -1125,15 +1170,15 @@ as the interface `remote` of its image policy, its sessions of the `operator` pr
 names another. An open of `unbound` (bound to no interface), `server` (started at boot),
 `bound-boot` (refused at load) and `absent` (no such file) replies `PROFILE_REFUSED`, and sessiond
 logs the refused open of `unbound`; an open with no profile name is refused by the gate
-(`Refusal::WordCount`). A stop of the `server` profile's boot session, found among the candidates
-by its rank `rank_session(7)`, is followed within 5 s by a session of it under a new key, and a stop
-of that one, its one restart spent, by none a second later. A stop of the `required` profile's boot
-session (`rank_session(6)`, a 2 s backoff), then of the `dependent` one's (`rank_session(8)`, a
-100 ms backoff), which requires it, is followed within 10 s by sessiond's log of the wait of
+(`Refusal::WordCount`). A stop of the `server` profile's boot session, found among the candidates by
+its rank `rank_session(7)`, is followed within 5 s by a session of it under a new key, and a stop of
+that one, its one restart spent, by none a second later. A stop of the `required` profile's boot
+session (`rank_session(6)`, a 2 s backoff), then of the `dependent` one's (`rank_session(8)`, a 100
+ms backoff), which requires it, is followed within 10 s by sessiond's log of the wait of
 `dependent`'s restart, then of `required`'s start and of `dependent`'s, after which each has a
 session. A job of a `no-opt-out` session, the crashme fixture's `declare` mode, is refused
 `DECLARE_NO_DEBUG` and `DECLARE_NO_CORE` `UNAUTHORIZED`, and one of an operator session is answered
-`SUCCESS`. Through `caps[29]`, a write to a page of its text that the leader of a `private` session
+`SUCCESS`. Through `caps[33]`, a write to a page of its text that the leader of a `private` session
 (`private_image = yes`), and a leader it starts as a job, have run succeeds, since each runs a
 private copy of its image, while the same write on an operator session's leader and its job, which
 share the image object's text, is refused `InvalidState`; the private session lists at

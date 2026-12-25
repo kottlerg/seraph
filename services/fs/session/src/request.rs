@@ -20,7 +20,6 @@
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use ipc::IpcMessage;
 use namespace_protocol::{NamespaceRights, NodeId, OpenRef, pack_open, pack_session, session_id};
 
 use crate::Driver;
@@ -155,41 +154,28 @@ pub fn sweep_sessions<I: PageSource>(
     sweeps.swept(left);
 }
 
-/// The session a request's `caps[0]` names, and the release SEND its
-/// `caps[1]` carries (0 for none): the caps of `FS_OPEN` and of `FS_CREATE`
-/// with `CREATE_OPEN`. Every open is made in a session. On success the
-/// session cap and every cap past the release SEND are deleted, and the SEND
-/// is the caller's. On a refusal every cap is left for the caller to delete
+/// The session the first of a request's `caps` names, and the release SEND
+/// the second is (0 for none): the caps of `FS_OPEN` and of `FS_CREATE`
+/// with `CREATE_OPEN`, of which the request gate admits two at most. Every open is made in a session. On success the
+/// session cap is deleted, and the SEND is the caller's. On a refusal every cap is left for the caller to delete
 /// with its reply, and the error is the `fs_errors` code: `INVALID_ARGUMENT`
 /// for no `caps[0]` or one on another endpoint than `service`,
 /// `INVALID_BADGE` for one on `service` that is no session cap.
 ///
 /// # Errors
 /// As above.
-pub fn request_session(msg: &IpcMessage, service: u64) -> Result<(u64, u64), u64>
+pub fn request_session(caps: &[u64], service: u64) -> Result<(u64, u64), u64>
 {
-    let all = msg.caps();
     // A cap on another endpoint (or none) leaves the badge read refused.
-    let session = all
-        .first()
-        .map(|&cap| syscall::endpoint_badge(service, cap).map(session_id));
-    let id = match session
+    let &session_cap = caps.first().ok_or(ipc::fs_errors::INVALID_ARGUMENT)?;
+    let id = match syscall::endpoint_badge(service, session_cap).map(session_id)
     {
-        Some(Ok(Some(id))) => id,
-        Some(Ok(None)) => return Err(ipc::fs_errors::INVALID_BADGE),
-        _ => return Err(ipc::fs_errors::INVALID_ARGUMENT),
+        Ok(Some(id)) => id,
+        Ok(None) => return Err(ipc::fs_errors::INVALID_BADGE),
+        Err(_) => return Err(ipc::fs_errors::INVALID_ARGUMENT),
     };
-    let (release_send, rest) = match all.get(1..).and_then(<[u64]>::split_first)
-    {
-        Some((&send, rest)) => (send, rest),
-        None => (0, &[][..]),
-    };
-    let _ = all.first().copied().map(syscall::cap_delete);
-    for &cap in rest
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-    Ok((id, release_send))
+    let _ = syscall::cap_delete(session_cap);
+    Ok((id, caps.get(1).copied().unwrap_or(0)))
 }
 
 /// What an `FS_OPEN` asks for: the node, the rights the open cap carries,

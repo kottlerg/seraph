@@ -26,6 +26,7 @@ use svctest_fixtures::Fixture;
 use super::fixtures;
 use super::sessiond::crashme_path;
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
 /// oomd's recipe, of the default service set, which svctest requires staged
@@ -216,7 +217,8 @@ fn env_value<'a>(recipe: &'a str, key: &str) -> Option<&'a str>
 ///
 /// In both cases procmgr, which retains an app's body before the fill, has
 /// released it once the level has fallen, and retains it again at the next
-/// create (`super::app_create::RetainedProbe`).
+/// create (`super::app_create::RetainedProbe`), and memhog's gate refuses,
+/// before the fill, a label it does not serve and a word too many.
 ///
 /// Between the fill and the fall of the level the phase allocates nothing and
 /// touches no new stack page: a fault of its own would be declined or held.
@@ -236,6 +238,16 @@ fn oom_policy_phase(caps: &Caps)
         idle, 0,
         "{phase}: memhog holds {idle} pages before the fill"
     );
+    // A name's SEND carries no `GRANT`, and no row of the table asks a word or
+    // a right, so these are the refusals it can draw.
+    let gate = GateCheck {
+        table: &hog::TABLE,
+        send: fixture,
+        server: "memhog",
+        phase,
+    };
+    gate.refuses_unknown_label();
+    gate.refuses_extra_words(hog::PROBE);
     let retained = super::app_create::RetainedProbe::new();
     retained.await_retained();
     let before = Lines::read(caps.logd_query);
@@ -286,7 +298,7 @@ fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lin
             "{phase}: crashd's {stall_ms} ms stall does not outlast the {span_ms} ms oomd takes \
              from the gate's withdrawal to its stop of memhog"
         );
-        let _ = src_call(job.fixture, src::GATE, 1, phase, "stopsrc GATE set");
+        let _ = src_call(job.fixture, src::GATE, &[1], phase, "stopsrc GATE set");
         Toucher::start(caps, phase)
     });
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
@@ -305,7 +317,13 @@ fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lin
             .write_all(b"go\n")
             .unwrap_or_else(|e| panic!("{phase}: write to oom-touch: {e:?}"));
         toucher.await_held(caps.logd_query, phase);
-        let _ = src_call(job.fixture, src::GATE, 0, phase, "stopsrc GATE withdrawn");
+        let _ = src_call(
+            job.fixture,
+            src::GATE,
+            &[0],
+            phase,
+            "stopsrc GATE withdrawn",
+        );
     }
     let fell_after = await_level(MemoryPressure::Normal, phase, "after the fill");
 
@@ -509,7 +527,7 @@ pub(super) fn critical_window(caps: &Caps, phase: &str, during: impl FnOnce())
             "{phase}: oomd stops memhog, and no stopsrc is staged to hold it off"
         );
         let source = super::svcmgr::provided_endpoint(src::NAME, phase);
-        let _ = src_call(source, src::GATE, 1, phase, "stopsrc GATE set");
+        let _ = src_call(source, src::GATE, &[1], phase, "stopsrc GATE set");
         source
     });
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
@@ -518,7 +536,7 @@ pub(super) fn critical_window(caps: &Caps, phase: &str, during: impl FnOnce())
     during();
     if let Some(source) = gate
     {
-        let _ = src_call(source, src::GATE, 0, phase, "stopsrc GATE withdrawn");
+        let _ = src_call(source, src::GATE, &[0], phase, "stopsrc GATE withdrawn");
         let _ = syscall::cap_delete(source);
     }
     if let Some((cap, key)) = own_stop
@@ -755,9 +773,10 @@ impl Job
     fn start(phase: &str) -> Self
     {
         let fixture = super::svcmgr::provided_endpoint(src::NAME, phase);
-        let (first, _, _) = src_call(fixture, src::PROBE, 0, phase, "stopsrc PROBE");
-        let _ = src_call(fixture, src::EXIT, 0, phase, "stopsrc EXIT");
-        let (next, state, _) = src_call(fixture, src::PROBE, 0, phase, "stopsrc PROBE after EXIT");
+        let (first, _, _) = src_call(fixture, src::PROBE, &[], phase, "stopsrc PROBE");
+        let _ = src_call(fixture, src::EXIT, &[], phase, "stopsrc EXIT");
+        let (next, state, _) =
+            src_call(fixture, src::PROBE, &[], phase, "stopsrc PROBE after EXIT");
         assert!(
             next != first && state == src::JOB_NONE,
             "{phase}: stopsrc did not restart (nonce {first:#x} then {next:#x}, job {state})"
@@ -765,7 +784,7 @@ impl Job
         let (key, _, _) = src_call(
             fixture,
             src::START_JOB,
-            JOB_PAGES,
+            &[JOB_PAGES],
             phase,
             "stopsrc START_JOB",
         );
@@ -782,7 +801,7 @@ impl Job
             "{phase}: oomd logged {stops} stops of stopsrc's job, first: {}",
             after.job_first
         );
-        let (_, state, key) = src_call(self.fixture, src::PROBE, 0, phase, "stopsrc PROBE");
+        let (_, state, key) = src_call(self.fixture, src::PROBE, &[], phase, "stopsrc PROBE");
         assert!(
             state == src::JOB_STOPPED && key == 0,
             "{phase}: stopsrc's job {} reads state {state}, key {key}",
@@ -792,18 +811,18 @@ impl Job
     }
 }
 
-/// Call `label` with `data[0] = word` on the `stopsrc` fixture: the reply's
-/// first three data words. Fails `phase` on a reply other than `SUCCESS`.
+/// Call `label` with the data words `words` on the `stopsrc` fixture: the
+/// reply's first three data words. Fails `phase` on a reply other than `SUCCESS`.
 pub(super) fn src_call(
     fixture: u64,
     label: u64,
-    word: u64,
+    words: &[u64],
     phase: &str,
     what: &str,
 ) -> (u64, u64, u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let msg = ipc::IpcMessage::builder(label).word(0, word).build();
+    let msg = ipc::IpcMessage::builder(label).words(0, words).build();
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { ipc::ipc_call(fixture, &msg, ipc_buf) }
         .unwrap_or_else(|e| panic!("{phase}: {what} call failed: {e:?}"));

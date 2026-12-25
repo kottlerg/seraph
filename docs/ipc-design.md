@@ -307,9 +307,7 @@ request moving to them is design intent; not yet implemented
 ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
 [#1918](https://github.com/kottlerg/seraph/issues/1918)). Until its labels move, a protocol's
 dispatcher checks its own labels, word counts and badges
-([threat-model.md](threat-model.md) § IPC Handlers), and the namespace protocol checks its badged
-labels against its rights table
-([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)).
+([threat-model.md](threat-model.md) § IPC Handlers).
 
 Every server checks each request it receives against one constant table before any handler runs,
 through one generic gate in `shared/ipc`. A request the table does not admit is refused by the gate
@@ -334,16 +332,19 @@ says. The table has no version column: no request carries a version word.
 
 ### Badge decode
 
-The gate reads a badge's kind and rights through the layout its table names. A verb-gated
-endpoint's badge uses the shared badge type of `shared/ipc`
-([#2113](https://github.com/kottlerg/seraph/issues/2113)): an identity, a rights field and a kind.
-A namespace endpoint's badge keeps the namespace layout, whose node, open and session forms, told
+The gate reads a badge's kind and rights through the layout its table names. A verb-gated endpoint's
+badge uses the shared badge type of `shared/ipc`
+([#2113](https://github.com/kottlerg/seraph/issues/2113)): an identity, a rights field and a kind. A
+namespace endpoint's badge keeps the namespace layout, whose node, open and session forms, told
 apart by its kind flags, are its kinds: a node badge's rights field is its bits 40 to 63, an open
 badge's its bits 40 to 47, and a session badge has none; the kind flags and the identifier bits are
 never read as rights ([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)
 § Badge shape). An un-badged capability's badge, 0, has no rights; it is kind 0 on a verb-gated
 endpoint, and on a namespace endpoint, whose kind 0 is a node capability, a service kind of its own
-(`namespace_protocol::driver::SERVICE`).
+(`namespace_protocol::driver::SERVICE`). On the master log endpoint, while init-logd serves it, it
+is a kind of its own too (`ipc::init_log::HANDOVER`), since the un-badged capability real-logd takes
+the handover through is authority there that no log sender's badge carries
+([handover-protocol.md](../services/logd/docs/handover-protocol.md) § Answers before the release).
 
 ### Admission
 

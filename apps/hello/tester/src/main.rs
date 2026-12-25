@@ -107,7 +107,8 @@ fn check_no_log_authority()
 }
 
 /// Find the named capability this tester's entry asks for, `pwrmgr.deny`,
-/// and check it is that cap: pwrmgr answers its `SHUTDOWN` `UNAUTHORIZED`.
+/// and check it is that cap: pwrmgr's request gate refuses its `SHUTDOWN` for
+/// the right its badge lacks.
 /// Defect guarded: an ask of a tester's entry that its grant line grants
 /// not reaching the tester, or reaching it as another capability.
 fn check_named_cap()
@@ -119,16 +120,20 @@ fn check_named_cap()
         std::process::exit(6);
     };
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let msg = ipc::IpcMessage::new(ipc::pwrmgr_labels::SHUTDOWN);
+    let msg = ipc::IpcMessage::builder(ipc::pwrmgr_labels::SHUTDOWN)
+        .word(0, 0)
+        .build();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
     match unsafe { ipc::ipc_call(deny, &msg, ipc_buf) }
     {
-        Ok(reply) if reply.label == ipc::pwrmgr_errors::UNAUTHORIZED =>
+        Ok(reply)
+            if reply.label == ipc::gate::REQUEST_REFUSED
+                && ipc::gate::refusal_of(&reply) == Some(ipc::gate::Refusal::MissingRight) =>
         {}
         Ok(reply) =>
         {
             println!(
-                "[hello-tester] FAIL pwrmgr.deny's SHUTDOWN answered {:#x}, not UNAUTHORIZED",
+                "[hello-tester] FAIL pwrmgr.deny's SHUTDOWN answered {:#x}, not refused for its missing right",
                 reply.label
             );
             std::process::exit(7);

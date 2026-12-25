@@ -89,8 +89,8 @@ skipping levels, risks deadlock.
    guards any TCB's `state`; it guards only that CPU's run-queue list structure (head/tail/
    `non_empty`/load, and each linked TCB's `run_queue_next` link, `queued_on` tag and `fair`
    bookkeeping, which a neighbour's link and `schedule()`'s dequeue write without that TCB's
-   `sched_lock`). See
-   § Cross-CPU TCB Ownership.
+   `sched_lock`; a CPU never writes the `fair` bookkeeping of a TCB another CPU links, its
+   `current` included). See § Cross-CPU TCB Ownership.
 
 2. **At most one source IPC lock at a time.** A code path holding `sig.lock` MUST NOT acquire
    `ep.lock`, `eq.lock`, or `ws.lock`. The exceptions are `waitset_notify`, `waitset_add`,
@@ -522,7 +522,10 @@ under the running thread's `sched_lock`, and read by its `timer_tick`, which may
 running thread's `priority` without that thread's `sched_lock`, by a link at the tail of its fair
 queue on any CPU, under `lock`, for the due point ([scheduler.md](scheduler.md) § Run Queue
 Structure), and, as a placement hint, by an RT wake's placement on any CPU
-(`PerCpuScheduler::ranks`, § Target CPU selection, "The RT rule"). `outranking`, the `non_empty`
+(`PerCpuScheduler::ranks`, § Target CPU selection, "The RT rule"). `current_ran`, the fair ticks
+`current` has run ([scheduler.md](scheduler.md) § Run Queue Structure, "The count of ticks run"), is
+owned by `lock`: the CPU's dispatch and tick write it under it, and a link that keeps the running
+thread's count reads it under it. `outranking`, the `non_empty`
 bits of the queues above `current_level`'s, is written with it by the same CPU at every record but
 the dispatch's first under `lock`, which leaves it as it was until the flip, and by
 `sys_thread_set_priority` on any CPU, with every bit only, under the

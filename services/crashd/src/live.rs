@@ -26,6 +26,7 @@ use core_file::layout;
 use core_file::notes::{self, Auxv, Cause, Process, Thread};
 use core_file::snapshot::Snapshot;
 use core_file::store::Owner;
+use ipc::gate::{Admitted, gate};
 use ipc::{
     IpcMessage, crashd_errors, crashd_labels, memmgr_errors, memmgr_labels, procmgr_errors,
     procmgr_labels, procmgr_snapshot, svcmgr_labels,
@@ -75,23 +76,31 @@ enum Fail
 }
 
 /// Serve the request `msg` from crashd's live-core endpoint and reply to it:
-/// write a live core of the process it names when its badge carries the
-/// authority, its name block and account are well formed, and `dump` allows
-/// a core, then log how it ended. Every cap the request carried is deleted
-/// before the reply, the account once procmgr has taken it. The reply, the
+/// write a live core of the process it names when the request gate admits it
+/// (`crashd_labels::TABLE`), its name block and account are well formed, and
+/// `dump` allows a core, then log how it ended. The account it carries is
+/// deleted before the reply, once procmgr has taken it when it is used. The reply, the
 /// turn's last act, is left in `slot` for the loop to send.
 pub fn serve(msg: &IpcMessage, authority: u64, ipc_buf: *mut u64, dump: Dump, slot: &mut Slot)
 {
-    let reply = match check(msg, dump)
+    let request = match gate(&crashd_labels::TABLE, msg)
+    {
+        Ok(request) => request,
+        Err(refused) =>
+        {
+            slot.set(&refused.reply());
+            return;
+        }
+    };
+    let reply = match check(&request, dump)
     {
         Err(code) =>
         {
-            delete_caps(msg.caps());
+            delete_caps(request.caps());
             IpcMessage::new(code)
         }
         Ok((name, account)) =>
         {
-            delete_caps(msg.caps().get(1..).unwrap_or_default());
             let ended = write(&name, account, authority, ipc_buf);
             log(&name, &ended);
             match ended
@@ -121,24 +130,18 @@ pub fn serve(msg: &IpcMessage, authority: u64, ipc_buf: *mut u64, dump: Dump, sl
     slot.set(&reply);
 }
 
-/// The name and the account of a well-formed request crashd may serve now,
-/// or the refusal's label.
-fn check(msg: &IpcMessage, dump: Dump) -> Result<(Vec<u8>, u64), u64>
+/// The name and the account of an admitted request crashd may serve now, or
+/// the refusal's label.
+fn check(request: &Admitted<'_, crashd_labels::Op>, dump: Dump) -> Result<(Vec<u8>, u64), u64>
 {
-    if msg.label != crashd_labels::LIVE_CORE
-    {
-        return Err(crashd_errors::UNKNOWN_OPCODE);
-    }
-    if !crashd_labels::served_on(msg.label, msg.badge)
-    {
-        return Err(crashd_errors::UNAUTHORIZED);
-    }
-    let name = ipc::name_block(msg, 0, svcmgr_labels::NAME_MAX)
+    let name = svcmgr_labels::unpack_name_block(request.words())
+        .as_ref()
+        .and_then(|(name, len)| name.get(..*len))
         .ok_or(crashd_errors::INVALID_ARGUMENT)?
         .to_vec();
     // The authority carries GRANT, so its holder can pass any cap: only an
     // endpoint SEND goes on to procmgr, which bounds each call on it.
-    let account = msg
+    let account = request
         .caps()
         .first()
         .copied()

@@ -7,9 +7,9 @@
 //! § Session minter and § Session endpoints; `services/logd/docs/sinks.md`
 //! § Session origin).
 //!
-//! A session minter's requests arrive on the master log endpoint, are checked
-//! against `log_labels::MINTER_TABLE` and read by `log_labels::decode_minter`
-//! before the owner serves them ([`serve_minter`]). An opened session's
+//! A session minter's requests arrive on the master log endpoint, and once its
+//! request gate has admitted them are read by `log_labels::decode_minter` and
+//! served by the owner ([`serve_minter`]). An opened session's
 //! receive side joins the session wait set, made at logd's start, whose one
 //! thread, the session thread, serves every session endpoint ([`spawn`]): it
 //! checks each message against `log_labels::SESSION_TABLE`, and hands it to
@@ -39,16 +39,17 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use ipc::IpcMessage;
 use ipc::badge::Badge;
-use ipc::gate::gate;
+use ipc::gate::{Admitted, gate};
 use ipc::log_labels::{
-    LOG_SESSIONS_MAX, MINTER_TABLE, Minter, MinterRequest, Open, SESSION_FULL, SESSION_NO_MEMORY,
-    SESSION_OK, SESSION_SERVICE, SESSION_TABLE, Scope, SessionId, SessionOp, decode_minter,
+    LOG_SESSIONS_MAX, LogOp, Minter, MinterOp, MinterRequest, Open, SESSION_FULL,
+    SESSION_NO_MEMORY, SESSION_OK, SESSION_SERVICE, SESSION_TABLE, Scope, SessionId, SessionOp,
+    decode_minter,
 };
 use ipc::log_query::{OriginEntry, OriginSession, QUERY_DENIED, QUERY_FULL, refusal};
 use ipc::serve::Reply;
 use logd_slot_table::{SlotOrigin, SlotTable};
 
-use crate::internal;
+use crate::{delete_caps, internal};
 
 /// [`SERVING`] while the session thread is at no slot.
 const NOT_SERVING: u64 = u64::MAX;
@@ -169,10 +170,10 @@ fn serve_message(slot: u16, msg: &IpcMessage, reply: &mut Reply)
         reply.set_status(SESSION_OK);
         return;
     }
-    *internal::SESSION_MESSAGE.lender() = (slot, *msg);
+    *internal::SESSION_MESSAGE.lender() = (slot, op, *msg);
     // A crash report's CRASH_ORIGIN is answered by the owner as a reader's
     // request is: from the session's origin, in the lent buffer.
-    if op.reads() || op == SessionOp::CrashOrigin
+    if matches!(op, SessionOp::Read(_) | SessionOp::CrashOrigin)
     {
         // The owner keeps or deletes the request's caps, and leaves its
         // answer, which a subscription's carries the token's copy in, in the
@@ -182,12 +183,12 @@ fn serve_message(slot: u16, msg: &IpcMessage, reply: &mut Reply)
         {
             Ok(()) =>
             {
-                let answer = internal::SESSION_MESSAGE.lender().1;
+                let answer = internal::SESSION_MESSAGE.lender().2;
                 reply.set_or_delete_caps(answer);
             }
             Err(code) =>
             {
-                delete_caps(msg.caps());
+                crate::delete_caps(msg.caps());
                 reply.set(refusal(code));
             }
         }
@@ -241,15 +242,6 @@ fn read_through_owner() -> Result<(), u64>
         Some(status) if status.label == internal::READ_ANSWERED => Ok(()),
         Some(_) => Err(QUERY_FULL),
         None => Err(QUERY_DENIED),
-    }
-}
-
-/// Delete each of `caps` from logd's capability space.
-fn delete_caps(caps: &[u64])
-{
-    for &cap in caps
-    {
-        let _ = syscall::cap_delete(cap);
     }
 }
 
@@ -529,36 +521,27 @@ pub fn sender(sessions: &Sessions, slot: u16, badge: u64) -> Option<(u64, SlotOr
     ))
 }
 
-/// Serve a session minter's request `msg` on the master log endpoint,
-/// leaving its reply in `reply`: `OPEN_SESSION` opens a session on the
-/// receive side it moved, kept on success; `RESET_SESSIONS` ends every session of its
-/// minter, its reply to sessiond's minter carrying a RECV copy of logd's end
-/// queue. A refused request's caps are deleted.
+/// Serve a session minter's request `admitted`, of `op`, on the master log
+/// endpoint, leaving its reply in `reply`: `OPEN_SESSION` opens a session on
+/// the receive side it moved, kept on success and deleted otherwise;
+/// `RESET_SESSIONS` ends every session of its minter, its reply to sessiond's
+/// minter carrying a RECV copy of logd's end queue.
 pub fn serve_minter(
     sessions: &mut Sessions,
     table: &mut SlotTable,
-    msg: &IpcMessage,
+    op: MinterOp,
+    admitted: &Admitted<'_, LogOp>,
     reply: &mut Reply,
 )
 {
-    // A refusal of the table's deletes the caps the request moved.
-    let admitted = match gate(&MINTER_TABLE, msg)
-    {
-        Ok(admitted) => admitted,
-        Err(refused) =>
-        {
-            reply.set(refused.reply());
-            return;
-        }
-    };
-    match decode_minter(&admitted)
+    match decode_minter(op, admitted)
     {
         Ok((minter, MinterRequest::Open(open))) => match sessions.open(table, minter, &open)
         {
             Ok(id) => reply.set(IpcMessage::builder(SESSION_OK).word(0, id.word()).build()),
             Err(code) =>
             {
-                delete_caps(msg.caps());
+                crate::delete_caps(admitted.caps());
                 reply.set_status(code);
             }
         },
@@ -584,7 +567,7 @@ pub fn serve_minter(
         }
         Err(code) =>
         {
-            delete_caps(msg.caps());
+            crate::delete_caps(admitted.caps());
             reply.set_status(code);
         }
     }

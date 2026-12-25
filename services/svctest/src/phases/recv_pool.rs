@@ -11,7 +11,8 @@
 //! its own IPC buffer page while it serves, and the reply it builds from the
 //! copied-out request must be whole. A gather request holds every worker
 //! inside its handler until four requests are in flight at once, which
-//! completes only when four workers receive concurrently. `logd_concurrent`
+//! completes only when four workers receive concurrently. The pool's gate
+//! refuses every request its table does not admit, each reason checked live. `logd_concurrent`
 //! logs from several threads at once, times it, and checks every retained
 //! record of svctest's own slot whole through `logd.query`.
 
@@ -19,6 +20,8 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ipc::IpcMessage;
+use ipc::badge::{Badge, Kind, Rights};
+use ipc::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 use ipc::log_query::{
     ENTRY_RECORD, QUERY_OK, SLOT_LIVE, reply_more, reply_status, slot_entry, slots_request,
 };
@@ -28,6 +31,7 @@ use ipc::serve::Reply;
 use recv_pool::{IpcBuf, RecvPool};
 
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::phases::procmgr::{logd_history, logd_query_call};
 use crate::runner::Phase;
 
@@ -35,6 +39,46 @@ use crate::runner::Phase;
 const RP_ECHO: u64 = 1;
 /// Request label: hold the handler until four requests are in flight.
 const RP_GATHER: u64 = 2;
+/// The right [`RP_GATHER`] asks of a client badge.
+const GATHER_RIGHT: Rights = Rights::bit::<0>();
+/// A badge kind no row of the pool's table is for.
+const OTHER_KIND: Kind = Kind::new::<1>();
+
+/// The operations the pool's endpoint serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op
+{
+    /// [`RP_ECHO`].
+    Echo,
+    /// [`RP_GATHER`].
+    Gather,
+}
+
+/// The row of one request: a client badge and no capability.
+const fn row(op: Op, opcode: u64, rights: Need, words: u8) -> Row<Op>
+{
+    Row {
+        op,
+        opcode,
+        mask: WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights,
+        words: Count::exactly(words),
+        caps: Count::exactly(0),
+    }
+}
+
+/// The gate table of the pool's endpoint.
+const TABLE: Table<Op, BadgeLayout> = Table::new(&[
+    row(Op::Echo, RP_ECHO, Need::Nothing, ECHO_WORD_COUNT),
+    row(Op::Gather, RP_GATHER, Need::Every(GATHER_RIGHT), 0),
+]);
+
+const _: () = assert!(
+    TABLE.serves_labels(&[RP_ECHO, RP_GATHER]),
+    "a request of the pool's has no row, or a row no request"
+);
+
 /// Reply label: the request was served and every check held.
 const RP_OK: u64 = 0;
 /// Reply label: a check in the handler failed.
@@ -47,7 +91,10 @@ const CLIENTS: u64 = 4;
 /// `RP_ECHO` calls per client.
 const ROUNDS: u64 = 32;
 /// Words of an echo request and its reply.
-const ECHO_WORDS: usize = 16;
+const ECHO_WORDS: usize = ECHO_WORD_COUNT as usize;
+
+/// [`ECHO_WORDS`] as the gate's table counts words.
+const ECHO_WORD_COUNT: u8 = 16;
 /// The mask the handler applies to the words it forwards to the echo server.
 const FORWARD_MASK: u64 = 0x5A5A_5A5A_5A5A_5A5A;
 /// Total time a gather handler waits for the other workers.
@@ -95,26 +142,25 @@ fn fail_reply() -> IpcMessage
 }
 
 /// Serve one request; the returned message is the reply.
-fn serve(msg: &IpcMessage, buf: IpcBuf, echo: u64) -> IpcMessage
+fn serve(request: &Admitted<'_, Op>, buf: IpcBuf, echo: u64) -> IpcMessage
 {
     if buf.as_ptr() != std::os::seraph::current_ipc_buf()
     {
         return fail_reply();
     }
-    match msg.label
+    match request.op()
     {
-        RP_ECHO => serve_echo(msg, buf, echo),
-        RP_GATHER => serve_gather(buf),
-        _ => fail_reply(),
+        Op::Echo => serve_echo(request, buf, echo),
+        Op::Gather => serve_gather(buf),
     }
 }
 
-fn serve_echo(msg: &IpcMessage, buf: IpcBuf, echo: u64) -> IpcMessage
+fn serve_echo(request: &Admitted<'_, Op>, buf: IpcBuf, echo: u64) -> IpcMessage
 {
     let mut sent = [0u64; ECHO_WORDS];
     for (k, w) in sent.iter_mut().enumerate()
     {
-        *w = msg.word(k) ^ FORWARD_MASK;
+        *w = request.word(k) ^ FORWARD_MASK;
     }
     let nested = IpcMessage::builder(RP_ECHO).words(0, &sent).build();
     // SAFETY: `buf` is this worker thread's registered IPC buffer page.
@@ -132,7 +178,7 @@ fn serve_echo(msg: &IpcMessage, buf: IpcBuf, echo: u64) -> IpcMessage
     let mut out = [0u64; ECHO_WORDS];
     for (k, w) in out.iter_mut().enumerate()
     {
-        *w = msg
+        *w = request
             .word(k)
             .wrapping_add((k as u64).checked_add(1).expect("echo word index"));
     }
@@ -272,8 +318,7 @@ fn recv_pool_phase(_: &Caps)
     // the process.
     let served = new_endpoint("served");
     let echo = new_endpoint("echo");
-    let served_send =
-        syscall::cap_derive(served, syscall::RIGHTS_EP_SEND).expect("recv_pool: served SEND");
+    let served_send = served_badge(served, Kind::CLIENT, GATHER_RIGHT);
     let echo_send =
         syscall::cap_derive(echo, syscall::RIGHTS_EP_SEND).expect("recv_pool: echo SEND");
 
@@ -306,9 +351,10 @@ fn recv_pool_phase(_: &Caps)
         .spawn(move || {
             let pool = RecvPool::new(
                 served,
+                TABLE,
                 diag,
-                move |msg: &IpcMessage, buf: IpcBuf, reply: &mut Reply| {
-                    reply.set(serve(msg, buf, echo_send));
+                move |request: &Admitted<'_, Op>, buf: IpcBuf, reply: &mut Reply| {
+                    reply.set(serve(request, buf, echo_send));
                 },
             );
             match pool.spawn("svctest-rp", WORKERS - 1)
@@ -338,6 +384,40 @@ fn recv_pool_phase(_: &Caps)
         "recv_pool: {} failures: {failures:?}",
         failures.len()
     );
+    check_refusals(served);
+}
+
+/// A SEND with `GRANT` on the pool's endpoint `served`, under a badge of
+/// `kind` and `rights`.
+fn served_badge(served: u64, kind: Kind, rights: Rights) -> u64
+{
+    let badge = Badge::with_identity_bits(kind, rights, 1).raw();
+    syscall::cap_derive_badge(served, syscall::RIGHTS_EP_SEND_GRANT, badge)
+        .expect("recv_pool: served SEND")
+}
+
+/// The pool answers each request its table does not admit with the gate's
+/// refusal, its capabilities deleted. A gather that reached its handler would
+/// wait for others and fail, and an echo short of words would be served.
+fn check_refusals(served: u64)
+{
+    let check = |send| GateCheck {
+        table: &TABLE,
+        send,
+        server: "the pool",
+        phase: "recv_pool",
+    };
+    let client = served_badge(served, Kind::CLIENT, Rights::NONE);
+    check(client).refuses_unknown_label();
+    check(client).refuses_too_few_words(RP_ECHO);
+    check(client).refuses_extra_caps(RP_ECHO);
+    check(client).refuses_missing_right(RP_GATHER);
+    let other = served_badge(served, OTHER_KIND, GATHER_RIGHT);
+    check(other).refuses_wrong_kind(RP_ECHO);
+    for send in [client, other]
+    {
+        let _ = syscall::cap_delete(send);
+    }
 }
 
 /// The live slots named `svctest`, as badges, across every `QUERY_SLOTS`

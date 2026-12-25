@@ -65,11 +65,12 @@ cap, so a destination in another directory cannot be named.
 Cross-directory rename is deferred; see
 [`../docs/fs-driver-protocol.md`](../docs/fs-driver-protocol.md) § Label 16: `FS_RENAME`.
 
-Per-label rights gating (`WRITE` for the write / truncate labels,
-`MUTATE_DIR` for the directory-mutation labels) goes through
-[`namespace-protocol::gate`](../../../shared/namespace-protocol/src/gate.rs), as
-[`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md)
-§ Rights gate specifies. The exact wire shapes are defined in
+Every request passes the request gate with
+[`namespace_protocol::driver::TABLE`](../../../shared/namespace-protocol/src/driver.rs) before any
+handler runs, which checks its rights (`WRITE` for the write / truncate labels, `MUTATE_DIR` for
+the directory-mutation labels) among the rest, as
+[`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md) § Request
+gate specifies. The exact wire shapes are defined in
 [`shared/ipc/src/fs_labels.rs`](../../../shared/ipc/src/fs_labels.rs) and
 [`fs_errors.rs`](../../../shared/ipc/src/fs_errors.rs), and documented in
 [`../docs/fs-driver-protocol.md`](../docs/fs-driver-protocol.md).

@@ -8,13 +8,14 @@
 //! positional slots of a round or window ([`spread_holds`]), and a creator a
 //! child's request ([`request_refusal_holds`]).
 
-use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
+use syscall_abi::{FAULT_LABEL, FAULT_REPLY_KILL, MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
 
 use super::{Input, byte, same_words};
 use crate::bootstrap::{
     self, BootstrapRound, NameTable, NamedWindow, SlotAccumulator, request_refusal, round_of,
     spread_slots, unpack_named, unpack_slots,
 };
+use crate::gate::REQUEST_REFUSED;
 use crate::{IpcMessage, bootstrap_errors};
 
 /// The checks of the bootstrap rounds on `input`.
@@ -22,6 +23,7 @@ pub(super) fn holds(input: &Input<'_>)
 {
     let msg = input.message();
     bootstrap_rounds_hold(msg, input.datum(0), input.shape(), input.caps());
+    input.gate_holds(&bootstrap::TABLE);
     request_refusal_holds(msg, u64::from(input.shape_byte(3)));
     spread_holds(input.caps(), input.datum(0));
 }
@@ -209,26 +211,64 @@ pub(crate) fn spread_holds(caps: &[u64], presence: u64)
     }
 }
 
-/// [`request_refusal`] answers a bootstrap request: `NO_CHILD` for a badge
-/// other than `expected_badge`, else `INVALID` when the low 16 bits of the
-/// label are not `REQUEST`, else nothing.
+/// [`request_refusal`] answers a bootstrap request: nothing for one
+/// [`bootstrap::TABLE`] admits on `expected_badge`, `NO_CHILD` for one it
+/// admits on another badge, and the gate's refusal, each capability deleted,
+/// for every other message; the code beside it is `NO_CHILD` for a badge other
+/// than `expected_badge` and `INVALID` otherwise. The table's own decisions
+/// are [`super::request_gate_holds`]'s.
 pub(crate) fn request_refusal_holds(request: &IpcMessage, expected_badge: u64)
 {
-    let expected = if request.badge != expected_badge
+    let admitted = request.label == bootstrap::REQUEST
+        && request.badge >> 60 == 0
+        && request.word_count() == 0
+        && request.caps().is_empty();
+    let expected_child = request.badge == expected_badge;
+    let mut deleted = 0usize;
+    let refusal = request_refusal(request, expected_badge, |_| {
+        deleted = deleted.saturating_add(1);
+    });
+    assert!(
+        refusal.is_none() == (admitted && expected_child),
+        "a bootstrap request was misjudged"
+    );
+    let refused_caps = if admitted { 0 } else { request.caps().len() };
+    assert!(
+        deleted == refused_caps,
+        "a refused bootstrap request's capabilities were not each deleted"
+    );
+    let Some((reply, code)) = refusal
+    else
     {
-        Some(bootstrap_errors::NO_CHILD)
-    }
-    else if request.label & 0xFFFF != bootstrap::REQUEST
+        return;
+    };
+    let expected_code = if expected_child
     {
-        Some(bootstrap_errors::INVALID)
+        bootstrap_errors::INVALID
     }
     else
     {
-        None
+        bootstrap_errors::NO_CHILD
     };
     assert!(
-        request_refusal(request, expected_badge) == expected,
-        "a bootstrap request was misjudged"
+        code == expected_code,
+        "a bootstrap request failed its round with another code"
+    );
+    let expected_reply = if admitted
+    {
+        bootstrap_errors::NO_CHILD
+    }
+    else if request.label == FAULT_LABEL
+    {
+        FAULT_REPLY_KILL
+    }
+    else
+    {
+        REQUEST_REFUSED
+    };
+    assert!(
+        reply.label == expected_reply && reply.caps().is_empty(),
+        "a bootstrap request was answered another refusal"
     );
 }
 
@@ -546,7 +586,7 @@ mod tests
             && r.cap_count == 1
             && unpack_slots(&r).is_ok())));
         assert!(reaches(
-            &|m, _| m.label == bootstrap::REQUEST && request_refusal(m, 0).is_none()
+            &|m, _| m.label == bootstrap::REQUEST && request_refusal(m, 0, |_| {}).is_none()
         ));
         assert!(reaches(
             &|m, _| round_of(m).is_ok_and(|r| unpack_named(&r).is_ok_and(|w| w.len() == 2))

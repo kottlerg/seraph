@@ -16,13 +16,20 @@
 //! `logd.query` subscription, less the subscription logdisk holds, requires
 //! the next subscription refused
 //! `QUERY_FULL`, and requires one accepted once logd has ended a subscription
-//! whose token was deleted. A refused
-//! subscription, a signal without the notify right or a request with a
-//! capability more among them, leaves logd holding none of the capabilities
-//! it moved, and a badge with neither authority is refused `QUERY_DENIED`.
+//! whose token was deleted. A subscription refused for a signal without the
+//! notify right leaves logd holding no copy of the signal.
 //!
-//! `logd_control` requires `SINK_LIST` and `SINK_SET` refused on
-//! `logd.query`, lists the serial, framebuffer and persistent-store sinks
+//! `logd_gate` requires the refusals of the request gate of the master log
+//! endpoint (`ipc::log_labels::TABLE`), and that logd keeps no capability of a
+//! refused request: on `logd.query`, a label the table has no row for, each
+//! read with a data word fewer and a data word more than it takes, a query
+//! with a capability and a `LOG_SUBSCRIBE` with two, a session minter's and a
+//! crash report's label for the badge's kind, and the sink control labels and
+//! the flush for the right the badge lacks; on `logd.control` and
+//! `logd.flush`, every other label of a client's for the right, and their own
+//! with a data word fewer and one more.
+//!
+//! `logd_control` lists the serial, framebuffer and persistent-store sinks
 //! through `logd.control`, sets the framebuffer sink's level, which logd's
 //! own notice line records, and sets its settings back. It turns the
 //! framebuffer sink `off`, logs a line, and turns it on again, which starts
@@ -35,17 +42,21 @@
 
 use std::time::{Duration, Instant};
 
-use ipc::IpcMessage;
 use ipc::log_control::{SINK_SERVED, SINK_STALLED, SetRequest, decode_list_reply, list_request};
+use ipc::log_labels::{
+    CRASH_ORIGIN, LOG_FLUSH, LOG_SUBSCRIBE, OPEN_SESSION, QUERY_HISTORY, QUERY_ORIGIN,
+    QUERY_SLOT_IDENTITY, QUERY_SLOTS, RESET_SESSIONS, SINK_LIST, SINK_SET,
+};
 use ipc::log_query::{
-    HistoryEntries, HistoryRequest, QUERY_DENIED, QUERY_FULL, QUERY_INVALID, QUERY_NO_SINK,
-    QUERY_OK, QUERY_STALE, SLOT_PREVIOUS, Subscribed, Walk, reply_more, reply_status, slot_entry,
+    HistoryEntries, HistoryRequest, QUERY_FULL, QUERY_INVALID, QUERY_NO_SINK, QUERY_OK,
+    QUERY_STALE, SLOT_PREVIOUS, Subscribed, Walk, reply_more, reply_status, slot_entry,
     slots_request, subscribe_request,
 };
 use ipc::stream_labels::LEVEL_WARN;
 
 use super::procmgr::logd_query_call;
 use crate::bootstrap::Caps;
+use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
@@ -54,6 +65,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "logd_follow",
             run: logd_follow_phase,
+        },
+        Phase {
+            name: "logd_gate",
+            run: logd_gate_phase,
         },
         Phase {
             name: "logd_control",
@@ -245,28 +260,9 @@ fn logd_follow_phase(caps: &Caps)
 {
     assert_ne!(caps.logd_query, 0, "logd_follow: no logd.query seed");
     assert_ne!(caps.logd_follow, 0, "logd_follow: no logd.follow seed");
-    assert_ne!(caps.logd_control, 0, "logd_follow: no logd.control seed");
     assert!(
         grants(caps.logd_query) && grants(caps.logd_follow),
         "logd_follow: logd.query and logd.follow must carry GRANT"
-    );
-    assert!(
-        !grants(caps.logd_control),
-        "logd_follow: logd.control must not carry GRANT"
-    );
-
-    // Neither authority: refused before the request's capabilities are read.
-    let denied = logd_query_call(
-        caps.logd_control,
-        &IpcMessage::builder(ipc::log_labels::LOG_SUBSCRIBE)
-            .word(0, u64::from(ipc::LOG_LABELS_VERSION))
-            .build(),
-    );
-    assert_eq!(
-        reply_status(denied.label),
-        QUERY_DENIED,
-        "logd_follow: LOG_SUBSCRIBE without an authority not refused ({:#x})",
-        denied.label
     );
 
     // A signal without the notify right: refused, and logd keeps no copy.
@@ -282,28 +278,6 @@ fn logd_follow_phase(caps: &Caps)
         invalid.signal_sole(),
         "logd_follow: logd kept the signal of a refused subscription"
     );
-    // A request with a capability more than the signal: refused, and logd
-    // keeps neither.
-    let other = notification();
-    let two = IpcMessage::builder(ipc::log_labels::LOG_SUBSCRIBE)
-        .word(0, u64::from(ipc::LOG_LABELS_VERSION))
-        .cap(invalid.signal_copy(syscall::RIGHTS_NTF_NOTIFY))
-        .cap(
-            syscall::cap_derive(other, syscall::RIGHTS_NTF_NOTIFY)
-                .unwrap_or_else(|e| panic!("logd_follow: derive failed ({e})")),
-        )
-        .build();
-    assert_eq!(
-        Subscribed::decode(&logd_query_call(caps.logd_query, &two)).err(),
-        Some(QUERY_INVALID),
-        "logd_follow: a request with two capabilities not refused"
-    );
-    assert!(
-        invalid.signal_sole()
-            && syscall::cap_info(other, syscall::CAP_INFO_SOLE_REFERENCE) == Ok(1),
-        "logd_follow: logd kept a capability of a refused subscription"
-    );
-    let _ = syscall::cap_delete(other);
     invalid.end();
 
     let mut follower = Subscriber::new();
@@ -558,8 +532,70 @@ fn sink_set(cap: u64, name: &str, settings: &str) -> u64
     reply_status(logd_query_call(cap, &msg).label)
 }
 
-/// The sink control labels' authority, listing, refusals, and a level set and
-/// set back (module documentation).
+/// The reads of the log, each served on `logd.query` and `logd.follow`.
+const READS: [u64; 5] = [
+    QUERY_SLOTS,
+    QUERY_HISTORY,
+    QUERY_ORIGIN,
+    QUERY_SLOT_IDENTITY,
+    LOG_SUBSCRIBE,
+];
+
+/// The master log endpoint's gate, checked on svctest's three client seeds
+/// (module documentation).
+fn logd_gate_phase(caps: &Caps)
+{
+    let phase = "logd_gate";
+    let gate = |send, seed| {
+        assert_ne!(send, 0, "{phase}: no {seed} seed");
+        GateCheck {
+            table: &ipc::log_labels::TABLE,
+            send,
+            server: "logd",
+            phase,
+        }
+    };
+    let query = gate(caps.logd_query, "logd.query");
+    let control = gate(caps.logd_control, "logd.control");
+    let flush = gate(caps.logd_flush, "logd.flush");
+    assert!(
+        !grants(caps.logd_control),
+        "{phase}: logd.control must not carry GRANT"
+    );
+
+    query.refuses_unknown_label();
+    for label in READS
+    {
+        // A `LOG_SUBSCRIBE` carries no data word.
+        if label != LOG_SUBSCRIBE
+        {
+            query.refuses_too_few_words(label);
+        }
+        query.refuses_extra_words(label);
+        query.refuses_extra_caps(label);
+        control.refuses_missing_right(label);
+        flush.refuses_missing_right(label);
+    }
+    for label in [OPEN_SESSION, RESET_SESSIONS, CRASH_ORIGIN]
+    {
+        query.refuses_wrong_kind(label);
+    }
+    for label in [SINK_LIST, SINK_SET]
+    {
+        query.refuses_missing_right(label);
+        flush.refuses_missing_right(label);
+        control.refuses_too_few_words(label);
+        control.refuses_extra_words(label);
+    }
+    query.refuses_missing_right(LOG_FLUSH);
+    control.refuses_missing_right(LOG_FLUSH);
+    flush.refuses_too_few_words(LOG_FLUSH);
+    flush.refuses_extra_words(LOG_FLUSH);
+    std::os::seraph::log!("logd_gate: logd refused each request its table does not admit");
+}
+
+/// The sink control labels' listing, refusals, and a level set and set back
+/// (module documentation).
 fn logd_control_phase(caps: &Caps)
 {
     const SINK: &str = "framebuffer";
@@ -567,16 +603,6 @@ fn logd_control_phase(caps: &Caps)
 
     assert_ne!(caps.logd_control, 0, "logd_control: no logd.control seed");
     assert_ne!(caps.logd_query, 0, "logd_control: no logd.query seed");
-    assert_eq!(
-        sink_list(caps.logd_query).err(),
-        Some(QUERY_DENIED),
-        "logd_control: SINK_LIST on logd.query not refused"
-    );
-    assert_eq!(
-        sink_set(caps.logd_query, SINK, LEVEL),
-        QUERY_DENIED,
-        "logd_control: SINK_SET on logd.query not refused"
-    );
 
     let sinks = sink_list(caps.logd_control)
         .unwrap_or_else(|s| panic!("logd_control: SINK_LIST refused ({s})"));

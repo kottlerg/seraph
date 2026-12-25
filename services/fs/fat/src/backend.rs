@@ -405,8 +405,8 @@ impl NamespaceBackend for FatfsBackend<'_>
         // file or subdir might legitimately inherit — otherwise the
         // walk drops `READ` (or `WRITE`) on a leaf because an
         // intermediate dir cleared it. Dirs therefore carry the full
-        // mask (the per-operation rights enforcement at the leaf still
-        // gates each request via `gate()`); files narrow to the
+        // mask (the request gate still checks each operation's right on
+        // the leaf's badge, `driver::TABLE`); files narrow to the
         // file-only set.
         let max = match kind
         {

@@ -14,17 +14,20 @@
 //! destroys the child through the process handle the fixture holds as its
 //! creator. On request it also lists a gate after the job, at
 //! `stopsrc_labels::RANK_GATE`, whose stop it refuses, so that svctest
-//! decides when oomd's ladder passes on to the service class. It serves `ipc::stopsrc_labels` on any badge on the endpoint of
-//! the name its recipe provides, which svcmgr delivers in bootstrap slot 0,
-//! and the stop labels there as well on a badge of the stop kind
+//! decides when oomd's ladder passes on to the service class. It serves
+//! `ipc::stopsrc_labels` on any client badge on the endpoint of the name its
+//! recipe provides, which svcmgr delivers in bootstrap slot 0, and the stop
+//! labels there as well on a badge of the stop kind
 //! `stop_labels::STOP_AUTHORITY`, which only the SEND svcmgr hands a
-//! stop-authority holder carries; on any other badge they reply
-//! `stop_labels::UNAUTHORIZED`.
+//! stop-authority holder carries. Its request gate refuses every other
+//! request (`stopsrc_labels::TABLE`).
 
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+use ipc::gate::{Admitted, gate};
 use ipc::serve::{Reply, next_request};
+use ipc::stopsrc_labels::Op;
 use ipc::{IpcMessage, stop_labels as stop, stopsrc_labels as src};
 
 /// The mode of this fixture in its binary (`crate::PATH`), the first argument
@@ -105,8 +108,8 @@ fn job(pages: usize) -> !
     }
 }
 
-/// Serve `src`'s labels on `service` on any badge, and the stop labels as
-/// well on a badge of the stop kind.
+/// Serve the requests on `service` that the request gate admits
+/// (`stopsrc_labels::TABLE`).
 fn serve(service: u64, nonce: u64, ipc_buf: *mut u64) -> !
 {
     // Job keys start at the instance's nonce, so a key an earlier instance
@@ -138,44 +141,58 @@ fn serve(service: u64, nonce: u64, ipc_buf: *mut u64) -> !
                 continue;
             }
         };
-        for &cap in msg.caps()
+        let request = match gate(&src::TABLE, &msg)
         {
-            let _ = syscall::cap_delete(cap);
-        }
-        let authorized = stop::is_stop_badge(msg.badge);
-        let answer = match msg.label
+            Ok(request) => request,
+            Err(refused) =>
+            {
+                reply.set(refused.reply());
+                continue;
+            }
+        };
+        let Some(answer) = answer(&request, &mut job, &mut next_key, nonce)
+        else
         {
-            stop::LIST_CANDIDATES | stop::STOP_CANDIDATE if !authorized =>
-            {
-                IpcMessage::new(stop::UNAUTHORIZED)
-            }
-            stop::LIST_CANDIDATES => list(&mut job, msg.word(0)),
-            stop::STOP_CANDIDATE => stop_job(&mut job, msg.word(0)),
-            src::PROBE => IpcMessage::builder(src::SUCCESS)
-                .word(0, nonce)
-                .word(1, state(&mut job))
-                .word(2, if running(&mut job) { job.key } else { 0 })
-                .build(),
-            src::START_JOB => start_job(&mut job, &mut next_key, msg.word(0)),
-            src::GATE =>
-            {
-                job.gate = msg.word(0) != 0;
-                std::os::seraph::log!("gate {}", if job.gate { "set" } else { "withdrawn" });
-                IpcMessage::new(src::SUCCESS)
-            }
-            src::EXIT =>
-            {
-                // SAFETY: ipc_buf is the registered IPC buffer page.
-                let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(src::SUCCESS), ipc_buf) };
-                // The job is left running: svcmgr creates the fixture
-                // contained, so procmgr destroys it with this instance.
-                std::os::seraph::log!("exiting on request");
-                std::process::exit(0);
-            }
-            _ => IpcMessage::new(src::UNKNOWN_OPCODE),
+            // SAFETY: ipc_buf is the registered IPC buffer page.
+            let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(src::SUCCESS), ipc_buf) };
+            // The job is left running: svcmgr creates the fixture
+            // contained, so procmgr destroys it with this instance.
+            std::os::seraph::log!("exiting on request");
+            std::process::exit(0);
         };
         reply.set(answer);
     }
+}
+
+/// The reply to the admitted `request`: `None` for `EXIT`, which
+/// [`serve`] answers itself before the instance ends. Its own frame holds the
+/// reply each request builds.
+#[inline(never)]
+fn answer(
+    request: &Admitted<'_, Op>,
+    job: &mut Job,
+    next_key: &mut u64,
+    nonce: u64,
+) -> Option<IpcMessage>
+{
+    Some(match request.op()
+    {
+        Op::ListCandidates => list(job, request.word(0)),
+        Op::StopCandidate => stop_job(job, request.word(0)),
+        Op::Probe => IpcMessage::builder(src::SUCCESS)
+            .word(0, nonce)
+            .word(1, state(job))
+            .word(2, if running(job) { job.key } else { 0 })
+            .build(),
+        Op::StartJob => start_job(job, next_key, request.word(0)),
+        Op::Gate =>
+        {
+            job.gate = request.word(0) != 0;
+            std::os::seraph::log!("gate {}", if job.gate { "set" } else { "withdrawn" });
+            IpcMessage::new(src::SUCCESS)
+        }
+        Op::Exit => return None,
+    })
 }
 
 /// [`ipc::recv_guard::RecvGuard`] hook of stopsrc's receive loop: log the first

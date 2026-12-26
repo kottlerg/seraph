@@ -542,7 +542,7 @@ Tracked by [#645](https://github.com/kottlerg/seraph/issues/645) (log).
 | FS_READ_MEMORY, FS_WRITE_MEMORY | `shared/ipc/src/fs_labels.rs` | one page per call | encoding artefact (one slot cap per reply) | none | correct as is | Callers iterate; batching is a throughput question (#229) |
 | FS_READ_MEMORY release cookie | `shared/ipc/src/fs_labels.rs` | `u64`, client-chosen | ABI width | none | correct as is | None |
 | QUERY_DEVICE_INFO badge | `shared/ipc/src/devmgr_labels.rs` | a 48-bit identity in a badge of the `DEVICE` kind (`device_badge`) | encoding artefact (the catalog index, never recycled) | none | correct as is | None |
-| `blk_labels` partition badges | `shared/ipc/src/blk_labels.rs` | `u64`, one per distinct registered range | ABI width | none | correct as is | None |
+| `blk_labels` partition badges | `shared/ipc/src/blk_labels.rs` | `u64` with a 48-bit identity, one per registration (a range already registered included), never reused | ABI width | none | correct as is | None |
 | `INVALID_MEMORY_CAP` byte limit | `shared/ipc/src/blk_errors.rs` | `count * block_size <= u32::MAX` | hardware spec (VirtIO descriptor `u32` length) | none | correct as is | 4 GiB per request |
 | serial, framebuffer and stream byte counts | `shared/ipc/src/serial_labels.rs`, `fb_labels.rs` and `stream_labels.rs` | 512 B per call | ABI width (`MSG_DATA_WORDS_MAX * 8`) | none | correct as is | Callers iterate |
 | `INPUT_MAX_EVENTS_PER_READ` | `shared/ipc/src/keysym.rs` | 32 | per-message bound (readers loop) | 256 B stack | correct as is | Could use 63 words at no cost |

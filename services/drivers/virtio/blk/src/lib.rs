@@ -1044,10 +1044,10 @@ pub const RELAY_GRACE_MS: u64 = 50;
 /// client's bound ends a call waiting on it when more than this time and one
 /// check is left of that bound at the request's submission. A client's bound
 /// starts at its call, before the submission, and earlier block calls of the
-/// same call spend part of it: vfsd's 10 s bound on a call that falls through
-/// to the root filesystem (`FALLTHROUGH_TIMEOUT_MS`,
-/// `services/vfsd/src/main.rs`) leaves four seconds for them, the usual case
-/// and not a guarantee.
+/// same call spend part of it: vfsd's 10 s bound on a request's calls that
+/// fall through to the root filesystem (`FALLTHROUGH_TIMEOUT_MS`,
+/// `services/vfsd/src/deadline.rs`) leaves four seconds for them, the usual
+/// case and not a guarantee.
 ///
 /// Equal to vfsd's `FS_UNMOUNT_TIMEOUT_MS` (5 s), the tightest bound a client
 /// puts on a call that waits on a filesystem driver and so on this driver.

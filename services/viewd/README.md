@@ -88,6 +88,7 @@ viewd/
 ├── apps/                  # The app trees, their block checks, the read-only decision (host-tested)
 │   ├── Cargo.toml
 │   ├── fuzz/viewd-apps/seeds/ # The fuzz target's seeds, replayed by a host test
+│   ├── tests/index_memory.rs # An index the heap cannot hold is refused, whichever allocation fails
 │   └── src/
 │       ├── lib.rs         # The re-exports, the seeds' replay
 │       ├── admit.rs       # wait_admitted: a request to procmgr waits out its BUSY
@@ -101,8 +102,13 @@ viewd/
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs         # Composer, View, the notices, the qualified names, the storage paths
+│       ├── forwards/      # The admission of the calls a job's requests make to other servers
+│       ├── jobs/          # Table: the jobs and launch views, each job's share of them, their ends
 │       ├── launch/        # Holdings: a job's ceiling, a launch's grant, a server's view
+│       ├── named/         # The session's named capabilities, which of them a launch grants
 │       ├── referral/      # The tickets of the launches referred to the leader, their ends
+│       ├── resolve.rs     # What a resolve answers from: the view, an executable's entry
+│       ├── rules/         # The session's rules over a launched entry's asks
 │       ├── spaces/        # The roots SPACES hands over, each under its space's name
 │       └── tests.rs       # The composition rules and the storage mapping
 ├── docs/

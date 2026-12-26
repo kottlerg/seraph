@@ -40,6 +40,7 @@ gdbstub/
 └── src/
     ├── main.rs            # Startup, attach, fault receivers, the session's syscalls, packet loop
     ├── lib.rs             # Host-tested: stop signals, step errors; module roots
+    ├── attach.rs          # Host-tested: the attach's walk of procmgr's thread list, and its watch
     ├── session.rs         # Host-tested: the stop state machine of a session, and its invariants
     ├── control.rs         # Host-tested: badges, stop credit and settling, slots, rewind, resumes
     ├── regs.rs            # Host-tested: kernel register file <-> GDB register block
@@ -91,7 +92,9 @@ Framing, command parsing, and the target descriptions are `shared/gdb-rsp`
    Interface](../procmgr/docs/ipc-interface.md) § Label 20: `ATTACH_PROCESS`). A thread whose bind
    fails keeps its place in the table, so the indices after it stay those of procmgr's list, and is
    not shown to GDB. A refused or failed page, that of a process held for its core dump included,
-   deletes the caps already taken and has procmgr drop the watch again (`DETACH_PROCESS`). A list
+   deletes the caps already taken and has procmgr drop the watch again (`DETACH_PROCESS`). An
+   attach whose watch cannot be derived, or does not reach procmgr, fails the same way, since
+   nothing would restore the target's crash bindings if the stub died attached. A list
    whose walk a thread's exit can have torn ([Stop Model](#stop-model), Crediting a stop) is taken
    again, `REFRESH_TRIES` walks in all; the attach keeps a list still torn then and refreshes its
    table no more.
@@ -108,7 +111,10 @@ exited, and the next `qSupported`, a new GDB connection, tries the walk and the 
 looking for the target `REATTACH_ATTEMPTS` times ([Limits](#limits)), well inside the 30 s
 `remotetimeout` of the GDB command line xtask prints. Each attach first declines any stop left
 over from an earlier session (below), so none is taken for one of its own, as the stub does with
-every stop that arrives while it is detached.
+every stop that arrives while it is detached. It takes at most `MAX_RECEIVERS` stops before it
+looks at the port again: each receiver passes one stop on and waits for its answer, so that many
+reaches every stop that had arrived, and a target that keeps stopping does not keep the stub from
+the port.
 
 ---
 
@@ -130,7 +136,9 @@ stub's endpoint.
   upcall and waits up to `STOP_WAIT` (2 s) for each to arrive. The kernel refuses an upcall to a
   thread its creator has not started, as procmgr lists a process's main thread between its creation
   and its start, so the stub reads such a thread's state again every `START_POLL` (10 ms), posts
-  its upcall once it has started, and waits up to `STOP_WAIT` from that post for it. A thread
+  its upcall once it has started, and waits up to `STOP_WAIT` from that post for it, the all-stop
+  up to `STOP_LIMIT` (4 s) in all. It reads the clock after each stop it takes, so a target that
+  keeps stopping makes no all-stop outlast its bound. A thread
   blocked in an IPC call, queued or awaiting its reply, takes its upcall only at the call's return,
   with the reply in its registers ([docs/fault-handling.md](../../docs/fault-handling.md)
   § Asynchronous Upcalls, Blocking syscalls), and runs no instruction before it. The stub reads
@@ -243,12 +251,14 @@ stub's endpoint.
   instruction's decode gives, through the text write of **Breakpoints** (a page the target shares
   becomes its own first), and removed at the step's stop, with the hazards
   [docs/fault-handling.md](../../docs/fault-handling.md) § Debugging lists for that route. An
-  all-stop that ends otherwise (GDB's interrupt, another thread's stop) undoes the step once its
-  thread is held, and the planted `c.ebreak` is written back through any live thread once the
-  stepped one has exited. A detach whose stepped thread an all-stop left running stops the target
-  once more and writes the `c.ebreak` back whatever comes; a trap flag on an x86-64 thread that
-  never stopped stays set, which the stub logs, and the thread's next instruction then traps to
-  the crash endpoint.
+  all-stop that ends otherwise (GDB's interrupt, another thread's stop) undoes the step too: it
+  writes the planted `c.ebreak` back through any live thread, before anything else writes the text,
+  and clears the trap flag of a thread it holds. A thread it could not hold, as one in a call, has
+  the flag cleared at its next stop, and a `#DB` the flag made is resumed rather than reported when
+  GDB has resumed the thread meanwhile. A detach whose stepped thread an all-stop left running stops
+  the target once more; a trap flag on an x86-64 thread that stops neither then nor in the detach's
+  drain stays set, which the stub logs, and the thread's next instruction then traps to the crash
+  endpoint.
 - **Resuming.** A `vCont` resumes only the threads its actions name, as the remote protocol has
   it: each thread takes the leftmost action that names it, an action with no thread id or with `-1`
   naming every thread and one with `0` the current thread, and a thread no action names stays held;
@@ -289,9 +299,9 @@ stub's endpoint.
 
 | Packet | Answer |
 |---|---|
-| `qSupported` | `PacketSize`, `QStartNoAckMode+`, `qXfer:features:read+`, `vContSupported+`; attaches first when detached, and notes whether GDB offered `no-resumed+` |
-| `QStartNoAckMode` | `OK`, then no acknowledgements |
-| `?` | `T05` for the current thread; `W00` when detached |
+| `qSupported` | `PacketSize`, `QStartNoAckMode+`, `qXfer:features:read+`, `vContSupported+`; attaches first when detached, or readies the attached target for a new connection ([Detach](#detach)), and notes whether GDB offered `no-resumed+` |
+| `QStartNoAckMode` | `OK`, then no acknowledgements until the next `qSupported`, which a new GDB connection sends first and which is acknowledged |
+| `?` | `T05` for the current thread, the target stopped first when it runs; `W00` when detached |
 | `qAttached` | `1`: GDB detaches on quit rather than killing the target |
 | `qOffsets` | the image's load bias, so GDB relocates the host binary's symbols |
 | `qXfer:features:read:target.xml` | the architecture's target description |
@@ -306,6 +316,11 @@ stub's endpoint.
 | the interrupt byte `0x03` | stop every thread; `T02` |
 | any other packet | an empty reply |
 
+While the target runs, a packet that reads or writes registers or memory, plants or removes a
+software breakpoint, or resumes is answered `E01`, and `D` and `k` stop it first: every thread is
+held around a text write ([docs/fault-handling.md](../../docs/fault-handling.md) § Debugging, Text
+writes).
+
 Hardware breakpoints and watchpoints (`Z1` to `Z4`), non-stop mode, and `vAttach` and `vRun` are
 not served; GDB falls back or reports them unsupported.
 
@@ -314,25 +329,25 @@ not served; GDB falls back or reports them unsupported.
 ## Detach
 
 `D` (GDB's `detach`, and its quit while attached, since `qAttached` is `1`) and `k` restore the
-target as the attach found it, as far as procmgr's crash bindings go: the stub undoes a step in
-flight, refreshes its table, so a thread registered since the last all-stop has its stop come again
-under its own badge, writes every breakpoint's bytes back through a live thread when one is left,
-and resumes every held thread. It answers `FAULT_REPLY_RESUME` for `DRAIN_WAIT` ([Limits](#limits))
-to each stop that reaches its endpoint meanwhile, first setting a hit of a breakpoint it wrote back
-to the breakpoint's address, so the thread runs the restored bytes. It then sends procmgr
-`DETACH_PROCESS`, which binds the target's main thread, and each listed thread procmgr recorded as
-the target's own at its registration, back to the crash endpoint when its exception class is bound
-under a debugger's binding (`DEBUGGER_BINDING`), is unbound, or is bound by procmgr under another
-badge. Any other listed thread, one procmgr left under another process's badge among them, it never
-binds to the crash endpoint, and it unbinds the debugger's binding on it. It leaves a thread bound
-to any other handler, unbinds each upcall class bound under a debugger's binding, and does so as
-well when every thread has exited. The stub's own unbind of the upcall class after it changes
-nothing. The stub drops the thread caps and logs
-`detached from <name>, crash_bindings_restored=<bool>`. The stub cannot restore the crash bindings
-itself, since it holds no SEND on procmgr's crash endpoint. A handler the target had bound on a
-thread's exception or upcall class itself, which the attach's bind replaced, is not bound back:
-procmgr restores its own bindings, not the target's ([procmgr IPC
-Interface](../procmgr/docs/ipc-interface.md) § Label 24: `DETACH_PROCESS`).
+target as the attach found it, as far as procmgr's crash bindings go: the stub stops the target when
+it runs, which undoes a step in flight, refreshes its table, so a thread registered since the last
+all-stop has its stop come again under its own badge, writes every breakpoint's bytes back through a
+live thread when one is left, and resumes every held thread. It answers `FAULT_REPLY_RESUME` for
+`DRAIN_WAIT` ([Limits](#limits)) to each stop that reaches its endpoint meanwhile, first setting a
+hit of a breakpoint it wrote back to the breakpoint's address, so the thread runs the restored
+bytes. It then sends procmgr `DETACH_PROCESS`, which binds the target's main thread, and each listed
+thread procmgr recorded as the target's own at its registration, back to the crash endpoint when its
+exception class is bound under a debugger's binding (`DEBUGGER_BINDING`), is unbound, or is bound by
+procmgr under another badge. Any other listed thread, one procmgr left under another process's badge
+among them, it never binds to the crash endpoint, and it unbinds the debugger's binding on it. It
+leaves a thread bound to any other handler, unbinds each upcall class bound under a debugger's
+binding, and does so as well when every thread has exited. The stub's own unbind of the upcall class
+after it changes nothing. The stub drops the thread caps and logs `detached from <name>,
+crash_bindings_restored=<bool>`. The stub cannot restore the crash bindings itself, since it holds
+no SEND on procmgr's crash endpoint. A handler the target had bound on a thread's exception or
+upcall class itself, which the attach's bind replaced, is not bound back: procmgr restores its own
+bindings, not the target's ([procmgr IPC Interface](../procmgr/docs/ipc-interface.md) § Label 24:
+`DETACH_PROCESS`).
 
 When the stub dies attached, procmgr restores the crash bindings the same way: the attach left it
 a cap of the stub's main thread, and procmgr restores the target once that thread has exited
@@ -345,8 +360,10 @@ restore waits on the stub's endpoint, which its binding keeps alive, and the res
 again to the crash endpoint (§ Delivery, Resume, and Kill there, Rebind).
 
 The debug port is a byte stream with no connection state: the stub cannot observe a host GDB that
-disconnects without `D`. The target then stays held until a GDB connects again, which finds it
-still attached.
+disconnects without `D`. The target then stays as that GDB left it, held or running with its
+breakpoints planted, until a GDB connects again. A `qSupported`, the first packet of a connection,
+finds it still attached: the stub stops it when it runs, writes every planted breakpoint back, sets
+a thread held at a hit of one back to it, and forgets the thread `Hc` selected.
 
 ---
 
@@ -355,8 +372,8 @@ still attached.
 | Bound | Value | Past it |
 |---|---|---|
 | `MAX_THREADS` | 32 live threads per attach, refreshes included; an exited thread's slot is taken again | listed threads past it are left bound to the crash endpoint and are not shown to GDB; a thread spawned after the attach past it runs under its spawner's binding, and its stops are settled as [Crediting a stop](#stop-model) says |
-| `MAX_RECEIVERS` | 64 receiver threads, twice `MAX_THREADS` | a stop waits on the stub's endpoint until a held one is answered |
-| `STOP_WAIT` | 2 s per all-stop, and from the post to a thread its creator starts during it | a thread whose upcall has not arrived runs on; an attach whose target is unstarted at the all-stop's last read detaches |
+| `MAX_RECEIVERS` | 64 receiver threads, twice `MAX_THREADS`; the most stops taken at one look at a stopped target, or while detached | a stop waits on the stub's endpoint until a held one is answered; one past a look waits for the next |
+| `STOP_WAIT`, `STOP_LIMIT` | 2 s per all-stop, and from the post to a thread its creator starts during it, 4 s in all | a thread whose upcall has not arrived runs on; an attach whose target is unstarted at the all-stop's last read detaches |
 | `START_POLL` | 10 ms | the all-stop's interval between reads of a thread its creator has not started, and of a posted thread's upcall state |
 | `FIND_ATTEMPTS` × `FIND_INTERVAL` | 600 × 100 ms, for the target at startup | the stub serves detached (no target) |
 | `REATTACH_ATTEMPTS` × `FIND_INTERVAL` | 50 × 100 ms, for the target at a `qSupported` that finds the stub detached | the stub stays detached; `?` reports the target exited |
@@ -396,19 +413,25 @@ a refresh adds unstarted; a continue that ends every thread, or whose threads al
 target runs; a continue of one thread with another held at the same breakpoint, whose stop alone is
 reported, a held thread's call returning meanwhile, an interrupt meanwhile, the restart of the
 resumed thread's stop, and a continue or step whose one thread exits; and a detach with a stop
-pending, with every thread exited, and with the step's thread exited or never stopped. The
-`debug-port` case's second boot boots the `gdb-target` fixture
-(`services/fixtures/debugger --gdb-target`,
+pending, with every thread exited, and with the step's thread exited or never stopped; a step
+interrupted while its thread is in a call, up to the call's return, a new connection or a detach; an
+all-stop, a look at a stopped target, a detach and a detached drain while stops keep arriving; and a
+new connection to a target left running, or stopped at a breakpoint left planted. The attach's walk
+of procmgr is driven through a refused page, a watch that cannot be derived, and one that does not
+arrive, and the packets a running target refuses are listed. The `debug-port` case's second boot
+boots the `gdb-target` fixture (`services/fixtures/debugger --gdb-target`,
 [services/fixtures/debugger/README.md](../fixtures/debugger/README.md)) with the stub and runs a
 batch GDB session over the debug port: it lists two threads, single-steps the main thread from where
 the attach stopped it, on text the fixture attaches shared, breaks on the fixture's tick function
 and continues to it, rewrites and reads back a variable and a register, single-steps again, selects
 the second thread and reads its registers, and detaches, and the stub's detach line reports the
-crash bindings restored; it then has the port's driver killed under the stub and requires the stub
-to answer through the restarted driver ([docs/testing.md](../../docs/testing.md) § GDB stub
-(`debug-port` case)). svctest's `debug_authority_refused` phase checks that `LIST_PROCESSES` and
-`DETACH_PROCESS` refuse a caller without the authority, and its `crash_endpoint` phase drives both
-for a holder of it, with the restore after a watch thread's exit.
+crash bindings restored; connections that vanish without a detach follow, in no-ack mode with the
+target running and at a breakpoint left planted, with what the next one finds; it then has the
+port's driver killed under the stub and requires the stub to answer through the restarted driver
+([docs/testing.md](../../docs/testing.md) § GDB stub (`debug-port` case)). svctest's
+`debug_authority_refused` phase checks that `LIST_PROCESSES` and `DETACH_PROCESS` refuse a caller
+without the authority, and its `crash_endpoint` phase drives both for a holder of it, with the
+restore after a watch thread's exit.
 
 ---
 

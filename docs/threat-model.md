@@ -709,7 +709,8 @@ service executes as built, since procmgr verified it.
   acpid's and the IOMMU drivers' tables, the serial, framebuffer, input, RTC and block drivers'
   (`serial_labels::TABLE`, `fb_labels::TABLE`, `input_labels::TABLE`, `rtc_labels::TABLE`,
   `blk_labels::TABLE`) with their read of a byte write (`serial_labels::decode_write`,
-  `fb_labels::decode_write`), the `test-fault` and `test-dma` fixtures' (`test_fault_labels::TABLE`,
+  `fb_labels::decode_write`), a serial client's of a read's reply (`serial_labels::read_reply`),
+  the `test-fault` and `test-dma` fixtures' (`test_fault_labels::TABLE`,
   `test_dma_labels::TABLE`), procmgr's tables of its service and crash endpoints
   (`procmgr_labels::TABLE`, `CRASH_TABLE`), vfsd's of its service endpoint (`vfsd_labels::TABLE`)
   and its read of each request (`decode_mount`, `decode_unmount`, `decode_minter`), swapd's

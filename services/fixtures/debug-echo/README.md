@@ -39,7 +39,7 @@ and a bad checksum with `-` until no-ack mode, and answers:
 | Received | Answer |
 |---|---|
 | `qSupported[:...]` | the crate's `qSupported` reply (`PacketSize`, `QStartNoAckMode+`, `qXfer:features:read+`, `vContSupported+`) |
-| `QStartNoAckMode` | `OK`, after which it neither sends nor expects acknowledgements; logs `no-ack mode` |
+| `QStartNoAckMode` | `OK`, after which it neither sends nor expects acknowledgements until the next `qSupported`; logs `no-ack mode` |
 | `qSeraph.Echo:<data>` | `<data>`, its escapes undone and the bytes escaped again |
 | `?` | `S05` |
 | the interrupt byte `0x03` | `S02` |

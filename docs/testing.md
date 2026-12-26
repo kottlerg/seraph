@@ -1772,13 +1772,18 @@ boot, whatever the first boot's outcome:
    detached]`.
 4. Wait up to 30 s for the stub's `[gdbstub] detached from gdb-target, crash_bindings_restored=true`
    line: procmgr took the target's crash bindings back.
-5. Restart the port's driver under the stub: connect again, `qSupported` (the stub attaches to
+5. Connect again after connections that vanish without a detach. The first enters no-ack mode,
+   continues the target, and is refused a register read while it runs (`E01`); the second must have
+   its `qSupported` acknowledged and `?` answered with a stop; the third plants a breakpoint at the
+   current thread's pointer and continues to its hit; the last must find the breakpoint's bytes
+   written back and the thread at them, and detaches, which logs the line of step 4 again.
+6. Restart the port's driver under the stub: connect again, `qSupported` (the stub attaches to
    the target anew), and kill the `virtio-console` driver through QEMU's gdbstub as
    the case's transport boot does, at the function the stub's reads reach; wait for the stub's
    `[gdbstub] debug port driver at ordinal 1` line once devmgr has restarted the driver, and
    require the session to go on through the restarted driver on the same connection: `?` a stop,
    `Hg1`, the pointer read, and `D`.
-6. Kill QEMU, remove both recipes, and repack the images in that layout again, whatever the
+7. Kill QEMU, remove both recipes, and repack the images in that layout again, whatever the
    outcome.
 
 It needs a host GDB that debugs the guest architecture (`gdb` built with every target, or

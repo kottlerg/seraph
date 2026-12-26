@@ -5,11 +5,12 @@
 
 //! The device drivers' protocols: the request gates of the block, framebuffer,
 //! input, RTC and serial drivers and of the two driver fixtures, the reads of a
-//! byte write and of the framebuffer's colours, and an input client's read of
-//! an event word ([`unpack_event`]).
+//! byte write and of the framebuffer's colours, a serial client's read of a
+//! byte read's reply, and an input client's read of an event word
+//! ([`unpack_event`]).
 
-use super::{Input, same, word_of};
-use crate::gate::gate_with;
+use super::{Deleted, Input, carries_no_result, same, word_of};
+use crate::gate::{REQUEST_REFUSED, gate_with};
 use crate::keysym::{pack_event, unpack_event};
 use crate::{
     IpcMessage, blk_labels, fb_errors, fb_labels, input_labels, rtc_labels, serial_errors,
@@ -32,6 +33,7 @@ pub(super) fn holds(input: &Input<'_>)
         ..*input.message()
     };
     serial_write_holds(&badged);
+    serial_read_reply_holds(input.message());
     fb_write_holds(&badged);
     for &word in input.data()
     {
@@ -82,6 +84,33 @@ pub(crate) fn serial_write_holds(msg: &IpcMessage)
             write.is_ok_and(|w| w.sent == (msg.label >> 32 == 1)) || write.is_err(),
             "a write's wait was misread"
         );
+    }
+}
+
+/// [`serial_labels::read_reply`] of `msg` is the bytes [`written`] names,
+/// exactly when bits 0 to 15 and 32 to 63 of the label are zero, the reply
+/// carries no capability and its words are as many as those bytes take; any
+/// other reply carries no result ([`carries_no_result`]).
+pub(crate) fn serial_read_reply_holds(msg: &IpcMessage)
+{
+    let mut deleted = Deleted::default();
+    let got = serial_labels::read_reply_with(msg, |cap| deleted.note(cap));
+    let len = usize::from((msg.label >> 16) as u16);
+    let shaped = msg.label as u16 == 0
+        && msg.label >> 32 == 0
+        && msg.caps().is_empty()
+        && msg.word_count() == len.div_ceil(super::WORD);
+    match got
+    {
+        Ok(bytes) => assert!(
+            shaped && deleted.count == 0 && written(msg).is_some_and(|b| same(bytes, b)),
+            "a read's reply was taken that has another shape, or not as its bytes"
+        ),
+        Err(fault) =>
+        {
+            assert!(!shaped, "a read's reply of the stated shape was not taken");
+            carries_no_result(msg, &[REQUEST_REFUSED], fault, &deleted);
+        }
     }
 }
 
@@ -143,7 +172,7 @@ pub(crate) fn event_holds(word: u64)
 #[cfg(test)]
 mod tests
 {
-    use super::super::seeds::{badged_seeds, reach};
+    use super::super::seeds::{badged_seeds, reach, seed_messages};
     use super::*;
 
     // Defect caught: no seed that reaches a row of each table, so the search
@@ -158,6 +187,22 @@ mod tests
         assert!(reach(&serial_labels::TABLE));
         assert!(reach(&test_dma_labels::TABLE));
         assert!(reach(&test_fault_labels::TABLE));
+    }
+
+    // Defect caught: no seed that is a read's reply with bytes, or none that
+    // differs from one by a capability, so the search starts on one side of
+    // the check.
+    #[test]
+    fn the_seeds_hold_a_read_reply_and_one_with_a_capability()
+    {
+        let some = |caps: bool| {
+            seed_messages().iter().any(|(msg, _)| {
+                let bare = IpcMessage::builder(msg.label).words(0, msg.words()).build();
+                msg.caps().is_empty() != caps
+                    && serial_labels::read_reply_with(&bare, |_| {}).is_ok_and(|b| !b.is_empty())
+            })
+        };
+        assert!(some(false) && some(true));
     }
 
     // Defect caught: seeds that reach a write's row and no payload, or no

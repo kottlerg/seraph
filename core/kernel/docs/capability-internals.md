@@ -362,8 +362,8 @@ pub struct FreeSlots
   slot back. A path that fills a slot under the derivation lock takes its permits before the hold,
   or takes them inside it only if no grow is needed (`try_transfer_permits`).
 - **Recycled slots.** A freed slot is pushed onto a stack linked through the slots themselves: the
-  index of the slot under it goes in the index word of its `deriv_parent` link, which means nothing
-  else on a `Null` slot. A push and a pop are one compare-and-swap of the head word.
+  index of the slot under it goes in the index word of its `deriv_last_child` link, which means
+  nothing else on a `Null` slot. A push and a pop are one compare-and-swap of the head word.
 - **Unused slots.** A slot never handed out is not on the stack: the `unused` cursor passes over the
   indices of the allocated leaves in ascending order. A grow publishes the leaf, moves `next_leaf`,
   and then gives the leaf's permits, so growth writes no slot and costs the same whatever the leaf
@@ -582,7 +582,7 @@ total length still grows with the donation count and, through the zeroing, with 
 the create-time slab's `init_pages` included. It runs to completion in whichever context drops
 the last reference: the deleting syscall, with interrupts masked on that CPU except in the windows;
 or, when the owner is handed to the per-CPU deferred-reclaim stack (a thread deleting an object it
-is itself bound to, a syscall pin or a batched capability move dropping the last reference, or an
+is itself bound to, a syscall pin or a capability move dropping the last reference, or an
 Mmio object's mapping record releasing the address space at that object's teardown; the producer
 list is [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Self-teardown) — the next
 syscall epilogue on that CPU, with interrupts masked except in the windows, or the idle thread's
@@ -707,11 +707,13 @@ pub struct CapabilitySlot
 
     /// Derivation tree pointers (intrusive linked list); each an
     /// Option<SlotId> in three AtomicU32 words (`SlotLink`). On a Null slot,
-    /// deriv_parent's index word links the recycled stack.
-    deriv_parent: SlotLink,
+    /// deriv_last_child's index word links the recycled stack.
+    deriv_last_child: SlotLink,
     deriv_first_child: SlotLink,
-    deriv_next_sibling: SlotLink,
-    deriv_prev_sibling: SlotLink,
+    /// The next sibling, or the parent on a last child.
+    deriv_next: SlotLink,
+    /// The previous sibling, or the parent on a first child.
+    deriv_prev: SlotLink,
 }
 ```
 
@@ -901,31 +903,27 @@ The count is the low 31 bits of the 32-bit word and cannot wrap; bit 31 is `REF_
 a sole-reference observer is bound (§ Sole-Reference Observers), and every reader masks it
 (`references_in`). The references userspace can multiply without a bound of their own, new
 capability slots, retype leases, death-observer and sole-reference bindings, Mmio mapping records,
-and interrupt bindings, are refused at `REF_COUNT_LIMIT` (2^30) with `QuotaExceeded`: a
-derivation, badged or not, or a move takes its new slot's reference through
-`KernelObjectHeader::try_inc_ref`, the one checked increment (a move's destination counts because a
-move its liveness backstop abandons leaves both slots live; an IPC transfer instead checks every cap
-of its message before its first move, so it refuses all or none, and its moves take their
-references unchecked), and `retype_allocate` refuses a retype from a Memory object whose count is
-at the limit, before the new object takes its lease; an observer bind takes its reference on the
-queue through `try_inc_ref` too, since the queue's creator funds any number of observer nodes,
-`SYS_MMIO_MAP` takes a mapping record's reference on the address space the same way, since its
-mappers fund any number of records, and `SYS_IRQ_REGISTER` takes a binding's reference on its
-Notification the same way. The limit is correct as is, not one a workload meets: each such
-reference costs a 72-byte slot, a retype child of at least 128 bytes, a 40-byte observer node, or a
-16-byte mapping record beside the page-table entry its mapping holds, so 2^30 of them hold at least
-16 GiB against one object, and reaching it refuses instead of carrying the count into the flag.
-Every other reference is taken unchecked, in the 2^30 of headroom between the limit and the flag,
-because each kind is bounded by an object count rather than by a request. Per thread: its syscall
-pins (a few), its fault-handler binding (one), its fault redirect (one), the lease of a retype it
-has in flight that passed `retype_allocate`'s check just before the count reached the limit (one),
-and the destinations of an IPC transfer it has in flight that passed the message check (at most
-`MSG_CAP_SLOTS_MAX`, four); fewer than 16 in all. Per other object: SEED leases (the boot mints,
-bounded by the SEED reserve), and the destinations IPC transfers' abandoned moves leave live (a
-message check refuses once the count is at the limit and transfers run one at a time under the
-derivation lock, so these keep an object's slot references within `MSG_CAP_SLOTS_MAX - 1` of the
-limit). Exhausting the headroom would take some 2^26 threads, each with its own kernel stack and TCB
-(at least 1 TiB of kernel stacks).
+and interrupt bindings, are refused at `REF_COUNT_LIMIT` (2^30) with `QuotaExceeded`: a derivation,
+badged or not, or a move takes its new slot's reference through `KernelObjectHeader::try_inc_ref`,
+the one checked increment (a move's destination takes its reference before the source's is released,
+so the two count together; an IPC transfer instead checks every cap of its message before its first
+move, so it refuses all or none, and its moves take their references unchecked), and
+`retype_allocate` refuses a retype from a Memory object whose count is at the limit, before the new
+object takes its lease; an observer bind takes its reference on the queue through `try_inc_ref` too,
+since the queue's creator funds any number of observer nodes, `SYS_MMIO_MAP` takes a mapping
+record's reference on the address space the same way, since its mappers fund any number of records,
+and `SYS_IRQ_REGISTER` takes a binding's reference on its Notification the same way. The limit is
+correct as is, not one a workload meets: each such reference costs a 72-byte slot, a retype child of
+at least 128 bytes, a 40-byte observer node, or a 16-byte mapping record beside the page-table entry
+its mapping holds, so 2^30 of them hold at least 16 GiB against one object, and reaching it refuses
+instead of carrying the count into the flag. Every other reference is taken unchecked, in the 2^30
+of headroom between the limit and the flag, because each kind is bounded by an object count rather
+than by a request. Per thread: its syscall pins (a few), its fault-handler binding (one), its fault
+redirect (one), the lease of a retype it has in flight that passed `retype_allocate`'s check just
+before the count reached the limit (one), and the destinations of an IPC transfer it has in flight
+that passed the message check (at most `MSG_CAP_SLOTS_MAX`, four); fewer than 16 in all. Per other
+object: SEED leases (the boot mints, bounded by the SEED reserve). Exhausting the headroom would
+take some 2^26 threads, each with its own kernel stack and TCB (at least 1 TiB of kernel stacks).
 
 The principal kernel-internal owners:
 
@@ -1269,56 +1267,90 @@ minting CSpace's pool, so no capability can name an id a later mint reuses.
 The derivation tree is a forest of trees — one tree per root capability, a slot with no
 derivation parent. `SYS_CAP_CREATE`, `SYS_CAP_CREATE_THREAD`, and the boot population create
 roots, except an endpoint or notification created with an anchor
-([Anchored Creation](#anchored-creation)), and a delete, a memory split, or a `CSpace` teardown can
-leave a slot without a parent. The tree is stored
-intrinsically in the capability slots themselves (the `deriv_parent`, `deriv_first_child`,
-`deriv_next_sibling`, `deriv_prev_sibling` fields), so no external tree allocation is needed.
+([Anchored Creation](#anchored-creation)); the tail of a memory split is a root, and a delete or a
+`CSpace` teardown can leave a slot without a parent. The tree is stored
+intrinsically in the capability slots themselves (the `deriv_first_child`, `deriv_last_child`,
+`deriv_next`, `deriv_prev` fields), so no external tree allocation is needed.
 
-This is an intrusive N-ary tree using child-sibling representation:
+A slot's children are a doubly linked list, whose two ends alone name the parent:
+
+- the parent's `deriv_first_child` and `deriv_last_child` name the ends, one slot when it has one
+  child, and are both empty when it has none;
+- a child's `deriv_prev` names the sibling before it, or, on the first child, the parent;
+- a child's `deriv_next` names the sibling after it, or, on the last child, the parent.
 
 ```
 root_cap (no parent)
-├── derived_A (first child of root)
-│   ├── derived_A1 (first child of A)
-│   └── derived_A2 (next sibling of A1)
-└── derived_B (next sibling of A)
-    └── derived_B1 (first child of B)
+├── derived_A (first child of root: prev = root_cap)
+│   ├── derived_A1 (first child of A: prev = A)
+│   └── derived_A2 (last child of A: next = A)
+└── derived_B (last child of root: next = root_cap)
+    └── derived_B1 (only child of B: prev = next = B)
 ```
+
+A list of any length therefore hangs from its parent by two links each way. A delete puts the
+deleted slot's children in the slot's own place in the list it was on, in their order
+(`splice_out`), and a move puts the destination in the source's place with the source's children
+(`replace`). Each edits the at most four slots that name the slot, whatever the number of its
+children. **No operation on a capability costs more for what was derived from it, except its
+revoke and the teardown of a `CSpace` it is in, which costs one splice for each slot of the
+`CSpace` (MUST).** The holder of a capability it received can thus neither be made to work for its
+sender's derivations, nor can it make a later holder work for its own.
+
+**Which link is it.** No link carries a mark of its kind. An edit that takes a slot `N` out of its
+place writes the slot its `deriv_prev` names through that slot's link that names `N` back:
+`deriv_first_child` on a parent, `deriv_next` on a sibling. The slot its `deriv_next` names is
+written through `deriv_last_child` or `deriv_prev` likewise. On an only child both links name the
+parent, which names it back by both of its. A slot that does not name `N` back is not its neighbour
+and is not written ([Revocation Algorithm](#revocation-algorithm), on dead links).
+
+**A slot between two others does not know its parent, nor whether it has one.** The children of a
+deleted root stay linked to each other, a list whose ends name nothing. No path asks for a slot's
+parent (MUST): a revoke walks down from its root, and each path that needs a capability to be alone
+in the tree establishes that some other way.
+
+**A Memory capability alone on its object has no link.** Every child of a Memory capability is a
+Memory capability on the same object: derive gives the child the source's object and refuses to
+derive a part of a range, no anchor is a Memory capability ([Anchored
+Creation](#anchored-creation)), and a split's tail is a root. So when one slot names a Memory object
+(`MemoryObject::named_by_one_slot`), that slot has no child, no parent and no sibling, a former one
+included. A split and a merge require it of their operands, and rely on it: the tail of a split is
+a root because the source is one, and a merge frees the tail's slot without taking it out of a
+tree. A path that links a child under a Memory capability MUST keep it on the parent's object.
 
 **Transfer** (`SYS_CAP_MOVE`, IPC capability transfer) does not create a new
 derivation tree node — the destination slot takes the donor's position in the
 tree and the donor's slot becomes null (see
 [docs/capability-model.md](../../../docs/capability-model.md) § Transfer for the
-semantics and [Move](#move) for how a large child list is migrated).
+semantics and [Move](#move)).
 
 **Derivation** creates a new node as a child of the source slot in the tree.
 
 ### Anchored Creation
 
-For an endpoint or a notification, `SYS_CAP_CREATE` takes an optional anchor, an
-Endpoint capability of the caller, and creates the new capability as a child of the anchor rather
-than as a root (`insert_beneath` in `syscall/cap.rs`), so whoever can revoke the anchor can end the
-object with every capability made from it. A wait-set membership does not keep the object past the
-revoke: a member holds no reference on its source, so an anchored object in a holder's wait set is
-freed by the revoke and leaves the set ([ipc-internals.md](ipc-internals.md) § Wait Set
-Add/Remove). A binding a holder makes with its capability does hold a reference, a thread's
-fault-handler binding of an anchored endpoint or an interrupt binding of an anchored notification,
-and keeps the object until it is unbound. A server uses it to tie the objects it
-creates for a session to the revoke that ends the session
-([docs/capability-model.md](../../../docs/capability-model.md) § Per-session endpoint pattern). The
-new slot is the one node of the tree whose object differs from its parent's apart from the range
-and narrowed SchedControl derivations ([Copies and Lineages](#copies-and-lineages)) and the tail of
-a memory split; it holds its creation rights, which
-narrow nothing of the anchor's and are not narrowed by them, and its object is funded by the Memory
-capability the call retypes, as a root's is.
+For an endpoint or a notification, `SYS_CAP_CREATE` takes an optional anchor, an Endpoint capability
+of the caller, and creates the new capability as a child of the anchor rather than as a root
+(`insert_beneath` in `syscall/cap.rs`), so whoever can revoke the anchor can end the object with
+every capability made from it. A wait-set membership does not keep the object past the revoke: a
+member holds no reference on its source, so an anchored object in a holder's wait set is freed by
+the revoke and leaves the set ([ipc-internals.md](ipc-internals.md) § Wait Set Add/Remove). A
+binding a holder makes with its capability does hold a reference, a thread's fault-handler binding
+of an anchored endpoint or an interrupt binding of an anchored notification, and keeps the object
+until it is unbound. A server uses it to tie the objects it creates for a session to the revoke that
+ends the session ([docs/capability-model.md](../../../docs/capability-model.md) § Per-session
+endpoint pattern). The new slot is the one node of the tree whose object differs from its parent's
+apart from the range and narrowed SchedControl derivations ([Copies and
+Lineages](#copies-and-lineages)); it holds its creation rights, which narrow nothing of the anchor's
+and are not narrowed by them, and its object is funded by the Memory capability the call retypes, as
+a root's is.
 
 The anchor is checked as `SYS_CAP_DERIVE` checks its source, and needs no more: no right, a live
 slot of the current generation, and, under the derivation lock, the same object and no pin. The call
 resolves it before it carves anything, so a stale, null, or non-Endpoint anchor costs nothing; it
 then constructs the object, takes the slot's permit, and in one write hold of the derivation lock
 revalidates the anchor, fills the slot, and links it as the anchor's child, as derive does. A
-refusal in that hold (the anchor freed meanwhile, `InvalidCapability`; pinned by a revoke, move,
-or IPC capability transfer in flight, `InvalidState`) and a full CSpace unwind the
+refusal in that hold (the anchor freed meanwhile, `InvalidCapability`; pinned by a revoke in
+flight, `InvalidState`) and a full CSpace unwind the
 create whole: the object dropped, its bytes returned, the lease on the Memory object released. A
 slot inserted and not yet linked is never seen by another derivation-lock path, since the hold that
 inserts it links it. The slot is fresh and childless, so the link cannot close a cycle, and the hold
@@ -1326,16 +1358,14 @@ does one constant-time edit.
 
 Only those two types take an anchor, and only an Endpoint is one, so a lineage of Memory or of a
 range type never holds a capability to an object of another type, and no anchored capability is of
-those types. The memory merge reads two operands of its type with one
-derivation parent as pieces of one object, a reading that an anchored capability never enters
-since none is a Memory capability. memmgr revokes an intermediary Memory capability to end
-the grants it made from that Memory object
-([services/memmgr/docs/memory-pool.md](../../../services/memmgr/docs/memory-pool.md)
-§ Reclamation); an Endpoint or a Notification anchored under it, or under an Mmio, IoPort, or
-Interrupt capability, would be another holder's object freed by a revoke that holder does not make.
-An Endpoint is the anchor the per-session pattern needs, the SEND a server is handed for a session.
-The other objects stay roots: a Thread, address space, `CSpace`, event queue, or wait set under
-another holder's capability would put its teardown in that holder's revoke.
+those types; a split and a merge rely on it ([Structure](#structure)). memmgr revokes an
+intermediary Memory capability to end the grants it made from that Memory object
+([services/memmgr/docs/memory-pool.md](../../../services/memmgr/docs/memory-pool.md) § Reclamation);
+an Endpoint or a Notification anchored under it, or under an Mmio, IoPort, or Interrupt capability,
+would be another holder's object freed by a revoke that holder does not make. An Endpoint is the
+anchor the per-session pattern needs, the SEND a server is handed for a session. The other objects
+stay roots: a Thread, address space, `CSpace`, event queue, or wait set under another holder's
+capability would put its teardown in that holder's revoke.
 
 ### Global Derivation Lock
 
@@ -1348,16 +1378,15 @@ holds the lock as derive does ([Anchored Creation](#anchored-creation)). Lock-fr
 traverse the tree; they resolve one slot by handle and rely on the tag and generation checks
 described above.
 
-The source of a derive, the anchor of an anchored create, the parent of a memory split, and
-both caps of a memory merge are looked up unlocked, so each of those paths
-revalidates them under the write lock — same tag-bearing occupancy, same generation, same
-object, not pinned by an in-flight revoke, move, or IPC capability transfer — before
-touching the object or editing the tree. Every occupied→free transition holds the lock, so a slot
-that revalidates stays live (and stays the link's parent) for the rest of the hold. A slot freed
-meanwhile fails the call with `InvalidCapability` (a revoke, move, or IPC capability transfer
-in flight on it, `InvalidState`); the alternative — `link_child` dropping the link under a
-freed parent — would leave the new capability a derivation root outside every ancestor's revoke
-reach, and a merge would free a recycled tail index.
+The source of a derive, the anchor of an anchored create, the parent of a memory split, and both
+caps of a memory merge are looked up unlocked, so each of those paths revalidates them under the
+write lock — same tag-bearing occupancy, same generation, same object, not pinned by a revoke in
+flight — before touching the object or editing the tree. Every occupied→free transition holds the
+lock, so a slot that revalidates stays live (and stays the link's parent) for the rest of the hold.
+A slot freed meanwhile fails the call with `InvalidCapability` (a revoke in flight on it,
+`InvalidState`); the alternative — `link_child` dropping the link under a freed parent — would leave
+the new capability a derivation root outside every ancestor's revoke reach, and a merge would free a
+recycled tail index.
 
 This is a deliberate design choice: the tree crosses CSpaces, a single lock needs no order among
 them, and derivation-tree edits are rare relative to capability use.
@@ -1377,8 +1406,7 @@ behind no other CPU:
   each, of a few instructions with interrupts masked ([§ Lockless Lookup](#lockless-lookup)).
 - The objects a hold orphans are released after it.
 - A hold prints nothing, since the console's lock is a queue. The exceptions are the warnings of a
-  broken invariant, which no correct path reaches: a slot freed twice, a dead derivation link, and a
-  parent link the teardown drain finds stale or in a cycle.
+  broken invariant, which no correct path reaches: a slot freed twice and a dead derivation link.
 
 The rule holds the lock's cost to the edits themselves. A lock taken inside the hold adds its own
 queue to every other holder's wait, and on a machine whose virtual CPUs outnumber the host's, where
@@ -1397,31 +1425,26 @@ locks nest). The lock records its write holder's CPU, thread, syscall, and call
 site, and a CPU spinning for it records a lock-wait breadcrumb; the softlockup
 watchdog dump prints both.
 
-A loop whose number of holds a caller sizes (revocation, the reparent walk of deletion,
-a move's child walk, and a dying `CSpace`'s teardown drain, below) releases the lock
-between two holds through `DerivationLock::write_unlock_between_batches`, which then takes the
-interrupts pending on its CPU (`interrupt_window`, as the page-pool seeding does, [§ Donation
-Records](#donation-records)). Such a syscall therefore masks interrupts for one batch of
-constant-time edits at a time, whatever the size of the subtree, child list, or `CSpace` it works
+A loop whose number of holds a caller sizes (revocation and a dying `CSpace`'s teardown drain,
+below) releases the lock between two holds through `DerivationLock::write_unlock_between_batches`,
+which then takes the interrupts pending on its CPU (`interrupt_window`, as the page-pool seeding
+does, [§ Donation Records](#donation-records)). Such a syscall therefore masks interrupts for one
+batch of constant-time edits at a time, whatever the size of the subtree or `CSpace` it works
 through; its total length still grows with that size. The final hold and every early exit release
 the lock alone, so a call that finishes in one hold opens no window. The window holds no lock and
 keeps preemption disabled, so the thread neither switches nor migrates; it exposes nothing that the
-release does not already expose to other CPUs, and every such loop revalidates what it works on
-when it takes the lock again. The dealloc cascade's fan-out and a dying `CSpace`'s release passes
-take no derivation lock; they take `interrupt_window` between their batches themselves ([§
+release does not already expose to other CPUs, and every such loop revalidates what it works on when
+it takes the lock again. The dealloc cascade's fan-out and a dying `CSpace`'s release passes take no
+derivation lock; they take `interrupt_window` between their batches themselves ([§
 Teardown](#teardown)).
 
 ### Revocation Algorithm
 
 `SYS_CAP_REVOKE` clears the subtree rooted at the target slot in batches of at most
-`MAX_REVOKE_EDITS` constant-time tree edits (`revoke_subtree_batch`). Each batch
-runs under the derivation tree write lock and repeatedly edits the head `H` of the
-root's child list:
-
-- `H` has a child: unlink that child and re-link it directly under the root (a
-  *hoist* — it becomes the new list head, ahead of `H`).
-- `H` is childless: unlink it, free its slot in its owning `CSpace`, and collect its object for
-  deallocation.
+`MAX_REVOKE_EDITS` slots (`revoke_subtree_batch`). Each batch runs under the derivation tree write
+lock and repeatedly takes the first child `H` of the root out of the tree, which puts `H`'s
+children in its place at the front of the root's list, frees `H`'s slot in its owning `CSpace`, and
+collects its object for deallocation.
 
 ```
 revoke(root_handle):
@@ -1429,7 +1452,7 @@ revoke(root_handle):
         acquire derivation tree write lock
         revalidate root (non-Null, handle generation current); stop if not
         first batch: refuse if the root is already pinned, else pin it
-        objects, status = revoke_subtree_batch(root) // ≤ MAX_REVOKE_EDITS edits
+        objects, status = revoke_subtree_batch(root) // ≤ MAX_REVOKE_EDITS slots
         final batch (status ≠ MoreWork, or MAX_REVOKE_BATCHES reached):
             unpin the root
         release derivation tree write lock; MoreWork: take pending interrupts
@@ -1440,57 +1463,45 @@ revoke(root_handle):
 revoke_subtree_batch(root):
     repeat up to MAX_REVOKE_EDITS times:
         H = root.first_child; done if None (Cleared)
-        if H has a first child G: unlink G; link G under root   (hoist)
-        else: unlink H; free H's slot; collect its object       (free)
+        splice H out; free H's slot; collect its object
 ```
 
-Every edit is O(1), so a batch holds the write lock for at most
+Every step is O(1) and frees a slot, so a batch holds the write lock for at most
 `MAX_REVOKE_EDITS` constant-time steps regardless of the subtree's shape or
-depth. Each node is hoisted at most once and freed exactly once, so clearing a
-subtree of N nodes costs at most 2N edits across all batches — O(N) total, with
-no per-batch re-traversal. Frees never exceed edits, so the same bound sizes the
-dealloc output buffer.
+depth, the walk needs no stack, and clearing a subtree of N nodes takes N steps across all
+batches, with no per-batch re-traversal. The same bound sizes the dealloc output buffer.
 
 Between batches the lock is dropped so collected objects can be deallocated
 (`dealloc_object` may take other locks), and the interrupts pending on the CPU are taken ([§ Global
 Derivation Lock](#global-derivation-lock)). The walk always operates on the root's
 current child list, so children derived concurrently between batches are still
 cleared, and the root is revalidated per batch so a root recycled mid-revoke
-stops the loop. Every batch that reports more work performed a full budget of
-edits, so the loop terminates against any fixed subtree; a concurrent deriver
+stops the loop. Every batch that reports more work freed a full budget of
+slots, so the loop terminates against any fixed subtree; a concurrent deriver
 can extend the work only by spending its own slots and syscalls. A liveness
 backstop (`MAX_REVOKE_BATCHES`) bounds the loop unconditionally and returns
-`Interrupted` once that many batches (4096) have run: about 10^6 edits, some
-0.2 s at an assumed 200 ns an edit, which a fixed subtree of more than about
-5 × 10^5 nodes also exceeds, as does sustained concurrent re-derivation. The
+`Interrupted` once that many batches (4096) have run: about 10^6 slots, some
+0.2 s at an assumed 200 ns a slot, which a larger fixed subtree
+also exceeds, as does sustained concurrent re-derivation. The
 syscall does not reset the caller's run count ([Scheduler § Run
 Limit](scheduler.md#run-limit)), so the bound is what returns a thread under a run
 limit to user space, where it yields before it retries. Revoked nodes stay revoked, so a retry
 continues from the surviving subtree, and a fixed subtree of any size is cleared
 by finitely many retries.
 
-Deletion consumes a slot without revoking
-under it: its children are re-linked under its derivation parent
-(`reparent_children`) so they stay inside every ancestor's subtree. That
-walk is batched on the same terms as revocation — `MAX_REPARENT_EDITS`
-head pops per lock hold, each child detached into a clean root and
-re-linked in O(1), the lock released between batches with the CPU's pending interrupts taken
-there, and a `MAX_REPARENT_BATCHES` backstop against a concurrent deriver — because a
-slot can have been derived from up to the structural ceiling of every
-CSpace. The consumed slot is revalidated under the lock before every batch
-(tag and handle generation, not pinned by an in-flight revoke, move, or IPC capability
-transfer; after its first batch the delete also checks that the slot still holds the
-object it captured): a concurrent revoke starting on it stops the delete with
-`InvalidState` and children already moved stay under the parent, and a concurrent delete finishing
-it first turns the delete into a success.
+Deletion consumes a slot without revoking under it: one hold splices it out, its children taking
+its place so that they stay inside every ancestor's subtree, and frees it. A concurrent revoke
+pinning the slot refuses the delete with `InvalidState`, and a delete that finds the slot already
+freed is a success.
 
-Because hoisting destroys intermediate parent→child edges as the flattening
-proceeds, the root is pinned for the whole multi-batch operation with the
+A revoke that reports success has cleared everything derived from its root, so the root must stay
+in place until the last batch: a delete or a move of it between two batches would take the
+rest of the subtree out from under the revoke, and a derive from it would add to it. The root is
+therefore pinned for the whole multi-batch operation with the
 **in-flight pin** (`CapabilitySlot::pinned`, bit 8 of the slot's header word, written only under
 the derivation write lock and read under it by every path that acts on it; the advisory
 pre-checks of [§ Storage: Hybrid Radix Directory](#storage-hybrid-radix-directory) read it
-without that lock, and their locked path re-decides; a move pins its source and destination
-the same way — see [Move](#move)).
+without that lock, and their locked path re-decides). Nothing but a revoke pins a slot.
 `SYS_CAP_DELETE`, `SYS_CAP_MOVE`, `SYS_CAP_DERIVE`,
 `SYS_MEMORY_SPLIT`, `SYS_MEMORY_MERGE`, `SYS_IRQ_MSG_ALLOC`
 on its authority, and a further `SYS_CAP_REVOKE` refuse a pinned slot with `InvalidState`; a
@@ -1499,14 +1510,10 @@ IPC capability transfer refuses to move one — the reply direction surfaces `In
 the server (the caller resumes with `IPC_REPLY_TRANSFER_FAILED`), the call
 direction rejects before blocking, and a refusal detected only post-commit
 delivers the message with zero caps (see
-[docs/ipc-design.md](../../../docs/ipc-design.md) § Message Format). Deleting
-or moving the root between batches would promote the temporarily hoisted
-survivors and permanently sever the intermediate holders' revocation
-authority. The pin is cleared under the lock on every syscall exit path —
-completion, dead-link error, and the `Interrupted` backstop alike — so it
-cannot leak; a root freed by a concurrent ancestor revoke sheds the pin with
-the slot (that ancestor's revoke clears the hoisted survivors too, since they
-remain inside its subtree).
+[docs/ipc-design.md](../../../docs/ipc-design.md) § Message Format). The pin is cleared under the
+lock on every syscall exit path — completion, dead-link error, and the `Interrupted` backstop
+alike — so it cannot leak; a root freed by a concurrent ancestor revoke sheds the pin with
+the slot, and that ancestor's revoke clears what is left of the subtree too.
 
 A `CSpace` reaching refcount zero first stops every thread bound to it
 (`sched::stop_threads_bound_to`, see [scheduling-internals.md](scheduling-internals.md) § Thread
@@ -1530,24 +1537,28 @@ delivery gate (`irq::DeliveryGate`), fault delivery
 through the reference it pins on the handler endpoint, and the death post through the observer
 binding's reference on its `EventQueue` (§ Kernel Object Reference Counting).
 
-Every derivation link reachable from a live slot resolves: before a `CSpace`
+Every link of a live slot leads to a live slot that names it back: before a `CSpace`
 unregisters, its teardown drain takes every one of its slots out of the forest,
-and from the drain's first hold no IPC capability transfer or in-flight move
-wires a link into it ([Teardown Drain](#teardown-drain)). A link that fails to
-resolve is therefore genuine corruption, contained wherever a walk meets it,
-always by truncation: the revoke walk cuts the chain hanging from the dead
-link, logs it, and the syscall returns `InvalidState` instead of reporting a
-clean revoke; the reparent walk that deletion runs on the
-consumed slot's children cuts and logs the same way and completes; the teardown
-drain, which has no caller to report to, cuts and logs the same way and
-continues, as it does for an unlink that makes no progress (a node whose own
-links do not lead back to the list it heads), and it unlinks a dying node
-abandoned behind such a cut from the parent that no longer lists it ([Teardown
-Drain](#teardown-drain)). A truncation abandons the live
-nodes chained behind the dead link without clearing their parent pointers:
-they keep naming the vanished `CSpace`, and only the registry epoch check keeps
-such a pointer fail-closed (it resolves to nothing — the node behaves as a
-derivation root) rather than aliasing onto a recycled `CSpace` id.
+and from the drain's first hold no IPC capability transfer
+puts a capability into it ([Teardown Drain](#teardown-drain)). A **dead link**, one that does not
+resolve or leads to a slot that does not name the owner back, is therefore genuine corruption. It
+is contained where an edit meets it, logged, and never followed:
+
+- A splice or a move writes no slot that does not name the edited slot back, so it cannot reach an
+  unrelated capability that has since taken the index the link names. A stale sibling link can also
+  name an index that a child of the edited slot has taken; that slot does name it back, as its
+  parent, so an end of the slot's own child list is never taken for a neighbour.
+- A child list with a dead end is dropped whole, not spliced into the parent's: the slots still on
+  it are out of every ancestor's reach.
+- A revoke frees the root's first child only if it names the root back. Otherwise it empties the
+  root's list, and it reports either case as `InvalidState` instead of a clean revoke. A retry
+  goes on with what is left. Because both ends of the list are read, a list that lost
+  its front is still seen to have members.
+- A delete, a move, and the drain have no error to report it with; they complete.
+
+A slot abandoned that way keeps its own links, and its own later delete or move finds them dead in
+turn. The registry epoch check keeps a link into a vanished `CSpace` from resolving in one that
+recycles its id.
 
 **Performance characteristics:** Revocation is O(N) in the number of descendants.
 For well-behaved systems, derivation trees are shallow (a server derives a
@@ -1560,10 +1571,8 @@ drain) waits. Lock-free capability use is not blocked; once a slot is freed, the
 checks fence it. This is safe because revocation is intentionally a strong operation — the revoker
 is asserting that no further access to the capability is valid. A revocation larger than one batch
 is not atomic against readers: between batches, unrevoked descendants remain usable until their
-batch frees them, and hoisting is visible — surviving descendants may temporarily appear as direct
-children of the root (still descendants of it and of every ancestor above it, so ancestor revocation
-reach is preserved). When the syscall returns successfully with the root still live, the root is
-childless.
+batch frees them, each still below every ancestor of it that is left. When the syscall returns
+successfully with the root still live, the root is childless.
 
 **Deallocation outside the lock:** The derivation tree lock and the source IPC locks are
 separate outer roots of the lock hierarchy (see
@@ -1577,169 +1586,83 @@ locks that object's teardown needs.
 
 A `CSpace` reaching refcount zero takes every one of its slots out of the derivation forest before
 it unregisters (`drain_dying_cspace_batch`, `core/kernel/src/cap/drain.rs`). The teardown keeps the
-lineage as a delete does: a capability derived through a dying slot is re-linked under the nearest
-ancestor outside the dying `CSpace`, so it stays inside every revoke above it, and becomes a
+lineage as a delete does, by the same splice: a dying slot's children take its place. Once every
+dying slot is out, a capability derived through one is below the nearest ancestor
+outside the dying `CSpace`, so it stays inside every revoke above it, and it is a
 derivation root only when no such ancestor exists. A capability derived through a process that has
 exited therefore stays revocable by whoever delegated to that process, and an intermediate holder
 cannot take a lineage out of its ancestors' reach by exiting.
 
-The dying slots of a derivation tree form *regions*, maximal connected groups of dying slots. A
-region's *top* is the dying slot whose parent `P` is outside the dying `CSpace` or absent, and `P`
-is where everything hanging under the region goes. The drain scans the slot indices, ascends from
-each slot still in the forest to its region's top, and flattens the region from there with the
-revoke walk's stackless hoist, one constant-time edit per step on the top's head `H`:
-
 ```
 drain(dying CSpace):
     first hold: mark the CSpace draining
-    for each slot index, in order:
-        while the slot is in the forest (it has a parent, a child, or a sibling):
-            x = the slot; while x's parent is a dying slot: x = that parent   (ascend)
-            P = x's parent, re-read at every step
-            no H              → unlink x                                     (drained)
-            H outside         → unlink H; link it under P (a root if no P)
-            H dying, child G  → unlink G; link it under x if dying, else under P
-            H dying, no child → unlink H                                     (drained)
+    for each slot index, in order, MAX_DRAIN_EDITS to a hold:
+        splice the slot out, if it is occupied
     final hold: unregister the CSpace
 ```
 
-Each dying slot is examined at most twice by the scan, ascended over once, hoisted at most once and
-unlinked once, and each capability outside the `CSpace` that hangs under a region is re-linked once,
-directly under `P`. The drain's total work is therefore linear in the slots the `CSpace` spans and
-the capabilities hanging under them, whatever the shape of its trees or the order of its indices.
-Re-linking each dying slot's children under its own parent instead would move a child again for
-every dying ancestor the scan reaches after it: quadratic for a chain of dying slots whose parents
-sit at higher indices than their children, a shape any process can lay out by the order in which it
-frees and refills slots. Each slot scanned, ascent, and link edit is one step, at most
-`MAX_DRAIN_EDITS` per derivation-lock hold, so a hold is bounded by a constant whatever the
-population; the drain's position across holds is the scan's cursor and the slot it works from.
+The drain's work is linear in the slots the `CSpace` spans, whatever the shape of its trees, the
+order of its indices, or the number of capabilities other processes derived from its own, and each
+hold splices at most `MAX_DRAIN_EDITS` slots. Its position across holds is the next slot index.
 
-Every edit leaves the forest consistent, so the drain releases the derivation lock between holds,
+Every splice leaves the forest consistent, so the drain releases the derivation lock between holds,
 as revocation does, taking the interrupts pending on its CPU there ([§ Global Derivation
-Lock](#global-derivation-lock)), and a foreign traversal in a window between holds sees ordinary
-nodes. A revoke
-above a region hoists or frees dying slots like any others, and whatever the drain re-links goes
-under `P`, inside that revoke's subtree; a dying slot a revoke freed is skipped as empty. The scan
-passes a slot only once it is out of the forest, so a dying slot that foreign activity moves out of
-its region between holds is examined again rather than left behind, and `P` is re-read at every
-step, since a foreign delete can re-link a top. Work can still arrive between holds — a foreign
-delete of a slot whose parent is dying re-links its children there, and the drain then re-links
-them in turn — so the loop is bounded by contention rather than by a constant, and carries no batch
-backstop: a teardown cannot fail, and a holder of capabilities derived from the dying `CSpace`
-prolongs it only while it keeps deleting, which stalls the deleting thread, not the system.
+Lock](#global-derivation-lock)), and a foreign edit in a window between holds sees ordinary
+nodes. A dying slot a foreign revoke freed is skipped as empty. A slot the drain has passed has no
+link and no thread left to derive from it, so nothing links it again, one pass over the indices is
+enough, and the number of holds is fixed when the drain starts.
 
 The first hold marks the `CSpace` *draining*, a flag written and read under the derivation lock.
 From then on IPC capability transfer resolves the `CSpace` as gone
-([Capability Transfer in IPC](#capability-transfer-in-ipc)), and so does an in-flight move's
-revalidation of either slot ([Move](#move)): no capability enters the `CSpace` behind the scan, and
+([Capability Transfer in IPC](#capability-transfer-in-ipc)): no capability enters the `CSpace`
+behind the drain, and
 none leaves a slot the drain has already taken out of the forest, where the destination would take
 an empty position and become a root. The drain itself, delete, and revoke resolve a
 draining `CSpace` as before, since they edit its slots.
 
 At the end no live slot of a consistent forest names the dying `CSpace`, the invariant
-`free_cspace_id` relies on to recycle the id. A link that fails to resolve is contained by
-truncation, and the registry epoch check keeps fail-closed the parent pointers of the nodes it
-abandons (see [Revocation Algorithm](#revocation-algorithm)). A dying slot abandoned that way still
-names a parent whose list it is no longer on; the drain meets it as a parent that heads no list,
-which in a consistent forest no slot's parent is, and unlinks the slot from that parent, logs it,
-and drains it as a top, since an ascent would reach a region that never holds it and the scan would
-examine the slot again without end. More ascents than the `CSpace` has slots can only be
-a cycle of parent links, since no edit puts a slot under one of its own descendants; the drain
-unlinks the slot it stands on from its parent, which breaks the cycle, and logs it.
+`free_cspace_id` relies on to recycle the id. A dead link is contained as in every splice, and the
+registry epoch check keeps what is left of it fail-closed
+(see [Revocation Algorithm](#revocation-algorithm)).
 
 ### Move
 
 `SYS_CAP_MOVE` and IPC capability transfer relocate an occupied slot to a
 fresh slot, which the kernel picks, in the same
-or another `CSpace` (`core/kernel/src/cap/transfer.rs`). The destination takes the source's
-exact position in the tree: its parent, its siblings, and every one of its
-children are repointed onto the new slot, and the source is freed. The child
-walk is the unbounded part — a slot can have been derived from up to the
-structural ceiling of every `CSpace` — so it runs on the same terms as
-deletion's reparent walk: `MAX_REPARENT_EDITS` head pops per lock hold
-(`reparent_children`, each child detached and re-linked under the destination
-in O(1)), the derivation lock released between batches with the CPU's pending interrupts taken
-there ([§ Global Derivation Lock](#global-derivation-lock)), and a `MAX_REPARENT_BATCHES` backstop
-against a concurrent deriver.
+or another `CSpace` (`move_cap`, `core/kernel/src/cap/transfer.rs`). The destination takes the
+source's exact position in the tree, with its parent, its siblings, and its child list, and the
+source is freed. That edits at most four other slots ([Structure](#structure)), so a move is one
+hold of the derivation lock, whatever was derived from the capability, and atomic against every
+other edit of the tree.
 
 ```
 move(src, dst):
     take dst's slot permit, growing its CSpace if need be
-    first hold (derivation lock):
+    one hold (derivation lock):
         validate src: occupied, handle generation current, not pinned
         take dst's reference on the object (QuotaExceeded at REF_COUNT_LIMIT,
             unless an IPC transfer checked the whole message first)
-        fill dst with the permit; pin src and dst
-        migrate up to MAX_REPARENT_EDITS children of src under dst
-        all moved → finish; else link dst as src's first child
-    every later hold (derivation lock):
-        revalidate src and dst: occupied, same generation, same object
-        (a slot whose CSpace is draining counts as gone)
-        both live     → unlink dst, migrate another batch, finish or re-link
-        src gone, dst live → unpin dst; done (whoever took src releases its reference)
-        dst gone      → unpin src; InvalidState (src keeps the cap and its remaining children)
-        both gone     → InvalidCapability
-    finish: dst takes src's links and every neighbour that points at src;
-            free src; unpin dst
+        fill dst with the permit
+        dst takes src's links; every slot that names src names dst
+        free src
     after the hold: dec_ref the object for the freed src slot
 ```
 
-A capability with at most `MAX_REPARENT_EDITS` children completes inside the
-first hold. Between holds the tree is consistent and revocation-complete: the
-destination hangs under the still-live source, so it and the children already
-moved beneath it remain descendants of every ancestor of the source, and the
-children not yet moved remain under the source. An ancestor's revoke running
-concurrently sees ordinary nodes — it may hoist the destination up to its own
-root, and the next batch detaches the destination from wherever it hangs
-before re-linking it. Two slots name the object while the move is in flight
-and the destination holds its own reference, so a revoke that frees either
-slot drops exactly that slot's reference.
-
-Both slots carry the in-flight pin between batches. The pin refuses every
-operation that would tear the migration — a delete, move, derive,
-memory split or merge, revoke, or IPC transfer of either slot returns `InvalidState`
-until the move completes — and, because derivation from a pinned slot is
-refused, the source's child list can grow only indirectly (deleting one of
-its children promotes that child's children to it), which is what the
-backstop covers. Tripping it leaves the destination where the last batch
-re-linked it, a live derived child of the source with both pins cleared —
-the shape `SYS_CAP_DERIVE` produces — and returns `Interrupted` from the
-syscall; an IPC transfer delivers the destination handle.
-
-Neither slot pins its `CSpace` against teardown. IPC transfer resolves both
+IPC transfer resolves both
 `CSpace`s through the registry under the derivation lock, from the identity
 each TCB carries (`cspace_id`, `cspace_epoch`): a parked sender or receiver
 holds no reference on its `CSpace`, so a raw pointer read from its TCB could
 name storage a teardown has unregistered and freed, whereas a `CSpace` that
 resolves stays allocated for the hold — unregistration happens under the
-same lock and the storage is released only after it. The later batches
-resolve both slots the same way, and treat a slot whose `CSpace` is draining as
-gone ([Teardown Drain](#teardown-drain)), so a `CSpace` torn down meanwhile is
-observed as gone rather than dereferenced, no batch migrates into or out of a
-`CSpace` whose drain has begun, and a source slot left in a dying `CSpace` is
-left to that teardown's cascade, which releases the reference it holds. The
-drain treats the in-flight slots like any other, re-linking what hangs under a
-dying slot under the nearest ancestor outside its `CSpace`. When the source's
-`CSpace` dies, the move completes where it stands: the drain re-links the
-destination, carrying its migrated children, and the source's unmigrated
-children under the source's parent, so all of them stay inside every revoke
-above the source (the unmigrated children as the destination's siblings, not
-its children). When the destination's `CSpace` dies, the move reports
-`InvalidState` and the source keeps the capability: the drain re-links the
-migrated children under the source, its parent, so the source keeps every
-child. When the freed source
+same lock and the storage is released only after it. When the freed source
 slot's reference was the last one to a `Thread`, `CSpace`, or
-`AddressSpace`, the object goes to the CPU's deferred reclaim rather than
+`AddressSpace`, which another path's release of the destination can make it, the object goes to the
+CPU's deferred reclaim rather than
 being torn down in place — a teardown stops bound threads and waits on
 other CPUs' scheduling, which must not happen inside IPC delivery. Other
 types are freed in place; a Thread first waits for its timed park's expiry pin
 (`sched::expiry_pins_wait`), a bounded wait that needs only that no IPC,
-scheduler, or sleep-list lock is held, as at every move's release. A capability whose
-source and destination an ancestor's revoke both freed mid-transfer, or
-whose destination went with the receiver's `CSpace` (the sender then keeps
-it), is delivered as handle 0 (the permanently null slot); one that trips
-the backstop is delivered live, the sender's slot surviving as its
-derivation parent.
+scheduler, or sleep-list lock is held, as at every move's release.
 
 ### Safe Delegation: the "Derive Twice" Pattern
 
@@ -1871,8 +1794,8 @@ Its id, 0, is recycled then like any other.
 
 ## Capability Transfer in IPC
 
-IPC capability transfer (via `SYS_IPC_CALL` and `SYS_IPC_REPLY` capability slots) begins the move of
-all of a message's capabilities or of none of them — all-or-nothing at commit. The sender names the
+IPC capability transfer (via `SYS_IPC_CALL` and `SYS_IPC_REPLY` capability slots) moves
+all of a message's capabilities or none of them — all-or-nothing at commit. The sender names the
 caps by their full handles in its IPC buffer's cap block (word `MSG_CAP_HANDLES_WORD` on); the
 syscall copies them once into the message it validates and queues, so a later write to the page
 changes nothing the transfer acts on. A refusal detectable
@@ -1880,7 +1803,7 @@ before the caller blocks fails the `SYS_IPC_CALL`; one that arises after the cal
 the message with zero capabilities, the sender keeping its own; a refused `SYS_IPC_REPLY` transfer
 returns the error to the server and wakes the caller with the `IPC_REPLY_TRANSFER_FAILED` reply in
 place of the server's (see [docs/ipc-design.md](../../../docs/ipc-design.md) § Message Format). Each
-capability is relocated by the batched move described under [Move](#move):
+capability is relocated as [Move](#move) describes, all of them in one hold:
 
 ```
 transfer_caps(sender_cspace, handles, receiver_cspace):
@@ -1898,20 +1821,19 @@ transfer_caps(sender_cspace, handles, receiver_cspace):
             receive reserve included, unless a first hold brought them;
             too few free → pin the receiver's CSpace, end the hold, take the
             permits outside it, growing the CSpace, and hold once more
-        begin every move (fill dst, its reference unchecked, pin both,
-            first batch)
-    drive each move that did not finish, one batch per hold
+        move every capability (its reference on dst unchecked)
+    drop each freed source slot's reference
     deliver the destination handles
-    // The moved cap takes the source's position in the derivation tree: its
-    // parent, children, and siblings are repointed onto the destination,
-    // including across the CSpace boundary. That cross-boundary edge is what
+    // The moved cap takes the source's position in the derivation tree: the
+    // links that name the source (its neighbours', and the ends of its child
+    // list) name the destination, across the CSpace boundary too. That edge is what
     // lets an ancestor's cap_revoke reach the moved cap; per-slot generation
     // (#349) makes the receiver's handle fail closed if such a revoke frees
     // this slot.
 ```
 
 The second hold resolves and validates everything again and cannot fall short of slots, so a
-transfer takes at most two holds before its moves begin. The receiver's `CSpace` is pinned between
+transfer takes at most two holds. The receiver's `CSpace` is pinned between
 them by a reference on its wrapper, which a `CSpace` whose last reference is gone refuses; the
 permits go back when the second hold refuses the transfer.
 
@@ -1919,15 +1841,15 @@ IPC capability transfer is normally cross-`CSpace` (sender and receiver in disti
 threads sharing one `CSpace` can transfer between themselves. The transferred cap keeps its position
 in the derivation tree, so it remains reachable by a `cap_revoke` on one of its ancestors (see
 [docs/capability-model.md](../../../docs/capability-model.md) § Revocation); per-slot generation
-handles make the receiver's handle fail closed if such a revoke frees the receiver's slot (#349). A
-move that finishes in the first hold is atomic against revocation; one that needs further batches is
-protected by the in-flight pins and stays revocation-complete between holds (see [Move](#move)).
+handles make the receiver's handle fail closed if such a revoke frees the receiver's slot (#349).
+The transfer is atomic against revocation, and costs the thread that runs it, the receiver of a
+queued message, the same whatever the sender derived from what it sent (see [Move](#move)).
 
 A `CSpace` whose teardown drain has begun resolves as gone (`CSpaceIdentity::lookup`; see
 [Teardown Drain](#teardown-drain)): a transfer into or out of it is refused as one whose `CSpace`
 has unregistered is, no capability moving and the sender keeping its own (the refusals above: a
 message delivered with zero capabilities, or a reply that wakes the caller with
-`IPC_REPLY_TRANSFER_FAILED`). No capability enters a dying `CSpace` behind the drain's scan, and
+`IPC_REPLY_TRANSFER_FAILED`). No capability enters a dying `CSpace` behind the drain, and
 none leaves a slot the drain has already taken out of the forest.
 
 Reply capabilities are not part of the derivation tree — they are single-use, cannot be derived, and

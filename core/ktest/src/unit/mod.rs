@@ -36,6 +36,7 @@ pub mod mm;
 pub mod notification;
 pub mod pstore;
 pub mod retype;
+pub mod sent_children;
 pub mod sole_reference;
 pub mod sysinfo;
 pub mod teardown_windows;
@@ -319,16 +320,12 @@ pub fn run_all(ctx: &TestContext)
         cap_batches::revoke_takes_interrupts(ctx)
     );
     run_test!(
-        "cap_batches::delete_reparent_takes_interrupts",
-        cap_batches::delete_reparent_takes_interrupts(ctx)
-    );
-    run_test!(
-        "cap_batches::move_takes_interrupts",
-        cap_batches::move_takes_interrupts(ctx)
-    );
-    run_test!(
         "cap_batches::cspace_drain_takes_interrupts",
         cap_batches::cspace_drain_takes_interrupts(ctx)
+    );
+    run_test!(
+        "sent_children::cost_their_receiver_nothing",
+        sent_children::cost_their_receiver_nothing(ctx)
     );
     run_test!(
         "latency::judgement_separates_masking_from_a_held_probe",

@@ -63,8 +63,8 @@ unsafe fn resolve_src_cap(
 /// # Errors
 ///
 /// `InvalidCapability` when the slot no longer holds the resolved cap;
-/// `InvalidState` when the slot is pinned by an in-flight revoke, move, or IPC
-/// capability transfer (transient — retry after that operation completes).
+/// `InvalidState` when the slot is pinned by a revoke in flight on it
+/// (transient: retry after the revoke completes).
 ///
 /// # Safety
 ///
@@ -866,13 +866,8 @@ struct DeleteTarget<'a>
 }
 
 /// Resolve `SYS_CAP_DELETE`'s target under `DERIVATION_LOCK`: the slot and
-/// its object, or the syscall's early result — `Ok(0)` for
-/// an idempotent Null slot (or, after the first batch, a slot a concurrent
-/// delete finished), else the rejecting error. `expected` is the object the
-/// first batch resolved (`None` on the first batch): a later batch that finds
-/// the generation current but a different object is looking at a recycled
-/// slot whose generation wrapped while the lock was released, and reports
-/// success like the finished-delete case.
+/// its object, or the syscall's early result, `Ok(0)` for
+/// an idempotent Null slot, else the rejecting error.
 ///
 /// The caller holds the `DERIVATION_LOCK` write lock, under which the slot
 /// stays as it was found.
@@ -880,7 +875,6 @@ struct DeleteTarget<'a>
 fn resolve_delete_target(
     cs: &crate::cap::cspace::CSpace,
     slot_handle: u64,
-    expected: Option<core::ptr::NonNull<crate::cap::object::KernelObjectHeader>>,
 ) -> Result<DeleteTarget<'_>, Result<u64, SyscallError>>
 {
     let Some((index, slot)) = cs.live_slot(slot_handle)
@@ -889,13 +883,12 @@ fn resolve_delete_target(
         // A Null slot, empty on entry or cleared by a concurrent delete or
         // revoke, is a success. A stale handle to a recycled slot (#349) is
         // not: it must not succeed against the unrelated capability now at the
-        // index. After the first batch a recycled index means that a
-        // concurrent delete finished this slot, a success again.
+        // index.
         let slot = cs
             .slot(syscall::cap_handle_index(slot_handle))
             .ok_or(Err(SyscallError::InvalidCapability))?;
         return Err(
-            if slot.is_null() || expected.is_some()
+            if slot.is_null()
             {
                 Ok(0)
             }
@@ -906,15 +899,9 @@ fn resolve_delete_target(
         );
     };
     let object = slot.object().ok_or(Err(SyscallError::InvalidCapability))?;
-    // Another object: the generation wrapped across the windows in which the
-    // lock was released.
-    if expected.is_some_and(|expected| object != expected)
-    {
-        return Err(Ok(0));
-    }
-    // A revoke, move, or IPC capability transfer is mid-flight on this slot
+    // A revoke is in flight on this slot
     // (`CapabilitySlot::pinned`; `core/kernel/docs/capability-internals.md`
-    // § Revocation Algorithm). Transient — retry after the operation completes.
+    // § Revocation Algorithm). Transient: retry after it completes.
     if slot.pinned()
     {
         return Err(Err(SyscallError::InvalidState));
@@ -930,12 +917,12 @@ fn resolve_delete_target(
 ///
 /// arg0 = capability handle in the caller's `CSpace` (generation-checked).
 ///
-/// Reparents any children to the deleted slot's parent (preserving revocability
-/// from the grandparent), unlinks the slot from the derivation tree, clears it,
+/// Splices the slot out of the derivation tree, its children taking its place
+/// (so they stay revocable from the slot's ancestors), clears it,
 /// and `dec_refs` the kernel object. If refcount reaches 0, frees the object.
 ///
-/// The reparenting runs in `MAX_REPARENT_EDITS` batches bounded by
-/// `MAX_REPARENT_BATCHES`; the concurrency contract and the refusals are
+/// The splice edits a fixed number of links in one lock hold, whatever was
+/// derived from the capability; the concurrency contract and the refusals are
 /// specified in `core/kernel/docs/syscalls.md` § `SYS_CAP_DELETE`.
 ///
 /// Idempotent: deleting a Null slot returns success.
@@ -969,80 +956,50 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
     // Resolve the slot, unlink, and clear under DERIVATION_LOCK so a concurrent
     // revoke_subtree_batch on a parent cap cannot race-clear this slot between the
     // tag-check and the dec_ref. Both paths must dec_ref the object exactly
-    // once between them. The loop re-enters once per reparent batch; the
-    // final batch's hold performs the unlink and the free.
-    let mut batches: u32 = 0;
-    let mut expected = None;
-    let freed = loop
+    // once between them.
+    crate::cap::DERIVATION_LOCK.write_lock();
+
+    let target = match resolve_delete_target(cs, slot_handle)
     {
-        crate::cap::DERIVATION_LOCK.write_lock();
-
-        let target = match resolve_delete_target(cs, slot_handle, expected)
-        {
-            Ok(target) => target,
-            Err(early) =>
-            {
-                crate::cap::DERIVATION_LOCK.write_unlock();
-                return early;
-            }
-        };
-        let obj_ptr = target.object;
-        expected = Some(obj_ptr);
-        let node = crate::cap::slot::SlotId::current(cs.id(), target.index);
-
-        // #341: refuse to delete any capability to the running thread's own Thread
-        // object (core/kernel/docs/syscalls.md § SYS_CAP_DELETE): a last-cap delete
-        // would tear the running thread down mid-syscall. Refuse here, before the
-        // dec-ref/dealloc; the cap stays and is reclaimed normally when a different
-        // thread later releases it. Logged once so the userspace site is symbolisable.
-        // SAFETY: obj_ptr is a live KernelObjectHeader (slot confirmed live above).
-        let obj_type = unsafe { (*obj_ptr.as_ptr()).obj_type };
-        if obj_type == crate::cap::object::ObjectType::Thread && {
-            // SAFETY: obj_ptr is live (as above) and its type is Thread, so it
-            // heads a ThreadObject.
-            let obj_tcb =
-                unsafe { (*obj_ptr.as_ptr().cast::<crate::cap::object::ThreadObject>()).tcb };
-            core::ptr::eq(obj_tcb, tcb)
-        }
+        Ok(target) => target,
+        Err(early) =>
         {
             crate::cap::DERIVATION_LOCK.write_unlock();
-            // After the hold: the console's lock is a queue.
-            log_self_cap_delete_refused(tcb, slot_idx);
-            return Err(SyscallError::InvalidState);
+            return early;
         }
-
-        // SAFETY: DERIVATION_LOCK held; node and parent are valid SlotIds.
-        let done = unsafe {
-            crate::cap::derivation::reparent_children(
-                node,
-                target.slot.deriv_parent.get(),
-                crate::cap::derivation::MAX_REPARENT_EDITS,
-            )
-        };
-        // At most MAX_REPARENT_BATCHES: the loop returns on reaching it.
-        batches = batches.saturating_add(1);
-        if !done
-        {
-            if batches >= crate::cap::derivation::MAX_REPARENT_BATCHES
-            {
-                crate::cap::DERIVATION_LOCK.write_unlock();
-                return Err(SyscallError::Interrupted);
-            }
-            // Children remain: release the lock and take this CPU's pending
-            // interrupts before the next batch, which re-resolves the slot.
-            crate::cap::DERIVATION_LOCK.write_unlock_between_batches();
-            continue;
-        }
-
-        // SAFETY: DERIVATION_LOCK held; node is a valid SlotId.
-        unsafe { crate::cap::derivation::unlink_node(node) };
-
-        // DERIVATION_LOCK is held, and the slot was found live under this hold.
-        let freed = cs.free_found(target.index, target.slot);
-
-        crate::cap::DERIVATION_LOCK.write_unlock();
-        break freed;
     };
+    let obj_ptr = target.object;
+
+    // #341: refuse to delete any capability to the running thread's own Thread
+    // object (core/kernel/docs/syscalls.md § SYS_CAP_DELETE): a last-cap delete
+    // would tear the running thread down mid-syscall. Refuse here, before the
+    // dec-ref/dealloc; the cap stays and is reclaimed normally when a different
+    // thread later releases it. Logged once so the userspace site is symbolisable.
+    // SAFETY: obj_ptr is a live KernelObjectHeader (slot confirmed live above).
+    let obj_type = unsafe { (*obj_ptr.as_ptr()).obj_type };
+    if obj_type == crate::cap::object::ObjectType::Thread && {
+        // SAFETY: obj_ptr is live (as above) and its type is Thread, so it
+        // heads a ThreadObject.
+        let obj_tcb = unsafe { (*obj_ptr.as_ptr().cast::<crate::cap::object::ThreadObject>()).tcb };
+        core::ptr::eq(obj_tcb, tcb)
+    }
+    {
+        crate::cap::DERIVATION_LOCK.write_unlock();
+        // After the hold: the console's lock is a queue.
+        log_self_cap_delete_refused(tcb, slot_idx);
+        return Err(SyscallError::InvalidState);
+    }
+
+    let node = crate::cap::slot::SlotId::current(cs.id(), target.index);
+    // A child list with a dead end (corruption) is dropped and logged; the
+    // delete goes on.
+    // SAFETY: DERIVATION_LOCK held; node is a valid SlotId.
+    let _ = unsafe { crate::cap::derivation::splice_out(node) };
+
+    // DERIVATION_LOCK is held, and the slot was found live under this hold.
+    let freed = cs.free_found(target.index, target.slot);
+
+    crate::cap::DERIVATION_LOCK.write_unlock();
     let Some(freed) = freed
     else
     {
@@ -1058,7 +1015,7 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
     let obj_ptr = freed.object();
     // Dec-ref outside the lock — dealloc_object may take other locks.
     // SAFETY: obj_ptr captured under DERIVATION_LOCK while the slot was live;
-    // unlink_node + free_slot above ensure no other CSpace path can re-dec_ref
+    // splice_out + free_found above ensure no other CSpace path can re-dec_ref
     // this slot's object.
     let remaining = unsafe { (*obj_ptr.as_ptr()).dec_ref() };
     if remaining == 0
@@ -1086,7 +1043,7 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
 ///
 /// - `InvalidCapability` — the handle names no live slot, or its generation
 ///   is stale.
-/// - `InvalidState` — another revoke, a move, or an IPC capability transfer is
+/// - `InvalidState` — another revoke is
 ///   already in flight on this slot; or a corrupted derivation link was found
 ///   (the dangling chain was truncated and the revoke is incomplete).
 /// - `Interrupted` — the liveness backstop tripped after `MAX_REVOKE_BATCHES`
@@ -1114,13 +1071,13 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
     // thread's bound CSpace, live for the call.
     let cs = unsafe { &*caller_cspace };
 
-    // Revoke the subtree in batches of up to MAX_REVOKE_EDITS constant-time
-    // tree edits (`core/kernel/docs/capability-internals.md` § Revocation Algorithm).
-    // Per batch: revalidate the root and run one batch under the lock, then
-    // snapshot the dealloc list to this CPU's syscall scratch buffer
-    // (`syscall::scratch`) so the lock is released before calling
-    // `dealloc_object` (which may acquire the frame allocator and other inner
-    // locks — see the safety doc on `dealloc_object`).
+    // Revoke the subtree in batches of up to MAX_REVOKE_EDITS freed
+    // slots, each spliced out in constant time
+    // (`core/kernel/docs/capability-internals.md` § Revocation Algorithm). Per batch:
+    // revalidate the root and run one batch under the lock, then snapshot the dealloc
+    // list to this CPU's syscall scratch buffer (`syscall::scratch`) so the lock is
+    // released before calling `dealloc_object` (which may acquire the frame allocator and
+    // other inner locks — see the safety doc on `dealloc_object`).
     //
     // The root is pinned (`CapabilitySlot::pinned`) for the whole multi-batch
     // operation and unpinned under the lock on every exit path
@@ -1142,8 +1099,8 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
         // current — on entry (stale handles to recycled slots, #349), and
         // again before every later batch: the root may be deleted or its
         // slot recycled while the lock is dropped between batches, in which
-        // case the remaining subtree now belongs to whatever reparenting the
-        // concurrent operation performed, and this revoke must stop.
+        // case the remaining subtree has gone where the concurrent operation
+        // put it, and this revoke must stop.
         // Free paths (delete/revoke) run under DERIVATION_LOCK, so a freed root
         // is observed stably here; re-population of a recycled index takes no
         // lock and can race this read, but the generation bump on free makes a
@@ -1164,8 +1121,8 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
 
         if first_batch
         {
-            // A pin already set means another thread's revoke, move, or IPC
-            // capability transfer is in flight on this slot; refuse rather
+            // A pin already set means another thread's revoke is in flight on
+            // this slot; refuse rather
             // than interleave two pin lifetimes on one slot.
             if slot.pinned()
             {
@@ -1286,18 +1243,14 @@ fn dealloc_revoked(snapshot: &[Option<crate::cap::freed_ref::FreedRef>])
 ///        INSERT right).
 ///
 /// The source slot is cleared and the capability (with its full derivation
-/// tree position) is relocated to the destination. The object refcount is
-/// unchanged. The child migration runs in `MAX_REPARENT_EDITS` batches
-/// with the derivation lock released in between (`cap::transfer`); both
-/// slots are pinned meanwhile.
+/// tree position) is relocated to the destination, in one hold of the
+/// derivation lock (`cap::transfer`). The object refcount is unchanged.
 ///
 /// Returns the destination cap handle.
 #[cfg(not(test))]
 pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
 {
-    use crate::cap::transfer::{
-        DestRef, MoveStep, move_cap_begin, move_cap_drive, release_moved_object,
-    };
+    use crate::cap::transfer::{DestRef, move_cap, release_moved_object};
 
     let src_handle = tf.arg(0);
     let src_idx = syscall::cap_handle_index(src_handle);
@@ -1310,7 +1263,7 @@ pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
 
     // Unlocked fast reject of the source handle (stale handles to recycled
     // slots, #349); the authoritative check runs under the lock in
-    // `move_cap_begin`.
+    // `move_cap`.
     {
         // SAFETY: caller_cspace validated non-null above.
         let cs = unsafe { &*caller_cspace };
@@ -1327,37 +1280,20 @@ pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: `receiver` pins the destination CSpace.
     let permit = unsafe { &*dest_cs_ptr }.general_permit()?;
     crate::cap::DERIVATION_LOCK.write_lock();
-    // SAFETY: caller_cspace is live (as above); DERIVATION_LOCK is held.
-    let begun = unsafe { move_cap_begin(caller_cspace, src_handle, permit, DestRef::Checked) };
+    // SAFETY: caller_cspace is live (as above); DERIVATION_LOCK is held. Both
+    // CSpaces are registered: a thread is bound to one, and `receiver` pins the
+    // other.
+    let moved = unsafe { move_cap(caller_cspace, src_handle, permit, DestRef::Checked) };
     crate::cap::DERIVATION_LOCK.write_unlock();
 
-    // Every lock is released here, as `move_cap_drive` requires.
-    let step = match begun?
+    let moved = moved?;
+    if let Some(freed) = moved.release
     {
-        MoveStep::Pending(mv) => move_cap_drive(mv),
-        step @ (MoveStep::Done { .. } | MoveStep::Lost(_) | MoveStep::Abandoned { .. }) => step,
-    };
-    match step
-    {
-        MoveStep::Done { handle, release } =>
-        {
-            if let Some(freed) = release
-            {
-                // SAFETY: the freed source slot's reference; syscall context
-                // with no lock held (`DERIVATION_LOCK` was released above).
-                unsafe { release_moved_object(freed) };
-            }
-            Ok(handle)
-        }
-        MoveStep::Lost(e) => Err(e),
-        MoveStep::Abandoned { .. } => Err(SyscallError::Interrupted),
-        MoveStep::Pending(_) =>
-        {
-            // move_cap_drive never returns Pending.
-            debug_assert!(false, "sys_cap_move: drive returned Pending");
-            Err(SyscallError::InvalidState)
-        }
+        // SAFETY: the freed source slot's reference; syscall context
+        // with no lock held (`DERIVATION_LOCK` was released above).
+        unsafe { release_moved_object(freed) };
     }
+    Ok(moved.handle)
 }
 
 /// One past the highest `syscall::CAP_INFO_*` selector `sys_cap_info`

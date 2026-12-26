@@ -226,7 +226,7 @@ fn write_cap_results(buf: Option<UserPage>, handles: &[u64])
 // ── Capability transfer ───────────────────────────────────────────────────────
 
 /// Validate a set of transfer source slots: distinct, non-null, and not
-/// pinned by an in-flight revoke, move, or IPC capability transfer. With the
+/// pinned by a revoke in flight on one. With the
 /// reference-ceiling check
 /// ([`check_transfer_ref_limits`](crate::cap::transfer::check_transfer_ref_limits)),
 /// the predicate for every cap-transfer direction — `sys_ipc_call`'s and
@@ -308,22 +308,16 @@ unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<()
     Ok(())
 }
 
-/// The moves one message's transfer began: what each still owes once
-/// `DERIVATION_LOCK` is released.
+/// The references of the source slots one message's transfer freed, which the
+/// caller releases once `DERIVATION_LOCK` is released.
 #[cfg(not(test))]
-struct BegunMoves
-{
-    /// The moves with children left to migrate, by the cap's place.
-    pending: [Option<crate::cap::transfer::CapMove>; MSG_CAP_SLOTS_MAX],
-    /// The references of the source slots already freed.
-    releases: [Option<crate::cap::freed_ref::FreedRef>; MSG_CAP_SLOTS_MAX],
-}
+type SourceRefs = [Option<crate::cap::freed_ref::FreedRef>; MSG_CAP_SLOTS_MAX];
 
-/// What [`begin_transfer`] did.
+/// What [`transfer_in_one_hold`] did.
 #[cfg(not(test))]
-enum TransferBegun
+enum HoldOutcome
 {
-    /// Every move has begun.
+    /// Every cap has moved.
     Moved,
     /// The receiver's `CSpace` has too few free slots, and nothing moved: it is
     /// pinned for a grow outside the hold.
@@ -381,7 +375,7 @@ impl Drop for ReceiverPin
 }
 
 /// One `DERIVATION_LOCK` hold of [`transfer_caps`]: resolve both `CSpace`s,
-/// validate every source slot, and begin every move, into the slots of
+/// validate every source slot, and move every cap, into the slots of
 /// `permits` or, when that is `None`, of permits taken here without a grow.
 ///
 /// The handles carry the sender's generation, so a stale, recycled handle is
@@ -396,16 +390,16 @@ impl Drop for ReceiverPin
 /// As for [`transfer_caps`]. `permits` are for `src_handles.len()` slots of the
 /// `CSpace` that `dst` names, which the caller pins.
 #[cfg(not(test))]
-unsafe fn begin_transfer(
+unsafe fn transfer_in_one_hold(
     src: crate::cap::CSpaceIdentity,
     src_handles: &[u64],
     dst: crate::cap::CSpaceIdentity,
     permits: Option<crate::cap::cspace::SlotPermits<'_>>,
     dst_handles_out: &mut [u64; MSG_CAP_SLOTS_MAX],
-    begun: &mut BegunMoves,
-) -> Result<TransferBegun, SyscallError>
+    releases: &mut SourceRefs,
+) -> Result<HoldOutcome, SyscallError>
 {
-    use crate::cap::transfer::{DestRef, MoveStep, check_transfer_ref_limits, move_cap_begin};
+    use crate::cap::transfer::{DestRef, check_transfer_ref_limits, move_cap};
 
     crate::cap::DERIVATION_LOCK.write_lock();
     let settled = (|| {
@@ -423,46 +417,25 @@ unsafe fn begin_transfer(
         {
             // SAFETY: registry-resolved under the DERIVATION_LOCK held.
             return unsafe { ReceiverPin::new(dst_cspace) }
-                .map(TransferBegun::Short)
+                .map(HoldOutcome::Short)
                 .ok_or(SyscallError::InvalidCapability);
         };
 
         // `src_handles` holds at most MSG_CAP_SLOTS_MAX handles, so each has
-        // its entry in the three per-cap arrays, and its permit.
-        let per_cap = dst_handles_out
-            .iter_mut()
-            .zip(begun.releases.iter_mut())
-            .zip(begun.pending.iter_mut());
-        for ((&src_handle, permit), ((out, release_entry), pending_entry)) in
-            src_handles.iter().zip(permits).zip(per_cap)
+        // its entry in the two per-cap arrays, and its permit.
+        let per_cap = dst_handles_out.iter_mut().zip(releases.iter_mut());
+        for ((&src_handle, permit), (out, release)) in src_handles.iter().zip(permits).zip(per_cap)
         {
-            // SAFETY: DERIVATION_LOCK is held; the source was resolved under it.
-            match unsafe { move_cap_begin(src_cspace, src_handle, permit, DestRef::Prechecked) }
-            {
-                Ok(MoveStep::Done { handle, release }) =>
-                {
-                    *out = handle;
-                    *release_entry = release;
-                }
-                Ok(MoveStep::Pending(mv)) =>
-                {
-                    *out = mv.handle();
-                    *pending_entry = Some(mv);
-                }
-                Ok(MoveStep::Lost(_) | MoveStep::Abandoned { .. }) | Err(_) =>
-                {
-                    // The validation above passed and every destination slot
-                    // is held; this branch is unreachable in correct
-                    // operation. Panic in debug builds only.
-                    debug_assert!(
-                        false,
-                        "begin_transfer: unexpected move failure after validation"
-                    );
-                    *out = 0;
-                }
-            }
+            // SAFETY: DERIVATION_LOCK is held; both CSpaces were resolved
+            // through the registry under it.
+            let moved = unsafe { move_cap(src_cspace, src_handle, permit, DestRef::Prechecked) };
+            // The validation above passed and every destination slot is held,
+            // so no move fails in correct operation.
+            debug_assert!(moved.is_ok(), "a move failed after its validation");
+            *out = moved.as_ref().map_or(0, |moved| moved.handle);
+            *release = moved.ok().and_then(|moved| moved.release);
         }
-        Ok(TransferBegun::Moved)
+        Ok(HoldOutcome::Moved)
     })();
     crate::cap::DERIVATION_LOCK.write_unlock();
     settled
@@ -471,23 +444,22 @@ unsafe fn begin_transfer(
 /// Move the caps named by `src_handles[..cap_count]` from the `CSpace` that
 /// `src` names to the one `dst` names.
 ///
-/// All-or-nothing at the start: if either `CSpace` is gone, any slot is
-/// null/invalid, repeated within the same message, pinned by an in-flight
-/// revoke, move, or IPC capability transfer (`CapabilitySlot::pinned`), names
+/// All-or-nothing: if either `CSpace` is gone, any slot is
+/// null/invalid, repeated within the same message, pinned by a revoke in
+/// flight on it (`CapabilitySlot::pinned`), names
 /// an object whose reference count is at `REF_COUNT_LIMIT` (`QuotaExceeded`),
 /// or the destination is full and cannot grow, returns an error and no caps
 /// are transferred.
-/// Validation and the first batch of every move run under one
+/// Validation and every move run under one
 /// `DERIVATION_LOCK` hold with both `CSpace`s resolved through the registry from
 /// the identities the caller copied out of each thread while it was live
-/// ([`begin_transfer`]). That hold takes the destination's slot permits when
+/// ([`transfer_in_one_hold`]). That hold takes the destination's slot permits when
 /// so many slots are free. When they are not, the receiver's `CSpace` is
 /// pinned, the permits are taken outside the hold, growing it, and one more
-/// hold moves with them: it cannot fall short again. Moves that need further
-/// batches are driven by `move_cap_drive` after the lock drops. Registry resolution, batching, and
-/// the handle each degraded move delivers follow
-/// core/kernel/docs/capability-internals.md § Capability Transfer in IPC and
-/// § Move.
+/// hold moves with them: it cannot fall short again. A move costs the same
+/// whatever was derived from the cap
+/// (core/kernel/docs/capability-internals.md § Capability Transfer in IPC and
+/// § Move).
 ///
 /// No thread is read here: a sender a receive bound can be woken by a
 /// canceller and freed once the receive drops `ep.lock`, so its identity is
@@ -499,7 +471,7 @@ unsafe fn begin_transfer(
 ///
 /// # Safety
 /// Syscall context with interrupts disabled and no lock held: the lock is
-/// taken here, and a completed move's freed source reference is dropped
+/// taken here, and each freed source slot's reference is dropped
 /// through `release_moved_object`, whose contract excludes every lock it
 /// names.
 #[cfg(not(test))]
@@ -510,7 +482,7 @@ unsafe fn transfer_caps(
     dst_handles_out: &mut [u64; MSG_CAP_SLOTS_MAX],
 ) -> Result<usize, SyscallError>
 {
-    use crate::cap::transfer::{MoveStep, move_cap_drive, release_moved_object};
+    use crate::cap::transfer::release_moved_object;
 
     let src_handles = leading(src_handles, MSG_CAP_SLOTS_MAX);
     let cap_count = src_handles.len();
@@ -519,44 +491,38 @@ unsafe fn transfer_caps(
         return Ok(0);
     }
 
-    let mut begun = BegunMoves {
-        pending: [None; MSG_CAP_SLOTS_MAX],
-        releases: [None; MSG_CAP_SLOTS_MAX],
-    };
+    let mut releases: SourceRefs = [None; MSG_CAP_SLOTS_MAX];
     // SAFETY: this function's contract; no permits are passed.
-    let first =
-        unsafe { begin_transfer(src, src_handles, dst, None, dst_handles_out, &mut begun) }?;
-    if let TransferBegun::Short(receiver) = first
+    let first = unsafe {
+        transfer_in_one_hold(src, src_handles, dst, None, dst_handles_out, &mut releases)
+    }?;
+    if let HoldOutcome::Short(receiver) = first
     {
         let permits = Some(receiver.cspace().transfer_permits(cap_count)?);
         // SAFETY: this function's contract; the permits are for the CSpace
         // `receiver` pins, which `dst` named in the first hold.
-        let second =
-            unsafe { begin_transfer(src, src_handles, dst, permits, dst_handles_out, &mut begun) }?;
+        let second = unsafe {
+            transfer_in_one_hold(
+                src,
+                src_handles,
+                dst,
+                permits,
+                dst_handles_out,
+                &mut releases,
+            )
+        }?;
         debug_assert!(
-            matches!(second, TransferBegun::Moved),
+            matches!(second, HoldOutcome::Moved),
             "transfer_caps: short of slots with every permit held"
         );
     }
 
-    for freed in begun.releases.iter().flatten()
+    for freed in releases.iter().flatten()
     {
         // SAFETY: each is a freed source slot's reference; syscall context
         // with no lock held (`DERIVATION_LOCK` was released above; the caller
         // holds none, per this function's contract).
         unsafe { release_moved_object(*freed) };
-    }
-    // Still no lock held, as `move_cap_drive` requires.
-    for (out, mv) in dst_handles_out.iter_mut().zip(&begun.pending)
-    {
-        if let Some(mv) = mv
-        {
-            *out = match move_cap_drive(*mv)
-            {
-                MoveStep::Done { handle, .. } | MoveStep::Abandoned { handle } => handle,
-                MoveStep::Lost(_) | MoveStep::Pending(_) => 0,
-            };
-        }
     }
 
     Ok(cap_count)
@@ -606,10 +572,9 @@ unsafe fn transfer_caps_between_threads(
 /// server found worst-case headroom before blocking, and a move that finds less,
 /// since other transfers into the same `CSpace` took it, grows the `CSpace`. On
 /// failure — reachable when that growth is refused, or when a source cap goes
-/// stale or is pinned by an in-flight revoke, move, or IPC capability transfer
-/// between the send and this transfer, or its object reaches the reference
-/// ceiling meanwhile — the message is delivered without caps (the sender keeps
-/// them; the transfer fails atomically) rather than stranding the
+/// stale or is pinned by an in-flight revoke between the send and this transfer, or its
+/// object reaches the reference ceiling meanwhile — the message is delivered without caps
+/// (the sender keeps them; the transfer fails atomically) rather than stranding the
 /// already-parked caller.
 ///
 /// # Safety
@@ -907,10 +872,9 @@ fn refuse_fault_label() -> Result<u64, SyscallError>
 /// If `cap_count` > 0, the endpoint cap must have `EpRights::GRANT`. Capabilities
 /// at the specified slots are moved from the caller's `CSpace` to the server's
 /// `CSpace` all-or-nothing with the message: doomed transfers (duplicate,
-/// stale, or slots pinned by an in-flight revoke, move, or IPC capability
-/// transfer) are rejected before blocking; a refusal that arises only after the
-/// caller has blocked degrades to delivery with zero caps (the caller keeps its
-/// capabilities).
+/// stale, or slots pinned by an in-flight revoke) are rejected before blocking; a refusal
+/// that arises only after the caller has blocked degrades to delivery with zero caps (the
+/// caller keeps its capabilities).
 ///
 /// Fails with `NoReceiver`, at once or when queued, once no capability with
 /// the Receive right on the endpoint is left
@@ -1344,7 +1308,7 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
         // Transfer caps from caller to server (if any). The pre-allocation
         // above makes a destination OOM unlikely but does not reserve the
         // headroom. A failure here (a source cap gone stale or pinned by an
-        // in-flight revoke, move, or IPC capability transfer, a cap's object at
+        // in-flight revoke, a cap's object at
         // the reference ceiling, or a destination OOM) is post-commit —
         // endpoint_recv already dequeued the sender and rebound it
         // BlockedOnReply — so the message MUST still be delivered: degrade to
@@ -2188,8 +2152,8 @@ unsafe fn stage_call_reply(
 ///
 /// Capabilities move from the server's `CSpace` to the caller's `CSpace`
 /// all-or-nothing with the reply; a transfer refused after the caller was
-/// claimed (a reply slot stale, repeated, or pinned by an in-flight revoke,
-/// move, or IPC capability transfer) wakes the caller with the synthetic
+/// claimed (a reply slot stale, repeated, or pinned by an in-flight revoke)
+/// wakes the caller with the synthetic
 /// `IPC_REPLY_TRANSFER_FAILED` label and returns the error to the server. No
 /// GRANT right check: the server is trusted by virtue of holding RECEIVE on the
 /// endpoint. A reply to a fault-blocked caller moves no capability: its label

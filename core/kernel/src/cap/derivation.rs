@@ -25,18 +25,33 @@
 //!
 //! ## Tree structure
 //!
-//! Each slot has four derivation pointers:
-//! - `deriv_parent`: the slot this was derived from
-//! - `deriv_first_child`: head of this slot's children (doubly-linked via next/prev)
-//! - `deriv_next_sibling` / `deriv_prev_sibling`: intrusive doubly-linked list
-//!   of slots derived from the same parent
+//! A slot's children form a doubly linked list. Only the two ends of the list
+//! name the parent:
 //!
-//! On a Null slot the first derivation field links the stack of recycled slots
+//! - `deriv_first_child`, `deriv_last_child`: the ends of this slot's own
+//!   child list, both `None` when it has no children;
+//! - `deriv_prev`: the sibling before this slot, or its parent when this slot
+//!   is the first child;
+//! - `deriv_next`: the sibling after this slot, or its parent when this slot
+//!   is the last child.
+//!
+//! So a slot's children are reached from two links whatever their number, and
+//! a delete or a move of a slot edits a fixed number of links
+//! ([`splice_out`], [`replace`]). A parent is told from a sibling by the link
+//! with which the slot at the other end names this one back ([`forward_link`],
+//! [`backward_link`]): no link carries a mark of its kind.
+//!
+//! A slot between two siblings cannot tell its parent, nor whether it has one:
+//! the children of a deleted root stay linked to each other, a list with no
+//! parent whose ends name nothing. No path asks. A revoke walks down from its
+//! root, and a split and a merge take only Memory capabilities that no other
+//! slot shares an object with, which have no links (core/kernel/docs/capability-internals.md
+//! § Derivation Tree).
+//!
+//! On a Null slot `deriv_last_child` links the stack of recycled slots
 //! (core/kernel/docs/capability-internals.md § Free Slot Tracking); do not
-//! read derivation fields on Null slots — every derivation-field access here
+//! read derivation fields on Null slots: every derivation-field access here
 //! resolves through the occupancy gate in `resolve_slot`.
-//! (`unlink_free_collect` reaches its slot directly for the free itself, on
-//! an id the revoke walk has already gated.)
 //!
 //! ## Adding new operations
 //!
@@ -47,7 +62,7 @@
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use super::freed_ref::FreedRef;
-use super::slot::SlotId;
+use super::slot::{CapabilitySlot, SlotId, SlotLink};
 
 const WRITE_LOCKED: u32 = u32::MAX;
 
@@ -271,7 +286,7 @@ impl DerivationLock
 ///
 /// Caller must hold `DERIVATION_LOCK` (write lock). The returned reference
 /// is valid only while the lock is held and the `CSpace` is live.
-pub(crate) unsafe fn resolve_slot(id: SlotId) -> Option<&'static super::slot::CapabilitySlot>
+pub(crate) unsafe fn resolve_slot(id: SlotId) -> Option<&'static CapabilitySlot>
 {
     let cs_ptr = crate::cap::lookup_cspace(id.cspace_id, id.epoch)?;
     // SAFETY: cspace registry lookup validated; CSpace pointer lives as long as the registry entry.
@@ -292,22 +307,136 @@ pub(crate) unsafe fn resolve_slot(id: SlotId) -> Option<&'static super::slot::Ca
     Some(slot)
 }
 
-/// Link `child` as a new child of `parent` in the derivation tree.
+/// The link by which `at` names `node` as what comes after it: the first-child
+/// link when `at` is `node`'s parent, the next link when it is the sibling
+/// before `node`. `None` when `at` does not resolve or names `node` by
+/// neither, so an edit never writes into a slot that is not `node`'s
+/// neighbour, whatever stale link led to it.
 ///
-/// Prepends `child` to `parent`'s child list (child becomes `first_child`).
-/// Updates `child.deriv_parent` and the prev/next sibling chain.
+/// Called for what `node`'s previous link names, and, for `node` a parent, for
+/// its last child, whose next link names it.
+///
+/// # Safety
+///
+/// Caller must hold `DERIVATION_LOCK` write lock, for as long as it uses the
+/// link.
+unsafe fn forward_link(at: SlotId, node: SlotId) -> Option<&'static SlotLink>
+{
+    // SAFETY: DERIVATION_LOCK held (caller contract).
+    let slot = unsafe { resolve_slot(at) }?;
+    [&slot.deriv_first_child, &slot.deriv_next]
+        .into_iter()
+        .find(|link| link.get() == Some(node))
+}
+
+/// The mirror of [`forward_link`]: the link by which `at` names `node` as what
+/// comes before it, the last-child link of `node`'s parent or the previous
+/// link of the sibling after `node`, or of `node`'s first child.
+///
+/// # Safety
+///
+/// As for [`forward_link`].
+unsafe fn backward_link(at: SlotId, node: SlotId) -> Option<&'static SlotLink>
+{
+    // SAFETY: DERIVATION_LOCK held (caller contract).
+    let slot = unsafe { resolve_slot(at) }?;
+    [&slot.deriv_last_child, &slot.deriv_prev]
+        .into_iter()
+        .find(|link| link.get() == Some(node))
+}
+
+/// A slot next to a node in the tree, with the link of that slot that names
+/// the node back.
+#[derive(Clone, Copy)]
+struct Neighbour
+{
+    id: SlotId,
+    back: &'static SlotLink,
+}
+
+/// A node's place in the tree: the at most four slots that name it.
+struct Place
+{
+    /// The sibling before the node, or the parent of a first child.
+    prev: Option<Neighbour>,
+    /// The sibling after the node, or the parent of a last child.
+    next: Option<Neighbour>,
+    /// The node's first and last child, which are one slot when it has one.
+    children: Option<(Neighbour, Neighbour)>,
+    /// Whether every link of the node led to a slot that names it back.
+    sound: bool,
+}
+
+impl Place
+{
+    /// Read the place of `node`, whose slot is `slot`, and clear its links.
+    ///
+    /// A neighbour that does not resolve or does not name `node` back is left
+    /// out, and logged: only corruption produces one (see
+    /// [`truncate_dead_link`]), and its index may since hold an unrelated
+    /// capability. A child list with such an end is dropped whole. A stale
+    /// sibling or parent link can also name an index that a child of `node` has
+    /// since taken, and that slot names `node` back as its parent, so an end of
+    /// the child list is never a neighbour too.
+    ///
+    /// # Safety
+    ///
+    /// Caller must hold `DERIVATION_LOCK` write lock, for as long as it uses
+    /// the place.
+    unsafe fn take(node: SlotId, slot: &CapabilitySlot) -> Self
+    {
+        let ahead = |at: Option<SlotId>| {
+            let id = at?;
+            // SAFETY: DERIVATION_LOCK held (caller contract).
+            let back = unsafe { forward_link(id, node) }?;
+            Some(Neighbour { id, back })
+        };
+        let behind = |at: Option<SlotId>| {
+            let id = at?;
+            // SAFETY: DERIVATION_LOCK held (caller contract).
+            let back = unsafe { backward_link(id, node) }?;
+            Some(Neighbour { id, back })
+        };
+        let before = slot.deriv_prev.get();
+        let after = slot.deriv_next.get();
+        let first = slot.deriv_first_child.get();
+        let last = slot.deriv_last_child.get();
+        let children = behind(first).zip(ahead(last));
+        let is_child =
+            |id: SlotId| children.is_some_and(|(first, last)| id == first.id || id == last.id);
+        let prev = ahead(before).filter(|n| !is_child(n.id));
+        let next = behind(after).filter(|n| !is_child(n.id));
+        let dead = [
+            (before, prev.is_none()),
+            (after, next.is_none()),
+            (first.or(last), children.is_none()),
+        ]
+        .into_iter()
+        .find_map(|(link, lost)| link.filter(|_| lost));
+        if let Some(dead) = dead
+        {
+            log_dead_link(dead, "splice");
+        }
+        let place = Self {
+            prev,
+            next,
+            children,
+            sound: dead.is_none(),
+        };
+        slot.clear_links();
+        place
+    }
+}
+
+/// Link `child`, which carries no links, as the first child of `parent`.
 ///
 /// The link is all-or-nothing: if either end fails to resolve (gone, or
 /// freed; see the occupancy gate in `resolve_slot`), neither slot is
 /// mutated and `false` is returned. A one-sided write in either direction
 /// would leave a live slot holding a dangling `SlotId` that a later recycle
-/// of the index could alias onto an unrelated live slot. Callers linking
-/// under a parent in the caller's own registered `CSpace` (copy, derive,
-/// the revoke hoist) assert on the result in debug builds — for them a
-/// dropped link is an invariant violation. Callers linking under a foreign
-/// derivation parent (the reparent walk) tolerate a parent
-/// whose `CSpace` has since unregistered — a dead link, see
-/// `truncate_dead_link` — and leave the child a clean root.
+/// of the index could alias onto an unrelated live slot. The callers link a
+/// slot filled under the same hold beneath one they revalidated under it, so
+/// for them a dropped link is an invariant violation, which they assert on.
 ///
 /// # Safety
 ///
@@ -315,212 +444,125 @@ pub(crate) unsafe fn resolve_slot(id: SlotId) -> Option<&'static super::slot::Ca
 #[must_use]
 pub unsafe fn link_child(parent: SlotId, child: SlotId) -> bool
 {
-    // Probe the child before touching the parent: the lock is held for the
-    // whole call, so a child that resolves here still resolves below.
-    // SAFETY: DERIVATION_LOCK held; ensures exclusive access to derivation tree.
-    if unsafe { resolve_slot(child) }.is_none()
-    {
-        return false;
-    }
-
-    // SAFETY: DERIVATION_LOCK held; ensures exclusive access to derivation tree.
-    let old_first = if let Some(parent_slot) = unsafe { resolve_slot(parent) }
-    {
-        let old = parent_slot.deriv_first_child.get();
-        parent_slot.deriv_first_child.set(Some(child));
-        old
-    }
+    // SAFETY: DERIVATION_LOCK held (caller contract).
+    let Some(child_slot) = (unsafe { resolve_slot(child) })
     else
     {
         return false;
     };
-
-    // SAFETY: DERIVATION_LOCK held; the child resolved above and nothing
-    // can free it while the lock is held.
-    if let Some(child_slot) = unsafe { resolve_slot(child) }
+    // SAFETY: as above.
+    let Some(parent_slot) = (unsafe { resolve_slot(parent) })
+    else
     {
-        child_slot.deriv_parent.set(Some(parent));
-        child_slot.deriv_prev_sibling.set(None);
-        child_slot.deriv_next_sibling.set(old_first);
-    }
-
-    // Wire the former first_child's prev pointer to the new child.
-    if let Some(old_first_id) = old_first
+        return false;
+    };
+    let old_first = parent_slot.deriv_first_child.get();
+    // SAFETY: as above.
+    if let Some(back) = old_first.and_then(|first| unsafe { backward_link(first, parent) })
     {
-        // SAFETY: DERIVATION_LOCK held; old_first_id retrieved from parent's child list.
-        if let Some(old_first_slot) = unsafe { resolve_slot(old_first_id) }
-        {
-            old_first_slot.deriv_prev_sibling.set(Some(child));
-        }
+        back.set(Some(child));
     }
+    parent_slot.deriv_first_child.set(Some(child));
+    if old_first.is_none()
+    {
+        parent_slot.deriv_last_child.set(Some(child));
+    }
+    child_slot.deriv_prev.set(Some(parent));
+    child_slot.deriv_next.set(Some(old_first.unwrap_or(parent)));
     true
 }
 
-/// Remove `node` from the derivation tree without affecting its children.
+/// Take `node` out of the tree and put its children in its place in the list
+/// it was on, so they stay below every ancestor of `node`. The children of a
+/// root become a list without a parent. A fixed number of link edits, however
+/// many children there are.
 ///
-/// Updates the parent's `first_child` pointer and the sibling chain around
-/// `node`. Clears `node`'s `deriv_parent` and sibling pointers.
-///
-/// Each neighbour is written only if it still points back at `node`. In a
-/// consistent tree that always holds; it fails only for a node abandoned
-/// behind a dead link (see [`truncate_dead_link`]) whose recorded parent
-/// or sibling index has since been recycled — the guard keeps such a node
-/// from editing the unrelated slot now at that index. The node itself
-/// leaves the tree either way.
-///
-/// Children of `node` are left dangling (caller should call
-/// [`reparent_children`] first if needed).
+/// Returns `false` when a link of `node` was dead, which only corruption
+/// produces: what it led to is out of the tree (see [`truncate_dead_link`]).
+/// A `node` that does not resolve is no part of the tree.
 ///
 /// # Safety
 ///
 /// Caller must hold `DERIVATION_LOCK` write lock.
-pub unsafe fn unlink_node(node: SlotId)
+pub unsafe fn splice_out(node: SlotId) -> bool
 {
-    // Read node's current pointers.
-    // SAFETY: DERIVATION_LOCK held; ensures exclusive access to derivation tree.
-    let (parent, prev, next) = if let Some(slot) = unsafe { resolve_slot(node) }
+    // SAFETY: DERIVATION_LOCK held (caller contract).
+    let Some(slot) = (unsafe { resolve_slot(node) })
+    else
     {
-        let p = slot.deriv_parent.get();
-        let pr = slot.deriv_prev_sibling.get();
-        let nx = slot.deriv_next_sibling.get();
-        // Clear node's own pointers.
-        slot.deriv_parent.set(None);
-        slot.deriv_prev_sibling.set(None);
-        slot.deriv_next_sibling.set(None);
-        (p, pr, nx)
+        return true;
+    };
+    // SAFETY: as above, to the end of this function.
+    let place = unsafe { Place::take(node, slot) };
+    let prev = place.prev.map(|n| n.id);
+    let next = place.next.map(|n| n.id);
+    let (after_prev, before_next) = match place.children
+    {
+        Some((first, last)) =>
+        {
+            first.back.set(prev);
+            last.back.set(next);
+            (Some(first.id), Some(last.id))
+        }
+        // An only child: its parent is on both sides, and has no child left.
+        None if prev == next => (None, None),
+        None => (next, prev),
+    };
+    if let Some(n) = place.prev
+    {
+        n.back.set(after_prev);
     }
+    if let Some(n) = place.next
+    {
+        n.back.set(before_next);
+    }
+    place.sound
+}
+
+/// Give `new`, which carries no links, the place of `old` in the tree: its
+/// position in the list it is on, and its children. `old` is then out of the
+/// tree. A fixed number of link edits, however many children there are. Does
+/// nothing when either does not resolve.
+///
+/// # Safety
+///
+/// Caller must hold `DERIVATION_LOCK` write lock.
+pub unsafe fn replace(old: SlotId, new: SlotId)
+{
+    // SAFETY: DERIVATION_LOCK held (caller contract).
+    let Some(old_slot) = (unsafe { resolve_slot(old) })
     else
     {
         return;
     };
-
-    // Splice node out of the sibling chain.
-    if let Some(prev_id) = prev
+    // SAFETY: as above.
+    let Some(new_slot) = (unsafe { resolve_slot(new) })
+    else
     {
-        // SAFETY: DERIVATION_LOCK held; prev_id retrieved from node's sibling pointer.
-        if let Some(prev_slot) = unsafe { resolve_slot(prev_id) }
-            && prev_slot.deriv_next_sibling.get() == Some(node)
-        {
-            prev_slot.deriv_next_sibling.set(next);
-        }
-    }
-    else if let Some(parent_id) = parent
+        return;
+    };
+    // SAFETY: as above.
+    let place = unsafe { Place::take(old, old_slot) };
+    let (first, last) = place.children.unzip();
+    for (link, neighbour) in [
+        (&new_slot.deriv_prev, place.prev),
+        (&new_slot.deriv_next, place.next),
+        (&new_slot.deriv_first_child, first),
+        (&new_slot.deriv_last_child, last),
+    ]
     {
-        // node was the first child; update parent's first_child.
-        // SAFETY: DERIVATION_LOCK held; parent_id retrieved from node's parent pointer.
-        if let Some(parent_slot) = unsafe { resolve_slot(parent_id) }
-            && parent_slot.deriv_first_child.get() == Some(node)
+        link.set(neighbour.map(|n| n.id));
+        if let Some(n) = neighbour
         {
-            parent_slot.deriv_first_child.set(next);
-        }
-    }
-
-    if let Some(next_id) = next
-    {
-        // SAFETY: DERIVATION_LOCK held; next_id retrieved from node's sibling pointer.
-        if let Some(next_slot) = unsafe { resolve_slot(next_id) }
-            && next_slot.deriv_prev_sibling.get() == Some(node)
-        {
-            next_slot.deriv_prev_sibling.set(prev);
+            n.back.set(Some(new));
         }
     }
 }
 
-/// Maximum children re-linked per [`reparent_children`] call — the batch
-/// size for `SYS_CAP_DELETE` (the deleted slot's children move under its
-/// parent) and for `SYS_CAP_MOVE` and IPC transfer
-/// (the source's children move under the destination). The bound and its
-/// rationale are defined in core/kernel/docs/capability-internals.md
-/// § Revocation Algorithm and § Move. A longer child list only takes more
-/// batches; `reparent_children` reports the rest.
-pub const MAX_REPARENT_EDITS: usize = MAX_REVOKE_EDITS;
-
-/// Liveness backstop for the callers' [`reparent_children`] loops: more
-/// batches than this that still report children remaining mean a
-/// concurrent deriver is extending the child list at least as fast as it
-/// is being moved; the caller returns `Interrupted` instead of looping
-/// in-kernel forever.
+/// Maximum number of slots a single [`revoke_subtree_batch`] call frees, each
+/// with one splice: the revoke batch size.
 ///
-/// The bound caps the work of one call, not the size of a child list it can
-/// move: every batch re-links its children for good, and none of the callers
-/// moves them back when the backstop trips (a delete returns, an abandoned
-/// move leaves the moved children under the destination). A retry therefore continues from the
-/// children still under the node, so a list of any length completes in
-/// finitely many calls (core/kernel/docs/capability-internals.md
-/// § Revocation Algorithm, § Move).
-pub const MAX_REPARENT_BATCHES: u32 = 1 << 20;
-
-/// Move up to `max_edits` children of `node` to `new_parent` (or make them
-/// tree roots), head-first. Returns `true` when `node` has no children
-/// left, `false` when the budget ran out with children remaining — the
-/// caller releases `DERIVATION_LOCK`, revalidates `node`, and calls again.
-///
-/// Used by `SYS_CAP_DELETE`, so grandchildren remain revocable by the
-/// grandparent after the intermediate slot is deleted, and by `SYS_CAP_MOVE`
-/// and IPC transfer to migrate the source's children under the destination
-/// (core/kernel/docs/capability-internals.md § Move). Each child is detached
-/// into a clean derivation root by [`unlink_node`] and then re-linked by
-/// [`link_child`], which is all-or-nothing: a `new_parent` that fails to
-/// resolve leaves the child a root rather than holding a dangling parent
-/// pointer and stale sibling links. A head that fails to resolve, or whose pop
-/// makes no progress (a chain that does not lead back to `node`), is contained
-/// like the revoke walk's dead link: log, cut `node`'s child list, report done.
-///
-/// # Safety
-///
-/// Caller must hold `DERIVATION_LOCK` write lock.
-pub unsafe fn reparent_children(node: SlotId, new_parent: Option<SlotId>, max_edits: usize)
--> bool
-{
-    let mut edits = 0usize;
-    loop
-    {
-        // SAFETY: DERIVATION_LOCK held; ensures exclusive access to derivation tree.
-        let Some(head) = (unsafe { resolve_slot(node) }).and_then(|s| s.deriv_first_child.get())
-        else
-        {
-            return true;
-        };
-        // SAFETY: DERIVATION_LOCK held (see above).
-        if unsafe { resolve_slot(head) }.is_none()
-        {
-            // SAFETY: DERIVATION_LOCK held (caller contract).
-            unsafe { truncate_dead_link(node, head, "reparent child list") };
-            return true;
-        }
-        if edits >= max_edits
-        {
-            return false;
-        }
-        // SAFETY: DERIVATION_LOCK held; head resolved above, so the pop
-        // cannot no-op on the head itself.
-        unsafe { unlink_node(head) };
-        // SAFETY: DERIVATION_LOCK held.
-        let still_head = (unsafe { resolve_slot(node) }).and_then(|s| s.deriv_first_child.get());
-        if still_head == Some(head)
-        {
-            // head's own parent link did not lead back to node, so the pop
-            // spliced it out of some other list and left node's unchanged.
-            // SAFETY: DERIVATION_LOCK held (caller contract).
-            unsafe { truncate_dead_link(node, head, "reparent child list") };
-            return true;
-        }
-        if let Some(np) = new_parent
-        {
-            // SAFETY: DERIVATION_LOCK held; head is a clean root. A new
-            // parent that no longer resolves is a dead link (see
-            // `truncate_dead_link`); head then stays a clean root.
-            let _ = unsafe { link_child(np, head) };
-        }
-        // Below `max_edits`, checked above: does not saturate.
-        edits = edits.saturating_add(1);
-    }
-}
-
-/// Maximum number of O(1) tree edits (hoists + frees) a single
-/// [`revoke_subtree_batch`] call performs — the revoke batch size.
-///
-/// Frees never exceed edits, so this also bounds the BSS dealloc-output
+/// It also bounds the BSS dealloc-output
 /// buffer (`MAX_REVOKE_EDITS` entries × 8 bytes = 2 KiB). The caller copies
 /// the output buffer to an array of the same bound in its CPU's syscall
 /// scratch buffer (`syscall::scratch`, so the DERIVATION write lock can be
@@ -552,9 +594,9 @@ pub enum BatchStatus
     DeadLink,
 }
 
-/// Revoke descendants of `root` with at most [`MAX_REVOKE_EDITS`] O(1) tree
-/// edits, returning the references the freed slots held, for the caller to
-/// release outside the lock, and how the batch ended.
+/// Free at most [`MAX_REVOKE_EDITS`] descendants of `root`, returning the
+/// references the freed slots held, for the caller to release outside the
+/// lock, and how the batch ended.
 ///
 /// The root slot itself is NOT touched. On [`BatchStatus::MoreWork`] the
 /// caller must call again, re-acquiring the lock and revalidating the root
@@ -582,7 +624,7 @@ pub unsafe fn revoke_subtree_batch(root: SlotId) -> (&'static [Option<FreedRef>]
 
 /// [`revoke_subtree_batch`] with an edit budget of `budget` (clamped to
 /// 1..=[`MAX_REVOKE_EDITS`]), so a host test can end a revoke's batches
-/// between any two edits.
+/// between any two frees.
 ///
 /// # Safety
 ///
@@ -597,7 +639,7 @@ pub(crate) unsafe fn revoke_subtree_batch_with_budget(
     unsafe { revoke_batch(root, budget.clamp(1, MAX_REVOKE_EDITS)) }
 }
 
-/// The body of [`revoke_subtree_batch`]: at most `max_edits` edits, which is
+/// The body of [`revoke_subtree_batch`]: at most `max_edits` frees, which is
 /// at most [`MAX_REVOKE_EDITS`], the output buffer's length.
 ///
 /// # Safety
@@ -612,15 +654,17 @@ unsafe fn revoke_batch(root: SlotId, max_edits: usize)
     // length are never observed.
     let out = unsafe { &mut *core::ptr::addr_of_mut!(REVOKE_OBJECTS) };
     let mut out_count: usize = 0;
-    // Tree edits this batch (hoists + frees). Distinct from `out_count`:
-    // hoists and objectless slots produce no dealloc entry, and the batch
-    // bound caps lock hold time by edits performed, not objects collected.
+    // Slots freed this batch. Distinct from `out_count`: an objectless slot
+    // produces no dealloc entry.
     let mut steps: usize = 0;
 
     loop
     {
+        // Either end tells that children are left: after corruption the list
+        // can have lost one.
         // SAFETY: DERIVATION_LOCK held; ensures exclusive access to the tree.
-        let Some(head) = (unsafe { resolve_slot(root) }).and_then(|s| s.deriv_first_child.get())
+        let Some(head) = (unsafe { resolve_slot(root) })
+            .and_then(|s| s.deriv_first_child.get().or(s.deriv_last_child.get()))
         else
         {
             // Childless root: subtree cleared. (An unresolvable root lands
@@ -629,48 +673,35 @@ unsafe fn revoke_batch(root: SlotId, max_edits: usize)
             return (collected(out, out_count), BatchStatus::Cleared);
         };
 
+        // The first child names root back. A slot that does not is not its
+        // child but whatever has taken the index since, and is not freed.
         // SAFETY: DERIVATION_LOCK held; ensures exclusive access to the tree.
-        let Some(head_slot) = (unsafe { resolve_slot(head) })
-        else
+        let names_root =
+            unsafe { resolve_slot(head) }.is_some_and(|s| s.deriv_prev.get() == Some(root));
+        if !names_root
         {
             // SAFETY: DERIVATION_LOCK held (see Safety: corruption path).
-            unsafe { truncate_dead_link(root, head, "root child list") };
+            unsafe { truncate_dead_link(root, head) };
             return (collected(out, out_count), BatchStatus::DeadLink);
-        };
-        let grandchild = head_slot.deriv_first_child.get();
-
-        if let Some(g) = grandchild
-        {
-            // SAFETY: DERIVATION_LOCK held; ensures exclusive access to the tree.
-            if unsafe { resolve_slot(g) }.is_none()
-            {
-                // SAFETY: DERIVATION_LOCK held (see Safety: corruption path).
-                unsafe { truncate_dead_link(head, g, "child chain") };
-                return (collected(out, out_count), BatchStatus::DeadLink);
-            }
-            // Hoist: g leaves head's child list and becomes root's first
-            // child (head keeps its own list position).
-            // SAFETY: DERIVATION_LOCK held; g is live.
-            unsafe { unlink_node(g) };
-            // SAFETY: DERIVATION_LOCK held; g and root are live.
-            let linked = unsafe { link_child(root, g) };
-            debug_assert!(linked, "revoke hoist link dropped under DERIVATION_LOCK");
         }
-        else
+
+        // The head's children take its place on root's list, and it is freed,
+        // so every step frees a slot and the walk needs no stack.
+        // SAFETY: DERIVATION_LOCK held; head is a valid, live SlotId.
+        let (freed, sound) = unsafe { splice_free(head) };
+        // At most one object per step, and the batch ends after `max_edits` (at
+        // most `MAX_REVOKE_EDITS`) steps, so the buffer always has the entry.
+        // Were it full, the object would keep the reference its slot
+        // held: leaked, never freed while referenced.
+        if let Some(object) = freed
+            && let Some(entry) = out.get_mut(out_count)
         {
-            // Head is childless: unlink, free its slot, collect its object.
-            // SAFETY: DERIVATION_LOCK held; head is a valid, live SlotId.
-            // At most one object per step, and the batch ends before
-            // `max_edits` (at most `MAX_REVOKE_EDITS`) steps, so the buffer
-            // always has the entry.
-            // Were it full, the object would keep the reference its slot
-            // held: leaked, never freed while referenced.
-            if let Some(ptr) = unsafe { unlink_free_collect(head) }
-                && let Some(entry) = out.get_mut(out_count)
-            {
-                *entry = Some(ptr);
-                out_count = out_count.saturating_add(1);
-            }
+            *entry = Some(object);
+            out_count = out_count.saturating_add(1);
+        }
+        if !sound
+        {
+            return (collected(out, out_count), BatchStatus::DeadLink);
         }
 
         // Below `max_edits`, checked below: does not saturate.
@@ -690,30 +721,42 @@ fn collected(out: &'static [Option<FreedRef>], count: usize) -> &'static [Option
     out.get(..count).unwrap_or_default()
 }
 
-/// Containment for a dead derivation link: log it and cut `owner`'s
-/// `deriv_first_child`, abandoning the unreachable chain behind `dead`.
+/// Containment for a dead derivation link: log it and empty `owner`'s child
+/// list, abandoning the chain behind `dead`, the head that does not resolve
+/// or does not name `owner` back.
 ///
 /// Cutting the whole chain is the tightest containment available: the dead
-/// node's sibling links lived in storage reclaimed with its `CSpace`, so
-/// the rest of the chain cannot be located to splice past it. Any live
-/// nodes chained behind the dead link are abandoned. How each walk
-/// reports and recovers from this — the revoke walk's `DeadLink` error, the
-/// reparent walk (delete and move) completing before its
-/// caller frees `owner`, and the teardown drain continuing past it — is
+/// node's links lived in storage reclaimed with its `CSpace`, or were
+/// cleared when its slot was freed, so
+/// the rest of the chain cannot be located to splice past it. How a revoke
+/// reports this, and how a delete, a move and a teardown drain treat a node
+/// whose child list has a dead end, is
 /// defined in core/kernel/docs/capability-internals.md § Revocation
 /// Algorithm.
 ///
-/// An abandoned node keeps its `deriv_parent` (naming `owner`) and sibling
-/// links, so it is outside every ancestor's revoke reach from here on, and
-/// once `owner`'s index is recycled those links alias whatever occupies it.
-/// [`unlink_node`] writes a neighbour only if it still points back at the
-/// node, so the abandoned node's own later delete or move cannot edit the
-/// aliased slot's lists.
+/// An abandoned node keeps its links, the last one's to `owner` among them,
+/// so it is outside every ancestor's revoke reach from here on, and
+/// once a slot they name is recycled they alias whatever occupies it. Every
+/// edit writes a neighbour only through the link by which it names the node
+/// back ([`Place::take`]), so the abandoned node's own later delete or move
+/// cannot edit the aliased slot's lists.
 ///
 /// # Safety
 ///
 /// Caller must hold `DERIVATION_LOCK` write lock.
-pub(crate) unsafe fn truncate_dead_link(owner: SlotId, dead: SlotId, context: &str)
+unsafe fn truncate_dead_link(owner: SlotId, dead: SlotId)
+{
+    log_dead_link(dead, "revoke");
+    // SAFETY: DERIVATION_LOCK held (caller contract).
+    if let Some(owner_slot) = unsafe { resolve_slot(owner) }
+    {
+        owner_slot.deriv_first_child.set(None);
+        owner_slot.deriv_last_child.set(None);
+    }
+}
+
+/// Log a derivation link that does not lead to a live neighbour.
+fn log_dead_link(dead: SlotId, context: &str)
 {
     #[cfg(not(test))]
     crate::kprintln!(
@@ -724,38 +767,32 @@ pub(crate) unsafe fn truncate_dead_link(owner: SlotId, dead: SlotId, context: &s
     );
     #[cfg(test)]
     let _ = (dead, context);
-    // SAFETY: DERIVATION_LOCK held (caller contract).
-    if let Some(owner_slot) = unsafe { resolve_slot(owner) }
-    {
-        owner_slot.deriv_first_child.set(None);
-    }
 }
 
-/// Unlink `id` from the derivation tree, free its slot in its owning
-/// `CSpace`, and return the reference it held for the caller to release after
-/// the lock (`None` if the slot held no object or its `CSpace` is gone).
+/// Splice `id` out of the derivation tree ([`splice_out`]) and free its slot
+/// in its owning `CSpace`. Returns the reference it held, for the caller to
+/// release after the lock (`None` if the slot held no object or its `CSpace`
+/// is gone), and what the splice returned.
 ///
 /// # Safety
 ///
-/// Caller must hold `DERIVATION_LOCK` write lock. `id` must be childless —
-/// its subtree already cleared or hoisted away.
-unsafe fn unlink_free_collect(id: SlotId) -> Option<FreedRef>
+/// Caller must hold `DERIVATION_LOCK` write lock.
+unsafe fn splice_free(id: SlotId) -> (Option<FreedRef>, bool)
 {
     // SAFETY: DERIVATION_LOCK held (caller contract).
-    unsafe { unlink_node(id) };
-
-    let cs_ptr = crate::cap::lookup_cspace(id.cspace_id, id.epoch)?;
-
-    // SAFETY: a registry-resolved CSpace stays allocated while
-    // DERIVATION_LOCK is held.
-    let cs = unsafe { &*cs_ptr };
-    cs.free_slot(id.index.get())
+    let sound = unsafe { splice_out(id) };
+    let freed = crate::cap::lookup_cspace(id.cspace_id, id.epoch).and_then(|cs| {
+        // SAFETY: a registry-resolved CSpace stays allocated while
+        // DERIVATION_LOCK is held.
+        unsafe { &*cs }.free_slot(id.index.get())
+    });
+    (freed, sound)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 /// Host-test harness shared by the derivation-tree modules (`derivation`,
-/// `transfer`).
+/// `transfer`, `drain`, `forest_property`).
 ///
 /// Each test registers heap-backed `CSpaces` in the shared test registry
 /// under hard-coded ids unique to that test (the registry is a
@@ -767,9 +804,8 @@ unsafe fn unlink_free_collect(id: SlotId) -> Option<FreedRef>
 /// run. The global `DERIVATION_LOCK` is taken for fidelity with the
 /// production contract; these tests assert only after `write_unlock`, so
 /// a failing assertion unwinds without wedging the other tests on the
-/// lock (the `debug_assert!`s reachable under the hold —
-/// `revoke_subtree_batch`'s hoist-link check and `free_slot`'s refusal of an
-/// empty slot — guard conditions these tests never provoke).
+/// lock (`free_slot`'s `debug_assert!` on an empty slot, reachable under the
+/// hold, guards a condition these tests never provoke).
 #[cfg(test)]
 pub(crate) mod harness
 {
@@ -807,12 +843,11 @@ pub(crate) mod harness
     #[derive(Clone, Copy)]
     pub(crate) struct Links
     {
-        pub(crate) parent: Option<SlotId>,
         pub(crate) prev: Option<SlotId>,
         pub(crate) next: Option<SlotId>,
     }
 
-    /// Hand-write `id`'s derivation links; `false` if the slot does not
+    /// Hand-write `id`'s own place in a list; `false` if the slot does not
     /// resolve. Callers assert on the result after releasing the lock.
     ///
     /// # Safety
@@ -825,13 +860,79 @@ pub(crate) mod harness
         {
             Some(slot) =>
             {
-                slot.deriv_parent.set(links.parent);
-                slot.deriv_prev_sibling.set(links.prev);
-                slot.deriv_next_sibling.set(links.next);
+                slot.deriv_prev.set(links.prev);
+                slot.deriv_next.set(links.next);
                 true
             }
             None => false,
         }
+    }
+
+    /// The most links a helper follows along one list, so that a cyclic one
+    /// ends the walk, not the suite.
+    const WALK_LIMIT: usize = 100_000;
+
+    /// `id`'s parent, found as no production path finds it: along the list to
+    /// the last child, whose next link names the parent. `None` for a root
+    /// and for a slot that does not resolve.
+    ///
+    /// # Safety
+    ///
+    /// `DERIVATION_LOCK` must be held.
+    pub(crate) unsafe fn parent_of(id: SlotId) -> Option<SlotId>
+    {
+        let mut cur = id;
+        for _ in 0..WALK_LIMIT
+        {
+            // SAFETY: caller contract.
+            let next = unsafe { resolve_slot(cur) }?.deriv_next.get()?;
+            // SAFETY: caller contract.
+            if unsafe { resolve_slot(next) }?.deriv_last_child.get() == Some(cur)
+            {
+                return Some(next);
+            }
+            cur = next;
+        }
+        None
+    }
+
+    /// `id`'s children, first to last, when the list is sound: every child
+    /// names the one before it back, and both ends name `id`. `None` when it
+    /// is not, or `id` does not resolve.
+    ///
+    /// # Safety
+    ///
+    /// `DERIVATION_LOCK` must be held.
+    pub(crate) unsafe fn children_of(id: SlotId) -> Option<Vec<SlotId>>
+    {
+        // SAFETY: caller contract.
+        let slot = unsafe { resolve_slot(id) }?;
+        let last = slot.deriv_last_child.get();
+        let mut out = Vec::new();
+        let Some(mut cur) = slot.deriv_first_child.get()
+        else
+        {
+            return last.is_none().then_some(out);
+        };
+        let mut before = id;
+        while out.len() < WALK_LIMIT
+        {
+            // SAFETY: caller contract.
+            let child = unsafe { resolve_slot(cur) }?;
+            if child.deriv_prev.get() != Some(before)
+            {
+                return None;
+            }
+            out.push(cur);
+            let next = child.deriv_next.get()?;
+            if Some(cur) == last
+            {
+                return (next == id).then_some(out);
+            }
+            before = cur;
+            cur = next;
+        }
+        None
     }
 
     pub(crate) fn count_populated(cs: *mut CSpace) -> usize
@@ -985,16 +1086,17 @@ mod tests
         // SAFETY: test ownership.
         let root_slot = unsafe { (*cs).slot(root.index.get()) }.expect("root slot");
         assert_eq!(root_slot.tag(), CapTag::Endpoint, "root untouched");
-        assert_eq!(root_slot.deriv_first_child.get(), None, "root childless");
+        assert!(root_slot.unlinked(), "root childless");
         crate::cap::unregister_cspace(ID);
     }
 
-    // A chain of N nodes needs 2N-1 edits (N-1 hoists + N frees), so
-    // N = 150 forces exactly one MoreWork boundary at 256 edits.
-    const BUDGET_CHAIN: usize = 150;
+    // A step frees one slot, so this chain takes exactly two batches.
+    const BUDGET_CHAIN: usize = MAX_REVOKE_EDITS + 44;
 
+    // Defect guarded: a batch that frees more than its bound in one hold, or
+    // a step that frees nothing.
     #[test]
-    fn revoke_batch_stops_at_edit_budget_then_clears()
+    fn revoke_batch_frees_its_budget_then_clears()
     {
         const ID: crate::cap::slot::CSpaceId = 3102;
         let cs = mk_registered_cspace(ID);
@@ -1014,67 +1116,47 @@ mod tests
 
         assert!(linked, "setup chain must land");
         assert_eq!(first_status, BatchStatus::MoreWork);
-        assert!(
-            first_freed < BUDGET_CHAIN,
-            "budgeted batch must leave survivors ({first_freed} freed)"
-        );
+        assert_eq!(first_freed, MAX_REVOKE_EDITS);
         assert_eq!(second_status, BatchStatus::Cleared);
         assert_eq!(first_freed + second_freed, BUDGET_CHAIN);
         assert_eq!(count_populated(cs), 1, "only the root survives");
         crate::cap::unregister_cspace(ID);
     }
 
+    // Defect guarded: a survivor of a batch that lost an ancestor still live,
+    // which that ancestor's own revoke would then miss.
     #[test]
-    fn revoke_batch_hoists_survivors_under_root_between_batches()
+    fn revoke_batch_leaves_survivors_below_their_live_ancestors()
     {
         const ID: crate::cap::slot::CSpaceId = 3105;
         let cs = mk_registered_cspace(ID);
         let root = occupy(cs, ID);
-        let nodes = occupy_many(cs, ID, BUDGET_CHAIN);
+        let [a, b, a1, a2, a1x] = [(); 5].map(|()| occupy(cs, ID));
         DERIVATION_LOCK.write_lock();
-        // SAFETY: DERIVATION_LOCK held; all nodes live.
-        let linked = unsafe { link_chain(root, &nodes) };
-
-        // SAFETY: DERIVATION_LOCK held.
-        let (first_objects, first_status) = unsafe { revoke_subtree_batch(root) };
-        let first_freed = first_objects.len();
-
-        // Between batches, every survivor must be a direct child of root.
-        // No panics while the global lock is held — capture, unlock, assert.
-        let mut survivors = 0;
-        let mut all_hoisted = true;
-        // SAFETY: DERIVATION_LOCK held.
-        let mut cur = unsafe { resolve_slot(root) }.and_then(|s| s.deriv_first_child.get());
-        let mut all_resolved = true;
-        // Bounded: a cyclic list must end the walk, not the suite.
-        let expected_survivors = BUDGET_CHAIN - first_freed;
-        let mut walk_bounded = true;
-        while let Some(node) = cur
+        let mut linked = true;
+        // A link goes first in its list: root → [a → [a1 → [a1x], a2], b].
+        for (parent, child) in [(root, b), (root, a), (a, a2), (a, a1), (a1, a1x)]
         {
-            // SAFETY: DERIVATION_LOCK held.
-            let Some(slot) = (unsafe { resolve_slot(node) })
-            else
-            {
-                all_resolved = false;
-                break;
-            };
-            all_hoisted &= slot.deriv_parent.get() == Some(root);
-            survivors += 1;
-            if survivors > expected_survivors
-            {
-                walk_bounded = false;
-                break;
-            }
-            cur = slot.deriv_next_sibling.get();
+            // SAFETY: DERIVATION_LOCK held; both slots live.
+            linked &= unsafe { link_child(parent, child) };
         }
+        // SAFETY: DERIVATION_LOCK held.
+        let (objects, status) = unsafe { revoke_subtree_batch_with_budget(root, 1) };
+        let freed = objects.len();
+        // SAFETY: DERIVATION_LOCK held.
+        let lists = [root, a1].map(|s| unsafe { children_of(s) });
+        // SAFETY: DERIVATION_LOCK held.
+        let gone = unsafe { resolve_slot(a) }.is_none();
         DERIVATION_LOCK.write_unlock();
 
-        assert!(linked, "setup chain must land");
-        assert!(walk_bounded, "root's child list must not cycle");
-        assert_eq!(first_status, BatchStatus::MoreWork);
-        assert!(all_resolved, "every survivor must resolve");
-        assert!(all_hoisted, "every survivor hoisted under root");
-        assert_eq!(survivors, expected_survivors);
+        assert!(linked, "setup links must land");
+        assert_eq!((freed, status), (1, BatchStatus::MoreWork));
+        assert!(gone, "the first child is freed");
+        assert_eq!(
+            lists,
+            [Some(vec![a1, a2, b]), Some(vec![a1x])],
+            "its children take its place, their own below them"
+        );
         crate::cap::unregister_cspace(ID);
     }
 
@@ -1099,7 +1181,7 @@ mod tests
         // SAFETY: DERIVATION_LOCK held.
         let root_first = unsafe { resolve_slot(root) }.and_then(|s| s.deriv_first_child.get());
         // SAFETY: DERIVATION_LOCK held.
-        let live_prev = unsafe { resolve_slot(live_child) }.map(|s| s.deriv_prev_sibling.get());
+        let live_prev = unsafe { resolve_slot(live_child) }.map(|s| s.deriv_prev.get());
         DERIVATION_LOCK.write_unlock();
 
         assert!(linked, "setup links must land");
@@ -1111,256 +1193,322 @@ mod tests
         );
         assert_eq!(
             live_prev,
-            Some(None),
-            "former head's prev link must be untouched"
+            Some(Some(root)),
+            "the first child's prev link must be untouched"
         );
         crate::cap::unregister_cspace(ID_A);
     }
 
+    /// Every shape a splice meets: `node` with `before` siblings before it and
+    /// `after` after it, under a parent or (a deleted root's children) under
+    /// none, with `kids` children of its own.
+    struct Shape
+    {
+        parent: Option<SlotId>,
+        before: Vec<SlotId>,
+        node: SlotId,
+        after: Vec<SlotId>,
+        kids: Vec<SlotId>,
+    }
+
+    /// Run `edit` on each shape of up to two siblings a side and three
+    /// children, and check the list the node was on afterwards: `expect` names
+    /// its members, first to last.
+    fn for_each_shape(
+        id: crate::cap::slot::CSpaceId,
+        edit: impl Fn(*mut crate::cap::cspace::CSpace, &Shape) -> Option<SlotId>,
+        expect: impl Fn(&Shape, Option<SlotId>) -> Vec<SlotId>,
+    )
+    {
+        let cs = mk_registered_cspace(id);
+        for case in 0..3 * 3 * 4 * 2
+        {
+            let (before, after) = (case % 3, case / 3 % 3);
+            let (kids, rootless) = (case / 9 % 4, case / 36 == 1);
+            let root = occupy(cs, id);
+            let shape = Shape {
+                parent: (!rootless).then_some(root),
+                before: occupy_many(cs, id, before),
+                node: occupy(cs, id),
+                after: occupy_many(cs, id, after),
+                kids: occupy_many(cs, id, kids),
+            };
+            let list = [&shape.before[..], &[shape.node], &shape.after[..]].concat();
+            DERIVATION_LOCK.write_lock();
+            let mut linked = true;
+            for (parent, children) in [(root, &list), (shape.node, &shape.kids)]
+            {
+                for &child in children.iter().rev()
+                {
+                    // SAFETY: DERIVATION_LOCK held; both slots live.
+                    linked &= unsafe { link_child(parent, child) };
+                }
+            }
+            // SAFETY: DERIVATION_LOCK held.
+            let sound = !rootless || unsafe { splice_out(root) };
+            DERIVATION_LOCK.write_unlock();
+            assert!(linked && sound, "case {case}: setup");
+
+            let new = edit(cs, &shape);
+            let expected = expect(&shape, new);
+
+            DERIVATION_LOCK.write_lock();
+            // SAFETY: DERIVATION_LOCK held.
+            let node_out = unsafe { resolve_slot(shape.node) }.map(CapabilitySlot::unlinked);
+            // SAFETY: DERIVATION_LOCK held.
+            let listed = unsafe { children_of(root) };
+            let ends: Vec<_> = expected
+                .iter()
+                .map(|&s| {
+                    // SAFETY: DERIVATION_LOCK held.
+                    unsafe { resolve_slot(s) }.map(|s| (s.deriv_prev.get(), s.deriv_next.get()))
+                })
+                .collect();
+            // SAFETY: DERIVATION_LOCK held.
+            let moved_kids = new.map(|new| unsafe { children_of(new) });
+            DERIVATION_LOCK.write_unlock();
+
+            assert_eq!(node_out, Some(true), "case {case}: the node is out");
+            let in_root = if rootless
+            {
+                Vec::new()
+            }
+            else
+            {
+                expected.clone()
+            };
+            assert_eq!(listed, Some(in_root), "case {case}: the parent's list");
+            for (i, link) in ends.into_iter().enumerate()
+            {
+                let before = i.checked_sub(1).map(|i| expected[i]).or(shape.parent);
+                let after = expected.get(i + 1).copied().or(shape.parent);
+                assert_eq!(link, Some((before, after)), "case {case}: member {i}");
+            }
+            if let Some(kids) = moved_kids
+            {
+                assert_eq!(kids, Some(shape.kids.clone()), "case {case}: its children");
+            }
+        }
+        crate::cap::unregister_cspace(id);
+    }
+
+    // Defect guarded: a delete that drops, reorders or misplaces the deleted
+    // node's children, or leaves an end of a list naming it.
     #[test]
-    fn unlink_node_leaves_non_backpointing_neighbours_untouched()
+    fn splice_out_puts_the_children_in_the_nodes_place()
+    {
+        for_each_shape(
+            3108,
+            |_, shape| {
+                DERIVATION_LOCK.write_lock();
+                // SAFETY: DERIVATION_LOCK held; the node is live.
+                let sound = unsafe { splice_out(shape.node) };
+                DERIVATION_LOCK.write_unlock();
+                assert!(sound, "every link of the node is live");
+                None
+            },
+            |shape, _| [&shape.before[..], &shape.kids[..], &shape.after[..]].concat(),
+        );
+    }
+
+    // Defect guarded: a move that changes the place, or loses a child, of the
+    // capability it moves.
+    #[test]
+    fn replace_gives_the_new_slot_the_place_and_the_children()
+    {
+        const ID: crate::cap::slot::CSpaceId = 3109;
+        for_each_shape(
+            ID,
+            |cs, shape| {
+                let new = occupy(cs, ID);
+                DERIVATION_LOCK.write_lock();
+                // SAFETY: DERIVATION_LOCK held; both slots are live.
+                unsafe { replace(shape.node, new) };
+                DERIVATION_LOCK.write_unlock();
+                Some(new)
+            },
+            |shape, new| {
+                let new = new.expect("the new slot");
+                [&shape.before[..], &[new], &shape.after[..]].concat()
+            },
+        );
+    }
+
+    // Defect guarded: a node abandoned behind a dead link whose own delete
+    // edits whatever has taken the index a stale link of it names.
+    #[test]
+    fn splice_out_leaves_slots_that_do_not_name_the_node_back_untouched()
     {
         const ID: crate::cap::slot::CSpaceId = 3114;
         let cs = mk_registered_cspace(ID);
-        let parent = occupy(cs, ID);
-        let real_first = occupy(cs, ID);
-        let prev = occupy(cs, ID);
-        let next = occupy(cs, ID);
-        let orphan = occupy(cs, ID);
+        let [parent, first, second, orphan] = [(); 4].map(|()| occupy(cs, ID));
         DERIVATION_LOCK.write_lock();
-        let mut linked = true;
-        // SAFETY: DERIVATION_LOCK held; both slots live.
-        linked &= unsafe { link_child(parent, real_first) };
-        // Give both siblings a link of their own, so an ungated write of
-        // `None` into them would be observable.
+        let mut set = true;
+        for child in [second, first]
+        {
+            // SAFETY: DERIVATION_LOCK held; both slots live.
+            set &= unsafe { link_child(parent, child) };
+        }
+        let mut sound = Vec::new();
+        let mut lists = Vec::new();
+        // As a first child, as a last one, and between two siblings.
+        for (prev, next) in [(parent, first), (second, parent), (first, second)]
+        {
+            let links = Links {
+                prev: Some(prev),
+                next: Some(next),
+            };
+            // SAFETY: DERIVATION_LOCK held.
+            set &= unsafe { set_links(orphan, links) };
+            // SAFETY: DERIVATION_LOCK held.
+            sound.push(unsafe { splice_out(orphan) });
+            // SAFETY: DERIVATION_LOCK held.
+            lists.push(unsafe { children_of(parent) });
+        }
         // SAFETY: DERIVATION_LOCK held.
-        let mut wrote = unsafe {
-            set_links(
-                next,
-                Links {
-                    parent: None,
-                    prev: Some(real_first),
-                    next: None,
-                },
-            )
-        };
-        // SAFETY: DERIVATION_LOCK held.
-        wrote &= unsafe {
-            set_links(
-                prev,
-                Links {
-                    parent: None,
-                    prev: None,
-                    next: Some(real_first),
-                },
-            )
-        };
-
-        // The orphan's links name neighbours that do not point back at it —
-        // the shape a node abandoned behind a dead link takes once its
-        // recorded parent's index has been recycled.
-        // SAFETY: DERIVATION_LOCK held.
-        wrote &= unsafe {
-            set_links(
-                orphan,
-                Links {
-                    parent: Some(parent),
-                    prev: None,
-                    next: Some(next),
-                },
-            )
-        };
-        // SAFETY: DERIVATION_LOCK held.
-        unsafe { unlink_node(orphan) };
-        // SAFETY: DERIVATION_LOCK held.
-        let parent_first = unsafe { resolve_slot(parent) }.and_then(|s| s.deriv_first_child.get());
-        // SAFETY: DERIVATION_LOCK held.
-        let next_prev = unsafe { resolve_slot(next) }.map(|s| s.deriv_prev_sibling.get());
-        // SAFETY: DERIVATION_LOCK held.
-        let orphan_links = unsafe { resolve_slot(orphan) }.map(|s| {
-            (
-                s.deriv_parent.get(),
-                s.deriv_prev_sibling.get(),
-                s.deriv_next_sibling.get(),
-            )
-        });
-
-        // Sibling variant: prev names a predecessor that does not point back.
-        // SAFETY: DERIVATION_LOCK held.
-        wrote &= unsafe {
-            set_links(
-                orphan,
-                Links {
-                    parent: Some(parent),
-                    prev: Some(prev),
-                    next: None,
-                },
-            )
-        };
-        // SAFETY: DERIVATION_LOCK held.
-        unsafe { unlink_node(orphan) };
-        // SAFETY: DERIVATION_LOCK held.
-        let prev_next = unsafe { resolve_slot(prev) }.map(|s| s.deriv_next_sibling.get());
+        let out = unsafe { resolve_slot(orphan) }.map(CapabilitySlot::unlinked);
         DERIVATION_LOCK.write_unlock();
 
-        assert!(linked, "setup links must land");
-        assert!(wrote, "every hand-written slot must resolve");
-        assert_eq!(
-            parent_first,
-            Some(real_first),
-            "a parent whose first child is not the node must be untouched"
-        );
-        assert_eq!(
-            next_prev,
-            Some(Some(real_first)),
-            "a next sibling that does not point back must be untouched"
-        );
-        assert_eq!(
-            orphan_links,
-            Some((None, None, None)),
-            "the node itself leaves the tree"
-        );
-        assert_eq!(
-            prev_next,
-            Some(Some(real_first)),
-            "a prev sibling that does not point back must be untouched"
-        );
-        crate::cap::unregister_cspace(ID);
-    }
-
-    #[test]
-    fn reparent_children_moves_children_in_batches()
-    {
-        const ID: crate::cap::slot::CSpaceId = 3108;
-        let cs = mk_registered_cspace(ID);
-        let root = occupy(cs, ID);
-        let mid = occupy(cs, ID);
-        let children = occupy_many(cs, ID, 3);
-        DERIVATION_LOCK.write_lock();
-        let mut linked = true;
-        // SAFETY: DERIVATION_LOCK held; all slots live.
-        linked &= unsafe { link_child(root, mid) };
-        for child in &children
-        {
-            // SAFETY: as above.
-            linked &= unsafe { link_child(mid, *child) };
-        }
-        // SAFETY: DERIVATION_LOCK held.
-        let first = unsafe { reparent_children(mid, Some(root), 2) };
-        // SAFETY: DERIVATION_LOCK held.
-        let second = unsafe { reparent_children(mid, Some(root), 2) };
-        // SAFETY: DERIVATION_LOCK held.
-        let mid_children = unsafe { resolve_slot(mid) }.and_then(|s| s.deriv_first_child.get());
-        let mut parents_ok = true;
-        for child in &children
-        {
-            // SAFETY: DERIVATION_LOCK held.
-            parents_ok &=
-                unsafe { resolve_slot(*child) }.is_some_and(|s| s.deriv_parent.get() == Some(root));
-        }
-        // Bounded: a cyclic list must end the walk, not the suite. The
-        // longest legitimate list is `mid` plus its children.
-        let expected_list = children.len() + 1;
-        let mut root_list = 0;
-        let mut walk_bounded = true;
-        // SAFETY: DERIVATION_LOCK held.
-        let mut cur = unsafe { resolve_slot(root) }.and_then(|s| s.deriv_first_child.get());
-        while let Some(node) = cur
-        {
-            root_list += 1;
-            if root_list > expected_list
-            {
-                walk_bounded = false;
-                break;
-            }
-            // SAFETY: DERIVATION_LOCK held.
-            cur = unsafe { resolve_slot(node) }.and_then(|s| s.deriv_next_sibling.get());
-        }
-        DERIVATION_LOCK.write_unlock();
-
-        assert!(linked, "setup links must land");
-        assert!(walk_bounded, "root's child list must not cycle");
-        assert!(!first, "a two-edit budget must leave a third child");
-        assert!(second, "the second batch must finish the list");
-        assert_eq!(mid_children, None, "mid has no children left");
-        assert!(parents_ok, "every child now hangs under root");
-        assert_eq!(
-            root_list, expected_list,
-            "root lists mid plus its former grandchildren"
-        );
-        assert_eq!(count_populated(cs), 5, "reparenting frees nothing");
-        crate::cap::unregister_cspace(ID);
-    }
-
-    #[test]
-    fn reparent_children_unresolvable_new_parent_leaves_clean_roots()
-    {
-        const ID_A: crate::cap::slot::CSpaceId = 3109;
-        const ID_B: crate::cap::slot::CSpaceId = 3110;
-        let cs_a = mk_registered_cspace(ID_A);
-        let cs_b = mk_registered_cspace(ID_B);
-        let parent = occupy(cs_b, ID_B);
-        let mid = occupy(cs_a, ID_A);
-        let children = occupy_many(cs_a, ID_A, 2);
-        DERIVATION_LOCK.write_lock();
-        // SAFETY: DERIVATION_LOCK held; all slots live.
-        let mut linked = unsafe { link_child(parent, mid) };
-        for child in &children
-        {
-            // SAFETY: as above.
-            linked &= unsafe { link_child(mid, *child) };
-        }
-        // The grandparent's CSpace vanishes; mid's parent link is now dead.
-        crate::cap::unregister_cspace(ID_B);
-        // SAFETY: DERIVATION_LOCK held.
-        let done = unsafe { reparent_children(mid, Some(parent), MAX_REPARENT_EDITS) };
-        let mut clean_roots = true;
-        for child in &children
-        {
-            // SAFETY: DERIVATION_LOCK held.
-            clean_roots &= unsafe { resolve_slot(*child) }.is_some_and(|s| {
-                s.deriv_parent.get().is_none()
-                    && s.deriv_prev_sibling.get().is_none()
-                    && s.deriv_next_sibling.get().is_none()
-            });
-        }
-        // SAFETY: DERIVATION_LOCK held.
-        let mid_children = unsafe { resolve_slot(mid) }.and_then(|s| s.deriv_first_child.get());
-        DERIVATION_LOCK.write_unlock();
-
-        assert!(linked, "setup links must land");
-        assert!(done);
+        assert!(set, "setup must land");
+        assert_eq!(sound, [false; 3], "each dead link is reported");
         assert!(
-            clean_roots,
-            "children of a vanished grandparent become clean roots"
+            lists.iter().all(|l| *l == Some(vec![first, second])),
+            "the list the stale links name is as it was: {lists:?}"
         );
-        assert_eq!(mid_children, None);
-        crate::cap::unregister_cspace(ID_A);
+        assert_eq!(out, Some(true), "the node itself leaves the tree");
+        crate::cap::unregister_cspace(ID);
     }
 
+    // Defect guarded: a stale sibling link whose index a child of the node has
+    // taken, which names the node back as its parent: taken for a sibling, the
+    // child would be linked to itself.
     #[test]
-    fn reparent_children_dead_child_link_truncates()
+    fn a_child_at_a_stale_neighbours_index_is_no_neighbour()
+    {
+        const ID: crate::cap::slot::CSpaceId = 3110;
+        let cs = mk_registered_cspace(ID);
+        let node = occupy(cs, ID);
+        let child = occupy(cs, ID);
+        for (prev, next) in [(Some(child), None), (None, Some(child))]
+        {
+            DERIVATION_LOCK.write_lock();
+            // SAFETY: DERIVATION_LOCK held; both slots live.
+            let mut set = unsafe { link_child(node, child) };
+            // SAFETY: DERIVATION_LOCK held.
+            set &= unsafe { set_links(node, Links { prev, next }) };
+            // SAFETY: DERIVATION_LOCK held.
+            let sound = unsafe { splice_out(node) };
+            // SAFETY: DERIVATION_LOCK held.
+            let out = [node, child]
+                // SAFETY: DERIVATION_LOCK held.
+                .map(|s| unsafe { resolve_slot(s) }.map(CapabilitySlot::unlinked));
+            DERIVATION_LOCK.write_unlock();
+
+            assert!(set, "setup must land");
+            assert!(!sound, "the stale link is reported");
+            assert_eq!(out, [Some(true); 2], "the child is a root alone");
+        }
+        crate::cap::unregister_cspace(ID);
+    }
+
+    // Defect guarded: a child list with a dead end spliced into the parent's,
+    // so that the dead link reaches a list that was sound.
+    #[test]
+    fn splice_out_drops_a_child_list_with_a_dead_end()
     {
         const ID_A: crate::cap::slot::CSpaceId = 3111;
         const ID_B: crate::cap::slot::CSpaceId = 3112;
         let cs_a = mk_registered_cspace(ID_A);
+        let [root, front, back] = [(); 3].map(|()| occupy(cs_a, ID_A));
         let cs_b = mk_registered_cspace(ID_B);
-        let mid = occupy(cs_a, ID_A);
-        let foreign_child = occupy(cs_b, ID_B);
+        let foreign = occupy_many(cs_b, ID_B, 2);
+        let live = occupy_many(cs_a, ID_A, 2);
         DERIVATION_LOCK.write_lock();
-        // SAFETY: DERIVATION_LOCK held; both slots live.
-        let linked = unsafe { link_child(mid, foreign_child) };
+        let mut linked = true;
+        // root → [front → [dead, live], back → [live, dead]].
+        for (parent, child) in [
+            (root, back),
+            (root, front),
+            (front, live[0]),
+            (front, foreign[0]),
+            (back, foreign[1]),
+            (back, live[1]),
+        ]
+        {
+            // SAFETY: DERIVATION_LOCK held; both slots live.
+            linked &= unsafe { link_child(parent, child) };
+        }
         crate::cap::unregister_cspace(ID_B);
         // SAFETY: DERIVATION_LOCK held.
-        let done = unsafe { reparent_children(mid, None, MAX_REPARENT_EDITS) };
+        let sound = [front, back].map(|s| unsafe { splice_out(s) });
         // SAFETY: DERIVATION_LOCK held.
-        let mid_children = unsafe { resolve_slot(mid) }.and_then(|s| s.deriv_first_child.get());
+        let left = unsafe { children_of(root) };
+        // The live children were abandoned with their links; each leaves by
+        // its own delete, touching nothing.
+        // SAFETY: DERIVATION_LOCK held.
+        let late = [live[0], live[1]].map(|s| unsafe { splice_out(s) });
+        // SAFETY: DERIVATION_LOCK held.
+        let after = unsafe { children_of(root) };
         DERIVATION_LOCK.write_unlock();
 
-        assert!(linked, "setup link must land");
-        assert!(done, "a dead head ends the walk");
-        assert_eq!(mid_children, None, "the dangling chain is cut");
+        assert!(linked, "setup links must land");
+        assert_eq!(sound, [false; 2], "a dead end is reported, at either end");
+        assert_eq!(left, Some(vec![]), "nothing of the dropped lists is linked");
+        assert_eq!(late, [false; 2]);
+        assert_eq!(after, Some(vec![]));
         crate::cap::unregister_cspace(ID_A);
+    }
+
+    // Defect guarded: a revoke that frees the unrelated capability at an index
+    // a stale child link names, or that reports a list which lost a member as
+    // cleared.
+    #[test]
+    fn revoke_batch_does_not_free_what_took_a_dead_childs_index()
+    {
+        const ID: crate::cap::slot::CSpaceId = 3115;
+        let cs = mk_registered_cspace(ID);
+        let root = occupy(cs, ID);
+        let kids = occupy_many(cs, ID, 3);
+        DERIVATION_LOCK.write_lock();
+        let mut linked = true;
+        for &child in kids.iter().rev()
+        {
+            // SAFETY: DERIVATION_LOCK held; both slots live.
+            linked &= unsafe { link_child(root, child) };
+        }
+        // The middle child freed without a splice, and its index taken.
+        // SAFETY: single-threaded test ownership.
+        unsafe { (*cs).free_slot(kids[1].index.get()) };
+        DERIVATION_LOCK.write_unlock();
+        let other = occupy(cs, ID);
+
+        let mut results = Vec::new();
+        for _ in 0..3
+        {
+            DERIVATION_LOCK.write_lock();
+            // SAFETY: DERIVATION_LOCK held.
+            let (objects, status) = unsafe { revoke_subtree_batch(root) };
+            results.push((objects.len(), status));
+            DERIVATION_LOCK.write_unlock();
+        }
+
+        assert!(linked, "setup links must land");
+        assert_eq!(other, kids[1], "the index is recycled");
+        assert_eq!(
+            results,
+            [
+                (1, BatchStatus::DeadLink),
+                (0, BatchStatus::DeadLink),
+                (0, BatchStatus::Cleared)
+            ],
+            "the first child is freed, the lost end reported, then nothing is left"
+        );
+        assert_eq!(
+            count_populated(cs),
+            3,
+            "the root, the unrelated capability and the abandoned one"
+        );
+        crate::cap::unregister_cspace(ID);
     }
 
     #[test]

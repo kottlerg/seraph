@@ -297,15 +297,14 @@ impl IpcDelivery
 /// message, or `data_count > MSG_REGS_DATA_MAX` or `cap_count > 0` from a
 /// thread with no IPC buffer page), `InvalidAddress` (the
 /// IPC buffer page is unmapped), `InvalidState` (a cap slot is
-/// pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
-/// transfer), `QuotaExceeded` (a cap's object has its reference count at its
-/// 2^30 ceiling), `NoReceiver` (no capability with the Receive right on the
-/// endpoint is left, at the call or while it was queued), or `Interrupted`
-/// (the call was cancelled while blocked, including by the receiver receiving
-/// again before it replied). A `data_count` above `MSG_DATA_WORDS_MAX` or a
-/// `cap_count` above `MSG_CAP_SLOTS_MAX` is clamped to the maximum, not
-/// rejected. Cap-slot problems are rejected before the caller blocks; a
-/// refusal arising only afterwards delivers the message with zero caps.
+/// pinned by an in-flight `SYS_CAP_REVOKE`), `QuotaExceeded` (a cap's object has its
+/// reference count at its 2^30 ceiling), `NoReceiver` (no capability with the Receive
+/// right on the endpoint is left, at the call or while it was queued), or `Interrupted`
+/// (the call was cancelled while blocked, including by the receiver receiving again
+/// before it replied). A `data_count` above `MSG_DATA_WORDS_MAX` or a `cap_count` above
+/// `MSG_CAP_SLOTS_MAX` is clamped to the maximum, not rejected. Cap-slot problems are
+/// rejected before the caller blocks; a refusal arising only afterwards delivers the
+/// message with zero caps.
 #[doc(hidden)]
 #[inline]
 pub fn raw_ipc_call(
@@ -433,8 +432,7 @@ pub fn raw_ipc_recv_timeout(ep: u64, timeout_ms: u64) -> Result<IpcDelivery, i64
 /// repeated in the reply, or `data_count > MSG_REGS_DATA_MAX` or
 /// `cap_count > 0` from a thread with no IPC buffer page), `InvalidAddress` (the
 /// IPC buffer page is unmapped), `InvalidState` (a reply cap slot
-/// is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC
-/// capability transfer), `QuotaExceeded` (the caller's `CSpace` directory
+/// is pinned by an in-flight `SYS_CAP_REVOKE`), `QuotaExceeded` (the caller's `CSpace` directory
 /// cannot accept the reply caps, or a reply cap's object has its reference
 /// count at its 2^30 ceiling), or `OutOfMemory` (the caller's `CSpace` slot
 /// pool cannot back them). The reply never blocks, so it never
@@ -685,8 +683,8 @@ pub fn cap_create_notification(memory_cap: u64) -> Result<u64, i64>
 /// As [`cap_create_endpoint`], and `InvalidCapability` if `anchor` is not a
 /// live Endpoint capability (a null handle, 0, is refused here, since the
 /// kernel reads it as no anchor and would insert a derivation root), or
-/// `InvalidState` if a revoke, move, or IPC capability transfer is in flight
-/// on it. A refused call carves nothing and inserts nothing.
+/// `InvalidState` if a revoke is in flight on it. A refused call carves nothing and
+/// inserts nothing.
 #[inline]
 pub fn cap_create_endpoint_anchored(memory_cap: u64, anchor: u64) -> Result<u64, i64>
 {
@@ -1111,21 +1109,19 @@ pub unsafe fn mem_protect(
 /// the tail's whatever rights `memory_cap` has, unless the region was minted
 /// without `RETYPE`, where both stay 0. A new
 /// child cap covering `[base + split_offset, base + orig_size)` is
-/// inserted in the caller's `CSpace` as a derivation sibling of the
-/// parent. Returns the tail's capability handle (slot index plus generation).
-/// The parent's object must be named by `memory_cap`'s slot alone: no
-/// derivation or copy of it, in any `CSpace`, may be live
+/// inserted in the caller's `CSpace` as a derivation root. Returns the tail's capability
+/// handle (slot index plus generation). The parent's object must be named by
+/// `memory_cap`'s slot alone: no derivation or copy of it, in any `CSpace`, may be live
 /// (core/kernel/docs/syscalls.md § `SYS_MEMORY_SPLIT`).
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidArgument` (`split_offset`
 /// not page-aligned, out of range, inside the cap's bump region, or another
 /// slot names the parent's object), `InvalidCapability` (also a parent a
-/// concurrent delete freed before the tail was linked), `InvalidState` (a
-/// `cap_revoke`, `cap_move`, or IPC capability transfer is in flight on the
-/// parent), `InsufficientRights` (cap lacks Map), `OutOfMemory` (the caller's
-/// `CSpace` pool cannot back the tail's slot or its body, which comes from
-/// the pool's body arena; `syscall_abi::cspace_topup_pages`), or
+/// concurrent delete freed before the tail was inserted), `InvalidState` (a
+/// `cap_revoke` is in flight on the parent), `InsufficientRights` (cap lacks Map),
+/// `OutOfMemory` (the caller's `CSpace` pool cannot back the tail's slot or its body,
+/// which comes from the pool's body arena; `syscall_abi::cspace_topup_pages`), or
 /// `QuotaExceeded` (`CSpace` directory structurally full).
 #[expect(
     clippy::cast_sign_loss,
@@ -1146,7 +1142,7 @@ pub fn memory_split(memory_cap: u64, split_offset: u64) -> Result<u64, i64>
 /// Inverse of [`memory_split`]. `parent_cap` covers the
 /// physically-lower half and `tail_cap` the upper;
 /// `parent.base + parent.size == tail.base` is required. Both caps must
-/// share the same rights, `owns_memory` state, and derivation parent, and
+/// share the same rights and `owns_memory` state, and
 /// each object must be named by its own slot alone (no live derivation or
 /// copy of either, in any `CSpace`). The tail must be virgin (no live
 /// retypes against it).
@@ -1163,11 +1159,11 @@ pub fn memory_split(memory_cap: u64, split_offset: u64) -> Result<u64, i64>
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidArgument` (same slot or
 /// object, rights or ownership-flag mismatch, not contiguous, tail not
-/// virgin, not siblings, or another slot names either object),
+/// virgin, or another slot names either object),
 /// `InvalidCapability` (also a cap a concurrent delete freed before the
 /// merge took the derivation lock),
-/// `InvalidState` (a `cap_revoke`, `cap_move`, or IPC capability transfer is
-/// in flight on either cap), or `InsufficientRights` (either cap lacks Map).
+/// `InvalidState` (a `cap_revoke` is in flight on either cap), or `InsufficientRights`
+/// (either cap lacks Map).
 #[inline]
 pub fn memory_merge(parent_cap: u64, tail_cap: u64) -> Result<(), i64>
 {
@@ -1705,9 +1701,9 @@ pub fn cap_bind_sole_reference(cap: u64, event_queue_cap: u64, correlator: u64) 
 
 /// Delete a capability slot in the caller's `CSpace` (`SYS_CAP_DELETE`).
 ///
-/// Reparents child derivations to the deleted slot's parent (in batches, the
-/// derivation lock released between them), unlinks from the derivation tree,
-/// and dec-refs the kernel object. Idempotent on Null slots.
+/// Puts the slot's child derivations in its place under its parent (a cost that
+/// does not depend on their number), unlinks it from the derivation tree, and
+/// dec-refs the kernel object. Idempotent on Null slots.
 ///
 /// Deleting the last capability to the caller's own `CSpace` or
 /// `AddressSpace` (directly, or through the teardown cascade) stops the
@@ -1728,9 +1724,7 @@ pub fn cap_bind_sole_reference(cap: u64, event_queue_cap: u64, correlator: u64) 
 /// Returns a negative `i64` error code: `InvalidCapability` if the handle
 /// is out of range or carries a stale generation (deleting a Null slot
 /// succeeds); `InvalidState` if the slot names the caller's own thread or a
-/// `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability transfer on it is in
-/// flight; `Interrupted` if a concurrent deriver extended the slot's child
-/// list faster than the batched reparent could move it (retry).
+/// `SYS_CAP_REVOKE` on it is in flight.
 pub fn cap_delete(slot: u64) -> Result<(), i64>
 {
     // SAFETY: syscall2 issues raw syscall instruction; slot is cap index as u64;
@@ -1749,9 +1743,8 @@ pub fn cap_delete(slot: u64) -> Result<(), i64>
 /// # Errors
 /// - `InvalidCapability` (-2) — the handle names no live slot, or its
 ///   generation is stale.
-/// - `InvalidState` (-15) — another revoke, a move, or an IPC capability
-///   transfer is already in flight on this slot, or the kernel found a
-///   corrupted derivation link (the revoke is incomplete).
+/// - `InvalidState` (-15) — another revoke is already in flight on this slot, or the
+///   kernel found a corrupted derivation link (the revoke is incomplete).
 /// - `Interrupted` (-16) — the kernel's liveness backstop tripped: the
 ///   subtree was larger than one call covers (about 5 × 10^5 nodes), or
 ///   concurrent derivation kept extending it; everything revoked so far stays
@@ -1811,19 +1804,14 @@ pub fn cap_revoke_all(slot: u64) -> Result<(), i64>
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability` if either cap is
-/// invalid or stale, or an ancestor's revoke freed the capability while the
-/// move was in flight; `InsufficientRights` if the destination `CSpace` cap
+/// invalid or stale, or a concurrent delete, move, or revoke freed the
+/// capability first; `InsufficientRights` if the destination `CSpace` cap
 /// lacks Insert; `OutOfMemory` if the destination's slot pool cannot back the
 /// slot; `QuotaExceeded` at the structural ceiling, or when the object's
 /// reference count is at its 2^30 ceiling, since the destination takes its
 /// reference before the source releases its own;
-/// `InvalidState` if a revoke, another move, or an IPC capability transfer is
-/// in flight on the source, or the destination slot was freed mid-move
-/// (the source keeps the capability);
-/// `Interrupted` if a concurrent deriver kept extending the child list past
-/// the kernel's batch backstop — the capability then lives in both slots,
-/// the destination a derived child of the source, and a `cap_revoke` on the
-/// source reclaims it.
+/// `InvalidState` if a revoke is in flight on the source. The source keeps the
+/// capability on an error.
 #[expect(
     clippy::cast_sign_loss,
     reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \

@@ -1815,7 +1815,7 @@ cap. Eligibility:
 - The physical-base addresses are adjacent (`base_a + size_a == base_b`).
 - The kernel's `memory_merge` accepts the operation (see
   [`core/kernel/docs/syscalls.md`](../../../core/kernel/docs/syscalls.md#sys_memory_merge-50)
-  §"`SYS_MEMORY_MERGE`"): the caps must be derivation siblings with identical
+  §"`SYS_MEMORY_MERGE`"): the caps must have identical
   rights, the tail must be virgin (never retyped or sub-allocated), and no
   other slot may name either cap's object (no derivation or copy of either
   object, linked to it or not).
@@ -1837,23 +1837,20 @@ decline `memory_merge` (the kernel requires a virgin tail; see
 §"`SYS_MEMORY_MERGE`"), but such a run waits on the deferred list, not in the
 pool (see [Reclamation](#reclamation)), so every pooled run is virgin.
 
-The insert's one descent of the address tree (§ Free-Pool Data Structure) finds
-the run's predecessor, the pooled run below it with the highest base, and its
-successor. memmgr attempts `memory_merge` only with a neighbour that is
-physically adjacent (`base_a + size_a == base_b`): at most two calls an insert,
-and none for a run with no adjacent neighbour. When the predecessor ends at the
-run's base and the kernel merges them, the predecessor absorbs the run, and then
-the successor when it starts at the joined run's end and the kernel merges that
-pair too; otherwise, when the successor starts at the run's end and the kernel
-merges them, the run absorbs the successor in the successor's node, whose base
-moves down within its gap. Each merge frees a node and a merging run takes none,
-so a merge never needs a slot. The kernel declines a pair of pooled runs only
-for a reason that does not pass (they are not derivation siblings, or their
-rights or ownership differ: every pooled run is virgin and named by memmgr's
-slot alone), so a declined pair stays as two discrete runs and no pass retries
-it. An insert therefore reads O(log P) arena slots and makes at most two
-`memory_merge` calls under G, and on a machine of more than one node one
-`cap_info` call for the joining run's node, whatever the pool holds.
+The insert's one descent of the address tree (§ Free-Pool Data Structure) finds the run's
+predecessor, the pooled run below it with the highest base, and its successor. memmgr attempts
+`memory_merge` only with a neighbour that is physically adjacent (`base_a + size_a == base_b`): at
+most two calls an insert, and none for a run with no adjacent neighbour. When the predecessor ends
+at the run's base and the kernel merges them, the predecessor absorbs the run, and then the
+successor when it starts at the joined run's end and the kernel merges that pair too; otherwise,
+when the successor starts at the run's end and the kernel merges them, the run absorbs the successor
+in the successor's node, whose base moves down within its gap. Each merge frees a node and a merging
+run takes none, so a merge never needs a slot. The kernel declines a pair of pooled runs only for a
+reason that does not pass (their rights or ownership differ: every pooled run is virgin and named by
+memmgr's slot alone), so a declined pair stays as two discrete runs and no pass retries it. An
+insert therefore reads O(log P) arena slots and makes at most two `memory_merge` calls under G, and
+on a machine of more than one node one `cap_info` call for the joining run's node, whatever the pool
+holds.
 
 ---
 

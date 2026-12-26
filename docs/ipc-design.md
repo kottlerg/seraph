@@ -117,25 +117,21 @@ A message consists of:
   for its own synthetic reply.
 - **Data words** — up to `MSG_DATA_WORDS_MAX` words carrying the message payload.
 - **Capability slots** — up to `MSG_CAP_SLOTS_MAX` capability references.
-  The transfer is all-or-nothing at commit: either every capability's move
-  begins with the message (the sender loses access as each completes), or none
-  does. A refused transfer — a source slot gone stale, repeated within the
-  message, or pinned by an in-flight revocation, move, or IPC capability
-  transfer, a capability whose object already holds its ceiling of 2^30
-  references, a sender's or receiver's CSpace already torn down, or a receiving
-  CSpace (the server's on a call, the caller's on a reply) that cannot supply the
+  The transfer is all-or-nothing at commit: either every capability moves
+  with the message (the sender loses access), or none does. What the sender
+  derived from one moves with it and costs the receiver nothing (see
+  [capability-internals.md](../core/kernel/docs/capability-internals.md) § Move).
+  A refused transfer — a source slot gone stale, repeated within the message, or
+  pinned by an in-flight revocation, a capability whose object already holds its
+  ceiling of 2^30 references, a sender's or receiver's CSpace already torn down,
+  or a receiving CSpace (the server's on a call, the caller's on a reply) that cannot supply the
   destination slots — never delivers a partial set. On the call/receive
   direction a refusal detectable up front rejects the sender before blocking;
   one that arises after the sender blocked does not block delivery: the message
   arrives with zero capabilities and the sender keeps its own, without learning
   of the refusal. On the reply direction the replying server receives the error
   and the waiting caller resumes with the `IPC_REPLY_TRANSFER_FAILED` label, zero
-  data words, and zero capabilities in place of the reply. A capability
-  with more derived children than the kernel migrates in one lock hold is
-  moved in batches after the message commits; what the receiver and the
-  sender then hold under a concurrent revoke, CSpace teardown, or deriver is
-  specified in [capability-internals.md](../core/kernel/docs/capability-internals.md)
-  § Move.
+  data words, and zero capabilities in place of the reply.
 
 **Data-word transport:** The data-word count selects the transport, all or nothing. A
 message of at most `MSG_REGS_DATA_MAX` (6) data words carries them all in six **message

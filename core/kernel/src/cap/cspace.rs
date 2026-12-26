@@ -504,8 +504,8 @@ pub struct CSpace
     kobj: AtomicPtr<CSpaceKernelObject>,
     /// Set by the teardown's derivation drain in its first
     /// `DERIVATION_LOCK` hold and never cleared; written and read only under
-    /// that lock. From then on the IPC capability transfer and the in-flight
-    /// move treat this `CSpace` as gone, so no capability enters or leaves it
+    /// that lock. From then on the IPC capability transfer
+    /// treats this `CSpace` as gone, so no capability enters or leaves it
     /// while the drain runs (core/kernel/docs/capability-internals.md
     /// § Teardown Drain).
     draining: AtomicBool,
@@ -1674,7 +1674,7 @@ unsafe fn free_dir_level2(dir: *mut DirLevel2)
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests
+pub(super) mod tests
 {
     use super::*;
     use crate::cap::object::{KernelObjectHeader, MemoryObject, ObjectType};
@@ -1683,7 +1683,7 @@ mod tests
 
     /// Construct a dummy `NonNull`<KernelObjectHeader> backed by a leaked Box
     /// so tests don't need unsafe pointer arithmetic.
-    fn dummy_object() -> NonNull<KernelObjectHeader>
+    pub(in crate::cap) fn dummy_object() -> NonNull<KernelObjectHeader>
     {
         let obj = Box::new(MemoryObject {
             header: KernelObjectHeader::new(ObjectType::Memory),

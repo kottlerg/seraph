@@ -325,7 +325,8 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// * `data[12]` — `disk_bytes`: the pages of every chunk on disk, the
 ///   subset of `data[10]` the swap service's slots alone hold.
 /// * `data[13]` — `swap_slots_free`: the swap slots registered and not
-///   taken, `0` while no swap service is registered.
+///   taken, `0` while no swap service is registered, and from a
+///   [`SWAP_LOST`] to the next registration.
 /// * `data[14]` — `evictions`: the evictions memmgr has begun, a count, not
 ///   bytes, that only moves up, wrapping. An eviction is the one way a chunk
 ///   leaves the resident state, so a reader that finds the same count

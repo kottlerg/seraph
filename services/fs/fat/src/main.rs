@@ -2006,6 +2006,17 @@ fn resolve_dir_cluster(node_id: NodeId, state: &FatState, nodes: &NodeTable) -> 
     Ok(node.cluster)
 }
 
+/// What a file write left ([`write_file`]).
+enum WriteOutcome
+{
+    /// The payload is in the file.
+    Whole,
+    /// The payload lies farther past the file's end than one write fills
+    /// ([`file_write::GAP_MAX`]): the file is that much longer, now
+    /// of this size, and holds nothing of the payload.
+    Extended(u32),
+}
+
 /// The write `FS_WRITE` and `FS_WRITE_MEMORY` make: `data` at `offset` of the
 /// file `node`, whose id is `node_id`. The sectors and the chain are
 /// [`write_file_bytes`]'s; then the file's directory entry and its node take
@@ -2030,7 +2041,7 @@ fn write_file(
     nodes: &mut NodeTable,
     cache: &PageCache,
     ipc_buf: *mut u64,
-) -> Result<(), u64>
+) -> Result<WriteOutcome, u64>
 {
     let written = write_file_bytes(node.cluster, node.size, offset, data, state, cache, ipc_buf)
         .map_err(FatError::fs_code)?;
@@ -2050,7 +2061,16 @@ fn write_file(
         }
         nodes.update_size_and_cluster(node_id, cluster, size);
     }
-    Ok(())
+    Ok(
+        if written.whole
+        {
+            WriteOutcome::Whole
+        }
+        else
+        {
+            WriteOutcome::Extended(size)
+        },
+    )
 }
 
 /// The bytes of a file write, through [`file_write::write_range`]:
@@ -2060,7 +2080,7 @@ fn write_file(
 /// `offset` is written as zeros because the clusters and sectors it covers may
 /// hold an earlier owner's bytes, and every byte below the new size must read
 /// as written or as zero (services/fs/docs/fs-driver-protocol.md § Label 4:
-/// `FS_WRITE`).
+/// `FS_WRITE`). A gap past what one write fills leaves `data` unwritten.
 ///
 /// The chain is extended only at its end-of-chain marker, past the clusters
 /// the old size needs: a failed FAT read, a corrupt link, or a chain the size
@@ -2219,12 +2239,22 @@ fn handle_write(
         node_id, &node, offset, payload, state, nodes, cache, ipc_buf,
     )
     {
-        Ok(()) => reply.set(
-            IpcMessage::builder(ipc::fs_errors::SUCCESS)
-                .word(0, payload.len() as u64)
-                .build(),
-        ),
+        Ok(outcome) => reply.set(write_answer(&outcome, payload.len()).build()),
         Err(code) => reply_err(code, reply),
+    }
+}
+
+/// The reply to a write of `len` bytes that left `outcome`: `SUCCESS` with
+/// the bytes written, or `EXTENDED` with the file's new size.
+fn write_answer(outcome: &WriteOutcome, len: usize) -> ipc::IpcMessageBuilder
+{
+    match *outcome
+    {
+        WriteOutcome::Whole => IpcMessage::builder(ipc::fs_errors::SUCCESS).word(0, len as u64),
+        WriteOutcome::Extended(size) =>
+        {
+            IpcMessage::builder(ipc::fs_errors::EXTENDED).word(0, u64::from(size))
+        }
     }
 }
 
@@ -2401,13 +2431,9 @@ fn handle_write_memory(
 
     match write_file(node_id, &node, offset, &buf, state, nodes, cache, ipc_buf)
     {
-        Ok(()) =>
+        Ok(outcome) =>
         {
-            let answer = IpcMessage::builder(ipc::fs_errors::SUCCESS)
-                .word(0, byte_count as u64)
-                .cap(src_cap)
-                .build();
-            reply.set_or_delete_caps(answer);
+            reply.set_or_delete_caps(write_answer(&outcome, byte_count).cap(src_cap).build());
         }
         Err(code) => reply_with(code, reply),
     }

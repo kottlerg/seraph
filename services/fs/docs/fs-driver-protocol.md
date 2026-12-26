@@ -935,6 +935,16 @@ end and the offset read as zeros, through [`FS_READ`](#label-2-fs_read) and
 never held, whatever its on-disk format leaves in the storage the write takes: a freed file's
 data, or a block past the old end.
 
+**Reply (extended)**: `label = EXTENDED` (17), `data[0]` = the file's new length. A driver that
+serves one request at a time bounds how much of the gap one request fills: the FAT driver fills at
+most 64 KiB (`fat_parse::file_write::GAP_MAX`). A request whose offset lies farther past the end
+writes none of its payload. The driver makes the file longer by the bound, its new bytes reading as
+zeros, and replies `EXTENDED` with a length that is still below the offset. The client sends the
+same request again until the reply is another one; the std client does so inside one `write`. A
+client that stops before that, or whose repeat fails, leaves the file as long as the last `EXTENDED`
+said, zeros past its old end. A write far past the end of a file on a volume without room for it is
+such a case: the requests extend the file until one is refused `NO_SPACE`.
+
 **Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `INVALID_ARGUMENT` (a
 `byte_len` of zero, or one past the payload bytes the message carries),
 `IO_ERROR` (a failed block access, or a corrupt chain), `OUT_OF_MEMORY`
@@ -979,8 +989,9 @@ arrives the caller may write the page again and lend it for its next
 write, or return it to memmgr's pool, which another process can then be
 granted.
 
-A write whose offset lies past the file's end leaves the gap reading as zeros, as for
-[`FS_WRITE`](#label-4-fs_write).
+A write whose offset lies past the file's end leaves the gap reading as zeros, and one farther past
+it than the driver fills in one request is answered `EXTENDED`, as for
+[`FS_WRITE`](#label-4-fs_write); `caps[0]` of that reply is the source Memory cap moved back.
 
 **Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `IO_ERROR` and
 `OUT_OF_MEMORY` (as for [`FS_WRITE`](#label-4-fs_write); `OUT_OF_MEMORY`

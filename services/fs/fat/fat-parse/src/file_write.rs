@@ -18,6 +18,10 @@
 //! block request pays a fixed cost (the driver's DMA mapping through devmgr,
 //! the interrupt, the IPC round trips) that a run pays once for its sectors.
 //!
+//! One write fills at most [`GAP_MAX`] bytes of zeros. A payload that lies
+//! farther past the file's end is not written: the write extends the file by
+//! that much and says so ([`Written::whole`]), and its client sends it again.
+//!
 //! The write follows the chain's links through the clusters the file's old
 //! size needs, and allocates only past them ([`ChainWalk`]). A chain that ends
 //! before them is corrupt: a cluster linked there would show its earlier
@@ -29,6 +33,14 @@
 use core::num::NonZeroU64;
 
 use crate::{file_position, sector_write};
+
+/// Most bytes between a file's end and a payload past it that one write fills
+/// with zeros. The driver serves one request at a time, so the bound is what
+/// the write may cost its other clients, and it holds at any volume size. 64
+/// KiB is a tuning value (docs/limits.md): at the slowest rate recorded for a
+/// write of the driver, about 150 KB/s, it ends well within the 5 s bound of
+/// an `FS_UNMOUNT` queued behind it.
+pub const GAP_MAX: u64 = 64 * 1024;
 
 /// The I/O, the FAT, and the allocator a file write needs from the driver.
 pub trait SectorIo
@@ -112,6 +124,10 @@ pub struct Written
     pub first_cluster: Option<u32>,
     /// The file's size.
     pub size: u64,
+    /// The payload is in the file. `false` when the payload's offset lay more
+    /// than [`GAP_MAX`] bytes past the file's end: the file is `GAP_MAX` bytes
+    /// of zeros longer, and holds nothing of the payload.
+    pub whole: bool,
     /// The clusters the write allocated, which the caller gives back
     /// ([`SectorIo::release`]) when it cannot record the file's new size.
     pub added: Option<Added>,
@@ -239,6 +255,7 @@ pub fn write_range<I: SectorIo>(
         return Ok(Written {
             first_cluster: write.first_cluster,
             size: write.old_size,
+            whole: true,
             added: None,
         });
     }
@@ -250,17 +267,35 @@ pub fn write_range<I: SectorIo>(
         .checked_mul(u64::from(geometry.sectors_per_cluster))
         .and_then(NonZeroU64::new)
         .ok_or(WriteError::Geometry)?;
+    // A payload farther past the end than one write fills is left for a later
+    // write, and this one is of the zeros alone.
+    let reach = write.old_size.saturating_add(GAP_MAX);
+    let whole = write.offset <= reach;
+    let part = if whole
+    {
+        *write
+    }
+    else
+    {
+        FileWrite {
+            offset: reach,
+            data: &[],
+            ..*write
+        }
+    };
+    let end = if whole { end } else { reach };
     let mut chain = ChainWalk {
         first: write.first_cluster,
         held: write.old_size.div_ceil(cluster_bytes.get()),
         at: None,
         added: None,
     };
-    match write_sectors(io, geometry, &mut chain, write, end, run)
+    match write_sectors(io, geometry, &mut chain, &part, end, run)
     {
         Ok(()) => Ok(Written {
             first_cluster: chain.first,
             size: write.old_size.max(end),
+            whole,
             added: chain.added,
         }),
         Err(e) =>
@@ -836,5 +871,52 @@ mod tests
         );
         assert_eq!(model.released, []);
         assert_eq!(model.chain, vec![2]);
+    }
+
+    #[test]
+    fn a_payload_far_past_the_end_is_reached_a_bounded_gap_at_a_time()
+    {
+        let mut model = Model::new(8, 512, &[]);
+        model.free = (2..100).collect();
+        let data = pattern(100);
+        let offset = 2 * GAP_MAX + 5000;
+        let mut size = 23;
+        run(&mut model, 0, 0, &data[..23], 4096).unwrap();
+        for step in 1..=2
+        {
+            model.runs.clear();
+            let written = run(&mut model, offset, size, &data, 4096).unwrap();
+            assert!(!written.whole);
+            assert_eq!(written.size, 23 + step * GAP_MAX);
+            let sectors: usize = model.runs.iter().map(|&(_, len)| len).sum();
+            assert!(sectors as u64 <= GAP_MAX / 512 + 1, "{sectors} sectors");
+            size = written.size;
+        }
+        // The rest of the gap is within one write's reach.
+        let written = run(&mut model, offset, size, &data, 4096).unwrap();
+        assert!(written.whole);
+        assert_eq!(written.size, offset + 100);
+        for i in 0..written.size
+        {
+            let want = match i
+            {
+                0..23 => data[idx(i)],
+                _ if i < offset => 0,
+                _ => data[idx(i - offset)],
+            };
+            assert_eq!(model.file_byte(i), want, "file byte {i}");
+        }
+    }
+
+    #[test]
+    fn a_gap_of_the_bound_is_filled_with_its_payload_and_one_byte_more_is_not()
+    {
+        for (offset, whole, size) in [(GAP_MAX, true, GAP_MAX + 1), (GAP_MAX + 1, false, GAP_MAX)]
+        {
+            let mut model = Model::new(8, 512, &[]);
+            model.free = (2..100).collect();
+            let written = run(&mut model, offset, 0, &[7], 4096).unwrap();
+            assert_eq!((written.whole, written.size), (whole, size));
+        }
     }
 }

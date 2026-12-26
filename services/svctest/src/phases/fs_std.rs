@@ -31,6 +31,10 @@ pub fn phases() -> &'static [Phase]
             run: std_append_phase,
         },
         Phase {
+            name: "std_write_past_end",
+            run: std_write_past_end_phase,
+        },
+        Phase {
             name: "std_mkdir_remove",
             run: std_mkdir_remove_phase,
         },
@@ -162,6 +166,53 @@ pub fn std_append_phase(_: &Caps)
     }
     let got = std::fs::read(path).expect("readback");
     assert_eq!(&got[..], b"head tail");
+    std::fs::remove_file(path).expect("cleanup");
+}
+
+/// `write` past a file's end, farther than the fs driver fills in one request,
+/// writes the payload: std sends the request again while the driver answers
+/// `EXTENDED` (services/fs/docs/fs-driver-protocol.md § Label 4:
+/// `FS_WRITE`). The gap reads zeros, and `SeekFrom::End` is the file's end
+/// after each write. One write goes inline and one through the write frame.
+pub fn std_write_past_end_phase(_: &Caps)
+{
+    use std::io::{Seek, SeekFrom, Write};
+    /// Bytes from the file's end to each write, past two requests' worth.
+    const GAP: usize = 150 * 1024;
+    let path = "/data/owners/svctest/std_far.bin";
+    let _ = std::fs::remove_file(path);
+    std::fs::write(path, b"head").expect("seed");
+    let mut want = b"head".to_vec();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open for writing");
+        for payload in [vec![0x5Au8; 100], vec![0xA5u8; 6000]]
+        {
+            let start = want
+                .len()
+                .checked_add(GAP)
+                .expect("std_write_past_end: offset overflowed");
+            want.resize(start, 0);
+            want.extend_from_slice(&payload);
+            f.seek(SeekFrom::Start(start as u64))
+                .expect("seek past the end");
+            f.write_all(&payload).expect("write past the end");
+            assert_eq!(
+                f.seek(SeekFrom::End(0)).expect("seek to the end"),
+                want.len() as u64,
+                "the file's end after a write past it"
+            );
+        }
+    }
+    let got = std::fs::read(path).expect("readback");
+    assert_eq!(got.len(), want.len(), "the file's length");
+    assert_eq!(
+        got.iter().zip(&want).position(|(g, w)| g != w),
+        None,
+        "the first wrong byte of the file"
+    );
     std::fs::remove_file(path).expect("cleanup");
 }
 

@@ -1417,7 +1417,12 @@ boot. The `fs_block_faults` phase spawns a fatfs of its own from `/system/servic
 procmgr, delivers it a block endpoint a thread of its own serves from a RAM FAT16 volume, and tears
 it down with `DESTROY_PROCESS`. Its first case checks from the block server's log of writes that a 4
 KiB `FS_WRITE_MEMORY` over consecutive clusters is one `BLK_WRITE_REGION` of its sectors, and that a
-run write the server drops fails the write and leaves the run's cached sectors as they were. A later
+run write the server drops fails the write and leaves the run's cached sectors as they were. Later
+cases drop the data write, the FAT link or the directory-entry write of an `FS_WRITE` that takes a
+cluster and read the volume's FAT: the cluster must be free again, unless the entry reached the
+device (the write then succeeds) or cannot be read back (the cluster stays claimed). An `FS_WRITE`
+far past a file's end must be answered `EXTENDED` until one request can fill the gap, and a block
+reply that carries a capability must fail the write that got it. A later
 case mounts a second driver on a volume the first one wrote and fails the read of a directory's
 sector: `NS_LOOKUP` and `NS_READDIR` must answer `IoError`, and `FS_REMOVE`, `FS_RENAME` and an
 `FS_CREATE` that opens an existing file `IO_ERROR`, never an absent name, the end of the listing, or

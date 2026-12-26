@@ -89,5 +89,11 @@ pub const INVALID_ARGUMENT: u64 = 15;
 /// page tables the map of a session page or of an `FS_WRITE_MEMORY` source
 /// page needs are refused.
 pub const OUT_OF_MEMORY: u64 = 16;
+/// The bytes of an `FS_WRITE` or `FS_WRITE_MEMORY` were not written: they lie
+/// farther past the file's end than the driver fills in one request. The file
+/// is longer than before, its new bytes read as zeros, and `data[0]` carries
+/// its new length, still below the request's offset. The client sends the same
+/// request again until it answers another code.
+pub const EXTENDED: u64 = 17;
 /// Unknown opcode on fs-driver endpoint.
 pub const UNKNOWN_OPCODE: u64 = 0xFF;

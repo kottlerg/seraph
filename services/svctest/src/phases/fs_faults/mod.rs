@@ -128,7 +128,7 @@ pub fn fs_block_faults_phase(_: &Caps)
     mkdir_done_when_failed_entry_write_landed(&fs, &disk);
     mkdir_unsettled_keeps_its_cluster(&fs, &disk);
     mkdir_dropped_entry_write_frees_its_cluster(&fs, &disk);
-    file_write::failed_writes(&fs, &disk);
+    file_write::failed_and_far_writes(&fs, &disk);
     error_replies_keep_driver_serving(&fs, &disk);
     revoked_block_cap_ends_driver(&mut fs, &disk);
     fs.stop();

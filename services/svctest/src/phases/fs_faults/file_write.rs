@@ -3,17 +3,21 @@
 
 // services/svctest/src/phases/fs_faults/file_write.rs
 
-//! What a file write leaves when it fails
-//! (services/fs/fat/docs/crash-safety.md § Write ordering).
+//! What a file write leaves when it fails or stops short
+//! (services/fs/fat/docs/crash-safety.md § Write ordering,
+//! services/fs/docs/fs-driver-protocol.md § Label 4: `FS_WRITE`).
 //!
 //! A write that fails gives back the clusters it allocated: one whose data
 //! or FAT write the device drops, and one whose directory entry the device
 //! drops and still shows as it was. An entry write that reached the device
 //! and is reported failed is a success, and one the device then does not read
-//! back keeps the clusters, which the entry may name. A reply to a block transfer that
+//! back keeps the clusters, which the entry may name. A payload more than
+//! `GAP_MAX` bytes past the file's end is answered `EXTENDED`, and the file is
+//! that much longer and reads zeros there. A reply to a block transfer that
 //! carries a capability is no success.
 
-use ipc::fs_errors;
+use fat_parse::file_write::GAP_MAX;
+use ipc::{IpcMessage, fs_errors, fs_labels};
 
 use super::ramdisk::{self, Fault, RamDisk, SharedDisk, lock};
 use super::{
@@ -21,9 +25,10 @@ use super::{
     freed_cluster,
 };
 use crate::ipc_util::fs::{fs_create, fs_read_bytes, fs_write_inline};
+use crate::ipc_util::ns::ns_stat;
 
 /// Every case of the module docs.
-pub fn failed_writes(fs: &OwnFatfs, disk: &SharedDisk)
+pub fn failed_and_far_writes(fs: &OwnFatfs, disk: &SharedDisk)
 {
     dropped_data_write_gives_back_the_first_cluster(fs, disk);
     dropped_data_write_gives_back_an_added_cluster(fs, disk);
@@ -31,6 +36,7 @@ pub fn failed_writes(fs: &OwnFatfs, disk: &SharedDisk)
     dropped_entry_write_gives_back_the_cluster(fs, disk);
     landed_entry_write_is_a_success(fs, disk);
     unsettled_entry_write_keeps_the_cluster(fs, disk);
+    far_write_extends_the_file_first(fs, disk);
     transfer_reply_with_a_cap_is_refused(fs, disk);
 }
 
@@ -269,6 +275,65 @@ fn unsettled_entry_write_keeps_the_cluster(fs: &OwnFatfs, disk: &SharedDisk)
         lock(disk).fat_entry(cluster),
         FAT16_EOC,
         "A6: the unsettled write freed its cluster"
+    );
+    for cap in [file, dir]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// A payload more than twice `GAP_MAX` past the end of a file: two requests
+/// each make the file `GAP_MAX` longer and answer `EXTENDED` with its new
+/// length, the file reading zeros past its old bytes, and the third writes
+/// the payload.
+fn far_write_extends_the_file_first(fs: &OwnFatfs, disk: &SharedDisk)
+{
+    const TAIL: &[u8] = b"far tail";
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let (dir, _) = fs.case_dir(disk, b"A7");
+    let file = create_with_content(dir, b"A7.BIN");
+    let steps: [u64; 2] = [1, 2].map(|n: u64| {
+        n.checked_mul(GAP_MAX)
+            .and_then(|gap| gap.checked_add(CONTENT.len() as u64))
+            .expect("A7: the file's length after a step")
+    });
+    let offset = steps[1].checked_add(700).expect("A7: the write's offset");
+
+    let label = fs_labels::FS_WRITE | ((TAIL.len() as u64) << 16);
+    let msg = IpcMessage::builder(label)
+        .word(0, offset)
+        .bytes(1, TAIL)
+        .build();
+    for len in steps
+    {
+        // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
+        let reply = unsafe { ipc::ipc_call(file, &msg, ipc_buf) }.expect("A7: FS_WRITE ipc_call");
+        assert_eq!(
+            (reply.label, reply.word(0)),
+            (fs_errors::EXTENDED, len),
+            "A7: (label, the file's length) of a write past what one request fills"
+        );
+        let (size, _, _) = ns_stat(file, ipc_buf).expect("A7: NS_STAT of the extended file");
+        assert_eq!(size, len, "A7: the extended file's size");
+    }
+    assert_eq!(
+        fs_write_inline(file, offset, TAIL, ipc_buf),
+        Ok(TAIL.len() as u64),
+        "A7: the write once the gap left fits one request"
+    );
+
+    let mut want = CONTENT.to_vec();
+    want.resize(
+        usize::try_from(offset).expect("A7: the offset fits a usize"),
+        0,
+    );
+    want.extend_from_slice(TAIL);
+    let got = read_all(file, "A7");
+    assert_eq!(got.len(), want.len(), "A7: the file's length");
+    assert_eq!(
+        got.iter().zip(&want).position(|(g, w)| g != w),
+        None,
+        "A7: the first wrong byte of the file"
     );
     for cap in [file, dir]
     {

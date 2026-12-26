@@ -909,12 +909,34 @@ fn release_split_parent(split: &SplitParent)
 
 // ── Write helpers ─────────────────────────────────────────────────────────
 
+/// Take `reply`, a server's `EXTENDED` answer to a write at `offset` past the
+/// file's end: it wrote no byte of the payload and made the file longer, and
+/// the write is sent again (fs-driver-protocol.md § Label 4). `size`, the
+/// `File`'s live size, takes the length the reply gives, so it stays right
+/// when the write is abandoned there. A length that reaches `offset` is
+/// `InvalidData`: the server had no gap left to fill.
+fn take_extended(reply: &IpcMessage, offset: u64, size: &AtomicU64) -> io::Result<()>
+{
+    let len = reply.word(0);
+    if len >= offset
+    {
+        return Err(io::const_error!(
+            io::ErrorKind::InvalidData,
+            "seraph fs: a write past the end extended the file past its offset",
+        ));
+    }
+    let _ = size.fetch_max(len, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Inline `FS_WRITE` of at most `WRITE_INLINE_THRESHOLD` bytes at
-/// `offset` against `file_cap`. Returns `bytes_written` reported by
-/// the server (may be short; callers iterate), or `InvalidData` when the
-/// server reports more bytes than `payload` holds.
+/// `offset` against `file_cap`, sent again while the server answers that it
+/// extended the file toward `offset` ([`take_extended`]). Returns
+/// `bytes_written` reported by the server (may be short; callers iterate), or
+/// `InvalidData` when the server reports more bytes than `payload` holds.
 fn write_inline(
     file_cap: u64,
+    size: &AtomicU64,
     offset: u64,
     payload: &[u8],
     ipc_buf: *mut u64,
@@ -926,9 +948,17 @@ fn write_inline(
         .word(0, offset)
         .bytes(1, payload)
         .build();
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { deadline_call(file_cap, &msg, ipc_buf) }
-        .map_err(|e| call_error(file_cap, e, "seraph fs: FS_WRITE ipc_call failed"))?;
+    let reply = loop
+    {
+        // SAFETY: ipc_buf is the registered IPC buffer.
+        let reply = unsafe { deadline_call(file_cap, &msg, ipc_buf) }
+            .map_err(|e| call_error(file_cap, e, "seraph fs: FS_WRITE ipc_call failed"))?;
+        if reply.label != fs_errors::EXTENDED
+        {
+            break reply;
+        }
+        take_extended(&reply, offset, size)?;
+    };
     if reply.label != fs_errors::SUCCESS
     {
         return Err(map_fs_error(&reply));
@@ -1132,13 +1162,15 @@ enum ChunkError
 /// so it is left mapped and accounted to this process until it exits instead,
 /// and the next write takes a fresh one. A call that ended before the driver
 /// received it, or was not sent under a deadline already passed, or that the
-/// driver answered, leaves the frame idle.
+/// driver answered, leaves the frame idle. A chunk the driver answers by
+/// extending the file toward it is sent again.
 ///
 /// Returns the bytes written. An error after some chunks reached the file
 /// returns their count instead, as a short write, so the caller's position
 /// stays in step with the file; the error recurs on the next call.
 fn write_memory_chunks(
     file_cap: u64,
+    size: &AtomicU64,
     slot: &Mutex<Option<Box<WriteFrame>>>,
     aspace: u64,
     memmgr_ep: u64,
@@ -1160,9 +1192,11 @@ fn write_memory_chunks(
     {
         let chunk = &payload[total..(payload.len().min(total + PAGE_SIZE_USIZE))];
         let chunk_offset = base_offset.saturating_add(total as u64);
-        match write_frame_chunk(file_cap, &frame, chunk_offset, chunk, ipc_buf)
+        match write_frame_chunk(file_cap, size, &frame, chunk_offset, chunk, ipc_buf)
         {
-            Ok(n) =>
+            Ok(None) =>
+            {}
+            Ok(Some(n)) =>
             {
                 total += n;
                 if n < chunk.len()
@@ -1214,15 +1248,17 @@ fn write_memory_chunks(
 /// its slot empty and succeeds doing nothing, while one the kernel left here
 /// is freed.
 ///
-/// Returns the bytes written, or `InvalidData` when the driver reports more
-/// than `chunk` holds.
+/// Returns the bytes written, `None` when the driver extended the file toward
+/// `offset` instead ([`take_extended`]) and the chunk is to be sent again, or
+/// `InvalidData` when the driver reports more than `chunk` holds.
 fn write_frame_chunk(
     file_cap: u64,
+    size: &AtomicU64,
     frame: &WriteFrame,
     offset: u64,
     chunk: &[u8],
     ipc_buf: *mut u64,
-) -> Result<usize, ChunkError>
+) -> Result<Option<usize>, ChunkError>
 {
     // SAFETY: the frame is mapped writable for one page at `frame.va()` and
     // used by this write alone; `chunk.len() <= PAGE_SIZE`.
@@ -1293,6 +1329,11 @@ fn write_frame_chunk(
             ChunkError::Settled(err)
         }
     })?;
+    if reply.label == fs_errors::EXTENDED
+    {
+        take_extended(&reply, offset, size).map_err(ChunkError::Settled)?;
+        return Ok(None);
+    }
     if reply.label != fs_errors::SUCCESS
     {
         return Err(ChunkError::Settled(map_fs_error(&reply)));
@@ -1305,7 +1346,7 @@ fn write_frame_chunk(
             "seraph fs: FS_WRITE_MEMORY reported more bytes than were sent",
         )));
     }
-    Ok(n)
+    Ok(Some(n))
 }
 
 /// Send `FS_CLOSE` on the open cap of every `File` not yet dropped, and of
@@ -2345,12 +2386,13 @@ impl NodeFile
         // the FS_WRITE IPC payload ceiling — see `WRITE_INLINE_THRESHOLD`.
         let n = if buf.len() <= WRITE_INLINE_THRESHOLD
         {
-            write_inline(self.file_cap, offset, buf, ipc_buf)?
+            write_inline(self.file_cap, &self.size, offset, buf, ipc_buf)?
         }
         else
         {
             write_memory_chunks(
                 self.file_cap,
+                &self.size,
                 &self.write_frame,
                 self.aspace,
                 self.memmgr_ep,

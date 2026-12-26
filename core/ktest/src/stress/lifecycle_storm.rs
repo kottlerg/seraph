@@ -31,14 +31,17 @@
 //! A storm of seconds on a wide boot whose image also takes well under one may
 //! be a queue. When a boot has more vCPUs than the host runs at once, a FIFO
 //! lock that every CPU takes keeps passing to a vCPU the host is not running,
-//! and everyone behind it waits for that vCPU's next turn. No lifecycle call
-//! waits on a lock of that kind that the whole kernel shares, but the cell's
-//! controllers share one: the lock of ktest's `CSpace`, which every create and
-//! delete takes. So such a storm can be a queue there, when its create or
-//! delete step grew, or point at a new lock of a call that grew. The cell does
-//! not measure the time the host keeps a vCPU off, and a storm slowed by the
-//! host alone shows only in the step times too: rule that out before looking
-//! for a lock.
+//! and everyone behind it waits for that vCPU's next turn. The cell's
+//! controllers share such a lock, that of ktest's `CSpace`: every create,
+//! delete and receive takes it. A delete takes it while it holds
+//! `DERIVATION_LOCK`, which every delete in the kernel takes. That lock is not
+//! FIFO, but its holder's wait for the `CSpace` lock is a wait for every other
+//! delete too, with interrupts disabled, and one long enough makes the
+//! watchdog report a stalled CPU. So a slow storm whose create or delete step
+//! grew can be a queue at these two locks; one where another call grew points
+//! at another lock. The cell does not measure the time the host keeps a vCPU
+//! off, and a storm slowed by the host alone shows only in the step times too:
+//! rule that out before looking for a lock.
 //!
 //! The kernel design it exercises is core/kernel/docs/scheduling-internals.md
 //! § Lock Hierarchy and § `ThreadState` Transitions.

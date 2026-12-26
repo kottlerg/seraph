@@ -624,10 +624,11 @@ service executes as built, since procmgr verified it.
   regions with the ended ones whose clean-up is not done (`MAX_REGIONS_PER_PARTITION` and
   `MAX_UNSETTLED_REGIONS` in `services/drivers/virtio/blk/src/lib.rs`), one request served in turn
   with every other holder's and after vfsd's (`next_turn` in
-  `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of its capabilities in
-  turn with the others' (`ReapQueue` in `services/drivers/virtio/blk/src/lib.rs`), a device's DMA
-  mappings in devmgr (`MAX_MAPPINGS_PER_DEVICE` in
-  `services/devmgr/firmware/src/dma.rs`), the requests that hold one of devmgr's registry workers
+  `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of each region or
+  grant it ended in turn with every other's (`ReapQueue` in
+  `services/drivers/virtio/blk/src/lib.rs`), a device's DMA mappings in devmgr
+  (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`),
+  the requests that hold one of devmgr's registry workers
   while they wait for its control thread, at most as many of one badge as acpid has threads that
   call it and one fewer in all than the workers (`Waits` in
   `services/devmgr/firmware/src/waits.rs`), the memory pages it keeps for acpid's operation regions

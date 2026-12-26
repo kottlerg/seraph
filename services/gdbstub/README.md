@@ -410,19 +410,24 @@ a refresh adds unstarted; a continue that ends every thread, or whose threads al
 target runs; a continue of one thread with another held at the same breakpoint, whose stop alone is
 reported, a held thread's call returning meanwhile, an interrupt meanwhile, the restart of the
 resumed thread's stop, and a continue or step whose one thread exits; and a detach with a stop
-pending, with every thread exited, and with the step's thread exited or never stopped. The
-`debug-port` case's second boot boots the `gdb-target` fixture
-(`services/fixtures/debugger --gdb-target`,
+pending, with every thread exited, and with the step's thread exited or never stopped; an all-stop,
+a look at a stopped target, a detach and a detached drain while stops keep arriving; and a new
+connection to a target left running, or stopped at a breakpoint left planted. The attach's walk of
+procmgr is driven through a refused page, a watch that cannot be derived, and one that does not
+arrive, and the packets a running target refuses are listed. The `debug-port` case's second boot
+boots the `gdb-target` fixture (`services/fixtures/debugger --gdb-target`,
 [services/fixtures/debugger/README.md](../fixtures/debugger/README.md)) with the stub and runs a
 batch GDB session over the debug port: it lists two threads, single-steps the main thread from where
 the attach stopped it, on text the fixture attaches shared, breaks on the fixture's tick function
 and continues to it, rewrites and reads back a variable and a register, single-steps again, selects
 the second thread and reads its registers, and detaches, and the stub's detach line reports the
-crash bindings restored; it then has the port's driver killed under the stub and requires the stub
-to answer through the restarted driver ([docs/testing.md](../../docs/testing.md) § GDB stub
-(`debug-port` case)). svctest's `debug_authority_refused` phase checks that `LIST_PROCESSES` and
-`DETACH_PROCESS` refuse a caller without the authority, and its `crash_endpoint` phase drives both
-for a holder of it, with the restore after a watch thread's exit.
+crash bindings restored; connections that vanish without a detach follow, in no-ack mode with the
+target running and at a breakpoint left planted, with what the next one finds; it then has the
+port's driver killed under the stub and requires the stub to answer through the restarted driver
+([docs/testing.md](../../docs/testing.md) § GDB stub (`debug-port` case)). svctest's
+`debug_authority_refused` phase checks that `LIST_PROCESSES` and `DETACH_PROCESS` refuse a caller
+without the authority, and its `crash_endpoint` phase drives both for a holder of it, with the
+restore after a watch thread's exit.
 
 ---
 

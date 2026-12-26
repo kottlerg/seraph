@@ -184,7 +184,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
 
 /// The host's end of the debug port: the stream and the reader that frames
 /// its bytes.
-struct Link
+pub(super) struct Link
 {
     stream: TcpStream,
     reader: PacketReader<PACKET_SIZE>,
@@ -192,7 +192,7 @@ struct Link
 
 /// What the host waits for next on the link.
 #[derive(Debug, PartialEq, Eq)]
-enum Expect
+pub(super) enum Expect
 {
     Ack,
     Nack,
@@ -202,7 +202,7 @@ enum Expect
 
 impl Link
 {
-    fn new(stream: TcpStream) -> Self
+    pub(super) fn new(stream: TcpStream) -> Self
     {
         Self {
             stream,
@@ -211,14 +211,14 @@ impl Link
     }
 
     /// Send raw bytes.
-    fn send(&mut self, bytes: &[u8]) -> Result<()>
+    pub(super) fn send(&mut self, bytes: &[u8]) -> Result<()>
     {
         self.stream.write_all(bytes)?;
         Ok(())
     }
 
     /// Send one packet whose body `body` fills.
-    fn send_packet(&mut self, body: impl FnOnce(&mut PacketWriter<'_>)) -> Result<()>
+    pub(super) fn send_packet(&mut self, body: impl FnOnce(&mut PacketWriter<'_>)) -> Result<()>
     {
         let mut buf = vec![0u8; 2 * PACKET_SIZE];
         let mut w = PacketWriter::new(&mut buf);
@@ -231,7 +231,7 @@ impl Link
 
     /// Read until the next event; fail on any other than `want`. Returns a
     /// packet's body.
-    fn expect(&mut self, want: &Expect, what: &str) -> Result<Vec<u8>>
+    pub(super) fn expect(&mut self, want: &Expect, what: &str) -> Result<Vec<u8>>
     {
         let start = Instant::now();
         let mut byte = [0u8; 1];

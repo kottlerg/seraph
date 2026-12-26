@@ -29,10 +29,10 @@ use crate::log_flush::{
 use crate::log_labels::{Class, LogOp, OwnerId};
 use crate::log_query::{
     HISTORY_HEADER_WORDS, HistoryEntries, HistoryEntryView, HistoryPage, HistoryRequest,
-    QUERY_INVALID, QUERY_OK, SLOT_ENTRY_WORDS, SLOT_NAME_MAX, SLOTS_PAGE, SlotCursor, SlotFields,
-    SlotIdentity, SlotPage, Subscribed, Walk, decode_slots_request, decode_subscribe_request,
-    reply_count, reply_label, reply_more, reply_status, slot_entry, slots_request,
-    subscribe_request,
+    OriginEntry, QUERY_INVALID, QUERY_OK, SLOT_ENTRY_WORDS, SLOT_NAME_MAX, SLOTS_PAGE, SlotCursor,
+    SlotFields, SlotIdentity, SlotPage, Subscribed, Walk, decode_slots_request,
+    decode_subscribe_request, origin_entry, origin_reply, reply_count, reply_label, reply_more,
+    reply_status, slot_entry, slots_request, subscribe_request,
 };
 use crate::log_record::{
     FieldSpan, Fields, KEY_MAX_LEN, Malformed, RECORD_MAX_BYTES, Record, RecordWriter, Span,
@@ -851,14 +851,12 @@ fn profile_name_ok(len: usize, at: impl Fn(usize) -> u8) -> bool
 /// with a length and a word 3 of 0; without it, the session's id, whose slot
 /// is bits 0..16 of word 3 and whose generation, not 0, bits 16..48, no bit
 /// above, and the name of [`profile_name_ok`]'s form from word 4 on, which
-/// the reply's words cover. It refuses every other reply. What
-/// [`log_query::origin_reply`] builds of an origin it read is read again the
-/// same.
+/// the reply's words cover. It refuses every other reply. Returns what was
+/// read, for the round trip.
 ///
 /// [`QUERY_ORIGIN`]: crate::log_labels::QUERY_ORIGIN
-pub(crate) fn origin_reply_holds(reply: &IpcMessage)
+pub(crate) fn origin_decoded(reply: &IpcMessage) -> Option<OriginEntry>
 {
-    use crate::log_query::{origin_entry, origin_reply};
     let head = word_of(reply, 0);
     let len = usize::from(byte(head, 1));
     let ended = head & (1 << 16) != 0;
@@ -881,7 +879,7 @@ pub(crate) fn origin_reply_holds(reply: &IpcMessage)
     else
     {
         assert!(!taken, "a well-formed origin was refused");
-        return;
+        return None;
     };
     assert!(taken, "an ill-formed origin was taken");
     assert!(
@@ -902,11 +900,32 @@ pub(crate) fn origin_reply_holds(reply: &IpcMessage)
         profile.len() == len && profile.iter().enumerate().all(|(i, &b)| b == name(i)),
         "an origin's profile name was misread"
     );
-    assert_eq!(
-        origin_entry(&origin_reply(&origin)),
-        Some(origin),
-        "an origin does not round-trip"
-    );
+    Some(origin)
+}
+
+/// [`log_query::origin_entry`] reads a `QUERY_ORIGIN` reply as
+/// [`origin_decoded`] states, and what [`origin_reply`] builds of an origin
+/// it read is read again the same.
+pub(crate) fn origin_reply_holds(reply: &IpcMessage)
+{
+    if let Some(origin) = origin_decoded(reply)
+    {
+        origin_round_trip_holds(&origin);
+    }
+}
+
+/// The reply [`origin_reply`] builds of `origin`, one a reply can carry, is
+/// read back by [`origin_entry`] as `origin`.
+pub(crate) fn origin_round_trip_holds(origin: &OriginEntry)
+{
+    let same = origin_entry(&origin_reply(origin)).is_some_and(|read| {
+        read.class == origin.class
+            && read.ended == origin.ended
+            && read.owner.words() == origin.owner.words()
+            && read.session.map(|session| session.id) == origin.session.map(|session| session.id)
+            && same_bytes(read.profile(), origin.profile())
+    });
+    assert!(same, "an origin does not round-trip");
 }
 
 /// The class of code `code`: a server's for 1, an interactive session's
@@ -1820,6 +1839,13 @@ mod tests
             crate::log_query::SlotIdentity::decode(m),
             Some(crate::log_query::SlotIdentity::Recorded { .. })
         )));
+        let origin = |previous: bool| {
+            reaches(&|m, _| {
+                crate::log_query::origin_entry(m)
+                    .is_some_and(|origin| origin.session.is_none() == previous)
+            })
+        };
+        assert!(origin(false) && origin(true));
         assert!(reaches(&|m, _| SetRequest::decode(m)
             .is_ok_and(|r| !r.name.is_empty() && !r.settings.is_empty())));
         assert!(reaches(

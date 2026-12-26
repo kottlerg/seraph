@@ -1903,11 +1903,18 @@ mod proofs
     //! the replay test and the fuzz target `ipc` run it whole, as they run the
     //! round trip of a reply's entries through a `HistoryPage`. A slot entry's
     //! round trip through a `SlotPage` is proved on every entry's fields.
+    //! An origin and a slot identity are decoded and round-trip on names, and
+    //! a root's label round-trips, up to the bounds their harnesses state,
+    //! past which the fuzz target and the replay test run them.
 
     use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
 
-    use super::{SLOT_ENTRY_WORDS, SLOT_NAME_MAX, SlotFields};
+    use super::{
+        OriginEntry, OriginSession, SLOT_ENTRY_WORDS, SLOT_NAME_MAX, SlotFields, SlotIdentity,
+    };
     use crate::IpcMessage;
+    use crate::log_labels::{Class, OwnerId, ProfileName, SessionId};
+    use crate::procmgr_labels::{IDENTITY_FLAGS, IDENTITY_RECORDED, RootScope};
     use crate::property;
 
     /// The data words a request decoder reads, `QUERY_HISTORY`'s five, and one
@@ -1951,6 +1958,119 @@ mod proofs
     fn every_slots_request_is_read_exactly()
     {
         property::log::slots_request_holds(&any_message::<REQUEST_WORDS>());
+    }
+
+    /// Every `QUERY_ORIGIN` request is read exactly and round-trips. Unwind
+    /// bound as for the slots request.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_origin_request_is_read_exactly()
+    {
+        property::log::origin_request_holds(&any_message::<REQUEST_WORDS>());
+    }
+
+    /// Every `QUERY_ORIGIN` reply of up to 6 data words is decoded exactly:
+    /// they reach the head word, the owner, the session's id and a name of up
+    /// to 16 bytes, and every refusal: a longer name is one the words do not
+    /// cover, or past the longest, by the same length checks. The round trip
+    /// of what it reads is [`every_origin_is_read_back_as_it_was_built`]'s.
+    /// The longest loop is the walk of the name's 16 bytes, so an unwind
+    /// bound of 17 covers it.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn every_origin_reply_is_decoded_exactly()
+    {
+        let _ = property::log::origin_decoded(&any_message::<REQUEST_WORDS>());
+    }
+
+    /// Every origin, a previous boot's or a session's of any id and a name of
+    /// up to 9 bytes, is read back from its reply as it was built. 9 bytes
+    /// reach a name's second word, and a longer name is copied by the same
+    /// loops. The longest loops are the name's 9 bytes and the 8 words a name
+    /// is read into, so an unwind bound of 10 covers them.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_origin_is_read_back_as_it_was_built()
+    {
+        let class = if kani::any()
+        {
+            Class::Interactive
+        }
+        else
+        {
+            Class::Server
+        };
+        let owner = OwnerId(kani::any());
+        let ended = kani::any();
+        let session = if kani::any()
+        {
+            let bytes: [u8; 9] = kani::any();
+            let profile = ProfileName::new(property::any_name(&bytes));
+            let id = SessionId::from_word(kani::any());
+            kani::assume(profile.is_some() && id.is_some());
+            id.zip(profile)
+                .map(|(id, profile)| OriginSession { id, profile })
+        }
+        else
+        {
+            None
+        };
+        property::log::origin_round_trip_holds(&OriginEntry {
+            class,
+            ended: ended || session.is_none(),
+            owner,
+            session,
+        });
+    }
+
+    /// Every `QUERY_SLOT_IDENTITY` reply of up to 11 data words is decoded
+    /// exactly: they reach the state word, the root's scope and label, two
+    /// one-word names and every refusal of each. A longer name is read by
+    /// the same length check. The round trip of what it reads is
+    /// [`every_slot_identity_is_read_back_as_it_was_built`]'s. The longest
+    /// loop is the label's 32 bytes, so an unwind bound of 33 covers it.
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn every_slot_identity_is_decoded_exactly()
+    {
+        let _ = property::log::slot_identity_decoded(&any_message::<11>());
+    }
+
+    /// Every slot identity, one of the three states with no record or a
+    /// record of any flags a reply can carry, any valid root scope with a
+    /// label of up to 9 bytes and names of up to 9 bytes, is read back from
+    /// its reply as it was built. The label's 32 bytes are the longest loop,
+    /// so an unwind bound of 33 covers it; 9 bytes reach a name's second
+    /// word, and a longer name is copied by the same loops.
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn every_slot_identity_is_read_back_as_it_was_built()
+    {
+        let first: [u8; 9] = kani::any();
+        let second: [u8; 9] = kani::any();
+        let label: [u8; 9] = kani::any();
+        let flags: u64 = kani::any();
+        kani::assume(flags & IDENTITY_RECORDED != 0 && flags & !IDENTITY_FLAGS == 0);
+        let len: usize = kani::any();
+        kani::assume(len <= label.len());
+        let root = RootScope {
+            scope: kani::any(),
+            label: &label[..len],
+        };
+        kani::assume(root.is_valid());
+        let identity = match kani::any()
+        {
+            0u8 => SlotIdentity::Pending,
+            1 => SlotIdentity::Unknown,
+            2 => SlotIdentity::NoApp,
+            _ => SlotIdentity::Recorded {
+                flags,
+                root,
+                identifier: property::any_name(&first),
+                entry: property::any_name(&second),
+            },
+        };
+        property::log::slot_identity_round_trip_holds(&identity);
     }
 
     /// Every `QUERY_SLOT_IDENTITY` request is read exactly and round-trips.

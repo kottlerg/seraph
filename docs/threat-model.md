@@ -779,10 +779,7 @@ service executes as built, since procmgr verified it.
   [#2647](https://github.com/kottlerg/seraph/issues/2647)); and in svcmgr, the key of a
   `STOP_CANDIDATE` (`DeathTag::from_correlator`) and the cursors of `LIST_CANDIDATES` and
   `LIST_STOP_SOURCES` ([#2645](https://github.com/kottlerg/seraph/issues/2645)). These are examples,
-  not the whole list. The fuzz target drives logd's `QUERY_ORIGIN` and slot identity decoders
-  (`decode_origin_request`, `origin_entry` and `SlotIdentity::decode` in
-  `shared/ipc/src/log_query.rs`), and no proof covers them
-  ([#2646](https://github.com/kottlerg/seraph/issues/2646)).
+  not the whole list.
 - Revoking a receive capability does not end a receive already waiting on its endpoint
   ([#2612](https://github.com/kottlerg/seraph/issues/2612)), so each thread left in one can take one
   message more. At the take-back of the crash endpoint, each thread of the crash service still

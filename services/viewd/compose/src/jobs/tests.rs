@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/viewd/compose/src/jobs/tests.rs
+
+//! The jobs and launch views held, and what each outcome of an install and
+//! each end procmgr posts takes out.
+
+use super::*;
+
+/// Jobs that keep their serial, and views that keep theirs.
+type Held = Table<u32, u32>;
+
+/// Start a job in `held`: its serial.
+fn start(held: &mut Held) -> Result<u32, Refused<()>>
+{
+    held.start(|serial| Ok((serial, serial)))
+}
+
+/// Hold a launch view of the job `job`, freed at `ends`.
+fn launch(held: &mut Held, job: u32, ends: Ends) -> Result<Place, Refused<()>>
+{
+    held.launch(job, ends, |serial| Ok((serial, ())))
+        .map(|(place, ())| place)
+}
+
+/// Hold the launch view `view` of the job `job` for one more process.
+fn join(held: &mut Held, job: u32, view: u32) -> Result<Place, Refused<()>>
+{
+    held.join(job, view, |_| Ok(())).map(|(place, ())| place)
+}
+
+/// Tell `place` its install succeeded: its observer's tag.
+fn installed(held: &mut Held, place: Place) -> u64
+{
+    let tag = place.correlator();
+    held.installed(place);
+    tag
+}
+
+/// A job whose first process is launched: its serial, and the tag of its
+/// observer.
+fn running(held: &mut Held) -> (u32, u64)
+{
+    let job = start(held).unwrap();
+    let place = launch(held, job, Ends::WithJob).unwrap();
+    (job, installed(held, place))
+}
+
+/// The launch view of the job `job` with the serial `view`, taken out.
+const fn gone(job: u32, view: u32) -> Gone<u32>
+{
+    Gone {
+        job,
+        view,
+        kept: view,
+    }
+}
+
+// Defect caught: a launch view freed at its first process's end while a
+// same-app child it inherited still runs under it, or never freed once its
+// last process ended.
+#[test]
+fn a_view_of_a_process_lives_while_any_of_its_processes_runs()
+{
+    let mut held = Held::new(Bounds::SESSION);
+    let (job, _) = running(&mut held);
+    let place = launch(&mut held, job, Ends::WithProcess).unwrap();
+    let view = place.view();
+    let tag = installed(&mut held, place);
+    let child = join(&mut held, job, view).unwrap();
+    let child = installed(&mut held, child);
+    assert_ne!(tag, child);
+    assert_eq!(held.ended(tag, Posted::ProcessEnded), Ended::Nothing);
+    assert_eq!(held.view_of(job, view), Some(&view));
+    assert_eq!(
+        held.ended(child, Posted::ProcessEnded),
+        Ended::View(gone(job, view))
+    );
+    assert_eq!(held.view(view), None);
+}
+
+// Defect caught: a process that joins a view between the count that ends it and
+// its removal, and is then installed under a view no longer held: the end that
+// frees a view takes it out in the same call, so a join finds it held, and
+// keeps it, or finds none.
+#[test]
+fn a_view_an_end_frees_is_joined_by_no_process()
+{
+    for joins_first in [true, false]
+    {
+        let mut held = Held::new(Bounds::SESSION);
+        let (job, _) = running(&mut held);
+        let place = launch(&mut held, job, Ends::WithProcess).unwrap();
+        let view = place.view();
+        let tag = installed(&mut held, place);
+        if joins_first
+        {
+            let child = join(&mut held, job, view).unwrap();
+            assert_eq!(held.ended(tag, Posted::ProcessEnded), Ended::Nothing);
+            assert_eq!(held.view(view), Some(&view));
+            assert_eq!(held.failed(child, Bind::Refused), Some(gone(job, view)));
+        }
+        else
+        {
+            assert_eq!(
+                held.ended(tag, Posted::ProcessEnded),
+                Ended::View(gone(job, view))
+            );
+        }
+        assert_eq!(join(&mut held, job, view), Err(Refused::Stale));
+        assert_eq!(held.view(view), None);
+    }
+}
+
+// Defect caught: an inherited child's end, or a child never observed, freeing
+// the view of a job's first process, whose own end procmgr posts only as the
+// job's; or a job's end that leaves one of its views.
+#[test]
+fn a_view_of_a_job_lives_until_its_job_ends()
+{
+    let mut held = Held::new(Bounds::SESSION);
+    let (job, first) = running(&mut held);
+    let (other, _) = running(&mut held);
+    let place = launch(&mut held, job, Ends::WithProcess).unwrap();
+    let second = place.view();
+    let _ = installed(&mut held, place);
+    let child = join(&mut held, job, 1).unwrap();
+    assert_eq!(held.failed(child, Bind::Refused), None);
+    let child = join(&mut held, job, 1).unwrap();
+    let child = installed(&mut held, child);
+    assert_eq!(held.ended(child, Posted::ProcessEnded), Ended::Nothing);
+    assert_eq!(held.view(1), Some(&1));
+    assert_eq!(
+        held.ended(first, Posted::JobEnded),
+        Ended::Job(job, job, vec![1, second])
+    );
+    assert_eq!(
+        (held.job(job), held.view(1), held.view(second)),
+        (None, None, None)
+    );
+    assert_eq!(
+        launch(&mut held, job, Ends::WithProcess),
+        Err(Refused::Stale)
+    );
+    assert_eq!((held.job(other), held.view(2)), (Some(&other), Some(&2)));
+}
+
+// Defect caught: a job's end posted to a same-app child's observer, which
+// procmgr binds to the child's own job when the child is a job's first
+// process, read as the end of the view's job, freeing a job that still runs.
+#[test]
+fn an_inherited_childs_job_end_is_one_process_end()
+{
+    let mut held = Held::new(Bounds::SESSION);
+    let (job, first) = running(&mut held);
+    let child = join(&mut held, job, 1).unwrap();
+    let child = installed(&mut held, child);
+    assert_eq!(held.ended(child, Posted::JobEnded), Ended::Nothing);
+    assert_eq!(held.job(job), Some(&job));
+    assert_eq!(
+        held.ended(first, Posted::JobEnded),
+        Ended::Job(job, job, vec![1])
+    );
+    // A tag no place makes, and one of a view no longer held, take nothing.
+    assert_eq!(held.ended(u64::MAX, Posted::JobEnded), Ended::Nothing);
+    assert_eq!(held.ended(first, Posted::JobEnded), Ended::Nothing);
+}
+
+// Defect caught: a launch refused before its observer was bound leaving its view
+// held, as no end is ever posted for it; or one refused after, whose end is still
+// posted, giving its place back twice or freeing another view.
+#[test]
+fn a_refused_launch_frees_its_view_and_an_observed_one_keeps_its_place()
+{
+    let mut held = Held::new(Bounds::SESSION);
+    let (job, _) = running(&mut held);
+    assert_eq!(held.places(), 1);
+    let place = launch(&mut held, job, Ends::WithProcess).unwrap();
+    let view = place.view();
+    assert_eq!(held.places(), 2);
+    assert_eq!(held.failed(place, Bind::Refused), Some(gone(job, view)));
+    assert_eq!(held.places(), 1);
+    let place = launch(&mut held, job, Ends::WithProcess).unwrap();
+    let (view, tag) = (place.view(), place.correlator());
+    assert_eq!(held.failed(place, Bind::Bound), Some(gone(job, view)));
+    assert_eq!(held.places(), 2);
+    assert_eq!(held.ended(tag, Posted::ProcessEnded), Ended::Nothing);
+    assert_eq!(held.places(), 1);
+}
+
+// Defect caught: a value the caller could not make leaving a job, a view or a
+// place held.
+#[test]
+fn what_is_not_made_is_not_held()
+{
+    let mut held = Held::new(Bounds::SESSION);
+    assert_eq!(
+        held.start(|_| Err::<(u32, ()), _>("job")),
+        Err(Refused::Make("job"))
+    );
+    let (job, _) = running(&mut held);
+    assert_eq!(job, 1);
+    assert_eq!(
+        held.launch(job, Ends::WithProcess, |_| Err::<(u32, ()), _>("view")),
+        Err(Refused::Make("view"))
+    );
+    assert_eq!(
+        held.join(job, 1, |_| Err::<(), _>("copy")),
+        Err(Refused::Make("copy"))
+    );
+    assert_eq!(held.places(), 1);
+    assert_eq!(held.view(2), None);
+}

@@ -375,11 +375,13 @@ launch refused after its bind posts: a serial is never reused.
   that names a job's first process to the job, so its view lives until the job ends;
 - any other launched process is observed itself, and so is a same-app child, through its own job
   when it is a job's first process; a same-app child's observer is tagged as one
-  (`viewd_compose::launch::correlator`), so every end posted to it, its job's included, is that
+  (`viewd_compose::jobs::Place::correlator`), so every end posted to it, its job's included, is that
   child's end alone, and only the observer of a view's own first process frees a job;
-- a view counts the processes it is installed on (`viewd_compose::launch::Lifetime`): a view other
-  than a job's first process's is freed by the end of its last, so it outlives its launcher while
-  a same-app child runs under it. A same-app child whose install failed before its observer could
+- a view counts the processes it is installed on (`viewd_compose::jobs`): a view other than a job's
+  first process's is freed by the end of its last, so it outlives its launcher while a same-app
+  child runs under it. The end that frees a view takes it out of the table in the same hold of the
+  lock, so an `INHERIT_VIEW` meanwhile is counted before the end, and keeps the view, or finds none
+  and is refused `STALE_JOB`. A same-app child whose install failed before its observer could
   be bound (procmgr refused `OBSERVE`, the kernel refused the call before delivering it
   (`ipc::call_may_have_reached`), or the call was never made) leaves the count at once; one whose
   `OBSERVE` call failed after it may have reached procmgr counts as observed, since procmgr may

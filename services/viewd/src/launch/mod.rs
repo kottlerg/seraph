@@ -38,7 +38,7 @@
 //! never reused in a session, so a node cap of a freed view names nothing.
 //! Each observer's end carries its view's serial, and every observer is
 //! bound to be posted its end alone, so the queue holds an entry for each
-//! observer bound whose end is not yet received ([`Observers`]). The first
+//! observer bound whose end is not yet received (`viewd_compose::jobs`). The first
 //! process of a job is observed through the job, as procmgr binds an
 //! observer on a handle that names a job to the job, so its view lives
 //! until the job ends.
@@ -49,7 +49,7 @@
 //! process of that app (`procmgr_labels::IDENTITY_AGENT`), which `LAUNCH_VIEW`
 //! refuses, since its record names its creator's entry. The child is observed
 //! itself, and a view lives while any process it is installed on runs
-//! (`viewd_compose::launch::Lifetime`), so it outlives its launcher while a
+//! (`viewd_compose::jobs`), so it outlives its launcher while a
 //! same-app descendant runs; the view of a job's first process still ends with
 //! its job. Before any call on the launcher handle, the kernel confirms that it
 //! is procmgr's, so no call waits on a server the caller chose. procmgr then
@@ -77,7 +77,6 @@
 
 mod calls;
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -88,9 +87,13 @@ use ipc::viewd_labels::{self as vl, ViewOp};
 use ipc::{IpcMessage, procmgr_labels, viewd_errors};
 use objsig::app::seal::{Callers, Seal};
 use viewd_compose::forwards::LaunchWalks;
+pub(crate) use viewd_compose::jobs::JOBS_MAX;
+use viewd_compose::jobs::{
+    Bind, Bounds, EVENTS, Ended, Ends, Gone, Place, Posted, Refused, SERIAL_BITS, Table,
+};
 use viewd_compose::launch::{
-    self as compose, Access, Bind, CwdRefusal, Ends, Entry, Freed, Grant, Groups, Holdings, Joined,
-    Launched, LaunchedBy, Launcher, Lifetime, Observers, Own, Posted, Refusal, ServerView,
+    self as compose, Access, CwdRefusal, Entry, Grant, Groups, Holdings, Launched, LaunchedBy,
+    Launcher, Own, Refusal, ServerView,
 };
 use viewd_compose::named;
 use viewd_compose::referral::{self, Answer, End, Referrals, Released};
@@ -98,40 +101,6 @@ use viewd_compose::rules::{AskText, Rule, Rules};
 
 use crate::tmpfs::pages::JobScratch;
 use crate::tree::Viewd;
-
-/// Launch views the view service holds at once; a `LAUNCH_VIEW` past it is
-/// refused `LIMIT` (docs/limits.md).
-pub(crate) const LAUNCH_VIEWS_MAX: usize = 64;
-
-/// Jobs the view service holds at once; a `JOB_BADGE` past it is refused
-/// `LIMIT` (docs/limits.md).
-pub(crate) const JOBS_MAX: usize = 16;
-
-/// The bits of a job's or a launch view's serial: a job badge's identity is
-/// the job's serial, then its view's, and a node id the view's serial, then
-/// its node (`crate::tree`).
-pub(crate) const SERIAL_BITS: u32 = 24;
-/// The first serial past those a session takes: a session that has made
-/// that many jobs, or launch views, makes no more.
-const SERIAL_END: u32 = 1 << SERIAL_BITS;
-
-/// Processes the view service observes at once, each launched or
-/// inherited child of a launch view; a `LAUNCH_VIEW` or an `INHERIT_VIEW`
-/// past it is refused `LIMIT` (docs/limits.md).
-pub(crate) const PROCESSES_MAX: usize = 96;
-
-const _: () = assert!(PROCESSES_MAX >= LAUNCH_VIEWS_MAX);
-
-/// Entries the event queue holds, and the observers bound on it whose end
-/// the view service has not received ([`Observers`]): procmgr posts each
-/// its end alone, one entry, so the queue never refuses a post; a
-/// `LAUNCH_VIEW` or an `INHERIT_VIEW` past it is refused `LIMIT`
-/// (services/viewd/docs/launch.md § Bounds).
-const EVENTS: u32 = 256;
-
-// Each process observed holds an observer, so the observers refuse no
-// launch the processes admit while no observer outlives its view.
-const _: () = assert!(EVENTS as usize >= PROCESSES_MAX);
 
 // A launcher sends a launch refused `CWD_BUSY` again for the protocol's
 // bound. Each call of a walk is bounded by `CALL_TIMEOUT_MS`, and a walk
@@ -203,12 +172,8 @@ struct Adopted
 struct LaunchView
 {
     served: Arc<Served>,
-    /// Its job's serial.
-    job: u32,
     /// The original of the job badge its processes are granted.
     badge: u64,
-    /// The processes it is installed on, and what ends it.
-    lifetime: Lifetime,
 }
 
 /// A job the view service holds.
@@ -218,8 +183,6 @@ struct Job
     ceiling: Holdings,
     /// The original of the leader's job badge.
     badge: u64,
-    /// Whether the job's first process was launched.
-    launched: bool,
     /// The job's `/scratch`, ended with the job.
     scratch: JobScratch,
 }
@@ -228,15 +191,11 @@ struct Job
 struct State
 {
     installer: Option<u64>,
-    jobs: BTreeMap<u32, Job>,
-    views: BTreeMap<u32, LaunchView>,
-    next_job: u32,
-    next_view: u32,
+    /// The jobs, the launch views, and the places of the observers bound on
+    /// the event queue.
+    jobs: Table<Job, LaunchView>,
     /// The launches referred to the leader.
     referrals: Referrals,
-    /// The observers bound on the event queue, or held for a bind, whose
-    /// end has not been received.
-    observers: Observers,
     /// In a server session (`viewd_labels::VIEW_SERVER`), what its view
     /// holds, once `ADOPT_LEADER` composed it from the leader's entry.
     server: Option<ServerView>,
@@ -248,8 +207,7 @@ impl State
     /// the leader's, 0, or a live launch view of the job.
     fn holds(&self, job: u32, view: u32) -> bool
     {
-        self.jobs.contains_key(&job)
-            && (view == 0 || self.views.get(&view).is_some_and(|held| held.job == job))
+        self.jobs.job(job).is_some() && (view == 0 || self.jobs.view_of(job, view).is_some())
     }
 }
 
@@ -274,15 +232,15 @@ pub(crate) struct Launches
     groups: Mutex<Groups>,
 }
 
-impl State
+/// The code a job, a launch view or a process refused `refused` is answered
+/// with.
+fn refused_code(refused: Refused<u64>) -> u64
 {
-    /// The processes the launch views are installed on, or held for, that
-    /// have not ended.
-    fn processes(&self) -> usize
+    match refused
     {
-        self.views.values().fold(0usize, |count, view| {
-            count.saturating_add(view.lifetime.processes() as usize)
-        })
+        Refused::Stale => viewd_errors::STALE_JOB,
+        Refused::Limit => viewd_errors::LIMIT,
+        Refused::Make(code) => code,
     }
 }
 
@@ -294,12 +252,8 @@ impl Launches
         Self {
             state: Mutex::new(State {
                 installer: None,
-                jobs: BTreeMap::new(),
-                views: BTreeMap::new(),
-                next_job: 1,
-                next_view: 1,
+                jobs: Table::new(Bounds::SESSION),
                 referrals: Referrals::new(),
-                observers: Observers::new(EVENTS),
                 server: None,
             }),
             events: OnceLock::new(),
@@ -377,8 +331,8 @@ impl Launches
     pub(crate) fn served(&self, serial: u32) -> Option<Arc<Served>>
     {
         self.state()
-            .views
-            .get(&serial)
+            .jobs
+            .view(serial)
             .map(|view| Arc::clone(&view.served))
     }
 
@@ -390,7 +344,7 @@ impl Launches
     /// launch's, which is not counted.
     pub(crate) fn counts(&self, job: u32) -> bool
     {
-        self.state().jobs.get(&job).is_some_and(|job| job.launched)
+        self.state().jobs.launched(job)
     }
 
     /// Whether `ADOPT_LEADER` was answered already.
@@ -427,26 +381,17 @@ impl Launches
     /// a copy of its leader's badge, minted on `request`.
     fn make_job(&self, request: u64, ceiling: Holdings, scratch: JobScratch) -> Result<u64, u64>
     {
-        let mut state = self.state();
-        let serial = state.next_job;
-        if state.jobs.len() >= JOBS_MAX || serial >= SERIAL_END
-        {
-            return Err(viewd_errors::LIMIT);
-        }
         let rights = vl::JOB_RIGHT_LAUNCH.union(vl::JOB_RIGHT_LEADER);
-        let (badge, copy) = mint(request, rights, serial, 0)?;
-        state.next_job = serial.saturating_add(1);
-        state.jobs.insert(
-            serial,
-            Job {
+        let started = self.state().jobs.start(|serial| {
+            let (badge, copy) = mint(request, rights, serial, 0)?;
+            let job = Job {
                 ceiling,
                 badge,
-                launched: false,
                 scratch,
-            },
-        );
-        drop(state);
-        Ok(copy)
+            };
+            Ok((job, copy))
+        });
+        started.map_err(refused_code)
     }
 
     /// The `/scratch` of the job `job`.
@@ -458,7 +403,7 @@ impl Launches
     {
         self.state()
             .jobs
-            .get(&job)
+            .job(job)
             .map(|job| job.scratch)
             .ok_or(viewd_errors::STALE_JOB)
     }
@@ -532,38 +477,27 @@ impl Launches
         let _ = self.jobs.set(jobs);
     }
 
-    /// Hold the launch view `served` in the job `job`, freed at `ends`: its
-    /// serial and a copy of the job badge its process is granted, minted on
-    /// the jobs endpoint.
+    /// Hold the launch view `served` in the job `job`, freed at `ends`: the
+    /// place of its process and a copy of the job badge the process is granted,
+    /// minted on the jobs endpoint.
     ///
     /// # Errors
     ///
-    /// `LIMIT` past a bound, and `OUT_OF_MEMORY` when the badge cannot be
-    /// minted or no jobs endpoint is served.
-    fn make_view(&self, job: u32, served: Served, ends: Ends) -> Result<(u32, u64), u64>
+    /// `STALE_JOB` when the job has ended, `LIMIT` past a bound, and
+    /// `OUT_OF_MEMORY` when the badge cannot be minted or no jobs endpoint
+    /// is served.
+    fn make_view(&self, job: u32, served: Served, ends: Ends) -> Result<(Place, u64), u64>
     {
         let jobs = *self.jobs.get().ok_or(viewd_errors::OUT_OF_MEMORY)?;
-        let mut state = self.state();
-        let serial = state.next_view;
-        if state.views.len() >= LAUNCH_VIEWS_MAX
-            || state.processes() >= PROCESSES_MAX
-            || serial >= SERIAL_END
-        {
-            return Err(viewd_errors::LIMIT);
-        }
-        let (badge, copy) = mint(jobs, vl::JOB_RIGHT_LAUNCH, job, serial)?;
-        state.next_view = serial.saturating_add(1);
-        state.views.insert(
-            serial,
-            LaunchView {
+        let held = self.state().jobs.launch(job, ends, |serial| {
+            let (badge, copy) = mint(jobs, vl::JOB_RIGHT_LAUNCH, job, serial)?;
+            let view = LaunchView {
                 served: Arc::new(served),
-                job,
                 badge,
-                lifetime: Lifetime::launched(ends),
-            },
-        );
-        drop(state);
-        Ok((serial, copy))
+            };
+            Ok((view, copy))
+        });
+        held.map_err(refused_code)
     }
 
     /// The own app of the launch view `serial` of the job `job`.
@@ -574,71 +508,57 @@ impl Launches
     fn view_app(&self, job: u32, serial: u32) -> Result<usize, u64>
     {
         self.state()
-            .views
-            .get(&serial)
-            .filter(|view| view.job == job)
+            .jobs
+            .view_of(job, serial)
             .map(|view| view.served.owned.app)
             .ok_or(viewd_errors::STALE_JOB)
     }
 
     /// Hold the launch view `serial` of the job `job` for one more process:
-    /// a copy of the job badge its processes are granted.
+    /// its place, and a copy of the job badge its processes are granted.
     ///
     /// # Errors
     ///
     /// `STALE_JOB` when no live view of the job has the serial, `LIMIT`
-    /// past [`PROCESSES_MAX`], and `OUT_OF_MEMORY` when the copy cannot be
-    /// made.
-    fn join(&self, job: u32, serial: u32) -> Result<u64, u64>
+    /// past a bound, and `OUT_OF_MEMORY` when the copy cannot be made.
+    fn join(&self, job: u32, serial: u32) -> Result<(Place, u64), u64>
     {
-        let mut state = self.state();
-        let observed = state.processes();
-        let view = state
-            .views
-            .get_mut(&serial)
-            .filter(|view| view.job == job)
-            .ok_or(viewd_errors::STALE_JOB)?;
-        if observed >= PROCESSES_MAX
-        {
-            return Err(viewd_errors::LIMIT);
-        }
-        let copy = syscall::cap_derive(view.badge, syscall::RIGHTS_EP_SEND_GRANT)
-            .map_err(|_| viewd_errors::OUT_OF_MEMORY)?;
-        view.lifetime.inherit();
-        drop(state);
-        Ok(copy)
+        let held = self.state().jobs.join(job, serial, |view| {
+            syscall::cap_derive(view.badge, syscall::RIGHTS_EP_SEND_GRANT)
+                .map_err(|_| viewd_errors::OUT_OF_MEMORY)
+        });
+        held.map_err(refused_code)
     }
 
-    /// A process held for the launch view `serial` is never observed: the
-    /// view is freed when it was its last.
-    fn left(&self, serial: u32)
+    /// The process `place` is held for was installed.
+    fn installed(&self, place: Place)
     {
-        let freed = self
-            .state()
-            .views
-            .get_mut(&serial)
-            .map_or(Freed::Nothing, |view| view.lifetime.left());
-        if freed == Freed::View
-        {
-            self.free_view(serial);
-        }
+        self.state().jobs.installed(place);
     }
 
-    /// Free the launch view `serial`, its badge's copies revoked and its
-    /// tickets released.
-    fn free_view(&self, serial: u32)
+    /// The install of the process `place` is held for failed, the bind of its
+    /// observer ended as `bind`: the launch view that ends with it is freed.
+    fn failed(&self, place: Place, bind: Bind)
     {
         let mut state = self.state();
-        let freed = state.views.remove(&serial);
-        let released = freed
-            .as_ref()
-            .map(|view| state.referrals.free_view(view.job, serial));
-        drop(state);
-        if let Some(view) = freed
+        let gone = state.jobs.failed(place, bind);
+        Self::free_view(state, gone);
+    }
+
+    /// Free the launch view `gone`, taken out of the table under `state`,
+    /// the lock's hold: its tickets are released under it, and its badge's
+    /// copies revoked once it is dropped.
+    fn free_view(mut state: MutexGuard<'_, State>, gone: Option<Gone<LaunchView>>)
+    {
+        let Some(gone) = gone
+        else
         {
-            revoke(view.badge);
-        }
-        settle(released.unwrap_or_default());
+            return;
+        };
+        let released = state.referrals.free_view(gone.job, gone.view);
+        drop(state);
+        revoke(gone.kept.badge);
+        settle(released);
     }
 
     /// Refer the launch of `identity`'s entry on the badge of job and view
@@ -670,49 +590,12 @@ impl Launches
         outcome.map_err(|referral::Full| viewd_errors::REFERRALS_FULL)
     }
 
-    /// Free the job `serial` and every launch view in it, each badge's
-    /// copies revoked, and its tickets released: the job's `/scratch`, for
-    /// the caller to end.
-    fn free_job(&self, serial: u32) -> Option<JobScratch>
-    {
-        let mut freed = Vec::new();
-        let released;
-        let mut scratch = None;
-        {
-            let mut state = self.state();
-            released = state.referrals.free_job(serial);
-            if let Some(job) = state.jobs.remove(&serial)
-            {
-                freed.push(job.badge);
-                scratch = Some(job.scratch);
-            }
-            state.views.retain(|_, view| {
-                let kept = view.job != serial;
-                if !kept
-                {
-                    freed.push(view.badge);
-                }
-                kept
-            });
-        }
-        for badge in freed
-        {
-            revoke(badge);
-        }
-        settle(released);
-        scratch
-    }
-
-    /// An observer of the launch view whose serial `tag` carries was posted
-    /// an end of `cause`: the observer's place is freed, a process's end
-    /// frees its view once it was the view's last, and a job's end
-    /// (`OBSERVE_CAUSE_JOB_ENDED`), posted to the view of the job's first
-    /// process, frees the job and every view in it: the job's `/scratch`
-    /// then, for the caller to end. An end posted to a same-app child's
-    /// observer (`compose::INHERITED`) is one process's, a job's included,
-    /// since that child's job is not necessarily the view's. An end for a
-    /// serial no live view holds, as from the observer of a launch refused
-    /// after its bind, frees no view: a serial is never reused.
+    /// An observer tagged `tag` was posted an end of `cause`: the observer's
+    /// place is freed, a process's end frees its view once it was the view's
+    /// last, and a job's end (`OBSERVE_CAUSE_JOB_ENDED`), posted to the view of
+    /// the job's first process, frees the job and every view in it, each
+    /// badge's copies revoked and the tickets released: the job's `/scratch`
+    /// then, for the caller to end (`viewd_compose::jobs::Table::ended`).
     fn ended(&self, tag: u64, cause: u8) -> Option<JobScratch>
     {
         let cause = if cause == procmgr_labels::OBSERVE_CAUSE_JOB_ENDED
@@ -723,25 +606,27 @@ impl Launches
         {
             Posted::ProcessEnded
         };
-        let mut guard = self.state();
-        let state = &mut *guard;
-        let mut held = None;
-        let view = compose::posted(tag, cause).and_then(|(serial, posted)| {
-            let view = state.views.get_mut(&serial)?;
-            held = Some((serial, view.job));
-            Some((&mut view.lifetime, posted))
-        });
-        let freed = state.observers.received(view);
-        drop(guard);
-        match (freed, held)
+        let mut state = self.state();
+        match state.jobs.ended(tag, cause)
         {
-            (Freed::View, Some((serial, _))) =>
+            Ended::Nothing => None,
+            Ended::View(gone) =>
             {
-                self.free_view(serial);
+                Self::free_view(state, Some(gone));
                 None
             }
-            (Freed::Job, Some((_, job))) => self.free_job(job),
-            (Freed::View | Freed::Job | Freed::Nothing, _) => None,
+            Ended::Job(serial, job, views) =>
+            {
+                let released = state.referrals.free_job(serial);
+                drop(state);
+                revoke(job.badge);
+                for view in views
+                {
+                    revoke(view.badge);
+                }
+                settle(released);
+                Some(job.scratch)
+            }
         }
     }
 }
@@ -1038,31 +923,17 @@ fn inherit(
     {
         return Err(viewd_errors::NOT_INHERITABLE);
     }
-    let job_badge = records.join(job, serial)?;
+    let (place, job_badge) = records.join(job, serial)?;
     // The child holds the floor as its launcher does, and nothing else of
     // the session's named capabilities.
     let floor: Vec<(&[u8], u64)> = viewd.named().floor().collect();
     install(
         viewd,
         (installer, child),
-        (
-            serial,
-            compose::correlator(serial, Joined::Inherited),
-            job_badge,
-            app,
-        ),
+        (place, job_badge, app),
         (cwd, Some(job), &floor),
         ipc_buf,
     )
-    .map_err(|failed| {
-        // An observer bound, or possibly bound, before the failure posts the
-        // child's end, which releases the view's hold of it then.
-        if !failed.observed
-        {
-            records.left(serial);
-        }
-        failed.code
-    })
 }
 
 /// Whether the child procmgr recorded as `identity` runs under a launch
@@ -1118,8 +989,8 @@ fn caller_of(viewd: &Viewd, identity: u64, rights: ipc::badge::Rights) -> Result
     let (job, view) = badge_names(identity);
     let leader = rights.contains(vl::JOB_RIGHT_LEADER);
     let state = viewd.launches().state();
-    let held = state.jobs.get(&job).ok_or(viewd_errors::STALE_JOB)?;
-    if view == 0 && held.launched
+    let held = state.jobs.job(job).ok_or(viewd_errors::STALE_JOB)?;
+    if view == 0 && state.jobs.launched(job)
     {
         return Err(viewd_errors::JOB_LAUNCHED);
     }
@@ -1127,8 +998,8 @@ fn caller_of(viewd: &Viewd, identity: u64, rights: ipc::badge::Rights) -> Result
     let (holdings, apps) = view_in(viewd, &state, job, view)?;
     // `view_in` found the view of the job, or the session view for 0.
     let path = state
-        .views
-        .get(&view)
+        .jobs
+        .view(view)
         .map(|launched| launched.served.rules.clone());
     drop(state);
     Ok(Caller {
@@ -1162,9 +1033,8 @@ fn view_in(
         return Ok((viewd.holdings_over(server), apps));
     }
     let launched = state
-        .views
-        .get(&view)
-        .filter(|launched| launched.job == job)
+        .jobs
+        .view_of(job, view)
         .ok_or(viewd_errors::STALE_JOB)?;
     let served = &launched.served;
     let holdings = served.grant.holdings;
@@ -1188,7 +1058,7 @@ pub(crate) fn resolvable(viewd: &Viewd, identity: u64) -> Result<(bool, Option<V
 {
     let (job, view) = badge_names(identity);
     let state = viewd.launches().state();
-    if !state.jobs.contains_key(&job)
+    if state.jobs.job(job).is_none()
     {
         return Err(viewd_errors::STALE_JOB);
     }
@@ -1491,36 +1361,15 @@ fn launch(
         job: caller.job,
         rules,
     };
-    let (serial, job_badge) = records.make_view(caller.job, served, ends)?;
-    let outcome = install(
+    let (place, job_badge) = records.make_view(caller.job, served, ends)?;
+    install(
         viewd,
         (installer, child),
-        (
-            serial,
-            compose::correlator(serial, Joined::Launched),
-            job_badge,
-            own,
-        ),
+        (place, job_badge, own),
         (cwd, by_job, &given),
         ipc_buf,
-    );
-    match outcome
-    {
-        Ok(()) if first =>
-        {
-            if let Some(job) = records.state().jobs.get_mut(&caller.job)
-            {
-                job.launched = true;
-            }
-            Ok(Outcome::Installed)
-        }
-        Ok(()) => Ok(Outcome::Installed),
-        Err(failed) =>
-        {
-            records.free_view(serial);
-            Err(failed.code)
-        }
-    }
+    )?;
+    Ok(Outcome::Installed)
 }
 
 /// Answer the `REFERRALS` `admitted` on `viewd`'s view, from the leader:
@@ -1852,12 +1701,53 @@ fn stated<'a>(
     })
 }
 
+/// Install a launch view on the child whose place `place` is, through
+/// `installer`, as [`staged_install`] does, and tell the place its outcome: a
+/// launch refused before the child's observer was bound gives it back, and
+/// frees the view when it ends with it.
+///
+/// # Errors
+///
+/// The code of [`staged_install`]'s.
+fn install(
+    viewd: &Viewd,
+    (installer, child): (u64, calls::Child),
+    (place, job_badge, own): (Place, u64, usize),
+    how: (Option<&[u8]>, Option<u32>, &calls::Granted<'_>),
+    ipc_buf: *mut u64,
+) -> Result<(), u64>
+{
+    let staged = (place.view(), place.correlator(), job_badge, own);
+    let records = viewd.launches();
+    match staged_install(viewd, (installer, child), staged, how, ipc_buf)
+    {
+        Ok(()) =>
+        {
+            records.installed(place);
+            Ok(())
+        }
+        Err(failed) =>
+        {
+            let bind = if failed.observed
+            {
+                Bind::Bound
+            }
+            else
+            {
+                Bind::Refused
+            };
+            records.failed(place, bind);
+            Err(failed.code)
+        }
+    }
+}
+
 /// Install the launch view `serial` on `child` through `installer`, granting it
 /// `job_badge` and a copy of each of `named`, the named capabilities its launch
 /// grants, each with the view's original: its root the view's, its bundle the
 /// tree of the app `own`, its working directory the directory at `cwd` below
 /// the view's root when it names one, and its end posted under `tag`
-/// (`compose::correlator`). A job's launch, `by_job` naming the job, walks to a
+/// (`Place::correlator`). A job's launch, `by_job` naming the job, walks to a
 /// working directory that may wait on a server outside the view service
 /// (`crate::tree::may_wait_outside`) only once the jobs threads' walks admit it
 /// (`viewd_compose::forwards::LaunchWalks`), and its calls through forwarded
@@ -1868,11 +1758,10 @@ fn stated<'a>(
 /// # Errors
 ///
 /// `CWD_ABSENT` for a working directory the view does not hold, `CWD_BUSY` when
-/// its walk, or a forward of it, is not admitted, `LIMIT` when the event
-/// queue's observers are all held ([`Observers`]), `IO_ERROR` when the walk
+/// its walk, or a forward of it, is not admitted, `IO_ERROR` when the walk
 /// fails, and those of `calls::install`, each with whether the child's observer
 /// was bound.
-fn install(
+fn staged_install(
     viewd: &Viewd,
     (installer, child): (u64, calls::Child),
     (serial, tag, job_badge, own): (u32, u64, u64, usize),
@@ -1940,14 +1829,7 @@ fn install(
             }
         },
     };
-    // The observer's place is held before its bind, and kept from then
-    // until its end is received, whatever becomes of its view.
-    if !viewd.launches().state().observers.hold()
-    {
-        staged.extend(cwd);
-        return Err(fail(&staged, viewd_errors::LIMIT));
-    }
-    let outcome = calls::install(
+    calls::install(
         installer,
         child,
         calls::Staged {
@@ -1959,14 +1841,7 @@ fn install(
         named,
         (queue, tag),
         ipc_buf,
-    );
-    let bind = match outcome
-    {
-        Err(failed) if !failed.observed => Bind::Refused,
-        Ok(()) | Err(_) => Bind::Bound,
-    };
-    viewd.launches().state().observers.bound(bind);
-    outcome
+    )
 }
 
 /// Make the event queue procmgr posts the ends of launched processes and

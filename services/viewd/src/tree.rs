@@ -57,6 +57,7 @@ use namespace_protocol::{
 };
 use syscall_abi::SyscallError;
 use viewd_compose::forwards::{self, Forwards};
+use viewd_compose::jobs::SERIAL_BITS;
 use viewd_compose::launch::{Access, Entry, Holdings, Session};
 use viewd_compose::named::Table as NamedTable;
 use viewd_compose::rules::SessionRules;
@@ -64,7 +65,7 @@ use viewd_compose::spaces::Table as SpacesTable;
 use viewd_compose::{SETTINGS_COMMON, View};
 
 use crate::apps::Apps;
-use crate::launch::{Launches, Owned, SERIAL_BITS, Served};
+use crate::launch::{Launches, Owned, Served};
 use crate::tmpfs::Tmpfs;
 use crate::tmpfs::pages::{JobScratch, RUNTIME, SCRATCH, TEMP};
 use crate::walk::{self, CALL_TIMEOUT_MS, Unreached};

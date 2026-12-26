@@ -290,10 +290,12 @@ unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<()
         let slot = cs
             .slot(syscall::cap_handle_index(handle))
             .ok_or(SyscallError::InvalidCapability)?;
-        cs.enter_slot(slot, syscall::cap_handle_gen(handle))
+        let generation = syscall::cap_handle_gen(handle);
+        let word = cs
+            .enter_slot(slot, generation)
             .ok_or(SyscallError::InvalidCapability)?;
         let at_limit = slot
-            .object()
+            .object_for(word, generation)
             // SAFETY: inside the slot's read section, so the slot keeps its
             // reference on the object.
             .is_some_and(|o| unsafe { o.as_ref() }.at_ref_limit());

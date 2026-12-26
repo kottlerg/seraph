@@ -882,30 +882,35 @@ unsafe fn resolve_delete_target(
     // SAFETY: caller contract.
     match unsafe { (*caller_cspace).slot(slot_idx) }
     {
-        Some(slot) if slot.tag() != crate::cap::slot::CapTag::Null =>
+        Some(slot) =>
         {
-            // Reject a stale handle to a recycled slot (#349). Must not fall to
-            // the idempotent Null arm below — that would silently succeed
-            // against the unrelated live cap now occupying the index. After
-            // the first batch a recycled index means a concurrent delete
-            // finished this slot: report success like the Null arm. The
-            // object comparison catches a generation that wrapped across the
-            // released-lock windows.
-            if slot.generation() != syscall::cap_handle_gen(slot_handle)
+            let word = slot.word();
+            let generation = syscall::cap_handle_gen(slot_handle);
+            // Ahead of the refusals (`CapabilitySlot::object_for`).
+            let object = slot.object_for(word, generation);
+            if !word.live(generation)
             {
+                // A Null slot, empty on entry or cleared by a concurrent
+                // delete or revoke, is a success. A stale handle to a recycled
+                // slot (#349) is not: it must not succeed against the
+                // unrelated capability now at the index. After the first batch
+                // a recycled index means that a concurrent delete finished
+                // this slot, a success again.
                 return Err(
-                    if expected.is_none()
+                    if word.tag() == crate::cap::slot::CapTag::Null || expected.is_some()
                     {
-                        Err(SyscallError::InvalidCapability)
+                        Ok(0)
                     }
                     else
                     {
-                        Ok(0)
+                        Err(SyscallError::InvalidCapability)
                     },
                 );
             }
+            // Another object: the generation wrapped across the windows in
+            // which the lock was released.
             if let Some(expected) = expected
-                && slot.object() != Some(expected)
+                && object != Some(expected)
             {
                 return Err(Ok(0));
             }
@@ -913,20 +918,17 @@ unsafe fn resolve_delete_target(
             // slot (`CapabilitySlot::pinned`;
             // `core/kernel/docs/capability-internals.md` § Revocation Algorithm).
             // Transient — retry after the operation completes.
-            if slot.pinned()
+            if word.pinned()
             {
                 return Err(Err(SyscallError::InvalidState));
             }
-            let Some(obj) = slot.object()
+            let Some(obj) = object
             else
             {
                 return Err(Err(SyscallError::InvalidCapability));
             };
             Ok((obj, slot.deriv_parent.get()))
         }
-        // Slot was Null on entry, or was cleared by a concurrent
-        // revoke_subtree_batch / delete before we acquired the lock. Idempotent.
-        Some(_) => Err(Ok(0)),
         None => Err(Err(SyscallError::InvalidCapability)),
     }
 }

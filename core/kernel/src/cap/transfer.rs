@@ -107,8 +107,8 @@ pub enum DestRef
 /// [`REF_COUNT_LIMIT`](super::object::REF_COUNT_LIMIT), so a message's moves
 /// can take their destinations' references unchecked
 /// ([`DestRef::Prechecked`]) and none refuses one cap after earlier ones
-/// moved. A handle whose slot is empty or out of range passes: the slot
-/// validation that accompanies this check refuses it.
+/// moved. A handle that names no capability passes: the slot validation that
+/// accompanies this check refuses it.
 ///
 /// # Errors
 ///
@@ -124,10 +124,9 @@ pub unsafe fn check_transfer_ref_limits(cs: &CSpace, handles: &[u64]) -> Result<
     {
         let at_limit = cs
             .slot(syscall::cap_handle_index(handle))
-            // Read occupied first: that read comes with the object a fill
+            // The word is read first: that read comes with the object a fill
             // wrote before it published the slot.
-            .filter(|slot| !slot.is_null())
-            .and_then(super::slot::CapabilitySlot::object)
+            .and_then(|slot| slot.object_for(slot.word(), syscall::cap_handle_gen(handle)))
             // SAFETY: caller contract: an occupied slot stays occupied, and
             // its object live, while DERIVATION_LOCK is held.
             .is_some_and(|o| unsafe { o.as_ref() }.at_ref_limit());
@@ -197,7 +196,10 @@ unsafe fn stage_move(
         .slot(src_idx)
         .ok_or(SyscallError::InvalidCapability)?;
     let word = src.word();
-    if !word.live(syscall::cap_handle_gen(src_handle))
+    let generation = syscall::cap_handle_gen(src_handle);
+    // Ahead of the refusal (`CapabilitySlot::object_for`).
+    let object = src.object_for(word, generation);
+    if !word.live(generation)
     {
         return Err(SyscallError::InvalidCapability);
     }
@@ -208,7 +210,7 @@ unsafe fn stage_move(
     {
         return Err(SyscallError::InvalidState);
     }
-    let object = src.object().ok_or(SyscallError::InvalidCapability)?;
+    let object = object.ok_or(SyscallError::InvalidCapability)?;
 
     // The destination takes its own object reference while both slots name
     // the object (capability-internals.md § Move). It is checked like any new

@@ -30,6 +30,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use super::object::KernelObjectHeader;
 use super::slot_header::{HeaderWord, SlotHeader};
+use crate::arch::nospec;
 
 // ── Identifiers ───────────────────────────────────────────────────────────────
 
@@ -772,6 +773,28 @@ impl CapabilitySlot
         NonNull::new(self.object.load(Ordering::Relaxed))
     }
 
+    /// The kernel object for a lookup by a `generation` handle that does not
+    /// pin it: `None` unless `word`, this slot's header word, is live for the
+    /// handle. The pointer is selected through a mask, so a mispredicted
+    /// lookup finds null and never the object of the capability now in the
+    /// slot (core/kernel/docs/capability-internals.md § Speculative-Execution
+    /// Hardening). Called ahead of the branch on `word` that refuses the
+    /// handle, or with a `word` hidden from it ([`nospec::mask_if`]).
+    #[inline]
+    pub fn object_for(
+        &self,
+        word: HeaderWord,
+        generation: u32,
+    ) -> Option<NonNull<KernelObjectHeader>>
+    {
+        let object = self.object.load(Ordering::Relaxed);
+        NonNull::new(nospec::select_ptr(
+            nospec::mask_if(word.live(generation)),
+            object,
+            core::ptr::null_mut(),
+        ))
+    }
+
     /// Return `true` if this slot holds no capability.
     pub fn is_null(&self) -> bool
     {
@@ -1066,6 +1089,11 @@ mod tests
             (CapTag::Endpoint, Rights(0x5), 1)
         );
         assert_eq!((s.badge(), s.object()), (0xBADE, Some(ptr)));
+        assert_eq!(
+            [0, 1, 2].map(|generation| s.object_for(word, generation)),
+            [None, Some(ptr), None],
+            "only the slot's own generation finds the object"
+        );
         assert!(s.links().iter().all(|l| l.get().is_none()));
     }
 

@@ -5,14 +5,17 @@
 
 //! The eligibility rule of svcmgr's stop of a service
 //! (`stop_labels::STOP_CANDIDATE` on svcmgr's endpoint): which supervised
-//! services svcmgr stops for a stop-authority holder; and the classes a
-//! `stop_source` recipe names.
+//! services svcmgr stops for a stop-authority holder; the classes a
+//! `stop_source` recipe names; and the cursor of the lists svcmgr serves such
+//! a holder ([`ListCursor`]).
 //!
 //! One decision table, [`stop_refusal`], read from the facts svcmgr holds on
 //! a service ([`StopFacts`]). svcmgr applies it to each request, and the
 //! `.svc` parser applies it to a recipe that sets `oom_stop = yes`, so a
 //! recipe the rule would refuse is rejected when it is read. The rule is
 //! specified in `services/svcmgr/docs/service-definitions.md` § `oom_stop`.
+
+use core::ops::Range;
 
 /// What svcmgr knows of a supervised service when it decides a stop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -144,6 +147,43 @@ impl StopClass
         {
             Self::Program => ipc::stop_labels::CLASS_PROGRAM,
         }
+    }
+}
+
+/// The cursor of a `stop_labels::LIST_CANDIDATES` or a
+/// `svcmgr_labels::LIST_STOP_SOURCES` on svcmgr's endpoint: the table slot its
+/// page starts at. Its caller, a stop-authority holder svcmgr trusts less,
+/// chooses the word, so any value is a cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListCursor(u64);
+
+impl ListCursor
+{
+    /// The cursor a request's word `asked` is.
+    #[must_use]
+    pub const fn new(asked: u64) -> Self
+    {
+        Self(asked)
+    }
+
+    /// The slots of a table of `len` slots the page examines, in order: from
+    /// the cursor's to the table's end, none when the cursor lies past it.
+    #[must_use]
+    pub fn slots(self, len: usize) -> Range<usize>
+    {
+        let start = usize::try_from(self.0).unwrap_or(usize::MAX);
+        start.min(len)..len
+    }
+
+    /// The cursor the reply gives for the next page, whose examination starts
+    /// at slot `stopped`: the first slot this page did not examine, or the
+    /// table's length when it reached the end. It is greater than this cursor,
+    /// as the lists promise their caller; only the largest one, which no walk
+    /// reaches, is answered with itself.
+    #[must_use]
+    pub fn next(self, stopped: usize) -> u64
+    {
+        (stopped as u64).max(self.0.saturating_add(1))
     }
 }
 
@@ -322,5 +362,34 @@ mod tests
         {
             assert_eq!(StopClass::parse(other), None, "{other:?}");
         }
+    }
+
+    // Defect caught: a walk that lists a slot twice or leaves one out between
+    // two pages.
+    #[test]
+    fn a_page_resumes_at_the_slot_the_last_one_stopped_before()
+    {
+        let first = ListCursor::new(0);
+        assert_eq!(first.slots(9), 0..9);
+        let second = ListCursor::new(first.next(5));
+        assert_eq!(second.slots(9), 5..9);
+        assert_eq!(ListCursor::new(second.next(9)).slots(9), 9..9);
+    }
+
+    // Defect caught: a cursor at or past the table's end answered with itself,
+    // so a caller that walks on asks the same page for ever; or one past it
+    // read as a slot.
+    #[test]
+    fn a_cursor_past_the_table_lists_nothing_and_still_advances()
+    {
+        for asked in [9, 10, 1 << 32, u64::MAX - 1]
+        {
+            let cursor = ListCursor::new(asked);
+            assert!(cursor.slots(9).is_empty(), "{asked}");
+            assert_eq!(cursor.next(9), asked + 1);
+        }
+        let last = ListCursor::new(u64::MAX);
+        assert!(last.slots(9).is_empty());
+        assert_eq!(last.next(9), u64::MAX);
     }
 }

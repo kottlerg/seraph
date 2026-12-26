@@ -32,7 +32,9 @@
 //! for one procmgr refuses after it took frames ([`check_live_refused`]), one it refuses while it
 //! holds the fixture ([`check_live_excess`]) and one the crash service refuses after the capture,
 //! for a declaration made during the request ([`check_live_declared`]), and checks that each left
-//! this process's charge as it was.
+//! this process's charge as it was; and asks for one whose snapshot object is a cap of an account
+//! server that never answers its release ([`check_live_unanswered`]), and checks that the crash
+//! service answers.
 //!
 //! The hold phase (`crashd_oom_hold`) runs `oom-touch` beside `oom-fill`, which checks the
 //! crash service's hold of a fault memmgr declined for want of memory ([`check_oom_hold`]).
@@ -259,6 +261,7 @@ fn crashd_live_core_phase(caps: &Caps)
     check_live_no_core(caps.crashd_core);
     check_live_refused(caps.crashd_core);
     check_live_excess(caps.crashd_core);
+    check_live_unanswered(caps.crashd_core);
     check_live_declared(caps.crashd_core);
 }
 
@@ -1027,6 +1030,10 @@ enum Answer
     /// Forward it, a `REQUEST_MEMORY_CAPS`, asking for one page more, so its
     /// reply grants more than was asked for.
     Excess,
+    /// Leave it, a `SEAL_OBJECT`, to a copy of this cap: release the grants
+    /// it names to memmgr and answer that they were sealed, the copy the
+    /// object's handle.
+    Seal(u64),
     /// Refuse it with memmgr's `LIMIT`, as memmgr refuses a request its
     /// node's max cannot take.
     Refuse,
@@ -1082,14 +1089,8 @@ fn serve_account(ep: u64, mut decide: impl FnMut(&ipc::IpcMessage, u64) -> Answe
         {
             // SAFETY: as above. The call moves the caps msg carried to memmgr.
             Answer::Forward => unsafe { ipc::ipc_call(memmgr, &msg, ipc_buf) }.ok(),
-            Answer::Excess =>
-            {
-                let more = ipc::IpcMessage::builder(msg.label)
-                    .word(0, msg.word(0).saturating_add(1))
-                    .build();
-                // SAFETY: as above.
-                unsafe { ipc::ipc_call(memmgr, &more, ipc_buf) }.ok()
-            }
+            Answer::Excess => excess_grant(&msg, memmgr, ipc_buf),
+            Answer::Seal(handle) => false_seal(&msg, handle, granted, memmgr, ipc_buf),
             Answer::Refuse => None,
         };
         let reply = if let Some(reply) = forwarded
@@ -1117,6 +1118,43 @@ fn serve_account(ep: u64, mut decide: impl FnMut(&ipc::IpcMessage, u64) -> Answe
             calls.undelivered = calls.undelivered.saturating_add(1);
         }
     }
+}
+
+/// The reply of `memmgr` to the `REQUEST_MEMORY_CAPS` `msg` asking for one
+/// page more ([`Answer::Excess`]); `None` when the call failed.
+fn excess_grant(msg: &ipc::IpcMessage, memmgr: u64, ipc_buf: *mut u64) -> Option<ipc::IpcMessage>
+{
+    let more = ipc::IpcMessage::builder(msg.label)
+        .word(0, msg.word(0).saturating_add(1))
+        .build();
+    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+    unsafe { ipc::ipc_call(memmgr, &more, ipc_buf) }.ok()
+}
+
+/// The answer that the `SEAL_OBJECT` `msg` sealed its grants, of `pages`
+/// pages, into an object whose handle is a SEND copy of `handle`, the grants
+/// released to `memmgr` ([`Answer::Seal`]); `None` when either failed.
+fn false_seal(
+    msg: &ipc::IpcMessage,
+    handle: u64,
+    pages: u64,
+    memmgr: u64,
+    ipc_buf: *mut u64,
+) -> Option<ipc::IpcMessage>
+{
+    // A release names its regions as a seal names its grants.
+    let release = ipc::IpcMessage::builder(ipc::memmgr_labels::RELEASE_MEMORY_CAPS)
+        .words(0, msg.words())
+        .build();
+    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+    unsafe { ipc::ipc_call(memmgr, &release, ipc_buf) }.ok()?;
+    let copy = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND).ok()?;
+    Some(
+        ipc::IpcMessage::builder(ipc::memmgr_errors::SUCCESS)
+            .word(0, pages)
+            .cap(copy)
+            .build(),
+    )
 }
 
 /// An account endpoint of this process's own, served on a thread of its own
@@ -1452,6 +1490,99 @@ fn check_live_excess(crashd: u64)
         status.success() && passed == Some(true),
         "crashd_live_core: live-excess: the fixture did not run on unchanged: {status}, its \
          check {passed:?}"
+    );
+}
+
+/// How long [`check_live_unanswered`] waits for the crash service's answer:
+/// three times the crash service's bound on the release of a snapshot object
+/// (`RELEASE_BOUND`, services/crashd/docs/operation.md § Bounds). A test wait
+/// bound: it limits only how long a crash service that never answers takes to
+/// fail the phase.
+const UNANSWERED_BOUND_MS: u32 = 30_000;
+
+/// Start `crashme live` and ask the crash service for a live core of it,
+/// charged to an account of this process's own that funds the snapshot from
+/// this process's memmgr account and gives, as the sealed object's handle, a
+/// cap to its own endpoint ([`serve_account`]). The crash service cannot
+/// attach that object, and its release of it is left unanswered until the
+/// crash service has answered the request. Check that the crash service sent
+/// the release and answered `NOT_WRITTEN` within [`UNANSWERED_BOUND_MS`], and
+/// that the fixture ran on unchanged.
+/// Defect guarded: a crash service that waits without a bound on a server its
+/// requester chose, and handles no fault meanwhile.
+fn check_live_unanswered(crashd: u64)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let mut child = Command::new("/system/tests/fixtures/programs/crashme")
+        .arg("live")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn /system/tests/fixtures/programs/crashme live");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut buf = [0u8; LINE_BYTES];
+    let ready = read_line_raw(&mut stdout, &mut buf).starts_with(b"ready");
+    assert!(
+        ready,
+        "crashd_live_core: live-unanswered: the fixture did not print ready"
+    );
+    let (answered_tx, answered_rx) = mpsc::channel::<()>();
+    let account = Account::start("live-unanswered", move |ep| {
+        let mut releases = 0u64;
+        let calls = serve_account(ep, |msg, _| match msg.label
+        {
+            ipc::memmgr_labels::SEAL_OBJECT => Answer::Seal(ep),
+            ipc::memmgr_labels::OBJECT_RELEASE =>
+            {
+                releases = releases.saturating_add(1);
+                let _ = answered_rx.recv();
+                Answer::Refuse
+            }
+            _ => Answer::Forward,
+        });
+        (calls, releases)
+    });
+
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    let reply = unsafe {
+        ipc::ipc_call_timeout(
+            crashd,
+            &live_core_request(account.send),
+            ipc_buf,
+            UNANSWERED_BOUND_MS,
+        )
+    };
+    match reply
+    {
+        Ok(r) if r.label == ipc::crashd_errors::NOT_WRITTEN =>
+        {}
+        Ok(r) => panic!(
+            "crashd_live_core: live-unanswered: LIVE_CORE answered {:#x} (data[0] {:#x}), \
+             expected NOT_WRITTEN",
+            r.label,
+            r.word(0)
+        ),
+        Err(e) => panic!(
+            "crashd_live_core: live-unanswered: no answer to LIVE_CORE while the release of its \
+             snapshot went unanswered ({e})"
+        ),
+    }
+    drop(answered_tx);
+    let (_, releases) = account.finish("live-unanswered");
+    assert!(
+        releases == 1,
+        "crashd_live_core: live-unanswered: {releases} release(s) of the snapshot object, not one"
+    );
+    stdin.write_all(b"check\n").expect("write to crashme live");
+    let mut buf = [0u8; LINE_BYTES];
+    let passed = read_line_raw(&mut stdout, &mut buf).starts_with(b"live: PASS");
+    let status = child
+        .wait()
+        .expect("wait /system/tests/fixtures/programs/crashme live");
+    assert!(
+        status.success() && passed,
+        "crashd_live_core: live-unanswered: the fixture did not run on unchanged: {status}"
     );
 }
 

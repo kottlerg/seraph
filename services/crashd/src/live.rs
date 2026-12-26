@@ -18,9 +18,10 @@
 //! a time, lays the core out within the per-core budget from the object's
 //! layout and thread records, writes it to the core directory as a crash core
 //! is written, and releases the object. The whole runs under the dump's bound
-//! ([`dump::DUMP_BOUND`]).
+//! ([`dump::DUMP_BOUND`]), the release under its own ([`RELEASE_BOUND`]).
 
 use std::fs::File;
+use std::time::{Duration, Instant};
 
 use core_file::layout;
 use core_file::notes::{self, Auxv, Cause, Process, Thread};
@@ -42,6 +43,13 @@ use crate::{Dump, Slot, arch, deadline_in, delete_caps, expired, word_at};
 /// `ATTACH_OBJECT`), so it bounds what a live core holds of crashd's
 /// budget besides the layout and the thread records.
 const WINDOW_PAGES: u64 = 64;
+
+/// How long the release of a snapshot object may take: 10 s, as procmgr
+/// waits on the same call (services/procmgr/docs/ipc-interface.md § Label 33:
+/// `SNAPSHOT`). The object's handle is a cap of the server behind the
+/// requester's account, which may never answer, so the wait has a bound of
+/// its own past the live core's ([`dump::DUMP_BOUND`]).
+const RELEASE_BOUND: Duration = Duration::from_secs(10);
 
 /// A live core written.
 struct Written
@@ -378,19 +386,23 @@ struct Object
 impl Object
 {
     /// Drop the object (`OBJECT_RELEASE`) and delete its handle, so its
-    /// pages go back to the account once no window attaches them.
+    /// pages go back to the account once no window attaches them. A server
+    /// that does not answer within [`RELEASE_BOUND`] keeps the pages charged
+    /// to the account, which is its own.
     fn release(self, ipc_buf: *mut u64)
     {
         // The release is not bounded by the dump's deadline, as a window's
         // detach is not: the handle is crashd's only one, so a request past
         // its bound still returns the capture's pages to the account. An
-        // interrupted call is sent again; a second release of a released
-        // object is refused, and changes nothing.
+        // interrupted call is sent again, within the release's own bound; a
+        // second release of a released object is refused, and changes nothing.
         let msg = IpcMessage::new(memmgr_labels::OBJECT_RELEASE);
+        let deadline = deadline_in(RELEASE_BOUND);
         loop
         {
+            let left = deadline.saturating_duration_since(Instant::now());
             // SAFETY: ipc_buf is the registered IPC buffer page.
-            match unsafe { ipc::ipc_call(self.handle, &msg, ipc_buf) }
+            match unsafe { ipc::ipc_call_within(self.handle, &msg, ipc_buf, Some(left)) }
             {
                 Err(e) if e == SyscallError::Interrupted as i64 =>
                 {}

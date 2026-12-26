@@ -1220,10 +1220,11 @@ stacks and a page it marked, and none of the binary's text; asks for one of a fi
 path, on an account that cannot fund a snapshot, and checks the refusal asked for none; and asks for
 one that procmgr refuses after it took frames, one that procmgr refuses while it holds the fixture,
 which must run again before the frames are returned, and one that crashd refuses after the capture,
-for a declaration made during the request, and checks that each left svctest's charge as it was
-([crashd Operation § Live Core](../services/crashd/docs/operation.md#live-core)). The phase also
-checks that a spawn returns with its death bridge's pages charged. A core is checked in the boot,
-not in the log; `gdb` reading one is checked by hand
+for a declaration made during the request, and checks that each left svctest's charge as it was; and
+asks for one on an account whose server never answers the release of the snapshot, and checks that
+crashd answers ([crashd Operation § Live Core](../services/crashd/docs/operation.md#live-core)). The
+phase also checks that a spawn returns with its death bridge's pages charged. A core is checked in
+the boot, not in the log; `gdb` reading one is checked by hand
 ([services/crashd/docs/core-format.md](../services/crashd/docs/core-format.md) § Reading a Core).
 
 The svctest boot's crashd also holds a page fault memmgr declined for want of memory, for up to

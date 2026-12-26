@@ -385,8 +385,11 @@ Its steps, in order, under the dump's bound ([Bounds](#bounds)):
    from the object's pages, a window of 64 pages (`WINDOW_PAGES`) attached at a time, and renames
    it.
 8. It releases the object (`OBJECT_RELEASE`). Every path after a snapshot was taken releases it
-   before the reply, a refusal and a request past its bound included, the release not bounded by
-   it, so no live core leaves the capture charged to the account.
+   before the reply, a refusal and a request past its bound included, under a bound of the release's
+   own (`RELEASE_BOUND`), so no live core leaves the capture charged to the account. The handle is a
+   capability of the server behind the account, which need not be memmgr: one that does not answer
+   within the bound keeps the capture charged to its own account, and crashd deletes the handle and
+   goes on.
 
 crashd replies `SUCCESS` with `data[0]` the process badge, `data[1]` the core's sequence number,
 `data[2]` its bytes, and `data[3]` `LIVE_CORE_COMPLETE` when the snapshot holds every page it
@@ -459,13 +462,14 @@ incomplete ([block-format.md](block-format.md#delivery) § Delivery).
 
 A dump runs under a call deadline of its own, 60 s (`DUMP_BOUND`), after the report's and outside
 it, and so does a live core ([Live Core](#live-core)), which delays the faults that arrive meanwhile
-by at most that bound. Its calls, the attach, the process list, the resident requests, and the
-runtime's file-system calls, each carry the time left, and the one it waits in ends at the deadline:
-crashd's own end `WouldBlock`, and the runtime's file calls fail `TimedOut`. crashd then starts no
-further request, writes no core, logs `not written: timed out`, and declines. What the dump leaves:
-a request the driver had received before the deadline may still be carried out (a write lands, a
-file is created); the core file's close, as it is dropped, is not sent past the deadline: the
-runtime keeps the open and sends its close at crashd's next file open or at its exit
+by at most that bound and, for the release of its snapshot, 10 s more (`RELEASE_BOUND`). Its calls,
+the attach, the process list, the resident requests, and the runtime's file-system calls, each carry
+the time left, and the one it waits in ends at the deadline: crashd's own end `WouldBlock`, and the
+runtime's file calls fail `TimedOut`. crashd then starts no further request, writes no core, logs
+`not written: timed out`, and declines. What the dump leaves: a request the driver had received
+before the deadline may still be carried out (a write lands, a file is created); the core file's
+close, as it is dropped, is not sent past the deadline: the runtime keeps the open and sends its
+close at crashd's next file open or at its exit
 ([runtime/ruststd](../../../runtime/ruststd/README.md) § Call deadline), and until then that open
 stays in crashd's session with the driver, its records charged to crashd's own node ([fs driver
 protocol](../../fs/docs/fs-driver-protocol.md) § Label 23: `FS_SESSION`); the `.part` file stays,

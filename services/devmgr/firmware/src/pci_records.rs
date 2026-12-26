@@ -5,22 +5,24 @@
 
 //! The PCI device records: every PCI function devmgr knows, the boot scan's
 //! in record order (segment, bus, device, function), then each function
-//! appended later in its order of arrival, with each record's place in the
+//! that arrives later, with each record's place in the
 //! bind passes ([`RecordState`]), and where a record's `INTx` is routed
 //! through the records' bridges ([`intx_route`])
 //! ([docs/driver-binding.md](../../../../docs/driver-binding.md) § Device
 //! Records).
 //!
-//! A record is never moved or taken out: a removed function's record stays,
-//! [`RecordState::Removed`], so every record's index, and every catalog
-//! entry and instance ordinal its driver was given, stays as it was, and a
-//! function that arrives again at the same address is a record of its own.
+//! A record is never moved or taken out, so every index stays valid: a
+//! removed function's record stays, [`RecordState::Removed`], and a function
+//! that arrives at its address takes it over, under a generation one higher
+//! ([`PciRecordId`]). The records are so at most one per address, however
+//! often a slot's card is removed and added.
 
 extern crate alloc;
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
+use crate::hotplug::{bar_page_span, bar_spans};
 use crate::scan::PciDevice;
 
 /// Where a record stands in the bind passes.
@@ -35,9 +37,48 @@ pub enum RecordState
     /// starts, or as the port of a hotplug slot its poller manages; no pass
     /// binds it again.
     Bound,
-    /// The function is gone: no pass matches the record again, and its
-    /// address is free for a function that arrives there later.
+    /// The function is gone: no pass matches the record again until a
+    /// function arrives at its address and takes it over.
     Removed,
+}
+
+/// One function's hold of a record: the record's index, and its generation,
+/// which rises each time a new function takes the record over. What outlives
+/// the function, a restart or a create retry that is pending, names it so,
+/// and finds the record another's ([`PciRecords::state_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciRecordId
+{
+    index: usize,
+    generation: u64,
+}
+
+impl PciRecordId
+{
+    /// The record's index.
+    #[must_use]
+    pub const fn index(self) -> usize
+    {
+        self.index
+    }
+}
+
+/// A record's state and generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Standing
+{
+    state: RecordState,
+    /// The functions that took the record over: 0 for its first.
+    generation: u64,
+}
+
+impl Standing
+{
+    /// A record of its first function, unbound.
+    const NEW: Self = Self {
+        state: RecordState::Unbound,
+        generation: 0,
+    };
 }
 
 /// Why [`PciRecords::append`] refused a function.
@@ -54,8 +95,8 @@ pub enum AppendError
 pub struct PciRecords
 {
     devices: Vec<PciDevice>,
-    /// The state of each record of `devices`, in the same order.
-    states: Vec<RecordState>,
+    /// The standing of each record of `devices`, in the same order.
+    states: Vec<Standing>,
 }
 
 impl PciRecords
@@ -68,7 +109,7 @@ impl PciRecords
         devices.sort_unstable_by_key(address);
         let mut states = Vec::new();
         states.try_reserve_exact(devices.len()).ok()?;
-        states.resize(devices.len(), RecordState::Unbound);
+        states.resize(devices.len(), Standing::NEW);
         Some(Self { devices, states })
     }
 
@@ -83,7 +124,29 @@ impl PciRecords
     #[must_use]
     pub fn state(&self, index: usize) -> Option<RecordState>
     {
-        self.states.get(index).copied()
+        self.states.get(index).map(|s| s.state)
+    }
+
+    /// The hold the function of the record at `index` has of it now; `None`
+    /// past the last record.
+    #[must_use]
+    pub fn id(&self, index: usize) -> Option<PciRecordId>
+    {
+        self.states.get(index).map(|s| PciRecordId {
+            index,
+            generation: s.generation,
+        })
+    }
+
+    /// The state of the record `id` names while its function still holds it;
+    /// `None` once another function took the record over.
+    #[must_use]
+    pub fn state_of(&self, id: PciRecordId) -> Option<RecordState>
+    {
+        self.states
+            .get(id.index)
+            .filter(|s| s.generation == id.generation)
+            .map(|s| s.state)
     }
 
     /// The function of the record at `index` when no driver has been
@@ -103,8 +166,29 @@ impl PciRecords
             .iter()
             .zip(&self.states)
             .enumerate()
-            .filter(|(_, (_, state))| **state == RecordState::Unbound)
+            .filter(|(_, (_, standing))| standing.state == RecordState::Unbound)
             .map(|(index, (device, _))| (index, device))
+    }
+
+    /// Another function that has an MMIO BAR in a page of the `bytes` at
+    /// `phys`, a range of `device`'s BARs a bind would deliver; the first of
+    /// one that is not removed. A capability covers whole pages, so the
+    /// driver it is given to would reach that function's registers too. A BAR
+    /// no firmware placed (base 0) is in none.
+    #[must_use]
+    pub fn page_sharer(&self, device: &PciDevice, phys: u64, bytes: u64) -> Option<&PciDevice>
+    {
+        let (base, end) = bar_page_span(phys, bytes);
+        self.devices
+            .iter()
+            .zip(&self.states)
+            .filter(|(other, standing)| {
+                standing.state != RecordState::Removed && address(other) != address(device)
+            })
+            .map(|(other, _)| other)
+            .find(|other| {
+                bar_spans(other).any(|(at, len)| at < end && base < at.saturating_add(len))
+            })
     }
 
     /// Record that the function of the record at `index` is held: a driver
@@ -113,7 +197,7 @@ impl PciRecords
     /// whether it was unbound; a bound or removed record is left as it is.
     pub fn mark_bound(&mut self, index: usize) -> bool
     {
-        match self.states.get_mut(index)
+        match self.states.get_mut(index).map(|s| &mut s.state)
         {
             Some(state @ RecordState::Unbound) =>
             {
@@ -128,7 +212,7 @@ impl PciRecords
     /// whether the record was not removed already.
     pub fn remove(&mut self, index: usize) -> bool
     {
-        match self.states.get_mut(index)
+        match self.states.get_mut(index).map(|s| &mut s.state)
         {
             Some(state) if *state != RecordState::Removed =>
             {
@@ -139,8 +223,15 @@ impl PciRecords
         }
     }
 
-    /// Append `device`, a function that arrived after the boot scan, as an
-    /// unbound record after every other, and return its index.
+    /// Record `device`, a function that arrived after the boot scan, unbound,
+    /// and return its record's index: the removed record at its address, taken
+    /// over under the next generation, else a new one after every other.
+    ///
+    /// A removed record's index is held by nothing that acts on it for the
+    /// new function: a bind pass holds one only within the pass, the counts of
+    /// a driver's instance limit give a removed record's instance back before
+    /// a function can arrive there ([`crate::binding::BoundCounts`]), and a
+    /// pending restart or create retry holds a [`PciRecordId`].
     ///
     /// # Errors
     /// [`AppendError::Present`] when a record that is not removed holds its
@@ -155,24 +246,40 @@ impl PciRecords
     }
 
     /// [`Self::append`], with `reserve` making room for one more record in
-    /// each list before anything is changed.
+    /// each list, when one is made, before anything is changed.
     fn append_reserving<R>(&mut self, device: PciDevice, reserve: R) -> Result<usize, AppendError>
     where
-        R: FnOnce(&mut Vec<PciDevice>, &mut Vec<RecordState>) -> Result<(), TryReserveError>,
+        R: FnOnce(&mut Vec<PciDevice>, &mut Vec<Standing>) -> Result<(), TryReserveError>,
     {
+        let at = address(&device);
         let present = self
             .devices
             .iter()
             .zip(&self.states)
-            .any(|(d, &s)| s != RecordState::Removed && address(d) == address(&device));
+            .any(|(d, s)| s.state != RecordState::Removed && address(d) == at);
         if present
         {
             return Err(AppendError::Present);
         }
+        let left = self
+            .devices
+            .iter_mut()
+            .zip(&mut self.states)
+            .enumerate()
+            .find(|(_, (d, _))| address(d) == at);
+        if let Some((index, (record, standing))) = left
+        {
+            *record = device;
+            *standing = Standing {
+                state: RecordState::Unbound,
+                generation: standing.generation.saturating_add(1),
+            };
+            return Ok(index);
+        }
         reserve(&mut self.devices, &mut self.states).map_err(|_| AppendError::NoMemory)?;
         let index = self.devices.len();
         self.devices.push(device);
-        self.states.push(RecordState::Unbound);
+        self.states.push(Standing::NEW);
         Ok(index)
     }
 }
@@ -354,19 +461,96 @@ pub(crate) mod tests
         assert_eq!(offered, [2]);
     }
 
+    // Defect caught: a driver given the whole page of a BAR shorter than one,
+    // the registers of the next function's BAR in that page with it.
     #[test]
-    fn a_function_again_at_a_removed_address_is_a_new_record()
+    fn a_bar_that_shares_a_page_with_another_functions_is_found()
+    {
+        let with_bar = |dev: u8, phys: u64, size: u64, mmio: bool| {
+            let mut device = function((0, 0, dev, 0), 1, None);
+            device.bar_phys[0] = phys;
+            device.bar_size[0] = size;
+            device.bar_is_mmio[0] = mmio;
+            device.bar_count = 1;
+            device
+        };
+        let short = with_bar(1, 0x8000_0000, 0x100, true);
+        let same_page = with_bar(2, 0x8000_0100, 0x100, true);
+        let next_page = with_bar(3, 0x8000_1000, 0x100, true);
+        let ports = with_bar(4, 0x8000_2000, 0x20, false);
+        let unplaced = with_bar(5, 0, 0x1_0000_0000, true);
+        let two_pages = with_bar(6, 0x8000_1800, 0x1000, true);
+        let sharer = |records: &PciRecords, device: &PciDevice| {
+            let (phys, bytes) = (device.bar_phys[0], device.bar_size[0]);
+            records.page_sharer(device, phys, bytes).map(|d| d.dev)
+        };
+        let mut records =
+            PciRecords::new(vec![short, same_page, next_page, ports, unplaced]).expect("records");
+        assert_eq!(sharer(&records, &short), Some(2));
+        assert_eq!(sharer(&records, &same_page), Some(1));
+        assert_eq!(sharer(&records, &next_page), None, "alone in its page");
+        // An I/O BAR's port numbers and a BAR never placed are in no page.
+        assert!(records.page_sharer(&short, 0x8000_2000, 0x1000).is_none());
+        // A range that ends inside a page reaches the whole of it.
+        records.append(two_pages).expect("room for the record");
+        assert_eq!(sharer(&records, &next_page), Some(6));
+        assert_eq!(sharer(&records, &two_pages), Some(3));
+        // A removed function's registers are gone.
+        assert!(records.remove(1));
+        assert_eq!(sharer(&records, &short), None);
+    }
+
+    #[test]
+    fn a_function_again_at_a_removed_address_takes_its_record_over()
     {
         let mut records = boot();
-        let again = function((0, 0, 2, 0), 1, None);
+        let mut again = function((0, 0, 2, 0), 1, None);
+        again.device_id = 0x0002;
         assert_eq!(records.append(again), Err(AppendError::Present));
         assert!(records.mark_bound(1));
+        let first = records.id(1).expect("a record");
+        assert_eq!(records.state_of(first), Some(RecordState::Bound));
         assert!(records.remove(1));
-        assert_eq!(records.append(again), Ok(3));
-        assert_eq!(records.state(1), Some(RecordState::Removed));
-        assert_eq!(records.state(3), Some(RecordState::Unbound));
+        assert_eq!(records.state_of(first), Some(RecordState::Removed));
+        assert_eq!(records.append(again), Ok(1));
+        assert_eq!(records.state(1), Some(RecordState::Unbound));
+        assert_eq!(records.devices()[1].device_id, 0x0002);
         let offered: Vec<usize> = records.unbound().map(|(i, _)| i).collect();
-        assert_eq!(offered, [0, 2, 3]);
+        assert_eq!(offered, [0, 1, 2]);
+        // What the first function's hold names is not the second's record.
+        assert_eq!(records.state_of(first), None);
+        let second = records.id(1).expect("a record");
+        assert_eq!(second.index(), first.index());
+        assert_eq!(records.state_of(second), Some(RecordState::Unbound));
+    }
+
+    // Defect caught: removal and add events in turn for a card that stays in
+    // its slot, each adding a record, so the records grow without a bound.
+    #[test]
+    fn a_card_removed_and_added_in_turn_adds_no_record()
+    {
+        let mut records = boot();
+        let card = function((0, 5, 0, 0), 1, None);
+        for _ in 0..1000
+        {
+            assert_eq!(records.append(card), Ok(3));
+            assert!(records.mark_bound(3));
+            assert!(records.remove(3));
+        }
+        assert_eq!(records.devices().len(), 4);
+    }
+
+    // Defect caught: a take-over that asks for memory it does not need, so
+    // a card's return fails while devmgr is short.
+    #[test]
+    fn a_take_over_needs_no_memory()
+    {
+        let mut records = boot();
+        assert!(records.remove(1));
+        assert_eq!(
+            records.append_reserving(function((0, 0, 2, 0), 1, None), |_, _| panic!("no growth")),
+            Ok(1)
+        );
     }
 
     #[test]

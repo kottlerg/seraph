@@ -68,15 +68,14 @@ in the order it takes them, among other senders' lines ([logd IPC
 interface](../../logd/docs/ipc-interface.md#history) § History). Within a report's bound crashd
 stops at the first line logd does not take: one logd refused past crashd's window with less of the
 bound left than the wait for room, one logd refused because the process had ended meanwhile, or one
-whose call failed. That line and the rest follow the
-decline ([operation.md](operation.md) § Bounds), and the dump's line, when a dump runs, comes before
-them. logd so takes every line of a block, in order, the end marker after every field line it
-counts, unless it does not take one of the lines after the decline within that call's bound, the
-last case below; a line whose failed call had landed arrives twice and is read once. The lines after
-the decline go on crashd's own log cap: the process has died by then, and logd retires the crash
-report's slot at the death, after which it refuses a line on the `SEND`
-([logd IPC interface](../../logd/docs/ipc-interface.md) § Crash reports). A reader takes such a
-block from the flagged slot and crashd's own by its `id`.
+whose call failed. That line and the rest follow the decline ([operation.md](operation.md) §
+Bounds), and the dump's line, when a dump runs, comes before them. logd so takes every line of a
+block, in order, the end marker after every field line it counts, unless it does not take the lines
+after the decline within the bound they share, the last case below; a line whose failed call had
+landed arrives twice and is read once. The lines after the decline go on crashd's own log cap: the
+process has died by then, and logd retires the crash report's slot at the death, after which it
+refuses a line on the `SEND` ([logd IPC interface](../../logd/docs/ipc-interface.md) § Crash
+reports). A reader takes such a block from the flagged slot and crashd's own by its `id`.
 
 A sink gets of that what logd's sink contract gives it ([logd sinks](../../logd/docs/sinks.md#pace)
 § Pace). A `hold` sink that shows notice, serial by default, writes every line of the block, unless
@@ -87,11 +86,11 @@ the others. No sink is required: a block is delivered to the sinks configured, w
 A block lacks a line, and so reads incomplete, in these cases alone: a sink dropped it, counted as
 above; logd's instance died holding it unwritten ([logd IPC
 interface](../../logd/docs/ipc-interface.md#lines-lost-by-decision) § Lines lost by decision);
-crashd died before sending it; or logd did not take a line crashd sends after the decline within
-that log call's own bound ([operation.md](operation.md) § Bounds): a line logd refused until the
-bound ended, which crashd's log library counts and reports as `log: <n> lines dropped`, or one
-whose call logd left unanswered, which the library cannot tell from a line logd took and does not
-count.
+crashd died before sending it; or logd did not take the lines crashd sends after the decline within
+the bound they share ([operation.md](operation.md) § Bounds): crashd stops at the first line logd
+has not taken by then, and counts it and those after it on a line of its own, `report id=<id> cut:
+<n> lines not logged`. A line whose call logd left unanswered is counted there too, though logd may
+have taken it.
 
 ---
 

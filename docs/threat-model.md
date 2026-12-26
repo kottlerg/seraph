@@ -240,7 +240,8 @@ service executes as built, since procmgr verified it.
   registry SEND no driver, and a driver no label of another's. The variable-length registry requests
   are decoded by `devmgr_labels::decode_dir_path` and `decode_mint` and by `devmgr-firmware`'s
   `acpid_request` (`services/devmgr/firmware/src/acpid_request.rs`), each held to its layout under
-  the parser rule.
+  the parser rule, and the words of the other requests devmgr answers without its control thread by
+  `worker_request` (`services/devmgr/firmware/src/worker_request.rs`), held to theirs the same way.
 - logd checks every request on the master log endpoint against `log_labels::TABLE`
   (`services/logd/src/main.rs`) and every request on a session's log endpoint against
   `log_labels::SESSION_TABLE` (`services/logd/src/sessions.rs`), through the same gate before any
@@ -557,11 +558,16 @@ service executes as built, since procmgr verified it.
   Services, against this attacker as client and as server. (1) These decoders of less-trusted input
   carry a property, a fuzz target and proofs, and others do not (the gaps below): the request
   decoders of `shared/ipc` and `shared/namespace-protocol` listed below, procmgr's decoders of a
-  create request's argv, env and memory max (`decode_header`, `checked_total` and `ArgvEnvTally` in
-  `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
-  `services/procmgr/process-table/src/lib.rs`), vfsd's partition-table decoder (`services/vfsd/gpt`,
-  § Disk Images), devmgr's decoder of acpid's requests
-  (`services/devmgr/firmware/src/acpid_request.rs`), and its PCI scan (§ Devices). (2) Each wait on
+  create request's caps, argv, env and memory max (`CreateTailCaps::of_create` and
+  `split_create_caps` in `services/procmgr/process-table/src/request_caps.rs`, `split_app_caps` in
+  `services/procmgr/process-table/src/app_create.rs`, `decode_header`, `checked_total` and
+  `ArgvEnvTally` in `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
+  `services/procmgr/process-table/src/lib.rs`) and of the rounds protocol a creator endpoint serves
+  (`check_request` and `create_rounds` in `services/procmgr/process-table/src/creator.rs`), vfsd's
+  partition-table decoder (`services/vfsd/gpt`, § Disk Images), devmgr's decoder of acpid's requests
+  (`services/devmgr/firmware/src/acpid_request.rs`), its decoders of a class request's ordinal, of
+  the words of a `QUERY_ACPI_TABLE`, a `QUERY_ACPI_RESOURCES`, a `DMA_MAP` and a `DMA_UNMAP`
+  (`services/devmgr/firmware/src/worker_request.rs`), and its PCI scan (§ Devices). (2) Each wait on
   a less-trusted server is bounded, by a time derived from the server's own bounds or from an honest
   server's slowest answer: a request of devmgr's, vfsd's or procmgr's to a filesystem driver
   (`FS_ANSWER_TIMEOUT_MS` in `shared/ipc/src/fs_labels.rs`), devmgr's listing of a directory
@@ -578,13 +584,15 @@ service executes as built, since procmgr verified it.
   chose one deadline in all: a file create or a verified read (`file_deadline` in
   `services/procmgr/process-table/src/client_waits.rs`), an app's or a signed statement's request
   (`APP_REQUEST_DEADLINE_MS` in `services/procmgr/process-table/src/app_read.rs`), and a capture's
-  calls on its account (`ACCOUNT_WAIT_MS` in `services/procmgr/src/snapshot.rs`); and vfsd gives
-  each request on its namespace endpoint or a session's endpoint, and each `PATH_ROOT`, one for all
-  its waits on filesystem drivers (`services/vfsd/src/deadline.rs`). The calls these bounds end are
-  also in `services/devmgr/src/bind.rs`, `services/devmgr/src/platform.rs`,
-  `services/devmgr/src/spawn.rs` and `services/devmgr/src/iommu.rs`,
-  `services/vfsd/src/partition.rs`, `services/vfsd/src/worker_pool.rs`,
-  `services/vfsd/src/sessions/mod.rs` and `services/vfsd/src/sessions/drivers.rs`,
+  calls on its account (`ACCOUNT_WAIT_MS` in `services/procmgr/src/snapshot.rs`), and it waits on
+  the swap service, before it holds the target and under the hold, for a time of its own
+  (`CAPTURE_SWAP_WAIT_MS` in the same file); and vfsd gives each request on its namespace endpoint
+  or a session's endpoint, and each `PATH_ROOT`, one for all its waits on filesystem drivers
+  (`services/vfsd/src/deadline.rs`). The calls these bounds end are also in
+  `services/devmgr/src/bind.rs`, `services/devmgr/src/platform.rs`, `services/devmgr/src/spawn.rs`
+  and `services/devmgr/src/iommu.rs`, `services/vfsd/src/partition.rs`,
+  `services/vfsd/src/worker_pool.rs`, `services/vfsd/src/sessions/mod.rs` and
+  `services/vfsd/src/sessions/drivers.rs`,
   `services/procmgr/src/image.rs`, `services/procmgr/src/client_wait.rs`,
   `services/procmgr/src/app_read.rs`, `services/procmgr/src/unsealed.rs` and
   `services/procmgr/src/trust.rs`, and `services/svcmgr/src/bounded_file.rs`. (3) Each per-client
@@ -600,17 +608,27 @@ service executes as built, since procmgr verified it.
   service, one, so a session can hold two, a freed place going to the trees refused one oldest
   first, so no tree holds another's request off past one request of each tree queued before it
   (`ClientWaits` in the same file), a device's DMA mappings in devmgr (`MAX_MAPPINGS_PER_DEVICE` in
-  `services/devmgr/firmware/src/dma.rs`), the drivers a session reaches on endpoints of its own in
-  vfsd (`MAX_SESSION_DRIVERS` in `services/vfsd/session/src/drivers.rs`), vfsd's sessions, the
-  anchors of each and the watches of its owners directory (`MAX_SESSIONS`, `MAX_ANCHORS` and
+  `services/devmgr/firmware/src/dma.rs`), the requests that hold one of devmgr's registry workers
+  while they wait for its control thread, at most as many of one badge as acpid has threads that
+  call it and one fewer in all than the workers (`Waits` in
+  `services/devmgr/firmware/src/waits.rs`), the memory pages it keeps for acpid's operation regions
+  and the host bridges it records for acpid (`MAX_REGION_PAGES` and `MAX_HOST_BRIDGES` in
+  `services/devmgr/firmware/src/acpid.rs`), its PCI records, one per address
+  (`services/devmgr/firmware/src/pci_records.rs`), the drivers a session reaches on endpoints of its
+  own in vfsd (`MAX_SESSION_DRIVERS` in `services/vfsd/session/src/drivers.rs`), vfsd's sessions,
+  the anchors of each and the watches of its owners directory (`MAX_SESSIONS`, `MAX_ANCHORS` and
   `MAX_OWNER_WATCHES` in `shared/ipc/src/vfsd_labels.rs`) and its mounts (`MAX_MOUNTS` in
   `services/vfsd/root-backend/src/lib.rs`), the watchers of a device class in devmgr
-  (`MAX_CLASS_WATCHERS`, `services/devmgr/firmware/src/watchers.rs`), what memmgr keeps for a
-  process, its regions, sub-nodes and memory objects, charged to the process's budget node
+  (`MAX_CLASS_WATCHERS`, and `MAX_HOLDER_WATCHES` of one holder,
+  `services/devmgr/firmware/src/watchers.rs`), what memmgr keeps for a process, its regions,
+  sub-nodes and memory objects, charged to the process's budget node
   (`services/memmgr/free-pool/src/budget.rs`), the crash dump procmgr holds a process for, one at a
-  time (`services/procmgr/process-table/src/holds.rs`), the per-session endpoints a filesystem
-  driver serves (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), the observers
-  procmgr binds of one process (`OBSERVERS_MAX` in
+  time (`services/procmgr/process-table/src/holds.rs`), what procmgr keeps of a process it captures
+  or restores, the regions and runs of one layout (`ENTRIES_MAX` in
+  `shared/ipc/src/procmgr_snapshot.rs`) and one register file, the rest being written into the
+  asker's frames as it is read (`services/procmgr/src/snapshot.rs`), the per-session endpoints a
+  filesystem driver serves (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), the
+  observers procmgr binds of one process (`OBSERVERS_MAX` in
   `services/procmgr/process-table/src/observers.rs`), and the interrupt codes procmgr queues for one
   process, held in its entry with the oldest dropped and counted (`QUEUE_MAX` in
   `services/procmgr/process-table/src/events.rs`). (4) A reply from a less-trusted server is taken
@@ -669,37 +687,39 @@ service executes as built, since procmgr verified it.
   (`InterruptRequest::decode`, `ExitAsRequest::decode`), its `OBSERVE` request
   (`ObserveRequest::decode`), a `START_PROCESS` request's numbers (`start_numbers`), its
   `INSTALL_VIEW` round (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`)
-  and `LIST_JOBS` request (`list_jobs_after`), a job root holder's decode of a `LIST_JOBS` reply
-  (`unpack_job_entry`), a process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an
-  observer's decode of its events (`ObserverEvent::decode`), logd's sink control and flush requests
-  and a client's decode of their replies, memmgr's grant reply, a stream label, vfsd's boot device
-  record, a stop source's candidates, procmgr's process and child list entries, a PCI function word,
-  a `MINT_CLASS_SEND`, `SET_DRIVERS_DIR` or `BIND_DRIVERS` request's block, an input event word, the
-  reason a `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, a
-  bootstrap round's (`ipc::bootstrap::TABLE`), svcmgr's, pwrmgr's, timed's, crashd's two, the
-  `stopsrc`, `memhog` and `crasher` fixtures' and a debugger's (`procmgr_labels::DEBUGGER_TABLE`),
-  memmgr's `memmgr_labels::TABLE`, logd's master-endpoint and session-endpoint tables
-  (`log_labels::TABLE`, `SESSION_TABLE`), init-logd's (`init_log::TABLE`), std's release handler's
-  (`fs_release::TABLE`) and logd's read of each minter request, devmgr's, acpid's and the IOMMU
-  drivers' tables, the serial, framebuffer, input, RTC and block drivers' (`serial_labels::TABLE`,
-  `fb_labels::TABLE`, `input_labels::TABLE`, `rtc_labels::TABLE`, `blk_labels::TABLE`) with their
-  read of a byte write (`serial_labels::decode_write`, `fb_labels::decode_write`), the `test-fault`
-  and `test-dma` fixtures' (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`), procmgr's tables
-  of its service and crash endpoints (`procmgr_labels::TABLE`, `CRASH_TABLE`), vfsd's of its service
-  endpoint (`vfsd_labels::TABLE`) and its read of each request (`decode_mount`, `decode_unmount`,
-  `decode_minter`), swapd's (`swapd_labels::TABLE`) and the view service's `viewd_labels::TABLE`
-  (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT`, `RESOLVE_COMMAND`,
-  `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and sessiond's, a resolver's and
-  the leader's of their answers (`viewd_labels`), a filesystem driver's decode of
-  `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's
-  of their reply (`fs_labels::endpoint_reply`) and of an `FS_UNMOUNT`'s
-  (`fs_labels::unmount_reply`), the reply gate on the shapes the fatal services take
-  (`shared/ipc/src/reply.rs`), and the decoders inside the syscall wrappers: a creator's bootstrap
-  round, its positional slots, its named entries and a child's request
-  (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
-  (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
-  `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a pull
-  request whose change can affect it runs it locally (`cargo xtask fuzz ipc`), as it runs
+  and `LIST_JOBS` request (`list_jobs_after`), the cursor of its `LIST_PROCESSES`, `LIST_CHILDREN`
+  and `QUERY_LIVE_PROCESSES` requests (`list_after`), a `CONFIGURE_PIPE` request's direction
+  (`pipe_direction`), its `QUIESCE` request (`QuiesceRequest::decode`), a job root holder's decode
+  of a `LIST_JOBS` reply (`unpack_job_entry`), a process's decode of its `TAKE_EVENTS` reply
+  (`TakenEvents::decode`), an observer's decode of its events (`ObserverEvent::decode`), logd's sink
+  control and flush requests and a client's decode of their replies, memmgr's grant reply, a stream
+  label, vfsd's boot device record, a stop source's candidates, procmgr's process and child list
+  entries, a PCI function word, a `MINT_CLASS_SEND`, `SET_DRIVERS_DIR` or `BIND_DRIVERS` request's
+  block, an input event word, the reason a `QUERY_PROCESS` answer gives, the request gate's decision
+  on sessiond's three tables, a bootstrap round's (`ipc::bootstrap::TABLE`), svcmgr's, pwrmgr's,
+  timed's, crashd's two, the `stopsrc`, `memhog` and `crasher` fixtures' and a debugger's
+  (`procmgr_labels::DEBUGGER_TABLE`), memmgr's `memmgr_labels::TABLE`, logd's master-endpoint and
+  session-endpoint tables (`log_labels::TABLE`, `SESSION_TABLE`), init-logd's (`init_log::TABLE`),
+  std's release handler's (`fs_release::TABLE`) and logd's read of each minter request, devmgr's,
+  acpid's and the IOMMU drivers' tables, the serial, framebuffer, input, RTC and block drivers'
+  (`serial_labels::TABLE`, `fb_labels::TABLE`, `input_labels::TABLE`, `rtc_labels::TABLE`,
+  `blk_labels::TABLE`) with their read of a byte write (`serial_labels::decode_write`,
+  `fb_labels::decode_write`), the `test-fault` and `test-dma` fixtures' (`test_fault_labels::TABLE`,
+  `test_dma_labels::TABLE`), procmgr's tables of its service and crash endpoints
+  (`procmgr_labels::TABLE`, `CRASH_TABLE`), vfsd's of its service endpoint (`vfsd_labels::TABLE`)
+  and its read of each request (`decode_mount`, `decode_unmount`, `decode_minter`), swapd's
+  (`swapd_labels::TABLE`) and the view service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`),
+  the view service's decode of its `INIT`, `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET`
+  and `ADD_VOLUME` requests and sessiond's, a resolver's and the leader's of their answers
+  (`viewd_labels`), a filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and
+  `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's of their reply
+  (`fs_labels::endpoint_reply`) and of an `FS_UNMOUNT`'s (`fs_labels::unmount_reply`), the reply
+  gate on the shapes the fatal services take (`shared/ipc/src/reply.rs`), and the decoders inside
+  the syscall wrappers: a creator's bootstrap round, its positional slots, its named entries and a
+  child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and
+  DMA calls (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and
+  procmgr's `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a
+  pull request whose change can affect it runs it locally (`cargo xtask fuzz ipc`), as it runs
   `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
 - The `proofs` modules of `shared/ipc/src` prove the same decoders, but for those the gaps below
   name: a record and a history reply by their steps (each field at any offset of a payload past its
@@ -714,17 +734,21 @@ service executes as built, since procmgr verified it.
   `procmgr_process_table::property::create_request_holds`
   (`services/procmgr/process-table/src/property.rs`) over a create request's label and words, the
   sizes of its argv/env cap and region, and the blobs the cap carries, from the seeds in
-  `services/procmgr/process-table/fuzz/procmgr-create/seeds/`: the argv/env header, the bound on its
+  `services/procmgr/process-table/fuzz/procmgr-create/seeds/`: the split of its caps into their
+  roles, the rounds protocol a creator endpoint serves, the argv/env header, the bound on its
   lengths, the memory max, and the tally of the blobs' strings with the process name it reads, fed
   in chunks of any length; a pull request whose change can affect it runs it locally (`cargo xtask
   fuzz procmgr-create`), as it runs `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on
   each push to `master`.
-- The `proofs` modules of `services/procmgr/process-table/src/create_blobs.rs`,
+- The `proofs` modules of `services/procmgr/process-table/src/request_caps.rs`,
+  `services/procmgr/process-table/src/creator.rs`,
+  `services/procmgr/process-table/src/create_blobs.rs`,
   `services/procmgr/process-table/src/names.rs` and `services/procmgr/process-table/src/lib.rs`
-  prove the header and the memory max on every message, the lengths' sum and its refusals on every
-  header, cap and region, and the tally and the name by their steps (a chunk from any state) and
-  whole to a short bound ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run
-  them.
+  prove the split of the caps on every label and every count of them, the rounds protocol on every
+  label, cap and word, the header and the memory max on every message, the lengths' sum and its
+  refusals on every header, cap and region, and the tally and the name by their steps (a chunk from
+  any state) and whole to a short bound ([testing.md](testing.md) § Bounded verification); CI's
+  `kani` jobs run them.
 - `devmgr-acpid` (`xtask/fuzz/targets/src/bin/devmgr-acpid.rs`) drives
   `devmgr_firmware::property::acpid_holds` over a label and the data words of a message, from the
   seeds in `services/devmgr/firmware/fuzz/devmgr-acpid/seeds/`, one or more of each request acpid
@@ -733,6 +757,15 @@ service executes as built, since procmgr verified it.
   `master`. The `proofs` modules of `services/devmgr/firmware/src/acpid_request.rs` and
   `services/devmgr/firmware/src/acpid.rs` prove the same decoder ([testing.md](testing.md) §
   Bounded verification); CI's `kani` jobs run them.
+- `devmgr-worker` (`xtask/fuzz/targets/src/bin/devmgr-worker.rs`) drives
+  `devmgr_firmware::property::worker_holds` over the rights of a capability and the data words of a
+  message, read as each request devmgr's registry workers and its DMA thread answer themselves, from
+  the seeds in `services/devmgr/firmware/fuzz/devmgr-worker/seeds/`; a pull request whose change can
+  affect it runs it locally (`cargo xtask fuzz devmgr-worker`), and `kani-fuzz.yml`'s `fuzz` job
+  runs it on each push to `master`. The `proofs` module of
+  `services/devmgr/firmware/src/worker_request.rs` proves the same decoders on every request of at
+  most 4 words beside a capability of any rights ([testing.md](testing.md) § Bounded verification);
+  CI's `kani` jobs run it.
 
 **Gaps.**
 
@@ -742,19 +775,13 @@ service executes as built, since procmgr verified it.
   mitigation above holds only as far as those items leave it. The gaps below name those that leave
   this attacker the most.
 - Some requests hold a service's threads or fill its records past any bound, in the fatal services
-  against rule (3): acpid's registry requests in devmgr
-  ([#2647](https://github.com/kottlerg/seraph/issues/2647)), live-core and hold requests in crashd
+  against rule (3): hold requests in crashd
   ([#2651](https://github.com/kottlerg/seraph/issues/2651)), one partition's regions in the block
   driver ([#2652](https://github.com/kottlerg/seraph/issues/2652)), the cached pages a client
   releases and keeps mapped in fatfs ([#52](https://github.com/kottlerg/seraph/issues/52),
   [#2649](https://github.com/kottlerg/seraph/issues/2649)), and requests of procmgr
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)) and vfsd
   ([#2671](https://github.com/kottlerg/seraph/issues/2671)).
-- devmgr's receive of a batch being settled, after its wait set reports a call, has no bound. That
-  readiness can lapse before the receive ([IPC Design § Waiting on Multiple
-  Sources](ipc-design.md#waiting-on-multiple-sources)), so a caller whose call has since timed out
-  leaves the thread waiting until another call comes, and devmgr unavailable to its other clients
-  meanwhile ([#2647](https://github.com/kottlerg/seraph/issues/2647)).
 - A session's compromised view service chooses which verified seal of the profile's leader runs.
   sessiond checks that its answer names the app and the entry asked for, and procmgr that the seal
   states that identifier and entry; the app's directory, the root pin and the seal hash are the view
@@ -768,23 +795,13 @@ service executes as built, since procmgr verified it.
   [#2649](https://github.com/kottlerg/seraph/issues/2649),
   [#2658](https://github.com/kottlerg/seraph/issues/2658)).
 - Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
-  (1). Many handlers of memmgr, procmgr, devmgr and svcmgr read words of their requests themselves,
-  outside the decoders rule (1) names: in memmgr, `REGISTER_REGION`'s range, protection and flags
-  and, through `PressureBits::from_words`, `REGISTER_PRESSURE`'s
-  ([#2644](https://github.com/kottlerg/seraph/issues/2644)); in procmgr, the cursors of
-  `LIST_PROCESSES`, `LIST_CHILDREN` and `QUERY_LIVE_PROCESSES`
-  ([#2648](https://github.com/kottlerg/seraph/issues/2648)); in devmgr, the access word of a
-  `DMA_MAP` (`check_access`), the ordinal of a class request (`instance_ordinal`) and the words of a
-  `QUERY_ACPI_TABLE` and a `QUERY_ACPI_RESOURCES` (`locate_acpi_table`, `query_resources`,
-  [#2647](https://github.com/kottlerg/seraph/issues/2647)); and in svcmgr, the key of a
+  (1). Many handlers of memmgr and svcmgr read words of their requests themselves, outside the
+  decoders rule (1) names: in memmgr, `REGISTER_REGION`'s range, protection and flags and, through
+  `PressureBits::from_words`, `REGISTER_PRESSURE`'s
+  ([#2644](https://github.com/kottlerg/seraph/issues/2644)); and in svcmgr, the key of a
   `STOP_CANDIDATE` (`DeathTag::from_correlator`) and the cursors of `LIST_CANDIDATES` and
   `LIST_STOP_SOURCES` ([#2645](https://github.com/kottlerg/seraph/issues/2645)). These are examples,
-  not the whole list. procmgr's split of a create's capabilities into their roles has none either
-  (`split_create_caps`, `CreateTailCaps::of_create` and `split_app_caps`,
-  [#2648](https://github.com/kottlerg/seraph/issues/2648)). The fuzz target drives logd's
-  `QUERY_ORIGIN` and slot identity decoders (`decode_origin_request`, `origin_entry` and
-  `SlotIdentity::decode` in `shared/ipc/src/log_query.rs`), and no proof covers them
-  ([#2646](https://github.com/kottlerg/seraph/issues/2646)).
+  not the whole list.
 - Revoking a receive capability does not end a receive already waiting on its endpoint
   ([#2612](https://github.com/kottlerg/seraph/issues/2612)), so each thread left in one can take one
   message more. At the take-back of the crash endpoint, each thread of the crash service still

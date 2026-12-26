@@ -7,41 +7,41 @@
 //! engine copies between a 4 KiB buffer inside the device, at device offset
 //! `0x40000`, and a device address the driver programs.
 //!
-//! devmgr binds it to the device by the declaration below when svcmgr hands
-//! it the drivers directory, like any driver, and delivers it the resource
-//! list of `driver_binding::resources`: BAR 0 whole (the identification,
-//! interrupt, and DMA registers), the device's one MSI vector (its wired line
-//! where devmgr cannot give MSI), then the service endpoint, the devmgr query
-//! cap, and the device's DMA capability. It checks the device's
-//! identification register, binds its interrupt to a notification of its
-//! own, reports ready, and answers `ipc::test_dma_labels::INTERRUPT_PROBE`
-//! (the device raises its interrupt and the driver waits for it),
-//! `ipc::test_dma_labels::INTERRUPT_CHURN` (while a thread has the device
-//! raise in a loop, the driver deletes its bound cap, then its notification's
-//! last cap and the binding's cap, and after each binds a spare copy to a new
-//! notification and probes through it), `ipc::test_dma_labels::FIXTURE_EXIT`
-//! (it leaves the interrupt raised and exits, so devmgr frees its target),
-//! and `ipc::test_dma_labels::DMA_PROBE`: it maps one page of its memory for the
-//! device, copies a pattern from the page into the device's buffer and back
-//! to the page's second half, unmaps the page, and copies the buffer to the
-//! same device address once more, reporting whether the mapped copies arrived
-//! and whether the copy after the unmap reached the page. Behind an IOMMU it
-//! does not, and the IOMMU records a fault for it, which the driver waits to
-//! see counted by devmgr (`devmgr_dma_labels::DMA_FAULTS`) and reports with
-//! the probe. `ipc::test_dma_labels::MSI_FORGE` has the device's DMA engine
-//! write the driver's own message to its message address, which must be
-//! delivered, and then to a forged message address its targets do not allow,
-//! which must not: on riscv64 the IOMMU blocks the write and records a fault,
-//! which devmgr counts for the device; on `x86_64` interrupt remapping finds no
-//! entry for the forged handle, and the probe can observe only that the write
-//! is not delivered, since QEMU records no requester for the fault.
-//! `ipc::test_dma_labels::DMA_STREAM_START` maps one page for the device,
+//! devmgr binds it to the device by the declaration below when svcmgr hands it
+//! the drivers directory, like any driver, and delivers it the resource list of
+//! `driver_binding::resources`: BAR 0 whole (the identification, interrupt, and
+//! DMA registers), the device's one MSI vector (its wired line where devmgr
+//! cannot give MSI), then the service endpoint, the devmgr query cap, and the
+//! device's DMA capability. It checks the device's identification register,
+//! binds its interrupt to a notification of its own, reports ready, and answers
+//! `ipc::test_dma_labels::INTERRUPT_PROBE` (the device raises its interrupt and
+//! the driver waits for it), `ipc::test_dma_labels::INTERRUPT_CHURN` (while a
+//! thread has the device raise in a loop, the driver deletes its bound cap,
+//! then its notification's last cap and the binding's cap, and after each binds
+//! a spare copy to a new notification and probes through it),
+//! `ipc::test_dma_labels::FIXTURE_EXIT` (it leaves the interrupt raised and
+//! exits, so devmgr frees its target), and `ipc::test_dma_labels::DMA_PROBE`:
+//! it maps the driver's one probe page for the device, copies a pattern from
+//! the page into the device's buffer and back to the page's second half, unmaps
+//! the page, and copies the buffer to the same device address once more,
+//! reporting whether the mapped copies arrived and whether the copy after the
+//! unmap reached the page. Behind an IOMMU it does not, and the IOMMU records a
+//! fault for it, which the driver waits to see counted by devmgr
+//! (`devmgr_dma_labels::DMA_FAULTS`) and reports with the probe.
+//! `ipc::test_dma_labels::MSI_FORGE` has the device's DMA engine write the
+//! driver's own message to its message address, which must be delivered, and
+//! then to a forged message address its targets do not allow, which must not:
+//! on riscv64 the IOMMU blocks the write and records a fault, which devmgr
+//! counts for the device; on `x86_64` interrupt remapping finds no entry for
+//! the forged handle, and the probe can observe only that the write is not
+//! delivered, since QEMU records no requester for the fault.
+//! `ipc::test_dma_labels::DMA_STREAM_START` maps that page for the device,
 //! which stays mapped, and starts a thread that copies through it in a loop
 //! (each round a fresh pattern to the page's first half, through the device's
 //! buffer, back to the second half, and a check); `DMA_STREAM_COUNT` reports
-//! the rounds so far and `DMA_STREAM_STOP` ends the thread and unmaps the
-//! page. While the stream runs the driver refuses the other probes, so only
-//! the thread drives the device's DMA engine.
+//! the rounds so far and `DMA_STREAM_STOP` ends the thread and unmaps the page.
+//! While the stream runs the driver refuses the other probes, so only the
+//! thread drives the device's DMA engine.
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -162,8 +162,12 @@ struct Driver
 {
     regs: u64,
     dma_ep: u64,
-    memmgr_ep: u64,
-    aspace: u64,
+    /// The one page the DMA probe, the forged-message probe and the DMA stream
+    /// map for the device, its cap and its address, taken at the start, so no
+    /// request takes memory of its own. Its uses never overlap: the driver
+    /// serves one request at a time and refuses the probes while a stream runs
+    /// ([`Driver::refuses`]), and each writes the bytes it reads back first.
+    page: (u64, u64),
     /// The binding the probes use; the churn replaces it.
     irq: Cell<Option<Irq>>,
     /// The running DMA stream, if any.
@@ -233,36 +237,6 @@ impl Driver
     fn transfer_bytes(&self, src: u64, dst: u64, len: u64, to_memory: bool) -> bool
     {
         dma_transfer(self.regs, src, dst, len, to_memory)
-    }
-
-    /// One page of memory from memmgr, mapped writable: its cap and address.
-    fn page(&self, ipc_buf: *mut u64) -> Option<(u64, u64)>
-    {
-        let arg = 1 | (u64::from(memmgr_labels::REQUIRE_CONTIGUOUS) << 32);
-        let request = IpcMessage::builder(memmgr_labels::REQUEST_MEMORY_CAPS)
-            .word(0, arg)
-            .build();
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        let reply = unsafe { ipc::ipc_call(self.memmgr_ep, &request, ipc_buf) }.ok()?;
-        let (memmgr_errors::SUCCESS, &[cap]) = (reply.label, reply.caps())
-        else
-        {
-            for &c in reply.caps()
-            {
-                let _ = syscall::cap_delete(c);
-            }
-            return None;
-        };
-        let range = reserve_pages(1).ok()?;
-        let va = range.va_start();
-        // SAFETY: `range` is a fresh one-page reservation, kept for the
-        // driver's life, mapped or not: VA no Rust object or IPC page
-        // occupies.
-        unsafe {
-            std::os::seraph::mem_map_funded(cap, self.aspace, va, 0, 1, syscall::MAP_WRITABLE)
-        }
-        .ok()?;
-        Some((cap, va))
     }
 
     /// Run the interrupt probe through the fixture's binding
@@ -406,11 +380,42 @@ impl Driver
         }
     }
 
-    /// Run the probe; the reply's outcome, whether the copy after the unmap
-    /// reached the page, and the device address the page was mapped at.
-    fn probe(&self, ipc_buf: *mut u64) -> Option<(u64, u64, u64)>
+    /// The IOMMU faults devmgr has taken for the device (`DMA_FAULTS`); `None`
+    /// when devmgr refuses.
+    fn faults(&self, ipc_buf: *mut u64) -> Option<ipc::DmaFaults>
     {
-        let (cap, va) = self.page(ipc_buf)?;
+        // SAFETY: ipc_buf is the registered IPC buffer page.
+        unsafe { ipc::dma_faults(self.dma_ep, ipc_buf) }.ok()
+    }
+
+    /// The IOMMU faults devmgr has taken for the device once the write to the
+    /// page of `iova` that must be stopped is counted: `DMA_FAULTS` asked until
+    /// it counts more than the `before` it counted before the write and its
+    /// latest fault is in that page, for at most
+    /// `test_dma_labels::FAULT_WAIT_MS`. The count tells the fault from an
+    /// earlier probe's, whose address is the same. An unconfined device's reply
+    /// comes at once. `None` when devmgr refuses.
+    fn faults_after(&self, before: u64, iova: u64, ipc_buf: *mut u64) -> Option<ipc::DmaFaults>
+    {
+        let start = Instant::now();
+        loop
+        {
+            let f = self.faults(ipc_buf)?;
+            let counted = f.count > before && f.last_iova == iova & !(PAGE_SIZE - 1);
+            if !f.confined
+                || counted
+                || start.elapsed() >= Duration::from_millis(test_dma_labels::FAULT_WAIT_MS)
+            {
+                return Some(f);
+            }
+            std::thread::sleep(FAULT_POLL);
+        }
+    }
+
+    /// Run the probe; `None` when a step of its setup fails.
+    fn probe(&self, ipc_buf: *mut u64) -> Option<Probe>
+    {
+        let (cap, va) = self.page;
         // Every `i` passed lies inside the page, so the sum never saturates.
         let byte = |i: usize| va.saturating_add(i as u64) as *mut u8;
         for i in 0..PAGE_BYTES
@@ -438,7 +443,12 @@ impl Driver
         {
             // SAFETY: as above.
             let _ = unsafe { virtio_core::dma::unmap(self.dma_ep, iova, ipc_buf) };
-            return Some((test_dma_labels::PROBE_SKIPPED, 0, iova));
+            return Some(Probe {
+                outcome: test_dma_labels::PROBE_SKIPPED,
+                landed: false,
+                iova,
+                faults_before: self.faults(ipc_buf)?.count,
+            });
         }
         // Below `DMA_REACH`, as the page's end is.
         let dst = iova.saturating_add(BACK_OFFSET as u64);
@@ -452,6 +462,8 @@ impl Driver
             // SAFETY: as above.
             unsafe { core::ptr::write_volatile(byte(BACK_OFFSET.saturating_add(i)), 0) };
         }
+        // Before the copy that must be stopped, so its fault is one more.
+        let faults_before = self.faults(ipc_buf)?.count;
         let completed = self.transfer(DEVICE_BUFFER, dst, true);
         let landed = (0..PROBE_LEN).any(|i| back(i) != 0);
         let outcome = if copied && completed
@@ -462,8 +474,26 @@ impl Driver
         {
             test_dma_labels::PROBE_FAILED
         };
-        Some((outcome, u64::from(landed), iova))
+        Some(Probe {
+            outcome,
+            landed,
+            iova,
+            faults_before,
+        })
     }
+}
+
+/// What the DMA probe found (`test_dma_labels::DMA_PROBE`).
+struct Probe
+{
+    /// The reply's outcome.
+    outcome: u64,
+    /// Whether the copy after the unmap reached the page.
+    landed: bool,
+    /// The device address the page was mapped at.
+    iova: u64,
+    /// The faults devmgr had taken for the device before that copy.
+    faults_before: u64,
 }
 
 /// Copy `len` bytes from `src` to `dst` through the DMA registers of the
@@ -565,10 +595,12 @@ impl Driver
             && match op
             {
                 Op::Probe | Op::InterruptProbe | Op::InterruptChurn | Op::MsiForge => true,
-                Op::Exit | Op::StreamStart | Op::StreamCount | Op::StreamStop | Op::SendCopy =>
-                {
-                    false
-                }
+                Op::Exit
+                | Op::StreamStart
+                | Op::StreamCount
+                | Op::StreamStop
+                | Op::SendCopy
+                | Op::InterruptCopy => false,
             }
     }
 
@@ -581,7 +613,7 @@ impl Driver
         {
             return None;
         }
-        let (cap, va) = self.page(ipc_buf)?;
+        let (cap, va) = self.page;
         // SAFETY: ipc_buf is the registered IPC buffer page.
         let iova = unsafe {
             virtio_core::dma::map(
@@ -709,6 +741,9 @@ struct Forge
     address: u64,
     /// The forged message address; 0 when the forged write was not made.
     forged: u64,
+    /// The IOMMU faults devmgr had taken for the device before the forged
+    /// write; 0 when it was not made.
+    faults_before: u64,
     /// The IOMMU faults devmgr has taken for the device, and the IOVA of the
     /// latest.
     faults: u64,
@@ -726,10 +761,7 @@ impl Driver
     /// hold reports the forged write not made. `None` on a setup failure.
     fn msi_forge(&self, ipc_buf: *mut u64) -> Option<Forge>
     {
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        let confined = unsafe { ipc::dma_faults(self.dma_ep, ipc_buf) }
-            .ok()?
-            .confined;
+        let confined = self.faults(ipc_buf)?.confined;
         let skipped = Forge {
             confined,
             ..Forge::default()
@@ -752,15 +784,15 @@ impl Driver
         };
         self.stage_message(u32::try_from(data).ok()?, ipc_buf)?;
         let own_delivered = self.write_message(irq, address)?;
+        let faults_before = self.faults(ipc_buf)?.count;
         let forged_delivered = self.write_message(irq, forged)?;
         let faults = if cfg!(target_arch = "riscv64")
         {
-            faults_after(self.dma_ep, forged, ipc_buf)?
+            self.faults_after(faults_before, forged, ipc_buf)?
         }
         else
         {
-            // SAFETY: ipc_buf is the registered IPC buffer page.
-            unsafe { ipc::dma_faults(self.dma_ep, ipc_buf) }.ok()?
+            self.faults(ipc_buf)?
         };
         Some(Forge {
             confined,
@@ -768,17 +800,18 @@ impl Driver
             forged_delivered,
             address,
             forged,
+            faults_before,
             faults: faults.count,
             last_fault: faults.last_iova,
         })
     }
 
     /// Put `data`, little-endian, at the start of the device's buffer, copied
-    /// from a page of the driver's memory mapped for the device. `None` when
-    /// the page, its mapping or the copy fails.
+    /// from the driver's page ([`Driver::page`]) mapped for the device. `None`
+    /// when the mapping or the copy fails.
     fn stage_message(&self, data: u32, ipc_buf: *mut u64) -> Option<()>
     {
-        let (cap, va) = self.page(ipc_buf)?;
+        let (cap, va) = self.page;
         // SAFETY: `va` maps one writable page, 4-byte aligned.
         unsafe { core::ptr::write_volatile(va as *mut u32, data.to_le()) };
         // SAFETY: ipc_buf is the registered IPC buffer page.
@@ -845,28 +878,6 @@ fn forged_address(address: u64) -> Option<u64>
     (address & ADDRESS_REMAPPABLE != 0).then_some(FORGED_REMAPPABLE)
 }
 
-/// The IOMMU faults devmgr has taken for the device once the copy after the
-/// unmap at `iova` is counted: `DMA_FAULTS` asked until its latest fault is
-/// in the probe page, for at most `test_dma_labels::FAULT_WAIT_MS`. An
-/// unconfined device's reply comes at once. `None` when devmgr refuses.
-fn faults_after(dma_ep: u64, iova: u64, ipc_buf: *mut u64) -> Option<ipc::DmaFaults>
-{
-    let start = Instant::now();
-    loop
-    {
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        let f = unsafe { ipc::dma_faults(dma_ep, ipc_buf) }.ok()?;
-        let counted = f.count != 0 && f.last_iova == iova & !(PAGE_SIZE - 1);
-        if !f.confined
-            || counted
-            || start.elapsed() >= Duration::from_millis(test_dma_labels::FAULT_WAIT_MS)
-        {
-            return Some(f);
-        }
-        std::thread::sleep(FAULT_POLL);
-    }
-}
-
 /// Whether the page devmgr mapped at the device address `iova` ends within
 /// the fixture's [`DMA_REACH`]; false for an address whose page end passes
 /// `u64`.
@@ -915,11 +926,16 @@ fn main() -> !
         std::os::seraph::log!("BAR 0 mmio_map failed, err={e}");
         syscall::thread_exit();
     }
+    let Some(page) = probe_page(info.memmgr_endpoint, info.self_aspace, ipc_buf)
+    else
+    {
+        std::os::seraph::log!("no probe page");
+        syscall::thread_exit();
+    };
     let driver = Driver {
         regs,
         dma_ep: eps.dma,
-        memmgr_ep: info.memmgr_endpoint,
-        aspace: info.self_aspace,
+        page,
         irq: Cell::new(irq.and_then(bind_interrupt)),
         stream: RefCell::new(None),
     };
@@ -935,6 +951,35 @@ fn main() -> !
         syscall::thread_exit();
     }
     serve(&driver, eps.service, ipc_buf);
+}
+
+/// One page of memory from the memmgr at `memmgr_ep`, mapped writable in
+/// `aspace`, the driver's own: its cap and address. `None` when memmgr gives
+/// none or it cannot be mapped, on which the driver exits.
+fn probe_page(memmgr_ep: u64, aspace: u64, ipc_buf: *mut u64) -> Option<(u64, u64)>
+{
+    let arg = 1 | (u64::from(memmgr_labels::REQUIRE_CONTIGUOUS) << 32);
+    let request = IpcMessage::builder(memmgr_labels::REQUEST_MEMORY_CAPS)
+        .word(0, arg)
+        .build();
+    // SAFETY: ipc_buf is the registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(memmgr_ep, &request, ipc_buf) }.ok()?;
+    let (memmgr_errors::SUCCESS, &[cap]) = (reply.label, reply.caps())
+    else
+    {
+        for &c in reply.caps()
+        {
+            let _ = syscall::cap_delete(c);
+        }
+        return None;
+    };
+    let range = reserve_pages(1).ok()?;
+    let va = range.va_start();
+    // SAFETY: `range` is a fresh one-page reservation, kept for the
+    // driver's life, mapped or not: VA no Rust object or IPC page occupies.
+    unsafe { std::os::seraph::mem_map_funded(cap, aspace, va, 0, 1, syscall::MAP_WRITABLE) }
+        .ok()?;
+    Some((cap, va))
 }
 
 /// Bind the interrupt `(cap, kind, mode)` to a notification created for it
@@ -1006,11 +1051,11 @@ fn receive(creator: u64, ipc_buf: *mut u64) -> Option<(u64, u64, Option<ListedIr
     (eps.dma != 0 && eps.service != 0).then_some((cap, pages, irq, eps))
 }
 
-/// The reply to `DMA_SEND_COPY`: a copy of `dma_ep`, or `INVALID_REQUEST` when
-/// the kernel derives none.
-fn dma_send_copy_reply(dma_ep: u64) -> IpcMessage
+/// The reply to `DMA_SEND_COPY` and to `INTERRUPT_COPY`: a copy of `cap` with
+/// `rights`, or `INVALID_REQUEST` when the kernel derives none.
+fn copy_reply(cap: u64, rights: u64) -> IpcMessage
 {
-    match syscall::cap_derive(dma_ep, syscall::RIGHTS_EP_SEND_GRANT)
+    match syscall::cap_derive(cap, rights)
     {
         Ok(copy) => IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
             .cap(copy)
@@ -1055,6 +1100,7 @@ fn forge_reply(forge: Option<Forge>) -> IpcMessage
         .word(5, f.forged)
         .word(6, f.faults)
         .word(7, f.last_fault)
+        .word(8, f.faults_before)
         .build()
 }
 
@@ -1062,35 +1108,31 @@ fn forge_reply(forge: Option<Forge>) -> IpcMessage
 /// `INVALID_REQUEST` when the probe's setup failed.
 fn probe_reply(driver: &Driver, ipc_buf: *mut u64) -> IpcMessage
 {
-    match driver.probe(ipc_buf).and_then(|(o, l, iova)| {
-        faults_after(driver.dma_ep, iova, ipc_buf).map(|f| (o, l, iova, f))
+    match driver.probe(ipc_buf).and_then(|p| {
+        driver
+            .faults_after(p.faults_before, p.iova, ipc_buf)
+            .map(|f| (p, f))
     })
     {
-        Some((outcome, landed, iova, faults)) =>
+        Some((probe, faults)) =>
         {
             std::os::seraph::log!(
-                "DMA probe: outcome={} iova={:#x} landed={} confined={} faults={}",
-                outcome,
-                iova,
-                landed,
+                "DMA probe: outcome={} iova={:#x} landed={} confined={} faults={} before={}",
+                probe.outcome,
+                probe.iova,
+                probe.landed,
                 faults.confined,
-                faults.count
+                faults.count,
+                probe.faults_before
             );
-            let confined = if faults.confined
-            {
-                ipc::devmgr_dma_labels::DMA_CONFINED
-            }
-            else
-            {
-                0
-            };
             IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
-                .word(0, outcome)
-                .word(1, landed)
-                .word(2, iova)
-                .word(3, confined)
+                .word(0, probe.outcome)
+                .word(1, u64::from(probe.landed))
+                .word(2, probe.iova)
+                .word(3, confined_word(&faults))
                 .word(4, faults.count)
                 .word(5, faults.last_iova)
+                .word(6, probe.faults_before)
                 .build()
         }
         None => IpcMessage::new(ipc::devmgr_errors::INVALID_REQUEST),
@@ -1136,7 +1178,11 @@ fn op_reply(driver: &Driver, op: Op, ipc_buf: *mut u64) -> IpcMessage
         }
         Op::Exit => IpcMessage::new(ipc::devmgr_errors::SUCCESS),
         Op::MsiForge => forge_reply(driver.msi_forge(ipc_buf)),
-        Op::SendCopy => dma_send_copy_reply(driver.dma_ep),
+        Op::SendCopy => copy_reply(driver.dma_ep, syscall::RIGHTS_EP_SEND_GRANT),
+        Op::InterruptCopy => copy_reply(
+            driver.irq.get().map_or(0, |irq| irq.cap),
+            syscall::RIGHTS_ALL,
+        ),
         Op::Probe => probe_reply(driver, ipc_buf),
     }
 }
@@ -1166,7 +1212,15 @@ fn serve(driver: &Driver, service_ep: u64, ipc_buf: *mut u64) -> !
             Err(refused) => refused.reply(),
         };
         // SAFETY: ipc_buf is the registered IPC buffer page.
-        let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+        if unsafe { ipc::ipc_reply(&reply, ipc_buf) }.is_err()
+        {
+            // An undelivered reply moves no cap (docs/ipc-design.md § Message
+            // Format), so a `copy_reply` leaves its copy here.
+            for &copy in reply.caps()
+            {
+                let _ = syscall::cap_delete(copy);
+            }
+        }
         if matches!(admitted, Ok(Op::Exit))
         {
             // Left raised: devmgr releases the device, and frees its

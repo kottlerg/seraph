@@ -960,7 +960,9 @@ pub const NODE_WEIGHT_MAX: u32 = 10_000;
 /// [`CREATE_SUB_NODE`] under a node this deep, and [`REGISTER_PROCESS`] of a
 /// process whose node would go under one, are refused with
 /// `memmgr_errors::LIMIT`. procmgr registers each child under its creator's
-/// node, so this bounds a spawn chain as well as nested sub-nodes.
+/// node or the node a `CREATE_CHARGE_NODE` handle names, so this bounds
+/// nested sub-nodes, and a spawn chain only while each child is charged to its
+/// creator's node.
 pub const MAX_NODE_DEPTH: u32 = 256;
 
 /// [`QUERY_POOL_STATUS`] `data[7]` and [`QUERY_PRESSURE`]

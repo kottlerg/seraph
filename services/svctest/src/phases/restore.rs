@@ -28,6 +28,8 @@
 //! - a restore request that also carries argv and env (`CREATE_ARGV_ENV`) is
 //!   refused `INVALID_ARGUMENT`, a pinned restore `InvalidInput`, a restore
 //!   under another binary's name `Unsupported` (`NOT_RESTORABLE`), a restore
+//!   of a child that registered an executable region over a page of its own
+//!   private text and backed it with other bytes `Unsupported`, a restore
 //!   of a debug `SNAPSHOT`'s object `Unsupported`, and one given a SEND on an
 //!   endpoint of svctest's own as the object `InvalidInput`; none of them
 //!   creates a process.
@@ -44,12 +46,15 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ipc::{IpcMessage, memmgr_labels, procmgr_errors, procmgr_labels};
+use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
+use syscall::{MAP_EXECUTABLE, MAP_READ};
+use syscall_abi::PAGE_SIZE;
 
 use crate::bootstrap::Caps;
 use crate::phases::checkpoint::{Quiescer, take_at_point};
-use crate::phases::memory_objects::call;
-use crate::phases::object_io::Foreign;
+use crate::phases::heap_commit::memmgr_label;
+use crate::phases::memory_objects::{call, pattern, seal};
+use crate::phases::object_io::{Foreign, fill};
 use crate::phases::snapshot::{account, snapshot};
 use crate::phases::swap::{listed_badges, spawned_badge};
 use crate::phases::verified_read::VERIFIED_PATH;
@@ -92,6 +97,24 @@ static STATIC: AtomicU64 = AtomicU64::new(0);
 
 /// How long the child retries a quiesce a thread that is ending refuses.
 const ENDING_BOUND: Duration = Duration::from_secs(5);
+
+// A page of svctest's text that nothing runs or reads but this phase, which the
+// child replaces in its own space. The assembler zeroes it.
+core::arch::global_asm!(
+    ".pushsection .text.svctest_restore_page,\"ax\",@progbits",
+    ".balign 4096",
+    ".globl svctest_restore_page",
+    ".type svctest_restore_page,@object",
+    "svctest_restore_page:",
+    "    .zero 4096",
+    ".size svctest_restore_page, . - svctest_restore_page",
+    ".popsection",
+);
+
+unsafe extern "C" {
+    /// The page above, by its address alone.
+    static svctest_restore_page: u8;
+}
 
 /// The answer the child prints for a quiesce's outcome.
 fn outcome(result: &std::io::Result<Quiesced>) -> String
@@ -137,6 +160,7 @@ fn child_main() -> !
             ),
             "command" => held(command_with_cap()),
             "restore" => restore_point(),
+            "text" => text_point(),
             _ => println!("unknown"),
         }
     }
@@ -261,6 +285,46 @@ fn restore_point()
         other => println!("{}", outcome(&other)),
     }
     std::hint::black_box(&deep);
+}
+
+/// The point of a child whose image is private and whose text holds a page of
+/// its own making: an executable region over the unused text page
+/// `svctest_restore_page`, backed with object page 0 of a sealed object
+/// (`memory_objects::seal`). A restore that resumes prints the word that page
+/// holds there.
+fn text_point()
+{
+    let va = &raw const svctest_restore_page as u64;
+    // SAFETY: the page holds nothing any code runs or reads but this function,
+    // which reads it only once the region below backs it.
+    unsafe { syscall::mem_unmap(startup_info().self_aspace, va, 1) }
+        .unwrap_or_else(|e| panic!("{PHASE}: unmapping the text page: {e}"));
+    let region = IpcMessage::builder(memmgr_labels::REGISTER_REGION)
+        .words(0, &[va, PAGE_SIZE, MAP_READ | MAP_EXECUTABLE, 0])
+        .build();
+    let registered = memmgr_label(&region, "REGISTER_REGION over the text page");
+    let (object, _) = seal();
+    let backed = fill(0, &[(va, 1)], object);
+    let _ = call(
+        object,
+        &IpcMessage::new(memmgr_labels::OBJECT_RELEASE),
+        "OBJECT_RELEASE",
+    );
+    let _ = syscall::cap_delete(object);
+    assert_eq!(
+        (registered, backed),
+        (memmgr_errors::SUCCESS, (memmgr_errors::SUCCESS, 1)),
+        "{PHASE}: the region over the text page"
+    );
+    // SAFETY: the region above backs the page, readable.
+    let word = || unsafe { std::ptr::read_volatile(va as *const u64) };
+    assert_eq!(word(), pattern(0, 0), "{PHASE}: the text page's bytes");
+    println!("quiescing");
+    match quiesce(Duration::MAX)
+    {
+        Ok(Quiesced::Restored(_)) => println!("text {:x}", word()),
+        other => println!("{}", outcome(&other)),
+    }
 }
 
 /// The restored process's report, on its own stdout; see the module
@@ -391,6 +455,42 @@ fn restore_phase(caps: &Caps)
     );
 
     refused_restores(authority, badge, &checkpoint);
+    drop(checkpoint);
+    child.finish();
+    text_of_its_own_refused();
+}
+
+/// A checkpoint of a child whose text holds a page of its own making
+/// ([`text_point`]) is restored by no request: its executable bytes would
+/// come from the snapshot, where procmgr verified the image's.
+fn text_of_its_own_refused()
+{
+    let mut child = Peer::new(
+        Command::new(BINARY)
+            .arg(CHILD_ROLE)
+            .private_image(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{PHASE}: spawning the private child failed: {e}")),
+    );
+    assert_eq!(child.line("ready"), "ready");
+    assert_eq!(child.ask("text"), "quiescing");
+    let checkpoint = take_at_point(child.child.process_handle());
+    assert_eq!(child.line("quiesce outcome"), "captured");
+    match restore_command(BINARY, checkpoint.handle()).spawn()
+    {
+        Ok(restored) => panic!(
+            "{PHASE}: a checkpoint with executable bytes of its own was restored, and runs with \
+             {:?}",
+            Peer::new(restored).line("text")
+        ),
+        Err(e) => assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::Unsupported,
+            "{PHASE}: a restore with executable bytes of its own: {e}"
+        ),
+    }
     drop(checkpoint);
     child.finish();
 }

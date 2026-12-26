@@ -601,8 +601,7 @@ fn bootstrap_rounds(
 /// Pull devmgr's initial cap set from init via multi-round bootstrap.
 ///
 /// Every failure is logged at error before `None` is returned, so the caller
-/// ends the process through `ipc::setup_failure::exit` with nothing more to
-/// log.
+/// ends the process through `setup_failed` with nothing more to log.
 pub fn bootstrap_caps(info: &StartupInfo, ipc_buf: *mut u64) -> Option<DevmgrCaps>
 {
     let mut caps = DevmgrCaps::new(info);

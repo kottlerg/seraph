@@ -17,11 +17,13 @@ requests' argv/env header codec (`procmgr_labels::ArgvEnvHeader`), the crate-lev
 `pack_name`, `unpack_name`), reply-shape decoders (today `memmgr_grant_layout`), the driver-side
 `DMA_MAP` and `DMA_UNMAP` calls (`dma_map`, `dma_unmap`), the retry of a request procmgr or
 sessiond refuses `BUSY` (`procmgr_busy::call`; [procmgr IPC
-interface](../../services/procmgr/docs/ipc-interface.md) § Requests that wait on a sender's
-server, [sessiond IPC interface](../../services/sessiond/docs/ipc-interface.md) § Requests in
-flight), and the log record codec (`log_record`:
-the `STREAM_RECORD` payload's encoder `RecordWriter`, decoder `Record`, limits, and key alphabet;
-[logd IPC interface](../../services/logd/docs/ipc-interface.md) § `stream_labels::STREAM_RECORD`).
+interface](../../services/procmgr/docs/ipc-interface.md) § Requests that wait on a sender's server,
+[sessiond IPC interface](../../services/sessiond/docs/ipc-interface.md) § Requests in flight) and of
+one devmgr refuses so (`devmgr_busy`; [devmgr
+responsibilities](../../services/devmgr/docs/responsibilities.md) § Registry Workers), and the log
+record codec (`log_record`: the `STREAM_RECORD` payload's encoder `RecordWriter`, decoder `Record`,
+limits, and key alphabet; [logd IPC interface](../../services/logd/docs/ipc-interface.md) §
+`stream_labels::STREAM_RECORD`).
 
 `no_std`; builds inside std's dependency graph through the `rustc-dep-of-std` feature.
 
@@ -76,7 +78,9 @@ shared/ipc/
     ├── devmgr_client.rs        # report_driver_ready, query_device, watch_class,
     │                           #   refresh_device, ...
     ├── devmgr_dma_client.rs    # dma_map, dma_unmap, dma_faults
-    ├── procmgr_busy.rs         # call: a request procmgr refuses BUSY, sent again with its caps
+    ├── devmgr_busy.rs          # a request devmgr refuses BUSY, sent again after a pause
+    ├── procmgr_busy.rs         # call: a request procmgr or sessiond refuses BUSY, sent again
+    │                           #   with its caps
     └── memmgr_grant.rs         # memmgr_grant_layout reply decoder
 ```
 

@@ -143,7 +143,7 @@ stub's endpoint.
   with the reply in its registers ([docs/fault-handling.md](../../docs/fault-handling.md)
   § Asynchronous Upcalls, Blocking syscalls), and runs no instruction before it. The stub reads
   each posted thread's upcall state (`CAP_INFO_THREAD_UPCALL`) as often, and counts a thread held
-  in a call, its upcall pending and not masked, as stopped at once; its upcall, when it arrives
+  in a call, its upcall pending, as stopped at once; its upcall, when it arrives
   while the target is still stopped, is held as any stop, so a register request of the thread
   waits up to `STOP_WAIT` for it once the call has returned. Once none is awaited, it
   refreshes its table once (below), posts an upcall to each thread the refresh adds,
@@ -157,9 +157,7 @@ stub's endpoint.
   hold (**Resuming** below). A thread the upcall finds
   blocked in any other interruptible syscall returns from it with `Interrupted`
   ([docs/fault-handling.md](../../docs/fault-handling.md) § Asynchronous Upcalls, Blocking
-  syscalls), so each all-stop can end a sleep or a wait of the target early, as any stop can. A
-  thread that masks upcalls takes its upcall when it unmasks, and one still masked past
-  `STOP_WAIT` runs on, unheld.
+  syscalls), so each all-stop can end a sleep or a wait of the target early, as any stop can.
 - **Crediting a stop.** A thread the target spawns after the attach copies its spawner's bindings,
   the stub's badge among them, so its stops arrive under its spawner's badge. The stub credits a
   stop to the thread its badge names only when that thread is not already held and its register

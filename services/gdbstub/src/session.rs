@@ -195,9 +195,8 @@ pub trait Kernel
     /// has an upcall pending).
     fn post_upcall(&mut self, cap: u64) -> bool;
     /// Whether the thread is held in a call ([`held_in_call`]): blocked in
-    /// `SYS_IPC_CALL` with an upcall pending and not masked, which the
-    /// kernel delivers at the call's return, so the thread runs no
-    /// instruction before it stops.
+    /// `SYS_IPC_CALL` with an upcall pending, which the kernel delivers at
+    /// the call's return, so the thread runs no instruction before it stops.
     fn in_call(&mut self, cap: u64) -> bool;
     /// Bind the thread's exception and upcall classes to the stub's
     /// endpoint under the badge of table slot `slot`, with a receiver for it;
@@ -1072,8 +1071,8 @@ impl Session
     /// thread GDB did not resume, which GDB takes for stopped, is held as a
     /// stop GDB knows of, the target running on: the upcall of a thread held
     /// in a call when the target ran, and any stop of one the all-stop could
-    /// not hold, as a thread still masking upcalls. An upcall of a thread
-    /// GDB resumed was posted to it when it stopped on a fault first, or
+    /// not hold, its upcall not arrived within `STOP_WAIT`. An upcall of a
+    /// thread GDB resumed was posted to it when it stopped on a fault first, or
     /// while it was held in a call, and is resumed, as is the `#DB` of a step
     /// an earlier all-stop interrupted ([`Slot::armed`]); the first other
     /// stop held stops the target. Returns the slot and stop to report
@@ -2729,7 +2728,7 @@ mod tests
     }
 
     // Defect caught: a thread the all-stop could not hold, its upcall
-    // masked, ran while GDB resumed another thread alone; its breakpoint hit
+    // not arrived in time, ran while GDB resumed another thread alone; its breakpoint hit
     // stopped the target and was reported as an interrupt of the resumed
     // thread, the hit itself left past its breakpoint.
     #[test]
@@ -2737,20 +2736,20 @@ mod tests
     {
         let mut sim = Sim::new();
         let other = sim.spawn(Some(0), true);
-        let masked = sim.spawn(Some(0), true);
-        sim.deaf.push(masked);
+        let unheld = sim.spawn(Some(0), true);
+        sim.deaf.push(unheld);
         let page = sim.page();
         let mut s = Session::attach(&mut sim, ADVANCE, page);
-        assert!(!s.is_held(masked), "the all-stop cannot hold it");
+        assert!(!s.is_held(unheld), "the all-stop cannot hold it");
         let plan = vcont(&s, &[(Resume::Continue, Some(2))]);
         assert_eq!(s.resume(&mut sim, plan, None), Resumed::Running);
         sim.plant(&mut s, 0x100);
-        sim.hit(masked, 0x100);
+        sim.hit(unheld, 0x100);
         assert_eq!(s.poll(&mut sim), None, "a stop GDB did not ask for");
         assert!(s.running, "the thread GDB resumed runs on");
-        assert!(s.is_held(masked));
-        assert!(s.threads[masked].held.unwrap().reported);
-        assert_eq!(sim.threads[masked].pc, 0x100, "set back to its breakpoint");
+        assert!(s.is_held(unheld));
+        assert!(s.threads[unheld].held.unwrap().reported);
+        assert_eq!(sim.threads[unheld].pc, 0x100, "set back to its breakpoint");
         assert!(s.is_held(0), "thread 1 stays held");
         assert!(!s.is_held(other));
         sim.assert_sound();
@@ -2765,21 +2764,21 @@ mod tests
     {
         let mut sim = Sim::new();
         let other = sim.spawn(Some(0), true);
-        let masked = sim.spawn(Some(0), true);
-        sim.deaf.push(masked);
+        let unheld = sim.spawn(Some(0), true);
+        sim.deaf.push(unheld);
         let page = sim.page();
         let mut s = Session::attach(&mut sim, ADVANCE, page);
-        assert!(!s.is_held(masked));
+        assert!(!s.is_held(unheld));
         let plan = vcont(&s, &[(Resume::Continue, Some(2))]);
         assert_eq!(s.resume(&mut sim, plan, None), Resumed::Running);
         sim.plant(&mut s, 0x100);
-        let child = sim.spawn(Some(masked), true);
-        sim.exit(masked);
+        let child = sim.spawn(Some(unheld), true);
+        sim.exit(unheld);
         sim.hit(child, 0x100);
         let (index, stop) = s.poll(&mut sim).expect("the new thread's stop");
         assert_eq!(
             (index, stop.detail),
-            (masked, BP),
+            (unheld, BP),
             "the child in its spawner's slot"
         );
         assert_eq!(s.threads[index].cap, cap_of(child));
@@ -3558,8 +3557,8 @@ mod tests
         sim.assert_sound();
     }
 
-    // Defect caught: a read of the upcall word that took a masked upcall,
-    // or one with no call, for a thread held in a call.
+    // Defect caught: a read of the upcall word that took a call with no
+    // upcall pending, or an upcall with no call, for a thread held in a call.
     #[test]
     fn held_in_call_needs_the_call_and_an_upcall_pending()
     {

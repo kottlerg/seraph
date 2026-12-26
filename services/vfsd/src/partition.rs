@@ -21,12 +21,11 @@
 //! ([`ipc::reply::take`]); reading one disk's GPT is one wait.
 //!
 //! Block reads use [`BLK_READ_REGION`](ipc::blk_labels::BLK_READ_REGION): one
-//! scratch page (allocated by [`Discovery::new`] at startup) is registered as
-//! a region on each disk's whole-disk cap before its GPT is read and
-//! unregistered after (`BLK_REGISTER_REGION`, `BLK_UNREGISTER_REGION`), so a
-//! disk's driver reaches the page only during that disk's reads. A page whose
-//! driver did not confirm that is left to it, and the next disk's GPT is read
-//! through a fresh one. Each block
+//! scratch page, taken from memmgr for each disk ([`Scratch`]), is registered
+//! as a region on the disk's whole-disk cap before its GPT is read and
+//! unregistered after (`BLK_REGISTER_REGION`, `BLK_UNREGISTER_REGION`), and
+//! then given back to memmgr. A driver that keeps its way to the page, whatever
+//! it answered, reaches nothing another disk's GPT is read through. Each block
 //! lands at offset 0 of the scratch page; vfsd copies one logical block from
 //! there into a stack buffer and parses only the copy. The logical
 //! block size, the unit of every GPT LBA, and the device's length, whose last
@@ -34,7 +33,7 @@
 //! [`BLK_GET_GEOMETRY`](ipc::blk_labels::BLK_GET_GEOMETRY) before the header
 //! is read.
 
-use std::os::seraph::{reserve_pages, unreserve_pages};
+use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::time::{Duration, Instant};
 
 use gpt::{DiskGpt, GptCopy, GptEntry, GptFault, ScanStop, read_gpt};
@@ -122,15 +121,78 @@ impl BlockCalls
     }
 }
 
-/// The page GPT reads land in.
-#[derive(Clone, Copy)]
+/// The page one disk's GPT reads land in, taken from memmgr for that disk and
+/// given back after it ([`Scratch::give_back`]). The disk's driver holds a
+/// derivation of its cap from its registration on, and no other disk is read
+/// through it.
 struct Scratch
 {
-    /// The page's Memory cap, which vfsd keeps: a disk's driver holds a
-    /// derivation of it while that disk's GPT is read ([`parse_gpt`]).
+    /// The page's Memory cap, which vfsd keeps to itself.
     cap: u64,
-    /// Where the page is mapped.
-    va: u64,
+    /// The page's address, where it is mapped in vfsd's address space.
+    range: ReservedRange,
+    /// The id memmgr names the page by.
+    region: u64,
+    /// vfsd's address space.
+    self_aspace: u64,
+}
+
+impl Scratch
+{
+    /// Take a page from memmgr (`memmgr_ep`) and map it into `self_aspace`.
+    /// `None` when there is no page or no address for it, or it cannot be
+    /// mapped; the attempt then keeps none of them.
+    fn take(memmgr_ep: u64, self_aspace: u64, ipc_buf: *mut u64) -> Option<Self>
+    {
+        let range = reserve_pages(1).ok()?;
+        let Some((cap, region)) = request_one_page(memmgr_ep, ipc_buf)
+        else
+        {
+            unreserve_pages(range);
+            return None;
+        };
+        let va = range.va_start();
+        // SAFETY: `va` is a fresh page reservation from the per-process arena,
+        // owned here until `give_back` unmaps it: VA no Rust object or IPC
+        // page occupies.
+        let mapped =
+            unsafe { std::os::seraph::mem_map_funded(cap, self_aspace, va, 0, 1, MAP_WRITABLE) };
+        if mapped.is_err()
+        {
+            let _ = syscall::cap_delete(cap);
+            crate::sessions::release_page(region, ipc_buf);
+            unreserve_pages(range);
+            return None;
+        }
+        Some(Self {
+            cap,
+            range,
+            region,
+            self_aspace,
+        })
+    }
+
+    /// Unmap the page, delete its cap and give the frame back to memmgr, which
+    /// grants it to no one while any process maps it or holds a cap to it
+    /// (services/memmgr/docs/memory-pool.md § Reclamation). So a driver that
+    /// keeps its mapping or its cap, whatever it answered, keeps a frame
+    /// nothing else is read from, and one page of vfsd's charge with it, for
+    /// at most each disk devmgr serves, since each is read once.
+    fn give_back(self, ipc_buf: *mut u64)
+    {
+        // SAFETY: the page at `va` was mapped by `take`, and what read it
+        // (`read_block_sector`) copied from it and kept no reference.
+        let unmapped = unsafe { syscall::mem_unmap(self.self_aspace, self.range.va_start(), 1) };
+        let _ = syscall::cap_delete(self.cap);
+        crate::sessions::release_page(self.region, ipc_buf);
+        match unmapped
+        {
+            Ok(()) => unreserve_pages(self.range),
+            // The mapping stands, so its address is not free for another; the
+            // frame waits in memmgr as one a driver keeps does.
+            Err(e) => std::os::seraph::log!(warn: "a GPT page was not unmapped, err={e}"),
+        }
+    }
 }
 
 /// One block device vfsd holds: devmgr's whole-disk cap on its driver, the
@@ -223,20 +285,16 @@ pub fn probe(block_class: u64, ordinal: u64, ipc_buf: *mut u64) -> DiskState
     }
 }
 
-/// What disk discovery keeps between runs: devmgr's `block` class, the
-/// first ordinal not yet seen, and the scratch page GPT reads land in. vfsd
-/// holds one behind a lock, so one discovery runs at a time.
+/// What disk discovery keeps between runs: devmgr's `block` class and the
+/// first ordinal not yet seen. vfsd holds one behind a lock, so one discovery
+/// runs at a time.
 pub struct Discovery
 {
     /// The `block` class SEND.
     block_class: u64,
     /// The first ordinal no run has seen served, or seen withdrawn.
     next_ordinal: u64,
-    /// The page the next disk's GPT is read through; `None` once a driver that
-    /// did not confirm the end of its region may still reach it, until the
-    /// next disk takes a fresh one.
-    scratch: Option<Scratch>,
-    /// memmgr's service SEND, for a fresh scratch page.
+    /// memmgr's service SEND, for each new disk's scratch page.
     memmgr_ep: u64,
     /// vfsd's address space, which a scratch page is mapped into.
     self_aspace: u64,
@@ -244,35 +302,16 @@ pub struct Discovery
 
 impl Discovery
 {
-    /// Discovery from ordinal 0, with a scratch page from memmgr
-    /// (`memmgr_ep`, mapped into `self_aspace`). `None` when the page cannot
-    /// be had.
-    pub fn new(
-        block_class: u64,
-        memmgr_ep: u64,
-        self_aspace: u64,
-        ipc_buf: *mut u64,
-    ) -> Option<Self>
+    /// Discovery from ordinal 0, with each disk's scratch page taken from
+    /// memmgr (`memmgr_ep`) and mapped into `self_aspace`.
+    pub fn new(block_class: u64, memmgr_ep: u64, self_aspace: u64) -> Self
     {
-        let scratch = alloc_scratch(memmgr_ep, self_aspace, ipc_buf)?;
-        Some(Self {
+        Self {
             block_class,
             next_ordinal: 0,
-            scratch: Some(scratch),
             memmgr_ep,
             self_aspace,
-        })
-    }
-
-    /// The page the next disk's GPT is read through, a fresh one when the last
-    /// was left to a driver. `None` when none can be had.
-    fn scratch(&mut self, ipc_buf: *mut u64) -> Option<Scratch>
-    {
-        if self.scratch.is_none()
-        {
-            self.scratch = alloc_scratch(self.memmgr_ep, self.self_aspace, ipc_buf);
         }
-        self.scratch
     }
 
     /// Query devmgr for each block driver from the first ordinal not yet
@@ -319,7 +358,15 @@ impl Discovery
                 }
                 BlockDeviceReply::Disk(blk_ep) =>
                 {
-                    let (Some(scratch), Ok(())) = (self.scratch(ipc_buf), disks.try_reserve(1))
+                    let scratch = if disks.try_reserve(1).is_ok()
+                    {
+                        Scratch::take(self.memmgr_ep, self.self_aspace, ipc_buf)
+                    }
+                    else
+                    {
+                        None
+                    };
+                    let Some(scratch) = scratch
                     else
                     {
                         std::os::seraph::log!(warn: "disk {ordinal}: no memory to hold it");
@@ -358,21 +405,13 @@ impl Discovery
     }
 
     /// The disk devmgr serves at `ordinal` through `blk_ep`, with where its
-    /// device sits and its GPT parsed through `scratch`, which is left to the
-    /// driver when it did not confirm that it no longer reaches it.
-    fn read_disk(&mut self, ordinal: u64, blk_ep: u64, scratch: Scratch, ipc_buf: *mut u64)
-    -> Disk
+    /// device sits and its GPT parsed through `scratch`, which is given back.
+    fn read_disk(&self, ordinal: u64, blk_ep: u64, scratch: Scratch, ipc_buf: *mut u64) -> Disk
     {
         std::os::seraph::log!(debug: "disk {ordinal}: block device endpoint acquired");
         let location = locate_disk(self.block_class, ordinal, ipc_buf);
-        let (partitions, page) = parse_gpt(ordinal, blk_ep, scratch, ipc_buf);
-        if page == Page::Left
-        {
-            // vfsd keeps the page's cap, so its frame never returns to
-            // memmgr's pool while the driver may reach it.
-            std::os::seraph::log!(warn: "disk {ordinal}: scratch page left to its driver");
-            self.scratch = None;
-        }
+        let partitions = parse_gpt(ordinal, blk_ep, &scratch, ipc_buf);
+        scratch.give_back(ipc_buf);
         let disk = Disk {
             blk_ep,
             partitions,
@@ -453,40 +492,6 @@ fn query_block_device(block_class: u64, ordinal: u64, ipc_buf: *mut u64) -> Bloc
     }
 }
 
-/// Allocate one scratch Memory cap from memmgr, reserve a 1-page VA window,
-/// and map the memory cap into vfsd's AS at that VA.
-///
-/// vfsd never frees either once mapped: the `ReservedRange` has no Drop and
-/// the memory cap is intentionally not released. A page left to a driver
-/// ([`Page::Left`]) so costs one page and one address, at most once for each
-/// disk devmgr serves, since each is read once. No driver is given the cap
-/// itself, only a derivation for one disk's GPT reads ([`parse_gpt`]). A
-/// failure keeps neither, so a discovery that tries again costs nothing.
-fn alloc_scratch(memmgr_ep: u64, self_aspace: u64, ipc_buf: *mut u64) -> Option<Scratch>
-{
-    let range = reserve_pages(1).ok()?;
-    let va = range.va_start();
-    let Some((cap, region)) = request_one_page(memmgr_ep, ipc_buf)
-    else
-    {
-        unreserve_pages(range);
-        return None;
-    };
-    // SAFETY: `va` is a fresh page reservation from the per-process arena,
-    // owned here for the process's lifetime once mapped: VA no Rust object or
-    // IPC page occupies.
-    let mapped =
-        unsafe { std::os::seraph::mem_map_funded(cap, self_aspace, va, 0, 1, MAP_WRITABLE) };
-    if mapped.is_err()
-    {
-        let _ = syscall::cap_delete(cap);
-        crate::sessions::release_page(region, ipc_buf);
-        unreserve_pages(range);
-        return None;
-    }
-    Some(Scratch { cap, va })
-}
-
 /// Acquire one single-page run from memmgr: its Memory cap and region id.
 fn request_one_page(memmgr_ep: u64, ipc_buf: *mut u64) -> Option<(u64, u64)>
 {
@@ -529,24 +534,21 @@ fn query_geometry(ordinal: u64, calls: &BlockCalls, blk_ep: u64) -> Option<(usiz
 /// Register the scratch page, Memory cap `scratch_cap`, as a region on disk
 /// `ordinal`'s whole-disk cap `blk_ep` (`BLK_REGISTER_REGION`, the device
 /// reading and writing it), lending the driver a derivation of the cap: the
-/// region cap and the liveness cap. vfsd keeps `scratch_cap` itself.
-///
-/// # Errors
-///
-/// Logged: [`Page::Kept`] when the derivation failed or the driver refused
-/// the region, [`Page::Left`] when it may hold one all the same.
+/// region cap and the liveness cap. vfsd keeps `scratch_cap` itself. `None`,
+/// logged, when the derivation failed or the driver gave no region; it may
+/// hold the derivation all the same.
 fn register_scratch(
     ordinal: u64,
     calls: &BlockCalls,
     blk_ep: u64,
     scratch_cap: u64,
-) -> Result<(u64, u64), Page>
+) -> Option<(u64, u64)>
 {
     let Ok(lent) = syscall::cap_derive(scratch_cap, syscall::RIGHTS_MEM_MAP_RW)
     else
     {
         std::os::seraph::log!(warn: "disk {ordinal}: scratch page derivation failed");
-        return Err(Page::Kept);
+        return None;
     };
     let msg = IpcMessage::builder(blk_labels::BLK_REGISTER_REGION)
         .word(0, blk_labels::REGION_DEVICE_READS_WRITES)
@@ -561,37 +563,28 @@ fn register_scratch(
     let _ = syscall::cap_delete(lent);
     registered
         .map(|([], [region, liveness])| (region, liveness))
-        .map_err(|e| {
+        .inspect_err(|e| {
             std::os::seraph::log!(warn: "disk {ordinal}: BLK_REGISTER_REGION failed, {e}");
-            match e
-            {
-                BlockFault::Reply(reply::Fault::Refused(_)) => Page::Kept,
-                BlockFault::Reply(reply::Fault::Malformed) | BlockFault::Call(_) => Page::Left,
-            }
         })
+        .ok()
 }
 
 /// Unregister the scratch page's region (`BLK_UNREGISTER_REGION` on its
 /// region cap `region`), which revokes `region` and `liveness`, and delete
 /// both: when the call fails, logged, the deletion of the liveness cap ends
 /// the region as the client's lease end does
-/// (services/drivers/virtio/blk/README.md § Label 6), at a time vfsd does not
-/// learn, so the page is left to the driver.
-fn unregister_scratch(ordinal: u64, calls: &BlockCalls, region: u64, liveness: u64) -> Page
+/// (services/drivers/virtio/blk/README.md § Label 6). What the driver answers
+/// decides nothing: the page goes back to memmgr either way
+/// ([`Scratch::give_back`]).
+fn unregister_scratch(ordinal: u64, calls: &BlockCalls, region: u64, liveness: u64)
 {
     let msg = IpcMessage::new(blk_labels::BLK_UNREGISTER_REGION);
-    let page = match calls.call(region, &msg)
+    if let Err(e) = calls.call::<0, 0>(region, &msg)
     {
-        Ok(([], [])) => Page::Kept,
-        Err(e) =>
-        {
-            std::os::seraph::log!(warn: "disk {ordinal}: BLK_UNREGISTER_REGION failed, {e}");
-            Page::Left
-        }
-    };
+        std::os::seraph::log!(warn: "disk {ordinal}: BLK_UNREGISTER_REGION failed, {e}");
+    }
     let _ = syscall::cap_delete(region);
     let _ = syscall::cap_delete(liveness);
-    page
 }
 
 /// Read one logical block, `buf.len()` bytes, at whole-disk LBA `lba` into
@@ -616,7 +609,8 @@ fn read_block_sector(
     {
         return false;
     }
-    // SAFETY: scratch_va is a single-page mapping vfsd keeps, and the block, at
+    // SAFETY: scratch_va is a single-page mapping that stands until the disk's
+    // `Scratch` is given back, after this read, and the block, at
     // most MAX_BLOCK_SIZE (one page), lies in it from offset
     // SECTOR_OFFSET_IN_MEMORY. The device and its driver may write it
     // meanwhile; vfsd stores nothing there and reads it only here.
@@ -627,16 +621,6 @@ fn read_block_sector(
         )
     };
     block.read(0, buf).is_ok()
-}
-
-/// Whether the scratch page is vfsd's alone again after a disk's GPT read.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Page
-{
-    /// The driver holds no region on it: the next disk may use it.
-    Kept,
-    /// The driver, and its device, may still write it.
-    Left,
 }
 
 /// Read the GPT of disk `ordinal` (the ordinal only labels the log lines)
@@ -650,17 +634,10 @@ enum Page
 /// logged and has no partitions, as is one whose driver did not answer in
 /// time: the whole read is one [`BlockCalls`] wait.
 ///
-/// The scratch page is registered as a region on `blk_ep` for the GPT reads
-/// alone and unregistered after them, so the device reaches it only during
-/// this disk's discovery; a disk whose driver refuses the registration is
-/// logged and has no partitions. The second value says whether the driver
-/// confirmed the region's end.
-fn parse_gpt(
-    ordinal: u64,
-    blk_ep: u64,
-    scratch: Scratch,
-    ipc_buf: *mut u64,
-) -> (Vec<GptEntry>, Page)
+/// `scratch` is registered as a region on `blk_ep` for the GPT reads alone and
+/// unregistered after them; a disk whose driver refuses the registration is
+/// logged and has no partitions.
+fn parse_gpt(ordinal: u64, blk_ep: u64, scratch: &Scratch, ipc_buf: *mut u64) -> Vec<GptEntry>
 {
     let calls = BlockCalls::new(ipc_buf);
     let Some((block_size, blocks)) = query_geometry(ordinal, &calls, blk_ep)
@@ -669,22 +646,19 @@ fn parse_gpt(
         std::os::seraph::log!(
             warn: "disk {ordinal}: GPT parse failed: no supported block geometry"
         );
-        return (Vec::new(), Page::Kept);
+        return Vec::new();
     };
-    let (region, liveness) = match register_scratch(ordinal, &calls, blk_ep, scratch.cap)
+    let Some((region, liveness)) = register_scratch(ordinal, &calls, blk_ep, scratch.cap)
+    else
     {
-        Ok(caps) => caps,
-        Err(page) =>
-        {
-            std::os::seraph::log!(warn: "disk {ordinal}: GPT parse failed: no scratch region");
-            return (Vec::new(), page);
-        }
+        std::os::seraph::log!(warn: "disk {ordinal}: GPT parse failed: no scratch region");
+        return Vec::new();
     };
     let read = read_gpt(block_size, blocks, |lba, block| {
-        read_block_sector(&calls, region, lba, block, scratch.va)
+        read_block_sector(&calls, region, lba, block, scratch.range.va_start())
     });
-    let page = unregister_scratch(ordinal, &calls, region, liveness);
-    (used_entries(ordinal, read), page)
+    unregister_scratch(ordinal, &calls, region, liveness);
+    used_entries(ordinal, read)
 }
 
 /// The used entries of what the GPT read of disk `ordinal` found, logged;

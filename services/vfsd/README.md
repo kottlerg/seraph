@@ -175,15 +175,15 @@ vfsd/
   on the same SEND: the PCI function devmgr bound its driver to, kept with
   the disk and logged; the boot-disk identification reads it),
   and parses each disk's GPT
-  partition table through one scratch page reused across disks: per disk it registers the page on
-  the whole-disk cap (`BLK_REGISTER_REGION`), reads each sector with `BLK_READ_REGION`, copies it
-  out and unregisters the region when the disk's discovery ends (a refused registration, or a
+  partition table through a scratch page of the disk's own: it takes the page from memmgr and
+  registers it on the whole-disk cap (`BLK_REGISTER_REGION`), reads each sector with
+  `BLK_READ_REGION`, copies it out, and at the end of the disk's discovery unregisters the region
+  and gives the page back to memmgr, which hands the page to no one else while the driver, whatever
+  it answered, still holds a capability on it or a mapping of it (a refused registration, or a
   driver that does not answer within `BLK_ANSWER_TIMEOUT_MS` over the whole read, leaves that disk
-  with no partitions, logged, and a driver that did not confirm the end of its region keeps the
-  page, the next disk being read through a fresh one), keeping every
-  used entry of each header's `num_parts`-entry array, at most
-  `gpt::MAX_PARTITIONS` (256), from the primary GPT or, when the primary
-  fails its CRC32 or `MyLBA` checks or holds more used entries than that,
+  with no partitions, logged), keeping every used entry of each header's `num_parts`-entry array, at
+  most `gpt::MAX_PARTITIONS` (256), from the primary GPT or, when the primary fails its CRC32 or
+  `MyLBA` checks or holds more used entries than that,
   the backup at the disk's last LBA (a disk neither of whose GPT copies can be read and
   validated contributes none). It then identifies the boot disk
   (`gpt::find_boot_disk`: the held disk at the PCI location the bootloader

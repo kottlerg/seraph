@@ -54,41 +54,39 @@ use worker_pool::WorkerPool;
 
 use crate::partition::{BlockCalls, BlockFault};
 
-/// Number of threads that recv on the service endpoint. A concurrency
-/// knob that bounds no capacity: a request that finds every handler busy
-/// waits in the endpoint's queue for the next free thread. Nothing a handler
-/// blocks on, its own IPC or a lock another request holds across its IPC,
-/// calls the service endpoint, so the count cannot deadlock: not what a
-/// `MOUNT` handler blocks on (the worker pool, procmgr's
-/// `CREATE_FROM_FILE`, whose binary reads go to the fs driver that minted
-/// the file cap, the `NS_LOOKUP` walk the namespace thread serves, the
-/// driver's bootstrap round, within `ipc::bootstrap::ROUNDS_BOUND_MS`, and its
-/// `FS_MOUNT` probe, within `driver::PROBE_TIMEOUT_MS`) and what an `UNMOUNT` handler blocks on (the
+/// Number of threads that recv on the service endpoint. A concurrency knob that
+/// bounds no capacity: a request that finds every handler busy waits in the
+/// endpoint's queue for the next free thread. Nothing a handler blocks on, its
+/// own IPC or a lock another request holds across its IPC, calls the service
+/// endpoint, so the count cannot deadlock: not what a `MOUNT` handler blocks on
+/// (the worker pool, procmgr's `CREATE_FROM_FILE`, whose binary reads go to the
+/// fs driver that minted the file cap, the `NS_LOOKUP` walk the namespace
+/// thread serves, the driver's bootstrap round, within
+/// `ipc::bootstrap::ROUNDS_BOUND_MS`, and its `FS_MOUNT` probe, within
+/// `driver::PROBE_TIMEOUT_MS`) and what an `UNMOUNT` handler blocks on (the
 /// driver's `FS_UNMOUNT` and its death, each within a bound, procmgr's
-/// `DESTROY_PROCESS`, and the `NS_LOOKUP` walk for a fall-through cap),
-/// nor the read of the
-/// storage statement after a runtime root `MOUNT` (the `NS_LOOKUP` walk to
-/// it and procmgr's `READ_VERIFIED`, whose read goes to the root fs
-/// driver) nor the discovery of new
-/// disks a `MOUNT` and each `GET_SWAP_PARTITION` run before their role
-/// lookup: devmgr's `QUERY_DEVICE`, the GPT reads of each new disk and the
-/// registration and unregistration of the scratch page around them, and the
-/// forced unmount of a mount on a new disk found withdrawn, which blocks as
-/// an `UNMOUNT` does. A `GET_SWAP_PARTITION` handler also waits for the
-/// discovery lock, held across one discovery, and for the swap lock, which
-/// its holder keeps across a hand-out: one `BLK_RETIRE_PARTITION` and one
-/// `REGISTER_PARTITION` call to the block driver and one discovery. A session
-/// minter's request (`sessions::serve_minter`) blocks on memmgr and on
-/// filesystem drivers, each driver call within [`FALLTHROUGH_TIMEOUT_MS`]:
-/// the calls of its own walk, of an owner directory's creation or of a
-/// session's end. A `PATH_ROOT` or `OWNER_ROOT` whose walk reaches a driver
-/// also waits for `Sessions::making`, which each request ahead of it, on this
-/// endpoint or a session's, keeps across one request to memmgr and one
-/// `FS_ADD_SESSION_ENDPOINT` call: a driver that does not answer thus holds
-/// every such request up, those to other drivers included, by that bound for
-/// each one ahead, and enough of them hold every handler. None of devmgr,
-/// memmgr, the block drivers and the filesystem drivers calls vfsd's service
-/// endpoint.
+/// `DESTROY_PROCESS`, and the `NS_LOOKUP` walk for a fall-through cap), nor the
+/// read of the storage statement after a runtime root `MOUNT` (the `NS_LOOKUP`
+/// walk to it and procmgr's `READ_VERIFIED`, whose read goes to the root fs
+/// driver) nor the discovery of new disks a `MOUNT` and each
+/// `GET_SWAP_PARTITION` run before their role lookup: devmgr's `QUERY_DEVICE`,
+/// the GPT reads of each new disk and the registration and unregistration of a
+/// scratch page around them, and the forced unmount of a mount on a new disk
+/// found withdrawn, which blocks as an `UNMOUNT` does. A `GET_SWAP_PARTITION`
+/// handler also waits for the discovery lock, held across one discovery, and
+/// for the swap lock, which its holder keeps across a hand-out: one
+/// `BLK_RETIRE_PARTITION` and one `REGISTER_PARTITION` call to the block driver
+/// and one discovery. A session minter's request (`sessions::serve_minter`)
+/// blocks on memmgr and on filesystem drivers, each driver call within
+/// [`FALLTHROUGH_TIMEOUT_MS`]: the calls of its own walk, of an owner
+/// directory's creation or of a session's end. A `PATH_ROOT` or `OWNER_ROOT`
+/// whose walk reaches a driver also waits for `Sessions::making`, which each
+/// request ahead of it, on this endpoint or a session's, keeps across one
+/// request to memmgr and one `FS_ADD_SESSION_ENDPOINT` call: a driver that does
+/// not answer thus holds every such request up, those to other drivers
+/// included, by that bound for each one ahead, and enough of them hold every
+/// handler. None of devmgr, memmgr, the block drivers and the filesystem
+/// drivers calls vfsd's service endpoint.
 const SERVICE_THREAD_COUNT: usize = 4;
 
 /// Bound on a fall-through call the namespace thread makes to the root
@@ -338,8 +336,8 @@ fn setup_failed() -> !
 #[expect(
     clippy::too_many_lines,
     reason = "vfsd's main is the in-order startup transcript — bootstrap caps, worker pool, block \
-              class watch, GPT scratch alloc, disk discovery, namespace endpoint create, runtime \
-              leak, namespace- and watch-thread spawn, service-thread fanout, then the calling \
+              class watch, disk discovery, namespace endpoint create, runtime leak, \
+              namespace- and watch-thread spawn, service-thread fanout, then the calling \
               thread's own service loop. Each step depends on the prior step's locals; splitting introduces threading \
               those locals through helper arguments without buying any structural clarity"
 )]
@@ -407,23 +405,12 @@ fn main() -> !
         setup_failed();
     };
 
-    // Allocate a single scratch page for GPT block reads. vfsd reuses it
-    // across every disk's GPT reads, registering it as a region with each
-    // disk's block driver for that disk's reads alone
-    // (`partition::Discovery::discover`), and never frees it or its VA
-    // reservation.
-    let Some(mut discovery) =
-        partition::Discovery::new(caps.block_class, caps.memmgr_ep, caps.self_aspace, ipc_buf)
-    else
-    {
-        std::os::seraph::log!(emergency: "FATAL: GPT scratch allocation failed");
-        setup_failed();
-    };
-
     // Hold every block device devmgr serves and parse each one's GPT: the
     // boot disk is found among them, and a statement may name a partition on
     // any of them.
     std::os::seraph::log!(debug: "querying devmgr for block devices");
+    let mut discovery =
+        partition::Discovery::new(caps.block_class, caps.memmgr_ep, caps.self_aspace);
     let disks = discovery.discover(ipc_buf);
     if disks.is_empty()
     {
@@ -546,9 +533,8 @@ fn main() -> !
 pub struct VfsdRuntime
 {
     pub caps: VfsdCaps,
-    /// Disk discovery's state: the next ordinal to query and the GPT scratch
-    /// page. Held across a whole discovery, so one runs at a time; taken
-    /// before `disks`, never after it.
+    /// Disk discovery's state: the next ordinal to query. Held across a whole
+    /// discovery, so one runs at a time; taken before `disks`, never after it.
     pub discovery: Locked<partition::Discovery>,
     /// Every block device devmgr served vfsd, each with its whole-disk cap
     /// and its used GPT partition entries, in the order found: at startup,

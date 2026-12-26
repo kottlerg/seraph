@@ -12,7 +12,10 @@
 //! The receive threads own the ledger, under G. The worker is a raw thread of
 //! memmgr that touches no ledger state: it reads a victim chunk through its
 //! job slot's input window, which a receive thread mapped, compresses it into the
-//! slot's output buffer, and marks the slot done. A slot's state word orders
+//! slot's output buffer, and marks the slot done. A fault can map the chunk
+//! back into its process while the worker reads it, so the worker copies each
+//! page out once and compresses the copy ([`compress`]); the stream of such a
+//! chunk is stale and dropped ([`drain`]). A slot's state word orders
 //! the hand-offs: the loop writes a job's fields, then publishes it with a
 //! release store of [`POSTED`]; the worker reads it after an acquire load and
 //! publishes its result with a release store of [`DONE`], which the loop
@@ -21,7 +24,7 @@
 //!
 //! A restore that the free pages do not admit evicts victims itself, in its
 //! turn, through the synchronous slot: an input window and an output buffer
-//! beside the worker's, and a hash table of its own, so it shares nothing
+//! beside the worker's, and a scratch of its own, so it shares nothing
 //! with the worker (services/memmgr/docs/memory-pool.md § Eviction, Direct
 //! reclaim).
 
@@ -38,6 +41,7 @@ use free_pool::{
     FreeRun, NO_REGION_ID, NODE_NULL, NodeIdx, OWN_CAP, PressureLevel, Promotable,
     RECLAIM_IDLE_SWEEPS, SUPERPAGE_PAGES, Victim, band, chunk_for, reserve_pages,
 };
+use shmem::PeerMemory;
 use syscall_abi::PAGE_SIZE;
 
 use crate::chunk_space::{ChunkSpace, Window};
@@ -155,11 +159,28 @@ const _: () = assert!(core::mem::align_of::<Out>() == PAGE_BYTES);
 /// ([`out_buf`]), never the array whole.
 static mut OUT: [Out; SLOTS] = [const { Out([0; OUT_BYTES]) }; SLOTS];
 
-/// The compressor's hash table, the worker's alone.
-static mut TABLE: HashTable = [0; HASH_ENTRIES];
+/// What a compression works in beside its slot's output buffer.
+struct Scratch
+{
+    /// The compressor's hash table.
+    table: HashTable,
+    /// The copy of the page being compressed ([`compress`]).
+    page: [u8; PAGE_BYTES],
+}
 
-/// The synchronous slot's hash table, reached only by G's holder.
-static SYNC_TABLE: Claim<HashTable> = Claim::new([0; HASH_ENTRIES]);
+impl Scratch
+{
+    const NEW: Self = Self {
+        table: [0; HASH_ENTRIES],
+        page: [0; PAGE_BYTES],
+    };
+}
+
+/// The worker's scratch, the worker's alone.
+static mut SCRATCH: Scratch = Scratch::NEW;
+
+/// The synchronous slot's scratch, reached only by G's holder.
+static SYNC_SCRATCH: Claim<Scratch> = Claim::new(Scratch::NEW);
 
 /// The worker's stack.
 #[repr(C, align(16))]
@@ -338,13 +359,15 @@ fn compress_job(slot: usize)
     // SAFETY: the slot is posted, so its output buffer is the worker's alone
     // until it marks the slot done.
     let out = unsafe { &mut *out_buf(slot) };
-    // SAFETY: the table is the worker's alone.
-    let table = unsafe { &mut *addr_of_mut!(TABLE) };
+    // SAFETY: the scratch is the worker's alone.
+    let scratch = unsafe { &mut *addr_of_mut!(SCRATCH) };
     // SAFETY: the loop mapped each backed page of the chunk at its offset in
     // the slot's input window before it posted the job, and unmaps it only
-    // once the job is done; nothing writes the pages meanwhile, since the
-    // process's mappings of them are gone.
-    let len = unsafe { compress(backed, input_va(slot), out, table) };
+    // once the job is done. No code of memmgr writes a process's backed page,
+    // and every other read of a chunk's runs, which can run meanwhile
+    // (`read_raw`, and a synchronous eviction's `compress`), loads
+    // atomically.
+    let len = unsafe { compress(backed, input_va(slot), out, scratch) };
     if let Some(r) = RESULT.get(slot)
     {
         r.store(len, Ordering::Relaxed);
@@ -352,18 +375,22 @@ fn compress_job(slot: usize)
 }
 
 /// Compress the chunk whose backed pages, as the mask `backed` names, are
-/// mapped at their offsets from `input`, into `out` with the hash table
-/// `table`. Returns the stream's length, or [`NO_GAIN`] when it does not
-/// take fewer pages than the backed pages.
+/// mapped at their offsets from `input`, into `out` with `scratch`. Returns
+/// the stream's length, or [`NO_GAIN`] when it does not take fewer pages than
+/// the backed pages. The process may write the pages meanwhile, once a fault
+/// has mapped the chunk back: each is copied out once, and the copy compressed
+/// (docs/coding-standards.md § Peer-Writable Memory).
 ///
 /// # Safety
-/// Each backed page of the chunk is mapped readable at its offset from
-/// `input`, and nothing writes it until this returns.
+/// `input` is a multiple of the page size, and until this returns each backed
+/// page of the chunk is mapped readable at its offset from `input`, and
+/// memmgr itself writes none of those pages and reads them, here or at another
+/// window ([`read_raw`]), by atomic loads alone.
 unsafe fn compress(
     backed: u16,
     input: u64,
     out: &mut [u8; OUT_BYTES],
-    table: &mut HashTable,
+    scratch: &mut Scratch,
 ) -> usize
 {
     // A stream gains only when it takes fewer pages than the chunk's backed
@@ -372,18 +399,18 @@ unsafe fn compress(
         .saturating_sub(1)
         .saturating_mul(PAGE_BYTES)
         .min(OUT_BYTES);
-    let input = input as *const [u8; PAGE_BYTES];
+    let read = |i: u32, page: &mut [u8; PAGE_BYTES]| {
+        let at = input.saturating_add(u64::from(i).saturating_mul(PAGE_SIZE));
+        // SAFETY: the caller's contract: the backed page `i` is mapped
+        // readable at its offset, and memmgr writes it nowhere and reads it
+        // by atomic loads alone; what its process writes meanwhile changes
+        // only the bytes the copy takes.
+        let source = unsafe { PeerMemory::new(at as *const u8, PAGE_BYTES) };
+        source.read(0, page).ok()
+    };
+    let Scratch { table, page } = scratch;
     out.get_mut(..limit)
-        .and_then(|buf| {
-            encode_chunk(
-                backed,
-                // SAFETY: the caller's contract: page `i` is mapped at its
-                // offset and nothing writes it.
-                |i| unsafe { &*input.wrapping_add(i as usize) },
-                buf,
-                table,
-            )
-        })
+        .and_then(|buf| encode_chunk(backed, read, page, buf, table))
         .unwrap_or(NO_GAIN)
 }
 
@@ -970,12 +997,13 @@ fn evict_now(l: &mut MemLedger, v: &Victim, need: Need)
     // SAFETY: the synchronous slot's buffer is G's holder's alone, and this
     // thread holds G (the caller's `l` is G's).
     let out = unsafe { &mut *out_buf(SYNC_SLOT) };
-    let mut table = SYNC_TABLE.claim();
-    let table = &mut *table;
+    let mut scratch = SYNC_SCRATCH.claim();
     // SAFETY: `begin` mapped each backed page of the chunk at its offset in
-    // the slot's input window, and the process's mappings of them are gone,
-    // so nothing writes them until the window is unmapped below.
-    let len = unsafe { compress(backed, input_va(SYNC_SLOT), out, table) };
+    // the slot's input window, which is unmapped below. No code of memmgr
+    // writes a process's backed page. The worker may still be reading these
+    // frames, for a stale job of the same chunk that a fault mapped back, and
+    // loads them atomically; G keeps `read_raw` out.
+    let len = unsafe { compress(backed, input_va(SYNC_SLOT), out, &mut scratch) };
     // SAFETY: the window is memmgr's own zone, mapped for this eviction alone.
     let _ = unsafe { syscall::mem_unmap(self_aspace(), input_va(SYNC_SLOT), CHUNK_PAGES) };
     if !finish(l, &job, SYNC_SLOT, len)
@@ -1867,9 +1895,10 @@ pub(crate) fn read_store(
 /// window `window`, each at its offset in the chunk. A resident chunk's pages
 /// the process maps: the capture's caller holds its space
 /// (`SYS_ASPACE_HOLD`), so no thread of it writes them, but a device may,
-/// and the copy reads each page word by word with volatile reads, taking what
-/// stands. Returns the bytes copied, or `None`, nothing copied, when the
-/// chunk has no region, a map fails, or they do not fit `dst`.
+/// and the compression worker may be reading a chunk being evicted, so the
+/// copy reads each page once through [`PeerMemory`], taking what stands.
+/// Returns the bytes copied, or `None`, nothing copied, when the chunk has no
+/// region, a map fails, or they do not fit `dst`.
 pub(crate) fn read_raw(
     l: &MemLedger,
     rec: NodeIdx,
@@ -1903,25 +1932,22 @@ pub(crate) fn read_raw(
     let base = window.va();
     let pages = backed.count_ones() as usize;
     let bytes = pages.saturating_mul(PAGE_BYTES);
-    let copied = dst.get_mut(..bytes).filter(|_| mapped).map(|dst| {
+    let copied = dst.get_mut(..bytes).filter(|_| mapped).and_then(|dst| {
         let (out, _) = dst.as_chunks_mut::<PAGE_BYTES>();
         let held =
             (0..DEMAND_CHUNK_PAGES).filter(|p| backed.checked_shr(*p).is_some_and(|b| b & 1 != 0));
         for (page, to) in held.zip(out.iter_mut())
         {
             let from = base.saturating_add(u64::from(page).saturating_mul(PAGE_SIZE));
-            for (word, bytes) in to.as_chunks_mut::<8>().0.iter_mut().enumerate()
-            {
-                let at = from.saturating_add((word as u64).saturating_mul(8));
-                // SAFETY: each backed page of the chunk lies in one of its
-                // runs, mapped above at its offset in the window, and `at` is
-                // an aligned word of it. A process or a device that maps the
-                // page may write it meanwhile: the volatile read makes no
-                // reference to it and takes the word as it stands.
-                *bytes = unsafe { core::ptr::read_volatile(at as *const u64) }.to_ne_bytes();
-            }
+            // SAFETY: each backed page of the chunk lies in one of its runs,
+            // mapped above at its offset in the window until the unmap below.
+            // A process or a device that maps the page may write it meanwhile;
+            // no code of memmgr writes it, and every other read of it
+            // (`compress`) loads atomically.
+            let source = unsafe { PeerMemory::new(from as *const u8, PAGE_BYTES) };
+            source.read(0, to).ok()?;
         }
-        bytes
+        Some(bytes)
     });
     window.unmap(CHUNK_PAGES);
     copied

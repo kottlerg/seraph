@@ -749,9 +749,7 @@ service executes as built, since procmgr verified it.
 - A session's compromised view service can name another verified app than the one sessiond asked it
   for, and that app then runs as the session's leader
   ([#2662](https://github.com/kottlerg/seraph/issues/2662)).
-- memmgr can undo a grant whose reply was not delivered by the wrong descriptors, which leaves a
-  page with two owners ([#2644](https://github.com/kottlerg/seraph/issues/2644)), and fatfs can
-  leave a reader's mapping on a cluster a later file is given
+- fatfs can leave a reader's mapping on a cluster a later file is given
   ([#2649](https://github.com/kottlerg/seraph/issues/2649)).
 - A client of a server it does not trust does not everywhere delete the capabilities of a reply it
   does not take, so such a server can fill the client's `CSpace`

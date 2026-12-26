@@ -1319,6 +1319,8 @@ virtio-blk while logd is down failed so. A hold keeps a lock's holders off the l
 
 - **A server that logs under a lock its request path needs** takes a hold with the lock: fatfs's
   driver lock and vfsd's `Locked`.
+- **A server with a thread that must answer whatever logd does** opts in to the log sender at its
+  start: sessiond, whose stop thread answers oomd.
 - **A server that a restart of logd waits on through a bounded call, and that logs before a
   reply,** opts in to the log sender at its start: virtio-blk, fatfs and vfsd, whose callers on
   the path bound their calls (procmgr's file reads, svcmgr's walk). procmgr logs before a reply on
@@ -1390,6 +1392,10 @@ process waits on the log receiver. It is called once, at the start; there is no 
   the queue for the next logd. A call that ended unanswered after logd took its message sends that
   line twice. A process killed without its exit or a panic, while logd is not receiving, loses
   what the queue holds, at most `log::SENDER_BYTES`.
+- **Flush.** `std::os::seraph::log::flush()` moves the calling thread's held lines to the queue and
+  gives the sender the same time an exit does (below), then returns; without a sender it only sends
+  the thread's held lines. A server about to answer a request after which the machine goes down
+  calls it, under a call deadline of its own (`with_call_deadline`).
 - **Panic and exit.** A panic, and the process's exit (`main`'s return or `std::process::exit`),
   move the thread's held lines to the queue, give the sender up to `LOG_CALL_TIMEOUT_MS` to send
   what it holds, less when the calling thread's call deadline is nearer, and send the rest from the

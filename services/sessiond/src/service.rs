@@ -14,9 +14,8 @@
 //! starts at boot, or restarts, takes its slot the same way, with no
 //! interface (`sessiond_table::Tables::open_boot`).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ipc::badge::Rights;
 use ipc::gate::Admitted;
 use ipc::log_labels::{Class, OwnerId, Scope};
 use ipc::procmgr_labels::{OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent};
@@ -24,7 +23,9 @@ use ipc::procmgr_process_state::has_ended;
 use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl, vfsd_errors};
 use sessiond_config::launch::{Budget, LeaderCreate};
 use sessiond_config::profile::{Administration, LogScope, OnExit, Restart, Start};
-use sessiond_table::{HangUp, Interface, OwnerStorage, Refused, Session, Storage, Tables};
+use sessiond_table::{
+    HangUp, Hung, Interface, OwnerStorage, Refused, Session, Settled, Storage, Tables, Unregistered,
+};
 use syscall::DeathEvent;
 use syscall_abi::SyscallError;
 
@@ -35,6 +36,18 @@ use crate::{GROW_TRIES, Sessiond, WAKE_INTERFACE, view};
 /// The longest the restart of a session waits for the pressure level to
 /// change before it reads the level again.
 const PRESSURE_WAIT: Duration = Duration::from_secs(1);
+
+/// How long [`Sessiond::end_sessions`] waits, before it answers, for logd to
+/// take the lines sessiond logged (docs/limits.md). A line takes well under a
+/// millisecond; a logd that takes none costs the step this much of the margin
+/// it keeps after its grace (`policy::SHUTDOWN_DESTROY_MARGIN_MS`).
+const SHUTDOWN_LOG_MS: u64 = 100;
+
+/// How long a service thread waits before it waits on a wait set again that
+/// holds a revoked end queue and that memory was short to replace
+/// (docs/limits.md): short, since the threads serve every other source
+/// between two such wakes.
+const STRAY_RETRY_MS: u64 = 10;
 
 /// What an open asked that no slot was taken for.
 enum Unopened
@@ -81,16 +94,6 @@ struct Nodes
     jobs: u64,
 }
 
-/// How a request's work on a session ended ([`Sessiond::settle`]).
-#[derive(Clone, Copy)]
-enum Settled
-{
-    /// The leader is made, or its stdio installed: not started yet.
-    Pending,
-    /// `START_SESSION` started the leader.
-    Started,
-}
-
 /// Why the leader of a session was not made; nothing is left made.
 enum Unmade
 {
@@ -131,21 +134,22 @@ impl Sessiond
 {
     // ── Interfaces ───────────────────────────────────────────────────────
 
-    /// `REGISTER_INTERFACE`: `nonce` from `data[0]`, `rights` the badge's, a
-    /// local console's when they carry the console right, `caps[0]` the end
+    /// `REGISTER_INTERFACE`: `data[0]` the nonce, the interface a local
+    /// console's when the badge carries the console right, `caps[0]` the end
     /// queue's RECV cap, kept on success.
     #[inline(never)]
-    pub(crate) fn register(&self, nonce: u64, rights: Rights, caps: &mut [u64]) -> IpcMessage
+    pub(crate) fn register(&self, msg: &Admitted<'_, sl::ServiceOp>, caps: &mut [u64])
+    -> IpcMessage
     {
-        let console = rights.contains(sl::CONSOLE_AUTHORITY);
-        let id = sl::interface_id(rights);
+        let nonce = msg.word(0);
+        let console = msg.rights().contains(sl::CONSOLE_AUTHORITY);
+        let id = sl::interface_id(msg.rights());
         let queue = caps.first().copied().unwrap_or(0);
-        if nonce == 0
-            || !cap_is(
-                queue,
-                syscall_abi::CAP_TAG_EVENT_QUEUE,
-                syscall::RIGHTS_EQ_RECV,
-            )
+        if !cap_is(
+            queue,
+            syscall_abi::CAP_TAG_EVENT_QUEUE,
+            syscall::RIGHTS_EQ_RECV,
+        )
         {
             return IpcMessage::new(sl::INVALID_ARGUMENT);
         }
@@ -156,24 +160,21 @@ impl Sessiond
             std::os::seraph::log!("holding a registration until its end queue is posted");
             let _ = syscall::event_recv(queue);
         }
-        let inserted = {
-            let mut tables = self.tables();
-            if tables.interface_of(nonce).is_some()
-            {
-                return IpcMessage::new(sl::INVALID_ARGUMENT);
-            }
-            tables.interfaces.insert(Interface {
-                nonce,
-                end_queue: queue,
-                console,
-                id,
-                sessions: 0,
-            })
-        };
-        let Ok(key) = inserted
-        else
+        let registered = self.tables().register(Interface {
+            badge: msg.badge(),
+            nonce,
+            end_queue: queue,
+            console,
+            id,
+        });
+        let key = match registered
         {
-            return IpcMessage::new(sl::TABLE_FULL);
+            Ok(key) => key,
+            Err(Unregistered::Nonce) => return IpcMessage::new(sl::INVALID_ARGUMENT),
+            Err(Unregistered::Quota | Unregistered::Full) =>
+            {
+                return IpcMessage::new(sl::TABLE_FULL);
+            }
         };
         let slot = sessiond_table::slot_of_key(key);
         let wake = WAKE_INTERFACE.saturating_add(u64::try_from(slot).unwrap_or(0));
@@ -198,7 +199,12 @@ impl Sessiond
     }
 
     /// The end queue of the interface in `slot` is ready: an entry is the
-    /// interface's end, which ends its sessions.
+    /// interface's end, which ends its sessions. A wake for a slot with no
+    /// live interface, or whose interface's queue is empty, is of a queue whose
+    /// capability its interface revoked, so it could not leave the wait set,
+    /// which wakes for it as long as the queue holds an entry, under the badge
+    /// of the slot a later interface may have taken: the set is replaced
+    /// without it.
     pub(crate) fn interface_woke(&self, slot: usize)
     {
         let pinned = {
@@ -211,6 +217,9 @@ impl Sessiond
         let Some((key, pin, queue)) = pinned
         else
         {
+            // Nothing is replaced when the interface is ending and another
+            // thread has yet to take its queue out.
+            self.drop_strays();
             return;
         };
         let ended = match syscall::event_recv_entry(queue, syscall::WAIT_TRY_ONCE)
@@ -221,8 +230,8 @@ impl Sessiond
             {
                 false
             }
-            // The end, or a queue sessiond can no longer read, which would
-            // wake the set without end.
+            // The end, or a queue sessiond can no longer read, whose
+            // interface revoked it.
             _ => true,
         };
         if ended
@@ -230,29 +239,77 @@ impl Sessiond
             self.end_interface(key);
         }
         self.release_interface(pin);
+        if !ended
+        {
+            // Nothing is replaced when another thread took the wake's entry.
+            self.drop_strays();
+        }
     }
 
-    /// Give up a pin on the interface in `slot`; when that gives the entry
-    /// back, take its end queue out of the wait set and delete it. The death
-    /// set's lock is held across the unpin and the removal, so a registration
-    /// that takes the freed slot adds its own queue only once the old one has
-    /// left the wait set's reserved members.
+    /// Replace the wait set when it holds a source that could not be taken out
+    /// of it, and wait `STRAY_RETRY_MS` when memory is short for the new set:
+    /// the source wakes the threads again.
+    fn drop_strays(&self)
+    {
+        let dropped = self.deaths().drop_strays();
+        if dropped.is_err()
+        {
+            let _ = syscall::thread_sleep(STRAY_RETRY_MS);
+        }
+    }
+
+    /// The wait set to wait on next, once every interface whose end queue the
+    /// last replacement of the set could not carry is ended: its holder revoked
+    /// the queue or waits on it itself, so its end would wake no thread.
+    pub(crate) fn wait_set(&self) -> u64
+    {
+        loop
+        {
+            let deaths = self.deaths();
+            let Some(wake) = deaths.take_lost()
+            else
+            {
+                return deaths.ws_cap();
+            };
+            // The set's own sources are sessiond's to revoke, so only an
+            // interface's queue is lost.
+            let Some(slot) = wake.checked_sub(WAKE_INTERFACE)
+            else
+            {
+                std::os::seraph::log!(error: "the wait set lost its source {wake}");
+                continue;
+            };
+            let key = usize::try_from(slot)
+                .ok()
+                .and_then(|slot| self.tables().interfaces.key_at(slot));
+            // Held until the key is read: the queue is in the set's account
+            // until its interface's end takes it out, before the slot is free.
+            // An interface another thread is ending has no key here.
+            drop(deaths);
+            if let Some(key) = key
+            {
+                std::os::seraph::log!(warn: "an interface's end queue is out of reach: it counts as ended");
+                self.end_interface(key);
+            }
+        }
+    }
+
+    /// Give up a pin on the interface in `slot`, and delete its end queue's
+    /// capability when that gives the entry back; its end took the queue out
+    /// of the wait set ([`Self::end_interface`]).
     fn release_interface(&self, slot: usize)
     {
-        let deaths = self.deaths();
         let entry = self.tables().interfaces.unpin(slot);
-        if let Some(interface) = &entry
-        {
-            let _ = deaths.remove_member(interface.end_queue);
-        }
-        drop(deaths);
         if let Some(interface) = entry
         {
             let _ = syscall::cap_delete(interface.end_queue);
         }
     }
 
-    /// Retire the interface `key` names, and end each of its sessions.
+    /// Retire the interface `key` names, take its end queue out of the wait
+    /// set, and end each of its sessions. The queue goes first, so entries left
+    /// in it wake no thread meanwhile, and a registration that takes the slot,
+    /// free once the last pin is given up, finds the set's place free.
     fn end_interface(&self, key: u64)
     {
         let Some(pin) = self.tables().interfaces.retire(key)
@@ -260,6 +317,13 @@ impl Sessiond
         {
             return;
         };
+        let queue = self.tables().interfaces.at(pin).map(|i| i.end_queue);
+        if let Some(queue) = queue
+        {
+            // A failure leaves a queue no capability names in the set, which
+            // its next wake replaces ([`Self::interface_woke`]).
+            let _ = self.deaths().remove_member(queue);
+        }
         loop
         {
             let retired = self.tables().retire_first(|s| s.interface == key);
@@ -276,13 +340,13 @@ impl Sessiond
 
     // ── Sessions ─────────────────────────────────────────────────────────
 
-    /// `OPEN_SESSION`: `words` the nonce and the profile's name block,
+    /// `OPEN_SESSION`: the words the nonce and the profile's name block,
     /// `caps[0]` the relay, moved to procmgr with the leader's create, or
     /// deleted.
     #[inline(never)]
-    pub(crate) fn open(&self, words: &[u64], caps: &mut [u64]) -> IpcMessage
+    pub(crate) fn open(&self, msg: &Admitted<'_, sl::ServiceOp>, caps: &mut [u64]) -> IpcMessage
     {
-        let Some((nonce, name, len)) = sl::unpack_open(words)
+        let Some((nonce, name, len)) = sl::unpack_open(msg.words())
         else
         {
             return IpcMessage::new(sl::INVALID_ARGUMENT);
@@ -303,7 +367,7 @@ impl Sessiond
         {
             return IpcMessage::new(sl::MEMORY_CRITICAL);
         }
-        let (key, slot, profile, recovered) = match self.take_slot(nonce, name)
+        let (key, slot, profile, recovered) = match self.take_slot((msg.badge(), nonce), name)
         {
             Ok(taken) => taken,
             Err(Unopened::Label(label)) => return IpcMessage::new(label),
@@ -376,15 +440,19 @@ impl Sessiond
         (record.start == Start::Open && record.binds(id)).then_some(profile)
     }
 
-    /// Take a session slot of the profile `name` for the interface
-    /// registered under `nonce`, growing the session table when it has no
+    /// Take a session slot of the profile `name` for the interface `named`
+    /// names by its badge and nonce, growing the session table when it has no
     /// slot free to that interface: the key, the slot, pinned for the caller,
     /// the profile's index, and whether it is the interface's recovery
     /// console, opened in its place, or what refuses the open. A profile that
     /// waits for owner storage is opened as the interface's recovery console,
     /// or refused `OWNERS_ABSENT` when image policy names none
     /// (docs/session-supervision.md § Session end, Loss of owners' storage).
-    fn take_slot(&self, nonce: u64, name: &[u8]) -> Result<(u64, usize, usize, bool), Unopened>
+    fn take_slot(
+        &self,
+        named: (u64, u64),
+        name: &[u8],
+    ) -> Result<(u64, usize, usize, bool), Unopened>
     {
         let label = Unopened::Label;
         for _ in 0..GROW_TRIES
@@ -392,7 +460,7 @@ impl Sessiond
             let wanted = {
                 let mut tables = self.tables();
                 let interface = tables
-                    .interface_of(nonce)
+                    .interface_of(named.0, named.1)
                     .ok_or(label(sl::UNKNOWN_INTERFACE))?;
                 let id = tables.interfaces.get(interface).and_then(|i| i.id);
                 let asked = self.openable(id, name).ok_or(Unopened::Profile)?;
@@ -577,6 +645,9 @@ impl Sessiond
         let Ok((handle, slot)) = self.claim(key, 0)
         else
         {
+            // Ended or hung up since it was made: its end is, or will be,
+            // charged as any other.
+            std::os::seraph::log!(warn: "profile {name} not started: its session ended or was hung up");
             return;
         };
         match self.start_claimed(key, handle, slot)
@@ -1475,37 +1546,27 @@ impl Sessiond
     }
 
     /// The leader's handle of the session `key` names, and its slot, pinned
-    /// and busy for the caller, when it belongs to the interface registered
-    /// under `nonce`, has not started, and no other request works on it; the
-    /// label of the reply refusing it otherwise.
-    fn pending(&self, nonce: u64, key: u64) -> Result<(u64, usize), u64>
+    /// and busy for the caller, when it belongs to the interface the request
+    /// `msg` names by its badge and `data[0]`, its nonce, has not started, is
+    /// not hung up, and no other request works on it; the label of the reply
+    /// refusing it otherwise.
+    fn pending(&self, msg: &Admitted<'_, sl::ServiceOp>, key: u64) -> Result<(u64, usize), u64>
     {
         let interface = self
             .tables()
-            .interface_of(nonce)
+            .interface_of(msg.badge(), msg.word(0))
             .ok_or(sl::UNKNOWN_INTERFACE)?;
         self.claim(key, interface)
     }
 
-    /// The leader's handle of the session `key` names, and its slot, pinned
-    /// and busy for the caller, when it belongs to the interface `interface`
-    /// (0: it was started at boot), has not started, and no other request
-    /// works on it; `NO_SESSION` otherwise.
+    /// The leader's handle of the session `key` names, and its slot, claimed
+    /// for the caller (`sessiond_table::Tables::claim`) from the interface
+    /// `interface` (0: it was started at boot); `NO_SESSION` otherwise.
     fn claim(&self, key: u64, interface: u64) -> Result<(u64, usize), u64>
     {
         let mut tables = self.tables();
-        let free = tables
-            .sessions
-            .get(key)
-            .is_some_and(|s| s.interface == interface && !s.started && !s.busy);
-        if !free
-        {
-            return Err(sl::NO_SESSION);
-        }
-        let slot = tables.sessions.pin(key).ok_or(sl::NO_SESSION)?;
-        let session = tables.sessions.get_mut(key).ok_or(sl::NO_SESSION)?;
-        session.busy = true;
-        let handle = session.handle;
+        let slot = tables.claim(key, interface).ok_or(sl::NO_SESSION)?;
+        let handle = tables.sessions.at(slot).map_or(0, |s| s.handle);
         drop(tables);
         Ok((handle, slot))
     }
@@ -1513,21 +1574,23 @@ impl Sessiond
     /// End a request's work on the session `key` names, in `slot`: no longer
     /// busy, started when `settled` says so and [`Self::changed`] then
     /// notified, so a start waiting for its profile is taken, and the
-    /// request's pin given up.
+    /// request's pin given up. A session hung up while the request started it
+    /// is posted `HANGUP_CODE` here, under the pin: the hangup found no started
+    /// leader to post it to ([`Self::hang_up`]).
     fn settle(&self, key: u64, slot: usize, settled: Settled)
     {
-        let started = matches!(settled, Settled::Started);
-        {
+        let (hung_up, handle) = {
             let mut tables = self.tables();
-            if let Some(session) = tables.sessions.get_mut(key)
-            {
-                session.busy = false;
-                session.started |= started;
-            }
-        }
-        if started
+            let hung_up = tables.settle(key, settled);
+            (hung_up, tables.sessions.at(slot).map_or(0, |s| s.handle))
+        };
+        if settled == Settled::Started
         {
             self.changed.notify_all();
+        }
+        if hung_up && handle != 0
+        {
+            let _ = calls::interrupt(handle, sl::HANGUP_CODE);
         }
         self.release_session(slot);
     }
@@ -1539,7 +1602,7 @@ impl Sessiond
     pub(crate) fn stdio(&self, msg: &Admitted<'_, sl::ServiceOp>, caps: &mut [u64]) -> IpcMessage
     {
         let key = msg.word(1);
-        let (handle, slot) = match self.pending(msg.word(0), key)
+        let (handle, slot) = match self.pending(msg, key)
         {
             Ok(pending) => pending,
             Err(label) => return IpcMessage::new(label),
@@ -1584,12 +1647,13 @@ impl Sessiond
         reply
     }
 
-    /// `START_SESSION`: start the leader, whose view its create installed; a
-    /// session whose start fails is ended.
+    /// `START_SESSION`: `data[0..2]` the nonce and the key. Start the leader,
+    /// whose view its create installed; a session whose start fails is ended.
     #[inline(never)]
-    pub(crate) fn start_session(&self, nonce: u64, key: u64) -> IpcMessage
+    pub(crate) fn start_session(&self, msg: &Admitted<'_, sl::ServiceOp>) -> IpcMessage
     {
-        let (handle, slot) = match self.pending(nonce, key)
+        let key = msg.word(1);
+        let (handle, slot) = match self.pending(msg, key)
         {
             Ok(pending) => pending,
             Err(label) => return IpcMessage::new(label),
@@ -1681,6 +1745,11 @@ impl Sessiond
             self.end_retired(slot, "its grace for shutdown ran out");
         }
         std::os::seraph::log!(notice: "every session ended for shutdown ({ended} ended)");
+        // pwrmgr has logd write out what it took, then the machine goes down:
+        // a line still queued for the log sender then would be lost.
+        let now = Instant::now();
+        let bound = now.checked_add(Duration::from_millis(SHUTDOWN_LOG_MS));
+        std::os::seraph::with_call_deadline(bound.unwrap_or(now), std::os::seraph::log::flush);
         IpcMessage::builder(sl::SUCCESS).word(0, ended).build()
     }
 
@@ -1800,10 +1869,7 @@ impl Sessiond
     }
 
     /// Hang up every session that holds owner storage and is not hung up
-    /// already: post `HANGUP_CODE` to each started leader through
-    /// `INTERRUPT`, which destroys a leader that takes no upcall, and arm
-    /// its end at its profile's `hangup_grace` from now; how many were hung
-    /// up.
+    /// already ([`Self::hang_up`]); how many were hung up.
     fn hang_up_owner_sessions(&self) -> u64
     {
         let mut hung: u64 = 0;
@@ -1830,32 +1896,34 @@ impl Sessiond
     }
 
     /// Hang up the session `key` names, pinned in `slot` for the caller,
-    /// when it is not hung up already: post `HANGUP_CODE` to its leader
-    /// through `INTERRUPT` when it has started, which destroys a leader that
-    /// takes no upcall, and arm its end at its profile's `hangup_grace` from
-    /// now, marked with `why`: for the loss of `/data/owners`, the end is
-    /// charged to no restart ([`Self::charge_restart`]); whether it was hung
-    /// up.
+    /// when it is not hung up already: arm its end at its profile's
+    /// `hangup_grace` from now, marked with `why` (for the loss of
+    /// `/data/owners`, the end is charged to no restart,
+    /// [`Self::charge_restart`]), then post `HANGUP_CODE` to its leader through
+    /// `INTERRUPT`, which destroys a leader that takes no upcall, when it had
+    /// started as the end was armed. A leader that had not is never started,
+    /// or is posted the code by the request that was starting it
+    /// ([`Self::settle`]). Whether it was hung up.
     fn hang_up(&self, key: u64, slot: usize, why: HangUp) -> bool
     {
-        let session = self.tables().sessions.at(slot).copied().unwrap_or_default();
-        if session.hangup_ms != 0
-        {
-            return false;
-        }
-        if session.started && session.handle != 0
-        {
-            let _ = calls::interrupt(session.handle, sl::HANGUP_CODE);
-        }
-        let grace = self
-            .loaded
-            .record(session.profile)
+        let profile = self.tables().sessions.at(slot).map(|s| s.profile);
+        let grace = profile
+            .and_then(|profile| self.loaded.record(profile))
             .map_or(0, |r| r.hangup_ms);
         // A deadline of 0 reads as no hangup, so the earliest is 1.
         let deadline = crate::deadline::now_ms(self.epoch)
             .saturating_add(grace)
             .max(1);
-        self.tables().hang_up(key, deadline, why)
+        let (hung, handle) = {
+            let mut tables = self.tables();
+            let hung = tables.hang_up(key, deadline, why);
+            (hung, tables.sessions.at(slot).map_or(0, |s| s.handle))
+        };
+        if hung == Some(Hung::Started) && handle != 0
+        {
+            let _ = calls::interrupt(handle, sl::HANGUP_CODE);
+        }
+        hung.is_some()
     }
 
     /// The view service of the session whose bootstrap identity is
@@ -1887,19 +1955,20 @@ impl Sessiond
     }
 
     /// `HOLD_ROOTS`: copies of the vfsd roots, the leader's root and the
-    /// launcher's SEND of the session `key` names, of the interface
-    /// registered under `nonce`, derived from sessiond's under a pin on its
-    /// slot; refused `INVALID_ARGUMENT` without the
+    /// launcher's SEND of the session `data[1]` names, of the interface the
+    /// badge and `data[0]`, its nonce, name, derived from sessiond's under a
+    /// pin on its slot; refused `INVALID_ARGUMENT` without the
     /// services layer's test hooks.
     #[inline(never)]
-    pub(crate) fn hold_roots(&self, nonce: u64, key: u64) -> IpcMessage
+    pub(crate) fn hold_roots(&self, msg: &Admitted<'_, sl::ServiceOp>) -> IpcMessage
     {
         if !self.hold
         {
             return IpcMessage::new(sl::INVALID_ARGUMENT);
         }
+        let key = msg.word(1);
         let mut tables = self.tables();
-        let Some(interface) = tables.interface_of(nonce)
+        let Some(interface) = tables.interface_of(msg.badge(), msg.word(0))
         else
         {
             return IpcMessage::new(sl::UNKNOWN_INTERFACE);

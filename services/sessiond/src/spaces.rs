@@ -85,7 +85,9 @@ pub fn roots<'a>(
 /// granted to the image profiles of `loaded` it names, its owner found or
 /// made in `registry`, and the name of every space the file defines, taken
 /// or refused. An image with no such file has none; a file not read or
-/// refused is logged and gives none.
+/// refused is logged and gives none. The writes that record new owners are
+/// bounded together ([`crate::trust::bounded`]): once the bound passes, a
+/// space whose owner is not recorded is refused.
 pub fn image(loaded: &mut Loaded, registry: &mut Registry)
 {
     let data = match crate::profiles::read(SPACES_PATH)
@@ -117,23 +119,25 @@ pub fn image(loaded: &mut Loaded, registry: &mut Registry)
     };
     let mut taken = Vec::new();
     let mut names = Vec::new();
-    for space in spaces.spaces()
-    {
-        if names.try_reserve(1).is_ok()
+    crate::trust::bounded(|| {
+        for space in spaces.spaces()
         {
-            names.push(String::from(space.name));
+            if names.try_reserve(1).is_ok()
+            {
+                names.push(String::from(space.name));
+            }
+            let grants = grants(
+                &space,
+                |name| loaded.records.iter().any(|r| r.name == name),
+                |name| held(taken.iter(), name),
+            );
+            if let Some(space) = take(space.name, grants, source, registry)
+                && taken.try_reserve(1).is_ok()
+            {
+                taken.push(space);
+            }
         }
-        let grants = grants(
-            &space,
-            |name| loaded.records.iter().any(|r| r.name == name),
-            |name| held(taken.iter(), name),
-        );
-        if let Some(space) = take(space.name, grants, source, registry)
-            && taken.try_reserve(1).is_ok()
-        {
-            taken.push(space);
-        }
-    }
+    });
     loaded.spaces = taken;
     loaded.image_space_names = names;
 }

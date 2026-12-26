@@ -312,6 +312,8 @@ services/svctest/
         │                      #   reads a core, one without the grant or the key holds none
         ├── session_servers.rs # An app-led server's endpoint kept over its restart: a client's
         │                      #   identity, the owner-storage server's held restart
+        ├── session_share.rs   # What one operator badge can take of sessiond: end queues revoked,
+        │                      #   the quota of interfaces, a flood of opens beside other requests
         ├── session_restart.rs # sessiond killed through an attach and restarted: the boot
         │                      #   servers started again, an older session's key gone
         ├── session_trust.rs   # The machine scope of a session's tree: the machine set
@@ -467,7 +469,8 @@ the svcmgr second-seed-round phase (`caps[4]` and `caps[5]`), the svcmgr stray-c
 `rtc_create_retry` phase (`caps[19]`), the `vfsd_gate` phase (`caps[4]`, `caps[5]`, `caps[14]` and
 `caps[26]`), the `blk_regions` phase (`caps[25]`), the `memmgr_swap_client`, `memmgr_swap_raw` and
 `swapd` phases (`caps[18]`), the `swapd` phase (`caps[29]`), the `sessiond_operator` phase and the
-`oom_policy` phase's session case (`caps[15]` and `caps[34]`), the `crash_report_badges` phase
+`oom_policy` phase's session case (`caps[15]` and `caps[34]`), the `sessiond_share` phase
+(`caps[15]`), the `crash_report_badges` phase
 (`caps[6]`, `caps[15]`, `caps[27]` and `caps[33]`), the `crash_origin` phase (`caps[6]` and
 `caps[15]`), the `logd_restart` phase's session (`caps[15]`), the `sessiond_restart` phase
 (`caps[15]`, `caps[33]` and `caps[34]`), the `vfsd_unmount_remount` phase's `owner-server` case
@@ -519,7 +522,7 @@ zero.
 | `caps[12]` | `devmgr.class.input-deny` | drivers deny phase: an `input` class SEND without the driver's rights |
 | `caps[13]` | `devmgr.class.framebuffer-deny` | drivers deny phase: a `framebuffer` class SEND without the driver's rights; `logd_sinks` phase: the class it waits on for the killed framebuffer driver's withdrawal and queries for the restarted instance at ordinal 1; drivers request-gate phase: its framebuffer case |
 | `caps[14]` | `vfsd.swap`      | `vfsd_gate` phase: `GET_SWAP_PARTITION` refused for a data word it does not take, swapd holding the partition; `vfsd_session_minter` phase: every other client label refused for its right |
-| `caps[15]` | `sessiond.operator` (`SEND\|GRANT`) | `sessiond_operator` phase: `OPEN_SESSION`, `REGISTER_INTERFACE`; `oom_policy` phase: opens the operator session whose leader runs the large job; `logd_restart` phase: opens the operator session whose leader logs a line to each logd instance; `crash_report_badges` phase: opens the operator session whose leader's crash report it checks; `crash_origin` phase: opens the operator session whose jobs fault, and the job-leader session whose app it interrupts |
+| `caps[15]` | `sessiond.operator` (`SEND\|GRANT`) | `sessiond_operator` phase: `OPEN_SESSION`, `REGISTER_INTERFACE`; `sessiond_share` phase: the same labels from many threads and under many nonces; `oom_policy` phase: opens the operator session whose leader runs the large job; `logd_restart` phase: opens the operator session whose leader logs a line to each logd instance; `crash_report_badges` phase: opens the operator session whose leader's crash report it checks; `crash_origin` phase: opens the operator session whose jobs fault, and the job-leader session whose app it interrupts |
 | `caps[16]` | `devmgr.class.hwrng` | drivers hwrng read, hwrng restart, and request-gate phases: the `hwrng` class SEND |
 | `caps[17]` | `devmgr.class.hwrng-deny` | drivers deny phase: an `hwrng` class SEND without the driver's rights |
 | `caps[18]` | `memmgr.swap` (`SEND\|GRANT`) | `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases: memmgr's swap labels, as a second swap client beside swapd, registering nothing, over a RAM slot store |
@@ -1168,6 +1171,19 @@ asks `crashd.read` and `logd.read`) reads the ELF magic of a core crashme left i
 grants name `logd.read` alone, and of `unadministered`, whose profile sets no `administration` and
 whose grants name both, the job holds `logd.read` and no `crashd.read`, and finds
 `/data/machine/crash` absent (`src/phases/session_crash.rs`).
+
+The `sessiond_share` phase (`phases/session_share.rs`, right after `sessiond_operator`) shows what
+the holder of one operator SEND can take of sessiond ([sessiond](../sessiond/README.md) § Service
+threads). It registers 20 interfaces one after another (`REVOKED_ROUNDS`, more than sessiond's wait
+set reserves room for), revokes each one's end queue and posts to it, and sessiond must end each
+within 5 s; an interface whose queue is revoked and never posted to must end once the revoked queue
+of another is dropped. It registers interfaces until one is refused `TABLE_FULL`, at most 8
+(`INTERFACES_PER_BADGE`), and, once they ended, as many again. Then 64 threads (`FLOOD_THREADS`)
+send `OPEN_SESSION` without a pause while the phase opens and closes three sessions of its own: at
+least one open of the flood must be refused `BUSY`, each such reply carrying back the one capability
+its request sent, and a `REGISTER_INTERFACE` that needs no place, sent beside them on the endpoint
+`END_SESSIONS` arrives on, must be answered within 500 ms (`QUEUE_WAIT_MAX_MS`). The phase logs the
+longest it waited.
 
 The `vfsd_unmount_busy_then_forced` and `vfsd_unmount_remount` phases show the restart of
 `owner-server`, a boot server that keeps its owner's storage and restarts 10 s after an end, held

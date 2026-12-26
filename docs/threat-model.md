@@ -404,10 +404,18 @@ service executes as built, since procmgr verified it.
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no lock
   but that of sessiond's tables, which no thread holds across a call, and that of its configuration
   reader, which the read holds only to set or clear the running reader, and calls only procmgr and
-  memmgr, so no client of its service endpoint can delay a stop. An interface holds at most
-  `SESSIONS_PER_INTERFACE` sessions, and the slots the console reserve keeps are taken only by an
-  interface whose badge carries the console right, so no interface can take every slot from the
-  console. A session ranks above every job (`stop_labels::rank_session`), so oomd stops no session
+  memmgr, and whose log lines sessiond's log sender sends, so no client of its service endpoint can
+  delay a stop. sessiond counts what an operator SEND's holder takes against the badge of its
+  requests, which every holder of one published name shares, whatever nonces it registers: at most
+  `INTERFACES_PER_BADGE` interfaces, `SESSIONS_PER_BADGE` sessions, and one request at a time that
+  waits on another process, `IN_FLIGHT` of them in all. Of the interface slots, the session slots
+  and those requests, a part is kept for badges that carry the console right, so no other interface
+  can take every one from the console; and `IN_FLIGHT` leaves three service threads whatever such
+  requests wait for, so none keeps `END_SESSIONS`, a leader's death or an interface's end from being
+  served. A nonce names an interface only on the badge that registered it. An end queue its
+  interface revoked is dropped from the wait set, so it neither wakes sessiond without end nor takes
+  room from another's ([services/sessiond/README.md](../services/sessiond/README.md) § Service
+  threads). A session ranks above every job (`stop_labels::rank_session`), so oomd stops no session
   while a job is listed ([session-supervision.md](session-supervision.md) § Stop Sources;
   `services/sessiond/src/stop.rs`, `services/sessiond/table/src`, `shared/ipc/src/stop_labels.rs`).
 - A server session's declared endpoint is served by the server's leader, which receives its requests
@@ -767,8 +775,7 @@ service executes as built, since procmgr verified it.
   mitigation above holds only as far as those items leave it. The gaps below name those that leave
   this attacker the most.
 - Some requests hold a service's threads or fill its records past any bound, in the fatal services
-  against rule (3): session opens and interfaces in sessiond
-  ([#2662](https://github.com/kottlerg/seraph/issues/2662)), hold requests in crashd
+  against rule (3): hold requests in crashd
   ([#2651](https://github.com/kottlerg/seraph/issues/2651)), one partition's regions in the block
   driver ([#2652](https://github.com/kottlerg/seraph/issues/2652)), the cached pages a client
   releases and keeps mapped in fatfs ([#52](https://github.com/kottlerg/seraph/issues/52),

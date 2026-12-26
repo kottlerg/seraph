@@ -125,19 +125,18 @@ fs-driver protocol's
   `FS_END_SESSION_ENDPOINT` answer `UNKNOWN_OPCODE`: the tmpfs endpoint is no vfsd mount, and no
   copy of it is un-badged.
 
-A removal closes every open of the removed file, and the pages handed over on them go back; a
+A removal closes every open of the removed file, and the pages lent on them go back; a
 removed socket or FIFO takes its kernel objects with it (§ Sockets and FIFOs).
 
 - **`FS_WRITE_MEMORY`.** The client's page is mapped read-only through a map-only copy of its
   cap, its bytes read once into the view service's heap (docs/coding-standards.md § Peer-Writable
   Memory), and unmapped before the tree is written; the page's cap goes back in every reply.
-- **`FS_READ_MEMORY`.** The reply's page is a page of its own holding a copy of the file's
-  (`src/handed.rs`, which the app trees' reads share). It is charged to the client's node, through
+- **`FS_READ_MEMORY`.** The reply lends a page of its own holding a copy of the file's page, as
+  every driver of the protocol does ([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md)
+  § Label 7; `fs_session::request::lend_page`). It is charged to the client's node, through
   the charge-only handle of the open's session, and counts in no bound of the tree, so a client with
-  `READ` alone takes nothing from the tree's node, its pages or its slots. It is held on the open
-  under the request's cookie until `FS_RELEASE_MEMORY`, the open's close or the session's end. A
-  later write or truncate of the file never changes a page a client has mapped. An open holds at
-  most 16 such pages (`HOLDS_PER_OPEN`); one more is refused `TOO_MANY_OPEN`.
+  `READ` alone takes nothing from the tree's node, its pages or its slots. The view service keeps no
+  page past its release: each goes back to memmgr.
 - **An undelivered reply.** A reply that hands over an open, a session or a page and is not
   delivered is undone: the open closed, the session ended, the page released.
 
@@ -197,7 +196,7 @@ forwards its `/scratch` to, read and write ([launch.md](launch.md) § The launch
   recorded, and one for a job whose record is freed and whose tree the drain thread is ending.
 - **Its end.** At the job's end ([launch.md](launch.md) § Lifetimes) the view service revokes the
   job's badges, then, with the tmpfs sessions locked, closes every open of the tree's nodes in every
-  session, the pages handed over on them given back, and ends the tree: its sockets' and FIFOs'
+  session, the pages lent on them given back, and ends the tree: its sockets' and FIFOs'
   objects ended, its pages given back, and the generation each slot takes next kept for the id's
   next tree (§ Trees, Ids). It then deletes the job's charge handle and drops the cap the view held
   for the job's `/scratch`. A request on a node of the tree is refused from then on, `INVALID_BADGE`
@@ -216,11 +215,11 @@ forwards its `/scratch` to, read and write ([launch.md](launch.md) § The launch
 
 One thread receives on the tmpfs endpoint, so the trees see one request at a time; the view
 service's request thread makes a job's tree on a `JOB_BADGE`, and the launch drain thread ends it at
-the job's end, each with the trees locked. The tmpfs sessions, the trees and the handed-over pages
-each sit under a lock. A released page goes back with the sessions locked
-(`fs_session::Driver::release_backing`), and a job tree's end holds the sessions' lock from the
-close of the tree's opens to the end of the tree, so the order is sessions, then the trees or the
-handed-over pages, and no handler takes the sessions' lock while it holds another. A cap on a
+the job's end, each with the trees locked. The tmpfs sessions, the lent pages
+among them, and the trees each sit under a lock. A read copies the file's page into the page it
+lends with the sessions locked, and a job tree's end holds the sessions' lock from the
+close of the tree's opens to the end of the tree, so the order is sessions, then the trees, and no
+handler takes the sessions' lock while it holds another. A cap on a
 socket's or a FIFO's object is derived with the trees locked, in the step that reads the object, so
 the end of a job's tree either revokes it or has ended the object before the request reads it. A
 namespace thread's walk to an in-memory tree is a forwarded call to the tmpfs endpoint, never a lock

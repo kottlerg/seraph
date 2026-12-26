@@ -142,7 +142,7 @@ and of a sub-listing are fixed by their hashes.
 An open keeps the nodes of the last block's path, one node a level of its file's tree, each in a
 page of its own: at most `objsig::app::tree::MAX_NODE_LEVELS` (9) pages for a file of any length,
 three for a file of 1 GiB, none for a file of one block. The open takes them at `FS_OPEN`, so a
-read takes no page but the one `FS_READ_MEMORY` hands over. Both are one-page grants from memmgr
+read takes no page but the one `FS_READ_MEMORY` lends. Both are one-page grants from memmgr
 charged through the charge-only handle the open's session carries (`REQUEST_CHARGE_NODE`,
 `fs_session::charged::request_page`; `fs_session::sessions::Sessions::charge_handle`), so the
 client that opens a file pays for its nodes and its pages, as it pays for its session's records. A
@@ -152,23 +152,22 @@ sessions' index is ([tmpfs.md](tmpfs.md) § Charging). Only the view service map
 and a read's page while it fills it, in a window of its address space, `NODE_WINDOW_PAGES` (2^12
 pages), which holds every open's pages at once.
 
-An open of a seal file keeps no node and takes no page at `FS_OPEN`; its `FS_READ_MEMORY` hands over
+An open of a seal file keeps no node and takes no page at `FS_OPEN`; its `FS_READ_MEMORY` lends
 a page as any read does. The whole file a read of it checks is in a buffer on the view service's
 heap, at most `objsig::app::SEAL_OBJECT_MAX` (about 160 KiB), for that request alone, and one
 request is served at a time (§ Threads and locks).
 
 The bounds of the opens are the view service's ([docs/limits.md](../../../docs/limits.md) § Other
-services): `OPENS_MAX` (256) opens of every session at once, and `HOLDS_PER_OPEN` (16) pages one
-open hands over at once; past each the request is refused `TOO_MANY_OPEN`. An open that finds every
-place taken first ends the sessions whose client is gone (`fs_session::request::sweep_sessions`), so
-the opens of a client that was killed refuse nobody.
+services): `OPENS_MAX` (256) opens of every session at once, and `fs_session::lent::PAGES_PER_OPEN`
+(16) pages one open is lent at once; past each the request is refused `TOO_MANY_OPEN`. An open that
+finds every place taken first ends the sessions whose client is gone
+(`fs_session::request::sweep_sessions`), so the opens of a client that was killed refuse nobody.
 
 An open's node pages go back when the open ends: at `FS_CLOSE`, at its session's end, or when the
-view service finds that a session sweep ended it. A handed-over page goes back at
-`FS_RELEASE_MEMORY`, the open's close or the session's end
-(`fs_session::Driver::release_backing`). Each grant the view service holds takes a slot of its
-`CSpace`, so the apps thread holds the `CSpace` headroom the tmpfs thread holds before it takes a
-page ([tmpfs.md](tmpfs.md) § Charging).
+view service finds that a session sweep ended it. A lent page goes back at `FS_RELEASE_MEMORY`, the
+open's close or the session's end. Each grant the view service holds takes a slot of its `CSpace`,
+so the apps thread holds the `CSpace` headroom the tmpfs thread holds before it takes a page
+([tmpfs.md](tmpfs.md) § Charging).
 
 ---
 
@@ -210,20 +209,18 @@ ended, the page released.
 
 One thread receives on the apps endpoint, so the trees see one request at a time, and an app's store
 read never holds a walk of the view or a request on the tmpfs endpoint. That thread serves nothing
-while a seal's verification waits out procmgr's `BUSY` (§ Trees): every request on the apps
-endpoint waits behind it, up to `PROCMGR_BUSY_WAIT_MS`. The wait is no guarantee of admission. When
-both of procmgr's places for the senders other than the fatal services are held by requests that
-wait on this endpoint, the request the reach serves among them, neither ends while the thread waits,
-so the verification cannot be admitted: the wait ends at its bound, not earlier, and the app has no
-tree for that request. No request reads more of the
-store than two blocks and the nodes of their paths, one a level, or the whole of a seal file, at
-most `objsig::app::SEAL_OBJECT_MAX`, so a request holds the thread for a bounded number of store
-reads whatever the file's length ([docs/limits.md](../../../docs/limits.md)
-§ Other services gives the measured cost). The namespace threads only mint the roots of the trees,
-which reads no lock. The sessions, the trees and opens, and the handed-over pages each sit under a
-lock, taken sessions first: a released handed-over page goes back with the sessions locked
-(`fs_session::Driver::release_backing`), and the ended opens are dropped with the sessions locked,
-so no handler takes the sessions' lock while it holds another.
+while a seal's verification waits out procmgr's `BUSY` (§ Trees): every request on the apps endpoint
+waits behind it, up to `PROCMGR_BUSY_WAIT_MS`. The wait is no guarantee of admission. When both of
+procmgr's places for the senders other than the fatal services are held by requests that wait on
+this endpoint, the request the reach serves among them, neither ends while the thread waits, so the
+verification cannot be admitted: the wait ends at its bound, not earlier, and the app has no tree
+for that request. No request reads more of the store than two blocks and the nodes of their paths,
+one a level, or the whole of a seal file, at most `objsig::app::SEAL_OBJECT_MAX`, so a request holds
+the thread for a bounded number of store reads whatever the file's length
+([docs/limits.md](../../../docs/limits.md) § Other services gives the measured cost). The namespace
+threads only mint the roots of the trees, which reads no lock. The sessions, the lent pages among
+them, and the trees and opens each sit under a lock, taken sessions first: the ended opens are
+dropped with the sessions locked, so no handler takes the sessions' lock while it holds another.
 
 ---
 

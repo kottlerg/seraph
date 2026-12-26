@@ -241,8 +241,8 @@ find the name absent when it has none.
 Every cap a client holds on the mount (an open file, a node cap, a cwd) dies with the endpoint;
 a call on one fails, which std reports as `ErrorKind::StaleNetworkFileHandle`
 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md#namespace-capabilities)
-§ Namespace capabilities). A cache page a client mapped stays mapped, readable and stale, until
-the client unmaps it
+§ Namespace capabilities). A page a driver lent a client stays mapped, holding the bytes it was
+lent with, until the client unmaps it
 ([docs/storage.md](../../../docs/storage.md#failure-and-revocation-invariants)). A later
 `MOUNT` at the path installs on the same node.
 

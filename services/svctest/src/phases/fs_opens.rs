@@ -5,13 +5,11 @@
 
 //! fatfs's per-open state (services/fs/docs/fs-driver-protocol.md § Label 18:
 //! `FS_OPEN`): two opens of one file are told apart. One open's `FS_CLOSE`
-//! releases only its own pages, a closed open's cap names no open, eviction
-//! sends each page's cooperative release to the release endpoint of the open
-//! that read it, and an open in a session whose client holds no copy of its
+//! releases only its own pages, a closed open's cap names no open, and an open in
+//! a session whose client holds no copy of its
 //! liveness cap any more, because the client died or deleted it, is released.
 
 use std::os::seraph::{current_ipc_buf, startup_info};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ipc::{fs_labels, ns_labels};
@@ -37,10 +35,6 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "fs_close_isolates_opens",
             run: fs_close_isolates_opens_phase,
-        },
-        Phase {
-            name: "fs_eviction_routes_release_to_its_open",
-            run: fs_eviction_routes_release_to_its_open_phase,
         },
     ]
 }
@@ -147,263 +141,6 @@ pub fn fs_close_isolates_opens_phase(_: &Caps)
     }
     fs_remove(svctest, name.as_bytes(), ipc_buf).expect("cleanup opens.bin");
     let _ = syscall::cap_delete(svctest);
-}
-
-/// Label of the message that stops a release handler thread.
-const STOP_LABEL: u64 = 0x5709;
-
-/// One open of the eviction phase: its open cap, the tag in the high byte
-/// of every cookie it reads with, its release endpoint, and the page caps
-/// it holds.
-struct Opener
-{
-    open: u64,
-    tag: u64,
-    endpoint: u64,
-    stop: u64,
-    pages: Vec<u64>,
-    /// The file page indices `pages` holds, in the same order.
-    held: Vec<usize>,
-}
-
-/// The releases a handler thread received: the tag of the endpoint each
-/// arrived on, and its cookie.
-type ReleaseLog = Arc<Mutex<Vec<(u64, u64)>>>;
-
-impl Opener
-{
-    /// A release endpoint with a handler thread that logs each
-    /// `FS_RELEASE_MEMORY` under `tag` and acks it, and an `FS_OPEN` of
-    /// `node` carrying a SEND on it.
-    fn new(node: u64, tag: u64, log: &ReleaseLog, ipc_buf: *mut u64) -> Self
-    {
-        let endpoint =
-            std::os::seraph::create_endpoint().expect("fs_eviction: endpoint creation failed");
-        let send = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND).expect("release SEND");
-        let stop = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND).expect("stop SEND");
-        let log = log.clone();
-        std::thread::Builder::new()
-            .name("fs_eviction_release".into())
-            .spawn(move || serve_releases(endpoint, tag, &log))
-            .expect("fs_eviction: handler spawn failed");
-        let open = fs_open(node, send, ipc_buf).expect("fs_eviction: FS_OPEN");
-        Self {
-            open,
-            tag,
-            endpoint,
-            stop,
-            pages: Vec::new(),
-            held: Vec::new(),
-        }
-    }
-
-    /// Read and hold page `index`; `false` when fatfs answers `IO_ERROR`,
-    /// every cache slot being held.
-    fn hold(&mut self, index: usize, ipc_buf: *mut u64) -> bool
-    {
-        let cookie = self.tag | index as u64;
-        let offset = index
-            .checked_mul(PAGE)
-            .expect("fs_eviction: page offset overflowed");
-        match fs_read_memory(self.open, offset as u64, cookie, ipc_buf)
-        {
-            Ok((page, _)) =>
-            {
-                self.pages.push(page);
-                self.held.push(index);
-                true
-            }
-            Err(ipc::fs_errors::IO_ERROR) => false,
-            Err(e) => panic!("fs_eviction: FS_READ_MEMORY {index} status {e}"),
-        }
-    }
-
-    /// Close the open, stop the handler, and drop every cap.
-    fn finish(self, ipc_buf: *mut u64)
-    {
-        let _ = fs_close(self.open, ipc_buf);
-        // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-        let _ = unsafe { ipc::ipc_call(self.stop, &ipc::IpcMessage::new(STOP_LABEL), ipc_buf) };
-        for cap in self.pages
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-        for cap in [self.open, self.stop, self.endpoint]
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-    }
-}
-
-/// Receive on `endpoint` until a [`STOP_LABEL`] message, logging each
-/// `FS_RELEASE_MEMORY` cookie under `tag` and acking it.
-fn serve_releases(endpoint: u64, tag: u64, log: &ReleaseLog)
-{
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    loop
-    {
-        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        let msg = unsafe { ipc::ipc_recv(endpoint, ipc_buf) }.expect("fs_eviction: ipc_recv");
-        let stop = msg.label == STOP_LABEL;
-        if msg.label == ipc::fs_labels::FS_RELEASE_MEMORY
-        {
-            log.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((tag, msg.word(0)));
-        }
-        let reply = ipc::IpcMessage::new(ipc::fs_labels::FS_RELEASE_ACK);
-        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
-        if stop
-        {
-            return;
-        }
-    }
-}
-
-/// Wait up to five seconds for the release log to hold `count` entries.
-fn wait_for_releases(log: &ReleaseLog, count: usize) -> Vec<(u64, u64)>
-{
-    let start = Instant::now();
-    loop
-    {
-        let got = log.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if got.len() >= count
-        {
-            return got;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "fs_eviction: {} of {count} cooperative releases arrived",
-            got.len()
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
-/// Opens of other files that each hold a release SEND in fatfs's `CSpace`,
-/// kept across the
-/// eviction phase's cache fill: more than the init funding's headroom beyond
-/// a full cache's own caps (the quarantine's 32 and 64 more), so the fill
-/// reaches the slots fatfs's `FS_OPEN` top-up keeps free.
-const HELD_FILES: usize = 200;
-
-/// Two opens of one file, each with its own release endpoint, read and hold
-/// pages until every cache slot is held, so fatfs queues a held page for
-/// eviction. Its cooperative `FS_RELEASE_MEMORY` must arrive on the release
-/// endpoint of the open that read the page, naming that open's cookie. The
-/// open it reached then closes, freeing its slots without touching the
-/// other's pages, and the other reads until the cache is full again: the
-/// next eviction must reach the other open's endpoint. fatfs once kept one
-/// release SEND per node, the first a read of the node carried, and sent
-/// every client's releases there.
-///
-/// The phase runs while fatfs's cache is still cold, and holds
-/// [`HELD_FILES`] `std::fs::File`s open across the fill: each `FS_OPEN` left
-/// a release SEND in fatfs's `CSpace`, so the fill's slot pages and per-read
-/// caps need the slots `FS_OPEN`'s top-up keeps free for every slot not yet
-/// provisioned. fatfs once kept only the per-read caps' worth free, and the
-/// fill exhausted its `CSpace` before the cache filled.
-pub fn fs_eviction_routes_release_to_its_open_phase(_: &Caps)
-{
-    const TAG_X: u64 = 0x58 << 56;
-    const TAG_Y: u64 = 0x59 << 56;
-    const TAG_MASK: u64 = 0xFF << 56;
-
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // svctest holds an open cap per held File and a page cap per held page.
-    assert!(
-        std::os::seraph::fund_cspace_slot_budget(
-            startup_info().self_cspace,
-            HELD_FILES
-                .checked_add(crate::phases::fs_ipc::fatfs_slot_ceiling(ipc_buf))
-                .and_then(|n| n.checked_add(64))
-                .expect("fs_eviction: CSpace slot budget overflowed") as u64,
-        ),
-        "fs_eviction: funding svctest's CSpace failed"
-    );
-    let held_files: Vec<std::fs::File> = (0..HELD_FILES)
-        .map(|i| {
-            std::fs::File::open("/data/owners/svctest/large.bin")
-                .unwrap_or_else(|e| panic!("fs_eviction: holding open File {i}: {e}"))
-        })
-        .collect();
-    // The slot-reuse phase's file, more pages than the cache has slots,
-    // written here while the cache is cold; that phase reads it next and
-    // removes it.
-    let file_pages = crate::phases::fs_ipc::slot_reuse_file(ipc_buf);
-    let name = crate::phases::fs_ipc::SLOT_REUSE_NAME;
-    let svctest = svctest_dir_cap(ipc_buf);
-    let (node, _kind, _size) =
-        ns_lookup(svctest, name, 0xFFFF, ipc_buf).expect("fs_eviction: lookup");
-
-    let log: ReleaseLog = Arc::new(Mutex::new(Vec::new()));
-    let mut x = Opener::new(node, TAG_X, &log, ipc_buf);
-    let mut y = Opener::new(node, TAG_Y, &log, ipc_buf);
-
-    // y holds page 0; x holds pages from 1 on until the cache is full.
-    assert!(y.hold(0, ipc_buf), "fs_eviction: y's first page");
-    let mut next = 1;
-    while next < file_pages && x.hold(next, ipc_buf)
-    {
-        next = next
-            .checked_add(1)
-            .expect("fs_eviction: page counter overflow");
-    }
-    assert!(
-        next < file_pages,
-        "fs_eviction: {next} pages held, cache never filled"
-    );
-    let first = *wait_for_releases(&log, 1)
-        .first()
-        .expect("fs_eviction: release log empty after wait");
-    assert_eq!(
-        first.0,
-        first.1 & TAG_MASK,
-        "fs_eviction: a release of cookie {:#x} arrived on another open's endpoint",
-        first.1
-    );
-
-    // Close the open the first release reached; the other keeps its pages.
-    let (mut other, closed) = if first.0 == TAG_X { (y, x) } else { (x, y) };
-    closed.finish(ipc_buf);
-    assert!(
-        other.pages.iter().all(|&p| cap_live(p)),
-        "fs_eviction: closing one open revoked a page of the other"
-    );
-    // Pages the closed open held are cached but unreferenced, so reading
-    // them takes slots again; a page `other` holds itself takes none.
-    let own: Vec<usize> = other.held.clone();
-    let filled = (0..file_pages)
-        .filter(|i| !own.contains(i))
-        .any(|i| !other.hold(i, ipc_buf));
-    assert!(filled, "fs_eviction: cache never filled again");
-    let releases = wait_for_releases(&log, 2);
-    for &(tag, cookie) in &releases
-    {
-        assert_eq!(
-            tag,
-            cookie & TAG_MASK,
-            "fs_eviction: a release of cookie {cookie:#x} arrived on another open's endpoint"
-        );
-    }
-    assert_eq!(
-        releases
-            .get(1)
-            .expect("fs_eviction: fewer than two releases logged")
-            .0,
-        other.tag,
-        "fs_eviction: the second eviction did not reach the open still holding pages"
-    );
-
-    other.finish(ipc_buf);
-    drop(held_files);
-    let _ = syscall::cap_delete(node);
-    let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!(
-        "fs_eviction_routes_release_to_its_open: {} releases routed",
-        releases.len()
-    );
 }
 
 // ── Reclaim of an open whose client is gone ────────────────────────────────
@@ -867,7 +604,7 @@ fn session_undeliverable_child_main() -> !
 /// A `read-undeliverable-child`: open [`RECLAIM_NAME`] and check that a
 /// memory-cap read of it lands, then exhaust this process's `CSpace`, its IPC
 /// receive reserve included, and make one more `FS_READ_MEMORY` than an open
-/// may hold pages (fatfs's cache slot ceiling), each under a new cookie. Every
+/// may hold pages (`fs_session::lent::PAGES_PER_OPEN`), each under a new cookie. Every
 /// reply's page cap finds no slot, so each must arrive as
 /// `IPC_REPLY_TRANSFER_FAILED`: a fatfs that kept the page of a reply that did
 /// not arrive holds the open's limit before the last read and refuses it.
@@ -901,7 +638,7 @@ fn read_undeliverable_child_main() -> !
     {
         std::process::exit(3);
     }
-    let reads = crate::phases::fs_ipc::fatfs_slot_ceiling(ipc_buf).saturating_add(1);
+    let reads = fs_session::lent::PAGES_PER_OPEN.saturating_add(1);
 
     // Fill every general slot, then spend the IPC receive reserve on one-page
     // memmgr grants, as `session-undeliverable-child` does.
@@ -922,7 +659,7 @@ fn read_undeliverable_child_main() -> !
         }
     }
 
-    for cookie in 2..=u64::try_from(reads).unwrap_or(u64::MAX).saturating_add(1)
+    for cookie in 2..=reads.saturating_add(1)
     {
         let read = ipc::IpcMessage::builder(ipc::fs_labels::FS_READ_MEMORY)
             .word(0, 0)

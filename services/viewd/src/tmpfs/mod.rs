@@ -23,21 +23,20 @@
 //! trees ([`backend`]); the `FS_*` labels to the handlers of [`files`],
 //! [`entries`] and [`rendezvous`]. The sessions, opens and held pages are
 //! `fs_session`'s, as every driver keeps them: their records in pages each
-//! session's client pays for. An `FS_READ_MEMORY` hands the client a page of
+//! session's client pays for. An `FS_READ_MEMORY` lends the client a page of
 //! its own, charged to its node through its session's handle and holding a
-//! copy of the file's page ([`crate::handed`]), so a later write never changes
-//! a page a client has mapped, and a reader takes nothing from the tree.
+//! copy of the file's page (`fs_session::lent`), so a later write never
+//! changes a page a client has mapped, and a reader takes nothing from the
+//! tree.
 //!
 //! # Threads and locks
 //!
-//! One thread serves the endpoint. The sessions, the trees and the
-//! handed-over pages ([`Handed`]) each sit under a lock. A released
-//! handed-over page gives its page back with the sessions locked
-//! (`fs_session::Driver::release_backing`), and the end of a job's
-//! `/scratch` ends its tree with them locked ([`Tmpfs::end_job`]), so the
-//! order is sessions, then the trees or the handed-over pages; no handler
-//! takes the sessions with another lock held. The window a page is filled in
-//! has a lock of its own, taken before the trees'.
+//! One thread serves the endpoint. The sessions, with the pages they lend, and
+//! the trees each sit under a lock. A lent page is filled from its tree with
+//! the sessions locked (`fs_session::request::lend_page`), and the end of a
+//! job's `/scratch` ends its tree with them locked ([`Tmpfs::end_job`]), so
+//! the order is sessions, then the trees; no handler takes the sessions with
+//! another lock held.
 //!
 //! A `JOB_BADGE` makes a job's tree on the request thread, and the drain
 //! thread ends it (`crate::launch`), its sockets' and FIFOs' objects with it.
@@ -64,7 +63,6 @@ use namespace_protocol::{NamespaceRights, NodeId, NodeRequest, OpenRef};
 use viewd_tmpfs::NodeRef;
 
 use self::pages::{JobScratch, OwnerStorage, Pages, Trees};
-use crate::handed::Handed;
 
 /// Pages each tree window of viewd's address space reserves: the pages
 /// its trees hold at once, the node's max binding first while it is below
@@ -72,10 +70,14 @@ use crate::handed::Handed;
 /// (docs/limits.md).
 const TREE_WINDOW_PAGES: u64 = 1 << 18;
 
-/// Pages the window of the session pages and the window of the session index
-/// each reserve, a session or an open past either refused `TOO_MANY_OPEN`
+/// Pages the window of the session pages and the lent pages reserves: a
+/// session, an open or a lent page past it is refused `TOO_MANY_OPEN`
 /// (docs/limits.md).
-const SESSION_WINDOW_PAGES: u64 = 1 << 12;
+pub(crate) const SESSION_WINDOW_PAGES: u64 = 1 << 18;
+
+/// Pages the window of the session index reserves, a session or an open past
+/// it refused `TOO_MANY_OPEN` (docs/limits.md).
+pub(crate) const INDEX_WINDOW_PAGES: u64 = 1 << 12;
 
 /// What a success reply left in the reply slot hands the client, undone when
 /// that reply is not delivered, since the client then holds no cap through
@@ -126,11 +128,6 @@ pub(crate) struct Tmpfs
     endpoint: u64,
     trees: Mutex<Trees>,
     sessions: Mutex<Sessions<Pages>>,
-    /// The pages `FS_READ_MEMORY` replies have handed over.
-    handed: Handed,
-    /// The page of viewd's address space an `FS_READ_MEMORY` maps the page it
-    /// hands over at, while it fills it.
-    copies: Mutex<PageWindow>,
     /// The page of viewd's address space an `FS_WRITE_MEMORY` maps its
     /// source page at.
     copy_va: u64,
@@ -164,13 +161,11 @@ impl Tmpfs
             sessions: Mutex::new(Sessions::new(
                 window(SESSION_WINDOW_PAGES),
                 Pages::new(
-                    window(SESSION_WINDOW_PAGES),
+                    window(INDEX_WINDOW_PAGES),
                     scratch,
                     ipc::fs_errors::TOO_MANY_OPEN,
                 ),
             )),
-            handed: Handed::new(),
-            copies: Mutex::new(window(1)),
             copy_va,
         }));
         std::thread::Builder::new()
@@ -218,10 +213,9 @@ impl Tmpfs
             return;
         };
         let mut sessions = self.sessions();
-        sessions.close_nodes_where(
-            |node| backend::node_ref(node).is_some_and(|node| node.tree == root.tree),
-            self,
-        );
+        sessions.close_nodes_where(|node| {
+            backend::node_ref(node).is_some_and(|node| node.tree == root.tree)
+        });
         let handle = self.trees().end_job(scratch);
         drop(sessions);
         if let Some(handle) = handle
@@ -325,15 +319,15 @@ impl Tmpfs
         {
             Undo::Page { open, cookie } =>
             {
-                sessions.release_held(open, cookie, self);
+                sessions.release_held(open, cookie);
             }
             Undo::Open(open) =>
             {
-                sessions.close(open, self);
+                sessions.close(open);
             }
             Undo::Session(id) =>
             {
-                sessions.end_session_by_id(id, self);
+                sessions.end_session_by_id(id);
             }
         }
     }
@@ -392,8 +386,8 @@ impl Tmpfs
     {
         let ended = match cookie
         {
-            Some(cookie) => self.sessions().release_held(open, cookie, self),
-            None => self.sessions().close(open, self),
+            Some(cookie) => self.sessions().release_held(open, cookie),
+            None => self.sessions().close(open),
         };
         reply.set_status(
             if ended
@@ -534,11 +528,6 @@ struct Request<'a, 'm>
 
 impl fs_session::Driver for Tmpfs
 {
-    fn release_backing(&self, backing: u64)
-    {
-        self.handed.release(backing);
-    }
-
     fn fund_headroom(&self) -> bool
     {
         pages::hold_headroom()

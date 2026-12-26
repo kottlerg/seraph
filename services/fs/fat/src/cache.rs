@@ -50,22 +50,20 @@
 //!
 //! A miss whose caller names a run of pages ([`PageCache::acquire_page_run`],
 //! a memory-cap read on a sequential scan of a file) reads up to
-//! `fat_parse::RUN_PAGES` consecutive pages in one `BLK_READ_REGION`,
-//! into the run buffer (`RUN_BUFFER`), and copies each page to a
-//! slot of its own. A block request carries a fixed cost (the driver's
-//! descriptor chain and notification, the interrupt, the IPC round trips)
-//! that the run pays once. A slot's page is not a registered region (the
-//! slots scale with RAM, and a slot's page goes to clients), and the cache
-//! gives a slot's page back by its own region id, so the run cannot be one
-//! multi-page grant split among slots: a fill copies out of the run buffer,
-//! as every fill does out of a region (Fill path). A run stops before the
-//! first page already cached, so a fill never overwrites a cached page, and
-//! at the page holding the partition's end
+//! `fat_parse::RUN_PAGES` consecutive pages in one `BLK_READ_REGION`, into
+//! the run buffer (`RUN_BUFFER`), and copies each page to a slot of its own.
+//! A block request carries a fixed cost (the driver's descriptor chain and
+//! notification, the interrupt, the IPC round trips) that the run pays once.
+//! A slot's page is not a registered region (the slots scale with RAM), and
+//! the cache gives a slot's page back by its own region id, so the run cannot
+//! be one multi-page grant split among slots: a fill copies out of the run
+//! buffer, as every fill does out of a region (Fill path). A run stops before
+//! the first page already cached, so a fill never overwrites a cached page,
+//! and at the page holding the partition's end
 //! (`fat_parse::pages_in_partition`). The pages past the first take a slot
 //! only as a miss would (a slot with no sector run, a new slot, or the least
-//! recently used one),
-//! never marking the cache under pressure. A run read the device refuses
-//! falls back to the fill of its first page alone, a run of one.
+//! recently used one). A run read the device refuses falls back to the fill
+//! of its first page alone, a run of one.
 //!
 //! The cache grows on demand: a slot takes its page from memmgr
 //! `REQUEST_MEMORY_CAPS` (`REQUIRE_CONTIGUOUS`, one IPC per slot), charged
@@ -84,51 +82,31 @@
 //! When memmgr's memory-pressure level reads `Low` or `Critical`
 //! (`services/memmgr/docs/memory-pool.md` § Memory pressure), the dispatch
 //! loop calls [`PageCache::release_idle_pages`], which gives memmgr back
-//! the pages the cache holds idle, the slot pages no reference holds and
-//! every spare page of the quarantine, all but the `RELEASE_KEEP` (4) most
-//! recently used slot pages (`fat_parse::keep_most_recent`). The kept pages
+//! the pages the cache holds idle, the slot pages no reference holds, all but
+//! the `RELEASE_KEEP` (4) most recently used ones (`fat_parse::keep_most_recent`). The kept pages
 //! are what a miss evicts when memmgr refuses the fs a page, as it does at
 //! `Critical`, at or below its growth floor, to a grant charged to a node
 //! outside the system reserve, as every cache page is (`crate::charge`), so
 //! the fs keeps serving: a request holds at most two slot references at a time (a run
 //! write over two cache pages), and four are kept. The cache is
 //! write-through, so an idle page holds nothing the device lacks and goes back
-//! without a write. A slot whose page went to a client passes the check of
-//! § Reuse of a page a client mapped first: its page is kept or goes back only
-//! once every derivation of its cap is revoked and the cache's own mapping is
-//! the only one left. A page a client still maps stays in its slot, since a
-//! replacement would take a page from memmgr, and a quarantined page stays
-//! held. A page goes back unmapped and with its cap deleted, so
-//! memmgr returns it to the free pool and uncharges the fs once no other
-//! holder maps it or holds a cap to it. The slot keeps its VA and holds no
+//! without a write. A page goes back unmapped and with its cap deleted, so
+//! memmgr returns it to the free pool and uncharges the fs. The slot keeps its VA and holds no
 //! page until a miss provisions it again; a slot below the provisioned mark
 //! with no page is provisioned before the mark moves. Each change of level to
 //! `Low` or `Critical` releases again, and growth after a release stays
 //! demand-driven.
 //!
-//! ## Reuse of a page a client mapped
+//! ## Pages no client reaches
 //!
-//! `FS_READ_MEMORY` hands a client a cap derived from a slot's page and marks
-//! the slot exposed. Nothing a client sends proves it unmapped the page, and
-//! revoking its cap unmaps nothing, so an exposed slot is reused only once the
-//! kernel reports the page mapped by the cache alone. In [`PageCache::pick_victim`]
-//! an exposed candidate first has every derivation of its cap revoked, so no
-//! holder can map the page again, and then its `CAP_INFO_MEMORY_MAPPINGS`
-//! count is read: 1, the cache's own mapping, makes the slot reusable. A
-//! higher count means a client still maps the page. The slot then takes a
-//! replacement page (a clean spare, else a fresh page from memmgr), and the
-//! still-mapped page is quarantined: kept, not returned to memmgr while a client maps it, and
-//! re-checked on every later pick. A quarantined page whose count falls to
-//! 0, after a revoke that completed, becomes a spare. A revoke that does not
-//! complete (a holder deriving faster than revocation reaches) skips the slot
-//! or the page for that pick, so a surviving derivation can never map a page
-//! the cache reuses. The cache holds at most its slot ceiling + [`QUARANTINE_MAX`]
-//! pages in all: it requests a replacement page from memmgr only while its
-//! spares and quarantined pages number fewer than `QUARANTINE_MAX`. Past that
-//! bound, a still-mapped slot stays out of service until its client unmaps,
-//! and a read that finds no reusable slot is answered `IO_ERROR`, as under
-//! ordinary cache pressure. Clients that never unmap can therefore cost the
-//! fs at most `QUARANTINE_MAX` extra pages before the cache starts to shrink.
+//! A cache page holds sectors as the disk lays them out: beside a file's bytes
+//! it can hold another file's, a directory's, or what a freed file left, and
+//! its sectors get a new owner when their cluster does. No capability to one
+//! leaves the driver. A read copies the file's bytes out of the page, into its
+//! reply (`FS_READ`) or into the page it lends (`FS_READ_MEMORY`,
+//! [`PageCache::copy_out`], `fs_session::lent`), so what a client keeps
+//! mapped never holds a slot and a slot is refilled whenever no request is
+//! inside it.
 
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -141,7 +119,7 @@ use syscall_abi::{MAP_WRITABLE, PAGE_SIZE, SyscallError};
 
 use fat_parse::page_index::PageIndex;
 use fat_parse::{FatError, RELEASE_KEEP, RUN_PAGES, VictimView};
-pub use fat_parse::{QUARANTINE_MAX, SLOT_COUNT, slot_ceiling};
+pub use fat_parse::{SLOT_COUNT, slot_ceiling};
 use fs_session::charged::{RELEASE_BATCH, release_regions};
 use shmem::PeerMemory;
 
@@ -176,8 +154,7 @@ static RUN_BUFFER: OnceLock<DeviceBuffer> = OnceLock::new();
 /// dispatching thread mounts
 /// ([`PageCache::register_regions`]) and calls [`PageCache::write_run`],
 /// [`PageCache::reload_sector`] and [`PageCache::acquire_page_run`], the
-/// users of the buffers, and the eviction worker touches the cache only
-/// through [`PageCache::release_slot`].
+/// users of the buffers.
 struct DeviceBuffer
 {
     /// The buffer's Memory cap, kept with its mapping for the process
@@ -193,26 +170,21 @@ struct DeviceBuffer
 }
 
 /// General capability slots the fs keeps free for the caps it takes at run
-/// time beyond the cache's own: a read's transient child derivation,
-/// block-device replies, the eviction worker's release-SEND copies, the
-/// liveness cap `FS_SESSION` records for each session and the release SEND
-/// `FS_OPEN` records for each open, until
+/// time beyond the cache's own: block-device replies, the liveness cap
+/// `FS_SESSION` records for each session, the release SEND `FS_OPEN` records
+/// for each open, and the caps of a page `FS_READ_MEMORY` lends, until
 /// [`PageCache::fund_run_time_headroom`] next tops the `CSpace` up.
 const RUN_TIME_CSPACE_HEADROOM: usize = 64;
 
 /// General capability slots [`PageCache::init`] funds in the fs process's
 /// own `CSpace` before filling a cache of `slots` slots: one per slot page,
-/// one per page the quarantine may add, one per-read ancestor per slot (each
-/// outstanding `FS_READ_MEMORY` page holds one, and every slot can be
-/// outstanding at once), the device buffers' caps ([`DEVICE_BUFFER_CAPS`]),
-/// and [`RUN_TIME_CSPACE_HEADROOM`].
+/// the device buffers' caps ([`DEVICE_BUFFER_CAPS`]), and
+/// [`RUN_TIME_CSPACE_HEADROOM`].
 fn cache_cspace_funding(slots: usize) -> u64
 {
     // A count of capability slots: past `usize` no CSpace holds them, and the
     // saturated request fails to fund as such.
-    let total = slots
-        .saturating_mul(2)
-        .saturating_add(QUARANTINE_MAX + DEVICE_BUFFER_CAPS + RUN_TIME_CSPACE_HEADROOM);
+    let total = slots.saturating_add(DEVICE_BUFFER_CAPS + RUN_TIME_CSPACE_HEADROOM);
     u64::try_from(total).unwrap_or(u64::MAX)
 }
 
@@ -279,8 +251,8 @@ struct CacheSlot
     /// `CSpace` slot index of the Memory cap backing this cache page; 0 when
     /// the slot has no page.
     ///
-    /// Written by the dispatching thread when the slot takes, swaps or gives
-    /// back its page. Synchronisation is via the slot `refcount` `AcqRel`
+    /// Written by the dispatching thread when the slot takes or gives back
+    /// its page. Synchronisation is via the slot `refcount` `AcqRel`
     /// pair: readers load `memory_cap` only after a successful refcount
     /// bump.
     memory_cap: AtomicU64,
@@ -291,28 +263,13 @@ struct CacheSlot
     va: u64,
     refcount: AtomicU32,
     lru_seq: AtomicU64,
-    /// Set when `FS_READ_MEMORY` hands a client a cap to this slot's page;
-    /// cleared once the page is known to be mapped by the cache alone
-    /// (module docs § Reuse of a page a client mapped).
-    exposed: AtomicBool,
 }
 
 /// One page the cache took from memmgr: its Memory cap and its region id.
-#[derive(Clone, Copy)]
 struct Page
 {
     cap: u64,
     region_id: u64,
-}
-
-/// Pages the cache holds beyond its slots (module docs § Reuse of a page a
-/// client mapped). Only the dispatching thread, which picks victims, touches it.
-struct Quarantine
-{
-    /// Pages taken out of a slot while a client still mapped them.
-    held: Vec<Page>,
-    /// Pages no address space maps, ready to replace a slot's page.
-    spare: Vec<Page>,
 }
 
 /// Process-wide page cache.
@@ -321,7 +278,7 @@ pub struct PageCache
     /// Every slot the cache may hold, as many as its slot ceiling. Only
     /// `slots[..provisioned]` can hold a page; the rest are VA windows waiting
     /// for one. A slot below the mark whose `region_id` is 0 holds none: it
-    /// gave its page back ([`Self::release_idle_pages`]) or a swap lost it.
+    /// gave its page back ([`Self::release_idle_pages`]).
     slots: Box<[CacheSlot]>,
     /// The provisioned mark: slots below it have taken a page at least once,
     /// in index order. Written only by the dispatching thread, the one that fills
@@ -343,25 +300,18 @@ pub struct PageCache
     /// it. `u64::MAX`, no bound, until mount sets it.
     partition_sectors: AtomicU64,
     next_seq: AtomicU64,
-    /// memmgr endpoint replacement pages are requested from.
+    /// memmgr endpoint the slot pages are given back to.
     memmgr_ep: u64,
-    /// A node handle to the node every slot and quarantine page is charged
-    /// to, outside the system reserve (`crate::charge`).
+    /// A node handle to the node every slot page is charged to, outside the
+    /// system reserve (`crate::charge`).
     charge_node: u64,
     /// The fs process's own address space, which maps every slot.
     self_aspace: u64,
-    quarantine: Mutex<Quarantine>,
-    /// [`Self::pick_victim`]'s per-slot skip marks, one per slot, allocated
-    /// at init so an eviction, which runs when memory is short, allocates
-    /// nothing. Only the dispatching thread picks victims; the lock makes the
-    /// sharing explicit.
-    victim_skips: Mutex<Box<[bool]>>,
-    /// Set when a page acquisition found every slot held, for whichever
-    /// request it served: a memory-cap read's page, or a FAT, directory, or
-    /// inline-read sector. A dispatching thread takes it
-    /// ([`Self::take_pressure`]) and queues a held page for eviction, so
-    /// pressure met on any path relieves the cache.
-    pressure: AtomicBool,
+    /// [`Self::release_idle_pages`]'s mark of each slot whose page it keeps,
+    /// one per slot, allocated at init so a release, which runs when memory is
+    /// short, allocates nothing. Only the dispatching thread releases; the
+    /// lock makes the sharing explicit.
+    kept: Mutex<Box<[bool]>>,
 }
 
 /// Cache-init failure cause.
@@ -404,9 +354,8 @@ impl PageCache
         }
         let slot_count =
             query_system_ram_pages(memmgr_ep, ipc_buf).map_or(SLOT_COUNT, slot_ceiling);
-        // The slot pages and their quarantine replacements are one Memory cap
-        // each; fund the slots up front so growing the cache never meets an
-        // exhausted CSpace.
+        // Each slot page is one Memory cap; fund the slots up front so growing
+        // the cache never meets an exhausted CSpace.
         if !std::os::seraph::fund_cspace_slot_budget(cspace, cache_cspace_funding(slot_count))
         {
             return Err(InitError::CSpace);
@@ -437,15 +386,13 @@ impl PageCache
                 va,
                 refcount: AtomicU32::new(0),
                 lru_seq: AtomicU64::new(0),
-                exposed: AtomicBool::new(false),
             });
             va = va.checked_add(PAGE_SIZE).ok_or(InitError::Reserve)?;
         }
-        let mut skips = Vec::new();
-        skips
-            .try_reserve_exact(slot_count)
+        let mut kept = Vec::new();
+        kept.try_reserve_exact(slot_count)
             .map_err(|_| InitError::Heap)?;
-        skips.resize(slot_count, false);
+        kept.resize(slot_count, false);
         let index = PageIndex::with_capacity(slot_count).ok_or(InitError::Heap)?;
 
         let cache: &'static mut Self = Box::leak(Box::new(Self {
@@ -459,12 +406,7 @@ impl PageCache
             memmgr_ep,
             charge_node,
             self_aspace,
-            quarantine: Mutex::new(Quarantine {
-                held: Vec::with_capacity(QUARANTINE_MAX),
-                spare: Vec::with_capacity(QUARANTINE_MAX),
-            }),
-            victim_skips: Mutex::new(skips.into_boxed_slice()),
-            pressure: AtomicBool::new(false),
+            kept: Mutex::new(kept.into_boxed_slice()),
         }));
 
         // Allocate and map the scratch page used for writeback in
@@ -476,12 +418,12 @@ impl PageCache
         // synchronous and free of init-time error paths.
         let scratch = request_pages(memmgr_ep, 1, ipc_buf).ok_or(InitError::Memmgr)?;
         SCRATCH_MEMORY
-            .set(map_device_buffer(scratch, 1, self_aspace)?)
+            .set(map_device_buffer(&scratch, 1, self_aspace)?)
             .ok();
         if let Some(run) = request_pages(memmgr_ep, RUN_PAGES, ipc_buf)
         {
             RUN_BUFFER
-                .set(map_device_buffer(run, RUN_PAGES, self_aspace)?)
+                .set(map_device_buffer(&run, RUN_PAGES, self_aspace)?)
                 .ok();
         }
 
@@ -572,32 +514,15 @@ impl PageCache
         self.slots.get(idx)?.va.checked_add(offset)
     }
 
-    /// The cache's slot ceiling: the most slots it grows to, fixed at init.
-    pub fn slot_ceiling(&self) -> usize
-    {
-        self.slots.len()
-    }
-
-    /// Whether a page acquisition found every slot held since the last
-    /// call, clearing the mark (the `pressure` field).
-    pub fn take_pressure(&self) -> bool
-    {
-        self.pressure.swap(false, Ordering::AcqRel)
-    }
-
     /// Top the fs process's `CSpace` (`cspace`) up so every general slot the
     /// cache can still take stays free: a page cap for each slot without a
-    /// page, a per-read ancestor for every slot, the quarantine's
-    /// replacements, and [`RUN_TIME_CSPACE_HEADROOM`] (the init funding,
-    /// less the slot pages and the device buffers' caps already held).
-    /// Called before `FS_SESSION` records a session's liveness cap and before
-    /// `FS_OPEN` records an open's release SEND, which hold slots for the
-    /// session's or the open's lifetime, so the `CSpace` grows with the
-    /// sessions and opens instead of starving reads; and before each
-    /// `FS_READ_MEMORY`, whose page holds an ancestor for as long as it is
-    /// outstanding: each open holds at most the ceiling, so the pages
-    /// outstanding across opens can outnumber the per-slot ancestors counted
-    /// here, and the top-up keeps the target free whatever they hold. The
+    /// page, and [`RUN_TIME_CSPACE_HEADROOM`] (the init funding, less the slot
+    /// pages and the device buffers' caps already held).
+    /// Called before `FS_SESSION` records a session's liveness cap, before
+    /// `FS_OPEN` records an open's release SEND, and before `FS_READ_MEMORY`
+    /// records a lent page's cap, which hold slots for the session's, the
+    /// open's or the lent page's lifetime, so the `CSpace` grows with them
+    /// instead of starving reads. The
     /// top-up's pages are charged to the store node outside the system reserve
     /// (`crate::charge::fund_cspace`), so the root mount's driver, a reserve
     /// node, grows no `CSpace` from the reserve for its clients. A no-op beyond
@@ -610,14 +535,11 @@ impl PageCache
     /// funded.
     pub fn fund_run_time_headroom(&self, cspace: u64) -> bool
     {
-        let ceiling = self.slot_ceiling();
         // At most the ceiling holds a page. The sum is a count of capability
         // slots, which past `usize` no CSpace holds: the saturated request
         // fails to fund as such.
-        let without_page = ceiling.saturating_sub(self.pages_held());
-        let slots = without_page
-            .saturating_add(ceiling)
-            .saturating_add(QUARANTINE_MAX + RUN_TIME_CSPACE_HEADROOM);
+        let without_page = self.slots.len().saturating_sub(self.pages_held());
+        let slots = without_page.saturating_add(RUN_TIME_CSPACE_HEADROOM);
         let slots = u64::try_from(slots).unwrap_or(u64::MAX);
         crate::charge::fund_cspace(cspace, slots, self.charge_node)
             || crate::charge::general_headroom(cspace) >= crate::charge::REQUEST_SLOTS
@@ -683,8 +605,8 @@ impl PageCache
         // SAFETY: slot.va is a page of the slot-ceiling-page window reserved
         // at init from the per-process arena and owned by the cache, and no
         // page is mapped there: the slot never held one, or its page was
-        // unmapped when it went back to memmgr or a swap lost it. It is VA no
-        // Rust object or IPC page occupies.
+        // unmapped when it went back to memmgr. It is VA no Rust object or IPC
+        // page occupies.
         if unsafe { mem_map_funded(page.cap, self.self_aspace, slot.va, 0, 1, MAP_WRITABLE) }
             .is_err()
         {
@@ -697,7 +619,6 @@ impl PageCache
             return None;
         }
         self.set_page_base(idx, PAGE_BASE_EMPTY);
-        slot.exposed.store(false, Ordering::Release);
         slot.memory_cap.store(page.cap, Ordering::Release);
         slot.region_id.store(page.region_id, Ordering::Release);
         // The slot held no page (above); at most the slot count hold one.
@@ -712,37 +633,17 @@ impl PageCache
     }
 
     /// Give memmgr back the pages the cache holds idle (module docs § Release
-    /// under memory pressure): the page of each slot that no reference holds
-    /// and no client maps, but the `RELEASE_KEEP` most recently used, and
-    /// every spare page of the quarantine. Returns how many pages memmgr took
-    /// back. Called only by the dispatching thread,
-    /// the only one that takes a slot reference or gives a slot a page; the
-    /// eviction worker only drops references, so a slot found unreferenced
-    /// stays so for the call.
+    /// under memory pressure): the page of each slot that no reference holds,
+    /// but the `RELEASE_KEEP` most recently used. Returns how many pages memmgr
+    /// took back. Called only by the dispatching thread, the only one that
+    /// takes a slot reference or gives a slot a page.
     pub fn release_idle_pages(&self, ipc_buf: *mut u64) -> usize
     {
-        // An idle page that went to a client is a candidate only once the
-        // client's mapping is gone, as for a pick.
-        for slot in self.live_slots()
-        {
-            let cap = slot.memory_cap.load(Ordering::Acquire);
-            if cap != 0
-                && slot.exposed.load(Ordering::Acquire)
-                && slot.refcount.load(Ordering::Acquire) == 0
-                && exposure(cap) == Exposure::CacheAlone
-            {
-                slot.exposed.store(false, Ordering::Release);
-            }
-        }
-        let mut kept = self
-            .victim_skips
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         fat_parse::keep_most_recent(
             &self.live_slots().iter().map(|slot| VictimView {
                 referenced: slot.refcount.load(Ordering::Acquire) != 0,
                 has_cap: slot.memory_cap.load(Ordering::Acquire) != 0,
-                skipped: slot.exposed.load(Ordering::Acquire),
                 lru_seq: slot.lru_seq.load(Ordering::Acquire),
             }),
             RELEASE_KEEP,
@@ -761,34 +662,19 @@ impl PageCache
             }
         }
         drop(kept);
-        let mut quarantine = self
-            .quarantine
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        quarantine.recheck();
-        for page in quarantine.spare.drain(..)
-        {
-            let _ = syscall::cap_delete(page.cap);
-            batch.push(page.region_id, ipc_buf);
-        }
-        drop(quarantine);
         batch.finish(ipc_buf)
     }
 
     /// Take `slot`'s page out of the cache to give it back, returning its
     /// region id: unmap it from the slot's VA and delete its cap, when it has
-    /// one. `None`, the slot unchanged, when the slot has no page, a reference
-    /// holds it, or it is still marked exposed: [`Self::release_idle_pages`]
-    /// cleared the mark of every idle page the cache alone maps. A failed
-    /// unmap leaves the slot its page with no sector run, which the next miss
-    /// fills.
+    /// one. `None`, the slot unchanged, when the slot has no page or a
+    /// reference holds it. A failed unmap leaves the slot its page with no
+    /// sector run, which the next miss fills.
     fn take_idle_page(&self, idx: usize, slot: &CacheSlot) -> Option<u64>
     {
         let cap = slot.memory_cap.load(Ordering::Acquire);
         let region_id = slot.region_id.load(Ordering::Acquire);
-        if region_id == 0
-            || slot.refcount.load(Ordering::Acquire) != 0
-            || slot.exposed.load(Ordering::Acquire)
+        if region_id == 0 || slot.refcount.load(Ordering::Acquire) != 0
         {
             return None;
         }
@@ -830,14 +716,12 @@ impl PageCache
     ///
     /// Acquires the one or two cache pages the run covers (a run that starts
     /// mid-page ends in the next one), saves the cached bytes of its sectors,
-    /// updates them in place within the cached pages (so any outstanding
-    /// `FS_READ_MEMORY` cap aliasing a page observes the new bytes
-    /// immediately), then copies the run packed into the scratch page and
-    /// issues one `BLK_WRITE_REGION` of its sectors through the scratch
-    /// page's region. When the write fails, every cached sector of the run is put
-    /// back to its bytes before the call once the reply arrives, so a later
-    /// read of the cache sees no write the device refused; the device may
-    /// still have taken some or all of the run, which only
+    /// updates them in place within the cached pages, then copies the run packed
+    /// into the scratch page and issues one `BLK_WRITE_REGION` of its sectors
+    /// through the scratch page's region. When the write fails, every cached
+    /// sector of the run is put back to its bytes before the call once the reply
+    /// arrives, so a later read of the cache sees no write the device refused;
+    /// the device may still have taken some or all of the run, which only
     /// [`Self::reload_sector`] can tell.
     ///
     /// The device is given the run's sectors only, from the scratch page,
@@ -1044,8 +928,7 @@ impl PageCache
     }
 
     /// Read one sector through the cache into the first sector-size bytes of
-    /// `buf`. Single-call helper for callers that don't need the underlying
-    /// memory cap: handles page-fill-on-miss, hit refcounting, and release.
+    /// `buf`: handles page-fill-on-miss, hit refcounting, and release.
     /// Returns `false` when `buf` is shorter than a sector or the fill fails.
     pub fn read_sector(&self, lba: u64, buf: &mut [u8], ipc_buf: *mut u64) -> bool
     {
@@ -1130,15 +1013,30 @@ impl PageCache
             .is_some()
     }
 
-    /// Snapshot the Memory cap currently backing slot `idx`.
-    ///
-    /// Returns `0` if the slot holds no page or `idx` names no slot. Callers
-    /// must hold a refcount on the slot before observing the cap.
-    pub fn slot_memory_cap(&self, idx: usize) -> u64
+    /// Copy the bytes of slot `idx`'s page from its byte `at` on into `out`.
+    /// The caller holds a reference on the slot. `false`, nothing copied, when
+    /// the slot holds no page or the bytes run past the page's end.
+    pub fn copy_out(&self, idx: usize, at: usize, out: &mut [u8]) -> bool
     {
-        self.slots
+        let Some(slot) = self
+            .slots
             .get(idx)
-            .map_or(0, |slot| slot.memory_cap.load(Ordering::Acquire))
+            .filter(|slot| slot.region_id.load(Ordering::Acquire) != 0)
+        else
+        {
+            return false;
+        };
+        // SAFETY: the slot holds a page, which the caller's reference keeps
+        // mapped at slot.va, a page of this process alone; every write of it
+        // is made by the dispatching thread, the one in this call, so none
+        // runs while the slice lives.
+        let page = unsafe { core::slice::from_raw_parts(slot.va as *const u8, PAGE_BYTES) };
+        let bytes = at.checked_add(out.len()).and_then(|end| page.get(at..end));
+        if let Some(bytes) = bytes
+        {
+            out.copy_from_slice(bytes);
+        }
+        bytes.is_some()
     }
 
     /// Drop a refcount on slot `idx`. Pair with [`acquire_page`].
@@ -1147,34 +1045,18 @@ impl PageCache
         self.release(idx);
     }
 
-    /// Record that a cap to slot `idx`'s page is being handed to a client, so
-    /// the slot is reused only once the client's mapping is gone (module docs
-    /// § Reuse of a page a client mapped). The caller holds a refcount.
-    pub fn mark_exposed(&self, idx: usize)
-    {
-        if let Some(slot) = self.slots.get(idx)
-        {
-            slot.exposed.store(true, Ordering::Release);
-        }
-    }
-
     fn get_or_fill(&self, page_lba_base: u64, pages: u64, ipc_buf: *mut u64) -> Option<usize>
     {
         if let Some(i) = self.lookup_cached(page_lba_base)
         {
             return Some(i);
         }
-        let Some(victim) = self
+        let victim = self
             .free_or_new_slot(ipc_buf)
-            .or_else(|| self.pick_victim(ipc_buf))
-        else
-        {
-            self.pressure.store(true, Ordering::Release);
-            return None;
-        };
+            .or_else(|| self.lru_unreferenced())?;
         let slot = self.slots.get(victim)?;
-        // Refcount the victim before the fill so a racing `pick_victim`
-        // will skip it.
+        // Refcount the victim before the fill, so no pick within it takes the
+        // slot.
         slot.refcount.fetch_add(1, Ordering::AcqRel);
         // Invalidate the page base up front: a fill failure leaves the
         // slot without correct contents, so it must not satisfy a hit
@@ -1284,7 +1166,7 @@ impl PageCache
             };
             let Some(idx) = self
                 .free_or_new_slot(ipc_buf)
-                .or_else(|| self.pick_victim(ipc_buf))
+                .or_else(|| self.lru_unreferenced())
             else
             {
                 break;
@@ -1362,7 +1244,6 @@ impl PageCache
                 s.page_lba_base.load(Ordering::Acquire) == PAGE_BASE_EMPTY
                     && s.refcount.load(Ordering::Acquire) == 0
                     && s.memory_cap.load(Ordering::Acquire) != 0
-                    && !s.exposed.load(Ordering::Acquire)
             })
             .or_else(|| self.provision(ipc_buf))
     }
@@ -1380,7 +1261,7 @@ impl PageCache
             .lookup(page_lba_base)?;
         let slot = self.slots.get(i)?;
         slot.refcount.fetch_add(1, Ordering::AcqRel);
-        // Re-check after the bump: a concurrent eviction could have just
+        // Re-check after the bump: a concurrent miss could have just
         // refilled the slot with another page. The driver lock serves one
         // request at a time, so this does not happen today, but the pattern is
         // forward-compatible.
@@ -1393,162 +1274,16 @@ impl PageCache
         Some(i)
     }
 
-    /// The least recently used unreferenced slot that is safe to refill:
-    /// either never exposed to a client, or exposed and now mapped by the cache
-    /// alone or given a replacement page ([`Self::make_reusable`]). An exposed
-    /// slot that is neither is skipped for this pick and checked again on the
-    /// next one. `None` when no slot qualifies.
-    fn pick_victim(&self, ipc_buf: *mut u64) -> Option<usize>
+    /// The least recently used slot with no reference and a page cap
+    /// ([`fat_parse::lru_victim`]), which a miss refills when the cache cannot
+    /// grow. `None` when every slot with a page is referenced.
+    fn lru_unreferenced(&self) -> Option<usize>
     {
-        let mut skipped = self
-            .victim_skips
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        skipped.fill(false);
-        loop
-        {
-            let candidate = self.lru_unreferenced(&skipped)?;
-            let slot = self.slots.get(candidate)?;
-            if !slot.exposed.load(Ordering::Acquire) || self.make_reusable(candidate, ipc_buf)
-            {
-                return Some(candidate);
-            }
-            // `lru_unreferenced` returns only a slot `skipped` holds a mark
-            // for.
-            *skipped.get_mut(candidate)? = true;
-        }
-    }
-
-    /// Make exposed, unreferenced slot `idx` safe to refill. Revoke every
-    /// derivation of its cap, so no holder can map the page again, then read
-    /// the page's mapping count. If only the cache maps it, clear `exposed`.
-    /// Otherwise swap in a replacement page and quarantine the old one. Returns
-    /// whether the slot is now safe to refill: `false` when the page is still
-    /// mapped and no replacement is available within [`QUARANTINE_MAX`].
-    fn make_reusable(&self, idx: usize, ipc_buf: *mut u64) -> bool
-    {
-        let Some(slot) = self.slots.get(idx)
-        else
-        {
-            return false;
-        };
-        let cap = slot.memory_cap.load(Ordering::Acquire);
-        let region_id = slot.region_id.load(Ordering::Acquire);
-        if cap == 0
-        {
-            return false;
-        }
-        match exposure(cap)
-        {
-            Exposure::CacheAlone =>
-            {
-                slot.exposed.store(false, Ordering::Release);
-                return true;
-            }
-            // Skip the slot for this pick.
-            Exposure::Unrevoked => return false,
-            Exposure::ClientMapped =>
-            {}
-        }
-        let mut quarantine = self
-            .quarantine
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        quarantine.recheck();
-        let fresh = if let Some(spare) = quarantine.spare.pop()
-        {
-            spare
-        }
-        else if quarantine.held.len().saturating_add(quarantine.spare.len()) < QUARANTINE_MAX
-        {
-            let Some(page) = request_one_page(self.charge_node, ipc_buf)
-            else
-            {
-                return false;
-            };
-            page
-        }
-        else
-        {
-            return false;
-        };
-        let old = Page { cap, region_id };
-        match self.swap_page(idx, slot, old, fresh)
-        {
-            Swap::Done =>
-            {
-                quarantine.held.push(old);
-                slot.exposed.store(false, Ordering::Release);
-                true
-            }
-            Swap::Restored =>
-            {
-                quarantine.spare.push(fresh);
-                false
-            }
-            Swap::Lost =>
-            {
-                // The slot keeps no page: its cap and region id are 0, so no
-                // pick reuses it and no lookup hits it until a miss gives it
-                // a page again (`Self::provision`).
-                quarantine.held.push(old);
-                quarantine.spare.push(fresh);
-                false
-            }
-        }
-    }
-
-    /// Replace `slot`'s page `old` with page `fresh` at the slot's VA. On a
-    /// failure `old` is mapped back; when that fails too, the slot is left
-    /// with no page ([`Swap::Lost`]). The slot is unreferenced, so no reader is
-    /// inside its page.
-    fn swap_page(&self, idx: usize, slot: &CacheSlot, old: Page, fresh: Page) -> Swap
-    {
-        // SAFETY: slot.va is this slot's page of the cache's reserved window,
-        // which only the cache maps; the slot is unreferenced, so no read or
-        // write of the page is in progress and no Rust reference into it lives.
-        if unsafe { syscall::mem_unmap(self.self_aspace, slot.va, 1) }.is_err()
-        {
-            return Swap::Restored;
-        }
-        // SAFETY: as above; the VA was just unmapped.
-        if unsafe { mem_map_funded(fresh.cap, self.self_aspace, slot.va, 0, 1, MAP_WRITABLE) }
-            .is_ok()
-        {
-            slot.memory_cap.store(fresh.cap, Ordering::Release);
-            slot.region_id.store(fresh.region_id, Ordering::Release);
-            return Swap::Done;
-        }
-        // SAFETY: as above; restores the page the slot had.
-        if unsafe { mem_map_funded(old.cap, self.self_aspace, slot.va, 0, 1, MAP_WRITABLE) }.is_ok()
-        {
-            return Swap::Restored;
-        }
-        self.set_page_base(idx, PAGE_BASE_EMPTY);
-        slot.memory_cap.store(0, Ordering::Release);
-        slot.region_id.store(0, Ordering::Release);
-        // The slot held a page, `old`, counted when it took it.
-        self.pages.fetch_sub(1, Ordering::AcqRel);
-        slot.exposed.store(false, Ordering::Release);
-        Swap::Lost
-    }
-
-    /// The least recently used slot with no reference and a page cap that
-    /// `skipped` does not exclude ([`fat_parse::lru_victim`]). `skipped`
-    /// holds a mark per slot; a slot past it is excluded.
-    fn lru_unreferenced(&self, skipped: &[bool]) -> Option<usize>
-    {
-        fat_parse::lru_victim(
-            self.live_slots()
-                .iter()
-                .enumerate()
-                .map(|(i, slot)| VictimView {
-                    referenced: slot.refcount.load(Ordering::Acquire) != 0,
-                    has_cap: slot.memory_cap.load(Ordering::Acquire) != 0,
-                    skipped: skipped.get(i).copied().unwrap_or(true),
-                    lru_seq: slot.lru_seq.load(Ordering::Acquire),
-                }),
-        )
+        fat_parse::lru_victim(self.live_slots().iter().map(|slot| VictimView {
+            referenced: slot.refcount.load(Ordering::Acquire) != 0,
+            has_cap: slot.memory_cap.load(Ordering::Acquire) != 0,
+            lru_seq: slot.lru_seq.load(Ordering::Acquire),
+        }))
     }
 
     fn bump_seq(&self) -> u64
@@ -1571,72 +1306,6 @@ impl PageCache
         {
             std::os::seraph::log!(warn: "cache slot {idx} released with refcount 0");
         }
-    }
-}
-
-/// How [`PageCache::swap_page`] left a slot.
-enum Swap
-{
-    /// The slot maps the fresh page.
-    Done,
-    /// The slot still maps its old page; the fresh page is unused.
-    Restored,
-    /// The slot's VA maps neither page; the slot holds no page until a miss
-    /// gives it one.
-    Lost,
-}
-
-/// Who may map an exposed slot's page, read by [`exposure`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Exposure
-{
-    /// Every derivation of the cap is revoked and only the cache maps the
-    /// page.
-    CacheAlone,
-    /// Every derivation is revoked, but another address space still maps
-    /// the page, or its count is unreadable and taken as mapped.
-    ClientMapped,
-    /// The revoke did not complete: a client may hold a derivation that maps
-    /// the page later.
-    Unrevoked,
-}
-
-/// Revoke every derivation of slot page cap `cap`, so no holder can map the
-/// page again, then read who maps it (module docs § Reuse of a page a client
-/// mapped).
-fn exposure(cap: u64) -> Exposure
-{
-    if syscall::cap_revoke_all(cap).is_err()
-    {
-        return Exposure::Unrevoked;
-    }
-    // An unreadable count is treated as still mapped.
-    if syscall::cap_info_memory_mappings(cap, 0, 1) == Ok(1)
-    {
-        Exposure::CacheAlone
-    }
-    else
-    {
-        Exposure::ClientMapped
-    }
-}
-
-impl Quarantine
-{
-    /// Move every held page that no address space maps any more, and that no
-    /// derivation survives to map again, to the spare list.
-    fn recheck(&mut self)
-    {
-        let spare = &mut self.spare;
-        self.held.retain(|&page| {
-            let unmapped = syscall::cap_revoke_all(page.cap).is_ok()
-                && syscall::cap_info_memory_mappings(page.cap, 0, 1) == Ok(0);
-            if unmapped
-            {
-                spare.push(page);
-            }
-            !unmapped
-        });
     }
 }
 
@@ -1828,7 +1497,7 @@ pub(crate) fn query_system_ram_pages(memmgr_ep: u64, ipc_buf: *mut u64) -> Optio
 
 /// Map `page`, a grant of `pages` pages, writable at a fresh reservation in
 /// the fs process's own address space `self_aspace`, as a device buffer.
-fn map_device_buffer(page: Page, pages: u64, self_aspace: u64) -> Result<DeviceBuffer, InitError>
+fn map_device_buffer(page: &Page, pages: u64, self_aspace: u64) -> Result<DeviceBuffer, InitError>
 {
     let va = reserve_pages(pages)
         .map_err(|_| InitError::Reserve)?

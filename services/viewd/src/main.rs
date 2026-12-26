@@ -56,7 +56,6 @@
 //! buffer.
 
 mod apps;
-mod handed;
 mod launch;
 mod machine;
 mod resolve;

@@ -227,7 +227,7 @@ creates the child only from an object that verifies under that name
 - **One copy.** Once the child is registered with memmgr and its argv and env are copied, procmgr
   reads the object once, `[0, length)`, into frames it requests on the child's memmgr account
   and maps only in its own address space: a Memory cap's pages whole (`CREATE_PROCESS`), or a
-  file's cache pages one `FS_READ_MEMORY` at a time (`CREATE_FROM_FILE`). The cap's holder and
+  file's lent pages one `FS_READ_MEMORY` at a time (`CREATE_FROM_FILE`). The cap's holder and
   the file's server can still write their pages; they cannot write the copy. The child's budget
   therefore bounds an object's size, and its node must have room for the copy beside the child's
   own pages while it is created.

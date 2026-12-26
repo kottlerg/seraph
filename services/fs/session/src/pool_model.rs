@@ -17,6 +17,8 @@
 //! - every page given back is one of its session's, with the words it came
 //!   with, a later page while the session lives and every page at its end,
 //!   and a later page goes when its last record does;
+//! - a session keeps at most one page beside those of its records, given back
+//!   once, when it is taken, when every kept page is freed, or at its end;
 //! - the bounds: the slots a session's pages free are those its records leave
 //!   (`room_for_held`), an open holds at most the limit its `hold` names, an
 //!   id is never given twice nor past the counter, and the index keeps between
@@ -126,6 +128,8 @@ struct ModelSession
     liveness: u64,
     /// Every page the session holds, its first included.
     pages: BTreeSet<u32>,
+    /// The page it keeps beside them.
+    kept: Option<Frame>,
 }
 
 /// An open as the model keeps it.
@@ -139,12 +143,9 @@ struct ModelOpen
     held: Vec<HeldPage>,
 }
 
-fn held_keys(pages: &[HeldPage]) -> Vec<(u64, u64, u64, bool)>
+fn held_keys(pages: &[HeldPage]) -> Vec<(u64, Frame)>
 {
-    let mut keys: Vec<_> = pages
-        .iter()
-        .map(|h| (h.cookie, h.backing, h.ancestor_cap, h.eviction_queued))
-        .collect();
+    let mut keys: Vec<_> = pages.iter().map(|h| (h.cookie, h.frame)).collect();
     keys.sort_unstable();
     keys
 }
@@ -269,8 +270,8 @@ impl Run
                 51..=55 => self.write_open(),
                 56..=80 => self.hold(),
                 81..=85 => self.unhold(),
-                86..=88 => self.queue_for_eviction(),
-                89..=91 => self.held_where(),
+                86..=88 => self.keep(),
+                89..=91 => self.take_kept(),
                 _ => self.remove_open(),
             },
             1 => match draw
@@ -281,8 +282,8 @@ impl Run
                 39..=43 => self.write_open(),
                 44..=63 => self.hold(),
                 64..=71 => self.unhold(),
-                72..=75 => self.queue_for_eviction(),
-                76..=79 => self.held_where(),
+                72..=75 => self.keep(),
+                76..=79 => self.take_kept(),
                 80..=95 => self.remove_open(),
                 96 => self.remove_where(),
                 _ => self.end_any_session(),
@@ -295,8 +296,8 @@ impl Run
                 8..=10 => self.write_open(),
                 11..=20 => self.hold(),
                 21..=40 => self.unhold(),
-                41..=43 => self.queue_for_eviction(),
-                44..=46 => self.held_where(),
+                41..=43 => self.keep(),
+                44..=46 => self.take_kept(),
                 47..=91 => self.remove_open(),
                 92..=96 => self.remove_where(),
                 _ => self.end_any_session(),
@@ -428,6 +429,7 @@ impl Run
                     charge,
                     liveness,
                     pages: BTreeSet::from([page]),
+                    kept: None,
                 });
                 self.next_id += 1;
                 if self.freeze_index
@@ -466,9 +468,10 @@ impl Run
         }
         let page = HeldPage {
             cookie: 1,
-            backing: 2,
-            ancestor_cap: 3,
-            eviction_queued: false,
+            frame: Frame {
+                page: 2,
+                words: [3, 4],
+            },
         };
         if let Some(si) = self.rng.index(self.sessions.len())
         {
@@ -479,7 +482,7 @@ impl Run
             );
             assert_eq!(
                 self.pool
-                    .remove_open(link, |_| panic!("a page of a session")),
+                    .remove_open(link, |_, _| panic!("a page of a session")),
                 None
             );
             assert_eq!(self.pool.hold(link, page, MAX_LIMIT), Err(PoolError::Gone));
@@ -492,7 +495,7 @@ impl Run
             assert_eq!(self.pool.new_open(link, fields), Err(PoolError::Gone));
             let ended = self.pool.end_session(
                 link,
-                |_| panic!("a page of an open's session"),
+                |_, _| panic!("a page of an open's session"),
                 |_| panic!("an open of an open"),
             );
             assert_eq!(ended, None);
@@ -567,9 +570,10 @@ impl Run
         };
         let page = HeldPage {
             cookie: self.rng.below(COOKIES),
-            backing: self.rng.next(),
-            ancestor_cap: self.rng.next(),
-            eviction_queued: self.rng.below(4) == 0,
+            frame: Frame {
+                page: u32::try_from(self.rng.below(u64::from(MAX_PAGES))).unwrap(),
+                words: [self.rng.next(), self.rng.next()],
+            },
         };
         let limit = 1 + self.rng.below(MAX_LIMIT);
         let (link, sid, count) = {
@@ -615,7 +619,7 @@ impl Run
             }
             else
             {
-                h.eviction_queued
+                h.frame.page % 4 == 0
             }
         };
         let (link, sid, want) = {
@@ -638,32 +642,68 @@ impl Run
         }
     }
 
-    fn queue_for_eviction(&mut self)
+    fn keep(&mut self)
     {
-        let Some(oi) = self.rng.index(self.opens.len())
+        let Some(si) = self.rng.index(self.sessions.len())
         else
         {
             return;
         };
-        let o = nth_mut(&mut self.opens, oi);
-        let want = o.held.iter_mut().find(|h| !h.eviction_queued).map(|h| {
-            h.eviction_queued = true;
-            *h
-        });
-        assert_eq!(self.pool.queue_for_eviction(o.link), want);
+        let Some((page, words)) = self.fresh_page()
+        else
+        {
+            return;
+        };
+        let frame = Frame { page, words };
+        let s = nth_mut(&mut self.sessions, si);
+        let kept = self.pool.keep(s.link, frame);
+        assert_eq!(kept, s.kept.is_none());
+        if kept
+        {
+            s.kept = Some(frame);
+            self.frames.insert(page, words);
+        }
+        else
+        {
+            assert!(self.pool.store().is_scribbled(page));
+            self.free.push(page);
+        }
     }
 
-    fn held_where(&mut self)
+    /// Take the page one session keeps, or free every session's.
+    fn take_kept(&mut self)
     {
-        let Some(oi) = self.rng.index(self.opens.len())
+        let Some(si) = self.rng.index(self.sessions.len())
         else
         {
             return;
         };
-        let cookie = self.rng.below(COOKIES);
-        let o = nth(&self.opens, oi);
-        let want = o.held.iter().find(|h| h.cookie == cookie).copied();
-        assert_eq!(self.pool.held_where(o.link, |h| h.cookie == cookie), want);
+        if self.rng.below(4) != 0
+        {
+            let s = nth_mut(&mut self.sessions, si);
+            let kept = s.kept.take();
+            assert_eq!(self.pool.take_kept(s.link), kept);
+            if let Some(frame) = kept
+            {
+                self.recycle(frame);
+            }
+            return;
+        }
+        let mut want: Vec<Frame> = self
+            .sessions
+            .iter_mut()
+            .filter_map(|s| s.kept.take())
+            .collect();
+        self.pool.free_kept();
+        let mut got = Vec::new();
+        while let Some(frame) = self.pool.take_freed()
+        {
+            got.push(frame);
+            self.recycle(frame);
+        }
+        want.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(got, want);
     }
 
     fn remove_open(&mut self)
@@ -676,7 +716,7 @@ impl Run
         let o = self.opens.swap_remove(oi);
         let mut held = Vec::new();
         assert_eq!(
-            self.pool.remove_open(o.link, |h| held.push(h)),
+            self.pool.remove_open(o.link, |_, h| held.push(h)),
             Some(o.fields)
         );
         assert_eq!(held_keys(&held), held_keys(&o.held));
@@ -693,7 +733,7 @@ impl Run
         let mut held = Vec::new();
         let mut removed = Vec::new();
         self.pool
-            .remove_opens_where(|f| f.node == node, |h| held.push(h), |f| removed.push(f));
+            .remove_opens_where(|f| f.node == node, |_, h| held.push(h), |f| removed.push(f));
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.opens)
             .into_iter()
             .partition(|o| o.fields.node == node);
@@ -728,7 +768,7 @@ impl Run
         let mut removed = Vec::new();
         let fields = self
             .pool
-            .end_session(s.link, |h| held.push(h), |f| removed.push(f));
+            .end_session(s.link, |_, h| held.push(h), |f| removed.push(f));
         assert_eq!(
             fields,
             Some(SessionFields {
@@ -753,10 +793,9 @@ impl Run
             );
             self.recycle(frame);
         }
-        assert_eq!(
-            pages, s.pages,
-            "a session's end gives back every page of it"
-        );
+        let mut all = s.pages;
+        all.extend(s.kept.map(|frame| frame.page));
+        assert_eq!(pages, all, "a session's end gives back every page of it");
         self.ended.push(s.id);
         self.ended.extend(gone.iter().map(|o| o.id));
     }

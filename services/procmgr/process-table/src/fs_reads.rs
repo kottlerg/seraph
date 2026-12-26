@@ -9,7 +9,7 @@
 //! The count and offset in an `FS_READ_MEMORY` reply come from the fs
 //! driver, which procmgr does not trust with its own memory: an in-page
 //! offset or count past the page would make procmgr read past the page it
-//! mapped. [`cache_page_range`] rejects such a reply before procmgr copies a
+//! mapped. [`lent_page_range`] rejects such a reply before procmgr copies a
 //! byte (see `services/fs/docs/fs-driver-protocol.md` for what the driver
 //! promises). Which caps and how many words a reply carries is the reply
 //! gate's to judge (`ipc::reply::take`). The read's session is
@@ -65,14 +65,14 @@ pub const fn fs_refusal(fault: Fault) -> u64
     }
 }
 
-/// The byte range of a mapped cache page an `FS_READ_MEMORY` reply names:
+/// The byte range of a mapped lent page an `FS_READ_MEMORY` reply names:
 /// `bytes_valid` bytes starting `data_offset` bytes into the page.
 ///
 /// Returns `None` when the range does not lie within one `page_size` page
 /// (including an offset or count whose sum overflows), so procmgr never
 /// builds a slice past the single page it mapped.
 #[must_use]
-pub fn cache_page_range(
+pub fn lent_page_range(
     data_offset: usize,
     bytes_valid: usize,
     page_size: usize,
@@ -125,17 +125,17 @@ mod tests
     }
 
     #[test]
-    fn cache_page_range_accepts_a_range_ending_at_the_page_end()
+    fn lent_page_range_accepts_a_range_ending_at_the_page_end()
     {
-        assert_eq!(cache_page_range(0, 4096, 4096), Some(0..4096));
-        assert_eq!(cache_page_range(4000, 96, 4096), Some(4000..4096));
+        assert_eq!(lent_page_range(0, 4096, 4096), Some(0..4096));
+        assert_eq!(lent_page_range(4000, 96, 4096), Some(4000..4096));
     }
 
     #[test]
-    fn cache_page_range_rejects_a_range_past_the_page_or_overflowing()
+    fn lent_page_range_rejects_a_range_past_the_page_or_overflowing()
     {
-        assert_eq!(cache_page_range(4000, 97, 4096), None);
-        assert_eq!(cache_page_range(4097, 0, 4096), None);
-        assert_eq!(cache_page_range(usize::MAX, 2, 4096), None);
+        assert_eq!(lent_page_range(4000, 97, 4096), None);
+        assert_eq!(lent_page_range(4097, 0, 4096), None);
+        assert_eq!(lent_page_range(usize::MAX, 2, 4096), None);
     }
 }

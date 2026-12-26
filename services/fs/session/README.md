@@ -1,6 +1,6 @@
 # services/fs/session
 
-The sessions, opens and held pages of a filesystem driver, kept in pages each session's client
+The sessions, opens and lent pages of a filesystem driver, all in pages each session's client
 pays for: the part of the fs-driver protocol every driver serves the same way.
 
 ---
@@ -10,29 +10,35 @@ pays for: the part of the fs-driver protocol every driver serves the same way.
 A filesystem driver serves `FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY` and
 `FS_CLOSE` ([fs-driver-protocol.md](../docs/fs-driver-protocol.md) § Label 18 to § Label 23)
 around state that does not depend on its filesystem: a session per client, charged to a memmgr
-node the client names; an open per `FS_OPEN`, made in a session; a held page per page an
-`FS_READ_MEMORY` hands out, which the driver can revoke on its own; and the end of a session,
+node the client names; an open per `FS_OPEN`, made in a session; the page each `FS_READ_MEMORY`
+lends, a copy of the file's bytes; and the end of a session,
 with its opens and pages, once its client holds no copy of its liveness cap. This crate keeps
 that state and makes the calls it needs. The driver keeps its storage, its node table, its
 service loop, its driver lock and the reply of each request.
 
 The crate owns:
 
-- The records: `pool::SessionPool` keeps every session, open and held-page record in pages the
+- The records: `pool::SessionPool` keeps every session, open and lent-page record in pages the
   driver maps, a session's pages charged to its client's node; its id index lies in pages of a
   second source the driver gives it (`paged::PageSource`).
-- The charged pages: `charged::request_page` asks memmgr for a one-page grant charged through a
-  node handle (`REQUEST_CHARGE_NODE`): a session's client's charge-only handle for its records, or
-  the full handle of the driver's own node for the driver's tables, whose copies memmgr then leaves
-  to their holders at the driver's death rather than revoking them. `charged::PageWindow` maps it
-  into a window of the driver's address space, and `charged::release_page` gives it back
-  (`RELEASE_MEMORY_CAPS`).
+- The charged pages: `charged::request_page` asks memmgr for a one-page grant charged through a node
+  handle (`REQUEST_CHARGE_NODE`): a session's client's charge-only handle for its records and lent
+  pages, or the full handle of the driver's own node for the driver's tables, whose copies memmgr
+  then leaves to their holders at the driver's death rather than revoking them.
+  `charged::PageWindow` maps it into a window of the driver's address space, and
+  `charged::release_page` gives it back (`RELEASE_MEMORY_CAPS`).
 - The table: `sessions::Sessions` puts the pool behind the operations a driver calls under one
-  lock, and makes the cap calls each takes (the liveness inquiry, the revocation of a held page's
-  ancestor and of a session's liveness copies, the deletion of an open's release SEND).
-- The request steps: `request` holds `FS_SESSION` after the driver's node check, the session
-  and the record of an `FS_OPEN`, the room an `FS_READ_MEMORY` needs, the liveness
+  lock, and makes the cap calls each takes (the liveness inquiry, the revocation of a client's cap
+  on a lent page and of a session's liveness copies, the deletion of an open's release SEND).
+- The request steps: `request` holds `FS_SESSION` after the driver's node check, the session and the
+  record of an `FS_OPEN`, the page an `FS_READ_MEMORY` lends (`request::lend_page`), the liveness
   Notification, and the mint of the session and open caps on the endpoint the driver passes.
+- The lent pages (`lent`): each a one-page grant charged through the session's handle, mapped in
+  the window beside the session's record pages, zeroed but for the bytes the driver copies in, and
+  lent by a map-only capability; at most `PAGES_PER_OPEN` (16) an open. A driver that asks for it
+  (`Sessions::keeping`) has each session keep one released page for its next read, or for its next
+  record page, given back at the session's end and by `Sessions::release_kept`, which the driver
+  calls under memory pressure.
 - The per-session endpoints: `endpoints::Endpoints` keeps the endpoints vfsd adds for its
   sessions (`FS_ADD_SESSION_ENDPOINT`, [fs-driver-protocol.md](../docs/fs-driver-protocol.md)
   § Per-session endpoints) under vfsd's keys, at most `MAX_SESSION_ENDPOINTS` (1024), in wait
@@ -43,8 +49,8 @@ The crate owns:
   the thread that waits on it, marks a sweep pending, and wakes the service loop with a
   `LOOP_WAKE` call; the sweep schedule (`sweep::SweepSchedule`) sweeps on `FS_SESSION` too.
 
-No filesystem notion is in the crate: a held page's backing and an open's state words are the
-driver's own words, which the crate stores and hands back.
+No filesystem notion is in the crate: an open's state words are the driver's own, which the crate
+stores and hands back, and a lent page holds what the driver's closure copies in.
 
 ---
 
@@ -52,33 +58,25 @@ driver's own words, which the crate stores and hands back.
 
 A driver implements `Driver`, and gives the crate these as data:
 
-- `Driver::release_backing(backing)`: drop the driver's hold on what backs a held page. The
-  crate calls it once per held page it releases, after it revokes the client's cap on the page and
-  deletes the page's ancestor, with the sessions locked; it takes no memory and cannot fail. The
-  fat driver drops its cache slot's reference (`PageCache::release_slot`). A page the driver takes
-  off with `Sessions::take_held` is not given to it: the driver then revokes and deletes the
-  page's ancestor and drops its backing itself (the fat driver's eviction worker).
 - `Driver::fund_headroom()`: make free the `CSpace` slots one request takes; `false` is
   answered `TOO_MANY_OPEN` before the request takes anything.
-- A held page's `backing` word, given with the page to `Sessions::track`: what the page is to
-  the driver (the fat driver's cache slot).
-- An open's `OPEN_STATE_WORDS` state words, zero at a new open, read with `Sessions::state`
-  and written with `Sessions::write_state` or with the page `track` records: where the open's
-  reads stand, in the driver's form (the fat driver's next sequential offset and cluster-chain
-  cursor).
+- An open's `OPEN_STATE_WORDS` state words, zero at a new open, read with `Sessions::state` and
+  written with `Sessions::write_state`: where the open's reads stand, in the driver's form (the fat
+  driver's next sequential offset and cluster-chain cursor).
 - The index's `PageSource` (the fat driver's pages charged to its store node outside the
   reserve), and the two windows: one for session pages, one for the source.
 - What else a session's requests cost the driver, charged through the session's own charge-only
   handle, which `Sessions::charge_handle` reads by the session's id (the view service's app
-  trees: the leaves an open's checks keep and the pages `FS_READ_MEMORY` hands over).
-- The node check before `FS_SESSION` and `FS_OPEN`, the held-page limit per open it passes to
-  `track`, and the reply: each step returns the `fs_errors` code it refused with and has
-  deleted every cap it took.
+  trees: the nodes an open's checks keep).
+- The bytes of a lent page: `request::lend_page` takes a closure that copies them into the zeroed
+  page, runs with the sessions locked, and returns where they lie, or that the file has none there.
+- The node check before `FS_SESSION` and `FS_OPEN`, and the reply: each step returns the `fs_errors`
+  code it refused with and has deleted every cap it took.
 
 The driver serves one request at a time, under its driver lock, and only the thread that holds
 the lock ends a session, so a session's charge-only handle outlives a memmgr call made with
-the sessions unlocked. Other threads (the fat driver's eviction worker) may read and take held
-pages under the same lock.
+the sessions unlocked. The call that takes a lent page from memmgr is one: memmgr calls no server
+while it serves a request, so the driver lock waits on memmgr alone.
 
 ---
 
@@ -87,24 +85,26 @@ pages under the same lock.
 A session is live from `start_session` until it ends: by a sweep or an `FS_CLOSE` that finds no
 copy of its liveness cap outside the driver, by `FS_UNMOUNT`, or by the driver's undo of an
 `FS_SESSION` reply that was not delivered. An open is live from `open_in_session` until
-`FS_CLOSE`, the close of its node's opens, or its session's end. A held page is held from
-`track` until `FS_RELEASE_MEMORY`, the eviction worker's `take_held`, or its open's end.
+`FS_CLOSE`, the close of its node's opens, or its session's end. A lent page is lent from
+`lend_page` until `FS_RELEASE_MEMORY` or its open's end; then it is kept or given back.
 
-- **Ids.** Every session and open takes the next value of one counter of `KIND_ID_BITS` bits,
-  never reused: an ended record's id resolves to nothing, so a cap or a queued eviction that names
-  it finds nothing. A session id never resolves as an open, nor an open id as a session. A spent
-  counter refuses every new record.
+- **Ids.** Every session and open takes the next value of one counter of `KIND_ID_BITS` bits, never
+  reused: an ended record's id resolves to nothing, so a cap that names it finds nothing. A session
+  id never resolves as an open, nor an open id as a session. A spent counter refuses every new
+  record.
 - **Slots.** A record takes zeroed free slots in the lowest page of its session that has them,
   and a slot a live record holds is never handed out: a live record's words change only by its
   own writes. A new open's state words are zero.
 - **Pages.** A session's first page holds its session record and is held for the session's life;
   a later page leaves the session, handed back to the driver for release, when its last record
   does. A page memmgr refused or the window could not map leaves no record.
-- **Held pages.** An open holds at most the limit the driver passes. Each held page is released
-  once: by the crate (revoke its ancestor, delete it, `release_backing`), or, for a page taken off
-  with `take_held`, by the driver, which does the same with its own backing. A page is queued for
-  eviction at most once.
-- **Session end.** It releases every open of the session and every page they hold, revokes the
+- **Lent pages.** An open holds at most `PAGES_PER_OPEN`. A lent page holds zeros but for the bytes
+  the driver copied in. Each is released once: the client's caps on it are revoked, and it is kept
+  for the session's next read only when that revoke completed, the kernel counts the driver's
+  mapping alone and the session keeps none; otherwise it is unmapped and given back to memmgr. So
+  no page a client may still see is written again.
+- **Session end.** It releases every open of the session and every page they are lent, gives the
+  kept page back, revokes the
   copies of its liveness cap, deletes its charge-only handle, and gives back every page; it
   touches no other session. Only a session whose client holds no copy of its liveness cap is
   swept.
@@ -138,7 +138,7 @@ refuses every page, and an id counter that runs out:
 | A reused slot starts zeroed | `a_reused_slot_starts_an_open_with_zero_state_and_no_held_page`, and the property |
 | A session's first page lives with it; a later page returns when it empties | `the_first_page_is_held_while_its_session_lives`, `a_full_session_asks_for_a_page_and_a_later_page_returns_when_it_empties`, `a_held_page_in_a_later_page_returns_that_page_when_unheld`, and the property |
 | A refused page leaves no record and takes no id | `a_session_on_an_unmapped_page_is_refused_and_takes_no_id` |
-| Held pages are bounded, given back once, queued once | `held_pages_are_kept_bounded_and_given_back`, and the property |
+| Lent pages are bounded and given back once; a session keeps one page at most | `held_pages_are_kept_bounded_and_given_back`, `a_session_keeps_one_page_and_gives_it_back_once`, and the property |
 | A session end returns everything and spares the others | `a_session_end_returns_every_record_and_page_and_spares_the_others`, `the_session_list_unlinks_from_its_middle` |
 | The close of a node reaches every session | `the_opens_of_a_node_go_from_every_session_with_their_pages` |
 | The index stays bounded and loses nothing | `the_index_grows_with_its_records_and_shrinks_after_them`, `a_refused_index_page_lengthens_the_chains_and_loses_no_record`, `links_refuse_headers_and_out_of_range_places`, and the property |
@@ -148,8 +148,8 @@ refuses every page, and an id counter that runs out:
 | An endpoint slot is found only once joined; a key names one slot; the bound refuses the next and an end makes room; no slot tags the service endpoint | `src/endpoints.rs`: `a_slot_is_found_only_once_joined`, `a_key_names_at_most_one_endpoint`, `the_bound_refuses_the_next_and_an_end_makes_room`, `end_all_frees_every_open_slot_alone`, `no_slot_tags_the_service_endpoint` |
 
 Which sessions a sweep ends depends on the kernel's answer to `CAP_INFO_SOLE_REFERENCE`, and the
-release of a held page on its revocation: the seraph-only part, which svctest's `fs_opens` and
-`fs_ipc` phases exercise through the fat driver
+release of a lent page on its revocation and its mapping count: the seraph-only part, which
+svctest's `fs_opens`, `fs_sessions` and `fs_lent_pages` phases exercise through the fat driver
 ([docs/testing.md](../../../docs/testing.md) § Coverage tiers). The `test-source` feature gives
 the host page source (`paged::test_source::BoxSource`) to the host tests of a driver's own paged
 tables (`fatfs-parse`'s node table); no service build enables it.
@@ -166,12 +166,13 @@ session/
     ├── lib.rs                  # Crate root: the modules, the Driver trait
     ├── page.rs                 # Page and PageStore: the pages the pure code reaches by number
     ├── paged.rs                # PageSource, PagedWords, PagedU32: tables in granted pages
-    ├── pool.rs                 # SessionPool: session, open and held-page records
+    ├── pool.rs                 # SessionPool: session, open and lent-page records
     ├── pool_model.rs           # The pool's model-based property (test only)
     ├── sweep.rs                # SweepSchedule: when FS_SESSION sweeps
     ├── endpoints.rs            # Endpoints: the per-session endpoints vfsd adds
     ├── charged.rs              # Grant, PageWindow, request_page, release_page (seraph)
     ├── sessions.rs             # Sessions: the driver's table and its cap calls (seraph)
+    ├── lent.rs                 # What a lent page is, its bound, the reply that lends it
     ├── request.rs              # FS_SESSION, FS_OPEN and FS_READ_MEMORY steps (seraph)
     └── donation.rs             # Donation-end thread and the loop wake (seraph)
 ```
@@ -182,8 +183,8 @@ session/
 
 | Document | Content |
 |---|---|
-| [services/fs/docs/fs-driver-protocol.md](../docs/fs-driver-protocol.md) | The session, open and held-page labels |
-| [services/fs/fat/docs/storage-layout.md](../fat/docs/storage-layout.md) | The fat driver's use: its store node, cache slots and read state |
+| [services/fs/docs/fs-driver-protocol.md](../docs/fs-driver-protocol.md) | The session, open and lent-page labels |
+| [services/fs/fat/docs/storage-layout.md](../fat/docs/storage-layout.md) | The fat driver's use: its store node and read state |
 | [services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md) | Charge nodes and `REQUEST_CHARGE_NODE` |
 | [docs/limits.md](../../../docs/limits.md) | The pool's, the window's and the sweep's limits |
 

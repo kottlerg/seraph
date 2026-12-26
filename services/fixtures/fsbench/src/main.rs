@@ -6,7 +6,7 @@
 //! `std::fs::File` read and write benchmark.
 //!
 //! Measures the cycle cost of reading `bench.bin` via the inline `FS_READ`
-//! path and the zero-copy `FS_READ_MEMORY` path across the size grid 16 B,
+//! path and the lent-page `FS_READ_MEMORY` path across the size grid 16 B,
 //! 1 KiB, 4 KiB, 16 KiB, 64 KiB, and of rewriting 4 KiB and 64 KiB of a
 //! scratch file in place through the `FS_WRITE_MEMORY` path, and (the `open`
 //! module) of opening a three-component path in one `NS_LOOKUP`.

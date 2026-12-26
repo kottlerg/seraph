@@ -350,8 +350,8 @@ pub trait NamespaceBackend
         dst: &mut [u8],
     ) -> Result<usize, NsError>;
 
-    /// Memory-cap read: return a Memory cap covering the cached page for
-    /// `file` at `offset`, with `cookie` recorded for cooperative
+    /// Memory-cap read: return a Memory cap covering a page that holds
+    /// `file`'s bytes at `offset`, with `cookie` recorded for cooperative
     /// release.
     ///
     /// # Errors

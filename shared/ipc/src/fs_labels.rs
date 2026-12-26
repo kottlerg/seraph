@@ -73,7 +73,8 @@ pub const END_OF_DIR: u64 = 6;
 /// echoed back, `data[2]` = byte offset within the returned page
 /// where the file's content for the requested `offset` begins,
 /// `caps[0]` = single-page Memory cap with `MAP` rights (read-only
-/// mapping authority) covering the cached file page.
+/// mapping authority) covering a page the driver lends: a copy of the
+/// file's bytes, zero elsewhere, charged to the session's node.
 ///
 /// `bytes_valid` is bounded by file end, the current cluster
 /// boundary on the underlying filesystem, and the page tail
@@ -82,19 +83,19 @@ pub const END_OF_DIR: u64 = 6;
 pub const FS_READ_MEMORY: u64 = 7;
 /// Release of a previously-returned page, in either direction.
 ///
-/// Driver-to-client (cooperative eviction): sent on the release endpoint
+/// Driver-to-client (cooperative release; no driver sends one): sent on the release endpoint
 /// SEND that the [`FS_OPEN`] of the open that read the page carried;
 /// `data[0]` = the release cookie naming
 /// the Memory cap to unmap. The client unmaps it and replies
 /// [`FS_RELEASE_ACK`], first letting a local copy from the page finish
-/// within the watchdog window; any other reply label is no ack (the std
+/// within the release window; any other reply label is no ack (the std
 /// client sends `fs_errors::IO_ERROR`). After the reply, or the window
 /// with none, the driver revokes the page's parent Memory cap.
 ///
 /// Client-to-driver (synchronous release after a read): sent on the
 /// open cap the page was read through; `data[0]` = the release cookie
 /// from the [`FS_READ_MEMORY`] reply. The driver revokes the page's
-/// derived caps and frees its cache slot. Reply: empty body on success
+/// derived caps and takes the page back. Reply: empty body on success
 /// (a cookie matching no page of that open is a no-op success);
 /// `fs_errors::INVALID_BADGE` on a closed open.
 ///

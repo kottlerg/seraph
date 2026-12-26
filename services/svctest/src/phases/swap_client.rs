@@ -26,6 +26,11 @@
 //! * no page on disk and free slots, swapd's registration having made them;
 //! * `SWAP_TAKE` and `SWAP_DONE` of three chunks to disk, and the pool
 //!   status's pages on disk and free slots;
+//! * the fixture's call to memmgr with the fault message of a page of each
+//!   chunk not present, those on disk among them, refused by the kernel: memmgr
+//!   answers a fault on a chunk on disk with a redirect that names swapd's
+//!   endpoint, and a reply to a call would give the caller that cap
+//!   (docs/fault-handling.md § Security);
 //! * a `SWAP_RESTORE` of one of them ahead of any fault, and its slot word
 //!   `RESTORE_STALE` after;
 //! * the slot it freed taken again for a fourth chunk, written, and the first
@@ -427,6 +432,22 @@ pub(super) fn isolate(
     }
 }
 
+/// The first page of each chunk of the fixture's main region that is not
+/// present, but the hole's.
+fn absent_chunks(authority: u64, process: u64, ready: &Ready) -> Vec<u64>
+{
+    let threads = attach(authority, process, "the fixture");
+    let thread = *threads.first().expect("the attach returned a thread");
+    let hole_chunk = ready.hole.saturating_sub(ready.region) / CHUNK_LEN;
+    let absent = (0..ready.chunks)
+        .filter(|&i| i != hole_chunk)
+        .map(|i| ready.region.saturating_add(i.saturating_mul(CHUNK_LEN)))
+        .filter(|&va| !page_present(thread, va))
+        .collect();
+    detach(authority, process, &threads, "the fixture");
+    absent
+}
+
 /// The phase (see the module documentation).
 #[expect(
     clippy::too_many_lines,
@@ -490,6 +511,24 @@ fn swap_client_phase(caps: &Caps)
         (3 * CHUNK_PAGES, free0.saturating_sub(3)),
         "{PHASE}: three chunks on disk"
     );
+
+    // The fixture cannot send memmgr a fault on one of them itself, whichever of
+    // the chunks not present they are.
+    let absent = absent_chunks(authority, process, &ready);
+    assert!(
+        absent.len() >= 3,
+        "{PHASE}: {} chunks of the main region not present with three on disk",
+        absent.len()
+    );
+    for va in absent
+    {
+        fixture.send(&format!("forge {va:x}"));
+        assert_eq!(
+            fixture.line(None, "forged").trim_end(),
+            "forged refused",
+            "{PHASE}: the fixture's call with a fault message for {va:#x}"
+        );
+    }
 
     // A restore ahead of any fault, and its word stale after.
     let bytes_a = stored(&slots, slot_a);
@@ -588,15 +627,7 @@ fn swap_client_phase(caps: &Caps)
     }
 
     // The lost chunk is the one main-region chunk not present.
-    let threads = attach(authority, process, "the fixture");
-    let thread = *threads.first().expect("the attach returned a thread");
-    let hole_chunk = ready.hole.saturating_sub(ready.region) / CHUNK_LEN;
-    let absent: Vec<u64> = (0..ready.chunks)
-        .filter(|&i| i != hole_chunk)
-        .map(|i| ready.region.saturating_add(i.saturating_mul(CHUNK_LEN)))
-        .filter(|&va| !page_present(thread, va))
-        .collect();
-    detach(authority, process, &threads, "the fixture");
+    let absent = absent_chunks(authority, process, &ready);
     let [lost] = absent[..]
     else
     {

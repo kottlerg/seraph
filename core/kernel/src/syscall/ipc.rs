@@ -879,12 +879,26 @@ impl CallFinish for KernelCallFinish
     }
 }
 
+/// The refusal of a `SYS_IPC_CALL` with [`syscall::FAULT_LABEL`]. Out of line
+/// and cold, so [`sys_ipc_call`]'s fast path carries the comparison alone: an
+/// early return there costs that path further instructions on riscv64.
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+fn refuse_fault_label() -> Result<u64, SyscallError>
+{
+    Err(SyscallError::InvalidArgument)
+}
+
 /// `SYS_IPC_CALL` (0): synchronous call on an endpoint.
 ///
 /// arg0 = endpoint cap handle, arg1 = label, arg2 = `data_count` in bits
 /// 0..31 and `timeout_ms` in bits 32..63 ([`syscall::ipc_call_count_arg`]),
 /// arg3 = `cap_count` (0-4); the `cap_count` cap handles are read from the
 /// caller's IPC buffer at word `MSG_CAP_HANDLES_WORD`.
+///
+/// Fails with `InvalidArgument` for the label [`syscall::FAULT_LABEL`], so a
+/// received message that carries it is the kernel's (`ipc::fault`).
 ///
 /// A nonzero `timeout_ms` bounds the whole call, its wait for a receiver and
 /// its wait for the reply: on expiry the call returns `WouldBlock`, and a
@@ -918,6 +932,12 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
 {
     let ep_idx = tf.arg(0);
     let label = tf.arg(1);
+    // The fault dispatch alone sends this label: refused before any other
+    // check or effect.
+    if label == syscall::FAULT_LABEL
+    {
+        return refuse_fault_label();
+    }
     // A count no usize holds is above either bound, so it clamps to the bound.
     let data_count = usize::try_from(syscall::ipc_call_data_count(tf.arg(2)))
         .map_or(MSG_DATA_WORDS_MAX, |n| n.min(MSG_DATA_WORDS_MAX));

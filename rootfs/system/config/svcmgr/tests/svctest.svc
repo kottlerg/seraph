@@ -102,8 +102,8 @@
 # logd.sessions.test.
 # swapd.restore is the SEND|GRANT svcmgr publishes on swapd's endpoint, of the
 # client kind, on which swapd serves nothing: the swapd phase checks through it
-# that swapd's request gate refuses a request and a forged fault and deletes
-# their caps. It rides after acpid.power.test, and no other recipe seeds it.
+# that swapd's request gate refuses a request, deleting its caps, and a fault
+# delivered with its badge. It rides after acpid.power.test, and no other recipe seeds it.
 # pwrmgr.shutdown.test, timed.test and stopsrc.ctl.test are the same for
 # pwrmgr's, timed's and the stopsrc fixture's service endpoints: a SEND|GRANT
 # with the badge of pwrmgr.shutdown, or a client badge of no right, which only

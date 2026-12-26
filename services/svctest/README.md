@@ -1364,50 +1364,50 @@ asserts it is served; it then asks the driver to probe: a copy through a mapped 
 and where an IOMMU confines the device a copy to the page's device address after its unmap must not
 reach the page, and devmgr must have taken an IOMMU fault for the device at that address. The
 probe's reply carries, from devmgr's `DMA_FAULTS`, the confinement flag, the count of faults devmgr
-took for the device, and the latest faulting address, which must be the page of the unmapped
-address. Without an IOMMU it checks the mapped copies only and requires no fault. The DMA gate phase
-(`devmgr_dma_gate`) asks the fixture for a copy of its SEND on devmgr's DMA endpoint
-(`DMA_SEND_COPY`), and requires devmgr to refuse through it an unknown label and requests with a
-word or a cap too few or too many, their caps deleted; it requires the same of the fixture's own
-gate, through its SEND. The registry gate phase (`devmgr_registry_gate`) requires the same of
-devmgr's registry endpoint, through `caps[3]` and through the `serial` class SEND `caps[7]`, and the
-IOMMU gate phase (`iommu_gate`) of the receive loop both IOMMU drivers run
-(`iommu_core::service::serve`), on an endpoint of svctest's own, since devmgr alone holds a SEND on
-a driver's. The MSI delivery phase queries the same fixture the same way and asks it to have the
-`edu` device raise its interrupt (`INTERRUPT_PROBE`): the fixture must hold the device's MSI vector,
-which devmgr gives a declaration that asks for MSI and DMA, not its wired line, and the message must
-reach the fixture's notification within `INTERRUPT_WAIT_MS`, with or without an IOMMU. The MSI forge
-phase (`devmgr_msi_forge`) asks the fixture for `MSI_FORGE`: where an IOMMU confines the device and
-the fixture holds an MSI vector, the device's DMA engine writes the fixture's own message (read with
-`SYS_CAP_INFO`) to its own address, which must reach the fixture's notification, then to a forged
-address, which must not. On riscv64 the forged address is the interrupt file page beside the
-target's, which the device's domain does not map, and devmgr must count an IOMMU fault for the
-device at that page. On x86_64 the own message is remappable and the forged address is a remappable
-message naming handle `0xFFFF`, which no remapping table entry holds; QEMU records no requester id
-for a fault the DMA engine's write raises, so devmgr cannot attribute it and the check is
-non-delivery, not an attributed fault. An unconfined device makes no forged write. The MSI churn
-phase asks the fixture for `INTERRUPT_CHURN`: while a thread of the fixture has the device raise its
-MSI in a loop, the fixture deletes the `Interrupt` cap bound to it, and then the bound
-notification's last cap and the binding's cap; after each case a spare copy it binds to a new
-notification must receive the device's interrupt, the fixture must hold MSI, and the loop must have
-raised. The IOMMU driver restart phase (`devmgr_iommu_restart`) has the fixture start a DMA stream
-(`DMA_STREAM_START`): a page of its memory stays mapped for the device while a thread of the fixture
-copies through it in a loop. Where an IOMMU confines the device, the phase waits for at least eight
-rounds, kills the IOMMU driver through the debug authority, and waits for a new instance of it and
-for the line devmgr logs when it restarted the driver, read from logd's history, which must report
-at least one mapping installed again and one hold released. The stream must then make further rounds
-with none failed, at the same device address, and with the device's fault count unchanged; the
-fixture's DMA probe and interrupt probe must pass as in the phases above, and a read of the
-bootstrap bundle's header from the root filesystem must succeed. Without an IOMMU confining the
-device the phase is skipped. The DMA mapping bound phase (`devmgr_dma_mapping_bound`), before it,
-sends `DMA_MAP` of one page through the copy of the fixture's DMA endpoint the DMA gate phase uses
-until devmgr refuses `TOO_MANY_MAPPINGS`, at the bound for one device (`MAX_MAPPINGS_PER_DEVICE`) on
-top of the fixture's own, and withdraws each mapping. The no-answer phase
-(`devmgr_iommu_no_answer`), after it, attaches to the IOMMU driver and suspends its threads, so it
-answers nothing and does not die, and asks for the DMA probe: devmgr must destroy the driver at its
-answer bound (`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s), restart it, and serve the probe's
-mapping on the new instance, under another badge, with the MSI still delivered. Without an IOMMU
-confining the device both are skipped. The MSI release phase takes a copy of the fixture's
+took for the device, which must be above the reply's count from before that last copy, and the
+latest faulting address, which must be the page of the unmapped address. Without an IOMMU it checks
+the mapped copies only and requires no fault. The DMA gate phase (`devmgr_dma_gate`) asks the
+fixture for a copy of its SEND on devmgr's DMA endpoint (`DMA_SEND_COPY`), and requires devmgr to
+refuse through it an unknown label and requests with a word or a cap too few or too many, their caps
+deleted; it requires the same of the fixture's own gate, through its SEND. The registry gate phase
+(`devmgr_registry_gate`) requires the same of devmgr's registry endpoint, through `caps[3]` and
+through the `serial` class SEND `caps[7]`, and the IOMMU gate phase (`iommu_gate`) of the receive
+loop both IOMMU drivers run (`iommu_core::service::serve`), on an endpoint of svctest's own, since
+devmgr alone holds a SEND on a driver's. The MSI delivery phase queries the same fixture the same
+way and asks it to have the `edu` device raise its interrupt (`INTERRUPT_PROBE`): the fixture must
+hold the device's MSI vector, which devmgr gives a declaration that asks for MSI and DMA, not its
+wired line, and the message must reach the fixture's notification within `INTERRUPT_WAIT_MS`, with
+or without an IOMMU. The MSI forge phase (`devmgr_msi_forge`) asks the fixture for `MSI_FORGE`:
+where an IOMMU confines the device and the fixture holds an MSI vector, the device's DMA engine
+writes the fixture's own message (read with `SYS_CAP_INFO`) to its own address, which must reach the
+fixture's notification, then to a forged address, which must not. On riscv64 the forged address is
+the interrupt file page beside the target's, which the device's domain does not map, and devmgr must
+count one more IOMMU fault for the device, at that page. On x86_64 the own message is remappable and
+the forged address is a remappable message naming handle `0xFFFF`, which no remapping table entry
+holds; QEMU records no requester id for a fault the DMA engine's write raises, so devmgr cannot
+attribute it and the check is non-delivery, not an attributed fault. An unconfined device makes no
+forged write. The MSI churn phase asks the fixture for `INTERRUPT_CHURN`: while a thread of the
+fixture has the device raise its MSI in a loop, the fixture deletes the `Interrupt` cap bound to it,
+and then the bound notification's last cap and the binding's cap; after each case a spare copy it
+binds to a new notification must receive the device's interrupt, the fixture must hold MSI, and the
+loop must have raised. The IOMMU driver restart phase (`devmgr_iommu_restart`) has the fixture start
+a DMA stream (`DMA_STREAM_START`): a page of its memory stays mapped for the device while a thread
+of the fixture copies through it in a loop. Where an IOMMU confines the device, the phase waits for
+at least eight rounds, kills the IOMMU driver through the debug authority, and waits for a new
+instance of it and for the line devmgr logs when it restarted the driver, read from logd's history,
+which must report at least one mapping installed again and one hold released. The stream must then
+make further rounds with none failed, at the same device address, and with the device's fault count
+unchanged; the fixture's DMA probe and interrupt probe must pass as in the phases above, and a read
+of the bootstrap bundle's header from the root filesystem must succeed. Without an IOMMU confining
+the device the phase is skipped. The DMA mapping bound phase (`devmgr_dma_mapping_bound`), before
+it, sends `DMA_MAP` of one page through the copy of the fixture's DMA endpoint the DMA gate phase
+uses until devmgr refuses `TOO_MANY_MAPPINGS`, at the bound for one device
+(`MAX_MAPPINGS_PER_DEVICE`) on top of the fixture's own, and withdraws each mapping. The no-answer
+phase (`devmgr_iommu_no_answer`), after it, attaches to the IOMMU driver and suspends its threads,
+so it answers nothing and does not die, and asks for the DMA probe: devmgr must destroy the driver
+at its answer bound (`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s), restart it, and serve the
+probe's mapping on the new instance, under another badge, with the MSI still delivered. Without an
+IOMMU confining the device both are skipped. The MSI release phase takes a copy of the fixture's
 `Interrupt` cap (`INTERRUPT_COPY`) and sends `FIXTURE_EXIT`, after which the fixture leaves its
 interrupt raised and exits; the phase polls `caps[9]` until devmgr answers `WITHDRAWN`, then waits
 until the copy it holds is revoked, and asserts `system_ram == kernel_reserved + pool_total`. devmgr

@@ -1174,7 +1174,7 @@ fn assert_dma_probe(caps: &Caps, phase: &str) -> DmaProbe
     assert_eq!(probe.label, ipc::devmgr_errors::SUCCESS, "DMA_PROBE setup");
     let (outcome, landed, iova) = (probe.word(0), probe.word(1) != 0, probe.word(2));
     let confined = probe.word(3) == ipc::devmgr_dma_labels::DMA_CONFINED;
-    let (faults, last_fault) = (probe.word(4), probe.word(5));
+    let (faults, last_fault, before) = (probe.word(4), probe.word(5), probe.word(6));
     let found = DmaProbe {
         outcome,
         iova,
@@ -1203,8 +1203,9 @@ fn assert_dma_probe(caps: &Caps, phase: &str) -> DmaProbe
         "{phase}: a copy to IOVA {iova:#x} after its unmap reached the page"
     );
     assert!(
-        faults >= 1,
-        "{phase}: no IOMMU fault taken for the device after the unmapped copy"
+        faults > before,
+        "{phase}: no IOMMU fault taken for the device after the unmapped copy ({faults} faults, \
+         {before} before it)"
     );
     assert_eq!(
         last_fault,
@@ -1399,6 +1400,7 @@ fn msi_forge_phase(caps: &Caps)
     let (own, forged_delivered) = (probe.word(2) != 0, probe.word(3) != 0);
     let (address, forged, faults, last_fault) =
         (probe.word(4), probe.word(5), probe.word(6), probe.word(7));
+    let before = probe.word(8);
     if cfg!(target_arch = "x86_64")
     {
         // Bit 4 of the message address: the remappable format.
@@ -1422,8 +1424,8 @@ fn msi_forge_phase(caps: &Caps)
     if cfg!(target_arch = "riscv64")
     {
         assert!(
-            faults >= 1,
-            "{PHASE}: no IOMMU fault taken for the forged write"
+            faults > before,
+            "{PHASE}: no IOMMU fault taken for the forged write ({faults} faults, {before} before it)"
         );
         assert_eq!(
             last_fault,

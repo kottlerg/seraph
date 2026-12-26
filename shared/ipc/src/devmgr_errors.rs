@@ -55,10 +55,13 @@ pub const WITHDRAWN: u64 = 5;
 /// The class holds `devmgr_labels::MAX_CLASS_WATCHERS` watches and
 /// none of them is gone (`WATCH_CLASS`).
 pub const WATCHERS_FULL: u64 = 6;
-/// A well-formed request devmgr's policy refuses: an
-/// `ACPI_REGION_GRANT` range, an `ACPI_PCI_CONFIG` write, or a
-/// `PRT_TABLE` or `BRIDGE_WINDOWS` push that fails devmgr's check. The
-/// refusal is logged.
+/// A well-formed request devmgr's policy refuses: an `ACPI_REGION_GRANT`
+/// range, a `QUERY_ACPI_RESOURCES` block, an `ACPI_PCI_CONFIG` write, an
+/// `OSC_RESULT`, `PRT_TABLE` or `BRIDGE_WINDOWS` push that fails devmgr's
+/// check, an `ACPI_HOTPLUG` event of a slot whose hotplug is not the
+/// firmware's, or a `DECLINE_RESTART` once `SET_DRIVERS_DIR` has arrived. The
+/// refusal is logged, except of `DECLINE_RESTART`: devmgr logs nothing of a
+/// request on a class SEND, since logd holds one.
 pub const REFUSED: u64 = 7;
 /// devmgr could not hold what the request would keep: its own `CSpace` is
 /// short of its slot headroom and a top-up from memmgr was refused

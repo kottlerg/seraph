@@ -455,50 +455,22 @@ pub fn read_stack_pointer() -> u64;
 /// Clear the kernel identity-map leaf for `pa` and shoot it down on every CPU.
 pub unsafe fn unmap_identity_page(pa: u64);
 
-/// Leave the direct-map page at `virt` not present (a kernel stack's guard,
-/// memory-internals.md § Kernel Stack Guards), first splitting the 2 MiB leaf
-/// that maps it into a leaf table of the same translation built in the frame
-/// `take_table` returns. `NotMapped` when the direct map does not map `virt`,
-/// `OutOfFrames` when a split finds no frame. The caller serialises every
-/// direct-map edit and makes stale translations of the page harmless before
-/// the guard's thread runs: a local flush while only the boot CPU runs, or the
-/// guard epoch after SMP bringup (memory-internals.md § Kernel Stack Guards).
-pub unsafe fn hole_direct_map_page(
-    virt: u64,
-    take_table: &mut dyn FnMut() -> Option<u64>,
-) -> Result<(), PagingError>;
+/// The kernel's paging entries, as `mm::direct_map` edits them: the holes below
+/// the kernel stacks and the shadow-stack pages of the direct map
+/// (memory-internals.md § Kernel Stack Guards). The trait gives the index an
+/// address selects at a level, what an entry above the lowest level is
+/// (absent, a large leaf, or a table), the entry that names a table, and the
+/// 4 KiB leaf the direct map maps a RAM page with.
+pub struct KernelEntries;
+impl EntryFormat for KernelEntries { /* ... */ }
 
-/// Give the direct-map page at `virt`, the RAM page `phys`, the supervisor
-/// shadow-stack encoding (x86-64: present, R/W clear, Dirty set; RISC-V: W
-/// set, R and X clear), splitting a 2 MiB leaf as `hole_direct_map_page` does; from
-/// then on only shadow-stack accesses write it. A CPU that may hold a writable
-/// translation of the page flushes it before it runs on the page as a shadow
-/// stack (memory-internals.md § Shadow-Stack Pages).
-pub unsafe fn shadow_direct_map_page(
-    virt: u64,
-    phys: u64,
-    take_table: &mut dyn FnMut() -> Option<u64>,
-) -> Result<(), PagingError>;
-
-/// Map the direct-map page at `virt` to `phys` read-write again, closing a
-/// hole or ending a shadow stack. When `CACHES_NOT_PRESENT_ENTRIES` holds, the
-/// caller flushes this CPU; another CPU that kept the not-present entry
-/// flushes before it runs a thread whose stack the page becomes, or takes the
-/// riscv64 S-mode spurious-fault retry on any other use. An x86-64 CPU that
-/// kept a shadow stack's read-only translation takes the kernel spurious-write
-/// retry on its first store; a riscv64 hart's store raises an access fault,
-/// which is retried only on a hart behind the guard epoch, so the caller
-/// advances the epoch after it ends a shadow stack (memory-internals.md
-/// § Shadow-Stack Pages).
-pub unsafe fn fill_direct_map_page(virt: u64, phys: u64);
+/// Level of the root table, 0 being the leaf tables.
+pub fn root_level() -> usize;
 
 /// Whether a CPU may cache a not-present entry, so that a page made present
 /// again can fault on a CPU that kept it until that CPU flushes: `false` on
 /// x86-64, `true` on RISC-V (no Svvptc requirement).
 pub const CACHES_NOT_PRESENT_ENTRIES: bool;
-
-/// Whether the kernel's tables map the direct-map address `virt`.
-pub unsafe fn direct_map_page_present(virt: u64) -> bool;
 
 /// The access a user leaf PTE (from `translate_user_page`) grants, as
 /// `PageFlags`, or `None` when it is not present or not user-accessible.

@@ -88,6 +88,7 @@ core/kernel/
 │   ├── mm/                     # Memory management subsystem
 │   │   ├── mod.rs
 │   │   ├── buddy.rs            # Physical frame allocator (buddy algorithm)
+│   │   ├── direct_map.rs       # Lock-free edits of single direct-map pages; the 2 MiB split
 │   │   ├── frame_map.rs        # Per-frame user-mapping counts (the retype/map boundary)
 │   │   ├── icache.rs           # Instruction-fetch sync for user code written through data paths
 │   │   ├── paging.rs           # Phase 3 kernel page tables and the direct physical map

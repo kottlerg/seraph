@@ -38,6 +38,7 @@ pub use boot_protocol::x86_paging::PagingDepth;
 use boot_protocol::x86_paging::next_level_boundary;
 use boot_protocol::x86_paging::table_index;
 
+use crate::mm::direct_map::{Directory, EntryFormat};
 use crate::mm::paging::{
     CacheMode, EmptyTables, LeafGrant, PageFlags, PagingError, PoolState, UserAccess,
 };
@@ -596,7 +597,7 @@ pub fn user_canonical_limit() -> u64
 }
 
 /// Level of the root table under the active depth: 4 (PML5) or 3 (PML4).
-fn root_level() -> usize
+pub fn root_level() -> usize
 {
     // A depth has four or five levels, so the subtraction never saturates.
     paging_depth().levels().saturating_sub(1)
@@ -2152,7 +2153,7 @@ pub unsafe fn unmap_identity_page(pa: u64)
 // A guard page below a kernel stack (`crate::mm::stack_guard`) is a hole in
 // the direct map: one 4 KiB entry left not present. The 2 MiB leaf that maps
 // a guard's chunk is first split into a leaf table of the same translation.
-// `stack_guard` serialises every edit; a hole's stale translations are
+// `mm::direct_map` makes the edits; a hole's stale translations are
 // dropped by a local flush at boot or the guard epoch at a later switch-in
 // (core/kernel/docs/memory-internals.md § Kernel Stack Guards).
 
@@ -2165,176 +2166,65 @@ const DIRECT_RAM: PageFlags = PageFlags {
     cache: CacheMode::WriteBack,
 };
 
-/// Fill `table` with the 512 4 KiB direct-map entries of the 2 MiB chunk at
-/// `chunk`: the translation of the large leaf it replaces.
-fn split_chunk_entries(table: &mut [PageTableEntry; 512], chunk: u64)
-{
-    crate::mm::paging::fill_split_table(table, chunk, |phys| {
-        PageTableEntry::new_page(phys, DIRECT_RAM)
-    });
-}
+/// The kernel's paging entries, for the edits of single direct-map pages
+/// (`mm::direct_map`).
+pub struct KernelEntries;
 
-/// Leave the direct-map page at `virt` not present. When a 2 MiB leaf maps
-/// it, the leaf is first replaced by a leaf table with the same translation,
-/// built in the frame `take_table` returns.
-///
-/// # Errors
-/// - [`PagingError::NotMapped`] when the direct map does not map `virt`.
-/// - [`PagingError::OutOfFrames`] when a split is needed and `take_table`
-///   returns `None`.
-///
-/// # Safety
-/// `virt` is the direct-map address of a RAM page nothing reaches through the
-/// direct map until [`fill_direct_map_page`] restores it. The caller
-/// serialises every direct-map edit and makes stale translations of the page
-/// harmless before the guard's thread runs: a local flush while only the boot
-/// CPU runs, or the guard epoch (`stack_guard::flush_before_run`) after SMP
-/// bringup.
-#[cfg(not(test))]
-pub unsafe fn hole_direct_map_page(
-    virt: u64,
-    take_table: &mut dyn FnMut() -> Option<u64>,
-) -> Result<(), PagingError>
+impl EntryFormat for KernelEntries
 {
-    // SAFETY: caller contract.
-    unsafe { set_direct_map_leaf(virt, PageTableEntry(0), take_table) }
-}
+    fn index(level: usize, virt: u64) -> usize
+    {
+        table_index(level, virt)
+    }
 
-/// Give the direct-map page at `virt`, the RAM page `phys`, the supervisor
-/// shadow-stack encoding ([`PageTableEntry::new_shadow_stack_page`]), splitting
-/// a 2 MiB leaf as [`hole_direct_map_page`] does. From then on only
-/// shadow-stack accesses write it; ordinary loads still read it.
-///
-/// # Errors
-/// As [`hole_direct_map_page`].
-///
-/// # Safety
-/// As [`hole_direct_map_page`], with "nothing reaches it" read as "nothing
-/// writes it but its shadow stack" until [`fill_direct_map_page`] restores it.
-/// A CPU holding a stale writable translation of the page must flush it
-/// before it runs on the page as a shadow stack: a shadow-stack access through
-/// that translation faults.
-#[cfg(not(test))]
-pub unsafe fn shadow_direct_map_page(
-    virt: u64,
-    phys: u64,
-    take_table: &mut dyn FnMut() -> Option<u64>,
-) -> Result<(), PagingError>
-{
-    // SAFETY: caller contract.
-    unsafe {
-        set_direct_map_leaf(
-            virt,
-            PageTableEntry::new_shadow_stack_page(phys),
-            take_table,
-        )
+    fn directory(word: u64, level: usize) -> Directory
+    {
+        let e = PageTableEntry(word);
+        if !e.is_present()
+        {
+            Directory::Absent
+        }
+        else if names_table(e, level)
+        {
+            Directory::Table(e.phys_addr())
+        }
+        else
+        {
+            Directory::Leaf
+        }
+    }
+
+    fn table(phys: u64) -> u64
+    {
+        PageTableEntry::new_table(phys).0
+    }
+
+    fn ram(phys: u64) -> u64
+    {
+        PageTableEntry::new_page(phys, DIRECT_RAM).0
+    }
+
+    fn is_present(word: u64) -> bool
+    {
+        PageTableEntry(word).is_present()
     }
 }
 
-/// Write `leaf` as the 4 KiB direct-map entry of `virt`, splitting the 2 MiB
-/// leaf that maps it first.
-///
-/// # Errors
-/// As [`hole_direct_map_page`].
-///
-/// # Safety
-/// As [`hole_direct_map_page`].
-#[cfg(not(test))]
-unsafe fn set_direct_map_leaf(
-    virt: u64,
-    leaf: PageTableEntry,
-    take_table: &mut dyn FnMut() -> Option<u64>,
-) -> Result<(), PagingError>
+#[cfg(test)]
+impl KernelEntries
 {
-    use crate::mm::paging::{LARGE_PAGE_SIZE, kernel_root_table_pa, phys_to_virt};
-
-    let root_va = phys_to_virt(kernel_root_table_pa());
-    // SAFETY: the kernel root and the tables under it are live table frames
-    // reached through the direct map; the caller serialises their edits.
-    let pd = unsafe { descend_existing(root_va, virt, root_level(), 1, phys_to_virt) }
-        .ok_or(PagingError::NotMapped)?;
-    let pde = entry_mut(pd, 1, virt).ok_or(PagingError::NotMapped)?;
-    if !pde.is_present()
+    /// The 2 MiB leaf the direct map maps the RAM chunk at `phys` with.
+    pub fn large_ram(phys: u64) -> u64
     {
-        return Err(PagingError::NotMapped);
+        PageTableEntry::new_large_page(phys, DIRECT_RAM).0
     }
-    if pde.0 & LARGE_PAGE != 0
-    {
-        let table_pa = take_table().ok_or(PagingError::OutOfFrames)?;
-        // SAFETY: the frame is the caller's alone, reached through the direct
-        // map, and no table names it yet.
-        let table = unsafe { table_at(phys_to_virt(table_pa)) };
-        split_chunk_entries(table, pde.phys_addr() & !(LARGE_PAGE_SIZE - 1));
-        // The entries are written before the directory names the table, so a
-        // walk through the new entry finds them.
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        *pde = PageTableEntry::new_table(table_pa);
-    }
-    // SAFETY: the directory entry names a live leaf table (split above, or
-    // by an earlier edit or the Phase 3 build).
-    let pt = unsafe { table_at(phys_to_virt(pde.phys_addr())) };
-    *entry_mut(pt, 0, virt).ok_or(PagingError::NotMapped)? = leaf;
-    Ok(())
-}
-
-/// Map the direct-map page at `virt` to `phys` read-write again, closing a
-/// hole [`hole_direct_map_page`] left or ending the shadow stack
-/// [`shadow_direct_map_page`] made. A hole needs no flush: x86-64 caches no
-/// not-present entry ([`CACHES_NOT_PRESENT_ENTRIES`]). A CPU that still caches
-/// a shadow stack's read-only translation faults on its first write to the
-/// page and takes the spurious-fault retry ([`kernel_write_fault_is_spurious`]);
-/// one that runs the page as a kernel stack flushes before it does, by the
-/// guard epoch (`mm::stack_guard`).
-///
-/// # Safety
-/// `virt` is `direct_map_base() + phys`, holed by [`hole_direct_map_page`] or
-/// made a shadow stack by [`shadow_direct_map_page`]; the caller serialises
-/// every direct-map edit.
-#[cfg(not(test))]
-pub unsafe fn fill_direct_map_page(virt: u64, phys: u64)
-{
-    use crate::mm::paging::{kernel_root_table_pa, phys_to_virt};
-
-    let root_va = phys_to_virt(kernel_root_table_pa());
-    // SAFETY: as in hole_direct_map_page; the hole left a leaf table here.
-    if let Some(leaf) = unsafe { descend_existing(root_va, virt, root_level(), 0, phys_to_virt) }
-        .and_then(|pt| entry_mut(pt, 0, virt))
-    {
-        *leaf = PageTableEntry::new_page(phys, DIRECT_RAM);
-    }
-}
-
-/// Whether the kernel's tables map the direct-map address `virt`.
-///
-/// # Safety
-/// The caller serialises the read against direct-map edits.
-#[cfg(not(test))]
-pub unsafe fn direct_map_page_present(virt: u64) -> bool
-{
-    use crate::mm::paging::{kernel_root_table_pa, phys_to_virt};
-
-    let root_va = phys_to_virt(kernel_root_table_pa());
-    // SAFETY: as in hole_direct_map_page.
-    let Some(pde) = (unsafe { descend_existing(root_va, virt, root_level(), 1, phys_to_virt) })
-        .and_then(|pd| entry(pd, 1, virt))
-    else
-    {
-        return false;
-    };
-    if !pde.is_present() || pde.0 & LARGE_PAGE != 0
-    {
-        return pde.is_present();
-    }
-    // SAFETY: a present non-large directory entry names a live leaf table.
-    let pt = unsafe { table_at(phys_to_virt(pde.phys_addr())) };
-    entry(pt, 0, virt).is_some_and(PageTableEntry::is_present)
 }
 
 /// Whether a ring-0 page fault at the kernel address `va`, its error code
 /// `error_code`, is stale and resolves on retry after a local flush: an
 /// ordinary write ([`write_fault_may_be_stale`]) to a page the kernel's tables
 /// map with a writable 4 KiB leaf. That is a write through the read-only
-/// translation a CPU kept of a shadow stack [`fill_direct_map_page`] has since
+/// translation a CPU kept of a shadow stack `mm::stack_guard::close` has since
 /// made ordinary memory again. A 2 MiB leaf is never stale this way (no shadow
 /// stack is one), so only a leaf table is consulted, and a `true` result needs
 /// the live leaf to permit the write, so the retry makes progress.
@@ -2344,20 +2234,10 @@ pub unsafe fn direct_map_page_present(virt: u64) -> bool
 #[cfg(not(test))]
 pub unsafe fn kernel_write_fault_is_spurious(va: u64, error_code: u64) -> bool
 {
-    use crate::mm::paging::{kernel_root_table_pa, phys_to_virt};
-
-    let root_pa = kernel_root_table_pa();
-    if root_pa == 0 || !write_fault_may_be_stale(va, error_code)
-    {
-        return false;
-    }
-    // SAFETY: the kernel root and its tables are live frames reached through
-    // the direct map; a racing edit at worst makes this read report a stale
-    // answer, and a wrong `true` faults again on retry into the same check.
-    let leaf =
-        unsafe { descend_existing(phys_to_virt(root_pa), va, root_level(), 0, phys_to_virt) }
-            .and_then(|pt| entry(pt, 0, va));
-    leaf.is_some_and(|pte| kernel_leaf_permits_write(pte.0))
+    // A racing edit at worst makes the entry read stale, and a wrong `true`
+    // faults again on retry into the same check.
+    write_fault_may_be_stale(va, error_code)
+        && crate::mm::stack_guard::page_entry(va).is_some_and(kernel_leaf_permits_write)
 }
 
 /// `#PF` error-code bit P: a protection fault, not a missing page.
@@ -2860,8 +2740,9 @@ mod tests
     fn a_split_chunk_maps_its_pages_read_write_no_execute_write_back()
     {
         let chunk = 0x4020_0000;
-        let mut table = [PageTableEntry(0); 512];
-        split_chunk_entries(&mut table, chunk);
+        let mut table = [0; 512];
+        crate::mm::paging::fill_split_table(&mut table, chunk, KernelEntries::ram);
+        let table = table.map(PageTableEntry);
         for (i, e) in table.iter().enumerate()
         {
             assert_eq!(e.phys_addr(), chunk + (i as u64) * 4096);

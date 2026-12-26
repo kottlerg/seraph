@@ -2788,15 +2788,16 @@ every one of them.
 | `data[0]` | The round: `TREE_JOB_ROOT` (1) stages the job-root mark, `TREE_NO_OPT_OUT` (3) the no-opt-out mark, `TREE_UNSEALED` (5) the unsealed mark, `TREE_LOG_SOURCE` (4) the log source, `TREE_COMMIT` (2) applies what is staged |
 | `data[1]` | With `TREE_LOG_SOURCE`: the source, `LOG_SOURCE_SYSTEM` (0) with no cap[1], or `LOG_SOURCE_SESSION` (1) or `LOG_SOURCE_SERVICE` (2) with cap[1] |
 
-The request gate admits it on a session creator with the right, one or two data words and one or
-two caps, and `procmgr_labels::TreeRound::decode` reads the round: one word and one cap, or, for
-`TREE_LOG_SOURCE`, two words with one cap for the system's source and two for a session's.
-procmgr deletes cap[0] whatever the outcome, and cap[1] on a refusal.
-The holder configures only a process its own session creator created: the process's parent is the
-holder, the process badge the creator's identity names, and the create was made on the creator. A
-start ends the configuration, and no round follows it. Since procmgr refuses the start
-`LOG_SOURCE_UNSET` until a commit applied a log source, and a commit applies all that is staged, a
-start drops no staged round, and a refused start leaves the staged rounds to be committed.
+The request gate admits it on a session creator with the right, one or two data words and one or two
+caps, and `procmgr_labels::TreeRound::decode` reads the round: one word and one cap, or, for
+`TREE_LOG_SOURCE`, two words with one cap for the system's source and two for a session's. It
+refuses a round one of whose caps is null, as the kernel delivers a cap a revoke freed in transfer,
+so procmgr stages no log source that names nothing. procmgr deletes cap[0] whatever the outcome, and
+cap[1] on a refusal. The holder configures only a process its own session creator created: the
+process's parent is the holder, the process badge the creator's identity names, and the create was
+made on the creator. A start ends the configuration, and no round follows it. Since procmgr refuses
+the start `LOG_SOURCE_UNSET` until a commit applied a log source, and a commit applies all that is
+staged, a start drops no staged round, and a refused start leaves the staged rounds to be committed.
 
 **Reply (success):** `SUCCESS`. A commit that applies the job-root mark carries cap[0], the
 process's job root (§ Job root), minted under procmgr's table lock before the commit applies, so a
@@ -2808,7 +2809,7 @@ staged, carries no cap.
 | Code | Name | Meaning |
 |---|---|---|
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: no session creator, no `SESSION_RIGHT_CONFIGURE_TREE`, or not one or two data words and one or two caps |
-| 7 | `INVALID_ARGUMENT` | `data[0]` is no round, the words and caps are not the round's, or cap[0] is no process, launcher or job-control handle on procmgr's endpoint |
+| 7 | `INVALID_ARGUMENT` | `data[0]` is no round, the words and caps are not the round's, a cap of it is null, or cap[0] is no process, launcher or job-control handle on procmgr's endpoint |
 | 4 | `INVALID_BADGE` | The process is not live, or a destroy has begun on it |
 | 13 | `UNAUTHORIZED` | The holder's session creator did not create the process |
 | 5 | `ALREADY_STARTED` | The process has started |

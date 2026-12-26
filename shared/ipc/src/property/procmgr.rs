@@ -938,7 +938,7 @@ pub(crate) fn install_round_read_holds(req: &IpcMessage)
 /// the handle naming the process; or the two words `TREE_LOG_SOURCE` and
 /// `LOG_SOURCE_SYSTEM` and that one cap; or `TREE_LOG_SOURCE` and
 /// `LOG_SOURCE_SESSION` or `LOG_SOURCE_SERVICE` and two caps, the handle and
-/// the session's endpoint. What it reads, built again by `tree_round` over
+/// the session's endpoint; and no cap of it is 0. What it reads, built again by `tree_round` over
 /// the handle, carries the request's words and caps, and is read back the
 /// same.
 ///
@@ -959,7 +959,7 @@ pub(crate) fn tree_round_holds(req: &IpcMessage)
             &[TREE_LOG_SOURCE, LOG_SOURCE_SESSION | LOG_SOURCE_SERVICE],
             2
         )
-    );
+    ) && req.caps().iter().all(|&cap| cap != 0);
     let decoded = TreeRound::decode(req);
     assert_eq!(
         decoded.is_some(),

@@ -3412,11 +3412,20 @@ impl TreeRound
     /// cap, the handle
     /// naming the process; or two data words, [`TREE_LOG_SOURCE`] and
     /// [`LOG_SOURCE_SYSTEM`] with that one cap, or [`LOG_SOURCE_SESSION`] or
-    /// [`LOG_SOURCE_SERVICE`] with the handle and the endpoint.
+    /// [`LOG_SOURCE_SERVICE`] with the handle and the endpoint. No cap is
+    /// `0`, the handle the kernel delivers for a cap a revoke freed in
+    /// transfer, so no process is given a log source that names nothing.
     #[must_use]
     pub fn decode(req: &crate::IpcMessage) -> Option<Self>
     {
-        match (req.words(), req.caps())
+        let caps = req.caps();
+        // A fixed walk of every slot a message holds, which a proof unrolls
+        // whatever the count.
+        if (0..crate::MSG_CAP_SLOTS_MAX).any(|i| caps.get(i) == Some(&0))
+        {
+            return None;
+        }
+        match (req.words(), caps)
         {
             (&[TREE_JOB_ROOT], &[_]) => Some(Self::JobRoot),
             (&[TREE_COMMIT], &[_]) => Some(Self::Commit),
@@ -7225,6 +7234,39 @@ mod tests
         ]
         {
             assert!(InstallRound::decode(&msg).is_none(), "{:?}", msg.caps());
+        }
+    }
+
+    // Defect caught: a log source whose session endpoint a revoke freed in
+    // transfer, delivered as 0, read as a round, so procmgr staged a source
+    // that names nothing, replied SUCCESS, started the session's leader with
+    // no log capability and gave its children one on the system's log. The
+    // fuzz target's regression input
+    // `fuzz/ipc/regressions/configure-tree-null-endpoint` is such a round.
+    #[test]
+    fn a_tree_round_refuses_a_cap_delivered_as_null()
+    {
+        use procmgr_labels::{LogSource, TreeRound, tree_round};
+        for service in [false, true]
+        {
+            let source = |endpoint| TreeRound::LogSource(LogSource::Session { endpoint, service });
+            assert_eq!(
+                TreeRound::decode(&tree_round(9, source(20))),
+                Some(source(20))
+            );
+            assert_eq!(TreeRound::decode(&tree_round(9, source(0))), None);
+            assert_eq!(TreeRound::decode(&tree_round(0, source(20))), None);
+        }
+        for round in [
+            TreeRound::JobRoot,
+            TreeRound::Commit,
+            TreeRound::NoOptOut,
+            TreeRound::Unsealed,
+            TreeRound::LogSource(LogSource::System),
+        ]
+        {
+            assert_eq!(TreeRound::decode(&tree_round(9, round)), Some(round));
+            assert_eq!(TreeRound::decode(&tree_round(0, round)), None);
         }
     }
 

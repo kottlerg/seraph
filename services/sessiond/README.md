@@ -160,8 +160,10 @@ process tree's anchor set from its machine trust directory with `TRUST_EXTEND`, 
 session's node (`src/trust.rs`); the tree creator its reply carries is the creator of the session's
 view service and leader, and sessiond releases it at the session's end. It holds the statement open
 until the view service answers `INIT`, at most `INDEX_HANDLES_PER_PROCESS` (2) opens at once, a
-third waiting for one to close, and raises the machine-set mark to the `sequence` the answer
-carries. A session whose rule excludes the machine scope opens no statement. A refused statement or
+third waiting for one to close. It refuses a statement whose index's `sequence` is below the floor
+it records or below the mark, the highest `sequence` a session of this boot was started on, which
+the open raises ([docs/signing.md](../../docs/signing.md) § Scopes, The statement's `sequence`). A
+session whose rule excludes the machine scope opens no statement. A refused statement or
 `TRUST_EXTEND` is logged, and the session runs on the session creator with the image's sets alone
 ([docs/session-supervision.md](../../docs/session-supervision.md) § The machine scope).
 
@@ -175,21 +177,22 @@ under the services layer's `HOLD_ARG`, where `READ_STATEMENT` makes it; one read
 in a budget node of `READER_PAGES_MAX` (1024) pages under its own, with a buffer of
 `record::BUFFER_SIZE` (25 pages) charged to that node. The reader's named rounds give it a copy of
 the index handle sessiond opened (`READER_INDEX_NAME`; `src/trust.rs` refuses an index below the
-sequence floor) and the buffer's capability with map and write rights (`READER_RECORDS_NAME`). It
-reads the index and each file under `profiles/` with the suffix `.profile`, in index order, decodes
-each as an image profile's file is decoded, writes it as a fixed-form record, does the same for the
-statement's `spaces.conf` when the index names it, one record a space, and exits 0 once the header
-is written. A crash, another exit code, `READER_DEADLINE_MS` (10000) past, or a stop by oomd (the
-reader is a stop candidate at the job rank, listed first, under a key that names that one run,
-`sessiond_table::reader_key`) destroys the reader and refuses the statement, logged. Only after the
-reader's exit of 0 does sessiond revoke every capability derived from its allocation, map the buffer
-read-only, copy it once into its own memory and decode the records under the parser rule
-(`record::decode`), so no writer lives at decode. It then judges each machine profile as an image
-profile is judged and within image policy's ceiling ([docs/configuration.md](docs/configuration.md)
-§ Machine profiles). The first accepted read of a sessiond's start applies the machine profiles: it
-enters their restarts in the tables, makes their endpoints, records the statement as loaded and its
-machine trust, writes the statement's `sequence` as the floor when it is above it, and starts each
-boot profile among them; a later read judges and replies and applies nothing. The floor is
+sequence floor or the mark) and the buffer's capability with map and write rights
+(`READER_RECORDS_NAME`). It reads the index and each file under `profiles/` with the suffix
+`.profile`, in index order, decodes each as an image profile's file is decoded, writes it as a
+fixed-form record, does the same for the statement's `spaces.conf` when the index names it, one
+record a space, and exits 0 once the header is written. A crash, another exit code,
+`READER_DEADLINE_MS` (10000) past, or a stop by oomd (the reader is a stop candidate at the job
+rank, listed first, under a key that names that one run, `sessiond_table::reader_key`) destroys the
+reader and refuses the statement, logged. Only after the reader's exit of 0 does sessiond revoke
+every capability derived from its allocation, map the buffer read-only, copy it once into its own
+memory and decode the records under the parser rule (`record::decode`), so no writer lives at
+decode. It then judges each machine profile as an image profile is judged and within image policy's
+ceiling ([docs/configuration.md](docs/configuration.md) § Machine profiles). The first accepted read
+of a sessiond's start applies the machine profiles: it enters their restarts in the tables, makes
+their endpoints, records the statement as loaded and its machine trust, writes the statement's
+`sequence` as the floor when it is above it, and starts each boot profile among them; a later read
+judges and replies and applies nothing. The floor is
 [docs/owner-registry.md](docs/owner-registry.md) § The sequence record's.
 
 Each session has a view service of its own ([services/viewd/README.md](../viewd/README.md);
@@ -214,7 +217,7 @@ root (above) in `SPACES` requests (`src/view.rs`), then sends `INIT`, with the p
 view flags, charge-only handles of the session-scratch node and the jobs node, and a copy of the
 owner root, or, for a profile with `persist = none`, no owner root and `VIEW_OWNER_IN_MEMORY`, and,
 when the session holds the machine scope, `VIEW_MACHINE_SET` with a copy of the statement's
-verified-index handle and the machine-set mark, and with the grants ceiling's digest
+verified-index handle, and with the grants ceiling's digest
 `VIEW_MACHINE_GRANTS`, its calls together bounded by `INIT_TIMEOUT_MS` from the view service's
 start: the root its answer carries is the leader's namespace root, and a SEND with Grant on the
 request endpoint, badged as a resolver (`LEADER_RESOLVER_BADGE`, carrying `RESOLVER_RIGHT_JOBS`), is
@@ -477,7 +480,7 @@ sessiond/
 │       ├── lib.rs         # Owner identifiers, labels, keys, the record's encoder and decoder
 │       ├── property.rs    # The property the fuzz target and the replay test drive
 │       ├── registry.rs    # The registry's walk and its rules
-│       └── sequence.rs    # The sequence record: the statement sequence floor's format
+│       └── sequence.rs    # The sequence record's format, the floor and the mark
 ├── reader/                # The configuration reader: a short-lived service-role process
 │   ├── Cargo.toml
 │   └── src/
@@ -500,7 +503,7 @@ sessiond/
 │   ├── state.rs           # The machine state: the registry and the sequence record
 │   ├── statement.rs       # The configuration reader's run: its node, buffer, rounds and deadline
 │   ├── stop.rs            # The list and stop paths of the stop thread, the reader as a candidate
-│   ├── trust.rs           # The machine scope: the statement's open, TRUST_EXTEND, the set's mark
+│   ├── trust.rs           # The machine scope: the statement's open, TRUST_EXTEND, the bounds
 │   ├── vfsd.rs            # The session minter: each session's endpoint and root, its end, owners
 │   └── view.rs            # Each session's view service: endpoints, round, INIT, RESOLVE_APP, end
 └── table/                 # Slot tables, candidate keys, the paging of the list (host-tested)

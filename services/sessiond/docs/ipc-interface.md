@@ -102,9 +102,11 @@ move is deleted, whatever the reply.
 
 ## Names
 
-- **Nonce.** An interface names itself by a nonzero random value it draws and registers. The nonce
-  confers nothing beyond the badge of the call that carries it; a new sessiond instance knows no
-  nonce, and answers `UNKNOWN_INTERFACE` until the interface registers again.
+- **Nonce.** An interface names itself by a nonzero random value it draws and registers. sessiond
+  judges a request that carries a nonce by the interface that registered it, whatever badge the gate
+  admitted the call on, so a nonce is a secret of its interface: a holder of the endpoint who learns
+  it acts as that interface. A new sessiond instance knows no nonce, and answers
+  `UNKNOWN_INTERFACE` until the interface registers again.
 - **Key.** A session is named by its key, to its interface and to a stop-authority holder alike: a
   value with bit 63 set, a generation and the session's table slot. A job is named, to a
   stop-authority holder, by the key procmgr's `LIST_JOBS` gave it, nonzero and below 2^47, so never
@@ -382,7 +384,7 @@ while the service thread holds the pending reply. Without the argument every req
 | Reply | When |
 |---|---|
 | `SUCCESS` (0) | The statement was read: `data[0]` its `sequence`, `data[1]` the machine profiles taken, `data[2]` those refused, each logged, and `data[3]` 1 when this read applied the statement, else 0 |
-| `STATEMENT_REFUSED` (12) | The statement was refused as a whole, logged: `data[0]` the cause and `data[1]` its code. Causes: `REFUSED_POLICY` (1), image policy admits no statement; `REFUSED_INDEX` (2), procmgr refused the statement's index, or none is at `/data/machine/config`, the code procmgr's; `REFUSED_SEQUENCE` (3), the index's `sequence` is below the one sessiond recorded, or the record of it is damaged; `REFUSED_READER` (4), the reader crashed, exited other than 0, was interrupted or destroyed (a stop by oomd included), or outlived its deadline; `REFUSED_RECORDS` (5), the reader's records did not decode; `REFUSED_UNMADE` (6), sessiond could not make the reader, its node, its buffer or its rounds. The code is procmgr's for `REFUSED_INDEX`, the index's `sequence` for `REFUSED_SEQUENCE`, the `procmgr_labels::ObserverEvent` word of the reader's end for `REFUSED_READER` (its cause and code, as procmgr posted them; 0 only for its deadline), the failed call's code for `REFUSED_UNMADE`, and 0 otherwise |
+| `STATEMENT_REFUSED` (12) | The statement was refused as a whole, logged: `data[0]` the cause and `data[1]` its code. Causes: `REFUSED_POLICY` (1), image policy admits no statement; `REFUSED_INDEX` (2), procmgr refused the statement's index, or none is at `/data/machine/config`, the code procmgr's; `REFUSED_SEQUENCE` (3), the index's `sequence` is below the one sessiond recorded or one a session of this boot was started on, or the record is damaged; `REFUSED_READER` (4), the reader crashed, exited other than 0, was interrupted or destroyed (a stop by oomd included), or outlived its deadline; `REFUSED_RECORDS` (5), the reader's records did not decode; `REFUSED_UNMADE` (6), sessiond could not make the reader, its node, its buffer or its rounds. The code is procmgr's for `REFUSED_INDEX`, the index's `sequence` for `REFUSED_SEQUENCE`, the `procmgr_labels::ObserverEvent` word of the reader's end for `REFUSED_READER` (its cause and code, as procmgr posted them; 0 only for its deadline), the failed call's code for `REFUSED_UNMADE`, and 0 otherwise |
 | `INVALID_ARGUMENT` (5) | sessiond runs without `HOLD_ARG`, or `data[0]` names no mode |
 
 ---

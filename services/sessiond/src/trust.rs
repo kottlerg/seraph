@@ -25,20 +25,25 @@
 //! open handles, so each start holds one of as many permits from the open to
 //! the handle's close; a start past them waits for one.
 //!
-//! The machine-set mark is the highest `sequence` of the machine set a view
-//! service accepted this boot: each `INIT` carries it, a view service refuses
-//! a set below it, and its reply raises it ([`Trust::raise`]).
+//! Every open, a session's and the configuration reader's
+//! (`crate::statement`), compares the `sequence` procmgr verified with two
+//! bounds (`sessiond_owners::sequence::Bounds`) and refuses an index below
+//! either as no machine configuration, so a statement rolled back to an
+//! earlier one configures nothing. sessiond parses no trust material to do
+//! so, and no view service has a part in it. The mark is the highest
+//! `sequence` a session of this boot was started on; each session's open
+//! that passes raises it, whether or not the rest of the start succeeds
+//! ([`Trust::open`]). The floor is the highest statement `sequence`
+//! sessiond has applied, which its machine state records
+//! (`sessiond_owners::sequence`). A damaged record refuses every statement
+//! (`sequence::Floor::Damaged`).
 //!
-//! The floor is the highest statement `sequence` sessiond has applied, which
-//! its machine state records (`sessiond_owners::sequence`): every open, a
-//! session's and the configuration reader's (`crate::statement`), compares
-//! the `sequence` procmgr verified with it and refuses an index below it as
-//! no machine configuration, so a statement rolled back to an earlier one
-//! configures nothing. sessiond parses no trust material to do so. A damaged
-//! record refuses every statement ([`Floor::Damaged`]).
+//! The statement's directory and the record lie on a filesystem whose driver
+//! may never answer, so each of sessiond's own calls on it runs within
+//! [`STATE_TIMEOUT_MS`], and no lock is held across one.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use ipc::procmgr_labels::{
     INDEX_ADMIT_MAX, INDEX_HANDLES_PER_PROCESS, LocalRoot, OPEN_INDEX, OPEN_INDEX_MAX_WORDS,
@@ -46,12 +51,18 @@ use ipc::procmgr_labels::{
 };
 use ipc::{IpcMessage, procmgr_errors};
 use sessiond_config::policy::MachineConfig;
+use sessiond_owners::sequence::{self, Bounds};
 
 use crate::calls;
 
 /// The directory of the machine's provisioning statement
 /// (docs/filesystem-layout.md).
 pub const STATEMENT_DIR: &str = "/data/machine/config";
+
+/// How long the walk to [`STATEMENT_DIR`], and a read or a write of the
+/// sequence record, wait for the filesystem's answers, in milliseconds
+/// (docs/limits.md).
+const STATE_TIMEOUT_MS: u64 = 10_000;
 
 /// The rights the statement's directory is looked up with: procmgr looks its
 /// files up and reads them.
@@ -94,52 +105,38 @@ impl Admission
     }
 }
 
-/// The floor a statement's `sequence` is held to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Floor
+/// `op`, its calls bounded together by [`STATE_TIMEOUT_MS`].
+fn bounded<R>(op: impl FnOnce() -> R) -> R
 {
-    /// No record: the machine's first statement, which any `sequence`
-    /// passes.
-    Absent,
-    /// The recorded `sequence`, which a statement's must reach.
-    At(u64),
-    /// The record did not read or decode: every statement is refused until
-    /// it is rewritten or removed with the statement.
-    Damaged,
+    let now = Instant::now();
+    let until = now.checked_add(Duration::from_millis(STATE_TIMEOUT_MS));
+    std::os::seraph::with_call_deadline(until.unwrap_or(now), op)
 }
+
+/// The floor sessiond's machine state records, read once at start.
+#[derive(Clone, Copy)]
+pub struct Floor(sequence::Floor);
 
 impl Floor
 {
-    /// Whether a statement of `sequence` passes.
-    pub const fn passes(self, sequence: u64) -> bool
-    {
-        match self
-        {
-            Self::Absent => true,
-            Self::At(floor) => sequence >= floor,
-            Self::Damaged => false,
-        }
-    }
-
-    /// The floor sessiond's machine state records, read once at start;
-    /// logged when it is damaged.
+    /// Read the record; logged when it is damaged.
     pub fn read() -> Self
     {
-        use sessiond_owners::sequence::{PATH, SIZE, decode};
-        match crate::state::read(PATH, SIZE)
+        use sessiond_owners::sequence::{Floor, PATH, SIZE, decode};
+        Self(match bounded(|| crate::state::read(PATH, SIZE))
         {
-            Ok(None) => Self::Absent,
+            Ok(None) => Floor::Absent,
             // Created, and ended before its first write.
-            Ok(Some(bytes)) if bytes.is_empty() => Self::Absent,
+            Ok(Some(bytes)) if bytes.is_empty() => Floor::Absent,
             Ok(Some(bytes)) => match decode(&bytes)
             {
-                Ok(sequence) => Self::At(sequence),
+                Ok(sequence) => Floor::At(sequence),
                 Err(damage) =>
                 {
                     std::os::seraph::log!(
                         warn: "{PATH} damaged ({damage:?}): every statement is refused until it is rewritten"
                     );
-                    Self::Damaged
+                    Floor::Damaged
                 }
             },
             Err(e) =>
@@ -148,9 +145,9 @@ impl Floor
                     warn: "{PATH} not read ({:?}): every statement is refused",
                     e.kind()
                 );
-                Self::Damaged
+                Floor::Damaged
             }
-        }
+        })
     }
 }
 
@@ -163,12 +160,12 @@ pub enum Refused
     /// procmgr refused the index with this code, or a step of sessiond's own
     /// failed (0).
     Index(u64),
-    /// The index's `sequence` is below the floor, or the floor is damaged.
+    /// The index's `sequence`, this one, is below the floor or the mark, or
+    /// the floor is damaged.
     Sequence(u64),
 }
 
-/// The admission, the open handles' permits, the machine-set mark and the
-/// floor.
+/// The admission, the open handles' permits, and the floor and the mark.
 pub struct Trust
 {
     admission: Option<Admission>,
@@ -176,9 +173,8 @@ pub struct Trust
     taken: Mutex<usize>,
     /// Notified, under no lock, when a permit is given back.
     freed: Condvar,
-    mark: AtomicU64,
-    /// The floor; each section is a read or a raise.
-    floor: Mutex<Floor>,
+    /// The floor and the mark; each section is a compare or a raise.
+    bounds: Mutex<Bounds>,
 }
 
 impl Trust
@@ -191,33 +187,31 @@ impl Trust
             admission: admission.copied(),
             taken: Mutex::new(0),
             freed: Condvar::new(),
-            mark: AtomicU64::new(0),
-            floor: Mutex::new(floor),
+            bounds: Mutex::new(Bounds::new(floor.0)),
         }
     }
 
-    /// The floor, locked; each section is a read or a raise, so a poisoned
-    /// lock is taken as it is.
-    fn floor(&self) -> MutexGuard<'_, Floor>
+    /// The floor and the mark, locked; each section is a compare or a raise,
+    /// so a poisoned lock is taken as it is.
+    fn bounds(&self) -> MutexGuard<'_, Bounds>
     {
-        self.floor.lock().unwrap_or_else(PoisonError::into_inner)
+        self.bounds.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Record `sequence`, a statement's sessiond applied, as the floor: in
     /// the machine state first, then here. A record not written is logged,
-    /// and the floor stays as it was.
+    /// and the floor stays as it was. One statement is applied in a boot
+    /// (`Sessiond::apply`), so no two writes overlap.
     pub fn record(&self, sequence: u64)
     {
         use sessiond_owners::sequence::{PATH, encode};
-        let mut floor = self.floor();
-        if let Floor::At(at) = *floor
-            && at >= sequence
+        if !self.bounds().records(sequence)
         {
             return;
         }
-        match crate::state::write(PATH, &encode(sequence))
+        match bounded(|| crate::state::write(PATH, &encode(sequence)))
         {
-            Ok(()) => *floor = Floor::At(sequence),
+            Ok(()) => self.bounds().recorded(sequence),
             Err(e) => std::os::seraph::log!(
                 warn: "{PATH} not written ({:?}): the floor stays below sequence {sequence}",
                 e.kind()
@@ -232,19 +226,6 @@ impl Trust
         self.taken.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The machine-set mark: the highest machine-set `sequence` a view
-    /// service accepted this boot.
-    pub fn mark(&self) -> u64
-    {
-        self.mark.load(Ordering::Acquire)
-    }
-
-    /// Raise the mark to `sequence`, a view service's `INIT` answer.
-    pub fn raise(&self, sequence: u64)
-    {
-        self.mark.fetch_max(sequence, Ordering::AcqRel);
-    }
-
     /// Slots a session's start takes of the statement, none of which the
     /// session keeps: the directory `OPEN_INDEX` moves, the handle, held
     /// until the view service has read the machine set, and the charge
@@ -252,12 +233,25 @@ impl Trust
     pub const OPEN_SLOTS: u64 = 4;
 
     /// Open the statement for a session's start: its handle, held with a
-    /// permit, waited for when every permit is taken, until dropped; `None`
-    /// when image policy admits no statement, and when procmgr refuses it, its
-    /// `sequence` is below the floor or a step fails, logged.
+    /// permit, waited for when every permit is taken, until dropped, and the
+    /// mark raised to its `sequence`; `None` when image policy admits no
+    /// statement, and when procmgr refuses it, its `sequence` is below the
+    /// floor or the mark or a step fails, logged.
     pub fn open(&self) -> Option<Opened<'_>>
     {
         self.open_index()
+            .and_then(|opened| {
+                // Compared again as it is raised: another session's start may
+                // have raised the mark since the open's compare.
+                if self.bounds().start(opened.sequence)
+                {
+                    Ok(opened)
+                }
+                else
+                {
+                    Err(Refused::Sequence(opened.sequence))
+                }
+            })
             .inspect_err(|refused| match refused
             {
                 Refused::Policy => (),
@@ -265,14 +259,14 @@ impl Trust
                     warn: "the machine's statement was refused, code {code:#x}: the session runs on the image's sets"
                 ),
                 Refused::Sequence(sequence) => std::os::seraph::log!(
-                    warn: "the machine's statement of sequence {sequence} is below the one applied: the session runs on the image's sets"
+                    warn: "the machine's statement of sequence {sequence} is below one applied or one a session of this boot ran on: the session runs on the image's sets"
                 ),
             })
             .ok()
     }
 
-    /// Open the statement as [`Self::open`] does, for a session's start or
-    /// the configuration reader's run: the handle, or why there is none,
+    /// Open the statement as [`Self::open`] does, for the configuration
+    /// reader's run, which raises no mark: the handle, or why there is none,
     /// not logged.
     pub fn open_index(&self) -> Result<Opened<'_>, Refused>
     {
@@ -296,8 +290,8 @@ impl Trust
             pin: reply.pin,
             _permit: held,
         };
-        let floor = *self.floor();
-        if floor.passes(reply.sequence)
+        let passes = self.bounds().passes(reply.sequence);
+        if passes
         {
             Ok(opened)
         }
@@ -398,7 +392,8 @@ fn copy(handle: u64) -> Option<u64>
 
 /// `OPEN_INDEX` of the statement at [`STATEMENT_DIR`] under `admission`:
 /// the handle and the reply's words, or procmgr's code (0 for a step of
-/// sessiond's own).
+/// sessiond's own). The walk to the directory is bounded
+/// ([`STATE_TIMEOUT_MS`]): it holds a permit.
 fn open_index(admission: &Admission) -> Result<(u64, OpenIndexReply), u64>
 {
     let pins = admission.pins.get(..admission.count).unwrap_or_default();
@@ -411,11 +406,13 @@ fn open_index(admission: &Admission) -> Result<(u64, OpenIndexReply), u64>
     .ok_or(0u64)?;
     let mut words = [0u64; OPEN_INDEX_MAX_WORDS];
     let len = request.encode(&mut words);
-    let dir = std::os::seraph::namespace_lookup_dir(
-        std::os::seraph::root_dir_cap(),
-        STATEMENT_DIR,
-        DIRECTORY_RIGHTS,
-    )
+    let dir = bounded(|| {
+        std::os::seraph::namespace_lookup_dir(
+            std::os::seraph::root_dir_cap(),
+            STATEMENT_DIR,
+            DIRECTORY_RIGHTS,
+        )
+    })
     .map_err(|_| procmgr_errors::FILE_MISMATCH)?;
     let msg = IpcMessage::builder(OPEN_INDEX)
         .words(0, words.get(..len).unwrap_or_default())

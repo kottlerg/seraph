@@ -476,23 +476,24 @@ passes.
 
 **A set** maps each identifier to one (root pin, seal hash) with the app's listing: the command
 names of its unhidden `terminal` and `none` entries, and whether it has an unhidden `display` entry.
-No identifier holds two rows. The `sequence` is the rollback floor of the set's apps within one
-boot: the view service refuses a machine set below the highest this boot has seen (§ Scopes, The
-machine set), and by design intent an owner's set below the highest this boot has seen for that
-owner (application-model.md § Stores and sets; #2172).
-The image set and the test sets under `/system/tests/apps/` carry the `sequence` 1
-(`APP_SET_SEQUENCE` in `xtask/src/apps/mod.rs`): they change only with the image, so a boot
-holds one of each and their `sequence` orders nothing, their rollback being the image's (§ Rollback
-Floor). The machine sets the build signs for svctest, which a boot does accept in place of one
-another, carry the test statement's `sequence`, 2, and the older statement's, 1 (`SEQUENCE` and
-`OLDER_SEQUENCE` in `services/svctest/fixtures/src/statements.rs`).
-A change that has the build sign another set a boot can accept in place of an earlier one of
-its scope gives such a set a `sequence` that each later
-release of it raises, in place of the constant.
-A set's role and name follow its scope: the image set, `/system/config/apps.set`, is signed in the
-configuration role under its install path; the machine set is a file of the provisioning
-statement, in the machine-configuration role (§ Scopes); an owner's set is in the owner-trust role
-under its install path (#2172).
+No identifier holds two rows. The `sequence` orders the releases of one set. What refuses an older
+set depends on its scope. A machine set is a file of the provisioning statement, whose index's
+`sequence` is the rollback floor of all its files (§ Scopes, The statement's `sequence`): nothing on
+the machine compares the machine set's own, which its signer raises with each release and the view
+service logs. An owner's set is in no statement, so by design intent its own `sequence` is its
+floor: a set below the highest this boot has seen for that owner is refused (application-model.md §
+Stores and sets; #2172). The image set and the test sets under `/system/tests/apps/` carry the
+`sequence` 1 (`APP_SET_SEQUENCE` in `xtask/src/apps/mod.rs`): they change only with the image, so a
+boot holds one of each and their `sequence` orders nothing, their rollback being the image's (§
+Rollback Floor). The machine sets the build signs for svctest, which svctest puts in place of one
+another in one boot, carry the test statement's `sequence`, 2, and the older statement's, 1
+(`SEQUENCE` and `OLDER_SEQUENCE` in `services/svctest/fixtures/src/statements.rs`). A change that
+has the build sign another set a boot can accept in place of an earlier one of its scope gives such
+a set a `sequence` that each later release of it raises, in place of the constant. A set's role and
+name follow its scope: the image set, `/system/config/apps.set`, is signed in the configuration role
+under its install path; the machine set is a file of the provisioning statement, in the
+machine-configuration role (§ Scopes); an owner's set is in the owner-trust role under its install
+path (#2172).
 
 ---
 
@@ -946,16 +947,16 @@ store to the running system, on riscv64 and on x86_64's OVMF built without SMM, 
 system writes the store's flash directly and can lower or delete the floor for the boots after it
 (§ Trust Store, The effective lock).
 
-**Release-line roles.** The floor binds a record whose `roles` holds a role of the project's
-release line (kernel, init, boot module, service, driver, program, data, configuration, enrolment;
+**Release-line roles.** The floor binds a record whose `roles` holds a role of the project's release
+line (kernel, init, boot module, service, driver, program, data, configuration, enrolment;
 `objsig::RoleSet::RELEASE_LINE`), whatever else it holds, and no other record: app,
 machine-configuration, owner-trust and boot-configuration are bound by the freshness of their own
-kind: an app's by its set's `sequence` (§ Seals and Sets; an owner's set by design intent, #2172), a
-provisioning
-statement's by its index's `sequence`, against the floor sessiond records in machine state (§
-Scopes), and a boot configuration the local signer signs by its counter, design intent
-([#1416](https://github.com/kottlerg/seraph/issues/1416)). The certificate
-ranges of a key's chain still bound every record it signs.
+kind: a provisioning statement's by its index's `sequence`, against the bounds sessiond keeps (§
+Scopes, The statement's `sequence`), an app of the machine set's by the statement that holds the
+set, an app of an owner's set by that set's `sequence`, design intent (§ Seals and Sets; #2172), and
+a boot configuration the local signer signs by its counter, design intent
+([#1416](https://github.com/kottlerg/seraph/issues/1416)). The certificate ranges of a key's chain
+still bound every record it signs.
 
 The floor rises only when a release raises its store's floor (§ Signing), a deliberate revocation,
 and not on every release; the release that brings the enrolled store's version 2 is one, at
@@ -1276,15 +1277,29 @@ only for a reader whose boot store or set gives the seal's root the usage it ver
 
 **The machine set**, the statement's `apps.set`, is read by the session's view service through the
 same handle (`READ_MEMBER`), which sessiond passes it in `INIT`, and composed with the image's sets.
-Its `sequence` holds within a boot: sessiond passes in `INIT` the highest machine-set `sequence` a
-view service has reported this boot, the view service refuses and logs a set below it and composes
-none of its apps, and reports the `sequence` of the set it accepted; sessiond stores and compares a
-number and parses no trust material. sessiond checks the index's `sequence` against the floor it
-records in machine state, `/data/machine/state/sessiond/statement`, at every `OPEN_INDEX`, and
-refuses an index below it as no machine configuration
-([session-supervision.md](session-supervision.md) § The configuration reader). A restore made while
-the system is off brings an older record back with an older statement, which only the local signer's
-counter would catch (design intent, [#1416](https://github.com/kottlerg/seraph/issues/1416)).
+Its freshness is the statement's.
+
+**The statement's `sequence`.** At every `OPEN_INDEX` sessiond compares the index's `sequence`,
+which procmgr verified, with two bounds, and refuses an index below either whole, as no machine
+configuration: no trust root, set, profile or grant of it reaches a session. sessiond compares a
+number and parses no trust material, and no session's process has a part in it.
+
+- The floor is the highest `sequence` sessiond has applied, which it records in machine state,
+  `/data/machine/state/sessiond/statement` ([session-supervision.md](session-supervision.md) § The
+  configuration reader).
+- The mark is the highest `sequence` a session of this boot was started on, in sessiond's memory
+  alone. A session runs on the statement it finds, which sessiond need not have applied: one put in
+  place while the system runs is applied at the next boot, and the image's boot profiles start
+  before the boot's read. A session's start raises the mark once it has opened the statement,
+  whether or not the rest of the start succeeds.
+
+A machine set whose own `sequence` is below an earlier one's is composed when its index is not
+older: the signer that raised the index's vouches for every file it names. A newer statement that
+proves bad once a session has started on it cannot be backed out to the older one before a reboot,
+nor after one that applied it; the way out is a statement signed with a `sequence` above it. A
+restore made while the system is off brings an older record back with an older statement, which only
+the local signer's counter would catch (design intent,
+[#1416](https://github.com/kottlerg/seraph/issues/1416)).
 
 **Recovery of the floor.** sessiond never repairs the record. One that is damaged refuses every
 statement, and one above a statement's `sequence` refuses that statement. The statement's writer,

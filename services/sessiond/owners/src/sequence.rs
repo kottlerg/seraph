@@ -12,6 +12,10 @@
 //! every statement until the statement's writer rewrites or removes it with
 //! the statement (docs/signing.md § Scopes). The format, byte by byte, is
 //! services/sessiond/docs/owner-registry.md § The sequence record's.
+//!
+//! [`Bounds`] holds what a statement's `sequence` is compared with: the
+//! recorded [`Floor`], and the mark, the highest `sequence` a session of
+//! this boot was started on.
 
 use crate::crc32c;
 
@@ -35,6 +39,87 @@ const SEQUENCE_AT: usize = 16;
 /// The offset of the CRC-32C of every byte before it, in little-endian order,
 /// after which the record's last four bytes are held at zero.
 const CHECKSUM_AT: usize = 24;
+
+/// The floor a statement's `sequence` is held to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Floor
+{
+    /// No record: the machine's first statement, which any `sequence`
+    /// passes.
+    Absent,
+    /// The recorded `sequence`, which a statement's must reach.
+    At(u64),
+    /// The record did not read or decode: every statement is refused until
+    /// it is rewritten or removed with the statement.
+    Damaged,
+}
+
+/// What the `sequence` of a statement sessiond opens is held to: the
+/// [`Floor`], which outlives the boot, and the mark, which does not. A
+/// session runs on the statement it finds, which sessiond need not have
+/// applied: one put in place after the boot's read is applied by the next
+/// boot, and a boot's sessions start before its read. The mark orders the
+/// statements such sessions run on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds
+{
+    floor: Floor,
+    /// The highest `sequence` a session of this boot was started on; 0
+    /// before the first.
+    mark: u64,
+}
+
+impl Bounds
+{
+    /// The bounds at sessiond's start, before any session.
+    #[must_use]
+    pub const fn new(floor: Floor) -> Self
+    {
+        Self { floor, mark: 0 }
+    }
+
+    /// Whether a statement of `sequence` reaches the floor and the mark.
+    #[must_use]
+    pub const fn passes(&self, sequence: u64) -> bool
+    {
+        let floor = match self.floor
+        {
+            Floor::Absent => true,
+            Floor::At(floor) => sequence >= floor,
+            Floor::Damaged => false,
+        };
+        floor && sequence >= self.mark
+    }
+
+    /// Whether a session starts on a statement of `sequence`, which must
+    /// pass ([`Self::passes`]); one that does raises the mark to it.
+    pub const fn start(&mut self, sequence: u64) -> bool
+    {
+        let passes = self.passes(sequence);
+        if passes
+        {
+            self.mark = sequence;
+        }
+        passes
+    }
+
+    /// Whether the floor is below `sequence`, an applied statement's, so
+    /// the record is to be written.
+    #[must_use]
+    pub const fn records(&self, sequence: u64) -> bool
+    {
+        !matches!(self.floor, Floor::At(at) if at >= sequence)
+    }
+
+    /// Raise the floor to `sequence`, once the record holds it.
+    pub const fn recorded(&mut self, sequence: u64)
+    {
+        if self.records(sequence)
+        {
+            self.floor = Floor::At(sequence);
+        }
+    }
+}
 
 /// Why the record does not decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,7 +249,41 @@ mod proofs
 #[cfg(test)]
 mod tests
 {
-    use super::{Damage, SIZE, decode, encode};
+    use super::{Bounds, Damage, Floor, SIZE, decode, encode};
+
+    // Defect caught: a mark that no session's start raises, that a refused
+    // start or a read raises, that takes the floor's record for written, or
+    // that lets a statement older than a session's pass.
+    #[test]
+    fn a_statement_older_than_a_sessions_is_refused()
+    {
+        let mut bounds = Bounds::new(Floor::Absent);
+        assert!(bounds.passes(0) && bounds.passes(9));
+        assert!(bounds.start(5));
+        assert!(!bounds.passes(4) && bounds.passes(5) && bounds.passes(9));
+        assert!(!bounds.start(4));
+        assert!(bounds.start(5) && bounds.start(7));
+        assert!(!bounds.start(5));
+        assert!(bounds.records(7), "the mark is no record");
+        bounds.recorded(7);
+        assert!(!bounds.records(7) && !bounds.records(6) && bounds.records(8));
+    }
+
+    // Defect caught: a floor that lets a statement below the record pass,
+    // that falls, or that a damaged record does not close.
+    #[test]
+    fn a_statement_below_the_floor_is_refused()
+    {
+        let mut bounds = Bounds::new(Floor::At(3));
+        assert!(!bounds.start(2) && bounds.passes(3));
+        bounds.recorded(2);
+        assert!(!bounds.passes(2));
+        bounds.recorded(4);
+        assert!(!bounds.passes(3) && bounds.start(4));
+        let mut damaged = Bounds::new(Floor::Damaged);
+        assert!(!damaged.start(0) && !damaged.start(u64::MAX));
+        assert!(damaged.records(0));
+    }
 
     #[test]
     fn a_sequence_reads_back_as_written()

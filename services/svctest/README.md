@@ -1207,8 +1207,10 @@ its `machine` entry in `/commands`, answers `identity` with the machine scope an
 label (`machine test root`), its view's `RESOLVE_APP` of both entries succeeds, and the session's
 view service logs `machine set of sequence 2 composed`. With the older statement
 (`/system/tests/statements/older/`, `sequence` 1) written in place of the test statement, an
-`app-leader` session's view service logs `machine set refused: its sequence 1 is below 2` and its
-`/apps` lacks the machine app. With the unsigned statement in its place, an open of the
+`app-leader` session's `/apps` lacks the machine app, and an open of the `machine-unadmitted`
+profile is refused as with the unsigned statement, sessiond logging `the machine's statement of
+sequence 1 is below one applied` for each: no statement is applied yet, so what bounds them is the
+statement the first session was started on. With the unsigned statement in its place, an open of the
 `machine-unadmitted` profile, whose one set is the machine set signed as an image set
 (`/data/machine/apps.set`), replies `CREATE_FAILED` with the view service's `NOT_FOUND`, since the
 session's tree holds no machine root, so its view service refuses the app's row and logs

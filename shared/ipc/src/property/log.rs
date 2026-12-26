@@ -1594,7 +1594,7 @@ pub(crate) fn log_minter_requests_hold(msg: &IpcMessage, badge: u64)
 
 /// A session-minter request on `msg` badged `badge` that `table` admits,
 /// [`log_labels::TABLE`] or its session-minter rows alone, is read as its
-/// badge's minter, an `OPEN_SESSION`'s profile name of the name form, or
+/// badge's minter, an `OPEN_SESSION`'s profile name of [`profile_name_ok`]'s form, or
 /// refused with one of the decoder's codes: the read, when there is one.
 pub(crate) fn log_minter_request_decodes(
     table: &Table<LogOp, BadgeLayout>,
@@ -1603,8 +1603,7 @@ pub(crate) fn log_minter_request_decodes(
 ) -> Option<(crate::log_labels::Minter, crate::log_labels::MinterRequest)>
 {
     use crate::log_labels::{
-        Minter, MinterRequest, PROFILE_NAME_MAX, SESSION_INVALID, SESSION_UNAUTHORIZED,
-        decode_minter,
+        Minter, MinterRequest, SESSION_INVALID, SESSION_UNAUTHORIZED, decode_minter,
     };
     let msg = IpcMessage { badge, ..*msg };
     let admitted = gate::gate_with(table, &msg, |_| {}).ok()?;
@@ -1625,11 +1624,7 @@ pub(crate) fn log_minter_request_decodes(
             {
                 let name = open.profile.as_bytes();
                 assert!(
-                    !name.is_empty()
-                        && name.len() <= PROFILE_NAME_MAX
-                        && name.iter().all(|&b| b.is_ascii_lowercase()
-                            || b.is_ascii_digit()
-                            || matches!(b, b'.' | b'_' | b'+' | b'-')),
+                    profile_name_ok(name.len(), |i| name.get(i).copied().unwrap_or(0)),
                     "a profile name outside the name form was read"
                 );
             }

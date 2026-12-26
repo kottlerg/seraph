@@ -253,7 +253,9 @@ pub struct EntryView
 /// Reply payload returned by [`NamespaceBackend::read_memory`].
 ///
 /// `memory_cap` is a single-page Memory cap with `MAP` rights
-/// (read-only mapping authority) covering the cached file page. The cookie value echoes the
+/// (read-only mapping authority) covering a page of the reply's own, which
+/// holds a copy of the file's bytes and zeros elsewhere, never a page the
+/// backend keeps for itself or lent another caller. The cookie value echoes the
 /// caller-supplied request cookie unchanged. `bytes_valid` is bounded
 /// by file end, the current backend cluster boundary, and the page
 /// tail. Both it and `memory_data_offset` are at most a page, so their
@@ -261,7 +263,7 @@ pub struct EntryView
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct MemoryReply
 {
-    /// Single-page Memory cap (`MAP` rights) covering the cached page.
+    /// Single-page Memory cap (`MAP` rights) covering the page lent.
     pub memory_cap: u64,
     /// Bytes of valid file content starting at `memory_data_offset`.
     pub bytes_valid: u32,
@@ -350,8 +352,8 @@ pub trait NamespaceBackend
         dst: &mut [u8],
     ) -> Result<usize, NsError>;
 
-    /// Memory-cap read: return a Memory cap covering the cached page for
-    /// `file` at `offset`, with `cookie` recorded for cooperative
+    /// Memory-cap read: return a Memory cap covering a page that holds
+    /// `file`'s bytes at `offset`, with `cookie` recorded for cooperative
     /// release.
     ///
     /// # Errors

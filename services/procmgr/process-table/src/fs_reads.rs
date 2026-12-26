@@ -9,7 +9,7 @@
 //! The count and offset in an `FS_READ_MEMORY` reply come from the fs
 //! driver, which procmgr does not trust with its own memory: an in-page
 //! offset or count past the page would make procmgr read past the page it
-//! mapped. [`cache_page_range`] rejects such a reply before procmgr copies a
+//! mapped. [`lent_page_range`] rejects such a reply before procmgr copies a
 //! byte (see `services/fs/docs/fs-driver-protocol.md` for what the driver
 //! promises). Which caps and how many words a reply carries is the reply
 //! gate's to judge (`ipc::reply::take`). The read's session is
@@ -22,15 +22,15 @@ use core::ops::Range;
 use ipc::reply::Fault;
 
 /// The max of the sub-node a file read's session is charged to, in pages:
-/// 11, what one read costs on a file server that checks what it serves. A
-/// driver records the session, the read's one open and the one page procmgr
-/// holds at a time in the session's first page
-/// (services/fs/docs/fs-driver-protocol.md § Label 23). The view service,
-/// which checks each block of an app's file against its seal before it hands
-/// it over, also charges the open a page for each level of the file's hash
-/// tree, at most `objsig::app::tree::MAX_NODE_LEVELS`, and the page each
-/// `FS_READ_MEMORY` copies its checked block into, of which procmgr holds
-/// one at a time (services/viewd/docs/apps.md § Charging). The max also bounds
+/// 11, what one read costs on a file server that checks what it serves. Every
+/// file server records the session, the read's one open and the lent page
+/// procmgr holds in the session's first page
+/// (services/fs/docs/fs-driver-protocol.md § Label 23), and charges the page
+/// each `FS_READ_MEMORY` lends, of which procmgr holds one at a time (§ Label
+/// 7). The view service, which checks each block of an app's file against its
+/// seal before it hands it over, also charges the open a page for each level
+/// of the file's hash tree, at most `objsig::app::tree::MAX_NODE_LEVELS`
+/// (services/viewd/docs/apps.md § Charging). The max also bounds
 /// what a file server, which procmgr does not trust, can charge the account
 /// per read, until the read's session ends. The node is not procmgr's own but
 /// the creator's or the sender's, so procmgr sets the bound rather than
@@ -65,14 +65,14 @@ pub const fn fs_refusal(fault: Fault) -> u64
     }
 }
 
-/// The byte range of a mapped cache page an `FS_READ_MEMORY` reply names:
+/// The byte range of a mapped lent page an `FS_READ_MEMORY` reply names:
 /// `bytes_valid` bytes starting `data_offset` bytes into the page.
 ///
 /// Returns `None` when the range does not lie within one `page_size` page
 /// (including an offset or count whose sum overflows), so procmgr never
 /// builds a slice past the single page it mapped.
 #[must_use]
-pub fn cache_page_range(
+pub fn lent_page_range(
     data_offset: usize,
     bytes_valid: usize,
     page_size: usize,
@@ -125,17 +125,17 @@ mod tests
     }
 
     #[test]
-    fn cache_page_range_accepts_a_range_ending_at_the_page_end()
+    fn lent_page_range_accepts_a_range_ending_at_the_page_end()
     {
-        assert_eq!(cache_page_range(0, 4096, 4096), Some(0..4096));
-        assert_eq!(cache_page_range(4000, 96, 4096), Some(4000..4096));
+        assert_eq!(lent_page_range(0, 4096, 4096), Some(0..4096));
+        assert_eq!(lent_page_range(4000, 96, 4096), Some(4000..4096));
     }
 
     #[test]
-    fn cache_page_range_rejects_a_range_past_the_page_or_overflowing()
+    fn lent_page_range_rejects_a_range_past_the_page_or_overflowing()
     {
-        assert_eq!(cache_page_range(4000, 97, 4096), None);
-        assert_eq!(cache_page_range(4097, 0, 4096), None);
-        assert_eq!(cache_page_range(usize::MAX, 2, 4096), None);
+        assert_eq!(lent_page_range(4000, 97, 4096), None);
+        assert_eq!(lent_page_range(4097, 0, 4096), None);
+        assert_eq!(lent_page_range(usize::MAX, 2, 4096), None);
     }
 }

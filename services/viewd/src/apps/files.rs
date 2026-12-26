@@ -18,11 +18,10 @@
 //! checks the nodes of its path not kept, each into a buffer of viewd's
 //! before it is hashed, checks the block's leaf against its level-0 node
 //! (`viewd_apps::FileCheck::block`), and hands over only the checked bytes:
-//! `FS_READ` in its reply, `FS_READ_MEMORY` as a copy in a page viewd alone
-//! held until the check, charged through the same handle and handed over
-//! map-only. A file of one block is checked by its SHA-512 at each read. A
-//! read on a node cap, which names no open, checks its blocks' paths in the
-//! same way on the heap and keeps nothing.
+//! `FS_READ` in its reply, `FS_READ_MEMORY` as a copy in a page charged
+//! through the same handle and lent map-only. A file of one block is checked by
+//! its SHA-512 at each read. A read on a node cap, which names no open, checks
+//! its blocks' paths in the same way on the heap and keeps nothing.
 //!
 //! The seal's own files, `seal` and `seal.<i>` (`viewd_apps::SealFile`),
 //! have no line and no tree: `FS_OPEN` checks the store's file's length and
@@ -33,10 +32,11 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-use fs_session::charged::{Grant, PageWindow, release_page};
+use fs_session::charged::{Grant, PageWindow, release_page, request_page};
+use fs_session::lent::{self, Lent, LentBytes};
 use fs_session::page::PageStore;
 use fs_session::request::{
-    OpenRequest, Started, record_open, request_session, start_session, sweep_sessions,
+    OpenRequest, Started, lend_page, record_open, request_session, start_session, sweep_sessions,
 };
 use fs_session::sweep::SweepSchedule;
 use ipc::IpcMessage;
@@ -52,7 +52,7 @@ use viewd_apps::{
 };
 
 use super::{Apps, Request, State, Undo, reply_keeping_none};
-use crate::handed::{self, take_page};
+use crate::tmpfs::pages::hold_headroom;
 
 /// Opens of the view's app trees at once, in every session; an open past
 /// it refused `TOO_MANY_OPEN` (docs/limits.md).
@@ -210,7 +210,10 @@ impl NodeCache for PageCache<'_>
             .ok_or(Fault::Memory)?;
         let page = self.window.page_mut(*no).ok_or(Fault::Memory)?;
         page.0.fill(0);
-        fill(page, node);
+        page.bytes_mut()
+            .get_mut(..node.len())
+            .ok_or(Fault::Memory)?
+            .copy_from_slice(node);
         Ok(())
     }
 
@@ -266,29 +269,26 @@ fn release_pages(pages: Vec<(Grant, u32)>, window: &mut PageWindow)
     }
 }
 
-/// Write `bytes` into `page`'s words from its start, little-endian.
-///
-/// The whole words are converted as 8-byte arrays, which compiles to one copy
-/// in both profiles; only a last partial word is assembled a byte at a time.
-fn fill(page: &mut fs_session::page::Page, bytes: &[u8])
+/// A page charged through `handle`, mapped in `window`: its grant and its
+/// number; the code of the refusal otherwise, nothing kept.
+fn take_page(window: &mut PageWindow, handle: u64) -> Result<(Grant, u32), u64>
 {
-    let (words, tail) = bytes.as_chunks::<8>();
-    for (word, chunk) in page.0.iter_mut().zip(words)
+    if !hold_headroom()
     {
-        *word = u64::from_le_bytes(*chunk);
+        return Err(ipc::fs_errors::TOO_MANY_OPEN);
     }
-    if tail.is_empty()
+    // SAFETY: the IPC buffer is the calling thread's registered one, and the
+    // request it serves was read out of it before this call and is answered
+    // after it.
+    let grant = unsafe { request_page(handle, std::os::seraph::current_ipc_buf()) }?;
+    match window.map(grant.cap)
     {
-        return;
-    }
-    if let Some(word) = page.0.get_mut(words.len())
-    {
-        let mut le = [0u8; 8];
-        for (dst, src) in le.iter_mut().zip(tail)
+        Ok(no) => Ok((grant, no)),
+        Err(code) =>
         {
-            *dst = *src;
+            release_page(grant);
+            Err(code)
         }
-        *word = u64::from_le_bytes(le);
     }
 }
 
@@ -606,7 +606,7 @@ impl Apps
         {
             // The opens of clients that are gone are ended only by a sweep,
             // whose schedule counts new sessions, not opens.
-            sweep_sessions(&self.sessions, sweeps, self);
+            sweep_sessions(&self.sessions, sweeps);
             self.drop_ended_opens();
         }
         if self.state().opens.len() >= OPENS_MAX
@@ -648,7 +648,7 @@ impl Apps
         else
         {
             // Closing the open deletes its release SEND.
-            self.sessions().close(OpenRef(id), self);
+            self.sessions().close(OpenRef(id));
             self.drop_ended_opens();
             return Err(ipc::fs_errors::IO_ERROR);
         };
@@ -919,18 +919,18 @@ impl Apps
         };
         if offset >= length
         {
-            reply.set(handed::answer(offset, cookie, None));
+            reply.set(lent::reply(cookie, None));
             return None;
         }
-        match self.hand_over(open, offset, cookie)
+        match self.lend(open, offset, cookie)
         {
             Ok(page) =>
             {
                 // A reply the client's `CSpace` cannot take leaves the child
                 // here, and the send deletes it; the loop then gives the page
                 // back.
-                reply.set_or_delete_caps(handed::answer(offset, cookie, Some(page)));
-                Some(Undo::Page { open, cookie })
+                reply.set_or_delete_caps(lent::reply(cookie, page));
+                page.map(|_| Undo::Page { open, cookie })
             }
             Err(code) =>
             {
@@ -940,57 +940,66 @@ impl Apps
         }
     }
 
-    /// [`Self::read_memory`]'s steps for the block at `offset`: the bytes
-    /// of the file the page holds and the client's cap on the page, held on
-    /// `open` under `cookie`; the code to answer otherwise, nothing kept.
-    fn hand_over(&self, open: OpenRef, offset: u64, cookie: u64) -> Result<(usize, u64), u64>
+    /// [`Self::read_memory`]'s steps for the block at `offset`: the page
+    /// lent, held on `open` under `cookie`; the code to answer otherwise,
+    /// nothing kept. The block is read and checked before the page is taken.
+    fn lend(&self, open: OpenRef, offset: u64, cookie: u64) -> Result<Option<Lent>, u64>
     {
-        let handle = handed::fund(open, &self.sessions)?;
         let index = offset / BLOCK;
         let mut buffer = block_buffer()?;
-        // A seal file is read and checked whole before the opens are locked;
-        // the block is then the checked file's.
         let mut whole = Vec::new();
         let sealed = match self.open_seal(open)?
         {
             Some((app, seal)) => Some(self.seal_bytes(app, &seal, &mut whole)?),
             None => None,
         };
-        let (grant, len) = {
-            let mut state = self.state();
-            let State { opens, window, .. } = &mut *state;
-            let block = if let Some(checked) = &sealed
-            {
-                let from = usize::try_from(index.saturating_mul(BLOCK))
-                    .map_err(|_| ipc::fs_errors::IO_ERROR)?;
-                let bytes = checked.bytes().get(from..).unwrap_or_default();
-                bytes.get(..BLOCK_LEN).unwrap_or(bytes)
-            }
-            else
-            {
-                let file = opens
-                    .iter_mut()
-                    .find(|file| file.open == open)
-                    .ok_or(ipc::fs_errors::INVALID_BADGE)?;
-                let app = file.app;
-                let Opened::Line(file) = &mut file.opened
-                else
-                {
-                    return Err(ipc::fs_errors::INVALID_BADGE);
-                };
-                file.checked_block(window, index, &mut buffer, self, app)?
-                    .bytes()
-            };
-            let len = block.len();
-            let filled = handed::filled_page(window, handle, |page| {
-                fill(page, block);
-                Ok(len)
-            });
-            drop(state);
-            filled?
+        let block = if let Some(checked) = &sealed
+        {
+            let from = usize::try_from(index.saturating_mul(BLOCK))
+                .map_err(|_| ipc::fs_errors::IO_ERROR)?;
+            let bytes = checked.bytes().get(from..).unwrap_or_default();
+            bytes.get(..BLOCK_LEN).unwrap_or(bytes)
+        }
+        else
+        {
+            self.open_block(open, index, &mut buffer)?.bytes()
         };
-        let child = self.handed.hand_over(grant, open, cookie, &self.sessions)?;
-        Ok((len, child))
+        let at = offset % PAGE_SIZE;
+        let len = (block.len() as u64).saturating_sub(at);
+        lend_page(open, cookie, &self.sessions, self, |page| {
+            let (held, _) = page
+                .bytes_mut()
+                .split_at_mut_checked(block.len())
+                .ok_or(ipc::fs_errors::IO_ERROR)?;
+            held.copy_from_slice(block);
+            Ok((len > 0).then_some(LentBytes { at, len }))
+        })
+    }
+
+    /// Block `index` of the line's file `open` names, read into `buffer` and
+    /// checked by its path.
+    fn open_block<'b>(
+        &self,
+        open: OpenRef,
+        index: u64,
+        buffer: &'b mut [u8],
+    ) -> Result<Checked<'b>, u64>
+    {
+        let mut state = self.state();
+        let State { opens, window, .. } = &mut *state;
+        let file = opens
+            .iter_mut()
+            .find(|file| file.open == open)
+            .ok_or(ipc::fs_errors::INVALID_BADGE)?;
+        let app = file.app;
+        let Opened::Line(file) = &mut file.opened
+        else
+        {
+            return Err(ipc::fs_errors::INVALID_BADGE);
+        };
+        let checked = file.checked_block(window, index, buffer, self, app);
+        drop(state);
+        checked
     }
 
     /// The app and the seal file of `open`; `None` for an open of a line's

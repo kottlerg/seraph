@@ -19,7 +19,7 @@
 //! and takes no other lock while holding it.
 //!
 //! Used for foreign Memory mappings: MMIO from devmgr, DMA buffers from
-//! drivers, shmem backings, zero-copy file pages from fs drivers, ELF-load
+//! drivers, shmem backings, file pages fs drivers lend, ELF-load
 //! scratch in procmgr, and spawned-thread stacks and IPC buffers. The byte
 //! heap (`#[global_allocator]`) is a disjoint surface owned by
 //! `sys::alloc::seraph`.

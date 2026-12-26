@@ -85,6 +85,9 @@ pub enum Fault
     DropWrite,
     /// A write reaches its sectors and is still reported failed.
     FailAfterWrite,
+    /// A write reaches its sectors and is reported done, by a reply that
+    /// carries a capability, which no transfer's reply may.
+    CapWithWrite,
     /// A read is reported failed and fills nothing.
     FailRead,
 }
@@ -135,6 +138,9 @@ pub struct RamDisk
     /// Every `BLK_REGISTER_REGION` is refused `REGION_LIMIT`, as by a
     /// device that holds as many regions as it admits.
     refusing_regions: bool,
+    /// The reply to the write being served carries a capability
+    /// ([`Fault::CapWithWrite`]).
+    cap_with_reply: bool,
     /// `(first sector, sectors)` of every read served since the last
     /// [`RamDisk::take_reads`].
     reads: Vec<(usize, usize)>,
@@ -152,6 +158,15 @@ fn bpb_u16(count: usize) -> [u8; 2]
     u16::try_from(count)
         .expect("fs_faults volume geometry fits a 16-bit BPB field")
         .to_le_bytes()
+}
+
+/// The FAT sector that holds the entry of `cluster`.
+pub fn fat_lba(cluster: u16) -> usize
+{
+    usize::from(cluster)
+        .checked_mul(2)
+        .and_then(|at| FAT_LBA.checked_add(at / SECTOR))
+        .expect("FAT entry sector overflowed")
 }
 
 /// Lock the shared disk, ignoring poison: a panicking holder fails the run
@@ -187,6 +202,7 @@ impl RamDisk
             rules: Vec::new(),
             failing: false,
             refusing_regions: false,
+            cap_with_reply: false,
             reads: Vec::new(),
             writes: Vec::new(),
         }))
@@ -204,11 +220,7 @@ impl RamDisk
         let at = usize::from(cluster)
             .checked_mul(2)
             .expect("FAT entry byte offset overflowed");
-        let sector = self.sector(
-            FAT_LBA
-                .checked_add(at / SECTOR)
-                .expect("FAT entry sector overflowed"),
-        );
+        let sector = self.sector(fat_lba(cluster));
         let entry = sector
             .get(at % SECTOR..)
             .and_then(<[u8]>::first_chunk::<2>)
@@ -563,7 +575,17 @@ fn admitted_reply(
     let status = match request.op()
     {
         Op::ReadRegion => region_transfer(disk, aspace, va, regions, request, Direction::Read),
-        Op::WriteRegion => region_transfer(disk, aspace, va, regions, request, Direction::Write),
+        Op::WriteRegion =>
+        {
+            let status = region_transfer(disk, aspace, va, regions, request, Direction::Write);
+            if core::mem::take(&mut lock(disk).cap_with_reply)
+            {
+                let surplus = syscall::cap_derive(ep, syscall::RIGHTS_EP_SEND)
+                    .expect("fs_faults block server: derive of the surplus cap");
+                return IpcMessage::builder(status).cap(surplus).build();
+            }
+            status
+        }
         Op::GetGeometry =>
         {
             return IpcMessage::builder(blk_errors::SUCCESS)
@@ -774,11 +796,12 @@ fn transfer(
             }
         }
     }
+    disk.cap_with_reply = fault == Some(Fault::CapWithWrite);
     drop(disk);
     // SAFETY: the same `pages` reserved pages, accessed above only through
     // a raw copy; no Rust reference into them is live.
     let _ = unsafe { syscall::mem_unmap(aspace, va, pages as u64) };
-    if fault.is_some()
+    if fault == Some(Fault::FailAfterWrite)
     {
         blk_errors::DEVICE_STATUS_IOERR
     }

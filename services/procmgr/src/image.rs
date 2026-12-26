@@ -9,10 +9,10 @@
 //!
 //! Both create labels read their object into an [`ImageBuffer`]: a boot
 //! module's Memory cap is copied out ([`read_module`]), a file is copied
-//! out of its fs driver's cache pages ([`read_file`]). Neither source is
+//! out of the pages its fs driver lends ([`read_file`]). Neither source is
 //! verified in place, because each can still be written after the check:
 //! a module cap's holder (devmgr holds its modules with write rights) can
-//! write it, and an fs driver can rewrite a cache page it lent. The buffer's
+//! write it, and an fs driver can rewrite a page it lent. The buffer's
 //! frames are granted on the child's memmgr account, so a large object is
 //! bounded by the child's budget, never procmgr's, and they go back to
 //! memmgr when the buffer drops, once the load has copied the segments out.
@@ -583,7 +583,7 @@ pub fn read_module(
 /// Copy the `len`-byte file the caller-transferred node cap `node_cap`
 /// names into a buffer granted on `memmgr` in `shape`: start a session with
 /// the file's server charged to that same account ([`ReadSession`]), open
-/// the file in it (`FS_OPEN`), copy each cache page `FS_READ_MEMORY` lends
+/// the file in it (`FS_OPEN`), copy each page `FS_READ_MEMORY` lends
 /// (`FS_RELEASE_MEMORY` right after), delete the session's liveness cap and
 /// close the open (`FS_CLOSE`), which ends the session at the server, and
 /// release the session's node. The node cap is deleted, the open closed and
@@ -646,7 +646,7 @@ pub fn read_file(
     let mut copied = 0usize;
     while copied < dst.len()
     {
-        let chunk = copy_cache_page(
+        let chunk = copy_lent_page(
             self_aspace,
             *file,
             ipc_buf,
@@ -667,7 +667,7 @@ pub fn read_file(
     Ok(buffer)
 }
 
-/// Read the cache page `FS_READ_MEMORY` lends for the file's byte `offset`
+/// Read the page `FS_READ_MEMORY` lends for the file's byte `offset`
 /// on the open `file_cap`, and copy its valid bytes to where `target` says:
 /// `target` receives the valid range and returns the destination, whose length
 /// is the bytes to copy (at most the range's). Returns the bytes copied, which
@@ -677,7 +677,7 @@ pub fn read_file(
 /// [`vfs_read_memory`]'s code when the read fails or lends no bytes;
 /// `IO_ERROR` when the page cannot be mapped, the reply's range runs past
 /// the page, or `target` has no room.
-fn copy_cache_page<'a>(
+fn copy_lent_page<'a>(
     self_aspace: u64,
     file_cap: u64,
     ipc_buf: *mut u64,
@@ -698,7 +698,7 @@ fn copy_cache_page<'a>(
         // The offset and count come from the fs driver: a range that leaves
         // the one page mapped is refused before any byte is read.
         let range =
-            process_table::fs_reads::cache_page_range(data_offset, bytes_valid, PAGE_SIZE as usize)
+            process_table::fs_reads::lent_page_range(data_offset, bytes_valid, PAGE_SIZE as usize)
                 .ok_or(procmgr_errors::IO_ERROR)?;
         let start = range.start;
         let dst = target(range).ok_or(procmgr_errors::IO_ERROR)?;
@@ -707,7 +707,7 @@ fn copy_cache_page<'a>(
             return Err(procmgr_errors::IO_ERROR);
         }
         // SAFETY: `page` maps one page read-only from `va()` until it drops,
-        // after the read. The page is the fs driver's cache page, which the
+        // after the read. The page is the fs driver's, which the
         // driver may write meanwhile; procmgr reaches it through this value
         // alone.
         let lent = unsafe { PeerMemory::new(page.va() as *const u8, PAGE_SIZE as usize) };
@@ -819,8 +819,8 @@ pub unsafe fn client_call(
 }
 
 /// Per-request correlation cookie for `FS_READ_MEMORY`: a random `u64` from
-/// the kernel entropy pool, redrawn off the reserved `0` value (fatfs rejects
-/// cookie 0 as the `OutstandingPage::None` sentinel). Random rather than
+/// the kernel entropy pool, redrawn off the reserved `0` value (a driver
+/// refuses cookie 0). Random rather than
 /// monotonic so the read-memory request count/rate it would otherwise leak to
 /// the fs stays unguessable; the cookie is opaque and never indexes a table.
 /// Its `u64` is the one request word that carries it, so the space never
@@ -843,10 +843,10 @@ fn next_memory_cookie() -> Option<u64>
 /// per `fs/docs/fs-driver-protocol.md`: the file's byte at `offset + i` for
 /// `i ∈ [0, bytes_valid)` lives in the returned memory cap at byte offset
 /// `memory_data_offset + i`, and `cookie` names the request for the
-/// `FS_RELEASE_MEMORY` that drops the fs-side cache refcount once the caller
-/// has copied the bytes ([`copy_cache_page`] issues it; `FS_CLOSE` drops
-/// any the caller missed). The memory cap is a per-call grandchild of the fs
-/// cache slot and is owned by the caller; `cap_delete` releases the caller's
+/// `FS_RELEASE_MEMORY` that gives the page back once the caller
+/// has copied the bytes ([`copy_lent_page`] issues it; `FS_CLOSE` gives back
+/// any the caller missed). The memory cap names a page charged to the
+/// session's node and is owned by the caller; `cap_delete` releases the caller's
 /// reference. `bytes_valid` is bounded by file end, cluster boundary, and
 /// memory-cap tail — callers must iterate from `offset + bytes_valid` to read
 /// past the boundary.

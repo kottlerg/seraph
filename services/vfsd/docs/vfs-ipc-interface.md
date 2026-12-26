@@ -442,15 +442,17 @@ a mount is there and the losses since vfsd started.
 
 A request on a session's endpoint, a request on the namespace endpoint and a `PATH_ROOT` each wait
 for filesystem drivers for the fall-through bound (`FALLTHROUGH_TIMEOUT_MS`, 10 s) in all, however
-many calls they make; an `OWNER_ROOT` for that long at each directory of the owner's path. A session
-that waits for a driver delays no session of another wait set, and those of its own for that long at
+many calls they make. An `OWNER_ROOT`, which makes directories, has the bound five times: for the
+walk to `/data/owners`, for each of the owner's three directories and for the narrowing. A session
+that waits for a driver delays no session of another wait set, and those of its own for the bound at
 most for each of its requests.
 
 A session's end (`END_SESSION`, or each session of a `RESET_SESSIONS`) calls each driver the session
-reached once (`FS_END_SESSION_ENDPOINT`), each call bounded by vfsd's fall-through bound, and calls
-no driver again in the same request after one call to it failed. A request therefore waits at most
-the bound times the driver instances its sessions reached: 8 bounds for an `END_SESSION`, and for a
-`RESET_SESSIONS` the bound times the distinct instances across the minter's sessions.
+reached once (`FS_END_SESSION_ENDPOINT`). The calls of one request to one driver share the
+fall-through bound, and a driver that failed a call or used the bound up is called no more in the
+request (`vfsd_session::waits`). A request therefore waits at most the bound times the driver
+instances its sessions reached: 8 bounds for an `END_SESSION`, and for a `RESET_SESSIONS` the bound
+times the distinct instances across the minter's sessions.
 
 The records are the host-tested [`vfsd-session`](../session/src/lib.rs) crate's.
 

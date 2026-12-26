@@ -602,9 +602,9 @@ request served for an ended session reaches no row.
   `OWNER_ROOT` `TABLE_FULL`; any other failure to make the endpoint is answered `IoError`.
 - **End.** The session's end (`END_SESSION`, `RESET_SESSIONS`) revokes each parent, which ends
   every capability minted for the session wherever it went, then calls each driver
-  (`FS_END_SESSION_ENDPOINT`), bounded, and none again in the same request after one call to it
-  failed, then revokes and deletes each original and gives the run back
-  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). An endpoint a driver was not told of
+  (`FS_END_SESSION_ENDPOINT`), a request's calls to one driver within one bound together, and none
+  again in the request after one failed, then revokes and deletes each original and gives the run
+  back ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). An endpoint a driver was not told of
   dies with its original and leaves the driver's wait set, but keeps its slot of the driver's
   `MAX_SESSION_ENDPOINTS` until that driver dies.
 - **Teardown.** A driver's teardown (an unmount, a death, a restart) ends every session's endpoint
@@ -668,9 +668,10 @@ vfsd holds two un-badged endpoints:
   read, within `BLK_ANSWER_TIMEOUT_MS`. A `PATH_ROOT` waits for filesystem drivers for
   `FALLTHROUGH_TIMEOUT_MS` in all, the wait for another request that is making the same session's
   endpoint included (§ Per-session driver endpoints); an `OWNER_ROOT`, which makes directories, for
-  that long at each directory of the owner's path; and a session's end for that long at each driver
-  the session reached. None of devmgr, memmgr, the block drivers and the filesystem drivers calls
-  vfsd's service endpoint. A request past the last free handler waits in the endpoint queue.
+  that long at each of its steps; and an `END_SESSION` or a `RESET_SESSIONS` for that long at each
+  driver its sessions reached ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). None of
+  devmgr, memmgr, the block drivers and the filesystem drivers calls vfsd's service endpoint. A
+  request past the last free handler waits in the endpoint queue.
 - **Namespace endpoint** — `NS_LOOKUP`, `NS_FORWARD`, `NS_STAT`,
   `NS_READDIR`. Single dispatcher thread; the `NamespaceBackend` methods are
   in-memory walks of one node's children or ancestors, and the only blocking

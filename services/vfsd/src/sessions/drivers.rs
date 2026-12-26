@@ -20,9 +20,9 @@
 //! session on it.
 //!
 //! The session's end revokes each parent, which ends every such cap wherever
-//! it went, tells each driver (`FS_END_SESSION_ENDPOINT`), bounded, and
-//! revokes and deletes each original ([`end`]). A driver's teardown revokes
-//! and deletes the original of every session's endpoint to it and tells
+//! it went, tells each driver (`FS_END_SESSION_ENDPOINT`), within one bound for
+//! each, and revokes and deletes each original ([`end`]). A driver's teardown
+//! revokes and deletes the original of every session's endpoint to it and tells
 //! nobody ([`instance_gone`]); the session's next reach makes a fresh one
 //! with the driver that replaced it.
 //!
@@ -46,6 +46,7 @@ use ipc::fs_labels::{self, EndpointReply, EndpointRequest};
 use ipc::vfsd_labels::SessionId;
 use root_backend::Mount;
 use session::drivers::{Making, Reach, TakingRun, run_pages};
+use session::waits::Waits;
 use syscall_abi::SyscallError;
 
 use super::{release_page, request_pages};
@@ -478,16 +479,10 @@ pub(super) fn mint(rt: &VfsdRuntime, id: SessionId, instance: u64, badge: u64) -
 }
 
 /// End the endpoints of an ended session, and give its run back once they
-/// are gone. `failed` holds the instances a call of this operation failed
-/// to, which it calls no more; it gains each new one.
-pub(super) fn end(
-    endpoints: &[Endpoint],
-    run: Option<Run>,
-    failed: &mut Vec<u64>,
-    ipc_buf: *mut u64,
-)
+/// are gone. `waits` holds what this operation still waits for each driver.
+pub(super) fn end(endpoints: &[Endpoint], run: Option<Run>, waits: &mut Waits, ipc_buf: *mut u64)
 {
-    end_endpoints(endpoints, failed, ipc_buf);
+    end_endpoints(endpoints, waits, ipc_buf);
     if let Some(run) = run
     {
         give_back(&run, ipc_buf);
@@ -495,10 +490,10 @@ pub(super) fn end(
 }
 
 /// Revoke every parent, so every cap minted for the session dies at once; tell
-/// each driver, each within a deadline of its own, unless a call to it failed
-/// in this operation; then revoke and delete each original, which reaches the
+/// each driver, within the time `waits` has left for it, unless a call to it
+/// failed in this operation; then revoke and delete each original, which reaches the
 /// receive side the driver holds.
-fn end_endpoints(endpoints: &[Endpoint], failed: &mut Vec<u64>, ipc_buf: *mut u64)
+fn end_endpoints(endpoints: &[Endpoint], waits: &mut Waits, ipc_buf: *mut u64)
 {
     for endpoint in endpoints
     {
@@ -506,14 +501,10 @@ fn end_endpoints(endpoints: &[Endpoint], failed: &mut Vec<u64>, ipc_buf: *mut u6
     }
     for endpoint in endpoints
     {
-        if failed.contains(&endpoint.instance)
-        {
-            continue;
-        }
-        if !tell_end(endpoint, Deadline::start(), ipc_buf)
-        {
-            failed.push(endpoint.instance);
-        }
+        waits.call(endpoint.instance, |left| {
+            let deadline = Deadline::within(left);
+            tell_end(endpoint, deadline, ipc_buf).then(|| deadline.left())
+        });
     }
     for endpoint in endpoints
     {

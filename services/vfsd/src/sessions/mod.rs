@@ -69,13 +69,14 @@ use root_backend::{Mount, SessionRoot, SessionTree, VfsdRootBackend, WalkStart};
 use session::drivers::Drivers;
 use session::refusal::refusal_label;
 use session::sets::WaitSet;
+use session::waits::Waits;
 use session::{
     Anchor, Anchors, MAX_SESSIONS, MAX_SETS, Owners, PAGE_BYTES, SESSIONS_PER_SET, Serving, Table,
     Watches, anchor_index, anchor_node, set_of,
 };
 use syscall_abi::{MAP_WRITABLE, PAGE_SIZE, SyscallError};
 
-use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS};
+use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT, FALLTHROUGH_TIMEOUT_MS};
 use crate::lock::{Held, Locked};
 use crate::{OWNERS_PATH, VfsdRuntime, delete_caps};
 
@@ -415,7 +416,7 @@ fn open(
             let mut left = Vec::new();
             let run = state.drivers.start(id, |endpoint| left.push(endpoint));
             drop(held);
-            drivers::end(&left, run, &mut Vec::new(), ipc_buf);
+            drivers::end(&left, run, &mut Waits::new(FALLTHROUGH_TIMEOUT), ipc_buf);
             Ok(IpcMessage::builder(vfsd_errors::SUCCESS)
                 .word(0, id.word())
                 .build())
@@ -677,7 +678,8 @@ fn end(
 ) -> Result<IpcMessage, u64>
 {
     let (closed, ended) = close(rt, minter, id).ok_or(vfsd_errors::NO_SESSION)?;
-    drivers::end(&ended.endpoints, ended.run, &mut Vec::new(), ipc_buf);
+    let mut waits = Waits::new(FALLTHROUGH_TIMEOUT);
+    drivers::end(&ended.endpoints, ended.run, &mut waits, ipc_buf);
     if let Closed::Now(record, caps) = closed
     {
         drop_session(&record, caps, ipc_buf);
@@ -685,13 +687,13 @@ fn end(
     Ok(IpcMessage::new(vfsd_errors::SUCCESS))
 }
 
-/// [`vfsd_labels::RESET_SESSIONS`]. A driver a call of the reset failed
-/// to is called no more in it, so the reset's calls take at most one bound
-/// per driver instance.
+/// [`vfsd_labels::RESET_SESSIONS`]. The reset's calls to one driver share one
+/// bound ([`Waits`]), and one that failed a call or used it up is called no
+/// more in the reset, so its calls take at most one bound per driver instance.
 fn reset(rt: &VfsdRuntime, minter: Minter, ipc_buf: *mut u64) -> IpcMessage
 {
     let mut ended = 0u64;
-    let mut failed = Vec::new();
+    let mut waits = Waits::new(FALLTHROUGH_TIMEOUT);
     loop
     {
         let next = rt.sessions.lock().table.first_of(minter);
@@ -702,7 +704,7 @@ fn reset(rt: &VfsdRuntime, minter: Minter, ipc_buf: *mut u64) -> IpcMessage
         };
         if let Some((closed, held)) = close(rt, minter, id)
         {
-            drivers::end(&held.endpoints, held.run, &mut failed, ipc_buf);
+            drivers::end(&held.endpoints, held.run, &mut waits, ipc_buf);
             if let Closed::Now(record, caps) = closed
             {
                 drop_session(&record, caps, ipc_buf);

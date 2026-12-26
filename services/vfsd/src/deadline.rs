@@ -9,7 +9,9 @@
 //! the bound is the request's, not the call's: a request that makes several
 //! calls (an endpoint's hand-over, a walk, the relay itself) gives each only
 //! the time the ones before it left, so it holds the thread that serves it
-//! for [`FALLTHROUGH_TIMEOUT_MS`] at most, however many calls it makes.
+//! for [`FALLTHROUGH_TIMEOUT_MS`] at most, however many calls it makes. An
+//! operation that must reach every driver whatever the others do, the end of
+//! sessions, has the bound for each driver instead (`session::waits::Waits`).
 
 use std::time::{Duration, Instant};
 
@@ -23,25 +25,39 @@ use ipc::IpcMessage;
 pub const FALLTHROUGH_TIMEOUT_MS: u32 = ipc::fs_labels::FS_ANSWER_TIMEOUT_MS;
 
 /// [`FALLTHROUGH_TIMEOUT_MS`] as a duration.
-const FALLTHROUGH_TIMEOUT: Duration = Duration::from_millis(FALLTHROUGH_TIMEOUT_MS as u64);
+pub const FALLTHROUGH_TIMEOUT: Duration = Duration::from_millis(FALLTHROUGH_TIMEOUT_MS as u64);
 
 /// When one request's waits on filesystem drivers end:
-/// [`FALLTHROUGH_TIMEOUT_MS`] after [`Deadline::start`].
+/// [`FALLTHROUGH_TIMEOUT_MS`] after [`Deadline::start`], or the time given to
+/// [`Deadline::within`] after it.
 #[derive(Clone, Copy, Debug)]
-pub struct Deadline(Instant);
+pub struct Deadline
+{
+    began: Instant,
+    bound: Duration,
+}
 
 impl Deadline
 {
     /// The deadline of a request received now.
     pub fn start() -> Self
     {
-        Self(Instant::now())
+        Self::within(FALLTHROUGH_TIMEOUT)
+    }
+
+    /// The deadline `bound` from now.
+    pub fn within(bound: Duration) -> Self
+    {
+        Self {
+            began: Instant::now(),
+            bound,
+        }
     }
 
     /// The time left; zero once the deadline has passed.
     pub fn left(self) -> Duration
     {
-        FALLTHROUGH_TIMEOUT.saturating_sub(self.0.elapsed())
+        self.bound.saturating_sub(self.began.elapsed())
     }
 
     /// Call `cap` with `msg`, within the time left. `ipc_buf` is the calling

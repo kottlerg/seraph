@@ -68,8 +68,8 @@ A driver implements `Driver`, and gives the crate these as data:
 - The index's `PageSource` (the fat driver's pages charged to its store node outside the
   reserve), and the two windows: one for session pages, one for the source.
 - What else a session's requests cost the driver, charged through the session's own charge-only
-  handle, which `Sessions::charge_handle` reads by the session's id (the view service's app
-  trees: the nodes an open's checks keep).
+  handle, which `Sessions::charge_handle` reads by the session's id; the view service's app trees
+  read it to learn that a session is live before they call a store for it.
 - The bytes of a lent page: `request::lend_page` takes a closure that copies them into the zeroed
   page, runs with the sessions locked, and returns where they lie, or that the file has none there.
 - The node check before `FS_SESSION` and `FS_OPEN`, and the reply: each step returns the `fs_errors`

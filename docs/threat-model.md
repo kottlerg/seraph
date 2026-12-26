@@ -406,8 +406,11 @@ service executes as built, since procmgr verified it.
   store gives a reader a byte the seal does not commit, but for the seal object's trailer: the view
   service does not check it, whatever procmgr has verified, so the store's server chooses the
   trailer each read returns, and its records mean something only to a verifier that checks those
-  same bytes, and only for the record that passes. An open's nodes and pages are charged to its
-  client's node, so a client fills only its own quota
+  same bytes, and only for the record that passes. An open's record and the pages lent
+  on it are charged to its client's node, so a client fills only its own quota, and no count bounds
+  the opens of all clients together; the store's files the reads go through are held in a cache of
+  `FILES_HELD` (16) every client shares, so a client that reads many slows the others' reads and
+  refuses none
   ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md); `services/viewd/src/apps`,
   `services/viewd/apps/src`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those

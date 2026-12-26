@@ -60,7 +60,7 @@ revokes every capability minted on them
   lists them and the seal's own files, served read-only from its store directory once procmgr has
   verified the seal, every block a client reads checked against the seal first (a file's block by
   its path in the hash tree the store keeps beside the file, a seal file whole), but for a seal
-  object's trailer, with the nodes and pages an open needs charged to its client
+  object's trailer, with an open's record and the pages lent on it charged to its client
   ([docs/apps.md](docs/apps.md)).
 
 Every request on the request, jobs and namespace endpoints passes the request gate on one table,
@@ -91,6 +91,7 @@ viewd/
 │   └── src/
 │       ├── lib.rs         # The re-exports, the seeds' replay
 │       ├── admit.rs       # wait_admitted: a request to procmgr waits out its BUSY
+│       ├── cache.rs       # FileCache: the store's files held open for every client's reads
 │       ├── check.rs       # FileCheck, Walk, Checked: a block by its path to a line's root
 │       ├── index.rs       # Index, FileLine: an app's tree from its seal's lines
 │       ├── node.rs        # AppNode: an app and a node of its tree in a node id
@@ -143,7 +144,8 @@ viewd/
         ├── generations.rs # What an id's ended trees leave its next one: each slot's generation
         ├── node.rs        # The node records and their slots
         ├── test_source.rs # The host tests' page source
-        └── tree.rs        # Tree: the directory, file and rendezvous operations
+        ├── tree.rs        # Tree: the directory, file and rendezvous operations
+        └── window.rs      # The sizes of the windows the sessions of an endpoint map in
 ```
 
 ---

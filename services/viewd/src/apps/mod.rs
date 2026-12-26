@@ -31,19 +31,18 @@
 //! tree. The `NS_*` labels go to `namespace_protocol::dispatch_request`
 //! over the trees ([`backend`]); the `FS_*` labels to the handlers of
 //! [`files`]. The sessions, opens and held pages are `fs_session`'s: their
-//! records in pages each session's client pays for, and the nodes an open
-//! keeps and the pages a read lends charged through the same session's
-//! charge-only handle.
+//! records in pages each session's client pays for, and the pages a read
+//! lends charged through the same session's charge-only handle. An open is
+//! its record alone: the store's files the reads go through are held in a
+//! cache every client shares ([`files::Reader`]).
 //!
 //! # Threads and locks
 //!
 //! One thread serves the endpoint, each request within
 //! `viewd_apps::REQUEST_DEADLINE_MS`; the namespace threads only mint the
 //! roots ([`Apps::root`]), which reads no lock. The sessions, with the
-//! pages they lend, and the trees and opens ([`State`]) each sit under a
-//! lock. The ended opens are dropped with the sessions locked, so the order
-//! is sessions, then the trees and opens; no handler takes the sessions with
-//! another lock held.
+//! pages they lend, and the trees each sit under a lock, and no handler takes
+//! one with the other held. The files held open are the apps thread's own.
 
 mod backend;
 mod files;
@@ -53,7 +52,6 @@ pub(crate) use self::trees::{Unread, read_bounded};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use fs_session::charged::PageWindow;
 use fs_session::sessions::Sessions;
 use fs_session::sweep::{SweepMark, SweepSchedule};
 use ipc::IpcMessage;
@@ -63,17 +61,10 @@ use namespace_protocol::driver::{self, DriverOp, Holder};
 use namespace_protocol::{NamespaceRights, NodeId, NodeRequest, OpenRef};
 use viewd_apps::{Action, AppNode, Held};
 
-use self::files::OpenFile;
+use self::files::Reader;
 use self::trees::Trees;
 use crate::tmpfs::pages::Pages;
 use crate::walk;
-
-/// Pages the window of the opens' nodes reserves: room for every open's page
-/// of each level of a tree of the longest file.
-const NODE_WINDOW_PAGES: u64 = 1 << 12;
-
-const _: () =
-    assert!(NODE_WINDOW_PAGES >= (files::OPENS_MAX * objsig::app::tree::MAX_NODE_LEVELS) as u64);
 
 /// Left by the donation-end thread when memmgr signals the end of a donation
 /// (`crate::start_donation_end`); the apps thread takes it after a turn.
@@ -108,16 +99,6 @@ pub(crate) struct Place
     pub(crate) identifier: Vec<u8>,
 }
 
-/// The trees and the opens, which only the apps thread changes.
-struct State
-{
-    trees: Trees,
-    /// The live opens, at most [`files::OPENS_MAX`].
-    opens: Vec<OpenFile>,
-    /// The window the opens' node pages are mapped in.
-    window: PageWindow,
-}
-
 /// The app trees of one session's view.
 pub(crate) struct Apps
 {
@@ -127,7 +108,7 @@ pub(crate) struct Apps
     /// The view's apps, by their index in the view.
     places: Vec<Place>,
     sessions: Mutex<Sessions<Pages>>,
-    state: Mutex<State>,
+    trees: Mutex<Trees>,
 }
 
 impl Apps
@@ -135,8 +116,7 @@ impl Apps
     /// Serve the apps `places` names on `endpoint`, its sessions in a window
     /// of `session_window` pages and their index in pages charged through
     /// `scratch`, the session-scratch node's charge-only handle, and start
-    /// the thread that serves them. The
-    /// `viewd_errors` code otherwise.
+    /// the thread that serves them. The `viewd_errors` code otherwise.
     pub(crate) fn start(
         endpoint: u64,
         scratch: u64,
@@ -144,20 +124,18 @@ impl Apps
         places: Vec<Place>,
     ) -> Result<&'static Self, u64>
     {
-        let aspace = std::os::seraph::startup_info().self_aspace;
-        let window = |pages| PageWindow::reserve(pages, aspace);
+        let reader = Reader::new().ok_or_else(|| {
+            std::os::seraph::log!(error: "apps: no memory for the read buffers");
+            ipc::viewd_errors::OUT_OF_MEMORY
+        })?;
         let apps: &'static Self = Box::leak(Box::new(Self {
             endpoint,
             places,
             sessions: Mutex::new(crate::tmpfs::no_sessions(session_window, scratch)),
-            state: Mutex::new(State {
-                trees: Trees::new(),
-                opens: Vec::new(),
-                window: window(NODE_WINDOW_PAGES),
-            }),
+            trees: Mutex::new(Trees::new()),
         }));
         std::thread::Builder::new()
-            .spawn(move || apps.serve())
+            .spawn(move || apps.serve(reader))
             .map_err(|e| {
                 std::os::seraph::log!(error: "apps: thread not started: {e}");
                 ipc::viewd_errors::OUT_OF_MEMORY
@@ -201,15 +179,16 @@ impl Apps
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn state(&self) -> MutexGuard<'_, State>
+    fn trees(&self) -> MutexGuard<'_, Trees>
     {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.trees.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Serve the apps endpoint for viewd's lifetime. A receive that keeps
+    /// Serve the apps endpoint for viewd's lifetime, the store read through
+    /// `reader`. A receive that keeps
     /// failing exits viewd (`ipc::recv_guard`), and sessiond ends the
     /// session.
-    fn serve(&'static self) -> !
+    fn serve(&'static self, mut reader: Reader) -> !
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
         let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
@@ -234,7 +213,7 @@ impl Apps
             // A store's server that does not answer holds the thread to the
             // request's deadline, and fails that request alone.
             let (undo, passed) = walk::within(viewd_apps::REQUEST_DEADLINE_MS, || {
-                let undo = self.answer(&msg, &mut sweeps, &mut reply);
+                let undo = self.answer(&msg, (&mut sweeps, &mut reader), &mut reply);
                 (undo, walk::call_left().is_zero())
             });
             pending = undo;
@@ -270,7 +249,6 @@ impl Apps
         unsafe { reply.flush(self.endpoint, ipc_buf) };
         self.settle(pending, reply);
         fs_session::request::sweep_sessions(&self.sessions, sweeps);
-        self.drop_ended_opens();
     }
 
     /// After the send of the slot's reply: undo `pending` when that reply was
@@ -299,12 +277,10 @@ impl Apps
             Undo::Open(open) =>
             {
                 self.sessions().close(open);
-                self.drop_ended_opens();
             }
             Undo::Session(id) =>
             {
                 self.sessions().end_session_by_id(id);
-                self.drop_ended_opens();
             }
         }
     }
@@ -314,7 +290,7 @@ impl Apps
     fn answer(
         &self,
         msg: &IpcMessage,
-        sweeps: &mut SweepSchedule,
+        (sweeps, reader): (&mut SweepSchedule, &mut Reader),
         reply: &mut Reply,
     ) -> Option<Undo>
     {
@@ -366,13 +342,13 @@ impl Apps
                 None
             }
             (Action::Session, _) => self.start_session(&request, sweeps, reply),
-            (Action::Open, _) => self.open(&request, sweeps, reply),
+            (Action::Open, _) => self.open(&request, reader, reply),
             (Action::Read, _) =>
             {
-                self.read(&request, open, reply);
+                self.read(&request, reader, reply);
                 None
             }
-            (Action::ReadMemory, Some(open)) => self.read_memory(&request, open, reply),
+            (Action::ReadMemory, Some(open)) => self.read_memory(&request, reader, open, reply),
             (Action::ReleaseMemory, Some(open)) =>
             {
                 let released = self.sessions().release_held(open, admitted.word(0));
@@ -391,7 +367,6 @@ impl Apps
             (Action::Close, Some(open)) =>
             {
                 let closed = self.sessions().close(open);
-                self.drop_ended_opens();
                 reply.set_status(
                     if closed
                     {
@@ -411,30 +386,6 @@ impl Apps
                 None
             }
         }
-    }
-
-    /// Drop the opens the sessions no longer hold (closed, or ended with
-    /// their session by a close, an undo or a sweep), giving back the pages
-    /// of their nodes.
-    fn drop_ended_opens(&self)
-    {
-        let sessions = self.sessions();
-        let mut state = self.state();
-        let State { opens, window, .. } = &mut *state;
-        let mut at = 0;
-        while let Some(open) = opens.get(at)
-        {
-            if sessions.node(open.open).is_none()
-            {
-                opens.swap_remove(at).release(window);
-            }
-            else
-            {
-                at = at.saturating_add(1);
-            }
-        }
-        drop(state);
-        drop(sessions);
     }
 }
 

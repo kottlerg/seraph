@@ -107,12 +107,12 @@ impl Apps
     pub(super) fn tree(&self, app: usize) -> Option<Arc<Index>>
     {
         let verified = {
-            let mut state = self.state();
-            if let Some(tree) = state.trees.get(app)
+            let mut trees = self.trees();
+            if let Some(tree) = trees.get(app)
             {
                 return Some(tree);
             }
-            state.trees.verified.contains(&app)
+            trees.verified.contains(&app)
         };
         let place = self.places.get(app)?;
         let ident = String::from_utf8_lossy(&place.identifier);
@@ -133,10 +133,10 @@ impl Apps
                 }
                 return None;
             }
-            let mut state = self.state();
-            if state.trees.verified.try_reserve(1).is_ok()
+            let mut trees = self.trees();
+            if trees.verified.try_reserve(1).is_ok()
             {
-                state.trees.verified.push(app);
+                trees.verified.push(app);
             }
         }
         let tree = match read_tree(place)
@@ -148,7 +148,7 @@ impl Apps
                 return None;
             }
         };
-        Some(self.state().trees.hold(app, tree))
+        Some(self.trees().hold(app, tree))
     }
 }
 

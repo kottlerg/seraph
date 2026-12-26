@@ -50,6 +50,8 @@ pub enum Fault
     Tree,
     /// The memory a node is kept in could not be had.
     Memory,
+    /// A call to the store's server on the file or its tree file failed.
+    Store,
 }
 
 /// The hashes of a check.
@@ -110,12 +112,40 @@ pub trait NodeCache
     fn hash(&self, level: u32, slot: usize) -> Option<Digest>;
 }
 
-/// A [`NodeCache`] on the heap: a check that keeps nothing past one
-/// request.
+/// A [`NodeCache`] on the heap, whose memory outlives a check: the next
+/// file's nodes go where the last one's were ([`Self::reserve`]).
 #[derive(Default)]
 pub struct HeapCache
 {
+    /// A buffer a level, each of a node's length once reserved.
     nodes: Vec<Vec<u8>>,
+}
+
+impl HeapCache
+{
+    /// Take the memory the nodes of a tree of `levels` levels are kept in,
+    /// apart from what is held already, so that no later [`NodeCache::keep`]
+    /// of such a tree takes any.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Memory`] when it cannot be had; what was had stays.
+    pub fn reserve(&mut self, levels: u32) -> Result<(), Fault>
+    {
+        let levels = usize::try_from(levels).map_err(|_| Fault::Memory)?;
+        if self.nodes.len() < levels
+        {
+            self.nodes
+                .try_reserve_exact(levels.saturating_sub(self.nodes.len()))
+                .map_err(|_| Fault::Memory)?;
+            self.nodes.resize_with(levels, Vec::new);
+        }
+        self.nodes.iter_mut().take(levels).try_for_each(|node| {
+            node.clear();
+            node.try_reserve_exact(tree::BLOCK_LEN)
+                .map_err(|_| Fault::Memory)
+        })
+    }
 }
 
 impl NodeCache for HeapCache
@@ -123,17 +153,13 @@ impl NodeCache for HeapCache
     fn keep(&mut self, level: u32, node: &[u8]) -> Result<(), Fault>
     {
         let at = usize::try_from(level).map_err(|_| Fault::Memory)?;
-        if self.nodes.len() <= at
-        {
-            self.nodes
-                .try_reserve(at.saturating_add(1).saturating_sub(self.nodes.len()))
-                .map_err(|_| Fault::Memory)?;
-            self.nodes.resize_with(at.saturating_add(1), Vec::new);
-        }
         let kept = self.nodes.get_mut(at).ok_or(Fault::Memory)?;
+        // Within what `reserve` took, a node being a block at most.
+        if node.len() > kept.capacity()
+        {
+            return Err(Fault::Memory);
+        }
         kept.clear();
-        kept.try_reserve_exact(node.len())
-            .map_err(|_| Fault::Memory)?;
         kept.extend_from_slice(node);
         Ok(())
     }
@@ -452,7 +478,7 @@ impl<'b> Checked<'b>
 }
 
 #[cfg(test)]
-mod tests
+pub(crate) mod tests
 {
     use core::cell::Cell;
 
@@ -461,7 +487,7 @@ mod tests
 
     use super::*;
 
-    fn bytes(len: usize, seed: u8) -> Vec<u8>
+    pub(crate) fn bytes(len: usize, seed: u8) -> Vec<u8>
     {
         (0..len)
             .map(|at| {
@@ -474,7 +500,7 @@ mod tests
     }
 
     /// The line a packer writes for `file`.
-    fn line_of(file: &[u8], role: LineRole) -> FileLine
+    pub(crate) fn line_of(file: &[u8], role: LineRole) -> FileLine
     {
         let length = file.len() as u64;
         FileLine {
@@ -487,7 +513,7 @@ mod tests
     }
 
     /// The tree file a packer writes for `file`.
-    fn tree_file(file: &[u8]) -> Vec<u8>
+    pub(crate) fn tree_file(file: &[u8]) -> Vec<u8>
     {
         let geometry = Geometry::new(file.len() as u64).unwrap();
         let mut out =
@@ -539,6 +565,7 @@ mod tests
         {
             let mut check = FileCheck::new(line)?;
             let mut cache = HeapCache::default();
+            cache.reserve(check.levels())?;
             let mut scratch = [0u8; BLOCK_LEN];
             let mut walk = Walk {
                 hash: &Sha512Tree,
@@ -669,6 +696,7 @@ mod tests
         let line = line_of(&store.file, LineRole::Data);
         let mut check = FileCheck::new(&line).unwrap();
         let mut cache = HeapCache::default();
+        cache.reserve(check.levels()).unwrap();
         let mut scratch = [0u8; BLOCK_LEN];
         let mut walk = Walk {
             hash: &Sha512Tree,

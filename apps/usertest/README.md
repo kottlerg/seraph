@@ -299,10 +299,10 @@ On a job whose ceiling is `/temp`, `LAUNCH_VIEW` of `test.seraph.asks.volume` wi
 `/volumes/media`, beyond the ceiling, it answers `PENDING`, and `REFERRAL_NEXT` reads the ticket
 with the volume's bit read-write, index 0 as the session's first volume, which the leader refuses.
 
-`apps: the opens of a client that ended make room` launches `test.seraph.asks.none` twice, one child
-after the other, each running `opens:200`: it opens its own program 200 times, of the 256 opens of
-the app trees the view service holds over every session, and ends by the exit syscall with them
-open, as a killed client does, so the second's fit only once the first's were ended.
+`apps: one client's opens refuse no other's` holds 300 opens of the program of
+`test.seraph.asks.none` in its app tree while a child of that app, in a job of its own, reads the
+program whole and opens it 200 times (`opens:200`), ending by the exit syscall with them open, as a
+killed client does. The first and the last of the 300 then read the whole program.
 
 `volume: a wedged server holds only its job's forwards` places an endpoint of usertest's own as the
 volume `wedged`, whose receiver threads each take one forwarded call and hold it unanswered. A job

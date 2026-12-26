@@ -16,7 +16,6 @@
 //! Design: [capability-internals.md](../../docs/capability-internals.md)
 //! § Move.
 
-use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
 use syscall::SyscallError;
@@ -556,6 +555,8 @@ unsafe fn unpin(id: SlotId)
 #[cfg(test)]
 mod tests
 {
+    use core::num::NonZeroU32;
+
     use super::*;
     use crate::cap::derivation::harness::*;
     use crate::cap::derivation::{DERIVATION_LOCK, MAX_REPARENT_EDITS};

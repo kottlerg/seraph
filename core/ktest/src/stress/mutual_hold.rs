@@ -99,14 +99,14 @@ pub fn run(ctx: &TestContext) -> TestResult
 }
 
 /// The thread extra round `seq` starts first, and the spins before it starts the
-/// other: 0 to 8191, a multiplicative hash of the round, the thread alternating
+/// other: 0 to 32767, a multiplicative hash of the round, the thread alternating
 /// by round. ktest's own thread can share a CPU with one of the two, which then
 /// runs only once it sleeps; the delay moves the two apart only in the rounds
 /// that start that thread second.
 fn stagger(seq: u32) -> (usize, u32)
 {
     let first = usize::from((seq & 1) == 0);
-    (first, seq.wrapping_mul(2_654_435_761) >> 19)
+    (first, seq.wrapping_mul(2_654_435_761) >> 17)
 }
 
 /// Run both programs to their end, the one of thread `first` started `delay`

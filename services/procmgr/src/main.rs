@@ -3920,7 +3920,7 @@ fn log_spawn(result: &process::CreateResult, sched: process::ChildSched)
         std::os::seraph::log!(
             "spawn image bias=0x{:x} ({})",
             result.image_bias,
-            String::from_utf8_lossy(result.name.as_bytes())
+            result.name
         );
     }
     std::os::seraph::log!(

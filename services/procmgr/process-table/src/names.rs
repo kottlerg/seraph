@@ -44,6 +44,16 @@ impl ProcessName
     }
 }
 
+/// The name as a log line shows it, escaped as `escape_ascii` escapes bytes:
+/// a name with a newline ends no line of the writer's.
+impl core::fmt::Display for ProcessName
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        write!(f, "{}", self.as_bytes().escape_ascii())
+    }
+}
+
 /// Reads a process's name from its argv blob, fed in chunks: the bytes of
 /// the first string, up to its NUL, kept up to [`NAME_MAX`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -115,6 +125,17 @@ mod tests
         let long = [b'n'; NAME_MAX + 10];
         let name = captured(&[&long[..30], &long[30..], b"\0"]);
         assert_eq!(name.as_bytes(), &long[..NAME_MAX]);
+    }
+
+    // Defect guarded: a creator that names its child with a newline and writes
+    // a line of its own under procmgr's name in the log.
+    #[test]
+    fn a_name_is_shown_on_one_line()
+    {
+        let name = captured(&[b"a\n[1.0] forged\r\x1b[2J\0"]);
+        assert_eq!(name.to_string(), "a\\n[1.0] forged\\r\\x1b[2J");
+        let path = captured(&[b"/system/services/svctest\0"]);
+        assert_eq!(path.to_string(), "/system/services/svctest");
     }
 
     #[test]

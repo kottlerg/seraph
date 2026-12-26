@@ -45,13 +45,15 @@
 //! and an interface opens a session of a profile bound to it alone.
 //!
 //! An interface names itself by a nonce, a random nonzero value it draws and
-//! registers ([`REGISTER_INTERFACE`]); the nonce confers nothing beyond the
-//! badge the call carries. A session is named, to its interface and to a
-//! stop-authority holder alike, by its key: a value with bit 63 set. A
-//! stop-authority holder's key without that bit names a job of a session, by
-//! the nonzero key below 2^47 that procmgr drew for it in the latest listing
-//! of the session's jobs (`procmgr_labels::LIST_JOBS`): each listing's first
-//! page draws fresh keys, and none is a process badge.
+//! registers ([`REGISTER_INTERFACE`]). sessiond judges a request that carries
+//! a nonce by the interface that registered it, whatever badge the gate
+//! admitted the call on, so a nonce is a secret of its interface: a holder of
+//! the endpoint who learns it acts as that interface. A session is named, to
+//! its interface and to a stop-authority holder alike, by its key: a value
+//! with bit 63 set. A stop-authority holder's key without that bit names a job
+//! of a session, by the nonzero key below 2^47 that procmgr drew for it in the
+//! latest listing of the session's jobs (`procmgr_labels::LIST_JOBS`): each
+//! listing's first page draws fresh keys, and none is a process badge.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
@@ -384,7 +386,8 @@ pub const REFUSED_POLICY: u64 = 1;
 /// none is at `/data/machine/config`.
 pub const REFUSED_INDEX: u64 = 2;
 /// [`STATEMENT_REFUSED`]'s cause: the index's `sequence` is below the one
-/// sessiond recorded, or the record of it is damaged.
+/// sessiond recorded or one a session of this boot was started on, or the
+/// record is damaged.
 pub const REFUSED_SEQUENCE: u64 = 3;
 /// [`STATEMENT_REFUSED`]'s cause: the reader crashed, exited other than 0,
 /// was interrupted or destroyed (a stop by oomd included), or outlived its

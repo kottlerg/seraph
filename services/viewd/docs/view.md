@@ -46,11 +46,11 @@ under the same rules, so an identifier an image set names keeps the image set's 
 service reads the provisioning statement's `apps.set`, and each sub-listing at `apps.set.<index>`,
 through the verified-index handle `INIT` carries, with procmgr's `READ_MEMBER`, which verifies each
 in the machine-configuration role under a root image policy admits and checks it against the
-statement's index ([Signing and Chain of Trust](../../../docs/signing.md) § Scopes). It refuses the
-set when its `sequence` is below `INIT`'s mark, the highest machine-set `sequence` a view service
-reported this boot, and when the set or a sub-listing cannot be read, does not verify or does not
-parse; a refused machine set is logged, composes none of its rows, and fails nothing, so the session
-runs on its other sets. Its install path, as its notices name it, is
+statement's index ([Signing and Chain of Trust](../../../docs/signing.md) § Scopes). sessiond passes
+no handle on a statement older than one a session of this boot ran on, so the view service compares
+no `sequence`. It refuses the set when the set or a sub-listing cannot be read, does not verify or
+does not parse; a refused machine set is logged, composes none of its rows, and fails nothing, so
+the session runs on its other sets. Its install path, as its notices name it, is
 `/data/machine/config/apps.set`, and its store `/data/machine/apps`. Its apps verify against the
 boot store with the machine roots of the session's process tree ([Session
 Supervision](../../../docs/session-supervision.md) § The machine scope), and its rows, like any

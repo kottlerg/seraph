@@ -746,9 +746,11 @@ service executes as built, since procmgr verified it.
   Sources](ipc-design.md#waiting-on-multiple-sources)), so a caller whose call has since timed out
   leaves the thread waiting until another call comes, and devmgr unavailable to its other clients
   meanwhile ([#2647](https://github.com/kottlerg/seraph/issues/2647)).
-- A session's compromised view service can name another verified app than the one sessiond asked it
-  for, and that app then runs as the session's leader
-  ([#2662](https://github.com/kottlerg/seraph/issues/2662)).
+- A session's compromised view service chooses which verified seal of the profile's leader runs.
+  sessiond checks that its answer names the app and the entry asked for, and procmgr that the seal
+  states that identifier and entry; the app's directory, the root pin and the seal hash are the view
+  service's word, so any release of the app that verifies under a root the process tree trusts, an
+  older one included, can run as the leader, wherever its bytes come from.
 - fatfs can leave a reader's mapping on a cluster a later file is given
   ([#2649](https://github.com/kottlerg/seraph/issues/2649)).
 - A client of a server it does not trust does not everywhere delete the capabilities of a reply it
@@ -1345,10 +1347,10 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   the creator, in the create's time and, since the child is charged no frames for the read, in a
   create under a tight memory max that is refused `LIMIT` when it reads and succeeds when it does
   not, so a creator can tell whether some process ran that executable lately.
-- An older signed provisioning statement or machine set restored while the system is off is
-  accepted: a machine set's `sequence` holds within one boot, and a statement's floor, kept in
-  machine state, is restored with it by the same writer; until the local signer's counter
-  ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
+- An older signed provisioning statement, the machine set in it included, restored while the system
+  is off is accepted: the mark a session's start raises holds within one boot, and the statement's
+  floor, kept in machine state, is restored with it by the same writer; until the local signer's
+  counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
 
 ---
 

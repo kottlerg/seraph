@@ -99,7 +99,6 @@ succeeded is refused `ALREADY_INIT`; one that failed leaves the view service uni
 |---|---|
 | `data[0]` | The view flags: `VIEW_OWNER_IN_MEMORY` (bit 2) keeps the owner storage in memory, in the view's owner tree, `VIEW_MACHINE_SET` (bit 3) carries the machine set, `VIEW_GRANTS` (bit 4) names the session's image grants, `VIEW_MACHINE_GRANTS` (bit 5), only with `VIEW_MACHINE_SET`, names the session's machine grants, `VIEW_SERVER` (bit 6) marks the session a server's, whose view holds only what its leader's entry is given ([view.md](view.md) § The tree) |
 | `data[1]` | The number of sets, at most `SETS_MAX` (4) |
-| `data[2]` | With `VIEW_MACHINE_SET` only: the machine-set mark, the highest machine-set `sequence` a view service reported this boot |
 | next words | One name block per set, in the profile's order: a word holding the path's length, 1 to `SET_PATH_MAX` (64) bytes, then the path's bytes, zero-padded to a whole word |
 | next words | With `VIEW_GRANTS` or `VIEW_MACHINE_GRANTS` only: a name block of the session's profile's name, 1 to `PROFILE_NAME_MAX` (64) bytes |
 | next words | With `VIEW_GRANTS` only: `GRANTS_DIGEST_WORDS` (8) words, the SHA-512 of the body of the profile's image grants that sessiond accepted under the grants directory's index |
@@ -109,14 +108,13 @@ succeeded is refused `ALREADY_INIT`; one that failed leaves the view service uni
 | `caps[2]` | The owner root, when the session holds owner storage on disk; none otherwise, and none with `VIEW_OWNER_IN_MEMORY` |
 | last cap | With `VIEW_MACHINE_SET` only: a verified-index handle on the machine's provisioning statement (procmgr's `OPEN_INDEX`), after the owner root when there is one |
 
-Each path is a set's install path: absolute, ending `.set`. The view service reads each set
-through procmgr's `READ_VERIFIED` in the configuration role under that path, and each of its
-sub-listings, checked against its reference's length and SHA-512, at the set's path followed by
-`.<index>` ([docs/view.md](view.md) § Composition). With `VIEW_MACHINE_SET`, it then reads the
-statement's `apps.set` and its sub-listings through the handle (procmgr's `READ_MEMBER`), and
-composes the set after the profile's sets unless its `sequence` is below the mark; a machine set
-refused, below the mark or one that cannot be read, does not verify or does not parse, is logged and
-fails nothing ([docs/view.md](view.md) § Composition).
+Each path is a set's install path: absolute, ending `.set`. The view service reads each set through
+procmgr's `READ_VERIFIED` in the configuration role under that path, and each of its sub-listings,
+checked against its reference's length and SHA-512, at the set's path followed by `.<index>`
+([docs/view.md](view.md) § Composition). With `VIEW_MACHINE_SET`, it then reads the statement's
+`apps.set` and its sub-listings through the handle (procmgr's `READ_MEMBER`), and composes the set
+after the profile's sets; a machine set refused, one that cannot be read, does not verify or does
+not parse, is logged and fails nothing ([docs/view.md](view.md) § Composition).
 
 With `VIEW_GRANTS`, the view service reads `/system/config/grants/<profile>.grants` through
 procmgr's `READ_VERIFIED` in the configuration role, and takes it for the session's launches only
@@ -134,23 +132,21 @@ such file grants nothing, and one refused so, or a name that is no label, is log
 nothing, and the session's launches apply its image grants alone. As for the image grants, the
 view service trusts sessiond for the name and the digest alone.
 
-At its longest, every set path and the profile's name at their bounds with both digests, `INIT`
-fills a message: `INIT_MAX_WORDS` is `MSG_DATA_WORDS_MAX` (64). A block a later change adds goes in
-a request of its own before `INIT`, as `NAMED_CAPS` does, or takes its words from a smaller bound.
+At its longest, every set path and the profile's name at their bounds with both digests, `INIT` is a
+word short of a message: `INIT_MAX_WORDS` is 63, `MSG_DATA_WORDS_MAX` 64. A block a later change
+adds goes in a request of its own before `INIT`, as `NAMED_CAPS` does, or takes its words from a
+smaller bound.
 
 Reply `SUCCESS`: `data[0]` the apps `/apps` lists, `data[1]` the names `/commands` lists, `data[2]`
-the set rows the composition refused, those of a root the session's process tree does not hold
-among them (procmgr's `QUERY_ROOT`, [docs/view.md](view.md) § Composition), each logged;
-`data[3]` the machine set's `sequence` the view
-accepted: the set's own when it composed it, the mark when it refused it, and 0 with no
-`VIEW_MACHINE_SET`; `caps[0]` the leader's root, a SEND|GRANT node
-cap on the root of the view with every namespace right but `ADMIN`. The view service keeps the
-charge handles and the owner root for its life, and deletes the verified-index handle once it
-has composed the view.
+the set rows the composition refused, those of a root the session's process tree does not hold among
+them (procmgr's `QUERY_ROOT`, [docs/view.md](view.md) § Composition), each logged; `caps[0]` the
+leader's root, a SEND|GRANT node cap on the root of the view with every namespace right but `ADMIN`.
+The view service keeps the charge handles and the owner root for its life, and deletes the
+verified-index handle once it has composed the view.
 
 | Code | Meaning |
 |---|---|
-| `INVALID_ARGUMENT` | A flag outside `VIEW_FLAGS`, an owner root with `VIEW_OWNER_IN_MEMORY`, fewer than two caps, `VIEW_MACHINE_SET` without a handle or a fourth cap without it, `VIEW_MACHINE_SET` without `data[2]`, more than `SETS_MAX` sets, a name block that does not read, `VIEW_GRANTS` or `VIEW_MACHINE_GRANTS` without the profile's name block and its digest, `VIEW_MACHINE_GRANTS` without `VIEW_MACHINE_SET`, a word after the last block or the digests, or a path that is not a set's install path |
+| `INVALID_ARGUMENT` | A flag outside `VIEW_FLAGS`, an owner root with `VIEW_OWNER_IN_MEMORY`, fewer than two caps, `VIEW_MACHINE_SET` without a handle or a fourth cap without it, more than `SETS_MAX` sets, a name block that does not read, `VIEW_GRANTS` or `VIEW_MACHINE_GRANTS` without the profile's name block and its digest, `VIEW_MACHINE_GRANTS` without `VIEW_MACHINE_SET`, a word after the last block or the digests, or a path that is not a set's install path |
 | `ALREADY_INIT` | The view is composed already |
 | `SET_REFUSED` | A set, or one of its sub-listings, cannot be read, does not verify or does not parse; logged |
 | `OUT_OF_MEMORY` | The in-memory trees cannot be made, their thread started, or the leader's root or the in-memory owner root minted |
@@ -330,7 +326,7 @@ grant, and takes the job's badge, with which it launches the job's first process
 | Word | Content |
 |---|---|
 | `data[0]` | The count of paths, 0 to `PATHS_MAX` (9) |
-| `data[1]` on | One name block per path: its length, 1 to `SESSION_PATH_MAX` (261) bytes, then its bytes, zero-padded to a whole word; no word after the last. The blocks together fit the message (`PATHS_MAX_WORDS`) |
+| `data[1]` on | One name block per path: its length, 1 to `SESSION_PATH_MAX` (267) bytes, then its bytes, zero-padded to a whole word; no word after the last. The blocks together fit the message (`PATHS_MAX_WORDS`) |
 | `cap[0]` | A charge-only handle of the memory node the leader charges the job to (`NODE_CHARGE_HANDLE`), which the job's `/scratch` is charged to; the view service holds it until the job ends and deletes it then, and deletes it at once on a refusal |
 
 A path is `/`, the whole view, or one of the root entries a launch grants: `/apps`, `/commands`,

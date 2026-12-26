@@ -120,7 +120,8 @@ impl<'a> Item<'a> for Row<'a>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Set<'a>
 {
-    /// The set's `sequence`, the rollback floor of its apps within a boot.
+    /// The set's `sequence`, which orders the set's releases
+    /// (docs/signing.md § Seals and Sets).
     pub sequence: u64,
     /// The rows, inline or by sub-listing.
     pub contents: Contents<'a, Row<'a>>,

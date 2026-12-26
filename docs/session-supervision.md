@@ -342,16 +342,19 @@ excludes the machine scope (§ Profiles) is given no machine directory: sessiond
 for it, asks no `TRUST_EXTEND` and passes its view service no machine set, so its tree holds no
 machine root and reads nothing of the statement.
 
-sessiond passes the view service the handle in `INIT`, with the highest machine-set `sequence` a
-view service has reported this boot, and closes the handle once `INIT` is answered. The view
-service reads the machine set through the handle, refuses and logs a set below that mark,
-composing none of its apps, and replies the `sequence` it accepted, to which sessiond raises the
-mark ([services/viewd/docs/view.md](../services/viewd/docs/view.md)); sessiond compares a number and
-parses no trust material. A process holds at most `INDEX_HANDLES_PER_PROCESS` (2) verified-index
+sessiond refuses, and logs, a statement whose index's `sequence` is below the floor (§ The
+configuration reader) or below the mark, the highest `sequence` a session of this boot was started
+on; an open that passes both raises the mark ([Signing](signing.md) § Scopes, The statement's
+`sequence`). sessiond passes the view service the handle in `INIT` and closes the handle once `INIT`
+is answered. The view service reads the machine set through the handle
+([services/viewd/docs/view.md](../services/viewd/docs/view.md)), and nothing it answers changes what
+a later session is given. A process holds at most `INDEX_HANDLES_PER_PROCESS` (2) verified-index
 handles ([limits.md](limits.md)), so a session's open holds one of two permits from `OPEN_INDEX` to
-`INIT`'s reply, and a third open waits for one. A statement procmgr refuses, or a refused
-`TRUST_EXTEND`, is logged, and the session runs on the boot store alone: its creates are made on the
-session creator and its view composes no machine set.
+`INIT`'s reply, and a third open waits for one. The walk to the statement's directory, on a
+filesystem whose driver may not answer, is bounded by `STATE_TIMEOUT_MS` (10 s), as a read or a
+write of the floor's record is, so it gives its permit back. A statement procmgr refuses, or a
+refused `TRUST_EXTEND`, is logged, and the session runs on the boot store alone: its creates are
+made on the session creator and its view composes no machine set.
 
 ---
 
@@ -424,7 +427,8 @@ still finds its owner ([sessiond Owner Registry](../services/sessiond/docs/owner
 **The sequence floor.** sessiond records the highest statement `sequence` it has applied in
 `/data/machine/state/sessiond/statement` (a 32-byte record with a checksum, written in place),
 and every `OPEN_INDEX` it makes, the reader's and each session's machine scope, compares the
-reply's `sequence` with it: an index below it is refused as no machine configuration and logged.
+reply's `sequence` with it, and with the mark a session's start raises (§ The machine scope): an
+index below either is refused as no machine configuration and logged.
 After an apply, the statement's `sequence` is written when above the floor. An absent record is no
 floor, a machine's first statement; a damaged one refuses every statement until the statement's
 writer, off the machine, rewrites or removes it with the statement ([signing.md](signing.md)

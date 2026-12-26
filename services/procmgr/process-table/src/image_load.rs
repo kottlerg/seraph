@@ -22,44 +22,58 @@ pub const LOAD_SEGMENTS_MAX: usize = 64;
 /// Compile-Time Constants).
 pub const IMAGE_PAGES_MAX: u64 = 16_384;
 
+use ipc::procmgr_errors::INVALID_ELF;
+
 /// Bytes in a page.
 const PAGE: u64 = 4096;
 
 /// Whether the image whose `PT_LOAD` segments are `segments`, each its
 /// unbiased address and its size in memory, is one procmgr loads: at most
 /// [`LOAD_SEGMENTS_MAX`] segments, of at most [`IMAGE_PAGES_MAX`] pages
-/// together, a page two segments touch counted for each. Reads no segment
-/// past the first that takes the image over a bound.
+/// together, no page touched by two. A page of two segments would hold the
+/// bytes and the protection of the one loaded last. Reads no segment past the
+/// first it refuses.
 ///
 /// # Errors
-/// `INVALID_ELF` past either bound, and for a segment whose end overflows.
+/// `INVALID_ELF` past either bound, for a segment whose end overflows, and
+/// for one that touches a page of another.
 pub fn check(segments: impl IntoIterator<Item = (u64, u64)>) -> Result<(), u64>
 {
     let mut room = IMAGE_PAGES_MAX;
+    // The pages of the segments read so far, `(0, 0)` for an empty one, which
+    // meets none.
+    let mut read = [(0u64, 0u64); LOAD_SEGMENTS_MAX];
     for (index, (vaddr, memsz)) in segments.into_iter().enumerate()
     {
-        room = pages(vaddr, memsz)
-            .filter(|_| index < LOAD_SEGMENTS_MAX)
-            .and_then(|pages| room.checked_sub(pages))
-            .ok_or(ipc::procmgr_errors::INVALID_ELF)?;
+        let (first, end) = pages(vaddr, memsz).ok_or(INVALID_ELF)?;
+        let (before, rest) = read.split_at_mut_checked(index).ok_or(INVALID_ELF)?;
+        let slot = rest.first_mut().ok_or(INVALID_ELF)?;
+        if before.iter().any(|&(f, e)| f < end && first < e)
+        {
+            return Err(INVALID_ELF);
+        }
+        *slot = (first, end);
+        room = room
+            .checked_sub(end.saturating_sub(first))
+            .ok_or(INVALID_ELF)?;
     }
     Ok(())
 }
 
-/// The pages the `memsz` bytes at `vaddr` touch; `None` when they do not
-/// end in the address space.
-const fn pages(vaddr: u64, memsz: u64) -> Option<u64>
+/// The pages `[first, end)` the `memsz` bytes at `vaddr` touch, `(0, 0)` for
+/// none; `None` when they do not end in the address space.
+const fn pages(vaddr: u64, memsz: u64) -> Option<(u64, u64)>
 {
     if memsz == 0
     {
-        return Some(0);
+        return Some((0, 0));
     }
     let Some(end) = vaddr.checked_add(memsz)
     else
     {
         return None;
     };
-    Some(end.div_ceil(PAGE).saturating_sub(vaddr / PAGE))
+    Some((vaddr / PAGE, end.div_ceil(PAGE)))
 }
 
 #[cfg(test)]
@@ -67,7 +81,7 @@ mod tests
 {
     use super::*;
 
-    const REFUSED: Result<(), u64> = Err(ipc::procmgr_errors::INVALID_ELF);
+    const REFUSED: Result<(), u64> = Err(INVALID_ELF);
 
     // Defect caught: a segment whose size in memory no file backs, loaded
     // page by page into lists and capabilities of procmgr's own until a
@@ -93,7 +107,7 @@ mod tests
     #[test]
     fn an_image_is_loaded_only_within_its_segment_bound()
     {
-        let segments = |count: usize| core::iter::repeat_n((PAGE, 1), count);
+        let segments = |count: usize| (1..=count as u64).map(|page| (page * PAGE, 1));
         assert_eq!(check(segments(0)), Ok(()));
         assert_eq!(check(segments(LOAD_SEGMENTS_MAX)), Ok(()));
         assert_eq!(check(segments(LOAD_SEGMENTS_MAX + 1)), REFUSED);
@@ -106,5 +120,19 @@ mod tests
         });
         assert_eq!(check(endless), REFUSED);
         assert_eq!(read, LOAD_SEGMENTS_MAX + 1);
+    }
+
+    // Defect caught: an image with two segments on one page, loaded with the
+    // bytes and the protection of the second over the first's.
+    #[test]
+    fn an_image_with_two_segments_on_one_page_is_refused()
+    {
+        assert_eq!(check([(0, 0x1800), (0x2000, 0x1000)]), Ok(()));
+        assert_eq!(check([(0x2000, 0x1000), (0, 0x2000)]), Ok(()), "any order");
+        assert_eq!(check([(0, 0x1800), (0x1800, 0x100)]), REFUSED);
+        assert_eq!(check([(0x1800, 0x100), (0, 0x1800)]), REFUSED);
+        assert_eq!(check([(0, 0x3000), (0x1000, 1)]), REFUSED, "within another");
+        // An empty segment touches no page.
+        assert_eq!(check([(0, 0x1800), (0x1800, 0), (0, 0)]), Ok(()));
     }
 }

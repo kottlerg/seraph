@@ -78,10 +78,9 @@ fn page_span(seg: &SegmentSpan) -> Option<(u64, u64)>
 ///
 /// Returns `None`, so the image is loaded private whole, when no segment is
 /// shared, when a segment's end overflows, when the object's pages overflow,
-/// or when a shared segment's pages meet another segment's: a page that holds
-/// bytes of a writable segment is relocated, and two segments loaded on one
-/// page are refused by the private loader as by memmgr's attach, which the
-/// fallback then reports.
+/// or when a shared segment's pages meet another segment's, which could then
+/// not both be attached. A create gives it no such image: it refuses one
+/// before it loads anything ([`crate::image_load::check`]).
 #[must_use]
 pub fn share_layout(segments: &[SegmentSpan]) -> Option<ShareLayout>
 {

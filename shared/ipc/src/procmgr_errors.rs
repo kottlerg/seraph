@@ -11,7 +11,8 @@
 pub const SUCCESS: u64 = 0;
 /// ELF image validation failed, or the image holds more loadable segments or
 /// pages than a create loads (`LOAD_SEGMENTS_MAX` and `IMAGE_PAGES_MAX` of
-/// `services/procmgr/process-table/src/image_load.rs`).
+/// `services/procmgr/process-table/src/image_load.rs`), or two of its
+/// segments touch one page.
 pub const INVALID_ELF: u64 = 1;
 /// Out of memory during process creation.
 pub const OUT_OF_MEMORY: u64 = 2;

@@ -280,17 +280,18 @@ procmgr/
 
 ## Image Sharing
 
-The instances of one binary share the pages of its image that no relocation touches: its text
-and read-only data. The first time a demand-paged process is created from a binary, procmgr
-fills fresh frames with the segments that are not writable, laid out as the loader lays them in
-the child (zeroed, each segment's file bytes at its offset in its first page), and seals them
-into one memmgr memory object (`SEAL_OBJECT`). It attaches the object shared to that process and
-to every later instance of the binary (`ATTACH_OBJECT`): text readable and executable, read-only
-data read-only. The writable segments (data, `.bss`, and the `PT_GNU_RELRO` pages relocations
-write) are loaded private, as is any page a writable segment shares with one that is not. memmgr
-maps an attached page read-only on the instance's first fault on it
-([services/memmgr/docs/memory-pool.md](../memmgr/docs/memory-pool.md#memory-objects)
-§ Memory objects), so no instance can write it.
+The instances of one binary share the pages of its image that no relocation touches: its text and
+read-only data. The first time a demand-paged process is created from a binary, procmgr fills fresh
+frames with the segments that are not writable, laid out as the loader lays them in the child
+(zeroed, each segment's file bytes at its offset in its first page), and seals them into one memmgr
+memory object (`SEAL_OBJECT`). It attaches the object shared to that process and to every later
+instance of the binary (`ATTACH_OBJECT`): text readable and executable, read-only data read-only.
+The writable segments (data, `.bss`, and the `PT_GNU_RELRO` pages relocations write) are loaded
+private. An image in which two segments touch one page is refused (`INVALID_ELF`,
+`process_table::image_load`), so no page holds bytes of both kinds. memmgr maps an attached page
+read-only on the instance's first fault on it
+([services/memmgr/docs/memory-pool.md](../memmgr/docs/memory-pool.md#memory-objects) § Memory
+objects), so no instance can write it.
 
 - **Key.** An object is the image of one verified body: the body's hash and length, as the
   signature check returned them (§ Responsibilities, Image verification) or, for an app's

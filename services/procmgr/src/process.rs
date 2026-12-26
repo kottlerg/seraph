@@ -3722,8 +3722,8 @@ pub fn create_process_from_bytes(
 /// (`process_table::image_load`).
 ///
 /// # Errors
-/// `INVALID_ELF` for an image past a bound of `process_table::image_load`,
-/// or one with a segment outside the file or with more file data than memory.
+/// `INVALID_ELF` for an image `process_table::image_load` refuses, or one
+/// with a segment outside the file or with more file data than memory.
 fn image_segments(ehdr: &elf::Elf64Ehdr, module_bytes: &[u8])
 -> Result<Vec<elf::LoadSegment>, u64>
 {

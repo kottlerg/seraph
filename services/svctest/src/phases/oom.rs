@@ -24,6 +24,7 @@ use std::os::seraph::MemoryPressure;
 use svctest_fixtures::Fixture;
 
 use super::fixtures;
+use super::session_servers::ServersUp;
 use super::sessiond::crashme_path;
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
@@ -231,6 +232,7 @@ fn oom_policy_phase(caps: &Caps)
         return;
     }
     let config = oomd_config(phase);
+    let _ = ServersUp::await_all(caps, phase);
     await_level(MemoryPressure::Normal, phase, "before the fill");
     let fixture = super::svcmgr::provided_endpoint(hog::NAME, phase);
     let (first, idle) = probe(fixture, phase, "PROBE before the fill");
@@ -475,7 +477,8 @@ pub(super) fn gate_staged(phase: &str) -> bool
     staged
 }
 
-/// Hold the level at `CRITICAL` for `phase`, through the `memhog` fixture,
+/// Hold the level at `CRITICAL` for `phase`, which began with the boot servers
+/// up ([`ServersUp`]), through the `memhog` fixture,
 /// which the staged set must declare ([`super::fixtures`]): wait for
 /// `NORMAL`, have the fixture fill the pool down to the growth floor, run
 /// `during` once the level reads `CRITICAL`, have the fixture stopped once
@@ -496,7 +499,7 @@ pub(super) fn gate_staged(phase: &str) -> bool
 /// within [`NORMAL_WAIT`]. `during`, the reads of the level and the stop must
 /// allocate nothing and write no log line; the stack they use is touched before
 /// the fill.
-pub(super) fn critical_window(caps: &Caps, phase: &str, during: impl FnOnce())
+pub(super) fn critical_window(caps: &Caps, _: &ServersUp, phase: &str, during: impl FnOnce())
 {
     let stops = oomd_config(phase).mode == oomd_policy::Mode::Stop;
     await_level(MemoryPressure::Normal, phase, "before the fill");

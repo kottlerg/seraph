@@ -75,6 +75,7 @@ use ipc::{memmgr_errors, procmgr_errors};
 use syscall_abi::PAGE_SIZE;
 
 use super::process_kill::{IOMMU_NAME, kill};
+use super::session_servers::ServersUp;
 use super::swap::{
     CHUNK_LEN, CHUNK_PAGES, Fill, HOG_TICK, Hog, Ready, StackPages, attach, await_swapped,
     chunk_reads_pattern, detach, main_pages, main_to_disk, make_resident, page_present,
@@ -467,7 +468,7 @@ fn swapd_phase(caps: &Caps)
     assert_ne!(caps.memmgr_swap, 0, "{PHASE}: no memmgr.swap seed");
     refusals(caps.swapd_restore);
 
-    let mut hog = Hog::new();
+    let mut hog = Hog::new(&ServersUp::await_all(caps, PHASE));
     let _ = settle_resident(authority, PHASE, None);
     let baseline = phase_baseline(PHASE);
     let reserve = pool().reserve_pages();

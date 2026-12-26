@@ -154,6 +154,7 @@ use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use svcmgr_defs::memory_wait::CreateFailure;
 
 use crate::bootstrap::Caps;
+use crate::phases::session_servers::ServersUp;
 use crate::runner::Phase;
 use crate::suspend::Suspender;
 
@@ -276,6 +277,7 @@ pub fn logd_reserve_phase(caps: &Caps)
     let authority = caps.debug_authority;
     assert_ne!(authority, 0, "{phase}: no debug authority");
     assert_ne!(caps.logd_query, 0, "{phase}: no logd.query seed");
+    let up = ServersUp::await_all(caps, phase);
     let killed = super::crash::badge_named(authority, LOGD_NAME)
         .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no logd"));
     let (threads, flags) = attach(authority, killed, phase);
@@ -284,7 +286,7 @@ pub fn logd_reserve_phase(caps: &Caps)
     let suspender = Suspender::new(phase);
     let mut killed_us = 0;
     let mut served = false;
-    super::oom::critical_window(caps, phase, || {
+    super::oom::critical_window(caps, &up, phase, || {
         creates.cold_walks();
         creates.creates();
         killed_us = super::oom::elapsed_us();

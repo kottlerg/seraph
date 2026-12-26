@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use syscall_abi::PAGE_SIZE;
 
+use super::session_servers::ServersUp;
 use super::swap::{
     CHUNK_LEN, Fill, HOG_TICK, Hog, Ready, attach, detach, main_pages, memmgr_call, page_present,
     phase_baseline, pool, settle_resident, start_fixture,
@@ -140,7 +141,7 @@ fn superpage_phase(caps: &Caps)
     let authority = caps.debug_authority;
     assert_ne!(authority, 0, "{PHASE}: no debug authority");
 
-    let mut hog = Hog::new();
+    let mut hog = Hog::new(&ServersUp::await_all(caps, PHASE));
     let _ = settle_resident(authority, PHASE, None);
     let baseline = phase_baseline(PHASE);
     let reserve = pool().reserve_pages();

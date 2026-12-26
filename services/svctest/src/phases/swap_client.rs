@@ -65,6 +65,7 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use syscall_abi::{MAP_READ, MAP_WRITABLE, PAGE_SIZE};
 
 use super::memmgr::refuses_by_table;
+use super::session_servers::ServersUp;
 use super::swap::{
     CHUNK_LEN, CHUNK_PAGES, Fill, HOG_TICK, Hog, Ready, attach, await_swapped, detach,
     listed_badges, main_pages, make_resident, page_present, phase_baseline, pool, settle_resident,
@@ -467,7 +468,7 @@ fn swap_client_phase(caps: &Caps)
     assert_ne!(swap, 0, "{PHASE}: no memmgr.swap seed");
     require_refusals(swap);
 
-    let mut hog = Hog::new();
+    let mut hog = Hog::new(&ServersUp::await_all(caps, PHASE));
     let _ = settle_resident(authority, PHASE, None);
     let baseline = phase_baseline(PHASE);
     let reserve = pool().reserve_pages();

@@ -52,6 +52,7 @@ use std::time::{Duration, Instant};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 use syscall_abi::PAGE_SIZE;
 
+use super::session_servers::ServersUp;
 use super::swap::{
     CHUNK_LEN, CHUNK_PAGES, Fill, Fixture, HOG_TICK, Hog, MAIN_XOR, Ready, attach, detach,
     main_pages, make_resident, page_present, phase_baseline, pool, settle_resident, start_fixture,
@@ -344,7 +345,7 @@ fn swap_raw_phase(caps: &Caps)
     assert_ne!(authority, 0, "{PHASE}: no debug authority");
     assert_ne!(swap, 0, "{PHASE}: no memmgr.swap seed");
 
-    let mut hog = Hog::new();
+    let mut hog = Hog::new(&ServersUp::await_all(caps, PHASE));
     let _ = settle_resident(authority, PHASE, None);
     let baseline = phase_baseline(PHASE);
     let reserve = pool().reserve_pages();

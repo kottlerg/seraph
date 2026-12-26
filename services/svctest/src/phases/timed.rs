@@ -67,6 +67,7 @@ use crate::arch::current::RTC_DRIVER_NAME;
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
 use crate::ipc_util::time::epoch_to_ymdhms;
+use crate::phases::session_servers::ServersUp;
 use crate::runner::Phase;
 use crate::suspend::Suspended;
 
@@ -261,6 +262,8 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     let authority = caps.debug_authority;
     assert_ne!(authority, 0, "{phase}: no debug authority");
     assert_ne!(caps.logd_query, 0, "{phase}: no logd.query seed");
+    // Awaited before devmgr's main thread is stopped.
+    let up = ServersUp::await_all(caps, phase);
     // devmgr's lines name the driver by its declared name, the last part of
     // its install path.
     let driver = RTC_DRIVER_NAME
@@ -287,7 +290,7 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     super::logd_sinks::kill(authority, rtc, "RTC");
     super::logd_sinks::await_gone(authority, rtc, RTC_DRIVER_NAME, "RTC");
     let mut settled = (Settle::TimedOut, 0);
-    super::oom::critical_window(caps, phase, || {
+    super::oom::critical_window(caps, &up, phase, || {
         // The driver's death post waits on devmgr's queue: the restart it
         // admits makes its create now, with the pool at the growth floor.
         drop(suspended.take());

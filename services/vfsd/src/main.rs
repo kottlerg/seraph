@@ -24,6 +24,7 @@
 //! `services/fs/docs/fs-driver-protocol.md` for the driver-side protocol.
 
 mod driver;
+mod grants;
 mod headroom;
 mod lock;
 mod partition;
@@ -475,6 +476,7 @@ fn main() -> !
         system_root_cap,
         root_backend: Locked::new(tree),
         swap: Locked::new(swap::SwapPartition::new()),
+        grants: Locked::new(grant::Grants::new()),
         boot_disk,
         statement: OnceLock::new(),
         sessions,
@@ -570,6 +572,10 @@ pub struct VfsdRuntime
     /// across a whole hand-out, so one request's registration and another's
     /// cut-off never interleave.
     pub swap: Locked<swap::SwapPartition>,
+    /// The partitions granted to mounts' drivers ([`grants`]). Held only for
+    /// a read or an update of the ledger, never across IPC, and never together
+    /// with another lock.
+    pub grants: Locked<grant::Grants>,
     /// The disk the firmware booted from, identified once at startup
     /// ([`identify_boot_disk`]); `None` when there is none, and then no
     /// role resolves on any disk. A disk index in `disks`, which keeps a
@@ -639,6 +645,10 @@ pub struct BootDisk
 /// - `rt.disks` — `Locked`; held only across reads and updates of the disk
 ///   table, taken after `rt.discovery` when both are, and never together
 ///   with `rt.root_backend`.
+/// - `rt.grants` — `Locked`; held only for a read or an update of the
+///   ledger, and never together with another lock. Of two concurrent MOUNTs
+///   of a partition, the second is refused at the ledger
+///   (`grants::make`) while the first one's grant of it stands.
 ///
 /// No `do_mount`- or `do_unmount`-touched state is shared without one of
 /// these locks. Each is taken with a hold of the thread's log lines, sent
@@ -1183,7 +1193,7 @@ impl swap::SwapOps for SwapIo<'_>
         // disk devmgr serves, so the discovery first holds each disk served
         // since the last one; else the boot disk's by type and priority.
         discover_new_disks(self.rt, self.ipc_buf);
-        resolve_role(self.rt, Want::Swap).map(|(location, _)| location)
+        resolve_role(self.rt, Want::Swap)
     }
 
     fn register(&mut self, location: &gpt::PartitionLocation) -> Option<u64>
@@ -1351,20 +1361,19 @@ impl core::fmt::Display for Bound
     }
 }
 
-/// Resolve `want` to a partition and its disk's whole-disk cap, over the
-/// held disks (docs/storage.md § GPT Role-GUID Discovery). With no boot
-/// disk nothing resolves. The root resolves on the boot disk by type and
-/// priority, `/esp` is the boot ESP on the boot disk, and a role the
-/// statement names resolves to the named partition on the disk the
-/// statement binds it to only (`gpt::resolve_named`: the boot disk, or the
-/// disks at a PCI location); a role not named resolves on the boot disk by
+/// Resolve `want` to a partition, over the held disks (docs/storage.md § GPT
+/// Role-GUID Discovery). With no boot disk nothing resolves. The root resolves
+/// on the boot disk by type and priority, `/esp` is the boot ESP on the boot
+/// disk, and a role the statement names resolves to the named partition on the
+/// disk the statement binds it to only (`gpt::resolve_named`: the boot disk, or
+/// the disks at a PCI location); a role not named resolves on the boot disk by
 /// type and priority. A disk neither the boot disk nor named takes no role.
-/// Logs the partition it resolved, with its disk's location, or why none:
-/// for a named partition seen only on a disk outside its place, that disk.
+/// Logs the partition it resolved, with its disk's location, or why none: for a
+/// named partition seen only on a disk outside its place, that disk.
 fn resolve_role(
     rt: &VfsdRuntime,
     want: Want<'_>,
-) -> Result<(gpt::PartitionLocation, u64), gpt::GptLookupError>
+) -> Result<gpt::PartitionLocation, gpt::GptLookupError>
 {
     let Some(boot) = rt.boot_disk
     else
@@ -1402,7 +1411,6 @@ fn resolve_role(
         let disk = disks.get(location.disk);
         (
             location,
-            disk.map_or(0, |d| d.blk_ep),
             disk.map_or(0, |d| d.ordinal),
             disk.and_then(|d| d.location),
         )
@@ -1428,14 +1436,14 @@ fn resolve_role(
     let bound = named.map(|(disk, _)| Bound(disk));
     match held
     {
-        Ok((location, blk_ep, ordinal, at)) =>
+        Ok((location, ordinal, at)) =>
         {
             std::os::seraph::log!(
                 "{want}: partition {how}, first_lba={} disk={ordinal} location={}",
                 location.first_lba,
                 Where(at)
             );
-            Ok((location, blk_ep))
+            Ok(location)
         }
         Err(e) =>
         {
@@ -1955,9 +1963,19 @@ fn driver_unmount(endpoint: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmou
     }
 }
 
+/// The place in the ledger of the partition `mount` holds.
+pub(crate) fn place_of(mount: &Mount) -> grant::Place
+{
+    grant::Place {
+        disk: mount.disk,
+        first_lba: mount.first_lba,
+    }
+}
+
 /// Tear down the driver of a mount whose unmount began: cut off its
-/// partition grant ([`release_partition`]), so it reaches the disk no more,
-/// its block regions included; revoke its service
+/// partition grant ([`grants::end`]), so it reaches the disk no more,
+/// its block regions included, a failed cut-off keeping the partition from
+/// the next mount; revoke its service
 /// endpoint ([`driver::teardown_driver`]), which invalidates every cap a
 /// client holds on the mount, and then end every session's endpoint to it
 /// ([`sessions::instance_gone`]); wait, bounded, for its death to post; then
@@ -1965,7 +1983,7 @@ fn driver_unmount(endpoint: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmou
 /// exit needs and one that did takes as a no-op.
 fn teardown_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 {
-    release_partition(mount.partition, ipc_buf);
+    grants::end(rt, place_of(mount), mount.partition, ipc_buf);
     driver::teardown_driver(mount.endpoint);
     sessions::instance_gone(rt, mount.instance);
     match syscall::event_recv_timeout(mount.death_queue, DRIVER_DEATH_TIMEOUT_MS)
@@ -1987,7 +2005,7 @@ fn teardown_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 /// is left of its process; its death has posted, so nothing is waited for.
 fn teardown_dead_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 {
-    release_partition(mount.partition, ipc_buf);
+    grants::end(rt, place_of(mount), mount.partition, ipc_buf);
     driver::teardown_driver(mount.endpoint);
     sessions::instance_gone(rt, mount.instance);
     destroy_driver(mount, ipc_buf);
@@ -2089,8 +2107,8 @@ enum Discover
     First,
 }
 
-/// The partition `want` resolves to ([`resolve_role`]), and the whole-disk
-/// cap of the disk that holds it. On [`Discover::First`] the disks devmgr
+/// The partition `want` resolves to ([`resolve_role`]). On
+/// [`Discover::First`] the disks devmgr
 /// served since the last discovery are held first, so a partition the
 /// statement names on a disk added after startup is found. A failure,
 /// which the resolution logs, returns `vfsd_errors::NO_MOUNT`; the caller
@@ -2101,7 +2119,7 @@ fn find_partition(
     ipc_buf: *mut u64,
     want: Want<'_>,
     discover: Discover,
-) -> Result<(gpt::PartitionLocation, u64), u64>
+) -> Result<gpt::PartitionLocation, u64>
 {
     if discover == Discover::First
     {
@@ -2199,8 +2217,12 @@ fn do_mount_internal(
     discover: Discover,
 ) -> Result<u64, u64>
 {
-    let (location, blk_ep) = find_partition(rt, ipc_buf, want, discover)?;
+    let location = find_partition(rt, ipc_buf, want, discover)?;
     let (partition_lba, partition_len) = (location.first_lba, location.length_lba);
+    let place = grant::Place {
+        disk: location.disk,
+        first_lba: partition_lba,
+    };
     std::os::seraph::log!(
         debug: "mount: partition on disk {} first_block={partition_lba} blocks={partition_len}",
         location.disk
@@ -2232,18 +2254,17 @@ fn do_mount_internal(
     // the driver a derivation of it, so revoking the kept cap cuts the
     // driver off the partition (`docs/namespace-composition.md` § Mount
     // record).
-    let Some(partition) =
-        derive_and_register_partition(blk_ep, partition_lba, partition_len, ipc_buf)
-    else
+    let partition = grants::make(rt, place, partition_len, ipc_buf).map_err(|why| match why
     {
-        std::os::seraph::log!(warn: "mount: partition cap registration failed");
-        return Err(ipc::vfsd_errors::SPAWN_FAILED);
-    };
+        grants::NotGranted::Granted => ipc::vfsd_errors::TABLE_FULL,
+        grants::NotGranted::Uncut => ipc::vfsd_errors::IO_ERROR,
+        grants::NotGranted::Unregistered => ipc::vfsd_errors::SPAWN_FAILED,
+    })?;
     let Ok(partition_ep) = syscall::cap_derive(partition, syscall::RIGHTS_EP_SEND_GRANT)
     else
     {
         std::os::seraph::log!(warn: "mount: partition cap derive failed");
-        release_partition(partition, ipc_buf);
+        grants::end(rt, place, partition, ipc_buf);
         return Err(ipc::vfsd_errors::SPAWN_FAILED);
     };
 
@@ -2277,7 +2298,7 @@ fn do_mount_internal(
     {
         std::os::seraph::log!(warn: "mount: fatfs spawn failed");
         log_cap_delete("module_cap (spawn-fail)", module_cap_for_spawn);
-        release_partition(partition, ipc_buf);
+        grants::end(rt, place, partition, ipc_buf);
         return Err(ipc::vfsd_errors::SPAWN_FAILED);
     };
     let driver_ep = fatfs.send;
@@ -2324,7 +2345,7 @@ fn do_mount_internal(
         {
             std::os::seraph::log!(warn: "mount: root fall-through cap derive failed");
             // Revoking the endpoint also invalidates `caller_root_cap`.
-            discard_driver(&fatfs, partition, ipc_buf);
+            discard_driver(rt, &fatfs, place, partition, ipc_buf);
             return Err(ipc::vfsd_errors::IO_ERROR);
         };
         c
@@ -2353,8 +2374,9 @@ fn do_mount_internal(
             length_lba: partition_len,
             instance: next_instance(),
         };
-        // A concurrent MOUNT of the partition may have installed since the
-        // check before the spawn: one driver serves a partition.
+        // One driver serves a partition. The ledger kept every other grant of
+        // it away since this one was made; a mount of it whose driver died
+        // since the check before the spawn gave its grant up for a new one.
         let observed = if backend.holds_partition(location.disk, partition_lba)
         {
             false
@@ -2387,7 +2409,7 @@ fn do_mount_internal(
         // endpoint invalidates `install_cap` and `caller_root_cap` (both
         // derive from it).
         std::os::seraph::log!(warn: "mount: synthetic-root install failed");
-        discard_driver(&fatfs, partition, ipc_buf);
+        discard_driver(rt, &fatfs, place, partition, ipc_buf);
         return Err(ipc::vfsd_errors::TABLE_FULL);
     };
 
@@ -2417,30 +2439,23 @@ fn do_mount_internal(
 
 /// Release what a mount transaction holds once it fails after its driver
 /// started, or a restart whose new driver took no place in the tree: the
-/// partition grant is cut off ([`release_partition`]),
+/// partition grant is cut off ([`grants::end`]),
 /// cutting the driver off its partition; the driver's service endpoint is revoked
 /// ([`driver::teardown_driver`]), invalidating every cap minted from it; and
 /// its process is destroyed ([`driver::end_child`]), since nothing else ends a
 /// driver that does not exit by itself, and its death queue deleted.
-pub(crate) fn discard_driver(fatfs: &driver::FatfsDriver, partition: u64, ipc_buf: *mut u64)
+pub(crate) fn discard_driver(
+    rt: &VfsdRuntime,
+    fatfs: &driver::FatfsDriver,
+    place: grant::Place,
+    partition: u64,
+    ipc_buf: *mut u64,
+)
 {
-    release_partition(partition, ipc_buf);
+    grants::end(rt, place, partition, ipc_buf);
     driver::teardown_driver(fatfs.endpoint);
     driver::end_child(fatfs.process, ipc_buf);
     log_cap_delete("driver death queue", fatfs.death_queue);
-}
-
-/// End a partition grant vfsd made and nothing grants again from
-/// ([`grant::release`]): revoke the caps derived from `partition`, retire
-/// its badge with the block driver, delete it, the cap deleted whatever the
-/// outcome. A retire that failed for a reason other than the driver's death
-/// is logged: the cut-off holder may keep a block region of the badge.
-pub(crate) fn release_partition(partition: u64, ipc_buf: *mut u64)
-{
-    if grant::release(&mut PartitionIo(ipc_buf), partition).is_err()
-    {
-        std::os::seraph::log!(warn: "partition grant not retired");
-    }
 }
 
 /// The operations of a partition cut-off ([`grant::GrantOps`]) on this

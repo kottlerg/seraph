@@ -167,7 +167,11 @@ derived from the partition cap and retires its badge with virtio-blk
 table and ends the driver's block regions of it. It then revokes the new
 driver's service endpoint, which stops a driver that receives on it, ends
 the driver's process (`DESTROY_PROCESS`), whatever it does, and deletes the
-process handle and the death queue.
+process handle and the death queue. A grant whose retire fails is cut off
+again before the partition is granted anew, and a mount of the partition is
+refused (`IO_ERROR`) while that fails
+([`namespace-composition.md`](namespace-composition.md#revocation)
+§ Revocation).
 
 When the requested role is the rootfs (`MountRole::Root`, byte `0`),
 vfsd additionally reads the storage statement and auto-mounts the boot
@@ -204,11 +208,11 @@ arch-neutral `SERAPH_DATA` type GUID.
 length, `NO_MOUNT` if the role resolves to no partition after the query for new disks (none of the
 role's type on the boot disk, or the named partition not on the disk the statement binds it to, of
 another type there, or there twice), if duplicate-priority partitions are detected, or if the disk
-was removed during the mount, `SPAWN_FAILED`, `IO_ERROR`, `TABLE_FULL` if the synthetic-root install
-fails: root already mounted, the path already a mount point (one restarting or whose removal is
-under way included), the path `/data` or at or below `/data/machine`, the role's partition already
-mounted at another path (likewise), a path component the namespace protocol's name rule rejects, the
-tree already holding `MAX_MOUNTS` (1023) mounts
+was removed during the mount, `SPAWN_FAILED`, `IO_ERROR`, the partition's last grant not retired
+included, `TABLE_FULL` if the synthetic-root install fails: root already mounted, the path already a
+mount point (one restarting or whose removal is under way included), the path `/data` or at or below
+`/data/machine`, the role's partition already mounted at another path (likewise), a path component
+the namespace protocol's name rule rejects, the tree already holding `MAX_MOUNTS` (1023) mounts
 ([`namespace-composition.md`](namespace-composition.md#synthetic-root-state)), or no memory to grow
 the tree).
 

@@ -23,6 +23,7 @@ vfsd/
 │                            # inputs (fuzz/gpt/), the fuzz target `gpt` (docs/testing.md
 │                            # § Fuzzing)
 ├── grant/                   # `vfsd-grant` crate: pure host-tested cut-off of a partition grant
+│                            # and ledger of the grants of mounts
 ├── root-backend/            # `vfsd-root-backend` crate: VfsdRootBackend (NamespaceBackend impl)
 ├── session/                 # `vfsd-session` crate: pure host-tested records of the session
 │                            # minters' sessions: the session table, anchors, owners watches,
@@ -32,6 +33,7 @@ vfsd/
 │   ├── main.rs              # Entry, root self-mount, service + namespace loops, MOUNT,
 │   │                        # UNMOUNT and GET_SWAP_PARTITION handlers
 │   ├── driver.rs            # Spawning and tearing down fatfs driver instances
+│   ├── grants.rs            # Granting a partition to a mount and cutting a grant off
 │   ├── headroom.rs          # vfsd's own `CSpace` held above a low-water mark of slots
 │   ├── lock.rs              # vfsd's state locks, each taken with a hold of the log lines
 │   ├── partition.rs         # Disk and partition discovery: block I/O over the gpt crate

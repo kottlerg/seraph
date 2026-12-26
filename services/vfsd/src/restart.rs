@@ -17,23 +17,22 @@
 //! reads the root filesystem and can block, while the watch thread must stay
 //! free to see the root's death and a disk's loss.
 //!
-//! The new driver serves the same partition through a new grant of it: the
-//! dead driver's grant is cut off (`grant::release`: revoke, retire,
-//! delete), and the restart registers the partition again with its block
-//! driver, under a new badge, and hands the new driver a derivation of the
-//! new partition cap, which the mount keeps from then on. The driver runs on
-//! a new service endpoint, with a new death queue. Its record replaces the dead one's in the hold that adds its death
-//! queue to the watch set (`VfsdRootBackend::finish_restart`), and clients
-//! resolve the mount's path again into it. A restart that cannot start the
-//! driver, or finds the disk removed, becomes a removal
-//! (`VfsdRootBackend::abandon_restart`), after which the path falls through
-//! to the root filesystem as after an unmount. The root mount is never
-//! restarted: its loss ends vfsd (`watch::root_lost`).
+//! The new driver serves the same partition through a new grant of it: the dead
+//! driver's grant is cut off (`grants::end`: revoke, retire, delete), and the
+//! restart registers the partition again with its block driver, under a new
+//! badge (`grants::make`), and hands the new driver a derivation of the new
+//! partition cap, which the mount keeps from then on. The driver runs on a new
+//! service endpoint, with a new death queue. Its record replaces the dead one's
+//! in the hold that adds its death queue to the watch set
+//! (`VfsdRootBackend::finish_restart`), and clients resolve the mount's path
+//! again into it. A restart that cannot start the driver, or finds the disk
+//! removed, becomes a removal (`VfsdRootBackend::abandon_restart`), after which
+//! the path falls through to the root filesystem as after an unmount. The root
+//! mount is never restarted: its loss ends vfsd (`watch::root_lost`).
 
 use root_backend::Mount;
 
-use crate::VfsdRuntime;
-use crate::driver;
+use crate::{VfsdRuntime, driver, grants};
 
 /// Monotonic time since the first call, in nanoseconds, for the mounts'
 /// restart budgets. Saturates rather than wraps.
@@ -48,31 +47,23 @@ pub fn now_ns() -> u64
 /// thread began, `dead` being the dead driver's record.
 ///
 /// On the watch thread: cut off the dead driver's partition grant
-/// (`grant::release`: revoke its derivations, retire its badge, which ends
+/// (`grants::end`: revoke its derivations, retire its badge, which ends
 /// the block regions registered through it, and delete the partition cap);
 /// revoke and delete its service endpoint, which invalidates every cap
 /// derived from it, the caps clients hold through the mount among them;
 /// end every session's endpoint to it (`sessions::instance_gone`), so a
 /// session's next walk there makes a fresh one with the new driver;
 /// destroy what is left of its process; then start [`respawn`] on a thread
-/// of its own. A retire that fails for a reason other than the block
-/// driver's death, and a thread that cannot be started, abandon the restart
-/// here, so no new driver takes the partition while an earlier holder's
-/// region may be live.
+/// of its own. A cut-off that failed is tried again there before the new
+/// grant (`grants::make`), and the restart abandoned when it fails again, so
+/// no new driver takes the partition while an earlier holder's region may be
+/// live. A thread that cannot be started abandons the restart here.
 pub fn restart_mount(rt: &'static VfsdRuntime, idx: u32, dead: &Mount, ipc_buf: *mut u64)
 {
-    let cut = grant::release(&mut crate::PartitionIo(ipc_buf), dead.partition);
+    grants::end(rt, crate::place_of(dead), dead.partition, ipc_buf);
     driver::teardown_driver(dead.endpoint);
     crate::sessions::instance_gone(rt, dead.instance);
     crate::destroy_driver(dead, ipc_buf);
-    if cut.is_err()
-    {
-        std::os::seraph::log!(
-            critical: "restart: partition grant not retired"
-        );
-        abandon(rt, idx, ipc_buf);
-        return;
-    }
 
     let kept = *dead;
     let spawned = std::thread::Builder::new()
@@ -109,10 +100,10 @@ fn respawn(rt: &'static VfsdRuntime, idx: u32, dead: &Mount)
 /// driver's `argv` names as a mount's does, from the installed
 /// `/system/services/fs/fatfs` (`driver::spawn_fatfs_driver` with no boot-module
 /// cap), on a derivation of a new grant of `dead`'s partition, registered
-/// through the disk's whole-disk cap, and probe it with `FS_MOUNT`. Returns
+/// with its disk's block driver, and probe it with `FS_MOUNT`. Returns
 /// the mount's path, the started driver and the new partition cap; `None`,
 /// logged, when the disk was removed, the path cannot be built, the
-/// partition cannot be registered, or the driver does not start, every cap
+/// partition cannot be granted, or the driver does not start, every cap
 /// made for it released and the new grant cut off.
 fn start_driver(
     rt: &VfsdRuntime,
@@ -135,13 +126,12 @@ fn start_driver(
         );
         return None;
     };
-    let Some(partition) = crate::held_disk_cap(rt, dead.disk).and_then(|blk_ep| {
-        crate::derive_and_register_partition(blk_ep, dead.first_lba, dead.length_lba, ipc_buf)
-    })
+    let place = crate::place_of(dead);
+    let Ok(partition) = grants::make(rt, place, dead.length_lba, ipc_buf)
     else
     {
         std::os::seraph::log!(
-            critical: "restart: partition not registered"
+            critical: "restart: partition not granted"
         );
         return None;
     };
@@ -151,7 +141,7 @@ fn start_driver(
         std::os::seraph::log!(
             critical: "restart: partition cap derive failed"
         );
-        crate::release_partition(partition, ipc_buf);
+        grants::end(rt, place, partition, ipc_buf);
         return None;
     };
     // `spawn_fatfs_driver` owns `partition_ep` from here.
@@ -171,7 +161,7 @@ fn start_driver(
         std::os::seraph::log!(
             critical: "restart: the driver did not start"
         );
-        crate::release_partition(partition, ipc_buf);
+        grants::end(rt, place, partition, ipc_buf);
         return None;
     };
     Some((path, fatfs, partition))
@@ -224,7 +214,7 @@ fn land(
         std::os::seraph::log!(
             critical: "restart of {shown}: the new driver is not observed"
         );
-        crate::discard_driver(fatfs, partition, ipc_buf);
+        crate::discard_driver(rt, fatfs, crate::place_of(dead), partition, ipc_buf);
         abandon(rt, idx, ipc_buf);
         return;
     }

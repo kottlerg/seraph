@@ -7,53 +7,53 @@
 //! bookkeeping, and driver-settle bookkeeping for devmgr.
 //!
 //! The tables' formats (the ACPI RSDP, system description table header, XSDT,
-//! MCFG and MADT structures, the DMAR's remapping structures, the SPCR, and
-//! the flattened device tree) are decoded by `firmware_tables`
-//! (`shared/firmware-tables`); this crate interprets what they hold. It
-//! reads the FADT's fields (`PM1a_CNT_BLK` for the shutdown broker's check
-//! among them) and finds the PCI ECAM windows of a flattened device tree,
-//! computes ECAM register offsets, a function's configuration-space page,
-//! BAR sizes, the Command register values devmgr writes, the capability-list
-//! walk with the MSI and MSI-X capability fields, and the Function Level Reset
-//! fields, walks PCI configuration space through a caller-supplied accessor,
-//! chooses the driver declaration that binds each device record within the
-//! declaration bounds and records the entries a drivers-directory listing
-//! names (`binding`), keeps the table of MMIO and interrupt range caps devmgr
-//! carves per-device caps from, holds the interrupt lines it has carved so
-//! every device on a line gets its own derivation, tracks which spawned drivers
-//! reported their device ready, and keeps each class's served drivers, by class
-//! name (`classes`) and instance ordinal, a withdrawn one's ordinal held by a
-//! tombstone, and the watchers it signals (`watchers`), decides whether a
-//! served driver that dies is started again (`restart`), whether the IOMMU
-//! driver is, and the domains and remapping entries its restart rebuilds
-//! (`iommu_restart`), keeps each
-//! DMA-capable device's DMA mappings (`dma`), walks the
-//! DMA Remapping table's device scopes for the VT-d units and the functions
-//! each translates (`dmar`), and walks the RISC-V IO Mapping Table for the RISC-V IOMMUs that
-//! are PCI functions and the functions each translates (`rimt`), walks a DSDT
-//! or SSDT's AML namespace for the devices with a static identity and decodes
-//! their resource templates (`aml`), parses the platform description table of devices no firmware
-//! table lists (`platform`), and keeps the PCI device records, each one's state and the `INTx` pin and
-//! device number its interrupt reaches the root bus with (`pci_records`), and
-//! holds devmgr's side of acpid: the operation-region policy, the
-//! configuration-access rules and the per-bridge results it keeps (`acpid`),
-//! and the decode of the requests acpid sends (`acpid_request`),
-//! and finds the PCI Express hotplug slots, decides their native-control
-//! grant and their poller's actions, and places, programs and admits a
-//! hot-added function's BARs and record (`hotplug`), and names the requests
-//! refused while devmgr's `CSpace` is short of its headroom (`headroom`),
-//! and finds the capability registers acpid may not write (`config_guard`),
-//! and bounds the registry requests that hold a worker while they wait
-//! (`waits`) and the jobs the control thread takes in one turn (`turn`). The
-//! contract of the interpretations, the FADT and the MADT, the DMAR's device
-//! scopes, the AML walk with its resource templates and the device tree's
-//! ECAM windows, is one property, that of the configuration-space walk
-//! another and that of the acpid requests a third (`property`, built for host
-//! tests, proofs and fuzzing only). The
-//! functions read caller-mapped byte slices or values, or reach the platform
-//! only through a caller-supplied accessor or split operation, and touch no
-//! syscall, IPC, or `std::os::seraph` surface, so the crate is host-reachable
-//! and host-tested; devmgr maps the tables and config space and drives them. See
+//! MCFG and MADT structures, the DMAR's remapping structures, the SPCR, and the
+//! flattened device tree) are decoded by `firmware_tables`
+//! (`shared/firmware-tables`); this crate interprets what they hold. It reads
+//! the FADT's fields (`PM1a_CNT_BLK` for the shutdown broker's check among
+//! them) and finds the PCI ECAM windows of a flattened device tree, computes
+//! ECAM register offsets, a function's configuration-space page, BAR sizes, the
+//! Command register values devmgr writes, the capability-list walk with the MSI
+//! and MSI-X capability fields, and the Function Level Reset fields, runs that
+//! reset and restores what it clears (`flr`), walks PCI configuration space
+//! through a caller-supplied accessor, chooses the driver declaration that
+//! binds each device record within the declaration bounds and records the
+//! entries a drivers-directory listing names (`binding`), keeps the table of
+//! MMIO and interrupt range caps devmgr carves per-device caps from, holds the
+//! interrupt lines it has carved so every device on a line gets its own
+//! derivation, tracks which spawned drivers reported their device ready, and
+//! keeps each class's served drivers, by class name (`classes`) and instance
+//! ordinal, a withdrawn one's ordinal held by a tombstone, and the watchers it
+//! signals (`watchers`), decides whether a served driver that dies is started
+//! again (`restart`), whether the IOMMU driver is, and the domains and
+//! remapping entries its restart rebuilds (`iommu_restart`), keeps each
+//! DMA-capable device's DMA mappings (`dma`), walks the DMA Remapping table's
+//! device scopes for the VT-d units and the functions each translates (`dmar`),
+//! and walks the RISC-V IO Mapping Table for the RISC-V IOMMUs that are PCI
+//! functions and the functions each translates (`rimt`), walks a DSDT or SSDT's
+//! AML namespace for the devices with a static identity and decodes their
+//! resource templates (`aml`), parses the platform description table of devices
+//! no firmware table lists (`platform`), and keeps the PCI device records, each
+//! one's state and the `INTx` pin and device number its interrupt reaches the
+//! root bus with (`pci_records`), and holds devmgr's side of acpid: the
+//! operation-region policy, the configuration-access rules and the per-bridge
+//! results it keeps (`acpid`), and the decode of the requests acpid sends
+//! (`acpid_request`), and finds the PCI Express hotplug slots, decides their
+//! native-control grant and their poller's actions, and places, programs and
+//! admits a hot-added function's BARs and record (`hotplug`), and names the
+//! requests refused while devmgr's `CSpace` is short of its headroom
+//! (`headroom`), and finds the capability registers acpid may not write
+//! (`config_guard`), and bounds the registry requests that hold a worker while
+//! they wait (`waits`) and the jobs the control thread takes in one turn
+//! (`turn`). The contract of the interpretations, the FADT and the MADT, the
+//! DMAR's device scopes, the AML walk with its resource templates and the
+//! device tree's ECAM windows, is one property, that of the configuration-space
+//! walk another and that of the acpid requests a third (`property`, built for
+//! host tests, proofs and fuzzing only). The functions read caller-mapped byte
+//! slices or values, or reach the platform only through a caller-supplied
+//! accessor or split operation, and touch no syscall, IPC, or `std::os::seraph`
+//! surface, so the crate is host-reachable and host-tested; devmgr maps the
+//! tables and config space and drives them. See
 //! [coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants).
 
 #![cfg_attr(not(test), no_std)]
@@ -68,6 +68,7 @@ pub mod config_guard;
 pub mod dma;
 pub mod dmar;
 pub mod dtb;
+pub mod flr;
 pub mod headroom;
 pub mod hotplug;
 pub mod iommu_restart;

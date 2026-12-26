@@ -295,18 +295,17 @@ responsibilities are:
      then revokes every copy of the function's Interrupt caps, one the driver sent to another
      process included, so no copy keeps a line the function shares masked or its message-signaled
      targets from being freed; a revoke that fails is logged.
-  4. devmgr runs the reset the driver's declaration names. The VirtIO status
-     reset maps the BAR cap holding the common configuration region, writes 0
-     to `device_status`, and waits, bounded by `RESET_TIMEOUT`
-     (`virtio_core::pci::RESET_TIMEOUT`, 5 s), for the status to read 0, which
-     completes the reset: the device has then dropped its pending interrupt.
-     A PCI Express Function Level Reset finds the function's PCI Express
-     capability, checks that Device Capabilities offers the reset, sets
-     Initiate Function Level Reset in Device Control, sleeps
-     `FLR_COMPLETION_MS` (`devmgr_firmware::pci`, 100 ms), and confirms the
-     reset when the Vendor ID answers. A declaration of no reset, or of a
-     VirtIO reset for a device whose status byte no delivered BAR holds, is
-     never confirmed.
+  4. devmgr runs the reset the driver's declaration names. The VirtIO status reset maps the BAR cap
+     holding the common configuration region, writes 0 to `device_status`, and waits, bounded by
+     `RESET_TIMEOUT` (`virtio_core::pci::RESET_TIMEOUT`, 5 s), for the status to read 0, which
+     completes the reset: the device has then dropped its pending interrupt. A PCI Express Function
+     Level Reset finds the function's PCI Express capability, checks that Device Capabilities offers
+     the reset, sets Initiate Function Level Reset in Device Control, sleeps `FLR_COMPLETION_MS`
+     (`devmgr_firmware::pci`, 100 ms), and, once the Vendor ID answers, writes back the BARs and
+     Device Control as they read before the reset, which clears them, with the function's decode off
+     (`devmgr_firmware::flr`). It confirms the reset when the BARs read back as written: the next
+     bind's caps cover the addresses they hold. A declaration of no reset, or of a VirtIO reset for
+     a device whose status byte no delivered BAR holds, is never confirmed.
   5. devmgr sends `DESTROY_PROCESS` on the driver's process handle, which it
      keeps while the driver is served; procmgr tears a live driver down, and a
      dead one it has reaped already is a no-op. Every driver of a DMA
@@ -391,7 +390,7 @@ responsibilities are:
   Command register write through it, and the mapping helper
   (`with_mmio_mapped`), through which the ECAM scan maps each window. The
   Command register arithmetic, the Interrupt Disable read-back, and the
-  Function Level Reset's capability walk and completion check are host-tested
+  Function Level Reset with the restoring of the BARs are host-tested
   in the devmgr firmware crate, and
   svctest's `procmgr_dma_hold` phase checks the held reclaim the order rests
   on: a started held child's pages stay out of memmgr's pool after its

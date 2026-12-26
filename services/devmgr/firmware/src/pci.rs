@@ -5,12 +5,12 @@
 
 //! PCI configuration-space arithmetic for devmgr: ECAM register offsets, the
 //! physical page of a function's configuration space, BAR sizes from their
-//! sizing read-backs (PCI Local Bus Specification r3.0 § 6.2.5.1), the
-//! Command register's Memory Space Enable, Bus Master Enable, and Interrupt
-//! Disable (§ 6.2.2), the capability-list walk, the MSI and MSI-X capability
-//! fields (§ 6.8) and the interrupt devmgr gives a driver, and the PCI Express
-//! Function Level Reset fields. devmgr performs the volatile accesses; these
-//! functions only compute.
+//! sizing read-backs (PCI Local Bus Specification r3.0 § 6.2.5.1), the Command
+//! register's Memory Space Enable, Bus Master Enable, and Interrupt Disable (§
+//! 6.2.2), the capability-list walk, the MSI and MSI-X capability fields (§
+//! 6.8) and the interrupt devmgr gives a driver, and the PCI Express Function
+//! Level Reset fields ([`crate::flr`] runs the reset). devmgr performs the
+//! volatile accesses; these functions only compute.
 
 /// Bytes of one function's configuration space in an ECAM window (PCI
 /// Express Base Specification r4.0 § 7.2.2): one page.

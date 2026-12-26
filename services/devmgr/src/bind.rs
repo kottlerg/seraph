@@ -3634,6 +3634,34 @@ impl ConfigRegs
     }
 }
 
+impl firmware::flr::Registers for ConfigRegs
+{
+    fn read8(&self, offset: u16) -> u8
+    {
+        Self::read8(self, offset)
+    }
+
+    fn read16(&self, offset: u16) -> u16
+    {
+        Self::read16(self, offset)
+    }
+
+    fn read32(&self, offset: u16) -> u32
+    {
+        Self::read32(self, offset)
+    }
+
+    fn write16(&self, offset: u16, value: u16)
+    {
+        Self::write16(self, offset, value);
+    }
+
+    fn write32(&self, offset: u16, value: u32)
+    {
+        Self::write32(self, offset, value);
+    }
+}
+
 /// The `Mmio` cap of one PCI function's configuration page, which devmgr
 /// keeps and delegates to no driver, and devmgr's own address space to map
 /// it in.
@@ -3973,83 +4001,43 @@ impl FunctionConfig
         confirmed
     }
 
-    /// Reset the function with a PCI Express Function Level Reset: find its
-    /// PCI Express capability, check Device Capabilities for the reset, set
-    /// Initiate Function Level Reset in Device Control, wait
+    /// Reset the function with a PCI Express Function Level Reset
+    /// ([`firmware::flr`]): initiate it, wait
     /// [`firmware::pci::FLR_COMPLETION_MS`] (PCI Express Base Specification
-    /// r4.0 § 6.6.2), and read the Vendor ID back. A completed reset leaves
-    /// the function's Command register clear, so it neither performs DMA nor
-    /// asserts its line. Returns whether the function answers after the wait
-    /// ([`firmware::pci::flr_completed`]); `false`, logged, when the page
-    /// cannot be mapped, the function has no PCI Express capability or does
-    /// not support the reset, or it does not answer.
+    /// r4.0 § 6.6.2), and write back the BARs and Device Control it cleared.
+    /// A completed reset leaves the function's Command register clear, so it
+    /// neither performs DMA nor asserts its line. Returns whether the function
+    /// answers after the wait with its BARs restored; `false`, logged, when
+    /// the page cannot be mapped, the function does not support the reset,
+    /// it does not answer, or its BARs do not read back.
     fn function_level_reset(&self) -> bool
     {
-        let initiated = self.mapped("function level reset", |va| {
-            let read8 = |at: u16| {
-                // SAFETY: `at` is below the 256 bytes of the standard and
-                // capability header (`find_capability` reads pointers that a
-                // byte holds), inside the page mapped from `va` for this
-                // closure.
-                unsafe { core::ptr::read_volatile(va.wrapping_add(u64::from(at)) as *const u8) }
-            };
-            // SAFETY: the Status register lies in the configuration page
-            // mapped from `va` for this closure, and is a 16-bit register.
-            let status = unsafe {
-                core::ptr::read_volatile(
-                    va.wrapping_add(u64::from(firmware::pci::STATUS)) as *const u16
-                )
-            };
-            let express =
-                firmware::pci::find_capability(status, firmware::pci::CAP_ID_PCI_EXPRESS, read8)?;
-            let devcap_at = express.checked_add(firmware::pci::PCIE_DEVICE_CAPABILITIES)?;
-            // SAFETY: the capability's Device Capabilities register lies in
-            // the mapped page (a capability starts below byte 256 and the
-            // register 4 bytes into it), dword-aligned, a 32-bit register.
-            let devcap = unsafe {
-                core::ptr::read_volatile(va.wrapping_add(u64::from(devcap_at)) as *const u32)
-            };
-            if !firmware::pci::flr_capable(devcap)
-            {
-                return None;
-            }
-            let control_at = express.checked_add(firmware::pci::PCIE_DEVICE_CONTROL)?;
-            let control = va.wrapping_add(u64::from(control_at)) as *mut u16;
-            // SAFETY: Device Control lies 8 bytes into the capability, in the
-            // mapped page, and is a 16-bit register.
-            let current = unsafe { core::ptr::read_volatile(control) };
-            // SAFETY: as for the read above.
-            unsafe {
-                core::ptr::write_volatile(
-                    control,
-                    current | firmware::pci::PCIE_DEVCTL_INITIATE_FLR,
-                );
-            }
-            Some(())
+        const RESET: &str = "function level reset";
+        let kept = self.mapped(RESET, |va| {
+            // SAFETY: `va` is the configuration page mapped for this closure.
+            firmware::flr::initiate(&unsafe { ConfigRegs::new(va) })
         });
-        if !matches!(initiated, Some(Some(())))
+        let Some(Some(kept)) = kept
+        else
         {
             std::os::seraph::log!(warn: "function level reset: not supported by the device");
             return false;
-        }
+        };
         let _ = syscall::thread_sleep(firmware::pci::FLR_COMPLETION_MS);
-        let vendor = self.mapped("function level reset", |va| {
-            // SAFETY: the Vendor ID register lies in the configuration page
-            // mapped from `va` for this closure, and is a 16-bit register.
-            unsafe {
-                core::ptr::read_volatile(
-                    va.wrapping_add(u64::from(firmware::pci::VENDOR_ID)) as *const u16
-                )
-            }
+        let completed = self.mapped(RESET, |va| {
+            // SAFETY: `va` is the configuration page mapped for this closure.
+            firmware::flr::complete(&unsafe { ConfigRegs::new(va) }, &kept)
         });
-        let completed = vendor.is_some_and(firmware::pci::flr_completed);
-        if !completed
+        match completed
         {
-            std::os::seraph::log!(
-                warn: "function level reset: the device does not answer after it"
-            );
+            Some(Ok(())) => true,
+            Some(Err(e)) =>
+            {
+                std::os::seraph::log!(warn: "function level reset: {e}");
+                false
+            }
+            None => false,
         }
-        completed
     }
 }
 

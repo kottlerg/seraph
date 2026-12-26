@@ -4,8 +4,8 @@
 // services/gdbstub/src/lib.rs
 
 //! Host-testable logic of the GDB stub: the map between the kernel's
-//! register file and GDB's register block ([`regs`]), the inserted
-//! breakpoints ([`breakpoints`]), the run-control decisions ([`control`]),
+//! register file and GDB's register block ([`regs`]), the attach's walk of
+//! procmgr ([`attach`]), the inserted breakpoints ([`breakpoints`]), the run-control decisions ([`control`]),
 //! the stop state machine of an attached session ([`session`]), and the
 //! signal a stop reports ([`stop_signal`]). The service (`main.rs`) holds
 //! the debug port and the fault receivers, and implements the machine's
@@ -13,6 +13,7 @@
 
 #![no_std]
 
+pub mod attach;
 pub mod breakpoints;
 pub mod control;
 pub mod regs;

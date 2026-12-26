@@ -9,8 +9,8 @@
 
 use gdbstub::StepError;
 
-/// What a step left in the stepped thread to undo when its stop arrives:
-/// the trap flag, cleared then.
+/// What a step left in the target's text to undo: nothing, since the trap
+/// flag is in the stepped thread's registers.
 #[derive(Clone, Copy, Debug)]
 pub struct StepUndo;
 
@@ -44,11 +44,15 @@ pub fn prepare_step(
 }
 
 /// Undo the text part of [`prepare_step`]: none on x86-64.
-pub fn finish_step_text(_thread: u64, _undo: StepUndo) {}
+#[must_use]
+pub fn finish_step_text(_thread: u64, _undo: StepUndo) -> bool
+{
+    true
+}
 
 /// Undo the register part of [`prepare_step`] once the stepped thread is
 /// held: clear the trap flag in `regs`, which the caller writes back.
-pub fn finish_step_regs(_undo: StepUndo, regs: &mut [u8])
+pub fn finish_step_regs(regs: &mut [u8])
 {
     update_flags(regs, |f| f & !syscall_abi::X86_64_RFLAGS_TF);
 }

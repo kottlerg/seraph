@@ -177,7 +177,7 @@ document's § Load Balancing), wait forever.
 ### Page reservations
 
 For foreign Memory caps (MMIO from devmgr, DMA buffers from drivers, shmem
-backings, zero-copy file pages from fs drivers, ELF-load scratch in
+backings, file pages lent by fs drivers, ELF-load scratch in
 procmgr), `std::sys::seraph` exposes a page-granular reservation allocator. A
 reservation of 16 pages or more starts 64 KiB-aligned wherever a free run holds
 it so (`process_layout::reservation_align`), and a shorter one page-aligned; a
@@ -1128,26 +1128,27 @@ thread is reclaimed, and the Thread object and its slab run are freed then, as w
 
 ## Thread registration
 
-Each thread `std::thread::spawn` creates registers itself with procmgr before it runs its code:
-its trampoline, once its IPC buffer is set, derives a copy of its own cap with `RIGHTS_THREAD` and
-sends it with `REGISTER_THREAD` on the process's procmgr cap
-([procmgr IPC Interface](../../services/procmgr/docs/ipc-interface.md) § Label 22:
-`REGISTER_THREAD`). procmgr keeps it, so `ATTACH_PROCESS` lists the thread to a debugger and to the
-crash service, and binds the thread's exception class under a crash badge of its own, so a fault of
-the thread names it (`register_with_procmgr` in `src/sys/thread/seraph.rs`). The registration costs
-one IPC per spawn and nothing on any path that does not spawn. A process procmgr did not create,
-whose `ProcessInfo` names no procmgr endpoint (procmgr and memmgr), sends none. A refusal or a
-failed call leaves the thread unregistered, its faults reported without registers, apart from a
+Each thread `std::thread::spawn` creates registers itself with procmgr before it runs its code: its
+trampoline, once its IPC buffer is set, derives a copy of its own cap with `RIGHTS_THREAD` and sends
+it with `REGISTER_THREAD` on the process's procmgr cap ([procmgr IPC
+Interface](../../services/procmgr/docs/ipc-interface.md) § Label 22: `REGISTER_THREAD`). procmgr
+keeps it, so `ATTACH_PROCESS` lists the thread to a debugger and to the crash service, and binds the
+thread's exception class under a crash badge of its own, so a fault of the thread names it
+(`register_with_procmgr` in `src/sys/thread/seraph.rs`). The registration costs one IPC per spawn
+and nothing on any path that does not spawn, and past the process's first 16 threads a page of its
+memory for every 32 more, which procmgr holds until the process ends. A process procmgr did not
+create, whose `ProcessInfo` names no procmgr endpoint (procmgr and memmgr), sends none. A refusal or
+a failed call leaves the thread unregistered, its faults reported without registers, apart from a
 call that failed after procmgr received it: one the kernel cancels with `Interrupted`, or a runtime
-thread's that times out at its spawner's call deadline (§ Runtime threads). procmgr has carried
-such a call out, so the thread is registered, or refused, though the runtime cannot tell which.
-The runtime does not repeat a failed call, since a repeat of one procmgr carried out registers the
-thread twice: two entries, each with its crash badge. At a refusal
-for the bound or the heap procmgr binds back a debugger's binding the thread copied, and at a
-`NOT_ATTACHABLE` refusal it unbinds the thread as the declaration unbinds the process's threads, so
-its faults go unreported. A `NOT_ATTACHABLE` refusal, from a process declared undebuggable
-(`DECLARE_NO_DEBUG`), stops every later registration of the process, since the declaration is
-one-way, so a declared process registers nothing.
+thread's that times out at its spawner's call deadline (§ Runtime threads). procmgr has carried such
+a call out, so the thread is registered, or refused, though the runtime cannot tell which. The
+runtime does not repeat a failed call, since a repeat of one procmgr carried out registers the
+thread twice: two entries, each with its crash badge. At a refusal for the bound, the heap or such a
+page procmgr binds back a debugger's binding the thread copied, and at a `NOT_ATTACHABLE` refusal it
+unbinds the thread as the declaration unbinds the process's threads, so its faults go unreported. A
+`NOT_ATTACHABLE` refusal, from a process declared undebuggable (`DECLARE_NO_DEBUG`), stops every
+later registration of the process, since the declaration is one-way, so a declared process registers
+nothing.
 
 The new thread makes the call, not its spawner, so a spawner never waits on procmgr, apart from
 the spawner of one of the runtime's own threads, which waits for the thread to reach its wait,
@@ -1161,15 +1162,11 @@ while every worker is blocked does a new thread wait in its registration until o
 running any of its code. Two processes that procmgr's requests can wait on spawn threads of their
 own, and neither spawn can deadlock with such a request:
 
-- **fatfs's helper threads.** procmgr reads a binary through fatfs (`CREATE_FROM_FILE`), and
-  fatfs's main thread spawns its eviction worker, its pressure and donation-end threads and its
-  `MAX_WATCHDOGS` release watchdogs backed, waiting for each one's stack touch, and so for its
-  registration, before it answers `FS_MOUNT` (`services/fs/fat/src/main.rs` module docs,
-  Helper start). No namespace path reaches a filesystem whose mount is not answered, so no
-  request of procmgr's waits on fatfs while those registrations wait on procmgr. A release's
-  `FS_RELEASE_MEMORY` later runs on a watchdog that is already registered
-  ([Filesystem Driver Protocol](../../services/fs/docs/fs-driver-protocol.md) § Driver-to-client
-  release; `services/fs/fat/src/eviction.rs`).
+- **fatfs's helper threads.** procmgr reads a binary through fatfs (`CREATE_FROM_FILE`), and fatfs's
+  main thread spawns its pressure and donation-end threads backed, waiting for each one's stack
+  touch, and so for its registration, before it answers `FS_MOUNT` (`services/fs/fat/src/main.rs`
+  module docs, Helper start). No namespace path reaches a filesystem whose mount is not answered, so
+  no request of procmgr's waits on fatfs while those registrations wait on procmgr.
 - **logd's resync helper.** procmgr writes its log through logd, and logd's main thread spawns the
   helper that walks `QUERY_LIVE_PROCESSES` after its death queue may have dropped a post
   ([services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) § Death-queue
@@ -1208,14 +1205,15 @@ process's log sender (§ Held log lines), which waits for messages to send. `Com
 child's death bridge for a child with any piped standard stream (`bridge_main` in
 `src/sys/process/seraph.rs`): it waits on the child's end, then marks the pipes' peer dead, rings
 their notifications, and completes `Child::wait` (§ Pipes). The process's first `std::fs::File` open
-starts the fs release handler, which serves the filesystem drivers' `FS_RELEASE_MEMORY`, each
-checked through the request gate first (`src/sys/fs/release_handler.rs`, `ipc::fs_release`). All
-three are spawned through `thread::runtime_spawn` (`src/os/seraph.rs`), which leaves them out of the
-application's thread count (§ Checkpoint) and returns only once the new thread is at its wait: the
-thread's main signals its spawner right before its first blocking wait, and runs nothing between the
-signal and the wait but the signal's own store and wake. What the wait itself needs it makes before
-the signal: the log sender, which waits on a condition variable, makes its park notification (§
-Synchronization primitives) by a park of no time, so the wait takes no memory from the heap.
+starts the fs release handler, which serves a filesystem driver's `FS_RELEASE_MEMORY`, checked
+through the request gate first (`src/sys/fs/release_handler.rs`, `ipc::fs_release`), though no
+driver sends one. All three are spawned through `thread::runtime_spawn` (`src/os/seraph.rs`), which
+leaves them out of the application's thread count (§ Checkpoint) and returns only once the new
+thread is at its wait: the thread's main signals its spawner right before its first blocking wait,
+and runs nothing between the signal and the wait but the signal's own store and wake. What the wait
+itself needs it makes before the signal: the log sender, which waits on a condition variable, makes
+its park notification (§ Synchronization primitives) by a park of no time, so the wait takes no
+memory from the heap.
 
 Every page a runtime thread touches on its way to its wait is therefore charged to the process
 before `Command::spawn`, the first open, or `send_from_thread` returns: its demand stack's top chunk

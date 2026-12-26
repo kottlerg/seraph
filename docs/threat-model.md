@@ -315,6 +315,12 @@ service executes as built, since procmgr verified it.
   ([services/vfsd/docs/vfs-ipc-interface.md](../services/vfsd/docs/vfs-ipc-interface.md) § Request
   table; [fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md);
   [services/swapd/docs/operation.md](../services/swapd/docs/operation.md) § Restore).
+- A filesystem driver lends a client a copy of a file's bytes, zeros around them, in a page charged
+  to the client's node, never a page of its cache, and fills a page a client gave back only once no
+  address space but its own maps it (`services/fs/session/src/lent.rs`,
+  `services/fs/session/src/sessions.rs`). So a client sees no byte of another file or of the
+  filesystem's structures through a page it was lent, however long it keeps it, and holds no slot of
+  the driver's cache with it.
 - The view service checks every request on its namespace, request and jobs endpoints against one
   constant table, `viewd_labels::TABLE`, through the same gate before any handler runs: the
   namespace endpoint serves only the namespace protocol, and the request endpoint only `NAMED_CAPS`,
@@ -597,18 +603,22 @@ service executes as built, since procmgr verified it.
   `services/devmgr/src/bind.rs`, `services/devmgr/src/platform.rs`, `services/devmgr/src/spawn.rs`
   and `services/devmgr/src/iommu.rs`, `services/vfsd/src/partition.rs`,
   `services/vfsd/src/worker_pool.rs`, `services/vfsd/src/sessions/mod.rs` and
-  `services/vfsd/src/sessions/drivers.rs`,
-  `services/procmgr/src/image.rs`, `services/procmgr/src/client_wait.rs`,
-  `services/procmgr/src/app_read.rs`, `services/procmgr/src/unsealed.rs` and
-  `services/procmgr/src/trust.rs`, and `services/svcmgr/src/bounded_file.rs`. (3) Each per-client
-  resource is bounded: a process's registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused
-  in `services/procmgr/process-table/src/threads.rs`), its requests in flight that wait on servers
-  its sender chose, file creates, verified reads, reads and creates from an app, a statement's reads
-  and trust extensions, and snapshots and checkpoints, which call an account the sender presents,
-  one per sender and three in all, so they never hold every request worker, of which senders other
-  than the fatal services (system-reserve drivers and services among them) hold two at most, so they
-  never hold off a fatal service, which procmgr records at its create (`WAITS_MAX` and `OTHERS_MAX`
-  in `services/procmgr/process-table/src/client_waits.rs`), and the senders of one process tree, a
+  `services/vfsd/src/sessions/drivers.rs`, `services/procmgr/src/image.rs`,
+  `services/procmgr/src/client_wait.rs`, `services/procmgr/src/app_read.rs`,
+  `services/procmgr/src/unsealed.rs` and `services/procmgr/src/trust.rs`, and
+  `services/svcmgr/src/bounded_file.rs`. (3) Each per-client resource is bounded: a process's
+  registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
+  `services/procmgr/process-table/src/threads.rs`), past the first 16 charged to the process's own
+  account, the tree creators and anchor sets of a holder of session creators
+  (`TREE_CREATORS_PER_PROCESS`, refused in `services/procmgr/process-table/src/trust_sets.rs`), the
+  bytes of an image procmgr copies and maps for one create (`READ_VERIFIED_IMAGE_MAX`, refused in
+  `services/procmgr/src/main.rs`), its requests in flight that wait on servers its sender chose,
+  file creates, verified reads, reads and creates from an app, a statement's reads and trust
+  extensions, and snapshots and checkpoints, which call an account the sender presents, one per
+  sender and three in all, so they never hold every request worker, of which senders other than the
+  fatal services (system-reserve drivers and services among them) hold two at most, so they never
+  hold off a fatal service, which procmgr records at its create (`WAITS_MAX` and `OTHERS_MAX` in
+  `services/procmgr/process-table/src/client_waits.rs`), and the senders of one process tree, a
   session's leader or a process a fatal service created with all it creates, or a session's view
   service, one, so a session can hold two, a freed place going to the trees refused one oldest
   first, so no tree holds another's request off past one request of each tree queued before it
@@ -709,7 +719,8 @@ service executes as built, since procmgr verified it.
   acpid's and the IOMMU drivers' tables, the serial, framebuffer, input, RTC and block drivers'
   (`serial_labels::TABLE`, `fb_labels::TABLE`, `input_labels::TABLE`, `rtc_labels::TABLE`,
   `blk_labels::TABLE`) with their read of a byte write (`serial_labels::decode_write`,
-  `fb_labels::decode_write`), the `test-fault` and `test-dma` fixtures' (`test_fault_labels::TABLE`,
+  `fb_labels::decode_write`), a serial client's of a read's reply (`serial_labels::read_reply`),
+  the `test-fault` and `test-dma` fixtures' (`test_fault_labels::TABLE`,
   `test_dma_labels::TABLE`), procmgr's tables of its service and crash endpoints
   (`procmgr_labels::TABLE`, `CRASH_TABLE`), vfsd's of its service endpoint (`vfsd_labels::TABLE`)
   and its read of each request (`decode_mount`, `decode_unmount`, `decode_minter`), swapd's
@@ -791,9 +802,7 @@ service executes as built, since procmgr verified it.
 - Some requests hold a service's threads or fill its records past any bound, in the fatal services
   against rule (3): hold requests in crashd
   ([#2651](https://github.com/kottlerg/seraph/issues/2651)), one partition's regions in the block
-  driver ([#2652](https://github.com/kottlerg/seraph/issues/2652)), the cached pages a client
-  releases and keeps mapped in fatfs ([#52](https://github.com/kottlerg/seraph/issues/52),
-  [#2649](https://github.com/kottlerg/seraph/issues/2649)), and requests of procmgr
+  driver ([#2652](https://github.com/kottlerg/seraph/issues/2652)), and requests of procmgr
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)) and vfsd
   ([#2671](https://github.com/kottlerg/seraph/issues/2671)).
 - A session's compromised view service chooses which verified seal of the profile's leader runs.
@@ -801,12 +810,9 @@ service executes as built, since procmgr verified it.
   states that identifier and entry; the app's directory, the root pin and the seal hash are the view
   service's word, so any release of the app that verifies under a root the process tree trusts, an
   older one included, can run as the leader, wherever its bytes come from.
-- fatfs can leave a reader's mapping on a cluster a later file is given
-  ([#2649](https://github.com/kottlerg/seraph/issues/2649)).
 - A client of a server it does not trust does not everywhere delete the capabilities of a reply it
   does not take, so such a server can fill the client's `CSpace`
   ([#2646](https://github.com/kottlerg/seraph/issues/2646),
-  [#2649](https://github.com/kottlerg/seraph/issues/2649),
   [#2658](https://github.com/kottlerg/seraph/issues/2658)).
 - Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
   (1). Many handlers of memmgr read words of their requests themselves, outside the decoders rule

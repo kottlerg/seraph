@@ -18,9 +18,10 @@ bench = { path = "../../shared/bench", features = ["pmu"] }
 # `InterruptKind`: the devmgr MSI delivery phase matches the interrupt kind
 # the test-dma fixture reports holding.
 driver-binding = { path = "../../shared/driver-binding" }
-# `slot_ceiling` and `QUARANTINE_MAX`: the fs_ipc slot-reuse phase checks
-# fatfs's cache bounds against the definitions fatfs uses.
+# fatfs's own bounds (its cache's slots and run length, a write's gap) and a
+# session's (the pages an open is lent), which the fs phases check it against.
 fat_parse = { path = "../fs/fat/fat-parse", package = "fatfs-parse" }
+fs-session = { path = "../fs/session" }
 # `validate_executable` and `parse_stack_note`: the layout stack-note phase
 # reads svctest's own image with the parser procmgr loads it with.
 elf = { path = "../../shared/elf" }

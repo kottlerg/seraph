@@ -1687,12 +1687,15 @@ lists the threads, single-steps from where the attach stopped the main thread, b
 target's tick function and continues to it, rewrites a variable and a register and reads each back,
 single-steps again, selects the second thread and reads its registers, and detaches; the case then
 waits up to 30 s for the stub's `[gdbstub] detached from gdb-target, crash_bindings_restored=...`
-line. A restart round follows: the case connects to the stub, which attaches to the target anew,
+line. A reconnect round follows: connections that vanish without a detach, one in no-ack mode with
+the target running and one with the target stopped at a breakpoint it planted, and what the next one
+finds. Then a restart round: the case connects to the stub, which attaches to the target anew,
 kills the port's driver through QEMU's gdbstub as the transport boot does, waits for the stub's
 `[gdbstub] debug port driver at ordinal 1` line, and requires the session to go on on the same
 connection (`?`, `Hg1`, the pointer read, `D`). It kills QEMU, removes both recipes, and repacks the
 images in that layout again, whatever the outcome, and passes when GDB's output shows each of those
-results, the stub's line reports the crash bindings restored, and the restart round passes;
+results, the stub's line reports the crash bindings restored, and the reconnect and restart rounds
+pass;
 [docs/testing.md](../docs/testing.md#gdb-stub-debug-port-case) § GDB stub lists them. The host needs
 a GDB that debugs the architecture.
 

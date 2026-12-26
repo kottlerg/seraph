@@ -2250,8 +2250,8 @@ impl CSpaceHeadroom {
 //
 // Re-exports from `crate::sys::reserve`. See that module for the per-process
 // arena layout and concurrency model. Used for foreign Memory mappings —
-// MMIO from devmgr, DMA buffers from drivers, shmem backings, zero-copy
-// file pages from fs drivers, ELF-load scratch in procmgr — i.e. every
+// MMIO from devmgr, DMA buffers from drivers, shmem backings, file
+// pages lent by fs drivers, ELF-load scratch in procmgr — i.e. every
 // page-granular VA need that is not the byte heap.
 
 #[stable(feature = "seraph_ext", since = "1.0.0")]

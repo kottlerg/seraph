@@ -650,6 +650,19 @@ pub fn release_grant(memmgr_send: u64, reply: &IpcMessage, ipc_buf: *mut u64)
     let _ = unsafe { ipc::ipc_call(memmgr_send, &msg.build(), ipc_buf) };
 }
 
+/// Delete procmgr's cap `cap` of the run `region`, granted on the account
+/// `memmgr`, and return the run to it (`RELEASE_MEMORY_CAPS`).
+fn release_region(memmgr: u64, cap: u64, region: u64, ipc_buf: *mut u64)
+{
+    let _ = syscall::cap_delete(cap);
+    let msg = IpcMessage::builder(memmgr_labels::RELEASE_MEMORY_CAPS)
+        .word(0, 1)
+        .word(1, region)
+        .build();
+    // SAFETY: ipc_buf is the registered IPC buffer page.
+    let _ = unsafe { ipc::ipc_call(memmgr, &msg, ipc_buf) };
+}
+
 /// General-allocation headroom of procmgr's `CSpace` below which it tops the
 /// pool up. procmgr holds several caps per live child, so a burst of spawns
 /// draws slots quickly; the mark leaves room for a full spawn even if the
@@ -715,8 +728,9 @@ fn dispatch_ipc(
 )
 {
     let headroom = hold_cspace_headroom(ctx.self_cspace);
-    // A crash service or a debugger watch that is a thread other than its
-    // process's main thread posts no death when it exits, so every request
+    // A debugger's or a dumper's watch that is a thread other than its
+    // process's main thread posts no death when it exits, and a crash
+    // service's death may not have reached the reaper yet, so every request
     // makes the checks before it is served, as the reaper does on a death.
     reap_checks(ctx);
     let req = Request::new(admitted);
@@ -934,10 +948,10 @@ fn dispatch_ipc(
         ProcmgrOp::InitTeardownDone => init_reap::handle_done(req, reply),
         ProcmgrOp::QueryInitReap => init_reap::handle_query(reply),
 
-        // It reads no table and waits for the crash decliner to park.
+        // It waits for the crash decliner to park, with no lock held.
         ProcmgrOp::RegisterCrashService =>
         {
-            handle_register_crash_service(req, ipc_buf, ctx.self_endpoint, reply);
+            handle_register_crash_service(req, ctx, ipc_buf, reply);
         }
         ProcmgrOp::CrashReporter => handle_crash_reporter(req, ctx, reply),
         ProcmgrOp::HoldFaulted =>
@@ -992,7 +1006,7 @@ fn dispatch_ipc(
         ProcmgrOp::DetachProcess => handle_detach_process(req, &mut ctx.tables.lock().table, reply),
         ProcmgrOp::RegisterThread =>
         {
-            handle_register_thread(req, &mut ctx.tables.lock().table, headroom, reply);
+            handle_register_thread(req, ctx, headroom, ipc_buf, reply);
         }
         ProcmgrOp::DeclareNoCore =>
         {
@@ -1065,23 +1079,56 @@ fn handle_register_death_eq(req: &Request<'_>, reply: &mut Reply)
 /// a refused request is deleted. Under
 /// [`process_table::Headroom::Short`] the registration is refused
 /// `OUT_OF_MEMORY` at its reservation.
+///
+/// Served under the table lock, apart from the page a registry that holds all
+/// its pages cover asks the sender's account for: the memmgr call runs off the
+/// lock, and the registration is then made again with its answer. A page
+/// another thread of the process made needless meanwhile goes back.
 fn handle_register_thread(
     req: &Request<'_>,
-    table: &mut process::ProcessTable,
+    ctx: &ProcmgrCtx,
     headroom: process_table::Headroom,
+    ipc_buf: *mut u64,
     reply: &mut Reply,
 )
 {
+    use process::Unregistered;
+    use process_table::PageOffer;
+
     let thread = req.cap(0);
-    let code = match process::register_thread(req.badge(), thread, table, headroom)
+    let register = |offer: &mut PageOffer| {
+        let table = &mut ctx.tables.lock().table;
+        process::register_thread(req.badge(), thread, table, headroom, offer)
+    };
+    let mut made = register(&mut PageOffer::Unasked);
+    if matches!(made, Err(Unregistered::Unpaid))
+    {
+        let page = sender_account(req.badge(), ctx, |_| true).and_then(|(account, _)| {
+            let (cap, region) = memmgr_alloc_contig_grant(account.cap(), 1, ipc_buf)?;
+            Ok((account, cap, region))
+        });
+        let mut offer = match &page
+        {
+            Ok((_, cap, _)) => PageOffer::Page(*cap),
+            Err(code) => PageOffer::Refused(*code),
+        };
+        made = register(&mut offer);
+        if let (Ok((account, _, region)), PageOffer::Page(cap)) = (&page, offer)
+        {
+            release_region(account.cap(), cap, *region, ipc_buf);
+        }
+    }
+    let code = match made
     {
         Ok(()) => procmgr_errors::SUCCESS,
-        Err(code) =>
-        {
-            release_caps(&[thread]);
-            code
-        }
+        // An answered registration is never unpaid.
+        Err(Unregistered::Unpaid) => procmgr_errors::OUT_OF_MEMORY,
+        Err(Unregistered::Refused(code)) => code,
     };
+    if code != procmgr_errors::SUCCESS
+    {
+        release_caps(&[thread]);
+    }
     reply.set_status(code);
 }
 
@@ -1090,27 +1137,43 @@ fn handle_register_thread(
 /// § `REGISTER_CRASH_SERVICE`).
 ///
 /// Wire format: the caller's badge carries `procmgr_labels::DEBUG_AUTHORITY`;
-/// `caps[0]` is a Thread cap of the service's main thread. Reply: `SUCCESS`
-/// with a `RECV` cap on the crash endpoint; `INVALID_ARGUMENT` for a null
-/// thread cap or with no crash endpoint; `CRASH_SERVICE_PRESENT` while a registered service lives;
-/// `OUT_OF_MEMORY` when the `RECV` cap cannot be derived. The cap of a refused request is deleted. The reply is sent before the registration's log
-/// line, alone from the worker's slot ([`reply_now`]), and one that does not
-/// reach the caller undoes the registration.
+/// `caps[0]` is a copy of the service's own procmgr cap, which names its
+/// process ([`crash_service_thread`]). Reply: `SUCCESS` with a `RECV` cap on
+/// the crash endpoint; `INVALID_ARGUMENT` for a cap that is not on procmgr's
+/// endpoint, or with no crash endpoint; `INVALID_BADGE` when it names no
+/// live process; `CRASH_SERVICE_PRESENT` while a registered service lives or
+/// another registration is being made; `OUT_OF_MEMORY` when a cap cannot be
+/// derived. `caps[0]` is deleted whatever the outcome. The reply is sent
+/// before the registration's log line, alone from the worker's slot
+/// ([`reply_now`]), and one that does not reach the caller undoes the
+/// registration.
 fn handle_register_crash_service(
     req: &Request<'_>,
+    ctx: &ProcmgrCtx,
     ipc_buf: *mut u64,
-    service_ep: u64,
     reply: &mut Reply,
 )
 {
-    match crash::register(req.cap(0))
+    let service = process::CapGuard::new(req.cap(0));
+    let thread = crash_service_thread(ctx, service.cap());
+    drop(service);
+    let thread = match thread
+    {
+        Ok(thread) => thread,
+        Err(code) =>
+        {
+            reply.set_status(code);
+            return;
+        }
+    };
+    match crash::register(thread)
     {
         Ok(registered) =>
         {
             let answer = IpcMessage::builder(procmgr_errors::SUCCESS)
                 .cap(registered.recv)
                 .build();
-            if !reply_now(reply, &answer, service_ep, ipc_buf)
+            if !reply_now(reply, &answer, ctx.self_endpoint, ipc_buf)
             {
                 // The caller holds no RECV cap, so the registration is
                 // undone and the decliner receives again.
@@ -1125,13 +1188,38 @@ fn handle_register_crash_service(
         {
             let code = match refusal
             {
-                crash::RegisterRefusal::NoEndpointOrThread => procmgr_errors::INVALID_ARGUMENT,
+                crash::RegisterRefusal::NoEndpoint => procmgr_errors::INVALID_ARGUMENT,
+                crash::RegisterRefusal::Ended => procmgr_errors::INVALID_BADGE,
                 crash::RegisterRefusal::Present => procmgr_errors::CRASH_SERVICE_PRESENT,
                 crash::RegisterRefusal::OutOfSlots => procmgr_errors::OUT_OF_MEMORY,
             };
             reply.set_status(code);
         }
     }
+}
+
+/// An observe cap of the main thread of the process `service` names, a copy
+/// of that process's own cap on procmgr's endpoint, derived from the cap
+/// procmgr holds of it: the teardown of the process revokes it.
+///
+/// # Errors
+/// The reply code: `INVALID_ARGUMENT` for a cap that is not on procmgr's
+/// endpoint, `INVALID_BADGE` when its badge is no live process's, and
+/// `OUT_OF_MEMORY` when the derive fails.
+fn crash_service_thread(ctx: &ProcmgrCtx, service: u64) -> Result<process::CapGuard, u64>
+{
+    let badge = view_install::handle_badge(ctx, service).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
+    let derived = {
+        let tables = ctx.tables.lock();
+        tables
+            .table
+            .find_by_badge(badge.raw())
+            .map(|entry| syscall::cap_derive(entry.thread_cap, syscall_abi::RIGHTS_THREAD_OBSERVE))
+    };
+    derived
+        .ok_or(procmgr_errors::INVALID_BADGE)?
+        .map(process::CapGuard::new)
+        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)
 }
 
 /// Handle `ATTACH_PROCESS` — reply with the Thread caps procmgr holds for a
@@ -2214,10 +2302,12 @@ struct CheckedCreate<'a>
 /// (`process_table::sign_policy::requested_name`), and, when the label sets
 /// `CREATE_ARGV_ENV`, the header of its argv and env against the
 /// `argv_env_cap` that holds them (`process::check_argv_env`). Its data
-/// word 0, the object's length, must be nonzero, and a `CREATE_RESTORE`
-/// label sets none of `CREATE_PINNED`, `CREATE_PHYS_ACCESS` and
-/// `CREATE_DMA_HOLD`. `None` means the request
-/// must be rejected with `INVALID_ARGUMENT`.
+/// word 0, the object's length, must be 1 to
+/// `procmgr_labels::READ_VERIFIED_IMAGE_MAX` bytes, the bound of every image
+/// procmgr reads (`process_table::app_read::line_is_readable`), and a
+/// `CREATE_RESTORE` label sets none of `CREATE_PINNED`, `CREATE_PHYS_ACCESS`
+/// and `CREATE_DMA_HOLD`. `None` means the request must be rejected with
+/// `INVALID_ARGUMENT`.
 fn check_create_request<'a>(
     req: &Request<'a>,
     argv_env_cap: u64,
@@ -2236,9 +2326,12 @@ fn check_create_request<'a>(
         std::os::seraph::log!(warn: "create without a name in the canonical form refused");
         return None;
     };
-    if req.word(0) == 0
+    if !process_table::app_read::line_is_readable(
+        req.word(0),
+        procmgr_labels::READ_VERIFIED_IMAGE_MAX,
+    )
     {
-        std::os::seraph::log!(warn: "create of a zero-length object refused");
+        std::os::seraph::log!(warn: "create of an object of {} bytes refused", req.word(0));
         return None;
     }
     // A restored process is demand-paged and holds no device memory: its
@@ -2296,7 +2389,9 @@ fn check_create_request<'a>(
 /// (`process_table::child_budget`), or `CREATE_FATAL` comes from a creator
 /// other than the un-badged one (`process_table::child_fatal`), or
 /// `CREATE_SESSION_CREATOR` comes from a creator that is not a fatal service
-/// or with `CREATE_DMA_HOLD` (`process_table::child_session_creator`).
+/// or with `CREATE_DMA_HOLD` (`process_table::child_session_creator`), or
+/// `CREATE_DMA_HOLD` comes from a creator that is not a fatal service
+/// (`process_table::child_dma_hold`).
 ///
 /// Creator: badge `0` is init (the unbadged service-endpoint holder), or
 /// svcmgr's un-badged mint source, with the full baseline ceiling, and its
@@ -2343,6 +2438,7 @@ fn resolve_create_sched(
     let budget = budget.and_then(|budget| {
         let fatal = process_table::child_fatal(label, &creator)?;
         process_table::child_session_creator(label, &creator)?;
+        process_table::child_dma_hold(label, &creator)?;
         Ok((budget, fatal))
     });
     let (budget, fatal) = match budget
@@ -2930,13 +3026,7 @@ fn reply_verified_run(
     {
         // The cap stayed in procmgr's CSpace: the sender is gone or could not
         // take it, so the run goes back to its account.
-        let _ = syscall::cap_delete(run.cap);
-        let msg = IpcMessage::builder(memmgr_labels::RELEASE_MEMORY_CAPS)
-            .word(0, 1)
-            .word(1, run.region)
-            .build();
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        let _ = unsafe { ipc::ipc_call(memmgr, &msg, ipc_buf) };
+        release_region(memmgr, run.cap, run.region, ipc_buf);
     }
 }
 

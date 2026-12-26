@@ -29,8 +29,9 @@ use core::prelude::rust_2024::*;
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
 use crate::badge::{Kind, Rights};
-use crate::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
-use crate::serial_errors;
+use crate::gate::{Admitted, BadgeLayout, Count, Need, REQUEST_REFUSED, Row, Table, WHOLE_LABEL};
+use crate::reply::{self, Fault};
+use crate::{IpcMessage, serial_errors};
 
 /// Write bytes to the transport (the UART, or the debug port).
 ///
@@ -88,7 +89,8 @@ pub const SERIAL_WRITE_SENT: u64 = 1 << 32;
 /// Reply ([`super::serial_errors::SUCCESS`]): the byte count rides bits
 /// 16-31 of the reply label (0..=512), the bytes are packed via
 /// `.bytes(0, …)` into the data words (the same wire shape as
-/// [`SERIAL_WRITE_BYTES`], in the reply direction).
+/// [`SERIAL_WRITE_BYTES`], in the reply direction), which are as many as the
+/// bytes take, and it carries no capability: [`read_reply`] reads it.
 pub const SERIAL_READ_BYTES: u64 = 2;
 
 /// Register a notification kicked when receive data becomes ready.
@@ -233,11 +235,43 @@ pub(crate) fn payload(label: u64, data: &[u8]) -> Option<&[u8]>
     data.get(..len)
 }
 
+/// The bytes of `reply`, a serial driver's answer to a
+/// [`SERIAL_READ_BYTES`].
+///
+/// # Errors
+///
+/// [`Fault::Refused`] for a bare [`REQUEST_REFUSED`], [`Fault::Malformed`]
+/// for any other reply that is not a success with exactly the words its
+/// label's length takes and no capability; every capability the reply
+/// delivered is deleted first.
+pub fn read_reply(reply: &IpcMessage) -> Result<&[u8], Fault>
+{
+    read_reply_with(reply, |cap| {
+        // A delete that fails leaves nothing the client can act on: the slot
+        // is already empty or the CSpace gone.
+        let _ = syscall::cap_delete(cap);
+    })
+}
+
+/// [`read_reply`], deleting each capability of a reply it does not take with
+/// `delete`.
+pub(crate) fn read_reply_with(reply: &IpcMessage, delete: impl FnMut(u64)) -> Result<&[u8], Fault>
+{
+    if reply.label & !LENGTH_FIELD == serial_errors::SUCCESS
+        && reply.caps().is_empty()
+        && let Some(bytes) = payload(reply.label, reply.data_bytes())
+        && bytes.len().div_ceil(8) == reply.word_count()
+    {
+        return Ok(bytes);
+    }
+    Err(reply::refuse(reply, &[REQUEST_REFUSED], delete))
+}
+
 #[cfg(kani)]
 mod proofs
 {
     //! The endpoint's gate table, through `property::request_gate_holds`,
-    //! and the read of a write.
+    //! and the reads of a write and of a read's reply.
 
     use crate::property;
 
@@ -269,6 +303,18 @@ mod proofs
     fn every_write_is_read_as_its_length_of_bytes()
     {
         property::drivers::serial_write_holds(&property::any_message::<6>());
+    }
+
+    /// A read's reply of any label, capability set and up to 6 data words is
+    /// taken as the bytes its length names when the words are exactly theirs
+    /// and it carries no capability, and else not at all, its capabilities
+    /// deleted. The bytes are compared by their place, so the longest loop is
+    /// the walk of the 4 capabilities, and an unwind bound of 5 covers it.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_read_reply_is_taken_whole_or_not_at_all()
+    {
+        property::drivers::serial_read_reply_holds(&property::any_message::<6>());
     }
 }
 
@@ -346,5 +392,53 @@ mod tests
         assert_eq!(payload(label(9), &data), None);
         assert_eq!(payload(label(0xFFFF), &data), None);
         assert_eq!(payload(label(1), &[]), None);
+    }
+
+    // Defect caught: the capabilities of a driver's reply left in the client's
+    // CSpace, or a length read past the words the reply carries.
+    #[test]
+    fn a_read_reply_is_taken_whole_or_its_capabilities_are_deleted()
+    {
+        extern crate std;
+
+        let reply = |status: u64, len: u64, words: &[u64], caps: &[u64]| {
+            caps.iter()
+                .fold(
+                    IpcMessage::builder(status | (len << 16)).words(0, words),
+                    |b, &c| b.cap(c),
+                )
+                .build()
+        };
+        let word = u64::from_le_bytes(*b"abcdefgh");
+        let full = [word; MSG_DATA_WORDS_MAX];
+        let cases = [
+            (reply(0, 0, &[], &[]), Ok(0)),
+            (reply(0, 5, &[word], &[]), Ok(5)),
+            (reply(0, 8, &[word], &[]), Ok(8)),
+            (reply(0, 512, &full, &[]), Ok(512)),
+            (reply(0, 5, &[word], &[7]), Err(Fault::Malformed)),
+            (reply(0, 0, &[], &[7, 8, 9, 10]), Err(Fault::Malformed)),
+            (reply(0, 9, &[word], &[]), Err(Fault::Malformed)),
+            (reply(0, 0xFFFF, &full, &[]), Err(Fault::Malformed)),
+            (reply(0, 8, &[word, word], &[]), Err(Fault::Malformed)),
+            (reply(1 << 32, 5, &[word], &[7]), Err(Fault::Malformed)),
+            (
+                reply(serial_errors::STALLED, 0, &[], &[7]),
+                Err(Fault::Malformed),
+            ),
+            (
+                IpcMessage::new(REQUEST_REFUSED),
+                Err(Fault::Refused(REQUEST_REFUSED)),
+            ),
+        ];
+        for (msg, expected) in cases
+        {
+            let mut deleted = std::vec::Vec::new();
+            let got = read_reply_with(&msg, |cap| deleted.push(cap));
+            let expected = expected.map(|n: usize| &msg.data_bytes()[..n]);
+            assert_eq!(got, expected, "label {:#x}", msg.label);
+            let left: &[u64] = if expected.is_ok() { &[] } else { msg.caps() };
+            assert_eq!(deleted, left, "label {:#x}", msg.label);
+        }
     }
 }

@@ -15,7 +15,10 @@
 //! selects the second thread and reads its registers, and detaches. The
 //! output is checked against [`expect`], and the stub's own detach line
 //! against [`expect_restored`]: procmgr gave the target its crash bindings
-//! back. A restart round follows ([`restart_round`]): the host connects to
+//! back. A reconnect round follows ([`reconnect_round`]): connections that
+//! vanish in no-ack mode, one with the target running and one with it stopped
+//! at a breakpoint still planted, and what the next one finds. Then a restart
+//! round ([`restart_round`]): the host connects to
 //! the stub again, which attaches to the target anew, kills the debug port's
 //! driver through QEMU's gdbstub at a hardware breakpoint in its code
 //! (`breakpoint_kill`), and once the stub logs [`FOLLOWED_MARKER`], holding
@@ -28,6 +31,7 @@
 //! `gdb-multiarch`).
 
 use std::io::{BufRead, BufReader};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -39,6 +43,7 @@ use crate::error::{Context as _, Result, bail};
 use crate::arch::Arch;
 use crate::breakpoint_kill;
 use crate::commands::test::cases::CaseArgs;
+use crate::commands::test::debug_port::echo::{Expect, Link};
 use crate::context::Context;
 use crate::debug_stub;
 use crate::disk::DiskLayout;
@@ -78,7 +83,7 @@ const PORT_DRIVER_NAME: &str = "/system/services/drivers/virtio-console";
 const PORT_DRIVER_BINARY: &str = "system/services/drivers/virtio-console";
 const PORT_DRIVER_FUNCTION: &str = "<virtio_console::Console>::drain_rx";
 
-/// Budget for each of the stub's answers in the restart round.
+/// Budget for each of the stub's answers in the reconnect and restart rounds.
 const RESTART_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Budget for the restart, from the kill to [`FOLLOWED_MARKER`].
@@ -164,10 +169,12 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
     let session = booted.context("the boot did not run")??;
     expect(&session.gdb)?;
     expect_restored(&session.detached?)?;
+    session.reconnected.context("the reconnect round")?;
     session.restarted.context("the restart round")?;
     step(
         "gdb stub test: PASS (step from the attach stop, break, memory and register write, step, \
-         second thread, detach, the session across a restart of the port's driver)",
+         second thread, detach, connections after ones that vanished, the session across a \
+         restart of the port's driver)",
     );
     Ok(())
 }
@@ -180,6 +187,8 @@ struct Session
     /// The stub's [`DETACHED_MARKER`] line, or why it did not appear within
     /// [`DETACH_TIMEOUT`] of GDB's exit.
     detached: Result<String>,
+    /// The reconnect round's outcome.
+    reconnected: Result<()>,
     /// The restart round's outcome.
     restarted: Result<()>,
 }
@@ -368,7 +377,7 @@ fn forward_serial(stdout: std::process::ChildStdout, tx: &mpsc::Sender<Serial>)
 }
 
 /// What is left once GDB has run, given its `output`: the stub's detach
-/// line, and the restart round, given the driver's `bias` when procmgr's line
+/// line, the reconnect round, and the restart round, given the driver's `bias` when procmgr's line
 /// named it.
 fn after_gdb(
     output: String,
@@ -380,23 +389,10 @@ fn after_gdb(
     guest: &mut GuestSerial<'_>,
 ) -> Session
 {
-    let detached = loop
-    {
-        match guest.next(DETACH_TIMEOUT, "the stub's detach line")
-        {
-            Ok(Some(Serial::Detached(line))) => break Ok(line),
-            Ok(Some(Serial::Ready | Serial::DriverBias(_) | Serial::Followed)) =>
-            {}
-            Ok(None) =>
-            {
-                break Err(crate::error::err!(
-                    "the stub's detach line did not appear within {}s",
-                    DETACH_TIMEOUT.as_secs()
-                ));
-            }
-            Err(err) => break Err(err),
-        }
-    };
+    let detached = detach_line(guest);
+    let reconnected = reconnect_round(arch, port)
+        .and_then(|()| detach_line(guest))
+        .and_then(|line| expect_restored(&line));
     let restarted = bias
         .with_context(|| {
             format!("no procmgr bias line for {PORT_DRIVER_NAME} before the stub's READY")
@@ -405,8 +401,161 @@ fn after_gdb(
     Session {
         gdb: output,
         detached,
+        reconnected,
         restarted,
     }
+}
+
+/// The stub's next [`DETACHED_MARKER`] line.
+fn detach_line(guest: &mut GuestSerial<'_>) -> Result<String>
+{
+    loop
+    {
+        match guest.next(DETACH_TIMEOUT, "the stub's detach line")?
+        {
+            Some(Serial::Detached(line)) => return Ok(line),
+            Some(Serial::Ready | Serial::DriverBias(_) | Serial::Followed) =>
+            {}
+            None => bail!(
+                "the stub's detach line did not appear within {}s",
+                DETACH_TIMEOUT.as_secs()
+            ),
+        }
+    }
+}
+
+/// The reconnect round: connections that vanish, each dropped without a
+/// detach, and what the next one finds. The first enters no-ack mode,
+/// continues the target, is refused a register read while it runs, and
+/// vanishes. The second, whose `qSupported` must be acknowledged, is told of
+/// a stop, and vanishes. The third plants a breakpoint at the current
+/// thread's pointer, continues to its hit, and vanishes. The last finds the
+/// bytes written back and the thread at them, and detaches.
+fn reconnect_round(arch: Arch, port: u16) -> Result<()>
+{
+    let mut first = connect(port)?;
+    enter_no_ack(&mut first)?;
+    send(&mut first, b"c")?;
+    // Answered once the stub has taken the continue before it.
+    send(&mut first, b"g")?;
+    let refused = first.expect(&Expect::Packet, "the answer to g while the target runs")?;
+    if refused != b"E01"
+    {
+        bail!(
+            "g while the target runs answered {:?}, not E01",
+            String::from_utf8_lossy(&refused)
+        );
+    }
+    drop(first);
+
+    let mut second = connect(port)?;
+    send(&mut second, b"?")?;
+    second.expect(&Expect::Ack, "the ack of ?")?;
+    expect_stop(&mut second, "? after a connection vanished mid-continue")?;
+    drop(second);
+
+    // The target is held: read where its current thread stands.
+    let pc_regnum = debug_stub::rsp_arch(arch).pc_regnum();
+    let (kind, len) = match arch
+    {
+        Arch::X86_64 => (1, 1),
+        Arch::Riscv64 => (2, 2),
+    };
+    let mut reader = Stub::connect_tcp(&format!("127.0.0.1:{port}"), RESTART_ANSWER_TIMEOUT)?;
+    reader.request(b"qSupported")?;
+    let at = reader.read_register(pc_regnum)?;
+    let bytes = reader.read_memory(at, len)?;
+    reader.expect_ok(format!("Z0,{at:x},{kind}").as_bytes())?;
+    if reader.read_memory(at, len)? == bytes
+    {
+        bail!("the breakpoint at {at:#x} did not change its bytes");
+    }
+    let hit = reader.request(b"c")?;
+    if !hit.starts_with(b"T05")
+    {
+        bail!(
+            "the continue to the breakpoint at {at:#x} answered {:?}, not T05",
+            String::from_utf8_lossy(&hit)
+        );
+    }
+    drop(reader);
+
+    let mut last = Stub::connect_tcp(&format!("127.0.0.1:{port}"), RESTART_ANSWER_TIMEOUT)?;
+    last.request(b"qSupported")?;
+    let halt = last.request(b"?")?;
+    if !halt.starts_with(b"T05")
+    {
+        bail!(
+            "? after a connection vanished at a hit answered {:?}, not T05",
+            String::from_utf8_lossy(&halt)
+        );
+    }
+    let left = last.read_memory(at, len)?;
+    if left != bytes
+    {
+        bail!("the text at {at:#x} holds {left:02x?}, not {bytes:02x?}: a breakpoint was left");
+    }
+    let pc = last.read_register(pc_regnum)?;
+    if pc != at
+    {
+        bail!("the thread stopped at the breakpoint at {at:#x} stands at {pc:#x}");
+    }
+    last.detach()
+}
+
+/// Connect to the stub and send `qSupported`, whose acknowledgement and
+/// reply must come: the start of a GDB's connection.
+fn connect(port: u16) -> Result<Link>
+{
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .with_context(|| format!("connecting to the debug port at 127.0.0.1:{port}"))?;
+    stream
+        .set_read_timeout(Some(RESTART_ANSWER_TIMEOUT))
+        .context("setting the read timeout")?;
+    let mut link = Link::new(stream);
+    send(&mut link, b"qSupported")?;
+    link.expect(&Expect::Ack, "the ack of a connection's qSupported")?;
+    link.expect(&Expect::Packet, "the qSupported reply")?;
+    link.send(b"+")?;
+    Ok(link)
+}
+
+/// Enter no-ack mode on `link`.
+fn enter_no_ack(link: &mut Link) -> Result<()>
+{
+    send(link, b"QStartNoAckMode")?;
+    link.expect(&Expect::Ack, "the ack of QStartNoAckMode")?;
+    let ok = link.expect(&Expect::Packet, "the QStartNoAckMode reply")?;
+    if ok != b"OK"
+    {
+        bail!(
+            "QStartNoAckMode answered {:?}, not OK",
+            String::from_utf8_lossy(&ok)
+        );
+    }
+    link.send(b"+")
+}
+
+/// Send `body` as one packet.
+fn send(link: &mut Link, body: &[u8]) -> Result<()>
+{
+    link.send_packet(|w| {
+        w.bytes(body);
+    })
+}
+
+/// Take the next packet, `what`, which must be a stop reply.
+fn expect_stop(link: &mut Link, what: &str) -> Result<()>
+{
+    let halt = link.expect(&Expect::Packet, what)?;
+    if !halt.starts_with(b"T05")
+    {
+        bail!(
+            "{what} answered {:?}, not T05",
+            String::from_utf8_lossy(&halt)
+        );
+    }
+    link.send(b"+")
 }
 
 /// The restart round: connect to the stub, which attaches to the target

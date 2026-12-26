@@ -224,9 +224,10 @@ pub fn is_line_file(bytes: &[u8], length: u64, digest: &Digest) -> bool
     u64::try_from(bytes.len()).ok() == Some(length) && crypto::sha512(bytes) == *digest
 }
 
-/// Whether a line of `length` bytes is one a read hands over: 1 to `max`
-/// bytes, `max` being `ipc::procmgr_labels::READ_VERIFIED_IMAGE_MAX`. A file
-/// of no bytes has no frame to hand over.
+/// Whether an object of `length` bytes, a line's file or the image a create
+/// names, is one procmgr reads: 1 to `max` bytes, `max` being
+/// `ipc::procmgr_labels::READ_VERIFIED_IMAGE_MAX`. A file of no bytes has no
+/// frame to hand over.
 #[must_use]
 pub const fn line_is_readable(length: u64, max: u64) -> bool
 {

@@ -42,8 +42,7 @@
               A Vec inside the state avoids any unsafe statics"
 )]
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::request::Request;
 use death_set::DeathSet;
@@ -52,12 +51,10 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labe
 use process_table::{CapDisposition, DeathOutcome, InitReap, Refusal, poll_within};
 use syscall_abi::{CAP_INFO_MEMORY_AVAILABLE, MSG_CAP_SLOTS_MAX};
 
-/// Whether the reap has run, for `QUERY_INIT_REAP`.
-static REAPED: AtomicBool = AtomicBool::new(false);
-
 /// The release probe's outcome (a `procmgr_labels::INIT_REAP_PROBE_*`
-/// value), for `QUERY_INIT_REAP`.
-static PROBE_OUTCOME: AtomicU64 = AtomicU64::new(procmgr_labels::INIT_REAP_PROBE_UNCHECKED);
+/// value), set once the reap has run, for `QUERY_INIT_REAP`. One value holds
+/// both facts the reply states, so no query sees a reap without its outcome.
+static REAPED: OnceLock<u64> = OnceLock::new();
 
 /// Wall-clock time procmgr reads the probe page for after the deletion before
 /// the probe is judged held: 500 ms. The kernel normally frees init's `CSpace`
@@ -163,9 +160,13 @@ fn release_page(memmgr_ep: u64, page: u64, region_id: u64, ipc_buf: *mut u64)
 /// release probe's outcome.
 pub fn handle_query(reply: &mut Reply)
 {
+    let outcome = REAPED.get().copied();
     let msg = IpcMessage::builder(procmgr_errors::SUCCESS)
-        .word(0, u64::from(REAPED.load(Ordering::Relaxed)))
-        .word(1, PROBE_OUTCOME.load(Ordering::Relaxed))
+        .word(0, u64::from(outcome.is_some()))
+        .word(
+            1,
+            outcome.unwrap_or(procmgr_labels::INIT_REAP_PROBE_UNCHECKED),
+        )
         .build();
     reply.set(msg);
 }
@@ -416,8 +417,8 @@ fn do_reap(state: InitReapState, memmgr_ep: u64, ipc_buf: *mut u64)
     let outcome = probe.map_or(procmgr_labels::INIT_REAP_PROBE_UNCHECKED, |p| {
         p.settle(memmgr_ep, ipc_buf)
     });
-    PROBE_OUTCOME.store(outcome, Ordering::Relaxed);
-    REAPED.store(true, Ordering::Relaxed);
+    // The reap runs once, so the cell is empty here.
+    let _ = REAPED.set(outcome);
     if outcome == procmgr_labels::INIT_REAP_PROBE_HELD
     {
         std::os::seraph::log!(warn: "init-reap: init's CSpace survived the deletion of its last cap");

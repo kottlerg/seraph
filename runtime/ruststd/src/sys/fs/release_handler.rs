@@ -5,13 +5,13 @@
 
 //! Per-process release-handler thread for the seraph fs frame protocol.
 //!
-//! The fs driver evicts cached pages by sending `FS_RELEASE_MEMORY` on
+//! A fs driver takes back a page it lent by sending `FS_RELEASE_MEMORY` on
 //! a badged SEND derived from the per-process release endpoint owned
-//! by this module. Each opened file's SEND travels to the driver in
+//! by this module; no driver sends one today. Each opened file's SEND travels to the driver in
 //! `caps[1]` of the file's [`fs_labels::FS_OPEN`], after its session cap in
 //! `caps[0]` (see
-//! [`super::File::open`]), and the driver's eviction worker sends each
-//! page's release on the SEND of the open that read it
+//! [`super::File::open`]), and a page's release comes on the SEND of the
+//! open that read it
 //! (services/fs/docs/fs-driver-protocol.md § Label 8), so the handler
 //! looks the cookie up in the `File` the release's badge names. It waits out a
 //! local copy still reading the cookie's page, for at most [`READ_WAIT`]
@@ -24,15 +24,13 @@
 //! (see [`discard_mapping`]). A failed unmap or a copy still running at the
 //! end of the wait is answered with [`fs_errors::IO_ERROR`], no ack. After
 //! any reply, or the window with none, the driver revokes the page's caps;
-//! the revoke unmaps nothing. The driver never refills a page this client
-//! still maps: before reuse it checks that no mapping but its own remains,
-//! and quarantines a page that is still mapped (services/fs/docs/
-//! fs-driver-protocol.md § Label 8). A copy that outlasts the window
-//! therefore never reads a refilled page; until quarantine the page changes
-//! only by the driver's write-through of the sectors it caches. A copy still
+//! the revoke unmaps nothing. The driver never fills a page again while a
+//! client maps it (services/fs/docs/fs-driver-protocol.md § Label 8), so a
+//! copy that outlasts the window reads the bytes it was lent. A copy still
 //! running when the handler's own wait runs out is marked stalled, and
-//! `File::read_frame` discards it as defence in depth. Holding the reply keeps the client's own
-//! unmap from racing a copy that ends within the window.
+//! `File::read_frame` discards it as defence in depth. Holding the reply
+//! keeps the client's own unmap from racing a copy that ends within the
+//! window.
 //!
 //! The endpoint and the handler thread are created lazily on the first
 //! [`super::File::open`] call; until then the cost is one
@@ -66,7 +64,7 @@ use crate::sys::reserve::ReservedRange;
 /// bounded by its reads in flight.
 const READ_WAIT: Duration = Duration::from_millis(100);
 
-/// One outstanding cache-page mapping the local read path has obtained
+/// One outstanding mapping of a lent page the local read path has obtained
 /// from the fs driver via `FS_READ_MEMORY`. Carries everything the
 /// release path (local or driver-initiated) needs to unmap and free.
 pub(super) struct OutstandingMapping
@@ -375,8 +373,8 @@ pub(super) fn drain_mappings(entry: &FileEntry) -> Vec<OutstandingMapping>
 /// Local cleanup of a single mapping by cookie. Called after a
 /// successful synchronous `FS_RELEASE_MEMORY` round-trip from
 /// `File::read` to release the resources the read held briefly. If the
-/// handler thread already cleaned up this cookie (rare but possible
-/// during a contended eviction), this is a no-op.
+/// handler thread already cleaned up this cookie (a
+/// driver's release raced it), this is a no-op.
 pub(super) fn release_one_local(entry: &FileEntry, aspace: u64, cookie: u64)
 {
     if let Some(m) = take_mapping(entry, cookie)
@@ -477,7 +475,7 @@ fn handler_main(state: &ReleaseState, started: crate::os::seraph::thread::StartS
 
         // A page this process cannot unmap, or one a copy is still reading,
         // is not acknowledged: the ack tells the driver this process unmapped
-        // the page, and a page still mapped here costs it a quarantined page.
+        // the page, and it must not fill a page still mapped here.
         let released = match taken
         {
             Taken::Absent => true,

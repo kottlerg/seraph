@@ -21,6 +21,8 @@
 //! Bad-cluster entries (`0xFFF7` / `0x0FFF_FFF7`) are *never* allocated
 //! and never freed by this module.
 
+use fat_parse::file_write::Added;
+
 use crate::bpb::{FatState, FatType, MAX_SECTOR_SIZE, sector_buffer};
 use crate::cache::PageCache;
 use crate::fat::chain_next;
@@ -266,7 +268,8 @@ fn last_data_cluster(state: &FatState) -> Result<u32, FatError>
 /// # Errors
 /// [`FatError::Io`] when a FAT sector cannot be read or written;
 /// [`FatError::Corrupt`] when `cluster` or `prev` lies outside the data
-/// region. A failure after the mark leaves `cluster` end-of-chain: an
+/// region. A failure is undone: `prev` ends its chain again and `cluster`
+/// is free. When a write of the undo fails too, `cluster` stays claimed: an
 /// orphan (services/fs/fat/docs/crash-safety.md), or the chain's last
 /// cluster when the failed link reached the device or a FAT copy anyway.
 pub fn claim_cluster(
@@ -279,13 +282,20 @@ pub fn claim_cluster(
 {
     let max_cluster = last_data_cluster(state)?;
 
-    // Mark the new cluster end-of-chain.
-    update_fat_entry(state, cluster, eoc_value(state.fat_type), cache, ipc_buf)?;
-
-    // Link prev → cluster if requested.
-    if let Some(p) = prev
+    // Mark the new cluster end-of-chain, then link prev → cluster if
+    // requested. A failed write may have reached the device or a FAT copy.
+    if let Err(e) = update_fat_entry(state, cluster, eoc_value(state.fat_type), cache, ipc_buf)
     {
-        update_fat_entry(state, p, cluster, cache, ipc_buf)?;
+        let _ = update_fat_entry(state, cluster, FREE, cache, ipc_buf);
+        return Err(e);
+    }
+    if let Some(p) = prev
+        && let Err(e) = update_fat_entry(state, p, cluster, cache, ipc_buf)
+    {
+        // Free the cluster only once nothing links to it.
+        let _ = update_fat_entry(state, p, eoc_value(state.fat_type), cache, ipc_buf)
+            .and_then(|()| update_fat_entry(state, cluster, FREE, cache, ipc_buf));
+        return Err(e);
     }
 
     // Bump the advisory hint past the allocation (wrap to 2 at end).
@@ -389,6 +399,28 @@ pub fn free_cluster_chain(
     // next-free hints so a remount sees the correct state.
     flush_fsinfo(state, cache, ipc_buf);
     Ok(freed)
+}
+
+/// Give back the clusters `added` names, which a write that failed allocated:
+/// end the file's chain at its last cluster before the write, then free the
+/// chain from the first cluster added. The chain is cut first, so it never
+/// reaches a free cluster. A failure is logged and leaves the rest claimed:
+/// past the file's end in its chain, when the cut failed, and otherwise an
+/// orphan chain (services/fs/fat/docs/crash-safety.md).
+pub fn release_added(state: &mut FatState, added: Added, cache: &PageCache, ipc_buf: *mut u64)
+{
+    let cut = match added.after
+    {
+        Some(last) => update_fat_entry(state, last, eoc_value(state.fat_type), cache, ipc_buf),
+        None => Ok(()),
+    };
+    let freed = cut.and_then(|()| free_cluster_chain(state, added.first, cache, ipc_buf));
+    if let Err(e) = freed
+    {
+        std::os::seraph::log!(
+            warn: "clusters of a failed write not given back, from {}: {e:?}", added.first
+        );
+    }
 }
 
 /// Read the `FSInfo` sector at mount and populate

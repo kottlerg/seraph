@@ -7,7 +7,11 @@
 //! cap, the source of its `RECV` cap, and the generation of its
 //! registration.
 //!
-//! procmgr serves `REGISTER_CRASH_SERVICE` on its request workers. A
+//! procmgr serves `REGISTER_CRASH_SERVICE` on its request workers, and waits
+//! for its crash decliner to park while it holds no lock. A registration
+//! therefore claims the record first ([`Registrant::claim`]): until it
+//! records its caps or gives the claim up, a second registration is refused,
+//! and a check for a service that is gone finds none to take back. A
 //! registration whose reply fails is undone after the lock that guards this
 //! record was released, and in between another worker may have taken the
 //! registration back and accepted a new one. The generation names one
@@ -25,11 +29,24 @@ pub struct Registration
     pub source: u64,
 }
 
+/// Whether a crash service is registered, or being registered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum State
+{
+    /// None is: procmgr's decliner receives on the crash endpoint.
+    #[default]
+    Free,
+    /// A request worker is making a registration.
+    Claimed,
+    /// A service is registered, with these caps.
+    Registered(Registration),
+}
+
 /// The current registration, if any. Kept behind procmgr's registration lock.
 #[derive(Debug, Default)]
 pub struct Registrant
 {
-    current: Option<Registration>,
+    state: State,
     /// The last registration's generation, counting from 1.
     generation: u64,
 }
@@ -41,31 +58,66 @@ impl Registrant
     pub const fn new() -> Self
     {
         Self {
-            current: None,
+            state: State::Free,
             generation: 0,
         }
     }
 
     /// The registered service's thread cap, 0 while none is registered.
     #[must_use]
-    pub fn thread(&self) -> u64
+    pub const fn thread(&self) -> u64
     {
-        self.current.map_or(0, |registration| registration.thread)
+        match self.state
+        {
+            State::Registered(registration) => registration.thread,
+            State::Free | State::Claimed => 0,
+        }
     }
 
-    /// Record `registration` as the current one and return its generation.
+    /// Claim the record for a registration the caller is about to make.
+    /// Returns `false`, and changes nothing, while a service is registered or
+    /// another registration holds the claim. The caller ends its claim with
+    /// [`Self::register`] or [`Self::unclaim`].
+    #[must_use]
+    pub fn claim(&mut self) -> bool
+    {
+        let free = self.state == State::Free;
+        if free
+        {
+            self.state = State::Claimed;
+        }
+        free
+    }
+
+    /// Give up the caller's claim, with nothing registered.
+    pub fn unclaim(&mut self)
+    {
+        if self.state == State::Claimed
+        {
+            self.state = State::Free;
+        }
+    }
+
+    /// Record `registration`, which ends the caller's claim, and return its
+    /// generation.
     pub fn register(&mut self, registration: Registration) -> u64
     {
         self.generation = self.generation.wrapping_add(1);
-        self.current = Some(registration);
+        self.state = State::Registered(registration);
         self.generation
     }
 
     /// Forget the registration and return its caps, for the caller to
-    /// release; `None` when none is registered.
+    /// release; `None`, with a claim left as it is, when none is registered.
     pub fn take_back(&mut self) -> Option<Registration>
     {
-        self.current.take()
+        let State::Registered(registration) = self.state
+        else
+        {
+            return None;
+        };
+        self.state = State::Free;
+        Some(registration)
     }
 
     /// Forget the registration only when it is the one `generation` names,
@@ -128,6 +180,32 @@ mod tests
         assert_eq!(r.take_back(), Some(caps(7)));
         assert_eq!(r.take_back_generation(g), None);
         assert_eq!(r.thread(), 0);
+    }
+
+    // Defect caught: two registrations both wait for the decliner to park, or
+    // a check or an undo made during one frees the record under it.
+    #[test]
+    fn a_claim_refuses_a_second_and_outlives_every_take_back()
+    {
+        let mut r = Registrant::new();
+        let old = r.register(caps(7));
+        assert!(!r.claim());
+        assert_eq!(r.take_back(), Some(caps(7)));
+        assert!(r.claim());
+        assert!(!r.claim());
+        assert_eq!(r.thread(), 0);
+        assert_eq!(r.take_back(), None);
+        assert_eq!(r.take_back_generation(old), None);
+        assert!(!r.claim());
+        let g = r.register(caps(8));
+        assert_eq!(r.thread(), 8);
+        assert!(!r.claim());
+        // Only a claim is given up, not a registration.
+        r.unclaim();
+        assert_eq!(r.take_back_generation(g), Some(caps(8)));
+        assert!(r.claim());
+        r.unclaim();
+        assert!(r.claim());
     }
 
     #[test]

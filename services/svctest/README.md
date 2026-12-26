@@ -1349,13 +1349,15 @@ on ordinal 0 makes the next `QUERY_DEVICE` and the next `QUERY_DEVICE_LOCATION` 
 `WITHDRAWN`; `FAULT_WORKER` on ordinal 1, whose worker thread then faults, returns a call queued on
 it and makes the next query on it answer `WITHDRAWN`; the free pool then returns to its size before
 the bind, so the instance that never reports ready and the instance that fails its bootstrap's
-terminal round were destroyed; and a second `BIND_DRIVERS` over the directory binds nothing. The
-watch, registered at ordinal count 0, is signalled when the bind serves the fixtures and again at
-each withdrawal. With that watch held, the phase takes its holder's share, `MAX_HOLDER_WATCHES` (2):
-the next registration is refused `WATCHERS_FULL`, and once it deletes one watch a new registration
-is admitted. It does the same on `caps[7]`, and with that share full a watch on `caps[11]`, a class
-SEND of the `serial` class seeded apart, is admitted. The DMA confinement phase waits on a
-`WATCH_CLASS` watch on `caps[9]` (bounded by `DEVICE_WAIT_MS`) until devmgr serves the
+terminal round were destroyed; a second `BIND_DRIVERS` over the directory binds nothing; and a
+third, over an endpoint on which the phase passes the directory's requests on but refuses devmgr's
+first walk to the fixture's file `IoError`, walks to the file again. The watch, registered at
+ordinal count 0, is signalled when the bind serves the fixtures and again at each withdrawal. With
+that watch held, the phase takes its holder's share, `MAX_HOLDER_WATCHES` (2): the next registration
+is refused `WATCHERS_FULL`, and once it deletes one watch a new registration is admitted. It does
+the same on `caps[7]`, and with that share full a watch on `caps[11]`, a class SEND of the `serial`
+class seeded apart, is admitted. The DMA confinement phase waits on a `WATCH_CLASS` watch on
+`caps[9]` (bounded by `DEVICE_WAIT_MS`) until devmgr serves the
 [`test-dma`](../drivers/test-dma/README.md) fixture, which devmgr binds to QEMU's `edu` device
 (attached by `--test-devices` on both architectures) by its declaration at `SET_DRIVERS_DIR`, and
 asserts it is served; it then asks the driver to probe: a copy through a mapped page must arrive,

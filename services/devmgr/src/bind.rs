@@ -45,6 +45,8 @@ use firmware::roster::Roster;
 use restart_budget::RestartBudget;
 use syscall_abi::PAGE_SIZE;
 
+use objsig::index::Digest;
+
 use crate::decls::{self, Binary, DriverFile, IndexUnread, Unread};
 use crate::spawn::{self, MAX_BOUND_RESOURCES};
 use crate::{
@@ -344,10 +346,27 @@ fn dir_pass(
     let mut table = MatchTable::new();
     for entry in index.entries()
     {
-        let Some(file) = indexed_file(dir_cap, dir_path, entry.name, entry.digest, ipc_buf)
+        let Some(install) = decls::install_path(dir_path, entry.name)
         else
         {
+            std::os::seraph::log!(
+                warn: "{}: install path too long or not allocated",
+                entry.name.escape_ascii()
+            );
             continue;
+        };
+        let file = match walk_entry(dir_cap, install, entry.digest, ipc_buf)
+        {
+            Ok(file) => file,
+            Err(Some(install)) =>
+            {
+                if let Some(entry) = UnwalkedEntry::keep(dir_cap, install, entry.digest)
+                {
+                    queue_entry_retry(UnreadEntry::Unwalked(entry), 0, pass);
+                }
+                continue;
+            }
+            Err(None) => continue,
         };
         match decls::verified_decl(file)
         {
@@ -357,7 +376,7 @@ fn dir_pass(
             }
             Err(Unread::Transient(file)) =>
             {
-                queue_entry_retry(file, 0, pass);
+                queue_entry_retry(UnreadEntry::File(file), 0, pass);
             }
             Err(Unread::Final) =>
             {}
@@ -370,27 +389,23 @@ fn dir_pass(
     }
 }
 
-/// The entry `name` of the drivers directory at `dir_path`, whose cap is
-/// `dir_cap`, unread, with `digest`, the SHA-512 its index holds for it.
-/// `None`, logged, when its install path is too long or cannot be allocated,
-/// or the directory lacks it.
-fn indexed_file(
+/// The drivers-directory entry installed at `install`, whose directory's cap
+/// is `dir_cap`, unread, with `digest`, the SHA-512 the directory's index
+/// holds for it. The entry is the last component of `install`: an index names
+/// no other (`objsig::index`).
+///
+/// # Errors
+/// Logged: `install` back when the walk to the entry failed with an error a
+/// later one can outlive ([`decls::walk_unread`]), and `None` when the
+/// directory lacks the entry or the walk failed otherwise.
+fn walk_entry(
     dir_cap: u64,
-    dir_path: &[u8],
-    name: &[u8],
-    digest: objsig::index::Digest,
+    install: Box<[u8]>,
+    digest: Digest,
     ipc_buf: *mut u64,
-) -> Option<DriverFile>
+) -> Result<DriverFile, Option<Box<[u8]>>>
 {
-    let Some(install) = decls::install_path(dir_path, name)
-    else
-    {
-        std::os::seraph::log!(
-            warn: "{}: install path too long or not allocated",
-            name.escape_ascii()
-        );
-        return None;
-    };
+    let name = install.rsplit(|&b| b == b'/').next().unwrap_or(&[]);
     let requested_rights = u64::from(namespace_protocol::rights::READ);
     // SAFETY: `ipc_buf` is devmgr's registered IPC buffer.
     let walked = unsafe {
@@ -411,10 +426,10 @@ fn indexed_file(
                 warn: "{}: named by the index, not read, err={e:?}",
                 install.escape_ascii()
             );
-            return None;
+            return Err((decls::walk_unread(e) == IndexUnread::Transient).then_some(install));
         }
     };
-    Some(DriverFile::new(
+    Ok(DriverFile::new(
         walked.file_cap,
         walked.size,
         install,
@@ -746,7 +761,7 @@ impl Retry
         match self
         {
             Self::Create(retry) => retry.source.name.as_str(),
-            Self::Entry(retry) => retry.file.label(),
+            Self::Entry(retry) => retry.entry.label(),
             Self::Restart(source) => source.name.as_str(),
             Self::Dir(retry) =>
             {
@@ -766,7 +781,7 @@ impl Retry
                 retry.file.release();
                 retry.source.release();
             }
-            Self::Entry(retry) => retry.file.release(),
+            Self::Entry(retry) => retry.entry.release(),
             Self::Restart(source) => source.release(),
             Self::Dir(retry) =>
             {
@@ -789,14 +804,88 @@ pub struct CreateRetry
     source: RestartSource,
 }
 
-/// A drivers-directory entry whose read procmgr refused, in a pass, with an
-/// error a later read can outlive: devmgr's copy of the entry's file cap and
-/// its install path, and the retries made so far. The records its driver
-/// could bind stay unbound meanwhile, for any pass to bind.
+/// A drivers-directory entry a pass could not walk to, or whose read procmgr
+/// refused, with an error a later attempt can outlive, and the retries made
+/// so far, of its walk and of its read. The records its driver could bind
+/// stay unbound meanwhile, for any pass to bind.
 pub struct EntryRetry
 {
-    file: DriverFile,
+    entry: UnreadEntry,
     reads: u32,
+}
+
+/// A drivers-directory entry not read yet, by how far the read got.
+enum UnreadEntry
+{
+    /// Walked to: devmgr's copy of the entry's file cap and its install path.
+    File(DriverFile),
+    /// Not walked to.
+    Unwalked(UnwalkedEntry),
+}
+
+impl UnreadEntry
+{
+    /// The entry's install path, as the log names it.
+    fn label(&self) -> &str
+    {
+        match self
+        {
+            Self::File(file) => file.label(),
+            Self::Unwalked(entry) =>
+            {
+                core::str::from_utf8(&entry.install).unwrap_or("drivers-directory entry")
+            }
+        }
+    }
+
+    /// Delete the cap the entry is held by.
+    fn release(&self)
+    {
+        match self
+        {
+            Self::File(file) => file.release(),
+            Self::Unwalked(entry) =>
+            {
+                let _ = syscall::cap_delete(entry.dir_cap);
+            }
+        }
+    }
+}
+
+/// What a later walk to a drivers-directory entry takes: devmgr's own copy of
+/// the directory's cap, the entry's install path, and the SHA-512 the index
+/// its pass read holds for it.
+struct UnwalkedEntry
+{
+    dir_cap: u64,
+    install: Box<[u8]>,
+    digest: Digest,
+}
+
+impl UnwalkedEntry
+{
+    /// The entry installed at `install`, held by a copy of its directory's cap
+    /// `dir_cap`, which the caller may delete once the pass ends (a
+    /// `BIND_DRIVERS` directory's). `None`, logged, when no copy is derived.
+    fn keep(dir_cap: u64, install: Box<[u8]>, digest: Digest) -> Option<Self>
+    {
+        match syscall::cap_derive(dir_cap, syscall::RIGHTS_ALL)
+        {
+            Ok(dir_cap) => Some(Self {
+                dir_cap,
+                install,
+                digest,
+            }),
+            Err(e) =>
+            {
+                std::os::seraph::log!(
+                    warn: "{}: directory cap not copied for the read retry, err={e}",
+                    install.escape_ascii()
+                );
+                None
+            }
+        }
+    }
 }
 
 /// A drivers-directory pass whose read of the directory's index procmgr
@@ -880,8 +969,8 @@ pub fn retry(
     }
 }
 
-/// Read the entry `retry` holds again, into `pass`: have procmgr read and
-/// verify it, and bind the records still unbound that its declaration
+/// Read the entry `retry` holds again, into `pass`: walk to it when the pass
+/// did not get that far, have procmgr read and verify it, and bind the records still unbound that its declaration
 /// matches, as the drivers-directory pass binds them. Returns whether its
 /// declaration was read or its read queued again.
 fn retry_entry(
@@ -892,18 +981,48 @@ fn retry_entry(
     ipc_buf: *mut u64,
 ) -> bool
 {
-    let EntryRetry { file, reads } = retry;
+    let EntryRetry { entry, reads } = retry;
     std::os::seraph::log!(
         debug: "{}: read retry attempt={} limit={}",
-        file.label(),
+        entry.label(),
         reads,
         CREATE_RETRY_LIMIT
     );
     if records.none_unbound()
     {
-        file.release();
+        entry.release();
         return false;
     }
+    let file = match entry
+    {
+        UnreadEntry::File(file) => file,
+        UnreadEntry::Unwalked(UnwalkedEntry {
+            dir_cap,
+            install,
+            digest,
+        }) => match walk_entry(dir_cap, install, digest, ipc_buf)
+        {
+            Ok(file) =>
+            {
+                let _ = syscall::cap_delete(dir_cap);
+                file
+            }
+            Err(Some(install)) =>
+            {
+                let entry = UnreadEntry::Unwalked(UnwalkedEntry {
+                    dir_cap,
+                    install,
+                    digest,
+                });
+                return queue_entry_retry(entry, reads, pass);
+            }
+            Err(None) =>
+            {
+                let _ = syscall::cap_delete(dir_cap);
+                return false;
+            }
+        },
+    };
     match decls::verified_decl(file)
     {
         Ok((decl, binary)) =>
@@ -917,7 +1036,7 @@ fn retry_entry(
             }
             true
         }
-        Err(Unread::Transient(file)) => queue_entry_retry(file, reads, pass),
+        Err(Unread::Transient(file)) => queue_entry_retry(UnreadEntry::File(file), reads, pass),
         Err(Unread::Final) => false,
     }
 }
@@ -1031,13 +1150,13 @@ fn queue_read_retry(file: DriverFile, mut source: RestartSource, pass: &mut Pass
     hold_retry(pass, delay_ms, Retry::Create(CreateRetry { file, source }))
 }
 
-/// Queue a retry of the read of the drivers-directory entry `file`, which
-/// procmgr refused in a pass with an error a later read can outlive
-/// ([`decls::Unread::Transient`]), after `reads` retries of it, into
-/// `pass`, when it has retries left (`firmware::restart::retry_delay_ms`).
-/// Returns whether the retry is queued; on `false`, logged, `file` is
-/// released.
-fn queue_entry_retry(file: DriverFile, reads: u32, pass: &mut Pass) -> bool
+/// Queue a retry of the read of the drivers-directory entry `entry`, whose
+/// walk, or whose read by procmgr ([`decls::Unread::Transient`]), failed in a
+/// pass with an error a later attempt can outlive, after `reads` retries of
+/// it, into `pass`, when it has retries left
+/// (`firmware::restart::retry_delay_ms`). Returns whether the retry is
+/// queued; on `false`, logged, `entry` is released.
+fn queue_entry_retry(entry: UnreadEntry, reads: u32, pass: &mut Pass) -> bool
 {
     let retry = reads.saturating_add(1);
     let Some(delay_ms) = firmware::restart::retry_delay_ms(retry)
@@ -1045,15 +1164,15 @@ fn queue_entry_retry(file: DriverFile, reads: u32, pass: &mut Pass) -> bool
     {
         std::os::seraph::log!(
             warn: "{}: driver image read given up after {} retries",
-            file.label(),
+            entry.label(),
             CREATE_RETRY_LIMIT
         );
-        file.release();
+        entry.release();
         return false;
     };
     std::os::seraph::log!(
         warn: "{}: driver image not read, retry queued attempt={} limit={} delay={} ms",
-        file.label(),
+        entry.label(),
         retry,
         CREATE_RETRY_LIMIT,
         delay_ms
@@ -1061,7 +1180,10 @@ fn queue_entry_retry(file: DriverFile, reads: u32, pass: &mut Pass) -> bool
     hold_retry(
         pass,
         delay_ms,
-        Retry::Entry(EntryRetry { file, reads: retry }),
+        Retry::Entry(EntryRetry {
+            entry,
+            reads: retry,
+        }),
     )
 }
 

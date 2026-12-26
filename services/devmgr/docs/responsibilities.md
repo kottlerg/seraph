@@ -1004,21 +1004,23 @@ retried is `read_retryable` in `services/devmgr/src/decls.rs`.
   still names the same driver and matches the record, as a restart checks. A restart whose read of
   the index was refused is made again whole: it reads the index, then the entry the index names. A
   pass whose read of the index was refused is run again with a copy of the directory's cap and its
-  path, which a `BIND_DRIVERS` pass deletes once it ends, and binds the records still unbound. Each
-  retry runs as a restart runs, in a settle batch of its own on the control thread, counted a
-  registry job while it runs, so a `QUERY_DEVICE` that would find no driver waits for its settle,
-  and its instance is served at the class's next ordinal.
+  path, which a `BIND_DRIVERS` pass deletes once it ends, and binds the records still unbound. An
+  entry whose walk failed in a pass is walked to again with such a copy, under the digest the index
+  its pass read holds for it. Each retry runs as a restart runs, in a settle batch of its own on the
+  control thread, counted a registry job while it runs, so a `QUERY_DEVICE` that would find no
+  driver waits for its settle, and its instance is served at the class's next ordinal.
 - **The record.** A start's record is bound at its first refused create, so no drivers-directory,
   `BIND_DRIVERS` or hotplug pass takes it while its retry is pending; a restart's is bound
   throughout. A retry whose record was removed meanwhile (a hotplug removal) is not made, its read
   of the index included, and its caps are released. Once the retries are given up the record stays
   bound with no driver. A pass whose read of the index was refused leaves its records unbound
   meanwhile, for it or any pass to bind, and once its retries are given up no driver of the
-  directory is read. An entry whose read a
-  pass could not complete is read again on the same delays, and its driver then binds the records
-  still unbound that its declaration matches. The pass binds its other entries' drivers without it,
-  so a driver of the same pass that also matches one of those records (one the unread entry would
-  have outranked, or tied with) binds it first, for the boot, as can a driver of a later pass.
+  directory is read. An entry whose walk, or whose read by procmgr, a pass could not complete for
+  such a reason is walked to and read again on the same delays, and its driver then binds the
+  records still unbound that its declaration matches. The pass binds its other entries' drivers
+  without it, so a driver of the same pass that also matches one of those records (one the unread
+  entry would have outranked, or tied with) binds it first, for the boot, as can a driver of a later
+  pass.
 - **Which starts.** Every start from a drivers directory: the drivers-directory pass, a
   `BIND_DRIVERS` pass, a hot-added function's bind (the hotplug add job binds through the
   drivers-directory pass), and every restart. A boot-pass start is not retried: its binary is a

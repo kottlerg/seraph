@@ -60,8 +60,11 @@
 //! thread other than the main thread of the fixture at ordinal 1 withdraws
 //! it the same way, that memmgr's
 //! free pool recovers the memory the never-ready and refusing fixtures held,
-//! which only their destruction returns, and that a second `BIND_DRIVERS`
-//! over the same directory binds nothing and settles at once.
+//! which only their destruction returns, that a second `BIND_DRIVERS`
+//! over the same directory binds nothing and settles at once, and that a
+//! third, over a directory svctest serves in front of it, whose first walk to
+//! the fixture's file fails with an error a later one can outlive, walks to
+//! the file again.
 //!
 //! The DMA confinement phase asks the `test-dma` class
 //! (`devmgr.class.test-dma`) for the `test-dma` fixture, which devmgr binds
@@ -614,10 +617,8 @@ fn assert_fixture_gate<Op: Copy>(
 /// devmgr.
 const TEST_DRIVERS_PATH: &str = "/system/tests/drivers";
 
-/// Send `BIND_DRIVERS` on `devmgr.bind` with a cap on `/system/tests/drivers/` and
-/// its path;
-/// asserts devmgr accepts it.
-fn bind_test_drivers(devmgr_bind: u64)
+/// A cap on [`TEST_DRIVERS_PATH`], for a bind of its drivers.
+fn test_drivers_dir() -> u64
 {
     let rights = u64::from(
         namespace_protocol::rights::LOOKUP
@@ -626,8 +627,14 @@ fn bind_test_drivers(devmgr_bind: u64)
     );
     let root = std::os::seraph::root_dir_cap();
     assert!(root != 0, "devmgr_on_demand_bind: no root directory cap");
-    let dir = std::os::seraph::namespace_lookup_dir(root, TEST_DRIVERS_PATH, rights)
-        .unwrap_or_else(|e| panic!("devmgr_on_demand_bind: walk {TEST_DRIVERS_PATH} failed: {e}"));
+    std::os::seraph::namespace_lookup_dir(root, TEST_DRIVERS_PATH, rights)
+        .unwrap_or_else(|e| panic!("devmgr_on_demand_bind: walk {TEST_DRIVERS_PATH} failed: {e}"))
+}
+
+/// Send `BIND_DRIVERS` on `devmgr.bind` with `dir`, which the call moves,
+/// under the path [`TEST_DRIVERS_PATH`]; asserts devmgr accepts it.
+fn bind_test_drivers(devmgr_bind: u64, dir: u64)
+{
     let builder = ipc::IpcMessage::builder(ipc::devmgr_labels::BIND_DRIVERS).cap(dir);
     let Some(builder) = ipc::with_name_block(
         builder,
@@ -698,7 +705,8 @@ fn second_fixture(fault: u64) -> u64
 /// signalled when the bind serves the fixtures and when the dead one is
 /// withdrawn, and a holder of a class SEND has at most `MAX_HOLDER_WATCHES`
 /// watches of its class, a gone one dropped for a new one, which leave places
-/// to another holder.
+/// to another holder. A bind whose walk to the driver's file fails with an
+/// error a later walk can outlive walks to it again.
 fn on_demand_bind_phase(caps: &Caps)
 {
     use ipc::devmgr_errors::{NO_DEVICE, SUCCESS};
@@ -727,7 +735,7 @@ fn on_demand_bind_phase(caps: &Caps)
     let free_before = free_bytes(memmgr, ipc_buf);
 
     let start = Instant::now();
-    bind_test_drivers(devmgr);
+    bind_test_drivers(devmgr, test_drivers_dir());
 
     // devmgr's registry workers serve a class already settled while the
     // bind's batch settles, which the never-ready fixture holds until the
@@ -810,6 +818,7 @@ fn on_demand_bind_phase(caps: &Caps)
 
     assert_holds_returned(memmgr, free_before);
     let rebind = assert_rebind_binds_nothing(devmgr, fault, bound);
+    assert_entry_walk_retried(devmgr, fault);
     assert_watch_share(fault, 1, None);
     let _ = syscall::cap_delete(watch.note);
     assert!(
@@ -992,7 +1001,7 @@ fn assert_holds_returned(memmgr: u64, free_before: u64)
 fn assert_rebind_binds_nothing(devmgr_bind: u64, fault: u64, bound: Duration) -> Duration
 {
     let start = Instant::now();
-    bind_test_drivers(devmgr_bind);
+    bind_test_drivers(devmgr_bind, test_drivers_dir());
     assert_eq!(
         query_class(fault, 2, "test-fault"),
         Err(ipc::devmgr_errors::NO_DEVICE),
@@ -1005,6 +1014,90 @@ fn assert_rebind_binds_nothing(devmgr_bind: u64, fault: u64, bound: Duration) ->
          bound {bound:?}, with no driver to start"
     );
     rebind
+}
+
+/// Serve `endpoint` as the directory `dir` until `devmgr` has walked again to
+/// an entry the server refused it: every request is passed to `dir` and its
+/// answer returned, but the first `NS_LOOKUP` of an entry other than the
+/// directory's index, which is refused `IoError`, an error a later walk can
+/// outlive.
+fn serve_flaky_dir(endpoint: u64, dir: u64)
+{
+    // A test wait bound, past the delay of devmgr's first retry (1 s,
+    // `CREATE_RETRY_FIRST_MS`): it limits only how long the server waits for
+    // the next request before the phase fails.
+    const REQUEST_WAIT_MS: u64 = 30_000;
+
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let mut refused: Option<Vec<u8>> = None;
+    loop
+    {
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        let request = unsafe { ipc::ipc_recv_timeout(endpoint, ipc_buf, REQUEST_WAIT_MS) }
+            .unwrap_or_else(|e| {
+                panic!(
+                    "devmgr_on_demand_bind: devmgr did not walk again to the entry refused it, \
+                     refused={refused:?} ({e})"
+                )
+            });
+        let lookup = request.label & 0xFFFF == ipc::ns_labels::NS_LOOKUP;
+        // The path follows the rights word; its length is in the label.
+        let len = usize::try_from((request.label >> 16) & 0xFFFF).unwrap_or(usize::MAX);
+        let path = request
+            .data_bytes()
+            .get(8..)
+            .and_then(|bytes| bytes.get(..len))
+            .unwrap_or(&[]);
+        let refuse = lookup && refused.is_none() && path != b"index";
+        let again = lookup && refused.as_deref() == Some(path);
+        let answer = if refuse
+        {
+            refused = Some(path.to_vec());
+            ipc::IpcMessage::new(namespace_protocol::NsError::IoError.as_label())
+        }
+        else
+        {
+            // SAFETY: as above.
+            unsafe { ipc::ipc_call(dir, &request, ipc_buf) }
+                .unwrap_or_else(|e| panic!("devmgr_on_demand_bind: the directory's call ({e})"))
+        };
+        // SAFETY: as above.
+        unsafe { ipc::ipc_reply(&answer, ipc_buf) }
+            .unwrap_or_else(|e| panic!("devmgr_on_demand_bind: the directory's reply ({e})"));
+        if again
+        {
+            return;
+        }
+    }
+}
+
+/// A walk to a driver's file that fails with an error a later one can outlive
+/// is made again, so a slow file server costs no device its driver: a bind
+/// over the drivers directory served by [`serve_flaky_dir`], whose first walk
+/// to the fixture's file is refused, walks to it a second time. The records
+/// the fixture matches are bound, so the bind starts nothing, and no fixture
+/// joins the `test-fault` class (`fault`).
+fn assert_entry_walk_retried(devmgr_bind: u64, fault: u64)
+{
+    let endpoint = std::os::seraph::create_endpoint()
+        .unwrap_or_else(|| panic!("devmgr_on_demand_bind: endpoint creation failed"));
+    let flaky = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND)
+        .unwrap_or_else(|e| panic!("devmgr_on_demand_bind: deriving the directory's SEND ({e})"));
+    let dir = test_drivers_dir();
+    let server = std::thread::spawn(move || serve_flaky_dir(endpoint, dir));
+    bind_test_drivers(devmgr_bind, flaky);
+    server
+        .join()
+        .unwrap_or_else(|_| panic!("devmgr_on_demand_bind: the flaky directory's server failed"));
+    for cap in [dir, endpoint]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    assert_eq!(
+        query_class(fault, 2, "test-fault"),
+        Err(ipc::devmgr_errors::NO_DEVICE),
+        "devmgr_on_demand_bind: a retried read must bind no device again"
+    );
 }
 
 /// The `test-dma` fixture's reply to `label` with no data, the fixture asked

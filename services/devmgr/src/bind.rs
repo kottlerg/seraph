@@ -113,7 +113,7 @@ impl Records
 
     /// The number of records, PCI and platform, removed ones included: the
     /// most drivers the bind passes can start over them, each record being
-    /// bound at most once.
+    /// bound at most once for each function that holds it.
     pub fn count(&self) -> usize
     {
         self.pci
@@ -677,10 +677,10 @@ fn start_record(
     };
     let started = match source.record
     {
-        RecordId::Pci(at) =>
+        RecordId::Pci(id) =>
         {
             let all = records.pci.devices();
-            if let Some(pci_dev) = all.get(at).filter(|d| same(&keys(d)))
+            if let Some(pci_dev) = all.get(id.index()).filter(|d| same(&keys(d)))
             {
                 bind_pci(pci_dev, all, &candidate, Some(source), carve, pass, ipc_buf)
             }
@@ -1319,7 +1319,9 @@ fn bind_pci_records(
                 {
                     continue;
                 };
-                let restart = RestartSource::of(RecordId::Pci(at), candidate, RestartBudget::new());
+                let restart = records.id(at).and_then(|id| {
+                    RestartSource::of(RecordId::Pci(id), candidate, RestartBudget::new())
+                });
                 if bind_pci(
                     pci_dev,
                     records.devices(),

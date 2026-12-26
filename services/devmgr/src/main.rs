@@ -279,8 +279,8 @@ fn main() -> !
 }
 
 /// The death watch of the drivers the boot's records can be given: one per
-/// device record (a record is bound at most once, by whichever pass binds
-/// it) and the IOMMU driver. The watch's first death queue is sized to both
+/// device record (a record's function is bound at most once, by whichever
+/// pass binds it) and the IOMMU driver. The watch's first death queue is sized to both
 /// death observers of each; a driver past them, as a record appended later
 /// gets, binds on a further queue (`settle::DriverWatch::new`). Exits,
 /// logged, when the watch cannot be made.

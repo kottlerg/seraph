@@ -129,8 +129,10 @@ carry, by the function's identity keys: vendor and device ID, and class code
 (class, subclass, programming interface) under a declaration's mask
 ([docs/driver-binding.md](../../../docs/driver-binding.md#matching)
 § Matching). It binds each function at most once, to its most specific
-match, in segment, bus, device, function order, then each function a
-hotplug arrival appended in its order of arrival, in the boot pass over the
+match, in the order of the records: segment, bus, device, function for the
+boot scan's, then each address a hotplug arrival added in its order of
+arrival, a later function at a removed one's address taking that record's
+place ([hotplug.md](hotplug.md#add-job) § Add Job), in the boot pass over the
 boot modules' declarations, the drivers-directory pass at
 `SET_DRIVERS_DIR` ([responsibilities.md](responsibilities.md#responsibilities)
 § Responsibilities), and a hotplug batch's pass

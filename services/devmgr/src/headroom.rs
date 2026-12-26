@@ -64,7 +64,8 @@ static HEADROOM: CSpaceHeadroom = CSpaceHeadroom::new(CSPACE_LOW_WATER, CSPACE_T
 /// record's bind and a driver spawn fail, a hotplug slot's grant waits
 /// (`firmware::hotplug::held_grant`), and a hotplug add job, the registry's
 /// `WATCH_CLASS` and the DMA thread's `DMA_MAP` are refused
-/// (`firmware::headroom`), so the slots left, and the IPC receive reserve
+/// (`firmware::headroom`), as is acpid's region grant of a page devmgr does
+/// not keep yet (`firmware::acpid::Grants::room`), so the slots left, and the IPC receive reserve
 /// the next top-up's reply needs, stay free.
 #[must_use]
 pub fn hold() -> bool

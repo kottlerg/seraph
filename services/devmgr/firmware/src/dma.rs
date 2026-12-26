@@ -1023,8 +1023,7 @@ impl DmaTable
 /// is counted only while a live device's grant tracks it ([`Self::track`],
 /// [`Self::untrack`]), so a fault taken once the device is withdrawn, from
 /// a device still writing until its slot is powered off, is not counted, and
-/// a function that arrives later at the same address, a record of its own,
-/// starts with none.
+/// a function that arrives later at the same address starts with none.
 #[derive(Default)]
 pub struct FaultCounts
 {

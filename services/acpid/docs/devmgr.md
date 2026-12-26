@@ -75,8 +75,13 @@ A port grant is an `IoPort` over exactly the range. A memory grant is an `Mmio` 
 carved from an aperture; a memory request that crosses a page boundary is invalid. devmgr keeps
 each carved page's capability and hands acpid a derivation, so a page is granted again to a
 restarted acpid, and whether a page is granted does not depend on which of two overlapping
-regions reached it first. A refused range fails the field access, and the method that made it
-aborts ([startup.md](startup.md) § Failures).
+regions reached it first. devmgr keeps at most `MAX_REGION_PAGES` pages
+([docs/limits.md](../../../docs/limits.md)) for regions: a page past them, and one it does not keep
+yet while its `CSpace` is short of its headroom or its memory is short, is not carved, and the
+request is refused `OUT_OF_RESOURCES`, logged, so acpid cannot grow devmgr's capabilities without
+a bound; a page kept is still granted. A refused range fails the field access, and the method that
+made it aborts ([startup.md](startup.md) § Failures); a page refused `OUT_OF_RESOURCES` is asked for
+again at its next access.
 
 ---
 
@@ -135,6 +140,12 @@ below it by its own tables alone, by none until one passes:
   ([services/devmgr/docs/pci-enumeration.md](../../devmgr/docs/pci-enumeration.md)
   § Per-Device Capability Creation).
 
+A bridge is recorded only on a bus that an ECAM window devmgr scanned decodes, since no other bus
+has a device record to check or route: a push for another is refused `REFUSED`, logged. devmgr
+records at most `MAX_HOST_BRIDGES` host bridges ([docs/limits.md](../../../docs/limits.md)), each by
+its first push that passes its check, and refuses a push for a further one, or one it has no memory
+for, `OUT_OF_RESOURCES`. acpid logs a refused push and goes on.
+
 A push that disagrees is refused with `REFUSED` and logged with the check it failed. The
 refusal is fail-closed: devmgr holds nothing from it, and the bridge has no windows or routes
 from acpid for the boot unless a later push passes. A consumer then finds them not held
@@ -170,7 +181,9 @@ it, and replies when the job has ended, with the number of functions it recorded
 registry worker that received the call waits for that reply. It replies `NO_DEVICE` to a port that
 is no hotplug slot of its boot scan, and `REFUSED` to a slot it does not leave to the firmware: one
 it manages, one whose grant has not come, and one it could not hold. It replies `OUT_OF_RESOURCES`
-to an add while its `CSpace` headroom is short, which records nothing. A removal's reply comes once
+to an add while its `CSpace` headroom is short, or past the slot's budget of adds
+([services/devmgr/docs/hotplug.md](../../devmgr/docs/hotplug.md#acpi-hotplug) § ACPI Hotplug), which
+records nothing; acpid gives the slot's `_OST` a failure for it. A removal's reply comes once
 the drivers are withdrawn and the records removed, so the `_EJ0` acpid runs on it lets go of a card
 that nothing uses ([services/devmgr/docs/hotplug.md](../../devmgr/docs/hotplug.md#acpi-hotplug) §
 ACPI Hotplug).

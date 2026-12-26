@@ -325,13 +325,18 @@ pub const ACPI_SLEEP_STATUS: u64 = 8;
 /// or the FACS, and memory that no `Mmio` aperture devmgr still holds
 /// covers (RAM, ACPI NVS, and the ranges devmgr has carved for itself or a
 /// driver). A memory page granted is kept by devmgr, so it is granted
-/// again to a restarted acpid. The policy is services/acpid/README.md
-/// § Region grants.
+/// again to a restarted acpid; devmgr keeps a bounded number of them
+/// (docs/limits.md), and refuses a page it does not yet keep past that bound,
+/// and while its `CSpace` headroom is short. The policy is
+/// services/acpid/README.md § Region grants.
 ///
 /// Reply ([`super::devmgr_errors::SUCCESS`]): `caps[0]` = an `IoPort` over
 /// exactly the range, or an `Mmio` over the page; `data[0]` = the grant's base
 /// (the page's address for memory); `data[1]` = its length. Replies
-/// [`super::devmgr_errors::REFUSED`] for a refused range, and
+/// [`super::devmgr_errors::REFUSED`] for a refused range,
+/// [`super::devmgr_errors::OUT_OF_RESOURCES`], logged, for a page devmgr
+/// cannot keep, [`super::devmgr_errors::BUSY`] past the requests devmgr admits
+/// to wait for its control thread ([`ACPI_CALLERS`]), and
 /// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown space, an empty or
 /// overflowing range, memory that crosses a page boundary, a port range past
 /// 0xFFFF, or a failed carve or derivation.
@@ -438,9 +443,14 @@ impl PciLocation
 ///
 /// devmgr keeps the first result of each bridge for the boot and logs a later
 /// one that differs from it, so an acpid restart cannot change a grant devmgr
-/// acts on. Reply: [`super::devmgr_errors::SUCCESS`];
-/// [`super::devmgr_errors::INVALID_REQUEST`] for a dword wider than 32 bits or
-/// a bridge devmgr cannot record.
+/// acts on. It records a bridge only on a bus an ECAM window it scanned
+/// decodes, and at most a bounded number of them (docs/limits.md). Reply:
+/// [`super::devmgr_errors::SUCCESS`]; [`super::devmgr_errors::REFUSED`],
+/// logged, for a bus no window decodes;
+/// [`super::devmgr_errors::OUT_OF_RESOURCES`], logged, for a bridge devmgr
+/// cannot record; [`super::devmgr_errors::BUSY`] past the requests devmgr
+/// admits to wait for its control thread ([`ACPI_CALLERS`]);
+/// [`super::devmgr_errors::INVALID_REQUEST`] for a dword wider than 32 bits.
 pub const OSC_RESULT: u64 = 27;
 
 /// Push the `_CRS` windows of one PCI host bridge from acpid: the buses,
@@ -461,8 +471,9 @@ pub const OSC_RESULT: u64 = 27;
 /// logged, for windows that fail the check, which is fail-closed: the bridge
 /// has no windows from acpid until a push passes;
 /// [`super::devmgr_errors::INVALID_REQUEST`] for a count past
-/// [`MAX_BRIDGE_WINDOWS`] or other than the triples sent, an unknown kind, or a
-/// bridge devmgr cannot record.
+/// [`MAX_BRIDGE_WINDOWS`] or other than the triples sent, or an unknown kind;
+/// and for the bus, a bridge devmgr cannot record and a busy control thread as
+/// [`OSC_RESULT`].
 pub const BRIDGE_WINDOWS: u64 = 28;
 /// The most windows one [`BRIDGE_WINDOWS`] push carries.
 pub const MAX_BRIDGE_WINDOWS: usize = 16;
@@ -513,8 +524,9 @@ pub const WINDOW_BUS: u64 = 2;
 /// windows, one that comes before the table it waits for, or one of a
 /// PCI-to-PCI bridge in another segment or where devmgr records no configured
 /// bridge; [`super::devmgr_errors::INVALID_REQUEST`] for an unknown mode, a
-/// mode the architecture does not serve, a `data[3]` with a bit above the
-/// segment set, or a bridge devmgr cannot record.
+/// mode the architecture does not serve, or a `data[3]` with a bit above the
+/// segment set; and for the bus, a bridge devmgr cannot record and a busy
+/// control thread as [`OSC_RESULT`].
 pub const PRT_TABLE: u64 = 29;
 /// [`PRT_TABLE`] mode: the routes of the interrupt model acpid selected
 /// (`_PIC(1)`, the APIC model, on x86-64; the only model on RISC-V),
@@ -576,7 +588,10 @@ pub const QUERY_HOST_BRIDGE: u64 = 30;
 /// [`super::devmgr_errors::REFUSED`], logged, when the slot's hotplug is not
 /// the firmware's (devmgr manages it natively, has no grant for it yet, or
 /// could not hold it); [`super::devmgr_errors::OUT_OF_RESOURCES`], logged, for
-/// an add while devmgr's `CSpace` headroom is short, which records nothing;
+/// an add while devmgr's `CSpace` headroom is short, or once the slot's budget
+/// of adds is spent for its window (services/devmgr/docs/hotplug.md), either
+/// of which records nothing; [`super::devmgr_errors::BUSY`] past the requests
+/// devmgr admits to wait for its control thread ([`ACPI_CALLERS`]);
 /// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown event or a
 /// malformed address.
 pub const ACPI_HOTPLUG: u64 = 31;

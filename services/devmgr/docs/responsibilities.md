@@ -422,24 +422,22 @@ responsibilities are:
   one past the bound is withdrawn like a hung one. The bound is the timeout of
   the control thread's own wait, so no settle is without it.
 
-  A further batch runs for each `devmgr_labels::BIND_DRIVERS`, gated on
-  `BIND_AUTHORITY`, which only svctest's seed-only `devmgr.bind` cap carries
-  (seeded as `SEND|GRANT`, as only it and each `:grant` name are, since the
-  request moves a directory cap to devmgr). devmgr replies `SUCCESS` at once; its
-  control thread then runs a drivers-directory pass over the directory cap,
-  named by the directory's absolute path the request carries as a name block
-  from data word `DRIVERS_DIR_PATH_WORD` (`decode_dir_path`), under the same declaration bounds as
-  the `SET_DRIVERS_DIR` pass (auxiliary tier, no physical access, no IOMMU
-  family key) against the device records still unbound,
-  starts the drivers it binds in a settle batch of its own, and serves them once
-  it settles, within `SETTLE_TIMEOUT`. A pass binds a record at most once a boot, and none binds
-  it again once its driver is withdrawn, so a second request over the same directory binds
-  nothing; a limited driver's bound devices are counted across passes by driver name
-  (`BoundCounts`), so each pass binds it only to the devices its limit leaves, and a device's
-  hotplug removal returns its instance. A request with no directory cap or no
-  path, before `SET_DRIVERS_DIR`, or while an earlier one is not done gets
-  `INVALID_REQUEST`. A `QUERY_DEVICE` whose answer would name no driver waits
-  until the pass and its settle end.
+  A further batch runs for each `devmgr_labels::BIND_DRIVERS`, gated on `BIND_AUTHORITY`, which only
+  svctest's seed-only `devmgr.bind` cap carries (seeded as `SEND|GRANT`, as only it and each
+  `:grant` name are, since the request moves a directory cap to devmgr). devmgr replies `SUCCESS` at
+  once; its control thread then runs a drivers-directory pass over the directory cap, named by the
+  directory's absolute path the request carries as a name block from data word
+  `DRIVERS_DIR_PATH_WORD` (`decode_dir_path`), under the same declaration bounds as the
+  `SET_DRIVERS_DIR` pass (auxiliary tier, no physical access, no IOMMU family key) against the
+  device records still unbound, starts the drivers it binds in a settle batch of its own, and serves
+  them once it settles, within `SETTLE_TIMEOUT`. A pass binds a record at most once for the function
+  that holds it, and none binds it again once its driver is withdrawn, until a hotplug arrival takes
+  the record over, so a second request over the same directory binds nothing; a limited driver's
+  bound devices are counted across passes by driver name (`BoundCounts`), so each pass binds it only
+  to the devices its limit leaves, and a device's hotplug removal returns its instance. A request
+  with no directory cap or no path, before `SET_DRIVERS_DIR`, or while an earlier one is not done
+  gets `INVALID_REQUEST`. A `QUERY_DEVICE` whose answer would name no driver waits until the pass
+  and its settle end, or is refused `BUSY` (§ Registry Workers).
 
   The [`test-dma`](../../drivers/test-dma/README.md) fixture is bound like any
   driver: its declaration matches QEMU's `edu` device (PCI `1234:11e8`, which
@@ -781,6 +779,13 @@ therefore delays the withdrawals, restarts, registry jobs and passes of the same
 jobs, not for as long as it goes on. While a queue may still hold jobs the loop goes round without
 waiting.
 
+What such a client can make devmgr keep is bounded too: the pages of its region grants
+(`MAX_REGION_PAGES`), the host bridges it pushes results for (`MAX_HOST_BRIDGES`, each on a bus an
+ECAM window decodes; [acpid's devmgr.md](../../acpid/docs/devmgr.md) § Region grants and § Pushes),
+the PCI records, one per address ([hotplug.md](hotplug.md#add-job) § Add Job), and the rate of
+its hotplug adds ([hotplug.md](hotplug.md#acpi-hotplug) § ACPI Hotplug).
+[docs/limits.md](../../../docs/limits.md) lists each bound.
+
 ---
 
 ## CSpace headroom
@@ -818,17 +823,18 @@ of which keeps capabilities (`firmware::hotplug::held_grant`); a hotplug add job
 configuration page of each function it reads and the held pages of its BARs, is refused, logged, and
 records nothing, acpid's answered `OUT_OF_RESOURCES` (`firmware::headroom::hotplug_refusal`;
 [hotplug.md](hotplug.md#grant) § Grant and § Add Job); the registry refuses `WATCH_CLASS`, whose
-watch keeps a Notification, with `OUT_OF_RESOURCES`; and the DMA thread refuses `DMA_MAP`, which
-keeps the mapped Memory cap, with `OUT_OF_RESOURCES` (`firmware::headroom`). A hotplug removal job
-runs, since its card is leaving: it frees the capabilities of each driver it withdraws. Every other
+watch keeps a Notification, with `OUT_OF_RESOURCES`; the DMA thread refuses `DMA_MAP`, which keeps
+the mapped Memory cap, with `OUT_OF_RESOURCES` (`firmware::headroom`); and acpid's
+`ACPI_REGION_GRANT` for a memory page devmgr does not keep yet, whose carve it would keep for the
+boot, is refused `OUT_OF_RESOURCES`, logged (`firmware::acpid::Grants::room`; [acpid's
+devmgr.md](../../acpid/docs/devmgr.md#region-grants) § Region grants). A hotplug removal job runs,
+since its card is leaving: it frees the capabilities of each driver it withdraws. Every other
 request keeps nothing past its reply, or a fixed number of capabilities that a repeat does not add
 to, and is served: `SET_DRIVERS_DIR` the drivers directory's and the platform tables' (`caps[1]`,
 which the drivers-directory job deletes), once per boot; `BIND_DRIVERS` one while its pass is
-pending; acpid's `ACPI_REGION_GRANT` the page it carves for each memory page acpid asks for, kept
-for the boot and derived again for a repeat ([acpid's
-devmgr.md](../../acpid/docs/devmgr.md#region-grants) § Region grants); and acpid's configuration
-access and a hotplug removal's quiesce the configuration page of the function they reach, which
-devmgr keeps once per function for the boot (`bind::config_page`).
+pending; `QUERY_ACPI_RESOURCES` the page of each of the three registers the FADT can place in
+memory; and acpid's configuration access and a hotplug removal's quiesce the configuration page of
+the function they reach, which devmgr keeps once per function for the boot (`bind::config_page`).
 
 ---
 

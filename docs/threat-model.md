@@ -519,7 +519,10 @@ service executes as built, since procmgr verified it.
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the requests that hold one
   of its registry workers while they wait for its control thread, at most as many of one badge as
   acpid has threads that call it and one fewer in all than the workers (`Waits` in
-  `services/devmgr/firmware/src/waits.rs`), the drivers a session
+  `services/devmgr/firmware/src/waits.rs`), the memory pages it keeps for acpid's operation regions
+  and the host bridges it records for acpid (`MAX_REGION_PAGES` and `MAX_HOST_BRIDGES` in
+  `services/devmgr/firmware/src/acpid.rs`), its PCI records, one per address
+  (`services/devmgr/firmware/src/pci_records.rs`), the drivers a session
   reaches on endpoints of its own in vfsd (`MAX_SESSION_DRIVERS` in
   `services/vfsd/session/src/drivers.rs`), the per-session endpoints a filesystem driver serves
   (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), the observers procmgr binds

@@ -30,8 +30,8 @@ use std::sync::mpsc;
 
 use firmware::acpi::{FixedRegister, ResetRegister, SleepRegister};
 use firmware::acpid::{
-    Address, ConfigAccess, ConfigError, ConfigOp, Disagreement, Grants, Osc, PrtMode, Push, Range,
-    Space,
+    Address, ConfigAccess, ConfigError, ConfigOp, Disagreement, Grants, HostBus, Osc, PageUse,
+    PrtMode, Push, Range, Space,
 };
 use firmware::acpid_request::Request;
 use firmware::resource::CarveError;
@@ -375,16 +375,22 @@ impl AcpiService
                 bus,
                 osc,
                 asked,
-            } => self.osc(segment, bus, osc, asked),
+            } => host_bus(caps, segment, bus).map_or_else(Reply::status, |host| {
+                self.osc(host, (segment, bus), osc, asked)
+            }),
             Request::Windows {
                 segment,
                 bus,
                 windows,
             } =>
             {
+                let host = match host_bus(caps, segment, bus)
+                {
+                    Ok(host) => host,
+                    Err(status) => return Reply::status(status),
+                };
                 let pushed = self.bridges.push_windows(
-                    segment,
-                    bus,
+                    host,
                     windows,
                     records.live_pci(),
                     &self.boot_apertures,
@@ -409,6 +415,11 @@ impl AcpiService
                 {
                     return Reply::status(errors::INVALID_REQUEST);
                 };
+                let host = match host_bus(caps, segment, bus)
+                {
+                    Ok(host) => host,
+                    Err(status) => return Reply::status(status),
+                };
                 // Checked against the line a function has from its records
                 // alone (its Interrupt Line, or on riscv64 the firmware's
                 // static root routes), never one routed by a table acpid
@@ -416,8 +427,7 @@ impl AcpiService
                 let unrouted = firmware::acpid::Bridges::new();
                 let all = records.pci.devices();
                 let pushed = self.bridges.push_prt(
-                    segment,
-                    bus,
+                    host,
                     bridge,
                     mode,
                     &table,
@@ -434,20 +444,7 @@ impl AcpiService
                     };
                     held.as_ref().map(|h| h.covered)
                 };
-                let what = match mode
-                {
-                    PrtMode::Routes => "_PRT routes",
-                    PrtMode::PicMode => "PIC-mode _PRT routes",
-                };
-                match bridge
-                {
-                    None => self.pushed(what, segment, bus, pushed, covered),
-                    Some((_, b, d, f)) =>
-                    {
-                        let what = format!("{what} of its PCI-to-PCI bridge {b}:{d}.{f}");
-                        self.pushed(&what, segment, bus, pushed, covered)
-                    }
-                }
+                self.pushed(&prt_name(mode, bridge), segment, bus, pushed, covered)
             }
             Request::HostBridge { ordinal } => self.host_bridge(ordinal),
             Request::Sci => self.sci(irq_range),
@@ -579,7 +576,7 @@ impl AcpiService
             // label gives it, where `ACPI_REGION_GRANT` replies `memory_cap`'s
             // own statuses.
             Space::Memory => self
-                .memory_cap(&range, caps)
+                .memory_cap(&range, PageUse::Register, caps)
                 .map(|(_, cap)| cap)
                 .map_err(|_| errors::NO_DEVICE),
         };
@@ -656,7 +653,7 @@ impl AcpiService
                 )
             }
             Space::Memory => self
-                .memory_cap(&range, caps)
+                .memory_cap(&range, PageUse::Region, caps)
                 .map_or_else(Reply::status, |(kept, cap)| Reply::granted(&kept, cap)),
         }
     }
@@ -666,9 +663,16 @@ impl AcpiService
     /// kept for it. Grants are kept a page at a
     /// time, so a page is either kept whole or not carved at all, and a
     /// region grant and a sleep register in the same page share its keep.
-    /// The status to reply otherwise: `REFUSED`, logged, when no aperture
-    /// devmgr holds covers the page, else `INVALID_REQUEST`.
-    fn memory_cap(&mut self, range: &Range, caps: &mut DevmgrCaps) -> Result<(Range, u64), u64>
+    /// The status to reply otherwise: `OUT_OF_RESOURCES`, logged, when
+    /// devmgr keeps no further page for `page` ([`Grants::room`]); `REFUSED`,
+    /// logged, when no aperture devmgr holds covers the page; else
+    /// `INVALID_REQUEST`.
+    fn memory_cap(
+        &mut self,
+        range: &Range,
+        page: PageUse,
+        caps: &mut DevmgrCaps,
+    ) -> Result<(Range, u64), u64>
     {
         let derive = |kept: Range, cap: u64| {
             syscall::cap_derive(cap, syscall::RIGHTS_ALL)
@@ -679,19 +683,24 @@ impl AcpiService
         {
             return derive(kept, cap);
         }
+        // Before the carve, which takes the page from the aperture for good.
+        let room = self
+            .grants
+            .room(page, crate::headroom::hold)
+            .map_err(|why| {
+                std::os::seraph::log!(
+                    warn: "acpid: memory {:#x}..{:#x} refused, not kept: {:?}",
+                    range.base,
+                    range.end,
+                    why
+                );
+                errors::OUT_OF_RESOURCES
+            })?;
         match crate::carve_aperture(caps, range.base, range.len())
         {
             Ok(cap) =>
             {
-                if self.grants.keep(*range, cap).is_err()
-                {
-                    std::os::seraph::log!(
-                        warn: "acpid: memory {:#x}..{:#x} granted unkept: no memory to keep it",
-                        range.base,
-                        range.end
-                    );
-                    return Ok((*range, cap));
-                }
+                room.keep(*range, cap);
                 derive(*range, cap)
             }
             Err(CarveError::NotCovered) =>
@@ -708,10 +717,10 @@ impl AcpiService
     }
 
     /// `OSC_RESULT`: keep the bridge's first result, log a differing later
-    /// one.
-    fn osc(&mut self, segment: u16, bus: u8, osc: Osc, asked: u32) -> Reply
+    /// one. `host` is the bridge at `(segment, bus)`.
+    fn osc(&mut self, host: HostBus, (segment, bus): (u16, u8), osc: Osc, asked: u32) -> Reply
     {
-        match self.bridges.push_osc(segment, bus, osc)
+        match self.bridges.push_osc(host, osc)
         {
             Some(Push::Kept) if osc.evaluated => std::os::seraph::log!(
                 debug: "acpid: bridge {}:{} _OSC control={:#x} asked={:#x} status={:#x}",
@@ -733,11 +742,7 @@ impl AcpiService
             ),
             Some(Push::Same | Push::Refused(_)) =>
             {}
-            None =>
-            {
-                std::os::seraph::log!(warn: "acpid: no memory to record bridge {}:{}", segment, bus);
-                return Reply::status(errors::INVALID_REQUEST);
-            }
+            None => return unrecorded(segment, bus),
         }
         Reply::status(errors::SUCCESS)
     }
@@ -783,11 +788,7 @@ impl AcpiService
                 log_disagreement(what, segment, bus, why);
                 Reply::status(errors::REFUSED)
             }
-            None =>
-            {
-                std::os::seraph::log!(warn: "acpid: no memory to record bridge {}:{}", segment, bus);
-                Reply::status(errors::INVALID_REQUEST)
-            }
+            None => unrecorded(segment, bus),
         }
     }
 
@@ -815,6 +816,45 @@ impl AcpiService
             bridge.windows.as_ref().map_or(0, |h| h.covered),
         ])
     }
+}
+
+/// The host bridge acpid names on `bus` of `segment`; the status to reply,
+/// `REFUSED`, logged, when no ECAM window devmgr scanned decodes it, so no
+/// device record can lie below the bridge.
+fn host_bus(caps: &DevmgrCaps, segment: u16, bus: u8) -> Result<HostBus, u64>
+{
+    HostBus::decoded(&caps.ecam_windows, segment, bus).ok_or_else(|| {
+        std::os::seraph::log!(
+            warn: "acpid: bridge {}:{} refused, no ECAM window decodes its bus",
+            segment,
+            bus
+        );
+        errors::REFUSED
+    })
+}
+
+/// What devmgr's log calls the `_PRT` of `mode` acpid pushed: the host
+/// bridge's own when `bridge` is `None`, else that of the PCI-to-PCI bridge
+/// there.
+fn prt_name(mode: PrtMode, bridge: Option<Address>) -> String
+{
+    let what = match mode
+    {
+        PrtMode::Routes => "_PRT routes",
+        PrtMode::PicMode => "PIC-mode _PRT routes",
+    };
+    bridge.map_or_else(
+        || what.to_owned(),
+        |(_, b, d, f)| format!("{what} of its PCI-to-PCI bridge {b}:{d}.{f}"),
+    )
+}
+
+/// The reply to a push for a bridge devmgr cannot record, logged: it holds
+/// `firmware::acpid::MAX_HOST_BRIDGES`, or its memory is short.
+fn unrecorded(segment: u16, bus: u8) -> Reply
+{
+    std::os::seraph::log!(warn: "acpid: no room to record bridge {}:{}", segment, bus);
+    Reply::status(errors::OUT_OF_RESOURCES)
 }
 
 /// The `SUCCESS` reply serving byte register `register` through `cap`: its

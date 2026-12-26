@@ -979,10 +979,10 @@ fn set_priority_lowers_the_caller_body(ctx: &TestContext) -> TestResult
 /// thread that then outranks it, and one raised above the running thread takes
 /// the CPU from it.
 ///
-/// On CPU 1 a thread spins at 25 and a second is queued at 20, which strict
-/// priority keeps from running until the first is lowered to 5 (the lowering
-/// half) or the second is raised to 28 (the raising half). Requires SMP; skips
-/// otherwise.
+/// On CPU 1 a thread spins at 25 and a second is queued at 22, both RT levels,
+/// so strict priority keeps the second from running until the first is lowered
+/// to 5 (the lowering half) or the second is raised to 28 (the raising half).
+/// Requires SMP; skips otherwise.
 pub fn set_priority_changes_the_order_on_another_cpu(ctx: &TestContext) -> TestResult
 {
     let cpus =
@@ -1043,7 +1043,7 @@ fn set_priority_order_round(
         return Err("the spinner never ran on CPU 1");
     }
     let mut queued = start(
-        20,
+        22,
         sender_entry,
         core::ptr::addr_of!(STACK_SET_PRIORITY_QUEUED),
     )?;

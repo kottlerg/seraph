@@ -192,8 +192,11 @@ A **tree creator** is badged with a badge of kind `procmgr_labels::TREE_CREATOR`
 identity names its record in procmgr: the anchor set it binds and the process that holds the session
 creator it was minted on. A `TRUST_EXTEND` reply (§ Label 57) carries one, a `SEND|GRANT`, with the
 rights of that session creator less `SESSION_RIGHT_TRUST_EXTEND`
-(`procmgr_labels::TREE_CREATOR_RIGHTS` at most). Of them a create reads
-`SESSION_RIGHT_HIDDEN_ENTRY` alone.
+(`procmgr_labels::TREE_CREATOR_RIGHTS` at most). Of them a create reads `SESSION_RIGHT_HIDDEN_ENTRY`
+alone. A process holds at most `procmgr_labels::TREE_CREATORS_PER_PROCESS` (1024) tree creators at
+once, as many as vfsd serves sessions: procmgr keeps a record of about a hundred bytes for each and
+for its set on its own heap, apart from the set's roots, which the session pays for. A
+`TRUST_EXTEND` past that is refused `LIMIT`.
 
 procmgr serves a create on a tree creator as a create on that session creator (§ Session creator),
 and records each child it creates with the set. The request gate serves the kind `CREATE_PROCESS`,
@@ -3109,8 +3112,9 @@ procmgr serves it as follows:
 
 1. **Checks.** A `data[0]` that `trust_dirs` does not take, or a cap[0] that is no handle on
    procmgr's endpoint, is refused with `INVALID_ARGUMENT`, and a handle of another kind or one
-   closed with `INVALID_BADGE`. The session creator's holder with no memmgr SEND is refused with
-   `OUT_OF_MEMORY`.
+   closed with `INVALID_BADGE`. The session creator's holder with
+   `procmgr_labels::TREE_CREATORS_PER_PROCESS` (1024) tree creators is refused with `LIMIT`, and
+   one with no memmgr SEND with `OUT_OF_MEMORY`.
 2. **Admission.** As for `OPEN_INDEX`, step 2.
 3. **The trust files.** procmgr reads each trust file of each named directory through the handle as
    `READ_MEMBER` does (§ Label 55), and takes the root each holds (`objsig::parse_trust_file`). A
@@ -3139,7 +3143,7 @@ procmgr serves it as follows:
 | 10 | `IO_ERROR` | As for `CREATE_FROM_FILE` (§ Label 13) |
 | 11 | `MAP_FAILED` | The set's run could not be mapped in procmgr |
 | 18 | `SIGNATURE_REFUSED` | A member read's code, as for `READ_MEMBER` (§ Label 55) |
-| 21 | `LIMIT` | A directory past its count, a set past `objsig::SET_MAX` roots, or memmgr refused the grant at the max of the node or of an ancestor |
+| 21 | `LIMIT` | The session creator's holder holds `TREE_CREATORS_PER_PROCESS` tree creators, a directory past its count, a set past `objsig::SET_MAX` roots, or memmgr refused the grant at the max of the node or of an ancestor |
 | 26 | `FILE_MISMATCH` | A member read's code, as for `READ_MEMBER` |
 | 29 | `BUSY` | As for `CREATE_FROM_FILE` (§ Label 13) |
 | 32 | `NOT_ADMITTED` | A member read's code, as for `READ_MEMBER` |

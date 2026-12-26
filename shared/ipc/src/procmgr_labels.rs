@@ -3605,12 +3605,13 @@ pub const CLOSE_INDEX: u64 = 56;
 /// Refusals: `INVALID_ARGUMENT` for a `data[0]` [`trust_dirs`] does not
 /// take, or a cap that is no handle on procmgr's endpoint;
 /// `INVALID_BADGE` for a closed handle or one of another kind; `LIMIT` for
-/// a directory past its count or a set past `objsig::SET_MAX` roots, or when
-/// memmgr refuses the grant at a max; `TRUST_REFUSED` for a trust file that
-/// is no root of the app role, or whose root shares a boot-store root's key
-/// id under another key; `procmgr_errors::BUSY` as for [`READ_VERIFIED`]; a
-/// member read's codes. Specified in `services/procmgr/docs/ipc-interface.md`
-/// § Label 57: `TRUST_EXTEND`.
+/// a directory past its count or a set past `objsig::SET_MAX` roots, when the
+/// session creator's holder holds [`TREE_CREATORS_PER_PROCESS`] tree creators,
+/// or when memmgr refuses the grant at a max; `TRUST_REFUSED` for a trust file
+/// that is no root of the app role, or whose root shares a boot-store root's
+/// key id under another key; `procmgr_errors::BUSY` as for [`READ_VERIFIED`];
+/// a member read's codes. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 57: `TRUST_EXTEND`.
 pub const TRUST_EXTEND: u64 = 57;
 
 /// End a tree creator: sent on it ([`TREE_CREATOR`]), no word, no cap. The
@@ -3771,6 +3772,11 @@ pub const TRUST_COUNT_MAX: u64 = 16;
 
 /// The most verified-index handles one process holds at once.
 pub const INDEX_HANDLES_PER_PROCESS: usize = 2;
+
+/// The most tree creators one process holds at once, each with its anchor
+/// set: as many as vfsd holds sessions, since the holder of a session creator
+/// mints one for each session it starts.
+pub const TREE_CREATORS_PER_PROCESS: usize = crate::vfsd_labels::MAX_SESSIONS;
 
 /// The longest statement index procmgr reads, in bytes: its signed object,
 /// trailer included.

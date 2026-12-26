@@ -87,7 +87,7 @@ follows the rules.
 | `SpscReader::read` body copy | `shared/shmem/src/lib.rs` | Following: one `PeerMemory::read` of each of the copy's two segments |
 | `File::read_frame` | `runtime/ruststd/src/sys/fs/seraph.rs` | Following: one volatile read per byte into the caller's buffer |
 | `compress` | `services/memmgr/src/evict.rs` | Following: one `PeerMemory::read` of each page of an evicting chunk, which a fault can map back into its process meanwhile, into memmgr's own page buffer; the compressor reads that copy |
-| `read_raw` | `services/memmgr/src/evict.rs` | Following: one volatile read per word |
+| `read_raw` | `services/memmgr/src/evict.rs` | Following: one `PeerMemory::read` of each page into memmgr's own buffer |
 | `copy_argv_chunk` | `services/procmgr/src/process.rs` | Following: one `PeerMemory::read` of each chunk into the child's pages; the strings are checked on that copy |
 | `copy_cache_page`, `read_module` | `services/procmgr/src/image.rs` | Following: one `PeerMemory::read` into procmgr's own buffer |
 | `copy_out` | `services/procmgr/src/trust_store.rs` | Following: one `PeerMemory::read` into procmgr's own memory |

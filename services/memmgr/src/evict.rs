@@ -363,7 +363,9 @@ fn compress_job(slot: usize)
     let scratch = unsafe { &mut *addr_of_mut!(SCRATCH) };
     // SAFETY: the loop mapped each backed page of the chunk at its offset in
     // the slot's input window before it posted the job, and unmaps it only
-    // once the job is done; memmgr reaches the window in this call alone.
+    // once the job is done. No code of memmgr writes a process's backed page,
+    // and the one other read of a chunk's runs, a capture's (`read_raw`), which
+    // can run meanwhile, loads atomically.
     let len = unsafe { compress(backed, input_va(slot), out, scratch) };
     if let Some(r) = RESULT.get(slot)
     {
@@ -380,8 +382,9 @@ fn compress_job(slot: usize)
 ///
 /// # Safety
 /// `input` is a multiple of the page size, and until this returns each backed
-/// page of the chunk is mapped readable at its offset from `input` and memmgr
-/// itself neither writes those pages nor reaches them another way.
+/// page of the chunk is mapped readable at its offset from `input`, and
+/// memmgr itself writes none of those pages and reads them, here or at another
+/// window ([`read_raw`]), by atomic loads alone.
 unsafe fn compress(
     backed: u16,
     input: u64,
@@ -398,9 +401,9 @@ unsafe fn compress(
     let read = |i: u32, page: &mut [u8; PAGE_BYTES]| {
         let at = input.saturating_add(u64::from(i).saturating_mul(PAGE_SIZE));
         // SAFETY: the caller's contract: the backed page `i` is mapped
-        // readable at its offset, and memmgr reaches it through this value
-        // alone; what its process writes meanwhile changes only the bytes the
-        // copy takes.
+        // readable at its offset, and memmgr writes it nowhere and reads it
+        // by atomic loads alone; what its process writes meanwhile changes
+        // only the bytes the copy takes.
         let source = unsafe { PeerMemory::new(at as *const u8, PAGE_BYTES) };
         source.read(0, page).ok()
     };
@@ -995,8 +998,9 @@ fn evict_now(l: &mut MemLedger, v: &Victim, need: Need)
     let out = unsafe { &mut *out_buf(SYNC_SLOT) };
     let mut scratch = SYNC_SCRATCH.claim();
     // SAFETY: `begin` mapped each backed page of the chunk at its offset in
-    // the slot's input window, which is unmapped below, and G's holder alone
-    // reaches the synchronous slot's window.
+    // the slot's input window, which is unmapped below. No code of memmgr
+    // writes a process's backed page, and this thread holds G, so no other
+    // read of the chunk's runs runs meanwhile.
     let len = unsafe { compress(backed, input_va(SYNC_SLOT), out, &mut scratch) };
     // SAFETY: the window is memmgr's own zone, mapped for this eviction alone.
     let _ = unsafe { syscall::mem_unmap(self_aspace(), input_va(SYNC_SLOT), CHUNK_PAGES) };
@@ -1889,9 +1893,10 @@ pub(crate) fn read_store(
 /// window `window`, each at its offset in the chunk. A resident chunk's pages
 /// the process maps: the capture's caller holds its space
 /// (`SYS_ASPACE_HOLD`), so no thread of it writes them, but a device may,
-/// and the copy reads each page word by word with volatile reads, taking what
-/// stands. Returns the bytes copied, or `None`, nothing copied, when the
-/// chunk has no region, a map fails, or they do not fit `dst`.
+/// and the compression worker may be reading a chunk being evicted, so the
+/// copy reads each page once through [`PeerMemory`], taking what stands.
+/// Returns the bytes copied, or `None`, nothing copied, when the chunk has no
+/// region, a map fails, or they do not fit `dst`.
 pub(crate) fn read_raw(
     l: &MemLedger,
     rec: NodeIdx,
@@ -1925,25 +1930,22 @@ pub(crate) fn read_raw(
     let base = window.va();
     let pages = backed.count_ones() as usize;
     let bytes = pages.saturating_mul(PAGE_BYTES);
-    let copied = dst.get_mut(..bytes).filter(|_| mapped).map(|dst| {
+    let copied = dst.get_mut(..bytes).filter(|_| mapped).and_then(|dst| {
         let (out, _) = dst.as_chunks_mut::<PAGE_BYTES>();
         let held =
             (0..DEMAND_CHUNK_PAGES).filter(|p| backed.checked_shr(*p).is_some_and(|b| b & 1 != 0));
         for (page, to) in held.zip(out.iter_mut())
         {
             let from = base.saturating_add(u64::from(page).saturating_mul(PAGE_SIZE));
-            for (word, bytes) in to.as_chunks_mut::<8>().0.iter_mut().enumerate()
-            {
-                let at = from.saturating_add((word as u64).saturating_mul(8));
-                // SAFETY: each backed page of the chunk lies in one of its
-                // runs, mapped above at its offset in the window, and `at` is
-                // an aligned word of it. A process or a device that maps the
-                // page may write it meanwhile: the volatile read makes no
-                // reference to it and takes the word as it stands.
-                *bytes = unsafe { core::ptr::read_volatile(at as *const u64) }.to_ne_bytes();
-            }
+            // SAFETY: each backed page of the chunk lies in one of its runs,
+            // mapped above at its offset in the window until the unmap below.
+            // A process or a device that maps the page may write it meanwhile;
+            // no code of memmgr writes it, and the one other read of it, the
+            // compression worker's (`compress`), loads atomically.
+            let source = unsafe { PeerMemory::new(from as *const u8, PAGE_BYTES) };
+            source.read(0, to).ok()?;
         }
-        bytes
+        Some(bytes)
     });
     window.unmap(CHUNK_PAGES);
     copied

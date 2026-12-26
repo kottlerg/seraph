@@ -838,7 +838,8 @@ fn event_loop(
 
     // One guard covers both spin shapes: a failing wait_set_wait, and a
     // level-triggered wait set that keeps reporting ready while the recv in
-    // dispatch_ipc keeps failing. Only a successful recv counts as progress.
+    // dispatch_ipc keeps failing. Only a successful recv counts as progress; a
+    // recv that finds nothing queued is neither.
     let mut guard = ipc::recv_guard::RecvGuard::new(sink_bound::log_recv_failure);
     // The reply of the request the last turn served. No reply rides the wait
     // set's wait, so a turn's last reply goes alone at the top of the next
@@ -1490,6 +1491,11 @@ fn retry_memory_waits(state: &mut SvcmgrState, ctx: &restart::RestartCtx, wake: 
 /// `HANDOVER_COMPLETE` → `reconcile_and_launch` path needs to spawn
 /// `.svc`-defined services. The reply is left in `reply`, empty here, for the loop to send, and
 /// sent at once where work follows it.
+///
+/// The receive does not wait: the readiness the wait set reported can lapse before it, a queued
+/// caller's timed call expiring or the caller dying (docs/ipc-design.md § Waiting on Multiple
+/// Sources), and svcmgr's only thread must then go back to the wait set, which holds its death
+/// queues.
 fn dispatch_ipc(
     service_ep: u64,
     state: &mut SvcmgrState,
@@ -1500,9 +1506,10 @@ fn dispatch_ipc(
 {
     let ipc_buf = ctx.ipc_buf;
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let msg = match unsafe { ipc::ipc_recv(service_ep, ipc_buf) }
+    let msg = match unsafe { ipc::ipc_try_recv(service_ep, ipc_buf) }
     {
         Ok(msg) => msg,
+        Err(e) if e == SyscallError::WouldBlock as i64 => return,
         Err(e) =>
         {
             guard.on_failure(e);

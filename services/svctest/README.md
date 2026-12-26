@@ -946,8 +946,10 @@ child's well-formed `REQUEST` after them to be served its round.
 The `svcmgr_worker_fault_restart` phase skips when the staged fixture set does not declare
 `crasher-worker`; declared, it fails if `crasher.worker` is not published within 10 s. It reads the
 instance's nonce with `PROBE_INSTANCE`, sends `PROBE_FAULT_WORKER` so a worker thread of the fixture
-faults, and requires a different nonce from the instance svcmgr restarts
-([crasher](../fixtures/service-modes/README.md#crasher)).
+faults, and requires a different nonce from the instance svcmgr restarts, within 30 s
+([crasher](../fixtures/service-modes/README.md#crasher)). Before the fault it sends svcmgr a request
+that expires unreceived, while threads at svcmgr's level hold every CPU, so svcmgr's next receive
+finds nothing queued and must return to the wait set that reports the death.
 
 The `svcmgr_boot_death` phase skips when the staged fixture set does not declare `crasher-boot`;
 declared, it fails if `crasher.boot` is not published within 10 s. It checks that svcmgr routes the

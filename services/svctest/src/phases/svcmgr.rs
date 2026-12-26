@@ -10,6 +10,11 @@
 //! svcmgr lists.
 
 use std::os::seraph::startup_info;
+use std::os::seraph::thread::BuilderExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ipc::gate::{BadgeLayout, REQUEST_REFUSED, Refusal, refusal_of};
 use ipc::{stop_labels, stopsrc_labels, svcmgr_labels};
@@ -80,9 +85,15 @@ const FIXTURE_PUBLISH_WAIT_MS: u64 = 10_000;
 /// through the same SEND. procmgr's teardown stops the old instance's main
 /// thread with no death post, so only svcmgr's address-space observer sees the
 /// death; the second read is queued on the provided endpoint until the
-/// restarted instance answers it with a new nonce. Were the death not routed,
-/// no instance would receive again and the call would block until the run's
-/// timeout. The fixture's recipe has `state = yes` (the image ships no
+/// restarted instance answers it with a new nonce, within
+/// [`RESTART_WAIT_MS`]. Were the death not routed, no instance would receive
+/// again and that call would expire.
+///
+/// Before the fault the phase leaves svcmgr a wake whose request is gone
+/// ([`lapse_request`]), so the restart also shows that svcmgr went back to its
+/// wait set, which reports the death, rather than wait on its endpoint for the
+/// next request (docs/ipc-design.md § Waiting on Multiple Sources). The
+/// fixture's recipe has `state = yes` (the image ships no
 /// directory for it), so svcmgr makes its state directory before the launch
 /// and the restart, and each serving instance writes its nonce there: the
 /// phase reads [`WORKER_INSTANCE`] after each nonce and requires the nonce
@@ -107,6 +118,7 @@ fn svcmgr_worker_fault_restart_phase(_caps: &Caps)
 
     let before = nonce("first PROBE_INSTANCE");
     assert_instance_recorded(WORKER_INSTANCE, before, phase);
+    lapse_request(phase);
     let msg = ipc::IpcMessage::new(probe::PROBE_FAULT_WORKER);
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { ipc::ipc_call(fixture, &msg, ipc_buf) }
@@ -117,13 +129,114 @@ fn svcmgr_worker_fault_restart_phase(_caps: &Caps)
         "svcmgr_worker_fault_restart: PROBE_FAULT_WORKER reply {:#x}",
         reply.label
     );
-    let after = nonce("PROBE_INSTANCE after the worker fault");
+    let read = ipc::IpcMessage::new(probe::PROBE_INSTANCE);
+    // SAFETY: as above.
+    let reply = unsafe { ipc::ipc_call_timeout(fixture, &read, ipc_buf, RESTART_WAIT_MS) }
+        .unwrap_or_else(|e| panic!("{phase}: no instance answered after the worker fault: {e}"));
+    assert_eq!(
+        reply.label,
+        probe::SUCCESS,
+        "{phase}: PROBE_INSTANCE after the worker fault, reply {:#x}",
+        reply.label
+    );
+    let after = reply.word(0);
     assert_ne!(
         before, after,
         "svcmgr_worker_fault_restart: the same instance answered after its worker faulted"
     );
     assert_instance_recorded(WORKER_INSTANCE, after, phase);
     let _ = syscall::cap_delete(fixture);
+}
+
+/// How long the worker-fault fixture's restarted instance may take to answer.
+/// A test wait bound.
+const RESTART_WAIT_MS: u32 = 30_000;
+
+/// svcmgr's scheduling level, the lowest strict-priority one, and the top of
+/// svctest's band (`svctest.svc`'s `sched_max`).
+const SVCMGR_LEVEL: u8 = 21;
+
+/// Calls [`lapse_request`] makes at most before one expires.
+const LAPSE_CALLS: u32 = 100;
+
+/// How long [`lapse_request`]'s threads hold the CPUs at most, should its
+/// caller never finish.
+const LAPSE_HOLD: Duration = Duration::from_secs(10);
+
+/// Wake svcmgr with a request that is gone before svcmgr runs: a thread on
+/// every CPU spins at svcmgr's level, so svcmgr, once woken, waits out the time
+/// slice of one of them, 10 ms, while the call that woke it, made from a further
+/// thread at that level, expires after 1 ms. The call is made again until one
+/// expires; svcmgr then takes the wake once the threads end, and finds nothing
+/// queued. The kernel reports an expiry the same way when svcmgr had received
+/// the request, which leaves the phase without its lapse but fails nothing.
+fn lapse_request(phase: &'static str)
+{
+    let cpus = syscall::system_info(syscall_abi::SystemInfoType::CpuCount as u64)
+        .unwrap_or_else(|e| panic!("{phase}: CPU count query failed: {e}"));
+    let cpus = u32::try_from(cpus).expect("CPU count above u32");
+    let (registry_cap, _) = registry_cap_and_buf(phase);
+    let spinning = Arc::new(AtomicU32::new(0));
+    let go = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let spinners: Vec<_> = (0..cpus)
+        .map(|cpu| {
+            let (spinning, go, done) = (spinning.clone(), go.clone(), done.clone());
+            thread::Builder::new()
+                .spawn_at_priority(SVCMGR_LEVEL, move || {
+                    super::threading::pin_self(cpu);
+                    // Asleep until every thread is made, which the phase's own
+                    // thread, below this level, could not do beside spinning ones.
+                    while !go.load(Ordering::Acquire)
+                    {
+                        let _ = syscall::thread_sleep(1);
+                    }
+                    spinning.fetch_add(1, Ordering::AcqRel);
+                    let began = Instant::now();
+                    while !done.load(Ordering::Acquire) && began.elapsed() < LAPSE_HOLD
+                    {
+                        core::hint::spin_loop();
+                    }
+                })
+                .unwrap_or_else(|e| panic!("{phase}: spawning a spinning thread: {e}"))
+        })
+        .collect();
+    let caller = {
+        let (spinning, done) = (spinning, done);
+        let go = go.clone();
+        thread::Builder::new()
+            .spawn_at_priority(SVCMGR_LEVEL, move || {
+                super::threading::pin_self(0);
+                while !go.load(Ordering::Acquire) || spinning.load(Ordering::Acquire) < cpus
+                {
+                    let _ = syscall::thread_sleep(1);
+                }
+                // A name nothing publishes, so an answer carries no cap.
+                let name = b"svctest.lapsed";
+                let label = svcmgr_labels::QUERY_ENDPOINT | ((name.len() as u64) << 16);
+                let msg = ipc::IpcMessage::builder(label).bytes(0, name).build();
+                let ipc_buf = std::os::seraph::current_ipc_buf();
+                let expired = (1..=LAPSE_CALLS).find(|_| {
+                    // SAFETY: ipc_buf is this thread's registered IPC buffer.
+                    unsafe { ipc::ipc_call_timeout(registry_cap, &msg, ipc_buf, 1) }.err()
+                        == Some(syscall_abi::SyscallError::WouldBlock as i64)
+                });
+                done.store(true, Ordering::Release);
+                expired
+            })
+            .unwrap_or_else(|e| panic!("{phase}: spawning the calling thread: {e}"))
+    };
+    go.store(true, Ordering::Release);
+    let expired = caller.join().expect("the calling thread panicked");
+    for spinner in spinners
+    {
+        spinner.join().expect("a spinning thread panicked");
+    }
+    let calls = expired.unwrap_or_else(|| {
+        panic!("{phase}: svcmgr answered {LAPSE_CALLS} calls of 1 ms behind spinning threads")
+    });
+    std::os::seraph::log!("{phase}: a request to svcmgr expired, calls={calls}");
 }
 
 /// The worker-fault fixture's instance file, in the state directory its

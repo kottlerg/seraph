@@ -599,11 +599,13 @@ The shared state is behind these locks:
   that call cannot wait on a lock procmgr holds.
 - The init-reap lock guards the init-reap state (§ Init reap). `REGISTER_INIT_TEARDOWN` binds init's
   death observers on the death set while it holds it.
-- The crash-registration lock is held by `REGISTER_CRASH_SERVICE`, by the undoing of a refused
-  registration, and by the check that takes the crash endpoint back from a crash service that is
-  gone, so two registrations cannot both find no registrant. A registration holds it while it waits
-  for the crash decliner to park, at most about `PARK_CHECK_MS`: the decliner is procmgr's own
-  thread and parks without taking any lock.
+- The crash-registration lock guards the record of the registered crash service. It is taken by
+  `REGISTER_CRASH_SERVICE`, by the undoing of a registration whose reply failed, and by the check
+  that takes the crash endpoint back from a crash service that is gone, which every worker makes
+  before it serves a request. A registration claims the record under the lock, waits for the crash
+  decliner to park, at most about `PARK_CHECK_MS`, with no lock held, and takes the lock again to
+  record its service; a second registration is refused meanwhile, and a check finds none to take
+  back.
 - The table lock also guards each process's space holds (`process_table::holds`), a stop's, a
   capture's and a dump's share of the one kernel hold of its address space. A `STOP`, `CONTINUE`,
   capture or dump marks the change in flight under the lock, releases it, makes its

@@ -1527,30 +1527,36 @@ stages no such service has no attach path. The crash service
 |---|---|
 | label | `procmgr_labels::REGISTER_CRASH_SERVICE` (19) |
 | caller's cap badge | A client badge (kind 0) carrying `DEBUG_AUTHORITY` |
-| `caps[0]` | A Thread cap of the service's main thread (any rights) |
+| `caps[0]` | A copy of the service's own cap on procmgr's endpoint (its `ProcessInfo.procmgr_endpoint_cap`, any rights), whose badge names its process |
 
-procmgr parks the decliner, keeps the thread cap, and replies `SUCCESS` with one cap, `RECV` on the
-crash endpoint. The park sends nothing on the endpoint: the request worker serving the registration
-signals the decliner, which looks for the signal between two receives, each of at most
-`PARK_CHECK_MS` (100 ms), so it holds no fault when it parks, and signals back. The worker so waits
-on procmgr's own thread alone, for a bounded time, whatever an earlier crash service does. The
-service then receives every fault on the endpoint, those already queued included. procmgr checks the
-kept cap on every pass of its reaper, which the service's own death wakes, before it serves any
-request, and after the teardown of a `DESTROY_PROCESS`, which posts no death ([README](../README.md)
-§ Concurrency): once the cap is gone (procmgr's teardown of the service revokes every cap derived
-from its main thread) or its thread has exited, procmgr revokes the service's `RECV` cap, deletes
-the kept cap and signals the decliner, which receives again, declining the faults already queued. A
-receive a thread of the service was already waiting in does not end with the revoke: each such
-thread that outlives the registered one can take one fault more, and the faulting thread, which can
-be svcmgr's, devmgr's or vfsd's, then waits until that thread answers or ends. Replies:
-`INVALID_ARGUMENT` for a null `caps[0]`, or when procmgr has no crash endpoint;
-`CRASH_SERVICE_PRESENT` while a registered service lives; `OUT_OF_MEMORY` when the `RECV` cap cannot
-be derived. A refused request's caps are deleted. A `SUCCESS` reply that cannot deliver the `RECV`
-cap (the caller's `CSpace` cannot take it, or the caller is gone) registers nothing: procmgr deletes
-the `RECV` cap and the kept thread cap and signals the decliner, as at the take-back. svctest's
-`crash_endpoint` phase drives the registration, the refusal of a second one, the handover, the
-take-back, and a registration after it, with a thread of the service before it still waiting in a
-receive.
+procmgr parks the decliner, keeps a cap of the service's main thread, derived from its own of that
+thread, and replies `SUCCESS` with one cap, `RECV` on the crash endpoint. The service is a process,
+and its end is what gives the endpoint back, so the request names the process and not a thread:
+procmgr cannot ask the kernel whose thread a Thread cap names, and one that outlived the service
+would keep the endpoint from the decliner. The debug authority's own badge names no process. The
+park sends nothing on the endpoint: the request worker serving the registration signals the
+decliner, which looks for the signal between two receives, each of at most `PARK_CHECK_MS` (100 ms),
+so it holds no fault when it parks, and signals back. The worker so waits on procmgr's own thread
+alone, for a bounded time, whatever an earlier crash service does, and holds no lock meanwhile, so
+the other workers go on serving; a second registration made then is refused. The service then
+receives every fault on the endpoint, those already queued included. procmgr checks the kept cap on
+every pass of its reaper, which the service's own death wakes, before it serves any request, after
+the teardown of a `DESTROY_PROCESS`, which posts no death ([README](../README.md) § Concurrency),
+and at the end of the registration itself: once the cap is gone (procmgr's teardown of the service
+revokes every cap derived from its main thread) or its thread has exited, procmgr revokes the
+service's `RECV` cap, deletes the kept cap and signals the decliner, which receives again, declining
+the faults already queued. A receive a thread was already waiting in under that cap does not end
+with the revoke: each such thread that outlives the service can take one fault more, and the
+faulting thread, which can be svcmgr's, devmgr's or vfsd's, then waits until that thread answers or
+ends. Replies: `INVALID_ARGUMENT` for a `caps[0]` that is not on procmgr's endpoint, or when procmgr
+has no crash endpoint; `INVALID_BADGE` when `caps[0]` names no live process; `CRASH_SERVICE_PRESENT`
+while a registered service lives or another registration is being made; `OUT_OF_MEMORY` when a cap
+cannot be derived. `caps[0]` is deleted whatever the outcome. A `SUCCESS` reply that cannot deliver
+the `RECV` cap (the caller's `CSpace` cannot take it, or the caller is gone) registers nothing:
+procmgr deletes the `RECV` cap and the kept thread cap and signals the decliner, as at the
+take-back. svctest's `crash_endpoint` phase drives the registration, the refusals of a second one,
+of a Thread cap and of a process that has ended, the handover, the take-back, and a registration
+after it, with a thread of the service before it still waiting in a receive.
 
 ### Label 20: `ATTACH_PROCESS`
 

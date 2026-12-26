@@ -1337,10 +1337,12 @@ exits 0 only when refused `PermissionDenied`), `pipefault` (pipes), `stackoverfl
 `oom_policy` phases: it touches that many heap pages, prints `holding <pages>` and waits to be
 destroyed; `declare`, run so by the `sessiond_operator` phase: it sends `DECLARE_NO_DEBUG` and
 `DECLARE_NO_CORE` and prints procmgr's two answers; and the crash endpoint: svctest, its recipe
-granting `debug_authority`, registers as the crash service and takes a `crashme` child's forwarded
-page fault, declining it with the child held for a dump (`HOLD_FAULTED`), and the faults of two
-`registry-*` children, whose attach lists their live registered
-threads and none that exited or was joined, and whose spawned thread's crash badge names it; on the
+granting `debug_authority`, registers a child of its own as the crash service, by a copy of that
+child's procmgr cap, is refused with a Thread cap and with the cap of a child that has ended, and
+takes a `crashme` child's forwarded page fault, declining it with the child held for a dump
+(`HOLD_FAULTED`), and the faults of two `registry-*` children, whose attach lists their live
+registered threads and none that exited or was joined, and whose spawned thread's crash badge names
+it; on the
 first of those it acts as a dumper, whose hold refuses a second dump and a debugger until its thread
 is gone, and as a debugger, finding the child with `LIST_PROCESSES` and having procmgr
 restore a registered thread it rebound, by `DETACH_PROCESS` and then by an attach's watch thread

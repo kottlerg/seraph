@@ -60,7 +60,7 @@ pub const ARGV_ENV_STILL_MAPPED: u64 = 14;
 /// (`procmgr_labels::DECLARE_NO_DEBUG`).
 pub const NOT_ATTACHABLE: u64 = 15;
 /// `procmgr_labels::REGISTER_CRASH_SERVICE` refused: a registered crash
-/// service still lives.
+/// service still lives, or another registration is being made.
 pub const CRASH_SERVICE_PRESENT: u64 = 16;
 /// `procmgr_labels::REGISTER_THREAD` refused: the sender's process
 /// already holds `procmgr_labels::REGISTERED_THREADS_MAX` registered

@@ -68,8 +68,14 @@
 //!   minter and replies their count; each ended id then replies
 //!   `NO_SESSION`. A minter label on a SEND of another kind (`vfsd.mount`,
 //!   `vfsd.deny`) is refused by the request gate for its kind. A minter's
-//!   refusal of another minter's session id, and the bounds on sessions,
-//!   anchors and watches, are host-tested (services/vfsd/session).
+//!   refusal of another minter's session id, and the bound on watches, are
+//!   host-tested (services/vfsd/session).
+//! - `vfsd_session_bounds`: a session's root at each of `MAX_ANCHORS`
+//!   different rights is an anchor of its own, one more is refused
+//!   `TABLE_FULL`, a held one is minted again, and a second session takes an
+//!   anchor. Sessions opened one after another are refused `TABLE_FULL` no
+//!   later than `MAX_SESSIONS`, the refused one's node charged nothing, and
+//!   the end of one makes room for one.
 //! - `vfsd_owners_watch`: a watch's Notification is set `OWNERS_LOST` when
 //!   `/data/owners` is force-unmounted and `OWNERS_RETURNED` when it is
 //!   mounted again; `OWNERS_STATE` reads the mount absent between, with the
@@ -91,8 +97,8 @@ use ipc::IpcMessage;
 use ipc::gate::{REQUEST_REFUSED, Refusal, refusal_of};
 use ipc::vfsd_errors;
 use ipc::vfsd_labels::{
-    MinterRequest, OWNERS_LOST, OWNERS_RETURNED, OwnerId, OwnersState, RootPath, SessionId,
-    minter_message,
+    MAX_ANCHORS, MAX_SESSIONS, MinterRequest, OWNERS_LOST, OWNERS_RETURNED, OwnerId, OwnersState,
+    RootPath, SessionId, minter_message,
 };
 use ipc::{memmgr_labels, procmgr_errors, procmgr_labels};
 use namespace_protocol::{NamespaceRights, NsError, forward_rights_word, rights};
@@ -131,6 +137,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "vfsd_session_driver_restart",
             run: driver_restart_phase,
+        },
+        Phase {
+            name: "vfsd_session_bounds",
+            run: bounds_phase,
         },
         Phase {
             name: "vfsd_session_reset",
@@ -279,6 +289,23 @@ fn open(minter: u64, what: &str) -> Session
 /// `want`; `None`, its caps deleted, when that is a refusal.
 fn open_with(minter: u64, rights: u64, want: u64, what: &str) -> Option<Session>
 {
+    let (session, label) = match try_open(minter, rights, what)
+    {
+        Ok(session) => (Some(session), vfsd_errors::SUCCESS),
+        Err(label) => (None, label),
+    };
+    assert_eq!(
+        label, want,
+        "{what}: vfsd replied {label:#x} to OPEN_SESSION, not {want:#x}"
+    );
+    session
+}
+
+/// Open a session on a new endpoint through `minter`, the parent and the
+/// SEND handed vfsd derived at `rights`; `OPEN_SESSION`'s refusal, the
+/// request's caps deleted.
+fn try_open(minter: u64, rights: u64, what: &str) -> Result<Session, u64>
+{
     let original = std::os::seraph::create_endpoint()
         .unwrap_or_else(|| panic!("{what}: endpoint creation failed"));
     let receive = syscall::cap_derive(original, syscall::RIGHTS_EP_RECEIVE)
@@ -303,27 +330,23 @@ fn open_with(minter: u64, rights: u64, want: u64, what: &str) -> Option<Session>
         what,
     );
     let charge = handle_of(&reply, what);
-    let reply = minter_call(
-        minter,
-        &MinterRequest::Open {
-            receive,
-            mint,
-            charge,
-        },
-        want,
-        what,
-    );
-    if want != vfsd_errors::SUCCESS
+    let request = MinterRequest::Open {
+        receive,
+        mint,
+        charge,
+    };
+    let reply = call(minter, &minter_message(&request), what);
+    if reply.label != vfsd_errors::SUCCESS
     {
         for cap in [parent, original, node]
         {
             let _ = syscall::cap_delete(cap);
         }
-        return None;
+        return Err(reply.label);
     }
     let id = SessionId::from_word(reply.word(0))
         .unwrap_or_else(|| panic!("{what}: the reply's id {:#x} is no id", reply.word(0)));
-    Some(Session {
+    Ok(Session {
         id,
         original,
         parent,
@@ -633,6 +656,70 @@ fn assert_anchor_refusals(anchor: u64)
 }
 
 /// See the module documentation.
+fn bounds_phase(caps: &Caps)
+{
+    let phase = "vfsd_session_bounds";
+    let minter = minter_of(caps, phase);
+    let session = open(minter, phase);
+    let root = |session: &Session, rights: u32, want: u64| {
+        if let Some(root) = path_root(minter, session, "/system", rights, want)
+        {
+            let _ = syscall::cap_delete(root);
+        }
+    };
+    // Each value is a set of rights of its own, within the namespace rights.
+    let mut rights = 1..=ALL;
+    for right in rights.by_ref().take(MAX_ANCHORS)
+    {
+        root(&session, right, vfsd_errors::SUCCESS);
+    }
+    let one_more = rights
+        .next()
+        .unwrap_or_else(|| panic!("{phase}: no more sets of rights than anchors"));
+    root(&session, one_more, vfsd_errors::TABLE_FULL);
+    root(&session, 1, vfsd_errors::SUCCESS);
+    let other = open(minter, phase);
+    root(&other, one_more, vfsd_errors::SUCCESS);
+    end(minter, &other, phase);
+
+    // The sessions of the image's own minters are in the table too.
+    let mut held = vec![session];
+    let refusal = loop
+    {
+        match try_open(minter, syscall::RIGHTS_EP_SEND_GRANT, phase)
+        {
+            Ok(session) => held.push(session),
+            Err(label) => break label,
+        }
+        assert!(
+            held.len() <= MAX_SESSIONS,
+            "{phase}: vfsd opened {} sessions, past its bound of {MAX_SESSIONS}",
+            held.len()
+        );
+    };
+    assert_eq!(
+        refusal,
+        vfsd_errors::TABLE_FULL,
+        "{phase}: OPEN_SESSION beside {} sessions replied {refusal:#x}",
+        held.len()
+    );
+    let last = held
+        .pop()
+        .unwrap_or_else(|| panic!("{phase}: no session is held"));
+    end(minter, &last, phase);
+    let opened = held.len().saturating_add(1);
+    held.push(open(minter, phase));
+    for session in &held
+    {
+        end(minter, session, phase);
+    }
+    std::os::seraph::log!(
+        "{phase}: vfsd refused an anchor past {MAX_ANCHORS} and a session past {opened} of \
+         svctest's"
+    );
+}
+
+/// See the module documentation.
 fn reset_phase(caps: &Caps)
 {
     let phase = "vfsd_session_reset";
@@ -894,7 +981,7 @@ impl HeldStarts
 
 /// The caps of every thread `ATTACH_PROCESS` lists for `process`, in its
 /// order: the main thread, then the others as they registered.
-fn threads_of(authority: u64, process: u64, phase: &str) -> Vec<u64>
+pub(super) fn threads_of(authority: u64, process: u64, phase: &str) -> Vec<u64>
 {
     let mut threads = Vec::new();
     loop

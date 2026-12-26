@@ -108,7 +108,7 @@ use crate::string::String;
 use crate::sys::stdio::seraph::{Stderr, Stdin, Stdout};
 use argv_env::dev::{DESCRIPTOR_PREFIX, DevPath, Stream, dev_path};
 use ipc::{IpcMessage, fs_errors, fs_labels, ns_labels};
-use namespace_protocol::client::{PathWalk, StepError};
+use namespace_protocol::client::{self, PathWalk};
 use namespace_protocol::{NodeKind, NsError, validate_name};
 use syscall_abi::{MSG_DATA_WORDS_MAX, PAGE_SIZE};
 
@@ -690,79 +690,32 @@ fn walk_components(
         };
         if reply.label == NsError::Busy.as_label() && busy.get_or_insert_with(BusyWait::new).pause()
         {
+            delete_reply_caps(&reply);
             continue;
         }
-        if reply.label != 0
-        {
-            if current_owns
-            {
-                let _ = syscall::cap_delete(current_cap);
-            }
-            let base = ns_error_to_io(&reply);
-            // A request the gate refused was walked at no component; its
-            // reply's word is the refusal's reason.
-            if ipc::gate::refusal_of(&reply).is_some()
-            {
-                return Err(base);
-            }
-            // An error reply names the failing component by its index in
-            // the request's path.
-            let name = walk.component(reply.word(0)).unwrap_or(b"<unknown>");
-            let name_str = core::str::from_utf8(name).unwrap_or("<non-utf8>");
-            return Err(io::Error::new(
-                base.kind(),
-                crate::format!("seraph fs: NS_LOOKUP failed at component {name_str:?}"),
-            ));
-        }
-        let kind = reply.word(0);
-        let entry_size = reply.word(1);
-        let consumed = reply.word(2);
-        let next_cap = match reply.caps().first()
-        {
-            Some(&c) => c,
-            None =>
-            {
-                if current_owns
-                {
-                    let _ = syscall::cap_delete(current_cap);
-                }
-                return Err(io::Error::other(
-                    "seraph fs: NS_LOOKUP reply missing child cap",
-                ));
-            }
-        };
+        // The server is not trusted, so its reply is taken whole or not at
+        // all, and the node behind a taken one is let go.
+        let taken = walk.take_reply(&request, reply.label, reply.words(), reply.caps());
         if current_owns
         {
             let _ = syscall::cap_delete(current_cap);
         }
-        current_cap = next_cap;
-        current_owns = true;
-
-        match walk.advance(&request, consumed, kind)
+        let reached = match taken
         {
-            Ok(()) => {}
-            Err(StepError::ConsumedOutOfRange) =>
+            Ok(reached) => reached,
+            Err(error) =>
             {
-                let _ = syscall::cap_delete(current_cap);
-                return Err(io::const_error!(
-                    io::ErrorKind::InvalidData,
-                    "seraph fs: NS_LOOKUP reply consumed no component, or more than were sent",
-                ));
+                delete_reply_caps(&reply);
+                return Err(lookup_error(&walk, &reply, error));
             }
-            Err(StepError::NotADirectory) =>
-            {
-                let _ = syscall::cap_delete(current_cap);
-                return Err(io::const_error!(
-                    io::ErrorKind::NotADirectory,
-                    "seraph fs: non-final path component is not a directory",
-                ));
-            }
-        }
+        };
+        current_cap = reached.cap;
+        current_owns = true;
         if walk.is_finished()
         {
             match expect_kind
             {
-                ExpectKind::File if kind == NodeKind::Dir as u64 =>
+                ExpectKind::File if reached.kind == NodeKind::Dir =>
                 {
                     let _ = syscall::cap_delete(current_cap);
                     return Err(io::const_error!(
@@ -770,7 +723,7 @@ fn walk_components(
                         "seraph fs: target path is a directory",
                     ));
                 }
-                ExpectKind::Dir if kind != NodeKind::Dir as u64 =>
+                ExpectKind::Dir if reached.kind != NodeKind::Dir =>
                 {
                     let _ = syscall::cap_delete(current_cap);
                     return Err(io::const_error!(
@@ -780,9 +733,9 @@ fn walk_components(
                 }
                 _ => {}
             }
-            leaf_kind = NodeKind::from_word(kind).unwrap_or(NodeKind::File);
+            leaf_kind = reached.kind;
         }
-        size_hint = entry_size;
+        size_hint = reached.size;
     }
 
     // Every component passed `validate_name`, so each fits a request and
@@ -792,6 +745,51 @@ fn walk_components(
         size: size_hint,
         kind: leaf_kind,
     })
+}
+
+/// Delete every capability of `reply`, a reply no result is taken from.
+fn delete_reply_caps(reply: &IpcMessage)
+{
+    for &cap in reply.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// The error of the walk `walk` that `reply` ended, `error` being what
+/// [`PathWalk::take_reply`] read in it: the gate's refusal by its reason, a
+/// server's refusal naming the component it failed at, or a reply the walk
+/// cannot use.
+fn lookup_error(walk: &PathWalk<'_>, reply: &IpcMessage, error: NsError) -> io::Error
+{
+    // A request the gate refused was walked at no component; its reply's word
+    // is the refusal's reason.
+    if let Some(refused) = gate_refusal(reply)
+    {
+        return refused;
+    }
+    if reply.label == 0
+    {
+        return if error == NsError::NotADirectory
+        {
+            io::const_error!(
+                io::ErrorKind::NotADirectory,
+                "seraph fs: non-final path component is not a directory",
+            )
+        }
+        else
+        {
+            io::const_error!(io::ErrorKind::Other, "seraph fs: malformed NS_LOOKUP reply")
+        };
+    }
+    // An error reply names the failing component by its index in the
+    // request's path.
+    let name = walk.component(reply.word(0)).unwrap_or(b"<unknown>");
+    let name_str = core::str::from_utf8(name).unwrap_or("<non-utf8>");
+    io::Error::new(
+        ns_error_to_io(error).kind(),
+        crate::format!("seraph fs: NS_LOOKUP failed at component {name_str:?}"),
+    )
 }
 
 /// Split a path into `(parent_dir_cap, leaf_name)`. The parent walk
@@ -2463,48 +2461,48 @@ fn next_cookie() -> Option<u64>
     }
 }
 
-/// Map a [`NsError`] reply label to an `io::Error` per the error
-/// table in `shared/namespace-protocol/README.md`. Each protocol
-/// error maps to a distinct `io::ErrorKind`; unknown labels surface
-/// as `Other` so a forward-compatible server adding a new wire code
-/// does not silently convert into the wrong kind on older clients. A
-/// refusal of the request by the server's gate maps by its reason
-/// ([`gate_refusal`]).
-fn ns_error_to_io(reply: &ipc::IpcMessage) -> io::Error
+/// The error of the `NS_READDIR` or `NS_STAT` that `reply` ended, `error`
+/// being what its decoder read in it: the gate's refusal by its reason
+/// ([`gate_refusal`]), or [`ns_error_to_io`].
+fn ns_reply_error(reply: &IpcMessage, error: NsError) -> io::Error
 {
-    if let Some(refused) = gate_refusal(reply)
+    gate_refusal(reply).unwrap_or_else(|| ns_error_to_io(error))
+}
+
+/// Map an [`NsError`] to an `io::Error` per the error table in
+/// `shared/namespace-protocol/README.md`. Each protocol error maps to a
+/// distinct `io::ErrorKind`; the reply decoders give `IoError` for a label
+/// that is none of them and for a reply the protocol does not allow.
+fn ns_error_to_io(error: NsError) -> io::Error
+{
+    match error
     {
-        return refused;
-    }
-    match reply.label
-    {
-        l if l == NsError::NotFound.as_label() =>
+        NsError::NotFound =>
             io::const_error!(io::ErrorKind::NotFound, "ns: name not found"),
-        l if l == NsError::PermissionDenied.as_label() =>
+        NsError::PermissionDenied =>
             io::const_error!(io::ErrorKind::PermissionDenied, "ns: permission denied"),
-        l if l == NsError::NotADirectory.as_label() =>
+        NsError::NotADirectory =>
             io::const_error!(io::ErrorKind::NotADirectory, "ns: not a directory"),
-        l if l == NsError::IsADirectory.as_label() =>
+        NsError::IsADirectory =>
             io::const_error!(io::ErrorKind::IsADirectory, "ns: is a directory"),
-        l if l == NsError::InvalidName.as_label() =>
+        NsError::InvalidName =>
             io::const_error!(io::ErrorKind::InvalidInput, "ns: invalid name"),
-        l if l == NsError::InvalidOffset.as_label() =>
+        NsError::InvalidOffset =>
             io::const_error!(io::ErrorKind::InvalidInput, "ns: invalid offset"),
-        l if l == NsError::InvalidMemoryCap.as_label() =>
+        NsError::InvalidMemoryCap =>
             io::const_error!(io::ErrorKind::InvalidInput, "ns: invalid memory cap"),
-        l if l == NsError::InvalidCookie.as_label() =>
+        NsError::InvalidCookie =>
             io::const_error!(io::ErrorKind::InvalidInput, "ns: invalid cookie"),
-        l if l == NsError::Evicted.as_label() =>
+        NsError::Evicted =>
             io::const_error!(io::ErrorKind::UnexpectedEof, "ns: page evicted"),
-        l if l == NsError::IoError.as_label() =>
+        NsError::IoError =>
             io::const_error!(io::ErrorKind::Other, "ns: backend io error"),
-        l if l == NsError::NotSupported.as_label() =>
+        NsError::NotSupported =>
             io::const_error!(io::ErrorKind::Unsupported, "ns: not supported"),
-        l if l == NsError::OutOfResources.as_label() =>
+        NsError::OutOfResources =>
             io::const_error!(io::ErrorKind::OutOfMemory, "ns: server out of resources"),
-        l if l == NsError::Busy.as_label() =>
+        NsError::Busy =>
             io::const_error!(io::ErrorKind::ResourceBusy, "ns: request not admitted"),
-        _ => io::Error::other("ns: unknown error"),
     }
 }
 
@@ -2758,15 +2756,21 @@ pub fn mkdir(path: &Path) -> io::Result<()>
         .map_err(|e| call_error(split.parent_cap, e, "seraph fs: FS_MKDIR ipc_call failed"));
     release_split_parent(&split);
     let reply = reply?;
-    if reply.label != fs_errors::SUCCESS
+    // Taken whole or not at all, every cap of a reply not taken deleted
+    // (`ipc::reply`); a refusal's label is read for its error after that.
+    match ipc::reply::take::<1, 1>(&reply, &[])
     {
-        return Err(map_fs_error(&reply));
+        Ok((_, [cap])) =>
+        {
+            let _ = syscall::cap_delete(cap);
+            Ok(())
+        }
+        Err(_) if reply.label != fs_errors::SUCCESS => Err(map_fs_error(&reply)),
+        Err(_) => Err(io::const_error!(
+            io::ErrorKind::Other,
+            "seraph fs: malformed FS_MKDIR reply",
+        )),
     }
-    if let Some(&cap) = reply.caps().first()
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-    Ok(())
 }
 
 /// Rename an entry within a single directory. Cross-directory rename
@@ -3014,27 +3018,14 @@ fn ns_readdir_one(
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { deadline_call(dir_cap, &msg, ipc_buf) }
         .map_err(|e| call_error(dir_cap, e, "seraph fs: NS_READDIR ipc_call failed"))?;
-    if reply.label == fs_labels::END_OF_DIR
-    {
-        return Ok(None);
-    }
-    if reply.label != 0
-    {
-        return Err(ns_error_to_io(&reply));
-    }
-    let kind_word = reply.word(0);
-    let name_len = reply.word(1) as usize;
-    let bytes = reply.data_bytes();
-    const NAME_OFF: usize = 16;
-    let Some(end) = NAME_OFF.checked_add(name_len).filter(|&e| e <= bytes.len())
-    else
-    {
-        return Err(io::Error::other("seraph fs: NS_READDIR truncated name"));
-    };
-    let kind = NodeKind::from_word(kind_word).unwrap_or(NodeKind::File);
-    Ok(Some(ReaddirEntry {
-        name: bytes[NAME_OFF..end].to_vec(),
-        kind,
+    let entry = client::readdir_reply(reply.label, reply.data_bytes(), reply.caps())
+        .map_err(|error| {
+            delete_reply_caps(&reply);
+            ns_reply_error(&reply, error)
+        })?;
+    Ok(entry.map(|entry| ReaddirEntry {
+        name: entry.name.to_vec(),
+        kind: entry.kind,
     }))
 }
 
@@ -3120,15 +3111,15 @@ fn node_stat(node_cap: u64, ipc_buf: *mut u64) -> io::Result<FileAttr>
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { deadline_call(node_cap, &msg, ipc_buf) }
         .map_err(|e| call_error(node_cap, e, "seraph fs: NS_STAT ipc_call failed"))?;
-    if reply.label != 0
-    {
-        return Err(ns_error_to_io(&reply));
-    }
-    let size = reply.word(0);
-    let mtime_us = reply.word(1);
-    let kind_word = reply.word(2);
-    let kind = NodeKind::from_word(kind_word).unwrap_or(NodeKind::File);
-    Ok(FileAttr { size, kind, mtime_us })
+    let stat = client::stat_reply(reply.label, reply.words(), reply.caps()).map_err(|error| {
+        delete_reply_caps(&reply);
+        ns_reply_error(&reply, error)
+    })?;
+    Ok(FileAttr {
+        size: stat.size,
+        kind: stat.kind,
+        mtime_us: stat.mtime_us,
+    })
 }
 
 /// FAT has no symlinks, so `lstat` and `stat` are equivalent.

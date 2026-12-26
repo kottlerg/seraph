@@ -180,6 +180,11 @@ impl IoLayout
 /// on.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(50);
 
+const _: () = assert!(
+    REQUEST_TIMEOUT.as_millis() < ipc::blk_labels::BLK_ANSWER_TIMEOUT_MS as u128,
+    "a client would give the driver up before the driver gives its device up"
+);
+
 /// When the interrupt-service thread last relayed an interrupt to the request
 /// path: the thread stamps it before it signals the completion notification,
 /// and the request path reads it at each check of the used ring, so a slow

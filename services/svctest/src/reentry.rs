@@ -23,7 +23,8 @@
 //! occupies, memmgr's hold of a child to the memory max its creator
 //! set, its commitment of a heap's growth, memmgr's eviction of a child's cold
 //! pages and their restore, a child's attachment of a memory object, its call
-//! of an executable one, procmgr's snapshot of a live child, and what a mapped
+//! of an executable one, procmgr's snapshot of a live child, its refusal of a
+//! child's thread registrations past its bound, and what a mapped
 //! cache page reads across a forced unmount.
 //!
 //! Three roles are launched by svcmgr from a test recipe, not spawned by a
@@ -112,4 +113,5 @@ pub fn dispatch(role: &str)
     phases::critical_creates::reentry_main(role);
     phases::pipestress::reentry_main(role);
     phases::std_runtime::reentry_main(role);
+    phases::thread_bound::reentry_main(role);
 }

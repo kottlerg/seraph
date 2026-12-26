@@ -123,6 +123,7 @@ impl SwapPartition
 mod tests
 {
     use grant::Step;
+    use ipc::reply::Fault;
 
     use super::*;
 
@@ -205,15 +206,15 @@ mod tests
 
         /// The driver's side of `BLK_RETIRE_PARTITION` on `cap`, sent by vfsd or by the holder
         /// of a derivation, which carries the same badge.
-        fn serve_retire(&mut self, cap: u64) -> u64
+        fn serve_retire(&mut self, cap: u64) -> Result<(), Fault>
         {
             if !self.grants.iter().any(|&(_, g)| g == cap)
             {
-                return ipc::blk_errors::OUT_OF_BOUNDS;
+                return Err(Fault::Refused(ipc::blk_errors::OUT_OF_BOUNDS));
             }
             self.grants.retain(|&(_, g)| g != cap);
             self.regions.retain(|&(k, _)| k != cap);
-            ipc::blk_errors::SUCCESS
+            Ok(())
         }
 
         /// The holders that reach the partition: through a derivation of a live grant, or
@@ -256,7 +257,7 @@ mod tests
             }
             if self.fails.contains(&"retire")
             {
-                return Step::of_retire(Ok(ipc::gate::REQUEST_REFUSED));
+                return Step::of_retire(Ok(Err(Fault::Malformed)));
             }
             Step::of_retire(Ok(self.serve_retire(cap)))
         }
@@ -488,7 +489,7 @@ mod tests
         let mut ops = Model::with_partition();
         swap.hand_out(&mut ops).unwrap();
         let kept = swap.kept();
-        assert_eq!(ops.serve_retire(kept), ipc::blk_errors::SUCCESS);
+        assert_eq!(ops.serve_retire(kept), Ok(()));
         let cap = swap.hand_out(&mut ops).unwrap();
         assert_eq!(ops.reaching(), [cap]);
         assert_eq!(ops.held, [swap.kept()]);

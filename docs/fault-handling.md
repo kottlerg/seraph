@@ -910,7 +910,8 @@ format, the contract the host-side symbolizer reads, in
 - **Receiver.** While no crash service is registered, a procmgr thread receives on the endpoint and
   declines every fault, so an image that stages no crash service kills a faulting thread as with no
   handler bound. A crash service registers with procmgr's debug authority and receives on the
-  endpoint until it dies, when procmgr's thread receives again
+  endpoint until it dies, when procmgr's thread receives again; a thread of the service still
+  waiting in a receive then can take one fault more, which stays unanswered until it answers or ends
   ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md)).
 - **Uncovered processes.** A process whose stop would hold the crash service, since the service
   waits on it, declares itself undebuggable, which unbinds its exception class: the debug port's

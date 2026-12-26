@@ -1198,7 +1198,7 @@ which a newly spawned thread serves (a file or node for `CREATE_FROM_FILE`, say)
 thread's registration has been served, so procmgr's call on the cap waits on a thread that waits
 for a free worker. The second holds only until procmgr's bound on each call on a caller-supplied
 file cap passes (`FILE_CAP_CALL_TIMEOUT_MS`, 10 s), which fails the create, or the read's deadline
-(`FILE_REQUEST_DEADLINE_MS`, 30 s) does.
+does (`FILE_REQUEST_DEADLINE_MS`, 30 s, and for a fatal service's read up to 194 s).
 
 ## Runtime threads
 

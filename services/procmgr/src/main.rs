@@ -934,7 +934,7 @@ fn dispatch_ipc(
         ProcmgrOp::InitTeardownDone => init_reap::handle_done(req, reply),
         ProcmgrOp::QueryInitReap => init_reap::handle_query(reply),
 
-        // It reads no table and calls the crash decliner.
+        // It reads no table and waits for the crash decliner to park.
         ProcmgrOp::RegisterCrashService =>
         {
             handle_register_crash_service(req, ipc_buf, ctx.self_endpoint, reply);
@@ -1093,8 +1093,7 @@ fn handle_register_thread(
 /// `caps[0]` is a Thread cap of the service's main thread. Reply: `SUCCESS`
 /// with a `RECV` cap on the crash endpoint; `INVALID_ARGUMENT` for a null
 /// thread cap or with no crash endpoint; `CRASH_SERVICE_PRESENT` while a registered service lives;
-/// `OUT_OF_MEMORY` when the `RECV` cap cannot be derived or the decliner
-/// cannot be parked. The cap of a refused request is deleted. The reply is sent before the registration's log
+/// `OUT_OF_MEMORY` when the `RECV` cap cannot be derived. The cap of a refused request is deleted. The reply is sent before the registration's log
 /// line, alone from the worker's slot ([`reply_now`]), and one that does not
 /// reach the caller undoes the registration.
 fn handle_register_crash_service(
@@ -1104,7 +1103,7 @@ fn handle_register_crash_service(
     reply: &mut Reply,
 )
 {
-    match crash::register(req.cap(0), ipc_buf)
+    match crash::register(req.cap(0))
     {
         Ok(registered) =>
         {
@@ -2728,7 +2727,7 @@ fn handle_create(
             name: checked.name,
             deadline: wait
                 .as_ref()
-                .map_or(Deadline::NONE, client_wait::ClientWait::file_deadline),
+                .map_or(Deadline::PASSED, |wait| wait.file_deadline(req.word(0))),
         },
         creator_ep: caps.creator,
         argv_env: checked.argv_env,
@@ -2837,7 +2836,7 @@ fn handle_read_verified(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, 
         },
         ipc_buf,
         image::Shape::Contiguous,
-        wait.file_deadline(),
+        wait.file_deadline(read.len),
     )
     .and_then(|buffer| {
         let verified = image::verify(ctx, buffer.bytes(), read.name, read.roles())
@@ -3355,7 +3354,8 @@ enum Object<'a>
         /// The name the object must be signed under.
         name: &'a [u8],
         /// The deadline of a file's read
-        /// ([`client_wait::ClientWait::file_deadline`]); none for a module.
+        /// ([`client_wait::ClientWait::file_deadline`]);
+        /// [`Deadline::PASSED`] for a module, whose read calls no server.
         deadline: Deadline,
     },
     /// An app's executable (`CREATE_FROM_APP`), found and checked through

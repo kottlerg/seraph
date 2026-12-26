@@ -60,6 +60,11 @@ use iommu_store::Store;
 /// classifies it.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 
+// The driver answers a request before devmgr stops waiting for it: a request
+// ends at its first command batch an IOMMU does not complete.
+const _: () =
+    assert!(COMMAND_TIMEOUT.as_millis() < ipc::iommu_labels::IOMMU_ANSWER_TIMEOUT_MS as u128);
+
 /// Domain IDs an IOMMU supports: the 20-bit `PSCID` space.
 const PSCIDS: u32 = 1 << 20;
 
@@ -794,7 +799,10 @@ impl Backend for Riscv
     }
 
     /// Nothing to turn off: [`Self::remap_enable`] turns nothing on.
-    fn remap_disable(&mut self) {}
+    fn remap_disable(&mut self) -> Result<(), BackendError>
+    {
+        Ok(())
+    }
 
     /// Refused, as [`Self::remap_enable`] is.
     fn remap_set(&mut self, _handle: u16, _entry: RemapEntry) -> Result<(), BackendError>

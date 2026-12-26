@@ -57,6 +57,7 @@ shared/ipc/
     ├── setup_failure.rs        # EXIT_SETUP_FAILED and the exit of a failed setup
     ├── serve.rs                # Reply slot and next_request: a reply sent with the next receive
     ├── gate.rs                 # Request gate: Table, Row, gate, Admitted, the refusal reply
+    ├── reply.rs                # Reply gate: take, Fault, a less-trusted server's reply taken whole
     ├── badge.rs                # Kind and rights badge layout: Badge, Kind, Rights
     ├── <protocol>_labels.rs    # One file per label module (procmgr_labels.rs, ...)
     ├── <protocol>_errors.rs    # One file per error-code module (procmgr_errors.rs, ...)
@@ -134,6 +135,12 @@ reply again alone: a refused receive keeps its caller bound, and that send makes
 failed reply consumed the binding, that send fails with nothing to answer, and the receive is made
 alone. No reply is lost or sent twice, and a reply's failure is never returned as a receive
 failure. The state machine is host-tested over a stand-in for the three syscalls.
+
+A client that does not trust its server passes each reply to `reply::take` with the count of data
+words and capabilities the protocol's success reply carries and the codes it refuses with, or, when
+the reply carries a count and that many items of a fixed size, to `reply::take_items`. The reply
+is taken whole, or read as the server's refusal or as malformed with every capability it delivered
+deleted, as [Supervision](../../docs/supervision.md) § Fatal Services requires of a fatal service.
 
 A server whose protocol states a gate table passes each request it receives to `gate::gate` before
 any handler, as [IPC Design](../../docs/ipc-design.md) § Request Contract specifies. The table, a

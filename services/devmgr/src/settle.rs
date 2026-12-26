@@ -23,17 +23,17 @@
 //! names), each against a [`SettleBatch`]: a private driver endpoint on which
 //! each driver's devmgr query cap is a SEND badged with its device badge.
 //! [`SettleBatch::settle`] takes the job notification out of the wait set,
-//! adds the private endpoint and a timer notification, and runs the
+//! adds the private endpoint, and runs the
 //! host-tested [`roster::settle`] loop: it serves the drivers'
 //! `QUERY_DEVICE_INFO` and `DRIVER_READY` calls on the private endpoint and
 //! takes their deaths until the [`Roster`] is settled or the batch's bound
-//! ([`SETTLE_TIMEOUT`]) elapses, then takes every death still queued. A death of a driver an earlier batch settled goes to
-//! the caller, which withdraws it. The registry's workers go on serving
+//! ([`SETTLE_TIMEOUT`]) elapses, then takes every death still queued. A death
+//! of a driver an earlier batch settled goes to the caller, which withdraws it. The registry's workers go on serving
 //! meanwhile; a query whose answer a batch still unsettled could change
 //! waits for it (`crate::Registry`). See
 //! `services/devmgr/docs/responsibilities.md` § Responsibilities.
 
-use core::time::Duration;
+use std::time::{Duration, Instant};
 
 use firmware::roster::{self, DeathPost, DriverReply, Roster, SettleEnd, SettleEvents, SettleWake};
 use ipc::IpcMessage;
@@ -41,6 +41,7 @@ use ipc::devmgr_labels::DRIVER_TABLE;
 use ipc::gate::gate;
 use ipc::recv_guard::RecvGuard;
 use ipc::serve::Reply;
+use syscall_abi::SyscallError;
 
 use crate::DeviceCatalog;
 
@@ -78,11 +79,9 @@ const WS_BADGE_JOB: u64 = 1;
 const WS_BADGE_DRIVER: u64 = 2;
 /// Wait-set badge of the driver death queues.
 const WS_BADGE_DEATH: u64 = 3;
-/// Wait-set badge of a settling batch's timer notification.
-const WS_BADGE_TIMER: u64 = 4;
 /// Members of the wait set other than the death queues: either the job
-/// notification or a settling batch's private endpoint and timer.
-const WS_OTHER_MEMBERS: u32 = 2;
+/// notification or a settling batch's private endpoint.
+const WS_OTHER_MEMBERS: u32 = 1;
 
 /// What woke the control thread's wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,7 +225,7 @@ impl DriverWatch
         let badge = match woke
         {
             Ok(badge) => badge,
-            Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 =>
+            Err(e) if e == SyscallError::WouldBlock as i64 =>
             {
                 return Ok(ControlWake::Timeout);
             }
@@ -292,8 +291,7 @@ impl SettleBatch
     /// take every death still queued; a death post naming no driver of the
     /// batch goes to `on_other_death`. Returns how the settle ended. A
     /// wait-set failure ends the settle early, logged, and the drivers still
-    /// pending are not served. When the timer cannot be armed the settle
-    /// runs unbounded, logged.
+    /// pending are not served.
     pub fn settle<T>(
         &self,
         watch: &mut DriverWatch,
@@ -316,7 +314,6 @@ impl SettleBatch
         let deaths = &watch.deaths;
         let end = if deaths.add_member(self.driver_ep, WS_BADGE_DRIVER).is_ok()
         {
-            let timer = Timer::arm(deaths, bound);
             let mut events = BatchEvents {
                 batch: self,
                 watch,
@@ -324,11 +321,11 @@ impl SettleBatch
                 ipc_buf,
                 guard: RecvGuard::new(recv_pool::log_recv_failure),
                 reply: Reply::in_wait_set(),
+                deadline: Instant::now().checked_add(bound),
                 on_other_death,
             };
             let end = roster::settle(&mut events, roster);
             let _ = deaths.remove_member(self.driver_ep);
-            drop(timer);
             end.unwrap_or_else(|e| {
                 std::os::seraph::log!(warn: "settle: wait set failed, err={e}");
                 SettleEnd::Settled
@@ -358,70 +355,6 @@ impl Drop for SettleBatch
     }
 }
 
-/// A settle's bound: a notification in the watch's wait set that a timer
-/// thread signals once the settle's bound has elapsed. The thread holds its
-/// own copy of the notification and deletes it after signalling, so a signal
-/// after the settle has ended reaches an object no wait set holds, and the
-/// thread never touches a slot devmgr may have reused.
-struct Timer<'a>
-{
-    deaths: &'a death_set::DeathSet,
-    sig: u64,
-}
-
-impl<'a> Timer<'a>
-{
-    /// Create the notification, add it to the wait set of `deaths`, and
-    /// start the timer thread. Returns `None`, logged and with what it
-    /// created released, when any step fails; the settle then has no bound.
-    fn arm(deaths: &'a death_set::DeathSet, bound: Duration) -> Option<Self>
-    {
-        let Some(sig) = std::os::seraph::object_slab_retype(
-            std::os::seraph::NOTIFICATION_RETYPE_BYTES,
-            |slab| syscall::cap_create_notification(slab).ok(),
-        )
-        else
-        {
-            std::os::seraph::log!(warn: "settle unbounded: timer notification not created");
-            return None;
-        };
-        if deaths.add_member(sig, WS_BADGE_TIMER).is_err()
-        {
-            std::os::seraph::log!(warn: "settle unbounded: timer not added to the wait set");
-            let _ = syscall::cap_delete(sig);
-            return None;
-        }
-        let timer = Self { deaths, sig };
-        let Ok(copy) = syscall::cap_derive(sig, syscall::RIGHTS_ALL)
-        else
-        {
-            std::os::seraph::log!(warn: "settle unbounded: timer cap not derived");
-            return None;
-        };
-        let spawned = std::thread::Builder::new().spawn(move || {
-            std::thread::sleep(bound);
-            let _ = syscall::notification_send(copy, 1);
-            let _ = syscall::cap_delete(copy);
-        });
-        if spawned.is_err()
-        {
-            std::os::seraph::log!(warn: "settle unbounded: timer thread not started");
-            let _ = syscall::cap_delete(copy);
-            return None;
-        }
-        Some(timer)
-    }
-}
-
-impl Drop for Timer<'_>
-{
-    fn drop(&mut self)
-    {
-        let _ = self.deaths.remove_member(self.sig);
-        let _ = syscall::cap_delete(self.sig);
-    }
-}
-
 /// A batch's kernel objects as the settle loop drives them.
 struct BatchEvents<'a>
 {
@@ -433,6 +366,9 @@ struct BatchEvents<'a>
     /// The reply to the driver call last served, sent alone before the
     /// loop's next wait, since no reply rides the wait set's wait.
     reply: Reply,
+    /// When the settle's bound elapses; `None`, a time the clock cannot name,
+    /// reads as passed.
+    deadline: Option<Instant>,
     on_other_death: &'a mut dyn FnMut(DeathPost),
 }
 
@@ -440,15 +376,29 @@ impl<T> SettleEvents<T> for BatchEvents<'_>
 {
     type Error = i64;
 
+    /// The bound is read before each wait, so it ends a settle whose drivers
+    /// keep the set ready too.
     fn wait(&mut self) -> Result<SettleWake, i64>
     {
-        Ok(match syscall::wait_set_wait(self.watch.deaths.ws_cap())?
+        let left = self.deadline.map_or(Duration::ZERO, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        let ms = match ipc::call_timeout(Some(left))
         {
-            WS_BADGE_DEATH => SettleWake::Death,
-            WS_BADGE_DRIVER => SettleWake::Driver,
-            WS_BADGE_TIMER => SettleWake::Timeout,
-            _ => SettleWake::Other,
-        })
+            ipc::CallTimeout::Ms(ms) => u64::from(ms),
+            ipc::CallTimeout::Expired | ipc::CallTimeout::Unbounded =>
+            {
+                return Ok(SettleWake::Timeout);
+            }
+        };
+        match syscall::wait_set_wait_timeout(self.watch.deaths.ws_cap(), ms)
+        {
+            Ok(WS_BADGE_DEATH) => Ok(SettleWake::Death),
+            Ok(WS_BADGE_DRIVER) => Ok(SettleWake::Driver),
+            Ok(_) => Ok(SettleWake::Other),
+            Err(e) if e == SyscallError::WouldBlock as i64 => Ok(SettleWake::Timeout),
+            Err(e) => Err(e),
+        }
     }
 
     fn try_death(&mut self) -> Option<DeathPost>

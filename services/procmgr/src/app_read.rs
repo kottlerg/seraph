@@ -41,7 +41,6 @@ use objsig::{AnchorSet, Scoped, Usage};
 use process_table::app_read::{
     APP_REQUEST_DEADLINE_MS, Deadline, SEAL_OBJECT_MAX, is_line_file, is_seal_body,
     line_is_readable, listing_name, lookup_refusal, reads_apps, seal_hash_of, seal_identifiers,
-    walk_step_refusal,
 };
 use std::sync::PoisonError;
 
@@ -551,9 +550,10 @@ impl AppRead<'_>
     }
 
     /// Walk `path` from the app's directory (`NS_LOOKUP`, as many
-    /// components a request as fit): the node cap of the file it names and
-    /// the size its last reply reports. Every cap a reply carries past the
-    /// node's is deleted, and each node cap once the walk is past it.
+    /// components a request as fit, each reply judged whole by
+    /// [`PathWalk::take_reply`]): the node cap of the file it names and the
+    /// size its last reply reports. Every cap of a reply that is refused or
+    /// malformed is deleted, and each node cap once the walk is past it.
     ///
     /// # Errors
     ///
@@ -566,7 +566,7 @@ impl AppRead<'_>
     {
         let mut walk = PathWalk::new(path);
         let mut current = CapGuard::new(0);
-        let mut kind = NodeKind::Dir as u64;
+        let mut kind = NodeKind::Dir;
         let mut size = 0;
         while let Some(request) = walk.request()
         {
@@ -585,23 +585,20 @@ impl AppRead<'_>
             // SAFETY: `ipc_buf` is this worker's registered IPC buffer.
             let reply = unsafe { image::client_call(target, &msg, self.ipc_buf, self.deadline) }
                 .map_err(|_| procmgr_errors::IO_ERROR)?;
-            // The server is the sender's choice: every cap past the node's
-            // is deleted, and every cap of a refusal.
-            if reply.label != 0
-            {
-                release_caps(reply.caps());
-                return Err(lookup_refusal(reply.label));
-            }
-            let (&node, surplus) = reply.caps().split_first().ok_or(procmgr_errors::IO_ERROR)?;
-            release_caps(surplus);
+            // The server is the sender's choice, so its reply is taken whole
+            // or not at all.
+            let reached = walk
+                .take_reply(&request, reply.label, reply.words(), reply.caps())
+                .map_err(|error| {
+                    release_caps(reply.caps());
+                    lookup_refusal(error)
+                })?;
             // The node the walk is past is deleted as its guard drops.
-            current = CapGuard::new(node);
-            kind = reply.word(0);
-            size = reply.word(1);
-            walk.advance(&request, reply.word(2), kind)
-                .map_err(walk_step_refusal)?;
+            current = CapGuard::new(reached.cap);
+            kind = reached.kind;
+            size = reached.size;
         }
-        if current.cap() == 0 || kind != NodeKind::File as u64
+        if current.cap() == 0 || kind != NodeKind::File
         {
             return Err(procmgr_errors::FILE_MISMATCH);
         }

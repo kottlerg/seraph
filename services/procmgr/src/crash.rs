@@ -18,17 +18,30 @@
 //! (`services/procmgr/docs/ipc-interface.md` § `REGISTER_CRASH_SERVICE`).
 //!
 //! The decliner is a thread of its own so that a receive on the endpoint
-//! never waits behind procmgr's request workers. The handover is a message on
-//! the endpoint itself: the worker serving the registration calls the
-//! endpoint with [`CRASH_PARK`], which the decliner receives only after every
-//! fault queued ahead of it, so it parks holding none. No stop is involved,
-//! and no fault is ever left with a receiver that does not run.
+//! never waits behind procmgr's request workers. The handover sends nothing on
+//! the endpoint, which a thread of an earlier crash service can still be
+//! waiting on (below) and would then take: the worker serving the
+//! registration signals the decliner ([`park_decliner`]), which looks for the
+//! signal between two receives, so it parks holding no fault, and signals
+//! back. Its receive waits [`PARK_CHECK_MS`] at most, so the worker waits on
+//! procmgr's own thread alone, for a bounded time. The faults still queued
+//! are the new service's. No stop is involved, and no fault is ever left with
+//! a decliner that does not run.
+//!
+//! The service's `RECV` cap is derived from one procmgr keeps
+//! ([`Registrant`]) and revokes when it takes the endpoint back, so no later
+//! receive of that service succeeds. A receive a thread of it was already
+//! waiting in does not end, since procmgr's own cap still carries the right:
+//! that thread, if it outlives the registered one, can take one fault after
+//! the take-back, and the faulting thread waits until it answers or ends. The
+//! service could hold the same fault while it was registered, and its debug
+//! authority stops any process it can hold a fault of.
 //!
 //! A registration, its undoing, and the check that takes the endpoint back
 //! run on procmgr's request workers and on its reaper thread, so each holds
 //! [`REGISTRATION`] throughout: two registrations cannot both find no
-//! registrant, and a check cannot take back a registration whose park call
-//! is still in flight. An undoing runs after its registration released the
+//! registrant, and a check cannot take back a registration whose decliner
+//! has not parked yet. An undoing runs after its registration released the
 //! lock, so it names the registration by its generation ([`Registered`]) and
 //! undoes nothing once a check has taken that one back.
 
@@ -36,10 +49,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::IpcMessage;
-use ipc::procmgr_labels::{CRASH_PARK, CRASH_TABLE, CrashOp};
-use ipc::serve::{Reply, next_request};
-use process_table::crash_registrant::Registrant;
-use syscall_abi::{FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_REPLY_KILL};
+use ipc::procmgr_labels::{CRASH_TABLE, CrashOp};
+use ipc::serve::{Reply, next_request_timeout};
+use process_table::crash_registrant::{Registrant, Registration};
+use syscall_abi::{FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_REPLY_KILL, SyscallError};
 
 /// The crash endpoint (procmgr's full cap on it); 0 when it could not be
 /// created, and no process is then bound to it.
@@ -48,13 +61,26 @@ static ENDPOINT: AtomicU64 = AtomicU64::new(0);
 /// The notification the parked decliner waits on.
 static WAKE: AtomicU64 = AtomicU64::new(0);
 
-/// The registered crash service: its Thread cap in procmgr's `CSpace` and
-/// its registration's generation ([`Registrant`]). Held by [`register`],
+/// The notification that asks the decliner to park.
+static PARK: AtomicU64 = AtomicU64::new(0);
+
+/// The notification the decliner signals once it has parked.
+static PARKED: AtomicU64 = AtomicU64::new(0);
+
+/// How long, in milliseconds, one receive of the decliner waits before it
+/// looks for a request to park, and so about the longest a registration waits
+/// for it. A tuning value that bounds no capacity: the decliner wakes this
+/// often while no crash service is registered, and not at all once one is.
+const PARK_CHECK_MS: u64 = 100;
+
+/// The registered crash service: its Thread cap and the source of its `RECV`
+/// cap in procmgr's `CSpace`, and its registration's generation
+/// ([`Registrant`]). Held by [`register`],
 /// [`unregister`] and [`check_registrant`] for their whole run, apart from
 /// their log lines, which follow its release. [`register`] holds it across
-/// its park call to the decliner, a lock held across an IPC call: the
-/// decliner, procmgr's own thread, answers that call without taking any
-/// lock, so the call cannot wait on the lock's holder.
+/// its wait for the decliner to park ([`park_decliner`]): the decliner,
+/// procmgr's own thread, parks without taking any lock, so the wait cannot be
+/// on the lock's holder.
 static REGISTRATION: Mutex<Registrant> = Mutex::new(Registrant::new());
 
 fn lock_registration() -> MutexGuard<'static, Registrant>
@@ -79,86 +105,110 @@ pub fn start()
         std::os::seraph::log!(warn: "crash endpoint not created");
         return;
     };
-    let Some(wake) =
+    let notification = || {
         std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |s| {
             syscall::cap_create_notification(s).ok()
         })
-    else
-    {
-        let _ = syscall::cap_delete(ep);
-        std::os::seraph::log!(warn: "crash wake notification not created");
-        return;
+        .unwrap_or(0)
     };
+    let signals = Signals {
+        park: notification(),
+        parked: notification(),
+        wake: notification(),
+    };
+    let caps = [ep, signals.park, signals.parked, signals.wake];
+    if caps.contains(&0)
+    {
+        caps.into_iter().for_each(delete_nonzero);
+        std::os::seraph::log!(warn: "crash decliner notifications not created");
+        return;
+    }
     if std::thread::Builder::new()
         .name("crash-decliner".into())
-        .spawn(move || decline_loop(ep, wake))
+        .spawn(move || decline_loop(ep, signals))
         .is_err()
     {
-        let _ = syscall::cap_delete(ep);
-        let _ = syscall::cap_delete(wake);
+        caps.into_iter().for_each(delete_nonzero);
         std::os::seraph::log!(warn: "crash decliner not started");
         return;
     }
-    WAKE.store(wake, Ordering::Release);
+    PARK.store(signals.park, Ordering::Release);
+    PARKED.store(signals.parked, Ordering::Release);
+    WAKE.store(signals.wake, Ordering::Release);
     // Published only once a receiver exists, so no process is bound to an
     // endpoint nobody serves.
     ENDPOINT.store(ep, Ordering::Release);
 }
 
+/// The notifications of the handover, as [`PARK`], [`PARKED`] and [`WAKE`].
+#[derive(Clone, Copy)]
+struct Signals
+{
+    park: u64,
+    parked: u64,
+    wake: u64,
+}
+
+/// Wait until `notification` is signalled. A wait the kernel cancels is
+/// waited again; only a signal ends it.
+fn await_signal(notification: u64)
+{
+    while !matches!(syscall::notification_wait(notification), Ok(bits) if bits != 0)
+    {}
+}
+
+/// Have the decliner park, and wait until it has: it holds no fault then, and
+/// receives none until [`release`] wakes it. The caller holds
+/// [`REGISTRATION`] and has found no service registered, so the decliner is
+/// receiving, or about to after the wake of the last take-back.
+fn park_decliner()
+{
+    let _ = syscall::notification_send(PARK.load(Ordering::Acquire), 1);
+    await_signal(PARKED.load(Ordering::Acquire));
+}
+
 /// The decliner: receive each message on the crash endpoint and check it
-/// against [`CRASH_TABLE`]; decline a fault, and refuse what no row admits;
-/// on the handover message, answer it and park on `wake` until procmgr takes
-/// the endpoint back. It is the endpoint's one receiving thread while it
-/// serves ([`Reply::new`]): a decline ends its turn and rides the next
-/// receive.
-fn decline_loop(ep: u64, wake: u64) -> !
+/// against [`CRASH_TABLE`]; decline a fault, and refuse what no row admits.
+/// Before each receive, which waits [`PARK_CHECK_MS`] at most, look for a
+/// request to park, and park until procmgr takes the endpoint back. It is the
+/// endpoint's one serving thread while it receives ([`Reply::new`]): a decline
+/// ends its turn and rides the next receive, or goes alone before a park.
+fn decline_loop(ep: u64, signals: Signals) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut slot = Reply::new();
+    let mut msg = IpcMessage::new(0);
     loop
     {
-        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        let msg = match unsafe { next_request(ep, &mut slot, ipc_buf) }
+        if matches!(syscall::notification_try_wait(signals.park), Ok(bits) if bits != 0)
         {
-            Ok(msg) =>
-            {
-                guard.on_success();
-                msg
-            }
+            // The last decline goes alone (`send_last`): a receive with it
+            // could bind a fault, which the parked decliner would hold from
+            // the crash service. No flush ran, so the slot holds no call to
+            // refuse.
+            // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+            unsafe { slot.send_last(|_| FAULT_REPLY_KILL, ipc_buf) };
+            let _ = syscall::notification_send(signals.parked, 1);
+            await_signal(signals.wake);
+            continue;
+        }
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        match unsafe { next_request_timeout(ep, &mut slot, ipc_buf, PARK_CHECK_MS, &mut msg) }
+        {
+            Ok(()) => guard.on_success(),
+            Err(e) if e == SyscallError::WouldBlock as i64 => continue,
             Err(e) =>
             {
                 guard.on_failure(e);
                 continue;
             }
-        };
+        }
         match ipc::gate::gate(&CRASH_TABLE, &msg).map(|admitted| admitted.op())
         {
-            Ok(CrashOp::Fault) =>
-            {
-                slot.set(decline(&msg));
-                continue;
-            }
-            Ok(CrashOp::Park) =>
-            {}
-            Err(refused) =>
-            {
-                slot.set(refused.reply());
-                continue;
-            }
+            Ok(CrashOp::Fault) => slot.set(decline(&msg)),
+            Err(refused) => slot.set(refused.reply()),
         }
-        // The handover: answer it, then wait for the endpoint back. A wait
-        // the kernel cancels is waited again; only `take_back`'s signal
-        // ends it. The answer goes alone (`send_last`): the decliner receives
-        // nothing until the take-back, and a receive with it could bind a
-        // fault queued behind the handover, which the parked decliner would
-        // hold from the crash service. No flush ran, so the slot holds no
-        // call to refuse.
-        slot.set_status(0);
-        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        unsafe { slot.send_last(|_| FAULT_REPLY_KILL, ipc_buf) };
-        while !matches!(syscall::notification_wait(wake), Ok(bits) if bits != 0)
-        {}
     }
 }
 
@@ -187,8 +237,7 @@ pub enum RegisterRefusal
     NoEndpointOrThread,
     /// A registered crash service still lives.
     Present,
-    /// The `RECV` cap for the service could not be derived, or the decliner
-    /// could not be parked.
+    /// The `RECV` cap for the service could not be derived.
     OutOfSlots,
 }
 
@@ -205,13 +254,11 @@ pub struct Registered
 /// into procmgr's `CSpace` by the request): park the decliner, then return
 /// the `RECV` cap on the crash endpoint to reply with. `thread_cap` is kept
 /// to tell when the service is gone ([`check_registrant`]); on a refusal it
-/// is deleted. `ipc_buf` is the serving worker's IPC buffer: the handover is
-/// a call on the endpoint, made while the request's own reply is pending,
-/// which a downstream call leaves bound.
+/// is deleted.
 ///
 /// # Errors
 /// The [`RegisterRefusal`] that refuses it.
-pub fn register(thread_cap: u64, ipc_buf: *mut u64) -> Result<Registered, RegisterRefusal>
+pub fn register(thread_cap: u64) -> Result<Registered, RegisterRefusal>
 {
     let ep = endpoint();
     if ep == 0 || thread_cap == 0
@@ -221,7 +268,7 @@ pub fn register(thread_cap: u64, ipc_buf: *mut u64) -> Result<Registered, Regist
     }
     let mut registration = lock_registration();
     let took_back = take_back_if_gone(&mut registration);
-    let registered = register_locked(&mut registration, ep, thread_cap, ipc_buf);
+    let registered = register_locked(&mut registration, ep, thread_cap);
     drop(registration);
     if took_back
     {
@@ -236,7 +283,6 @@ fn register_locked(
     registrant: &mut Registrant,
     ep: u64,
     thread_cap: u64,
-    ipc_buf: *mut u64,
 ) -> Result<Registered, RegisterRefusal>
 {
     if registrant.thread() != 0
@@ -244,22 +290,24 @@ fn register_locked(
         delete_nonzero(thread_cap);
         return Err(RegisterRefusal::Present);
     }
-    let Ok(recv) = syscall::cap_derive(ep, syscall_abi::RIGHTS_EP_RECEIVE)
+    let Ok(source) = syscall::cap_derive(ep, syscall_abi::RIGHTS_EP_RECEIVE)
     else
     {
         delete_nonzero(thread_cap);
         return Err(RegisterRefusal::OutOfSlots);
     };
-    // The decliner answers once it has declined every fault queued ahead of
-    // the call, and then receives no more.
-    // SAFETY: ipc_buf is the serving worker's registered IPC buffer page.
-    if unsafe { ipc::ipc_call(ep, &IpcMessage::new(CRASH_PARK), ipc_buf) }.is_err()
+    let Ok(recv) = syscall::cap_derive(source, syscall_abi::RIGHTS_EP_RECEIVE)
+    else
     {
-        let _ = syscall::cap_delete(recv);
+        let _ = syscall::cap_delete(source);
         delete_nonzero(thread_cap);
         return Err(RegisterRefusal::OutOfSlots);
-    }
-    let generation = registrant.register(thread_cap);
+    };
+    park_decliner();
+    let generation = registrant.register(Registration {
+        thread: thread_cap,
+        source,
+    });
     Ok(Registered { recv, generation })
 }
 
@@ -296,9 +344,9 @@ fn take_back_if_gone(registrant: &mut Registrant) -> bool
         Ok(packed) => (packed >> 32) as u32 == syscall_abi::THREAD_STATE_EXITED,
         Err(_) => true,
     };
-    if gone
+    if gone && let Some(registration) = registrant.take_back()
     {
-        release(registrant.take_back());
+        release(registration);
     }
     gone
 }
@@ -314,29 +362,26 @@ fn log_taken_back()
 /// carrying it failed): forget the registrant and give the endpoint back to
 /// the decliner, so no fault waits on a receiver that holds nothing. A
 /// registration a check has already taken back, and any registration made
-/// after it, is left as it is.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "REGISTRATION is held through `release`, as by every take-back: a registration, \
-              its undoing and the check each hold it throughout (the module's rule), so the \
-              take-back, the cap's deletion and the decliner's wake are one step"
-)]
+/// after it, is left as it is. [`REGISTRATION`] is held through [`release`],
+/// as by every take-back.
 pub fn unregister(registered: &Registered)
 {
     let mut registration = lock_registration();
-    let thread = registration.take_back_generation(registered.generation);
-    if thread != 0
+    if let Some(taken) = registration.take_back_generation(registered.generation)
     {
-        release(thread);
+        release(taken);
     }
 }
 
-/// Delete `thread`, the cap of a registrant just taken back, and wake the
-/// parked decliner, which receives again, the faults queued for the service
-/// first. The caller holds [`REGISTRATION`], under which it took it back.
-fn release(thread: u64)
+/// Revoke the `RECV` cap of `taken`, the registration just taken back,
+/// delete procmgr's caps of it, and wake the parked decliner, which receives
+/// again, the faults queued for the service first. The caller holds
+/// [`REGISTRATION`], under which it took it back.
+fn release(taken: Registration)
 {
-    let _ = syscall::cap_delete(thread);
+    let _ = syscall::cap_revoke_all(taken.source);
+    let _ = syscall::cap_delete(taken.source);
+    let _ = syscall::cap_delete(taken.thread);
     let _ = syscall::notification_send(WAKE.load(Ordering::Acquire), 1);
 }
 

@@ -35,7 +35,8 @@
 //!
 //! The account is a memmgr SEND the snapshotter presents, which the request
 //! carries: procmgr cannot tell that it names memmgr, so every call on it
-//! is bounded ([`ACCOUNT_CALL_TIMEOUT_MS`]), and the first failure fails the
+//! is bounded ([`ACCOUNT_CALL_TIMEOUT_MS`]), and so is the time they take in
+//! all ([`ACCOUNT_WAIT_MS`]), and the first failure fails the
 //! capture, releasing the hold and every grant taken. Under the hold procmgr
 //! calls only memmgr, on its own endpoint and on the account, waits on the
 //! swap service at most [`CAPTURE_STALL_PAUSES`] pauses in a row that restore
@@ -59,11 +60,14 @@ use ipc::procmgr_snapshot::{
     CHECKPOINT_BYTES, Checkpoint, Header, IMAGE_HASH_BYTES, Image, SNAPSHOT_CHECKPOINT,
     SNAPSHOT_COMPLETE, SNAPSHOT_IMAGE, ThreadRecord, threads_offset,
 };
+use ipc::reply::{self, Fault};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
+use process_table::app_read::WaitBudget;
 use process_table::holds::{HoldEvent, Outcome};
 use process_table::snapshot::{
     Described, Layout, Listing, Placed, Unread, copied_pages, layout, outside, unread_thread,
 };
+use std::cell::Cell;
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::time::Duration;
 use syscall_abi::{
@@ -78,6 +82,23 @@ use syscall_abi::{
 /// answers fails the capture, and releases a held target, once the bound
 /// passes, instead of holding the request worker and the target for good.
 pub const ACCOUNT_CALL_TIMEOUT_MS: u32 = 10_000;
+
+/// How long procmgr waits on the snapshotter's account in all, for one
+/// capture: 30 s, as for a sender's file read
+/// (`process_table::client_waits::FILE_REQUEST_DEADLINE_MS`). A capture asks
+/// for frames until they cover its pages, so a server that grants one page a
+/// call just within [`ACCOUNT_CALL_TIMEOUT_MS`] would otherwise hold the
+/// request worker, and a held target, for as many calls as there are pages.
+/// It counts the time of the calls alone, since the length of the capture's
+/// own work is not the account's to answer for.
+const ACCOUNT_WAIT_MS: u64 = 30_000;
+
+/// The codes memmgr refuses `SEAL_OBJECT` with.
+const SEAL_REFUSALS: [u64; 3] = [
+    memmgr_errors::INVALID_ARGUMENT,
+    memmgr_errors::UNAUTHORIZED,
+    memmgr_errors::QUOTA,
+];
 
 /// Pages of procmgr's address space through which the copy maps the data
 /// frames, a window at a time: 64, 256 KiB. It bounds procmgr's own
@@ -235,6 +256,7 @@ fn take(
     let account = Account {
         cap: account,
         ipc_buf: ctx.ipc_buf,
+        budget: Cell::new(WaitBudget::new(ACCOUNT_WAIT_MS)),
     };
     let top = syscall::user_va_top().map_err(|e| Failure::failed("va-top", e))?;
     // Before the hold: the chunks on disk asked for and waited on, and the
@@ -1097,30 +1119,49 @@ impl Drop for Hold<'_>
     }
 }
 
-/// The snapshotter's memmgr SEND, on which every call is bounded.
+/// The snapshotter's memmgr SEND, on which every call is bounded, and so is
+/// the time they take in all.
 struct Account
 {
     cap: u64,
     ipc_buf: *mut u64,
+    /// What is left of [`ACCOUNT_WAIT_MS`].
+    budget: Cell<WaitBudget>,
 }
 
 impl Account
 {
     /// Call the account with `msg`, waiting at most
-    /// [`ACCOUNT_CALL_TIMEOUT_MS`]; the call's error when it fails or the
-    /// bound passes.
+    /// [`ACCOUNT_CALL_TIMEOUT_MS`] and at most what is left of the budget;
+    /// the call's error when it fails or the bound passes, and that of an
+    /// unanswered call (`WouldBlock`) once the budget is spent, when no call
+    /// is made. A grant it would have released then stays charged to the
+    /// account, whose server is the one that did not answer.
     fn call(&self, msg: &IpcMessage) -> Result<IpcMessage, i64>
     {
-        bounded_call(self.cap, msg, self.ipc_buf)
+        let budget = self.budget.get();
+        let timeout = budget
+            .call_timeout(ACCOUNT_CALL_TIMEOUT_MS)
+            .ok_or(SyscallError::WouldBlock as i64)?;
+        let started = crate::now_ns();
+        let reply = bounded_call(self.cap, msg, self.ipc_buf, timeout);
+        self.budget
+            .set(budget.after_call(crate::now_ns().saturating_sub(started)));
+        reply
     }
 }
 
-/// Call `cap` with `msg`, waiting at most [`ACCOUNT_CALL_TIMEOUT_MS`]; the
-/// call's error when it fails or the bound passes.
-fn bounded_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Result<IpcMessage, i64>
+/// Call `cap` with `msg`, waiting at most `timeout_ms`, never 0; the call's
+/// error when it fails or the bound passes.
+fn bounded_call(
+    cap: u64,
+    msg: &IpcMessage,
+    ipc_buf: *mut u64,
+    timeout_ms: u32,
+) -> Result<IpcMessage, i64>
 {
     // SAFETY: `ipc_buf` is the calling worker's registered IPC buffer.
-    unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, ACCOUNT_CALL_TIMEOUT_MS) }
+    unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, timeout_ms) }
 }
 
 /// One grant of the account: its Memory cap in procmgr's `CSpace`, 0 once
@@ -1366,7 +1407,12 @@ fn release_regions(account: &Account, mut ids: impl Iterator<Item = u64>)
             .word(0, n as u64)
             .words(1, ids)
             .build();
-        let _ = account.call(&msg);
+        // The reply's outcome changes nothing here; a server that is not
+        // memmgr may still have sent caps with it.
+        if let Ok(reply) = account.call(&msg)
+        {
+            crate::release_caps(reply.caps());
+        }
     }
 }
 
@@ -1627,23 +1673,15 @@ fn seal(
     let reply = account
         .call(&msg.build())
         .map_err(|e| Failure::failed("seal", e))?;
-    if reply.label != memmgr_errors::SUCCESS
+    let ([pages], [handle]) = reply::take(&reply, &SEAL_REFUSALS).map_err(|fault| match fault
     {
-        crate::release_caps(reply.caps());
-        return Err(Failure::refused("seal", reply.label));
-    }
+        Fault::Refused(label) => Failure::refused("seal", label),
+        Fault::Malformed => Failure::oom("seal-reply"),
+    })?;
     // The grants are the object's now, and their ids name nothing.
     head.list.clear();
     data.list.clear();
-    match *reply.caps()
-    {
-        [handle] => Ok((handle, reply.word(0))),
-        ref caps =>
-        {
-            crate::release_caps(caps);
-            Err(Failure::oom("seal-reply"))
-        }
-    }
+    Ok((handle, pages))
 }
 
 /// Have memmgr mark the object `handle` names as a checkpoint
@@ -1690,10 +1728,15 @@ fn mark_checkpoint(ctx: &Context, handle: u64, account: u64) -> Result<(), Failu
 /// memmgr refused a checkpoint's mark ([`mark_checkpoint`]).
 pub fn release_object(handle: u64, ipc_buf: *mut u64)
 {
-    let _ = bounded_call(
+    let reply = bounded_call(
         handle,
         &IpcMessage::builder(memmgr_labels::OBJECT_RELEASE).build(),
         ipc_buf,
+        ACCOUNT_CALL_TIMEOUT_MS,
     );
+    if let Ok(reply) = reply
+    {
+        crate::release_caps(reply.caps());
+    }
     let _ = syscall::cap_delete(handle);
 }

@@ -18,6 +18,7 @@ pub(super) fn holds(input: &Input<'_>)
 {
     input.gate_holds(&fs_release::TABLE);
     fs_endpoint_requests_hold(input.message());
+    fs_unmount_reply_reads_what_it_carries(input.message());
 }
 
 /// An fs driver's per-session endpoint requests and replies
@@ -104,6 +105,31 @@ pub(crate) fn fs_endpoint_reply_reads_what_it_carries(msg: &IpcMessage)
     assert!(
         endpoint_reply(msg) == expected,
         "a driver's per-session endpoint reply was read as other than it carries"
+    );
+}
+
+/// `msg` read as a driver's reply to an unmount is done exactly when it is
+/// `SUCCESS` with no data word and no cap, busy with its one data word
+/// exactly when it is `BUSY` with one and no cap, and nothing else otherwise.
+pub(crate) fn fs_unmount_reply_reads_what_it_carries(msg: &IpcMessage)
+{
+    use fs_labels::{UnmountReply, unmount_reply};
+    let shape = (msg.word_count(), msg.caps().len());
+    let expected = if msg.label == crate::fs_errors::SUCCESS && shape == (0, 0)
+    {
+        Some(UnmountReply::Done)
+    }
+    else if msg.label == crate::fs_errors::BUSY && shape == (1, 0)
+    {
+        Some(UnmountReply::Busy(msg.word(0)))
+    }
+    else
+    {
+        None
+    };
+    assert!(
+        unmount_reply(msg) == expected,
+        "a driver's unmount reply was read as other than it carries"
     );
 }
 

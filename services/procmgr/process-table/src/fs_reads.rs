@@ -11,16 +11,15 @@
 //! offset or count past the page would make procmgr read past the page it
 //! mapped. [`cache_page_range`] rejects such a reply before procmgr copies a
 //! byte (see `services/fs/docs/fs-driver-protocol.md` for what the driver
-//! promises). The driver also controls which caps a reply carries:
-//! [`read_memory_reply_caps`] splits an `FS_READ_MEMORY` reply's caps into
-//! the cache-page cap procmgr keeps and the surplus it deletes, and
-//! [`session_reply_caps`] and [`open_reply_caps`] do the same for the
-//! `FS_SESSION` and `FS_OPEN` replies of the read's session. The session is
+//! promises). Which caps and how many words a reply carries is the reply
+//! gate's to judge (`ipc::reply::take`). The read's session is
 //! charged to a sub-node of the account the read's buffer is granted on, with
 //! a max of [`READ_SESSION_MAX_PAGES`], and a refusal of its charge is
 //! answered as [`fs_refusal`] says.
 
 use core::ops::Range;
+
+use ipc::reply::Fault;
 
 /// The max of the sub-node a file read's session is charged to, in pages:
 /// 11, what one read costs on a file server that checks what it serves. A
@@ -43,65 +42,26 @@ pub const READ_SESSION_MAX_PAGES: u64 = 2 + objsig::app::tree::MAX_NODE_LEVELS a
 // 16 pages.
 const _: () = assert!(READ_SESSION_MAX_PAGES <= 16);
 
-/// The procmgr error for an `FS_SESSION`, `FS_OPEN` or `FS_READ_MEMORY`
-/// refusal of the file server: `LIMIT` when the max of the session's node,
+/// The refusals of `FS_SESSION`, `FS_OPEN` and `FS_READ_MEMORY` procmgr tells
+/// apart ([`fs_refusal`]), as the reply gate takes them.
+pub const CHARGE_REFUSALS: [u64; 2] = [ipc::fs_errors::LIMIT, ipc::fs_errors::OUT_OF_MEMORY];
+
+/// The procmgr error for an `FS_SESSION`, `FS_OPEN` or `FS_READ_MEMORY` reply
+/// that carries no result: `LIMIT` when the max of the session's node,
 /// or of an ancestor's, refused the charge (`fs_errors::LIMIT`),
 /// `OUT_OF_MEMORY` when the server refused for want of memory, memmgr's
 /// refusal of the session's page or of the server's own memory
 /// (`fs_errors::OUT_OF_MEMORY`), which a creator such as svcmgr reads as a
-/// refusal its memory wait holds, `IO_ERROR` otherwise.
+/// refusal its memory wait holds, `IO_ERROR` for every other refusal and for a
+/// reply the protocol does not allow.
 #[must_use]
-pub const fn fs_refusal(label: u64) -> u64
+pub const fn fs_refusal(fault: Fault) -> u64
 {
-    match label
+    match fault
     {
-        ipc::fs_errors::LIMIT => ipc::procmgr_errors::LIMIT,
-        ipc::fs_errors::OUT_OF_MEMORY => ipc::procmgr_errors::OUT_OF_MEMORY,
-        _ => ipc::procmgr_errors::IO_ERROR,
-    }
-}
-
-/// Split the caps of an `FS_SESSION` reply into the session cap and the
-/// liveness cap procmgr keeps, `caps[0]` and `caps[1]` of a success, and the
-/// surplus it deletes: every other cap, and on a failure every cap.
-#[must_use]
-pub fn session_reply_caps(label: u64, caps: &[u64]) -> (Option<(u64, u64)>, &[u64])
-{
-    match caps
-    {
-        [session, liveness, extra @ ..] if label == 0 => (Some((*session, *liveness)), extra),
-        _ => (None, caps),
-    }
-}
-
-/// Split the caps of an `FS_OPEN` reply into the open cap procmgr keeps,
-/// `caps[0]` of a success, and the surplus it deletes.
-#[must_use]
-pub fn open_reply_caps(label: u64, caps: &[u64]) -> (Option<u64>, &[u64])
-{
-    match caps.split_first()
-    {
-        Some((&open, extra)) if label == 0 => (Some(open), extra),
-        _ => (None, caps),
-    }
-}
-
-/// Split the caps of an `FS_READ_MEMORY` reply into the one procmgr keeps
-/// and the ones it deletes.
-///
-/// A successful reply (`label == 0`, `bytes_valid > 0`) hands procmgr the
-/// cache page's Memory cap at `caps[0]`; every other cap, and on any other
-/// reply every cap, is surplus the untrusted server attached and procmgr
-/// deletes. Returns `(kept, surplus)`: `kept` is `None` when the reply is not
-/// a usable success (failure label, zero bytes, or no cap).
-#[must_use]
-pub fn read_memory_reply_caps(label: u64, bytes_valid: usize, caps: &[u64])
--> (Option<u64>, &[u64])
-{
-    match caps.split_first()
-    {
-        Some((&memory_cap, extra)) if label == 0 && bytes_valid > 0 => (Some(memory_cap), extra),
-        _ => (None, caps),
+        Fault::Refused(ipc::fs_errors::LIMIT) => ipc::procmgr_errors::LIMIT,
+        Fault::Refused(ipc::fs_errors::OUT_OF_MEMORY) => ipc::procmgr_errors::OUT_OF_MEMORY,
+        Fault::Refused(_) | Fault::Malformed => ipc::procmgr_errors::IO_ERROR,
     }
 }
 
@@ -127,12 +87,21 @@ mod tests
 {
     use super::*;
 
+    /// The code procmgr answers a file server's reply of `label` that carries
+    /// no word and no cap with.
+    fn answered(label: u64) -> Result<(), u64>
+    {
+        ipc::reply::take::<0, 0>(&ipc::IpcMessage::new(label), &CHARGE_REFUSALS)
+            .map(|_| ())
+            .map_err(fs_refusal)
+    }
+
     #[test]
     fn a_max_refusal_of_the_read_session_is_procmgr_s_limit()
     {
         assert_eq!(
-            fs_refusal(ipc::fs_errors::LIMIT),
-            ipc::procmgr_errors::LIMIT
+            answered(ipc::fs_errors::LIMIT),
+            Err(ipc::procmgr_errors::LIMIT)
         );
         for label in [
             ipc::fs_errors::INVALID_BADGE,
@@ -141,7 +110,7 @@ mod tests
             ipc::fs_errors::IO_ERROR,
         ]
         {
-            assert_eq!(fs_refusal(label), ipc::procmgr_errors::IO_ERROR);
+            assert_eq!(answered(label), Err(ipc::procmgr_errors::IO_ERROR));
         }
     }
 
@@ -150,44 +119,9 @@ mod tests
     {
         // svcmgr's memory wait holds a restart only on OUT_OF_MEMORY.
         assert_eq!(
-            fs_refusal(ipc::fs_errors::OUT_OF_MEMORY),
-            ipc::procmgr_errors::OUT_OF_MEMORY
+            answered(ipc::fs_errors::OUT_OF_MEMORY),
+            Err(ipc::procmgr_errors::OUT_OF_MEMORY)
         );
-    }
-
-    #[test]
-    fn a_session_reply_keeps_its_two_caps_and_drops_the_rest()
-    {
-        assert_eq!(session_reply_caps(0, &[5, 6, 7]), (Some((5, 6)), &[7][..]));
-        assert_eq!(session_reply_caps(0, &[5]), (None, &[5][..]));
-        assert_eq!(session_reply_caps(14, &[5, 6]), (None, &[5, 6][..]));
-    }
-
-    #[test]
-    fn an_open_reply_keeps_its_open_cap_and_drops_the_rest()
-    {
-        assert_eq!(open_reply_caps(0, &[5, 6]), (Some(5), &[6][..]));
-        assert_eq!(open_reply_caps(0, &[]), (None, &[][..]));
-        assert_eq!(open_reply_caps(15, &[5]), (None, &[5][..]));
-    }
-
-    #[test]
-    fn read_memory_reply_keeps_the_first_cap_of_a_success_and_drops_the_rest()
-    {
-        assert_eq!(
-            read_memory_reply_caps(0, 64, &[5, 6, 7]),
-            (Some(5), &[6, 7][..])
-        );
-        assert_eq!(read_memory_reply_caps(0, 64, &[5]), (Some(5), &[][..]));
-    }
-
-    #[test]
-    fn read_memory_reply_drops_every_cap_of_a_failed_or_empty_reply()
-    {
-        // Failure label, zero bytes, and no cap at all: nothing is kept.
-        assert_eq!(read_memory_reply_caps(3, 64, &[5, 6]), (None, &[5, 6][..]));
-        assert_eq!(read_memory_reply_caps(0, 0, &[5]), (None, &[5][..]));
-        assert_eq!(read_memory_reply_caps(0, 64, &[]), (None, &[][..]));
     }
 
     #[test]

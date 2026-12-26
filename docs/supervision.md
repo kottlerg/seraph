@@ -295,10 +295,8 @@ lends or can still write) and the blocks of a disk, which the storage writer cho
    words and its count of capabilities, under rule 1 before it acts on any part of it. It handles a
    reply the decoder refuses as the server's failure, as it does an expired wait.
 
-The files that meet each rule are listed in [Threat Model § IPC
-Handlers](threat-model.md#ipc-handlers), whose gaps name the code that does not yet meet one, and
-treat as a gap every call and per-client resource the listed files do not cover. Until those gaps
-close, the rules are design intent for that code (§ Design Intent).
+[Threat Model § IPC Handlers](threat-model.md#ipc-handlers) lists the code that meets each rule. A
+call or a per-client resource of a fatal service that this list does not cover breaks the rule.
 
 ---
 
@@ -476,8 +474,6 @@ pwrmgr that is down when a core member dies leaves that death unobserved.
 Each item below is specified above or in the document it names, and is not yet implemented:
 
 - procmgr tears down the processes a dead pager other than memmgr served: #229.
-- Every fatal service meets the four input rules of § Fatal Services: #1922; the gaps are listed in
-  [Threat Model § IPC Handlers](threat-model.md#ipc-handlers).
 - The enumeration of USB devices runs in a restartable process, and devmgr parses no USB
   descriptor: #1985.
 

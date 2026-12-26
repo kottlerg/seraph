@@ -93,6 +93,19 @@ const RESET_GRACE: Duration = Duration::from_secs(1);
 /// lines logged before it keep within.
 const FLUSH_BOUND_MS: u32 = log::LOG_CALL_TIMEOUT_MS;
 
+/// What the bounded steps of a SHUTDOWN that fails add up to before its reply:
+/// the end of the sessions and their resumption, the two log flushes of an
+/// orderly end, the platform's own call and the wait after it.
+const SHUTDOWN_STEPS_MS: u64 = 2 * sessiond_labels::SHUTDOWN_GRACE_CEILING_MS
+    + 2 * FLUSH_BOUND_MS as u64
+    + arch::current::ACTUATION_BOUND_MS as u64
+    + RESET_GRACE.as_secs() * 1000;
+
+const _: () = assert!(
+    2 * SHUTDOWN_STEPS_MS <= pwrmgr_labels::SHUTDOWN_ANSWER_TIMEOUT_MS as u64,
+    "svcmgr's bound on SHUTDOWN is under twice what pwrmgr may take to answer"
+);
+
 /// The bound on that wait before the power-off of a core death: logd's
 /// stall bound, after which its serial sink counts as stalled and the flush
 /// answers at once, so a log that cannot be written holds the power-off no

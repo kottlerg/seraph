@@ -22,7 +22,7 @@
 //! with a derivation of the carried Memory cap) before it replies, and
 //! withdraw it (`UNMAP`) before it deletes the cap; an unconfined device's
 //! device address is its frames' physical address. An upcall never cuts an
-//! IOMMU call (`crate::iommu`'s `call_on`) short, so a debugger's all-stop of
+//! IOMMU call (`IommuClient`'s `call_on`) short, so a debugger's all-stop of
 //! devmgr waits for the driver's reply. The table is shared with
 //! the control thread, which withdraws a device's grant
 //! ([`DmaGrant::withdraw`], which blocks a confined device in the IOMMU and
@@ -911,20 +911,20 @@ fn install(shared: &Shared, badge: u64, handle: u64, mapping: &Mapping) -> Insta
     {
         for _ in 0..crate::iommu::CALL_ATTEMPTS
         {
-            let Some(ep) = client.await_serving()
+            let Some(to) = client.await_serving()
             else
             {
                 break;
             };
             called = true;
-            let result = IommuClient::map_on(ep, handle, addr, mapping.access, mapping.cap);
+            let result = client.map_on(to, handle, addr, mapping.access, mapping.cap);
             if result == Err(iommu_errors::HARDWARE_TIMEOUT)
             {
-                client.await_death_report(ep);
+                client.await_death_report(to);
             }
             let recorded = {
                 let mut table = lock(&shared.table);
-                client.serves(ep).then(|| match result
+                client.serves(to).then(|| match result
                 {
                     Ok(()) =>
                     {
@@ -1037,19 +1037,19 @@ fn remove(shared: &Shared, badge: u64, handle: u64, device_addr: u64) -> Removal
     {
         for _ in 0..crate::iommu::CALL_ATTEMPTS
         {
-            let Some(ep) = client.await_serving()
+            let Some(to) = client.await_serving()
             else
             {
                 break;
             };
-            let result = IommuClient::unmap_on(ep, handle, device_addr);
+            let result = client.unmap_on(to, handle, device_addr);
             if result == Err(iommu_errors::HARDWARE_TIMEOUT)
             {
-                client.await_death_report(ep);
+                client.await_death_report(to);
             }
             let recorded = {
                 let mut table = lock(&shared.table);
-                client.serves(ep).then(|| {
+                client.serves(to).then(|| {
                     if result.is_ok()
                     {
                         table.finish_unmap(badge, device_addr);

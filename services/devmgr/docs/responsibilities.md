@@ -253,8 +253,8 @@ responsibilities are:
   needs startup info (the VirtIO drivers, the framebuffer) calls
   `QUERY_DEVICE_INFO` on its query cap before its device setup, and every
   driver calls `DRIVER_READY` on it after, immediately before its service
-  loop. devmgr waits on a wait set over the batch's private endpoint, the
-  death queues, and a timer, serving those two labels on the private endpoint
+  loop. devmgr waits on a wait set over the batch's private endpoint and the
+  death queues, until the settle bound at most, serving those two labels on the private endpoint
   and taking deaths from the queue, until every driver of the batch has
   reported ready or died or the settle bound elapses, and then takes every
   death still queued. It then revokes the private endpoint, serves each driver
@@ -352,9 +352,10 @@ responsibilities are:
   sends none, and its death observers are bound only after its rounds, so devmgr does not wait for a
   request without bound: each wait is a receive bounded at `ipc::bootstrap::WATCH_POLL_MS` (50 ms),
   after each expiry of which devmgr reads the driver's main thread through the thread cap of its
-  create reply (`ipc::bootstrap::serve_round_watched`). A dead driver ends its rounds as a failed
-  bootstrap does: devmgr logs the death, withdraws the device, leaves it without a driver, and goes
-  on with the bind's next device. A live driver that sends no request is still waited for. devmgr
+  create reply and the clock (`ipc::bootstrap::serve_round_until`). A driver that is dead, or whose
+  rounds have not ended `ipc::bootstrap::ROUNDS_BOUND_MS` (12 s) after its start, ends them as a
+  failed bootstrap does: devmgr logs it, destroys the process, withdraws the device, leaves it
+  without a driver, and goes on with the bind's next device. devmgr
   binds no driver to a PCI device whose configuration page it cannot carve or map, since it could
   not clear that function's Bus Master Enable. Then the driver's service endpoint is revoked
   and deleted and its BAR, DMA, configuration-page, and IRQ caps released: each
@@ -418,9 +419,8 @@ responsibilities are:
   covers the rest of the setup. The platform drivers (serial, framebuffer, and RTC) make
   no bounded wait in their setup. The synchronous IPC calls every driver's setup makes (memmgr,
   and devmgr's own `QUERY_DEVICE_INFO`) are not bounded; a driver blocked in
-  one past the bound is withdrawn like a hung one. A thread devmgr starts per
-  settle sleeps the bound and signals the timer notification; when it cannot
-  be started, that settle has no bound.
+  one past the bound is withdrawn like a hung one. The bound is the timeout of
+  the control thread's own wait, so no settle is without it.
 
   A further batch runs for each `devmgr_labels::BIND_DRIVERS`, gated on
   `BIND_AUTHORITY`, which only svctest's seed-only `devmgr.bind` cap carries
@@ -941,13 +941,15 @@ retried is `read_retryable` in `services/devmgr/src/decls.rs`.
   driver role), or of the drivers directory's index (in the configuration role), refused for want of
   memory or of room under a max, or because the file was not read (procmgr's `IO_ERROR`: the file
   failed or did not answer in time, as a file server under load does), or a read call not answered
-  in time. devmgr creates every driver from a Memory cap (`CREATE_PROCESS`), which reads no file, so
-  a file server's stall reaches the read and not the create. Any other refusal is final: a refused
-  signature, an image that is no valid ELF, a malformed request. So is devmgr's own failure before
-  the call, and a driver that started and failed its bootstrap. A create call that fails, rather
-  than being answered, is never retried: the call can end after procmgr acted on it (a stop of
-  devmgr's thread interrupting it), so devmgr cannot tell whether a child exists, and a retry could
-  create a second one. Only a reply label proves that procmgr answered and created nothing. A read
+  in time, and a walk to either file that the file server failed, refused for want of a resource, or
+  did not answer in time (`walk_unread`). devmgr creates every driver from a Memory cap
+  (`CREATE_PROCESS`), which reads no file, so a file server's stall reaches the read and not the
+  create. Any other refusal is final: a refused signature, an image that is no valid ELF, a
+  malformed request. So is devmgr's own failure before the call, and a driver that started and
+  failed its bootstrap. A create call that fails, rather than being answered, is never retried: the
+  call can end after procmgr acted on it (a stop of devmgr's thread interrupting it), so devmgr
+  cannot tell whether a child exists, and a retry could create a second one. Only a reply label
+  proves that procmgr answered and created nothing. A read
   creates nothing, so a read call that fails is retried as a refused read is.
 - **The bound.** `CREATE_RETRY_LIMIT` retries, the first `CREATE_RETRY_FIRST_MS` after the
   refusal and each later one after twice the delay before it

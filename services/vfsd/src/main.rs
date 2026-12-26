@@ -37,16 +37,22 @@ mod worker_pool;
 use std::os::seraph::startup_info;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use ipc::fs_labels::UnmountReply;
 use ipc::gate::{Admitted, gate};
+use ipc::reply::Fault;
 use ipc::serve::{Reply, next_request};
 use ipc::vfsd_labels::{MAX_MOUNT_PATH, MountRole, SessionId, VfsdOp};
 use ipc::{IpcMessage, blk_labels, ns_labels};
 use lock::Locked;
+use namespace_protocol::client::readdir_reply;
 use namespace_protocol::driver::{self as fs_driver, DriverOp};
 use namespace_protocol::{NodeOp, NodeRequest, NsError};
 use root_backend::{Mount, VfsdRootBackend};
 use worker_pool::WorkerPool;
+
+use crate::partition::{BlockCalls, BlockFault};
 
 /// Number of threads that recv on the service endpoint. A concurrency
 /// knob that bounds no capacity: a request that finds every handler busy
@@ -56,8 +62,8 @@ use worker_pool::WorkerPool;
 /// `MOUNT` handler blocks on (the worker pool, procmgr's
 /// `CREATE_FROM_FILE`, whose binary reads go to the fs driver that minted
 /// the file cap, the `NS_LOOKUP` walk the namespace thread serves, the
-/// driver's bootstrap round, which its death ends, and its `FS_MOUNT` probe,
-/// within `driver::PROBE_TIMEOUT_MS`) and what an `UNMOUNT` handler blocks on (the
+/// driver's bootstrap round, within `ipc::bootstrap::ROUNDS_BOUND_MS`, and its
+/// `FS_MOUNT` probe, within `driver::PROBE_TIMEOUT_MS`) and what an `UNMOUNT` handler blocks on (the
 /// driver's `FS_UNMOUNT` and its death, each within a bound, procmgr's
 /// `DESTROY_PROCESS`, and the `NS_LOOKUP` walk for a fall-through cap),
 /// nor the read of the
@@ -92,7 +98,10 @@ const SERVICE_THREAD_COUNT: usize = 4;
 /// `NsError::IoError`. The walk that finds a fall-through directory after an
 /// unmount (`walk_root_mount_path`) takes the same bound, since it can run
 /// on the watch thread.
-const FALLTHROUGH_TIMEOUT_MS: u32 = 10_000;
+const FALLTHROUGH_TIMEOUT_MS: u32 = ipc::fs_labels::FS_ANSWER_TIMEOUT_MS;
+
+/// [`FALLTHROUGH_TIMEOUT_MS`] as a duration.
+const FALLTHROUGH_TIMEOUT: Duration = Duration::from_millis(FALLTHROUGH_TIMEOUT_MS as u64);
 
 // Every path the storage statement names is one vfsd mounts at.
 const _: () = assert!(storage_statement::MAX_PATH_LEN <= MAX_MOUNT_PATH);
@@ -944,7 +953,7 @@ fn try_forward_lookup_fallthrough(
             }
         },
     };
-    let answer = fallthrough_call(target, &forward, ipc_buf);
+    let answer = fallthrough_call(target, &forward, FALLTHROUGH_TIMEOUT, ipc_buf);
     if target != fallthrough
     {
         let _ = syscall::cap_delete(target);
@@ -959,13 +968,18 @@ fn try_forward_lookup_fallthrough(
 }
 
 /// Call the root filesystem through the fall-through cap `fallthrough`,
-/// bounded by [`FALLTHROUGH_TIMEOUT_MS`]. Returns the driver's reply, or an
+/// within the `left` of [`FALLTHROUGH_TIMEOUT`] its request has. Returns the driver's reply, or an
 /// `NsError::IoError` reply, logged, when the bound expired first; `None`
 /// when the call failed otherwise.
-fn fallthrough_call(fallthrough: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Option<IpcMessage>
+fn fallthrough_call(
+    fallthrough: u64,
+    msg: &IpcMessage,
+    left: Duration,
+    ipc_buf: *mut u64,
+) -> Option<IpcMessage>
 {
     // SAFETY: ipc_buf is the thread-registered IPC buffer.
-    match unsafe { ipc::ipc_call_timeout(fallthrough, msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
+    match unsafe { ipc::ipc_call_within(fallthrough, msg, ipc_buf, Some(left)) }
     {
         Ok(reply) => Some(reply),
         Err(code) if code == syscall_abi::SyscallError::WouldBlock as i64 =>
@@ -1003,9 +1017,10 @@ fn fallthrough_call(fallthrough: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Op
 /// backend that did would need the probe to compose the caller's rights
 /// (as the lookup path does) before enumerating. Per client `NS_READDIR`
 /// this re-probes the fall-through dir from index 0, so a full listing is
-/// O(n²); acceptable for the small synthetic nodes (root, `/esp`). A probe
-/// call that has not returned within [`FALLTHROUGH_TIMEOUT_MS`] ends the
-/// enumeration with `NsError::IoError`.
+/// O(n²); acceptable for the small synthetic nodes (root, `/esp`). The probes
+/// of one request take at most [`FALLTHROUGH_TIMEOUT_MS`] together, however
+/// many entries the driver names; past it, and at an answer the protocol does
+/// not allow, the enumeration ends with `NsError::IoError`.
 fn try_forward_readdir_fallthrough(
     rt: &'static VfsdRuntime,
     request: &NodeRequest<'_>,
@@ -1051,47 +1066,36 @@ fn try_forward_readdir_fallthrough(
     let target = idx.saturating_sub(local_count);
     let mut matched = 0u32;
     let mut probe = 0u32;
+    let began = Instant::now();
     loop
     {
         let req = IpcMessage::builder(ns_labels::NS_READDIR)
             .word(0, u64::from(probe))
             .build();
-        let Some(answer) = fallthrough_call(fallthrough, &req, ipc_buf)
+        let left = FALLTHROUGH_TIMEOUT.saturating_sub(began.elapsed());
+        let Some(answer) = fallthrough_call(fallthrough, &req, left, ipc_buf)
         else
         {
             return false;
         };
-        // `END_OF_DIR` or any upstream error terminates the merged
-        // enumeration; forward it verbatim as the client's terminator.
-        if answer.label != 0
+        // The end of the directory or an error ends the merged enumeration:
+        // it is the client's answer too.
+        let entry = match readdir_reply(answer.label, answer.data_bytes(), answer.caps())
         {
-            reply.set(answer);
-            return true;
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "cast is range-safe: name_len rides word 1, bounded by the protocol's max \
-                      name length"
-        )]
-        let name_len = answer.word(1) as usize;
-        let data = answer.data_bytes();
-        // Reply layout: word 0 = kind, word 1 = name_len, name at byte 16.
-        let name = if name_len == 0
-        {
-            None
-        }
-        else
-        {
-            data.get(16..).and_then(|d| d.get(..name_len))
+            Ok(Some(entry)) => entry,
+            Ok(None) =>
+            {
+                reply.set(IpcMessage::new(ipc::fs_labels::END_OF_DIR));
+                return true;
+            }
+            Err(e) =>
+            {
+                delete_caps(answer.caps());
+                reply.set(IpcMessage::new(e.as_label()));
+                return true;
+            }
         };
-        let Some(name) = name
-        else
-        {
-            // Malformed upstream reply: terminate enumeration cleanly.
-            let end = IpcMessage::new(ipc::fs_labels::END_OF_DIR);
-            reply.set(end);
-            return true;
-        };
+        let name = entry.name;
         let shadowed = {
             let backend = rt.root_backend.lock();
             backend.has_local_child(parent_idx, name) || backend.relay_refused(parent_idx, name)
@@ -1595,14 +1599,23 @@ fn read_statement(root_cap: u64, ipc_buf: *mut u64) -> storage_statement::Statem
             root_cap,
             path.trim_start_matches('/').as_bytes(),
             rights,
+            FALLTHROUGH_TIMEOUT_MS,
             ipc_buf,
         )
     };
-    let Some(walked) = walked
-    else
+    let walked = match walked
     {
-        std::os::seraph::log!("storage statement {path}: none");
-        return storage_statement::Statement::new();
+        Ok(walked) => walked,
+        Err(NsError::NotFound) =>
+        {
+            std::os::seraph::log!("storage statement {path}: none");
+            return storage_statement::Statement::new();
+        }
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "storage statement {path}: not opened, err={e:?}");
+            return storage_statement::Statement::new();
+        }
     };
     let data = match std::os::seraph::read_verified(
         walked.file_cap,
@@ -1826,7 +1839,7 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
 
     match driver_unmount(mount.endpoint, force, ipc_buf)
     {
-        DriverUnmount::Busy(open) if force == Force::No =>
+        DriverUnmount::Answered(UnmountReply::Busy(open)) if force == Force::No =>
         {
             // Only this request began the node's unmount, and only it ends
             // the unmount, so the restore finds it under way.
@@ -1849,11 +1862,11 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
                 .word(0, open)
                 .build();
         }
-        DriverUnmount::Done =>
+        DriverUnmount::Answered(UnmountReply::Done) =>
         {
             std::os::seraph::log!(debug: "unmount: the driver released its opens");
         }
-        DriverUnmount::Busy(_) | DriverUnmount::Failed =>
+        DriverUnmount::Answered(UnmountReply::Busy(_)) | DriverUnmount::Failed =>
         {
             std::os::seraph::log!(warn: "unmount: the driver did not unmount");
         }
@@ -1874,7 +1887,7 @@ fn force_unmount(rt: &VfsdRuntime, idx: u32, mount: &Mount, ipc_buf: *mut u64)
 {
     if !matches!(
         driver_unmount(mount.endpoint, Force::Yes, ipc_buf),
-        DriverUnmount::Done
+        DriverUnmount::Answered(UnmountReply::Done)
     )
     {
         std::os::seraph::log!(warn: "forced unmount: the driver did not unmount");
@@ -1910,10 +1923,8 @@ fn finish_unmount(rt: &VfsdRuntime, idx: u32, ipc_buf: *mut u64)
 /// The driver's answer to `FS_UNMOUNT`.
 enum DriverUnmount
 {
-    /// It released every open and exits.
-    Done,
-    /// It kept serving: this many opens are live.
-    Busy(u64),
+    /// It released every open, or serves on for the live ones.
+    Answered(UnmountReply),
     /// It answered anything else, or not at all within
     /// [`FS_UNMOUNT_TIMEOUT_MS`].
     Failed,
@@ -1940,10 +1951,13 @@ fn driver_unmount(endpoint: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmou
     log_cap_delete("FS_UNMOUNT send", send);
     match reply
     {
-        Ok(reply) if reply.label == ipc::fs_errors::SUCCESS => DriverUnmount::Done,
-        Ok(reply) if reply.label == ipc::fs_errors::BUSY => DriverUnmount::Busy(reply.word(0)),
         Ok(reply) =>
         {
+            if let Some(answer) = ipc::fs_labels::unmount_reply(&reply)
+            {
+                return DriverUnmount::Answered(answer);
+            }
+            delete_caps(reply.caps());
             std::os::seraph::log!(warn: "unmount: FS_UNMOUNT refused, label={:#x}", reply.label);
             DriverUnmount::Failed
         }
@@ -2468,30 +2482,31 @@ impl grant::GrantOps for PartitionIo
     /// `BLK_RETIRE_PARTITION` on `cap`
     /// (`services/drivers/virtio/blk/README.md` § Label 10:
     /// `BLK_RETIRE_PARTITION`), classified by [`grant::Step::of_retire`].
-    /// Anything but its success is logged.
+    /// Anything but its success is logged. A driver that does not answer in
+    /// time leaves the grant as a refused retire does.
     fn retire(&mut self, cap: u64) -> grant::Step
     {
         let msg = IpcMessage::new(blk_labels::BLK_RETIRE_PARTITION);
-        // SAFETY: self.0 is the registered IPC buffer page.
-        let reply = unsafe { ipc::ipc_call(cap, &msg, self.0) };
-        match &reply
+        let reply = BlockCalls::new(self.0).call(cap, &msg).map(|([], [])| ());
+        match reply
         {
-            Ok(r) if r.label == ipc::blk_errors::SUCCESS =>
+            Ok(()) =>
             {}
-            Ok(r) if r.label == ipc::blk_errors::OUT_OF_BOUNDS =>
+            Err(BlockFault::Reply(Fault::Refused(ipc::blk_errors::OUT_OF_BOUNDS))) =>
             {
                 std::os::seraph::log!(debug: "partition grant already retired");
             }
-            Ok(r) =>
+            Err(e) =>
             {
-                std::os::seraph::log!(warn: "BLK_RETIRE_PARTITION refused, label={:#x}", r.label);
-            }
-            Err(code) =>
-            {
-                std::os::seraph::log!(warn: "BLK_RETIRE_PARTITION call failed, code={code}");
+                std::os::seraph::log!(warn: "BLK_RETIRE_PARTITION failed, {e}");
             }
         }
-        grant::Step::of_retire(reply.as_ref().map(|r| r.label).map_err(|&code| code))
+        grant::Step::of_retire(match reply
+        {
+            Ok(()) => Ok(Ok(())),
+            Err(BlockFault::Reply(fault)) => Ok(Err(fault)),
+            Err(BlockFault::Call(code)) => Err(code),
+        })
     }
 
     fn delete(&mut self, cap: u64)
@@ -2563,84 +2578,46 @@ pub(crate) fn next_instance() -> u64
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Walk `root_mount_cap` to `path` (a `/`-prefixed slash-separated
-/// component list) via per-component `NS_LOOKUP`. Each intermediate
-/// cap is dropped as the walk descends; only the final cap survives,
-/// returned to the caller. Each lookup is bounded by
+/// Walk `root_mount_cap` to the directory at `path` (a `/`-prefixed
+/// slash-separated component list) and return its cap, which the caller owns
+/// ([`ns_client::walk_to_dir`]). Each request is bounded by
 /// [`FALLTHROUGH_TIMEOUT_MS`], since the walk also runs on the watch thread
 /// (`finish_unmount` of a driver's teardown), which a root fs that stops
 /// answering must not hold.
 ///
 /// # Errors
 ///
-/// `NotFound` for an empty path, or when a component names a file; the
-/// driver's own error when it refuses a lookup; `IoError` when a lookup is
-/// not answered, or answered with no cap or no known code.
+/// `NotFound` for an empty path, or when a component names another entry than
+/// a directory; the driver's own error when it refuses a request; `IoError`
+/// when a request is not answered, or its reply is not one the protocol
+/// allows.
 fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64)
 -> Result<u64, NsError>
 {
-    let stripped = path.trim_prefix(b"/");
-    if stripped.is_empty()
+    if path.iter().all(|&b| b == b'/')
     {
         return Err(NsError::NotFound);
     }
-    let mut current_cap: u64 = root_mount_cap;
-    let mut current_owned = false;
-    for component in stripped.split(|&b| b == b'/')
-    {
-        if component.is_empty()
+    // SAFETY: ipc_buf is the thread-registered IPC buffer page.
+    let walked = unsafe {
+        ns_client::walk_to_dir(
+            root_mount_cap,
+            path,
+            0xFFFF,
+            FALLTHROUGH_TIMEOUT_MS,
+            ipc_buf,
+        )
+    };
+    walked.map_err(|error| {
+        if error == NsError::NotADirectory
         {
-            continue;
+            NsError::NotFound
         }
-        // Components are bounded by `namespace_protocol::MAX_NAME_LEN`
-        // (255), which `install` enforces, so the length fits the label's
-        // 16-bit name-length field and the request's data words.
-        let name_len = component.len() as u64;
-        let label = ns_labels::NS_LOOKUP | (name_len << 16);
-        let msg = IpcMessage::builder(label)
-            .word(0, 0xFFFF)
-            .bytes(1, component)
-            .build();
-        // SAFETY: ipc_buf is the thread-registered IPC buffer page.
-        let reply =
-            unsafe { ipc::ipc_call_timeout(current_cap, &msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) };
-        if current_owned
-        {
-            let _ = syscall::cap_delete(current_cap);
-        }
-        let Ok(reply) = reply
         else
         {
-            return Err(NsError::IoError);
-        };
-        if reply.label != 0
-        {
-            return Err(NsError::from_label(reply.label).unwrap_or(NsError::IoError));
+            error
         }
-        // word(0) is the entry kind; word(1) the size hint. We require
-        // a directory at every walk step; a file at an intermediate
-        // path means the install is structurally inconsistent.
-        let kind = reply.word(0);
-        if kind != namespace_protocol::NodeKind::Dir as u64
-        {
-            if let Some(&cap) = reply.caps().first()
-            {
-                let _ = syscall::cap_delete(cap);
-            }
-            return Err(NsError::NotFound);
-        }
-        let &next = reply.caps().first().ok_or(NsError::IoError)?;
-        current_cap = next;
-        current_owned = true;
-    }
-    if current_owned
-    {
-        Ok(current_cap)
-    }
-    else
-    {
-        Err(NsError::NotFound)
-    }
+    })
 }
 
 /// Register a partition bound with the block driver of the disk that holds
@@ -2652,7 +2629,9 @@ fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64)
 /// kernel rejects re-badging of a badged source. Partition cap
 /// derivation lives server-side in virtio-blk; this call just sends the
 /// bounds and consumes the cap from the reply. Each call is a new grant,
-/// under a badge no earlier one had.
+/// under a badge no earlier one had. A driver that does not answer in time
+/// ([`BlockCalls`]) cannot deliver its late reply, and retires the grant it
+/// carried.
 pub(crate) fn derive_and_register_partition(
     blk_ep: u64,
     base_lba: u64,
@@ -2664,17 +2643,13 @@ pub(crate) fn derive_and_register_partition(
         .word(0, base_lba)
         .word(1, length_lba)
         .build();
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let Ok(reply) = (unsafe { ipc::ipc_call(blk_ep, &msg, ipc_buf) })
-    else
+    match BlockCalls::new(ipc_buf).call(blk_ep, &msg)
     {
-        std::os::seraph::log!(warn: "REGISTER_PARTITION ipc_call failed");
-        return None;
-    };
-    if reply.label != ipc::blk_errors::SUCCESS
-    {
-        std::os::seraph::log!(warn: "REGISTER_PARTITION refused, label={:#x}", reply.label);
-        return None;
+        Ok(([], [partition])) => Some(partition),
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "REGISTER_PARTITION failed, {e}");
+            None
+        }
     }
-    reply.caps().first().copied()
 }

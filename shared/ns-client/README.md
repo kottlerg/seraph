@@ -13,9 +13,12 @@ install on a child through `procmgr_labels::CONFIGURE_NAMESPACE`. Both issue `NS
 through `namespace_protocol::client::PathWalk`, each carrying as many whole remaining components as
 fit `MAX_LOOKUP_PATH_LEN` and continuing from the returned cap, as std's walk in
 `runtime/ruststd/src/sys/fs/seraph.rs` does, and send `requested_rights` for every component, so the
-returned cap carries at most those rights. The sentinel `0xFFFF` requests "everything the caller is
-allowed", so each component carries the rights the server composes from the parent cap and the entry
-([shared/namespace-protocol/README.md](../namespace-protocol/README.md) § NS_LOOKUP).
+returned cap carries at most those rights. Each request waits at most the caller's `timeout_ms`, and
+each reply is decoded whole (`PathWalk::take_reply`) before any of it is used: a reply the protocol
+does not allow fails the walk, which deletes every cap it took. The sentinel `0xFFFF` requests
+"everything the caller is allowed", so each component carries the rights the server composes from
+the parent cap and the entry ([shared/namespace-protocol/README.md](../namespace-protocol/README.md)
+§ NS_LOOKUP).
 
 ---
 

@@ -393,15 +393,26 @@ fn indexed_file(
     };
     let requested_rights = u64::from(namespace_protocol::rights::READ);
     // SAFETY: `ipc_buf` is devmgr's registered IPC buffer.
-    let walked = unsafe { ns_client::walk_to_file(dir_cap, name, requested_rights, ipc_buf) };
-    let Some(walked) = walked
-    else
+    let walked = unsafe {
+        ns_client::walk_to_file(
+            dir_cap,
+            name,
+            requested_rights,
+            ipc::fs_labels::FS_ANSWER_TIMEOUT_MS,
+            ipc_buf,
+        )
+    };
+    let walked = match walked
     {
-        std::os::seraph::log!(
-            warn: "{}: named by the index, not read, err=NotFound",
-            install.escape_ascii()
-        );
-        return None;
+        Ok(walked) => walked,
+        Err(e) =>
+        {
+            std::os::seraph::log!(
+                warn: "{}: named by the index, not read, err={e:?}",
+                install.escape_ascii()
+            );
+            return None;
+        }
     };
     Some(DriverFile::new(
         walked.file_cap,
@@ -583,13 +594,19 @@ fn installed_file(
     drop(index);
     let requested_rights = u64::from(namespace_protocol::rights::READ);
     // SAFETY: `ipc_buf` is devmgr's registered IPC buffer.
-    let walked = unsafe { ns_client::walk_to_file(dir_cap, entry, requested_rights, ipc_buf) };
-    let Some(walked) = walked
-    else
-    {
-        std::os::seraph::log!(warn: "{}: its installed binary is not found", label);
-        return Err(IndexUnread::Final);
+    let walked = unsafe {
+        ns_client::walk_to_file(
+            dir_cap,
+            entry,
+            requested_rights,
+            ipc::fs_labels::FS_ANSWER_TIMEOUT_MS,
+            ipc_buf,
+        )
     };
+    let walked = walked.map_err(|e| {
+        std::os::seraph::log!(warn: "{label}: its installed binary is not opened, err={e:?}");
+        decls::walk_unread(e)
+    })?;
     let mut copy = Vec::new();
     if copy.try_reserve_exact(path.len()).is_err()
     {

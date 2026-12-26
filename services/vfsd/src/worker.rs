@@ -23,8 +23,8 @@ use ipc::gate::gate;
 use ipc::{IpcMessage, bootstrap, bootstrap_errors, procmgr_labels};
 
 use crate::worker_pool::{
-    ActiveJob, ActiveState, BootstrapState, CreateFromFileOrder, abandon_bootstrap, complete,
-    delete_bootstrap_caps, submit_bootstrap, take_pending_by_badge,
+    ActiveJob, ActiveState, BootstrapState, CreateFromFileOrder, abandon_bootstrap,
+    await_bootstrap, complete, delete_bootstrap_caps, submit_bootstrap, take_pending_by_badge,
 };
 
 /// Bootstrap worker entry. Runs for the process lifetime; spawned by
@@ -127,8 +127,8 @@ fn take_next_active_job(active: &ActiveState) -> ActiveJob
 }
 
 /// Drive `CREATE_FROM_FILE` + `START_PROCESS` for one child, then wait for the
-/// bootstrap delivery the bootstrap worker performs in parallel, or for the
-/// child's death, which ends the wait (`WorkHandle::wait_while_alive`).
+/// bootstrap delivery the bootstrap worker performs in parallel, which the
+/// child's death or its bound ends ([`await_bootstrap`]).
 ///
 /// procmgr posts the child's end to a relay derived from `order.death_queue`
 /// (`CREATE_DEATH_RELAY`).
@@ -214,22 +214,14 @@ fn handle_create_from_file(
         return None;
     };
 
-    match bootstrap_handle.wait_while_alive(death_queue)
-    {
-        Some(true) => Some(process),
-        Some(false) =>
-        {
-            let _ = syscall::cap_delete(process);
-            None
-        }
-        None =>
-        {
-            std::os::seraph::log!(warn: "active worker: the child died before its bootstrap round");
-            abandon_bootstrap(bootstrap_state, badge, bootstrap_handle);
-            let _ = syscall::cap_delete(process);
-            None
-        }
-    }
+    await_bootstrap(
+        bootstrap_state,
+        badge,
+        bootstrap_handle,
+        death_queue,
+        process,
+        ipc_buf,
+    )
 }
 
 /// Send `CREATE_FROM_FILE` for one fs driver, with its argv and env

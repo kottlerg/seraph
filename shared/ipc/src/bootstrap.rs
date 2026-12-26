@@ -605,6 +605,13 @@ pub unsafe fn reply_error(code: u64, ipc_buf: *mut u64) -> Result<(), i64>
 /// this interval.
 pub const WATCH_POLL_MS: u64 = 50;
 
+/// The longest, in milliseconds, from a child's `START_PROCESS` to the end of
+/// its last bootstrap round before a fatal service that created it ends the
+/// rounds ([`serve_round_until`]) and takes the child as hung: a tuning bound,
+/// twice the worst healthy start to a bootstrap request measured under load
+/// (docs/limits.md).
+pub const ROUNDS_BOUND_MS: u64 = 12_000;
+
 /// The exit reason of a thread whose `cap_info(CAP_INFO_THREAD_STATE)` read,
 /// `state`, shows it dead, else `None`. An exited thread gives the reason the
 /// kernel recorded, the low half of the packed state. A cap that no longer

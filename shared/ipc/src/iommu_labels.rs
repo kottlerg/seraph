@@ -122,21 +122,29 @@ pub const MAP_MSI: u64 = 8;
 /// turns remapping off again with it when the kernel does not take the
 /// remappable formats. A restarted driver finds remapping on from the
 /// table and adopts it as it stands, interrupts still delivered through
-/// its entries.
+/// its entries. A request with no answer can have turned remapping on;
+/// devmgr then sets no table up again, and the restarted driver's
+/// [`COMMIT`] turns remapping off.
 ///
 /// Request: `data[0]` = the table's entries, a power of two from 2 to
 /// [`MAX_REMAP_ENTRIES`], or 0 to turn remapping off; `data[1]` = 1 to
 /// ask for 32-bit destinations, 0 for 8-bit ones; `caps[0]` = a Memory
 /// cap on the table, physically contiguous, zeroed when devmgr allocated
 /// it, and of at least 16 bytes an entry, which the driver keeps; none
-/// when turning remapping off. Reply: label `SUCCESS` with `data[0]` = 1
-/// when the destinations are 32-bit, 0 when they are 8-bit; or an error
-/// code, with remapping off (a restarted driver's left as it stood):
-/// `INVALID_REQUEST` for a size outside the bound, a missing or short
-/// table cap, a table already set up, units that translate more than
-/// one PCI segment (an entry names its requester by a source ID with no
-/// segment), an IOMMU family or unit that does not remap interrupts, or
-/// a restarted driver whose units do not remap from the table given.
+/// when turning remapping off, which covers a restarted driver's units
+/// too. Reply: label `SUCCESS` with `data[0]` = 1 when the destinations
+/// are 32-bit, 0 when they are 8-bit; or an error code.
+/// `HARDWARE_TIMEOUT`: a unit did not complete a command, one that
+/// turns remapping off included, now or in an earlier remapping
+/// request; any unit may still remap from the table, and block every
+/// interrupt in the compatibility format. Any other code leaves
+/// remapping as it was: `OUT_OF_RESOURCES` when the table cannot be
+/// mapped, `INVALID_REQUEST` for a size outside the bound, a missing or
+/// short table cap, a table already set up, units that translate more
+/// than one PCI segment (an entry names its requester by a source ID
+/// with no segment), an IOMMU family or unit that does not remap
+/// interrupts, or a restarted driver whose units do not remap from the
+/// table given.
 pub const REMAP_SETUP: u64 = 9;
 /// Make one entry of the remapping table deliver to a CPU's vector for
 /// one requester, replacing what it held; the reply follows the
@@ -170,13 +178,14 @@ pub const REMAP_CLEAR: u64 = 11;
 /// both holding the same ranges under the same domain ID), then
 /// invalidates every unit's translation caches, draining the device
 /// accesses in flight, and on VT-d makes not present every remapping
-/// entry not set since the restart. From the reply on no unit reaches a
+/// entry not set since the restart, or turns interrupt remapping off when
+/// no [`REMAP_SETUP`] was made since. From the reply on no unit reaches a
 /// page of the dead instance's.
 ///
 /// Request: no words. Reply: empty body, label `SUCCESS`, or an
 /// error code: `INVALID_REQUEST` from a driver not started to adopt or
 /// one that has committed already, `HARDWARE_TIMEOUT` when a unit does
-/// not complete an invalidation.
+/// not complete a command.
 pub const COMMIT: u64 = 12;
 
 /// Entries one remapping table holds at most ([`REMAP_SETUP`]): a
@@ -186,6 +195,18 @@ pub const MAX_REMAP_ENTRIES: u64 = 1 << 16;
 /// Faults one [`TAKE_FAULTS`] reply carries: two words each after the
 /// count, within the message's data words.
 pub const MAX_FAULTS_PER_REPLY: usize = (crate::MSG_DATA_WORDS_MAX - 1) / 2;
+
+/// Faults a driver queues between two takes. Past it a newly polled fault is
+/// counted as dropped and not kept; `docs/limits.md` classifies the bound.
+pub const FAULT_QUEUE_CAPACITY: usize = 64;
+
+/// How long, in milliseconds, devmgr waits for the answer to one request:
+/// longer than any request the driver gives up on, which ends at the first
+/// command its unit does not complete within the driver's 1 s, after at most
+/// one further such wait for each unit to turn interrupt remapping off again.
+/// Each driver asserts the bound against its own. An instance that has not
+/// answered by then is destroyed, and restarted.
+pub const IOMMU_ANSWER_TIMEOUT_MS: u64 = 30_000;
 
 /// The requester ID of a PCI function: segment in bits 16..32, bus in
 /// bits 8..16, device in bits 3..8, function in bits 0..3.

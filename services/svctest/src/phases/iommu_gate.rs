@@ -112,7 +112,10 @@ impl Backend for NoUnits
         Err(BackendError::Invalid)
     }
 
-    fn remap_disable(&mut self) {}
+    fn remap_disable(&mut self) -> Result<(), BackendError>
+    {
+        Err(BackendError::Invalid)
+    }
 
     fn remap_set(&mut self, _handle: u16, _entry: RemapEntry) -> Result<(), BackendError>
     {
@@ -139,6 +142,11 @@ impl CapOps for KeepNone
     fn delete(&self, cap: u64)
     {
         let _ = syscall::cap_delete(cap);
+    }
+
+    fn room(&self) -> bool
+    {
+        true
     }
 }
 

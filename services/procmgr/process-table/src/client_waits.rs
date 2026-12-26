@@ -56,9 +56,12 @@
 //! keeps none of them.
 //!
 //! Every request in flight ends: each of its calls on a sender's server is
-//! bounded, and it makes a bounded number of them.
+//! bounded, and so is the time they take in all, by the request's deadline
+//! ([`file_deadline`], `app_read::APP_REQUEST_DEADLINE_MS`) or its budget
+//! (`app_read::WaitBudget`).
 
 use alloc::vec::Vec;
+use syscall_abi::PAGE_SIZE;
 
 use crate::app_read::Deadline;
 
@@ -91,19 +94,52 @@ const WAITER_EXPIRY_NS: u64 = WAITER_EXPIRY_MS * 1_000_000;
 /// for an app's reads, it lets a slow honest server answer a whole read.
 pub const FILE_REQUEST_DEADLINE_MS: u64 = 30_000;
 
-/// The deadline of the file read of a request whose sender stands
-/// `standing`, started at `now_ns`: [`FILE_REQUEST_DEADLINE_MS`] after it for
-/// a sender other than the fatal services, and none for a fatal service, whose
-/// creates and reads at boot gain no failure on a loaded machine; each of
-/// their calls is bounded alone, and their place is their own.
+/// What a fatal service's file read is given past
+/// [`FILE_REQUEST_DEADLINE_MS`] for each page of the length it states: 40 ms,
+/// a server that delivers 100 KiB a second. A fatal service's creates and
+/// reads are the boot's, and one that failed on a loaded machine would cost
+/// the boot a service, so its time grows with what it reads; at this rate the
+/// largest image of the tree, a test program of some 4 MiB, is given 70 s.
+pub const FATAL_READ_PAGE_MS: u64 = 40;
+
+/// The most pages [`FATAL_READ_PAGE_MS`] is given for: 4096, 16 MiB. The
+/// length is the sender's word for what a file's server told it, so without
+/// this a server that states a large file would set its own deadline.
+pub const FATAL_READ_PAGES_MAX: u64 = 4096;
+
+/// The longest a fatal service's file read may take in all, and so the longest
+/// it holds a request worker: 194 s.
+pub const FATAL_READ_DEADLINE_MAX_MS: u64 =
+    FILE_REQUEST_DEADLINE_MS + FATAL_READ_PAGE_MS * FATAL_READ_PAGES_MAX;
+
+const _: () = assert!(FATAL_READ_DEADLINE_MAX_MS == 193_840);
+
+/// The deadline of the file read, of `len` bytes, of a request whose sender
+/// stands `standing`, started at `now_ns`: [`FILE_REQUEST_DEADLINE_MS`] after
+/// it for a sender other than the fatal services, and for a fatal service
+/// [`FATAL_READ_PAGE_MS`] more for each of its pages, at most
+/// [`FATAL_READ_PAGES_MAX`] of them.
 #[must_use]
-pub const fn file_deadline(standing: Standing, now_ns: u64) -> Deadline
+pub const fn file_deadline(standing: Standing, now_ns: u64, len: u64) -> Deadline
 {
-    match standing
+    let ms = match standing
     {
-        Standing::Fatal => Deadline::NONE,
-        Standing::Other { .. } => Deadline::after(now_ns, FILE_REQUEST_DEADLINE_MS),
-    }
+        Standing::Fatal =>
+        {
+            let pages = len.div_ceil(PAGE_SIZE);
+            let counted = if pages < FATAL_READ_PAGES_MAX
+            {
+                pages
+            }
+            else
+            {
+                FATAL_READ_PAGES_MAX
+            };
+            FILE_REQUEST_DEADLINE_MS.saturating_add(counted.saturating_mul(FATAL_READ_PAGE_MS))
+        }
+        Standing::Other { .. } => FILE_REQUEST_DEADLINE_MS,
+    };
+    Deadline::after(now_ns, ms)
 }
 
 /// Why [`ClientWaits::enter`] refused a request.
@@ -409,22 +445,25 @@ mod tests
         start + WAITER_EXPIRY_NS - 1
     }
 
-    // Defect caught: a file read of a sender other than the fatal services
-    // with no bound in all, so a server answering each page just within its
-    // call bound holds a place for minutes; or a fatal service's boot-time
-    // create given a deadline a loaded machine can miss.
+    // Defect caught: a file read with no bound in all, so a server answering
+    // each page just within its call bound holds a place for hours; or a
+    // deadline that grows without end with the size its server states.
     #[test]
-    fn a_file_read_has_a_deadline_unless_its_sender_is_a_fatal_service()
+    fn a_file_read_has_a_deadline_that_grows_only_for_a_fatal_service_and_to_a_cap()
     {
         const PER_CALL_MS: u32 = 10_000;
         let start = 5_000_000_000;
         let end = start + FILE_REQUEST_DEADLINE_MS * 1_000_000;
-        let other = file_deadline(other(3), start);
+        let other = file_deadline(other(3), start, u64::MAX);
         assert_eq!(other.call_timeout(start, PER_CALL_MS), Some(PER_CALL_MS));
         assert_eq!(other.call_timeout(end - 5_000_000, PER_CALL_MS), Some(5));
         assert_eq!(other.call_timeout(end, PER_CALL_MS), None);
-        let fatal = file_deadline(Standing::Fatal, start);
-        assert_eq!(fatal.call_timeout(end * 10, PER_CALL_MS), Some(PER_CALL_MS));
+        let fatal = |len| file_deadline(Standing::Fatal, start, len);
+        let given = |ms: u64| Deadline::after(start, ms);
+        assert_eq!(fatal(1), given(FILE_REQUEST_DEADLINE_MS + 40));
+        assert_eq!(fatal(4 << 20), given(FILE_REQUEST_DEADLINE_MS + 40_960));
+        assert_eq!(fatal(16 << 20), given(FATAL_READ_DEADLINE_MAX_MS));
+        assert_eq!(fatal(u64::MAX), given(FATAL_READ_DEADLINE_MAX_MS));
     }
 
     // Defect caught: a fatal service counted among the other senders, so it

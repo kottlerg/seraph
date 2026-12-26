@@ -29,14 +29,19 @@
 //! table's entries name a requester with no segment), an I/O APIC the MADT
 //! lists has no source ID in the DMAR, the table cannot be set up, or the
 //! kernel refuses the switch, remapping stays off, logged once, and a device's
-//! messages reach the local APICs unchecked, as without an IOMMU. The RISC-V
+//! messages reach the local APICs unchecked, as without an IOMMU. A unit that
+//! does not complete a command, or a driver that does not answer, can leave it
+//! on, which blocks every message in the format the kernel then still uses:
+//! devmgr logs that at ERROR, keeps the table for the boot, and goes on, since
+//! a blocked message is lost and reaches nothing. The restart of a driver that
+//! did not answer turns it off (`iommu_labels::COMMIT`). The RISC-V
 //! IOMMU confines messages by translation instead (`crate::dma`), so riscv64
 //! never turns this on. See `docs/device-management.md` § Interrupt Delivery.
 
 use std::sync::Arc;
 
 use firmware::acpi::IoApic;
-use ipc::iommu_labels;
+use ipc::{iommu_errors, iommu_labels};
 use syscall_abi::{
     CAP_INFO_IRQ_REMAP_ENTRY, CAP_INFO_IRQ_REMAP_HANDLES, IRQ_MODE_LEVEL, IRQ_REMAP_ON,
     IRQ_REMAP_ON_EXTENDED, PAGE_SIZE, remap_entry_unpack,
@@ -151,6 +156,52 @@ impl InterruptRemap
     }
 }
 
+/// Log that `step` failed with `code` and left remapping possibly on, with the
+/// kernel in the compatibility format, which a unit that remaps blocks.
+fn log_not_off(step: &str, code: u64)
+{
+    std::os::seraph::log!(
+        error: "interrupt remapping: {} failed, err={}; a unit may still remap and block every \
+                device interrupt",
+        step,
+        code
+    );
+}
+
+/// Each I/O APIC of the MADT with the source ID `sources` gives for its I/O
+/// APIC ID.
+///
+/// # Errors
+/// What keeps remapping off: the MADT lists none, one has no source ID, or no
+/// memory.
+fn pair_io_apics(
+    firmware: &crate::caps::Firmware,
+    sources: &[(u8, u16)],
+) -> Result<Vec<(IoApic, u16)>, &'static str>
+{
+    let io_apics = locate_table_by_sig(firmware, *b"APIC")
+        .and_then(|madt| {
+            with_acpi_table(firmware, madt, |bytes| {
+                firmware::acpi::madt_io_apics(bytes).map(Iterator::collect::<Vec<_>>)
+            })
+        })
+        .filter(|a| !a.is_empty())
+        .ok_or("no I/O APIC in the MADT")?;
+    let mut paired = Vec::new();
+    paired
+        .try_reserve(io_apics.len())
+        .map_err(|_| "no memory")?;
+    for io_apic in io_apics
+    {
+        let &(_, source) = sources
+            .iter()
+            .find(|(id, _)| *id == io_apic.id)
+            .ok_or("an I/O APIC has no source ID in the DMAR")?;
+        paired.push((io_apic, source));
+    }
+    Ok(paired)
+}
+
 /// Turn interrupt remapping on through `authority`, an `Interrupt` cap
 /// carrying `RIGHTS_IRQ_MINT`, before any interrupt source exists, when the
 /// IOMMU is VT-d and the firmware offers it (module doc). `None`, logged
@@ -175,33 +226,7 @@ pub fn enable(
         off(obstacle.why());
         return None;
     }
-    let io_apics = locate_table_by_sig(firmware, *b"APIC").and_then(|madt| {
-        with_acpi_table(firmware, madt, |bytes| {
-            firmware::acpi::madt_io_apics(bytes).map(Iterator::collect::<Vec<_>>)
-        })
-    });
-    let Some(io_apics) = io_apics.filter(|a| !a.is_empty())
-    else
-    {
-        off("no I/O APIC in the MADT");
-        return None;
-    };
-    let mut paired = Vec::new();
-    if paired.try_reserve(io_apics.len()).is_err()
-    {
-        off("no memory");
-        return None;
-    }
-    for io_apic in io_apics
-    {
-        let Some(&(_, source)) = sources.iter().find(|(id, _)| *id == io_apic.id)
-        else
-        {
-            off("an I/O APIC has no source ID in the DMAR");
-            return None;
-        };
-        paired.push((io_apic, source));
-    }
+    let io_apics = pair_io_apics(firmware, &sources).map_err(off).ok()?;
     let Some(entries) = syscall::cap_info(authority, CAP_INFO_IRQ_REMAP_HANDLES)
         .ok()
         .map(|handles| handles.max(2).next_power_of_two())
@@ -227,6 +252,12 @@ pub fn enable(
     let extended = match client.remap_setup(entries, !flags.x2apic_opt_out, table)
     {
         Ok(extended) => extended,
+        // A unit may read the table, so its pages stay held.
+        Err(iommu_errors::HARDWARE_TIMEOUT) =>
+        {
+            log_not_off("table setup", iommu_errors::HARDWARE_TIMEOUT);
+            return None;
+        }
         Err(code) =>
         {
             let _ = syscall::cap_delete(table);
@@ -244,11 +275,14 @@ pub fn enable(
     };
     if let Err(e) = syscall::irq_remap(authority, setting)
     {
-        client.remap_off();
         std::os::seraph::log!(
-            warn: "interrupt remapping off: kernel refused the switch, err={}",
+            warn: "interrupt remapping refused by the kernel, turning it off, err={}",
             e
         );
+        if let Err(code) = client.remap_off()
+        {
+            log_not_off("turn-off", code);
+        }
         return None;
     }
     std::os::seraph::log!(
@@ -256,8 +290,5 @@ pub fn enable(
         entries,
         if extended { 32u64 } else { 8u64 }
     );
-    Some(InterruptRemap {
-        client,
-        io_apics: paired,
-    })
+    Some(InterruptRemap { client, io_apics })
 }

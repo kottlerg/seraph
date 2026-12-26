@@ -290,7 +290,7 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     super::logd_sinks::kill(authority, rtc, "RTC");
     super::logd_sinks::await_gone(authority, rtc, RTC_DRIVER_NAME, "RTC");
     let mut settled = (Settle::TimedOut, 0);
-    super::oom::critical_window(caps, &up, phase, || {
+    super::oom::critical_window(caps, up, phase, || {
         // The driver's death post waits on devmgr's queue: the restart it
         // admits makes its create now, with the pool at the growth floor.
         drop(suspended.take());

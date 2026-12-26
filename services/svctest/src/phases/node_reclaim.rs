@@ -94,7 +94,7 @@ fn node_reclaim_phase(caps: &Caps)
     assert_ne!(authority, 0, "{PHASE}: no debug authority");
 
     // The hog's list is made before the baseline, so it is not a change of it.
-    let mut hog = Hog::new(&ServersUp::await_all(caps, PHASE));
+    let mut hog = Hog::new(ServersUp::await_all(caps, PHASE));
     // An earlier phase that took the level to `LOW` may have had memmgr evict
     // chunks of any process: make them resident first, so the store starts
     // empty.

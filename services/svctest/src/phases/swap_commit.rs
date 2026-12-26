@@ -178,7 +178,7 @@ fn swap_commit_phase(caps: &Caps)
         return;
     };
     let up = ServersUp::await_all(caps, PHASE);
-    let w = write_past_draw_room(&up, caps.logd_query, PHASE, STEP_PAGES);
+    let w = write_past_draw_room(up, caps.logd_query, PHASE, STEP_PAGES);
     std::os::seraph::log!(
         "{PHASE}: writes past the draw room read back, within={within} past={past} written={} \
          pages first_step={STEP_PAGES} pages room={} pages held={} resumed={} lent={} pages \
@@ -202,7 +202,7 @@ fn commit_lend_phase(caps: &Caps)
         return;
     };
     let up = ServersUp::await_all(caps, LEND_PHASE);
-    let w = write_past_draw_room(&up, caps.logd_query, LEND_PHASE, 0);
+    let w = write_past_draw_room(up, caps.logd_query, LEND_PHASE, 0);
     std::os::seraph::log!(
         "{LEND_PHASE}: writes from a cold commitment at the floor read back, written={} pages \
          room={} pages held={} resumed={} lent={} pages stall={stall_ms} ms",
@@ -520,7 +520,7 @@ fn write_pages(phase: &str) -> u64
 /// back once svctest's grants are returned. It requires no hold, since
 /// direct reclaim may serve every draw at once, and so does not test the hold
 /// and its resume.
-fn write_past_draw_room(up: &ServersUp, query: u64, phase: &'static str, first: u64) -> Written
+fn write_past_draw_room(up: ServersUp, query: u64, phase: &'static str, first: u64) -> Written
 {
     let mut lines = Lines::after(newest_seq(query));
     let pages = write_pages(phase);

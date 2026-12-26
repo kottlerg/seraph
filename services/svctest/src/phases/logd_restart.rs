@@ -286,7 +286,7 @@ pub fn logd_reserve_phase(caps: &Caps)
     let suspender = Suspender::new(phase);
     let mut killed_us = 0;
     let mut served = false;
-    super::oom::critical_window(caps, &up, phase, || {
+    super::oom::critical_window(caps, up, phase, || {
         creates.cold_walks();
         creates.creates();
         killed_us = super::oom::elapsed_us();

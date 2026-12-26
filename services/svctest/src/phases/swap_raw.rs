@@ -345,7 +345,7 @@ fn swap_raw_phase(caps: &Caps)
     assert_ne!(authority, 0, "{PHASE}: no debug authority");
     assert_ne!(swap, 0, "{PHASE}: no memmgr.swap seed");
 
-    let mut hog = Hog::new(&ServersUp::await_all(caps, PHASE));
+    let mut hog = Hog::new(ServersUp::await_all(caps, PHASE));
     let _ = settle_resident(authority, PHASE, None);
     let baseline = phase_baseline(PHASE);
     let reserve = pool().reserve_pages();

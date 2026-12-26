@@ -141,7 +141,7 @@ fn superpage_phase(caps: &Caps)
     let authority = caps.debug_authority;
     assert_ne!(authority, 0, "{PHASE}: no debug authority");
 
-    let mut hog = Hog::new(&ServersUp::await_all(caps, PHASE));
+    let mut hog = Hog::new(ServersUp::await_all(caps, PHASE));
     let _ = settle_resident(authority, PHASE, None);
     let baseline = phase_baseline(PHASE);
     let reserve = pool().reserve_pages();

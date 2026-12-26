@@ -268,7 +268,7 @@ fn crashd_live_core_phase(caps: &Caps)
 
 fn crashd_oom_hold_phase(caps: &Caps)
 {
-    check_oom_hold(&ServersUp::await_all(caps, "crashd_oom_hold"));
+    check_oom_hold(caps);
 }
 
 /// The names of crashme's complete cores in [`CORE_DIR`].
@@ -545,8 +545,9 @@ fn start_toucher() -> Toucher
     clippy::zombie_processes,
     reason = "the child is returned at `full`, and the caller waits on it (`wait_bounded`)"
 )]
-fn start_filler(_: &ServersUp, hold_ms: u64) -> Child
+fn start_filler(up: ServersUp, hold_ms: u64) -> Child
 {
+    up.spend();
     let mut child = Command::new("/system/tests/fixtures/programs/crashme")
         .arg("oom-fill")
         .arg(hold_ms.to_string())
@@ -617,7 +618,7 @@ fn wait_within(child: &mut Child, what: &str, bound: Duration) -> ExitStatus
     reason = "ExitStatus::code() is i32, but exit reasons are non-negative (fault 0x1000+vector); \
               the u64 cast preserves the value"
 )]
-fn check_oom_hold(up: &ServersUp)
+fn check_oom_hold(caps: &Caps)
 {
     let stall_ms = super::oom::crashd_stall("crashd_oom_hold")
         .expect("crashd_oom_hold: crashd's recipe is not staged or holds no fault");
@@ -628,6 +629,7 @@ fn check_oom_hold(up: &ServersUp)
     let timeout_fill_ms =
         u64::try_from(toucher_bound.saturating_add(OOM_WAIT).as_millis()).unwrap_or(u64::MAX);
     // A fault the hold resumes.
+    let up = ServersUp::await_all(caps, "crashd_oom_hold");
     let mut toucher = start_toucher();
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
     let mut filler = start_filler(up, RESUME_FILL_MS);
@@ -661,6 +663,7 @@ fn check_oom_hold(up: &ServersUp)
     }
 
     // A fault the hold times out on.
+    let up = ServersUp::await_all(caps, "crashd_oom_hold");
     let before = cores();
     let mut toucher = start_toucher();
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();

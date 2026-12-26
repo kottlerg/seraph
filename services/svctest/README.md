@@ -1052,7 +1052,7 @@ before the fill it has procmgr retain the identity app's body, so a create of
 `FILE_MISMATCH`, since it reads the file, until a create of the identity app has the body retained
 again.
 
-Each phase that fills memmgr's pool first waits for the boot servers `revoke-server` and
+Each phase that fills memmgr's pool waits before each fill for the boot servers `revoke-server` and
 `owner-server`: `oom_policy`, `rtc_create_retry`, `logd_reserve`, `memmgr_swap`,
 `memmgr_node_reclaim`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`, `swapd`,
 `memmgr_swap_commit` and `memmgr_commit_lend` when crashd holds faults, and `crashd_oom_hold`. oomd
@@ -1064,7 +1064,8 @@ making its heap: each process listed without a name, as the leaders and a few se
 the attach through `caps[33]`, or has its main thread in a wait other than an IPC call. It logs
 `<phase>: boot servers up again after <n> ms` when it had to wait. The other boot profiles have no
 restart, or one, which `sessiond_operator` spends. What fills the pool takes the wait's result
-(`session_servers::ServersUp`), so a new phase that fills it through them cannot leave the wait out.
+(`session_servers::ServersUp`) and spends it, so a phase that fills it through them again, or a new
+one, cannot leave the wait out.
 
 The `sessiond_profiles` phase (`phases/sessiond.rs`, the first after the startup and fixture-check
 phases) reads sessiond's log through `caps[6]` twice. It reads sessiond's start as soon as sessiond

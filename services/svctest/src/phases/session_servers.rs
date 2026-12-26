@@ -18,8 +18,8 @@
 //! resolver under the endpoint's name and resolves a SEND on it, which the
 //! next restart revokes.
 //!
-//! A phase that fills memory takes a [`ServersUp`] first, the wait for the
-//! servers an earlier phase had stopped.
+//! A phase that fills memory takes a [`ServersUp`] before each fill, the wait
+//! for the servers an earlier fill had stopped.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -213,9 +213,10 @@ const RESTARTING: [(&str, u32); 2] = [("revoke-server", REVOKE_RANK), ("owner-se
 /// for a start beside the load of the phase before. A test wait bound.
 const SERVERS_WAIT: Duration = Duration::from_secs(60);
 
-/// Shows that every server of [`RESTARTING`] ran when the phase holding it
-/// began. What fills memmgr's pool takes one (`super::swap::Hog`,
-/// `super::oom::critical_window`, `super::crashd`'s filler).
+/// Shows that every server of [`RESTARTING`] ran when it was made. What fills
+/// memmgr's pool takes one (`super::swap::Hog`, `super::oom::critical_window`,
+/// `super::crashd`'s filler, `super::swapd`'s write-out), and it is spent by
+/// one fill: oomd may stop the servers in any.
 ///
 /// oomd stops the boot servers in a phase that holds memory critical for its
 /// grace, and sessiond starts each again 10 s later, once the level it reads is
@@ -253,6 +254,12 @@ impl ServersUp
             );
         }
         Self(())
+    }
+
+    /// Begin the fill this wait was for: a later one takes another.
+    pub(super) fn spend(self)
+    {
+        let Self(()) = self;
     }
 }
 

@@ -135,7 +135,7 @@ the mount's driver and to tear it down:
 | `process` | procmgr's process handle for the driver, from the create reply |
 | `instance` | The driver's instance number, one per driver vfsd starts, a restart's included; each session's endpoint to the driver is kept under it (§ Per-session driver endpoints) |
 | `death_queue` | `RECV` on the driver's death queue (below) |
-| `partition` | The partition cap virtio-blk returned on `REGISTER_PARTITION`, one grant of the partition; the driver holds a `cap_derive` (`SEND_GRANT`) of it, and vfsd cuts the driver off the partition by revoking that derivation, retiring the grant (`BLK_RETIRE_PARTITION` on this cap), which ends the block regions the driver registered, and deleting this cap (§ Revocation). A restart replaces it with a new grant |
+| `grant` | The grant cap virtio-blk returned on `REGISTER_PARTITION` beside the partition cap the driver holds; vfsd cuts the driver off the partition by retiring the grant (`BLK_RETIRE_PARTITION` on this cap), which ends the partition cap and the block regions the driver registered, and deleting this cap (§ Revocation). A restart replaces it with a new grant's |
 | `disk` | The index, in vfsd's disk list, of the disk that holds the partition |
 | `length_lba` | The partition's length in blocks; with `first_lba`, the range a restart registers again |
 | `first_lba` | The partition's first LBA on that disk; with `disk`, it names the partition, so a `MOUNT` of a partition a record holds, mounted or being removed, is refused before its driver is spawned and one driver serves a partition |
@@ -206,14 +206,13 @@ the mount at a path in this order:
    request ends the unmount: `restore_mount` puts the record back, and its death queue back in
    the watch set, and vfsd replies `BUSY`. When the mount's disk was lost meanwhile, vfsd then
    unmounts the mount as the loss does (§ Driver death and device loss) and replies `NO_MOUNT`.
-3. Otherwise, whether the driver answered `SUCCESS` (it has released every open and exits),
-   anything else, or nothing in time, tear the driver down without relying on it: cut off the
-   record's `partition` grant, its block regions with it (§ Revocation), so the driver reaches
-   the disk no more; revoke and delete
-   its `endpoint`, which invalidates every cap derived from it (§ Revocation) and stops a driver
-   still receiving; wait, bounded, for the death on the record's `death_queue`; then send
-   `DESTROY_PROCESS` on the record's `process`, which a driver that exited takes as a no-op, and
-   delete the process handle and the death queue.
+3. Otherwise, whether the driver answered `SUCCESS` (it has released every open and exits), anything
+   else, or nothing in time, tear the driver down without relying on it: retire the grant that the
+   record's `grant` cap names, its block regions with it (§ Revocation), so the driver reaches the
+   disk no more; revoke and delete its `endpoint`, which invalidates every cap derived from it (§
+   Revocation) and stops a driver still receiving; wait, bounded, for the death on the record's
+   `death_queue`; then send `DESTROY_PROCESS` on the record's `process`, which a driver that exited
+   takes as a no-op, and delete the process handle and the death queue.
 4. `remove_mount` the record. When the node stays visible because a mount below it remains, it
    is now a synthetic intermediate with no fall-through cap (`needs_fallthrough`); vfsd walks the
    root mount for it as an install walks for the intermediates it makes visible, each lookup
@@ -298,21 +297,20 @@ restarted: its driver's death ends vfsd (§ Driver death and device loss).
 - **Begin.** In the hold that takes the death, the watch thread charges the budget and holds the
   mount *restarting* (`VfsdRootBackend::begin_restart`), and takes its death queue out of the set.
   While restarting, the mount is crossed by no lookup and its name stays visible: a lookup that
-  would cross it is answered `IoError`, never resolved through the root filesystem, an `UNMOUNT`
-  of it is answered `NO_MOUNT` and a `MOUNT` at its path `TABLE_FULL`, as during a removal, and
-  a disk's loss passes it. The watch thread then tears the dead instance down: it cuts off the
-  record's `partition` grant, the block regions registered through it with it (§ Revocation);
-  revokes and
-  deletes the driver's service endpoint, which invalidates every cap derived from it, every cap a
-  client holds through the mount among them, so each fails closed; and destroys what is left of the
-  process and deletes its handle and death queue, and ends every session's endpoint to the dead
-  instance (§ Per-session driver endpoints). It starts the new driver on a thread of its own,
-  since that start reads the root filesystem and can block, while the watch thread must stay free
-  to see the root's death and a disk's loss.
+  would cross it is answered `IoError`, never resolved through the root filesystem, an `UNMOUNT` of
+  it is answered `NO_MOUNT` and a `MOUNT` at its path `TABLE_FULL`, as during a removal, and a
+  disk's loss passes it. The watch thread then tears the dead instance down: it retires the grant
+  that the record's `grant` cap names, the block regions registered through it with it (§
+  Revocation); revokes and deletes the driver's service endpoint, which invalidates every cap
+  derived from it, every cap a client holds through the mount among them, so each fails closed; and
+  destroys what is left of the process and deletes its handle and death queue, and ends every
+  session's endpoint to the dead instance (§ Per-session driver endpoints). It starts the new driver
+  on a thread of its own, since that start reads the root filesystem and can block, while the watch
+  thread must stay free to see the root's death and a disk's loss.
 - **Start.** The restart thread checks that the disk is not removed, cuts off the dead driver's
   grant when the watch thread's cut-off of it failed (§ Revocation), registers the partition's range
-  (`first_lba`, `length_lba`) again through the disk's whole-disk cap, a new grant under a new
-  badge, derives the driver's partition cap from it, and starts a driver on a new service endpoint,
+  (`first_lba`, `length_lba`) again through the disk's whole-disk cap, a new grant, and starts a
+  driver with its partition cap on a new service endpoint,
   with a new death queue, as a runtime `MOUNT` does: from the installed `/system/services/fs/fatfs`,
   through `CREATE_FROM_FILE`, never from the boot module, named `fatfs:` and the mount's path, and
   probed with `FS_MOUNT`. Every spawn, a `MOUNT`'s and a restart's, ends: the wait for the new
@@ -462,26 +460,22 @@ That authority is the driver's original endpoint (a driver's service and
 namespace endpoint are one), which vfsd keeps in the mount record
 (`endpoint`, § Mount record): the record's `cap`, the root mount's
 badged fall-through cap, and the driver's own receive copy all derive
-from it. The driver's block-device authority is revoked the same way,
-through the record's `partition`, from which the driver's partition cap
-derives.
-That revoke does not reach the block regions the driver registered
-through the partition, whose caps virtio-blk mints from its own endpoint,
-nor a request the driver sent before it. `partition` is one grant, and
-vfsd ends it in virtio-blk's order: revoke the derivations, retire the
-grant (`BLK_RETIRE_PARTITION` on `partition`), after which virtio-blk ends
-the grant's regions and serves no request carrying its badge whenever it
-was sent, then delete `partition`
+from it. The driver's block-device authority is one grant of virtio-blk's,
+which vfsd ends through the record's `grant`: it retires the grant
+(`BLK_RETIRE_PARTITION` on `grant`), after which virtio-blk ends the
+grant's regions and its endpoint, revoking the driver's partition cap and
+region caps, and serves no request of the driver whenever it was sent; then
+vfsd deletes `grant`
 ([virtio-blk README](../../drivers/virtio/blk/README.md#grants-and-regions)
 § Grants and regions). A partition granted again is registered again, a
-new grant under a new badge; a restart and each swap hand-out do so. The
+new grant; a restart and each swap hand-out do so. The
 block driver's death makes the retire fail with the grant already gone. A
-retire answered `OUT_OF_BOUNDS` on `partition` finds the badge already
-retired, by its holder or by an earlier retire whose reply was lost, and
-completes the cut-off
+retire answered `OUT_OF_BOUNDS` on `grant` finds the grant already
+retired, by an earlier retire whose reply was lost, and completes the
+cut-off
 ([virtio-blk README](../../drivers/virtio/blk/README.md#label-10-blk_retire_partition)
 § Label 10). Any other failure is logged, and vfsd then keeps the cap: the
-driver may still hold a region of the grant. vfsd grants a partition to a
+driver may still reach the partition. vfsd grants a partition to a
 mount only through its ledger of grants (`src/grants.rs`), which allows one
 grant of a partition at a time and holds the kept cap of each whose cut-off
 failed. The next `MOUNT` or restart that wants the partition cuts that grant

@@ -12,8 +12,8 @@
 //! whose blocks it reads first and writes back before it unregisters its
 //! regions. On that partition:
 //!
-//! - the driver's request gate refuses, on the partition cap and on a region
-//!   cap, an unknown label, a request on a cap of the other kind,
+//! - the driver's request gate refuses, on the partition cap, on a region cap
+//!   and on the grant cap, an unknown label, a request on a cap of another kind,
 //!   `REGISTER_PARTITION` without the mount right, and a data word or a
 //!   capability too many or too few ([`gate_refusals`]);
 //! - a pattern written from one page of a region reads back into another page
@@ -44,18 +44,19 @@
 //! - no retype carves a registered region's pages, with svctest's own view of
 //!   them unmapped, until the region is unregistered, and a registration of a
 //!   region holding a kernel object is refused `DEVICE_FAULT`;
-//! - `BLK_RETIRE_PARTITION` on the partition cap after a revoke of a
-//!   derivation of it ends every region registered through the derivation, a
-//!   registration a thread sends in a loop on the derivation while the revoke
-//!   and the retire run included; every later request on the retired cap is
-//!   refused `OUT_OF_BOUNDS`, a registration, a geometry request and a second
-//!   retire among them, also once the range is registered again as a new
-//!   grant, which registers a region; the phase retires the new grant at its
-//!   end.
+//! - while [`BACKLOG_THREADS`] threads keep reads of one grant queued, a
+//!   request on the whole-disk cap and one on another grant are answered after
+//!   a few of them, not after all ([`backlog_of_one_grant`]);
+//! - `BLK_RETIRE_PARTITION` on the grant cap ends every region of the grant
+//!   and every cap its holder has on the partition, a registration a thread
+//!   sends in a loop on a derivation of the partition cap while the retire
+//!   runs included: none is served after it. A second retire is refused
+//!   `OUT_OF_BOUNDS`. The range registered again is a new grant, which
+//!   registers a region, and the phase retires it at its end.
 
 use std::os::seraph::{current_ipc_buf, startup_info};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ipc::{IpcMessage, blk_errors, blk_labels};
@@ -110,7 +111,16 @@ const CHILD_STOP_BADGE: u64 = 0x5B02;
 /// mounted filesystems and swapd hold on the same disk.
 const MANY_GRANTS: usize = 20;
 
-/// How long svctest waits for the driver to end a dead child's registration.
+/// Threads that keep reads of one grant queued ([`backlog_of_one_grant`]).
+const BACKLOG_THREADS: usize = 16;
+
+/// Requests [`backlog_of_one_grant`] makes beside the queued reads, on each cap.
+const BACKLOG_PROBES: usize = 33;
+
+/// Copies of region b's cap that must go with its registration.
+const REGION_CAP_COPIES: usize = 64;
+
+/// How long svctest waits for the driver to revoke an ended region's caps.
 /// A test wait bound.
 const REVOKE_WAIT: Duration = Duration::from_secs(60);
 
@@ -154,17 +164,26 @@ fn geometry(cap: u64, what: &str) -> (u64, u64)
     (reply.word(0), reply.word(1))
 }
 
-/// The reply label of `BLK_GET_GEOMETRY` on `cap`.
-fn geometry_label(cap: u64) -> u64
-{
-    let msg = IpcMessage::new(blk_labels::BLK_GET_GEOMETRY);
-    call(cap, &msg, "BLK_GET_GEOMETRY").label
-}
-
 /// Whether `cap` names no capability in svctest's `CSpace`.
 fn gone(cap: u64) -> bool
 {
     syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_err()
+}
+
+/// Wait until each of `caps` names no capability in svctest's `CSpace`: the
+/// driver answers a request that ends a region or a grant before its reaper
+/// thread has revoked the caps of it.
+fn await_gone(caps: &[u64], what: &str)
+{
+    let start = Instant::now();
+    while !caps.iter().all(|&cap| gone(cap))
+    {
+        assert!(
+            start.elapsed() < REVOKE_WAIT,
+            "blk_regions: {what}: a cap of what ended was not revoked"
+        );
+        let _ = syscall::thread_yield();
+    }
 }
 
 /// A region svctest registered: its region and liveness caps, the grant it
@@ -318,10 +337,13 @@ impl Region
             blk_errors::SUCCESS,
             "blk_regions: {what}: BLK_UNREGISTER_REGION status"
         );
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+        let after = unsafe { ipc::ipc_call(self.cap, &msg, current_ipc_buf()) };
         assert!(
-            gone(self.cap) && gone(self.liveness),
-            "blk_regions: {what}: a cap of the unregistered region survived its unregistration"
+            after.is_err() || after.is_ok_and(|r| r.label != blk_errors::SUCCESS),
+            "blk_regions: {what}: a request on the unregistered region's cap was served"
         );
+        await_gone(&[self.cap, self.liveness], what);
         self.release(what);
     }
 
@@ -364,7 +386,8 @@ fn blk_regions_phase(caps: &Caps)
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
     let disk = unsafe { ipc::first_device(caps.block_class, current_ipc_buf()) }
         .unwrap_or_else(|e| panic!("blk_regions: QUERY_DEVICE on the block class ({e:?})"));
-    let (partition, block, blocks) = scratch_partition(disk);
+    let scratch = scratch_partition(disk);
+    let (partition, block, blocks) = (scratch.cap, scratch.block, scratch.blocks);
     let per_page = syscall_abi::PAGE_SIZE
         .checked_div(block)
         .expect("block size checked nonzero");
@@ -387,7 +410,7 @@ fn blk_regions_phase(caps: &Caps)
     );
     let saved = a.get(0, page().checked_mul(2).expect("two pages fit a usize"));
 
-    gate_refusals(partition, a.cap);
+    gate_refusals(partition, a.cap, scratch.grant);
     round_trip(&a, per_page);
     refusals(&a, per_page, blocks);
     let (b, read_only) = own_regions(&a, partition, per_page);
@@ -410,15 +433,28 @@ fn blk_regions_phase(caps: &Caps)
     revoked_memory(partition);
     released_while_mapped(partition);
     retype_while_mapped(partition);
-    retire_after_revoke(disk, partition);
+    backlog_of_one_grant(disk);
+    retire_ends_the_holder(disk, &scratch);
 
     let _ = syscall::cap_delete(disk);
     std::os::seraph::log!("blk_regions: blocks of {}", byte_size::ByteSize(block));
 }
 
-/// Register the scratch partition on the whole-disk cap `disk`: the
-/// partition cap, the block size, and the partition's length in blocks.
-fn scratch_partition(disk: u64) -> (u64, u64, u64)
+/// A grant of the scratch partition.
+struct Scratch
+{
+    /// The partition cap.
+    cap: u64,
+    /// The grant cap.
+    grant: u64,
+    /// The disk's block size in bytes.
+    block: u64,
+    /// The partition's length in blocks.
+    blocks: u64,
+}
+
+/// Register the scratch partition on the whole-disk cap `disk`.
+fn scratch_partition(disk: u64) -> Scratch
 {
     let (block, disk_blocks) = geometry(disk, "whole disk");
     assert!(
@@ -440,30 +476,36 @@ fn scratch_partition(disk: u64) -> (u64, u64, u64)
         .word(1, blocks)
         .build();
     let reply = call(disk, &msg, "REGISTER_PARTITION");
-    let partition = match (reply.label, reply.caps())
+    let (cap, grant) = match (reply.label, reply.caps())
     {
-        (blk_errors::SUCCESS, &[cap]) => cap,
+        (blk_errors::SUCCESS, &[cap, grant]) => (cap, grant),
         (label, caps) => panic!(
             "blk_regions: REGISTER_PARTITION status {label:#x} with {} caps",
             caps.len()
         ),
     };
     assert_eq!(
-        geometry(partition, "scratch partition"),
+        geometry(cap, "scratch partition"),
         (block, blocks),
         "blk_regions: the scratch partition's geometry"
     );
-    (partition, block, blocks)
+    Scratch {
+        cap,
+        grant,
+        block,
+        blocks,
+    }
 }
 
 /// The refusals of the driver's gate, on `partition`, a client badge with no
-/// right whose cap carries `GRANT`, and on `region`, a badge of the region kind
-/// whose cap carries none: a label the driver does not serve, among them the two
-/// numbers its table leaves unassigned; a request on a cap of the other kind;
+/// right whose cap carries `GRANT`, and on `region` and `grant`, badges of the
+/// region and grant kinds whose caps carry none: a label the driver does not
+/// serve, among them the two numbers its table leaves unassigned; a request on
+/// a cap of another kind;
 /// `REGISTER_PARTITION` without the mount right; and a data word or a capability
 /// more or fewer than the label asks. The gate refuses each before a handler
 /// reads the request, so none of them needs the region or the partition again.
-fn gate_refusals(partition: u64, region: u64)
+fn gate_refusals(partition: u64, region: u64, grant: u64)
 {
     let gate = |send, server| GateCheck {
         table: &blk_labels::TABLE,
@@ -481,6 +523,7 @@ fn gate_refusals(partition: u64, region: u64)
         blk_labels::BLK_READ_REGION,
         blk_labels::BLK_WRITE_REGION,
         blk_labels::BLK_UNREGISTER_REGION,
+        blk_labels::BLK_RETIRE_PARTITION,
     ]
     {
         on_partition.refuses_wrong_kind(label);
@@ -488,7 +531,6 @@ fn gate_refusals(partition: u64, region: u64)
     for label in [
         blk_labels::BLK_GET_GEOMETRY,
         blk_labels::BLK_REGISTER_REGION,
-        blk_labels::BLK_RETIRE_PARTITION,
     ]
     {
         on_partition.refuses_extra_words(label);
@@ -512,6 +554,20 @@ fn gate_refusals(partition: u64, region: u64)
         on_region.refuses_extra_words(label);
     }
     on_region.refuses_extra_words(blk_labels::BLK_UNREGISTER_REGION);
+
+    let on_grant = gate(grant, "virtio-blk, on a grant cap");
+    for label in [
+        blk_labels::REGISTER_PARTITION,
+        blk_labels::BLK_GET_GEOMETRY,
+        blk_labels::BLK_REGISTER_REGION,
+        blk_labels::BLK_READ_REGION,
+        blk_labels::BLK_WRITE_REGION,
+        blk_labels::BLK_UNREGISTER_REGION,
+    ]
+    {
+        on_grant.refuses_wrong_kind(label);
+    }
+    on_grant.refuses_extra_words(blk_labels::BLK_RETIRE_PARTITION);
 }
 
 /// With three regions on `partition`, a fourth registers and a fifth is
@@ -548,7 +604,8 @@ fn region_limit(partition: u64)
 /// bounded by its live grants and by devmgr's `MAX_MAPPINGS_PER_DEVICE`, past
 /// which virtio-blk refuses a registration `REGION_LIMIT`; these 80 and the
 /// regions already on the disk stay under it. They pass the bindings of
-/// virtio-blk's first sweep queue (64), so the driver makes a second. A read
+/// virtio-blk's first sweep queue (64), so the driver makes a second, and
+/// their capabilities pass the `CSpace` slots it starts with, so it tops those up. A read
 /// through the last region must succeed; each grant's retire must then end its
 /// regions, whose caps are revoked, and the grants are deleted.
 fn many_regions(disk: u64)
@@ -556,12 +613,12 @@ fn many_regions(disk: u64)
     let mut grants = Vec::with_capacity(MANY_GRANTS);
     for g in 0..MANY_GRANTS
     {
-        let (grant, _, _) = scratch_partition(disk);
+        let grant = scratch_partition(disk);
         let mut regions = Vec::with_capacity(MAX_REGIONS_PER_PARTITION);
         for r in 0..MAX_REGIONS_PER_PARTITION
         {
             let what = format!("region {r} of grant {g}");
-            let region = Region::register(grant, blk_labels::REGION_DEVICE_READS_WRITES, &what)
+            let region = Region::register(grant.cap, blk_labels::REGION_DEVICE_READS_WRITES, &what)
                 .unwrap_or_else(|label| panic!("blk_regions: {what} refused ({label:#x})"));
             regions.push(region);
         }
@@ -580,29 +637,32 @@ fn many_regions(disk: u64)
         );
     for (grant, regions) in grants
     {
-        retire(
-            grant,
-            blk_errors::SUCCESS,
-            "the retire of a grant of many regions",
-        );
+        end_scratch(&grant, "the retire of a grant of many regions");
         for region in regions
         {
-            assert!(
-                gone(region.cap) && gone(region.liveness),
-                "blk_regions: one of many regions outlived its grant's retire"
+            await_gone(
+                &[region.cap, region.liveness],
+                "one of many regions, its grant retired",
             );
             region.release("one of many regions");
         }
-        let _ = syscall::cap_delete(grant);
     }
 }
 
-/// Unregister `b`: a read on its region cap must fail to be delivered, and
+/// Unregister `b`, whose region cap svctest derived copies from: every copy
+/// must be revoked, a read on the region cap must fail to be delivered, and
 /// `a`, beside it, must still read.
 fn unregistration(a: &Region, b: Region, per_page: u64)
 {
     let b_cap = b.cap;
+    let copies: Vec<u64> = (0..REGION_CAP_COPIES)
+        .map(|_| {
+            syscall::cap_derive(b_cap, syscall::RIGHTS_EP_SEND)
+                .expect("blk_regions: a copy of region b's cap")
+        })
+        .collect();
     b.unregister("region b");
+    await_gone(&copies, "the copies of region b's cap");
     let dead = IpcMessage::builder(blk_labels::BLK_READ_REGION)
         .word(0, 0)
         .word(1, per_page)
@@ -834,9 +894,9 @@ fn revoked_memory(partition: u64)
         blk_errors::OUT_OF_BOUNDS,
         "blk_regions: a transfer on a region whose Memory cap was revoked"
     );
-    assert!(
-        gone(region.cap) && gone(region.liveness),
-        "blk_regions: a region whose Memory cap was revoked outlived its next transfer"
+    await_gone(
+        &[region.cap, region.liveness],
+        "a region whose Memory cap was revoked, after its next transfer",
     );
     region.release("region of a revoked cap");
 }
@@ -878,10 +938,7 @@ fn released_while_mapped(partition: u64)
         blk_errors::OUT_OF_BOUNDS,
         "blk_regions: {what}: a transfer on the released region"
     );
-    assert!(
-        gone(cap) && gone(liveness),
-        "blk_regions: {what}: the released region outlived its next transfer"
-    );
+    await_gone(&[cap, liveness], what);
     super::memmgr::await_deferred_at_most(
         baseline,
         "blk_regions: the released region's pages after its mapping ended",
@@ -947,21 +1004,98 @@ fn retype_while_mapped(partition: u64)
     super::memmgr::release_grant(region.grant, region.grant_id);
 }
 
-/// `BLK_RETIRE_PARTITION` on `partition` after a revoke of the derivation
-/// of it a holder registered through, as vfsd cuts a grant off
-/// (services/drivers/virtio/blk/README.md § Grants and regions): a region the
-/// holder registered, and every region a thread registered on the derivation
-/// in a loop that runs until the revoke or the retire cuts it off, are ended,
-/// their caps revoked. The thread races the revoke, so a registration of it
-/// may reach the driver after the retire; the driver refuses it by its
-/// retired badge. After the retire every request on `partition` is refused
-/// `OUT_OF_BOUNDS`, a second retire included; `partition` is deleted. The
-/// scratch range registered again on `disk` is a new grant, which registers
-/// a region while the retired cap still reaches nothing, refuses a retire on
-/// a region cap, and is retired and deleted in turn.
-fn retire_after_revoke(disk: u64, partition: u64)
+/// While [`BACKLOG_THREADS`] threads keep reads of one grant queued, a
+/// geometry request on the whole-disk cap `disk` and one on another grant are
+/// each answered within half as many of those reads: the driver serves its
+/// service endpoint first and gives each grant one request in turn
+/// (`services/drivers/virtio/blk/README.md` § Grants and regions), where a
+/// single queue in arrival order would answer them behind every queued read.
+/// The reads a probe waited behind are counted as they complete, so a probe
+/// whose own thread was held up counts too many; the median of the probes is
+/// judged.
+fn backlog_of_one_grant(disk: u64)
 {
-    let holder = syscall::cap_derive(partition, syscall::RIGHTS_EP_SEND_GRANT)
+    let busy = scratch_partition(disk);
+    let other = scratch_partition(disk);
+    let region = Region::register(
+        busy.cap,
+        blk_labels::REGION_DEVICE_READS_WRITES,
+        "the busy grant's region",
+    )
+    .unwrap_or_else(|label| panic!("blk_regions: the busy grant's region refused ({label:#x})"));
+    let served = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let readers: Vec<_> = (0..BACKLOG_THREADS)
+        .map(|_| {
+            let (cap, served, stop) = (region.cap, Arc::clone(&served), Arc::clone(&stop));
+            std::thread::Builder::new()
+                .name("blk_regions_reader".into())
+                .spawn(move || {
+                    let read = IpcMessage::builder(blk_labels::BLK_READ_REGION)
+                        .word(0, 0)
+                        .word(1, 1)
+                        .word(2, 0)
+                        .build();
+                    while !stop.load(Ordering::Acquire)
+                    {
+                        assert_eq!(
+                            call(cap, &read, "a queued read").label,
+                            blk_errors::SUCCESS,
+                            "blk_regions: a queued read"
+                        );
+                        served.fetch_add(1, Ordering::Release);
+                    }
+                })
+                .expect("blk_regions: reader thread spawn failed")
+        })
+        .collect();
+    let start = Instant::now();
+    while served.load(Ordering::Acquire) < BACKLOG_THREADS
+    {
+        assert!(
+            start.elapsed() < REVOKE_WAIT,
+            "blk_regions: the queued reads are not served"
+        );
+        let _ = syscall::thread_yield();
+    }
+    for (cap, what) in [(disk, "the whole-disk cap"), (other.cap, "another grant")]
+    {
+        let mut behind: Vec<usize> = (0..BACKLOG_PROBES)
+            .map(|_| {
+                let before = served.load(Ordering::Acquire);
+                let _ = geometry(cap, what);
+                served.load(Ordering::Acquire).saturating_sub(before)
+            })
+            .collect();
+        behind.sort_unstable();
+        let median = behind
+            .get(BACKLOG_PROBES / 2)
+            .copied()
+            .expect("blk_regions: a median of the probes");
+        assert!(
+            median < BACKLOG_THREADS / 2,
+            "blk_regions: a request on {what} waited behind {median} reads of a grant with \
+             {BACKLOG_THREADS} queued (every probe: {behind:?})"
+        );
+    }
+    stop.store(true, Ordering::Release);
+    for reader in readers
+    {
+        reader.join().expect("blk_regions: reader thread panicked");
+    }
+    region.unregister("the busy grant's region");
+    end_scratch(&busy, "the retire of the busy grant");
+    end_scratch(&other, "the retire of the other grant");
+}
+
+/// `BLK_RETIRE_PARTITION` on `scratch`'s grant cap, while a thread registers
+/// regions in a loop through a derivation of its partition cap: the retire ends
+/// every region and every cap of the holder, no registration is served after
+/// it, and the grant cap names nothing the driver serves again. The range's new
+/// grant works, and is retired.
+fn retire_ends_the_holder(disk: u64, scratch: &Scratch)
+{
+    let holder = syscall::cap_derive(scratch.cap, syscall::RIGHTS_EP_SEND_GRANT)
         .expect("blk_regions: holder's partition cap");
     let first = Region::register(
         holder,
@@ -984,56 +1118,45 @@ fn retire_after_revoke(disk: u64, partition: u64)
         );
         let _ = syscall::thread_yield();
     }
-    syscall::cap_revoke_all(partition)
-        .unwrap_or_else(|e| panic!("blk_regions: revoking the holder's cap failed ({e})"));
     retire(
-        partition,
+        scratch.grant,
         blk_errors::SUCCESS,
-        "the retire after the revoke",
+        "the retire under a racing registration",
     );
     let registrations = racer.join().expect("blk_regions: racer thread panicked");
-    assert!(
-        gone(first.cap) && gone(first.liveness),
-        "blk_regions: the holder's region outlived the retire"
+    await_gone(
+        &[first.cap, first.liveness, scratch.cap, holder],
+        "the holder's caps, its grant retired",
     );
     first.release("holder's region");
     for registered in registrations
     {
-        assert!(
-            gone(registered.cap) && gone(registered.liveness),
-            "blk_regions: a region the racer registered outlived the retire"
+        await_gone(
+            &[registered.cap, registered.liveness],
+            "a region the racer registered, retired",
         );
         super::memmgr::release_grant(registered.grant, registered.grant_id);
     }
 
-    assert_eq!(
-        Region::register(
-            partition,
-            blk_labels::REGION_DEVICE_READS_WRITES,
-            "region on the retired partition",
-        )
-        .err(),
-        Some(blk_errors::OUT_OF_BOUNDS),
-        "blk_regions: a registration on the retired partition"
-    );
-    retire(partition, blk_errors::OUT_OF_BOUNDS, "a second retire");
-
-    let (again, _, _) = scratch_partition(disk);
-    assert_eq!(
-        geometry_label(partition),
-        blk_errors::OUT_OF_BOUNDS,
-        "blk_regions: the retired partition's geometry after the range's new grant"
-    );
-    let _ = syscall::cap_delete(partition);
+    let again = scratch_partition(disk);
+    retire(scratch.grant, blk_errors::OUT_OF_BOUNDS, "a second retire");
+    let _ = syscall::cap_delete(scratch.grant);
     let region = Region::register(
-        again,
+        again.cap,
         blk_labels::REGION_DEVICE_READS_WRITES,
         "region on the new grant",
     )
     .unwrap_or_else(|label| panic!("blk_regions: a region on the new grant refused ({label:#x})"));
     region.unregister("region on the new grant");
-    retire(again, blk_errors::SUCCESS, "the retire of the new grant");
-    let _ = syscall::cap_delete(again);
+    end_scratch(&again, "the retire of the new grant");
+}
+
+/// Retire `scratch` and delete its grant cap. The driver ends the partition
+/// cap.
+fn end_scratch(scratch: &Scratch, what: &str)
+{
+    retire(scratch.grant, blk_errors::SUCCESS, what);
+    let _ = syscall::cap_delete(scratch.grant);
 }
 
 /// `BLK_RETIRE_PARTITION` on `cap`, whose reply label must be `want`.
@@ -1054,11 +1177,12 @@ struct Registered
 }
 
 /// Register one-page regions on `holder` in a loop, counting each in
-/// `made`, until a call on `holder` fails, the revoke having taken it, or
-/// is refused `OUT_OF_BOUNDS`, the retire having reached the driver first.
+/// `made`, until a call on `holder` fails, the retire having ended it.
 /// At most two of its regions stay registered: past that it unregisters
-/// the oldest, so the partition's bound is never reached. Returns every
-/// region it registered.
+/// the oldest. It outruns the driver's reaper thread, so its ended regions
+/// can bring it to the bound on what the driver still holds for a partition;
+/// a registration refused `REGION_LIMIT` is tried again. Returns every region
+/// it registered.
 fn register_until_cut_off(holder: u64, made: &AtomicUsize) -> Vec<Registered>
 {
     let ipc_buf = current_ipc_buf();
@@ -1076,11 +1200,9 @@ fn register_until_cut_off(holder: u64, made: &AtomicUsize) -> Vec<Registered>
             .build();
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
         let reply = unsafe { ipc::ipc_call(holder, &msg, ipc_buf) };
-        // A call the revoke cut off fails; one that reached the driver after
-        // the retire is refused by the retired badge, and its Memory cap is
-        // deleted with the refusal. A derivation a failed call or a refused
-        // transfer left here is freed; a moved one's handle is stale
-        // (docs/ipc-design.md § Message Format).
+        // A derivation a failed call or a refused transfer left here is
+        // freed; a moved one's handle is stale (docs/ipc-design.md § Message
+        // Format).
         let _ = syscall::cap_delete(lent);
         let Ok(reply) = reply
         else
@@ -1088,10 +1210,11 @@ fn register_until_cut_off(holder: u64, made: &AtomicUsize) -> Vec<Registered>
             super::memmgr::release_grant(grant, grant_id);
             return all;
         };
-        if reply.label == blk_errors::OUT_OF_BOUNDS && reply.caps().is_empty()
+        if reply.label == blk_errors::REGION_LIMIT && reply.caps().is_empty()
         {
             super::memmgr::release_grant(grant, grant_id);
-            return all;
+            let _ = syscall::thread_yield();
+            continue;
         }
         let &[cap, liveness] = reply.caps()
         else

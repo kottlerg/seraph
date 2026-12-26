@@ -553,7 +553,7 @@ pub struct VfsdRuntime
     /// on each successful MOUNT; the namespace dispatcher reads on each
     /// `NS_*` request.
     pub root_backend: Locked<VfsdRootBackend>,
-    /// The partition cap of the swap partition's current grant, which each
+    /// The grant cap of the swap partition's current grant, which each
     /// `GET_SWAP_PARTITION` cuts off and registers anew. The lock is held
     /// across a whole hand-out, so one request's registration and another's
     /// cut-off never interleave.
@@ -1158,11 +1158,6 @@ struct SwapIo<'a>
 
 impl grant::GrantOps for SwapIo<'_>
 {
-    fn revoke_descendants(&mut self, cap: u64) -> grant::Step
-    {
-        PartitionIo(self.ipc_buf).revoke_descendants(cap)
-    }
-
     fn retire(&mut self, cap: u64) -> grant::Step
     {
         PartitionIo(self.ipc_buf).retire(cap)
@@ -1186,22 +1181,17 @@ impl swap::SwapOps for SwapIo<'_>
         resolve_role(self.rt, Want::Swap)
     }
 
-    fn register(&mut self, location: &gpt::PartitionLocation) -> Option<u64>
+    fn register(&mut self, location: &gpt::PartitionLocation) -> Option<grant::Registration>
     {
         // The lookup ran over `rt.disks`, so its index is in range; a disk
         // removed since holds no cap, and the registration fails.
         let blk_ep = held_disk_cap(self.rt, location.disk)?;
-        derive_and_register_partition(
+        register_partition(
             blk_ep,
             location.first_lba,
             location.length_lba,
             self.ipc_buf,
         )
-    }
-
-    fn derive(&mut self, cap: u64) -> Option<u64>
-    {
-        syscall::cap_derive(cap, syscall::RIGHTS_EP_SEND_GRANT).ok()
     }
 }
 
@@ -1215,8 +1205,8 @@ impl swap::SwapOps for SwapIo<'_>
 /// statement names, else the boot disk's by type and priority. With none,
 /// the request replies [`vfsd_errors::NO_MOUNT`]; so does a tie, and a
 /// named partition that is no swap partition.
-/// A failed cut-off of the previous grant, registration or derivation
-/// replies [`vfsd_errors::IO_ERROR`].
+/// A failed cut-off of the previous grant or a failed registration replies
+/// [`vfsd_errors::IO_ERROR`].
 fn handle_get_swap_partition(ipc_buf: *mut u64, rt: &VfsdRuntime, reply: &mut Reply)
 {
     let handed = rt.swap.lock().hand_out(&mut SwapIo { rt, ipc_buf });
@@ -1234,16 +1224,16 @@ fn handle_get_swap_partition(ipc_buf: *mut u64, rt: &VfsdRuntime, reply: &mut Re
                 {
                     ipc::vfsd_errors::NO_MOUNT
                 }
-                swap::HandOutError::CutOff
-                | swap::HandOutError::Register
-                | swap::HandOutError::Derive => ipc::vfsd_errors::IO_ERROR,
+                swap::HandOutError::CutOff | swap::HandOutError::Register =>
+                {
+                    ipc::vfsd_errors::IO_ERROR
+                }
             };
             IpcMessage::new(label)
         }
     };
-    // The caller's cap is derived for it alone: vfsd keeps the grant it
-    // derives from, so a reply that is not delivered deletes the cap and the
-    // grant stays for the next hand-out to cut off.
+    // vfsd keeps the grant cap, so a reply that is not delivered deletes the
+    // caller's cap and the grant stays for the next hand-out to cut off.
     reply.set_or_delete_caps(answer);
 }
 
@@ -1973,7 +1963,7 @@ pub(crate) fn place_of(mount: &Mount) -> grant::Place
 /// exit needs and one that did takes as a no-op.
 fn teardown_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 {
-    grants::end(rt, place_of(mount), mount.partition, ipc_buf);
+    grants::end(rt, place_of(mount), mount.grant, ipc_buf);
     driver::teardown_driver(mount.endpoint);
     sessions::instance_gone(rt, mount.instance);
     match syscall::event_recv_timeout(mount.death_queue, DRIVER_DEATH_TIMEOUT_MS)
@@ -1995,7 +1985,7 @@ fn teardown_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 /// is left of its process; its death has posted, so nothing is waited for.
 fn teardown_dead_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 {
-    grants::end(rt, place_of(mount), mount.partition, ipc_buf);
+    grants::end(rt, place_of(mount), mount.grant, ipc_buf);
     driver::teardown_driver(mount.endpoint);
     sessions::instance_gone(rt, mount.instance);
     destroy_driver(mount, ipc_buf);
@@ -2070,7 +2060,7 @@ fn mount_path_is_root(path: &[u8]) -> bool
 /// [`VfsdRootBackend`]: the driver's namespace endpoint (terminal mounts)
 /// or a badged SEND on the root fs (the root mount), through which the
 /// system-root cap resolves into the new mount, with the driver's caps and
-/// the partition cap (`docs/namespace-composition.md` § Mount record).
+/// the grant cap (`docs/namespace-composition.md` § Mount record).
 ///
 /// On success returns a fresh badged SEND for the caller (zero if
 /// minting failed; the mount itself still landed). On failure
@@ -2240,23 +2230,15 @@ fn do_mount_internal(
         return Err(ipc::vfsd_errors::TABLE_FULL);
     }
 
-    // vfsd keeps the registered partition cap in the mount record and hands
-    // the driver a derivation of it, so revoking the kept cap cuts the
-    // driver off the partition (`docs/namespace-composition.md` § Mount
-    // record).
-    let partition = grants::make(rt, place, partition_len, ipc_buf).map_err(|why| match why
+    // vfsd hands the driver the partition cap and keeps the grant cap in the
+    // mount record, so it can cut the driver off the partition
+    // (`docs/namespace-composition.md` § Mount record).
+    let granted = grants::make(rt, place, partition_len, ipc_buf).map_err(|why| match why
     {
         grants::NotGranted::Granted => ipc::vfsd_errors::TABLE_FULL,
         grants::NotGranted::Uncut => ipc::vfsd_errors::IO_ERROR,
         grants::NotGranted::Unregistered => ipc::vfsd_errors::SPAWN_FAILED,
     })?;
-    let Ok(partition_ep) = syscall::cap_derive(partition, syscall::RIGHTS_EP_SEND_GRANT)
-    else
-    {
-        std::os::seraph::log!(warn: "mount: partition cap derive failed");
-        grants::end(rt, place, partition, ipc_buf);
-        return Err(ipc::vfsd_errors::SPAWN_FAILED);
-    };
 
     // First MOUNT (root) consumes the boot module cap; later mounts pass 0
     // and the spawn path walks vfsd's own system-root cap to /system/services/fs/fatfs
@@ -2270,7 +2252,7 @@ fn do_mount_internal(
         v
     };
 
-    // `spawn_fatfs_driver` owns `partition_ep` from here: it is the child's
+    // `spawn_fatfs_driver` owns the partition cap from here: it is the child's
     // on success and released on failure.
     // The root mount's driver is a reserve node: every binary a reserve
     // service's restart reads goes through it (namespace-composition.md).
@@ -2279,7 +2261,7 @@ fn do_mount_internal(
         &rt.pool,
         path,
         driver::Membership::of_mount(path),
-        partition_ep,
+        granted.partition,
         module_cap_for_spawn,
         rt.system_root_cap,
         ipc_buf,
@@ -2288,7 +2270,7 @@ fn do_mount_internal(
     {
         std::os::seraph::log!(warn: "mount: fatfs spawn failed");
         log_cap_delete("module_cap (spawn-fail)", module_cap_for_spawn);
-        grants::end(rt, place, partition, ipc_buf);
+        grants::end(rt, place, granted.grant, ipc_buf);
         return Err(ipc::vfsd_errors::SPAWN_FAILED);
     };
     let driver_ep = fatfs.send;
@@ -2335,7 +2317,7 @@ fn do_mount_internal(
         {
             std::os::seraph::log!(warn: "mount: root fall-through cap derive failed");
             // Revoking the endpoint also invalidates `caller_root_cap`.
-            discard_driver(rt, &fatfs, place, partition, ipc_buf);
+            discard_driver(rt, &fatfs, place, granted.grant, ipc_buf);
             return Err(ipc::vfsd_errors::IO_ERROR);
         };
         c
@@ -2358,7 +2340,7 @@ fn do_mount_internal(
             endpoint: fatfs.endpoint,
             process: fatfs.process,
             death_queue: fatfs.death_queue,
-            partition,
+            grant: granted.grant,
             disk: location.disk,
             first_lba: partition_lba,
             length_lba: partition_len,
@@ -2399,7 +2381,7 @@ fn do_mount_internal(
         // endpoint invalidates `install_cap` and `caller_root_cap` (both
         // derive from it).
         std::os::seraph::log!(warn: "mount: synthetic-root install failed");
-        discard_driver(rt, &fatfs, place, partition, ipc_buf);
+        discard_driver(rt, &fatfs, place, granted.grant, ipc_buf);
         return Err(ipc::vfsd_errors::TABLE_FULL);
     };
 
@@ -2410,7 +2392,7 @@ fn do_mount_internal(
         log_cap_delete("root mount driver_ep", driver_ep);
     }
     // The mount record now holds `fatfs.endpoint`, the process handle, the
-    // death queue and the partition cap for the life of the mount.
+    // death queue and the grant cap for the life of the mount.
 
     populate_fallthrough_caps(rt, ipc_buf, install_result.as_slice());
 
@@ -2438,11 +2420,11 @@ pub(crate) fn discard_driver(
     rt: &VfsdRuntime,
     fatfs: &driver::FatfsDriver,
     place: grant::Place,
-    partition: u64,
+    grant: u64,
     ipc_buf: *mut u64,
 )
 {
-    grants::end(rt, place, partition, ipc_buf);
+    grants::end(rt, place, grant, ipc_buf);
     driver::teardown_driver(fatfs.endpoint);
     driver::end_child(fatfs.process, ipc_buf);
     log_cap_delete("driver death queue", fatfs.death_queue);
@@ -2454,16 +2436,6 @@ pub(crate) struct PartitionIo(pub(crate) *mut u64);
 
 impl grant::GrantOps for PartitionIo
 {
-    fn revoke_descendants(&mut self, cap: u64) -> grant::Step
-    {
-        let revoked = syscall::cap_revoke_all(cap);
-        if let Err(code) = revoked
-        {
-            std::os::seraph::log!(warn: "partition cap_revoke_all failed, code={code}");
-        }
-        grant::Step::of(revoked.map(|()| true))
-    }
-
     /// `BLK_RETIRE_PARTITION` on `cap`
     /// (`services/drivers/virtio/blk/README.md` § Label 10:
     /// `BLK_RETIRE_PARTITION`), classified by [`grant::Step::of_retire`].
@@ -2496,7 +2468,7 @@ impl grant::GrantOps for PartitionIo
 
     fn delete(&mut self, cap: u64)
     {
-        log_cap_delete("partition cap", cap);
+        log_cap_delete("grant cap", cap);
     }
 }
 
@@ -2610,23 +2582,24 @@ fn walk_root_mount_path(
 }
 
 /// Register a partition bound with the block driver of the disk that holds
-/// it, through that disk's whole-disk cap `blk_ep`, and receive back a
-/// badged `SEND_GRANT` cap scoped to that partition.
+/// it, through that disk's whole-disk cap `blk_ep`, and receive back the two
+/// caps of the grant it makes: a `SEND_GRANT` cap scoped to that partition and
+/// the cap that ends the grant.
 ///
 /// `blk_ep` is itself a badged cap (the `blk_labels::MOUNT_AUTHORITY` cap
 /// minted by devmgr), so vfsd cannot mint partition caps locally — the
 /// kernel rejects re-badging of a badged source. Partition cap
 /// derivation lives server-side in virtio-blk; this call just sends the
-/// bounds and consumes the cap from the reply. Each call is a new grant,
-/// under a badge no earlier one had. A driver that does not answer in time
+/// bounds and consumes the caps from the reply. Each call is a new grant,
+/// under an identity no earlier one had. A driver that does not answer in time
 /// ([`BlockCalls`]) cannot deliver its late reply, and retires the grant it
 /// carried.
-pub(crate) fn derive_and_register_partition(
+pub(crate) fn register_partition(
     blk_ep: u64,
     base_lba: u64,
     length_lba: u64,
     ipc_buf: *mut u64,
-) -> Option<u64>
+) -> Option<grant::Registration>
 {
     let msg = IpcMessage::builder(blk_labels::REGISTER_PARTITION)
         .word(0, base_lba)
@@ -2634,7 +2607,7 @@ pub(crate) fn derive_and_register_partition(
         .build();
     match BlockCalls::new(ipc_buf).call(blk_ep, &msg)
     {
-        Ok(([], [partition])) => Some(partition),
+        Ok(([], [partition, grant])) => Some(grant::Registration { partition, grant }),
         Err(e) =>
         {
             std::os::seraph::log!(warn: "REGISTER_PARTITION failed, {e}");

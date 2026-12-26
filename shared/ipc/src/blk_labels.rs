@@ -19,7 +19,7 @@ use core::prelude::rust_2024::*;
 use crate::badge::{Badge, Kind, Rights};
 use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 
-/// Right of a client badge on a block driver's service endpoint, right 0 of
+/// Right of a client badge on a block driver's endpoints, right 0 of
 /// kind 0 (docs/capability-model.md § Kind and rights pattern): the whole
 /// disk. devmgr mints it on the SEND a `QUERY_DEVICE` on the `block` class
 /// returns, as the class file grants (`devmgr_labels::driver_badge`). Its holder may
@@ -27,11 +27,13 @@ use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 /// disk ([`BLK_REGISTER_REGION`]) to read and write any of its blocks.
 /// Several consumers may hold it; it does not encode "is vfsd."
 ///
-/// The driver mints the endpoint's other badges itself: a partition badge,
-/// a client badge with no right whose identity is a partition grant's
-/// ([`partition_badge`]), and a region badge, of the [`REGION`] kind
-/// ([`region_badge`]). The driver keys each table by the full badge value,
-/// so no two of them collide.
+/// The driver mints every other badge itself: the grant badge of a partition
+/// grant, of the [`GRANT`] kind ([`grant_badge`]), on the service endpoint; the
+/// grant's partition badge, a client badge with no right over the same identity
+/// ([`partition_badge`]), on an endpoint of the grant's own; and a region
+/// badge, of the [`REGION`] kind ([`region_badge`]), on the endpoint of the cap
+/// its region was registered on. The driver keys each table by the full badge
+/// value, whichever endpoint a badge was minted on, so no two of them collide.
 pub const MOUNT_AUTHORITY: Rights = Rights::bit::<0>();
 
 /// Every right a client badge on a block driver's endpoint may carry:
@@ -49,6 +51,13 @@ pub const REGION: Kind = Kind::new::<1>();
 /// carries no right, no other process holds a cap of it, and [`TABLE`]
 /// serves nothing on it.
 pub const DRIVER: Kind = Kind::new::<2>();
+
+/// The grant kind of a block driver's endpoint: the badge of the grant cap
+/// [`REGISTER_PARTITION`] returns beside the partition cap, whose identity
+/// names the grant. It carries no right, and serves [`BLK_RETIRE_PARTITION`]
+/// alone, so whoever registered the partition retires it and no holder of the
+/// partition cap does.
+pub const GRANT: Kind = Kind::new::<3>();
 
 /// Whether `badge` is a whole-disk badge: a client badge carrying
 /// [`MOUNT_AUTHORITY`].
@@ -72,6 +81,14 @@ pub fn partition_badge(identity: u64) -> Option<u64>
     Badge::new(Kind::CLIENT, Rights::NONE, identity).map(Badge::raw)
 }
 
+/// The grant badge of grant `identity`: a badge of the [`GRANT`] kind over it;
+/// `None` for an identity past the identity field.
+#[must_use]
+pub fn grant_badge(identity: u64) -> Option<u64>
+{
+    Badge::new(GRANT, Rights::NONE, identity).map(Badge::raw)
+}
+
 /// The region badge of registration `identity`: a badge of the [`REGION`]
 /// kind over it; `None` for an identity past the identity field.
 #[must_use]
@@ -80,15 +97,17 @@ pub fn region_badge(identity: u64) -> Option<u64>
     Badge::new(REGION, Rights::NONE, identity).map(Badge::raw)
 }
 
-/// Register a partition range, receiving back a badged SEND cap
-/// scoped to that partition. Each registration is a new grant under a
-/// badge no earlier registration had, until [`BLK_RETIRE_PARTITION`].
+/// Register a partition range, receiving back the partition cap, a badged
+/// `SEND_GRANT` cap scoped to that partition on an endpoint of its own, and
+/// the grant cap, which retires it. Each registration is a new grant under an
+/// identity no earlier registration had, until [`BLK_RETIRE_PARTITION`].
 ///
 /// Request: `data[0]` = the range's first LBA and `data[1]` its length, in
 /// logical blocks; no capability. The caller's badge must carry
-/// [`MOUNT_AUTHORITY`]. The driver derives the partition cap itself because
+/// [`MOUNT_AUTHORITY`]. The driver derives both caps itself because
 /// [`MOUNT_AUTHORITY`] caps are badged and the kernel rejects re-badging of a
-/// badged source. Specified, with its replies, in
+/// badged source. The registrant hands the partition cap to the partition's
+/// holder and keeps the grant cap. Specified, with its replies, in
 /// `services/drivers/virtio/blk/README.md` § Label 2: `REGISTER_PARTITION`.
 pub const REGISTER_PARTITION: u64 = 2;
 // Labels 3 and 4 name no request: every transfer moves through a registered
@@ -117,9 +136,10 @@ pub const BLK_GET_GEOMETRY: u64 = 5;
 /// copy of. The table admits a request without the cap too, since the kernel
 /// delivers a request whose transfer failed with none (docs/ipc-design.md §
 /// Receive-Failure Policy). Reply: `caps[0]` = the region cap, a SEND on the
-/// driver's endpoint that names this region alone; `caps[1]` = the liveness
-/// cap, whose last copy outside the driver ends the registration. Specified,
-/// with its replies, in `services/drivers/virtio/blk/README.md` § Label 6:
+/// endpoint the request was sent on, which names this region alone; `caps[1]` =
+/// the liveness cap, whose last copy outside the driver ends the registration.
+/// Specified, with its replies, in `services/drivers/virtio/blk/README.md` §
+/// Label 6:
 /// `BLK_REGISTER_REGION`.
 pub const BLK_REGISTER_REGION: u64 = 6;
 /// Read blocks of the region cap's partition into the region, sent on the
@@ -134,16 +154,18 @@ pub const BLK_READ_REGION: u64 = 7;
 pub const BLK_WRITE_REGION: u64 = 8;
 /// Unregister the region the region cap names, sent on it with no data word and
 /// no capability. Once the reply arrives the device reaches no frame of the
-/// region, and every copy of the region and liveness caps is revoked. Specified
-/// in `services/drivers/virtio/blk/README.md` § Label 9:
+/// region and no request on a copy of its region cap is served; the driver
+/// revokes the copies of the region and liveness caps soon after. Specified in
+/// `services/drivers/virtio/blk/README.md` § Label 9:
 /// `BLK_UNREGISTER_REGION`.
 pub const BLK_UNREGISTER_REGION: u64 = 9;
-/// Retire the partition grant whose cap it is sent on, with no data word and no
-/// capability. The driver refuses every later request carrying the grant's
-/// badge, whenever it was sent, and unregisters every region registered through
-/// it as [`BLK_UNREGISTER_REGION`] would, before the reply. Whoever revokes a
-/// derivation of a partition cap it kept sends it on that cap next, then
-/// deletes the cap; to grant the range again it registers it again. Specified
+/// Retire the partition grant whose grant cap it is sent on, with no data word
+/// and no capability. The driver serves no request of the partition's holder
+/// after it, whenever it was sent, and unregisters every region registered
+/// through the grant as [`BLK_UNREGISTER_REGION`] would, before the reply; it
+/// deletes the grant's endpoint, and with it every copy of the partition cap
+/// and of its region caps, soon after. To grant the range again its registrant
+/// registers it again. Specified
 /// in `services/drivers/virtio/blk/README.md` § Label 10:
 /// `BLK_RETIRE_PARTITION`.
 pub const BLK_RETIRE_PARTITION: u64 = 10;
@@ -155,12 +177,25 @@ pub const REGION_DEVICE_READS: u64 = 1;
 pub const REGION_DEVICE_READS_WRITES: u64 = 3;
 
 /// How long, in milliseconds, a client that does not trust a block driver
-/// (vfsd) waits for it to answer. The driver gives a request up 50 s after it
-/// queued it with the device and then answers `DEVICE_FAULT`, and it asserts
-/// that its bound is below this one (`services/drivers/virtio/blk/src/io.rs`,
+/// (vfsd) waits for it to answer a request on the driver's service endpoint: on
+/// a whole-disk cap, a grant cap, or a region cap of a region registered on a
+/// whole-disk cap.
+///
+/// The driver serves its service endpoint ahead of every partition grant's, so
+/// such a request waits for one request of a grant's holder at most, whatever
+/// the holders send, a transfer the longest of them. The driver gives a
+/// transfer up 50 s after it queued it with the device, resets the device
+/// within 5 s, and answers `DEVICE_FAULT`, and it asserts that the two together
+/// are below this bound (`services/drivers/virtio/blk/src/io.rs`,
 /// `REQUEST_TIMEOUT`), so a driver that has not answered by then has failed,
 /// not its device. A reply past it fails at the driver, which takes back the
 /// grant or region it carried.
+///
+/// The bound says nothing of a request on a partition cap or on a region cap
+/// registered on one. Such a request waits, besides, for one request of every
+/// other grant that has one waiting, each as long as its transfer, so a
+/// healthy driver of a slow disk can take longer, and its silence is no reason
+/// to give the driver up.
 pub const BLK_ANSWER_TIMEOUT_MS: u32 = 60_000;
 
 /// Every code a block driver refuses a request with.
@@ -213,10 +248,10 @@ const fn row(op: Op, opcode: u64, kind: Kind, rights: Need, words: u8, caps: Cou
     }
 }
 
-/// The endpoint's gate rows, the two transfers, which every read and write of
-/// a filesystem sends, first. A label sent on a partition cap or a whole-disk
-/// cap asks no right, since a partition badge carries none; whether the badge
-/// names a range that stands is the driver's to check.
+/// The gate rows of the driver's endpoints, the two transfers, which every read
+/// and write of a filesystem sends, first. A label sent on a partition cap or a
+/// whole-disk cap asks no right, since a partition badge carries none; whether
+/// the badge names a range that stands is the driver's to check.
 const ROWS: [Row<Op>; 7] = {
     let none = Count::exactly(0);
     let mount = Need::Every(MOUNT_AUTHORITY);
@@ -272,7 +307,7 @@ const ROWS: [Row<Op>; 7] = {
         row(
             Op::RetirePartition,
             BLK_RETIRE_PARTITION,
-            Kind::CLIENT,
+            GRANT,
             Need::Nothing,
             0,
             none,
@@ -280,11 +315,11 @@ const ROWS: [Row<Op>; 7] = {
     ]
 };
 
-/// The table a block driver checks every request on its service endpoint
-/// against, but for its own threads' calls ([`DRIVER`]).
+/// The table a block driver checks every request on its service endpoint and
+/// on each partition grant's against, but for its own threads' calls ([`DRIVER`]).
 pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
 
-/// Every label a block driver's service endpoint serves its clients.
+/// Every label a block driver's endpoints serve its clients.
 pub const LABELS: [u64; 7] = [
     REGISTER_PARTITION,
     BLK_GET_GEOMETRY,
@@ -345,6 +380,7 @@ mod tests
         );
         assert_eq!(partition_badge(crate::badge::IDENTITY_MASK + 1), None);
         assert_eq!(region_badge(crate::badge::IDENTITY_MASK + 1), None);
+        assert_eq!(grant_badge(crate::badge::IDENTITY_MASK + 1), None);
         let whole = crate::devmgr_labels::driver_badge(MOUNT_AUTHORITY);
         assert!(is_whole_disk(whole));
         for badge in [
@@ -352,6 +388,7 @@ mod tests
             crate::devmgr_labels::driver_badge(Rights::NONE),
             partition_badge(7).unwrap(),
             region_badge(7).unwrap(),
+            grant_badge(7).unwrap(),
             Badge::new(REGION, MOUNT_AUTHORITY, 7).unwrap().raw(),
         ]
         {
@@ -359,16 +396,18 @@ mod tests
         }
     }
 
-    // Defect caught: a transfer served on a partition or whole-disk cap, or a
-    // partition label on a region cap, whose identity is another namespace's;
-    // a partition minted without the mount right; a client's request served
-    // on the driver's own badge; or a cap admitted that no handler keeps.
+    // Defect caught: a partition retired by its holder; a transfer served on a
+    // partition or whole-disk cap, or a partition label on a region cap, whose
+    // identity is another namespace's; a partition minted without the mount
+    // right; a client's request served on the driver's own badge; or a cap
+    // admitted that no handler keeps.
     #[test]
     fn each_label_is_admitted_on_its_kind_right_and_counts()
     {
         let whole = crate::devmgr_labels::driver_badge(MOUNT_AUTHORITY);
         let partition = partition_badge(7).unwrap();
         let region = region_badge(7).unwrap();
+        let grant = grant_badge(7).unwrap();
         let own = Badge::new(DRIVER, Rights::NONE, 1).unwrap().raw();
         for (label, op, holders, other, words, caps) in [
             (
@@ -408,8 +447,8 @@ mod tests
             (
                 BLK_RETIRE_PARTITION,
                 Op::RetirePartition,
-                &[partition],
-                region,
+                &[grant],
+                partition,
                 0,
                 0,
             ),

@@ -14,13 +14,14 @@ pub const DEVICE_STATUS_IOERR: u64 = 1;
 /// support the request type.
 pub const DEVICE_STATUS_UNSUPP: u64 = 2;
 /// Read LBA is outside the bounds registered for the caller's badge, or
-/// the badge names no registered range (never minted, or retired by
-/// `BLK_RETIRE_PARTITION`) or no live region (a region ends at its
-/// unregistration, at its partition's retire, at its client's lease end, and
-/// when its client revoked the Memory cap it registered).
+/// the badge names no registered range or no live region (a region ends at its
+/// unregistration, at its client's lease end, and when its client revoked the
+/// Memory cap it registered), or, for `BLK_RETIRE_PARTITION`, a grant already
+/// retired.
 pub const OUT_OF_BOUNDS: u64 = 3;
 /// Partition registration rejected: a range that is empty or past the
-/// device's end, or no badge, table entry or capability left for it.
+/// device's end, or no identity, table entry, endpoint, capability or place
+/// among the driver's `MAX_GRANTS` left for it.
 pub const REGISTER_REJECTED: u64 = 4;
 /// Memory cap rejected: a `BLK_REGISTER_REGION` cap missing the rights its
 /// access needs, empty, or absent, or an access outside the two the label
@@ -40,14 +41,16 @@ pub const INVALID_MEMORY_CAP: u64 = 5;
 /// transfer and `BLK_REGISTER_REGION` with this code (fail-stop).
 pub const DEVICE_FAULT: u64 = 7;
 /// `BLK_REGISTER_REGION` refused for want of room: the caller's partition
-/// already holds `MAX_REGIONS_PER_PARTITION` regions, devmgr refused the
-/// mapping (`TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE`;
+/// already holds `MAX_REGIONS_PER_PARTITION` regions, or
+/// `MAX_UNSETTLED_REGIONS` with the ended ones the driver has not settled yet,
+/// devmgr refused the mapping (`TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE`;
 /// `OUT_OF_RESOURCES` for a region larger than its `MAX_MAPPING_BYTES` or
 /// for want of device address space or memory), or the driver could not fund
 /// the region's table entry, sweep queue, address range, capabilities or
 /// liveness object (its sweep queues at `MAX_SWEEP_QUEUES`, each full,
-/// included). A region the caller or another client unregisters frees a
-/// partition's room, a device's mapping, and a sweep queue's room once its
-/// liveness post is applied; no unregistration makes room for a region
-/// larger than `MAX_MAPPING_BYTES`.
+/// included). A region its client unregisters frees a place among its
+/// partition's live regions and a device's mapping, once its liveness post is
+/// applied a place in a sweep queue, and once the driver has deleted its
+/// capabilities too a place among its unsettled ones; no unregistration makes
+/// room for a region larger than `MAX_MAPPING_BYTES`.
 pub const REGION_LIMIT: u64 = 8;

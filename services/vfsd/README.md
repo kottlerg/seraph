@@ -111,7 +111,7 @@ vfsd/
 - **Swap-partition hand-out** — `GET_SWAP_PARTITION`, gated on the
   `SWAP_AUTHORITY` badge right, hands the swap service a raw partition cap
   on the `SERAPH_SWAP` partition, which vfsd never mounts. Each request
-  cuts off the grant handed out before (revoke, retire, delete), then looks
+  cuts off the grant handed out before (retire, delete), then looks
   the partition up and registers it as a new grant, so vfsd's startup does
   not depend on one and one holder at a time reaches the partition. The
   hand-out's decisions are the host-tested `vfsd-swap` crate, the cut-off
@@ -138,12 +138,12 @@ vfsd/
   structural — `/system/services/fs/fatfs` is unreachable until root mounts,
   so spawning the fatfs that brings the root online cannot be moved
   elsewhere. vfsd supplies each driver with a partition-scoped block
-  device endpoint, derived from the partition cap vfsd keeps, and the
+  device endpoint, the partition cap of a grant whose grant cap vfsd keeps, and the
   receive side of its own service endpoint (see
   [`services/fs/docs/fs-driver-protocol.md`](../fs/docs/fs-driver-protocol.md#bootstrap-caps)).
   Each mount keeps a record of its driver: the service endpoint, the
   process handle, a death queue the driver's exit or fault posts to,
-  and the partition cap (see
+  and the grant cap of its partition (see
   [`docs/namespace-composition.md`](docs/namespace-composition.md#mount-record)),
   from which an unmount tears the driver down. Each driver's `argv[0]`
   is `fatfs:` and its mount path (`fatfs:/`, `fatfs:/data/owners`).
@@ -254,8 +254,8 @@ registry at startup, once per instance ordinal, to obtain the
 `MOUNT_AUTHORITY`-badged whole-disk cap on every virtio-blk instance.
 For each mount, and for the swap partition on each
 `GET_SWAP_PARTITION`, vfsd sends `REGISTER_PARTITION` on the cap of the disk
-that holds the partition, and that virtio-blk instance mints and returns
-a partition-badged cap. See
+that holds the partition, and that virtio-blk instance returns a
+partition-badged cap for the holder and the grant cap vfsd keeps. See
 [`docs/device-management.md`](../../docs/device-management.md) and
 [`docs/storage.md`](../../docs/storage.md).
 

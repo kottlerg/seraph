@@ -7,9 +7,8 @@
 //! the two sides' own functions return. A request the creator's gate does not
 //! admit is answered [`crate::gate::REQUEST_REFUSED`], none of these.
 
-/// Creator has no bootstrap plan for the sending child's badge.
+/// The creator answers the sender's badge no round: it knows no child of that
+/// badge, has served that child its last round, or awaits another child.
 pub const NO_CHILD: u64 = 2;
-/// Creator's bootstrap plan for this child is already drained.
-pub const EXHAUSTED: u64 = 3;
 /// A round that failed or does not decode.
 pub const INVALID: u64 = 4;

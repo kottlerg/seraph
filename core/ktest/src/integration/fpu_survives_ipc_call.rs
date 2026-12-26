@@ -26,8 +26,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, ipc_buffer_set,
-    notification_send, notification_wait, system_info, thread_exit, thread_set_affinity,
+    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, notification_send,
+    notification_wait, system_info, thread_exit, thread_set_affinity,
 };
 use syscall_abi::SystemInfoType;
 
@@ -63,27 +63,12 @@ static OBSERVED_CPU: AtomicU32 = AtomicU32::new(u32::MAX);
 /// IPC page of the [`child_entry`] child.
 static mut CHILD_IPC_PAGE: crate::IpcPage = crate::IpcPage::ZERO;
 
-/// Child entry: register the IPC buffer, then load `PATTERN` into the FP
-/// register file, issue `SYS_IPC_CALL`, and capture the registers after the
-/// reply, through `crate::arch::fpu::ipc_call_capture`, whose one inline-asm
-/// block spans the load, the call, and the capture.
+/// Child entry: load `PATTERN` into the FP register file, issue
+/// `SYS_IPC_CALL`, and capture the registers after the reply, through
+/// `crate::arch::fpu::ipc_call_capture`, whose one inline-asm block spans the
+/// load, the call, and the capture.
 extern "C" fn child_entry(_arg: u64) -> !
 {
-    // Register this thread's IPC buffer. For the empty round-trip used
-    // here (`data_count=0`, `cap_count=0`) the kernel never reads or
-    // writes the buffer, but registering keeps the test correct if it
-    // later grows data words and matches the buffer-registered ktest
-    // invariant. Done before the FP-preserving block so any FP clobber
-    // here is irrelevant.
-    let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(CHILD_IPC_PAGE));
-    // SAFETY: `CHILD_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { ipc_buffer_set(buf_addr) }.is_err()
-    {
-        thread_exit();
-    }
-
     let mismatches = crate::arch::fpu::ipc_call_capture(
         PATTERN,
         SPIN_ITERS,
@@ -121,8 +106,12 @@ pub fn run(ctx: &TestContext) -> TestResult
     let done = cap_create_notification(ctx.memory_base)
         .map_err(|_| "fpu_survives_ipc_call: cap_create_notification failed")?;
 
-    let mut child =
-        spawn::new_child(ctx).map_err(|_| "fpu_survives_ipc_call: spawn::new_child failed")?;
+    // The empty round-trip (`data_count=0`, `cap_count=0`) never touches the
+    // child's IPC buffer; creating the child with one keeps the test correct
+    // if the message grows data words.
+    let ipc_page = crate::IpcPage::addr(core::ptr::addr_of_mut!(CHILD_IPC_PAGE));
+    let mut child = spawn::new_child_with_buffer(ctx, ipc_page)
+        .map_err(|_| "fpu_survives_ipc_call: spawn::new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "fpu_survives_ipc_call: cap_copy ep failed")?;
     let child_done = cap_copy(done, child.cs, RIGHTS_NOTIFY)
@@ -143,7 +132,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     // Wait for the child's call. `ipc_recv` blocks the harness thread
     // (yielding CPU 0) so the child can run, load the pattern, and issue
     // SYS_IPC_CALL.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "fpu_survives_ipc_call: ipc_recv failed")?;
     if msg.label != REQ_LABEL
@@ -161,7 +150,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     // `switch_out_save` (when the child blocked at the call site) already
     // persisted the live FP regs into the child's TCB area; CPU 1's
     // `switch_in_restore` loads them and completes the migration.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(REPLY_LABEL), ctx.ipc_buf) }
         .map_err(|_| "fpu_survives_ipc_call: ipc_reply failed")?;
 

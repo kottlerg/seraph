@@ -105,13 +105,14 @@ impl SavedState
     }
 }
 
-/// Seed the initial TLS base for a thread being configured.
+/// Record the TLS base a register write (`SYS_THREAD_WRITE_REGS`) gives a
+/// thread.
 ///
 /// RISC-V carries the user-mode TLS pointer in `TrapFrame.tp`, which
 /// `return_to_user` restores on every U-mode entry (including the first).
 /// `SavedState` holds only kernel-mode callee-saved registers; `tp` is a
 /// per-hart kernel register here and is never thread-switched. This hook is
-/// therefore a no-op on RISC-V — `TrapFrame::set_tls_base` handles it.
+/// therefore a no-op on RISC-V: the frame the write stores holds `tp`.
 #[inline]
 pub fn seed_tls_base(_saved: &mut SavedState, _tls_base: u64) {}
 
@@ -138,15 +139,6 @@ pub fn set_shadow_stack(saved: &mut SavedState, stack: super::shadow_stack::Shad
 pub fn shadow_stack_token(saved: &SavedState) -> u64
 {
     saved.ssp
-}
-
-/// Round a user-supplied stack pointer to the ABI alignment expected at an
-/// `extern "C"` entry point. On RISC-V `LP64D` the return address lives in `ra`,
-/// not on the stack, so function entry expects `sp` ≡ 0 (mod 16).
-#[inline]
-pub fn align_initial_stack(sp: u64) -> u64
-{
-    sp & !0xF
 }
 
 // ── new_state ─────────────────────────────────────────────────────────────────
@@ -360,8 +352,8 @@ pub unsafe extern "C" fn return_to_user(tf: *const super::trap_frame::TrapFrame)
     core::arch::naked_asm!(
         // Drain prior memory ops on this hart before reading TrapFrame
         // fields. On a first dispatch of a freshly-spawned thread the
-        // writer (procmgr populating ProcessInfo + sys_thread_configure
-        // populating this TrapFrame) ran on a different hart; without
+        // writer (procmgr populating ProcessInfo and this TrapFrame, by
+        // SYS_THREAD_WRITE_REGS) ran on a different hart; without
         // this fence a freshly-allocated TCB's u64 fields can be observed
         // partially zero (lower-half stale from page-zero), leaving the
         // new thread with a half-published pointer.

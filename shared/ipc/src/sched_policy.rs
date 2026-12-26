@@ -31,15 +31,23 @@
 //! only the levels assigned by init, procmgr, devmgr, and vfsd directly.
 
 /// Upper bound of the baseline `SchedControl` band init delegates to
-/// the spawn chain: init splits its root `[1, 30]` cap at
-/// `BASELINE_PRIORITY_MAX + 1`, keeps the elevated remainder
-/// (`[29, 30]`, released when init's reap frees its `CSpace`, per
-/// `docs/process-lifecycle.md` § Init reap), and hands the baseline
-/// `[1, 28]` to memmgr and procmgr.
+/// the spawn chain: init derives it, `[1, 28]`, from its root `[1, 30]` cap,
+/// which it keeps (released when init's reap frees its `CSpace`, per
+/// `docs/process-lifecycle.md` § Init reap), and hands it to memmgr and
+/// procmgr.
 /// Every band procmgr mints for a child is a narrowed descendant of this
 /// baseline, `[1, PROCMGR_PRIORITY]` at most, so no spawned process can
 /// ever reach `[29, 30]`, nor [`MEMMGR_PRIORITY`].
 pub const BASELINE_PRIORITY_MAX: u8 = 28;
+
+/// The levels of the band `[PRIORITY_MIN, max]`: the length to give
+/// `syscall::cap_derive_range` with offset 0 on a `SchedControl` cap whose band
+/// starts at `PRIORITY_MIN`, as the root's and every band derived from it so do.
+#[must_use]
+pub const fn levels_up_to(max: u8) -> u64
+{
+    (max as u64 + 1).saturating_sub(syscall_abi::PRIORITY_MIN as u64)
+}
 
 /// Priority procmgr assigns when a `CREATE_PROCESS` /
 /// `CREATE_FROM_FILE` label carries no `CREATE_PRIORITY` field,

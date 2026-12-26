@@ -48,7 +48,7 @@ pub fn withdraw_takes_interrupts(ctx: &TestContext) -> TestResult
         .ok_or("locked_windows::ioport_withdraw: pool size out of range")?;
     run("locked_windows call=ioport_withdraw", || {
         let funder = Owned(
-            cap_create_cspace(ctx.memory_base, 0, pages)
+            cap_create_cspace(ctx.memory_base, pages)
                 .map_err(|_| "locked_windows::ioport_withdraw: create the funding CSpace failed")?,
         );
         let mut object = Owned(
@@ -58,7 +58,7 @@ pub fn withdraw_takes_interrupts(ctx: &TestContext) -> TestResult
         let mut bound = ThreadSet::new();
         for _ in 0..BOUND
         {
-            let thread = cap_create_thread(ctx.memory_base, ctx.aspace_cap, funder.0, 0, 0)
+            let thread = cap_create_thread(ctx.memory_base, ctx.aspace_cap, funder.0, 0, 0, 0)
                 .map_err(|_| "locked_windows::ioport_withdraw: create a thread failed")?;
             bound.push(thread)?;
             ioport_bind(thread, object.0)

@@ -7,15 +7,16 @@
 //!
 //! Exercises the map / protect / unmap lifecycle as one scenario on a
 //! single-page frame from the ktest frame pool, verifying the address-space
-//! state with `aspace_query` after the map and after the unmap.
+//! state (`crate::page_view`) after the map and after the unmap.
 //!
 //! Syscalls exercised in sequence:
-//!   `mem_map` → `aspace_query` (expect mapped) → `mem_protect` (read-only) →
+//!   `mem_map` → `is_mapped` (expect mapped) → `mem_protect` (read-only) →
 //!   `mem_protect` on an unmapped VA (expect failure) → `mem_unmap` →
-//!   `aspace_query` (expect not mapped) → `mem_unmap` (idempotent check)
+//!   `is_mapped` (expect not mapped) → `mem_unmap` (idempotent check)
 
-use syscall::{aspace_query, mem_protect, mem_unmap};
+use syscall::{mem_protect, mem_unmap};
 
+use crate::page_view::is_mapped;
 use crate::{TestContext, TestResult};
 
 const TEST_VA: u64 = 0x1_4800_0000; // Distinct from core/ktest/src/unit/mm.rs `TEST_VA`.
@@ -42,12 +43,10 @@ pub fn run(ctx: &TestContext) -> TestResult
     unsafe { memory_a.map(TEST_VA) }
         .map_err(|_| "integration::memory_lifecycle: mem_map failed")?;
 
-    // ── 3. Verify the mapping via aspace_query. ───────────────────────────────
-    let phys_after_map = aspace_query(ctx.aspace_cap, TEST_VA)
-        .map_err(|_| "integration::memory_lifecycle: aspace_query after map failed")?;
-    if phys_after_map == 0 || phys_after_map & 0xFFF != 0
+    // ── 3. Verify the mapping. ────────────────────────────────────────────────
+    if !is_mapped(ctx.thread_cap, TEST_VA)?
     {
-        return Err("integration::memory_lifecycle: aspace_query returned invalid phys after map");
+        return Err("integration::memory_lifecycle: the page is not mapped after the map");
     }
 
     // ── 4. Change protection to read-only. ───────────────────────────────────
@@ -73,12 +72,9 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "integration::memory_lifecycle: mem_unmap failed")?;
 
     // ── 7. Verify the page is no longer mapped. ───────────────────────────────
-    let query_after_unmap = aspace_query(ctx.aspace_cap, TEST_VA);
-    if query_after_unmap.is_ok()
+    if is_mapped(ctx.thread_cap, TEST_VA)?
     {
-        return Err(
-            "integration::memory_lifecycle: aspace_query succeeded after unmap (expected error)",
-        );
+        return Err("integration::memory_lifecycle: the page is still mapped after the unmap");
     }
 
     // ── 8. Second unmap must be a no-op (not an error). ──────────────────────

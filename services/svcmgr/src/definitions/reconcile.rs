@@ -1025,7 +1025,7 @@ fn log_boot_death(def: &Definition, exit_reason: u64)
 /// `route_death` leaves a core member's death to pwrmgr.
 ///
 /// Binding after the thread was started loses no death: the kernel retains a
-/// thread's `exit_reason` past death and `thread_bind_notification`
+/// thread's `exit_reason` past death and `cap_bind_death`
 /// serialises on the thread's `sched_lock`, and it retains the address
 /// space's first terminal end and replays it to a later address-space bind,
 /// so a death in the window between init's spawn and this bind is delivered

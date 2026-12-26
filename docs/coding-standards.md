@@ -461,8 +461,8 @@ Kernel virtual addresses, kernel pointers, and any value derived from one — a
 pointer cast to an integer, a fixed kernel VA, a kernel return address, a saved
 kernel stack pointer — MUST NOT cross into userspace. This covers every
 cross-boundary output: syscall return registers, IPC label/badge/data/cap-slot
-fields, fault and exception messages, exit and death reasons, `SYS_CAP_INFO` /
-`SYS_SYSTEM_INFO` selectors, and `SYS_ASPACE_QUERY` results.
+fields, fault and exception messages, exit and death reasons, and `SYS_CAP_INFO` /
+`SYS_SYSTEM_INFO` selectors.
 
 - Kernel-minted identifiers observed across the boundary MUST be opaque and
   unguessable — drawn from the entropy root (`entropy::next_u32` /

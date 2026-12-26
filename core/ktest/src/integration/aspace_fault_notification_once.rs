@@ -5,7 +5,7 @@
 
 //! Integration: an address space posts its terminal-fault observers once, on
 //! its first terminal fault, however many of its threads fault after it
-//! (core/kernel/docs/syscalls.md § `SYS_ASPACE_BIND_NOTIFICATION`; kernel
+//! (core/kernel/docs/syscalls.md § `SYS_CAP_BIND_DEATH`; kernel
 //! side: `AddressSpace::record_end_and_snapshot`, which returns the
 //! observer chain only to the end that sets the retained reason).
 //!
@@ -30,8 +30,8 @@
 //! its reason, is what tells a per-fault post apart.
 
 use syscall::{
-    aspace_bind_notification, cap_create_aspace, cap_create_cspace, cap_create_thread, cap_delete,
-    cap_info, event_queue_create_observed, event_try_recv, event_try_recv_death, system_info,
+    cap_bind_death, cap_create_aspace, cap_create_cspace, cap_create_thread, cap_delete, cap_info,
+    event_queue_create_observed, event_try_recv, event_try_recv_death, system_info,
     thread_configure, thread_set_affinity, thread_start,
 };
 use syscall_abi::{
@@ -148,17 +148,17 @@ fn round(ctx: &TestContext, order: Order) -> TestResult
         aspace: 0,
         eq: 0,
     };
-    caps.aspace = cap_create_aspace(ctx.memory_base, 0, 8)
+    caps.aspace = cap_create_aspace(ctx.memory_base, 8)
         .map_err(|_| "aspace_fault_notification_once: cap_create_aspace failed")?;
-    caps.cspace = cap_create_cspace(ctx.memory_base, 0, 4)
+    caps.cspace = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "aspace_fault_notification_once: cap_create_cspace failed")?;
     caps.eq = event_queue_create_observed(ctx.memory_base, CAPACITY, 1)
         .map_err(|_| "aspace_fault_notification_once: event_queue_create failed")?;
-    aspace_bind_notification(caps.aspace, caps.eq, CORR)
-        .map_err(|_| "aspace_fault_notification_once: aspace_bind_notification failed")?;
+    cap_bind_death(caps.aspace, caps.eq, CORR)
+        .map_err(|_| "aspace_fault_notification_once: cap_bind_death failed")?;
     for slot in &mut caps.threads
     {
-        let thread = cap_create_thread(ctx.memory_base, caps.aspace, caps.cspace, 0, 0)
+        let thread = cap_create_thread(ctx.memory_base, caps.aspace, caps.cspace, 0, 0, 0)
             .map_err(|_| "aspace_fault_notification_once: cap_create_thread failed")?;
         *slot = thread;
         // SAFETY: the thread is bound to the dedicated address space created

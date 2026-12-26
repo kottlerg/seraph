@@ -105,9 +105,8 @@ handle):
   [docs/fault-handling.md](../../docs/fault-handling.md)), so these are nonzero for ordinary
   processes and zero only for pinned ones (`procmgr_labels::CREATE_PINNED`, e.g.
   DMA drivers) and the pre-pager bootstrap. procmgr binds the main thread's fault
-  handler to this endpoint at creation, and the runtime copies the spawning thread's
-  bindings onto every thread it spawns (`SYS_THREAD_INHERIT_FAULT_HANDLER`), which
-  carries it on. Consumers must tolerate zero.
+  handler to this endpoint at creation, and a thread the process spawns starts with its
+  creator's bindings (`SYS_CAP_CREATE_THREAD`), which carries it on. Consumers must tolerate zero.
 - **Restore word** (v25, #232) — `restore_sp`: zero in a process created fresh; in one procmgr
   restored from a checkpoint, the address of the resume record the process saved at its quiesce
   point, from which the runtime resumes it once it has rebound every handle

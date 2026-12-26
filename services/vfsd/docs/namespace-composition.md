@@ -435,7 +435,7 @@ attenuation across the mount boundary
 ([`docs/namespace-model.md`](../../../docs/namespace-model.md#cross-server-entries)
 § Cross-server entries): a node cap's rights live in its
 badge, and the kernel forbids re-badging an already-badged cap
-(`SYS_CAP_DERIVE_BADGE` rejects a badged source; see
+(`SYS_CAP_DERIVE` gives no new badge to a badged source; see
 [`docs/capability-model.md`](../../../docs/capability-model.md#kernel-guarantees)
 § Kernel guarantees), so a stored badged cap
 could only ever be `cap_derive`-copied at its original full rights,

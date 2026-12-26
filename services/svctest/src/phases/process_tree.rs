@@ -583,7 +583,7 @@ pub fn destroy_after_end_phase(_: &Caps)
             |slab| syscall::event_queue_create_observed(slab, 1, 1).ok(),
         )
         .expect("process_tree: observed queue creation failed");
-        syscall::thread_bind_notification(middle.thread, observed, 0)
+        syscall::cap_bind_death(middle.thread, observed, 0)
             .expect("process_tree: binding the middle process's main thread failed");
         crate::phases::budget::start(middle.handle, "the middle process");
         await_entry(observed, "the middle process's main thread");

@@ -45,6 +45,7 @@ use ipc::{IpcMessage, procmgr_errors, procmgr_labels, serial_errors};
 
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
+use crate::suspend::Suspended;
 
 pub fn phases() -> &'static [Phase]
 {
@@ -111,9 +112,8 @@ fn serial_transmit_phase(caps: &Caps)
     let transmitter = *threads
         .first()
         .expect("serial_transmit: the serial attach returned no thread");
-    syscall::thread_stop(transmitter)
-        .unwrap_or_else(|e| panic!("serial_transmit: stopping the transmitter ({e})"));
-    let outcome = with_transmitter_stopped(serial, &lines, transmitter);
+    let suspended = Suspended::new(&[transmitter], "serial_transmit: the transmitter");
+    let outcome = with_transmitter_stopped(serial, &lines, suspended);
     detach(authority, process, threads);
     let lines_written = outcome.unwrap_or_else(|e| panic!("{e}"));
     let end = console_line(&format!("{TAG} end senders=1 lines={lines_written}"));
@@ -130,11 +130,13 @@ fn serial_transmit_phase(caps: &Caps)
     );
 }
 
-/// The checks made while the transmitter, `transmitter`, is stopped, which
-/// start it again before they return: the lines written, or the first
-/// failure.
-fn with_transmitter_stopped(serial: u64, lines: &[Vec<u8>], transmitter: u64)
--> Result<u64, String>
+/// The checks made while the transmitter is stopped by `suspended`, which let
+/// it run on before they return: the lines written, or the first failure.
+fn with_transmitter_stopped(
+    serial: u64,
+    lines: &[Vec<u8>],
+    suspended: Suspended,
+) -> Result<u64, String>
 {
     let stopped_at = Instant::now();
     let burst = write_burst(serial, lines);
@@ -151,12 +153,10 @@ fn with_transmitter_stopped(serial: u64, lines: &[Vec<u8>], transmitter: u64)
     let read = read(serial);
     let early = answered.load(Ordering::SeqCst);
     let stopped_ms = stopped_at.elapsed().as_millis();
-    let restarted = syscall::thread_start(transmitter)
-        .map_err(|e| format!("serial_transmit: starting the transmitter ({e})"));
+    drop(suspended);
     let sent = sent_write
         .join()
         .map_err(|_| "serial_transmit: the SERIAL_WRITE_SENT thread panicked".to_string())?;
-    restarted?;
     let written = burst?;
     read?;
     if early

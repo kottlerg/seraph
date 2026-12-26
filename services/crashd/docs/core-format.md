@@ -130,10 +130,10 @@ Then, for each recorded thread, the faulting one first:
 | `NT_X86_XSTATE` (x86-64) | `LINUX` | The `XSAVE` area, with the components saved in its software-reserved `XCR0` word |
 | `NT_RISCV_VECTOR` (riscv64) | `LINUX` | `vstart`, `vl`, `vtype`, `vcsr`, `vlenb`, then `v0`-`v31`; absent on a hart without the vector extension |
 
-`pr_reg` holds the register file `SYS_THREAD_READ_REGS` returns in Linux's order: on x86-64,
-`user_regs_struct` (`r15` first, `orig_rax` all ones, `gs_base` and the segment selectors other
-than `cs` and `ss` zero, since the file lacks them); on riscv64, `pc` then `x1`-`x31`. The
-extended state is what `SYS_THREAD_READ_EXT_REGS` returns.
+`pr_reg` holds the general registers of the register image `SYS_THREAD_READ_REGS` returns, in
+Linux's order: on x86-64, `user_regs_struct` (`r15` first, `orig_rax` all ones, `gs_base` and the
+segment selectors other than `cs` and `ss` zero, since the image lacks them); on riscv64, `pc` then
+`x1`-`x31`. The extended state is the rest of the image.
 
 The process id is the low 32 bits of the process's badge. The thread ids number the recorded
 threads from 1, the faulting thread's 1, and are unique within the core only.

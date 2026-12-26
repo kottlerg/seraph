@@ -594,7 +594,7 @@ pub fn new_state(entry: u64, stack_top: u64, arg: u64, kind: ThreadKind) -> Save
 
 /// Seed the thread-local-storage base in a `SavedState` before first run
 /// (x86-64 `fs_base`, loaded into `IA32_FS_BASE` on first switch; a no-op on
-/// RISC-V, where `TrapFrame::set_tls_base` carries the user `tp`).
+/// RISC-V, where the frame's `tp` carries the user TLS base).
 pub fn seed_tls_base(saved: &mut SavedState, tls_base: u64);
 
 /// Record the base of the thread's kernel stack in a `SavedState` before first
@@ -617,11 +617,6 @@ pub fn set_shadow_stack(saved: &mut SavedState, stack: shadow_stack::ShadowStack
 /// shadow-stack token on x86-64, its shadow-stack pointer on RISC-V; 0 with
 /// shadow stacks off.
 pub fn shadow_stack_token(saved: &SavedState) -> u64;
-
-/// Round a user-supplied stack pointer to the entry point's `extern "C"` ABI
-/// alignment (x86-64 SysV `rsp ≡ 8 (mod 16)`: `(sp & !0xF) - 8`, wrapping for
-/// `sp` below 16; RISC-V LP64D `sp ≡ 0 (mod 16)`: `sp & !0xF`).
-pub fn align_initial_stack(sp: u64) -> u64;
 
 /// Switch from `current` to `next`, saving callee-saved registers into `current`
 /// and restoring them from `next`. `save_flag` is published once `current`'s
@@ -1327,7 +1322,7 @@ Every entry from user mode at which the thread can be descheduled points the thr
 at the frame it built, so a thread descheduled from any such entry leaves `trap_frame` naming the
 frame it resumes from, the one `SYS_THREAD_READ_REGS` and `SYS_THREAD_WRITE_REGS` act on. On riscv64
 every U-mode trap builds the frame in the slot just below the kernel stack top that
-`SYS_THREAD_CONFIGURE` initialises. On x86-64 the syscall entry builds it in that slot (the syscall
+`SYS_CAP_CREATE_THREAD` initialises. On x86-64 the syscall entry builds it in that slot (the syscall
 dispatcher republishes it), while the interrupt and exception trampolines build it below the
 hardware iret words and the stub's two pushes and publish it through `idt::publish_user_frame`. The
 x86-64 entries that publish nothing deschedule nothing the thread resumes from: `#DF` and `#MC`
@@ -1340,9 +1335,9 @@ and the spurious vector 255 (`iretq` only).
 **Aliasing model.** While the thread is descheduled inside an entry (blocked in a syscall,
 fault-blocked, or preempted), other paths access its published frame: another thread's
 `SYS_THREAD_READ_REGS` on a `Stopped` or `Blocked` thread reads it, its `SYS_THREAD_WRITE_REGS` on
-a `Stopped` (not by an address-space hold) or fault-blocked one writes it
-(`sched::with_held_frame`), and riscv64's switch-out clears its FS/VS bits. No path of the thread
-itself therefore holds a reference to the frame across
+a fault-blocked one writes it (`sched::with_held_frame`; on a `Created` thread it writes the first
+frame into the slot below the kernel stack top), and riscv64's switch-out clears its FS/VS bits. No
+path of the thread itself therefore holds a reference to the frame across
 a point where it can be descheduled: every trap entry takes the frame as `*mut TrapFrame` (x86-64's
 trap entries; riscv64's `trap_dispatch`, the `user_exception` and `kernel_exception` paths it
 calls, and `redirect_user_fault`), and the syscall dispatcher hands each handler a
@@ -1399,12 +1394,18 @@ impl TrapFrame {
     pub fn set_ipc_recv_return(&mut self, primary: u64, label: u64, badge: u64, word_count: u64);
 
     /// Initialise the frame for first entry to user mode (entry PC + user SP);
-    /// other fields must be zeroed first. Set the first argument or TLS base (RISC-V
-    /// restores `tp` from the frame; on x86-64 the frame field is layout-only and the
-    /// TLS base goes through `context::seed_tls_base`).
+    /// other fields must be zeroed first. `set_arg0` sets the first argument.
     pub fn init_user(&mut self, entry: u64, stack: u64);
     pub fn set_arg0(&mut self, val: u64);
-    pub fn set_tls_base(&mut self, tls_base: u64);
+
+    /// The TLS base a register write names (x86-64 `fs_base`, which
+    /// `context::seed_tls_base` stores in the saved switch state; RISC-V `tp`,
+    /// restored from the frame).
+    pub fn tls_base(&self) -> u64;
+
+    /// Put the thread's TLS base into a copy of its frame (x86-64, from the saved
+    /// switch state; RISC-V nothing).
+    pub fn report_tls_base(&mut self, saved: &SavedState);
 }
 ```
 
@@ -1435,7 +1436,7 @@ pub const MAX_IRQ_ID: u32;
 /// Width of the root `Interrupt` range capability minted at Phase 7, the
 /// interrupt id space (32768 on both: on x86-64 `MAX_IOAPICS` I/O APICs of 256
 /// pins, on RISC-V `MAX_APLICS` APLIC domains of up to 1023 sources). The
-/// discovered controllers implement fewer; a split names the other ids,
+/// discovered controllers implement fewer; a range derive names the other ids,
 /// `SYS_IRQ_REGISTER` refuses them, and the Interrupt teardown leaves their
 /// routing untouched.
 pub const ROOT_IRQ_COUNT: u32;

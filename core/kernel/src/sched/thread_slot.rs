@@ -112,22 +112,51 @@ pub fn set_extended_bytes(bytes: u64)
 }
 
 /// The save area's size, in bytes, as the boot CPU reported it: the size of
-/// the extended-state image `SYS_THREAD_READ_EXT_REGS` reads.
+/// the extended-state part of the image `SYS_THREAD_READ_REGS` reads.
 pub fn extended_bytes() -> u64
 {
     EXTENDED_BYTES.load(Ordering::Relaxed)
 }
 
-/// The part of a save area of `size` bytes that a `SYS_THREAD_READ_EXT_REGS`
-/// of `len` bytes from `offset` copies: its start and length. The length is
-/// 0 for an offset at or past the end. The span is clamped to the area as data
+/// The bytes a `SYS_THREAD_READ_REGS` copies: a window of the image that is a
+/// thread's register frame followed by its extended-state save area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageWindow
+{
+    /// The window's part of the frame: its offset in the frame and its length.
+    pub frame: (usize, usize),
+    /// The window's part of the save area: its offset in the area and its
+    /// length.
+    pub area: (usize, usize),
+    /// The image's size in bytes.
+    pub size: u64,
+}
+
+/// The window of `len` bytes from `offset` of an image of a `frame`-byte
+/// register frame and an `area`-byte save area, cut at the image's end; empty
+/// for an offset at or past it. Each part is clamped to its object as data
 /// (`nospec::mask_span_u64`), so a copy past a mispredicted bound reads
 /// nothing outside it.
-pub fn extended_span(offset: u64, len: usize, size: u64) -> (u64, usize)
+pub fn image_window(offset: u64, len: usize, frame: u64, area: u64) -> ImageWindow
 {
-    let n = size.saturating_sub(offset).min(len as u64);
-    let (from, n) = crate::arch::nospec::mask_span_u64(offset, n, size);
-    (from, usize::try_from(n).unwrap_or(0))
+    /// `len` bytes from `from`, cut at the end of an object of `size` bytes.
+    fn part(from: u64, len: u64, size: u64) -> (usize, usize)
+    {
+        let len = size.saturating_sub(from).min(len);
+        let (from, len) = crate::arch::nospec::mask_span_u64(from, len, size);
+        // Both are at most `size`, an object in memory.
+        (
+            usize::try_from(from).unwrap_or(0),
+            usize::try_from(len).unwrap_or(0),
+        )
+    }
+    let head = part(offset, len as u64, frame);
+    let tail = (len as u64).saturating_sub(head.1 as u64);
+    ImageWindow {
+        frame: head,
+        area: part(offset.saturating_sub(frame), tail, area),
+        size: frame.saturating_add(area),
+    }
 }
 
 /// Bytes of the per-thread save area's pages, into which thread creation
@@ -189,17 +218,29 @@ mod tests
         assert_eq!(slot_bytes(262_448, 0), (BASE + 65) * PAGE);
     }
 
-    // The defect caught: a read that runs past the area's end, copies a byte
-    // at the end, or wraps for an offset near `u64::MAX`.
+    // The defect caught: a read that runs past the image's end, repeats or
+    // skips a byte where the frame meets the save area, or wraps for an offset
+    // near `u64::MAX`.
     #[test]
-    fn an_extended_read_copies_only_bytes_inside_the_area()
+    fn a_register_read_copies_only_bytes_inside_the_image()
     {
-        assert_eq!(extended_span(0, 4096, 832), (0, 832));
-        assert_eq!(extended_span(512, 64, 832), (512, 64));
-        assert_eq!(extended_span(800, 64, 832), (800, 32));
-        assert_eq!(extended_span(832, 64, 832).1, 0);
-        assert_eq!(extended_span(u64::MAX, 4096, 832).1, 0);
-        assert_eq!(extended_span(4096, 4096, 262_448), (4096, 4096));
+        let window = |offset, len| {
+            let w = image_window(offset, len, 168, 832);
+            assert_eq!(w.size, 1000);
+            (w.frame, w.area)
+        };
+        assert_eq!(window(0, 4096), ((0, 168), (0, 832)));
+        assert_eq!(window(0, 168), ((0, 168), (0, 0)));
+        assert_eq!(window(160, 16), ((160, 8), (0, 8)));
+        assert_eq!(window(168, 64).0.1, 0);
+        assert_eq!(window(168, 64).1, (0, 64));
+        assert_eq!(window(680, 64).1, (512, 64));
+        assert_eq!(window(968, 64).1, (800, 32));
+        for offset in [1000, 1001, u64::MAX]
+        {
+            let (frame, area) = window(offset, 64);
+            assert_eq!((frame.1, area.1), (0, 0));
+        }
     }
 
     // The defect caught: a save area whose page-rounded size passes `u64`

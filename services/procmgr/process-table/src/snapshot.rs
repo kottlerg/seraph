@@ -35,8 +35,46 @@ use ipc::procmgr_snapshot::{
     layout_pages,
 };
 use syscall_abi::{
-    PAGE_RUN_EXECUTE, PAGE_RUN_NO_COPY, PAGE_RUN_READ, PAGE_RUN_WRITE, PAGE_SIZE, PageRun,
+    EXIT_FAULT_BASE, EXIT_RUN_LIMIT, PAGE_RUN_EXECUTE, PAGE_RUN_NO_COPY, PAGE_RUN_READ,
+    PAGE_RUN_WRITE, PAGE_SIZE, PageRun, THREAD_STATE_ALIVE, THREAD_STATE_EXITED,
 };
+
+/// What a thread whose register image does not read while a capture holds its
+/// space is ([`unread_thread`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unread
+{
+    /// It has exited, has not started, or is destroyed: a capture without it
+    /// is a capture of the process as it stands.
+    Absent,
+    /// It ends of a fault, and the process with it: nothing is captured.
+    Ending,
+}
+
+/// Judge a thread that does not read under a capture's hold from `state`, its
+/// `CAP_INFO_THREAD_STATE` answer, `None` when its cap was revoked. The hold
+/// stops every thread where it reads but one that runs to its end: a thread
+/// whose fault's handler declined it. It is alive until it exits, and then
+/// carries its fault's reason.
+#[must_use]
+pub fn unread_thread(state: Option<u64>) -> Unread
+{
+    let Some(packed) = state
+    else
+    {
+        return Unread::Absent;
+    };
+    let reason = packed & 0xFFFF_FFFF;
+    match (packed >> 32) as u32
+    {
+        THREAD_STATE_ALIVE => Unread::Ending,
+        THREAD_STATE_EXITED if (EXIT_FAULT_BASE..=EXIT_RUN_LIMIT).contains(&reason) =>
+        {
+            Unread::Ending
+        }
+        _ => Unread::Absent,
+    }
+}
 
 /// The runs of one listing of a space, in ascending address order, a run
 /// that continues the one before it with its protection joined to it, as the
@@ -535,12 +573,42 @@ mod tests
 {
     use super::*;
     use ipc::memmgr_capture::REGION_PRIVATE;
-    use syscall_abi::{MAP_EXECUTABLE, MAP_READ, MAP_WRITABLE};
+    use syscall_abi::{
+        EXIT_KILLED, EXIT_VOLUNTARY, MAP_EXECUTABLE, MAP_READ, MAP_WRITABLE, THREAD_STATE_CREATED,
+    };
 
     const P: u64 = PAGE_SIZE;
     const RW: u64 = PAGE_RUN_READ | PAGE_RUN_WRITE;
     const RX: u64 = PAGE_RUN_READ | PAGE_RUN_EXECUTE;
     const NONE: u64 = NO_OBJECT_PAGE;
+
+    // Defect caught: a capture that seals the image of a process whose thread
+    // a declined fault ends under the hold as a live process's, or that fails
+    // for a thread that had exited, or had not started, before it.
+    #[test]
+    fn only_a_thread_that_ends_of_a_fault_fails_a_capture()
+    {
+        let packed = |state: u32, reason: u64| Some((u64::from(state) << 32) | reason);
+        for ending in [
+            packed(THREAD_STATE_ALIVE, 0),
+            packed(THREAD_STATE_EXITED, EXIT_FAULT_BASE),
+            packed(THREAD_STATE_EXITED, EXIT_FAULT_BASE + 14),
+            packed(THREAD_STATE_EXITED, EXIT_RUN_LIMIT),
+        ]
+        {
+            assert_eq!(unread_thread(ending), Unread::Ending, "{ending:x?}");
+        }
+        for absent in [
+            None,
+            packed(THREAD_STATE_CREATED, 0),
+            packed(THREAD_STATE_EXITED, EXIT_VOLUNTARY),
+            packed(THREAD_STATE_EXITED, 7),
+            packed(THREAD_STATE_EXITED, EXIT_KILLED),
+        ]
+        {
+            assert_eq!(unread_thread(absent), Unread::Absent, "{absent:x?}");
+        }
+    }
 
     fn listed(va: u64, pages: u64, prot: u64) -> PageRun
     {

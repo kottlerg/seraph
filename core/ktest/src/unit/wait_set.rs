@@ -5,7 +5,7 @@
 
 //! Tier 1 tests for wait set syscalls.
 //!
-//! Covers: `SYS_CAP_CREATE_WAIT_SET`, `SYS_WAIT_SET_ADD`,
+//! Covers: `SYS_CAP_CREATE`, `SYS_WAIT_SET_ADD`,
 //! `SYS_WAIT_SET_REMOVE`, `SYS_WAIT_SET_WAIT`.
 //!
 //! Tests cover immediate return (source signalled before the wait),
@@ -24,10 +24,10 @@
 
 use syscall::{
     RIGHTS_ALL, cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification,
-    cap_delete, cap_info, cap_revoke, event_post, event_queue_create, event_recv, ipc_buffer_set,
+    cap_delete, cap_info, cap_revoke, event_post, event_queue_create, event_recv,
     notification_send, notification_wait, notification_wait_timeout, thread_exit, thread_sleep,
-    thread_start, thread_stop, wait_set_add, wait_set_create, wait_set_remove, wait_set_try_wait,
-    wait_set_wait, wait_set_wait_timeout,
+    wait_set_add, wait_set_create, wait_set_remove, wait_set_try_wait, wait_set_wait,
+    wait_set_wait_timeout,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_SOLE_REFERENCE, RIGHTS_EP_SEND_GRANT, SyscallError,
@@ -78,7 +78,7 @@ const fn waiter_bits(k: u32, bits: u64) -> u64
     }
 }
 
-// ── SYS_CAP_CREATE_WAIT_SET capacity ─────────────────────────────────────────
+// ── SYS_CAP_CREATE capacity ──────────────────────────────────────────────────
 
 /// Members past the former fixed ceiling of 16, in the set sized for them.
 const WIDE_MEMBERS: usize = 40;
@@ -789,11 +789,13 @@ fn arrive(
         SharedMember::Endpoint =>
         {
             let entries: [extern "C" fn(u64) -> !; 2] = [shared_caller_0, shared_caller_1];
+            let page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(SHARED_CALLER_PAGES), n)
+                .map_err(|_| err)?;
             let caller = sh
                 .callers
                 .get_mut(n)
                 .ok_or(err)?
-                .insert(crate::spawn::new_child(ctx).map_err(|_| err)?);
+                .insert(crate::spawn::new_child_with_buffer(ctx, page).map_err(|_| err)?);
             let c_ep = cap_copy(source, caller.cs, RIGHTS_EP_SEND_GRANT).map_err(|_| err)?;
             // SAFETY: `SHARED_CALLER_STACKS` is a static array of stacks, reached only through
             // `addr_of!`.
@@ -858,16 +860,16 @@ fn collect(done: u64, mut acc: u64, mask: u64) -> Result<u64, &'static str>
 /// Badges of `stale_endpoint_entry_skipped`'s endpoint and notification.
 const STALE_EP_BADGE: u64 = 21;
 const STALE_SIG_BADGE: u64 = 22;
-/// `stale_endpoint_entry_skipped`'s `done` bits: the caller is about to call,
-/// its call returned `Interrupted`, or it returned otherwise.
-const STALE_READY: u64 = 1 << 0;
-const STALE_OK: u64 = 1 << 1;
-const STALE_BAD: u64 = 1 << 2;
+/// `stale_endpoint_entry_skipped`'s `done` bits: the caller's call timed out,
+/// or it returned otherwise.
+const STALE_OK: u64 = 1 << 0;
+const STALE_BAD: u64 = 1 << 1;
+/// How long the caller's call waits for the receiver that never comes.
+const STALE_CALL_MS: u32 = 20;
 
-// Child stack and IPC page for `stale_endpoint_entry_skipped`'s caller, which
-// the test deletes on every path.
+// Stack of `stale_endpoint_entry_skipped`'s caller, which the test deletes on
+// every path.
 static mut STALE_STACK: ChildStack = ChildStack::ZERO;
-static mut STALE_IPC_PAGE: crate::IpcPage = crate::IpcPage::ZERO;
 
 /// `(ep, done)` for the caller, by address.
 static STALE_ARGS: crate::spawn::ArgBlock<(u64, u64), 1> = crate::spawn::ArgBlock::new((0, 0));
@@ -886,17 +888,17 @@ struct Stale
 
 /// A ready-ring entry whose source stopped being ready is skipped: a caller
 /// queued on a member endpoint while no thread waits pushes the endpoint's
-/// entry, a stop of the caller cancels its call and empties the send queue,
-/// and a later wait, with a member notification signalled since, returns the
-/// notification's badge. Fails if the wait returns the endpoint's badge for
-/// a send queue nothing is left on, which sends the waiter to a receive that
-/// blocks (core/kernel/docs/ipc-internals.md § Wait Path).
+/// entry, its call's timeout empties the send queue, and a later wait, with a
+/// member notification signalled since, returns the notification's badge. Fails
+/// if the wait returns the endpoint's badge for a send queue nothing is left
+/// on, which sends the waiter to a receive that blocks
+/// (core/kernel/docs/ipc-internals.md § Wait Path).
 pub fn stale_endpoint_entry_skipped(ctx: &TestContext) -> TestResult
 {
     let mut s = Stale::default();
     let result = stale_run(ctx, &mut s);
     // Deleting the caller's thread tears it down wherever it is, so its stack
-    // and IPC page are free even when the test failed with it parked.
+    // is free even when the test failed with it parked.
     let mut ok = true;
     if let Some(mut caller) = s.caller.take()
     {
@@ -918,9 +920,8 @@ pub fn stale_endpoint_entry_skipped(ctx: &TestContext) -> TestResult
     }
 }
 
-/// Build the set of an endpoint and a notification, queue the caller on the
-/// endpoint, stop it, signal the notification, and wait once; then restart the
-/// caller and require that its call was the cancelled one.
+/// Build the set of an endpoint and a notification, let the caller queue on the
+/// endpoint until its call times out, signal the notification, and wait once.
 fn stale_run(ctx: &TestContext, s: &mut Stale) -> TestResult
 {
     let ws = *s.ws.insert(
@@ -963,28 +964,31 @@ fn stale_run(ctx: &TestContext, s: &mut Stale) -> TestResult
     unsafe { crate::spawn::configure_and_start(caller, stale_caller, stack_top, arg) }
         .map_err(|_| "wait_set::stale_endpoint_entry_skipped: configure_and_start failed")?;
 
-    let mut acc = stale_collect(done, 0, STALE_READY)?;
-    // Let the caller reach its park on the send queue; whether it did is
-    // checked after the wait, from its call's result.
-    let _ = thread_sleep(SETTLE_SLEEP_MS);
-    thread_stop(caller.th)
-        .map_err(|_| "wait_set::stale_endpoint_entry_skipped: thread_stop failed")?;
+    // A call that timed out has left the send queue it waited on.
+    match notification_wait_timeout(done, crate::scaled_bound(REPORT_MS))
+    {
+        Ok(STALE_OK) => (),
+        Ok(0) =>
+        {
+            return Err("wait_set::stale_endpoint_entry_skipped: the caller did not report");
+        }
+        Ok(_) =>
+        {
+            return Err(
+                "wait_set::stale_endpoint_entry_skipped: the caller's call did not time out",
+            );
+        }
+        Err(_) => return Err("wait_set::stale_endpoint_entry_skipped: waiting on done failed"),
+    }
     notification_send(sig, 0x1)
         .map_err(|_| "wait_set::stale_endpoint_entry_skipped: notification_send failed")?;
     let badge = wait_set_wait(ws)
         .map_err(|_| "wait_set::stale_endpoint_entry_skipped: wait_set_wait failed")?;
-    thread_start(caller.th)
-        .map_err(|_| "wait_set::stale_endpoint_entry_skipped: thread_start failed")?;
-    acc = stale_collect(done, acc, STALE_OK | STALE_BAD)?;
-    if acc & STALE_OK == 0
-    {
-        return Err("wait_set::stale_endpoint_entry_skipped: the caller's call was not cancelled");
-    }
     if badge != STALE_SIG_BADGE
     {
         return Err(
             "wait_set::stale_endpoint_entry_skipped: wait_set_wait returned the endpoint whose \
-             only sender was stopped, not the signalled notification",
+             only sender timed out, not the signalled notification",
         );
     }
     notification_wait(sig)
@@ -992,47 +996,17 @@ fn stale_run(ctx: &TestContext, s: &mut Stale) -> TestResult
         .map_err(|_| "wait_set::stale_endpoint_entry_skipped: draining the notification failed")
 }
 
-/// Accumulate `done` bits into `acc` until any bit of `mask` is present. A
-/// caller stopped before it parked parks once restarted, with no canceller,
-/// and so never reports: that run fails here rather than hanging.
-fn stale_collect(done: u64, mut acc: u64, mask: u64) -> Result<u64, &'static str>
-{
-    while acc & mask == 0
-    {
-        let bits = notification_wait_timeout(done, crate::scaled_bound(REPORT_MS))
-            .map_err(|_| "wait_set::stale_endpoint_entry_skipped: waiting on done failed")?;
-        if bits == 0
-        {
-            return Err(
-                "wait_set::stale_endpoint_entry_skipped: the caller did not report (stopped \
-                 before it parked in ipc_call)",
-            );
-        }
-        acc |= bits;
-    }
-    Ok(acc)
-}
-
-/// `stale_endpoint_entry_skipped`'s caller: register its IPC page, announce
-/// the call, then call the endpoint, which no thread receives on; report
-/// whether the call returned `Interrupted`.
+/// `stale_endpoint_entry_skipped`'s caller: call the endpoint, which no thread
+/// receives on, with a timeout, and report whether the call timed out.
 extern "C" fn stale_caller(arg: u64) -> !
 {
     // SAFETY: `arg` is the `STALE_ARGS` entry `stale_run` published.
     let (ep, done): (u64, u64) = unsafe { crate::spawn::child_args(arg) };
-    let buf = core::ptr::addr_of_mut!(STALE_IPC_PAGE).cast::<u64>();
-    // SAFETY: `buf` is this thread's own page-aligned IPC page (the static
-    // above), registered by one thread at a time; no Rust object lives in it,
-    // and the thread reaches it only through the raw `buf` pointer.
-    if unsafe { ipc_buffer_set(buf as u64) }.is_err()
+    let called =
+        syscall::raw_ipc_call_timeout(ep, 0, 0, 0, STALE_CALL_MS, &syscall::MsgRegs::default());
+    let bit = match called
     {
-        thread_exit()
-    }
-    notification_send(done, STALE_READY).ok();
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
-    let bit = match unsafe { ipc::ipc_call(ep, &ipc::IpcMessage::new(0), buf) }
-    {
-        Err(e) if e == SyscallError::Interrupted as i64 => STALE_OK,
+        Err(e) if e == SyscallError::WouldBlock as i64 => STALE_OK,
         _ => STALE_BAD,
     };
     notification_send(done, bit).ok();
@@ -1472,7 +1446,7 @@ fn cascade_run(
 ) -> TestResult
 {
     let avail0 = available_of(frame)?;
-    let cs = cap_create_cspace(ctx.memory_base, 0, 4)
+    let cs = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "wait_set::cascade: cap_create_cspace failed")?;
     caps[2] = cs;
     let ws = wait_set_create(ctx.memory_base, 1)
@@ -1551,8 +1525,8 @@ extern "C" fn shared_waiter_1(arg: u64) -> !
     shared_waiter(arg, 1)
 }
 
-/// Register caller `n`'s IPC page and call the endpoint `ep`, which nothing
-/// receives on: the call stays queued until the phase deletes the caller.
+/// Call the endpoint `ep` from caller `n`, created with its IPC page; nothing
+/// receives on it: the call stays queued until the phase deletes the caller.
 fn shared_caller(ep: u64, n: usize) -> !
 {
     let Some(page) = crate::elem_ptr_mut(core::ptr::addr_of_mut!(SHARED_CALLER_PAGES), n)
@@ -1561,14 +1535,7 @@ fn shared_caller(ep: u64, n: usize) -> !
         thread_exit()
     };
     let buf = page.cast::<u64>();
-    // SAFETY: the page is caller `n`'s own, registered by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the thread reaches
-    // it only through the raw `buf` pointer.
-    if unsafe { ipc_buffer_set(buf as u64) }.is_err()
-    {
-        thread_exit()
-    }
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     let _ = unsafe { ipc::ipc_call(ep, &ipc::IpcMessage::new(0), buf) };
     thread_exit()
 }

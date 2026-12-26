@@ -232,7 +232,7 @@ fn run_children(
     {
         *spinner = if index == 0
         {
-            spawn::new_child_at(ctx, ctx.sched_control_cap, SPINNER_PRIORITY)
+            spawn::new_child_at(ctx, ctx.sched_control_cap, SPINNER_PRIORITY, 0)
         }
         else
         {
@@ -299,7 +299,7 @@ fn push_round(
     low: &mut spawn::SpawnedChild,
 ) -> Result<(u64, u64), &'static str>
 {
-    *low = spawn::new_child_at(ctx, ctx.sched_control_cap, LOW_PRIORITY)
+    *low = spawn::new_child_at(ctx, ctx.sched_control_cap, LOW_PRIORITY, 0)
         .map_err(|_| "rt_push_waiting: spawn low failed")?;
     let low_done = cap_copy(done, low.cs, RIGHTS_NOTIFY)
         .map_err(|_| "rt_push_waiting: cap_copy low_done failed")?;

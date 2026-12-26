@@ -376,7 +376,7 @@ fn upcall_body(
     thread_post_upcall(child.th, cookie, flags).map_err(|_| m.post)?;
     receive_upcall(ctx, ep, cookie, point, m)?;
     let before = COUNT.load(Ordering::Acquire);
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
         .map_err(|_| m.resume)?;
     if child_kind == ChildKind::SyscallLoop && !wait_count_above(before)
@@ -400,7 +400,7 @@ fn receive_upcall(
     m: &Msgs,
 ) -> TestResult
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv_timeout(ep, ctx.ipc_buf, crate::scaled_bound(WAIT_MS)) }
         .map_err(|_| m.unseen)?;
     if msg.label != FAULT_LABEL

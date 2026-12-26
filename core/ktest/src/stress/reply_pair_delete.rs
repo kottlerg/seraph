@@ -50,9 +50,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, ipc_buffer_set,
-    notification_send, notification_wait_timeout, system_info, thread_exit, thread_read_regs,
-    thread_set_affinity, thread_sleep, thread_yield,
+    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, notification_send,
+    notification_wait_timeout, system_info, thread_exit, thread_read_regs, thread_set_affinity,
+    thread_sleep, thread_yield,
 };
 use syscall_abi::{
     RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND_GRANT, RIGHTS_NTF_NOTIFY, RIGHTS_THREAD_CONTROL,
@@ -274,16 +274,18 @@ fn start(
         .map_err(|_| "stress::reply_pair_delete: start of a child failed")
 }
 
-/// A new child holding a copy of `cap` with `rights` and of `done`;
-/// returns the child and the two copies.
+/// A new child holding a copy of `cap` with `rights` and of `done`, with its
+/// IPC buffer page at `ipc_buffer` (0 for none); returns the child and the two
+/// copies.
 fn new_child(
     ctx: &TestContext,
     (cap, rights): (u64, u64),
     done: u64,
+    ipc_buffer: u64,
 ) -> Result<(spawn::SpawnedChild, u64, u64), &'static str>
 {
-    let child =
-        spawn::new_child(ctx).map_err(|_| "stress::reply_pair_delete: spawn::new_child failed")?;
+    let child = spawn::new_child_with_buffer(ctx, ipc_buffer)
+        .map_err(|_| "stress::reply_pair_delete: spawn::new_child failed")?;
     let child_cap = cap_copy(cap, child.cs, rights)
         .map_err(|_| "stress::reply_pair_delete: cap_copy of a child's cap failed")?;
     let child_done = cap_copy(done, child.cs, RIGHTS_NTF_NOTIFY)
@@ -298,7 +300,7 @@ fn await_blocked(th: u64) -> TestResult
     let mut regs = [0u8; REGS_BUF];
     for poll in 0..crate::scaled_polls(READ_POLLS)
     {
-        if matches!(thread_read_regs(th, &mut regs), Ok((_, held)) if held == THREAD_REGS_SYSCALL)
+        if thread_read_regs(th, 0, &mut regs).is_ok_and(|read| read.held == THREAD_REGS_SYSCALL)
         {
             return Ok(());
         }
@@ -354,7 +356,12 @@ fn rounds(ctx: &TestContext) -> TestResult
         let (killer_delay, own_delay) = if offset >= 0 { (spins, 0) } else { (0, spins) };
         let go = round.saturating_add(1);
 
-        let (mut server, server_ep, server_done) = new_child(ctx, (ep, RIGHTS_EP_RECEIVE), done)?;
+        let (mut server, server_ep, server_done) = new_child(
+            ctx,
+            (ep, RIGHTS_EP_RECEIVE),
+            done,
+            core::ptr::addr_of_mut!(SERVER_IPC_BUF) as u64,
+        )?;
         start(
             &server,
             SERVER_SLOT,
@@ -363,8 +370,12 @@ fn rounds(ctx: &TestContext) -> TestResult
             (0, 0),
             SERVER_CPU,
         )?;
-        let (mut client, client_ep, client_done) =
-            new_child(ctx, (ep, RIGHTS_EP_SEND_GRANT), done)?;
+        let (mut client, client_ep, client_done) = new_child(
+            ctx,
+            (ep, RIGHTS_EP_SEND_GRANT),
+            done,
+            core::ptr::addr_of_mut!(CLIENT_IPC_BUF) as u64,
+        )?;
         CALL.store(CALL_PENDING, Ordering::Relaxed);
         start(
             &client,
@@ -386,7 +397,7 @@ fn rounds(ctx: &TestContext) -> TestResult
         // The killer's copy of the server's thread capability is the last
         // once the controller deletes its own.
         let (mut killer, killer_target, killer_done) =
-            new_child(ctx, (server.th, RIGHTS_THREAD_CONTROL), done)?;
+            new_child(ctx, (server.th, RIGHTS_THREAD_CONTROL), done, 0)?;
         server.delete_thread().map_err(
             |_| "stress::reply_pair_delete: cap_delete of the controller's server cap failed",
         )?;
@@ -447,30 +458,14 @@ fn reap(child: &mut spawn::SpawnedChild) -> TestResult
 
 // ── Child entries ───────────────────────────────────────────────────────────
 
-/// This child's IPC buffer page, registered; exits the thread when the kernel
-/// refuses it.
-fn register(page: *mut IpcBufPage) -> *mut u64
-{
-    let buf = page.cast::<u64>();
-    // SAFETY: `buf` is this thread's own page-aligned IPC page (a static of
-    // this cell used by one child at a time), registered by one thread; no
-    // Rust object lives in it, and the thread reaches it only through the raw
-    // `buf` pointer.
-    if unsafe { ipc_buffer_set(buf as u64) }.is_err()
-    {
-        thread_exit()
-    }
-    buf
-}
-
 /// The client: make one call, which a teardown ends, and record a return in
 /// [`CALL`].
 extern "C" fn client_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start` published for this child.
     let ChildArgs { cap: ep, .. } = unsafe { spawn::child_args(arg) };
-    let buf = register(core::ptr::addr_of_mut!(CLIENT_IPC_BUF));
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    let buf = core::ptr::addr_of_mut!(CLIENT_IPC_BUF).cast::<u64>();
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     let outcome = unsafe { ipc::ipc_call(ep, &IpcMessage::new(0), buf) };
     let call = match outcome
     {
@@ -487,8 +482,8 @@ extern "C" fn server_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start` published for this child.
     let ChildArgs { cap: ep, done, .. } = unsafe { spawn::child_args(arg) };
-    let buf = register(core::ptr::addr_of_mut!(SERVER_IPC_BUF));
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    let buf = core::ptr::addr_of_mut!(SERVER_IPC_BUF).cast::<u64>();
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     if unsafe { ipc::ipc_recv(ep, buf) }.is_err()
     {
         thread_exit()

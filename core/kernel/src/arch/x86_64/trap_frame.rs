@@ -251,23 +251,26 @@ impl TrapFrame
     }
 
     /// Set the first argument register (rdi) in the frame.
-    ///
-    /// Used by `SYS_THREAD_CONFIGURE` to pass the initial argument value to
-    /// the new thread when it first enters user mode.
+    /// `sched::enter` passes
+    /// init's argument with it.
     pub fn set_arg0(&mut self, val: u64)
     {
         self.rdi = val;
     }
 
-    /// Set the thread-local-storage pointer (`fs_base` field, unused on x86-64).
-    ///
-    /// x86-64 carries the canonical TLS base in `SavedState.fs_base`, which
-    /// the context switch rdmsr/wrmsrs around `IA32_FS_BASE`. This trap-frame
-    /// field is retained for layout stability only. See
-    /// [`crate::arch::x86_64::context::seed_tls_base`].
-    pub fn set_tls_base(&mut self, tls_base: u64)
+    /// The TLS base a register write names, its `fs_base` word, which
+    /// `context::seed_tls_base` stores in the saved switch state: the frame's
+    /// own word is loaded by no return to user mode.
+    pub fn tls_base(&self) -> u64
     {
-        self.fs_base = tls_base;
+        self.fs_base
+    }
+
+    /// Put the thread's TLS base, which its saved switch state `saved` holds
+    /// and every entry leaves out of the frame, into a copy of its frame.
+    pub fn report_tls_base(&mut self, saved: &super::context::SavedState)
+    {
+        self.fs_base = saved.fs_base;
     }
 
     /// User-mode instruction pointer (`rip`). Used by diagnostics that report
@@ -314,18 +317,19 @@ impl TrapFrame
     pub fn step_past_syscall(&mut self, _at: u64) {}
 
     /// Validate and sanitize a user-supplied register snapshot before it is
-    /// resumed in user mode: reject a non-canonical instruction or stack
-    /// pointer, force ring-3 segment selectors, and clear privilege bits from
-    /// RFLAGS.
+    /// resumed in user mode: reject a non-canonical instruction pointer, stack
+    /// pointer or TLS base (which the context switch writes to `IA32_FS_BASE`,
+    /// where a non-canonical value is a `#GP` in ring 0), force ring-3 segment
+    /// selectors, and clear privilege bits from RFLAGS.
     ///
-    /// Returns `Err(())` if `rip` or `rsp` is non-canonical; the caller maps
-    /// this to `SyscallError::InvalidArgument`.
+    /// Returns `Err(())` if `rip`, `rsp` or `fs_base` is non-canonical; the
+    /// caller maps this to `SyscallError::InvalidArgument`.
     pub fn sanitize_for_user_resume(&mut self) -> Result<(), ()>
     {
         // Canonical user address: below the boot paging depth's lower-half
         // limit (`1 << 47`, or `1 << 56` under `CR4.LA57`).
         let limit = super::paging::user_canonical_limit();
-        if self.rip >= limit || self.rsp >= limit
+        if self.rip >= limit || self.rsp >= limit || self.fs_base >= limit
         {
             return Err(());
         }
@@ -422,5 +426,22 @@ mod tests
         tf.rip = 0x40_5000;
         tf.complete_rewound_syscall(at);
         assert_eq!(tf.rip, 0x40_5000);
+    }
+
+    // Defect caught: a written TLS base outside the user half reaching the
+    // saved switch state, whose `WRMSR IA32_FS_BASE` at the next switch-in then
+    // faults in the kernel on a non-canonical value.
+    #[test]
+    fn sanitize_refuses_a_tls_base_outside_the_user_half()
+    {
+        let limit = super::super::paging::user_canonical_limit();
+        let mut tf = syscall_frame(0x40_1000);
+        tf.fs_base = limit - 1;
+        assert_eq!(tf.sanitize_for_user_resume(), Ok(()));
+        for refused in [limit, 0x8000_0000_0000_0000, u64::MAX]
+        {
+            tf.fs_base = refused;
+            assert_eq!(tf.sanitize_for_user_resume(), Err(()), "{refused:#x}");
+        }
     }
 }

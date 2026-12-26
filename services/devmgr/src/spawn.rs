@@ -836,7 +836,7 @@ pub fn spawn_bound_driver(config: &BoundSpawnConfig, ipc_buf: *mut u64) -> Drive
             .bind_with(|eq| bind_fault_observer(process_handle, eq, badge, ipc_buf))
             .is_ok()
         && config.watch_eq.is_none_or(|eq| {
-            syscall::thread_bind_notification(thread_cap, eq, badge).is_ok()
+            syscall::cap_bind_death(thread_cap, eq, badge).is_ok()
                 && bind_fault_observer(process_handle, eq, badge, ipc_buf).is_ok()
         });
     if !bound

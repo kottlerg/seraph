@@ -4,20 +4,23 @@
 // core/ktest/src/integration/thread_ext_regs.rs
 
 //! Integration: a debugger reads a thread's extended register state (floating
-//! point, SIMD, vector) through a Thread capability
-//! (`SYS_THREAD_READ_EXT_REGS`; core/kernel/docs/syscalls.md
-//! § `SYS_THREAD_READ_EXT_REGS`).
+//! point, SIMD, vector) through a Thread capability: the part of the
+//! register image past the frame (`SYS_THREAD_READ_REGS`;
+//! core/kernel/docs/syscalls.md § `SYS_THREAD_READ_REGS`).
 //!
 //! A child loads a distinct value into each register of the file
 //! (`crate::arch::fpu::load_and_spin`) and spins, counting progress. Once it
 //! has progressed:
-//! - a read before the child is stopped is refused (`InvalidState`), since
-//!   only a thread held still has its registers in its save area;
-//! - after `SYS_THREAD_STOP`, the image holds each loaded value at the offset
-//!   the abi publishes for it (`crate::arch::fpu::for_each_ext_word`), each
-//!   word read by its own call;
-//! - the image read in [`WINDOW`]-byte calls equals it read in [`CHUNK`]-byte
-//!   calls, the last of each cut short at the image's end;
+//! - a read while the child runs is refused (`InvalidState`), since only a
+//!   thread held still has its registers in its save area;
+//! - once an upcall delivered between two of its instructions suspends it
+//!   (`crate::upcall::Suspender`), the extended state, which follows the frame
+//!   in the image, holds each loaded value at the offset the abi publishes for
+//!   it (`crate::arch::fpu::for_each_ext_word`), each word read by its own
+//!   call;
+//! - the whole image, frame included, read in [`WINDOW`]-byte calls equals it
+//!   read in [`CHUNK`]-byte calls, the last of each cut short at the image's
+//!   end;
 //! - an offset at or past the end returns no byte, and the image's size;
 //! - a length of 0 or past `MAX_THREAD_MEM_COPY` is refused
 //!   (`InvalidArgument`), as is a cap without `OBSERVE`
@@ -25,16 +28,15 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use syscall::{
-    cap_delete, cap_derive, raw_syscall4, system_info, thread_read_ext_regs, thread_sleep,
-    thread_stop,
-};
+use syscall::{cap_delete, cap_derive, raw_syscall4, system_info, thread_read_regs, thread_sleep};
 use syscall_abi::{
-    MAX_THREAD_MEM_COPY, RIGHTS_THREAD_CONTROL, SYS_THREAD_READ_EXT_REGS, SyscallError,
-    SystemInfoType,
+    MAX_THREAD_MEM_COPY, RIGHTS_THREAD_CONTROL, SYS_THREAD_READ_REGS, SyscallError, SystemInfoType,
+    THREAD_REGS_FAULT,
 };
 
+use crate::arch::TRAP_FRAME_BYTES;
 use crate::spawn::SpawnedChild;
+use crate::upcall::Suspender;
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
 /// The value the child's registers are loaded from.
@@ -66,28 +68,46 @@ pub fn run(ctx: &TestContext) -> TestResult
     // SAFETY: the stack is `CHILD_STACK`, this test's own `ChildStack`, on
     // which no other live thread runs (`ChildStack`'s rule).
     let ran = unsafe { spawn::configure_and_start(&child, spin_entry, stack_top, PATTERN) }
-        .and_then(|()| reads(&child));
+        .and_then(|()| Suspender::new(ctx, child.th))
+        .and_then(|suspender| reads(&child, &suspender).map(|()| suspender));
+    // The suspender outlives its thread (`Suspender`).
     let released = release(child);
     ran?;
     released
 }
 
-/// The reads of the child, running and then stopped.
-fn reads(child: &SpawnedChild) -> TestResult
+/// Bytes [`thread_read_regs`] returned and the image's size, for a read of a
+/// suspended thread at `offset` of the whole image; any other held state fails
+/// as `InvalidState`.
+fn read(th: u64, offset: u64, buf: &mut [u8]) -> Result<(u64, u64), i64>
+{
+    let read = thread_read_regs(th, offset, buf)?;
+    if read.held == THREAD_REGS_FAULT
+    {
+        Ok((read.copied, read.size))
+    }
+    else
+    {
+        Err(SyscallError::InvalidState as i64)
+    }
+}
+
+/// The reads of the child, running and then suspended.
+fn reads(child: &SpawnedChild, suspender: &Suspender) -> TestResult
 {
     if !await_progress()?
     {
         return Err("integration::thread_ext_regs: the child did not progress");
     }
     let mut word = [0u8; 8];
-    if thread_read_ext_regs(child.th, 0, &mut word) != Err(SyscallError::InvalidState as i64)
+    if thread_read_regs(child.th, TRAP_FRAME_BYTES, &mut word).map(|_| ())
+        != Err(SyscallError::InvalidState as i64)
     {
         return Err("integration::thread_ext_regs: a read of a running thread was not refused");
     }
-    thread_stop(child.th)
-        .map_err(|_| "integration::thread_ext_regs: thread_stop of the child failed")?;
-    let (_, size) = thread_read_ext_regs(child.th, 0, &mut word)
-        .map_err(|_| "integration::thread_ext_regs: a read of the stopped child was refused")?;
+    suspender.suspend(child.th)?;
+    let (_, size) = read(child.th, TRAP_FRAME_BYTES, &mut word)
+        .map_err(|_| "integration::thread_ext_regs: a read of the suspended child was refused")?;
     loaded_values(child.th, size)?;
     windows_match_chunks(child.th, size)?;
     past_end(child.th, size)?;
@@ -95,13 +115,17 @@ fn reads(child: &SpawnedChild) -> TestResult
 }
 
 /// Every word [`crate::arch::fpu::for_each_ext_word`] names holds the value
-/// the child loaded, each read by its own 8-byte call.
+/// the child loaded, each read by its own 8-byte call past the frame of the
+/// `size`-byte image.
 fn loaded_values(th: u64, size: u64) -> TestResult
 {
+    let ext_size = size
+        .checked_sub(TRAP_FRAME_BYTES)
+        .ok_or("integration::thread_ext_regs: the image is shorter than the frame")?;
     let mut failed = None;
-    let held = crate::arch::fpu::for_each_ext_word(PATTERN, size, &mut |offset, mask, want| {
+    let held = crate::arch::fpu::for_each_ext_word(PATTERN, ext_size, &mut |offset, mask, want| {
         let mut word = [0u8; 8];
-        let got = match thread_read_ext_regs(th, offset, &mut word)
+        let got = match read(th, TRAP_FRAME_BYTES.saturating_add(offset), &mut word)
         {
             Ok((8, n)) if n == size => u64::from_le_bytes(word),
             _ =>
@@ -141,14 +165,14 @@ fn windows_match_chunks(th: u64, size: u64) -> TestResult
         // Bytes the window read returns, and so the count of its bytes the
         // chunk reads cover.
         let want = usize::try_from(size.saturating_sub(base)).map_or(WINDOW, |n| n.min(WINDOW));
-        if thread_read_ext_regs(th, base, &mut window) != Ok((want as u64, size))
+        if read(th, base, &mut window) != Ok((want as u64, size))
         {
             return Err("integration::thread_ext_regs: a window read returned a wrong length");
         }
         for (at, offset) in (0..want).step_by(CHUNK).zip((base..).step_by(CHUNK))
         {
             let left = usize::try_from(size.saturating_sub(offset)).map_or(CHUNK, |n| n.min(CHUNK));
-            if thread_read_ext_regs(th, offset, &mut chunk) != Ok((left as u64, size))
+            if read(th, offset, &mut chunk) != Ok((left as u64, size))
             {
                 return Err("integration::thread_ext_regs: a chunk read returned a wrong length");
             }
@@ -168,12 +192,11 @@ fn windows_match_chunks(th: u64, size: u64) -> TestResult
 fn past_end(th: u64, size: u64) -> TestResult
 {
     let mut word = [0u8; 8];
-    if thread_read_ext_regs(th, size, &mut word) != Ok((0, size))
-        || thread_read_ext_regs(th, u64::MAX, &mut word) != Ok((0, size))
+    if read(th, size, &mut word) != Ok((0, size)) || read(th, u64::MAX, &mut word) != Ok((0, size))
     {
         return Err("integration::thread_ext_regs: a read at or past the end returned bytes");
     }
-    if thread_read_ext_regs(th, size.saturating_sub(4), &mut word) != Ok((4, size))
+    if read(th, size.saturating_sub(4), &mut word) != Ok((4, size))
     {
         return Err("integration::thread_ext_regs: a read across the end was not cut short");
     }
@@ -185,7 +208,7 @@ fn past_end(th: u64, size: u64) -> TestResult
 fn refusals(th: u64) -> TestResult
 {
     let invalid = Err(SyscallError::InvalidArgument as i64);
-    if thread_read_ext_regs(th, 0, &mut []) != invalid
+    if read(th, 0, &mut []) != invalid
     {
         return Err("integration::thread_ext_regs: a zero-length read was not refused");
     }
@@ -197,7 +220,7 @@ fn refusals(th: u64) -> TestResult
     // first.
     let long = unsafe {
         raw_syscall4(
-            SYS_THREAD_READ_EXT_REGS,
+            SYS_THREAD_READ_REGS,
             th,
             0,
             word.as_mut_ptr() as u64,
@@ -212,7 +235,7 @@ fn refusals(th: u64) -> TestResult
     }
     let control = cap_derive(th, RIGHTS_THREAD_CONTROL)
         .map_err(|_| "integration::thread_ext_regs: cap_derive of the thread failed")?;
-    let refused = thread_read_ext_regs(control, 0, &mut word);
+    let refused = read(control, 0, &mut word);
     cap_delete(control).ok();
     if refused != Err(SyscallError::InsufficientRights as i64)
     {
@@ -243,19 +266,12 @@ fn await_progress() -> Result<bool, &'static str>
     Ok(true)
 }
 
-/// Stop the child (already stopped unless a read failed first, which the
-/// `InvalidState` refusal of a second stop says), then delete its Thread
-/// and `CSpace` caps.
+/// Delete the child's Thread and `CSpace` caps.
 fn release(mut child: SpawnedChild) -> TestResult
 {
-    let stopped = match thread_stop(child.th)
-    {
-        Ok(()) => true,
-        Err(e) => e == SyscallError::InvalidState as i64,
-    };
     let thread_deleted = child.delete_thread().is_ok();
     let cspace_deleted = child.delete_cspace().is_ok();
-    if stopped && thread_deleted && cspace_deleted
+    if thread_deleted && cspace_deleted
     {
         Ok(())
     }

@@ -43,7 +43,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     let mut built = 0;
     while let Some(slot) = chain.get_mut(built)
     {
-        let Ok(cs) = cap_create_cspace(memory, 0, PAGES_PER_CSPACE)
+        let Ok(cs) = cap_create_cspace(memory, PAGES_PER_CSPACE)
         else
         {
             for &cs in chain.iter().take(built)
@@ -60,7 +60,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     // every CSpace but the first is referenced only by its predecessor's slot.
     for (pred_idx, (&pred, &cur)) in chain.iter().zip(chain.iter().skip(1)).enumerate().rev()
     {
-        if cap_move(cur, pred, 0).is_err()
+        if cap_move(cur, pred).is_err()
         {
             // The CSpaces already moved go down with their holders.
             for &cs in chain.iter().take(pred_idx).chain(&[pred, cur])

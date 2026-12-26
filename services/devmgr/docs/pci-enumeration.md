@@ -220,67 +220,62 @@ For each matched device, devmgr:
    ([responsibilities.md](responsibilities.md) § Responsibilities). A device
    that cannot be given DMA is refused, logged, with its BAR and
    configuration-page caps released.
-4. For a declaration that takes an interrupt, gives the device
-   message-signaled vectors or its wired line by the rule of
+4. For a declaration that takes an interrupt, gives the device message-signaled
+   vectors or its wired line by the rule of
    [docs/device-management.md](../../../docs/device-management.md#message-signaled-interrupts)
-   § Message-Signaled Interrupts, after the DMA grant of step 3: for MSI-X
-   a minted `Interrupt` cap per vector, devmgr's own cap on the pages
-   holding the table, kept until the driver is withdrawn, Memory Space
-   Enable set so the table decodes, each vector's message written into its
-   table entry, entry 0 onwards, read back, and unmasked, and MSI-X enabled
-   with every other entry masked; for MSI one minted cap, its
-   message, once checked to fit the capability, written into it and MSI
-   enabled with one vector. On riscv64 behind the RISC-V IOMMU each
-   target's interrupt file is then mapped into the device's domain
-   (`MAP_MSI`), before the vectors are enabled; a message that does not
-   fit maps none. A step that fails falls back to MSI where the function
-   has it, then to the wired line, except that one that fails after it
-   mapped an interrupt file, or whose `MAP_MSI` failed with
-   `HARDWARE_TIMEOUT` (the file may be mapped), refuses the device, logged, with its caps
-   released and its domain blocked. For the wired line it gives the
-   device its own single-line `Interrupt` cap for its GSI (its
-   firmware-programmed IRQ line, else the arch `INTx` fallback for the pin
-   and device number its interrupt reaches the root bus with, the pin
-   swizzled at each bridge between, PCI-to-PCI Bridge Architecture
-   Specification § 9.1; on x86-64 the line the PIC-model `_PRT` table
-   routes there of the nearest PCI-to-PCI bridge above it that has one,
-   reached at that bridge's secondary bus, or of the host bridge, on
-   riscv64 the line the firmware's static routes give, which devmgr
-   reads once before any device is bound: the `_PRT` Package of each
-   host bridge in the ACPI definition blocks, its link devices resolved
-   by their `_CRS`, else, when the MADT names no APLIC (so the
-   bootloader numbered the domains by the Device Tree's rule), the Device
-   Tree's PCI host `interrupt-map`, each parent APLIC domain's sources
-   numbered from that domain's first interrupt id as
-   [abi/boot-protocol/README.md](../../../abi/boot-protocol/README.md)
-   § riscv64 Interrupt Ids gives it; a firmware that states neither, or
-   only an `interrupt-map` under the MADT's numbering or beside an MADT
-   devmgr cannot read whole, gives no line, logged). The first
-   time any device asks for a GSI, devmgr splits the line's cap off its
-   Interrupt range cap and routes the line through it (`SYS_IRQ_ROUTE`, in
-   the line's mode, below); the lines below and above it stay in devmgr's
-   interrupt table, so devices are served in any GSI order. devmgr keeps
-   the split line cap for the boot in a table of held lines, one entry per
-   GSI (`firmware::lines::HeldLines`), and gives the device a derivation of
-   it (`SYS_CAP_DERIVE`, NOTIFY); a later device whose GSI is already held
-   gets another derivation of the same cap, so devices on a shared `INTx`
-   line each bind their own receiver (docs/device-management.md
-   § Interrupt Delivery). Releasing a device's caps deletes only its own
-   derivation; the line stays held for the others. The device's IRQ comes
-   with its line's mode, the one the route recorded and every binding
-   passes (`SYS_IRQ_REGISTER`), the same for every device on the line. On
-   x86-64 devmgr reads the MADT's Interrupt Source Overrides once at startup
-   (`firmware::acpi::madt_source_overrides`), logging each, and takes the
-   line's trigger and polarity from the override naming its GSI, field by
-   field; a field the override leaves conforming to its bus, and a line no
-   override names, take the PCI default, level-triggered and active-low
-   (`firmware::acpi::line_mode`). A missing MADT, or one whose
-   header is malformed, is logged once and every line takes the PCI default;
-   a structure malformed partway through ends the walk after the overrides
-   before it, logged once (`firmware::acpi::madt_well_formed`), and a line a
-   later override would have named takes the default. On riscv64 every line
-   takes level-triggered, active-high, which the kernel validates and
-   programs nothing from.
+   § Message-Signaled Interrupts, after the DMA grant of step 3: for MSI-X a
+   minted `Interrupt` cap per vector, devmgr's own cap on the pages holding the
+   table, kept until the driver is withdrawn, Memory Space Enable set so the
+   table decodes, each vector's message written into its table entry, entry 0
+   onwards, read back, and unmasked, and MSI-X enabled with every other entry
+   masked; for MSI one minted cap, its message, once checked to fit the
+   capability, written into it and MSI enabled with one vector. On riscv64
+   behind the RISC-V IOMMU each target's interrupt file is then mapped into the
+   device's domain (`MAP_MSI`), before the vectors are enabled; a message that
+   does not fit maps none. A step that fails falls back to MSI where the
+   function has it, then to the wired line, except that one that fails after it
+   mapped an interrupt file, or whose `MAP_MSI` failed with `HARDWARE_TIMEOUT`
+   (the file may be mapped), refuses the device, logged, with its caps released
+   and its domain blocked. For the wired line it gives the device its own
+   single-line `Interrupt` cap for its GSI (its firmware-programmed IRQ line,
+   else the arch `INTx` fallback for the pin and device number its interrupt
+   reaches the root bus with, the pin swizzled at each bridge between,
+   PCI-to-PCI Bridge Architecture Specification § 9.1; on x86-64 the line the
+   PIC-model `_PRT` table routes there of the nearest PCI-to-PCI bridge above it
+   that has one, reached at that bridge's secondary bus, or of the host bridge,
+   on riscv64 the line the firmware's static routes give, which devmgr reads
+   once before any device is bound: the `_PRT` Package of each host bridge in
+   the ACPI definition blocks, its link devices resolved by their `_CRS`, else,
+   when the MADT names no APLIC (so the bootloader numbered the domains by the
+   Device Tree's rule), the Device Tree's PCI host `interrupt-map`, each parent
+   APLIC domain's sources numbered from that domain's first interrupt id as
+   [abi/boot-protocol/README.md](../../../abi/boot-protocol/README.md) § riscv64
+   Interrupt Ids gives it; a firmware that states neither, or only an
+   `interrupt-map` under the MADT's numbering or beside an MADT devmgr cannot
+   read whole, gives no line, logged). The first time any device asks for a GSI,
+   devmgr derives the line's cap from its Interrupt range cap (`SYS_CAP_DERIVE`
+   with a range) and routes the line through it (`SYS_IRQ_ROUTE`, in the line's
+   mode, below); the lines below and above it stay in devmgr's table of lines
+   not given out, so devices are served in any GSI order. devmgr keeps the
+   line's cap for the boot in a table of held lines, one entry per GSI
+   (`firmware::lines::HeldLines`), and gives the device a derivation of it
+   (`SYS_CAP_DERIVE`, NOTIFY); a later device whose GSI is already held gets
+   another derivation of the same cap, so devices on a shared `INTx` line each
+   bind their own receiver (docs/device-management.md § Interrupt Delivery).
+   Releasing a device's caps deletes only its own derivation; the line stays
+   held for the others. The device's IRQ comes with its line's mode, the one the
+   route recorded and every binding passes (`SYS_IRQ_REGISTER`), the same for
+   every device on the line. On x86-64 devmgr reads the MADT's Interrupt Source
+   Overrides once at startup (`firmware::acpi::madt_source_overrides`), logging
+   each, and takes the line's trigger and polarity from the override naming its
+   GSI, field by field; a field the override leaves conforming to its bus, and a
+   line no override names, take the PCI default, level-triggered and active-low
+   (`firmware::acpi::line_mode`). A missing MADT, or one whose header is
+   malformed, is logged once and every line takes the PCI default; a structure
+   malformed partway through ends the walk after the overrides before it, logged
+   once (`firmware::acpi::madt_well_formed`), and a line a later override would
+   have named takes the default. On riscv64 every line takes level-triggered,
+   active-high, which the kernel validates and programs nothing from.
 5. Requests procmgr to create the driver process: `CREATE_PROCESS` for a
    boot-module driver (in the boot pass, from a derived copy of the module
    cap per device; the original is released once the pass ends) or

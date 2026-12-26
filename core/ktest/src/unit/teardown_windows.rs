@@ -33,10 +33,10 @@ use core::cell::Cell;
 
 use init_protocol::{CapType, InitInfo};
 use syscall::{
-    cap_create_aspace, cap_create_cspace, cap_create_endpoint, cap_create_notification,
-    cap_create_thread, cap_delete, cap_derive, cap_info, cap_info_memory_mappings, cap_insert,
-    cap_move, event_queue_create_observed, event_try_recv_death, mem_map, memory_merge,
-    memory_split, mmio_map, system_info, thread_bind_notification,
+    cap_bind_death, cap_copy, cap_create_aspace, cap_create_cspace, cap_create_endpoint,
+    cap_create_notification, cap_create_thread, cap_delete, cap_derive, cap_info,
+    cap_info_memory_mappings, cap_move, event_queue_create_observed, event_try_recv_death, mem_map,
+    memory_merge, memory_split, mmio_map, pool_donate, system_info,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_SIZE, CAP_INFO_SOLE_REFERENCE,
@@ -270,14 +270,14 @@ fn cascade_once(ctx: &TestContext, endpoints: u64) -> Result<Measured, &'static 
         crate::cspace_geometry::pages_to_cover(endpoints.saturating_add(CSPACE_IPC_RECV_RESERVE))
             .saturating_add(1);
     let mut dying = Owned(
-        cap_create_cspace(ctx.memory_base, 0, pages)
+        cap_create_cspace(ctx.memory_base, pages)
             .map_err(|_| "teardown_windows::cascade: create the dying CSpace failed")?,
     );
     for _ in 0..endpoints
     {
         let endpoint = cap_create_endpoint(piece.cap)
             .map_err(|_| "teardown_windows::cascade: create an endpoint failed")?;
-        if cap_move(endpoint, dying.0, 0).is_err()
+        if cap_move(endpoint, dying.0).is_err()
         {
             cap_delete(endpoint).ok();
             return Err("teardown_windows::cascade: move an endpoint failed");
@@ -315,25 +315,33 @@ pub fn release_pass_takes_interrupts(ctx: &TestContext) -> TestResult
                 .map_err(|_| "teardown_windows::release_pass: create a notification failed")
         };
         let (first, last, bulk) = (notification()?, notification()?, notification()?);
-        let last_slot = RELEASED_COPIES
-            .checked_add(2)
-            .ok_or("teardown_windows::release_pass: slot index out of range")?;
-        let pages = crate::cspace_geometry::pages_to_cover(u64::from(last_slot)).saturating_add(1);
+        // The copies of `first`, `last` and `bulk`, and the slots a general
+        // insert leaves free.
+        let slots = u64::from(RELEASED_COPIES)
+            .saturating_add(2)
+            .saturating_add(CSPACE_IPC_RECV_RESERVE);
+        let pages = crate::cspace_geometry::pages_to_cover(slots).saturating_add(1);
         let mut dying = Owned(
-            cap_create_cspace(ctx.memory_base, 0, pages)
+            cap_create_cspace(ctx.memory_base, pages)
                 .map_err(|_| "teardown_windows::release_pass: create the dying CSpace failed")?,
         );
-        let insert = |cap: u64, slot: u32| {
-            cap_insert(cap, dying.0, slot, RIGHTS_ALL)
-                .map(|_| ())
-                .map_err(|_| "teardown_windows::release_pass: insert a copy failed")
+        let copy = |cap: u64| {
+            cap_copy(cap, dying.0, RIGHTS_ALL)
+                .map(syscall_abi::cap_handle_index)
+                .map_err(|_| "teardown_windows::release_pass: copy a capability failed")
         };
-        insert(first.0, 1)?;
-        for slot in 2..last_slot
+        // A fresh `CSpace` fills its slots in ascending order; the pass's
+        // bracket rests on it.
+        let mut index = copy(first.0)?;
+        for cap in core::iter::repeat_n(bulk.0, RELEASED_COPIES as usize).chain([last.0])
         {
-            insert(bulk.0, slot)?;
+            let next = copy(cap)?;
+            if next <= index
+            {
+                return Err("teardown_windows::release_pass: a copy landed below an earlier one");
+            }
+            index = next;
         }
-        insert(last.0, last_slot)?;
         if sole(first.0)? || sole(last.0)?
         {
             return Err("teardown_windows::release_pass: a copy did not take a reference");
@@ -400,11 +408,11 @@ fn observer_release_once(ctx: &TestContext, observers: u64) -> Result<Measured, 
     };
     let (first, last, bulk) = (queue(1)?, queue(1)?, queue(observers)?);
     let mut thread = Owned(
-        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
             .map_err(|_| "teardown_windows::observer_release: create the thread failed")?,
     );
     let bind = |queue: u64, correlator: u64| {
-        thread_bind_notification(thread.0, queue, correlator)
+        cap_bind_death(thread.0, queue, correlator)
             .map_err(|_| "teardown_windows::observer_release: bind an observer failed")
     };
     bind(last.0, 0)?;
@@ -467,7 +475,7 @@ pub fn frame_release_takes_interrupts(ctx: &TestContext) -> TestResult
         .ok_or("teardown_windows::frame_release: mapping count out of range")?;
     run("teardown_windows call=frame_release", || {
         let mut space = Owned(
-            cap_create_aspace(ctx.memory_base, 0, MAPPED_ASPACE_PAGES)
+            cap_create_aspace(ctx.memory_base, MAPPED_ASPACE_PAGES)
                 .map_err(|_| "teardown_windows::frame_release: create the space failed")?,
         );
         for table in 0..MAPPED_TABLES
@@ -534,7 +542,7 @@ pub fn mmio_withdrawal_takes_interrupts(ctx: &TestContext) -> TestResult
         let arena = mmio_arena_pages(bulk_mappings);
         if arena > funded
         {
-            cap_create_cspace(
+            pool_donate(
                 ctx.memory_base,
                 ctx.cspace_cap,
                 arena.saturating_sub(funded),
@@ -543,7 +551,7 @@ pub fn mmio_withdrawal_takes_interrupts(ctx: &TestContext) -> TestResult
             funded = arena;
         }
         let space = |pages: u64| {
-            cap_create_aspace(ctx.memory_base, 0, pages)
+            cap_create_aspace(ctx.memory_base, pages)
                 .map(Owned)
                 .map_err(|_| "teardown_windows::mmio_withdrawal: create a space failed")
         };
@@ -662,7 +670,7 @@ fn death_post_once(ctx: &TestContext, observers: u64) -> Result<Measured, &'stat
     let (first, last, bulk) = (queue(1)?, queue(1)?, queue(observers)?);
     let mut setup = |thread: u64| -> TestResult {
         let bind = |queue: u64, correlator: u64| {
-            thread_bind_notification(thread, queue, correlator)
+            cap_bind_death(thread, queue, correlator)
                 .map_err(|_| "teardown_windows::death_post: bind an observer failed")
         };
         bind(last.0, 0)?;

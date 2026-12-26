@@ -966,7 +966,8 @@ pub struct ChildTlsTemplate
 }
 
 /// Result of `prepare_main_tls`: the memory cap procmgr retains for teardown
-/// plus the `tls_base` VA to pass to `SYS_THREAD_CONFIGURE`.
+/// plus the `tls_base` VA of the main thread's first register file
+/// (`SYS_THREAD_WRITE_REGS`).
 ///
 /// Both fields are zero when the child has no `PT_TLS` segment.
 #[derive(Clone, Copy, Default)]
@@ -1484,7 +1485,7 @@ const ARGV_ENV_SEED_COVERED_PAGES: u64 = 512;
 ///
 /// # Errors
 /// [`crate::memmgr_alloc_pages_contig`]'s code when memmgr does not supply the
-/// pages; `OUT_OF_MEMORY` when the augment fails.
+/// pages; `OUT_OF_MEMORY` when the donation fails.
 fn fund_child_page_tables(
     child_aspace: u64,
     child_memmgr_send: u64,
@@ -1505,7 +1506,7 @@ fn fund_child_page_tables(
     )?);
     // The address space's donation record holds its own reference on the
     // frames, so procmgr's slot is deleted when `frame` drops.
-    syscall::cap_create_aspace(frame.cap(), child_aspace, table_pages)
+    syscall::pool_donate(frame.cap(), child_aspace, table_pages)
         .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
     Ok(())
 }
@@ -1690,7 +1691,7 @@ unsafe fn populate_child_info(
     // `REGISTER_THREAD` are served (the creator's process handle
     // is of kind `procmgr_labels::PROCESS_HANDLE`), and it
     // locks the child OUT of `cap_derive_badge` on this cap —
-    // `sys_cap_derive_badge` rejects sources with `src_badge != 0`,
+    // `SYS_CAP_DERIVE` gives no badge to a source that has one,
     // so the child cannot mint a parallel cap with a privileged
     // badge value (`procmgr_labels::DEATH_EQ_AUTHORITY`, etc.). The
     // un-badged source cap stays in procmgr's own CSpace; outside it,
@@ -1776,26 +1777,19 @@ unsafe fn populate_child_info(
     // see all-zero stdio memory-cap/notification slots, which std maps to silent
     // println! / EOF on stdin.
 
-    // Baseline SchedControl: the child's band `[1, sched.band_max]`, below
-    // the baseline's top (`ChildSched`), so every band is minted
-    // copy-then-split: derive a private copy, split it at
-    // `band_max + 1` (the split consumes only the invoked copy — procmgr's
-    // baseline slot is untouched), hand the low child across, and drop
-    // both procmgr-side pieces (the child's `cap_copy` holds its own
-    // reference; the discarded high child never leaves procmgr).
+    // Baseline SchedControl: the child's band `[1, sched.band_max]`, the
+    // levels of the baseline up to its top (`ChildSched`), copied into the
+    // child as a range of the baseline.
     let sched_in_child = if universals.sched_baseline != 0
     {
-        let own_copy = CapGuard::new(
-            syscall::cap_derive(universals.sched_baseline, syscall::RIGHTS_ALL)
-                .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?,
-        );
-        let (low, high) = syscall::sched_split(own_copy.cap(), sched.band_max.saturating_add(1))
-            .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
-        // The split consumed `own_copy`; its two halves replace it.
-        let _ = own_copy.disarm();
-        let (low, _high) = (CapGuard::new(low), CapGuard::new(high));
-        syscall::cap_copy(low.cap(), child_cspace, syscall::RIGHTS_ALL)
-            .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?
+        syscall::cap_copy_range(
+            universals.sched_baseline,
+            child_cspace,
+            syscall::RIGHTS_ALL,
+            0,
+            ipc::sched_policy::levels_up_to(sched.band_max),
+        )
+        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?
     }
     else
     {
@@ -1831,7 +1825,7 @@ unsafe fn populate_child_info(
         // (`services/procmgr/src/main.rs`). The source is
         // already kernel-badged with a memmgr-private per-child
         // value; `cap_copy` propagates the badge to the child slot.
-        // Children therefore cannot `sys_cap_derive_badge` to mint a
+        // Children therefore cannot derive a badge to mint a
         // privileged twin on memmgr's endpoint (the `src_badge != 0`
         // rejection applies). SEND_GRANT lets the child grant onward;
         // no current protocol uses that, mirrored shape with
@@ -3166,9 +3160,9 @@ fn bind_pager(
 
 /// Advertise the pager in a child's `ProcessInfo` (still writable through
 /// `pi_memory_cap` until the child starts), so the runtime knows the process is
-/// demand-paged and backs its heap floor on demand; the runtime copies the main
-/// thread's binding onto the threads it spawns
-/// (`SYS_THREAD_INHERIT_FAULT_HANDLER`). The child's badged memmgr endpoint is
+/// demand-paged and backs its heap floor on demand; a thread the runtime
+/// spawns starts with its spawner's binding (`SYS_CAP_CREATE_THREAD`). The
+/// child's badged memmgr endpoint is
 /// the pager endpoint: the kernel stamps each fault with that cap's derivation
 /// badge, `memmgr_badge`, so the fault is attributed to the right memmgr
 /// record, and `pager_badge` records the same value for the runtime's
@@ -3458,6 +3452,7 @@ pub fn create_process_from_bytes(
         universals.memmgr_endpoint,
         universals.sched_baseline,
         sched.priority,
+        layout.ipc_buffer_va,
         ipc_buf,
     )?;
     let (child_aspace, child_cspace, child_thread) = (
@@ -4126,7 +4121,9 @@ impl Drop for ChildKernelObjects
 
 /// Create a child's `AddressSpace`, `CSpace`, and initial `Thread` from
 /// child-billed retype slabs, the thread at `priority` under procmgr's
-/// baseline `SchedControl` (`sched_baseline`; zero creates it at the floor).
+/// baseline `SchedControl` (`sched_baseline`; zero creates it at the floor)
+/// with its IPC buffer at `ipc_buffer_va` of the child's space, where the
+/// caller maps the page before the child starts.
 ///
 /// Every slab and kernel-object cap is guarded from the moment it exists,
 /// so a failure at any step leaves nothing in procmgr's `CSpace`; the
@@ -4135,15 +4132,15 @@ impl Drop for ChildKernelObjects
 /// # Errors
 /// [`crate::memmgr_alloc_pages_contig`]'s code (`LIMIT` or
 /// `OUT_OF_MEMORY`) when memmgr grants no retype slab;
-/// `procmgr_errors::OUT_OF_MEMORY` when the address-space slab's derivation
-/// without `RIGHTS_MEM_PHYS` fails, the thread-retype size cannot be read, or
-/// a retype fails: § Label 1 and § Label 13 of
+/// `procmgr_errors::OUT_OF_MEMORY` when the thread-retype size cannot be read,
+/// or a retype fails: § Label 1 and § Label 13 of
 /// `services/procmgr/docs/ipc-interface.md` name every kernel-object
 /// allocation failure so.
 fn create_child_kernel_objects(
     memmgr_send: u64,
     sched_baseline: u64,
     priority: u8,
+    ipc_buffer_va: u64,
     ipc_buf: *mut u64,
 ) -> Result<ChildKernelObjects, u64>
 {
@@ -4153,20 +4150,10 @@ fn create_child_kernel_objects(
         crate::ASPACE_RETYPE_PAGES,
         ipc_buf,
     )?);
-    // Retype through a derivation without `RIGHTS_MEM_PHYS`, so the address
-    // space is minted without `RIGHTS_AS_READ` even for a phys-class child,
-    // whose slab carries `PHYS`: procmgr keeps this cap for the child's life,
-    // and no process translates a child's pages (`SYS_ASPACE_QUERY`).
-    let narrowed = CapGuard::new(
-        syscall::cap_derive(slab.cap(), syscall::RIGHTS_ALL & !syscall::RIGHTS_MEM_PHYS)
-            .map_err(|_| oom)?,
-    );
     let aspace = CapGuard::new(
-        syscall::cap_create_aspace(narrowed.cap(), 0, crate::ASPACE_RETYPE_PAGES)
-            .map_err(|_| oom)?,
+        syscall::cap_create_aspace(slab.cap(), crate::ASPACE_RETYPE_PAGES).map_err(|_| oom)?,
     );
-    // The retype keeps its own reference on the region; drop the slab slots.
-    drop(narrowed);
+    // The retype keeps its own reference on the region; drop the slab slot.
     drop(slab);
     let slab = CapGuard::new(crate::memmgr_alloc_pages_contig(
         memmgr_send,
@@ -4174,7 +4161,7 @@ fn create_child_kernel_objects(
         ipc_buf,
     )?);
     let cspace = CapGuard::new(
-        syscall::cap_create_cspace(slab.cap(), 0, crate::CSPACE_RETYPE_PAGES).map_err(|_| oom)?,
+        syscall::cap_create_cspace(slab.cap(), crate::CSPACE_RETYPE_PAGES).map_err(|_| oom)?,
     );
     drop(slab);
     let slab = CapGuard::new(crate::memmgr_alloc_pages_contig(
@@ -4196,6 +4183,7 @@ fn create_child_kernel_objects(
         cspace.cap(),
         sched_cap,
         create_priority,
+        ipc_buffer_va,
     )
     .map_err(|_| oom)?;
     drop(slab);
@@ -4925,6 +4913,10 @@ pub fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState)
     if entry.debugger != 0
     {
         let _ = syscall::cap_delete(entry.debugger);
+    }
+    if let Some(dump) = entry.holds.dump()
+    {
+        let _ = syscall::cap_delete(dump.watch);
     }
     let quiesce_notify = entry.end_quiesce();
     if quiesce_notify != 0

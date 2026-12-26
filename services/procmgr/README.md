@@ -241,27 +241,22 @@ procmgr/
   key). The kernel posts nothing to logd's queue: procmgr is the source
   of logd's death events, so the queue needs no death-observer nodes. See
   [docs/ipc-interface.md](docs/ipc-interface.md) § `REGISTER_DEATH_EQ`.
-- **Crash endpoint and debug authority** — create one crash endpoint at
-  startup and bind every child's exception class to it, badged with the
-  child's process badge; decline its faults on a thread of its own
-  (`src/crash.rs`) until a crash service registers
-  (`REGISTER_CRASH_SERVICE`), and again once that service is gone. Serve
-  `ATTACH_PROCESS`, which returns a process's Thread caps and image
-  placement to a `DEBUG_AUTHORITY` holder, `LIST_PROCESSES`, which pages
-  the live processes with their names (each child's first argv string,
-  recorded at creation), and `DETACH_PROCESS`, which binds an attached
-  process back to the crash endpoint, as procmgr also does unasked once the
-  attached debugger's thread has exited; `MAKE_RESIDENT` and
-  `MAKE_PRIVATE`, which have memmgr make a range of a process resident, or
-  give its memory-object pages copies of their own, for a holder about to
-  read or patch it; `QUERY_RESIDENCY`, which has memmgr count a range of a
-  process's pages by residency state; `CRASH_REPORTER`, which mints the `SEND` a holder writes a
-  process's crash report on; `SNAPSHOT`, which holds a process's address space while
-  it records its pages in a memory object charged to the holder; and
-  `DECLARE_NO_DEBUG`, by which
-  a process opts out of the crash endpoint and the attach. See
-  [docs/ipc-interface.md](docs/ipc-interface.md) § Crash Endpoint and Debug
-  Authority.
+- **Crash endpoint and debug authority** — create one crash endpoint at startup and bind every
+  child's exception class to it, badged with the child's process badge; decline its faults on a
+  thread of its own (`src/crash.rs`) until a crash service registers (`REGISTER_CRASH_SERVICE`), and
+  again once that service is gone. Serve `ATTACH_PROCESS`, which returns a process's Thread caps and
+  image placement to a `DEBUG_AUTHORITY` holder, `LIST_PROCESSES`, which pages the live processes
+  with their names (each child's first argv string, recorded at creation), and `DETACH_PROCESS`,
+  which binds an attached process back to the crash endpoint, as procmgr also does unasked once the
+  attached debugger's thread has exited; `MAKE_RESIDENT` and `MAKE_PRIVATE`, which have memmgr make
+  a range of a process resident, or give its memory-object pages copies of their own, for a holder
+  about to read or patch it; `QUERY_RESIDENCY`, which has memmgr count a range of a process's pages
+  by residency state; `HOLD_FAULTED`, which holds the address space of a process at a fault while
+  the holder writes its core; `CRASH_REPORTER`, which mints the `SEND` a holder writes a process's
+  crash report on; `SNAPSHOT`, which holds a process's address space while it records its pages in a
+  memory object charged to the holder; and `DECLARE_NO_DEBUG`, by which a process opts out of the
+  crash endpoint and the attach. See [docs/ipc-interface.md](docs/ipc-interface.md) § Crash Endpoint
+  and Debug Authority.
 - **Thread registry** — keep a cap of each thread a process's runtime
   spawns, which the thread hands over itself (`REGISTER_THREAD`), bounded
   per process, so `ATTACH_PROCESS` lists every live thread; bind each such
@@ -607,14 +602,14 @@ The shared state is behind these locks:
   registration, and by the check that takes the crash endpoint back from a crash service that is
   gone, so two registrations cannot both find no registrant. A registration holds it across its
   park call to the crash decliner, which answers without taking any lock.
-- The table lock also guards each process's space holds (`process_table::holds`), a stop's and a
-  capture's share of the one kernel hold of its address space. A `STOP`, `CONTINUE` or capture
-  marks the change in flight under the lock, releases it, makes its `SYS_ASPACE_HOLD` or
-  `SYS_ASPACE_RELEASE` call on a copy of the space's cap, and takes the lock again to commit; a
-  request that finds a change in flight waits on the table's condition variable (`Tables.holds`),
-  which every commit wakes. No lock is held across a kernel hold call, and the observers' posts of a
-  stop or a continue are made at its commit, non-blocking, under the lock
-  ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Stop and Capture Holds).
+- The table lock also guards each process's space holds (`process_table::holds`), a stop's, a
+  capture's and a dump's share of the one kernel hold of its address space. A `STOP`, `CONTINUE`,
+  capture or dump marks the change in flight under the lock, releases it, makes its
+  `SYS_ASPACE_HOLD` or `SYS_ASPACE_RELEASE` call on a copy of the space's cap, and takes the lock
+  again to commit; a request that finds a change in flight waits on the table's condition variable
+  (`Tables.holds`), which every commit wakes. No lock is held across a kernel hold call, and the
+  observers' posts of a stop or a continue are made at its commit, non-blocking, under the lock
+  ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Stop, Capture and Dump Holds).
 - The `CSpace` top-up lock (§ CSpace headroom) is only tried, never waited on.
 - The seal-cache lock guards the seal cache (`process_table::app_read::SealCache`), whose holder
   looks a seal's root up and copies it, or stores one, and the client-waits lock guards the count
@@ -674,12 +669,12 @@ steps is a call to memmgr, which calls no procmgr label, or a syscall that waits
 only the teardowns begun before the wait's first advance of the count's epoch hold it, so the wait
 ends.
 
-The reaper checks, after each pass, for a gone crash service and for gone debuggers, whose deaths
-woke it. A registered crash service or a debugger's watch that is a thread other than its
-process's main thread posts no death when it exits, so a worker makes the same checks before it
-serves each request. A teardown's stop of a process posts no death either
-([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Exit reason), so the worker that
-serves `DESTROY_PROCESS` makes them again after its teardown.
+The reaper checks, after each pass, for a gone crash service, for gone debuggers and for gone
+dumpers, whose deaths woke it. A registered crash service, or the watch of a debugger or a dumper,
+that is a thread other than its process's main thread posts no death when it exits, so a worker
+makes the same checks before it serves each request. A teardown's stop of a process posts no death
+either ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Exit reason), so the worker
+that serves `DESTROY_PROCESS` makes them again after its teardown.
 
 ---
 
@@ -757,11 +752,12 @@ does not restart it, and its death powers the system off (see
 
 ## Summarized By
 
-[Architecture Overview](../../docs/architecture.md),
-[Capability Model](../../docs/capability-model.md),
-[Namespace Model](../../docs/namespace-model.md),
-[Process Lifecycle](../../docs/process-lifecycle.md),
-[Supervision](../../docs/supervision.md),
-[Userspace Memory Model](../../docs/userspace-memory-model.md),
+[Architecture Overview](../../docs/architecture.md), [Capability
+Model](../../docs/capability-model.md), [Namespace
+Model](../../docs/namespace-model.md), [Process
+Lifecycle](../../docs/process-lifecycle.md),
+[Supervision](../../docs/supervision.md), [Userspace Memory
+Model](../../docs/userspace-memory-model.md),
 [runtime/ruststd/README.md](../../runtime/ruststd/README.md),
-[services/init/README.md](../init/README.md), [services/memmgr/README.md](../memmgr/README.md)
+[services/init/README.md](../init/README.md),
+[services/memmgr/README.md](../memmgr/README.md)

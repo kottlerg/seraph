@@ -326,8 +326,8 @@ pub struct ProcessEntry
     /// child first runs: `QUERY_SENDER_IDENTITY` names the process only for a
     /// moment at or after it ([`ProcessTable::sender_identity`]).
     pub created_us: u64,
-    /// The holds of the child's address space, a stop's and a capture's
-    /// (docs/process-lifecycle.md § Stop and Capture Holds).
+    /// The holds of the child's address space, a stop's, a capture's and a
+    /// dump's (docs/process-lifecycle.md § Stop, Capture and Dump Holds).
     pub holds: holds::SpaceHolds,
     /// The child's observers (`OBSERVE`, [`ProcessTable::observe`]): each
     /// stop and continue is posted under the table lock to those that asked
@@ -459,6 +459,26 @@ impl ProcessEntry
     pub fn declare_unbinds(&self, current: Option<u64>) -> bool
     {
         current.is_some_and(|b| self.is_crash_binding(b) || threads::is_debugger_badge(b))
+    }
+
+    /// Whether an `ATTACH_PROCESS` that carries a debugger watch may attach:
+    /// not while a dump holds the child (`HOLD_FAULTED`). The debugger would
+    /// take the dumped fault, whose answer then ends nothing, and leave the
+    /// child held for a dump that is over. A dump is refused in turn while a
+    /// debugger's watch stands ([`ProcessEntry::has_debugger`]).
+    #[must_use]
+    pub fn takes_debugger(&self) -> bool
+    {
+        self.holds.dump().is_none()
+    }
+
+    /// Whether a debugger attached with a watch that stands. A dump of this
+    /// child is refused then: the debugger could take the fault the dump is
+    /// made at ([`ProcessEntry::takes_debugger`]).
+    #[must_use]
+    pub const fn has_debugger(&self) -> bool
+    {
+        self.debugger != 0
     }
 
     /// Keep `watch`, the debugger watch an `ATTACH_PROCESS` of this child
@@ -2270,8 +2290,9 @@ pub fn headroom_refusal(op: ProcmgrOp) -> Option<u64>
     .then_some(ipc::procmgr_errors::OUT_OF_MEMORY)
 }
 
-/// The thread the badge of an `ATTACH_PROCESS` request names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The thread the badge of an `ATTACH_PROCESS` or a `HOLD_FAULTED` request
+/// names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NamedThread
 {
     /// A process badge: the process's main thread, the thread its crash
@@ -2300,9 +2321,21 @@ impl NamedThread
                 }),
         }
     }
+
+    /// procmgr's Thread cap of the named thread of `entry`, or `None` when it
+    /// is no longer listed.
+    #[must_use]
+    pub fn cap_in(self, entry: &ProcessEntry) -> Option<u64>
+    {
+        match self
+        {
+            NamedThread::Main => Some(entry.thread_cap),
+            NamedThread::Registered(badge) => entry.threads.cap_of_crash_badge(badge),
+        }
+    }
 }
 
-/// The entry an `ATTACH_PROCESS` for `target` reaches, with the thread
+/// The entry an `ATTACH_PROCESS` or a `HOLD_FAULTED` for `target` reaches, with the thread
 /// `target` names, or why it is refused: the target's presence, then its
 /// no-debug mark. The request gate checked the caller's authority.
 /// `target` is a process badge, or the crash badge of one of a process's
@@ -3169,6 +3202,52 @@ mod tests
         let entry = table.find_by_badge(0x77).unwrap();
         assert!(entry.no_debug);
         assert_eq!(entry.debugger, 0);
+    }
+
+    // Defect caught: a debugger attached to a process a dump holds, or a dump
+    // of one a debugger is attached to: the fault the dump is of goes to the
+    // debugger, and nothing ends the dump's hold while its dumper lives.
+    #[test]
+    fn a_process_has_a_debugger_or_a_dump_and_never_both()
+    {
+        let mut entry = entry_with_badge(0x77);
+        assert!(entry.takes_debugger());
+        assert!(!entry.has_debugger());
+        let dump = holds::Dump {
+            watch: 95,
+            faulted: NamedThread::Main,
+        };
+        // From the plan on, before the kernel's hold is made.
+        let event = holds::HoldEvent::DumpBegins(dump);
+        let hold = holds::KernelCall::Hold;
+        assert_eq!(entry.holds.plan(event), holds::Plan::Call(hold));
+        assert!(!entry.takes_debugger());
+        entry
+            .holds
+            .commit(event, hold, holds::KernelAnswer::Refused);
+        assert!(entry.takes_debugger());
+        entry.debugger = 93;
+        assert!(entry.has_debugger());
+    }
+
+    #[test]
+    fn a_named_thread_is_found_by_its_cap_while_it_is_listed()
+    {
+        let mut table = ProcessTable::new();
+        table.insert(entry_with_badge(0x50)).unwrap();
+        let crash = table.mint_crash_badge();
+        let entry = table.find_mut_by_badge(0x50).unwrap();
+        entry.thread_cap = 6;
+        entry.threads.reserve().unwrap();
+        entry
+            .threads
+            .push(RegisteredThread::new(7, crash, threads::Origin::Own));
+        let (entry, named) = attach_target(&mut table, 0x50).unwrap();
+        assert_eq!(named.cap_in(entry), Some(6));
+        let (entry, named) = attach_target(&mut table, crash).unwrap();
+        assert_eq!(named.cap_in(entry), Some(7));
+        entry.threads.sweep(|t| t.cap != 7, |_| {});
+        assert_eq!(named.cap_in(entry), None);
     }
 
     #[test]
@@ -4330,7 +4409,7 @@ mod tests
     #[test]
     fn the_per_process_state_has_the_documented_size()
     {
-        assert_eq!(core::mem::size_of::<ProcessEntry>(), 776);
+        assert_eq!(core::mem::size_of::<ProcessEntry>(), 800);
         assert_eq!(core::mem::size_of::<threads::RegisteredThread>(), 24);
     }
 

@@ -125,7 +125,7 @@ Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 46: `STOP_SELF`, § Labe
 `READ_MEMBER`, § Label 56: `CLOSE_INDEX`, § Label 57: `TRUST_EXTEND` and § Label 58:
 `RELEASE_TREE_CREATOR`, label 59 in § Label 59: `QUERY_ROOT`, label 60 in § Label 60: `READ_INDEX`,
 label 61 in § Label 61: `QUERY_SENDER_IDENTITY`, label 62 in § Label 62: `CREATE_UNSEALED`,
-label 63 in § Label 63: `CRASH_REPORTER`,
+label 63 in § Label 63: `CRASH_REPORTER`, label 64 in § Label 64: `HOLD_FAULTED`,
 label 45 in § Label 45: `NARROW`, label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in § Label 33:
 `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and label 36 in
 § Label 36: `QUERY_RESIDENCY`. Labels 4–7 and 10 are unassigned, and the request gate refuses them
@@ -497,9 +497,9 @@ Crash Endpoint and Debug Authority says, and the upcall class stays unbound), de
 `AddressSpace` to memmgr via `memmgr_labels::DELEGATE_ASPACE`, and then sets
 `ProcessInfo.pager_endpoint_cap` (the child's badged memmgr cap, whose derivation badge the kernel
 stamps on each fault) and `pager_badge` (that badge), which tell the runtime the process is
-demand-paged; the runtime copies the spawning thread's bindings, this one among them, onto each
-thread it spawns (`SYS_THREAD_INHERIT_FAULT_HANDLER`). The child then backs reserved regions lazily
-via `std::os::seraph::register_demand_paged`. The label's bit 16 (`CREATE_PINNED`, in the `[16..31]`
+demand-paged; each thread the runtime spawns starts with its spawner's bindings, this one among them
+(`SYS_CAP_CREATE_THREAD`). The child then backs reserved regions lazily via
+`std::os::seraph::register_demand_paged`. The label's bit 16 (`CREATE_PINNED`, in the `[16..31]`
 window shared with `CREATE_FROM_FILE`) opts out: the child is left eager-mapped with no pager. Set
 it only for a process that cannot depend on the fault path — a DMA driver, or the shutdown actuator,
 which svcmgr creates pinned. init, memmgr, and procmgr are pre-pager and never routed through this
@@ -597,12 +597,7 @@ cannot derive the token, the create fails with `OUT_OF_MEMORY`.
 `REGISTER_PHYS_CLASS`, so memmgr's grants to it keep `RIGHTS_MEM_PHYS` and the child can read
 the physical bases of the Memory caps it holds
 ([services/memmgr/docs/ipc-interface.md](../../memmgr/docs/ipc-interface.md) § Label 3).
-procmgr retypes every child's address space, a phys-class child's included, through a
-derivation of its slab without `RIGHTS_MEM_PHYS`, so no child's address space carries
-`RIGHTS_AS_READ` and procmgr, which keeps it for the child's life, cannot translate its pages;
-devmgr, the phys-class child every boot creates, checks its own at startup
-([services/devmgr/docs/responsibilities.md](../../devmgr/docs/responsibilities.md)
-§ Capabilities Received). procmgr honours `CREATE_PHYS_ACCESS` only from a creator that is
+procmgr honours `CREATE_PHYS_ACCESS` only from a creator that is
 phys-class itself: an un-badged one (badge 0: init, or svcmgr's mint source) or one whose memmgr
 badge carries `memmgr_labels::PHYS_CLASS`; from any other it replies
 `INVALID_ARGUMENT` before any resource is acquired. init sets it for devmgr and devmgr for the
@@ -641,7 +636,7 @@ which the kernel forwards to the faulting thread's exception handler
 § Kernel-origin fault message).
 
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
-entry (776 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer
+entry (800 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer
 nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot
 and 24 bytes each), for a child created from an app, its identity record (at most 894 bytes) and,
 for the first process of a job, the job's record (144 bytes) and up to 8 observers of the job
@@ -761,11 +756,11 @@ live process is refused, as **Memory max and reserve** above says):
 
 Violations reply `INVALID_ARGUMENT` before any resource is acquired. On success procmgr creates the
 child's initial thread at the resolved priority (via its own baseline `SchedControl`), mints the
-child's band — copy-then-`SYS_SCHED_SPLIT` of the baseline at `band_max + 1`, which no ceiling lets
-reach the baseline's top — into `ProcessInfo.sched_control_cap`, and records the resolved priority
-in `ProcessInfo.initial_priority` so the runtime spawns further threads at the same level by
-default, unless `std::os::seraph::thread::BuilderExt::spawn_at_priority` places one elsewhere in the
-band.
+child's band into `ProcessInfo.sched_control_cap`, the baseline's levels up to `band_max` as a range
+capability in the child's `CSpace` (`SYS_CAP_DERIVE`), which no ceiling lets reach the baseline's
+top, and records the resolved priority in `ProcessInfo.initial_priority` so the runtime spawns
+further threads at the same level by default, unless
+`std::os::seraph::thread::BuilderExt::spawn_at_priority` places one elsewhere in the band.
 
 ### Label 2: `START_PROCESS`
 
@@ -1144,11 +1139,11 @@ whose process handles init endows.
 | data[0] | correlator: the word every post of this observer carries beside the exit reason |
 | cap[0] | a cap on the observing `EventQueue` carrying `POST` |
 
-procmgr binds the queue with `aspace_bind_notification` and deletes its copy of the cap on every
+procmgr binds the queue with `cap_bind_death` and deletes its copy of the cap on every
 outcome. Once bound, the first terminal end of any thread of the child, a fault or a
 `sys_aspace_exit`, posts the death entry `(exit reason, correlator)` to the queue, once: a later end
-posts nothing ([syscalls.md](../../../core/kernel/docs/syscalls.md) § `SYS_ASPACE_BIND_NOTIFICATION`
-(53)). A child that has already ended posts its retained reason at once, so a bind that follows the
+posts nothing ([syscalls.md](../../../core/kernel/docs/syscalls.md) § `SYS_CAP_BIND_DEATH`
+(47)). A child that has already ended posts its retained reason at once, so a bind that follows the
 end loses nothing. The binding takes one death-observer node of the queue's pool until the child's
 address space is torn down (none when the bind follows the end). Only a terminal end posts:
 `sys_thread_exit` posts only to the exiting thread's observers, and a teardown (`DESTROY_PROCESS`,
@@ -1511,9 +1506,9 @@ Labels 19–21, 23, 24, 30, 32, 33 and 36 are the **debug authority**, label 22 
 registry** it reads, and label 26 the **core-path declaration** its `ATTACH_PROCESS` reply reports.
 `REGISTER_CRASH_SERVICE`, `ATTACH_PROCESS`, `LIST_PROCESSES`, `DETACH_PROCESS`, `MAKE_RESIDENT`,
 `MAKE_PRIVATE`, `SNAPSHOT` and `QUERY_RESIDENCY` are served only on a client badge carrying
-`procmgr_labels::DEBUG_AUTHORITY` (right 1), as `CRASH_REPORTER` (§ Label 63: `CRASH_REPORTER`) is,
-which svcmgr mints, from the un-badged procmgr source init endows it, for a service whose definition
-sets `debug_authority = yes` ([`.svc` Service
+`procmgr_labels::DEBUG_AUTHORITY` (right 1), as `CRASH_REPORTER` (§ Label 63: `CRASH_REPORTER`) and
+`HOLD_FAULTED` (§ Label 64: `HOLD_FAULTED`) are, which svcmgr mints, from the un-badged procmgr
+source init endows it, for a service whose definition sets `debug_authority = yes` ([`.svc` Service
 Definitions](../../svcmgr/docs/service-definitions.md)); no other path mints it, so an image that
 stages no such service has no attach path. The crash service
 ([services/crashd/README.md](../../crashd/README.md)) and the GDB stub
@@ -1618,7 +1613,9 @@ carries the badge, or no registered thread of a live process the crash badge, wh
 memmgr, and procmgr, none of which procmgr created; `NOT_ATTACHABLE` when the target declared itself
 undebuggable (Label 21); `OUT_OF_MEMORY` when the cap of a thread still listed cannot be derived, or
 threads keep going through four derivations of the page, the caps already derived for the reply then
-deleted. The refusal order is `process_table::attach_target`.
+deleted. After `NOT_ATTACHABLE`, `SPACE_HELD` when the request carries a watch and a dump holds the
+target (§ Label 64: `HOLD_FAULTED`): the debugger would take the fault the dump waits on. The
+refusal order is `process_table::attach_target`, then `ProcessEntry::takes_debugger`.
 
 ### Label 21: `DECLARE_NO_DEBUG`
 
@@ -1759,9 +1756,8 @@ given. No restore of the creator's binds a declared child's main thread back (La
 of the creator's registrations of it recorded it as the creator's own, since procmgr records each
 registration by the binding it then shows: the creator's process badge, a debugger's binding, a
 crash badge no live registry lists, or a crash badge the creator's registry lists on a thread
-recorded as its own. The creator can bring any of these about itself before it registers the thread:
-by binding it to its own procmgr cap, or under a debugger's binding, or by copying onto it the
-binding of one of its own registered threads (`SYS_THREAD_INHERIT_FAULT_HANDLER`). That gives it
+recorded as its own. The creator can bring the first two of these about itself before it registers
+the thread, by binding it to its own procmgr cap, or under a debugger's binding. That gives it
 nothing over the thread its `CONTROL` does not already give, since that cap lets it bind the
 thread's exception class to a handler of its own. A restore of the creator's leaves the child's main
 thread unbound when the creator's registration found it under the child's badge and a debugger then
@@ -2381,11 +2377,11 @@ it then answered as for a process that has gone.
 
 ### Label 41: `STOP`
 
-Stop the process a handle names: procmgr holds its address space (`SYS_ASPACE_HOLD`), so none of
-its threads executes a user instruction until a `CONTINUE`, and a call one of them has in flight
-is not cancelled: it completes, and returns to its thread after the `CONTINUE`
-([docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop and Capture Holds). On a
-handle that names a job, it stops every process of the job (§ Jobs).
+Stop the process a handle names: procmgr holds its address space (`SYS_ASPACE_HOLD`), so none of its
+threads executes a user instruction until a `CONTINUE`, and a call one of them has in flight is not
+cancelled: it completes, and returns to its thread after the `CONTINUE`
+([docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop, Capture and Dump Holds). On
+a handle that names a job, it stops every process of the job (§ Jobs).
 
 | Field | Meaning |
 |---|---|
@@ -2394,12 +2390,12 @@ handle that names a job, it stops every process of the job (§ Jobs).
 | data | None |
 | caps | None |
 
-The request gate (§ Messages) admits it on those handles with no data
-word and no cap, and refuses any other, on a badge of any kind, with `ipc::gate::REQUEST_REFUSED`.
-procmgr makes the stop as the transition table of docs/process-lifecycle.md § Stop and Capture
-Holds says: a process a capture holds is stopped with no hold of its own, the capture's end then
-keeping the hold; a process already stopped is left as it is. The kernel call is made with no lock
-held, and procmgr's calls on one process are made one at a time.
+The request gate (§ Messages) admits it on those handles with no data word and no cap, and refuses
+any other, on a badge of any kind, with `ipc::gate::REQUEST_REFUSED`. procmgr makes the stop as the
+transition table of docs/process-lifecycle.md § Stop, Capture and Dump Holds says: a process a
+capture or a dump holds is stopped with no hold of its own, the capture's end then keeping the hold;
+a process already stopped is left as it is. The kernel call is made with no lock held, and procmgr's
+calls on one process are made one at a time.
 
 **Reply (success):** `SUCCESS`, once the space is held. A stop that took effect is posted to the
 process's observers that asked for stops and continues (§ Label 44) as a stop with
@@ -2424,8 +2420,8 @@ hold and a release of the stopped space; and a destroy of a stopped child to end
 ### Label 42: `CONTINUE`
 
 Continue a stopped process: procmgr ends the stop and releases its hold of the space
-(`SYS_ASPACE_RELEASE`), unless a capture holds the space, whose end then releases it. On a handle
-that names a job, it continues every process of the job (§ Jobs).
+(`SYS_ASPACE_RELEASE`), unless a capture or a dump holds the space, whose end then releases it. On a
+handle that names a job, it continues every process of the job (§ Jobs).
 
 | Field | Meaning |
 |---|---|
@@ -2435,7 +2431,7 @@ that names a job, it continues every process of the job (§ Jobs).
 | caps | None |
 
 The request gate admits it as `STOP` (§ Label 41). A `CONTINUE` ends a stop whatever its cause, a
-`STOP_SELF`'s too, and never a capture's hold.
+`STOP_SELF`'s too, and never a capture's or a dump's hold.
 
 **Reply (success):** `SUCCESS`. A continue that took effect is posted to the process's observers
 that asked for stops and continues (§ Label 44) as a continue with `OBSERVE_CAUSE_REQUESTED`,
@@ -2471,16 +2467,15 @@ interrupts every process of the job (§ Jobs).
 The request gate admits it on those handles with two data words and no cap, and
 `procmgr_labels::InterruptRequest::decode` reads them. Under the table lock procmgr queues the code
 and posts the upcall, so the thread cap it names stays procmgr's while the post is made. The kernel
-answers a post to a thread with no upcall class bound, not yet started or exited `InvalidState`,
-and procmgr then applies the default after the lock: none does nothing more; stop stops the process
-as `STOP` does (§ Label 41), the stop's cause the interrupt; destroy destroys it as
-`DESTROY_PROCESS` does (§ Label 8), its end the interrupt's. A post the kernel answers `QueueFull`,
-an upcall already pending, leaves the code queued for the handler to take. The upcall of a stopped
-process is posted as any other: the kernel delivers it at a return to user mode, which no thread of
-a held space makes, so the handler takes it after the `CONTINUE` and the stop's hold is not
-bypassed ([docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop and Capture Holds).
-A call the thread has in flight is not cancelled by it: the upcall is delivered once the call
-returns.
+answers a post to a thread with no upcall class bound, not yet started or exited `InvalidState`, and
+procmgr then applies the default after the lock: none does nothing more; stop stops the process as
+`STOP` does (§ Label 41), the stop's cause the interrupt; destroy destroys it as `DESTROY_PROCESS`
+does (§ Label 8), its end the interrupt's. A post the kernel answers `QueueFull`, an upcall already
+pending, leaves the code queued for the handler to take. The upcall of a stopped process is posted
+as any other: the kernel delivers it at a return to user mode, which no thread of a held space
+makes, so the handler takes it after the `CONTINUE` and the stop's hold is not bypassed
+([docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop, Capture and Dump Holds). A
+call the thread has in flight is not cancelled by it: the upcall is delivered once the call returns.
 
 **Reply (success):** `SUCCESS`, `data[0]` `INTERRUPT_POSTED` (0) when the upcall was posted or
 one was pending, or `INTERRUPT_DEFAULT_APPLIED` (1) when the default was applied. A stop the stop
@@ -3441,23 +3436,24 @@ it as those of any other object. After the locks:
    a row leave no fewer. It lists the pages the space maps (`SYS_THREAD_LIST_PAGES`) and requests
    frames on the account for them and the pages memmgr counted.
 2. It holds the target's address space (`SYS_ASPACE_HOLD`,
-   [core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD`
-   (71)): no thread of the target runs in user mode until the release, whether it registered with
-   procmgr (Label 22) or not. Under the hold it lists the pages again and has memmgr describe every
-   region of the target and write what it holds of each into the first data frames
-   (`CAPTURE_CHUNKS`), from wherever memmgr holds each chunk in that turn, carrying caps derived
-   from its grants and requesting more frames on the account when memmgr needs them. memmgr reads
-   a chunk once, from one place, so an eviction of the target's chunks meanwhile cannot take a
-   chunk's content out of the capture. A chunk on disk memmgr posts to the swap service: procmgr
-   asks for each such chunk again after each pause of `CAPTURE_PAUSE_MS` until the swap service
-   has restored it, or `CAPTURE_STALL_PAUSES` pauses in a row restore none. It then copies every
-   listed page outside the regions, but those of `PAGE_RUN_NO_COPY` runs, with
-   `SYS_THREAD_READ_MEM` into the next data frame, in address order, through a window of 64 pages
-   of its own address space. It reads the state of each thread it holds a cap to, the main thread
-   and then each registered one, into its heap: the register file and its state word
-   (`SYS_THREAD_READ_REGS`) and the extended state (`SYS_THREAD_READ_EXT_REGS`). A thread whose
-   register file it cannot read has no record, and one whose extended state it cannot read a record
-   without it. It then releases the space.
+   [core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71)):
+   no thread of the target runs in user mode until the release, whether it registered with procmgr
+   (Label 22) or not. Under the hold it lists the pages again and has memmgr describe every region
+   of the target and write what it holds of each into the first data frames (`CAPTURE_CHUNKS`), from
+   wherever memmgr holds each chunk in that turn, carrying caps derived from its grants and
+   requesting more frames on the account when memmgr needs them. memmgr reads a chunk once, from one
+   place, so an eviction of the target's chunks meanwhile cannot take a chunk's content out of the
+   capture. A chunk on disk memmgr posts to the swap service: procmgr asks for each such chunk again
+   after each pause of `CAPTURE_PAUSE_MS` until the swap service has restored it, or
+   `CAPTURE_STALL_PAUSES` pauses in a row restore none. It then copies every listed page outside the
+   regions, but those of `PAGE_RUN_NO_COPY` runs, with `SYS_THREAD_READ_MEM` into the next data
+   frame, in address order, through a window of 64 pages of its own address space. It reads the
+   state of each thread it holds a cap to, the main thread and then each registered one, into its
+   heap: the register image and its state word (`SYS_THREAD_READ_REGS`). A thread that has exited or
+   not started, or whose cap was revoked, has no record. A thread that ends of a fault while the
+   capture reads it, its handler having declined it under the hold, ends the target, and the capture
+   fails `INVALID_BADGE` (`process_table::snapshot::unread_thread`). It then releases the space,
+   unless a stop or a dump needs it held.
 3. It builds the layout (§ Snapshot object layout), which holds the thread records and the target's
    image load bias as `ATTACH_PROCESS` reports it (Label 20), returns to the account each data grant
    the capture did not use, requests frames for the layout on the account, writes it, and seals the
@@ -3506,15 +3502,15 @@ past the bound on the requests that wait on a sender's server, the reply carryin
 caps (§ Requests that wait on a sender's server); `SPACE_HELD` (20) when another capture of the
 target holds its space, or the hold was interrupted, when nothing was captured and the sender may
 ask again (a stop does not refuse a capture: the capture of a stopped process shares the stop's hold
-and leaves it stopped, [docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop and
-Capture Holds); `LIMIT` (21) when the max of the account's budget node or of an ancestor refused its
-frames; and `OUT_OF_MEMORY` when the account refused a request otherwise, failed a call or did not
-answer within the bound, granted a cap whose size is not the pages its reply names, or the object
-would take more than `SEAL_OBJECT_MAX_GRANTS` (63) grants, or when procmgr's heap or address space
-refused the capture's own memory. svctest's `procmgr_snapshot` phase snapshots a child whose writer
-thread never registered, requires a capture whose account is a Notification to reply `OUT_OF_MEMORY`
-and procmgr to log its failed step, and checks the refusals without the authority, without an
-account, and for an exited child. It then has a child pass it a copy of the child's own
+and leaves it stopped, [docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop,
+Capture and Dump Holds); `LIMIT` (21) when the max of the account's budget node or of an ancestor
+refused its frames; and `OUT_OF_MEMORY` when the account refused a request otherwise, failed a call
+or did not answer within the bound, granted a cap whose size is not the pages its reply names, or
+the object would take more than `SEAL_OBJECT_MAX_GRANTS` (63) grants, or when procmgr's heap or
+address space refused the capture's own memory. svctest's `procmgr_snapshot` phase snapshots a child
+whose writer thread never registered, requires a capture whose account is a Notification to reply
+`OUT_OF_MEMORY` and procmgr to log its failed step, and checks the refusals without the authority,
+without an account, and for an exited child. It then has a child pass it a copy of the child's own
 address-space cap, and requires that the copy carries no `RIGHTS_AS_HOLD` and that its holds and
 releases, before and during a `SNAPSHOT` of the child, are refused: only procmgr holds a child's
 space, so no delegate of the child can hold the space first and turn a capture into `SPACE_HELD`,
@@ -3709,15 +3705,15 @@ region, or both outside every region, with the same flags whose pages follow one
 object or in the image, or which have none, are one run.
 
 A thread record is one thread's state as the capture read it under the hold (§ Label 33: `SNAPSHOT`,
-step 2), the records in ascending index order. Each is a 32-byte head, then the register file, then
-the extended state, each padded with zeros to a multiple of 8 bytes:
+step 2), the records in ascending index order. Each is a 32-byte head, then the general registers,
+then the extended state, each padded with zeros to a multiple of 8 bytes:
 
 | Thread word | Content |
 |---|---|
 | 0 | the thread's index in the `ATTACH_PROCESS` list as the capture took it: 0 for the main thread, then each registered thread; a thread with no record leaves its index out |
 | 1 | the state word `SYS_THREAD_READ_REGS` returned (`THREAD_REGS_*`) |
-| 2 | the register file's bytes, as `SYS_THREAD_READ_REGS` writes them for the architecture |
-| 3 | the extended state's bytes, as `SYS_THREAD_READ_EXT_REGS` writes them; 0 when it could not be read |
+| 2 | the bytes of the general registers, the head of the register image `SYS_THREAD_READ_REGS` reads: `REGS_X86_64_SIZE` or `REGS_RISCV64_SIZE` |
+| 3 | the bytes of the extended state, the rest of that image |
 
 The checkpoint section, `CHECKPOINT_BYTES` (168) long, holds what a restore of the process needs
 beside its pages and regions
@@ -3777,6 +3773,56 @@ keys to the same slot.
 | 2 | `OUT_OF_MEMORY` | The derivation failed |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: another badge kind, no `DEBUG_AUTHORITY`, not one data word, or a cap |
 
+### Label 64: `HOLD_FAULTED`
+
+Hold the address space of a process one of whose threads is held at a fault, for its core dump:
+from the reply on, no thread of the process executes a user instruction and each reads
+(`SYS_THREAD_READ_REGS`), whatever the fault's handler then replies. Its consumer is the crash
+service's dump ([services/crashd/docs/operation.md](../../crashd/docs/operation.md) § Core Dump).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::HOLD_FAULTED` (64) |
+| caller's cap badge | A client badge (kind 0) carrying `DEBUG_AUTHORITY` |
+| `data[0]` | The faulted thread, as `ATTACH_PROCESS` names one: the process badge for the process's main thread, or a registered thread's crash badge (Label 22) |
+| `caps[0]` | The dumper's own Thread cap, with `OBSERVE`: the dump's **watch** |
+
+The request gate (§ Messages) admits it on a client badge carrying `DEBUG_AUTHORITY` with exactly
+one data word and one cap. procmgr begins the dump as the transition table of
+[docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop, Capture and Dump Holds says:
+the dump of a process a stop or a capture holds rides that hold. With the space held it then checks
+that the named thread reads held at a fault (`THREAD_REGS_FAULT`) and that no debugger is attached
+(`process_table::ProcessEntry::has_debugger`), and ends the dump again and refuses the request when
+one does not hold.
+
+No request ends the dump. The dumper holds the fault, and declining it ends the process, whose
+faulting thread leaves the hold for its end; the teardown then takes the dump. procmgr checks the
+watch as it checks a debugger's (Label 20, on every pass of its reaper, before it serves any
+request, and after every `DESTROY_PROCESS`): once the watched thread is destroyed while the named
+thread's fault still stands, another handler holds the fault, and procmgr ends the dump, so the
+process runs again by that handler's answer (`job_control::check_dumps`). While the dump stands an
+`ATTACH_PROCESS` that carries a debugger's watch is refused (Label 20). procmgr only reads the
+watched thread's state, which takes no right.
+
+**Reply (success):** `SUCCESS`, no data word and no cap, once the space is held.
+
+**Error codes**, the watch of a refused request deleted:
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | procmgr's `CSpace` refused the copy of the space's cap the hold names |
+| 4 | `INVALID_BADGE` | No live process carries the badge, or a registered thread of one, or the process ended during the request |
+| 7 | `INVALID_ARGUMENT` | `caps[0]` is no Thread cap, the named thread is held at no fault, or a debugger is attached |
+| 15 | `NOT_ATTACHABLE` | The process declared itself undebuggable (Label 21) |
+| 20 | `SPACE_HELD` | A dump holds the process already, a hold procmgr did not take does, or the hold was interrupted |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
+
+svctest's `crash_endpoint` phase holds a child whose main thread's fault it received, and requires
+every listed thread to read, a second dump and a debugger's attach to be refused, and the attach to
+be admitted once the watch is destroyed. It requires a request that names a thread at no fault, or
+a process a debugger is attached to, to be refused and to leave no hold, and a child it declines the
+fault of under a dump to die of that fault.
+
 ---
 
 ## Relevant Design Documents
@@ -3793,28 +3839,29 @@ keys to the same slot.
 
 ## Summarized By
 
-[Kernel Cross-Boundary Disclosure Inventory](../../../core/kernel/docs/cross-boundary-disclosure.md),
-[Scheduler Internals](../../../core/kernel/docs/scheduler.md),
-[Capability Model](../../../docs/capability-model.md),
-[Device Management](../../../docs/device-management.md),
-[Fault Handling](../../../docs/fault-handling.md),
-[Namespace Model](../../../docs/namespace-model.md),
-[Process Lifecycle](../../../docs/process-lifecycle.md),
-[Session Supervision](../../../docs/session-supervision.md),
-[runtime/ruststd/README.md](../../../runtime/ruststd/README.md),
-[crashd Operation](../../crashd/docs/operation.md),
-[devmgr Responsibilities and Capabilities](../../devmgr/docs/responsibilities.md),
-[Driver Model](../../drivers/docs/driver-model.md),
+[Kernel Cross-Boundary Disclosure
+Inventory](../../../core/kernel/docs/cross-boundary-disclosure.md), [Scheduler
+Internals](../../../core/kernel/docs/scheduler.md), [Capability
+Model](../../../docs/capability-model.md), [Device
+Management](../../../docs/device-management.md), [Fault
+Handling](../../../docs/fault-handling.md), [Namespace
+Model](../../../docs/namespace-model.md), [Process
+Lifecycle](../../../docs/process-lifecycle.md), [Session
+Supervision](../../../docs/session-supervision.md),
+[runtime/ruststd/README.md](../../../runtime/ruststd/README.md), [crashd
+Operation](../../crashd/docs/operation.md), [devmgr Responsibilities and
+Capabilities](../../devmgr/docs/responsibilities.md), [Driver
+Model](../../drivers/docs/driver-model.md),
 [services/drivers/virtio/console/README.md](../../drivers/virtio/console/README.md),
-[services/gdbstub/README.md](../../gdbstub/README.md),
-[init Bootstrap Stages](../../init/docs/bootstrap.md),
-[services/logd/README.md](../../logd/README.md),
-[logd IPC interface](../../logd/docs/ipc-interface.md),
-[memmgr IPC Interface](../../memmgr/docs/ipc-interface.md),
-[services/procmgr/README.md](../README.md),
-[Restart Protocol](../../svcmgr/docs/restart-protocol.md),
-[`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md),
-[Synthetic Root and Namespace Composition](../../vfsd/docs/namespace-composition.md)
+[services/gdbstub/README.md](../../gdbstub/README.md), [init Bootstrap
+Stages](../../init/docs/bootstrap.md),
+[services/logd/README.md](../../logd/README.md), [logd IPC
+interface](../../logd/docs/ipc-interface.md), [memmgr IPC
+Interface](../../memmgr/docs/ipc-interface.md),
+[services/procmgr/README.md](../README.md), [Restart
+Protocol](../../svcmgr/docs/restart-protocol.md), [`.svc` Service
+Definitions](../../svcmgr/docs/service-definitions.md), [Synthetic Root and
+Namespace Composition](../../vfsd/docs/namespace-composition.md)
 
 
 

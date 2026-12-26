@@ -14,6 +14,7 @@
 
 use core::sync::atomic::Ordering;
 
+use super::super::fair::LevelChange;
 use super::super::run_queue::{self, CpuRanks, PerCpuScheduler, Puller, on_fair_queue};
 use super::super::thread::{TCB_MAGIC, ThreadControlBlock, ThreadState};
 use super::super::turn::{self, ClaimPoint, Returned};
@@ -38,6 +39,9 @@ pub struct Kernel
     idle: Vec<Tcb>,
     tcbs: Vec<Tcb>,
     places: Vec<Place>,
+    /// Each CPU's `percpu::return_work::LEVEL`, which host tests have no
+    /// per-CPU data to post to.
+    stale: Vec<bool>,
     /// Each thread's endpoint: the callers queued on it.
     senders: Vec<std::collections::VecDeque<Tid>>,
     /// The CPUs the wakes at a tail of the last event went to, in order.
@@ -52,11 +56,11 @@ pub struct State
     threads: Vec<ThreadState_>,
 }
 
-#[derive(PartialEq, Eq, Hash, Debug)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "each is one fact of the running thread, and all their combinations occur"
+    reason = "each is one fact of the CPU, and all their combinations occur"
 )]
+#[derive(PartialEq, Eq, Hash, Debug)]
 struct CpuState
 {
     clock: u64,
@@ -173,7 +177,7 @@ impl WakeView for Woken<'_>
     fn level(&self) -> u8
     {
         // SAFETY: a live test TCB.
-        unsafe { (*self.tcb).priority }
+        unsafe { (*self.tcb).priority.load(Ordering::Relaxed) }
     }
     fn cpu_count(&self) -> usize
     {
@@ -191,7 +195,9 @@ impl WakeView for Woken<'_>
     {
         let waker = self.k.scheds[self.cpu].current();
         // SAFETY: a CPU's current thread is a live test TCB.
-        run_queue::outranks(self.level(), unsafe { (*waker).priority })
+        run_queue::outranks(self.level(), unsafe {
+            (*waker).priority.load(Ordering::Relaxed)
+        })
     }
     fn replies_with_receive(&self) -> bool
     {
@@ -261,6 +267,7 @@ impl Kernel
                 })
                 .collect(),
             places: vec![Place::Waits; threads.len()],
+            stale: vec![false; cpus],
             senders: vec![std::collections::VecDeque::new(); threads.len()],
             placed: std::collections::VecDeque::new(),
         }
@@ -284,7 +291,7 @@ impl Kernel
     fn level(&self, t: Tid) -> u8
     {
         // SAFETY: a live test TCB.
-        unsafe { (*self.tcbs[t]).priority }
+        unsafe { (*self.tcbs[t]).priority.load(Ordering::Relaxed) }
     }
 
     fn binding(&self, server: Tid) -> Option<Tid>
@@ -327,7 +334,7 @@ impl Kernel
                         rt: v.rt.iter().map(|&t| id(t)).collect(),
                         runs,
                         level: s.current_level(),
-                        stale: s.level_stale(),
+                        stale: self.stale[cpu],
                         from_tail: runs.is_some() && core::ptr::eq(v.from_tail, s.current()),
                         displaced: self.named(cpu, v.displaces),
                         owes: self.named(cpu, v.owes),
@@ -397,7 +404,7 @@ impl Kernel
         // SAFETY: as above.
         let linked = unsafe { (*current).queued_on.load(Ordering::Relaxed) } >= 0;
         // SAFETY: as above.
-        let level = unsafe { (*current).priority };
+        let level = unsafe { (*current).priority.load(Ordering::Relaxed) };
         let outgoing = Outgoing {
             state,
             idle: core::ptr::eq(current, sched.idle()),
@@ -447,7 +454,7 @@ impl Kernel
             self.places[t] = Place::Runs(cpu);
         }
         // SAFETY: as above.
-        sched.set_current_level(unsafe { (*next).priority });
+        sched.set_current_level(unsafe { (*next).priority.load(Ordering::Relaxed) });
     }
 
     /// `link_passed_held`: the reserved thread the CPU did not switch to.
@@ -655,10 +662,10 @@ impl Kernel
     {
         let sched = &self.scheds[cpu];
         let current = sched.current();
-        if sched.outranked() && sched.level_stale()
+        if core::mem::take(&mut self.stale[cpu])
         {
             // SAFETY: the CPU's running thread, a live test TCB.
-            sched.set_current_level(unsafe { (*current).priority });
+            unsafe { fair::apply_level(sched, current) };
         }
         let requeue = fair::return_requeue(sched, current)
             .or_else(|| sched.outranked().then_some(Requeue::Preempted));
@@ -691,7 +698,7 @@ impl Kernel
         }
         let sched = &self.scheds[cpu];
         // SAFETY: a live test TCB.
-        let level = unsafe { (*next).priority };
+        let level = unsafe { (*next).priority.load(Ordering::Relaxed) };
         // SAFETY: next is the CPU's claimed current thread, linked nowhere.
         assert!(unsafe { sched.enqueue_handed_back(next, level) });
         fair::name_running(sched, sched.idle());
@@ -851,21 +858,26 @@ impl Kernel
         self.linked(t, dst);
     }
 
-    /// `sys_thread_set_priority`.
+    /// `sched::set_priority`.
     fn set_level(&mut self, t: Tid, level: u8)
     {
-        let old = self.level(t);
+        let tcb = self.tcbs[t];
         // SAFETY: a live test TCB.
-        unsafe { (*self.tcbs[t]).priority = level };
-        match self.places[t]
+        let cpu = unsafe { (*tcb).resident_cpu } as usize;
+        // SAFETY: as above; a parked thread resides where it last ran.
+        let change = unsafe { fair::change_level(&self.scheds[cpu], tcb, level) };
+        match (self.places[t], change)
         {
-            Place::Queued(cpu) =>
+            (Place::Runs(_), LevelChange::AtReturn) => self.stale[cpu] = true,
+            (Place::Queued(_), LevelChange::Queued) => (),
+            (Place::Runs(_) | Place::Queued(_), _) | (_, LevelChange::AtReturn) =>
             {
-                // SAFETY: the thread is linked there at its old level.
-                assert!(unsafe { self.scheds[cpu].relink(self.tcbs[t], old, level) });
+                panic!(
+                    "thread {t}, {:?}, changes level as {change:?}",
+                    self.places[t]
+                )
             }
-            Place::Runs(cpu) => self.scheds[cpu].mark_level_stale(),
-            Place::Waits | Place::Receives | Place::Sends(_) | Place::Called(_) | Place::Gone => (),
+            (_, change) => assert_eq!(change, LevelChange::Written),
         }
     }
 
@@ -930,7 +942,7 @@ fn tcb(id: u32, level: u8, pin: Option<usize>, slice: u32, state: ThreadState) -
     let mut tcb: ThreadControlBlock = unsafe { core::mem::zeroed() };
     tcb.magic = TCB_MAGIC;
     tcb.thread_id = id;
-    tcb.priority = level;
+    tcb.priority = core::sync::atomic::AtomicU8::new(level);
     tcb.slice_remaining = slice;
     tcb.state = state;
     tcb.queued_on.store(-1, Ordering::Relaxed);

@@ -98,9 +98,9 @@ pub fn run(ctx: &TestContext) -> TestResult
         Ok(info) => info,
         Err(code) if code == SyscallError::NotSupported as i64 =>
         {
-            return Err("icount::pmu_exact: SYS_PMU_INFO reports no counters on riscv64");
+            return Err("icount::pmu_exact: CAP_INFO_PMU_COUNTERS reports no counters on riscv64");
         }
-        Err(_) => return Err("icount::pmu_exact: SYS_PMU_INFO failed"),
+        Err(_) => return Err("icount::pmu_exact: CAP_INFO_PMU_COUNTERS failed"),
     };
     if !info.supports(PmuEvent::Instructions)
     {

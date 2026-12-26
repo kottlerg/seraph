@@ -7,13 +7,13 @@
 //!
 //! Reads the framebuffer geometry the kernel forwards in
 //! `InitInfo.framebuffer` (the bootloader's GOP capture), finds the MMIO
-//! aperture capability whose range covers the framebuffer pixels, carves
-//! that sub-range out, and maps it. Decodes a UTF-8 byte stream and
+//! aperture capability whose range covers the framebuffer pixels, derives
+//! that sub-range, and maps it. Decodes a UTF-8 byte stream and
 //! resolves glyphs through `shared/text::render_codepoint`, matching the
 //! userspace framebuffer driver and the kernel/bootloader consoles.
 //!
 //! Output is best-effort: silently no-ops if no framebuffer is present
-//! (headless boot) or the covering aperture cannot be carved.
+//! (headless boot) or the covering aperture yields no such range.
 
 use font::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use init_protocol::{CapType, InitInfo};
@@ -55,46 +55,18 @@ struct FbState
 
 // ── Cap discovery ────────────────────────────────────────────────────────────
 
-/// Carve a cap for exactly `[phys, phys + size)` out of the MMIO aperture
-/// that contains it, returning the carved slot.
-///
-/// Finds the covering aperture by range containment, as devmgr's
-/// `carve_subrange` does, but unlike it discards both the prefix below `phys`
-/// and any remainder above `phys + size`, keeping only the `size`-byte
-/// head. `phys` and `size` must be page-aligned.
-fn carve_framebuffer_cap(info: &InitInfo, phys: u64, size: u64) -> Option<u64>
+/// Derive a cap for exactly `[phys, phys + size)` from the MMIO aperture that
+/// contains it. `phys` and `size` must be page-aligned.
+fn derive_framebuffer_cap(info: &InitInfo, phys: u64, size: u64) -> Option<u64>
 {
     let end = phys.checked_add(size)?;
-    let (covering, aperture_end) = crate::init_info::descriptors(info).iter().find_map(|d| {
-        let aperture_end = d.aux0.checked_add(d.aux1)?;
-        (d.cap_type == CapType::Mmio && phys >= d.aux0 && end <= aperture_end)
-            .then_some((d, aperture_end))
+    let covering = crate::init_info::descriptors(info).iter().find(|d| {
+        d.cap_type == CapType::Mmio
+            && phys >= d.aux0
+            && d.aux0.checked_add(d.aux1).is_some_and(|top| end <= top)
     })?;
-
-    let mut cap = covering.slot;
-
-    // Drop the prefix [aux0, phys) when the aperture starts below the
-    // framebuffer; keep the upper portion.
     let offset = phys.checked_sub(covering.aux0)?;
-    if offset > 0
-    {
-        let (lower, upper) = syscall::mmio_split(cap, offset).ok()?;
-        let _ = syscall::cap_delete(lower);
-        cap = upper;
-    }
-
-    // `cap` now spans `[phys, aperture_end)`. When that is exactly the
-    // framebuffer, use it as-is; otherwise split off the framebuffer-sized
-    // head and discard the upper remainder. A failed split carves nothing:
-    // the caller maps every page of the returned cap, so a cap larger than
-    // `size` would map past the bound it checked.
-    if aperture_end == end
-    {
-        return Some(cap);
-    }
-    let (head, rest) = syscall::mmio_split(cap, size).ok()?;
-    let _ = syscall::cap_delete(rest);
-    Some(head)
+    syscall::cap_derive_range(covering.slot, syscall::RIGHTS_ALL, offset, size).ok()
 }
 
 // ── Initialisation ───────────────────────────────────────────────────────────
@@ -115,8 +87,8 @@ pub unsafe fn init(info: &InitInfo, aspace_cap: u64)
     }
 
     // The framebuffer pixels sit inside one of the coarse MMIO apertures
-    // delivered to init. Carve the page-aligned pixel span out of the
-    // covering aperture so only the framebuffer is mapped — the aperture
+    // delivered to init. Derive a cap over the page-aligned pixel span
+    // from the covering aperture, so only the framebuffer is mapped — the aperture
     // itself may span the entire PCI MMIO window (1+ GiB on QEMU q35).
     let base_aligned = fb.physical_base & !0xFFF;
     let page_offset = fb.physical_base & 0xFFF;
@@ -143,20 +115,20 @@ pub unsafe fn init(info: &InitInfo, aspace_cap: u64)
         return;
     }
 
-    // The carved region is mapped from FB_VA, so it must end below the next
+    // The region is mapped from FB_VA, so it must end below the next
     // fixed mapping above it (`arch::FB_WINDOW_END`: the riscv64 UART window,
     // else the low scratch band, crate docs § Scratch VAs).
     if map_bytes > crate::arch::FB_WINDOW_END - FB_VA
     {
         return;
     }
-    let Some(fb_cap) = carve_framebuffer_cap(info, base_aligned, map_bytes)
+    let Some(fb_cap) = derive_framebuffer_cap(info, base_aligned, map_bytes)
     else
     {
         return;
     };
 
-    // SAFETY: `aspace_cap` is ktest's own address space; the carved region
+    // SAFETY: `aspace_cap` is ktest's own address space; the region
     // spans `map_bytes` from FB_VA, ending below `arch::FB_WINDOW_END` (checked
     // above), in a range no other ktest mapping and no Rust object uses, and
     // this once-only call is its sole mapper.

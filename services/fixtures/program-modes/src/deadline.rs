@@ -176,7 +176,7 @@ pub fn main()
     );
 
     let mut regs = [0u8; REGS_BYTES];
-    syscall::thread_read_regs(worker, &mut regs).expect("read the worker's registers");
+    syscall::thread_read_regs(worker, 0, &mut regs).expect("read the worker's registers");
     let mut word = [0u8; 8];
     word.copy_from_slice(&regs[arch::SP..arch::SP + 8]);
     let sp = arch::entry_sp(u64::from_le_bytes(word));

@@ -1400,7 +1400,7 @@ pub const fn wait_set_raw_bytes(capacity: u64) -> u64
 
 /// Byte cost and allocation mode of a `WaitSet` of `capacity` members:
 /// sub-page in place while it fits the 512 B bin, page-aligned split beyond.
-/// The construction in `sys_cap_create_wait_set` and the reclaim in
+/// The construction in `build_wait_set` and the reclaim in
 /// `dealloc_object_one`'s `WaitSet` arm use the same formula, the ABI's
 /// `wait_set_retype_bytes` (pinned below).
 pub const fn wait_set_dispatch(capacity: u64) -> DispatchEntry
@@ -1431,7 +1431,7 @@ pub const fn event_queue_raw_bytes(capacity: u64, observers: u64) -> u64
 }
 
 /// Offset of the inline ring buffer from the start of an `EventQueue`
-/// retype slot. Used by `sys_cap_create_event_queue` and the reclaim
+/// retype slot. Used by `build_event_queue` and the reclaim
 /// path; must match the layout assumed by `event_queue_raw_bytes`.
 pub const EVENT_QUEUE_RING_OFFSET: u64 = EVENT_QUEUE_WRAPPER_BYTES + EVENT_QUEUE_STATE_BYTES;
 
@@ -1449,7 +1449,7 @@ pub const fn event_queue_observer_offset(capacity: u64) -> u64
 /// Byte cost and allocation mode of an `EventQueue` of `capacity` entries and
 /// `observers` observer nodes: sub-page in place while it fits the
 /// 512 B bin, page-aligned split beyond. The construction layout in
-/// `sys_cap_create_event_queue` and the reclaim arithmetic in
+/// `build_event_queue` and the reclaim arithmetic in
 /// `dealloc_object_one`'s `EventQueue` arm use the same formula, the ABI's
 /// `event_queue_retype_bytes` (pinned below).
 pub const fn event_queue_dispatch(capacity: u64, observers: u64) -> DispatchEntry
@@ -1514,10 +1514,10 @@ pub fn dispatch_for(object_type: ObjectType, size_arg: u64) -> Option<DispatchEn
             raw_bytes: crate::sched::thread_slot::thread_slot_bytes(),
             split: true,
         }),
-        // AddressSpace and CSpace: `size_arg` pages, page-aligned. The slab layout
-        // in create-mode and augment-mode is specified in
-        // core/kernel/docs/syscalls.md § `SYS_CAP_CREATE_ASPACE` (11) and
-        // § `SYS_CAP_CREATE_CSPACE` (12); the syscalls construct it.
+        // AddressSpace and CSpace: `size_arg` pages, page-aligned. The use
+        // of a created slab and of a donation is specified in
+        // core/kernel/docs/syscalls.md § `SYS_CAP_CREATE` (7) and
+        // § `SYS_POOL_DONATE` (8); the syscalls construct it.
         //
         // `size_arg.checked_mul` rejects pathological sizes (caller-supplied
         // u64) that would otherwise wrap into a small `raw_bytes`.

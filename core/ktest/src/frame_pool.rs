@@ -289,12 +289,28 @@ pub unsafe fn init(info: &init_protocol::InitInfo)
     crate::log_args(format_args!("frame pool: initialized with {count} frames"));
 }
 
-/// Allocate a frame from the pool.
+/// Allocate a frame from the pool, the lowest available one.
 ///
 /// Returns the memory capability slot, or `None` if the pool is exhausted.
 /// Caller must call `free()` when done to return the frame to the pool.
 #[must_use]
 pub fn alloc() -> Option<u64>
+{
+    claim(u64::trailing_zeros)
+}
+
+/// Allocate the pool's highest available frame, for a use that holds it for
+/// the whole boot, so that the pool's first frames stay one run from a
+/// [`POOL_ALIGN`]-aligned address for the benchmarks that need it.
+#[must_use]
+pub fn alloc_for_boot() -> Option<u64>
+{
+    claim(u64::ilog2)
+}
+
+/// Claim the slot `choose` picks from the nonzero availability bitmap, one of
+/// its set bits; `None` when no slot is available.
+fn claim(choose: fn(u64) -> u32) -> Option<u64>
 {
     loop
     {
@@ -304,8 +320,7 @@ pub fn alloc() -> Option<u64>
             return None; // Pool exhausted
         }
 
-        // Find first set bit (lowest available slot)
-        let slot_idx = available.trailing_zeros();
+        let slot_idx = choose(available);
         let mask = 1u64.checked_shl(slot_idx).unwrap_or(0);
 
         // Try to claim it atomically

@@ -493,7 +493,7 @@ impl Kernel for Sys
         let mut file = [0u8; 512];
         let size = regs::file_size(ARCH);
         let part = file.get_mut(..size)?;
-        let (_, held) = syscall::thread_read_regs(cap, part).ok()?;
+        let held = syscall::thread_read_regs(cap, 0, part).ok()?.held;
         // A thread blocked in a syscall reads too, at that syscall: it is at
         // no stop, which the session's credit of a stop to it assumes.
         (held != syscall_abi::THREAD_REGS_SYSCALL).then(|| regs::pc(ARCH, part))
@@ -508,20 +508,20 @@ impl Kernel for Sys
         {
             return false;
         };
-        if syscall::thread_read_regs(cap, part).is_err()
+        if syscall::thread_read_regs(cap, 0, part).is_err()
         {
             return false;
         }
         regs::set_pc(ARCH, part, pc);
         // SAFETY: the register file was read from this thread just above;
         // only its pointer changed, and the kernel writes it only into a
-        // stopped or fault-blocked thread.
+        // thread held at a fault or an upcall.
         unsafe { syscall::thread_write_regs(cap, part) }.is_ok()
     }
 
     fn read_regs(&mut self, cap: u64, file: &mut [u8]) -> Result<u64, i64>
     {
-        syscall::thread_read_regs(cap, file).map(|(_, held)| held)
+        syscall::thread_read_regs(cap, 0, file).map(|read| read.held)
     }
 
     fn alive(&mut self, cap: u64) -> bool
@@ -611,7 +611,7 @@ impl Kernel for Sys
         {
             return false;
         };
-        if syscall::thread_read_regs(cap, part).is_err()
+        if syscall::thread_read_regs(cap, 0, part).is_err()
         {
             return false;
         }
@@ -660,7 +660,7 @@ impl Kernel for Sys
         let mut file = [0u8; 512];
         let size = regs::file_size(ARCH);
         if let Some(part) = file.get_mut(..size)
-            && syscall::thread_read_regs(cap, part).is_ok()
+            && syscall::thread_read_regs(cap, 0, part).is_ok()
         {
             arch::finish_step_regs(undo, part);
             // SAFETY: read from this held thread just above; only the step's

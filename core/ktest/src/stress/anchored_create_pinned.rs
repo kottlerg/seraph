@@ -8,10 +8,10 @@
 //!
 //! ## The hazard
 //!
-//! `SYS_CAP_CREATE_ENDPOINT` and `SYS_CAP_CREATE_NOTIFICATION` with an anchor
-//! carve and construct the object first, then revalidate the anchor under the
-//! derivation lock before they insert and link the new capability
-//! (`insert_created` in core/kernel/src/syscall/cap.rs). A `SYS_CAP_REVOKE`
+//! `SYS_CAP_CREATE` of an endpoint or a notification with an anchor
+//! carves and constructs the object first, then revalidates the anchor under
+//! the derivation lock before it inserts and links the new capability
+//! (`sys_cap_create` in core/kernel/src/syscall/create.rs). A `SYS_CAP_REVOKE`
 //! whose subtree needs more than one batch pins its root between batches, and
 //! an anchor pinned so is refused with `InvalidState`, as a `SYS_CAP_DERIVE`
 //! source is. A refusal there must undo the create whole: the carve given back
@@ -298,7 +298,7 @@ fn report(armed: &Armed, before: (u64, u64), after: (u64, u64)) -> TestResult
 fn start_creator(ctx: &TestContext, done: u64, slot: &mut Option<u64>) -> TestResult
 {
     let th = *slot.insert(
-        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
             .map_err(|_| "stress::anchored_create_pinned: create creator failed")?,
     );
     // Stress stack 0 belongs to this cell's creator; stress tests run

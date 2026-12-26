@@ -53,10 +53,10 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use syscall::{
-    aspace_hold, cap_create_aspace, cap_create_cspace, cap_create_thread, cap_delete, cap_insert,
-    cap_move, cap_revoke, event_queue_create_observed, event_recv_entry, mem_map, mem_protect,
-    mem_unmap, mem_unmap_reclaim, sched_split, system_info, thread_bind_notification,
-    thread_configure, thread_set_affinity, thread_start, thread_yield,
+    aspace_hold, cap_bind_death, cap_create_aspace, cap_create_cspace, cap_create_thread,
+    cap_delete, cap_move, cap_revoke, event_queue_create_observed, event_recv_entry, mem_map,
+    mem_protect, mem_unmap, mem_unmap_reclaim, system_info, thread_configure, thread_set_affinity,
+    thread_start, thread_yield,
 };
 use syscall_abi::{MAP_WRITABLE, SystemInfoType};
 
@@ -154,33 +154,20 @@ pub enum Call
     Delete(u64),
     /// `SYS_CAP_REVOKE` of the cap.
     Revoke(u64),
-    /// `SYS_CAP_CREATE_CSPACE` from `memory` with `pages` pages.
+    /// `SYS_CAP_CREATE` of a `CSpace` from `memory` with `pages` pages.
     CreateCSpace
     {
         memory: u64, pages: u64
     },
-    /// `SYS_CAP_CREATE_ASPACE` from `memory` with `pages` pages.
+    /// `SYS_CAP_CREATE` of an `AddressSpace` from `memory` with `pages` pages.
     CreateAspace
     {
         memory: u64, pages: u64
     },
-    /// `SYS_CAP_COPY` of `cap` into `cspace` at `slot`, with `rights`.
-    CopyAt
-    {
-        cap: u64,
-        cspace: u64,
-        slot: u32,
-        rights: u64,
-    },
-    /// `SYS_CAP_MOVE` of `cap` into `cspace`, at a slot the kernel picks.
+    /// `SYS_CAP_MOVE` of `cap` into `cspace`.
     Move
     {
         cap: u64, cspace: u64
-    },
-    /// `SYS_SCHED_SPLIT` of `cap` at priority `at`.
-    SchedSplit
-    {
-        cap: u64, at: u8
     },
     /// `SYS_ASPACE_HOLD` of the address-space cap.
     Hold(u64),
@@ -222,7 +209,7 @@ pub enum Call
         va: u64,
         pages: u64,
     },
-    /// `SYS_CAP_CREATE_EVENT_Q` from `memory` of a queue of `capacity`
+    /// `SYS_CAP_CREATE` from `memory` of a queue of `capacity`
     /// entries and `observers` observer nodes; the result is the new cap.
     CreateEventQueue
     {
@@ -247,22 +234,7 @@ impl Call
             Call::Revoke(cap) => (2, [cap, 0, 0, 0]),
             Call::CreateCSpace { memory, pages } => (3, [memory, pages, 0, 0]),
             Call::CreateAspace { memory, pages } => (4, [memory, pages, 0, 0]),
-            Call::CopyAt {
-                cap,
-                cspace,
-                slot,
-                rights,
-            } => (
-                5,
-                [
-                    cap,
-                    cspace,
-                    (u64::from(slot) << 32) | (rights & 0xFFFF_FFFF),
-                    0,
-                ],
-            ),
             Call::Move { cap, cspace } => (6, [cap, cspace, 0, 0]),
-            Call::SchedSplit { cap, at } => (7, [cap, u64::from(at), 0, 0]),
             Call::Exit => (8, [0; 4]),
             Call::Hold(cap) => (9, [cap, 0, 0, 0]),
             Call::Zero {
@@ -302,14 +274,9 @@ fn make_call(op: u64, args: [u64; 4]) -> Result<(u64, u64), i64>
     {
         1 => cap_delete(a0).map(|()| (0, 0)),
         2 => cap_revoke(a0).map(|()| (0, 0)),
-        3 => cap_create_cspace(a0, 0, a1).map(|c| (c, 0)),
-        4 => cap_create_aspace(a0, 0, a1).map(|c| (c, 0)),
-        // The slot is the high half of the third word (`Call::encode`).
-        5 => cap_insert(a0, a1, (a2 >> 32) as u32, a2 & 0xFFFF_FFFF).map(|c| (c, 0)),
-        6 => cap_move(a0, a1, 0).map(|c| (c, 0)),
-        7 => u8::try_from(a1)
-            .map_err(|_| 0)
-            .and_then(|at| sched_split(a0, at)),
+        3 => cap_create_cspace(a0, a1).map(|c| (c, 0)),
+        4 => cap_create_aspace(a0, a1).map(|c| (c, 0)),
+        6 => cap_move(a0, a1).map(|c| (c, 0)),
         8 => syscall::thread_exit(),
         9 => aspace_hold(a0).map(|()| (0, 0)),
         // SAFETY: a `Call::Zero` names a piece mapped nowhere in ktest, so the
@@ -421,8 +388,9 @@ impl Witness
         let queue = event_queue_create_observed(ctx.memory_base, 1, 1)
             .map_err(|_| "latency: create the witness's queue failed")?;
         let mut witness = Self { queue, thread: 0 };
-        witness.thread = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
-            .map_err(|_| "latency: create the witness failed")?;
+        witness.thread =
+            cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
+                .map_err(|_| "latency: create the witness failed")?;
         // SAFETY: `WITNESS_STACK` is a static stack, reached only through
         // `addr_of!`.
         let stack = unsafe { crate::ChildStack::top(core::ptr::addr_of!(WITNESS_STACK)) };
@@ -817,14 +785,14 @@ fn start_worker(
 ) -> Result<crate::spawn::SpawnedChild, &'static str>
 {
     let worker = crate::spawn::SpawnedChild {
-        th: cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+        th: cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
             .map_err(|_| "latency: create the worker failed")?,
         cs: 0,
     };
     // Bound before `setup` binds its observers, so the exit posts it last.
     if let Some(witness) = witness
     {
-        thread_bind_notification(worker.th, witness.queue, 0)
+        cap_bind_death(worker.th, witness.queue, 0)
             .map_err(|_| "latency: bind the worker to the witness failed")?;
     }
     if let Some(setup) = setup

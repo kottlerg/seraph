@@ -14,6 +14,7 @@ mod affinity_park_handoff;
 mod affinity_swap_handoff;
 mod anchored_create_pinned;
 mod aspace_harvest_race;
+mod cancel_contended_source;
 mod cap_delete_reply_wake;
 mod cap_delete_running;
 mod cap_revoke_under_use;
@@ -32,12 +33,13 @@ mod event_queue_fill_drain;
 mod event_try_recv_post_race;
 mod fault_bind_race;
 mod fpu_migration_churn;
+mod hold_wake_race;
 mod idle_wake_race;
 mod irq_route_delete_race;
 mod lifecycle_storm;
 mod load_balance_handoff_steal;
 mod msg_inject_delete_race;
-mod mutual_stop;
+mod mutual_hold;
 mod priority_dealloc_race;
 mod recv_thread_delete_call;
 mod reply_caller_delete;
@@ -45,26 +47,17 @@ mod reply_pair_delete;
 mod retype_concurrent;
 mod sleep_list_wide;
 mod sleep_shootdown;
-mod split_delete_race;
 mod stack_depth;
-mod stop_claimed_delete;
-mod stop_contended_source;
-mod stop_fault_sender;
-mod stop_owed_wake;
-mod stop_park_race;
-mod stop_repark;
-mod stop_reply_race;
-mod stop_resume_race;
-mod stop_sleep_window;
-mod stop_source_delete;
-mod stop_target_vanishes;
 mod thread_cap_delete_under_use;
 mod thread_churn;
 mod timed_expiry_contended;
 mod timed_wait_reuse;
 mod timed_wait_source_delete;
 mod timed_waiter_thread_delete;
+mod upcall_park_race;
 mod wait_set_member_teardown;
+mod waiter_claimed_delete;
+mod waiter_source_delete;
 
 use syscall::{system_info, thread_sleep};
 use syscall_abi::SystemInfoType;
@@ -215,32 +208,29 @@ pub fn run_all(ctx: &TestContext)
         "stress::priority_dealloc_race",
         priority_dealloc_race::run(ctx)
     );
-    run_integration_test!("stress::stop_reply_race", stop_reply_race::run(ctx));
-    run_integration_test!("stress::stop_resume_race", stop_resume_race::run(ctx));
     run_integration_test!(
         "stress::configure_start_race",
         configure_start_race::run(ctx)
     );
-    run_integration_test!("stress::stop_sleep_window", stop_sleep_window::run(ctx));
     run_integration_test!("stress::sleep_list_wide", sleep_list_wide::run(ctx));
     run_integration_test!("stress::cpu_watch", cpu_watch::run(ctx));
-    run_integration_test!("stress::stop_park_race", stop_park_race::run(ctx));
-    run_integration_test!("stress::stop_owed_wake", stop_owed_wake::run(ctx));
-    run_integration_test!("stress::stop_fault_sender", stop_fault_sender::run(ctx));
+    run_integration_test!("stress::upcall_park_race", upcall_park_race::run(ctx));
     run_integration_test!("stress::fault_bind_race", fault_bind_race::run(ctx));
     run_irq(ctx);
-    run_integration_test!("stress::mutual_stop", mutual_stop::run(ctx));
-    run_integration_test!("stress::stop_repark", stop_repark::run(ctx));
-    run_integration_test!("stress::stop_claimed_delete", stop_claimed_delete::run(ctx));
     run_integration_test!(
-        "stress::stop_target_vanishes",
-        stop_target_vanishes::run(ctx)
+        "stress::waiter_claimed_delete",
+        waiter_claimed_delete::run(ctx)
     );
-    run_integration_test!("stress::stop_source_delete", stop_source_delete::run(ctx));
     run_integration_test!(
-        "stress::stop_contended_source",
-        stop_contended_source::run(ctx)
+        "stress::waiter_source_delete",
+        waiter_source_delete::run(ctx)
     );
+    run_integration_test!(
+        "stress::cancel_contended_source",
+        cancel_contended_source::run(ctx)
+    );
+    run_integration_test!("stress::hold_wake_race", hold_wake_race::run(ctx));
+    run_integration_test!("stress::mutual_hold", mutual_hold::run(ctx));
     run_integration_test!("stress::reply_caller_delete", reply_caller_delete::run(ctx));
     run_integration_test!("stress::reply_pair_delete", reply_pair_delete::run(ctx));
     run_integration_test!(
@@ -305,7 +295,6 @@ pub fn run_all(ctx: &TestContext)
     );
     run_integration_test!("stress::aspace_harvest_race", aspace_harvest_race::run(ctx));
     run_integration_test!("stress::retype_concurrent", retype_concurrent::run(ctx));
-    run_integration_test!("stress::split_delete_race", split_delete_race::run(ctx));
     run_integration_test!("stress::fpu_migration_churn", fpu_migration_churn::run(ctx));
     run_integration_test!(
         "stress::concurrent_event_producers",

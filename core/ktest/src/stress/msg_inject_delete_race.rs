@@ -250,7 +250,7 @@ fn race(ctx: &TestContext, authority: u64) -> TestResult
     WRITES.store(0, Ordering::Release);
     PARKED.store(0, Ordering::Release);
     QUIT.store(0, Ordering::Release);
-    let injector = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+    let injector = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
         .map_err(|_| "stress::msg_inject_delete_race: create injector failed")?;
     // SAFETY: `INJECTOR_STACK` is a static stack, reached only through `addr_of!`.
     let top = unsafe { ChildStack::top(core::ptr::addr_of!(INJECTOR_STACK)) };

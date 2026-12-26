@@ -9,14 +9,14 @@
 //! scenario:
 //!
 //!   1. Create thread (`cap_create_thread`, `cap_create_cspace`)
-//!   2. Configure entry, stack, arg (`thread_configure`)
-//!   3. Start (`thread_start`) → child signals readiness (0x1)
-//!   4. Stop while child is blocked in `notification_wait` (`thread_stop`)
-//!   5. Read register state (`thread_read_regs`) → verify IP non-zero
+//!   2. Set affinity to CPU 0 (`thread_set_affinity`)
+//!   3. Configure entry, stack, arg (`thread_configure`) and start
+//!      (`thread_start`) → child signals readiness (0x1)
+//!   4. Read register state (`thread_read_regs`) while the child is blocked in
+//!      `notification_wait` → verify IP non-zero
+//!   5. Suspend it by an upcall, which cancels the wait, and receive the upcall
 //!   6. Redirect IP via `write_regs` (`thread_write_regs`) → `phase2_entry`
-//!   7. Resume (`thread_start`) → child sends 0x2 to confirm redirection
-//!   8. Set priority within the harness's `SchedControl` band (`thread_set_priority`)
-//!   9. Set affinity to CPU 0 (`thread_set_affinity`)
+//!   7. Reply to the upcall → child sends 0x2 to confirm redirection
 //!
 //! The intent is to validate that each step leaves the thread in the correct
 //! state for the next step — not to test each syscall in isolation (that is
@@ -25,13 +25,13 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use syscall::{
-    cap_copy, cap_create_cspace, cap_create_notification, cap_create_thread, cap_delete,
-    notification_send, notification_wait, thread_exit, thread_read_regs, thread_set_affinity,
-    thread_set_priority, thread_start, thread_stop, thread_write_regs,
+    cap_copy, cap_create_notification, cap_delete, notification_send, notification_wait,
+    thread_exit, thread_read_regs, thread_set_affinity, thread_write_regs,
 };
 
 use crate::arch::IP_OFFSET;
 use crate::spawn::{ArgBlock, child_args};
+use crate::upcall::Suspender;
 use crate::{ChildStack, TestContext, TestResult};
 
 const RIGHTS_NOTIFY: u64 = syscall_abi::RIGHTS_NTF_NOTIFY;
@@ -42,6 +42,10 @@ const RIGHTS_WAIT: u64 = syscall_abi::RIGHTS_NTF_WAIT;
 /// below checks.
 const BUF: usize = 512;
 const _: () = assert!(BUF as u64 >= crate::arch::TRAP_FRAME_BYTES);
+
+/// 1 ms polls the cell waits, at most, for the child to block. Applied through
+/// `crate::scaled_polls`.
+const BLOCK_POLLS: u32 = 2000;
 
 static mut CHILD_STACK: ChildStack = ChildStack::ZERO;
 
@@ -71,6 +75,8 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "integration::thread_lifecycle: cap_create_notification (block) failed")?;
     let mut child = crate::spawn::new_child(ctx)
         .map_err(|_| "integration::thread_lifecycle: spawn::new_child failed")?;
+    // Dropped after the child's thread, at the end of the cell.
+    let suspender = Suspender::new(ctx, child.th)?;
     let child_ready = cap_copy(ready, child.cs, RIGHTS_NOTIFY)
         .map_err(|_| "integration::thread_lifecycle: cap_copy (ready→child) failed")?;
     let child_block = cap_copy(block, child.cs, RIGHTS_WAIT)
@@ -89,6 +95,10 @@ pub fn run(ctx: &TestContext) -> TestResult
         )
     };
 
+    // ── Step 2: Set affinity of the created thread. ───────────────────────────
+    thread_set_affinity(child.th, 0)
+        .map_err(|_| "integration::thread_lifecycle: thread_set_affinity failed")?;
+
     // ── Step 3: Start — child signals readiness. ──────────────────────────────
     // SAFETY: the stack is `CHILD_STACK`, this test's own `ChildStack`,
     // on which no other live thread runs (`ChildStack`'s rule).
@@ -101,12 +111,15 @@ pub fn run(ctx: &TestContext) -> TestResult
         return Err("integration::thread_lifecycle: child sent wrong readiness bits");
     }
 
-    // ── Step 4: Stop while child is blocked. ──────────────────────────────────
-    thread_stop(child.th).map_err(|_| "integration::thread_lifecycle: thread_stop failed")?;
-
-    // ── Step 5: Read registers — verify IP is non-zero. ───────────────────────
+    // ── Step 4: Read registers — verify IP is non-zero. ───────────────────────
+    crate::spawn::wait_until_in_syscall(
+        child.th,
+        syscall_abi::SYS_NOTIFICATION_WAIT,
+        crate::scaled_polls(BLOCK_POLLS),
+    )
+    .map_err(|_| "integration::thread_lifecycle: the child never blocked in its wait")?;
     let mut reg_buf = [0u8; BUF];
-    thread_read_regs(child.th, &mut reg_buf[..BUF])
+    thread_read_regs(child.th, 0, &mut reg_buf)
         .map_err(|_| "integration::thread_lifecycle: thread_read_regs failed")?;
 
     let ip = u64::from_le_bytes(
@@ -116,8 +129,14 @@ pub fn run(ctx: &TestContext) -> TestResult
     );
     if ip == 0
     {
-        return Err("integration::thread_lifecycle: rip/sepc is zero after thread_stop");
+        return Err("integration::thread_lifecycle: rip/sepc of the blocked child is zero");
     }
+
+    // ── Step 5: Suspend the child by an upcall. ───────────────────────────────
+    suspender.suspend(child.th)?;
+    suspender.receive()?;
+    thread_read_regs(child.th, 0, &mut reg_buf)
+        .map_err(|_| "integration::thread_lifecycle: thread_read_regs (suspended) failed")?;
 
     // ── Step 6: Redirect IP to phase2_entry. ──────────────────────────────────
     // phase2_entry will send 0x2 through the same `child_ready` cap parent
@@ -131,12 +150,11 @@ pub fn run(ctx: &TestContext) -> TestResult
     // abandoned frame, with the stack pointer moved down to the entry ABI's
     // alignment on that same stack, so the child resumes on code and a stack
     // it owns.
-    unsafe { thread_write_regs(child.th, &reg_buf[..BUF]) }
+    unsafe { thread_write_regs(child.th, &reg_buf) }
         .map_err(|_| "integration::thread_lifecycle: thread_write_regs failed")?;
 
     // ── Step 7: Resume — child lands in phase2_entry and sends 0x2. ──────────
-    thread_start(child.th)
-        .map_err(|_| "integration::thread_lifecycle: thread_start (resume) failed")?;
+    suspender.resume()?;
     let phase2_bits = notification_wait(ready)
         .map_err(|_| "integration::thread_lifecycle: notification_wait (phase2) failed")?;
     if phase2_bits != 0x2
@@ -144,22 +162,6 @@ pub fn run(ctx: &TestContext) -> TestResult
         return Err("integration::thread_lifecycle: phase2_entry did not send 0x2");
     }
 
-    // ── Steps 8–9: Set priority and affinity on a fresh thread. ────────────────
-    //
-    // A fresh, never-started thread is created so these checks do not depend on
-    // the child's exit timing.
-    let cs2 = cap_create_cspace(ctx.memory_base, 0, 4)
-        .map_err(|_| "integration::thread_lifecycle: cap_create_cspace (step 8) failed")?;
-    let th2 = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs2, 0, 0)
-        .map_err(|_| "integration::thread_lifecycle: cap_create_thread (step 8) failed")?;
-
-    thread_set_priority(th2, 5, ctx.sched_control_cap)
-        .map_err(|_| "integration::thread_lifecycle: thread_set_priority failed")?;
-    thread_set_affinity(th2, 0)
-        .map_err(|_| "integration::thread_lifecycle: thread_set_affinity failed")?;
-
-    cap_delete(th2).ok();
-    cap_delete(cs2).ok();
     child.delete_thread().ok();
     cap_delete(ready).ok();
     cap_delete(block).ok();

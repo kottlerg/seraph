@@ -121,7 +121,7 @@ fn main()
     // 1. The breakpoint.
     let reported = recv_exception(ep, ipc_buf, FAULT_EXC_BREAKPOINT);
     let mut regs = [0u8; REGS_BYTES];
-    syscall::thread_read_regs(th, &mut regs).expect("read the debuggee's registers");
+    syscall::thread_read_regs(th, 0, &mut regs).expect("read the debuggee's registers");
     assert_eq!(
         read_word(&regs, arch::IP),
         reported,
@@ -323,7 +323,7 @@ fn cross_process(ep: u64, ipc_buf: *mut u64)
     unsafe { syscall::thread_write_mem(th, target, &original, THREAD_MEM_TEXT) }
         .expect("restore the child's text");
     let mut regs = [0u8; REGS_BYTES];
-    syscall::thread_read_regs(th, &mut regs).expect("read the child's registers");
+    syscall::thread_read_regs(th, 0, &mut regs).expect("read the child's registers");
     write_word(&mut regs, arch::IP, target);
     // SAFETY: the frame was read from the child's thread, fault-blocked at its
     // breakpoint; only its pointer moves, back to the restored instruction.

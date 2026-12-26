@@ -85,7 +85,7 @@ fn cspace_short(cspace: u64, slots: u64) -> u64
 
 /// Top `cspace` up until `slots` general slots are free, with a page of
 /// growth budget beyond them, donating one-page grants charged to the node of
-/// `handle` with augment-mode `cap_create_cspace`. The donation is kept for
+/// `handle` with `pool_donate`. The donation is kept for
 /// the process's life, as every `CSpace` donation is. `false` when memmgr
 /// refuses a page, as it does at `CRITICAL` for a node outside the reserve,
 /// or the kernel refuses the donation (the page is then given back).
@@ -111,7 +111,7 @@ pub fn fund_cspace(cspace: u64, slots: u64, handle: u64) -> bool
         {
             return false;
         };
-        if syscall::cap_create_cspace(grant.cap, cspace, 1).is_err()
+        if syscall::pool_donate(grant.cap, cspace, 1).is_err()
         {
             release_page(grant);
             return false;

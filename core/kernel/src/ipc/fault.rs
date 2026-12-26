@@ -20,7 +20,7 @@
 //!
 //! A change of the binding of an in-flight delivery's class
 //! ([`publish_bindings`], then [`redeliver_in_flight`], run by
-//! `SYS_THREAD_SET_FAULT_HANDLER` and `SYS_THREAD_INHERIT_FAULT_HANDLER`)
+//! `SYS_THREAD_SET_FAULT_HANDLER`)
 //! cancels that delivery, and [`fault_dispatch`] makes it again under the
 //! binding current when the faulting thread next runs; with none bound then,
 //! the fault takes the unhandled outcome.
@@ -39,6 +39,8 @@
 //! [`TrapFrame`]: crate::arch::current::trap_frame::TrapFrame
 
 use core::sync::atomic::Ordering;
+#[cfg(not(test))]
+use core::sync::atomic::{AtomicPtr, AtomicU64};
 
 use crate::cap::object::{EndpointObject, KernelObjectHeader};
 use crate::sched::thread::{IpcThreadState, ThreadControlBlock, ThreadState};
@@ -53,7 +55,7 @@ pub const FAULT_OUTCOME_RESUME: u8 = 1;
 /// restartable syscall fails.
 pub const FAULT_OUTCOME_KILL: u8 = 2;
 /// [`ThreadControlBlock::fault_outcome`] value: the binding changed while the
-/// delivery was in flight, or a stop of the faulting thread cancelled it;
+/// delivery was in flight, or its park commit was refused;
 /// [`fault_dispatch`] delivers the fault again under the binding current then
 /// (docs/fault-handling.md § Delivery, Resume, and Kill).
 pub const FAULT_OUTCOME_REDELIVER: u8 = 3;
@@ -444,50 +446,97 @@ pub unsafe fn delivery_in_flight(tcb: *mut ThreadControlBlock, class: usize) -> 
     }
 }
 
-/// Read `tcb`'s bindings for the `selected` classes once, under its
-/// `sched_lock`, each endpoint with a reference the caller owns and MUST
-/// release (or hand to [`publish_bindings`]); an unselected or unbound
-/// class reads `(null, 0)`. The reference is taken while the binding's own
-/// still holds the object, as [`pin_binding`] takes its own.
-///
-/// # Safety
-/// `tcb` must be a valid TCB the caller pins; the caller holds no lock.
+/// A copy of a thread's bindings, each bound endpoint with a reference of its
+/// own, which the drop releases unless [`Self::keep`] passed them on. A holder
+/// MUST drop it with no lock held, in syscall context (`release_ref`'s
+/// precondition).
 #[cfg(not(test))]
-pub unsafe fn pin_bindings(
-    tcb: *mut ThreadControlBlock,
-    selected: [bool; FAULT_CLASSES],
-) -> [Binding; FAULT_CLASSES]
+pub struct InheritedBindings([Binding; FAULT_CLASSES]);
+
+#[cfg(not(test))]
+impl InheritedBindings
 {
-    let mut out: [Binding; FAULT_CLASSES] = [(core::ptr::null_mut(), 0); FAULT_CLASSES];
-    // SAFETY: tcb valid per contract.
-    let sched_lock = unsafe { &(*tcb).sched_lock };
-    // SAFETY: lock_raw paired with the unlock_raw below.
-    let saved = unsafe { sched_lock.lock_raw() };
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "every access reads a binding array of tcb, which the held sched_lock serialises"
-    )]
-    // SAFETY: tcb valid per contract; the binding pairs are read under the
-    // held sched_lock they are published under.
-    let bound = unsafe { (*tcb).fault_handlers.iter().zip(&(*tcb).fault_badges) };
-    for ((slot, selected), (handler, badge)) in out.iter_mut().zip(selected).zip(bound)
+    /// No binding, for a thread that inherits none.
+    pub const NONE: Self = Self([(core::ptr::null_mut(), 0); FAULT_CLASSES]);
+
+    /// Copy `tcb`'s bindings of every class, read once under its
+    /// `sched_lock`. Each reference is taken while the binding's own still
+    /// holds the endpoint, as [`pin_binding`] takes its own.
+    ///
+    /// # Errors
+    /// `QuotaExceeded` when an endpoint's reference count is at its limit.
+    ///
+    /// # Safety
+    /// `tcb` must be a valid TCB the caller pins; syscall context with no lock
+    /// held.
+    pub unsafe fn of(tcb: *mut ThreadControlBlock) -> Result<Self, syscall::SyscallError>
     {
-        if !selected
+        let mut out = Self::NONE;
+        // SAFETY: tcb valid per contract.
+        let sched_lock = unsafe { &(*tcb).sched_lock };
+        // SAFETY: lock_raw paired with the unlock_raw below.
+        let saved = unsafe { sched_lock.lock_raw() };
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "every access reads a binding array of tcb, which the held sched_lock \
+                      serialises"
+        )]
+        // SAFETY: tcb valid per contract; the binding pairs are read under the
+        // held sched_lock they are published under.
+        let bound = unsafe { (*tcb).fault_handlers.iter().zip(&(*tcb).fault_badges) };
+        let mut taken = Ok(());
+        for (slot, (handler, badge)) in out.0.iter_mut().zip(bound)
         {
-            continue;
-        }
-        let ep = handler.load(Ordering::Acquire);
-        if !ep.is_null()
-        {
+            let ep = handler.load(Ordering::Acquire);
+            if ep.is_null()
+            {
+                continue;
+            }
             // SAFETY: a non-null endpoint read under sched_lock is held by the
-            // binding's reference, so it is live for inc_ref.
-            unsafe { (*ep).header.inc_ref() };
+            // binding's reference, so it is live for the count.
+            taken = unsafe { (*ep).header.try_inc_ref() };
+            if taken.is_err()
+            {
+                break;
+            }
             *slot = (ep, badge.load(Ordering::Relaxed));
         }
+        // SAFETY: paired with the lock_raw above.
+        unsafe { sched_lock.unlock_raw(saved) };
+        // On an error the drop of `out` releases what was taken.
+        taken.map(|()| out)
     }
-    // SAFETY: paired with the lock_raw above.
-    unsafe { sched_lock.unlock_raw(saved) };
-    out
+
+    /// The bound endpoints, for the `fault_handlers` of the TCB under
+    /// construction whose bindings these become.
+    pub fn handlers(&self) -> [AtomicPtr<EndpointObject>; FAULT_CLASSES]
+    {
+        self.0.map(|(ep, _)| AtomicPtr::new(ep))
+    }
+
+    /// The badges bound with them, for its `fault_badges`.
+    pub fn badges(&self) -> [AtomicU64; FAULT_CLASSES]
+    {
+        self.0.map(|(_, badge)| AtomicU64::new(badge))
+    }
+
+    /// Pass the references to the TCB the copy was written to, whose teardown
+    /// releases them.
+    pub fn keep(self)
+    {
+        let _kept = core::mem::ManuallyDrop::new(self);
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for InheritedBindings
+{
+    fn drop(&mut self)
+    {
+        // SAFETY: each non-null entry carries the reference this value owns;
+        // syscall context with no lock held (the type's contract).
+        unsafe { release_endpoints(self.0.map(|(ep, _)| ep)) };
+    }
 }
 
 /// Publish `new[class]` as `tcb`'s binding for each `selected` class, in one
@@ -573,7 +622,7 @@ pub unsafe fn release_endpoints(eps: [*mut EndpointObject; FAULT_CLASSES])
 /// handler replies or the delivery is cancelled. Returns the disposition.
 ///
 /// Each delivery reads the binding once ([`deliver_once`]). A delivery that a
-/// binding change, a stop, or a refused park commit cancelled
+/// binding change or a refused park commit cancelled
 /// ([`FAULT_OUTCOME_REDELIVER`]) is made again under
 /// the binding current then, in this loop rather than by a return to user
 /// mode, so a trap-type exception whose saved instruction pointer is already
@@ -592,10 +641,9 @@ pub unsafe fn release_endpoints(eps: [*mut EndpointObject; FAULT_CLASSES])
 /// the delivery redirected, so a change of that class's binding cancels it
 /// and the next pass goes back to that binding. Every pass parks, unless its
 /// endpoint has no receiver, which ends the loop, and only a binding change,
-/// a stop (made again once the stopper starts the thread), a refused park
-/// commit, the one forward, or a handler's redirecting reply re-runs one, so
-/// the loop is iterative and bounded by the binder's changes, the stopper's
-/// stops and starts, the wakes that refuse a park, and the handlers' replies.
+/// a refused park commit, the one forward, or a handler's redirecting reply
+/// re-runs one, so the loop is iterative and bounded by the binder's changes,
+/// the wakes that refuse a park, and the handlers' replies.
 ///
 /// # Preconditions
 /// - `tcb.trap_frame` already points at the canonical register frame the handler
@@ -948,7 +996,7 @@ unsafe fn deliver_once(
     unsafe { crate::cap::object::release_ref(ep_obj.cast::<KernelObjectHeader>()) };
 
     // Yield the CPU — the current thread is now blocked (or, on the rare
-    // concurrent-stop rollback, already Stopped/Exited and not re-enqueued).
+    // rollback of a concurrent teardown, already Exited and not re-enqueued).
     // SAFETY: scheduler initialised; fault context.
     unsafe {
         crate::sched::schedule(crate::sched::Requeue::IfRunnable);
@@ -1039,15 +1087,14 @@ unsafe fn close_unparked_delivery(tcb: *mut ThreadControlBlock) -> bool
 
 /// Cancel the fault delivery of `class` in flight on `tcb` for a change of
 /// that class's binding, so the faulting thread delivers it again under the
-/// binding current when it next runs ([`FAULT_OUTCOME_REDELIVER`]). Both
-/// binders (`SYS_THREAD_SET_FAULT_HANDLER` and
-/// `SYS_THREAD_INHERIT_FAULT_HANDLER`, through `apply_bindings`) call it after
+/// binding current when it next runs ([`FAULT_OUTCOME_REDELIVER`]).
+/// `SYS_THREAD_SET_FAULT_HANDLER` (through `apply_bindings`) calls it after
 /// a change whose own [`publish_bindings`] hold found a delivery of that class
 /// in flight ([`delivery_in_flight`]).
 ///
 /// Each pass re-reads the delivery under `tcb`'s `sched_lock` and ends when
 /// none is in flight: a wake claim gave it a disposition first (a handler's
-/// reply, a stop, a teardown, or a cancel), which stands. A delivery whose
+/// reply, a teardown, or a cancel), which stands. A delivery whose
 /// park has committed is claimed with the claim every other canceller takes
 /// ([`claim_fault_park`]); a won claim stamps the redelivery and wakes the
 /// thread. A faulting thread that has opened its delivery but not yet
@@ -1083,7 +1130,7 @@ pub unsafe fn redeliver_in_flight(tcb: *mut ThreadControlBlock, class: usize)
             }
             // Opened but not yet parked: wait for the park's commit.
             Some((ThreadState::Running, ..)) => false,
-            // None in flight, or a stop or teardown gave it its disposition.
+            // None in flight, or a teardown gave it its disposition.
             _ => true,
         };
         if done

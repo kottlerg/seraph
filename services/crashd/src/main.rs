@@ -870,7 +870,7 @@ pub(crate) fn attach(
 /// thread: the thread the badge names, which the reply's named-thread word
 /// gives the index of (the main thread for a process badge, a registered
 /// thread for its crash badge), with its registers and stack walk when it is
-/// stopped at `ip`, and the bytes at `ip`
+/// held at a fault at `ip`, and the bytes at `ip`
 /// (services/crashd/docs/operation.md § Per Fault).
 fn gather(badge: u64, ip: u64, authority: u64, ipc_buf: *mut u64) -> Gathered
 {
@@ -988,9 +988,19 @@ fn page_at_named(
     Ok(None)
 }
 
+/// Read the general registers of the thread `cap` names into `file`; whether
+/// it is held at a fault. A thread stopped by a hold or blocked in a syscall
+/// reads too, its frame naming no fault.
+fn held_at_fault(cap: u64, file: &mut [u8; arch::current::REGS_SIZE]) -> bool
+{
+    syscall::thread_read_regs(cap, 0, file).is_ok_and(|read| {
+        read.held == syscall_abi::THREAD_REGS_FAULT && read.copied == file.len() as u64
+    })
+}
+
 /// Read the faulting thread `thread`, of kind `kind`, of the process
 /// `out.badge` names, into `out`: its registers and stack walk when it is
-/// stopped at `ip`, which checks the thread its badge named (a thread that
+/// held at a fault at `ip`, which checks the thread its badge named (a thread that
 /// never registered carries its spawner's badge), and the bytes at `ip` in
 /// any case, through the address space every thread of the process shares.
 /// A stack page memmgr evicted is made resident through the debug authority
@@ -1007,13 +1017,10 @@ fn read_thread(
 )
 {
     let mut file = [0u8; arch::current::REGS_SIZE];
-    // A thread blocked in a syscall reads too, its frame naming that syscall
-    // rather than a fault, so only a stopped or fault-blocked read counts.
-    let stopped_at_ip = syscall::thread_read_regs(thread, &mut file)
-        .is_ok_and(|(_, held)| held != syscall_abi::THREAD_REGS_SYSCALL)
-        && word_at(&file, arch::current::IP_OFFSET) == ip;
+    let faulted_at_ip =
+        held_at_fault(thread, &mut file) && word_at(&file, arch::current::IP_OFFSET) == ip;
     out.code = read_code(thread, ip);
-    if !stopped_at_ip
+    if !faulted_at_ip
     {
         return;
     }

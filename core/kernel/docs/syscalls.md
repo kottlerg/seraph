@@ -33,13 +33,13 @@ Seraph uses the `SYSCALL`/`SYSRET` instructions on x86-64.
 | `rcx` | Clobbered by `SYSCALL` (holds return address); not an argument register |
 | `r11` | Clobbered by `SYSCALL` (holds saved rflags); not an argument register |
 
-All other registers are preserved across a syscall, except the extra return registers
-the IPC calls name (`r10` for `SYS_IPC_CALL`; `rsi` and `r10` for `SYS_IPC_RECV` and
-`SYS_IPC_REPLY_RECV`; `rsi` for `SYS_EVENT_RECV`) and the message registers a delivered message
-writes (below), and the argument registers of a continued call (§ Continued Syscalls), which
-hold unspecified values on return. The callee-saved set matches the System V AMD64 ABI (`rbx`,
-`rbp`, `r12`–`r15`), so a wrapper of `SYS_IPC_CALL`, `SYS_IPC_RECV` or `SYS_IPC_REPLY_RECV`
-declares `r12`–`r15` among its outputs.
+All other registers are preserved across a syscall, except the extra return registers the IPC calls
+name (`r10` for `SYS_IPC_CALL`; `rsi` and `r10` for `SYS_IPC_RECV` and `SYS_IPC_REPLY_RECV`; `rsi`
+for `SYS_EVENT_RECV` and `SYS_THREAD_READ_REGS`) and the message registers a delivered message
+writes (below), and the argument registers of a continued call (§ Continued Syscalls), which hold
+unspecified values on return. The callee-saved set matches the System V AMD64 ABI (`rbx`, `rbp`,
+`r12`–`r15`), so a wrapper of `SYS_IPC_CALL`, `SYS_IPC_RECV` or `SYS_IPC_REPLY_RECV` declares
+`r12`–`r15` among its outputs.
 
 **Message registers:** MR0..MR5 are `r8`, `r9`, `r12`, `r13`, `r14` and `r15`. A message of
 at most `MSG_REGS_DATA_MAX` (6) data words carries them all in these registers: a sent message's
@@ -58,6 +58,7 @@ unchanged on output (§ `SYS_IPC_CALL` (0)).
   `notification_wait`). A call with no secondary result leaves `rdx` unchanged. The IPC
   calls also return values in `rsi`, `r10` and the message registers: see § `SYS_IPC_CALL` (0),
   § `SYS_IPC_RECV` (2), § `SYS_IPC_REPLY_RECV` (77), and § `SYS_EVENT_RECV` (6).
+  `SYS_THREAD_READ_REGS` (39) returns a third value in `rsi`.
 
 **Errno convention:** The kernel returns the error code directly in `rax` as a
 negative `i64`. There is no `errno` global — callers check the sign of `rax`.
@@ -79,7 +80,7 @@ Seraph uses the `ECALL` instruction on RISC-V. The trap handler in `stvec` dispa
 
 All other registers are preserved, except the extra return registers the IPC calls name
 (`a2` for `SYS_IPC_CALL`; `a2` and `a3` for `SYS_IPC_RECV` and `SYS_IPC_REPLY_RECV`; `a2` for
-`SYS_EVENT_RECV`)
+`SYS_EVENT_RECV` and `SYS_THREAD_READ_REGS`)
 and the message registers a delivered message writes (below), and the argument registers of a
 continued call (§ Continued Syscalls), which hold unspecified values on return.
 Callee-saved registers are `s0`–`s11` and `sp` (matching the RISC-V calling convention); the
@@ -126,16 +127,16 @@ On `SYSCALL`:
     derives the user `cs` and `ss` from `STAR[63:48]`. The field holds RPL 3, because an
     Intel CPU forces that RPL into both selectors and an AMD CPU into `cs` only
 
-No non-canonical return `rip` (at or above the boot paging depth's lower-half limit,
-`1 << 47`, or `1 << 56` under `CR4.LA57`) can reach `SYSRET`, which on an Intel CPU would fault in
-ring 0 on the user stack: the top user page is unmappable (`user_va_top`, see
-[arch-interface.md](arch-interface.md) § `paging`), so the address after a `SYSCALL`
-instruction is canonical, and `SYS_THREAD_CONFIGURE` and `SYS_THREAD_WRITE_REGS` reject
-a non-canonical `rip`. The exit path still checks: a frame failing the check would
-indicate a kernel defect, and the thread is terminated as for an unhandled user `#GP`
-(vector 13) without the fault being offered to a bound fault handler, since no handler
-action can make that frame's return valid. The GS-base exchange on every ring-3 entry
-and exit follows [arch-interface.md](arch-interface.md) § `cpu`.
+No non-canonical return `rip` (at or above the boot paging depth's lower-half limit, `1 << 47`, or
+`1 << 56` under `CR4.LA57`) can reach `SYSRET`, which on an Intel CPU would fault in ring 0 on the
+user stack: the top user page is unmappable (`user_va_top`, see
+[arch-interface.md](arch-interface.md) § `paging`), so the address after a `SYSCALL` instruction is
+canonical, and `SYS_THREAD_WRITE_REGS`, which writes a thread's first registers and any later ones,
+rejects a non-canonical `rip`. The exit path still checks: a frame failing the check would indicate
+a kernel defect, and the thread is terminated as for an unhandled user `#GP` (vector 13) without the
+fault being offered to a bound fault handler, since no handler action can make that frame's return
+valid. The GS-base exchange on every ring-3 entry and exit follows
+[arch-interface.md](arch-interface.md) § `cpu`.
 
 `SFMASK` clears `IF`, `TF`, `DF`, `AC`, `NT` and `IOPL` on `SYSCALL` entry, whatever
 the user set: interrupts stay off until the kernel enables them, `DF` clear is the
@@ -170,47 +171,46 @@ On `ECALL` from U-mode:
 
 `SYS_GETRANDOM`, `SYS_ENTROPY_CONTRIBUTE`, `SYS_THREAD_READ_REGS`, `SYS_THREAD_WRITE_REGS`,
 `SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM`, `SYS_ASPACE_HARVEST`, `SYS_THREAD_LIST_PAGES`,
-`SYS_THREAD_READ_EXT_REGS`, `SYS_KERNEL_LOG_READ`, and `SYS_MEMORY_WRITE` (on the first page of each
-entry, § `SYS_MEMORY_WRITE`) are restartable: a fault of the kernel's copy to or from the caller's
-buffer is handled as [docs/fault-handling.md § Kernel
-Copies](../../../docs/fault-handling.md#kernel-copies) specifies. With a fault handler bound to the
-caller, the fault is delivered as `FAULT_KIND_VM` from the syscall instruction, and on
-`FAULT_REPLY_RESUME` the syscall re-executes from its start: `dispatch` writes no return value, and
-the frame's instruction pointer names the syscall instruction (x86-64 rewinds `rip` by the two bytes
-of `SYSCALL`; RISC-V leaves `sepc` at the `ecall`). An unhandled fault, and every fault with no
-handler bound, fails the syscall with `InvalidAddress`, as does, before any copy and with no fault
-delivered, a buffer not wholly in the user range (§ Memory Syscalls). A restartable syscall changes
-nothing visible outside the call before its copy and writes no register of the caller's frame, so
-the re-execution sees its argument registers as the first call did (on x86-64, the `rcx` and `r11`
-that `SYSCALL` overwrites carry no argument); a syscall made restartable MUST meet the same rule. A
-copy fault the live tables already satisfy (a stale TLB entry, or on riscv64 a leaf that lacks the A
-or D bit the access needs, which the kernel sets) is retried in the kernel and reaches neither the
-handler nor the caller. The IPC buffer copies are not restartable: their faults fail or lose the
-transfer as § `SYS_IPC_BUFFER_SET` states.
+`SYS_KERNEL_LOG_READ`, and `SYS_MEMORY_WRITE` (on the first page of each entry, §
+`SYS_MEMORY_WRITE`) are restartable: a fault of the kernel's copy to or from the caller's buffer is
+handled as [docs/fault-handling.md § Kernel Copies](../../../docs/fault-handling.md#kernel-copies)
+specifies. With a fault handler bound to the caller, the fault is delivered as `FAULT_KIND_VM` from
+the syscall instruction, and on `FAULT_REPLY_RESUME` the syscall re-executes from its start:
+`dispatch` writes no return value, and the frame's instruction pointer names the syscall instruction
+(x86-64 rewinds `rip` by the two bytes of `SYSCALL`; RISC-V leaves `sepc` at the `ecall`). An
+unhandled fault, and every fault with no handler bound, fails the syscall with `InvalidAddress`, as
+does, before any copy and with no fault delivered, a buffer not wholly in the user range (§ Memory
+Syscalls). A restartable syscall changes nothing visible outside the call before its copy and writes
+no register of the caller's frame, so the re-execution sees its argument registers as the first call
+did (on x86-64, the `rcx` and `r11` that `SYSCALL` overwrites carry no argument); a syscall made
+restartable MUST meet the same rule. A copy fault the live tables already satisfy (a stale TLB
+entry, or on riscv64 a leaf that lacks the A or D bit the access needs, which the kernel sets) is
+retried in the kernel and reaches neither the handler nor the caller. The IPC buffer copies are not
+restartable: their faults fail or lose the transfer as § IPC Buffer states.
 
 ### Continued Syscalls
 
-`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP` work on the pages the
-caller names in 2 MiB pieces: each piece is at most 512 pages and ends at a 2 MiB boundary of the
-virtual address or at the span's end. `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
-`SYS_MEMORY_COPY`, the stores, work on the pages the caller names in batches of 16 pages. Between
-two pieces or batches the call takes the interrupts pending on its CPU, then tests the CPU's return
-work (a stop, a hold or an affinity move of the caller, an upcall, a run-limit fault, a thread that
-outranks the caller or that a displacement names, or a thread owed the CPU for a slice that expired
-during the call; § `SYS_MEMORY_ZERO` (79)). When the test finds work that may not wait, the call is
-continued: `dispatch` writes no return value, rewrites the argument registers that name the span
-so that they name the pages not yet done, and leaves the frame's instruction pointer at the syscall
-instruction, as for a restarted syscall. The return work runs (it switches, stops or delivers),
-and when the thread next runs in user mode it executes the syscall instruction again, which makes
-the rest of the call as a new entry: the capabilities are resolved and the arguments checked
-again. Every entry does at least one piece or batch, so a call always advances. To its caller a
-continued call is one call, which returns once, with the result of its last entry. An entry that
-fails ends the call with that error, the pages of the pieces before it done. A store's entry that
-has stored pages and then meets a batch it cannot store (the batch's checks fail, or, for
+`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP` work on the pages the caller
+names in 2 MiB pieces: each piece is at most 512 pages and ends at a 2 MiB boundary of the virtual
+address or at the span's end. `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, the
+stores, work on the pages the caller names in batches of 16 pages. Between two pieces or batches the
+call takes the interrupts pending on its CPU, then tests the CPU's return work (a kill, a hold or an
+affinity move of the caller, an upcall, a run-limit fault, a change of the caller's priority, a
+thread that outranks the caller or that a displacement names, or a thread owed the CPU for a slice
+that expired during the call; § `SYS_MEMORY_ZERO` (79)). When the test finds work that may not wait,
+the call is continued: `dispatch` writes no return value, rewrites the argument registers that name
+the span so that they name the pages not yet done, and leaves the frame's instruction pointer at the
+syscall instruction, as for a restarted syscall. The return work runs (it switches, holds or
+delivers), and when the thread next runs in user mode it executes the syscall instruction again,
+which makes the rest of the call as a new entry: the capabilities are resolved and the arguments
+checked again. Every entry does at least one piece or batch, so a call always advances. To its
+caller a continued call is one call, which returns once, with the result of its last entry. An entry
+that fails ends the call with that error, the pages of the pieces before it done. A store's entry
+that has stored pages and then meets a batch it cannot store (the batch's checks fail, or, for
 `SYS_MEMORY_WRITE`, a source page stops the walk) is continued the same way, at the first page it
-did not store, and the next entry, whose first page that is, returns the error or takes the fault:
-a store's error comes only from an entry that stored nothing, the pages before that entry's first
-page stored.
+did not store, and the next entry, whose first page that is, returns the error or takes the fault: a
+store's error comes only from an entry that stored nothing, the pages before that entry's first page
+stored.
 
 | Syscall | Arguments a continuation advances by the pages done |
 |---|---|
@@ -233,11 +233,9 @@ A continuation is a delivery point for a run-limit fault and an upcall
 the fault's or the upcall's instruction pointer is the syscall instruction, and the registers hold
 the advanced arguments, so a handler that resumes the thread resumes the call, and one that
 rewrites those registers changes what the call does next, as it could change any syscall the
-thread has not made yet. A thread stopped or held at a continuation shows the same state:
+thread has not made yet. A thread held at a continuation shows the same state:
 `SYS_THREAD_READ_REGS` reports the syscall instruction's address as its instruction pointer, with
-the advanced arguments. A `SYS_THREAD_WRITE_REGS` of those registers of a thread
-`SYS_THREAD_STOP` stopped there changes the rest of the call; a held thread's registers are read,
-but a write to them is refused (§ `SYS_ASPACE_HOLD` (71)).
+the advanced arguments. A write to a held thread's registers is refused (§ `SYS_ASPACE_HOLD` (71)).
 
 ---
 
@@ -251,78 +249,58 @@ the ABI is pre-1.0 (unstable), a number left vacant by a removed syscall may be
 reclaimed for a new one, but a number in active use is never reassigned.
 
 ```
- 0  SYS_IPC_CALL                 26  SYS_WAIT_SET_ADD
- 1  SYS_IPC_REPLY                27  SYS_WAIT_SET_REMOVE
- 2  SYS_IPC_RECV                 28  SYS_WAIT_SET_WAIT
- 3  SYS_NOTIFICATION_SEND        29  SYS_IRQ_ACK
- 4  SYS_NOTIFICATION_WAIT        30  SYS_IRQ_REGISTER
- 5  SYS_EVENT_POST               31  SYS_CAP_DELETE
- 6  SYS_EVENT_RECV               32  SYS_THREAD_SET_FAULT_HANDLER
- 7  SYS_CAP_CREATE_ENDPOINT      33  SYS_MEMORY_SPLIT
- 8  SYS_CAP_CREATE_NOTIFICATION  34  SYS_MMIO_MAP
- 9  SYS_CAP_CREATE_EVENT_Q       35  SYS_IOPORT_BIND
-10  SYS_CAP_CREATE_THREAD        36  SYS_CAP_INFO
-11  SYS_CAP_CREATE_ASPACE        37  SYS_THREAD_SET_PRIORITY
-12  SYS_CAP_CREATE_CSPACE        38  SYS_THREAD_SET_AFFINITY
-13  SYS_CAP_CREATE_WAIT_SET      39  SYS_THREAD_READ_REGS
-14  SYS_CAP_DERIVE               40  SYS_THREAD_WRITE_REGS
-15  SYS_CAP_REVOKE               41  SYS_ASPACE_QUERY
-16  SYS_MEM_MAP                  42  SYS_IPC_BUFFER_SET
-17  SYS_MEM_UNMAP                43  SYS_SYSTEM_INFO
-18  SYS_MEM_PROTECT              44  SYS_SBI_CALL
-19  SYS_THREAD_START             45  SYS_MMIO_SPLIT
-20  SYS_THREAD_STOP              46  SYS_THREAD_SLEEP
-21  SYS_THREAD_YIELD             47  SYS_THREAD_BIND_NOTIFICATION
-22  SYS_THREAD_EXIT              48  SYS_CAP_DERIVE_BADGE
-23  SYS_THREAD_CONFIGURE         49  SYS_IRQ_SPLIT
-24  SYS_CAP_COPY                 50  SYS_MEMORY_MERGE
-25  SYS_CAP_MOVE                 51  SYS_IOPORT_SPLIT
-                                 52  SYS_SCHED_SPLIT
-                                 53  SYS_ASPACE_BIND_NOTIFICATION
-                                 54  SYS_ASPACE_EXIT
-                                 55  SYS_GETRANDOM
-                                 56  SYS_THREAD_GET_FAULT_HANDLER
-                                 57  SYS_THREAD_INHERIT_FAULT_HANDLER
-                                 58  SYS_THREAD_POST_UPCALL
-                                 59  SYS_THREAD_SET_UPCALL_MASK
-                                 60  SYS_THREAD_READ_MEM
-                                 61  SYS_THREAD_WRITE_MEM
-                                 62  SYS_IRQ_MSG_ALLOC
-                                 63  SYS_IRQ_ROUTE
-                                 64  SYS_IRQ_REMAP
-                                 65  SYS_ENTROPY_CONTRIBUTE
-                                 66  SYS_ASPACE_HARVEST
-                                 67  SYS_THREAD_LIST_PAGES
-                                 68  SYS_THREAD_READ_EXT_REGS
-                                 69  SYS_ENDPOINT_BADGE
-                                 70  SYS_MMIO_MERGE
-                                 71  SYS_ASPACE_HOLD
-                                 72  SYS_ASPACE_RELEASE
-                                 73  SYS_ENDPOINT_IDENTIFY
-                                 74  SYS_CAP_BIND_SOLE_REFERENCE
-                                 75  SYS_KERNEL_LOG_READ
-                                 76  SYS_KERNEL_LOG_BIND
-                                 77  SYS_IPC_REPLY_RECV
-                                 78  SYS_THREAD_SET_RUN_LIMIT
-                                 79  SYS_MEMORY_ZERO
-                                 80  SYS_PMU_INFO
-                                 81  SYS_PMU_CONFIGURE
-                                 82  SYS_PMU_BIND
-                                 83  SYS_MEMORY_WRITE
-                                 84  SYS_MEMORY_COPY
+ 0  SYS_IPC_CALL                    40  SYS_THREAD_WRITE_REGS
+ 1  SYS_IPC_REPLY                   43  SYS_SYSTEM_INFO
+ 2  SYS_IPC_RECV                    44  SYS_SBI_CALL
+ 3  SYS_NOTIFICATION_SEND           46  SYS_THREAD_SLEEP
+ 4  SYS_NOTIFICATION_WAIT           47  SYS_CAP_BIND_DEATH
+ 5  SYS_EVENT_POST                  50  SYS_MEMORY_MERGE
+ 6  SYS_EVENT_RECV                  54  SYS_ASPACE_EXIT
+ 7  SYS_CAP_CREATE                  55  SYS_GETRANDOM
+ 8  SYS_POOL_DONATE                 56  SYS_THREAD_GET_FAULT_HANDLER
+10  SYS_CAP_CREATE_THREAD           58  SYS_THREAD_POST_UPCALL
+14  SYS_CAP_DERIVE                  60  SYS_THREAD_READ_MEM
+15  SYS_CAP_REVOKE                  61  SYS_THREAD_WRITE_MEM
+16  SYS_MEM_MAP                     62  SYS_IRQ_MSG_ALLOC
+17  SYS_MEM_UNMAP                   63  SYS_IRQ_ROUTE
+18  SYS_MEM_PROTECT                 64  SYS_IRQ_REMAP
+19  SYS_THREAD_START                65  SYS_ENTROPY_CONTRIBUTE
+21  SYS_THREAD_YIELD                66  SYS_ASPACE_HARVEST
+22  SYS_THREAD_EXIT                 67  SYS_THREAD_LIST_PAGES
+25  SYS_CAP_MOVE                    69  SYS_ENDPOINT_BADGE
+26  SYS_WAIT_SET_ADD                71  SYS_ASPACE_HOLD
+27  SYS_WAIT_SET_REMOVE             72  SYS_ASPACE_RELEASE
+28  SYS_WAIT_SET_WAIT               73  SYS_ENDPOINT_IDENTIFY
+29  SYS_IRQ_ACK                     74  SYS_CAP_BIND_SOLE_REFERENCE
+30  SYS_IRQ_REGISTER                75  SYS_KERNEL_LOG_READ
+31  SYS_CAP_DELETE                  76  SYS_KERNEL_LOG_BIND
+32  SYS_THREAD_SET_FAULT_HANDLER    77  SYS_IPC_REPLY_RECV
+33  SYS_MEMORY_SPLIT                78  SYS_THREAD_SET_RUN_LIMIT
+34  SYS_MMIO_MAP                    79  SYS_MEMORY_ZERO
+35  SYS_IOPORT_BIND                 81  SYS_PMU_CONFIGURE
+36  SYS_CAP_INFO                    82  SYS_PMU_BIND
+37  SYS_THREAD_SET_PRIORITY         83  SYS_MEMORY_WRITE
+38  SYS_THREAD_SET_AFFINITY         84  SYS_MEMORY_COPY
+39  SYS_THREAD_READ_REGS
 ```
 
-**Implementation status.** Every number 0–84 has a handler; every number at or past
-`SYSCALL_NR_BOUND` (85) returns `UnknownSyscall`.
+**Implementation status.** Each of the 65 numbers above has a handler. The vacant numbers below
+the bound (9, 11, 12, 13, 20, 23, 24, 41, 42, 45, 48, 49, 51, 52, 53, 57, 59, 68, 70 and 80) and
+every number at or past `SYSCALL_NR_BOUND` (85) return `UnknownSyscall`.
+
+The set holds one call per mechanism. Calls are one when they share their checks and their kernel
+path, and apart when one number would only move a branch into the kernel, or when the difference is
+an argument about disclosure: `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY` differ in
+the source of the bytes they store. A new call is added only when no call here gives its effect.
 
 ### Dispatch
 
 The kernel refuses a number at or past `SYSCALL_NR_BOUND`, reads the number clamped as data
-([capability-internals.md](capability-internals.md) § Speculative-Execution Hardening), and
-matches it against the hot syscalls below, calling a hot syscall's handler directly. Every other
-number goes to one out-of-line `match` of the cold syscalls, which calls its handler directly
-too. The hot `match` holds the hot numbers alone and the cold arms are in another function, so a
-hot syscall's dispatch instructions do not depend on how many syscalls exist or how they are
+([capability-internals.md](capability-internals.md) § Speculative-Execution Hardening), and matches
+it against the hot syscalls below, calling a hot syscall's handler directly. Every other number, a
+vacant one too, goes to one out-of-line `match` of the cold syscalls, which calls its handler
+directly too. The hot `match` holds the hot numbers alone and the cold arms are in another function,
+so a hot syscall's dispatch instructions do not depend on how many syscalls exist or how they are
 numbered. A cold syscall pays the hot `match`'s miss and one more call.
 
 The hot syscalls are `SYS_IPC_CALL`, `SYS_IPC_REPLY`, `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`,
@@ -334,21 +312,20 @@ timestamps (`SYS_SYSTEM_INFO(ElapsedUs)`). Every other syscall is cold. A syscal
 set only by a decision this list records, since each hot number adds to the compares of every
 hot syscall's dispatch as the set grows, and to the miss every cold syscall pays.
 
-Both `match`es and a build-time check of their numbers come from one list in two parts, `hot`
-and `cold` (`syscall_handlers!` in `syscall/mod.rs`). A list that leaves a number below the
-bound without a handler, gives one two, or names one at or past the bound fails the kernel's
-build.
+Both `match`es and a build-time check of their numbers come from one list in three parts, `hot`,
+`cold` and `vacant` (`syscall_handlers!` in `syscall/mod.rs`). A list that omits a number below the
+bound, names one twice, or names one at or past the bound fails the kernel's build.
 
 ---
 
 ## Error Codes
 
-A syscall that inserts a capability into a CSpace (every `SYS_CAP_CREATE_*`, `SYS_CAP_COPY`,
-`SYS_CAP_DERIVE`, `SYS_CAP_DERIVE_BADGE`, `SYS_CAP_MOVE`, the split syscalls, and
-`SYS_MMIO_MERGE`) leaves the destination's IPC receive reserve (`CSPACE_IPC_RECV_RESERVE` free
-slots) untouched. Its "slot-page pool exhausted" `OutOfMemory`, and its structural-ceiling
-`QuotaExceeded`, therefore arise while that many slots are still free; only IPC capability
-transfer takes them ([capability-internals.md](capability-internals.md) § IPC Receive Reserve).
+A syscall that inserts a capability into a CSpace (`SYS_CAP_CREATE`, `SYS_CAP_CREATE_THREAD`,
+`SYS_CAP_DERIVE`, `SYS_CAP_MOVE`, `SYS_MEMORY_SPLIT` and `SYS_IRQ_MSG_ALLOC`) leaves the
+destination's IPC receive reserve (`CSPACE_IPC_RECV_RESERVE` free slots) untouched. Its "slot-page
+pool exhausted" `OutOfMemory`, and its structural-ceiling `QuotaExceeded`, therefore arise while
+that many slots are still free; only IPC capability transfer takes them
+([capability-internals.md](capability-internals.md) § IPC Receive Reserve).
 
 All syscalls return one of these error codes on failure. The value is negative in
 `rax`/`a0`. Zero and positive values are success.
@@ -400,21 +377,21 @@ pub enum SyscallError
     /// `LateTicks` cursor, on its CPU, the one the call queries, or no current
     /// `LateTicks` record for `LATE_TICKS_SPAN`.
     InvalidState = -15,
-    /// A blocking operation was cancelled: the thread was stopped or
-    /// interrupted by an upcall, the notification, event queue, or wait set it
-    /// was blocked on was destroyed, or, for a call, the server received
-    /// again, or was destroyed, before replying. The thread sees this as the
-    /// return value of its blocked syscall. `SYS_THREAD_START` also returns
-    /// it when its caller is stopped while the start waits for the target to
-    /// settle (nothing is started).
-    /// Batched capability operations (revoke, delete, move, a range split)
-    /// also return it at their liveness backstop; each syscall's entry in
+    /// A blocking operation was cancelled: the thread was interrupted by an
+    /// upcall, the notification, event queue, or wait set it was blocked on
+    /// was destroyed, or, for a call, the server received again, or was
+    /// destroyed, before replying. The thread sees this as the return value of
+    /// its blocked syscall. `SYS_ASPACE_HOLD` also returns it when a hold of
+    /// its caller's own space reaches the caller while it waits (the hold it
+    /// asked for is undone).
+    /// Batched capability operations (revoke, delete, move) also return it at
+    /// their liveness backstop; each syscall's entry in
     /// core/kernel/docs/syscalls.md gives the state the backstop leaves.
     Interrupted = -16,
     /// A structural per-object ceiling was reached (e.g. a `CSpace`'s
     /// directory is full, or the object a new capability or a retype would
     /// reference already holds 2^30 references). Unlike `OutOfMemory`,
-    /// donating memory (augment mode) cannot satisfy the request.
+    /// donating memory (`SYS_POOL_DONATE`) cannot satisfy the request.
     QuotaExceeded = -17,
     /// No capability with the Receive right on the endpoint is left, so no
     /// thread can receive on it again. A call on such an endpoint fails with
@@ -467,7 +444,7 @@ unspecified, and the returned count register's cap count is the authority.
 **Data words:** A message of at most `MSG_REGS_DATA_MAX` (6) data words travels in the
 message registers (§ Calling Convention): the kernel reads the caller's words from MR0 onward and
 needs no IPC buffer page for them. A message of more words is read from the caller's registered
-IPC buffer page (`SYS_IPC_BUFFER_SET`), from word 0, and the syscall fails with
+IPC buffer page (§ IPC Buffer), from word 0, and the syscall fails with
 `InvalidArgument` if none is registered. The reply's data words come back the same way, by the
 reply's own count: in the message registers when at most `MSG_REGS_DATA_MAX`, in the same page
 otherwise. No arbitrary user pointer is dereferenced (see
@@ -487,11 +464,11 @@ when the message carries capabilities.
 
 **Errors:** `InvalidCapability` (also: a cap slot is stale or Null),
 `InsufficientRights`, `InvalidArgument` (a cap slot repeated in one message, or
-`data_count` above `MSG_REGS_DATA_MAX` or `cap_count` > 0 with no IPC buffer page registered;
+`data_count` above `MSG_REGS_DATA_MAX` or `cap_count` > 0 from a thread with no IPC buffer page;
 a `data_count` or `cap_count` above its maximum is clamped, not refused),
 `InvalidAddress` (registered IPC buffer page unmapped), `InvalidState` (a cap
-slot is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC capability
-transfer, or range split), `QuotaExceeded` (a cap's object has its reference count at its 2^30
+slot is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
+transfer), `QuotaExceeded` (a cap's object has its reference count at its 2^30
 ceiling), `NoReceiver` (no capability with the Receive right on the endpoint exists when the call
 begins, or the last one goes while the call is queued and not yet received), `Interrupted` (the call
 was cancelled while blocked, including by the receiving thread receiving again before it replied;
@@ -548,9 +525,9 @@ cap block.
 
 **Errors:** `InvalidCapability` (no pending reply, or a reply cap slot went
 stale), `InvalidArgument` (a cap slot repeated in one reply, or `data_count` above
-`MSG_REGS_DATA_MAX` or `cap_count` > 0 with no IPC buffer page registered), `InvalidAddress`
+`MSG_REGS_DATA_MAX` or `cap_count` > 0 from a thread with no IPC buffer page), `InvalidAddress`
 (registered IPC buffer page unmapped), `InvalidState` (a reply cap slot is
-pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC capability transfer, or range split),
+pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability transfer),
 `QuotaExceeded` (caller's CSpace
 directory structurally full for reply cap transfer, or a transferred cap's object has its
 reference count at its 2^30 ceiling), `OutOfMemory`
@@ -622,7 +599,7 @@ The binding is therefore never overwritten ([ipc-design.md](../../../docs/ipc-de
 Call/Reply Model).
 
 For a call, the badge is the value attached to the sender's endpoint capability via
-`SYS_CAP_DERIVE_BADGE`; it identifies the caller without a forgeable PID. For a
+`SYS_CAP_DERIVE`; it identifies the caller without a forgeable PID. For a
 kernel-synthesized fault message (`FAULT_LABEL`), the badge is the one attached to the
 Endpoint capability bound by `SYS_THREAD_SET_FAULT_HANDLER` (see
 § `SYS_THREAD_SET_FAULT_HANDLER` and [fault-handling.md](../../../docs/fault-handling.md)
@@ -642,8 +619,8 @@ caps that have spent the reserve fail a receive
 receive was parked, in any timeout mode), `Interrupted`, `WouldBlock` (a try-once found no
 caller, or a bounded wait elapsed). If an
 already-queued sender's cap transfer is refused (a source slot went stale
-or is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC capability transfer, or range
-split, a cap's object has its reference count at its 2^30 ceiling, or the server's CSpace cannot
+or is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
+transfer, a cap's object has its reference count at its 2^30 ceiling, or the server's CSpace cannot
 supply the destination slots, which the pre-park grow makes unlikely but does not reserve), the
 message is still delivered — with zero caps; the sender keeps its capabilities (see
 [ipc-design.md](../../../docs/ipc-design.md) § Message Format and § Receive-Failure Policy).
@@ -775,7 +752,7 @@ full 64-bit bitmask range is usable.
 
 **Capability requirement:** `notification_cap` must have Wait rights.
 
-**Errors:** `InvalidCapability`, `InsufficientRights`, `Interrupted` (the caller was stopped or
+**Errors:** `InvalidCapability`, `InsufficientRights`, `Interrupted` (the caller was
 interrupted by an upcall, or the notification was destroyed while the caller waited),
 `WouldBlock` (a try-once found no bit set; an elapsed bounded wait returns a zero bitmask
 instead).
@@ -838,7 +815,7 @@ elapsed `SYS_NOTIFICATION_WAIT` returns a zero bitmask rather than `WouldBlock`)
 **Capability requirement:** `queue_cap` must have Recv rights.
 
 **Errors:** `InvalidCapability`, `InsufficientRights`, `WouldBlock`, `Interrupted` (the caller was
-stopped or interrupted by an upcall, or the queue was destroyed while the caller was parked).
+interrupted by an upcall, or the queue was destroyed while the caller was parked).
 
 Blocked receivers queue in arrival order; each post wakes the longest-waiting one.
 
@@ -867,10 +844,8 @@ against the slot's current generation and returns `InvalidCapability` on mismatc
 of its slot fails closed rather than aliasing the unrelated capability now at that
 index (#349), unless it is held across exactly a multiple of 2^31 recycles of the
 index. A never-recycled slot has generation 0, so its handle equals the bare index,
-and a `0` handle means "no capability". An explicit destination index
-(`SYS_CAP_COPY` and `SYS_CAP_MOVE`) is a bare slot index, not a handle: a value that
-does not fit 32 bits returns `InvalidArgument`. Range-split syscalls return their two
-child handles in the primary and secondary return registers. See
+and a `0` handle means "no capability". The kernel chooses the slot of every
+capability it inserts; no call takes a destination index. See
 [capability-model.md](../../../docs/capability-model.md) § Capability Handle
 Format.
 
@@ -878,8 +853,8 @@ Format.
 
 ## Capability Syscalls
 
-Every `SYS_CAP_CREATE_*` call below, in create-mode and in augment-mode, carves the new object's
-bytes from `memory_cap`'s region, and never from a page that some address space maps: a carve
+`SYS_CAP_CREATE`, `SYS_CAP_CREATE_THREAD` and `SYS_POOL_DONATE` carve their bytes from
+`memory_cap`'s region, and never from a page that some address space maps: a carve
 whose bytes would advance the region's retype bump cursor over a page any user mapping still
 names fails with `OutOfMemory` and changes nothing (the region's available bytes, retype cursor,
 and free lists are as before the call). The page becomes retypable once every mapping of it is
@@ -887,117 +862,130 @@ gone, by `SYS_MEM_UNMAP` or by the destruction of the address space that maps it
 [docs/capability-model.md § Typed Memory](../../../docs/capability-model.md#typed-memory)). Each
 call's `OutOfMemory` for its Memory cap region covers this refusal.
 
-### `SYS_CAP_CREATE_ENDPOINT` (7)
+### `SYS_CAP_CREATE` (7)
 
-Retype a Memory capability into a new IPC endpoint. Returns a capability with
-Send + Receive + Grant + Identify rights.
+Retype a Memory capability into one new kernel object of a named type, and return a capability to
+it carrying every creation right of that type.
 
 **Arguments:**
 
 | # | Name | Description |
 |---|---|---|
-| 0 | `memory_cap` | Memory capability (Retype rights) the endpoint object is carved from |
-| 1 | `anchor` | Endpoint capability the new capability is created beneath in the derivation tree, or 0 for a derivation root |
+| 0 | `memory_cap` | Memory capability (Retype rights) the object is carved from |
+| 1 | `object_type` | The type to create, as the `CAP_TAG_*` value `SYS_CAP_INFO` reports for it |
+| 2 | `anchor` | Endpoint capability the new capability is created beneath in the derivation tree, or 0 for a derivation root; endpoints and notifications only |
+| 3 | `size` | The object's size, as the table below gives it for its type |
+| 4 | `observers` | Event queues only: observer nodes in the queue's pool (0–`EVENT_QUEUE_MAX_CAPACITY`) |
 
-The retype debit is `SYS_SYSTEM_INFO(EndpointRetypeBytes)`, fixed for a boot: the 24-byte object
-wrapper, the 48-byte endpoint state, and the slot hints of the CPUs' parked-receiver tables, two
-bits for each CPU of the boot, zeroed at creation ([ipc-internals.md](ipc-internals.md) § Object
-Structure). The kernel rounds it up to its size class: the 128-byte bin up to 224 CPUs, the
-512-byte bin up to 1760, and whole pages above.
+An argument the type does not use MUST be 0.
 
-**Return:**
+| `object_type` | `size` | Rights of the new capability |
+|---|---|---|
+| `CAP_TAG_ENDPOINT` | 0 | Send + Receive + Grant + Identify |
+| `CAP_TAG_NOTIFICATION` | 0 | Notify + Wait |
+| `CAP_TAG_EVENT_QUEUE` | Ring capacity in entries (1–`EVENT_QUEUE_MAX_CAPACITY`) | Post + Recv |
+| `CAP_TAG_WAIT_SET` | Member capacity (1–`WAIT_SET_MAX_MEMBERS`, 1024) | Modify + Wait |
+| `CAP_TAG_ADDRESS_SPACE` | Pages to carve, at least 2 | Map + Control + Hold |
+| `CAP_TAG_CSPACE` | Pages to carve, at least 1 | Insert + Delete + Derive |
 
-- `rax`/`a0`: new capability descriptor on success (positive); `SyscallError` on failure
+**Return:** `rax`/`a0`: the new capability on success (positive); `SyscallError` on failure.
 
-**Anchor.** With `anchor` 0 the new capability is a derivation root, as every other create makes
-one. With a non-zero `anchor` it is created as a child of the anchor in the derivation tree, so a
-`SYS_CAP_REVOKE` of the anchor or of any ancestor of it frees the new capability, every copy and
-derivation of it in every CSpace, and the object, whose bytes `memory_cap` funds and gets back as
-without an anchor. A wait-set membership holds no reference on its source, so an object the revoke
-frees while it is a member of a wait set leaves the set as it is freed (`SYS_WAIT_SET_ADD`). The
-anchor must be an Endpoint capability in the caller's CSpace and needs no right, as
-`SYS_CAP_DERIVE`'s source needs none; the new capability's rights are the creation rights above, not
-narrowed by the anchor's. The anchor is resolved before anything is carved, so a stale, null, or
-non-Endpoint anchor fails with `InvalidCapability` and debits nothing. It is revalidated under the
-derivation lock before the new slot is linked beneath it, as `SYS_CAP_DERIVE` revalidates its
-source: an anchor freed meanwhile fails with `InvalidCapability`, and one with a `SYS_CAP_REVOKE`,
-`SYS_CAP_MOVE`, IPC capability transfer, or range split in flight with `InvalidState`. A refused
-call leaves no object, no slot, and no debit. Only this call and `SYS_CAP_CREATE_NOTIFICATION` take
-an anchor ([capability-internals.md](capability-internals.md) § Anchored Creation).
+The call takes the same steps for every type: check Retype on the Memory capability, carve the
+object's bytes, construct the object, insert its capability in the caller's CSpace. The type chooses
+the constructor and nothing else. A refused call leaves no object, no slot, and no debit. A thread
+is created by `SYS_CAP_CREATE_THREAD` (10), which takes capabilities to what the thread runs in.
+
+**What each type is carved as:**
+
+- **Endpoint.** The retype debit is `SYS_SYSTEM_INFO(EndpointRetypeBytes)`, fixed for a boot: the
+  24-byte object wrapper, the 48-byte endpoint state, and the slot hints of the CPUs'
+  parked-receiver tables, two bits for each CPU of the boot, zeroed at creation
+  ([ipc-internals.md](ipc-internals.md) § Object Structure). The kernel rounds it up to its size
+  class: the 128-byte bin up to 224 CPUs, the 512-byte bin up to 1760, and whole pages above.
+- **Event queue.** The retype debit is `event_queue_retype_bytes(size, observers)`: the ring, and
+  one node per observer, live inline in the queue's retype slot. Each `SYS_CAP_BIND_DEATH` or
+  `SYS_CAP_BIND_SOLE_REFERENCE` onto the queue holds one node while its binding lives; a queue that
+  receives no observer posts takes `observers = 0`. The ring and the pool are as large as the caller
+  asks, so the call zeroes the ring and builds the pool in batches of 64 KiB of stores, the retype
+  free clear's, and takes the interrupts pending on its CPU between them (`interrupt_window`),
+  before the queue is reachable.
+- **Wait set.** The retype debit is `wait_set_retype_bytes(size)`: the member slots and the ready
+  ring live inline in the set's retype slot. `SYS_WAIT_SET_ADD` past `size` members is refused.
+- **Address space.** One page is the wrapper and one the root page table; the rest seed the
+  page-table growth pool, which `SYS_POOL_DONATE` extends. The kernel's higher-half mapping is
+  shared into the new space. `Control` lets the creator register a terminal-end death observer
+  (`SYS_CAP_BIND_DEATH`), and `Hold` lets it hold and release the space's threads
+  (`SYS_ASPACE_HOLD`, `SYS_ASPACE_RELEASE`). Copies handed to other components drop `Hold`, and
+  `Control` where they only map, through the derive rights mask (see
+  [capability-model.md](../../../docs/capability-model.md) § Address Space).
+- **CSpace.** One page is the wrapper; the rest seed the slot-page pool, which `SYS_POOL_DONATE`
+  extends.
+
+**Anchor.** With `anchor` 0 the new capability is a derivation root. With a non-zero `anchor` it is
+created as a child of the anchor in the derivation tree, so a `SYS_CAP_REVOKE` of the anchor or of
+any ancestor of it frees the new capability, every copy and derivation of it in every CSpace, and
+the object, whose bytes `memory_cap` funds and gets back as without an anchor. A wait-set membership
+holds no reference on its source, so an object the revoke frees while it is a member of a wait set
+leaves the set as it is freed (`SYS_WAIT_SET_ADD`). The anchor must be an Endpoint capability in the
+caller's CSpace and needs no right, as `SYS_CAP_DERIVE`'s source needs none; the new capability's
+rights are the creation rights above, not narrowed by the anchor's. The anchor is resolved before
+anything is carved, so a stale, null, or non-Endpoint anchor fails with `InvalidCapability` and
+debits nothing. It is revalidated under the derivation lock before the new slot is linked beneath
+it, as `SYS_CAP_DERIVE` revalidates its source: an anchor freed meanwhile fails with
+`InvalidCapability`, and one with a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, or an IPC capability
+transfer in flight with `InvalidState`.
+
+Only an endpoint or a notification is created beneath an anchor. The revoke that frees the object
+may be another process's, which pays for its teardown, and these two are the types whose teardown
+the creator cannot size: an event queue, a wait set, an address space or a CSpace would let a server
+choose how much work a revoke by the anchor's owner does
+([capability-internals.md](capability-internals.md) § Anchored Creation).
 
 **Capability requirement:** `memory_cap` must have Retype rights; a non-zero `anchor` must be an
 Endpoint capability, of any rights.
 
-**Errors:** `InvalidCapability` (`memory_cap` invalid, or a non-zero `anchor` stale, null, not an
-Endpoint, or freed meanwhile), `InvalidState` (a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, an IPC
-capability transfer, or a range split is in flight on the anchor), `InsufficientRights` (source
-Memory cap lacks Retype), `OutOfMemory` (Memory cap region or slot-page pool exhausted),
-`QuotaExceeded` (caller's CSpace directory structurally full, or the Memory object's reference
-count is at its 2^30 ceiling).
+**Errors:** `InvalidArgument` (`object_type` is none of the table's, an argument the type does not
+use is non-zero, `size`, the full register, is outside the type's range, or `observers` exceeds
+`EVENT_QUEUE_MAX_CAPACITY`), `InvalidCapability` (`memory_cap` invalid, or a non-zero `anchor`
+stale, null, not an Endpoint, or freed meanwhile), `InvalidState` (a `SYS_CAP_REVOKE`, a
+`SYS_CAP_MOVE`, or an IPC capability transfer is in flight on the anchor), `InsufficientRights`
+(`memory_cap` lacks Retype), `OutOfMemory` (Memory cap region or slot-page pool exhausted, or, for a
+CSpace, every id of the kernel's `CSpace` registry live, which the registry's one id per DRAM page
+puts past the memory that pays for the `CSpace`s; see
+[capability-internals.md](capability-internals.md) § CSpace Registry), `QuotaExceeded` (caller's
+CSpace directory structurally full, or the Memory object's reference count is at its 2^30 ceiling).
 
 ---
 
-### `SYS_CAP_CREATE_NOTIFICATION` (8)
+### `SYS_POOL_DONATE` (8)
 
-Retype a Memory capability into a new notification object. Returns a capability with
-Notify + Wait rights.
+Give pages of a Memory capability to the growth pool of an existing address space, which backs its
+page tables, or of an existing CSpace, which backs its slot pages and capability bodies.
 
 **Arguments:**
 
 | # | Name | Description |
 |---|---|---|
-| 0 | `memory_cap` | Memory capability (Retype rights) the notification object is carved from |
-| 1 | `anchor` | Endpoint capability the new capability is created beneath in the derivation tree, or 0 for a derivation root |
+| 0 | `memory_cap` | Memory capability (Retype rights) the pages are carved from |
+| 1 | `target_cap` | AddressSpace capability (Map rights) or CSpace capability (Insert rights) whose pool receives them |
+| 2 | `pages` | Pages to carve, at least 1 |
 
-**Return:** `rax`/`a0`: new capability descriptor on success; `SyscallError` on failure.
+**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
-The anchor is as for [`SYS_CAP_CREATE_ENDPOINT`](#sys_cap_create_endpoint-7): an Endpoint
-capability of any rights, under which the new capability is created so that the anchor's revoke
-reaches it, refused as that call refuses it, with nothing left behind.
+Donations are unbounded in count. Once the target's inline donation records are full, the kernel
+keeps its bookkeeping in the donations themselves: once per record page a donation's first page
+becomes that bookkeeping and only `pages − 1` pages reach the pool, so a one-page donation can leave
+the budget unchanged (see [capability-internals.md](capability-internals.md) § Page Pools and §
+Donation Records). Read the budget back via `SYS_CAP_INFO` rather than assuming `pages` were added.
+The pages return to `memory_cap`'s region when the target is destroyed.
 
-**Capability requirement:** `memory_cap` must have Retype rights; a non-zero `anchor` must be an
-Endpoint capability, of any rights.
+**Capability requirements:** `memory_cap` (Retype); `target_cap` (Map on an address space, Insert on
+a CSpace).
 
-**Errors:** `InvalidCapability` (`memory_cap` invalid, or a non-zero `anchor` stale, null, not an
-Endpoint, or freed meanwhile), `InvalidState` (a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, an IPC
-capability transfer, or a range split is in flight on the anchor), `InsufficientRights` (source
-Memory cap lacks Retype), `OutOfMemory` (Memory cap region or slot-page pool exhausted),
-`QuotaExceeded` (caller's CSpace directory structurally full, or the Memory object's reference
-count is at its 2^30 ceiling).
-
----
-
-### `SYS_CAP_CREATE_EVENT_Q` (9)
-
-Retype a Memory capability into a new event queue with a fixed capacity and a fixed pool of
-observer nodes.
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `memory_cap` | Memory capability (Retype rights) the event queue is carved from |
-| 1 | `capacity` | Ring buffer capacity in entries (1–EVENT_QUEUE_MAX_CAPACITY) |
-| 2 | `observers` | Observer nodes in the queue's pool (0–EVENT_QUEUE_MAX_CAPACITY) |
-
-The retype debit is `event_queue_retype_bytes(capacity, observers)`: the ring, and one node per
-observer, live inline in the queue's retype slot. Each `SYS_THREAD_BIND_NOTIFICATION`,
-`SYS_ASPACE_BIND_NOTIFICATION` or `SYS_CAP_BIND_SOLE_REFERENCE` onto the queue holds one node
-while its binding lives; a queue that receives no observer posts takes `observers = 0`. The ring
-and the pool are as large as the caller asks, so the call zeroes the ring and builds the pool in
-batches of 64 KiB of stores, the retype free clear's, and takes the interrupts pending on its CPU
-between them (`interrupt_window`), before the queue is reachable.
-
-**Return:** `rax`/`a0`: new capability descriptor (Post + Recv rights) on success;
-`SyscallError` on failure.
-
-**Capability requirement:** `memory_cap` must have Retype rights.
-
-**Errors:** `InvalidArgument` (`capacity`, the full register, is 0 or exceeds
-`EVENT_QUEUE_MAX_CAPACITY`, or `observers` exceeds it), `InvalidCapability`,
-`InsufficientRights` (source Memory cap lacks Retype), `OutOfMemory` (Memory cap region
-or slot-page pool exhausted), `QuotaExceeded` (caller's CSpace directory structurally full,
-or the Memory object's reference count is at its 2^30 ceiling).
+**Errors:** `InvalidArgument` (`pages` 0, or its byte count overflows), `InvalidCapability`
+(`memory_cap` invalid, or `target_cap` null, stale, or neither an AddressSpace nor a CSpace),
+`InsufficientRights` (`memory_cap` lacks Retype, or `target_cap` its right), `OutOfMemory` (Memory
+cap region exhausted), `QuotaExceeded` (the Memory object's reference count is at its 2^30 ceiling).
 
 ---
 
@@ -1014,220 +1002,173 @@ CSpace.
 | 1 | `aspace_cap` | Address space capability (Map rights) the thread executes in |
 | 2 | `cspace_cap` | CSpace capability (Insert rights) the thread is bound to |
 | 3 | `sched_cap` | `SchedControl` capability governing the creation priority, or 0 |
-| 4 | `priority` | Initial priority, or 0 |
+| 4 | `priority` | The thread's priority, or 0 |
+| 5 | `ipc_buffer` | Page-aligned user address of the thread's IPC buffer page (§ IPC Buffer), or 0 for none |
 
 **Return:** `rax`/`a0`: new thread capability (Control + Observe + Upcall rights) on success;
 `SyscallError` on failure.
 
-The thread is created in the `Created` state; it does not begin execution until
-`SYS_THREAD_START` is called. The entry point, stack pointer, argument register, and
-TLS base are not set here — they are supplied by `SYS_THREAD_CONFIGURE` before start.
-The creation priority is stated at creation: with `sched_cap` = 0, `priority` must
-also be 0 and the thread is created at the floor (`PRIORITY_MIN`) — floor-only
-creation needs no scheduling authority. With a `SchedControl` cap, `priority` = 0
-selects the cap's band floor (`min`), and a nonzero `priority` must lie within the
-cap's `[min, max]` band. Later changes go through `SYS_THREAD_SET_PRIORITY`.
+The thread is created in the `Created` state; it does not begin execution until `SYS_THREAD_START`
+is called. The entry point, stack pointer, argument register, and TLS base are not set here:
+`SYS_THREAD_WRITE_REGS` writes them before the start. The priority is stated here, and
+`SYS_THREAD_SET_PRIORITY` changes it afterwards: with `sched_cap` = 0, `priority` must also be 0 and
+the thread is created at the floor (`PRIORITY_MIN`) — floor-only creation needs no scheduling
+authority. With a `SchedControl` cap, `priority` = 0 selects the cap's band floor (`min`), and a
+nonzero `priority` must lie within the cap's `[min, max]` band.
 
-**Capability requirements:** `memory_cap` (Retype), `aspace_cap` (Map), `cspace_cap`
-(Insert), and — only to create above the floor — `sched_cap` (presence, band covering
-`priority`). Map is intentionally reused for `aspace_cap`: a process that can modify an
-address space's mappings is inherently trusted to create threads that execute within it.
+`ipc_buffer` is recorded in the thread and holds for its life. The call checks the address, not
+that a page is mapped there, so a creator can map the page after the create and before the
+thread's first message that needs it.
+
+**Fault handlers.** A thread created in its creator's own address space starts with the creator's
+fault-handler bindings, every class, as they stand at the create (§ `SYS_THREAD_SET_FAULT_HANDLER`):
+its pager, crash handler and any other handler bound to the creator serve the new thread too, before
+it can fault. Each binding holds a reference of its own on its endpoint and carries the creator's
+badge. A thread created in another address space starts with none. The creator needs no right to
+the endpoints: the bindings give the new thread's faults to the handlers of the space it runs in.
+
+**Capability requirements:** `memory_cap` (Retype), `aspace_cap` (Map), `cspace_cap` (Insert), and —
+only to create above the floor — `sched_cap` (presence, band covering `priority`). No thread has
+ambient authority to assign a priority. Map is intentionally reused for `aspace_cap`: a process that
+can modify an address space's mappings is inherently trusted to create threads that execute within
+it.
 
 **Errors:** `InvalidCapability`, `InsufficientRights` (a source cap lacks Retype/Map/Insert
 respectively, or `priority` is outside `sched_cap`'s band), `InvalidArgument` (nonzero
-`priority` without a `SchedControl` cap, or `priority` > `PRIORITY_MAX`), `OutOfMemory`
+`priority` without a `SchedControl` cap, or `priority` > `PRIORITY_MAX`), `InvalidAddress`
+(non-zero `ipc_buffer` not page-aligned, or outside the user range), `OutOfMemory`
 (Memory cap region or slot-page pool exhausted, or the kernel's guard-table reserve, which its
 sizing makes unreachable; [memory-internals.md](memory-internals.md) § Kernel Stack Guards),
 `QuotaExceeded` (caller's CSpace
-directory structurally full, or the Memory object's reference count is at its 2^30 ceiling).
-
----
-
-### `SYS_CAP_CREATE_ASPACE` (11)
-
-Retype a Memory capability into a new, empty address space (create-mode), or donate
-carved pages to an existing address space's page-table growth pool (augment-mode). The
-kernel's higher-half mapping is shared into a newly created address space automatically.
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `memory_cap` | Memory capability (Retype rights) the address space slab is carved from |
-| 1 | `augment_cap` | `0` for create-mode; otherwise an AddressSpace cap (Map rights) whose PT growth pool receives the carved pages |
-| 2 | `init_pages` | Pages to carve (create-mode requires `>= 2`: wrapper + root PT, remainder seed the PT growth pool) |
-
-**Return:** `rax`/`a0`: create-mode — new address space capability (Map + Control + Hold
-rights, plus Read when `memory_cap` carries the Memory `Phys` right); augment-mode — `0`.
-`SyscallError` on failure.
-
-Read gates only `SYS_ASPACE_QUERY`, which returns physical addresses, so it is minted only
-from a source that already lets its holder read its frames' physical base
-(`CAP_INFO_MEMORY_PHYS_BASE`): an address space a process creates from memory without the
-`Phys` right cannot translate the pages it maps into it
-([cross-boundary-disclosure.md](cross-boundary-disclosure.md) § Physical-address surfaces).
-
-Augment-mode donations are unbounded in count. Once the target's inline donation
-records are full, the kernel keeps its bookkeeping in the donations themselves: once per
-record page (see [capability-internals.md](capability-internals.md) § Page Pools)
-a donation's first page becomes that bookkeeping and only `init_pages − 1` pages reach
-the pool, so a one-page donation can leave the budget unchanged. Read the budget back via
-`SYS_CAP_INFO` rather than assuming `init_pages` were added.
-
-`Control` lets the creator register terminal-end death observers via
-`SYS_ASPACE_BIND_NOTIFICATION`, and `Hold` lets it hold and release the space's threads
-(`SYS_ASPACE_HOLD`, `SYS_ASPACE_RELEASE`). Copies handed to other components drop `Hold`,
-and `Control` where they only map, through the copy or derive rights mask (see
-[capability-model.md](../../../docs/capability-model.md) § Address Space).
-
-**Capability requirements:** `memory_cap` (Retype); in augment-mode, `augment_cap` (Map).
-
-**Errors:** `InvalidArgument` (`init_pages` 0, overflow, or create-mode `init_pages < 2`),
-`InvalidCapability`, `InsufficientRights` (source Memory cap lacks Retype, or augment
-target lacks Map), `OutOfMemory` (Memory cap region or slot-page pool exhausted),
-`QuotaExceeded` (caller's CSpace directory structurally full, or the Memory object's reference
-count is at its 2^30 ceiling).
-
----
-
-### `SYS_CAP_CREATE_CSPACE` (12)
-
-Retype a Memory capability into a new, empty CSpace (create-mode), or donate carved
-pages to an existing CSpace's slot-page pool (augment-mode).
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `memory_cap` | Memory capability (Retype rights) the CSpace slab is carved from |
-| 1 | `augment_cap` | `0` for create-mode; otherwise a CSpace cap (Insert rights) whose slot-page pool receives the carved pages |
-| 2 | `init_pages` | Pages to carve (create-mode: page 0 is the wrapper and pages `1..init_pages` seed the slot-page pool; augment-mode: every page goes to the target's pool, less a record page where one is opened) |
-| 3 | — | Reserved (formerly `max_slots`); MUST be `0` in both modes, else `InvalidArgument` |
-
-**Return:** `rax`/`a0`: create-mode — new CSpace capability (Insert + Delete + Derive
-rights); augment-mode — `0`. `SyscallError` on failure.
-
-Augment-mode donations are unbounded in count, with the same bookkeeping as
-`SYS_CAP_CREATE_ASPACE`: once per record page a donation's first page is kept by
-the kernel and only `init_pages − 1` pages reach the pool (see
-[capability-internals.md](capability-internals.md) § Donation Records).
-
-**Capability requirements:** `memory_cap` (Retype); in augment-mode, `augment_cap` (Insert).
-
-**Errors:** `InvalidArgument` (`init_pages` 0 or overflow, or arg 3 non-zero),
-`InvalidCapability`, `InsufficientRights` (source Memory cap lacks Retype, or augment
-target lacks Insert), `OutOfMemory` (Memory cap region or slot-page pool exhausted, or,
-in create-mode, every id of the kernel's `CSpace` registry live, which the registry's
-one id per DRAM page puts past the memory that pays for the `CSpace`s; see
-[capability-internals.md](capability-internals.md) § CSpace Registry),
-`QuotaExceeded` (caller's CSpace directory structurally full, or the Memory object's reference
-count is at its 2^30 ceiling).
-
----
-
-### `SYS_CAP_CREATE_WAIT_SET` (13)
-
-Retype a Memory capability into a new wait set of a fixed member capacity.
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `memory_cap` | Memory capability (Retype rights) the wait set is carved from |
-| 1 | `capacity` | Member capacity (1–`WAIT_SET_MAX_MEMBERS`, 1024) |
-
-The retype debit is `wait_set_retype_bytes(capacity)`: the member slots and the ready ring live
-inline in the set's retype slot. `SYS_WAIT_SET_ADD` past `capacity` members is refused.
-
-**Return:** `rax`/`a0`: new wait set capability (Modify + Wait rights) on success;
-`SyscallError` on failure.
-
-**Capability requirement:** `memory_cap` must have Retype rights.
-
-**Errors:** `InvalidArgument` (`capacity`, the full register, is 0 or exceeds
-`WAIT_SET_MAX_MEMBERS`), `InvalidCapability`, `InsufficientRights` (source Memory cap lacks
-Retype), `OutOfMemory` (Memory cap region or slot-page pool exhausted), `QuotaExceeded`
-(caller's CSpace directory structurally full, or the Memory object's reference count is at
-its 2^30 ceiling).
+directory structurally full, or the reference count of the Memory object, or of an endpoint a
+binding names, is at its 2^30 ceiling).
 
 ---
 
 ### `SYS_CAP_DERIVE` (14)
 
-Derive a new capability from an existing one, with equal or fewer rights.
+Make a child of a capability, with equal or fewer rights, over an equal or smaller range, in the
+caller's CSpace or another.
 
 **Arguments:**
 
 | # | Name | Description |
 |---|---|---|
-| 0 | `source_cap` | Source capability descriptor |
-| 1 | `rights_mask` | Rights bitmask for the derived capability |
+| 0 | `source_cap` | Source capability, in the caller's CSpace |
+| 1 | `rights_mask` | Rights bitmask for the child |
+| 2 | `dst_cspace_cap` | CSpace capability (Insert rights) that receives the child, or 0 for the caller's own CSpace |
+| 3 | `badge` | Badge the child carries, or 0 to inherit the source's |
+| 4 | `offset` | Start of the child's range, from the start of the source's |
+| 5 | `length` | Length of the child's range, or 0 for the whole range (`offset` MUST then be 0) |
 
-**Return:** `rax`/`a0`: new capability descriptor on success; `SyscallError` on failure.
+**Return:** `rax`/`a0`: the new capability on success, a handle in the CSpace that received it;
+`SyscallError` on failure.
 
-The derived capability references the same kernel object, except that a derived `Mmio`,
-`IoPort`, or `Interrupt` capability references a fresh object over the same range, so the
-mappings, port bindings, and interrupt binding made through it are withdrawn when it goes (see
+**Rights.** The effective rights are `rights_mask & source_rights`: bits requested beyond what the
+source holds are masked off rather than rejected, so derivation can only attenuate.
+
+**Destination.** The source stays valid, and the child is linked beneath it in the global derivation
+tree wherever it lies, so a `SYS_CAP_REVOKE` of the source reaches it. The CSpace that receives the
+child funds it: its slot, and the fresh object of a range capability.
+
+**Badge.** The badge is an immutable `u64` stored in the capability slot. When the badged capability
+is used for IPC (via `SYS_IPC_CALL`), the kernel delivers the badge to the receiver as the third
+return value of `SYS_IPC_RECV`. Any capability type can carry a badge; for a type other than
+Endpoint the kernel stores it and delivers it nowhere (see
+[capability-model.md](../../../docs/capability-model.md) § Badges). A badge is never replaced: a
+non-zero `badge` with a source that carries one is refused.
+
+**Range.** `offset` and `length` narrow a capability to a contiguous range, in its type's own unit:
+
+| Type | Unit | Constraint |
+|---|---|---|
+| `Mmio` | Bytes | Both page-aligned |
+| `Interrupt` | Interrupt ids | — |
+| `IoPort` | Ports | — |
+| `SchedControl` | Priority levels | — |
+
+The child's range must lie in the source's, and the source keeps its whole range. The offset is
+relative, so a holder of an `Mmio` capability, which may not know its physical address, can still
+divide it. Two children of one source may overlap: a holder that hands out ranges as exclusive
+keeps the account of them itself. Every other type takes 0 for both arguments.
+
+**The child's object.** The child references the source's kernel object, except where the type
+records per capability what was made through it. A child of an `Mmio`, `IoPort`, or `Interrupt`
+capability, over the whole range or part of it, references a fresh object, so the mappings, port
+bindings, and interrupt binding made through it are withdrawn when it goes (see
 [capability-model.md](../../../docs/capability-model.md) § Interrupt, § Mmio, and § IoPort
-(x86-64 only)); a fresh `Interrupt` object starts unbound. The
-effective rights are `rights_mask & source_rights` — bits requested beyond what the source holds
-are silently masked off rather than rejected, so derivation can only attenuate. The derivation is
-recorded in the global derivation tree for revocation tracking.
+(x86-64 only)); a fresh `Interrupt` object starts unbound. A `SchedControl` child over part of the
+band references a fresh object holding that band.
 
 The source is revalidated under the derivation lock before the new slot is
 linked beneath it (see [capability-internals.md](capability-internals.md)
 § Global Derivation Lock): a source a concurrent delete, move, or revoke freed
-meanwhile fails with `InvalidCapability`, and one with a `SYS_CAP_REVOKE`,
-`SYS_CAP_MOVE`, IPC capability transfer, or range split in flight with `InvalidState`, rather than
-leaving the new capability an unlinked derivation root.
+meanwhile fails with `InvalidCapability`, and one with a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, or
+an IPC capability transfer in flight with `InvalidState`, rather than leaving the new capability an
+unlinked derivation root.
 
-**Errors:** `InvalidCapability` (source invalid, null, or freed meanwhile),
-`InvalidState` (a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, an IPC capability transfer, or a range split
-is in flight on the source), `OutOfMemory` (slot-page pool exhausted, or, for an `Mmio`, `IoPort`,
-or `Interrupt` source, the caller's `CSpace` pool cannot back the fresh object; see
-[capability-internals.md](capability-internals.md) § Body Arena), `QuotaExceeded` (caller's CSpace
-directory structurally full; for an `Mmio`, `IoPort`, or `Interrupt` source, its range already has
-`RANGE_COPY_LIMIT` (2^31 - 1) live copies; for any other source, the object's reference count is at
-its 2^30 ceiling).
+**Capability requirements:** `source_cap` (any non-null capability; no right is checked);
+`dst_cspace_cap`, when not 0, Insert.
 
-If the source capability has a non-zero badge, the derived capability inherits it.
+**Errors:** `InvalidCapability` (source or destination invalid or null, `dst_cspace_cap` not a
+CSpace, or the source freed meanwhile), `InsufficientRights` (`dst_cspace_cap` lacks Insert),
+`InvalidArgument` (a non-zero `badge` with a source already badged; a range on a type that has none,
+one that is not page-aligned for `Mmio`, one that does not lie in the source's, or a non-zero
+`offset` with `length` 0), `InvalidState` (a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, or an IPC
+capability transfer is in flight on the source), `OutOfMemory` (the receiving CSpace's slot-page
+pool is exhausted, or cannot back the fresh object; see
+[capability-internals.md](capability-internals.md) § Body Arena), `QuotaExceeded` (the receiving
+CSpace's directory is structurally full; for an `Mmio`, `IoPort`, or `Interrupt` source, its lineage
+already has `RANGE_COPY_LIMIT` (2^31 - 1) live objects; for any other source, the object's reference
+count is at its 2^30 ceiling).
 
 ---
 
-### `SYS_CAP_DERIVE_BADGE` (48)
+### `SYS_CAP_MOVE` (25)
 
-Derive a new capability with an attached badge value.
+Move a capability from the caller's CSpace into another CSpace (or within its
+own). Transfer semantics: the source slot is cleared; the destination inherits
+the source's derivation position, including every capability derived from it.
+A derivation instead leaves the source where it is (§ `SYS_CAP_DERIVE`).
+
+The derived children are re-linked under the destination in batches with the
+derivation lock released between them (a slot can have arbitrarily many
+children; see [capability-internals.md](capability-internals.md) § Move).
+Between batches both slots are pinned exactly as a `SYS_CAP_REVOKE` root is, so
+the operations listed under `SYS_CAP_REVOKE` refuse them with `InvalidState`; a
+`SYS_CAP_REVOKE` on an ancestor still reaches every node. A concurrent deriver
+extending the child list faster than it is moved returns `Interrupted`, leaving
+the capability live in both slots with the destination a derived child of the
+source — a `SYS_CAP_REVOKE` on the source reclaims it, so nothing is left
+outside the caller's reach. A CSpace whose teardown drain has begun is draining,
+and the move treats it as gone (see
+[capability-internals.md](capability-internals.md) § Teardown Drain). When the
+destination CSpace dies, the move fails with `InvalidState`: the source keeps
+the capability and every child, the drain re-linking the migrated children under
+the source. When the source CSpace dies, the move completes where it stands, and
+the drain re-links the destination and the source's unmigrated children under
+the source's parent.
 
 **Arguments:**
 
 | # | Name | Description |
 |---|---|---|
-| 0 | `source_cap` | Source capability descriptor |
-| 1 | `rights_mask` | Rights bitmask for the derived capability (ANDed with the source's rights, as for `SYS_CAP_DERIVE`) |
-| 2 | `badge` | Badge value to attach (must be non-zero) |
+| 0 | `src_cap` | Capability to move (source slot in caller's CSpace) |
+| 1 | `dst_cspace_cap` | Target CSpace capability (Insert rights) |
 
-**Return:** `rax`/`a0`: new capability descriptor on success; `SyscallError` on failure.
+**Return:** `rax`/`a0`: the destination capability handle on success;
+`SyscallError` on failure.
 
-The badge is an immutable `u64` value stored in the capability slot. When the
-badged capability is used for IPC (via `SYS_IPC_CALL`), the kernel delivers
-the badge to the receiver as the third return value of `SYS_IPC_RECV`.
+**Capability requirements:** `src_cap` (any), `dst_cspace_cap` (Insert).
 
-Badges are generic — any capability type can carry a badge, not just endpoints.
-For non-endpoint types, the badge is stored but not delivered via any kernel
-mechanism; userspace can use it for bookkeeping (see
-[capability-model.md](../../../docs/capability-model.md) § Badges).
-
-The source capability must have `badge == 0`. Re-badging (setting a new badge
-on an already-badged cap) returns `InvalidArgument`. Derivation via
-`SYS_CAP_DERIVE` inherits the source's badge (see
-[capability-model.md](../../../docs/capability-model.md) § Badges). Source revalidation
-under the derivation lock, and the fresh object of an `Mmio`, `IoPort`, or `Interrupt`
-derivation: as for `SYS_CAP_DERIVE`.
-
-**Errors:** `InvalidArgument` (badge is zero or source already badged),
-`InvalidCapability` (source invalid, null, or freed meanwhile), `InvalidState` (a
-`SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, an IPC capability transfer, or a range split is in flight on the
-source), `OutOfMemory` and `QuotaExceeded` (as for `SYS_CAP_DERIVE`).
+**Errors:** `InvalidCapability` (also: an ancestor's revoke freed the
+capability while the move was in flight), `InsufficientRights` (dst CSpace
+lacks Insert), `OutOfMemory` (slot-page pool exhausted), `QuotaExceeded` (dst CSpace directory
+structurally full, or the object's reference count is at its 2^30 ceiling: the destination takes
+its reference before the source releases its own), `InvalidState` (a `SYS_CAP_REVOKE`, another
+`SYS_CAP_MOVE`, or an IPC capability transfer is in flight on the source slot; or
+the destination slot was freed while the move was in flight — the source keeps the capability),
+`Interrupted` (liveness backstop, per above).
 
 ---
 
@@ -1282,7 +1223,7 @@ a `SyscallError`.
 
 A capability on another endpoint and a capability of another type both answer `0`, so the call
 tells its caller only whether `cap` reaches the endpoint of `key`. Only the creator's capability
-carries Identify at creation, and a copy or derive keeps it only where its mask does, so a holder
+carries Identify at creation, and a derivation keeps it only where its mask does, so a holder
 recognizes an endpoint only where the endpoint's owner handed the right on: an owner that withholds
 it leaves every capability on its endpoint opaque. The call creates no capability, changes neither
 slot, and returns no badge, rights word, or kernel address (see
@@ -1339,7 +1280,7 @@ be the binder's slot or any other holder's, so a binder makes `correlator` name 
 generation, and drops a post for a slot it has since reused.
 
 **Lifetime and nodes:** each binding holds one observer node of `eventq_cap`'s pool
-(§ `SYS_CAP_CREATE_EVENT_Q` (9), argument 2) and a reference on the event queue object until it
+(§ `SYS_CAP_CREATE` (7), argument 4) and a reference on the event queue object until it
 posts, so deleting every capability to the queue leaves it live for the post, and the queue is
 freed after it. Several bindings on one object each post once.
 
@@ -1349,6 +1290,59 @@ freed after it. Several bindings on one object each post once.
 or not an event queue capability), `InsufficientRights` (`eventq_cap` lacks Post), `OutOfMemory`
 (the event queue has no free observer node), `QuotaExceeded` (the event queue's reference count
 is at its 2^30 ceiling).
+
+---
+
+### `SYS_CAP_BIND_DEATH` (47)
+
+Bind an observer to the end of a thread or of an address space. The kernel posts the two-word entry
+`(exit reason, correlator)` to the bound event queue once: when the object ends, or at the bind when
+it has already ended.
+
+**Arguments:**
+
+| # | Name | Description |
+|---|---|---|
+| 0 | `cap` | Thread or AddressSpace capability (Control rights) to observe |
+| 1 | `eventq_cap` | Event queue capability (Post rights) the end notification is posted to |
+| 2 | `correlator` | Caller-chosen `u64` routing tag, delivered unchanged as the tag word |
+
+**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure. On an object that has already ended
+the retained reason is posted immediately and the call still returns 0.
+
+**What an end is:**
+
+- **Thread:** its `SYS_THREAD_EXIT`, its `SYS_ASPACE_EXIT`, or a terminal fault of it. A thread
+  stopped by the destruction of its CSpace or address space posts nothing; a bind made after that
+  posts its retained reason, `EXIT_KILLED`.
+- **Address space:** the first terminal fault or `SYS_ASPACE_EXIT` of any of its threads (see
+  [capability-model.md](../../../docs/capability-model.md) § "Kill process" pattern for the
+  triggers). It ends once: a later terminal fault or `SYS_ASPACE_EXIT` of another of its threads, on
+  any CPU, exits that thread and posts nothing to these observers. The entry carries the retained
+  reason `CAP_INFO_ASPACE_END` reads back (§ `SYS_CAP_INFO`). A voluntary `SYS_THREAD_EXIT` does not
+  end the space, nor does its destruction post.
+
+The payload word is the full `u64` exit reason and the tag word the full `u64` correlator
+(§ `SYS_EVENT_POST` (5)). The bind and the end are serialised by the lock that records the end, a
+thread's scheduling lock or a space's death lock, so an end concurrent with the bind is posted
+exactly once. Several observers may be bound to one object, and each receives its entry.
+
+**Lifetime:** a binding holds a reference on the event queue object from the bind until the observed
+object is destroyed, so deleting every capability to the queue leaves it live for the post. A bind
+onto an object that has already ended posts at once and holds no reference
+([capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel
+Object Reference Counting).
+
+**Observer nodes:** each live binding holds one death-observer node of `eventq_cap`'s pool
+(§ `SYS_CAP_CREATE` (7), argument 4) until the observed object is destroyed; a bind onto an object
+that has already ended takes none.
+
+**Capability requirements:** `cap` (Control), `eventq_cap` (Post).
+
+**Errors:** `InvalidCapability` (either handle null or stale, `cap` neither a Thread nor an
+AddressSpace, or `eventq_cap` not an event queue), `InsufficientRights` (`cap` lacks Control or
+`eventq_cap` lacks Post), `OutOfMemory` (the event queue has no free observer node),
+`QuotaExceeded` (the event queue's reference count is at its 2^30 ceiling).
 
 ---
 
@@ -1377,15 +1371,15 @@ Underlying kernel objects are not freed unless a revoked capability was the last
 reference (see [capability-model.md](../../../docs/capability-model.md) § Revocation);
 such a teardown can fail to complete as `SYS_CAP_DELETE` describes for a thread left
 on a halted CPU. While the revoke is in flight, `SYS_CAP_DELETE`, `SYS_CAP_MOVE`,
-`SYS_CAP_COPY`, `SYS_CAP_DERIVE`, `SYS_CAP_DERIVE_BADGE`, `SYS_MEMORY_SPLIT`,
-`SYS_MEMORY_MERGE`, the range splits, `SYS_MMIO_MERGE`, `SYS_IRQ_MSG_ALLOC` naming it as its
+`SYS_CAP_DERIVE`, `SYS_CAP_CREATE` naming it as its anchor, `SYS_MEMORY_SPLIT`,
+`SYS_MEMORY_MERGE`, `SYS_IRQ_MSG_ALLOC` naming it as its
 authority, and a further `SYS_CAP_REVOKE` on the target slot (and IPC transfer of it) are refused
 with `InvalidState`. A `SYS_CAP_MOVE` or IPC transfer in flight pins its source and destination
-slots the same way, and a range split in flight its two children (see
+slots the same way (see
 [capability-internals.md](capability-internals.md) § Revocation Algorithm).
 
-**Errors:** `InvalidCapability`; `InvalidState` (another revoke, a move, an IPC
-capability transfer, or a range split is already in flight on this slot, or a corrupted derivation
+**Errors:** `InvalidCapability`; `InvalidState` (another revoke, a move, or an IPC
+capability transfer is already in flight on this slot, or a corrupted derivation
 link was found — the revoke is incomplete and the dangling chain was cut); `Interrupted` (liveness
 backstop, after `MAX_REVOKE_BATCHES` batches: the subtree was larger than they cover, or concurrent
 derivation kept extending it — everything revoked so far stays revoked; retry to continue).
@@ -1423,11 +1417,11 @@ space. A teardown of a Thread left `current` on a CPU that `fatal` halted never 
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
 `dealloc_object(Thread)` Drain Protocol, invariant 3), nor does one of a `CSpace` or `AddressSpace`
 with such a thread bound (see [scheduling-internals.md](scheduling-internals.md) § Thread Registry):
-the call does not return, or, when the deleter is itself stopped and the teardown is deferred, the
+the call does not return, or, when the deleter is itself killed and the teardown is deferred, the
 deferred drain on its CPU never completes. An object another thread's syscall is still using is not
 freed under it: the syscall holds a pin on it until it drops it (see
 [capability-internals.md](capability-internals.md#storage-hybrid-radix-directory) § Storage: Hybrid
-Radix Directory), and a stopped thread's teardown reaches the IPC source it was parked on only
+Radix Directory), and a thread's teardown reaches the IPC source it was parked on only
 through a binding that proves the source live (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
 `dealloc_object(Thread)` Drain Protocol, step 11); a waker that claimed the thread holds the source
@@ -1442,7 +1436,7 @@ place: a thread may not delete any capability to its **own running**
 `Thread` object, last reference or not (always an aliased/stale-cap bug — deleting
 the last one would tear the calling thread down mid-syscall; the object is reclaimed
 normally when a different thread later releases it), and a slot with a
-`SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC capability transfer, or range split
+`SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability transfer
 in flight may not be deleted until that operation completes.
 
 Capabilities derived from the deleted slot are re-linked under its own derivation parent, so
@@ -1515,21 +1509,20 @@ A queried cap without the right and no credential (`0`), or a credential without
 `CAP_INFO_SOLE_REFERENCE` (13) returns, for a capability of any type, `1` when the queried slot is
 the only reference to the object it names and `0` otherwise. It reads the object's reference count,
 which holds every capability slot naming the object in every `CSpace` and every kernel-internal
-reference to it (a retype lease, a page-pool donation, a fault-handler or death-observer binding,
-a syscall in flight; see [capability-internals.md § Kernel Object Reference
+reference to it (a retype lease, a page-pool donation, a fault-handler or death-observer binding, a
+syscall in flight; see [capability-internals.md § Kernel Object Reference
 Counting](capability-internals.md#kernel-object-reference-counting)), and answers `1` when the count
 is the queried slot's reference plus the inquiry's own pin. The count is read under the caller's
 `CSpace` lock with the slot re-checked, so a delete or revoke of the queried slot racing the inquiry
 answers `InvalidCapability`, never a false `1`. The derivations of a Memory capability name one
 object, so a Memory cap is sole only when no derivation of it, no object retyped from it, and no
-donation of it remains; a split child or a range-capability copy is an object of its own. Once `1`,
-the answer stays `1` until the caller itself takes a further reference through the slot (a
-derivation, copy, retype, donation, binding, or a syscall of its own in flight), since no other
-process holds a capability through which to add one. A wait-set membership is no reference: a
-source added to a set reads as before, and the set does not keep it allocated. A user mapping is not
-a reference (`CAP_INFO_MEMORY_MAPPINGS` counts those). memmgr reads it before it returns a reclaimed
-frame to its pool
-([memory-pool.md § Reclamation](../../../services/memmgr/docs/memory-pool.md#reclamation)).
+donation of it remains; a split child or a derivation of a range capability is an object of its own.
+Once `1`, the answer stays `1` until the caller itself takes a further reference through the slot (a
+derivation, retype, donation, binding, or a syscall of its own in flight), since no other process
+holds a capability through which to add one. A wait-set membership is no reference: a source added
+to a set reads as before, and the set does not keep it allocated. A user mapping is not a reference
+(`CAP_INFO_MEMORY_MAPPINGS` counts those). memmgr reads it before it returns a reclaimed frame to
+its pool ([memory-pool.md § Reclamation](../../../services/memmgr/docs/memory-pool.md#reclamation)).
 
 `CAP_INFO_ASPACE_END` (14) returns, for an AddressSpace cap, `0` while the address space has not
 ended, and otherwise `ASPACE_ENDED` (bit 32) ORed with the retained reason of its first terminal
@@ -1537,7 +1530,7 @@ end: a terminal fault of any of its threads (`EXIT_FAULT_BASE` plus the fault ve
 `EXIT_RUN_LIMIT` for a run-limit fault) or a `SYS_ASPACE_EXIT` (the encoded code, `0` for a clean
 exit, which the flag tells from no end).
 Later ends do not overwrite it; `syscall_abi::aspace_end_reason` decodes the answer. It is the
-reason a `SYS_ASPACE_BIND_NOTIFICATION` observer of the space receives, read under the same lock
+reason a `SYS_CAP_BIND_DEATH` observer of the space receives, read under the same lock
 that serialises the end's record and the bind, so a holder that missed the post reads the outcome
 back here. The kernel records the end before it commits the ending thread's `Exited` state, and
 posts it to the observers after, so a holder that has read a thread of the space `Exited` by a
@@ -1579,13 +1572,12 @@ vectors each fit the 16-bit handle. A remapping table needs that many entries. B
 
 `CAP_INFO_THREAD_UPCALL` (19) returns, for a Thread cap, the thread's upcall state as flags, read
 in one hold of its scheduling lock: `THREAD_UPCALL_PENDING` (1) while an upcall is posted and not
-yet delivered, `THREAD_UPCALL_MASKED` (2) while the thread masks upcalls
-(`SYS_THREAD_SET_UPCALL_MASK`), and `THREAD_UPCALL_IN_CALL` (4) while it is `Blocked` in a
+yet delivered, and `THREAD_UPCALL_IN_CALL` (4) while it is `Blocked` in a
 `SYS_IPC_CALL`, queued on the endpoint or awaiting the reply. An upcall waits out a call
 ([fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous Upcalls,
-Blocking syscalls), so a thread read with `IN_CALL` and `PENDING` and not `MASKED` runs no user
+Blocking syscalls), so a thread read with `IN_CALL` and `PENDING` runs no user
 instruction before its upcall is delivered at the call's return; a debugger counts it stopped. The
-flags are a snapshot: the next post, unmask, delivery or return can change them.
+flags are a snapshot: the next post, delivery or return can change them.
 
 `CAP_INFO_THREAD_PLACEMENT` (20) returns, for a Thread cap, the view of the thread's placement that
 argument 2 names: `THREAD_PLACEMENT_CPU` (0), the CPU the thread was last linked on a run queue of
@@ -1602,20 +1594,32 @@ the pull counters ([core/ktest/README.md](../../ktest/README.md),
 [services/ubench/README.md](../../../services/ubench/README.md)). An unknown view answers
 `InvalidArgument`.
 
-**Capability requirement:** None for every selector but `CAP_INFO_MEMORY_PHYS_BASE`, which
-needs the Memory `Phys` right on the queried cap or the credential; `cap_info` otherwise reads
-the slot without a rights check.
+`CAP_INFO_PMU_COUNTERS` (22) returns, for a `PmuControl` cap carrying `Configure`, the performance
+counters of the CPU the caller runs on, packed at the `PMU_INFO_*` shifts: the user counters a
+configuration may take (bits 0-7), their width in bits (bits 8-15), and the events the CPU counts,
+bit `i` for event id `i` (bits 16-31; § Performance Counter Syscalls). Each CPU describes its own
+counters, so CPUs of a hybrid part, and riscv64 harts that differ in Sscofpmf or its delegation, can
+answer differently. It answers `NotSupported` on a CPU with no counters the kernel drives: x86-64
+other than Intel architectural performance monitoring or AMD family 17h and later, QEMU's TCG among
+them; riscv64 without the SBI PMU extension or a programmable counter, or on a hart whose
+`sie.LCOFIE` probe shows no Sscofpmf with its overflow interrupt delegated to S-mode
+([perfmon.md](perfmon.md)).
+
+**Capability requirement:** None for every selector but two: `CAP_INFO_MEMORY_PHYS_BASE` needs the
+Memory `Phys` right on the queried cap or the credential, and `CAP_INFO_PMU_COUNTERS` needs
+`Configure` on the queried cap. `cap_info` otherwise reads the slot without a rights check.
 
 **Errors:** `InvalidCapability` (null/stale handle, empty slot, a referenced target object is gone,
 or a `CAP_INFO_MEMORY_PHYS_BASE` credential that is not a live Memory cap), `InsufficientRights`
-(`CAP_INFO_MEMORY_PHYS_BASE` with neither the queried cap nor the credential carrying `Phys`),
+(`CAP_INFO_MEMORY_PHYS_BASE` with neither the queried cap nor the credential carrying `Phys`, or
+`CAP_INFO_PMU_COUNTERS` on a cap that lacks `Configure`),
 `InvalidArgument` (field requires a different capability type, the selector is unknown, a
 `CAP_INFO_MEMORY_MAPPINGS` window is empty, longer than `CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES` pages,
 or runs past the region, or a `CAP_INFO_IRQ_MSG_ADDRESS` or `CAP_INFO_IRQ_MSG_DATA` cap names no
 message-signaled target, a `CAP_INFO_IRQ_REMAP_ENTRY` cap is a range, or a
 `CAP_INFO_THREAD_PLACEMENT` view is unknown), `InvalidState` (`CAP_INFO_IRQ_REMAP_ENTRY` with
 remapping off or on a line not routed), `NotSupported` (either `CAP_INFO_IRQ_REMAP_*` selector on
-RISC-V).
+RISC-V, or `CAP_INFO_PMU_COUNTERS` on a CPU with no counters the kernel drives).
 
 ---
 
@@ -1685,8 +1689,8 @@ or remap of part of the window makes it 512 leaves again first (see
 [memory-internals.md § Large Leaves](memory-internals.md#large-leaves)).
 
 An executable mapping synchronises instruction fetch on every CPU before its first leaf is
-installed, so bytes written to its frames before the call run as written (see
-[docs/memory-model.md § Instruction-Fetch Coherence](../../../docs/memory-model.md#instruction-fetch-coherence)).
+installed, so bytes written to its frames before the call run as written (see [docs/memory-model.md
+§ Instruction-Fetch Coherence](../../../docs/memory-model.md#instruction-fetch-coherence)).
 
 The mapping may not reach bytes the memory cap has retyped into kernel objects: the range must
 start at or above the cap's retype bump cursor rounded up to a page, the bound `SYS_MEMORY_SPLIT`
@@ -1785,9 +1789,9 @@ translation again becomes one large leaf (see
 [memory-internals.md § Large Leaves](memory-internals.md#large-leaves)).
 
 A protect to executable synchronises instruction fetch on every CPU before the first leaf turns
-executable, also when the pages are executable already: a process that wrote code through a
-writable alias of an executable frame makes the code visible this way (see
-[docs/memory-model.md § Instruction-Fetch Coherence](../../../docs/memory-model.md#instruction-fetch-coherence)).
+executable, also when the pages are executable already: a process that wrote code through a writable
+alias of an executable frame makes the code visible this way (see [docs/memory-model.md §
+Instruction-Fetch Coherence](../../../docs/memory-model.md#instruction-fetch-coherence)).
 
 **Capability requirements:** `memory_cap` (Map), `aspace_cap` (Map).
 
@@ -1837,7 +1841,7 @@ The parent is revalidated under the derivation lock before its object is
 touched and the tail is linked beside it (see
 [capability-internals.md](capability-internals.md) § Global Derivation Lock): a
 parent a concurrent delete freed meanwhile fails with `InvalidCapability`, and
-one with a `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC capability transfer, or range split in flight
+one with a `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability transfer in flight
 with `InvalidState`.
 
 **Capability requirement:** `memory_cap` must have Map rights.
@@ -1880,8 +1884,8 @@ attribute unconditionally. Each page records the same rights as its most, so no
 [memory-internals.md § Leaf Grant](memory-internals.md#leaf-grant)).
 
 The `mmio_cap`'s object records the mapping, holding a reference on the address space, before any
-page is mapped. When the object is freed, because `mmio_cap` (or the copy it is) was deleted,
-consumed by a split or a merge, or revoked through an ancestor, every recorded mapping is unmapped
+page is mapped. When the object is freed, because `mmio_cap` was deleted
+or revoked through an ancestor, every recorded mapping is unmapped
 with TLB shootdown, except a page the address space has since remapped to other memory (see
 [capability-model.md](../../../docs/capability-model.md) § Mmio). One object records
 `MMIO_INLINE_MAPPINGS` (4) mappings inline and each further one in a spill chunk funded by the
@@ -1899,62 +1903,6 @@ below the region's page count), `OutOfMemory`
 (page table allocation failure, or the caller's `CSpace` pool cannot fund a spill chunk for a
 mapping past the inline records), `QuotaExceeded` (the address space's reference count is at its
 2^30 ceiling, which the record's reference is checked against; nothing is recorded or mapped).
-
----
-
-### `SYS_MMIO_SPLIT` (45)
-
-Split an MMIO region capability into two non-overlapping child capabilities at a
-page-aligned byte offset. The original capability is consumed, which frees its object and
-unmaps every mapping made through it as § `SYS_MMIO_MAP` describes.
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `mmio_cap` | MMIO region capability to split (Map rights) |
-| 1 | `split_offset` | Page-aligned byte offset to split at; `0 < split_offset < size`, with at least one page on each side |
-
-**Return:**
-
-- `rax`/`a0`: capability descriptor for the lower region `[base, base+split_offset)` on
-  success; `SyscallError` on failure
-- `rdx`/`a1`: capability descriptor for the upper region `[base+split_offset, end)` on
-  success
-
-Both children inherit the original's rights and flags and are reparented to the
-original's derivation parent. The original `mmio_cap` is consumed: its object is freed, so every
-`SYS_MMIO_MAP` mapping made through it is unmapped, with TLB shootdown, before the call returns
-(unless a concurrent syscall pins the object, then when that syscall releases it). A caller that
-needs the region mapped maps it again through a child.
-
-**Capability requirement:** `mmio_cap` must have Map rights.
-
-The original is revalidated under the derivation lock before it is consumed
-(see [capability-internals.md](capability-internals.md) § Revocation Algorithm):
-if a concurrent delete removed it, or a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, an IPC capability
-transfer, or a range split is in flight on it, the split fails with `InvalidState` and both children
-are rolled back. Its children are re-linked under its derivation parent in batches (lock released
-between them, and the CPU's pending interrupts taken there); a concurrent deriver extending that
-list faster than it is moved returns `Interrupted`. Both children are inserted and linked under the
-original's derivation parent in the first derivation-lock hold, and from the first release of the
-lock until the split returns both are pinned as a `SYS_CAP_REVOKE` root is: the operations listed
-under `SYS_CAP_REVOKE` (a further split, a merge, a delete, a move, a copy, a derive, and an IPC
-transfer of a child among them) refuse a child with `InvalidState`, while a syscall that uses a
-child's object (a map, a bind, an acknowledgement, `SYS_CAP_INFO`) acts on it. So no concurrent move
-carries a child out of the grantor's revoke reach and nothing is derived from one before the split
-returns. A `SYS_CAP_REVOKE` on an ancestor still reaches both children: one it frees before the
-split returns stays freed, and its returned handle carries the generation minted at insert, so it no
-longer resolves even if the slot has since been refilled. A split that fails after at least one
-batch leaves the children already moved under the original's derivation parent, where they stay: the
-surviving original no longer holds revoke authority over them, as after a `SYS_CAP_DELETE` of an
-intermediate. The three other range splits (`SYS_IRQ_SPLIT`, `SYS_IOPORT_SPLIT`, `SYS_SCHED_SPLIT`)
-share this tail and these two errors.
-
-**Errors:** `InvalidState`, `Interrupted` (per above), `InvalidArgument` (`split_offset` not
-page-aligned, zero, `>= size`, or fewer than one page on the upper side), `InvalidCapability`,
-`InsufficientRights` (cap lacks Map), `OutOfMemory` (the caller's `CSpace` pool cannot back the
-children's bodies or slots), `QuotaExceeded` (caller's CSpace directory structurally full).
 
 ---
 
@@ -1988,7 +1936,7 @@ Both capabilities are revalidated under the derivation lock before either
 object is touched and the tail is unlinked and freed (see
 [capability-internals.md](capability-internals.md) § Global Derivation Lock): a
 cap a concurrent delete freed meanwhile fails with `InvalidCapability`, and one
-with a `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC capability transfer, or range split in flight with
+with a `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability transfer in flight with
 `InvalidState`.
 
 **Errors:** `InvalidArgument` (same slot/object, rights mismatch, ownership-flag
@@ -2032,34 +1980,33 @@ and the handle must still name the same object with Map and Write; only then are
 one batch to the next.
 
 Between two batches the call takes the interrupts pending on its CPU and then, when that CPU's
-return work holds a stop, an upcall, or a run-limit fault, or a preemption with a thread queued on
-the CPU that outranks the caller, with a displacement request naming the caller
-([scheduler.md](scheduler.md) § Wake Preemption, A displacement), or with the caller owing the CPU
-for a slice that expired during the call ([scheduler.md](scheduler.md) § Kernel-Mode Preemption
-Points), or when the caller is marked to leave the CPU (stopped by
-`SYS_THREAD_STOP`, held by `SYS_ASPACE_HOLD`, or moved by a hard-affinity change;
-[scheduling-internals.md](scheduling-internals.md) § Return Work), ends the entry as a continuation
-at the next batch (§ Continued Syscalls); the return to user mode that follows switches, stops or
-delivers, and deschedules a caller marked to leave before it runs in user mode again.
-The return work is read only between batches, so every entry zeroes at least one batch, and a caller
-that is always outranked still advances. A tick that lands in a window between batches refills an
-expired slice without rescheduling, as in every preemption-disabled window (§ `SYS_THREAD_STOP`,
-Latency contract), and when a thread other than the idle thread is queued on the CPU in the
-caller's run queue or a higher one (for a fair caller, any fair thread, whatever its level) it
+return work holds a hold or a kill, an upcall, a run-limit fault or a change of the caller's
+priority, or a preemption with a thread queued on the CPU that outranks the caller, with a
+displacement request naming the caller ([scheduler.md](scheduler.md) § Wake Preemption, A
+displacement), or with the caller owing the CPU for a slice that expired during the call
+([scheduler.md](scheduler.md) § Kernel-Mode Preemption Points), or when the caller is marked to
+leave the CPU (killed by an object teardown, held by `SYS_ASPACE_HOLD`, or moved by a hard-affinity
+change; [scheduling-internals.md](scheduling-internals.md) § Return Work), ends the entry as a
+continuation at the next batch (§ Continued Syscalls); the return to user mode that follows
+switches, holds or delivers, and deschedules a caller marked to leave before it runs in user mode
+again. The return work is read only between batches, so every entry zeroes at least one batch, and a
+caller that is always outranked still advances. A tick that lands in a window between batches
+refills an expired slice without rescheduling, as in every preemption-disabled window (§
+`SYS_ASPACE_HOLD`, Latency), and when a thread other than the idle thread is queued on the CPU in
+the caller's run queue or a higher one (for a fair caller, any fair thread, whatever its level) it
 records that the caller owes the CPU, which ends the entry at its next batch. The return switches to
 a thread that outranks the caller; when the caller owes an expired slice, to the thread the CPU's
 dispatch takes with the caller at its queue's tail, so every thread of the caller's queue queued at
-the expiry runs before it; or, when a displacement names the
-caller, to the thread the CPU's dispatch takes then: for a home pass, a pull, or a tick that found
-the caller past its quantum with a passed thread waiting, the head of the CPU's front segment, whose
-passes run in the order of their links before the caller, which is linked behind them; for a tick
-that found a thread at the tail of the fair queue due, the first thread behind the segment
-([scheduler.md](scheduler.md) § Run Queue Structure). A thread of the caller's own queue therefore
-runs within the rest of the caller's slice and one batch, or, linked just after an expiry, within
-one more slice and one batch, not when the call returns. A batch after an entry's first whose checks
-fail (a split shrank the region, a retype reached the range, the handle was revoked or deleted) also
-ends the entry as a continuation at that batch, and the next entry, whose first batch it is, returns
-the error.
+the expiry runs before it; or, when a displacement names the caller, to the thread the CPU's
+dispatch takes then: for a home pass, a pull, or a tick that found the caller past its quantum with
+a passed thread waiting, the head of the CPU's front segment, whose passes run in the order of their
+links before the caller, which is linked behind them; for a tick that found a thread at the tail of
+the fair queue due, the first thread behind the segment ([scheduler.md](scheduler.md) § Run Queue
+Structure). A thread of the caller's own queue therefore runs within the rest of the caller's slice
+and one batch, or, linked just after an expiry, within one more slice and one batch, not when the
+call returns. A batch after an entry's first whose checks fail (a split shrank the region, a retype
+reached the range, the handle was revoked or deleted) also ends the entry as a continuation at that
+batch, and the next entry, whose first batch it is, returns the error.
 
 The call issues no instruction-fetch synchronisation. A page it zeroes that a mapping shows
 executable holds code written through a writable alias, which the holder synchronises with
@@ -2112,23 +2059,21 @@ batches, read only there, so an entry ends early only after a whole batch.
 **Source pages.** Each batch first translates its source pages in ascending order through the
 caller's page tables under the caller's page-table lock, holding no lock of the destination, and
 raises each page's frame count in the frame map, a pin as § `SYS_MEM_MAP` takes of its range
-([memory-internals.md](memory-internals.md) § Frame Map Table). It then releases the page-table
-lock and, holding the destination's pins and the Memory object's read lock, copies each pinned
-frame through the direct map into the destination's, so the call takes no user access and no
-fault in the kernel, and takes no page-table lock under a Memory object's lock. A source
-page must be mapped by a 4 KiB user leaf that grants read, of normal memory (a write-back or
+([memory-internals.md](memory-internals.md) § Frame Map Table). It then releases the page-table lock
+and, holding the destination's pins and the Memory object's read lock, copies each pinned frame
+through the direct map into the destination's, so the call takes no user access and no fault in the
+kernel, and takes no page-table lock under a Memory object's lock. A source page, a page of a large
+leaf included, must be mapped by a user leaf that grants read, of normal memory (a write-back or
 write-through leaf, as `SYS_MEM_MAP` installs; never a `SYS_MMIO_MAP` mapping, whose leaf is
-uncacheable), naming a
-frame below the top of RAM. The kernel reads no device memory for the call, and a batch copies
-at most 16 pages of RAM with interrupts masked. The walk stops at the first page that fails these
-conditions, and the batch copies the pages before it. A pinned frame stays reserved until the
-batch's copy ends, whatever happens to the leaf that named it meanwhile: the call reads the frame
-that page named when the batch translated it, whether or not another thread of the caller has
-unmapped the page since, and no retype carves the frame under the copy. The pin counts in the
+uncacheable), naming a frame below the top of RAM. The kernel reads no device memory for the call,
+and a batch copies at most 16 pages of RAM with interrupts masked. The walk stops at the first page
+that fails these conditions, and the batch copies the pages before it. A pinned frame stays reserved
+until the batch's copy ends, whatever happens to the leaf that named it meanwhile: the call reads
+the frame that page named when the batch translated it, whether or not another thread of the caller
+has unmapped the page since, and no retype carves the frame under the copy. The pin counts in the
 frame's mapping count, so a server that revokes a capability and then waits for its
-`CAP_INFO_MEMORY_MAPPINGS` to fall
-([docs/capability-model.md § Memory](../../../docs/capability-model.md#memory)) sees the pin
-until the batch's copy ends.
+`CAP_INFO_MEMORY_MAPPINGS` to fall ([docs/capability-model.md §
+Memory](../../../docs/capability-model.md#memory)) sees the pin until the batch's copy ends.
 
 **Order and overlap.** Pages are copied in ascending order, each read from its source page as
 that page stands when it is read. A source page that maps a page of the destination range (the
@@ -2239,133 +2184,11 @@ fails its checks ends the entry as a continuation there, and the next entry retu
 
 ---
 
-### `SYS_MMIO_MERGE` (70)
-
-Merge two MMIO region capabilities over adjacent ranges into one capability over the joined
-range: the inverse of `SYS_MMIO_SPLIT`. Both capabilities are consumed, which frees their
-objects and unmaps every mapping made through either as § `SYS_MMIO_MAP` describes.
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `lower_cap` | MMIO region capability over the lower range (Map rights); consumed |
-| 1 | `upper_cap` | MMIO region capability over the upper range (Map rights); consumed |
-| 2 | — | Reserved |
-
-**Return:** `rax`/`a0`: capability descriptor for the joined region
-`[lower.base, upper.base + upper.size)` on success; `SyscallError` on failure.
-
-The two capabilities must be distinct slots of the caller's CSpace, carry identical rights and
-flags, cover adjacent ranges in argument order (`lower.base + lower.size == upper.base`), and be
-derivation siblings: the same derivation parent, or no parent for both. Neither may have a
-derivation child: a capability derived or copied from one is refused rather than moved, so the
-merge is one bounded edit of the derivation tree, and a holder revokes what it delegated before
-merging. Merging a chain of adjacent siblings takes one call per neighbour.
-
-The joined capability references a fresh object, a lineage root funded by the caller's CSpace as
-a split child is (see [capability-internals.md](capability-internals.md) § Copies and Lineages),
-and carries the two capabilities' rights. It is inserted in the caller's CSpace and linked under
-their derivation parent, a root when they had none, in the same derivation-lock hold that unlinks
-and frees both: every ancestor's revoke reach covers the joined capability exactly as it covered
-the two, and no other thread observes the joined capability beside either of them. Both objects
-are freed, so every `SYS_MMIO_MAP` mapping made through either is unmapped, with TLB shootdown,
-before the call returns (unless a concurrent syscall pins an object, then when that syscall
-releases it). A caller that needs the region mapped maps it again through the joined capability.
-A call that fails changes neither capability.
-
-Both capabilities are revalidated under the derivation lock before the joined capability is
-inserted (see [capability-internals.md](capability-internals.md) § Global Derivation Lock): a
-capability a concurrent delete freed meanwhile fails with `InvalidCapability`, and one with a
-`SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC capability transfer, or range split in flight with
-`InvalidState`.
-
-**Capability requirements:** `lower_cap` (Map), `upper_cap` (Map); rights must match.
-
-**Errors:** `InvalidArgument` (the same slot twice, rights or flags differ, the ranges are not
-adjacent in argument order, or the capabilities are not derivation siblings),
-`InvalidCapability`, `InsufficientRights` (either cap lacks Map), `InvalidState` (either cap
-has a derivation child, or per above), `OutOfMemory` (the caller's `CSpace` pool cannot back the
-joined capability's body or slot; see [capability-internals.md](capability-internals.md) § Body
-Arena), `QuotaExceeded` (caller's CSpace directory structurally full; the joined capability's
-slot is taken before the two are freed).
-
----
-
 ## Thread and Process Syscalls
 
 ### `SYS_THREAD_START` (19)
 
-Transition a thread from `Created` or `Stopped` state to `Ready` and enqueue it for scheduling,
-or, with `THREAD_START_SUSPENDED`, a configured `Created` thread to `Stopped`.
-Starting a thread whose fault or upcall delivery a stop cancelled (before any reply claimed it)
-delivers it again, under the binding current then, and the delivery takes the outcome its handler
-gives it (§ `SYS_THREAD_STOP` (20)). Starting a thread whose handler's claiming reply was
-`FAULT_REPLY_KILL` (or a `FAULT_REPLY_FORWARD` of a delivery other
-than a virtual-memory one, of one with no exception handler bound, or of the fault of a
-restartable syscall's user copy, or a `FAULT_REPLY_REDIRECT` that named no endpoint), kills it as
-an unhandled fault, which posts its death observers and, when the fault is its address space's
-first terminal end (no earlier fault or `SYS_ASPACE_EXIT` of any of its threads), the space's
-observers, or, for the fault of a restartable syscall's user
-copy, fails that syscall with `InvalidAddress` (see
-[docs/fault-handling.md](../../../docs/fault-handling.md#delivery-resume-and-kill) § Delivery,
-Resume, and Kill). Starting one whose claiming reply was a `FAULT_REPLY_REDIRECT` that named an
-endpoint delivers the fault to that endpoint. An upcall delivery (`FAULT_KIND_UPCALL`) is no fault:
-one that the claiming reply declined (`FAULT_REPLY_KILL`, or `FAULT_REPLY_FORWARD`, which is a
-decline for an upcall) drops the upcall, and the start resumes the thread at its registers
-([docs/fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous
-Upcalls).
-A stopped thread whose blocked syscall a waker claimed before the stop is restarted only once that
-waker's wake has landed, so the resumed syscall returns the delivered result (see
-[thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § `sys_thread_stop` Cross-CPU Stop
-Protocol, invariant 4).
-A start of a thread of a held address space returns 0 and is deferred: the release starts it
-(§ `SYS_ASPACE_HOLD` (71)).
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `thread_cap` | Thread capability (Control rights) |
-| 1 | `flags` | `THREAD_START_SUSPENDED`, or `0`; every other bit is reserved and MUST be clear |
-
-**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
-
-**Suspended start.** With `THREAD_START_SUSPENDED`, a configured `Created` thread becomes `Stopped`
-instead of `Ready`: it is linked on no run queue and executes no user instruction. Its register
-file is the one `SYS_THREAD_CONFIGURE` built (the entry as its instruction pointer), which
-`SYS_THREAD_READ_REGS` and `SYS_THREAD_WRITE_REGS` read and write as for any `Stopped` thread, and
-a later `SYS_THREAD_START` without the flag resumes it; `SYS_THREAD_STOP` of it returns
-`InvalidState`, as for any `Stopped` thread. The flag is valid only for a `Created` target: the
-state and the configured frame are decided under the target's `sched_lock`, which
-`SYS_THREAD_CONFIGURE` and every start and teardown commit also take, so a start or teardown that
-lands first leaves the target other than `Created` and the suspended start is refused (see
-[thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Lifecycle State Machine).
-
-**Capability requirement:** `thread_cap` must have Control rights.
-
-**Errors:** `InvalidArgument` (`flags` sets a reserved bit; checked before the capability),
-`InvalidCapability`, `InsufficientRights` (cap lacks Control),
-`InvalidArgument` (the target is the caller, is not yet configured, or is not in Created/Stopped
-state under the locked commit — including one a concurrent start already resumed, or one that
-exited or was killed by an object teardown after the first check — or was stopped by an
-address-space hold, § `SYS_ASPACE_HOLD` (71), or, for a suspended start, is not `Created` when it
-commits), `Interrupted` (the caller was itself stopped while the start waited
-for the target to leave its CPU or for an owed wake; never for a suspended start, which waits for
-nothing). Each
-stop admits at most one start commit: absent an intervening stop, exactly one of several
-concurrent starts of one stopped thread succeeds. A start that a concurrent `SYS_THREAD_STOP`
-overtakes after its commit succeeds and leaves the thread `Stopped`, and a later start can then
-commit again.
-
----
-
-### `SYS_THREAD_STOP` (20)
-
-Stop a running or runnable thread. The thread transitions to `Stopped` state. A stop that
-lands while the target is inside its own exit (`SYS_THREAD_EXIT`, `SYS_ASPACE_EXIT`, or a
-terminal fault) still returns 0, but the exit then commits `Exited` over the `Stopped` mark, so
-the target never runs again and a later `SYS_THREAD_START` returns `InvalidArgument`.
+Transition a thread from `Created` to `Ready` and enqueue it for scheduling. A thread starts once.
 
 **Arguments:**
 
@@ -2375,101 +2198,18 @@ the target never runs again and a later `SYS_THREAD_START` returns `InvalidArgum
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
-A fault-blocked target's fault episode, unless the handler's reply claimed it first, is cancelled
-for redelivery (no syscall returns) and the thread is left `Stopped`. A handler that received the
-cancelled delivery finds no pending reply (its `SYS_IPC_REPLY` fails with `InvalidCapability`),
-and the next `SYS_THREAD_START` delivers the fault again under the binding current then, as a
-binding change does
-([docs/fault-handling.md](../../../docs/fault-handling.md#delivery-resume-and-kill) § Delivery,
-Resume, and Kill): the handler bound then receives the fault message with the badge of the cap
-bound then, and the fault takes the outcome that handler's reply gives it. A stop and a start
-therefore never kill a thread whose fault a handler would have resolved: a demand-paged thread's
-page fault is served, and a restartable syscall's copy fault restarts the syscall on a resume.
-The redelivered message reports the fault as the thread took it, whatever registers
-`SYS_THREAD_WRITE_REGS` wrote while the thread was stopped; those take effect at the resume that
-follows the redelivery's reply, so a debugger that moves a stopped thread off its fault takes the
-fault itself by binding the fault's class to its own endpoint before the start
-([docs/fault-handling.md](../../../docs/fault-handling.md#debugging) § Debugging). A thread whose
-handler's reply claimed the
-fault first keeps that reply's outcome: when next started it resumes its faulting instruction on
-`FAULT_REPLY_RESUME`, takes the unhandled outcome on `FAULT_REPLY_KILL`, and on
-`FAULT_REPLY_FORWARD` delivers the fault through its exception class when the reply answered the
-virtual-memory class's delivery of a fault other than a kernel copy's and an exception handler is
-bound, and otherwise takes the unhandled outcome; on `FAULT_REPLY_REDIRECT` it delivers the fault to
-the endpoint the reply named, or takes the unhandled outcome when the reply named none (see
-[docs/fault-handling.md](../../../docs/fault-handling.md#delivery-resume-and-kill) § Delivery,
-Resume, and Kill). A target blocked in an upcall delivery (`FAULT_KIND_UPCALL`) is killed in
-neither case: a stop that cancels the delivery delivers the upcall again at the next start, its
-cookie unchanged, and any other reply that claimed it first settles it, so the thread resumes at
-its registers once the upcall is settled; after a
-`FAULT_REPLY_REDIRECT` that named an endpoint, the start delivers the upcall there instead, and the
-thread stays fault-blocked until that endpoint's reply disposes of it, then resumes at its
-registers (for a delivery at the syscall point, its syscall returns its own result;
-[docs/fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous
-Upcalls). If the thread is blocked (on IPC or in `SYS_THREAD_SLEEP`), the block is
-cancelled (the blocked syscall on the target thread returns `Interrupted`, unless a genuine waker
-or the elapsed deadline of a sleep or a timed wait claimed it first).
-A target that blocks while the stop is in progress is cancelled the same way, never left registered
-as a waiter (see [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § `sys_thread_stop`
-Cross-CPU Stop Protocol). A target waiting on an endpoint (queued to send or receive), a
-notification, an event queue, or a wait set whose last capability is deleted concurrently is
-claimed either by the stop or by the object's teardown. On restart its syscall returns
-`Interrupted` either way. A queued fault sender the stop claimed delivers its fault again at the
-start, as above; one the endpoint's teardown claimed takes the unhandled outcome: it is killed, a
-restartable syscall's copy fault fails that syscall with `InvalidAddress`, and a queued upcall
-delivery has its upcall dropped and resumes
-([docs/fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous
-Upcalls). A thread running on another CPU is marked `Stopped` under its `sched_lock` and its
-resident CPU's scheduler lock, and the call returns once that CPU has descheduled it and published
-its register save, at its next timer tick, at its preemption by an outranking thread at a return
-to user mode
-([scheduler.md § Wake Preemption](scheduler.md#wake-preemption)), or at the thread's own
-park or yield, or once an object teardown has committed `Exited` over it; the
-inter-processor interrupt sent to that CPU only forces a trap. A thread left `current` on a CPU that
-`fatal` halted is never descheduled: a stop of it does not return through the drain until a
-teardown commits `Exited` over it, and that teardown never completes (see
-[thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)
-§ `dealloc_object(Thread)` Drain Protocol, invariant 3). A caller that is itself stopped while
-it waits deschedules in place; once restarted it re-resolves `thread_cap`, and its call completes
-when the target has left its CPU and published its register save, or at once when that slot no
-longer names the target with Control rights — the target may then still be executing, and
-`SYS_THREAD_READ_REGS` and `SYS_THREAD_WRITE_REGS` refuse it with `InvalidState` until it has left
-its CPU with its save published (see [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md)
-§ `sys_thread_stop` Cross-CPU Stop Protocol).
-
-**Latency contract:** a stop of a thread running on another CPU completes at the first timer tick
-of the target's CPU with preemption enabled, which deschedules a `Stopped` thread whatever its
-slice or turn ([scheduler.md § Timer-Driven Preemption](scheduler.md#timer-driven-preemption)),
-or earlier at its preemption by a thread queued on its CPU that outranks it, at a return to user
-mode, or at its own park or yield, not within the inter-processor-interrupt latency: the
-interrupt's return path deschedules a `Stopped` current thread only when a queued thread outranks
-it. That is within one tick, inside the bound callers budget against: the target's remaining time
-slice (at most the longest slice, 20 timer ticks, that of fair level 20; `TIME_SLICE_TICKS`, 10,
-for a target dispatched at an RT level; see
-[scheduler.md § Time Slice Policy](scheduler.md#time-slice-policy)), except when the target runs a
-preemption-disabled kernel section with interrupts enabled (a TLB-shootdown or drain spin, or a
-page-pool seeding, teardown, explicit-placement pre-grow, registry-walk, waiter-drain,
-retype free-clear, event-queue creation, or derivation-lock window between batches,
-`interrupt_window`):
-`timer_tick` then deschedules nothing, and `preempt_enable` does not reschedule, so the stop
-completes at the first tick with preemption enabled after the section, or at the target's next
-return to user mode when a thread queued on its CPU outranks it. Callers that need a bounded stop
-latency MUST budget a slice for each slice expiry the target can spend in such a section. A target
-inside `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` or `SYS_MEMORY_COPY`, or inside `SYS_MEM_MAP`,
-`SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` or `SYS_MMIO_MAP`, is the exception among the batched calls: the
-call reads the stop at its next batch or 2 MiB piece and ends the entry as a continuation (§
-Continued Syscalls), and its return deschedules the target, so the stop completes within one batch
-or piece of the call. A target stopped at a continuation, started again, makes the rest of the call.
-A stop that lands in the call's last batch or piece finds no next one: the call returns, and the
-stop completes at the target's first tick after the return.
+The thread's registers MUST have been written by `SYS_THREAD_WRITE_REGS` first; its first switch-in
+enters user mode with them. The start decides the state and commits `Ready` under the thread's
+`sched_lock`, which the register write and every teardown commit also take, so exactly one of
+several concurrent starts of a thread succeeds and a start that follows a teardown's commit is
+refused (see [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Lifecycle State
+Machine). A start of a thread of a held address space returns 0 and is deferred: the release starts
+it (§ `SYS_ASPACE_HOLD` (71)).
 
 **Capability requirement:** `thread_cap` must have Control rights.
 
-**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Control),
-`InvalidState` (thread not yet started, already stopped other than by an address-space hold
-(§ `SYS_ASPACE_HOLD` (71), which a stop overrides), or exited when the call reads it,
-including one killed by an object teardown concurrently with the call; two concurrent stops of one
-running thread can both succeed).
+**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Control), `InvalidArgument` (the
+target's registers were never written, or it is not `Created` when the start commits).
 
 ---
 
@@ -2515,8 +2255,8 @@ verbatim with larger codes saturating to `0x0FFF`; disjoint from the fault range
 and records it as the address space's terminal end, as a terminal fault does: the first end of the
 space, fault or exit, wins, and `CAP_INFO_ASPACE_END` reads it back (§ `SYS_CAP_INFO`). It then
 commits the calling thread `Exited` with the same reason, posts the reason to the thread's death
-observers (§ `SYS_THREAD_BIND_NOTIFICATION`), and, when this end is the space's first, to the
-space's (§ `SYS_ASPACE_BIND_NOTIFICATION`): procmgr's observer reaps the process whichever thread
+observers, and, when this end is the space's first, to the
+space's (§ `SYS_CAP_BIND_DEATH`): procmgr's observer reaps the process whichever thread
 ended it. The record precedes the `Exited` commit and the posts follow it, in the terminal-fault
 path's order; the calling thread stays on its CPU from the record to the posts, and the
 address-space post reads only the observers snapshotted with the record, so a reap the first post
@@ -2538,7 +2278,10 @@ enumerate or stop the other threads of the space: procmgr's cap-revoke teardown 
 
 ### `SYS_THREAD_SET_PRIORITY` (37)
 
-Change a thread's scheduling priority after creation.
+Change a thread's scheduling priority after creation. In the tree only ktest calls it. It stays
+because no other call changes the level of a thread that exists: `SYS_CAP_CREATE_THREAD` sets one
+at creation alone, and a thread made again at another level loses its state and every capability
+held to it.
 
 **Arguments:**
 
@@ -2550,35 +2293,40 @@ Change a thread's scheduling priority after creation.
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
-Assigning a priority is capability-gated with no ambient authority. `thread_cap`
-(Control) authorises mutating the target thread; `sched_cap` must be a
-`SchedControl` whose band includes `priority`. A process holding no `SchedControl`
-(or one whose band excludes the requested level) cannot set any priority — there
-is no free "normal" range. The kernel defines no normal/elevated boundary; that
-partition is userspace policy expressed through `SchedControl` band distribution
-(see [scheduler.md § Priority Authority](scheduler.md#priority-authority)).
+There is no ambient authority to assign a priority: a process holding no `SchedControl`, or one
+whose band excludes the requested level, cannot set it, a lowering and a change of its own thread's
+level included. The partition of the levels is userspace policy, expressed through the bands it
+distributes ([scheduler.md § Priority Authority](scheduler.md#priority-authority)). Priority 0
+(idle) and priority 31 (reserved) cannot be requested. Levels 21–`PRIORITY_MAX` are scheduled by
+strict priority and levels 1–20 fairly, at a weight of the level ([scheduler.md § Scheduling
+Classes](scheduler.md#scheduling-classes)).
 
-Priority 0 (idle) and priority 31 (reserved) cannot be requested. Levels 21–`PRIORITY_MAX`
-are scheduled by strict priority and levels 1–20 fairly, at a weight of the level
-([scheduler.md § Scheduling Classes](scheduler.md#scheduling-classes)); that split is the
-kernel's scheduling discipline, not an authority boundary. A `Ready` thread is re-linked at the
-new level at once. A running thread's CPU records the new level at its first return to user mode
-with a thread queued, or at the thread's next dispatch, whichever comes first: the caller's own
-change at this syscall's return, another CPU's at the return the change's prod forces. From that
-record the thread ranks at the new level, yielding at once to a queued thread that now outranks it
-([scheduler.md § Wake Preemption](scheduler.md#wake-preemption)), and its slice length follows
-from the first timer tick after it
-([scheduler.md § Time Slice Policy](scheduler.md#time-slice-policy)).
+The call succeeds whatever the thread's state, and does not report how the change reached it:
 
-**Capability requirements:** `thread_cap` (Control rights); `sched_cap` (a
-`SchedControl` whose band covers `priority`).
+- A thread queued on a CPU moves to the tail of its new level's queue at once, and preempts that
+  CPU's running thread if it now outranks it.
+- A thread that is running takes the new level at its CPU's next return to user mode: the caller's
+  own change at this call's return, another CPU's at the return from the interrupt the call sends,
+  or at the end of the syscall the thread is in. From that return the thread yields to a queued
+  thread that outranks it, wakes on that CPU compare with the new level, and its time slice is at
+  most the new level's.
+- A thread that blocks, or otherwise leaves its CPU, before that return keeps what is left of its
+  time slice, one quantum of its old level at most, which is never more than 20 timer ticks; so does
+  a server it lends that time to by a call. Every later slice is the new level's.
+- A blocked, stopped or not yet started thread takes the level when it next becomes ready.
+- An exited thread is left as it is.
 
-**Errors:** `InvalidCapability` (bad `thread_cap`, or no valid `SchedControl` at
-`sched_cap`), `InsufficientRights` (`thread_cap` lacks Control, or band does not cover
-`priority`), `InvalidArgument` (priority 0, priority 31, or out of range).
+[scheduler.md § Changing a Thread's Priority](scheduler.md#changing-a-threads-priority) states the
+mechanism and what a change adds to the scheduling bounds.
+
+**Capability requirements:** `thread_cap` (Control rights); `sched_cap` (a `SchedControl` whose band
+covers `priority`).
+
+**Errors:** `InvalidCapability` (bad `thread_cap`, or no valid `SchedControl` at `sched_cap`),
+`InsufficientRights` (`thread_cap` lacks Control, or the band does not cover `priority`),
+`InvalidArgument` (priority 0, priority 31, or out of range).
 
 ---
-
 ### `SYS_THREAD_SET_RUN_LIMIT` (78)
 
 Set a thread's run limit: the timer ticks it may run between two reset points before the kernel
@@ -2609,43 +2357,6 @@ syscalls that reset the count are listed under § Atomicity and Preemption Guara
 
 ---
 
-### `SYS_SCHED_SPLIT` (52)
-
-Split a `SchedControl` capability into two children covering disjoint priority
-bands. Mirrors the range-split shape of `SYS_IRQ_SPLIT` / `SYS_MMIO_SPLIT` /
-`SYS_IOPORT_SPLIT`.
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `sched_cap` | `SchedControl` capability to split |
-| 1 | `split_at` | Lowest priority level of the upper child; must satisfy `min < split_at <= max` on the cap being split (a register value above 255 is outside it) |
-
-**Return:**
-
-- `rax`/`a0`: lower-child capability descriptor on success; `SyscallError` on failure
-- `rdx`/`a1`: upper-child capability descriptor on success
-
-The lower child covers `[min, split_at - 1]`, the upper child `[split_at, max]`.
-The original cap is consumed; both children are reparented to the original's
-derivation parent and carry the same (absent) rights. This is the only way to
-narrow a band — `SYS_CAP_DERIVE` attenuates rights and cannot shrink a range (see
-[capability-model.md](../../../docs/capability-model.md) § SchedControl).
-
-**Capability requirements:** `sched_cap` must be a `SchedControl` (presence-only;
-no rights bit).
-
-Original revalidation, batched re-linking with both children pinned between batches,
-`InvalidState`, and `Interrupted`: as for `SYS_MMIO_SPLIT`.
-
-**Errors:** `InvalidState`, `Interrupted` (per above),
-`InvalidCapability` (not a `SchedControl`), `InvalidArgument`
-(`split_at` outside `(min, max]`), `OutOfMemory` (the caller's `CSpace` pool cannot back the
-children's bodies or slots), `QuotaExceeded` (caller's CSpace directory structurally full).
-
----
-
 ### `SYS_THREAD_SET_AFFINITY` (38)
 
 Set or change a thread's CPU affinity.
@@ -2672,7 +2383,7 @@ takes effect immediately:
   Worst-case latency is one time slice of the thread (see
   [scheduler.md](scheduler.md) § Active migration on affinity change).
 - A **Blocked / Stopped / Created** thread observes the new affinity on
-  its next enqueue (a wake, or `SYS_THREAD_START` on start or resume).
+  its next enqueue (a wake, its `SYS_THREAD_START`, or the release of a hold).
 
 If `cpu_id` names an offline CPU, the call fails with `InvalidArgument`.
 
@@ -2692,119 +2403,139 @@ returns.
 
 ### `SYS_THREAD_READ_REGS` (39)
 
-Read the full register state of a stopped or blocked thread into a caller-supplied buffer.
+Copy a window of the register state of a held or blocked thread into a caller-supplied buffer. One
+image holds the whole state: the general registers first, then the extended state (floating point,
+SIMD and vector).
 
 **Arguments:**
 
 | # | Name | Description |
 |---|---|---|
 | 0 | `thread_cap` | Thread capability (Observe rights) |
-| 1 | `buf_ptr` | Pointer to buffer in caller's address space |
-| 2 | `buf_size` | Size of the buffer in bytes |
+| 1 | `offset` | Byte offset into the image |
+| 2 | `buf_ptr` | Destination buffer in the caller's address space |
+| 3 | `len` | Byte count, `1..=MAX_THREAD_MEM_COPY` (4096) |
 
-**Return:** `rax`/`a0`: number of bytes written on success; `rdx`/`a1`: the state the thread
-was held in, written only after the copy: `THREAD_REGS_STOPPED` (0), `THREAD_REGS_FAULT` (1) or
-`THREAD_REGS_SYSCALL` (2); `SyscallError` on failure.
+**Return:** `rax`/`a0`: the bytes copied, `min(len, size - offset)`, or 0 for an `offset` at or past
+the image's end; `SyscallError` on failure. On success `rdx`/`a1`: `size`, the image's size in
+bytes; `rsi`/`a2`: the state the thread was held in, `THREAD_REGS_STOPPED` (0), `THREAD_REGS_FAULT`
+(1) or `THREAD_REGS_SYSCALL` (2). Both are written only after the copy.
 
-The thread MUST be `Stopped` (`THREAD_REGS_STOPPED`), or `Blocked`: in a fault or an upcall
-delivery (`THREAD_REGS_FAULT`), awaiting a fault-handler reply (`BlockedOnFault`), which lets a
-bound fault handler inspect the faulting registers (see
-[`docs/fault-handling.md`](../../../docs/fault-handling.md)), or queued for the handler's receive
-(`BlockedOnSend` with the delivery marked), or blocked in a syscall in any other state
-(`THREAD_REGS_SYSCALL`): a call, a receive, a wait, or a sleep. The kernel decides the reported
-state under the same scheduling-lock hold as its copy of the frame, so the two agree. A thread an
-address-space hold stopped inside a delivery or a syscall is reported as that delivery or syscall,
-which it resumes at the release ([`SYS_ASPACE_HOLD`](#sys_aspace_hold-71)). The frame of
-a thread blocked in a syscall is the one its syscall entry saved: its instruction pointer is as that
-frame holds it, past the `syscall` instruction on x86-64 and at the `ecall` on riscv64, as for a
-fault-blocked thread at a syscall-point upcall
-([docs/fault-handling.md § Delivery points](../../../docs/fault-handling.md#delivery-points)), and
-its result registers are unspecified until the syscall returns, since they still hold what the
-thread entered the syscall with. A read of a blocked thread races its wake: the call returns the
-frame or `InvalidState`, never a torn frame, so an observer that meets `InvalidState` looks at the
-thread again.
-The buffer receives the kernel's architecture-specific `TrapFrame`
+**The state read.** The thread MUST be stopped by a hold of its address space, or `Blocked`:
+
+- `THREAD_REGS_STOPPED`: the hold stopped it in user mode.
+- `THREAD_REGS_FAULT`: it is in a fault or an upcall delivery, awaiting the handler's reply
+  (`BlockedOnFault`), which lets a bound fault handler inspect the faulting registers (see
+  [`docs/fault-handling.md`](../../../docs/fault-handling.md)), or queued for the handler's receive
+  (`BlockedOnSend` with the delivery marked).
+- `THREAD_REGS_SYSCALL`: it is blocked in a syscall: a call, a receive, a wait, or a sleep.
+
+A thread a hold stopped inside a delivery or a syscall is reported as that delivery or syscall,
+which it resumes at the release ([`SYS_ASPACE_HOLD`](#sys_aspace_hold-71)). The kernel decides the
+reported state under the same scheduling-lock hold as its copy of the bytes, so the two agree within
+one call. Two calls agree only when nothing resumed the thread between them: a hold or a withheld
+fault reply gives a caller that. A read of a blocked thread races its wake: the call returns the
+bytes or `InvalidState`, never a torn window, so an observer that meets `InvalidState` looks at the
+thread again. A `Blocked` thread is read once it is `current` on no CPU with its save published; a
+call that finds it still switching out waits for that switch to finish.
+
+**General registers.** The image starts with the kernel's architecture-specific `TrapFrame`
 (`core/kernel/src/arch/x86_64/trap_frame.rs`, `core/kernel/src/arch/riscv64/trap_frame.rs`);
 `abi/syscall` publishes its size and its instruction- and stack-pointer offsets per architecture, on
-x86-64 its `rflags`, `rax`, `rdi` and `fs_base` offsets, and on riscv64 its `x1` offset, the base
-of the integer registers (`REGS_X86_64_*`, `REGS_RISCV64_*`), and the kernel asserts its
-`TrapFrame` against them at compile time. On x86-64 every entry zeroes the frame's `fs_base` word,
-since the kernel keeps a thread's TLS base in its saved switch state, and the call fills that word
-of the file with the base; a write of the file ignores it. On riscv64 the TLS base is `tp`, which
-the frame holds. If `buf_size` is smaller than the required size, the call fails with
-`InvalidArgument`.
+x86-64 its `rflags`, `rax`, `rdi` and `fs_base` offsets, and on riscv64 its `x1` offset, the base of
+the integer registers (`REGS_X86_64_*`, `REGS_RISCV64_*`), and the kernel asserts its `TrapFrame`
+against them at compile time. On x86-64 the kernel keeps a thread's TLS base in its saved switch
+state and zeroes the frame's `fs_base` word at every entry; the image holds the base in that word.
+On riscv64 the TLS base is `tp`, which the frame holds. The frame of a thread blocked in a syscall
+is the one its syscall entry saved: its instruction pointer is as that frame holds it, past the
+`syscall` instruction on x86-64 and at the `ecall` on riscv64, as for a fault-blocked thread at a
+syscall-point upcall ([docs/fault-handling.md § Delivery
+points](../../../docs/fault-handling.md#delivery-points)), and its result registers are unspecified
+until the syscall returns, since they still hold what the thread entered the syscall with.
 
-A thread stopped while it runs on another CPU is `Stopped` from the stop's commit, but it executes
-until that CPU deschedules it, so the call refuses it with `InvalidState` until it is `current` on
-no CPU with its last register save published; the access then runs under the target's scheduling
-lock, which every dispatch, start, and stop takes. The stop call that stopped the thread returns
-only once it has left its CPU with its save published (see
-[`SYS_THREAD_STOP`](#sys_thread_stop-20)), except a restarted
-stopper's call whose slot no longer names the target, so a caller that issues this after its own
-stop returns is not refused for this reason. A `Blocked` thread is accessed once it is `current`
-on no CPU with its save published; a call that finds it still switching out waits for that switch
-to finish.
+**Extended registers.** At `REGS_X86_64_SIZE` or `REGS_RISCV64_SIZE` the image continues with the
+thread's extended-state save area, which every switch-out of a thread that used the state writes;
+the `EXT_REGS_*` offsets below count from there. On x86-64 it is the XSAVE area, in standard format,
+for the components of `EXT_REGS_X86_64_XCR0` (x87, SSE and AVX): `xmm`*i* at byte 160 + 16*i*,
+`XSTATE_BV` at 512, and the upper halves of `ymm`*i* at 576 + 16*i*, 832 bytes in all (Intel SDM
+Vol. 1 § 13.4); a component whose `XSTATE_BV` bit is clear holds its initial value whatever its
+bytes say, apart from `MXCSR` (bytes 24..28), which the area always holds (Intel SDM Vol. 1 § 13.7
+and § 13.8.1). On riscv64 it is `f0`..`f31` from `EXT_REGS_RISCV64_F0_OFFSET`, then `fcsr`,
+`vstart`, `vl`, `vtype` and `vcsr` as one `u64` each at their `EXT_REGS_RISCV64_*` offsets, then
+`v0`..`v31` from `EXT_REGS_RISCV64_V0_OFFSET`, `vlenb` bytes each, so `size` is `REGS_RISCV64_SIZE`
+plus that offset plus 32 `vlenb`, and `vlenb` is a 32nd of the bytes past it. Thread creation writes
+the initial state into the area, so a thread that has not used the state reads that state, which its
+first load starts from: on x86-64 `XSTATE_BV` 0 (every component initial), the x87 control word
+0x037F, `MXCSR` 0x1F80 (every SIMD floating-point exception masked; XRSTOR loads `MXCSR` whatever
+`XSTATE_BV` holds), and every other byte zero; on riscv64 every byte zero (`fcsr` 0, `vl` 0 and
+`vtype` 0).
+
+The image holds nothing but the thread's own register state. It is read in windows because riscv64's
+grows with `VLEN` past what one call copies. The kernel copies the window into the CPU's syscall
+scratch buffer under the target's scheduling lock, then copies it to `buf_ptr`.
 
 **Capability requirement:** `thread_cap` MUST have Observe rights.
 
-**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Observe), `InvalidState`
-(thread neither stopped and descheduled nor blocked), `InvalidArgument` (buffer too small,
-null pointer, or no register frame), `InvalidAddress` (buffer outside the user range, or a fault on
-it that is unhandled; restartable, § Restartable Syscalls).
+**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Observe), `InvalidState` (the
+thread is neither stopped by a hold nor blocked), `InvalidArgument` (`len` 0 or above
+`MAX_THREAD_MEM_COPY`), `InvalidAddress` (the buffer not wholly in the user range or on a page of
+device memory or above the top of RAM, or a fault on it that is unhandled; restartable, §
+Restartable Syscalls).
 
 ---
 
 ### `SYS_THREAD_WRITE_REGS` (40)
 
-Write register state into a stopped thread from a caller-supplied buffer.
+Write the general registers of a thread that has not started, or of one in a fault or an upcall
+delivery.
 
 **Arguments:**
 
 | # | Name | Description |
 |---|---|---|
 | 0 | `thread_cap` | Thread capability (Control rights) |
-| 1 | `buf_ptr` | Pointer to register file buffer in caller's address space |
-| 2 | `buf_size` | Size of the buffer in bytes |
+| 1 | `buf_ptr` | Pointer to a register file in the caller's address space: the general registers of § `SYS_THREAD_READ_REGS`'s image |
+| 2 | `buf_size` | Size of the buffer in bytes, at least `REGS_X86_64_SIZE` or `REGS_RISCV64_SIZE` |
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
-The thread MUST be in `Stopped` state, or fault-blocked awaiting a fault-handler
-reply (`BlockedOnFault`) — the latter lets a bound fault handler advance the PC
-or otherwise edit the faulting thread before replying (see
-[`docs/fault-handling.md`](../../../docs/fault-handling.md)). A write to a thread a stop left in a
-cancelled fault or upcall delivery takes effect when the handler of the delivery the next start
-makes resumes it; that delivery's message still reports the fault as taken
-([`SYS_THREAD_STOP`](#sys_thread_stop-20)). A thread blocked in a syscall in any
-other state, which `SYS_THREAD_READ_REGS` reads, is refused with `InvalidState`: the syscall's
-return still writes the frame. So is a thread an address-space hold stopped, which resumes its
-delivery or syscall at the release ([`SYS_ASPACE_HOLD`](#sys_aspace_hold-71)). The kernel sanitizes
-the frame per architecture ([arch-interface.md](arch-interface.md) § `trap_frame` —
-`arch::current::trap_frame`): a non-user instruction pointer (on x86-64, also a non-user
-stack pointer) is rejected with `InvalidArgument`; x86-64 forces ring-3 selectors and
-clears privileged RFLAGS bits; RISC-V discards the supplied `sstatus` and resumes the thread
-with the value a first entry gets (SPIE set; SPP, SIE, SUM, and MXR clear; FS and VS Off). The
-thread's next switch-in sets FS and VS Clean when the thread uses F, D or V, so it resumes with its
-state live; a thread that has not used them resumes with them Off, and its first F/D/V
-instruction traps and makes its state live.
+The thread MUST be one of:
 
-A thread stopped while it runs on another CPU is `Stopped` from the stop's commit, but it executes
-until that CPU deschedules it, so the call refuses it with `InvalidState` until it is `current` on
-no CPU with its last register save published; the access then runs under the target's scheduling
-lock, which every dispatch, start, and stop takes. The stop call that stopped the thread returns
-only once it has left its CPU with its save published (see
-[`SYS_THREAD_STOP`](#sys_thread_stop-20)), except a restarted
-stopper's call whose slot no longer names the target, so a caller that issues this after its own
-stop returns is not refused for this reason. A fault-blocked thread is accessed once it is
-`current` on no CPU with its save published; a call that finds it still switching out waits for
-that switch to finish.
+- `Created`: the file becomes the registers the thread enters user mode with at its start, its entry
+  point, stack pointer, first argument and TLS base among them. A start is refused until a file was
+  written; a later write replaces the earlier one. The kernel does not align the stack pointer,
+  which the caller sets as its entry ABI requires (`shared/syscall`'s wrapper does).
+- In a fault or an upcall delivery, awaiting the handler's reply (`BlockedOnFault`): a bound fault
+  handler can advance the instruction pointer or otherwise edit the thread before it replies (see
+  [`docs/fault-handling.md`](../../../docs/fault-handling.md)).
+
+A thread blocked in a syscall in any other state, which `SYS_THREAD_READ_REGS` reads, is refused
+with `InvalidState`: the syscall's return still writes the frame. So is a thread an address-space
+hold stopped, which resumes its delivery or syscall at the release
+([`SYS_ASPACE_HOLD`](#sys_aspace_hold-71)).
+
+The kernel sanitizes the file per architecture ([arch-interface.md](arch-interface.md) §
+`trap_frame` — `arch::current::trap_frame`): a non-user instruction pointer (on x86-64, also a
+non-user stack pointer or `fs_base`) is rejected with `InvalidArgument`; x86-64 forces ring-3
+selectors and clears privileged RFLAGS bits; RISC-V discards the supplied `sstatus` and resumes the
+thread with the value a first entry gets (SPIE set; SPP, SIE, SUM, and MXR clear; FS and VS Off).
+The thread's next switch-in sets FS and VS Clean when the thread uses F, D or V, so it resumes with
+its state live; a thread that has not used them resumes with them Off, and its first F/D/V
+instruction traps and makes its state live. The TLS base is the file's `fs_base` word on x86-64,
+which the kernel stores in the thread's saved switch state, and `tp` on RISC-V. The extended
+registers are not written.
+
+The write runs under the target's scheduling lock, which every start, dispatch and wake takes. A
+fault-blocked thread is written once it is `current` on no CPU with its save published; a call that
+finds it still switching out waits for that switch to finish.
 
 **Capability requirement:** `thread_cap` MUST have Control rights.
 
-**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Control), `InvalidState`
-(thread neither stopped and descheduled nor fault-blocked, a thread blocked in a syscall
-included, or stopped by an address-space hold), `InvalidArgument` (buffer too small, null
-pointer, no register frame, or illegal register values), `InvalidAddress` (buffer outside
-the user range, or a fault on it that is unhandled; restartable, § Restartable Syscalls).
+**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Control), `InvalidState` (the
+thread is neither `Created` nor awaiting a fault reply, a thread blocked in a syscall and one
+stopped by an address-space hold included), `InvalidArgument` (buffer too small, null pointer, or
+illegal register values), `InvalidAddress` (buffer outside the user range, or a fault on it that is
+unhandled; restartable, § Restartable Syscalls).
 
 ---
 
@@ -2823,20 +2554,20 @@ Copy bytes from the address space a thread executes in into a caller-supplied bu
 
 **Return:** `rax`/`a0`: `len` on success; `SyscallError` on failure.
 
-The thread need not be stopped: the copy reads the thread's address space, not the thread, so a
-debugger stops the thread (and the space's other threads) for a view no store of theirs changes
-mid-copy ([docs/fault-handling.md § Debugging](../../../docs/fault-handling.md#debugging)). The
-kernel pins the address space while the thread is not `Exited`, then, under the space's page-table
-lock, checks that every page of `[va, va + len)` is mapped by a 4 KiB user leaf of normal memory and
-copies the range into the CPU's syscall scratch buffer (`syscall::scratch`), all of it or none; the
-lock keeps an unmap from running between the check and the copy. It then copies the scratch buffer
-to `buf_ptr`. Pages are read
-through the kernel's mapping of their frames, so the thread's own read permission does not gate the
-read (an execute-only page reads). A page that is not present fails the call: the kernel does not
-fault a page in, and the target's pager is not asked. Device memory (an uncacheable mapping, such as
-an `SYS_MMIO_MAP` one, which `SYS_MEM_PROTECT` leaves uncacheable) is refused, since its frame need
-not be RAM the kernel's mapping covers, and so is a page whose frame lies at or above the top of
-RAM, which that mapping does not cover. On an error the buffer's contents are unspecified.
+The thread need not be held: the copy reads the thread's address space, not the thread, so a
+debugger holds the space for a view no store of its threads changes mid-copy
+([docs/fault-handling.md § Debugging](../../../docs/fault-handling.md#debugging)). The kernel pins
+the address space while the thread is not `Exited`, then, under the space's page-table lock, checks
+that every page of `[va, va + len)` is a mapped user page of normal memory, a page of a large leaf
+included, and copies the range into the CPU's syscall scratch buffer (`syscall::scratch`), all of it
+or none; the lock keeps an unmap from running between the check and the copy. It then copies the
+scratch buffer to `buf_ptr`. Pages are read through the kernel's mapping of their frames, so the
+thread's own read permission does not gate the read (an execute-only page reads). A page that is not
+present fails the call: the kernel does not fault a page in, and the target's pager is not asked.
+Device memory (an uncacheable mapping, such as an `SYS_MMIO_MAP` one, which `SYS_MEM_PROTECT` leaves
+uncacheable) is refused, since its frame need not be RAM the kernel's mapping covers, and so is a
+page whose frame lies at or above the top of RAM, which that mapping does not cover. On an error the
+buffer's contents are unspecified.
 
 **Capability requirement:** `thread_cap` MUST have Control rights. Read access needs `CONTROL`, not
 `OBSERVE`, because the space's memory holds whatever the process keeps, which register state does
@@ -2845,10 +2576,10 @@ not ([docs/capability-model.md § Thread](../../../docs/capability-model.md#thre
 **Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Control), `InvalidState` (the
 thread has exited, has no address space, or its address space's teardown has begun),
 `InvalidArgument` (`len` 0 or above `MAX_THREAD_MEM_COPY`), `InvalidAddress` (`[va, va + len)` or
-the buffer not wholly in the user range, a page of the range not present, mapped by
-no 4 KiB leaf, device memory, or above the top of RAM, the buffer on a page of device memory or
-above the top of RAM, which the kernel copies only through its map of RAM, or a fault on the buffer
-that is unhandled; restartable, § Restartable Syscalls).
+the buffer not wholly in the user range, a page of the range not present, device memory, or above
+the top of RAM, the buffer on a page of device memory or above the top of RAM, which the kernel
+copies only through its map of RAM, or a fault on the buffer that is unhandled; restartable, §
+Restartable Syscalls).
 
 ---
 
@@ -2868,36 +2599,34 @@ Copy bytes from a caller-supplied buffer into the address space a thread execute
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
-The kernel copies the buffer into the CPU's syscall scratch buffer (`syscall::scratch`) first,
-then pins the address space as
-`SYS_THREAD_READ_MEM` does and, under the space's page-table lock, checks every page of
-`[va, va + len)` before it writes any: each MUST be mapped by a 4 KiB user leaf of normal memory
-whose frame lies below the top of RAM, and either writable by the thread, or read-only with
-`THREAD_MEM_TEXT` set, mapped through a capability that carried WRITE or EXECUTE, and the page's
-frame mapped exactly once across every address space and not marked as shared text (§ `SYS_MEM_MAP`
-(16), `MAP_SHARED_TEXT`). The write is all or nothing. A read-only
-page needs the flag so that a write to text, such as a software breakpoint, is asked for; a
-mapping capability with WRITE or EXECUTE, since one with neither (a firmware table, a page lent
-read-only) gave its holder no right to change or run what the page holds (see
-[memory-internals.md § Leaf Grant](memory-internals.md#leaf-grant)); and its frame mapped once and
-unmarked, since a frame mapped elsewhere too may be another process's text or data, and a marked
-frame is text its mapper shares with any process that maps it later, which the write would change
-through this thread's capability. procmgr's ELF loader maps text through an Execute-bearing
-capability ([services/procmgr/README.md](../../../services/procmgr/README.md) § Responsibilities),
-so the text of a process whose image is its own, a private or pinned one, takes the write. Text a
-process shares with the other instances of its binary carries the shared-text mark memmgr maps it
-with and refuses it, however many instances map it, until memmgr gives the process a copy of its own
-of the page (`MAKE_PRIVATE`), and its read-only data
-segments, mapped through Map-only capabilities, refuse it always. The frame is
-written through the kernel's mapping of it; the thread's mapping is not changed, so W^X holds for
-every user mapping. Every write synchronises instruction fetch on every CPU before the call returns,
-whatever the target's leaves grant, since a writable page's frame may be mapped executable elsewhere
-([memory-model.md § Instruction-Fetch
+The kernel copies the buffer into the CPU's syscall scratch buffer (`syscall::scratch`) first, then
+pins the address space as `SYS_THREAD_READ_MEM` does and, under the space's page-table lock, checks
+every page of `[va, va + len)` before it writes any: each MUST be a mapped user page of normal
+memory, a page of a large leaf included, whose frame lies below the top of RAM, and either writable
+by the thread, or read-only with `THREAD_MEM_TEXT` set, mapped through a capability that carried
+WRITE or EXECUTE, and the page's frame mapped exactly once across every address space and not marked
+as shared text (§ `SYS_MEM_MAP` (16), `MAP_SHARED_TEXT`). The write is all or nothing. A read-only
+page needs the flag so that a write to text, such as a software breakpoint, is asked for; a mapping
+capability with WRITE or EXECUTE, since one with neither (a firmware table, a page lent read-only)
+gave its holder no right to change or run what the page holds (see [memory-internals.md § Leaf
+Grant](memory-internals.md#leaf-grant)); and its frame mapped once and unmarked, since a frame
+mapped elsewhere too may be another process's text or data, and a marked frame is text its mapper
+shares with any process that maps it later, which the write would change through this thread's
+capability. procmgr's ELF loader maps text through an Execute-bearing capability
+([services/procmgr/README.md](../../../services/procmgr/README.md) § Responsibilities), so the text
+of a process whose image is its own, a private or pinned one, takes the write. Text a process shares
+with the other instances of its binary carries the shared-text mark memmgr maps it with and refuses
+it, however many instances map it, until memmgr gives the process a copy of its own of the page
+(`MAKE_PRIVATE`), and its read-only data segments, mapped through Map-only capabilities, refuse it
+always. The frame is written through the kernel's mapping of it; the thread's mapping is not
+changed, so W^X holds for every user mapping. Every write synchronises instruction fetch on every
+CPU before the call returns, whatever the target's leaves grant, since a writable page's frame may
+be mapped executable elsewhere ([memory-model.md § Instruction-Fetch
 Coherence](../../../docs/memory-model.md#instruction-fetch-coherence)).
 
 A thread of the space that runs during the write may run or read old or new bytes, and on x86-64 a
 thread running on another CPU may run an instruction it had fetched before the write; a debugger
-stops the space's threads around a text write
+holds the space around a text write
 ([docs/fault-handling.md § Debugging](../../../docs/fault-handling.md#debugging)).
 
 **Capability requirement:** `thread_cap` MUST have Control rights.
@@ -2955,9 +2684,9 @@ no run and its own `start`, which only a call at the top does. Runs are written 
 address order and two runs of one call are never adjacent with one protection; the last run of one
 call and the first of the next may be, and a caller joins them.
 
-The thread need not be stopped. The listing is a snapshot of each page-table entry when the walk
+The thread need not be held. The listing is a snapshot of each page-table entry when the walk
 read it, and a space whose threads run, or whose mappings change, between calls can list a layout
-no single instant held; a core writer stops the space's threads first.
+no single instant held; a core writer holds the space first (§ `SYS_ASPACE_HOLD`).
 
 **Capability requirement:** `thread_cap` MUST have Control rights, as for `SYS_THREAD_READ_MEM`:
 the layout belongs to the space, not to the thread.
@@ -2970,67 +2699,17 @@ on it that is unhandled; restartable, § Restartable Syscalls).
 
 ---
 
-### `SYS_THREAD_READ_EXT_REGS` (68)
-
-Copy part of a stopped or blocked thread's extended register state (floating point, SIMD and
-vector) into a caller-supplied buffer.
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `thread_cap` | Thread capability (Observe rights) |
-| 1 | `offset` | Byte offset into the state's image |
-| 2 | `buf_ptr` | Destination buffer in the caller's address space |
-| 3 | `len` | Byte count, `1..=MAX_THREAD_MEM_COPY` (4096) |
-
-**Return:** `rax`/`a0`: the bytes copied, `min(len, size - offset)`, or 0 for an `offset` at or past
-the image's end; `rdx`/`a1`: `size`, the image's size in bytes; `SyscallError` on failure.
-
-The image is the thread's extended-state save area, which every switch-out of a thread that used
-the state writes. On x86-64 it is the XSAVE area, in standard format, for the components of
-`EXT_REGS_X86_64_XCR0` (x87, SSE and AVX): `xmm`*i* at byte 160 + 16*i*, `XSTATE_BV` at 512, and
-the upper halves of `ymm`*i* at 576 + 16*i*, 832 bytes in all (Intel SDM Vol. 1 § 13.4); a
-component whose `XSTATE_BV` bit is clear holds its initial value whatever its bytes say, apart from
-`MXCSR` (bytes 24..28), which the image always holds (Intel SDM Vol. 1 § 13.7 and § 13.8.1). On
-riscv64 it is `f0`..`f31` from `EXT_REGS_RISCV64_F0_OFFSET`, then `fcsr`, `vstart`, `vl`, `vtype`
-and `vcsr` as one `u64` each at their `EXT_REGS_RISCV64_*` offsets, then `v0`..`v31` from
-`EXT_REGS_RISCV64_V0_OFFSET`, `vlenb` bytes each, so `size` is that offset plus 32 `vlenb`, and
-`vlenb` is a 32nd of the bytes past it. Thread creation writes the initial state into the area, so
-a thread that has not used the state reads that state, which its first load starts from: on x86-64
-`XSTATE_BV` 0 (every component initial), the x87 control word 0x037F, `MXCSR` 0x1F80 (every SIMD
-floating-point exception masked; XRSTOR loads `MXCSR` whatever `XSTATE_BV` holds), and every other
-byte zero; on riscv64 every byte zero (`fcsr` 0, `vl` 0 and `vtype` 0). The image holds nothing but
-the thread's own register state. The image is read in parts because riscv64's grows with `VLEN`
-past what one call copies.
-
-The thread MUST be held still as for `SYS_THREAD_READ_REGS`: `Stopped` and `current` on no CPU
-with its last save published, or `Blocked` (fault-blocked, or blocked in a syscall), which the call
-waits to finish switching out; the state it was held in is reported by `SYS_THREAD_READ_REGS`, not
-here. The kernel copies the requested bytes into the
-CPU's syscall scratch buffer under the target's scheduling lock, then copies them to `buf_ptr` and
-writes `size` only after that copy.
-
-**Capability requirement:** `thread_cap` MUST have Observe rights, as for `SYS_THREAD_READ_REGS`:
-the state is register state.
-
-**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Observe), `InvalidState` (thread
-neither stopped and descheduled nor blocked), `InvalidArgument` (`len` 0 or above
-`MAX_THREAD_MEM_COPY`, or the thread has no save area), `InvalidAddress` (the buffer not
-wholly in the user range or on a page of device memory or above the top of RAM, or a fault on it
-that is unhandled; restartable, § Restartable Syscalls).
-
----
-
 ### `SYS_THREAD_SET_FAULT_HANDLER` (32)
 
 Bind (or clear) the per-thread fault-handler endpoint for the fault classes a mask selects. A
-kernel-unresolvable fault on the target thread is delivered as a synchronous, kernel-originated
-IPC to the receiver of its class's endpoint, suspending the thread until the handler replies; with
-no handler bound for its class the fault takes its unhandled outcome: the thread is killed, or a
-restartable syscall's copy fails with `InvalidAddress`
-([Restartable Syscalls](#restartable-syscalls)), and an upcall is not posted or is dropped. See
-[`docs/fault-handling.md`](../../../docs/fault-handling.md).
+kernel-unresolvable fault on the target thread is delivered as a synchronous, kernel-originated IPC
+to the receiver of its class's endpoint, suspending the thread until the handler replies; with no
+handler bound for its class the fault takes its unhandled outcome: the thread is killed, or a
+restartable syscall's copy fails with `InvalidAddress` ([Restartable
+Syscalls](#restartable-syscalls)), and an upcall is not posted or is dropped. See
+[`docs/fault-handling.md`](../../../docs/fault-handling.md). A thread created in its creator's
+address space starts with the creator's bindings (§ `SYS_CAP_CREATE_THREAD`); this call changes
+them.
 
 **Arguments:**
 
@@ -3112,43 +2791,13 @@ on success `rdx`/`a1` carries the bound badge (`0` when unbound).
 The class's endpoint and badge are read once under the target thread's `sched_lock`, where the
 binders publish them, so the badge is the one bound with the endpoint the flag reports. The call
 creates no capability and returns no endpoint or kernel address; the badge is the derivation badge
-of the cap a binder bound or the copy of one (see
+of the cap a binder bound, or of the one the thread's creator was bound with (see
 [cross-boundary-disclosure.md](cross-boundary-disclosure.md)).
 
 **Capability requirement:** `thread_cap` MUST have Control rights.
 
 **Errors:** `InvalidArgument` (`class` is not exactly one class bit; checked first),
 `InvalidCapability` (bad thread cap), `InsufficientRights` (the cap lacks Control).
-
----
-
-### `SYS_THREAD_INHERIT_FAULT_HANDLER` (57)
-
-Copy one thread's fault-handler bindings, per class, onto another (see
-[fault-handling.md](../../../docs/fault-handling.md) § Fault-Handler Binding and § Inheritance is
-userspace policy).
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `dst_thread_cap` | Thread capability (Control rights), the thread bound |
-| 1 | `src_thread_cap` | Thread capability (Control rights), the thread whose bindings are copied |
-| 2 | `fault_class_mask` | Classes copied, as for `SYS_THREAD_SET_FAULT_HANDLER` |
-
-**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
-
-For each selected class the destination is bound to the source's endpoint with the source's badge,
-or unbound where the source has none. The source's bindings are read once under its `sched_lock`,
-each endpoint pinned there by a reference that becomes the destination binding's own, and the
-destination's are published under its `sched_lock` as `SYS_THREAD_SET_FAULT_HANDLER` publishes
-them, with the same cancellation of a delivery in flight under a changed binding. A copy from a
-thread onto itself changes nothing. The binder needs no capability to the endpoint.
-
-**Capability requirement:** both thread caps MUST have Control rights.
-
-**Errors:** `InvalidArgument` (refused `fault_class_mask`; checked first), `InvalidCapability`
-(a bad thread cap), `InsufficientRights` (a thread cap lacks Control).
 
 ---
 
@@ -3169,9 +2818,9 @@ binding at the thread's next delivery point (see
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
 The post makes the upcall pending on the thread, written under the thread's `sched_lock` with its
-cookie and flag. Unless the thread masks upcalls (§ `SYS_THREAD_SET_UPCALL_MASK`), a block of the
-thread in a blocking syscall other than `SYS_IPC_CALL` is cancelled as `SYS_THREAD_STOP` cancels
-it, and the thread is woken: the syscall returns `Interrupted` and the upcall is delivered at its
+cookie and flag. A block of the
+thread in a blocking syscall other than `SYS_IPC_CALL` is cancelled, and the thread is woken: the
+syscall returns `Interrupted` and the upcall is delivered at its
 return. A park the thread commits after the post is refused the same way, and a call's park in
 either phase is neither cancelled nor refused, so the upcall is delivered at the call's return. A
 fault or upcall delivery in progress is left to resolve (see
@@ -3189,29 +2838,6 @@ upcall.
 `InvalidCapability` (bad thread cap), `InsufficientRights` (a right above is missing),
 `InvalidState` (the thread is `Created` or `Exited`, or has no handler bound for
 `FAULT_CLASS_UPCALL`), `QueueFull` (an upcall is already pending on the thread).
-
----
-
-### `SYS_THREAD_SET_UPCALL_MASK` (59)
-
-Set or clear the calling thread's upcall mask (see
-[fault-handling.md](../../../docs/fault-handling.md) § Asynchronous Upcalls).
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `masked` | `1` to mask upcalls, `0` to unmask them |
-
-**Return:** `rax`/`a0`: the previous mask (`0` or `1`); `SyscallError` on failure.
-
-While the mask is set a posted upcall stays pending, is not delivered, and cancels no block of the
-thread. Clearing the mask delivers a pending upcall at this syscall's return. The mask is written
-under the thread's own `sched_lock`, where a post and a park commit read it.
-
-No capability is required — this syscall acts on the calling thread implicitly.
-
-**Errors:** `InvalidArgument` (`masked` is neither `0` nor `1`).
 
 ---
 
@@ -3233,49 +2859,11 @@ Plain-Sleep Path), so a caller that needs the full duration re-checks elapsed ti
 
 No capability is required — this syscall acts on the calling thread implicitly.
 
-**Errors:** `InvalidCapability` (no current thread), `Interrupted` (the thread was stopped, or
+**Errors:** `InvalidCapability` (no current thread), `Interrupted` (the thread was
 interrupted by an upcall, before or during the sleep, unless the timer had already claimed its
 elapsed deadline). The kernel's sleep list has no capacity to exhaust, so a sleep never fails for
 room ([thread-lifecycle-and-sleep.md §
 Sleep List Invariants](thread-lifecycle-and-sleep.md#sleep-list-invariants), invariant 4).
-
----
-
-### `SYS_THREAD_BIND_NOTIFICATION` (47)
-
-Register a death observer on a thread. When the target exits or faults terminally, the
-kernel posts the two-word entry `(exit_reason, correlator)` to the bound event queue: the full
-`u64` exit reason as the payload word and the full `u64` correlator as the tag word
-(§ `SYS_EVENT_POST` (5)).
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `thread_cap` | Thread capability (Control rights) to observe |
-| 1 | `eventq_cap` | Event queue capability (Post rights) the death notification is posted to |
-| 2 | `correlator` | Caller-chosen `u64` routing tag, delivered unchanged as the tag word |
-
-**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure. If the target has
-already exited, the retained reason is delivered immediately and the call still returns 0.
-
-**Lifetime:** a binding holds a reference on the event queue object from the bind until the
-target thread is destroyed (its Thread object freed), so deleting every capability to the queue
-leaves it live: the death post still reaches it, and the queue is freed after the post, when the
-thread's teardown releases the binding's reference. A bind onto an already-exited thread posts at
-once and holds no reference
-([capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel
-Object Reference Counting).
-
-**Capability requirements:** `thread_cap` (Control), `eventq_cap` (Post).
-
-**Observer nodes:** each live binding holds one death-observer node of `eventq_cap`'s pool
-(§ `SYS_CAP_CREATE_EVENT_Q` (9), argument 2) until the target thread is destroyed; a bind onto an
-already-exited thread takes none.
-
-**Errors:** `InvalidCapability`, `InsufficientRights` (thread lacks Control or event
-queue lacks Post), `OutOfMemory` (the event queue has no free observer node), `QuotaExceeded`
-(the event queue's reference count is at its 2^30 ceiling).
 
 ---
 
@@ -3369,7 +2957,7 @@ Any number of threads may wait on one wait set. They queue in arrival order, and
 arrival of work on a member (a call queued on an endpoint, an entry posted to an event queue,
 a send to a notification that wakes no direct waiter) wakes the longest-waiting one with that
 member's badge; the others stay parked. A wake hands that one arrival to that one thread, and
-no other thread is woken for it: if the woken thread does not take the work (it is stopped or
+no other thread is woken for it: if the woken thread does not take the work (it is held or
 destroyed after the wake, or receives from another source first), the work stays ready on
 the set, and the next thread to enter the wait, or the thread the next arrival on any member
 wakes, is returned it. A pool whose other threads are all parked leaves that work untaken
@@ -3378,7 +2966,7 @@ Model, P1).
 
 The badge names a source that was ready when the wait returned, or when its readiness
 woke the caller; a source whose readiness lapsed before the call (an endpoint whose
-queued sender was stopped or destroyed, a notification a direct wait drained) is not
+queued sender was destroyed, a notification a direct wait drained) is not
 returned for it, nor a source freed while it was a member, whose member went with it. Readiness can
 still lapse between the return and the caller's receive on the source, so that receive can find
 nothing: the badge reserves nothing, and another thread waiting on the same set can take what made
@@ -3389,7 +2977,7 @@ Wait Path and § Wait Set Readiness Model, P2).
 **Capability requirement:** `wait_set_cap` must have Wait rights.
 
 **Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Wait), `Interrupted` (the
-caller was stopped or interrupted by an upcall, or the wait set was destroyed while the caller
+caller was interrupted by an upcall, or the wait set was destroyed while the caller
 waited), `WouldBlock` (a try-once found no member ready, or a bounded wait elapsed).
 
 ---
@@ -3413,7 +3001,7 @@ The kernel masks the interrupt line before delivering to the bindings on it, and
 binding as owing an acknowledgement (see [docs/architecture.md](../../../docs/architecture.md)
 — Driver Model, and § `SYS_IRQ_REGISTER`). The driver must call `SYS_IRQ_ACK` to re-enable the
 line. `SYS_IRQ_ACK` clears the acknowledgement owed by the binding of `irq_cap`'s own object (each
-copy of an Interrupt capability is an object of its own), and unmasks the line only when no
+derivation of an Interrupt capability has an object of its own), and unmasks the line only when no
 binding on it owes one, so a shared line is re-enabled once every receiver signalled since the
 last unmask has acknowledged. A new binding owes from the start, so the driver's first
 `SYS_IRQ_ACK` after registering is what lets the line deliver. An acknowledgement is
@@ -3449,7 +3037,7 @@ bound to the line.
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
-The binding lives in `irq_cap`'s own object: a copy or derivation of an Interrupt capability
+The binding lives in `irq_cap`'s own object: a derivation of an Interrupt capability
 references a fresh object over the same line (see
 [capability-model.md](../../../docs/capability-model.md) § Interrupt), so a line holds one binding
 per bound object, up to `MAX_IRQ_BINDINGS` (64), and receivers sharing a wired line each bind
@@ -3477,7 +3065,7 @@ through their own capability.
   `SYS_IRQ_ACK` (see [architecture.md](../../../docs/architecture.md) § Driver Model); the line is
   unmasked once no binding owes.
 - **Unbind.** A binding is removed when its Interrupt object is freed (its last capability deleted,
-  consumed by a split, revoked through an ancestor, or torn down with its holder's CSpace); the
+  revoked through an ancestor, or torn down with its holder's CSpace); the
   removal gives up the binding's reference on its notification's object and waits out the delivery
   running on the line's CPU. Deleting a Notification's capabilities removes no binding: the bindings
   stay, and keep the Notification, until their Interrupt objects rebind or are freed. The line
@@ -3543,16 +3131,15 @@ Permission Bitmap (IOPB).
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
-Multiple bindings may be made to the same thread, each authorising a different port range; a
-thread records at most `MAX_IOPORT_BINDINGS` (252) bindings, and binding the same
-`ioport_cap` object again reuses its record. A bind takes effect at the target's next port
-access even when the target is running on another CPU (every CPU's TSS IOPB is invalidated
-and reloaded lazily). The thread records each binding against the `ioport_cap`'s object.
-When that object is freed, because `ioport_cap` (or the copy it is) was deleted, consumed by
-a split, or revoked through an ancestor, the binding is withdrawn from the thread, whose
-bitmap is rebuilt from its remaining bindings, and every CPU reloads its TSS IOPB before its
-next port access, a CPU running the thread included (see
-[capability-model.md](../../../docs/capability-model.md) § IoPort (x86-64 only)).
+Multiple bindings may be made to the same thread, each authorising a different port range; a thread
+records at most `MAX_IOPORT_BINDINGS` (252) bindings, and binding the same `ioport_cap` object again
+reuses its record. A bind takes effect at the target's next port access even when the target is
+running on another CPU (every CPU's TSS IOPB is invalidated and reloaded lazily). The thread records
+each binding against the `ioport_cap`'s object. When that object is freed, because `ioport_cap` was
+deleted or revoked through an ancestor, the binding is withdrawn from the thread, whose bitmap is
+rebuilt from its remaining bindings, and every CPU reloads its TSS IOPB before its next port access,
+a CPU running the thread included (see [capability-model.md](../../../docs/capability-model.md) §
+IoPort (x86-64 only)).
 
 **Capability requirements:** `thread_cap` (Control rights), `ioport_cap` (Use rights).
 
@@ -3562,80 +3149,6 @@ already `Exited`),
 `MAX_IOPORT_BINDINGS` bindings through other objects), `OutOfMemory` (the first bind's
 binding table, three pages, cannot be taken from the target thread's `CSpace` pool; see
 [capability-internals.md](capability-internals.md) § IoPort Bindings).
-
----
-
-### `SYS_IRQ_SPLIT` (49)
-
-Split an interrupt range capability into two non-overlapping child capabilities at an
-IRQ id. The original capability is consumed.
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `irq_cap` | Interrupt range capability to split (Notify rights) |
-| 1 | `split_at` | IRQ id to split at; `start < split_at < start + count` |
-
-**Return:**
-
-- `rax`/`a0`: capability descriptor for the lower range `[start, split_at)` on success;
-  `SyscallError` on failure
-- `rdx`/`a1`: capability descriptor for the upper range `[split_at, start+count)` on
-  success
-
-Both children inherit the original's rights and are reparented to the original's
-derivation parent. The original `irq_cap` is consumed.
-
-**Capability requirement:** `irq_cap` must have Notify rights.
-
-Original revalidation, batched re-linking with both children pinned between batches,
-`InvalidState`, and `Interrupted`: as for `SYS_MMIO_SPLIT`.
-
-**Errors:** `InvalidState`, `Interrupted` (per above), `InvalidArgument` (`split_at` outside
-`(start, start+count)`), `InvalidCapability`, `InsufficientRights` (cap lacks Notify), `OutOfMemory`
-(the caller's `CSpace` pool cannot back the children's bodies or slots), `QuotaExceeded` (caller's
-CSpace directory structurally full).
-
----
-
-### `SYS_IOPORT_SPLIT` (51)
-
-Split an IoPort capability into two non-overlapping child capabilities at a port number.
-The original capability is consumed, which withdraws every binding made through it as
-§ `SYS_IOPORT_BIND` describes.
-
-**x86-64 only.** On RISC-V this syscall returns `NotSupported`.
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `ioport_cap` | IoPort capability to split (Use rights) |
-| 1 | `split_at` | Port number to split at; `1 <= split_at <= 0xFFFF` and `base < split_at < base + size` |
-
-**Return:**
-
-- `rax`/`a0`: capability descriptor for the lower range `[base, split_at)` on success;
-  `SyscallError` on failure
-- `rdx`/`a1`: capability descriptor for the upper range `[split_at, base+size)` on
-  success
-
-Both children inherit the original's rights and are reparented to the original's
-derivation parent. The original `ioport_cap` is consumed: every binding made through it is
-withdrawn from every bound thread (the caller included), its bitmap rebuilt and every CPU's TSS
-IOPB invalidated, before the call returns (unless a concurrent syscall pins the object, then when
-that syscall releases it). A caller that needs the ports binds a child afterwards.
-
-**Capability requirement:** `ioport_cap` must have Use rights.
-
-Original revalidation, batched re-linking with both children pinned between batches,
-`InvalidState`, and `Interrupted`: as for `SYS_MMIO_SPLIT`.
-
-**Errors:** `InvalidState`, `Interrupted` (per above), `NotSupported` (RISC-V — no I/O ports),
-`InvalidArgument` (`split_at` 0, `> 0xFFFF`, or outside `(base, base+size)`), `InvalidCapability`,
-`InsufficientRights` (cap lacks Use), `OutOfMemory` (the caller's `CSpace` pool cannot back the
-children's bodies or slots), `QuotaExceeded` (caller's CSpace directory structurally full).
 
 ---
 
@@ -3688,7 +3201,7 @@ not carry it.
 `InsufficientRights` (it lacks Mint), `QuotaExceeded` (no CPU a message can reach has a free slot;
 or the caller's `CSpace` directory is structurally full), `OutOfMemory` (the caller's `CSpace` pool
 cannot fund the capability's body or slot; a refill cures it), `InvalidState` (the authority's slot
-is held by an in-flight revoke, move, transfer, or range split). Nothing changes on an error.
+is held by an in-flight revoke, move, or transfer). Nothing changes on an error.
 
 ---
 
@@ -3719,7 +3232,7 @@ becomes the route's holder.
 A line already routed in `mode` gains the object as a further holder; through an object that holds
 the route already the call changes nothing. The route, and so the line's CPU, slot and mode, lasts
 until neither a holder nor a binding remains: a holder holds it until its object is freed (its
-last capability deleted, consumed by a split, revoked through an ancestor, or torn down with its
+last capability deleted, revoked through an ancestor, or torn down with its
 holder's CSpace), and a binding until its own object is (§ `SYS_IRQ_REGISTER`, Unbind). The
 release masks the line, frees its slot and forgets its mode, so the next route may take another
 CPU and record another mode.
@@ -3789,235 +3302,7 @@ remapping). Nothing changes on an error.
 
 ---
 
-## Thread Configuration Syscalls
-
-### `SYS_THREAD_CONFIGURE` (23)
-
-Set the entry point, initial stack pointer, first-argument register, and TLS base for
-a thread in the `Created` state. Must be called after `SYS_CAP_CREATE_THREAD` (which
-binds the thread's address space and CSpace) and before `SYS_THREAD_START`.
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `thread_cap` | Thread capability (Control rights) |
-| 1 | `entry` | Virtual address of the thread entry point |
-| 2 | `stack_top` | Initial stack pointer (rounded to the entry ABI's stack alignment) |
-| 3 | `arg` | Value passed in the first argument register |
-| 4 | `tls_base` | Initial TLS base (`fs_base` on x86-64; `tp` on RISC-V) |
-
-**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
-
-The thread must be in the `Created` state; calling on a thread in any other state
-returns `InvalidArgument`. The initial trap frame is built on the thread's kernel
-stack so the first scheduler switch enters user mode at `entry`.
-
-**Capability requirement:** `thread_cap` must have Control rights.
-
-**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Control),
-`InvalidArgument` (thread not in the Created state, `entry` or `tls_base` at or above the
-user VA top, or `stack_top`, as passed or after rounding to the entry ABI's alignment, above
-it; on x86-64 the rounding is `(stack_top & !0xF) - 8`, so a `stack_top` below 16 wraps
-above it).
-
----
-
-## Cross-CSpace Syscalls
-
-### `SYS_CAP_COPY` (24)
-
-Copy a capability from the caller's CSpace into another CSpace, creating a new
-derivation tree node (child of the source slot).
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `src_cap` | Capability to copy (source slot in caller's CSpace) |
-| 1 | `dst_cspace_cap` | Target CSpace capability (Insert rights) |
-| 2 | `dst_slot` | Destination slot index in the target CSpace, or `0` to let the kernel allocate a free slot (slot 0 is permanently null, so it is a safe "kernel picks" sentinel) |
-| 3 | `rights_mask` | Rights for the copy; the effective rights are `rights_mask & source_rights` (bits the source lacks are silently masked off, not rejected) |
-
-**Return:** `rax`/`a0`: the destination capability handle (slot index plus generation) on
-success; `SyscallError` on failure.
-
-The copy is a derivation (child of `src_cap` in the tree). Both the original and
-the copy remain valid. The copy of an `Mmio`, `IoPort`, or `Interrupt` capability references a
-fresh object, as for `SYS_CAP_DERIVE`. With `dst_slot == 0` the kernel auto-allocates a free
-slot (and returns it); with a non-zero `dst_slot` the cap is placed at that
-caller-chosen index — the path init uses to populate well-known slots in new
-service CSpaces before starting their threads. This caller-chosen-slot mode
-absorbed the former `SYS_CAP_INSERT`, whose number 32 `SYS_THREAD_SET_FAULT_HANDLER` now
-reuses.
-
-A high explicit `dst_slot` materialises every intermediate leaf page up to
-its own, drawn from the destination's slot-page pool (donor-funded, in
-bounded batches outside the heavyweight locks, with interrupts taken between
-batches). When the pool cannot cover
-the required growth the call fails with `OutOfMemory` before consuming any
-pool page. Leaves grown for a placement that then fails — the target slot
-turns out to be occupied, or a concurrent pool consumer starves the final
-grow — stay behind as ordinary free capacity, and the pool pages they
-consumed stay spent (see [capability-internals.md](capability-internals.md) § Storage:
-Hybrid Radix Directory).
-
-**Capability requirements:** `src_cap` (any non-null capability; no right is checked),
-`dst_cspace_cap` (Insert).
-
-The source is revalidated under the derivation lock before the copy is linked
-beneath it (see [capability-internals.md](capability-internals.md) § Global
-Derivation Lock): a source a concurrent delete, move, or revoke freed meanwhile
-fails with `InvalidCapability`, and one with a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, an IPC
-capability transfer, or a range split in flight with `InvalidState`. With a non-zero `dst_slot`, if
-every other reference to the
-destination CSpace goes while the call is backing the leaves up to that index,
-the call reclaims that CSpace and fails with `InvalidCapability`; a caller bound
-to it is stopped and the call never returns (see
-[capability-model.md](../../../docs/capability-model.md) § "Kill process" pattern).
-
-**Errors:** `InvalidCapability`, `InvalidState` (a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, an IPC
-capability transfer, or a range split is in flight on the source), `InsufficientRights` (dst CSpace
-lacks Insert), `InvalidArgument` (dst_slot occupied or out of range), `OutOfMemory` (slot-page pool
-exhausted, or the dst CSpace pool cannot back an `Mmio`, `IoPort`, or `Interrupt` copy's object),
-`QuotaExceeded` (dst CSpace directory structurally full, an `Mmio`, `IoPort`, or `Interrupt`
-source's range already has `RANGE_COPY_LIMIT` (2^31 - 1) live copies, or any other source's object
-has its reference count at its 2^30 ceiling).
-
----
-
-### `SYS_CAP_MOVE` (25)
-
-Move a capability from the caller's CSpace into another CSpace (or within its
-own). Transfer semantics: the source slot is cleared; the destination inherits
-the source's derivation position, including every capability derived from it.
-An explicit high `dst_slot` follows `SYS_CAP_COPY`'s growth contract (every
-intermediate leaf materialised from the destination's pool; `OutOfMemory`
-without consumption when the pool cannot cover it).
-
-The derived children are re-linked under the destination in batches with the
-derivation lock released between them (a slot can have arbitrarily many
-children; see [capability-internals.md](capability-internals.md) § Move).
-Between batches both slots are pinned exactly as a `SYS_CAP_REVOKE` root is,
-so the operations listed under `SYS_CAP_REVOKE` refuse them with
-`InvalidState`; a `SYS_CAP_REVOKE` on an ancestor still reaches every node.
-A concurrent deriver extending the child list faster than it is moved returns
-`Interrupted`, leaving the capability live in both slots with the destination
-a derived child of the source — a `SYS_CAP_REVOKE` on the source reclaims
-it, so nothing is left outside the caller's reach even when the destination
-index was auto-allocated. A CSpace whose teardown drain has begun is
-draining, and the move treats it as gone (see
-[capability-internals.md](capability-internals.md) § Teardown Drain). When the
-destination CSpace dies, the move fails with `InvalidState`: the source keeps
-the capability and every child, the drain re-linking the migrated children
-under the source. When the source CSpace dies, the move completes where it
-stands, and the drain re-links the destination and the source's unmigrated
-children under the source's parent.
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `src_cap` | Capability to move (source slot in caller's CSpace) |
-| 1 | `dst_cspace_cap` | Target CSpace capability (Insert rights) |
-| 2 | `dst_slot` | Destination slot index in the target CSpace, or `0` to let the kernel allocate a free slot |
-
-**Return:** `rax`/`a0`: the destination capability handle on success;
-`SyscallError` on failure.
-
-**Capability requirements:** `src_cap` (any), `dst_cspace_cap` (Insert).
-
-With a non-zero `dst_slot`, if every other reference to the destination CSpace
-goes while the call is backing the leaves up to that index, the call reclaims
-that CSpace and fails with `InvalidCapability`; a caller bound to it is stopped
-and the call never returns (see
-[capability-model.md](../../../docs/capability-model.md) § "Kill process" pattern).
-
-**Errors:** `InvalidCapability` (also: an ancestor's revoke freed the
-capability while the move was in flight), `InsufficientRights` (dst CSpace
-lacks Insert), `InvalidArgument` (dst_slot occupied or out of range),
-`OutOfMemory` (slot-page pool exhausted), `QuotaExceeded` (dst CSpace directory
-structurally full, or the object's reference count is at its 2^30 ceiling: the destination takes
-its reference before the source releases its own), `InvalidState` (a `SYS_CAP_REVOKE`, another
-`SYS_CAP_MOVE`, an IPC capability transfer, or a range split is in flight on the source slot; or
-the destination slot was freed while the move was in flight — the source keeps the capability),
-`Interrupted` (liveness backstop, per above).
-
----
-
 ## Address Space Syscalls
-
-### `SYS_ASPACE_QUERY` (41)
-
-Translate a user virtual address to its mapped physical address.
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `aspace_cap` | AddressSpace cap slot (must have `READ` right) |
-| 1 | `virt` | Page-aligned virtual address to translate (user half only) |
-
-**Return:** `rax`/`a0`: the mapped physical address on success; negative
-`SyscallError` on failure.
-
-**Capability requirement:** `READ` right on the AddressSpace cap, which
-`SYS_CAP_CREATE_ASPACE` mints only from a source Memory cap carrying the `Phys`
-right, so only a process that may read physical addresses translates its pages.
-
-**Errors:**
-- `InvalidAddress` — `virt` is not page-aligned, outside the user half
-  (at or above `user_va_top`: `(1 << 47) - 4096` on x86-64, `(1 << 56) - 4096` under
-  5-level paging; on riscv64 the active paging mode's boundary, `1 << 38` / `1 << 47` /
-  `1 << 56`), or not currently mapped.
-- `InvalidCapability` — cap slot is null, wrong type, or the object is gone.
-- `InsufficientRights` — cap does not have the `READ` right.
-
----
-
-### `SYS_ASPACE_BIND_NOTIFICATION` (53)
-
-Bind a terminal-end death observer to an address space. On the first terminal end of the space, a
-terminal fault or a `SYS_ASPACE_EXIT` of any of its threads (see
-[capability-model.md](../../../docs/capability-model.md) § "Kill process" pattern for the
-triggers), the kernel posts the two-word entry `(exit reason, correlator)` to the bound event
-queue, as § `SYS_THREAD_BIND_NOTIFICATION` (47) lays it out. The address space ends once: a later
-terminal fault or `SYS_ASPACE_EXIT` of another of its threads, on any CPU, exits that thread and
-posts nothing to these observers, so a binding receives one entry in its life, carrying the
-retained reason that `CAP_INFO_ASPACE_END` reads back (§ `SYS_CAP_INFO`). Voluntary
-`SYS_THREAD_EXIT` does not fire these observers (see
-[capability-model.md](../../../docs/capability-model.md) § "Kill process" pattern).
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `aspace_cap` | AddressSpace capability (Control rights) to observe |
-| 1 | `eventq_cap` | Event queue capability (Post rights) the end notification is posted to |
-| 2 | `correlator` | Caller-chosen `u64` routing tag, delivered unchanged as the tag word |
-
-**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure. If the space has
-already ended, the retained reason is delivered immediately and the call
-still returns 0.
-
-**Lifetime:** a binding holds a reference on the event queue object from the bind until the
-address space is destroyed, so deleting every capability to the queue leaves it live for the
-terminal-end post; the address space's teardown releases the reference. A bind onto an
-already-ended space posts at once and holds no reference
-([capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel
-Object Reference Counting).
-
-**Capability requirements:** `aspace_cap` (Control), `eventq_cap` (Post).
-
-**Observer nodes:** each live binding holds one death-observer node of `eventq_cap`'s pool
-(§ `SYS_CAP_CREATE_EVENT_Q` (9), argument 2) until the address space is destroyed; a bind onto an
-already-ended space takes none.
-
-**Errors:** `InvalidCapability`, `InsufficientRights` (address space lacks Control or
-event queue lacks Post), `OutOfMemory` (the event queue has no free observer node),
-`QuotaExceeded` (the event queue's reference count is at its 2^30 ceiling).
-
----
 
 ### `SYS_ASPACE_HARVEST` (66)
 
@@ -4105,19 +3390,15 @@ registry knows of is held too. Each thread is decided under its `sched_lock` by 
   cancellation, an upcall post, or the expiry of its deadline) deposits its outcome in the thread
   as it would, and leaves the thread stopped instead of runnable. Its syscall returns that outcome
   after the release; a timed call whose deadline passed during the hold returns `WouldBlock`.
-- `Created`, `Stopped` and `Exited`: left as they are.
+- `Created` and `Exited`: left as they are.
 
-A `SYS_THREAD_START` of a thread of a held space, `Created` or stopped by `SYS_THREAD_STOP`,
-returns 0 and is deferred: the thread stays `Stopped` until the release starts it. A suspended
-start (`THREAD_START_SUSPENDED`) is not deferred: it leaves the thread `Stopped`, as it does
-outside a hold, and the release does not start it.
+A `SYS_THREAD_START` of a thread of a held space returns 0 and is deferred: the thread is `Stopped`
+until the release starts it.
 
-The call returns once no thread of the space is `current` on any CPU and each one's register
-save has published, so `SYS_THREAD_READ_REGS` and `SYS_THREAD_READ_MEM` read the held state. A
-marked thread running on another CPU leaves it at its next timer tick with preemption enabled
-or its own park or yield, so the call takes up to the stop latency of § `SYS_THREAD_STOP` (20),
-its latency contract, for the slowest thread of the space. The caller spins meanwhile, preemption
-disabled and interrupts enabled.
+The call returns once no thread of the space is `current` on any CPU and each one's register save
+has published, so `SYS_THREAD_READ_REGS` and `SYS_THREAD_READ_MEM` read the held state. The caller
+spins meanwhile, preemption disabled and interrupts enabled, for as long as the slowest thread of
+the space takes to leave its CPU (Latency, below).
 
 `SYS_THREAD_READ_REGS` reports each thread of a held space as the state it resumes in at the
 release. A marked `Blocked` thread is reported as any `Blocked` thread is. A thread the hold
@@ -4136,29 +3417,58 @@ its IPC buffer itself when it resumes after the release. Writes by other agents 
 capability to the space, and any write to a frame the space shares with another address space
 that is not held too.
 
-**Stops and ends during a hold.** A thread the hold stopped is running to its starter and its
-stopper: `SYS_THREAD_START` of it returns `InvalidArgument`, and `SYS_THREAD_STOP` of it returns
-0 and leaves it stopped for good, so the release does not start it. A thread `SYS_THREAD_STOP`
-stopped before the hold, or during it, stays stopped at the release. A thread that exits or is
-killed during the hold stays `Exited`. Deleting the space's last capability during the hold tears
+**Ends during a hold.** A thread that is killed during the hold stays `Exited`. One thread leaves
+the hold by itself: a thread parked in a delivery through its exception class, of an exception or of
+a page fault its pager forwarded, that ends with the fault unhandled is not stopped by that wake but
+runs on, in the kernel, to the exit the unhandled fault gives it. The delivery ends so when the
+fault is declined, when its handler ends or receives again without a reply, when its reply redirects
+the fault to no endpoint it holds, or when no Receive capability to the endpoint is left. It
+executes no user instruction on the way, so the held image does not change; the space's end is
+recorded and posted with the fault's reason, as outside a hold (§ `SYS_CAP_BIND_DEATH`), and the
+other threads stay stopped. A crash handler can therefore hold a crashed process, read it, and
+decline the fault while it is still held. Deleting the space's last capability during the hold tears
 it down as any other space, killing its threads (§ `SYS_CAP_DELETE`). A hold has no timeout: the
-space stays held until a holder of a Hold capability to it releases it. Only the space's creator
-and the copies it keeps carry Hold ([capability-model.md](../../../docs/capability-model.md)
-§ Address Space), so no copy a process holds of its own space, or passes on, holds or releases it.
+space stays held until a holder of a Hold capability to it releases it. Only the space's creator and
+the copies it keeps carry Hold ([capability-model.md](../../../docs/capability-model.md) § Address
+Space), so no copy a process holds of its own space, or passes on, holds or releases it.
 
 **Cost.** The walk holds the thread registry's lock, with interrupts disabled on the calling CPU,
 for one batch of threads at a time (`REGISTRY_BATCH_COST`, 64: a thread passed costs 1, one acted
 on 8) and opens an interrupt window between batches. For each `Ready` thread of the space it takes
-the scheduler lock of the one CPU the thread resides on, as `SYS_THREAD_STOP` does, and each pass of
+the scheduler lock of the one CPU the thread resides on, and each pass of
 the wait is one more walk, which takes that lock for each thread of the space: O(threads) per walk,
 whatever the CPU count.
+
+**Latency.** A thread running on another CPU stops at that CPU's first timer tick with preemption
+enabled, which deschedules it whatever its slice or turn ([scheduler.md § Timer-Driven
+Preemption](scheduler.md#timer-driven-preemption)), or earlier at its preemption by a thread queued
+on its CPU that outranks it, at a return to user mode ([scheduler.md § Wake
+Preemption](scheduler.md#wake-preemption)), or at its own park or yield. That is within one tick,
+inside the bound a caller budgets against, the thread's remaining time slice (at most the longest
+slice, 20 timer ticks, that of fair level 20; `TIME_SLICE_TICKS`, 10, for a thread dispatched at an
+RT level; see [scheduler.md § Time Slice Policy](scheduler.md#time-slice-policy)). The exception is
+a thread that runs a preemption-disabled kernel section with interrupts enabled (a TLB-shootdown or
+drain spin, or a page-pool seeding, teardown, registry-walk, waiter-drain, retype free-clear,
+event-queue creation, or derivation-lock window between batches, `interrupt_window`): `timer_tick`
+then deschedules nothing, and `preempt_enable` does not reschedule, so the thread stops at the first
+tick with preemption enabled after the section, or at its next return to user mode when a thread
+queued on its CPU outranks it. A caller that needs a bounded latency MUST budget a slice for each
+slice expiry a thread can spend in such a section. A thread inside `SYS_MEMORY_ZERO`,
+`SYS_MEMORY_WRITE` or `SYS_MEMORY_COPY`, or inside `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT`
+or `SYS_MMIO_MAP`, reads the hold at its next batch or 2 MiB piece and ends the entry as a
+continuation (§ Continued Syscalls), so it stops within one batch or piece, and makes the rest of
+the call after the release; in the last batch or piece it finds no next one, and it stops at its
+first tick after the call's return. A thread left `current` on a CPU that `fatal` halted never
+leaves it, so a hold of its space does not return (see
+[thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
+`dealloc_object(Thread)` Drain Protocol, invariant 3).
 
 **Capability requirement:** `aspace_cap` must have Hold rights.
 
 **Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Hold), `InvalidArgument` (the
 caller's own address space, whose hold would wait for its caller), `InvalidState` (the space is
-held, or a hold or a release of it is in progress), `Interrupted` (the caller was stopped, killed,
-or marked by a hold of its own space while it waited; the hold was undone, as a release undoes it,
+held, or a hold or a release of it is in progress), `Interrupted` (the caller was marked by a
+hold of its own space, or killed, while it waited; the hold was undone, as a release undoes it,
 and the caller left its CPU. Two threads holding each other's spaces cannot wait for each other:
 at least one of them is interrupted).
 
@@ -4193,11 +3503,11 @@ space is not held: no hold was made, a release ended it, or a hold of it has not
 
 ---
 
-## IPC Buffer Syscall
+## IPC Buffer
 
-### `SYS_IPC_BUFFER_SET` (42)
-
-Register the per-thread IPC buffer page. This is the page the kernel uses for
+A thread's IPC buffer is one page of its address space, at the address its creator named in
+`SYS_CAP_CREATE_THREAD` (10). init's first thread, which the kernel creates, has it at
+`INIT_IPC_BUFFER_VA` (`abi/init-protocol`). The kernel uses the page for
 IPC data words (`SYS_IPC_CALL`, `SYS_IPC_REPLY`, and `SYS_IPC_RECV` delivery,
 whenever `data_count` exceeds `MSG_REGS_DATA_MAX`; a shorter message travels in the message
 registers of § Calling Convention), for the cap handles a `SYS_IPC_CALL` or
@@ -4205,33 +3515,14 @@ registers of § Calling Convention), for the cap handles a `SYS_IPC_CALL` or
 result block (whenever a capability is delivered). A thread whose messages carry at most
 `MSG_REGS_DATA_MAX` data words and no capabilities needs no page.
 
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `virt` | Page-aligned virtual address of the IPC buffer page |
-
-**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
-
-The page at `virt` must already be mapped in the calling thread's address space with
-at least read+write permissions. The kernel records the address in the calling
-thread's TCB. The page must remain mapped for the duration of any IPC that uses it.
-The error surface is read-side only: a *sending* IPC that carries more than
-`MSG_REGS_DATA_MAX` data words, or caps, fails with `InvalidArgument` when no page is
-registered and `InvalidAddress` when the registered page is unmapped, while delivery-side
-writes are best-effort — a receiver with no usable page silently misses a longer message's data
+The page MUST be mapped with read and write permission for the duration of any IPC that uses it, and
+one page serves one thread. The error surface is read-side only: a *sending* IPC that carries more
+than `MSG_REGS_DATA_MAX` data words, or caps, fails with `InvalidArgument` from a thread that has no
+buffer and `InvalidAddress` when the page is unmapped, while delivery-side
+writes are best-effort: a receiver with no usable page silently misses a longer message's data
 words and the cap-result block. Transferred capabilities are still moved into that receiver's
 CSpace; without the result block it cannot learn their handles, so the slots
 stay consumed until the CSpace is torn down.
-
-Calling `SYS_IPC_BUFFER_SET` again replaces the previous registration. Passing 0
-deregisters the IPC buffer page (sending IPC that carries more than `MSG_REGS_DATA_MAX`
-data words, or caps, then fails with `InvalidArgument`).
-
-**Capability requirement:** None — acts on the calling thread implicitly.
-
-**Errors:** `InvalidAddress` (non-zero `virt` not page-aligned, or outside the user
-range), `InvalidCapability` (no current thread).
 
 ---
 
@@ -4675,39 +3966,17 @@ The counters, the grant and the per-CPU state behind these calls are specified i
 [perfmon.md](perfmon.md). Each call takes a `PmuControl` capability carrying `Configure`
 ([capability-model.md](../../../docs/capability-model.md) § `PmuControl`) and acts on the calling
 CPU's counters. The register packing is stated once in `abi/syscall` (the `PMU_*` constants) and
-read and written by [shared/pmu](../../../shared/pmu/README.md). A configuration takes at most
+read and written by [shared/pmu](../../../shared/pmu/README.md), whose client is the calls' one user
+in the tree. No service measures with it: the calls stay because user code can neither program a
+counter nor open the read instruction to itself, so without them a program could not count its own
+cycles, instructions or misses by any other call. A configuration takes at most
 `PMU_CONFIGURE_MAX` (8) events and returns 8-bit read handles: both are limits of this version of
 the calls, whose event and handle words carry one byte per entry.
 
 The events are portable ids (`PMU_EVENT_*`): `Cycles` (0), `Instructions` (1),
 `LlcReferences` (2), `LlcMisses` (3), `BranchInstructions` (4), `BranchMisses` (5),
-`DtlbMisses` (6) and `ItlbMisses` (7). Which of them a CPU counts is its own; `SYS_PMU_INFO`
-reports it.
-
-### `SYS_PMU_INFO` (80)
-
-Describe the calling CPU's performance counters.
-
-**Arguments:**
-
-| # | Name | Description |
-|---|---|---|
-| 0 | `pmu_cap` | `PmuControl` capability carrying `Configure` |
-
-**Return:** `rax`/`a0`: the description on success, packed at the `PMU_INFO_*` shifts: the user
-counters a configuration may take (bits 0-7), their width in bits (bits 8-15), and the events the
-CPU counts, bit `i` for event id `i` (bits 16-31); negative `SyscallError` on failure. Each CPU
-describes its own counters, so CPUs of a hybrid part, and riscv64 harts that differ in Sscofpmf
-or its delegation, can answer differently.
-
-**Errors**, checked in this order: `InvalidCapability` (the handle names no `PmuControl` cap);
-`InsufficientRights` (it lacks `Configure`); `NotSupported` (the CPU has no counters the kernel
-drives: x86-64 other than Intel architectural performance monitoring or AMD family 17h and later,
-QEMU's TCG among them; riscv64 without the SBI PMU extension or a programmable counter, or on a
-hart whose `sie.LCOFIE` probe shows no Sscofpmf with its overflow interrupt delegated to S-mode;
-[perfmon.md](perfmon.md)).
-
----
+`DtlbMisses` (6) and `ItlbMisses` (7). Which of them a CPU counts is its own; `SYS_CAP_INFO`'s
+`CAP_INFO_PMU_COUNTERS` reports it, with the number of counters a configuration may take.
 
 ### `SYS_PMU_CONFIGURE` (81)
 
@@ -4735,13 +4004,13 @@ CPU and a configuration that holds counters starts it for the bound threads that
 negative `SyscallError` on failure.
 
 **Errors**, checked in this order: `InvalidCapability`, `InsufficientRights` (as for
-`SYS_PMU_INFO`); `InvalidArgument` (`n` past `PMU_CONFIGURE_MAX`, an id that names no event, an
-event named twice, or, with `n > 0`, a `mode` that is not one of the three); `NotSupported` (the CPU
-has no counters); `InvalidState` (the caller's hard affinity does not name the CPU it runs on);
-`NotSupported` (the CPU has fewer than `n` user counters, or does not count one of the events). A
-refused configuration leaves the previous one in place, except on riscv64 when the firmware claims
-no counter for an event the CPU reports, which leaves the CPU with none ([perfmon.md](perfmon.md)
-§ Counters).
+`CAP_INFO_PMU_COUNTERS`); `InvalidArgument` (`n` past `PMU_CONFIGURE_MAX`, an id that names no
+event, an event named twice, or, with `n > 0`, a `mode` that is not one of the three);
+`NotSupported` (the CPU has no counters); `InvalidState` (the caller's hard affinity does not name
+the CPU it runs on); `NotSupported` (the CPU has fewer than `n` user counters, or does not count one
+of the events). A refused configuration leaves the previous one in place, except on riscv64 when the
+firmware claims no counter for an event the CPU reports, which leaves the CPU with none
+([perfmon.md](perfmon.md) § Counters).
 
 ---
 
@@ -4772,8 +4041,8 @@ CPU when it runs on another; and from its next dispatch otherwise ([perfmon.md](
 **Return:** `rax`/`a0`: 0 on success; negative `SyscallError` on failure.
 
 **Errors**, checked in this order: `InvalidCapability`, `InsufficientRights` (as for
-`SYS_PMU_INFO`); `InvalidCapability` (`thread_cap` names no Thread); `InsufficientRights` (the
-Thread cap lacks `Control`); `InvalidArgument` (`on` is neither 0 nor 1); `NotSupported` (the
+`CAP_INFO_PMU_COUNTERS`); `InvalidCapability` (`thread_cap` names no Thread); `InsufficientRights`
+(the Thread cap lacks `Control`); `InvalidArgument` (`on` is neither 0 nor 1); `NotSupported` (the
 calling CPU has no counters).
 
 ---
@@ -4796,7 +4065,8 @@ To delegate authority that can later be revoked without losing your own access:
 1. Hold capability C (the original)
 2. Derive C1 from C — you retain C1 as an intermediary
 3. Derive C2 from C1 — C2 is the delegated capability
-4. Transfer C2 to the child process via SYS_CAP_COPY or IPC
+4. Transfer C2 to the child process by naming its CSpace in SYS_CAP_DERIVE at step 3, by
+   SYS_CAP_MOVE, or by IPC
 5. To revoke: call SYS_CAP_REVOKE(C1) — destroys every descendant of C1,
    including C2. You still hold C and C1, ready to re-delegate.
 ```
@@ -4854,12 +4124,12 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
 
 - **Blocking syscalls are interruptible.** Any syscall that can block (`SYS_IPC_CALL`,
   `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`,
-  `SYS_WAIT_SET_WAIT`, `SYS_THREAD_SLEEP`) returns `Interrupted` if the calling thread is stopped
-  via `SYS_THREAD_STOP`, or, `SYS_IPC_CALL` apart, is posted an upcall it does not mask
-  (`SYS_THREAD_POST_UPCALL`), unless its wake (a delivery, or the elapsed deadline of a sleep or a
-  timed wait) was claimed first. `SYS_IPC_CALL` is atomic with respect to upcalls: an upcall posted
-  to a thread queued on the endpoint or awaiting its reply, or pending when the call begins, ends
-  neither wait, and is delivered at the call's own return with the call's result in the registers
+  `SYS_WAIT_SET_WAIT`, `SYS_THREAD_SLEEP`), `SYS_IPC_CALL` apart, returns `Interrupted` if the
+  calling thread is posted an upcall (`SYS_THREAD_POST_UPCALL`), unless its wake (a delivery, or the
+  elapsed deadline of a sleep or a timed wait) was claimed first. `SYS_IPC_CALL` is atomic with
+  respect to upcalls: an upcall posted to a thread queued on the endpoint or awaiting its reply, or
+  pending when the call begins, ends neither wait, and is delivered at the call's own return with
+  the call's result in the registers
   ([fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous Upcalls,
   Blocking syscalls; [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Upcall
   Cancel-and-Wake Protocol). `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`, and `SYS_WAIT_SET_WAIT` also
@@ -4869,8 +4139,8 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   `NoReceiver`, not `Interrupted`, when the last capability with the Receive right goes or the
   endpoint is destroyed under them. `SYS_IPC_REPLY_RECV` returns these errors, and `WouldBlock`,
   from its receive, after its reply was delivered and its caller woken: a retry receives with
-  `SYS_IPC_RECV` and does not reply again. `SYS_THREAD_START` returns `Interrupted` when its caller
-  is stopped while the start waits for the target to settle; nothing is started.
+  `SYS_IPC_RECV` and does not reply again. A hold of the thread's address space interrupts none of
+  them (§ `SYS_ASPACE_HOLD`).
 
 - **Blocking syscalls and `SYS_THREAD_YIELD` reset the run-limit count.** Entry to each syscall
   the bullet above names as one that can block, whether or not it then blocks, and to
@@ -4894,7 +4164,7 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
 | `PRIORITY_MIN` | 1 | Lowest priority a userspace thread may be assigned (0 is the idle band) |
 | `PRIORITY_MAX` | 30 | Maximum priority for userspace threads |
 | `EVENT_QUEUE_MAX_CAPACITY` | 2^20 | Maximum entries, and maximum observer nodes, in an event queue |
-| `MAX_THREAD_MEM_COPY` | 4096 | Most bytes one `SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM` or `SYS_THREAD_READ_EXT_REGS` copies |
+| `MAX_THREAD_MEM_COPY` | 4096 | Most bytes one `SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM` or `SYS_THREAD_READ_REGS` copies |
 | `MAX_PAGE_RUNS` | 128 | Most runs one `SYS_THREAD_LIST_PAGES` writes |
 | `MAX_HARVEST_PAGES` | 4096 | Most pages one `SYS_ASPACE_HARVEST` reports |
 | `KLOG_LINE_MAX` | 512 | Most text bytes of one kernel log record; a longer line is cut and flagged |

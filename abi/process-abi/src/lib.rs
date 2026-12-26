@@ -630,8 +630,9 @@ pub struct ProcessInfo
     /// spans — `[1, band_max]`, where `band_max` is chosen by the creator
     /// (the `CREATE_BAND_MAX` label field; defaults to a copy of the
     /// creator's own band). Pass this slot as the `SchedControl` argument
-    /// when setting a thread's priority. Zero when no scheduling authority
-    /// is delegated (the process then cannot set any priority). See
+    /// when creating a thread or setting one's priority. Zero when no scheduling
+    /// authority is delegated (the process's threads then start at the floor,
+    /// and it cannot set any priority). See
     /// [capability-model.md](../../../docs/capability-model.md).
     pub sched_control_cap: u64,
 
@@ -650,9 +651,9 @@ pub struct ProcessInfo
 
     /// Virtual address of the pre-mapped IPC buffer page.
     ///
-    /// Every thread requires a registered IPC buffer for extended message
-    /// payloads. The creator maps this page and records it here; the process
-    /// calls `SYS_IPC_BUFFER_SET` with this address on startup.
+    /// Every thread requires an IPC buffer for extended message payloads. The
+    /// creator maps this page, names it to `SYS_CAP_CREATE_THREAD` for the
+    /// initial thread, and records it here.
     pub ipc_buffer_vaddr: u64,
 
     /// `CSpace` slot of a badged IPC endpoint back to the creating service's
@@ -763,7 +764,7 @@ pub struct ProcessInfo
     // aligning the block to `tls_template_align`.
     //
     // For the main thread, the creator allocates and populates the block
-    // before `SYS_THREAD_CONFIGURE` and passes the TLS base directly, so
+    // and writes the TLS base into the thread's first registers, so
     // startup does not need to re-do this. The template fields are
     // retained here for subsequent `std::thread::spawn` invocations.
     //
@@ -931,8 +932,8 @@ pub struct ProcessInfo
     /// that backs this process's demand faults.
     ///
     /// procmgr binds the main thread's fault handler to this endpoint at
-    /// creation; the runtime copies the spawning thread's bindings onto every
-    /// thread it spawns (`SYS_THREAD_INHERIT_FAULT_HANDLER`), so demand paging
+    /// creation; a thread the process spawns starts with its creator's
+    /// bindings (`SYS_CAP_CREATE_THREAD`), so demand paging
     /// covers the whole process and not just the main thread, and reads this
     /// slot to tell that the process is demand-paged. The kernel stamps each
     /// fault with this cap's derivation badge. Consumers must tolerate zero.
@@ -1327,8 +1328,8 @@ pub unsafe fn process_info_mut(va: u64) -> &'static mut ProcessInfo
 /// tls_base_offset)` — the caller allocates `block_size` bytes aligned to
 /// `block_align`, copies `p_filesz` bytes of template data starting at
 /// `block + 0`, zeros the remaining bytes up to `block + memsz`, and treats
-/// `tls_base = block_ptr + tls_base_offset` as the value passed to
-/// `SYS_THREAD_CONFIGURE`'s fifth argument.
+/// `tls_base = block_ptr + tls_base_offset` as the TLS base of the thread's
+/// first registers (`syscall::thread_configure_with_tls`).
 #[must_use]
 pub fn tls_block_layout(memsz: u64, align: u64) -> (u64, u64, u64)
 {

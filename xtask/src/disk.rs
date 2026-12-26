@@ -1929,7 +1929,7 @@ mod tests
             (".arch", b"x86_64"),
             (".harness", b"init\n"),
             (".image-harness", b"usertest\n"),
-            (".ktest-selection", b"stress::stop_\n"),
+            (".ktest-selection", b"stress::waiter_\n"),
         ]
         {
             let full = sysroot.join(path);

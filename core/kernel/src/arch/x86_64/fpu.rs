@@ -97,7 +97,7 @@ const XCR0_X87: u64 = 1 << 0;
 const XCR0_SSE: u64 = 1 << 1;
 const XCR0_AVX: u64 = 1 << 2;
 const XCR0_V3: u64 = XCR0_X87 | XCR0_SSE | XCR0_AVX;
-// The save area is the image `SYS_THREAD_READ_EXT_REGS` reads, whose layout
+// The save area is the image `SYS_THREAD_READ_REGS` reads, whose layout
 // the ABI states by this component set.
 const _: () = assert!(
     XCR0_V3 == syscall::EXT_REGS_X86_64_XCR0,
@@ -223,7 +223,7 @@ const MXCSR_INIT: u32 = 0x1F80;
 
 /// Write a new thread's initial extended state into its save area: the image
 /// its first x87/SSE/AVX use restores ([`restore_from`]), and the one
-/// `SYS_THREAD_READ_EXT_REGS` reads until the thread's first switch-out
+/// `SYS_THREAD_READ_REGS` reads until the thread's first switch-out
 /// after that use.
 ///
 /// The area is zeroed, so `XSTATE_BV` and `XCOMP_BV` are 0: the standard

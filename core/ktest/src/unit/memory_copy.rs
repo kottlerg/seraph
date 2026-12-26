@@ -317,7 +317,7 @@ pub fn refuses_below_either_retype_cursor(ctx: &TestContext) -> TestResult
     let (dst, src) = pieces(ctx)?;
     // Mapped nowhere: a retype may carve its pages.
     let piece = Piece::new(ctx, SRC_VA, 0, |_| 0)?;
-    let cspace = cap_create_cspace(piece.cap, 0, 1)
+    let cspace = cap_create_cspace(piece.cap, 1)
         .map_err(|_| "memory_copy: retype a CSpace from the piece failed")?;
     // The piece is mapped nowhere in ktest: a copy into it changes no
     // memory ktest reads.
@@ -352,7 +352,7 @@ pub fn a_freed_retype_reads_as_a_mapping_does(ctx: &TestContext) -> TestResult
     let dst = Piece::new(ctx, DST_VA, PIECE_PAGES, |_| PATTERN)?;
     let mut src = Piece::new(ctx, SRC_VA, PIECE_PAGES, src_word)?;
     src.unmap()?;
-    let cspace = cap_create_cspace(src.cap, 0, 1)
+    let cspace = cap_create_cspace(src.cap, 1)
         .map_err(|_| "memory_copy: retype a CSpace from the source failed")?;
     cap_delete(cspace).map_err(|_| "memory_copy: delete the retyped CSpace failed")?;
     copy(dst.cap, 0, PIECE_PAGES, src.cap, 0)

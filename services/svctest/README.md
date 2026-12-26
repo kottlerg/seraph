@@ -43,6 +43,7 @@ services/svctest/
     ├── put_back.rs            # Files a phase changes on the disk, put back when it ends or fails
     ├── reentry.rs             # argv-role dispatch into each phase module's child mode
     ├── thread_util.rs         # Thread-control helpers shared across phase modules
+    ├── suspend.rs             # Threads suspended, redirected and killed through an upcall
     ├── arch/
     │   ├── mod.rs             # Arch dispatch: the one file with `cfg(target_arch)`
     │   ├── x86_64/mod.rs      # Register-file size and instruction-pointer offset
@@ -755,15 +756,15 @@ retired slots and history of its two dead children, which register one name, thr
 their instance numbers to be 1 and 2, and requires logd's request gate to refuse a query on
 svctest's own log cap. The `logd_restart` phase kills logd through `caps[33]`: it finds logd by name
 (`LIST_PROCESSES`), attaches to it, requires the attach to report logd on the core path
-(`ATTACH_FLAG_NO_CORE`), stops its main thread, sets the thread's instruction pointer to 0, and
-starts it, so the thread faults and the fault takes the path any fault of logd takes, to crashd when
-the boot stages it, else to procmgr's decliner, and svcmgr restarts logd. It writes no log line
-until it finds, through `caps[6]`, svcmgr's `service died: logd` and `service restarted: logd` lines
-in the new instance's history, which holds only lines written after the respawn, and fails when they
-do not arrive within 30 s. It then requires svcmgr's open line of the new instance, `log sink open:
-logd`, stamped after its `service restarted: logd` line: svcmgr logs it once it reads the instance's
-gate bit, so the bit reached svcmgr and ended its watch of the instance's gate (Restart Protocol, [§
-Log sink start and emergency
+(`ATTACH_FLAG_NO_CORE`), suspends its main thread by an upcall, sets the thread's instruction
+pointer to 0, and resumes it, so the thread faults and the fault takes the path any fault of logd
+takes, to crashd when the boot stages it, else to procmgr's decliner, and svcmgr restarts logd. It
+writes no log line until it finds, through `caps[6]`, svcmgr's `service died: logd` and `service
+restarted: logd` lines in the new instance's history, which holds only lines written after the
+respawn, and fails when they do not arrive within 30 s. It then requires svcmgr's open line of the
+new instance, `log sink open: logd`, stamped after its `service restarted: logd` line: svcmgr logs
+it once it reads the instance's gate bit, so the bit reached svcmgr and ended its watch of the
+instance's gate (Restart Protocol, [§ Log sink start and emergency
 print](../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)); the `logd_reserve`
 phase requires it too. It logs how long the restart took, as svctest's first line to the new
 instance, whose table holds no name for svctest, and requires that line retained once, in a live
@@ -1312,9 +1313,11 @@ exits 0 only when refused `PermissionDenied`), `pipefault` (pipes), `stackoverfl
 destroyed; `declare`, run so by the `sessiond_operator` phase: it sends `DECLARE_NO_DEBUG` and
 `DECLARE_NO_CORE` and prints procmgr's two answers; and the crash endpoint: svctest, its recipe
 granting `debug_authority`, registers as the crash service and takes a `crashme` child's forwarded
-page fault, and the faults of two `registry-*` children, whose attach lists their live registered
+page fault, declining it with the child held for a dump (`HOLD_FAULTED`), and the faults of two
+`registry-*` children, whose attach lists their live registered
 threads and none that exited or was joined, and whose spawned thread's crash badge names it; on the
-first of those it acts as a debugger, finding the child with `LIST_PROCESSES` and having procmgr
+first of those it acts as a dumper, whose hold refuses a second dump and a debugger until its thread
+is gone, and as a debugger, finding the child with `LIST_PROCESSES` and having procmgr
 restore a registered thread it rebound, by `DETACH_PROCESS` and then by an attach's watch thread
 exiting; acts as the debugger of a `debugger-tag` child, whose thread registering with a gone
 debugger's binding is bound back to the crash endpoint and whose declaration, with svctest attached

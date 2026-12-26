@@ -91,6 +91,7 @@ use crate::arch::current::REGS_SIZE;
 use crate::bootstrap::Caps;
 use crate::phases::snapshot::{Attached, account, snapshot};
 use crate::runner::Phase;
+use crate::suspend::Suspended;
 
 pub fn phases() -> &'static [Phase]
 {
@@ -1236,9 +1237,9 @@ pub(super) struct StackPages
 }
 
 /// Attach to the process named `name`, read its main thread's stack pointer
-/// with the thread stopped, restart it, and record which of the
+/// with the thread suspended, let it run on, and record which of the
 /// [`LOGD_STACK_PAGES`] pages from the stack pointer's down read. Writes no
-/// log line while the thread is stopped. `what` names the process in a
+/// log line while the thread is suspended. `what` names the process in a
 /// failure.
 pub(super) fn read_stack(authority: u64, name: &[u8], what: &str) -> StackPages
 {
@@ -1246,13 +1247,11 @@ pub(super) fn read_stack(authority: u64, name: &[u8], what: &str) -> StackPages
         .unwrap_or_else(|| panic!("{PHASE}: LIST_PROCESSES lists no {what}"));
     let threads = attach(authority, process, what);
     let main = *threads.first().expect("the attach returned a thread");
-    let stopped = syscall::thread_stop(main);
+    let suspended = Suspended::new(&[main], what);
     let mut regs = [0u8; REGS_SIZE];
-    let read = syscall::thread_read_regs(main, &mut regs);
-    let started = syscall::thread_start(main);
-    stopped.unwrap_or_else(|e| panic!("{PHASE}: stopping {what}'s main thread ({e})"));
+    let read = syscall::thread_read_regs(main, 0, &mut regs);
+    drop(suspended);
     read.unwrap_or_else(|e| panic!("{PHASE}: reading {what}'s registers ({e})"));
-    started.unwrap_or_else(|e| panic!("{PHASE}: restarting {what}'s main thread ({e})"));
     let sp = regs
         .get(sp_offset()..sp_offset().saturating_add(8))
         .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())

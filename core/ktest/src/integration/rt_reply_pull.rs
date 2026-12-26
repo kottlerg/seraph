@@ -219,7 +219,8 @@ fn start_child(
     cpu: u32,
 ) -> TestResult
 {
-    *child = spawn::new_child_at(ctx, ctx.sched_control_cap, level)
+    let ipc_page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), slot)?;
+    *child = spawn::new_child_at(ctx, ctx.sched_control_cap, level, ipc_page)
         .map_err(|_| "rt_reply_pull: spawn child failed")?;
     let me = if done.is_some()
     {
@@ -340,14 +341,10 @@ fn pulls(me: u64) -> Option<u32>
     Some(syscall::cap_info_thread_placement(me, syscall_abi::THREAD_PLACEMENT_PULLS).ok()? as u32)
 }
 
-/// Register IPC page `slot` as this thread's IPC buffer.
+/// IPC page `slot`, the IPC buffer this thread was created with.
 fn ipc_buffer(slot: usize) -> Option<*mut u64>
 {
     let addr = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), slot).ok()?;
-    // SAFETY: entry `slot` of `IPC_PAGES` is this child's own IPC page, used by
-    // one thread at a time (`IpcPage`'s rule); no Rust object lives in it, and
-    // the child reaches it only through the raw pointer returned.
-    unsafe { syscall::ipc_buffer_set(addr) }.ok()?;
     Some(addr as *mut u64)
 }
 
@@ -372,7 +369,7 @@ extern "C" fn server_entry(arg: u64) -> !
     };
     for round in 1..=ROUNDS
     {
-        // SAFETY: buf is this thread's registered IPC buffer.
+        // SAFETY: buf is this thread's IPC buffer.
         if unsafe { ipc::ipc_recv(ep, buf) }.is_err()
         {
             fail();
@@ -419,7 +416,7 @@ extern "C" fn caller_entry(arg: u64) -> !
             fail();
         }
         let before = pulls(me);
-        // SAFETY: buf is this thread's registered IPC buffer.
+        // SAFETY: buf is this thread's IPC buffer.
         if unsafe { ipc::ipc_call(ep, &IpcMessage::new(u64::from(round)), buf) }.is_err()
         {
             fail();

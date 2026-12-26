@@ -210,7 +210,7 @@ fn rebind_after_forward(ctx: &TestContext, parts: &mut Parts, objects: &Objects)
     reply_with_reason(ctx, FAULT_REPLY_FORWARD)?;
     crate::bind_fault_handler_classes(th, objects.ep_other, BADGE_OTHER, FAULT_CLASS_EXCEPTION)
         .map_err(|_| "integration::fault_forward: rebind (exception) failed")?;
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(objects.ep_other, ctx.ipc_buf) }
         .map_err(|_| "integration::fault_forward: ipc_recv on the rebound endpoint failed")?;
     if msg.label != FAULT_LABEL
@@ -220,7 +220,7 @@ fn rebind_after_forward(ctx: &TestContext, parts: &mut Parts, objects: &Objects)
     {
         return Err("integration::fault_forward: the rebound delivery is not the forwarded fault");
     }
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_KILL), ctx.ipc_buf) }
         .map_err(|_| "integration::fault_forward: reply (kill) failed")?;
     expect_exit(th, crate::arch::PAGE_FAULT_STORE_VECTOR)
@@ -362,7 +362,7 @@ fn expect_fault_at(
     {
         objects.ep_exc
     };
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "integration::fault_forward: ipc_recv failed")?;
     if msg.label != FAULT_LABEL
@@ -377,7 +377,7 @@ fn expect_fault_at(
 fn reply_with_reason(ctx: &TestContext, label: u64) -> TestResult
 {
     let msg = IpcMessage::builder(label).word(0, REASON).build();
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&msg, ctx.ipc_buf) }
         .map_err(|_| "integration::fault_forward: reply failed")
 }
@@ -399,7 +399,7 @@ fn expect_exit(th: u64, vector: u64) -> TestResult
 fn resume_into_recovery(ctx: &TestContext, th: u64, sig: u64) -> TestResult
 {
     let mut regs = [0u8; BUF];
-    thread_read_regs(th, &mut regs[..BUF]).map_err(
+    thread_read_regs(th, 0, &mut regs).map_err(
         |_| "integration::fault_forward: thread_read_regs of the forwarded fault failed",
     )?;
     spawn::redirect_to_entry(&mut regs[..], recovery_entry as *const () as u64)?;
@@ -409,7 +409,7 @@ fn resume_into_recovery(ctx: &TestContext, th: u64, sig: u64) -> TestResult
     // stack pointer moved down to the entry ABI's alignment on that stack.
     unsafe { thread_write_regs(th, &regs[..BUF]) }
         .map_err(|_| "integration::fault_forward: thread_write_regs failed")?;
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
         .map_err(|_| "integration::fault_forward: reply (resume) failed")?;
     let bits = notification_wait_timeout(sig, crate::scaled_bound(REPORT_MS))

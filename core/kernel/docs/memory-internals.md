@@ -133,12 +133,13 @@ revoke) or a kernel-internal owner releases the last reference (see
 objects the boot mints are retyped from the SEED reserve, pinned at the Phase 7 handoff from
 the front of the largest extent drained from the buddy allocator
 ([initialization.md](initialization.md) § Phase 7: Capability System). The bodies of
-split-derived caps (the `sys_memory_split` tail and the MMIO, IRQ, I/O-port and SchedControl
-split children), of Mmio, IoPort, and Interrupt copies and derivations, and the spilled mapping
-records of Mmio objects are placed in the body arena of the `CSpace` the call inserts into or
+the `sys_memory_split` tail and of Mmio, IoPort, Interrupt, and narrowed SchedControl
+derivations, and the spilled mapping records of Mmio objects are placed in the body arena of the
+`CSpace` the call inserts into or
 resolves through, and per-thread port-binding tables in pages of the bound thread's `CSpace`, each
 funded from that `CSpace`'s pool ([capability-internals.md](capability-internals.md) § Body Arena);
-every other userspace object comes from the capability a `cap_create_*` syscall names.
+every other userspace object comes from the capability a `SYS_CAP_CREATE` or
+`SYS_CAP_CREATE_THREAD` call names.
 Address spaces and CSpaces additionally own a page pool for their page tables and slot pages
 ([capability-internals.md](capability-internals.md) § Page Pools).
 
@@ -346,7 +347,7 @@ changes only under `pt_lock` (§ Large Leaves).
 
 The terminal-end observer state (the `death_observers` chain of observer nodes,
 `ended`, `end_reason`) changes and is read only under `death_lock`: the bind
-(`sys_aspace_bind_notification`) pushes a node, drawn from the observing queue's pool, under it, and
+(`sys_cap_bind_death`) pushes a node, drawn from the observing queue's pool, under it, and
 the terminal-fault path and `sys_aspace_exit` record the first end and, on that end alone, read the
 chain head under it before the ending thread's `Exited` commit (`record_aspace_end`; a later
 end reads none, so the space's observers are posted once), then walk the chain and post
@@ -356,7 +357,7 @@ the retained reason under it (`AddressSpace::retained_end`).
 
 ### Lifecycle
 
-1. **Creation** (`SYS_CAP_CREATE_ASPACE`): carve a slab from the source
+1. **Creation** (`SYS_CAP_CREATE`): carve a slab from the source
    Memory cap; page 0 holds the wrapper object, the in-place `AddressSpace`, and
    right after it the address space's active-CPU set (`cpu_count.div_ceil(64)` words,
    `attach_active_cpus`; `ACTIVE_CPU_WORDS_FIT` checks the page holds it at `MAX_CPUS`),
@@ -766,7 +767,7 @@ and demotion change no frame-map count and no pool debit; an unmap or a teardown
 lowers 512 counts (§ Frame Map Table), and the stack's frames go back with the pool's donations when
 the space is destroyed (§ Page Table Node Ownership).
 
-**Readers.** `translate_user_page` (`SYS_ASPACE_QUERY`) adds the page's offset in the window to
+**Readers.** `translate_user_page` adds the page's offset in the window to
 the leaf's frame. The teardown walk (`for_each_user_leaf`) and the page-run scan
 (`SYS_THREAD_LIST_PAGES`) report each of the 512 pages. The x86-64 spurious-fault check reads
 the large leaf as the page's leaf, and on RISC-V the Svade path sets a missing A or D on a
@@ -1259,7 +1260,7 @@ needed. Their source depends on the mapping path:
 - `SYS_MEM_MAP` and `SYS_MMIO_MAP` into a retype-backed address space (every
   user address space, including init's bootstrap space) draw them from the
   page pool of the space's wrapper object, seeded at creation and refilled by
-  augment-mode donations from Memory caps; the map returns `OutOfMemory` when
+  `SYS_POOL_DONATE` donations from Memory caps; the map returns `OutOfMemory` when
   the pool is empty. The pooled map path marks each table it installs with a
   software bit in the parent entry (`POOLED_TABLE`); a reclaiming unmap
   (`MEM_UNMAP_RECLAIM_PTS`) returns a now-empty node to that pool only when

@@ -244,7 +244,7 @@ fn phase(
         [(worker_entry, HOME_CPU), (waker_entry, waker_cpu)];
     for (role, (child, (entry, cpu))) in pair.iter_mut().zip(starts).enumerate()
     {
-        *child = spawn::new_child_at(ctx, ctx.sched_control_cap, WORKER_PRIORITY)
+        *child = spawn::new_child_at(ctx, ctx.sched_control_cap, WORKER_PRIORITY, 0)
             .map_err(|_| "stress::affinity_park_handoff: spawn child failed")?;
         let me = if role == 0
         {

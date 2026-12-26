@@ -9,10 +9,8 @@
 //! this file exercises the lower-mechanism behaviours that aren't visible
 //! from any single create call:
 //!
-//! - **Augment-mode** on `cap_create_aspace` / `cap_create_cspace` —
-//!   topping up an existing AS/CS growth budget by passing a non-zero
-//!   target. Functional coverage of the syscall path that is otherwise
-//!   only reached when an explicit refill is requested, including
+//! - **Pool donation** (`pool_donate`) — topping up the growth budget of an
+//!   existing `AddressSpace` or `CSpace`, including
 //!   donation counts past the wrapper's inline records (the record pages
 //!   the kernel carves from the donations themselves).
 //! - **PT-budget exhaustion** — repeated `mem_map` against a freshly
@@ -38,14 +36,14 @@
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_aspace, cap_create_cspace, cap_create_endpoint, cap_create_notification,
-    cap_create_thread, cap_delete, cap_info, cap_insert, mem_map, mem_unmap, mem_unmap_reclaim,
-    memory_merge, memory_split, thread_configure, thread_sleep, thread_start,
+    cap_copy, cap_create_aspace, cap_create_cspace, cap_create_endpoint, cap_create_thread,
+    cap_delete, cap_info, mem_map, mem_unmap, mem_unmap_reclaim, memory_merge, memory_split,
+    pool_donate, thread_configure, thread_sleep, thread_start,
 };
 use syscall_abi::{
     CAP_INFO_ASPACE_PT_BUDGET, CAP_INFO_CSPACE_BUDGET, CAP_INFO_CSPACE_USED,
     CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_SIZE, CAP_INFO_THREAD_STATE, EXIT_KILLED,
-    FAULT_LABEL, MAP_WRITABLE, RIGHTS_ALL, RIGHTS_NTF_NOTIFY, THREAD_STATE_EXITED,
+    FAULT_LABEL, MAP_WRITABLE, RIGHTS_ALL, THREAD_STATE_EXITED,
 };
 
 use crate::latency::{self, Call, Measured};
@@ -54,25 +52,6 @@ use crate::{TestContext, TestResult};
 const TEST_VA_BASE: u64 = 0x0000_0001_4000_0000;
 
 use crate::cspace_geometry::{DIR_FANOUT, DIRECT_LEAVES};
-
-/// The slot index of [`INDIRECT_SLOT`] as a `u64`, before its narrowing to `u32`.
-const INDIRECT_SLOT_INDEX: u64 = (DIRECT_LEAVES + 2) * syscall_abi::CSPACE_SLOTS_PER_PAGE + 20;
-const _: () = assert!(INDIRECT_SLOT_INDEX >> 32 == 0);
-/// A slot past the direct region's `DIRECT_LEAVES` × `CSPACE_SLOTS_PER_PAGE`
-/// slots, under the first directory page: 20 slots into the third leaf past
-/// the direct region.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the assert above keeps INDIRECT_SLOT_INDEX within u32"
-)]
-const INDIRECT_SLOT: u32 = INDIRECT_SLOT_INDEX as u32;
-
-/// Pool pages a `CSpace` with no grown leaf spends to cover slot `index`
-/// (`crate::cspace_geometry::pages_to_cover`).
-fn pages_to_cover(index: u32) -> u64
-{
-    crate::cspace_geometry::pages_to_cover(u64::from(index))
-}
 
 /// VA of the machine-code stub inside each dedicated child address space.
 /// Canonical in every paging mode (below the 2^38 Sv39 user half) and
@@ -229,13 +208,13 @@ impl Drop for AspaceStopPhase
 fn aspace_stop_created(memory: u64) -> TestResult
 {
     let mut phase = AspaceStopPhase {
-        aspace: cap_create_aspace(memory, 0, 8)
+        aspace: cap_create_aspace(memory, 8)
             .map_err(|_| "retype::aspace_stop: cap_create_aspace failed")?,
         ..AspaceStopPhase::default()
     };
-    phase.cspace = cap_create_cspace(memory, 0, 4)
+    phase.cspace = cap_create_cspace(memory, 4)
         .map_err(|_| "retype::aspace_stop: cap_create_cspace failed")?;
-    phase.thread = cap_create_thread(memory, phase.aspace, phase.cspace, 0, 0)
+    phase.thread = cap_create_thread(memory, phase.aspace, phase.cspace, 0, 0, 0)
         .map_err(|_| "retype::aspace_stop: cap_create_thread failed")?;
     phase.delete_aspace_and_check(
         "retype::aspace_stop: Created thread's exit reason is not EXIT_KILLED",
@@ -248,11 +227,11 @@ fn aspace_stop_running(ctx: &TestContext) -> TestResult
 {
     let memory = ctx.memory_base;
     let mut phase = AspaceStopPhase {
-        aspace: cap_create_aspace(memory, 0, 8)
+        aspace: cap_create_aspace(memory, 8)
             .map_err(|_| "retype::aspace_stop: cap_create_aspace (spin) failed")?,
         ..AspaceStopPhase::default()
     };
-    phase.cspace = cap_create_cspace(memory, 0, 4)
+    phase.cspace = cap_create_cspace(memory, 4)
         .map_err(|_| "retype::aspace_stop: cap_create_cspace (spin) failed")?;
     phase.stub = Some(crate::spawn::install_stub(
         ctx,
@@ -260,7 +239,7 @@ fn aspace_stop_running(ctx: &TestContext) -> TestResult
         STUB_VA,
         &crate::arch::code_stub::spin(),
     )?);
-    phase.thread = cap_create_thread(memory, phase.aspace, phase.cspace, 0, 0)
+    phase.thread = cap_create_thread(memory, phase.aspace, phase.cspace, 0, 0, 0)
         .map_err(|_| "retype::aspace_stop: cap_create_thread (spin) failed")?;
     // The stub never touches its stack; any VA will do.
     // SAFETY: the thread is bound to the `aspace` this test created, not
@@ -287,11 +266,11 @@ fn aspace_stop_fault_blocked(ctx: &TestContext) -> TestResult
             .map_err(|_| "retype::aspace_stop: cap_create_endpoint failed")?,
         ..AspaceStopPhase::default()
     };
-    phase.aspace = cap_create_aspace(memory, 0, 8)
+    phase.aspace = cap_create_aspace(memory, 8)
         .map_err(|_| "retype::aspace_stop: cap_create_aspace (fault) failed")?;
-    phase.cspace = cap_create_cspace(memory, 0, 4)
+    phase.cspace = cap_create_cspace(memory, 4)
         .map_err(|_| "retype::aspace_stop: cap_create_cspace (fault) failed")?;
-    phase.thread = cap_create_thread(memory, phase.aspace, phase.cspace, 0, 0)
+    phase.thread = cap_create_thread(memory, phase.aspace, phase.cspace, 0, 0, 0)
         .map_err(|_| "retype::aspace_stop: cap_create_thread (fault) failed")?;
     crate::bind_fault_handler(phase.thread, phase.ep, FAULT_BADGE)
         .map_err(|_| "retype::aspace_stop: thread_set_fault_handler failed")?;
@@ -300,7 +279,7 @@ fn aspace_stop_fault_blocked(ctx: &TestContext) -> TestResult
     unsafe { thread_configure(phase.thread, STUB_UNMAPPED_VA, STUB_UNMAPPED_VA + 0x800, 0) }
         .map_err(|_| "retype::aspace_stop: thread_configure (fault) failed")?;
     thread_start(phase.thread).map_err(|_| "retype::aspace_stop: thread_start (fault) failed")?;
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg: IpcMessage = unsafe { ipc::ipc_recv(phase.ep, ctx.ipc_buf) }
         .map_err(|_| "retype::aspace_stop: ipc_recv(fault) failed")?;
     if msg.label != FAULT_LABEL || msg.badge != FAULT_BADGE
@@ -329,9 +308,9 @@ pub fn aspace_self_delete_stops_caller(ctx: &TestContext) -> TestResult
     let memory = ctx.memory_base;
     let baseline = cap_info(memory, CAP_INFO_MEMORY_AVAILABLE)
         .map_err(|_| "retype::aspace_self_delete: cap_info(baseline) failed")?;
-    let aspace = cap_create_aspace(memory, 0, 8)
+    let aspace = cap_create_aspace(memory, 8)
         .map_err(|_| "retype::aspace_self_delete: cap_create_aspace failed")?;
-    let cspace = cap_create_cspace(memory, 0, 4)
+    let cspace = cap_create_cspace(memory, 4)
         .map_err(|_| "retype::aspace_self_delete: cap_create_cspace failed")?;
     let child_as = cap_copy(aspace, cspace, RIGHTS_ALL)
         .map_err(|_| "retype::aspace_self_delete: cap_copy(aspace) failed")?;
@@ -341,7 +320,7 @@ pub fn aspace_self_delete_stops_caller(ctx: &TestContext) -> TestResult
         STUB_VA,
         &crate::arch::code_stub::self_delete(child_as),
     )?;
-    let thread = cap_create_thread(memory, aspace, cspace, 0, 0)
+    let thread = cap_create_thread(memory, aspace, cspace, 0, 0, 0)
         .map_err(|_| "retype::aspace_self_delete: cap_create_thread failed")?;
     // SAFETY: the thread is bound to the `aspace` this test created, not
     // ktest's own, so its entry state touches nothing ktest runs on.
@@ -366,24 +345,23 @@ pub fn aspace_self_delete_stops_caller(ctx: &TestContext) -> TestResult
 
 const SYS_OUT_OF_MEMORY: i64 = syscall_abi::SyscallError::OutOfMemory as i64;
 
-/// Augment-mode on `cap_create_aspace` increases the target AS's PT
-/// growth budget without creating a new AS.
+/// `pool_donate` to an `AddressSpace` raises its PT growth budget.
 pub fn aspace_augment_grows_budget(ctx: &TestContext) -> TestResult
 {
     let memory = ctx.memory_base;
 
     // Create an AS with the minimum useful slab: page 0 = wrapper page,
     // page 1 = root PT, no pool pages.
-    let aspace = cap_create_aspace(memory, 0, 2)
+    let aspace = cap_create_aspace(memory, 2)
         .map_err(|_| "retype::aspace_augment: cap_create_aspace failed")?;
     let initial_budget = cap_info(aspace, CAP_INFO_ASPACE_PT_BUDGET)
         .map_err(|_| "retype::aspace_augment: cap_info(initial budget) failed")?;
 
     // Augment by 4 pages.
-    if cap_create_aspace(memory, aspace, 4).is_err()
+    if pool_donate(memory, aspace, 4).is_err()
     {
         cap_delete(aspace).ok();
-        return Err("retype::aspace_augment: augment cap_create_aspace failed");
+        return Err("retype::aspace_augment: pool_donate failed");
     }
     let augmented_budget = cap_info(aspace, CAP_INFO_ASPACE_PT_BUDGET)
         .map_err(|_| "retype::aspace_augment: cap_info(augmented budget) failed")?;
@@ -397,21 +375,20 @@ pub fn aspace_augment_grows_budget(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-/// Augment-mode on `cap_create_cspace` increases the target CS's slot-
-/// page growth budget without creating a new CS.
+/// `pool_donate` to a `CSpace` raises its slot-page growth budget.
 pub fn cspace_augment_grows_budget(ctx: &TestContext) -> TestResult
 {
     let memory = ctx.memory_base;
 
-    let cspace = cap_create_cspace(memory, 0, 1)
+    let cspace = cap_create_cspace(memory, 1)
         .map_err(|_| "retype::cspace_augment: cap_create_cspace failed")?;
     let initial_budget = cap_info(cspace, CAP_INFO_CSPACE_BUDGET)
         .map_err(|_| "retype::cspace_augment: cap_info(initial budget) failed")?;
 
-    if cap_create_cspace(memory, cspace, 2).is_err()
+    if pool_donate(memory, cspace, 2).is_err()
     {
         cap_delete(cspace).ok();
-        return Err("retype::cspace_augment: augment cap_create_cspace failed");
+        return Err("retype::cspace_augment: pool_donate failed");
     }
     let augmented_budget = cap_info(cspace, CAP_INFO_CSPACE_BUDGET)
         .map_err(|_| "retype::cspace_augment: cap_info(augmented budget) failed")?;
@@ -440,8 +417,8 @@ pub fn pt_budget_exhaustion_returns_oom(ctx: &TestContext) -> TestResult
     // Slab layout: page 0 = wrapper, page 1 = root PT, pages 2..4 = 2
     // pool pages — enough to allocate a few intermediate PT pages but
     // not unbounded. The map loop below is sized to exhaust this.
-    let aspace = cap_create_aspace(memory, 0, 4)
-        .map_err(|_| "retype::pt_budget: cap_create_aspace failed")?;
+    let aspace =
+        cap_create_aspace(memory, 4).map_err(|_| "retype::pt_budget: cap_create_aspace failed")?;
 
     // Map further pages spaced by 1 GiB so each new mapping forces a
     // fresh intermediate PT page (a distinct level-2 slot on x86-64 and in
@@ -498,8 +475,8 @@ pub fn deep_pt_walk_consumes_pool(ctx: &TestContext) -> TestResult
     // ≥ 4 mappings spread across distinct intermediate PT regions (each fresh
     // region needs 2-4 intermediate PT pages depending on arch, paging mode,
     // and sharing).
-    let aspace = cap_create_aspace(memory, 0, 32)
-        .map_err(|_| "retype::deep_pt: cap_create_aspace failed")?;
+    let aspace =
+        cap_create_aspace(memory, 32).map_err(|_| "retype::deep_pt: cap_create_aspace failed")?;
 
     let mappings = 4usize;
     let stride: u64 = 0x4000_0000; // 1 GiB stride forces fresh level-2 entries.
@@ -559,7 +536,7 @@ pub fn region_unmap_reclaims_pt_budget(ctx: &TestContext) -> TestResult
 
     // Slab: page 0 = wrapper, page 1 = root PT, pages 2..8 = 6 pool pages —
     // ample for the two to four intermediate tables a single fresh mapping needs.
-    let aspace = cap_create_aspace(memory, 0, 8)
+    let aspace = cap_create_aspace(memory, 8)
         .map_err(|_| "retype::region_reclaim: cap_create_aspace failed")?;
 
     let budget0 = cap_info(aspace, CAP_INFO_ASPACE_PT_BUDGET)
@@ -643,7 +620,7 @@ pub fn concurrent_regions_release_pt_budget_on_unmap(ctx: &TestContext) -> TestR
 
     // Generous pool: N regions' per-region intermediate tables plus any shared
     // upper-level tables, with slack.
-    let aspace = cap_create_aspace(memory, 0, 64)
+    let aspace = cap_create_aspace(memory, 64)
         .map_err(|_| "retype::concurrent_regions: cap_create_aspace failed")?;
 
     let baseline = cap_info(aspace, CAP_INFO_ASPACE_PT_BUDGET)
@@ -716,7 +693,7 @@ pub fn cspace_grow_consumes_pool(ctx: &TestContext) -> TestResult
 
     // init_pages = 3 → wrapper page + 2 pool pages: two leaves of
     // `CSPACE_SLOTS_PER_PAGE` slots, less reserved slot 0.
-    let cspace = cap_create_cspace(memory, 0, 3)
+    let cspace = cap_create_cspace(memory, 3)
         .map_err(|_| "retype::cspace_grow: cap_create_cspace failed")?;
     let Ok(used_before) = cap_info(cspace, CAP_INFO_CSPACE_USED)
     else
@@ -783,7 +760,7 @@ pub fn cspace_grow_consumes_pool(ctx: &TestContext) -> TestResult
 
 /// Pool exhaustion is refillable: an exhausted slot-page pool fails the
 /// insert with `OutOfMemory` (-8) once only the IPC receive reserve
-/// (`CSPACE_IPC_RECV_RESERVE` slots) is free, and an augment-mode donation
+/// (`CSPACE_IPC_RECV_RESERVE` slots) is free, and a `pool_donate`
 /// lifts the bound — every donated page's worth of inserts then succeeds.
 /// Capacity is whatever the paid pool backs; no quota error exists below
 /// the directory's structural ceiling.
@@ -796,7 +773,7 @@ pub fn cspace_pool_exhaust_then_augment(ctx: &TestContext) -> TestResult
 
     // init_pages = 2 → 1 pool page → PAGE_SLOTS - 1 usable slots (slot 0 is
     // the null slot).
-    let cspace = cap_create_cspace(memory, 0, 2)
+    let cspace = cap_create_cspace(memory, 2)
         .map_err(|_| "retype::pool_exhaust: cap_create_cspace failed")?;
     let Ok(probe) = cap_create_endpoint(memory)
     else
@@ -825,7 +802,7 @@ pub fn cspace_pool_exhaust_then_augment(ctx: &TestContext) -> TestResult
 
     // Refill the pool (2 more slot pages); every backed slot must then accept
     // an insert with no error in between.
-    let augment_ok = cap_create_cspace(memory, cspace, 2).is_ok();
+    let augment_ok = pool_donate(memory, cspace, 2).is_ok();
     let mut ok_after = 0u64;
     let mut err_after = 0i64;
     for _ in 0..=2 * PAGE_SLOTS
@@ -854,7 +831,7 @@ pub fn cspace_pool_exhaust_then_augment(ctx: &TestContext) -> TestResult
     }
     if !augment_ok
     {
-        return Err("retype::pool_exhaust: augment-mode refill failed");
+        return Err("retype::pool_exhaust: pool_donate refill failed");
     }
     if ok_after != 2 * PAGE_SLOTS || err_after != SYS_OUT_OF_MEMORY
     {
@@ -865,248 +842,12 @@ pub fn cspace_pool_exhaust_then_augment(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-/// The indirect directory region works end to end: explicit-destination
-/// placement past the direct region (`INDIRECT_SLOT`) and — memory
-/// permitting — at index 1,000,000, growing every intermediate leaf and the
-/// covering pool-paid directory pages. The wholesale delete reclaims the
-/// entire slab.
-pub fn cspace_indirect_region(ctx: &TestContext) -> TestResult
-{
-    const PAGE: u64 = syscall_abi::PAGE_SIZE;
-    const DEEP_SLOT: u32 = 1_000_000;
-    let deep_pool_pages = pages_to_cover(DEEP_SLOT);
-    // INDIRECT_SLOT one leaf on: slots per leaf page are the kernel's
-    // `L2_SIZE`, published in the ABI. Taken before any capability exists,
-    // so the refusal needs no cleanup.
-    let next_leaf_slot = u32::try_from(syscall_abi::CSPACE_SLOTS_PER_PAGE)
-        .ok()
-        .and_then(|leaf| INDIRECT_SLOT.checked_add(leaf))
-        .ok_or("retype::indirect: CSPACE_SLOTS_PER_PAGE exceeds a slot index")?;
-
-    let memory = ctx.memory_base;
-    let baseline = cap_info(memory, CAP_INFO_MEMORY_AVAILABLE)
-        .map_err(|_| "retype::indirect: cap_info(baseline) failed")?;
-    let probe = cap_create_notification(memory)
-        .map_err(|_| "retype::indirect: cap_create_notification failed")?;
-
-    let Ok(cspace) = cap_create_cspace(memory, 0, 4)
-    else
-    {
-        cap_delete(probe).ok();
-        return Err("retype::indirect: cap_create_cspace failed");
-    };
-
-    // Deep placement first (while the pool is coldest): fund it only if the
-    // source cap has comfortable headroom, otherwise skip-pass the deep
-    // half — CI guests with small RAM still exercise the small crossing.
-    let deep_need = deep_pool_pages
-        .checked_add(4096)
-        .and_then(|pages| pages.checked_mul(PAGE))
-        .ok_or("retype::indirect: deep pool size out of range")?;
-    let deep = baseline > deep_need;
-    if deep
-    {
-        if cap_create_cspace(memory, cspace, deep_pool_pages).is_err()
-        {
-            cap_delete(cspace).ok();
-            cap_delete(probe).ok();
-            return Err("retype::indirect: deep augment failed");
-        }
-        if cap_insert(probe, cspace, DEEP_SLOT, RIGHTS_NTF_NOTIFY).is_err()
-        {
-            cap_delete(cspace).ok();
-            cap_delete(probe).ok();
-            return Err("retype::indirect: cap_insert(DEEP_SLOT) failed");
-        }
-    }
-    else
-    {
-        crate::log("retype::cspace_indirect_region deep half SKIP (low memory)");
-        // Small augment instead: enough pool to cover INDIRECT_SLOT.
-        if cap_create_cspace(memory, cspace, pages_to_cover(INDIRECT_SLOT)).is_err()
-        {
-            cap_delete(cspace).ok();
-            cap_delete(probe).ok();
-            return Err("retype::indirect: small augment failed");
-        }
-    }
-
-    // Small crossing: the first indirect leaves, three-level lookup path.
-    if cap_insert(probe, cspace, INDIRECT_SLOT, RIGHTS_NTF_NOTIFY).is_err()
-    {
-        cap_delete(cspace).ok();
-        cap_delete(probe).ok();
-        return Err("retype::indirect: cap_insert(INDIRECT_SLOT) failed");
-    }
-
-    // Explicit high-slot MOVE: same growth contract on the path that also
-    // holds the derivation lock. The moved cap is consumed from this
-    // CSpace and lands in the target.
-    let Ok(mover) = cap_create_notification(memory)
-    else
-    {
-        cap_delete(cspace).ok();
-        cap_delete(probe).ok();
-        return Err("retype::indirect: cap_create_notification(mover) failed");
-    };
-    if syscall::cap_move(mover, cspace, next_leaf_slot).is_err()
-    {
-        cap_delete(mover).ok();
-        cap_delete(cspace).ok();
-        cap_delete(probe).ok();
-        return Err("retype::indirect: cap_move to a high explicit slot failed");
-    }
-
-    let Ok(used) = cap_info(cspace, CAP_INFO_CSPACE_USED)
-    else
-    {
-        cap_delete(cspace).ok();
-        cap_delete(probe).ok();
-        return Err("retype::indirect: cap_info(used) failed");
-    };
-    let expected_used = if deep { 3 } else { 2 };
-    // An occupied high slot must also reject a second explicit placement.
-    let occupied = cap_insert(probe, cspace, INDIRECT_SLOT, RIGHTS_NTF_NOTIFY).is_err();
-
-    // Wholesale reclaim.
-    let cspace_deleted = cap_delete(cspace);
-    let probe_deleted = cap_delete(probe);
-    cspace_deleted.map_err(|_| "retype::indirect: cap_delete(cspace) failed")?;
-    probe_deleted.map_err(|_| "retype::indirect: cap_delete(probe) failed")?;
-
-    if used != expected_used
-    {
-        return Err("retype::indirect: CSPACE_USED mismatch after explicit placements");
-    }
-    if !occupied
-    {
-        return Err("retype::indirect: re-placement at an occupied high slot succeeded");
-    }
-    let after = cap_info(memory, CAP_INFO_MEMORY_AVAILABLE)
-        .map_err(|_| "retype::indirect: cap_info(after) failed")?;
-    if after != baseline
-    {
-        return Err("retype::indirect: slab not fully reclaimed on delete");
-    }
-    Ok(())
-}
-
-/// The double-indirect region works end to end, memory permitting: an
-/// explicit placement at slot 4,000,000, past 3,677,184 slots and past the
-/// region's first level-1 directory page, grows every leaf below it and the
-/// directory pages above them at every level, spending
-/// exactly `pages_to_cover` pages of a pool funded with that many; a second
-/// placement there is refused as occupied; and the wholesale delete returns
-/// the source Memory to its baseline. A source cap without the headroom
-/// (about 280 MiB) skip-passes.
-pub fn cspace_double_indirect_region(ctx: &TestContext) -> TestResult
-{
-    const PAGE: u64 = syscall_abi::PAGE_SIZE;
-    const DEEP_SLOT: u32 = 4_000_000;
-    const _: () = assert!(
-        DEEP_SLOT as u64 / syscall_abi::CSPACE_SLOTS_PER_PAGE
-            >= crate::cspace_geometry::DOUBLE_BASE + crate::cspace_geometry::DIR_FANOUT
-    );
-    const _: () = assert!(
-        (DEEP_SLOT as u64)
-            < crate::cspace_geometry::TRIPLE_BASE * syscall_abi::CSPACE_SLOTS_PER_PAGE
-    );
-    let pool_pages = pages_to_cover(DEEP_SLOT);
-
-    let memory = ctx.memory_base;
-    let baseline = cap_info(memory, CAP_INFO_MEMORY_AVAILABLE)
-        .map_err(|_| "retype::double: cap_info(baseline) failed")?;
-    let need = pool_pages
-        .checked_add(4096)
-        .and_then(|pages| pages.checked_mul(PAGE))
-        .ok_or("retype::double: pool size out of range")?;
-    if baseline <= need
-    {
-        crate::log("retype::cspace_double_indirect_region SKIP (low memory)");
-        return Ok(());
-    }
-    let probe = cap_create_notification(memory)
-        .map_err(|_| "retype::double: cap_create_notification failed")?;
-    // init_pages = 1: the wrapper alone, so the pool is exactly the donation.
-    let Ok(cspace) = cap_create_cspace(memory, 0, 1)
-    else
-    {
-        cap_delete(probe).ok();
-        return Err("retype::double: cap_create_cspace failed");
-    };
-    let placed = cap_create_cspace(memory, cspace, pool_pages)
-        .map_err(|_| "retype::double: augment failed")
-        .and_then(|_| {
-            cap_insert(probe, cspace, DEEP_SLOT, RIGHTS_NTF_NOTIFY)
-                .map_err(|_| "retype::double: cap_insert(DEEP_SLOT) failed")
-        });
-    let used = cap_info(cspace, CAP_INFO_CSPACE_USED);
-    let budget = cap_info(cspace, CAP_INFO_CSPACE_BUDGET);
-    let occupied = cap_insert(probe, cspace, DEEP_SLOT, RIGHTS_NTF_NOTIFY).is_err();
-
-    let cspace_deleted = cap_delete(cspace);
-    let probe_deleted = cap_delete(probe);
-    placed?;
-    cspace_deleted.map_err(|_| "retype::double: cap_delete(cspace) failed")?;
-    probe_deleted.map_err(|_| "retype::double: cap_delete(probe) failed")?;
-    if used != Ok(1)
-    {
-        return Err("retype::double: CSPACE_USED is not the one placement");
-    }
-    if budget != Ok(0)
-    {
-        return Err("retype::double: the placement did not spend exactly pages_to_cover pages");
-    }
-    if !occupied
-    {
-        return Err("retype::double: re-placement at an occupied deep slot succeeded");
-    }
-    let after = cap_info(memory, CAP_INFO_MEMORY_AVAILABLE)
-        .map_err(|_| "retype::double: cap_info(after) failed")?;
-    if after != baseline
-    {
-        return Err("retype::double: slab not fully reclaimed on delete");
-    }
-    Ok(())
-}
-
-/// A doomed explicit placement fails fast without consuming any pool
-/// page: covering `INDIRECT_SLOT` needs `pages_to_cover(INDIRECT_SLOT)` pages
-/// (every leaf through its own plus the first directory page) against a
-/// 1-page pool, and the budget is untouched after the rejection.
-pub fn cspace_explicit_placement_fast_fail(ctx: &TestContext) -> TestResult
-{
-    const PAGE: u64 = syscall_abi::PAGE_SIZE;
-    let memory = ctx.memory_base;
-    let cspace = cap_create_cspace(memory, 0, 2)
-        .map_err(|_| "retype::fast_fail: cap_create_cspace failed")?;
-    let Ok(probe) = cap_create_endpoint(memory)
-    else
-    {
-        cap_delete(cspace).ok();
-        return Err("retype::fast_fail: cap_create_endpoint failed");
-    };
-
-    let before = cap_info(cspace, CAP_INFO_CSPACE_BUDGET);
-    let doomed = cap_insert(probe, cspace, INDIRECT_SLOT, syscall::RIGHTS_ALL);
-    let after = cap_info(cspace, CAP_INFO_CSPACE_BUDGET);
-    cap_delete(probe).ok();
-    cap_delete(cspace).ok();
-    let before = before.map_err(|_| "retype::fast_fail: cap_info(budget) failed")?;
-    let after = after.map_err(|_| "retype::fast_fail: cap_info(budget after) failed")?;
-    if doomed != Err(SYS_OUT_OF_MEMORY) || before != after || before != PAGE
-    {
-        return Err("retype::fast_fail: doomed placement consumed budget");
-    }
-    Ok(())
-}
-
 /// A directory page that outlives a failed leaf allocation stays
 /// published and is not re-charged: with exactly one pool page at the
 /// direct/indirect boundary, the auto-allocating grow spends it on the
 /// directory page and fails the leaf with `OutOfMemory`; after a one-page
 /// refill the next insert succeeds without buying the directory page
-/// again.
+/// again, and a revoke clears the copies on both sides of the boundary.
 pub fn cspace_dir_page_survives_failed_grow(ctx: &TestContext) -> TestResult
 {
     // The direct leaves of `CSPACE_SLOTS_PER_PAGE` slots (the kernel's
@@ -1114,7 +855,7 @@ pub fn cspace_dir_page_survives_failed_grow(ctx: &TestContext) -> TestResult
     const DIRECT_SLOTS: u64 = DIRECT_LEAVES * syscall_abi::CSPACE_SLOTS_PER_PAGE - 1;
 
     let memory = ctx.memory_base;
-    let cspace = cap_create_cspace(memory, 0, 2)
+    let cspace = cap_create_cspace(memory, 2)
         .map_err(|_| "retype::dir_survives: cap_create_cspace failed")?;
     let Ok(probe) = cap_create_endpoint(memory)
     else
@@ -1126,7 +867,7 @@ pub fn cspace_dir_page_survives_failed_grow(ctx: &TestContext) -> TestResult
     // Fill the whole direct region, all but the IPC receive reserve, so
     // general allocations stop exactly at the direct/indirect boundary: the
     // direct leaves less the one seeded.
-    if cap_create_cspace(memory, cspace, DIRECT_LEAVES - 1).is_err()
+    if pool_donate(memory, cspace, DIRECT_LEAVES - 1).is_err()
     {
         cap_delete(probe).ok();
         cap_delete(cspace).ok();
@@ -1144,7 +885,7 @@ pub fn cspace_dir_page_survives_failed_grow(ctx: &TestContext) -> TestResult
 
     // One page in the pool at the boundary: the grow buys the directory
     // page, then fails the leaf.
-    if cap_create_cspace(memory, cspace, 1).is_err()
+    if pool_donate(memory, cspace, 1).is_err()
     {
         cap_delete(probe).ok();
         cap_delete(cspace).ok();
@@ -1170,7 +911,7 @@ pub fn cspace_dir_page_survives_failed_grow(ctx: &TestContext) -> TestResult
     // `CSPACE_SLOTS_PER_PAGE` slots join the `CSPACE_IPC_RECV_RESERVE` slots
     // the reserve kept free, so exactly that many more general inserts
     // succeed before the reserve is reached again.
-    if cap_create_cspace(memory, cspace, 1).is_err()
+    if pool_donate(memory, cspace, 1).is_err()
     {
         cap_delete(probe).ok();
         cap_delete(cspace).ok();
@@ -1185,11 +926,19 @@ pub fn cspace_dir_page_survives_failed_grow(ctx: &TestContext) -> TestResult
         }
         landed = landed.saturating_add(1);
     }
+    // The revoke finds and clears every copy by its slot index, those past
+    // the directory page included.
+    let revoked = syscall::cap_revoke(probe);
+    let left = cap_info(cspace, CAP_INFO_CSPACE_USED);
     cap_delete(probe).ok();
     cap_delete(cspace).ok();
     match landed
     {
-        syscall_abi::CSPACE_SLOTS_PER_PAGE => Ok(()),
+        syscall_abi::CSPACE_SLOTS_PER_PAGE if revoked.is_ok() && left == Ok(0) => Ok(()),
+        syscall_abi::CSPACE_SLOTS_PER_PAGE =>
+        {
+            Err("retype::dir_survives: a revoke did not clear every copy across the boundary")
+        }
         0 => Err("retype::dir_survives: insert after refill failed — dir page re-charged?"),
         _ => Err("retype::dir_survives: the refill page did not back exactly one leaf"),
     }
@@ -1238,12 +987,12 @@ pub fn cspace_augment_many(ctx: &TestContext) -> TestResult
         .map_err(|_| "retype::cspace_augment_many: cap_info(baseline) failed")?;
 
     // init_pages = 1 → wrapper only: empty pool, zero budget.
-    let cspace = cap_create_cspace(memory, 0, 1)
+    let cspace = cap_create_cspace(memory, 1)
         .map_err(|_| "retype::cspace_augment_many: cap_create_cspace failed")?;
     let mut augment_failures = 0u32;
     for _ in 0..DONATIONS
     {
-        if cap_create_cspace(memory, cspace, 1).is_err()
+        if pool_donate(memory, cspace, 1).is_err()
         {
             augment_failures = augment_failures.saturating_add(1);
         }
@@ -1396,7 +1145,7 @@ pub fn aspace_augment_many(ctx: &TestContext) -> TestResult
     let created = cap_info(memory, CAP_INFO_MEMORY_AVAILABLE)
         .map_err(|_| "retype::aspace_augment_many: cap_info(baseline) failed")
         .and_then(|baseline| {
-            cap_create_aspace(memory, 0, 2)
+            cap_create_aspace(memory, 2)
                 .map(|aspace| (baseline, aspace))
                 .map_err(|_| "retype::aspace_augment_many: cap_create_aspace failed")
         });
@@ -1413,7 +1162,7 @@ pub fn aspace_augment_many(ctx: &TestContext) -> TestResult
     let mut augment_failures = 0u32;
     for _ in 0..DONATIONS
     {
-        if cap_create_aspace(memory, aspace, 1).is_err()
+        if pool_donate(memory, aspace, 1).is_err()
         {
             augment_failures = augment_failures.saturating_add(1);
         }
@@ -1482,12 +1231,11 @@ pub fn aspace_augment_many(ctx: &TestContext) -> TestResult
 
 // ── Page-pool latency ───────────────────────────────────────────────────────
 //
-// A pool's teardown returns every donation, its seeding pushes every donated
-// page, and an explicit placement's pre-grow materialises every leaf below its
-// slot, inside one syscall whose length the caller chooses; the kernel takes
+// A pool's teardown returns every donation, and its seeding pushes every donated
+// page, inside one syscall whose length the caller chooses; the kernel takes
 // interrupts between the batches of each
-// (core/kernel/docs/capability-internals.md § Storage: Hybrid Radix Directory,
-// § Donation Records and § Teardown). The `crate::latency` rig makes each
+// (core/kernel/docs/capability-internals.md § Donation Records
+// and § Teardown). The `crate::latency` rig makes each
 // call on one CPU while it probes that CPU with TLB shootdowns from another.
 // A kernel that masks interrupts for the whole call fails the teardown cases,
 // whose returns each walk the source's page free list, on both of the rig's
@@ -1505,13 +1253,6 @@ const LAT_DONATIONS: u64 = 10_000;
 /// neighbour per hole, the donations, and a guard page above them that keeps
 /// their returns off the source's bump frontier.
 const LAT_SOURCE_PAGES: u64 = 2 * LAT_HOLES + LAT_DONATIONS + 1;
-/// The explicit slot the placement case copies into, in a fresh `CSpace`:
-/// the pre-grow materialises every leaf through its own
-/// (`LAT_PLACE_SLOT / CSPACE_SLOTS_PER_PAGE + 1`, 9,363) and their directory
-/// pages, in 147 batches of the kernel's `MAX_GROW_LEAVES_PER_HOLD` (64)
-/// leaves.
-const LAT_PLACE_SLOT: u32 = 1 << 19;
-
 /// Split `LAT_SOURCE_PAGES` pages off the top of `memory_base`, after checking
 /// that it has them available.
 fn split_latency_source(ctx: &TestContext) -> Result<u64, &'static str>
@@ -1587,31 +1328,27 @@ fn build_teardown_fixture(
 {
     let memory = ctx.memory_base;
     fixture.holes =
-        cap_create_cspace(memory, 0, 1).map_err(|_| "retype::pool_latency: create holes failed")?;
+        cap_create_cspace(memory, 1).map_err(|_| "retype::pool_latency: create holes failed")?;
     fixture.kept =
-        cap_create_cspace(memory, 0, 1).map_err(|_| "retype::pool_latency: create kept failed")?;
+        cap_create_cspace(memory, 1).map_err(|_| "retype::pool_latency: create kept failed")?;
     for _ in 0..LAT_HOLES
     {
-        cap_create_cspace(source, fixture.holes, 1)
-            .and_then(|_| cap_create_cspace(source, fixture.kept, 1))
+        pool_donate(source, fixture.holes, 1)
+            .and_then(|()| pool_donate(source, fixture.kept, 1))
             .map_err(|_| "retype::pool_latency: a hole or neighbour donation failed")?;
     }
     fixture.target = match target
     {
-        TeardownTarget::AddressSpace => cap_create_aspace(memory, 0, 2),
-        TeardownTarget::CSpace => cap_create_cspace(memory, 0, 1),
+        TeardownTarget::AddressSpace => cap_create_aspace(memory, 2),
+        TeardownTarget::CSpace => cap_create_cspace(memory, 1),
     }
     .map_err(|_| "retype::pool_latency: create the target failed")?;
     for _ in 0..LAT_DONATIONS
     {
-        match target
-        {
-            TeardownTarget::AddressSpace => cap_create_aspace(source, fixture.target, 1),
-            TeardownTarget::CSpace => cap_create_cspace(source, fixture.target, 1),
-        }
-        .map_err(|_| "retype::pool_latency: a donation to the target failed")?;
+        pool_donate(source, fixture.target, 1)
+            .map_err(|_| "retype::pool_latency: a donation to the target failed")?;
     }
-    cap_create_cspace(source, fixture.kept, 1)
+    pool_donate(source, fixture.kept, 1)
         .map_err(|_| "retype::pool_latency: the guard donation failed")?;
     let holes = core::mem::take(&mut fixture.holes);
     cap_delete(holes).map_err(|_| "retype::pool_latency: delete holes failed")
@@ -1751,64 +1488,4 @@ pub fn pool_seeding_takes_interrupts(ctx: &TestContext) -> TestResult
         }
     }
     merged
-}
-
-/// Measure one copy of `notification` to `LAT_PLACE_SLOT` of a fresh
-/// `CSpace` whose pool holds the `pool_pages` the placement's pre-grow
-/// spends, and delete the `CSpace`, whether or not the measure itself
-/// succeeded. A failed measure reports its own error, not the cleanup's.
-fn place_once(
-    ctx: &TestContext,
-    notification: u64,
-    pool_pages: u64,
-) -> Result<Measured, &'static str>
-{
-    // init_pages = 1: the wrapper alone, so the pool is exactly the donation.
-    let cspace = cap_create_cspace(ctx.memory_base, 0, 1)
-        .map_err(|_| "retype::placement_latency: cap_create_cspace failed")?;
-    let measured = cap_create_cspace(ctx.memory_base, cspace, pool_pages)
-        .map_err(|_| "retype::placement_latency: augment failed")
-        .and_then(|_| {
-            latency::measure_call(
-                ctx,
-                Call::CopyAt {
-                    cap: notification,
-                    cspace,
-                    slot: LAT_PLACE_SLOT,
-                    rights: RIGHTS_NTF_NOTIFY,
-                },
-            )
-        });
-    let deleted =
-        cap_delete(cspace).map_err(|_| "retype::placement_latency: cap_delete(cspace) failed");
-    let m = measured?;
-    deleted?;
-    if m.result == u64::MAX
-    {
-        return Err("retype::placement_latency: the worker's placement failed");
-    }
-    Ok(m)
-}
-
-/// An explicit placement through `SYS_CAP_COPY` at `LAT_PLACE_SLOT` of a
-/// fresh `CSpace` takes interrupts throughout its pre-grow, which grows every
-/// leaf below that slot: of up to [`latency::ATTEMPTS`] conclusive placements,
-/// made within [`latency::ATTEMPT_BUDGET_US`], one sees a probe acknowledged
-/// inside it, and no probe waits past `latency::LATENCY_BOUND_US`. A kernel that masks interrupts
-/// for the whole pre-grow acknowledges a probe only once the placement returns.
-pub fn explicit_placement_takes_interrupts(ctx: &TestContext) -> TestResult
-{
-    if !latency::cpus_present()
-    {
-        return Ok(());
-    }
-    let pool_pages = pages_to_cover(LAT_PLACE_SLOT);
-    let notification = cap_create_notification(ctx.memory_base)
-        .map_err(|_| "retype::placement_latency: cap_create_notification failed")?;
-    let measured = latency::attempt_until_acked(|| place_once(ctx, notification, pool_pages));
-    let deleted = cap_delete(notification)
-        .map_err(|_| "retype::placement_latency: cap_delete(notification) failed");
-    let m = measured?;
-    deleted?;
-    latency::check_measured("pool_latency call=cap_copy_explicit_slot", &m)
 }

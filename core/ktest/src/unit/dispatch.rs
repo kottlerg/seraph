@@ -9,17 +9,17 @@
 //! (core/kernel/docs/syscalls.md § Dispatch): the hot numbers and the cold
 //! numbers beside them, the last number below `SYSCALL_NR_BOUND` among them,
 //! reach their handlers; a number with a result no other handler gives
-//! (`SYS_SYSTEM_INFO(KernelVersion)`) reaches its own; and every number at or
-//! past the bound, including one whose low 32 bits name a syscall, returns
-//! `UnknownSyscall` and changes nothing.
+//! (`SYS_SYSTEM_INFO(KernelVersion)`) reaches its own; and every vacant number
+//! below the bound, and every number at or past it, including one whose low 32
+//! bits name a syscall, returns `UnknownSyscall` and changes nothing.
 
-use syscall::{memory_copy, raw_syscall3, raw_syscall4};
+use syscall::{cap_create_endpoint, memory_copy, raw_syscall3, raw_syscall4};
 use syscall_abi::{
-    KERNEL_VERSION, SYS_CAP_CREATE_ENDPOINT, SYS_EVENT_POST, SYS_EVENT_RECV, SYS_IPC_CALL,
-    SYS_IPC_RECV, SYS_IPC_REPLY_RECV, SYS_IRQ_ACK, SYS_KERNEL_LOG_BIND, SYS_MEMORY_COPY,
-    SYS_MEMORY_WRITE, SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_SYSTEM_INFO,
-    SYS_THREAD_SET_RUN_LIMIT, SYS_THREAD_STOP, SYS_THREAD_YIELD, SYS_WAIT_SET_REMOVE,
-    SYS_WAIT_SET_WAIT, SYSCALL_NR_BOUND, SyscallError, SystemInfoType, USER_VA_FLOOR,
+    KERNEL_VERSION, SYS_EVENT_POST, SYS_EVENT_RECV, SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY_RECV,
+    SYS_IRQ_ACK, SYS_KERNEL_LOG_BIND, SYS_MEMORY_COPY, SYS_MEMORY_WRITE, SYS_NOTIFICATION_SEND,
+    SYS_NOTIFICATION_WAIT, SYS_SYSTEM_INFO, SYS_THREAD_SET_RUN_LIMIT, SYS_THREAD_START,
+    SYS_THREAD_YIELD, SYS_WAIT_SET_REMOVE, SYS_WAIT_SET_WAIT, SYSCALL_NR_BOUND, SyscallError,
+    SystemInfoType, USER_VA_FLOOR,
 };
 
 use crate::{TestContext, TestResult};
@@ -43,9 +43,10 @@ fn call(nr: u64, a0: u64, a1: u64, a2: u64) -> i64
 /// number routed to the wrong `match` or arm would give `UnknownSyscall` or
 /// another handler's result. The cold numbers are the last one below
 /// `SYSCALL_NR_BOUND` and each neighbour of a hot number whose call can fail
-/// with no effect: not `SYS_THREAD_EXIT`, which ends the thread,
-/// `SYS_IPC_BUFFER_SET`, which takes no slot, nor `SYS_SBI_CALL`, which
-/// fails on its other arguments before its slot lookup. `SYS_MEMORY_WRITE`
+/// with no effect: not `SYS_THREAD_EXIT`, which ends the thread, nor
+/// `SYS_SBI_CALL`, which fails on its other arguments before its slot lookup.
+/// `SYS_CAP_CREATE` is asked for an endpoint, whose arguments it checks before
+/// its slot lookup. `SYS_MEMORY_WRITE`
 /// is given one page and a source in the user range, which it checks before
 /// its slot lookup and reads only after it. The last number,
 /// `SYS_MEMORY_COPY`, is given one page and two slots no `CSpace` holds.
@@ -70,8 +71,7 @@ pub fn hot_and_neighbouring_cold_numbers_reach_their_handlers(_ctx: &TestContext
         (SYS_WAIT_SET_WAIT, NO_SLOT, 0),
         (SYS_IPC_REPLY_RECV, NO_SLOT, 0),
         // Cold.
-        (SYS_CAP_CREATE_ENDPOINT, NO_SLOT, 0),
-        (SYS_THREAD_STOP, NO_SLOT, 0),
+        (SYS_THREAD_START, NO_SLOT, 0),
         (SYS_WAIT_SET_REMOVE, NO_SLOT, NO_SLOT),
         (SYS_IRQ_ACK, NO_SLOT, 0),
         (SYS_KERNEL_LOG_BIND, NO_SLOT, 0),
@@ -83,6 +83,10 @@ pub fn hot_and_neighbouring_cold_numbers_reach_their_handlers(_ctx: &TestContext
             crate::log_u64("unit::dispatch: syscall number: ", nr);
             return Err("a syscall on slots no CSpace holds did not return InvalidCapability");
         }
+    }
+    if cap_create_endpoint(NO_SLOT) != Err(invalid)
+    {
+        return Err("SYS_CAP_CREATE on a slot no CSpace holds did not return InvalidCapability");
     }
     // SAFETY: a write of one page from USER_VA_FLOOR, a page-aligned source
     // in the user range, to a slot no CSpace holds: the call fails at its
@@ -114,6 +118,27 @@ pub fn number_reaches_its_own_handler(_ctx: &TestContext) -> TestResult
     if got.cast_unsigned() != KERNEL_VERSION
     {
         return Err("SYS_SYSTEM_INFO(KernelVersion) did not return KERNEL_VERSION");
+    }
+    Ok(())
+}
+
+/// Numbers below `SYSCALL_NR_BOUND` that name no syscall
+/// (core/kernel/docs/syscalls.md § Dispatch), each beside or between numbers
+/// that do.
+const VACANT: [u64; 20] = [
+    9, 11, 12, 13, 20, 23, 24, 41, 42, 45, 48, 49, 51, 52, 53, 57, 59, 68, 70, 80,
+];
+
+/// Every vacant number returns `UnknownSyscall`.
+pub fn vacant_numbers_are_unknown(_ctx: &TestContext) -> TestResult
+{
+    for nr in VACANT
+    {
+        if call(nr, 0, 0, 0) != SyscallError::UnknownSyscall as i64
+        {
+            crate::log_u64("unit::dispatch: vacant number: ", nr);
+            return Err("a vacant syscall number did not return UnknownSyscall");
+        }
     }
     Ok(())
 }

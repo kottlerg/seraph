@@ -11,12 +11,9 @@
 //! ## Intrusive free list
 //!
 //! When a slot is free (`tag == Null`), the `deriv_parent` field is repurposed
-//! to store the next-free index and `deriv_first_child` the previous-free
-//! index (the doubly-linked list makes arbitrary unlinks O(1)). Call
-//! [`CapabilitySlot::free`] or [`CapabilitySlot::set_free`] /
-//! [`CapabilitySlot::next_free`] and
-//! [`CapabilitySlot::set_prev_free_link`] / [`CapabilitySlot::prev_free`]
-//! to encode/decode; do not read the fields directly on a free slot. The
+//! to store the next-free index. Call [`CapabilitySlot::free`] or
+//! [`CapabilitySlot::set_free`] / [`CapabilitySlot::next_free`] to
+//! encode/decode; do not read the field directly on a free slot. The
 //! encoded `SlotId` carries the free-list sentinel epoch `0` (see
 //! core/kernel/docs/capability-internals.md § Free Slot Tracking).
 //!
@@ -54,7 +51,7 @@ pub type CSpaceId = u32;
 /// core/kernel/docs/capability-internals.md § Representation).
 ///
 /// Epoch `0` is the free-list sentinel, carried by the intrusive
-/// next-free and previous-free encodings in a `CapTag::Null` slot (see
+/// next-free encoding in a `CapTag::Null` slot (see
 /// core/kernel/docs/capability-internals.md § Free Slot Tracking).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotId
@@ -417,10 +414,8 @@ define_typed_rights! {
     {
         /// May map into this address space.
         MAP = syscall::RIGHTS_AS_MAP;
-        /// May read/inspect mappings (`SYS_ASPACE_QUERY`).
-        READ = syscall::RIGHTS_AS_READ;
         /// May register terminal-end death observers
-        /// (`aspace_bind_notification`).
+        /// (`SYS_CAP_BIND_DEATH`).
         CONTROL = syscall::RIGHTS_AS_CONTROL;
         /// May hold and release the space's threads (`SYS_ASPACE_HOLD`,
         /// `SYS_ASPACE_RELEASE`).
@@ -493,7 +488,7 @@ define_typed_rights! {
     /// Rights-space marker for `Thread` capabilities.
     ThreadCap, ThreadRights, Thread
     {
-        /// May start, stop, and configure the thread, write its registers,
+        /// May start the thread, write its registers, bind its handlers,
         /// and read and write the memory of the address space it executes
         /// in (docs/capability-model.md § Thread).
         CONTROL = syscall::RIGHTS_THREAD_CONTROL;
@@ -600,8 +595,9 @@ define_typed_rights! {
 define_typed_rights! {
     /// Rights-space marker for `PmuControl` capabilities.
     ///
-    /// One right: `sys_pmu_info`, `sys_pmu_configure` and `sys_pmu_bind`
-    /// require `CONFIGURE` (docs/capability-model.md § `PmuControl`).
+    /// One right: `sys_pmu_configure`, `sys_pmu_bind` and `sys_cap_info`'s
+    /// `CAP_INFO_PMU_COUNTERS` require `CONFIGURE`
+    /// (docs/capability-model.md § `PmuControl`).
     PmuControlCap, PmuRights, PmuControl
     {
         /// May read the PMU's description, program user counters on the
@@ -679,7 +675,7 @@ impl SlotLink
 ///                        free-list marker when tag == Null)
 ///      16     8  object (null when tag == Null)
 ///      24    12  deriv_parent   (next_free index when tag == Null)
-///      36    12  deriv_first_child (prev_free index when tag == Null)
+///      36    12  deriv_first_child
 ///      48    12  deriv_next_sibling
 ///      60    12  deriv_prev_sibling
 /// total: 72 bytes
@@ -700,8 +696,8 @@ pub struct CapabilitySlot
 {
     /// Tag, in-flight pin, read section, rights and generation.
     header: SlotHeader,
-    /// Caller-identifying badge, set when the slot is filled (`SYS_CAP_DERIVE_BADGE`
-    /// and the copies and derivations that inherit it). Zero means
+    /// Caller-identifying badge, set when the slot is filled (by the
+    /// `SYS_CAP_DERIVE` that attaches it and the derivations that inherit it). Zero means
     /// unbadged. For endpoint caps, the kernel delivers the badge to the
     /// receiver on `ipc_recv`. On a Null slot it holds the intrusive free-list
     /// membership marker instead ([`FREE_LIST_MARKER`] while the slot is
@@ -711,8 +707,7 @@ pub struct CapabilitySlot
     object: AtomicPtr<KernelObjectHeader>,
     /// Derivation parent, or next-free index when tag == Null.
     pub deriv_parent: SlotLink,
-    /// First child in the derivation tree (None if leaf), or the
-    /// previous-free index when tag == Null.
+    /// First child in the derivation tree; None for a leaf and a Null slot.
     pub deriv_first_child: SlotLink,
     /// Next sibling in the derivation tree.
     pub deriv_next_sibling: SlotLink,
@@ -818,7 +813,7 @@ impl CapabilitySlot
     pub fn clear_keep_generation(&self)
     {
         debug_assert!(self.is_null(), "clear_keep_generation on an occupied slot");
-        self.write_null_fields(None, None, 0);
+        self.write_null_fields(None, 0);
         self.header.publish(HeaderWord::null(self.generation()));
     }
 
@@ -861,15 +856,15 @@ impl CapabilitySlot
         ]
     }
 
-    /// Write the fields of a Null slot: the free-list successor and
-    /// predecessor links, the badge word (the marker or zero), no object and
-    /// no derivation siblings. The header is the caller's.
-    fn write_null_fields(&self, next: Option<NonZeroU32>, prev: Option<NonZeroU32>, badge: u64)
+    /// Write the fields of a Null slot: the free-list successor link, the
+    /// badge word (the marker or zero), no object and no other link. The
+    /// header is the caller's.
+    fn write_null_fields(&self, next: Option<NonZeroU32>, badge: u64)
     {
         self.badge.store(badge, Ordering::Relaxed);
         self.object.store(core::ptr::null_mut(), Ordering::Relaxed);
         self.deriv_parent.set(free_link(next));
-        self.deriv_first_child.set(free_link(prev));
+        self.deriv_first_child.set(None);
         self.deriv_next_sibling.set(None);
         self.deriv_prev_sibling.set(None);
     }
@@ -889,9 +884,9 @@ impl CapabilitySlot
     // ── In-flight pin ─────────────────────────────────────────────────────────
 
     /// Return `true` if a multi-batch operation is in flight on this slot
-    /// (the pin bit of the header): a `SYS_CAP_REVOKE` on its root, a
+    /// (the pin bit of the header): a `SYS_CAP_REVOKE` on its root, or a
     /// `SYS_CAP_MOVE` / IPC capability transfer on its source and
-    /// destination, or a range split on its two children.
+    /// destination.
     ///
     /// The operations that refuse a pinned slot, and why, are defined in
     /// core/kernel/docs/capability-internals.md § Revocation Algorithm and
@@ -938,20 +933,20 @@ impl CapabilitySlot
     {
         self.header.close();
         let drained = self.header.wait_drained();
-        self.write_null_fields(next, None, FREE_LIST_MARKER);
+        self.write_null_fields(next, FREE_LIST_MARKER);
         self.header
             .publish(HeaderWord::null(drained.generation().wrapping_add(1)));
     }
 
     /// Link this Null slot of a page not yet published onto the free list,
-    /// before `next` and after `prev`, keeping its generation.
+    /// before `next`, keeping its generation.
     ///
     /// The free list never contains slot 0 (it is permanently null), so the
     /// non-zero invariant is encoded in the argument type.
-    pub fn set_free(&self, next: Option<NonZeroU32>, prev: Option<NonZeroU32>)
+    pub fn set_free(&self, next: Option<NonZeroU32>)
     {
         debug_assert!(self.is_null(), "set_free on an occupied slot");
-        self.write_null_fields(next, prev, FREE_LIST_MARKER);
+        self.write_null_fields(next, FREE_LIST_MARKER);
     }
 
     /// Read the next-free-list successor index from `deriv_parent`.
@@ -963,32 +958,12 @@ impl CapabilitySlot
         self.deriv_parent.get().map(|s| s.index)
     }
 
-    /// Read the free-list predecessor index from `deriv_first_child`.
-    ///
-    /// Only valid on a free-list member. `None` means this slot is the
-    /// list head. The predecessor link makes `CSpace::remove_from_free_list`
-    /// O(1); it uses the same epoch-0 `SlotId` encoding as
-    /// [`next_free`](Self::next_free).
-    pub fn prev_free(&self) -> Option<NonZeroU32>
-    {
-        debug_assert!(self.is_null(), "prev_free called on occupied slot");
-        self.deriv_first_child.get().map(|s| s.index)
-    }
-
     /// Rewrite only the free-list successor link, leaving the rest of the
-    /// slot (marker, generation, predecessor) untouched.
+    /// slot (marker, generation) untouched.
     pub fn set_next_free_link(&self, next: Option<NonZeroU32>)
     {
         debug_assert!(self.is_on_free_list(), "next-link rewrite off-list");
         self.deriv_parent.set(free_link(next));
-    }
-
-    /// Rewrite only the free-list predecessor link; see
-    /// [`set_next_free_link`](Self::set_next_free_link).
-    pub fn set_prev_free_link(&self, prev: Option<NonZeroU32>)
-    {
-        debug_assert!(self.is_on_free_list(), "prev-link rewrite off-list");
-        self.deriv_first_child.set(free_link(prev));
     }
 
     /// Return `true` if this slot is currently linked on a `CSpace` free list.
@@ -1158,24 +1133,12 @@ mod tests
         assert_eq!(s.next_free(), Some(next));
         assert_eq!(s.tag(), CapTag::Null);
         assert!(s.is_on_free_list());
-        // A fresh push enters at the head: no predecessor.
-        assert_eq!(s.prev_free(), None);
-        // Predecessor link round-trips independently of the successor.
-        let prev = NonZeroU32::new(7).unwrap();
-        s.set_prev_free_link(Some(prev));
-        assert_eq!(s.prev_free(), Some(prev));
-        assert_eq!(s.next_free(), Some(next));
-        s.set_prev_free_link(None);
-        assert_eq!(s.prev_free(), None);
-        // Successor splice leaves the predecessor untouched.
-        s.set_prev_free_link(Some(prev));
         s.set_next_free_link(None);
         assert_eq!(s.next_free(), None);
-        assert_eq!(s.prev_free(), Some(prev));
-        // A new page's slot links both ways at once.
+        // A new page's slot is a member as soon as it is threaded.
         let t = CapabilitySlot::null();
-        t.set_free(Some(next), Some(prev));
-        assert_eq!((t.next_free(), t.prev_free()), (Some(next), Some(prev)));
+        t.set_free(Some(next));
+        assert_eq!(t.next_free(), Some(next));
         assert!(t.is_on_free_list());
     }
 

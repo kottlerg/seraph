@@ -86,8 +86,7 @@ pub const fn read_intx_routes(_firmware: &Firmware) {}
 
 /// Carve an `IoPort` cap over ports `base..base + count` out of devmgr's
 /// full-rights `IoPort` cap, for a platform record's `IoPort` resource.
-/// Returns `None` when devmgr holds no `IoPort` cap or a derive or split
-/// fails.
+/// Returns `None` when devmgr holds no `IoPort` cap or the derivation fails.
 pub fn carve_io_ports(caps: &mut DevmgrCaps, base: u16, count: u16) -> Option<u64>
 {
     ioport_carve(caps.firmware.arch.ioport_cap, base, count)
@@ -240,33 +239,22 @@ pub fn reply_shutdown_device(_firmware: &Firmware, reply: &mut Reply)
     reply.set_status(ipc::devmgr_errors::NO_DEVICE);
 }
 
-/// Carve a narrow `IoPort` of `count` ports starting at `base` out of
-/// devmgr's full-rights `IoPort` cap (`source_cap`) via two `ioport_split`
-/// calls. Returns the narrow slot, or `None` when `source_cap` is zero,
-/// `base + count` overflows, or a derive or split fails; every unused slab
-/// is deleted. `cap_derive`-copies the source so it stays intact for
-/// further carves.
+/// Derive a narrow `IoPort` of `count` ports starting at `base` from devmgr's
+/// full-rights `IoPort` cap (`source_cap`), whose range starts at port 0.
+/// Returns `None` when `source_cap` is zero or the derivation fails (no port
+/// asked for, or a range past the source's end). The ports stay carvable: a
+/// caller that needs them exclusive keeps its own account of them.
 fn ioport_carve(source_cap: u64, base: u16, count: u16) -> Option<u64>
 {
     if source_cap == 0
     {
         return None;
     }
-    let upper_split_at = base.checked_add(count)?;
-    let working = syscall::cap_derive(source_cap, syscall::RIGHTS_ALL).ok()?;
-    let Ok((lower_unused, upper)) = syscall::ioport_split(working, base)
-    else
-    {
-        let _ = syscall::cap_delete(working);
-        return None;
-    };
-    let _ = syscall::cap_delete(lower_unused);
-    let Ok((narrow, upper_unused)) = syscall::ioport_split(upper, upper_split_at)
-    else
-    {
-        let _ = syscall::cap_delete(upper);
-        return None;
-    };
-    let _ = syscall::cap_delete(upper_unused);
-    Some(narrow)
+    syscall::cap_derive_range(
+        source_cap,
+        syscall::RIGHTS_ALL,
+        u64::from(base),
+        u64::from(count),
+    )
+    .ok()
 }

@@ -112,7 +112,7 @@ pub unsafe fn tick(tcb: *mut ThreadControlBlock)
 
 /// Post `RUN_LIMIT` on this CPU when a run-limit fault is pending on `tcb`,
 /// the thread `schedule()` switches to. A fault whose bit a return on another
-/// thread took, after a switch at the slice's expiry, a park or a stop, or
+/// thread took, after a switch at the slice's expiry, a park or a hold, or
 /// whose bit a tick of the thread's previous CPU posted there after this CPU
 /// claimed it, is so delivered at the thread's first return to user mode here.
 ///
@@ -187,9 +187,8 @@ pub unsafe fn reset_current()
 }
 
 /// Take the pending run-limit fault of `tcb`, clearing it: whether one was
-/// pending while the thread has a limit. A thread no longer `Running` (a stop
-/// has committed and the thread has not yet left its CPU) keeps it pending for
-/// a return after it is started again.
+/// pending while the thread has a limit. A thread no longer `Running` (it was
+/// marked `Exited` and has not yet left its CPU) keeps it pending.
 ///
 /// # Safety
 /// `tcb` must be the calling CPU's running thread; no lock is held.

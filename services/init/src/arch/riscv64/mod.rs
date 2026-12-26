@@ -55,13 +55,13 @@ pub fn serial_init(info: &InitInfo, _thread_cap: u64)
     };
     // The whole aperture is mapped from SERIAL_VA, so it must end below the
     // next page of init's VA plan, the main thread's IPC buffer.
-    if size > crate::INIT_IPC_BUF_VA - SERIAL_VA
+    if size > init_protocol::INIT_IPC_BUFFER_VA - SERIAL_VA
     {
         return;
     }
     // SAFETY: `info.aspace_cap` is init's own address space; the span
     // `[SERIAL_VA, SERIAL_VA + size)` lies in init's private VA plan below
-    // INIT_IPC_BUF_VA (checked above), where nothing else is mapped and no
+    // INIT_IPC_BUFFER_VA (checked above), where nothing else is mapped and no
     // Rust object lies.
     // This module's UART accessors reach the mapping only through raw
     // volatile loads and stores, never a reference, and SERIAL_VA serves
@@ -71,7 +71,7 @@ pub fn serial_init(info: &InitInfo, _thread_cap: u64)
         return;
     }
     // The aperture's base is at most `UART_PHYS`, and the offset is below the
-    // aperture size, which the check above bounds below `INIT_IPC_BUF_VA - SERIAL_VA`.
+    // aperture size, which the check above bounds below `INIT_IPC_BUFFER_VA - SERIAL_VA`.
     let uart_offset = UART_PHYS.saturating_sub(base);
     let uart_va = SERIAL_VA.saturating_add(uart_offset);
     UART_MMIO_CAP.store(slot, Ordering::Release);

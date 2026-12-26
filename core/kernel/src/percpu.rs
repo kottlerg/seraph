@@ -297,7 +297,7 @@ pub mod return_work
 {
     /// The running thread may be `Exited`: a commit of `Exited` found it
     /// `current` on this CPU (`sched::running_thread_stopped`); or it may be
-    /// marked to leave this CPU, stopped, held or moved by its affinity: a
+    /// marked to leave this CPU, exited, held or moved by its affinity: a
     /// direct-map store ended between batches for that
     /// (`sched::leave_if_marked`).
     pub const STOPPED: u32 = 1 << 0;
@@ -324,6 +324,11 @@ pub mod return_work
     /// effect on this CPU (`perfmon::bind`), which the return applies
     /// (`perfmon::sync_grant`).
     pub const PMU_GRANT: u32 = 1 << 7;
+    /// The running thread's priority may differ from the level this CPU records
+    /// for it, or its slice and turn exceed that priority's quantum
+    /// (`sched::set_priority`): the return applies the priority
+    /// (`sched::fair::apply_level`) before its preemption decision.
+    pub const LEVEL: u32 = 1 << 8;
 
     /// The bits a syscall's return handles: every kind.
     pub const AT_SYSCALL: u32 = STOPPED
@@ -333,16 +338,17 @@ pub mod return_work
         | UPCALL_ANY
         | PREEMPT
         | RUN_LIMIT
-        | PMU_GRANT;
+        | PMU_GRANT
+        | LEVEL;
     /// The bits the return from an interrupt taken in user mode handles: the
     /// sole-reference pass, the delivery of a run-limit fault, the interrupt
-    /// delivery point, the counter-read grant and the wake preemption. The
-    /// others wait for the thread's next syscall.
-    pub const AT_INTERRUPT: u32 = SOLE_REF | RUN_LIMIT | UPCALL_ANY | PMU_GRANT | PREEMPT;
+    /// delivery point, the counter-read grant, a changed priority and the wake
+    /// preemption. The others wait for the thread's next syscall.
+    pub const AT_INTERRUPT: u32 = SOLE_REF | RUN_LIMIT | UPCALL_ANY | PMU_GRANT | LEVEL | PREEMPT;
     /// The bits the return from an exception taken in user mode handles: the
-    /// counter-read grant and the wake preemption, which leads to the
-    /// interrupt return's work when it reschedules.
-    pub const AT_EXCEPTION: u32 = PMU_GRANT | PREEMPT;
+    /// counter-read grant, a changed priority and the wake preemption, which
+    /// leads to the interrupt return's work when it reschedules.
+    pub const AT_EXCEPTION: u32 = PMU_GRANT | LEVEL | PREEMPT;
 }
 
 // ── PerCpuData ────────────────────────────────────────────────────────────────

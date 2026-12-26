@@ -11,11 +11,12 @@ use crate::arch::current::{REGS_SIZE, SYSCALL_ARG0_OFFSET, SYSCALL_NR_OFFSET};
 /// `arg0` ([`parked_syscall`]).
 ///
 /// A thread of a demand-paged process can be blocked on a fault at any of its
-/// own instructions, and a stop then cancels that fault's delivery, which the
-/// next start makes again (docs/fault-handling.md § Delivery, Resume, and
-/// Kill), not the syscall. A phase whose stop must cancel a syscall stops the
-/// thread once this reads it parked in that syscall, and keeps anything that
-/// could wake it from doing so between the look and the stop.
+/// own instructions, and an upcall that suspends it
+/// ([`Suspended`](crate::suspend::Suspended)) then waits for the fault to
+/// resolve (docs/fault-handling.md § Asynchronous Upcalls) and cancels no
+/// syscall. A phase that must cancel a syscall suspends the thread once this
+/// reads it parked in that syscall, and keeps anything that could wake it from
+/// doing so between the look and the upcall.
 pub fn parked_in_syscall(thread: u64, nr: u64, arg0: u64) -> bool
 {
     parked_syscall(thread) == Some((nr, arg0))
@@ -32,9 +33,9 @@ pub fn parked_in_syscall(thread: u64, nr: u64, arg0: u64) -> bool
 pub fn parked_syscall(thread: u64) -> Option<(u64, u64)>
 {
     let mut regs = [0u8; REGS_SIZE];
-    let held = match syscall::thread_read_regs(thread, &mut regs)
+    let held = match syscall::thread_read_regs(thread, 0, &mut regs)
     {
-        Ok((_, held)) => held,
+        Ok(read) => read.held,
         Err(e) if e == syscall_abi::SyscallError::InvalidState as i64 => return None,
         Err(e) => panic!("reading a thread's registers failed ({e})"),
     };

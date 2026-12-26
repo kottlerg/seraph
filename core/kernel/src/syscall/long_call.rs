@@ -14,17 +14,20 @@
 //! switch the caller out. After each window the call reads this CPU's return
 //! work and the caller's leave mark ([`stops_after_batch`]) and ends early as
 //! a continuation (core/kernel/docs/syscalls.md § Continued Syscalls), when the
-//! return to user mode has work that may not wait for the rest of the call: a
-//! stop, an upcall, a run-limit fault, a thread that outranks the caller or
+//! return to user mode has work that may not wait for the rest of the call: the
+//! caller's exit or hold, an upcall, a run-limit fault, a changed priority, a
+//! thread that outranks the caller or
 //! that a home pass asked this CPU to run, or a thread queued in the caller's
 //! run queue or a higher one owed the CPU for a slice that expired in a window
 //! (core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points).
 
 /// The return-work bits on which a caller-sized call stops between two
 /// batches whatever else holds: the caller is exited (`STOPPED`), it has an
-/// upcall to take (`UPCALL_SYSCALL`, `UPCALL_ANY`), or a run-limit fault
-/// (`RUN_LIMIT`). The return to user mode that follows handles each.
-/// `PREEMPT` (posted by a local or a remote link, a stale level, a home pass,
+/// upcall to take (`UPCALL_SYSCALL`, `UPCALL_ANY`), a run-limit fault
+/// (`RUN_LIMIT`), or a changed priority (`LEVEL`), without which this CPU
+/// compares queued threads against the caller's old level. The return to user
+/// mode that follows handles each.
+/// `PREEMPT` (posted by a local or a remote link, a home pass,
 /// a slice that expired in a window, or the wake IPI) stops the call only when
 /// a thread queued on this CPU outranks the caller, a home pass's
 /// displacement request names it, or the caller owes the CPU for an expired
@@ -33,13 +36,13 @@
 /// switches nothing. `RECLAIM` and `SOLE_REF` are housekeeping that the
 /// return makes whenever the call ends, and do not stop it; nor does
 /// `PMU_GRANT`, since the caller reads no counter while in the kernel and
-/// the return applies its grant before it runs in user mode again. A stop to
-/// `Stopped`, an address-space hold and a hard-affinity move post no bit, so
+/// the return applies its grant before it runs in user mode again. An
+/// address-space hold and a hard-affinity move post no bit, so
 /// the call reads the caller's mark itself ([`end_after_batch`],
 /// [`End::Leave`]).
 pub(super) const STOP_WORK: u32 = {
-    use crate::percpu::return_work::{RUN_LIMIT, STOPPED, UPCALL_ANY, UPCALL_SYSCALL};
-    STOPPED | UPCALL_SYSCALL | UPCALL_ANY | RUN_LIMIT
+    use crate::percpu::return_work::{LEVEL, RUN_LIMIT, STOPPED, UPCALL_ANY, UPCALL_SYSCALL};
+    STOPPED | UPCALL_SYSCALL | UPCALL_ANY | RUN_LIMIT | LEVEL
 };
 
 /// What a caller-sized call does after a batch ([`end_after_batch`]).
@@ -60,16 +63,16 @@ pub(super) enum End
 /// What a caller-sized call does after a batch, given the return-work bits
 /// `pending` on this CPU (`percpu::return_work_pending`). It leaves when `leaving`
 /// says the caller is marked to leave its CPU (`sched::current_leaves_cpu`:
-/// stopped, held, or moved by its affinity, the test the tick makes), whatever else
+/// held, or moved by its affinity, the test the tick makes), whatever else
 /// holds, so that every return of a marked caller deschedules it. Else it returns
 /// on a bit of [`STOP_WORK`], or on `PREEMPT` when `outranked`, consulted only
 /// then, says a thread queued on this CPU outranks the caller
 /// (`PerCpuScheduler::outranked`, the test the return's preemption decision makes
-/// first, true for any queued thread while the level is stale), a home pass, a
-/// pull, or a tick that found a tail thread due, or a passed one waiting past its
-/// quantum, asks this CPU to displace it (`PerCpuScheduler::owes_displacement`), or
-/// a tick expired its slice in a window with a thread queued in its run queue or a
-/// higher one (`PerCpuScheduler::slice_owed`), and otherwise goes on.
+/// first), a home pass, a pull, or a tick that found a tail thread due, or a
+/// passed one waiting past its quantum, asks this CPU to displace it
+/// (`PerCpuScheduler::owes_displacement`), or a tick expired its slice in a window
+/// with a thread queued in its run queue or a higher one
+/// (`PerCpuScheduler::slice_owed`), and otherwise goes on.
 pub(super) fn end_after_batch(
     pending: u32,
     outranked: impl FnOnce() -> bool,
@@ -191,17 +194,18 @@ mod tests
         end_after_batch(pending, outranked, || false) == End::Return
     }
 
-    /// A call stops between batches for a stop, an upcall or a run-limit
-    /// fault, alone or with others and whatever the scheduler says, and for
+    /// A call stops between batches for the caller's exit, an upcall, a run-limit
+    /// fault or a changed priority, alone or with others and whatever the scheduler says, and for
     /// none of the housekeeping kinds.
     #[test]
-    fn a_call_stops_for_a_stop_an_upcall_and_a_run_limit_alone()
+    fn a_call_stops_for_an_exit_an_upcall_a_run_limit_and_a_level_alone()
     {
         for bit in [
             return_work::STOPPED,
             return_work::UPCALL_SYSCALL,
             return_work::UPCALL_ANY,
             return_work::RUN_LIMIT,
+            return_work::LEVEL,
         ]
         {
             assert!(ends(bit, not_consulted), "bit {bit:#x}");
@@ -247,10 +251,10 @@ mod tests
         }));
     }
 
-    // The defect caught: a stop to `Stopped`, an address-space hold and a
-    // hard-affinity move post no bit a call ends on, and the caller runs its
-    // batches with preemption disabled between them, so the stop, hold or
-    // move waited for the whole call, up to its page count, not one batch.
+    // The defect caught: an address-space hold and a hard-affinity move post no
+    // bit a call ends on, and the caller runs its batches with preemption
+    // disabled between them, so the hold or move waited for the whole call, up
+    // to its page count, not one batch.
     #[test]
     fn a_call_leaves_for_a_caller_marked_to_leave()
     {
@@ -276,6 +280,7 @@ mod tests
             return_work::UPCALL_SYSCALL,
             return_work::UPCALL_ANY,
             return_work::RUN_LIMIT,
+            return_work::LEVEL,
         ]
         {
             assert_eq!(

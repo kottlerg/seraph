@@ -6,7 +6,7 @@
 //! Tier 1 tests for memory management syscalls.
 //!
 //! Covers: `SYS_MEMORY_SPLIT`, `SYS_MEMORY_MERGE`, `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
-//! `SYS_MEM_PROTECT`, `SYS_ASPACE_QUERY`, `SYS_ASPACE_HARVEST`, and the 64 KiB NAPOT
+//! `SYS_MEM_PROTECT`, `SYS_ASPACE_HARVEST`, and the 64 KiB NAPOT
 //! groups those calls form, demote and re-form on riscv64.
 //!
 //! Memory cap layout after `aspace_cap`: the kernel mints one segment Memory
@@ -35,14 +35,14 @@
 //! maps segment caps read-only through `mem_map`.
 
 use syscall::{
-    MAP_READ, MAP_WRITABLE, RIGHTS_ALL, aspace_query, cap_copy, cap_create_aspace,
-    cap_create_cspace, cap_delete, cap_derive, cap_info, cap_info_memory_mappings, mem_map,
-    mem_unmap,
+    MAP_READ, MAP_WRITABLE, RIGHTS_ALL, cap_copy, cap_create_aspace, cap_create_cspace, cap_delete,
+    cap_derive, cap_info, cap_info_memory_mappings, mem_map, mem_unmap,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_PHYS_BASE, CAP_INFO_MEMORY_SIZE, PAGE_SIZE, SyscallError, USER_VA_FLOOR,
 };
 
+use crate::page_view::{SpaceView, frame_tag, is_mapped, tag_frame};
 use crate::{TestContext, TestResult};
 
 /// Test virtual address: 5 GiB. Below ktest's PIE image, `InitInfo`, and stack
@@ -224,7 +224,7 @@ pub fn memory_split_after_cspace_teardown(ctx: &TestContext) -> TestResult
 {
     const CASE: &str = "mm::memory_split_after_cspace_teardown: setup failed";
     let piece = split_shared_piece(ctx, CASE)?;
-    let cs = cap_create_cspace(ctx.memory_base, 0, 4).map_err(|_| CASE)?;
+    let cs = cap_create_cspace(ctx.memory_base, 4).map_err(|_| CASE)?;
     let shared_split =
         cap_copy(piece, cs, RIGHTS_ALL).map(|_| syscall::memory_split(piece, PAGE_SIZE));
     cap_delete(cs).map_err(|_| CASE)?;
@@ -327,7 +327,7 @@ pub fn memory_merge_shared_object_refused(ctx: &TestContext) -> TestResult
 
 /// `mem_map` maps a frame page into the address space; `mem_unmap` removes it.
 ///
-/// Allocates a frame from the pool, maps it, verifies via `aspace_query`,
+/// Allocates a frame from the pool, maps it, reads the page as mapped,
 /// then unmaps and returns the frame to the pool.
 pub fn mem_map_unmap(ctx: &TestContext) -> TestResult
 {
@@ -340,11 +340,9 @@ pub fn mem_map_unmap(ctx: &TestContext) -> TestResult
     unsafe { memory_cap.map(TEST_VA) }.map_err(|_| "mem_map failed")?;
 
     // Verify the mapping appears in the address space.
-    let phys =
-        aspace_query(ctx.aspace_cap, TEST_VA).map_err(|_| "aspace_query after mem_map failed")?;
-    if phys == 0 || phys & 0xFFF != 0
+    if !is_mapped(ctx.thread_cap, TEST_VA)?
     {
-        return Err("aspace_query returned invalid physical address after mem_map");
+        return Err("mem_map returned success but the page is not mapped");
     }
 
     // FrameGuard drop unmaps and returns frame to pool.
@@ -421,39 +419,6 @@ pub fn mem_unmap_idempotent(ctx: &TestContext) -> TestResult
         .map_err(|_| "second mem_unmap (idempotent) failed")?;
 
     // FrameGuard drop will try to unmap again (third time) — also idempotent.
-    Ok(())
-}
-
-// ── SYS_ASPACE_QUERY ─────────────────────────────────────────────────────────
-
-/// `aspace_query` returns the physical address for a mapped page.
-///
-/// ktest's own `_start` page is always mapped R-X; use it as a stable target.
-pub fn aspace_query_mapped(ctx: &TestContext) -> TestResult
-{
-    unsafe extern "C" {
-        fn _start();
-    }
-    let code_va = (_start as *const () as u64) & !0xFFF;
-    let phys =
-        aspace_query(ctx.aspace_cap, code_va).map_err(|_| "aspace_query on _start page failed")?;
-    if phys == 0 || phys & 0xFFF != 0
-    {
-        return Err("aspace_query returned non-page-aligned or zero physical address");
-    }
-    Ok(())
-}
-
-/// `aspace_query` on an unmapped virtual address must return an error.
-pub fn aspace_query_unmapped_err(ctx: &TestContext) -> TestResult
-{
-    // Never mapped by ktest, and a canonical user VA in every paging mode
-    // (below the 2^38 Sv39 user half), above every layout zone.
-    let err = aspace_query(ctx.aspace_cap, 0x3F_0000_0000u64);
-    if err.is_ok()
-    {
-        return Err("aspace_query on unmapped VA should fail");
-    }
     Ok(())
 }
 
@@ -620,8 +585,8 @@ pub fn mem_protect_exceeds_cap_rights_err(ctx: &TestContext) -> TestResult
 
 /// `mem_map` with `page_count`=2 maps two consecutive pages.
 ///
-/// Allocates two frames, maps them at consecutive VAs, verifies both are
-/// accessible via `aspace_query`.
+/// Allocates two frames, tags them, maps them at consecutive VAs, and checks
+/// that each page shows its own frame.
 pub fn mem_map_multi_page(ctx: &TestContext) -> TestResult
 {
     const MULTI_VA: u64 = 0x1_4200_0000;
@@ -632,6 +597,13 @@ pub fn mem_map_multi_page(ctx: &TestContext) -> TestResult
     let mut frame_b = crate::frame_pool::FrameGuard::new(ctx.aspace_cap)
         .ok_or("mem_map_multi_page: memory_b exhausted")?;
 
+    for (frame, tag) in [(&frame_a, 0xA), (&frame_b, 0xB)]
+    {
+        // SAFETY: the frame came from the pool, so it holds no Rust object.
+        unsafe { tag_frame(frame.cap(), 0, tag) }
+            .map_err(|_| "mem_map_multi_page: memory_write failed")?;
+    }
+
     // Map each cap at consecutive pages.
     // SAFETY: `MULTI_VA` is a scratch VA (crate docs § Scratch VAs), off every
     // Rust object and IPC page of ktest.
@@ -640,19 +612,10 @@ pub fn mem_map_multi_page(ctx: &TestContext) -> TestResult
     // Rust object and IPC page of ktest.
     unsafe { frame_b.map(MULTI_VA + 0x1000) }.map_err(|_| "mem_map memory_b failed")?;
 
-    // Both pages must be queryable.
-    let phys_a =
-        aspace_query(ctx.aspace_cap, MULTI_VA).map_err(|_| "aspace_query page_a failed")?;
-    let phys_b = aspace_query(ctx.aspace_cap, MULTI_VA + 0x1000)
-        .map_err(|_| "aspace_query page_b failed")?;
-
-    if phys_a == 0 || phys_b == 0
+    if frame_tag(ctx.thread_cap, MULTI_VA) != Ok(0xA)
+        || frame_tag(ctx.thread_cap, MULTI_VA + 0x1000) != Ok(0xB)
     {
-        return Err("aspace_query returned zero phys for multi-page mapping");
-    }
-    if phys_a == phys_b
-    {
-        return Err("both pages mapped to same physical address");
+        return Err("mem_map_multi_page: a page does not show its own frame");
     }
     Ok(())
 }
@@ -807,7 +770,7 @@ pub fn mem_prot_unknown_bit_err(ctx: &TestContext) -> TestResult
     {
         return Err("mem_prot_unknown_bit_err: mem_map took a prot bit it does not know");
     }
-    if aspace_query(ctx.aspace_cap, VA).is_ok()
+    if is_mapped(ctx.thread_cap, VA)?
     {
         return Err("mem_prot_unknown_bit_err: a refused mem_map mapped the page");
     }
@@ -859,11 +822,10 @@ pub fn memory_split_at_end_err(_ctx: &TestContext) -> TestResult
 /// `p_vaddr` (i.e. the ktest binary contains a non-empty `.data` section).
 ///
 /// Maps the first page of each of the first three segment caps (RODATA,
-/// TEXT, RELRO) read-only at `SEG_PROBE_VA` and queries
-/// the resulting physical address. The kernel `debug_assert!`s page alignment
-/// inside `PageTableEntry::new_page`, so a misaligned cap would panic before
-/// the query returns. `aspace_query` returning a page-aligned PA confirms the
-/// mapping landed cleanly.
+/// TEXT, RELRO) read-only at `SEG_PROBE_VA` and checks that the cap's base is
+/// page-aligned and the page is mapped. The kernel `debug_assert!`s page
+/// alignment inside `PageTableEntry::new_page`, so a misaligned cap would panic
+/// at the map.
 ///
 /// Regression for issue #56: with the Phase 9 cap-mint masking off, the
 /// non-zero `fpu::SUB_PAGE_SENTINEL` static would push the RW segment's VA
@@ -890,7 +852,7 @@ pub fn init_segment_caps_aligned(ctx: &TestContext) -> TestResult
         // Map read-only via explicit prot (not prot=0): segment caps are now
         // full-rights, so deriving perms from cap rights would request W+X and
         // trip W^X. Explicit MAP_READ maps read-only regardless of cap rights;
-        // the probe only needs the page's phys base.
+        // the probe only needs the page mapped.
         // SAFETY: `SEG_PROBE_VA` is a scratch VA (crate docs § Scratch VAs), so the
         // span holds no Rust object or IPC page of ktest.
         unsafe { mem_map(seg_cap, ctx.aspace_cap, SEG_PROBE_VA, 0, 1, MAP_READ) }
@@ -898,14 +860,19 @@ pub fn init_segment_caps_aligned(ctx: &TestContext) -> TestResult
 
         // Unmap before judging the query, so no exit path leaves ktest's own
         // segment page mapped at the probe VA.
-        let phys = aspace_query(ctx.aspace_cap, SEG_PROBE_VA);
+        let mapped = is_mapped(ctx.thread_cap, SEG_PROBE_VA);
         // SAFETY: `SEG_PROBE_VA` is a scratch VA (crate docs § Scratch VAs), so the
         // span holds no Rust object or IPC page of ktest.
         let unmapped = unsafe { mem_unmap(ctx.aspace_cap, SEG_PROBE_VA, 1) };
-        let phys = phys.map_err(|_| "init_segment_caps_aligned: aspace_query failed")?;
-        if phys == 0 || phys & 0xFFF != 0
+        let base = cap_info(seg_cap, CAP_INFO_MEMORY_PHYS_BASE)
+            .map_err(|_| "init_segment_caps_aligned: cap_info(PHYS_BASE) failed")?;
+        if !base.is_multiple_of(PAGE_SIZE)
         {
-            return Err("init_segment_caps_aligned: segment cap mapped to non-page-aligned PA");
+            return Err("init_segment_caps_aligned: segment cap base is not page-aligned");
+        }
+        if !mapped?
+        {
+            return Err("init_segment_caps_aligned: segment cap mapped nothing");
         }
         unmapped.map_err(|_| "init_segment_caps_aligned: mem_unmap failed")?;
     }
@@ -1096,10 +1063,10 @@ pub fn aspace_harvest_refusals(ctx: &TestContext) -> TestResult
     }
 
     // A cap without the Map right, and a cap of another type.
-    let read_only = cap_derive(aspace, syscall::RIGHTS_AS_READ)
+    let hold_only = cap_derive(aspace, syscall_abi::RIGHTS_AS_HOLD)
         .map_err(|_| "aspace_harvest_refusals: cap_derive failed")?;
-    let no_map = syscall::aspace_harvest(read_only, HARVEST_VA, 1, &mut bitmap);
-    cap_delete(read_only).ok();
+    let no_map = syscall::aspace_harvest(hold_only, HARVEST_VA, 1, &mut bitmap);
+    cap_delete(hold_only).ok();
     if no_map != Err(SyscallError::InsufficientRights as i64)
     {
         return Err("aspace_harvest through a cap without Map should fail with InsufficientRights");
@@ -1196,17 +1163,18 @@ const NAPOT_OFFSET_MASK: u64 = 0xFFFF;
 /// whose kernel requires Svnapot of every hart.
 const NAPOT_COALESCES: bool = cfg!(target_arch = "riscv64");
 
-/// [`NAPOT_PAGES`] frames from a 64 KiB-aligned physical address, split off
-/// the top of `memory_base` and merged back by [`NapotRun::release`].
+/// [`NAPOT_PAGES`] frames from a 64 KiB-aligned physical address, each tagged
+/// ([`napot_frame_tag`]), split off the top of `memory_base` and merged back by
+/// [`NapotRun::release`].
 struct NapotRun
 {
     cap: u64,
-    phys: u64,
 }
 
 impl NapotRun
 {
-    /// Split the run off `memory_base`, with whatever lies above it.
+    /// Split the run off `memory_base`, with whatever lies above it, and tag its
+    /// frames.
     fn split(ctx: &TestContext, case: &'static str) -> Result<Self, &'static str>
     {
         let base = cap_info(ctx.memory_base, CAP_INFO_MEMORY_PHYS_BASE).map_err(|_| case)?;
@@ -1217,7 +1185,18 @@ impl NapotRun
             .filter(|&keep| keep > 0)
             .ok_or(case)?;
         let cap = syscall::memory_split(ctx.memory_base, keep).map_err(|_| case)?;
-        Ok(NapotRun { cap, phys })
+        let run = NapotRun { cap };
+        for i in 0..NAPOT_PAGES
+        {
+            // SAFETY: the run is typed RAM just split off `memory_base` and
+            // mapped nowhere, so it holds no Rust object.
+            if unsafe { tag_frame(cap, i as u64, napot_frame_tag(i)) }.is_err()
+            {
+                run.release(ctx, case)?;
+                return Err(case);
+            }
+        }
+        Ok(run)
     }
 
     /// Merge the run back into `memory_base`; every mapping of it is gone.
@@ -1245,12 +1224,6 @@ impl NapotRun
                 MAP_WRITABLE,
             )
         }
-    }
-
-    /// The physical address of the run's page `i`.
-    fn page_phys(&self, i: usize) -> u64
-    {
-        napot_page(self.phys, i)
     }
 }
 
@@ -1328,13 +1301,19 @@ fn napot_load(va: u64, i: usize) -> u8
     unsafe { ptr.read_volatile() }
 }
 
-/// Whether each mapped page of the group translates to its own frame of
-/// `run`, `except` the page given; that one is not checked.
-fn napot_translates(ctx: &TestContext, run: &NapotRun, except: Option<usize>) -> bool
+/// The tag [`NapotRun::split`] writes into the run's frame `i`.
+fn napot_frame_tag(i: usize) -> u64
+{
+    0x4E41_0000 | i as u64
+}
+
+/// Whether each mapped page of the group shows its own frame of the run,
+/// `except` the page given; that one is not checked.
+fn napot_translates(ctx: &TestContext, except: Option<usize>) -> bool
 {
     (0..NAPOT_PAGES)
         .filter(|&i| Some(i) != except)
-        .all(|i| aspace_query(ctx.aspace_cap, napot_page(NAPOT_VA, i)) == Ok(run.page_phys(i)))
+        .all(|i| frame_tag(ctx.thread_cap, napot_page(NAPOT_VA, i)) == Ok(napot_frame_tag(i)))
 }
 
 /// Unmap the group and its alias from ktest's address space, both always.
@@ -1383,7 +1362,7 @@ fn napot_coalesce_case(ctx: &TestContext, run: &NapotRun) -> TestResult
     unsafe { run.map(ctx.aspace_cap, NAPOT_VA, 0, NAPOT_PAGES) }.map_err(|_| MAP_FAILED)?;
     // SAFETY: `NAPOT_ALIAS_VA` is a scratch VA (crate docs § Scratch VAs).
     unsafe { run.map(ctx.aspace_cap, NAPOT_ALIAS_VA, 0, NAPOT_PAGES) }.map_err(|_| MAP_FAILED)?;
-    if !napot_translates(ctx, run, None)
+    if !napot_translates(ctx, None)
     {
         return Err("mm::napot_group_coalesces: a page does not translate to its own frame");
     }
@@ -1478,6 +1457,8 @@ pub fn napot_group_demotes_and_reforms(ctx: &TestContext) -> TestResult
 fn napot_demote_case(ctx: &TestContext, run: &NapotRun, frame: u64) -> TestResult
 {
     const FAIL: &str = "mm::napot_group_demotes_and_reforms: a call failed";
+    /// The tag of `frame`, which no frame of the run has.
+    const OTHER_TAG: u64 = 0x4F54;
     let aspace = ctx.aspace_cap;
     // Clears the group's accessed bits, and checks that nothing set one since.
     let cleared = || {
@@ -1499,7 +1480,7 @@ fn napot_demote_case(ctx: &TestContext, run: &NapotRun, frame: u64) -> TestResul
     // A partial unmap.
     // SAFETY: as above; no Rust reference into the page is live.
     unsafe { mem_unmap(aspace, napot_page(NAPOT_VA, 5), 1) }.map_err(|_| FAIL)?;
-    if aspace_query(aspace, napot_page(NAPOT_VA, 5)).is_ok() || !napot_translates(ctx, run, Some(5))
+    if is_mapped(ctx.thread_cap, napot_page(NAPOT_VA, 5))? || !napot_translates(ctx, Some(5))
     {
         return Err("mm::napot_group_demotes_and_reforms: a partial unmap changed another page");
     }
@@ -1538,12 +1519,13 @@ fn napot_demote_case(ctx: &TestContext, run: &NapotRun, frame: u64) -> TestResul
     )?;
 
     // A remap of one page to another frame, and back.
+    // SAFETY: the frame came from the pool, so it holds no Rust object.
+    unsafe { tag_frame(frame, 0, OTHER_TAG) }.map_err(|_| FAIL)?;
     // SAFETY: as above; no Rust reference into the page is live.
     unsafe { mem_map(frame, aspace, napot_page(NAPOT_VA, 2), 0, 1, MAP_WRITABLE) }
         .map_err(|_| FAIL)?;
-    let frame_phys = cap_info(frame, CAP_INFO_MEMORY_PHYS_BASE).map_err(|_| FAIL)?;
-    if aspace_query(aspace, napot_page(NAPOT_VA, 2)) != Ok(frame_phys)
-        || !napot_translates(ctx, run, Some(2))
+    if frame_tag(ctx.thread_cap, napot_page(NAPOT_VA, 2)) != Ok(OTHER_TAG)
+        || !napot_translates(ctx, Some(2))
     {
         return Err("mm::napot_group_demotes_and_reforms: a remap changed another page");
     }
@@ -1555,7 +1537,7 @@ fn napot_demote_case(ctx: &TestContext, run: &NapotRun, frame: u64) -> TestResul
     )?;
     // SAFETY: as above.
     unsafe { run.map(aspace, NAPOT_VA, 2, 1) }.map_err(|_| FAIL)?;
-    if !napot_translates(ctx, run, None)
+    if !napot_translates(ctx, None)
     {
         return Err("mm::napot_group_demotes_and_reforms: a page does not translate to its frame");
     }
@@ -1594,7 +1576,7 @@ fn napot_map_paths_case(ctx: &TestContext, run: &NapotRun) -> TestResult
     let aspace = ctx.aspace_cap;
     let formed = |page: usize, err: &'static str| {
         napot_harvest_group(ctx).map_err(|_| FAIL)?;
-        if !napot_translates(ctx, run, None)
+        if !napot_translates(ctx, None)
         {
             return Err("mm::napot_group_map_paths: a page does not translate to its own frame");
         }
@@ -1641,7 +1623,7 @@ fn napot_map_failure_case(ctx: &TestContext, run: &NapotRun) -> TestResult
     const PROBES: u64 = 16;
     const GIB: u64 = 1 << 30;
     let frame = crate::frame_pool::alloc().ok_or(FAIL)?;
-    let checked = cap_create_aspace(ctx.memory_base, 0, 4)
+    let checked = cap_create_aspace(ctx.memory_base, 4)
         .map_err(|_| FAIL)
         .and_then(|other| {
             let drained = (1..=PROBES).any(|k| {
@@ -1661,8 +1643,16 @@ fn napot_map_failure_case(ctx: &TestContext, run: &NapotRun) -> TestResult
             });
             // SAFETY: as above.
             let group = unsafe { run.map(other, NAPOT_VA, 0, NAPOT_PAGES) };
-            let none_mapped =
-                (0..NAPOT_PAGES).all(|i| aspace_query(other, napot_page(NAPOT_VA, i)).is_err());
+            let none_mapped = SpaceView::new(ctx, other).and_then(|view| {
+                for i in 0..NAPOT_PAGES
+                {
+                    if view.is_mapped(napot_page(NAPOT_VA, i))?
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            });
             let counted = cap_info_memory_mappings(run.cap, 0, NAPOT_PAGES as u64);
             let deleted = cap_delete(other).map_err(|_| FAIL);
             if !drained
@@ -1670,7 +1660,7 @@ fn napot_map_failure_case(ctx: &TestContext, run: &NapotRun) -> TestResult
                 return Err("mm::napot_group_map_paths: the page-table pool never drained");
             }
             deleted?;
-            if group != Err(OUT_OF_MEMORY) || !none_mapped || counted != Ok(0)
+            if group != Err(OUT_OF_MEMORY) || !none_mapped? || counted != Ok(0)
             {
                 return Err(
                     "mm::napot_group_map_paths: a whole-group map with no page-table frame left \
@@ -1709,7 +1699,7 @@ pub fn napot_group_teardown_releases_frames(ctx: &TestContext) -> TestResult
 /// [`napot_group_teardown_releases_frames`]'s checks on `run`.
 fn napot_teardown_case(ctx: &TestContext, run: &NapotRun) -> TestResult
 {
-    let other = cap_create_aspace(ctx.memory_base, 0, 8).map_err(|_| NAPOT_TEARDOWN_FAIL)?;
+    let other = cap_create_aspace(ctx.memory_base, 8).map_err(|_| NAPOT_TEARDOWN_FAIL)?;
     let counts = napot_counts_in(run, other);
     cap_delete(other).map_err(|_| NAPOT_TEARDOWN_FAIL)?;
     let after = napot_mappings(run)?;

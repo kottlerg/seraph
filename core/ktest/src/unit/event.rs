@@ -5,7 +5,7 @@
 
 //! Tier 1 tests for event queue syscalls.
 //!
-//! Covers: `SYS_CAP_CREATE_EVENT_Q`, `SYS_EVENT_POST`, `SYS_EVENT_RECV`.
+//! Covers: `SYS_CAP_CREATE`, `SYS_EVENT_POST`, `SYS_EVENT_RECV`.
 //!
 //! `event_post` is non-blocking and `event_recv` blocks only when the queue is
 //! empty. Most tests are single-threaded and pre-fill the queue before
@@ -37,7 +37,7 @@ static mut TIMEOUT_FOREVER_STACK: ChildStack = ChildStack::ZERO;
 /// [`crate::UNSCALED_CPUS`] CPUs, where the child's CPU waits for a host core.
 const POST_WAIT_MS: u64 = 1000;
 
-// ── SYS_CAP_CREATE_EVENT_Q ───────────────────────────────────────────────────
+// ── SYS_CAP_CREATE ───────────────────────────────────────────────────
 
 /// `event_queue_create` returns a valid slot for a queue of the given capacity.
 pub fn create(ctx: &TestContext) -> TestResult

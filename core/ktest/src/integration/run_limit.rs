@@ -33,8 +33,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_endpoint, cap_delete, cap_derive, ipc_buffer_set, system_info,
-    thread_exit, thread_set_run_limit, thread_sleep, thread_stop, thread_yield,
+    cap_copy, cap_create_endpoint, cap_delete, cap_derive, system_info, thread_exit,
+    thread_set_run_limit, thread_sleep, thread_yield,
 };
 use syscall_abi::{
     EXIT_RUN_LIMIT, FAULT_EXC_RUN_LIMIT, FAULT_KIND_EXCEPTION, FAULT_LABEL, FAULT_REPLY_KILL,
@@ -144,7 +144,7 @@ unsafe fn start_in(
 /// Receive one fault on `ep` and check it is the run-limit fault.
 fn expect_run_limit_fault(ctx: &TestContext, ep: u64) -> Result<(), &'static str>
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "run_limit: ipc_recv of the fault failed")?;
     if msg.label != FAULT_LABEL || msg.badge != FAULT_BADGE
@@ -161,7 +161,7 @@ fn expect_run_limit_fault(ctx: &TestContext, ep: u64) -> Result<(), &'static str
 /// Reply to the pending fault with `disposition`.
 fn reply_fault(ctx: &TestContext, disposition: u64) -> Result<(), &'static str>
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(disposition), ctx.ipc_buf) }
         .map_err(|_| "run_limit: ipc_reply to the fault failed")
 }
@@ -177,10 +177,9 @@ fn expect_exit(child: &SpawnedChild, expected: u64) -> Result<(), &'static str>
     Ok(())
 }
 
-/// Stop and delete a still-running child.
+/// Delete a still-running child.
 fn reap(mut child: SpawnedChild)
 {
-    thread_stop(child.th).ok();
     child.delete_thread().ok();
     child.delete_cspace().ok();
 }
@@ -242,8 +241,9 @@ fn blocked_recv_accrues_nothing(ctx: &TestContext) -> TestResult
 {
     let ep = cap_create_endpoint(ctx.memory_base)
         .map_err(|_| "run_limit: cap_create_endpoint failed")?;
-    let mut child =
-        crate::spawn::new_child(ctx).map_err(|_| "run_limit: spawn::new_child failed")?;
+    let ipc_page = IpcPage::addr(core::ptr::addr_of_mut!(CHILD_IPC));
+    let mut child = crate::spawn::new_child_with_buffer(ctx, ipc_page)
+        .map_err(|_| "run_limit: spawn::new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_RECEIVE)
         .map_err(|_| "run_limit: case 3: cap_copy failed")?;
     // SAFETY: `STACK_3` is a static stack reached only through `addr_of!`.
@@ -255,7 +255,7 @@ fn blocked_recv_accrues_nothing(ctx: &TestContext) -> TestResult
     {
         return Err("run_limit: case 3: a blocked child was ended");
     }
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_call(ep, &IpcMessage::new(1), ctx.ipc_buf) }
         .map_err(|_| "run_limit: case 3: ipc_call failed")?;
     expect_exit(&child, 0)?;
@@ -394,10 +394,6 @@ fn limited_beside(ctx: &TestContext) -> TestResult
             unsafe { crate::spawn::configure_and_start_pinned(&child, spin_child, top, 0, 0) }
         });
     let result = started.and_then(|()| expect_exit(&child, EXIT_RUN_LIMIT));
-    if result.is_err()
-    {
-        thread_stop(child.th).ok();
-    }
     child.delete_thread().ok();
     child.delete_cspace().ok();
     result.map_err(|_| "run_limit: case 8: the limited child beside a rival was not ended")
@@ -432,18 +428,12 @@ extern "C" fn yield_child(_arg: u64) -> !
 extern "C" fn recv_child(arg: u64) -> !
 {
     let buf = core::ptr::addr_of_mut!(CHILD_IPC).cast::<u64>();
-    // SAFETY: `buf` is this child's own page-aligned IPC page, registered by
-    // one thread; no Rust object lives in it.
-    if unsafe { ipc_buffer_set(buf as u64) }.is_err()
-    {
-        thread_exit()
-    }
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     if unsafe { ipc::ipc_recv(arg, buf) }.is_err()
     {
         thread_exit()
     }
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0), buf) }.ok();
     let start = now_us().unwrap_or(0);
     while now_us().unwrap_or(u64::MAX).saturating_sub(start) < 10_000

@@ -87,28 +87,27 @@ scaling, and DRAM rows. The system draws the line as follows.
   flush branch types, or SMT on without STIBP) is not defended against it, and the boot log
   reports the class as vulnerable, with the reason.
 - **User-to-user isolation** — not provided. The kernel issues no branch-predictor barrier on a
-  context switch, does not schedule SMT siblings by trust, partitions no cache, and gates no
-  counter by process. It sets the user-mode counter controls on every CPU itself, whatever the
-  firmware left, so every CPU grants the same counters. On riscv64 it writes `scounteren` whole
-  with `CY` alone: U-mode reads the cycle counter, and a U-mode read of `time`, `instret` or
-  an `hpmcounter` raises an illegal-instruction exception. On x86-64 it clears `CR4.TSD` and
-  `CR4.PCE`: ring 3 reads the timestamp counter (`RDTSC`, `RDTSCP`), and `RDPMC` raises `#GP`
-  there. The performance counters are granted only to a thread a `PmuControl` holder binds
-  (§ `PmuControl`), and only while it runs on a CPU with a user configuration; they count all work
-  on the CPU, not the bound thread's alone. The kernel sets every other
-  user-mode control on every CPU the same way (§ User-mode hardware controls of
+  context switch, does not schedule SMT siblings by trust, partitions no cache, and gates no counter
+  by process. It sets the user-mode counter controls on every CPU itself, whatever the firmware
+  left, so every CPU grants the same counters. On riscv64 it writes `scounteren` whole with `CY`
+  alone: U-mode reads the cycle counter, and a U-mode read of `time`, `instret` or an `hpmcounter`
+  raises an illegal-instruction exception. On x86-64 it clears `CR4.TSD` and `CR4.PCE`: ring 3 reads
+  the timestamp counter (`RDTSC`, `RDTSCP`), and `RDPMC` raises `#GP` there. The performance
+  counters are granted only to a thread a `PmuControl` holder binds (§ `PmuControl`), and only while
+  it runs on a CPU with a user configuration; they count all work on the CPU, not the bound thread's
+  alone. The kernel sets every other user-mode control on every CPU the same way (§ User-mode
+  hardware controls of
   [core/kernel/docs/cross-boundary-disclosure.md](../core/kernel/docs/cross-boundary-disclosure.md)),
   and user code relies on what they give it: on x86-64 `RDTSCP` and `RDPID` return 0 as the
-  processor identifier on every CPU, so it names no CPU, `CPUID` executes at ring 3,
-  `RFLAGS.AC` enables no alignment checking, and protection keys, Key Locker, user interrupts
-  and a user shadow stack are absent; on riscv64 U-mode has no cache-block operation, pointer
-  masking, landing pads or shadow stack. These controls, and the gating of the
-  counters, need security domains
+  processor identifier on every CPU, so it names no CPU, `CPUID` executes at ring 3, `RFLAGS.AC`
+  enables no alignment checking, and protection keys, Key Locker, user interrupts and a user shadow
+  stack are absent; on riscv64 U-mode has no cache-block operation, pointer masking, landing pads or
+  shadow stack. These controls, and the gating of the counters, need security domains
   ([#152](https://github.com/kottlerg/seraph/issues/152)): without a notion of domain the only
   policy treats every address space as its own domain, which in a microkernel puts a predictor
-  barrier on most IPC switches, and one control applied alone (SMT sibling parking, for
-  example) gives no guarantee that can be stated. Cross-domain isolation is design intent, not
-  yet implemented ([#1086](https://github.com/kottlerg/seraph/issues/1086)).
+  barrier on most IPC switches, and one control applied alone (SMT sibling parking, for example)
+  gives no guarantee that can be stated. Cross-domain isolation is design intent, not yet
+  implemented ([#1086](https://github.com/kottlerg/seraph/issues/1086)).
 - **SMT** — stays on. The kernel brings up and schedules every logical CPU, SMT siblings
   included, as a CPU of its own, and among CPUs of equal load places work on one whose siblings
   are idle, a preference for throughput. Siblings are not an isolation boundary: threads of
@@ -157,9 +156,8 @@ the bare slot index. Long-lived capabilities minted once at boot or process spaw
 historical handle values, and the `handle == 0` "no capability" sentinel still
 holds (a live cap always has index ≥ 1 in the low bits).
 
-The handle fills a 64-bit syscall register. Capabilities transferred over IPC, and
-the second child of a range split, are delivered with their generation intact (the
-split delivers its two children in the two return registers). The IPC *send* path
+The handle fills a 64-bit syscall register. Capabilities transferred over IPC are
+delivered with their generation intact. The IPC *send* path
 carries the full handle as well, one handle per word of the sender's IPC buffer cap
 block ([ipc-design.md](ipc-design.md) § Message Format), so the kernel
 generation-validates the sender's named slots: a stale, recycled handle fails closed
@@ -188,8 +186,7 @@ A capability to one or more contiguous physical frames. Rights:
   [Typed Memory](#typed-memory))
 - **Phys** — authority to read physical addresses: the physical base of this
   region, and of any other Memory cap its holder presents it beside
-  (`CAP_INFO_MEMORY_PHYS_BASE`), and the Read right on an address space retyped
-  from it (below)
+  (`CAP_INFO_MEMORY_PHYS_BASE`)
 
 A capability may carry both Write and Execute rights, representing independent
 authorities over the same physical memory. W^X is enforced at mapping time: the
@@ -251,11 +248,8 @@ follow a separate flow through devmgr; see
 A capability to a process's virtual address space. Rights:
 - **Map** — may install and remove mappings in this address space, and read
   and clear its pages' accessed bits (`SYS_ASPACE_HARVEST`)
-- **Read** — may inspect current mappings (`SYS_ASPACE_QUERY`, which returns
-  their physical addresses); minted on init's kernel-created address space and,
-  for an address space retyped later, only when its Memory cap carries `Phys`
 - **Control** — may register terminal-end death observers
-  (`aspace_bind_notification`); held by the space's creator and by the process's own copy,
+  (`SYS_CAP_BIND_DEATH`); held by the space's creator and by the process's own copy,
   and masked out of copies handed to components that only map into the space
 - **Hold** — may hold and release the space's threads (`SYS_ASPACE_HOLD`,
   `SYS_ASPACE_RELEASE`); minted on the creator's capability, and carried only by it and the
@@ -312,9 +306,9 @@ A capability to an event queue (ordered ring buffer). Rights:
 ### Interrupt
 
 A capability to a contiguous range of hardware interrupt lines (a range authority,
-narrowed with `SYS_IRQ_SPLIT`). Rights:
-- **Notify** — may register, acknowledge, and split (`SYS_IRQ_REGISTER`, `SYS_IRQ_ACK`,
-  `SYS_IRQ_SPLIT`); register and acknowledge require a single-line cap
+narrowed by a range derivation). Rights:
+- **Notify** — may register and acknowledge (`SYS_IRQ_REGISTER`, `SYS_IRQ_ACK`), which
+  require a single-line cap
 - **Mint** — may mint a message-signaled Interrupt capability (`SYS_IRQ_MSG_ALLOC`), route a
   wired line (`SYS_IRQ_ROUTE`; a single-line cap), and switch interrupt remapping
   (`SYS_IRQ_REMAP`)
@@ -326,13 +320,13 @@ not routed being refused; each interrupt ORs bit 0 into that Notification, and t
 re-enables the line with `SYS_IRQ_ACK`. The line is released once neither a route holder nor a
 binding remains.
 
-Every Interrupt capability references an object of its own, as for [Mmio](#mmio): a copy or
-derivation references a fresh object over the same range, bounded the same way, and that object
+Every Interrupt capability references an object of its own, as for [Mmio](#mmio): a derivation
+references a fresh object over the same range or part of it, bounded the same way, and that object
 carries the capability's binding of its line. Register and acknowledge act on the binding of the
 capability's own object, so several capabilities to one line are each a binding: every interrupt
 signals each bound Notification, and the line is re-enabled only once every binding has
 acknowledged. A line holds at most 64 bindings, and a further registration returns `QuotaExceeded`.
-When an Interrupt capability goes (deleted, consumed by a split, or revoked through an ancestor),
+When an Interrupt capability goes (deleted, or revoked through an ancestor),
 its object is freed and its binding removed, while the other capabilities' bindings to the line
 stay; a binding holds a reference on its Notification, so a Notification whose capabilities are all
 deleted lives on while a binding names it; a line whose remaining bindings owe no acknowledgement is
@@ -342,9 +336,9 @@ and § `SYS_IRQ_ACK`; the route, in § `SYS_IRQ_ROUTE`.
 
 The kernel mints one root Interrupt range capability at boot that covers every IRQ id on the
 architecture, with Notify and Mint rights, and places it in init's CSpace. Init keeps the root and
-hands devmgr a full-rights derivation, from which devmgr splits single-line children with
-`SYS_IRQ_SPLIT` for the drivers, routing each line through its split cap. devmgr attenuates the
-capabilities it gives drivers to Notify only, so no driver holds Mint.
+hands devmgr a full-rights derivation, from which devmgr derives single-line children
+(`SYS_CAP_DERIVE` with a range) for the drivers, routing each line through its own cap. devmgr
+attenuates the capabilities it gives drivers to Notify only, so no driver holds Mint.
 
 `SYS_IRQ_MSG_ALLOC` mints, through an Interrupt capability carrying Mint, one unbound
 message-signaled Interrupt capability. It names one source id past every wired line and carries
@@ -356,7 +350,7 @@ the target is gone. The holder reads the message address and data with
 `SYS_CAP_INFO` (`CAP_INFO_IRQ_MSG_ADDRESS`, `CAP_INFO_IRQ_MSG_DATA`), programs them into the
 device's MSI or MSI-X entry, and binds with `SYS_IRQ_REGISTER` (mode 0, one binding only). The
 kernel never masks a message target, and `SYS_IRQ_ACK` on it changes nothing: masking is the
-device's. The target is freed for a later mint once neither the capability nor any copy of it
+device's. The target is freed for a later mint once neither the capability nor any derivation of it
 remains. The call's semantics are specified in
 [core/kernel/docs/syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_IRQ_MSG_ALLOC`.
 
@@ -372,37 +366,35 @@ memory-mapped I/O. Rights:
 Without this capability a process cannot map physical addresses — it cannot
 name hardware it has not been granted access to.
 
-Every Mmio capability references an object of its own: a copy or derivation of one
-(`SYS_CAP_COPY`, `SYS_CAP_DERIVE`, `SYS_CAP_DERIVE_BADGE`) references a fresh object over
-the same range, and the object records each `SYS_MMIO_MAP` mapping made through the
-capability. When the capability goes — deleted, consumed by a split or a merge, or revoked through
-an ancestor — its object is freed and every mapping made through it is unmapped, with TLB
-shootdown, before the deleting or revoking call returns, unless a concurrent syscall still
-holds the object (any syscall naming the capability pins it), in which case all of its
-mappings are unmapped when that syscall releases it. A page the address space has since
-remapped to other memory is left alone. The revoked capability itself is preserved (see
-[Revocation](#revocation)), so mappings made through it remain. Each recorded mapping holds
-a reference on its address space, so an address space an Mmio capability's object has mapped
-into outlives its own last capability until that Mmio object is freed. A copy's object is
-funded by the `CSpace` that receives it, so a range's copies are bounded only by the memory their
-holders donate (and the lineage count's encoding, 2^31 - 1 live copies, past which a copy returns
-`QuotaExceeded`).
+Every Mmio capability references an object of its own: a derivation of one (`SYS_CAP_DERIVE`)
+references a fresh object over the same range or a page-aligned part of it, and the object records
+each `SYS_MMIO_MAP` mapping made through the capability. When the capability goes — deleted, or
+revoked through an ancestor — its object is freed and every mapping made through it is unmapped,
+with TLB shootdown, before the deleting or revoking call returns, unless a concurrent syscall still
+holds the object (any syscall naming the capability pins it), in which case all of its mappings are
+unmapped when that syscall releases it. A page the address space has since remapped to other memory
+is left alone. The revoked capability itself is preserved (see [Revocation](#revocation)), so
+mappings made through it remain. Each recorded mapping holds a reference on its address space, so an
+address space an Mmio capability's object has mapped into outlives its own last capability until
+that Mmio object is freed. A derivation's object is funded by the `CSpace` that receives it, so a
+range's derivations are bounded only by the memory their holders donate (and the lineage count's
+encoding, 2^31 - 1 live objects, past which a derivation returns `QuotaExceeded`).
 
 Any holder of an ancestor capability, in any process, can withdraw a mapping this way, so
 the soundness obligation sits on the mapper: the userspace `mmio_map` wrapper is `unsafe`, and
 its contract has the caller reach the mapping only through raw-pointer accesses,
-never through a Rust reference, which is why the `cap_delete`, `cap_revoke`, `mmio_split`, and
-`mmio_merge` wrappers stay safe functions ([shared/syscall/README.md](../shared/syscall/README.md)).
+never through a Rust reference, which is why the `cap_delete` and `cap_revoke` wrappers stay
+safe functions ([shared/syscall/README.md](../shared/syscall/README.md)).
 
 ### Thread
 
 A capability to a thread. Rights:
-- **Control** — may start, stop, and configure the thread, write its registers, read and
+- **Control** — may start the thread, change its attributes, write its registers, read and
   write the memory of the address space it executes in, and list that space's mapped pages
   (`SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM`, `SYS_THREAD_LIST_PAGES`;
   [Fault Handling § Debugging](fault-handling.md#debugging))
 - **Observe** — may read the thread's register state, its extended (floating-point, SIMD and
-  vector) state included (`SYS_THREAD_READ_REGS`, `SYS_THREAD_READ_EXT_REGS`; for debugging)
+  vector) state included (`SYS_THREAD_READ_REGS`; for debugging)
 - **Upcall** — may post an asynchronous upcall to the thread
   ([Fault Handling § Asynchronous Upcalls](fault-handling.md#asynchronous-upcalls)); a post that
   may be delivered at any instruction also needs Control
@@ -426,7 +418,7 @@ A capability to a capability space. Rights:
   deletion, derivation, and revocation act on the caller's own CSpace and need no
   CSpace capability
 
-CSpace capabilities are used when configuring a new thread (binding a CSpace to
+CSpace capabilities are used when creating a new thread (binding a CSpace to
 the thread) and when cross-CSpace capability operations are needed (e.g. init
 populating a new process's CSpace before handing it off).
 
@@ -445,7 +437,7 @@ A capability to a contiguous range of x86 I/O port numbers. Rights:
 
 The kernel mints one root IoPort capability over the full 64K port space at boot (x86-64 only);
 IoPort capabilities are not creatable at runtime. Init keeps the root and hands devmgr a full-rights
-derivation, and devmgr narrows it with `SYS_IOPORT_SPLIT` and gives each driver only its assigned
+derivation, and devmgr derives from it for each driver only its assigned
 port range (see
 [services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md)). devmgr's
 `QUERY_SHUTDOWN_DEVICE` serves a Reset-only `SbiControl` derivation on RISC-V (it replies
@@ -458,10 +450,10 @@ x86-64 its `Interrupt` cap on the SCI's line, are derivations devmgr makes of ca
 ([services/acpid/docs/devmgr.md](../services/acpid/docs/devmgr.md) § Capabilities and § Region
 grants).
 
-Every IoPort capability references an object of its own, as for [Mmio](#mmio): a copy or
-derivation references a fresh object over the same range, funded the same way. Each thread
+Every IoPort capability references an object of its own, as for [Mmio](#mmio): a derivation
+references a fresh object over the same range or part of it, funded the same way. Each thread
 records its bindings against the objects they were made through. When an IoPort capability
-goes — deleted, consumed by a split, or revoked through an ancestor — the kernel withdraws
+goes — deleted, or revoked through an ancestor — the kernel withdraws
 every binding made through it from every bound thread, rebuilding each thread's I/O
 permission bitmap from the bindings that remain, so a port another live binding grants stays
 permitted. Before the deleting or revoking call returns, every CPU's TSS bitmap is
@@ -478,7 +470,7 @@ on x86-64 (no SBI concept).
 
 Authority is **per extension**, expressed as rights rather than a numeric range —
 SBI extension IDs are sparse and non-numeric, so the cap does not join the
-range-authority family and has no split/merge. Each extension the floor admits has its
+range-authority family and has no range to narrow. Each extension the floor admits has its
 own right:
 - **Reset** — forward System Reset (SRST).
 - **Base** — forward the read-only Base extension (version / extension probe).
@@ -531,7 +523,7 @@ table above; a function of a further extension also adds one `SbiControl` right.
 right, but a holder can only forward an extension whose
 right its cap actually carries — so what userspace may do is set by which caps
 are handed out, by ordinary minimum-privilege distribution (`cap_derive`, which
-only narrows rights, never widens; there is no dedicated SBI split operation).
+only narrows rights, never widens).
 
 The kernel mints the root cap once at boot, carrying every sanctioned right, into init's cspace.
 **init is reaped after bootstrap, so any right not transferred to a surviving service before the
@@ -560,32 +552,30 @@ A capability granting authority to assign thread priorities within a bounded ban
 `Interrupt`/`Mmio`/`IoPort`, it is a **range authority**: the object carries a `[min, max]` priority
 band, and holding the cap authorises setting any priority in that band via
 `SYS_THREAD_SET_PRIORITY`, or placing a new thread at it via `SYS_CAP_CREATE_THREAD`'s priority
-arguments (creation at the floor, `PRIORITY_MIN`, needs no `SchedControl` at all). It carries **no
-rights bit** — presence of the cap plus its band *is* the priority authority, and presence alone the
-run-limit authority below, so no rights bit has anything to gate. Narrow a band into two disjoint
-children with `SYS_SCHED_SPLIT`; `cap_derive` cannot shrink a band (it attenuates rights only).
+arguments (creation at the floor, `PRIORITY_MIN`, needs no `SchedControl` at all). The cap carries
+**no rights bit** — presence of the cap plus its band *is* the priority authority, and presence
+alone the run-limit authority below, so no rights bit has anything to gate. A range derivation
+(`SYS_CAP_DERIVE`) narrows a band; the source keeps its own.
 
 Holding a `SchedControl` cap, whatever its band, also authorises setting the run limit of a thread
 the holder has Control on (`SYS_THREAD_SET_RUN_LIMIT`,
 [core/kernel/docs/scheduler.md § Run Limit](../core/kernel/docs/scheduler.md#run-limit)): the
 limit bounds a thread's running and grants it nothing, so no band applies to it.
 
-There is no ambient priority authority: a process holding no `SchedControl`
-cannot set *any* thread priority. The kernel does not define a normal/elevated
-boundary — that partition is userspace policy expressed through cap
-distribution. The root cap spans the full userspace range `[1, PRIORITY_MAX]`
-and is created at boot. Init splits it into the baseline band
-(`[1, sched_policy::BASELINE_PRIORITY_MAX]`, i.e. `[1, 28]`) and an elevated
-remainder (`[29, PRIORITY_MAX]`) that never leaves init and is unreachable after its reap
-(see § SbiControl above).
-Every spawned process receives a band via `ProcessInfo.sched_control_cap`:
-procmgr fans its baseline out per child at create time — copy-then-`SYS_SCHED_SPLIT` to mint
-`[1, band_max]`, the spawner's own band when it requested none (the create label's
-`CREATE_BAND_MAX` field, validated against the spawner's own band; see
+There is no ambient priority authority: a process holding no `SchedControl` cannot set *any* thread
+priority, nor create a thread above the floor. The kernel does not define a normal/elevated boundary
+— that partition is userspace policy expressed through cap distribution. The root cap spans the full
+userspace range `[1, PRIORITY_MAX]` and is created at boot. Init derives from it the baseline band
+(`[1, sched_policy::BASELINE_PRIORITY_MAX]`, i.e. `[1, 28]`) it delegates; the root, the only cap
+over the levels above, never leaves init and is gone after its reap (see § SbiControl above). Every
+spawned process receives a band via `ProcessInfo.sched_control_cap`: procmgr fans its baseline out
+per child at create time, deriving `[1, band_max]` from it into the child's CSpace (`SYS_CAP_DERIVE`
+with a range), the spawner's own band when it requested none (the create label's `CREATE_BAND_MAX`
+field, validated against the spawner's own band; see
 [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md)). The
-per-service level assignments live in `shared/ipc`'s `sched_policy` module
-and the svcmgr `.svc` recipes. For priority levels, ranges, and constants, see
-[core/kernel/docs/scheduler.md § Priority Levels](../core/kernel/docs/scheduler.md#priority-levels).
+per-service level assignments live in `shared/ipc`'s `sched_policy` module and the svcmgr `.svc`
+recipes. For priority levels, ranges, and constants, see [core/kernel/docs/scheduler.md § Priority
+Levels](../core/kernel/docs/scheduler.md#priority-levels).
 
 ### KernelLog
 
@@ -602,13 +592,13 @@ carry no kernel address and no physical address
 § Kernel console diagnostics), but they report every process's faults, so reading them is
 authority-bearing.
 
-`KernelLogObject` carries no fields, and its init descriptor has `aux0 = aux1 = 0`; there is no
-split or merge. The kernel mints the one root cap at boot into init's CSpace, carrying **Read**,
-and init finds it by its descriptor's type. `KernelLog` capabilities are not creatable at
-runtime. Which process holds it after init is userspace policy. ktest, loaded as init, reads the
-log through the root. In the default image no process reads it: the root stays in init's CSpace
-and is released when the reap frees it (see [process-lifecycle.md § Init
-reap](process-lifecycle.md#init-reap)), and the kernel writes its lines directly.
+`KernelLogObject` carries no fields, and its init descriptor has `aux0 = aux1 = 0`. The kernel mints
+the one root cap at boot into init's CSpace, carrying **Read**, and init finds it by its
+descriptor's type. `KernelLog` capabilities are not creatable at runtime. Which process holds it
+after init is userspace policy. ktest, loaded as init, reads the log through the root. In the
+default image no process reads it: the root stays in init's CSpace and is released when the reap
+frees it (see [process-lifecycle.md § Init reap](process-lifecycle.md#init-reap)), and the kernel
+writes its lines directly.
 
 ### EntropyControl
 
@@ -623,8 +613,8 @@ so a holder can only add to the pool, never stand in for the kernel's own source
 [core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md) § Sources and graceful
 degradation).
 
-`EntropyControlObject` carries no fields, and its init descriptor has `aux0 = aux1 = 0`; there is
-no split or merge. The kernel mints the one root cap at boot into init's CSpace, carrying
+`EntropyControlObject` carries no fields, and its init descriptor has `aux0 = aux1 = 0`. The
+kernel mints the one root cap at boot into init's CSpace, carrying
 **Contribute**, and init finds it by its descriptor's type. `EntropyControl` capabilities are not
 creatable at runtime. Which process holds it after init is userspace policy, set by ordinary
 minimum-privilege distribution: init endows svcmgr with a derived copy, and svcmgr derives one,
@@ -639,8 +629,8 @@ reap](process-lifecycle.md#init-reap)).
 ### PmuControl
 
 A capability authorising the holder to describe and program the calling CPU's performance
-counters and to grant a thread their direct reads, with `SYS_PMU_INFO`, `SYS_PMU_CONFIGURE` and
-`SYS_PMU_BIND`, on both architectures. Rights:
+counters and to grant a thread their direct reads, with `SYS_CAP_INFO`
+(`CAP_INFO_PMU_COUNTERS`), `SYS_PMU_CONFIGURE` and `SYS_PMU_BIND`, on both architectures. Rights:
 - **Configure** — may describe the counters, program and release them, and bind and unbind a
   reader
 
@@ -661,15 +651,14 @@ a thread running on another CPU holds from that thread's first return to user mo
 kernel's interrupt reaches the CPU ([core/kernel/docs/syscalls.md](../core/kernel/docs/syscalls.md)
 § `SYS_PMU_BIND` (82)).
 
-`PmuControlObject` carries no fields, and its init descriptor has `aux0 = aux1 = 0`; there is no
-split or merge. The kernel mints the one root cap at boot into init's CSpace, carrying
-**Configure**, and init finds it by its descriptor's type. `PmuControl` capabilities are not
-creatable at runtime. Which process holds it after init is userspace policy. ktest, loaded as
-init, tests the counters through the root. Init endows svcmgr with a derived copy carrying
-**Configure**, and svcmgr derives one, on each launch, for the one service whose recipe sets
-`pmu_authority = yes` ([.svc Service
-Definitions](../services/svcmgr/docs/service-definitions.md#pmu_authority)); when no recipe it
-keeps sets the key, svcmgr deletes its copy at the handover. The root stays in init's CSpace and is
+`PmuControlObject` carries no fields, and its init descriptor has `aux0 = aux1 = 0`. The kernel
+mints the one root cap at boot into init's CSpace, carrying **Configure**, and init finds it by its
+descriptor's type. `PmuControl` capabilities are not creatable at runtime. Which process holds it
+after init is userspace policy. ktest, loaded as init, tests the counters through the root. Init
+endows svcmgr with a derived copy carrying **Configure**, and svcmgr derives one, on each launch,
+for the one service whose recipe sets `pmu_authority = yes` ([.svc Service
+Definitions](../services/svcmgr/docs/service-definitions.md#pmu_authority)); when no recipe it keeps
+sets the key, svcmgr deletes its copy at the handover. The root stays in init's CSpace and is
 released when the reap frees it (see [process-lifecycle.md § Init
 reap](process-lifecycle.md#init-reap)).
 
@@ -677,12 +666,12 @@ reap](process-lifecycle.md#init-reap)).
 
 ## Rights and Attenuation
 
-Rights are a bitmask attached to each capability slot, scoped per capability type:
-each type numbers its bits from 0 in its own space, and a rights mask is meaningful
-only for the type it is named for. The all-ones mask (`RIGHTS_ALL`) is valid for
-every type. Bit values are defined in [`abi/syscall`](../abi/syscall/README.md).
-Storage and bit assignments are in
-[core/kernel/docs/capability-internals.md § Rights Bitmask](../core/kernel/docs/capability-internals.md#rights-bitmask).
+Rights are a bitmask attached to each capability slot, scoped per capability type: each type numbers
+its bits from 0 in its own space, and a rights mask is meaningful only for the type it is named for.
+The all-ones mask (`RIGHTS_ALL`) is valid for every type. Bit values are defined in
+[`abi/syscall`](../abi/syscall/README.md). Storage and bit assignments are in
+[core/kernel/docs/capability-internals.md § Rights
+Bitmask](../core/kernel/docs/capability-internals.md#rights-bitmask).
 
 When deriving a capability, the derived copy may have equal or fewer rights than
 the source — rights can only be removed, never added. This is called
@@ -705,19 +694,24 @@ source are dropped, never granted.
 Capabilities may be derived: a new capability slot is created referencing the same
 underlying object, with equal or fewer rights. The original is retained. Both slots
 now reference the object independently. An Mmio, IoPort, or Interrupt capability is the
-exception: its derivation or copy references a fresh object over the same range (see
-[Mmio](#mmio)). So is an endpoint or notification created with an anchor
-([Object Creation](#object-creation)): a child of the anchor that names a new object of its own.
+exception: its derivation references a fresh object over the same range or part of it (see
+[Mmio](#mmio)). So is a SchedControl derivation over part of its band, and so is an endpoint or
+notification created with an anchor ([Object Creation](#object-creation)): a child of the anchor
+that names a new object of its own.
 
 The kernel maintains a **derivation tree** tracking parent/child relationships between
 capability slots across all processes, enabling correct revocation.
+
+A derivation may also narrow a range capability (Mmio, Interrupt, IoPort, SchedControl) to a part
+of its range; the source keeps the whole
+([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_CAP_DERIVE` (14)).
 
 ---
 
 ## Badges
 
 A capability may carry an immutable **badge** — a `u64` value attached at derivation
-time via `SYS_CAP_DERIVE_BADGE`. When a badged endpoint capability is used for IPC,
+time via `SYS_CAP_DERIVE`. When a badged endpoint capability is used for IPC,
 the kernel delivers the badge to the receiver alongside the message label.
 
 Badges are generic: any capability type may carry one. For endpoints, the kernel
@@ -736,7 +730,7 @@ of, so a badge read from a capability on another endpoint would prove nothing
 ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ENDPOINT_BADGE` (69)).
 ### Kernel guarantees
 
-`SYS_CAP_DERIVE_BADGE` enforces two invariants:
+`SYS_CAP_DERIVE` enforces two invariants:
 
 1. **Badges are set-once.** A non-zero badge may be attached only to a source
    capability that does NOT already carry one (`src_badge != 0` is rejected).
@@ -744,7 +738,7 @@ of, so a badge read from a capability on another endpoint would prove nothing
    the parent's badge cannot be replaced or shadowed.
 2. **Badges propagate through the derivation tree.** Every derived child inherits
    the parent's badge (when non-zero). Once a cap is badged, every cap reachable
-   from it through `cap_derive` / `cap_copy` carries the same badge.
+   from it through `cap_derive` carries the same badge.
 
 These guarantees give the **receiver** of an IPC message a kernel-delivered badge
 field it can trust: the value cannot be lied about on the receive path, cannot be
@@ -752,9 +746,9 @@ changed after the fact, and is locked to whichever derivation chain the cap belo
 to.
 
 Kernel-synthesized fault messages carry the same guarantee: their badge is the derivation
-badge of the Endpoint cap bound by `SYS_THREAD_SET_FAULT_HANDLER`, or a copy of another
-thread's binding (`SYS_THREAD_INHERIT_FAULT_HANDLER`), so a binder can make the kernel stamp a
-fault only with the badge of a cap it holds or of a binding of a thread it holds `CONTROL` on;
+badge of the Endpoint cap bound by `SYS_THREAD_SET_FAULT_HANDLER`, or a copy of the creator's
+binding (`SYS_CAP_CREATE_THREAD` of a thread in the creator's own address space), so a binder can
+make the kernel stamp a fault only with the badge of a cap it holds or of a binding of its own;
 see [fault-handling.md § Security](fault-handling.md#security).
 
 ### What the kernel does NOT guarantee
@@ -938,7 +932,8 @@ slot in the recipient's own CSpace; per-slot generation handles make the recipie
 now-stale handle fail closed rather than alias a recycled slot (#349); a syscall already
 in flight on the object is not covered (see [Revocation](#revocation)). (A move within the
 same CSpace likewise keeps the source's position.) To delegate a capability while
-keeping your own copy, use `SYS_CAP_COPY` instead (see [Revocation](#revocation)).
+keeping your own, derive a child into the destination CSpace with `SYS_CAP_DERIVE` instead (see
+[Revocation](#revocation)).
 
 The capabilities derived from a moved capability follow it: the move rewrites
 every child's parent link, in batches with the derivation lock released between
@@ -967,16 +962,15 @@ MMIO mappings and IoPort bindings made through a revoked descendant are withdraw
 [Mmio](#mmio) and [IoPort](#ioport-x86-64-only)); an established Memory mapping outlives
 it (see [Memory](#memory)). The target's
 kernel object is not destroyed, because the preserved target slot still references it.
-A descendant that references a distinct object, such as a range-split child, frees that
+A descendant that references a distinct object, such as a range derivation, frees that
 object when its last reference goes.
 
-A descendant delivered to another CSpace — by **IPC transfer**, `SYS_CAP_MOVE`, or
-`SYS_CAP_COPY` — keeps its position in the derivation tree (see
-[Transfer](#transfer)), so the revoke reaches it across the boundary and frees the
-recipient's slot in the recipient's own CSpace. Per-slot generation handles ensure
-the recipient's now-stale handle then fails with `InvalidCapability` rather than
-aliasing a recycled slot index — the cross-CSpace stale-slot alias that was the #349
-hazard. See [capability-internals.md](../core/kernel/docs/capability-internals.md)
+A descendant delivered to another CSpace — by **IPC transfer**, `SYS_CAP_MOVE`, or `SYS_CAP_DERIVE`
+into that CSpace — keeps its position in the derivation tree (see [Transfer](#transfer)), so the
+revoke reaches it across the boundary and frees the recipient's slot in the recipient's own CSpace.
+Per-slot generation handles ensure the recipient's now-stale handle then fails with
+`InvalidCapability` rather than aliasing a recycled slot index — the cross-CSpace stale-slot alias
+that was the #349 hazard. See [capability-internals.md](../core/kernel/docs/capability-internals.md)
 § Capability Transfer in IPC. A syscall already in flight on the object holds a reference on it
 until the syscall stops using it, so the revoke frees the object only after that syscall is done
 with it (see
@@ -1080,42 +1074,41 @@ argument; the kernel constructs the new object inside that Memory's
 backing region, debiting bytes from the Memory's available-bytes ledger.
 
 ```
-SYS_CAP_CREATE_ENDPOINT(memory, anchor)       → endpoint_cap     (Send + Receive + Grant + Identify)
-SYS_CAP_CREATE_NOTIFICATION(memory, anchor)   → notification_cap (Notify + Wait)
-SYS_CAP_CREATE_EVENT_Q(memory, capacity)      → queue_cap        (Post + Recv)
-SYS_CAP_CREATE_THREAD(memory, aspace, cspace, sched, priority)
-                                              → thread_cap       (Control + Observe + Upcall)
-SYS_CAP_CREATE_ASPACE(memory, augment, pages) → aspace_cap       (Map + Control + Hold [+ Read])
-SYS_CAP_CREATE_CSPACE(memory, augment, pages) → cspace_cap       (Insert + Delete + Derive)
-SYS_CAP_CREATE_WAIT_SET(memory)               → wait_set_cap     (Modify + Wait)
+SYS_CAP_CREATE(memory, type, anchor, size, observers), by type:
+    endpoint      → (Send + Receive + Grant + Identify)
+    notification  → (Notify + Wait)
+    event queue   → (Post + Recv)
+    wait set      → (Modify + Wait)
+    address space → (Map + Control + Hold)
+    CSpace        → (Insert + Delete + Derive)
+SYS_CAP_CREATE_THREAD(memory, aspace, cspace, sched, priority, ipc_buffer)
+                  → (Control + Observe + Upcall)
 ```
 
 The kernel rejects creation if the Memory cap lacks `Retype` rights or
 if its available-bytes ledger has insufficient room for the requested
 object. The returned capability is placed in a free slot in the caller's
-CSpace. The caller receives the rights listed above: an address space carries
-the bracketed Read only when the Memory cap it is retyped from carries `Phys`
-(§ Address Space),
-and a freshly created CSpace capability carries no Revoke right.
+CSpace. The caller receives the rights listed above: a freshly created CSpace capability carries
+no Revoke right.
 
-The new capability is a derivation root, except that the endpoint and notification creates take an
-optional anchor, an Endpoint capability of the caller: with one, the new capability is created as a
-child of the anchor, so a revoke of the anchor or of an ancestor of it frees the new object with
-every capability made from it (§ Revocation), and the object leaves any wait set it is a member of,
-since a member holds no reference on its source (§ Per-session endpoint pattern). The anchor needs
-no right, as a derivation's source needs none, and changes neither the object's funding nor the new
-capability's rights. A server uses it to tie an object it creates for a session to the session's
-revoke (§ Per-session endpoint pattern). The call, its refusals, and why only an Endpoint anchors
-are in [syscalls.md](../core/kernel/docs/syscalls.md#sys_cap_create_endpoint-7) and
-[capability-internals.md](../core/kernel/docs/capability-internals.md#anchored-creation)
-§ Anchored Creation.
+The new capability is a derivation root, except that the creation of an endpoint or a notification
+takes an optional anchor, an Endpoint capability of the caller: with one, the new capability is
+created as a child of the anchor, so a revoke of the anchor or of an ancestor of it frees the new
+object with every capability made from it (§ Revocation), and the object leaves any wait set it is a
+member of, since a member holds no reference on its source (§ Per-session endpoint pattern). The
+anchor needs no right, as a derivation's source needs none, and changes neither the object's funding
+nor the new capability's rights. A server uses it to tie an object it creates for a session to the
+session's revoke (§ Per-session endpoint pattern). The call, its refusals, and why only an Endpoint
+anchors are in [syscalls.md](../core/kernel/docs/syscalls.md#sys_cap_create-7) and
+[capability-internals.md](../core/kernel/docs/capability-internals.md#anchored-creation) § Anchored
+Creation.
 
-The kernel records capability lineage in the derivation tree and object lifetime in a
-per-object reference count over capabilities and kernel-internal references (see
+The kernel records capability lineage in the derivation tree and object lifetime in a per-object
+reference count over capabilities and kernel-internal references (see
 [capability-internals.md](../core/kernel/docs/capability-internals.md#kernel-object-reference-counting)
-§ Kernel Object Reference Counting). When that count reaches zero, the kernel reclaims the
-object's bytes, returning them to the Memory cap from which the object was retyped. Objects do
-not outlive all references to them.
+§ Kernel Object Reference Counting). When that count reaches zero, the kernel reclaims the object's
+bytes, returning them to the Memory cap from which the object was retyped. Objects do not outlive
+all references to them.
 
 ---
 
@@ -1125,8 +1118,8 @@ Every kernel object's backing storage is accounted to a specific Memory
 capability. There is no ambient kernel pool from which a process can
 draw kernel-object memory; a process can only create kernel objects
 against Memory caps it holds with `Retype` rights. The exceptions are
-the objects a syscall creates with no Memory cap to name: range-split
-children, the joined Mmio of a merge, Mmio, IoPort, and Interrupt copies, spilled Mmio
+the objects a syscall creates with no Memory cap to name: the fresh objects of Mmio,
+IoPort, and Interrupt derivations and of a SchedControl derivation over part of a band, spilled Mmio
 mapping records, and per-thread port-binding tables. The `CSpace` the call inserts into or
 resolves through, or a bound thread's own `CSpace` for its port-binding
 table, funds them from the pages donated to it, as it funds its slots (see
@@ -1196,10 +1189,10 @@ Page tables and CSpace slot pages are kernel-half memory that grows
 during normal operation as a process maps memory or accumulates caps.
 Each `AddressSpace` and `CSpace` capability carries its own growth
 budget — a pool of pages donated at creation time from a Retype-bearing
-Memory cap — from which `mem_map` and `cap_insert` allocate. Exhausting
-the budget returns `OutOfMemory` (-8); the budget refills via *augment
-mode* on the same create syscall (passing the existing AS/CS slot as the
-augment target merges a new slab of pages into its growth budget).
+Memory cap — from which `mem_map` and capability creation allocate. Exhausting
+the budget returns `OutOfMemory` (-8); the budget refills through
+`SYS_POOL_DONATE`, which carves further pages from a Memory cap into the
+target's pool.
 Donations are unbounded in number: the kernel keeps its donation
 bookkeeping inside the donated pages themselves, so once per record page
 of bookkeeping a donation seeds one page fewer than it carried; the
@@ -1208,11 +1201,11 @@ budget reported by `SYS_CAP_INFO` is authoritative. See
 § Page Pools.
 
 A `CSpace`'s budget also funds the kernel objects a syscall inserting into
-or resolving through it creates without a Memory cap (split children,
-range-capability copies, spilled mapping records, and the port-binding
+or resolving through it creates without a Memory cap (the objects of
+range derivations, spilled mapping records, and the port-binding
 tables of its threads), so such a call returns the refillable `OutOfMemory`
 when the budget is spent; a funder therefore keeps a page of budget beyond
-the slots it funds. A split child or copy can outlive the `CSpace` when its
+the slots it funds. A derivation's object can outlive the `CSpace` when its
 capability moves elsewhere: a dead `CSpace` returns its donations at once
 but for the pages such bodies sit on, each of which stays held to its
 Memory cap until its last body goes, the analogue of a retyped object
@@ -1224,7 +1217,7 @@ A `CSpace` has two independent growth bounds, distinguishable by error
 code at the failure site:
 
 - **Pool exhaustion** — the seeded slot-page pool is empty. Returns
-  `OutOfMemory` (-8); refillable via augment mode. The kernel also logs
+  `OutOfMemory` (-8); refillable through `SYS_POOL_DONATE`. The kernel also logs
   the CSpace id, allocated count, and occurrence count on power-of-two
   occurrences.
 - **Structural ceiling** — the slot directory is full. Returns
@@ -1236,7 +1229,7 @@ code at the failure site:
 Both bounds meet general allocations first: every `CSpace` keeps its
 last `CSPACE_IPC_RECV_RESERVE` free slots (one message's
 `MSG_CAP_SLOTS_MAX`) for IPC capability transfer. A `cap_create_*`,
-`cap_copy`, `cap_derive`, split, or `cap_move` that would take one of
+`cap_derive`, or `cap_move` that would take one of
 them fails as above while the reserved slots stay free, so a process
 whose general slots are exhausted still receives a cap-bearing message
 or reply. Received caps then spend the reserve, and only a receive into
@@ -1259,7 +1252,7 @@ request
 
 Seeding policy: a CSpace creation site seeds the pool for the process's
 expected startup population; a process that outgrows its seed self-funds
-via augment-mode `cap_create_cspace` against its own `CSpace` cap. The
+with `SYS_POOL_DONATE` against its own `CSpace` cap. The
 current backed capacity is observable via `SYS_CAP_INFO`
 (`CAP_INFO_CSPACE_CAPACITY`); subtracting slots used
 (`CAP_INFO_CSPACE_USED`) and the IPC receive reserve yields the headroom
@@ -1346,9 +1339,9 @@ including the deleting thread itself, when it holds that last capability to its 
 `AddressSpace` (the delete then never returns to it, unless another thread's syscall still pins the
 object, in which case the stop follows when that syscall releases it, or an Mmio capability's object
 records a mapping into that `AddressSpace`, in which case the stop follows when that Mmio object is
-freed; see [Mmio](#mmio)). The process's resources are
-reclaimed as their capability reference counts reach zero; an object another thread's syscall is
-still using is freed only once that syscall is done with it (see
+freed; see [Mmio](#mmio)). The process's resources are reclaimed as their capability reference
+counts reach zero; an object another thread's syscall is still using is freed only once that syscall
+is done with it (see
 [capability-internals.md](../core/kernel/docs/capability-internals.md#storage-hybrid-radix-directory)
 § Storage: Hybrid Radix Directory and
 [thread-lifecycle-and-sleep.md](../core/kernel/docs/thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)
@@ -1371,14 +1364,14 @@ thread in it, the kernel posts the end's reason (`EXIT_FAULT_BASE + vector` on x
 encoded exit code for an exit) to each bound observer. The address space dies once: a later
 terminal fault or exit of another of its threads posts nothing to them. Every terminal fault and
 every `SYS_ASPACE_EXIT` exits its calling thread, and the kernel stops no other thread.
-`SYS_THREAD_EXIT` ends only the caller and posts only its thread's observers. A stopped faulting
-thread is the exception in timing only: when a `KILL` reply had already claimed the fault, the
-terminal fault takes effect, and is posted, only if the thread is started again; a stop before any
-reply cancels the delivery instead, and the start delivers the fault again (see
-[Fault Handling](fault-handling.md#delivery-resume-and-kill)). The fault of a restartable
-syscall's copy of a user buffer is never terminal: in each of the cases above it fails that syscall
-with `InvalidAddress`, the thread runs on, and nothing is posted (see
-[Fault Handling § Kernel Copies](fault-handling.md#kernel-copies)).
+`SYS_THREAD_EXIT` ends only the caller and posts only its thread's observers. A faulting thread
+of a held address space is the exception in timing only: its fault takes effect, and is posted,
+once the release starts the thread, except that an exception fault left unhandled exits its thread
+at once, the hold notwithstanding
+([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71)). The fault of a
+restartable syscall's copy of a user buffer is never terminal: in each of the cases above it fails
+that syscall with `InvalidAddress`, the thread runs on, and nothing is posted (see [Fault Handling §
+Kernel Copies](fault-handling.md#kernel-copies)).
 
 procmgr binds such an observer at process creation, so a fatal fault or an exit on any thread — a
 worker, not just the main thread — drives procmgr's teardown of the whole process. A worker's end

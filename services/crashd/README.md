@@ -9,16 +9,16 @@ have. On request it also writes an ELF core of a process that keeps running.
 ## Role
 
 A thread killed by a fault leaves only its exit reason; its registers are gone by then. crashd
-receives the fault while the thread is still stopped, reads it, and logs one marked block with the
-fault, the registers, the bytes at the instruction pointer, the image placement, and a stack walk,
-in the format [docs/block-format.md](docs/block-format.md) defines. It then waits, within the
+receives the fault while the thread is still held at it, reads it, and logs one marked block with
+the fault, the registers, the bytes at the instruction pointer, the image placement, and a stack
+walk, in the format [docs/block-format.md](docs/block-format.md) defines. It then waits, within the
 fault's bound, for logd to write the block (logd's flush barrier, through the `logd.flush` seed,
 whose only authority is that barrier), since the decline can end logd itself and the lines logd
 holds unwritten end with it, and declines the fault (`FAULT_REPLY_KILL`), so the thread dies with
 the exit reason and the death flow it would have had with no handler
-([docs/fault-handling.md](../../docs/fault-handling.md) § Crash Reports). It logs nothing more
-until procmgr has torn the process down, so after a fault of logd's own its next lines wait for
-logd's next instance rather than reach the dying one.
+([docs/fault-handling.md](../../docs/fault-handling.md) § Crash Reports). It logs nothing more until
+procmgr has torn the process down, so after a fault of logd's own its next lines wait for logd's
+next instance rather than reach the dying one.
 
 A page fault memmgr declined for want of memory crashd may hold instead, when its recipe sets a
 stall (`CRASHD_OOM_STALL_MS`; the shipped recipe sets 10 000 ms): the fault waits queued on one
@@ -86,7 +86,7 @@ crashd/
 │   └── operation.md       # Startup, per-fault handling, hold, core dump, live core, bounds, limits
 └── src/
     ├── main.rs            # Registration, the fault and live-core loop, the reading, the bound
-    ├── dump.rs            # The core dump: stop, read, lay out, store
+    ├── dump.rs            # The core dump: hold, read, lay out, store
     ├── hold.rs            # The hold's loop: wait set, redirects, resumes, timeouts
     ├── live.rs            # The live core: snapshot, check, lay out, store
     └── arch/
@@ -142,8 +142,8 @@ session's owner, a forged block in no flagged slot, eviction by owner under the 
 | [docs/operation.md](docs/operation.md) | Startup, per-fault handling, hold, core dump, live core, bounds, limits |
 | [docs/fault-handling.md](../../docs/fault-handling.md) | § Crash Reports, § Reply (`FAULT_REPLY_FORWARD`, `FAULT_REPLY_REDIRECT`) |
 | [docs/process-lifecycle.md](../../docs/process-lifecycle.md) | § Process Death |
-| [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) | `REGISTER_CRASH_SERVICE`, `ATTACH_PROCESS`, `LIST_PROCESSES`, `DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`, `REGISTER_THREAD`, `SNAPSHOT` and § Snapshot object layout |
-| [core/kernel/docs/syscalls.md](../../core/kernel/docs/syscalls.md) | `SYS_THREAD_STOP`, `SYS_THREAD_READ_REGS`, `SYS_THREAD_READ_EXT_REGS`, `SYS_THREAD_LIST_PAGES`, `SYS_THREAD_READ_MEM` |
+| [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) | `REGISTER_CRASH_SERVICE`, `ATTACH_PROCESS`, `LIST_PROCESSES`, `DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`, `REGISTER_THREAD`, `HOLD_FAULTED`, `SNAPSHOT` and § Snapshot object layout |
+| [core/kernel/docs/syscalls.md](../../core/kernel/docs/syscalls.md) | `SYS_THREAD_READ_REGS`, `SYS_THREAD_LIST_PAGES`, `SYS_THREAD_READ_MEM` |
 | [services/svcmgr/docs/service-definitions.md](../svcmgr/docs/service-definitions.md) | `debug_authority`, `provides`, `env`, `namespace` |
 | [docs/testing.md](../../docs/testing.md) | § Crash reports |
 

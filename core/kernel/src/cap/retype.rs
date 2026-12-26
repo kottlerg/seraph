@@ -139,6 +139,15 @@ impl RetypeAllocator
         }
     }
 
+    /// An allocator whose first `bytes` bytes are taken, for the host tests.
+    #[cfg(test)]
+    pub fn bumped_to(bytes: u64) -> Self
+    {
+        let allocator = Self::new_inline();
+        allocator.bump_offset.store(bytes, Ordering::Relaxed);
+        allocator
+    }
+
     /// Acquire the allocator lock. A contended wait is recorded in the
     /// calling CPU's lock-wait breadcrumb for the softlockup watchdog; the
     /// uncontended path records nothing.

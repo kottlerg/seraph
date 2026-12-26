@@ -1459,19 +1459,12 @@ pub fn sys_aspace_release(tf: UserFrame) -> Result<u64, SyscallError>
 ///
 /// Arguments, semantics, return, and errors: `core/kernel/docs/syscalls.md`
 /// § `SYS_MEMORY_SPLIT` (33). The bump bound is read with `retype::current_bump`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one locked pass — pin, snapshot, validate, mint, insert, link, mutate in place — \
-              that would otherwise thread the held locks through helpers"
-)]
 #[cfg(not(test))]
 pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
 {
     use crate::cap::derivation::{DERIVATION_LOCK, link_child};
     use crate::cap::object::{KernelObjectHeader, MemoryObject, ObjectType};
-    use crate::cap::retype;
     use crate::cap::slot::{CapTag, MemRights, SlotId};
-    use crate::mm::PAGE_SIZE;
     use crate::syscall::current_tcb;
 
     let memory_handle = tf.arg(0);
@@ -1484,10 +1477,6 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
     if split_offset & 0xFFF != 0
     {
         return Err(SyscallError::InvalidArgument); // must be page-aligned
-    }
-    if split_offset == 0
-    {
-        return Err(SyscallError::InvalidArgument);
     }
 
     // ── Capability lookup ─────────────────────────────────────────────────────
@@ -1517,103 +1506,85 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
     // thread runs.
     let permit = unsafe { &*caller_cspace }.general_permit()?;
 
-    // ── Acquire locks (DERIVATION outer, frame-write inner) ──────────────────
-    DERIVATION_LOCK.write_lock();
-    // Pin the unlocked-resolved parent under the lock
+    // ── The object's write lock, taken before DERIVATION_LOCK ────────────────
+    //
+    // The checks that need the object alone, and the tail's body, are done
+    // before the derivation hold, so no CPU that waits for DERIVATION_LOCK
+    // waits for a holder of this object's lock or for the arena's
     // (`core/kernel/docs/capability-internals.md` § Global Derivation Lock).
-    // SAFETY: caller_cspace validated non-null; DERIVATION_LOCK held.
-    if let Err(e) = unsafe {
-        super::cap::revalidate_src_under_lock(caller_cspace, memory_handle, parent_obj_nn)
-    }
-    {
-        DERIVATION_LOCK.write_unlock();
-        return Err(e);
-    }
-    // SAFETY: tag confirmed Memory; the slot is pinned under DERIVATION_LOCK,
-    // so the object is live for the rest of the hold.
+    // SAFETY: lookup_cap checked the tag, and `parent_slot` pins the object
+    // until this call returns.
     let parent_ref = unsafe { &*(parent_obj_nn.as_ptr().cast::<MemoryObject>()) };
     parent_ref.write_lock();
-
-    // Snapshot parent state under the write lock. From here until unlock,
-    // no concurrent mem_map / retype_allocate can observe a torn `size`.
-    let orig_size = parent_ref.size;
-    let parent_phys = parent_ref.base;
-    let parent_owns = parent_ref
-        .owns_memory
-        .load(core::sync::atomic::Ordering::Acquire);
-
-    // Refuse a split of an object another capability slot names (a
-    // derivation, a copy, or a slot that shares it unlinked): shrinking it
-    // in place would shrink what that slot names too. The count is exact
-    // under DERIVATION_LOCK, and the caller's slot was revalidated above.
-    if !parent_ref.named_by_one_slot()
-    {
+    let halves = tail_split_at(parent_ref, split_offset).inspect_err(|_| {
         parent_ref.write_unlock();
-        DERIVATION_LOCK.write_unlock();
-        return Err(SyscallError::InvalidArgument);
-    }
+    })?;
 
-    // split_offset must be strictly within (0, orig_size) with at least
-    // one page on each side. The tail's base lies inside the parent's range,
-    // which cannot pass the end of the address space; the check refuses a
-    // base that would rather than wrap it.
-    let Some((tail_size, tail_base)) = orig_size
-        .checked_sub(split_offset)
-        .filter(|&rest| rest >= PAGE_SIZE as u64)
-        .zip(parent_phys.checked_add(split_offset))
-    else
-    {
-        parent_ref.write_unlock();
-        DERIVATION_LOCK.write_unlock();
-        return Err(SyscallError::InvalidArgument);
-    };
-
-    // Live retypes against the parent occupy `[0, bump_offset)`. The split
-    // point must sit at or above the next page boundary so the carved tail
-    // is virgin.
-    let bump = retype::current_bump(parent_ref);
-    let page_size = PAGE_SIZE as u64;
-    let bump_aligned = bump.div_ceil(page_size).saturating_mul(page_size);
-    if split_offset < bump_aligned
-    {
-        parent_ref.write_unlock();
-        DERIVATION_LOCK.write_unlock();
-        return Err(SyscallError::InvalidArgument);
-    }
-
-    // The bytes of the parent's ledger that go to the tail. The tail lies
-    // wholly above the cursor, so they are all available in the parent.
-    let tail_avail = retype::virgin_tail_available(parent_ref, tail_size);
-
-    // ── Mint tail MemoryObject ─────────────────────────────────────────────────
-    //
     // The caller's CSpace, which receives the tail's slot, funds its body from
     // its arena (core/kernel/docs/capability-internals.md § Body Arena); the
     // dealloc returns the chunk there.
     // SAFETY: caller_cspace is the running thread's own CSpace, live while the
     // thread runs.
-    let funder = unsafe { crate::cap::object::arena_of(caller_cspace) }.inspect_err(|_| {
-        parent_ref.write_unlock();
-        DERIVATION_LOCK.write_unlock();
-    })?;
-    let tail_ptr = funder
-        .alloc_body(MemoryObject {
-            header: KernelObjectHeader::new(ObjectType::Memory),
-            base: tail_base,
-            size: tail_size,
-            available_bytes: core::sync::atomic::AtomicU64::new(tail_avail),
-            // Tail inherits the parent's ownership flag so the two halves together
-            // carry the original range's `owns_memory` accounting (the buddy is
-            // sealed after handoff; see `core/kernel/src/mm/buddy.rs`).
-            owns_memory: core::sync::atomic::AtomicBool::new(parent_owns),
-            allocator: crate::cap::retype::RetypeAllocator::new_inline(),
-            lock: core::sync::atomic::AtomicU32::new(0),
-            slot_count: core::sync::atomic::AtomicU32::new(0),
+    let tail_ptr = unsafe { crate::cap::object::arena_of(caller_cspace) }
+        .and_then(|funder| {
+            funder.alloc_body(MemoryObject {
+                header: KernelObjectHeader::new(ObjectType::Memory),
+                base: halves.base,
+                size: halves.size,
+                available_bytes: core::sync::atomic::AtomicU64::new(halves.available),
+                // The parent owns the range until the split is certain, so a
+                // tail freed on a refusal returns nothing to the buddy.
+                owns_memory: core::sync::atomic::AtomicBool::new(false),
+                allocator: crate::cap::retype::RetypeAllocator::new_inline(),
+                lock: core::sync::atomic::AtomicU32::new(0),
+                slot_count: core::sync::atomic::AtomicU32::new(0),
+            })
         })
-        .inspect_err(|_| {
-            parent_ref.write_unlock();
-            DERIVATION_LOCK.write_unlock();
-        })?;
+        .inspect_err(|_| parent_ref.write_unlock())?;
+
+    DERIVATION_LOCK.write_lock();
+    // Check under the lock that the slot still holds what `lookup_cap` found
+    // (`core/kernel/docs/capability-internals.md` § Global Derivation Lock),
+    // and refuse an object another capability slot names (a derivation, a
+    // copy, or a slot that shares it unlinked): shrinking it in place would
+    // shrink what that slot names too. The count is exact under
+    // DERIVATION_LOCK.
+    // SAFETY: caller_cspace validated non-null; DERIVATION_LOCK held.
+    let allowed = unsafe {
+        super::cap::revalidate_src_under_lock(caller_cspace, memory_handle, parent_obj_nn)
+    }
+    .and_then(|()| {
+        if parent_ref.named_by_one_slot()
+        {
+            Ok(())
+        }
+        else
+        {
+            Err(SyscallError::InvalidArgument)
+        }
+    });
+    if let Err(e) = allowed
+    {
+        DERIVATION_LOCK.write_unlock();
+        parent_ref.write_unlock();
+        // SAFETY: the tail's one reference, which only this call knows; no
+        // lock is held.
+        unsafe { crate::cap::object::release_ref(tail_ptr) };
+        return Err(e);
+    }
+
+    // The tail inherits the parent's ownership flag, so the two halves together
+    // carry the original range's `owns_memory` accounting (the buddy is
+    // sealed after handoff; see `core/kernel/src/mm/buddy.rs`).
+    // SAFETY: the body was minted above with its header at offset 0, and only
+    // this call knows it.
+    let tail_ref = unsafe { &*(tail_ptr.as_ptr().cast::<MemoryObject>()) };
+    tail_ref.owns_memory.store(
+        parent_ref
+            .owns_memory
+            .load(core::sync::atomic::Ordering::Acquire),
+        core::sync::atomic::Ordering::Release,
+    );
 
     let tail = permit.fill(CapTag::Memory, parent_rights, 0, tail_ptr);
     let tail_id = SlotId::current(cspace_id, tail.index);
@@ -1629,7 +1600,7 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
     if let Some(grandparent) = parent_deriv_parent
     {
         // SAFETY: DERIVATION_LOCK held; the grandparent link was read from
-        // the pinned parent and the tail was inserted under this hold. A
+        // the checked parent and the tail was inserted under this hold. A
         // grandparent whose CSpace has since unregistered is a dead link
         // (see `truncate_dead_link`); the tail then stays a root.
         let _ = unsafe { link_child(grandparent, tail_id) };
@@ -1655,12 +1626,67 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
     }
     parent_ref
         .available_bytes
-        .fetch_sub(tail_avail, core::sync::atomic::Ordering::AcqRel);
+        .fetch_sub(halves.available, core::sync::atomic::Ordering::AcqRel);
 
-    parent_ref.write_unlock();
     DERIVATION_LOCK.write_unlock();
+    parent_ref.write_unlock();
 
     Ok(tail.handle())
+}
+
+/// The tail a split takes off a Memory object.
+#[cfg_attr(test, derive(Debug))]
+struct Tail
+{
+    /// Physical address of its first byte.
+    base: u64,
+    /// Its length in bytes.
+    size: u64,
+    /// The bytes of the object's ledger that go to it.
+    available: u64,
+}
+
+/// The tail that a split of `memory` at `split_offset` takes, for a caller
+/// that holds `memory`'s write lock across this read and the split.
+///
+/// # Errors
+/// `InvalidArgument` unless both halves are at least a page and the tail lies
+/// wholly above what `memory` has been retyped into.
+fn tail_split_at(
+    memory: &crate::cap::object::MemoryObject,
+    split_offset: u64,
+) -> Result<Tail, SyscallError>
+{
+    use crate::cap::retype;
+
+    let page_size = crate::mm::PAGE_SIZE as u64;
+    // split_offset must be strictly within (0, size) with at least one page
+    // on each side. The tail's base lies inside the parent's range, which
+    // cannot pass the end of the address space; the check refuses a base that
+    // would rather than wrap it.
+    let (size, base) = memory
+        .size
+        .checked_sub(split_offset)
+        .filter(|&rest| split_offset >= page_size && rest >= page_size)
+        .zip(memory.base.checked_add(split_offset))
+        .ok_or(SyscallError::InvalidArgument)?;
+    // Live retypes against the parent occupy `[0, bump_offset)`. The split
+    // point must sit at or above the next page boundary so the carved tail
+    // is virgin.
+    let taken = retype::current_bump(memory)
+        .div_ceil(page_size)
+        .saturating_mul(page_size);
+    if split_offset < taken
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    Ok(Tail {
+        base,
+        size,
+        // The tail lies wholly above the cursor, so its bytes are all
+        // available in the parent.
+        available: retype::virgin_tail_available(memory, size),
+    })
 }
 
 // Test stub.
@@ -1676,17 +1702,12 @@ pub fn sys_memory_split(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 ///
 /// Inverse of [`sys_memory_split`]. Arguments, return, preconditions, and errors:
 /// `core/kernel/docs/syscalls.md` § `SYS_MEMORY_MERGE` (50).
-#[expect(
-    clippy::too_many_lines,
-    reason = "one locked pass — pin, snapshot, validate, unlink, mutate, free — over two objects \
-              under three locks that would otherwise be threaded through helpers"
-)]
 #[cfg(not(test))]
 pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
 {
-    use crate::cap::derivation::{DERIVATION_LOCK, unlink_node};
+    use crate::cap::derivation::DERIVATION_LOCK;
     use crate::cap::object::MemoryObject;
-    use crate::cap::slot::{MemRights, SlotId};
+    use crate::cap::slot::MemRights;
     use crate::syscall::current_tcb;
 
     let parent_handle = tf.arg(0);
@@ -1731,32 +1752,17 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
         return Err(SyscallError::InvalidArgument);
     }
 
-    // ── Acquire locks (order: `core/kernel/docs/scheduling-internals.md`
-    // § Lock Hierarchy; DERIVATION_LOCK already excludes a concurrent merge,
-    // so the pointer order is defence, not deadlock avoidance) ──
-    DERIVATION_LOCK.write_lock();
-
-    // Pin both unlocked-resolved caps under the lock
-    // (`core/kernel/docs/capability-internals.md` § Global Derivation Lock).
-    // SAFETY: caller_cspace validated non-null; DERIVATION_LOCK held.
-    let pinned = unsafe {
-        super::cap::revalidate_src_under_lock(caller_cspace, parent_handle, parent_obj_nn)
-    }
-    .and_then(|()| {
-        // SAFETY: caller_cspace validated non-null; DERIVATION_LOCK held.
-        unsafe { super::cap::revalidate_src_under_lock(caller_cspace, tail_handle, tail_obj_nn) }
-    });
-    if let Err(e) = pinned
-    {
-        DERIVATION_LOCK.write_unlock();
-        return Err(e);
-    }
-    // SAFETY: tag confirmed Memory; the slot is pinned under DERIVATION_LOCK,
-    // so the object is live for the rest of the hold.
+    // ── The two objects' write locks, taken before DERIVATION_LOCK ──────────
+    //
+    // Two merges of the same pair in opposite roles would deadlock without
+    // the pointer order. The checks that need the objects alone are done
+    // before the derivation hold
+    // (`core/kernel/docs/scheduling-internals.md` § Lock Hierarchy).
+    // SAFETY: lookup_cap checked the tag, and `parent_slot` pins the object
+    // until this call returns.
     let parent_ref = unsafe { &*(parent_obj_nn.as_ptr().cast::<MemoryObject>()) };
-    // SAFETY: as for parent_ref.
+    // SAFETY: as for parent_ref, with `tail_slot`.
     let tail_ref = unsafe { &*(tail_obj_nn.as_ptr().cast::<MemoryObject>()) };
-
     let (lock_first, lock_second) = if core::ptr::from_ref(parent_ref)
         < core::ptr::from_ref(tail_ref)
     {
@@ -1768,123 +1774,28 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
     };
     lock_first.write_lock();
     lock_second.write_lock();
-
-    let release_locks = || {
+    let release_objects = || {
         lock_second.write_unlock();
         lock_first.write_unlock();
+    };
+    let merged_size = merged_size(parent_ref, tail_ref).inspect_err(|_| release_objects())?;
+
+    DERIVATION_LOCK.write_lock();
+    // SAFETY: caller_cspace is the running thread's own CSpace; DERIVATION_LOCK
+    // held.
+    let consumed = unsafe {
+        unlink_merged_tail(
+            caller_cspace,
+            (parent_handle, parent_obj_nn),
+            (tail_handle, tail_obj_nn),
+        )
+    };
+    if let Err(e) = consumed
+    {
         DERIVATION_LOCK.write_unlock();
-    };
-
-    // Snapshot under locks.
-    let parent_base = parent_ref.base;
-    let parent_size = parent_ref.size;
-    let parent_owns = parent_ref
-        .owns_memory
-        .load(core::sync::atomic::Ordering::Acquire);
-    let tail_base = tail_ref.base;
-    let tail_size = tail_ref.size;
-    let tail_owns = tail_ref
-        .owns_memory
-        .load(core::sync::atomic::Ordering::Acquire);
-    let tail_avail = tail_ref
-        .available_bytes
-        .load(core::sync::atomic::Ordering::Acquire);
-    let tail_bump = crate::cap::retype::current_bump(tail_ref);
-
-    // Physical contiguity. The merged size cannot overflow once the two are
-    // contiguous, since the tail's range ends inside the address space; the
-    // check refuses a size that would rather than wrap it.
-    if parent_base.checked_add(parent_size) != Some(tail_base)
-    {
-        release_locks();
-        return Err(SyscallError::InvalidArgument);
+        release_objects();
+        return Err(e);
     }
-    let Some(merged_size) = parent_size.checked_add(tail_size)
-    else
-    {
-        release_locks();
-        return Err(SyscallError::InvalidArgument);
-    };
-    // Memory-ownership state must match.
-    if parent_owns != tail_owns
-    {
-        release_locks();
-        return Err(SyscallError::InvalidArgument);
-    }
-    // Tail must be virgin: no retype allocations performed, and the
-    // available_bytes a split of the parent would give it, which also
-    // refuses a retypable object merged with one minted without `Retype`.
-    if tail_bump != 0
-    {
-        release_locks();
-        return Err(SyscallError::InvalidArgument);
-    }
-    if tail_avail != crate::cap::retype::virgin_tail_available(parent_ref, tail_size)
-    {
-        release_locks();
-        return Err(SyscallError::InvalidArgument);
-    }
-
-    // ── Each object must be named by its slot alone: growing the parent would
-    //    grow what another slot naming it reaches, and consuming the tail
-    //    would leave another slot naming it on a range the parent now owns. ─
-    if !parent_ref.named_by_one_slot() || !tail_ref.named_by_one_slot()
-    {
-        release_locks();
-        return Err(SyscallError::InvalidArgument);
-    }
-
-    // ── Derivation-tree validation: parent and tail must be siblings. ───────
-    let Some(tail_idx_nz) = core::num::NonZeroU32::new(tail_idx)
-    else
-    {
-        release_locks();
-        return Err(SyscallError::InvalidCapability);
-    };
-    // SAFETY: caller_cspace validated non-null.
-    let cspace_id = unsafe { (*caller_cspace).id() };
-    let tail_id = SlotId::current(cspace_id, tail_idx_nz);
-
-    // SAFETY: DERIVATION_LOCK held; indices within CSpace bounds.
-    let parent_deriv = unsafe {
-        (*caller_cspace)
-            .slot(parent_idx)
-            .ok_or(SyscallError::InvalidCapability)
-    };
-    // SAFETY: DERIVATION_LOCK held; indices within CSpace bounds.
-    let tail_deriv = unsafe {
-        (*caller_cspace)
-            .slot(tail_idx)
-            .ok_or(SyscallError::InvalidCapability)
-    };
-    let parent_dp = match parent_deriv
-    {
-        Ok(s) => s.deriv_parent.get(),
-        Err(e) =>
-        {
-            release_locks();
-            return Err(e);
-        }
-    };
-    let tail_dp = match tail_deriv
-    {
-        Ok(s) => s.deriv_parent.get(),
-        Err(e) =>
-        {
-            release_locks();
-            return Err(e);
-        }
-    };
-
-    if parent_dp != tail_dp
-    {
-        release_locks();
-        return Err(SyscallError::InvalidArgument);
-    }
-
-    // ── Detach the tail from the derivation tree ─────────────────────────────
-    // SAFETY: DERIVATION_LOCK held; tail_id is a valid live slot.
-    unsafe { unlink_node(tail_id) };
 
     // ── Mutate parent in place: grow size, take the tail's ledger. A retype
     //    that pinned the tail before this call then finds nothing to carve. ──
@@ -1904,11 +1815,12 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
 
     // SAFETY: caller_cspace is the running thread's own CSpace, live while the
     // thread runs; DERIVATION_LOCK is held.
-    unsafe { (*caller_cspace).free_slot(tail_idx) };
+    unsafe { (*caller_cspace).free_slot(syscall::cap_handle_index(tail_handle)) };
 
+    DERIVATION_LOCK.write_unlock();
     // Drop both write locks before releasing the tail's reference (the
     // release can free the tail, which takes other locks).
-    release_locks();
+    release_objects();
 
     // Release the reference the freed tail slot held. `tail_slot` still pins
     // the tail, so the free happens when that pin drops; owns_memory was
@@ -1920,6 +1832,104 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
     unsafe { crate::cap::object::release_ref(tail_obj_nn) };
 
     Ok(0)
+}
+
+/// The size of `parent` with `tail` merged into it, for a caller that holds
+/// both objects' write locks across this read and the merge.
+///
+/// # Errors
+/// `InvalidArgument` unless `tail` starts where `parent` ends, the two agree
+/// on `owns_memory`, and `tail` is virgin: nothing retyped from it, and the
+/// `available_bytes` a split of `parent` would give it, which also refuses a
+/// retypable object merged with one minted without `Retype`.
+fn merged_size(
+    parent: &crate::cap::object::MemoryObject,
+    tail: &crate::cap::object::MemoryObject,
+) -> Result<u64, SyscallError>
+{
+    use crate::cap::retype;
+    use core::sync::atomic::Ordering::Acquire;
+
+    if parent.base.checked_add(parent.size) != Some(tail.base)
+        || parent.owns_memory.load(Acquire) != tail.owns_memory.load(Acquire)
+        || retype::current_bump(tail) != 0
+        || tail.available_bytes.load(Acquire) != retype::virgin_tail_available(parent, tail.size)
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    // The merged size cannot overflow once the two are contiguous, since the
+    // tail's range ends inside the address space; the check refuses a size
+    // that would rather than wrap it.
+    parent
+        .size
+        .checked_add(tail.size)
+        .ok_or(SyscallError::InvalidArgument)
+}
+
+/// Check that `cspace`'s slots `parent` and `tail`, each a handle and the
+/// object `lookup_cap` found there, may be merged, and take the tail out of
+/// the derivation tree.
+///
+/// Each object must be named by its slot alone: growing the parent would grow
+/// what another slot naming it reaches, and consuming the tail would leave
+/// another slot naming it on a range the parent then owns.
+///
+/// # Errors
+/// `InvalidCapability` when either slot no longer holds its object;
+/// `InvalidArgument` when another slot names either object or the two are not
+/// siblings in the derivation tree. Nothing has changed.
+///
+/// # Safety
+/// `cspace` is a live `CSpace`; the caller holds `DERIVATION_LOCK`.
+#[cfg(not(test))]
+unsafe fn unlink_merged_tail(
+    cspace: *mut crate::cap::cspace::CSpace,
+    parent: (
+        u64,
+        core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
+    ),
+    tail: (
+        u64,
+        core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
+    ),
+) -> Result<(), SyscallError>
+{
+    use crate::cap::object::MemoryObject;
+
+    // SAFETY: caller contract.
+    let slots = unsafe { &*cspace };
+    let mut links = [None; 2];
+    for (link, (handle, object)) in links.iter_mut().zip([parent, tail])
+    {
+        // SAFETY: caller contract.
+        unsafe { super::cap::revalidate_src_under_lock(cspace, handle, object) }?;
+        // SAFETY: the slot holds the object, a Memory object (lookup_cap
+        // checked the tag), so it is live for the rest of the hold.
+        if !unsafe { object.cast::<MemoryObject>().as_ref() }.named_by_one_slot()
+        {
+            return Err(SyscallError::InvalidArgument);
+        }
+        *link = slots
+            .slot(syscall::cap_handle_index(handle))
+            .ok_or(SyscallError::InvalidCapability)?
+            .deriv_parent
+            .get();
+    }
+    let [parent_link, tail_link] = links;
+    if parent_link != tail_link
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let tail_index = core::num::NonZeroU32::new(syscall::cap_handle_index(tail.0))
+        .ok_or(SyscallError::InvalidCapability)?;
+    // SAFETY: DERIVATION_LOCK held (contract); the slot was checked above.
+    unsafe {
+        crate::cap::derivation::unlink_node(crate::cap::slot::SlotId::current(
+            slots.id(),
+            tail_index,
+        ));
+    }
+    Ok(())
 }
 
 // Test stub.
@@ -2906,11 +2916,75 @@ pub fn sys_memory_copy(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 mod tests
 {
     use super::{
-        BatchFailure, Pieces, STORE_BATCH_PAGES, copy_rest, copy_spans_check, phys_span,
-        prot_known, read_lock_order, requested_rights, split_prot, store_run, write_rest,
-        zero_rest,
+        BatchFailure, Pieces, STORE_BATCH_PAGES, copy_rest, copy_spans_check, merged_size,
+        phys_span, prot_known, read_lock_order, requested_rights, split_prot, store_run,
+        tail_split_at, write_rest, zero_rest,
     };
+    use crate::cap::object::MemoryObject;
     use crate::cap::slot::{MemRights, Rights};
+
+    /// A Memory object of `pages` pages at `base`, with `available` bytes in
+    /// its ledger and its first `taken` bytes retyped.
+    fn memory(base: u64, pages: u64, available: u64, taken: u64) -> MemoryObject
+    {
+        use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+        MemoryObject {
+            header: crate::cap::object::KernelObjectHeader::new(
+                crate::cap::object::ObjectType::Memory,
+            ),
+            base,
+            size: pages * PAGE,
+            available_bytes: AtomicU64::new(available),
+            owns_memory: AtomicBool::new(true),
+            allocator: crate::cap::retype::RetypeAllocator::bumped_to(taken),
+            lock: AtomicU32::new(0),
+            slot_count: AtomicU32::new(0),
+        }
+    }
+
+    const PAGE: u64 = crate::mm::PAGE_SIZE as u64;
+
+    // Defects caught: a split that leaves a half empty, one that carves its
+    // tail over an object retyped from the parent, and a tail whose range or
+    // ledger is not the rest of the parent's.
+    #[test]
+    fn a_split_takes_the_rest_of_the_object_above_what_was_retyped()
+    {
+        let object = memory(16 * PAGE, 4, 3 * PAGE, PAGE + 1);
+        for refused in [0, PAGE, 4 * PAGE, 5 * PAGE]
+        {
+            assert_eq!(
+                tail_split_at(&object, refused).err(),
+                Some(syscall::SyscallError::InvalidArgument)
+            );
+        }
+        let tail = tail_split_at(&object, 2 * PAGE).unwrap();
+        assert_eq!(
+            (tail.base, tail.size, tail.available),
+            (18 * PAGE, 2 * PAGE, 2 * PAGE)
+        );
+        let last = memory(PAGE.wrapping_neg(), 2, 0, 0);
+        assert!(tail_split_at(&last, PAGE).is_err(), "the base would wrap");
+    }
+
+    // Defects caught: a merge over a gap, of ranges of which one is not
+    // owned, or of a tail something was retyped from, whose ledger or range
+    // the parent would then hold wrongly.
+    #[test]
+    fn a_merge_takes_only_the_virgin_tail_a_split_of_the_parent_gives()
+    {
+        let parent = memory(16 * PAGE, 2, PAGE, PAGE);
+        let merged = |tail: &MemoryObject| merged_size(&parent, tail).ok();
+        assert_eq!(merged(&memory(18 * PAGE, 2, 2 * PAGE, 0)), Some(4 * PAGE));
+        assert_eq!(merged(&memory(19 * PAGE, 2, 2 * PAGE, 0)), None);
+        assert_eq!(merged(&memory(18 * PAGE, 2, PAGE, PAGE)), None);
+        assert_eq!(merged(&memory(18 * PAGE, 2, 0, 0)), None, "not retypable");
+        let unowned = memory(18 * PAGE, 2, 2 * PAGE, 0);
+        unowned
+            .owns_memory
+            .store(false, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(merged(&unowned), None);
+    }
 
     // Defect caught: SYS_MEMORY_WRITE walked and pinned its source under the
     // caller's pt_lock inside the store, under the destination's read lock,

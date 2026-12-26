@@ -354,17 +354,24 @@ pub const ACPI_SPACE_IO: u64 = 1;
 /// offset; `data[3]` = the width in bytes, 1, 2 or 4; `data[4]` = the value
 /// written. The badge must carry [`ACPI_AUTHORITY`].
 ///
-/// A read of any function is allowed; one of a function no device record
-/// holds reads all-ones, as an absent function does, without an access. A
-/// write is allowed only at offset 0x40 and above of a function whose
-/// record is unbound: no driver has been started for it, and devmgr has
-/// not taken it as a RISC-V IOMMU unit or as a managed hotplug slot's
-/// port. Any other write is refused,
-/// logged. The access runs on devmgr's control thread, so no bind of the
-/// function interleaves with it.
+/// A read of any function is allowed; one of a function no device record holds
+/// reads all-ones, as an absent function does, without an access. A write is
+/// allowed only at offset 0x40 and above of a function whose record is unbound:
+/// no driver has been started for it, and devmgr has not taken it as a RISC-V
+/// IOMMU unit or as a managed hotplug slot's port. A write that reaches a
+/// register of a capability devmgr reserves is refused there too: those that
+/// give the function a message to signal (MSI, MSI-X), that choose where its
+/// requests go (Access Control Services), that place or forward its memory
+/// (SR-IOV, Resizable BAR, Enhanced Allocation, Multicast, Flattening Portal
+/// Bridge), or that reach its BARs (the `VirtIO` configuration access
+/// capability); services/acpid/docs/devmgr.md § Configuration access. Any other
+/// write is refused, logged. The access runs on devmgr's control thread, so no
+/// bind of the function interleaves with it.
 ///
 /// Reply ([`super::devmgr_errors::SUCCESS`]): `data[0]` = the value read (0 for
-/// a write). Replies [`super::devmgr_errors::REFUSED`] for a refused write, and
+/// a write). Replies [`super::devmgr_errors::REFUSED`] for a refused write,
+/// [`super::devmgr_errors::BUSY`] past the requests devmgr admits to wait for
+/// its control thread ([`ACPI_CALLERS`]), and
 /// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown operation, a width
 /// other than 1, 2 or 4, an offset not aligned to the width or past the
 /// 4096-byte configuration space, or a configuration page devmgr cannot map.

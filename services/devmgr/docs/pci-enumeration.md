@@ -199,29 +199,25 @@ For each matched device, devmgr:
    in devmgr's growable aperture table (`firmware::resource::SpanTable`) as caps
    of their own.
 3. Carves the `Mmio` cap of the function's configuration page (4 KiB at
-   `firmware::pci::function_config_phys`) out of the kept ECAM window that
-   decodes its segment and bus. devmgr keeps the cap and delegates it to no
-   driver: at the bind it writes the Command register through it (Memory
-   Space Enable on, Bus Master Enable on only for a DMA declaration,
-   Interrupt Disable clear only for a driver given the line), and when it
-   withdraws the driver it clears the function's Bus Master Enable through it
-   before it takes the BAR caps, and sets its Interrupt Disable after (see
-   [responsibilities.md](responsibilities.md#responsibilities)
-   § Responsibilities). A function no kept window decodes, or whose carve
-   fails, refuses the device, logged, with its BAR caps released. For a DMA
-   declaration devmgr then gives the device DMA. Where an IOMMU unit
-   translates the device, it
-   first attaches the device to an IOMMU domain of its own through the IOMMU
-   driver and maps there, at their own addresses, the ranges an RMRR reserves
-   for it, and refuses a device whose reserved ranges cannot be mapped, whose
-   unit it could not hand over, or whose attach fails (see
-   [docs/device-management.md](../../../docs/device-management.md#iommu-discovery-and-programming)
-   § IOMMU Discovery and Programming). It registers the device in its DMA
-   table with that confinement and derives the device's DMA capability, a
-   SEND badged with the device badge on its DMA endpoint
-   ([responsibilities.md](responsibilities.md) § Responsibilities). A device
-   that cannot be given DMA is refused, logged, with its BAR and
-   configuration-page caps released.
+   `firmware::pci::function_config_phys`) out of the kept ECAM window that decodes its segment and
+   bus. devmgr keeps the cap and delegates it to no driver: at the bind it clears the function's MSI
+   Enable and MSI-X Enable through it, whatever interrupt the driver is given, so no message the
+   firmware left enabled is sent once the function is a bus master, and writes the Command register
+   (Memory Space Enable on, Bus Master Enable on only for a DMA declaration, Interrupt Disable clear
+   only for a driver given the line), and when it withdraws the driver it clears the function's Bus
+   Master Enable through it before it takes the BAR caps, and sets its Interrupt Disable after (see
+   [responsibilities.md](responsibilities.md#responsibilities) § Responsibilities). A function no
+   kept window decodes, or whose carve fails, refuses the device, logged, with its BAR caps
+   released. For a DMA declaration devmgr then gives the device DMA. Where an IOMMU unit translates
+   the device, it first attaches the device to an IOMMU domain of its own through the IOMMU driver
+   and maps there, at their own addresses, the ranges an RMRR reserves for it, and refuses a device
+   whose reserved ranges cannot be mapped, whose unit it could not hand over, or whose attach fails
+   (see
+   [docs/device-management.md](../../../docs/device-management.md#iommu-discovery-and-programming) §
+   IOMMU Discovery and Programming). It registers the device in its DMA table with that confinement
+   and derives the device's DMA capability, a SEND badged with the device badge on its DMA endpoint
+   ([responsibilities.md](responsibilities.md) § Responsibilities). A device that cannot be given
+   DMA is refused, logged, with its BAR and configuration-page caps released.
 4. For a declaration that takes an interrupt, gives the device message-signaled
    vectors or its wired line by the rule of
    [docs/device-management.md](../../../docs/device-management.md#message-signaled-interrupts)

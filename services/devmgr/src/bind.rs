@@ -1969,6 +1969,17 @@ fn fill_pci_device(
     {
         dev.dma = Some(grant_dma(name, pci_dev, decl.dma_width, carve.caps, badge)?);
     }
+    // The driver is given the messages devmgr programs and no other: what the
+    // firmware left enabled is off before bus mastering is on, whichever
+    // interrupt the driver gets.
+    if !dev.config.disable_messages()
+    {
+        std::os::seraph::log!(
+            warn: "{}: not bound, configuration page not mapped to disable its messages",
+            name
+        );
+        return None;
+    }
     // After the DMA grant: on riscv64 a message-signaled target's interrupt
     // file enters the device's IOMMU domain before its vectors are enabled.
     let Ok(given) = give_interrupt(name, (pci_dev, records), (msi, msix), decl, carve, dev)
@@ -2804,21 +2815,37 @@ pub fn carve_function_config(
     })
 }
 
+/// How acpid's configuration access went ([`acpi_config_access`]).
+pub enum ConfigDone
+{
+    /// It was made: the value read, 0 for a write.
+    Value(u64),
+    /// It was a write that overlaps a capability acpid may not write
+    /// (`firmware::config_guard`), and was not made.
+    Reserved,
+    /// The function's configuration page cannot be carved or mapped, or the
+    /// width is not 1, 2 or 4: nothing was read or written.
+    Unreached,
+}
+
 /// Make acpid's `width`-byte configuration access (1, 2 or 4) at `offset` of
 /// the function at `address`: a read when `write` is `None`, else a write
-/// of its low `width` bytes. The caller has checked the access
-/// (`firmware::acpid::config_access`). Returns the value read (0 for a
-/// write), or `None` when the function's configuration page cannot be
-/// carved or mapped, or the width is not 1, 2 or 4.
+/// of its low `width` bytes, unless the function's own capability lists, read
+/// first, place a capability acpid may not write there. The caller has checked
+/// the access (`firmware::acpid::config_access`).
 pub fn acpi_config_access(
     caps: &mut caps::DevmgrCaps,
     address: (u16, u8, u8, u8),
     offset: u16,
     width: u16,
     write: Option<u64>,
-) -> Option<u64>
+) -> ConfigDone
 {
-    let page = config_page(caps, address)?;
+    let Some(page) = config_page(caps, address)
+    else
+    {
+        return ConfigDone::Unreached;
+    };
     crate::with_mmio_mapped(
         caps.self_aspace,
         page,
@@ -2829,7 +2856,12 @@ pub fn acpi_config_access(
             // `va` for this closure, which reaches it only through `regs`'s raw
             // volatile accesses.
             let regs = unsafe { ConfigRegs::new(va) };
-            match (width, write)
+            if write.is_some()
+                && firmware::config_guard::reserved(offset, width, |at| regs.read32(at))
+            {
+                return ConfigDone::Reserved;
+            }
+            let done = match (width, write)
             {
                 (1, None) => Some(u64::from(regs.read8(offset))),
                 (2, None) => Some(u64::from(regs.read16(offset))),
@@ -2847,10 +2879,11 @@ pub fn acpi_config_access(
                     0
                 }),
                 _ => None,
-            }
+            };
+            done.map_or(ConfigDone::Unreached, ConfigDone::Value)
         },
     )
-    .flatten()
+    .unwrap_or(ConfigDone::Unreached)
 }
 
 // ── The bound device ────────────────────────────────────────────────────────

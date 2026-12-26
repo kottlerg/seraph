@@ -42,6 +42,7 @@
 //! grant and their poller's actions, and places, programs and admits a
 //! hot-added function's BARs and record (`hotplug`), and names the requests
 //! refused while devmgr's `CSpace` is short of its headroom (`headroom`),
+//! and finds the capability registers acpid may not write (`config_guard`),
 //! and bounds the registry requests that hold a worker while they wait
 //! (`waits`) and the jobs the control thread takes in one turn (`turn`). The
 //! contract of the interpretations, the FADT and the MADT, the DMAR's device
@@ -63,6 +64,7 @@ pub mod acpid_request;
 pub mod aml;
 pub mod binding;
 pub mod classes;
+pub mod config_guard;
 pub mod dma;
 pub mod dmar;
 pub mod dtb;

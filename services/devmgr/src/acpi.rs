@@ -872,7 +872,8 @@ fn register_reply(register: FixedRegister, value: u8, cap: u64) -> Reply
 }
 
 /// `ACPI_PCI_CONFIG`: make the access `firmware::acpid::config_access`
-/// allows, refusing, logged, a write it does not.
+/// allows, refusing, logged, a write it does not, or one that reaches a
+/// capability acpid may not write (`firmware::config_guard`).
 fn config(
     op: ConfigOp,
     function: Address,
@@ -884,23 +885,23 @@ fn config(
 ) -> Reply
 {
     let state = records.pci_state_at(function);
+    let refused = |why: core::fmt::Arguments<'_>| {
+        let (segment, bus, dev, func) = function;
+        std::os::seraph::log!(
+            warn: "acpid: configuration write at {:#x} of {}:{}:{}.{} refused, {}",
+            offset,
+            segment,
+            bus,
+            dev,
+            func,
+            why
+        );
+        Reply::status(errors::REFUSED)
+    };
     match firmware::acpid::config_access(op, offset, width, state)
     {
         Err(ConfigError::Invalid) => Reply::status(errors::INVALID_REQUEST),
-        Err(ConfigError::Refused) =>
-        {
-            let (segment, bus, dev, func) = function;
-            std::os::seraph::log!(
-                warn: "acpid: configuration write at {:#x} of {}:{}:{}.{} refused, record={:?}",
-                offset,
-                segment,
-                bus,
-                dev,
-                func,
-                state
-            );
-            Reply::status(errors::REFUSED)
-        }
+        Err(ConfigError::Refused) => refused(format_args!("record={state:?}")),
         Ok(ConfigAccess::AllOnes) => Reply::success(&[firmware::acpid::all_ones(width)]),
         Ok(ConfigAccess::Access) =>
         {
@@ -908,13 +909,15 @@ fn config(
             let done = u16::try_from(offset)
                 .ok()
                 .zip(u16::try_from(width).ok())
-                .and_then(|(offset, width)| {
+                .map(|(offset, width)| {
                     bind::acpi_config_access(caps, function, offset, width, write)
                 });
-            done.map_or_else(
-                || Reply::status(errors::INVALID_REQUEST),
-                |read| Reply::success(&[read]),
-            )
+            match done
+            {
+                Some(bind::ConfigDone::Value(read)) => Reply::success(&[read]),
+                Some(bind::ConfigDone::Reserved) => refused(format_args!("reserved capability")),
+                Some(bind::ConfigDone::Unreached) | None => Reply::status(errors::INVALID_REQUEST),
+            }
         }
     }
 }

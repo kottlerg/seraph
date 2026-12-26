@@ -243,17 +243,18 @@ devmgr does not leave to the firmware is never ejected under it.
 
 acpid holds no hardware capability of its own. Beside its service endpoint's `RECV` and the
 `logd.flush` seed (§ The last line), its one capability, the `devmgr.acpi` seed, carries
-`ACPI_AUTHORITY`, under which devmgr serves it the
-FADT's register blocks and grants it, on first use, each `SystemIO` or `SystemMemory` operation
-region its AML reaches. devmgr refuses, logged, a range that a device record (a resource container's
-aside, [docs/driver-binding.md](../../docs/driver-binding.md) § Device Records), a driver or the
-kernel holds (the interrupt controllers and, on x86-64, the legacy ports it drives), the
+`ACPI_AUTHORITY`, under which devmgr serves it the FADT's register blocks and grants it, on first
+use, each `SystemIO` or `SystemMemory` operation region its AML reaches. devmgr refuses, logged, a
+range that a device record (a resource container's aside,
+[docs/driver-binding.md](../../docs/driver-binding.md) § Device Records), a driver or the kernel
+holds (the interrupt controllers and, on x86-64, the legacy ports it drives), the
 configuration-mechanism ports 0xCF8-0xCFF, the FACS, and memory outside the `Mmio` apertures it
 still holds, which leaves out RAM and ACPI NVS. Memory is granted a page at a time. A field access
 in a refused region fails and its method aborts. `PCI_Config` regions are reached one access at a
 time through devmgr, which allows reads, and writes only at offset 0x40 and above of a function with
-no bound driver. The policy is [docs/devmgr.md](docs/devmgr.md) § Region grants and § Configuration
-access.
+no bound driver, outside the capabilities that choose where its requests go or what it decodes, MSI
+and MSI-X among them. The policy is [docs/devmgr.md](docs/devmgr.md) § Region grants and §
+Configuration access.
 
 ---
 

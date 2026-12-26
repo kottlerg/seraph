@@ -87,15 +87,24 @@ again at its next access.
 
 ## Configuration access
 
-A `PCI_Config` field access is one `ACPI_PCI_CONFIG` call. devmgr allows a read of any
-function: one no device record holds, or a removed one, reads all-ones without an access, as an
-absent function does. It allows a write only at offset 0x40 and above, past the header whose
-BARs, Command register and bus numbers devmgr programs, of a function whose record is unbound: no
-driver has been started for it, and devmgr has not taken it as a RISC-V IOMMU unit, whose memory
-decode and bus mastering it turned on for the IOMMU driver, or as the port of a hotplug slot it
-manages, whose Slot Control and Slot Status its poller writes. Any other write is refused and
-logged. The access runs on devmgr's control thread (§ Ordering), so no bind of the function
-interleaves with it.
+A `PCI_Config` field access is one `ACPI_PCI_CONFIG` call. devmgr allows a read of any function: one
+no device record holds, or a removed one, reads all-ones without an access, as an absent function
+does. It allows a write only at offset 0x40 and above, past the header whose BARs, Command register
+and bus numbers devmgr programs, of a function whose record is unbound: no driver has been started
+for it, and devmgr has not taken it as a RISC-V IOMMU unit, whose memory decode and bus mastering it
+turned on for the IOMMU driver, or as the port of a hotplug slot it manages, whose Slot Control and
+Slot Status its poller writes. Of such a function it refuses a write that overlaps, by any byte, a
+capability that chooses where the function's requests go or which addresses it answers
+(`firmware::config_guard`): MSI and MSI-X, Enhanced Allocation, the Flattening Portal Bridge,
+VirtIO's configuration access capability, and the extended capabilities Access Control Services,
+SR-IOV, Multicast, Resizable BAR and VF Resizable BAR. The firmware can leave an unbound function a
+bus master, and the IOMMU translates nothing for a PCI Express port, so a message acpid placed in
+one would be a write to any address. devmgr finds the capabilities by walking the function's own
+lists at each write, so it relies on nothing acpid says. Every other capability stays writable, the
+Power Management, PCI Express and Advanced Error Reporting ones among them, which firmware methods
+write, and a vendor's or a chipset's own registers, which devmgr cannot judge. Any other write is
+refused and logged. The access runs on devmgr's control thread (§ Ordering), so no bind of the
+function interleaves with it.
 
 ---
 

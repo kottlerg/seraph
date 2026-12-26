@@ -35,6 +35,9 @@ const MAX_EXTENDED: usize = 480;
 /// Extended capability ID of Access Control Services, by which a port sends
 /// one function's requests to another upstream, to the IOMMU (§ 7.7.8).
 const EXT_ID_ACS: u16 = 0x0D;
+/// The P2P Egress Control bit of the ACS Capability register: the port has
+/// the control's vector (§ 7.7.8.2).
+const ACS_P2P_EGRESS_CONTROL: u32 = 1 << 5;
 /// Extended capability ID of Single Root I/O Virtualization, which has the
 /// virtual functions' BARs (SR-IOV Specification r1.1 § 3.3).
 const EXT_ID_SRIOV: u16 = 0x10;
@@ -180,14 +183,16 @@ fn extended(read32: &impl Fn(u16) -> u32) -> impl Iterator<Item = (u16, u16)>
         };
         let len = match id
         {
-            // The control register, and the egress vector its capability
-            // register gives the bits of (0 for 256).
+            // The control register, and with P2P Egress Control the egress
+            // vector its capability register gives the bits of (0 for 256).
+            // Without it the size is undefined and there is no vector.
             EXT_ID_ACS =>
             {
-                let bits = match byte(dword(4), 1)
+                let bits = match (dword(4) & ACS_P2P_EGRESS_CONTROL, byte(dword(4), 1))
                 {
-                    0 => 256,
-                    bits => u16::from(bits),
+                    (0, _) => 0,
+                    (_, 0) => 256,
+                    (_, bits) => u16::from(bits),
                 };
                 bits.div_ceil(32).saturating_mul(4).saturating_add(8)
             }
@@ -358,7 +363,7 @@ mod tests
             (0x240, EXT_ID_VF_RESIZABLE_BAR),
             (0x300, EXT_ID_MULTICAST),
         ]);
-        f.set(0x14C, 0x0000_0800);
+        f.set(0x14C, 0x0000_0820);
         f.set(0x208, 2 << 5);
         f.set(0x248, 6 << 5);
         assert_eq!(
@@ -371,6 +376,25 @@ mod tests
                 (0x300, 0x330)
             ]
         );
+    }
+
+    // Defect caught: the registers after a port's ACS capability refused as
+    // an egress vector the port does not have.
+    #[test]
+    fn an_acs_capability_has_a_vector_only_with_egress_control()
+    {
+        let mut f = Function::new(0x8086, &[]).extended(&[(0x100, EXT_ID_ACS)]);
+        for (register, len) in [
+            (0x0000_001F, 8),
+            (0x0000_081F, 8),
+            (0x0000_0020, 40),
+            (0x0000_0820, 12),
+            (0x0000_2120, 16),
+        ]
+        {
+            f.set(0x104, register);
+            assert_eq!(f.ranges(), [(0x100, 0x100 + len)], "{register:#x}");
+        }
     }
 
     // Defect caught: a list a device loops, or one that points past the

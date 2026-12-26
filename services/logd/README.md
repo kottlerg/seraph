@@ -194,7 +194,8 @@ under its sender's name, the first after the restart included
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Death-notification
   cascade). The EQ has a fixed
   tuning capacity. A death posted to a full EQ is dropped, so a drain that
-  took a full queue's worth starts a resync: a helper thread walks procmgr's
+  took a full queue's worth starts a resync, as does each 128th slot made since
+  the last one asked for so: a helper thread walks procmgr's
   live badges (`QUERY_LIVE_PROCESSES`) and logd evicts the slots it snapshotted
   before the walk that the walk did not list. The walk runs on its own thread:
   neither the owner thread nor the main thread calls procmgr after startup, since

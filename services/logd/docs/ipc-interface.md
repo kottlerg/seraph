@@ -1003,7 +1003,8 @@ crash report:
   as consumed (§ Wait-set): the crash report's sender outlives the process, so it logs that line and
   the rest of its block elsewhere ([crashd operation](../../crashd/docs/operation.md#per-fault) §
   Per Fault). A crash report whose first line comes after its process's death makes a slot that the
-  next resync evicts.
+  next resync evicts, at the latest the one the slots made since the last call for (§ Death-queue
+  resync).
 
 ### `log_labels::CRASH_ORIGIN` (27)
 
@@ -1324,7 +1325,7 @@ logd's main thread waits on a `WaitSet` of up to 13 members (`WS_MEMBERS`):
 | Badge | Source | Purpose |
 |---|---|---|
 | `WS_BADGE_DEATH` (1) | RECV on logd's death-notification `EventQueue` | drained on the wake |
-| `WS_BADGE_RESYNC` (2) | logd's resync `Notification` | bit `RESYNC_WALK_DONE` (1): the resync helper thread's walk has ended; bit `RESYNC_REQUESTED` (2): a drain asks for a resync (§ Death-queue resync) |
+| `WS_BADGE_RESYNC` (2) | logd's resync `Notification` | bit `RESYNC_WALK_DONE` (1): the resync helper thread's walk has ended; bit `RESYNC_REQUESTED` (2): the owner asks for a resync (§ Death-queue resync) |
 | `WS_BADGE_WATCHES` (3, 4) | the serial and the framebuffer class watch `Notification`s, each when devmgr registered it, at start or, for one devmgr did not answer within `DRIVER_RESOLVE_MS`, once the gate is open ([handover protocol](handover-protocol.md#startup-ordering) § Startup ordering) | the class's driver changed; the sink's driver is resolved again (§ Output sinks) |
 | `WS_BADGE_SUBSCRIPTIONS` (5) | RECV on the `EventQueue` of the `logd.query` and `logd.follow` pools, of `SUBSCRIBERS_MAX + SINK_SUBSCRIBERS_MAX` (12) entries and observer nodes, when logd could make it | drained on the wake: each post whose correlator names a subscription's index and current generation ends it (§ Subscriptions) |
 | `WS_BADGE_SUBSCRIPTIONS` + n (6 to 13) | RECV on the `EventQueue` of chunk n of the session readers' pool, of as many entries and observer nodes as the chunk has indices, from when the session thread makes it (§ Session readers) | drained as the queue above |
@@ -1346,6 +1347,8 @@ logd drops it and replies as for one it consumed, rather than give the badge a l
 refuses a crash report's `STREAM_BYTES` or `STREAM_RECORD` `CRASH_REPORT_ENDED` instead (§ Crash
 reports).
 procmgr draws process badges at random, so a new process takes one of those badges only by chance.
+Past those evictions, a message on a dead process's log capability, which another process can hold
+after the death, gives the badge a live slot again, which a resync evicts (§ Death-queue resync).
 
 ## Death-notification cascade
 
@@ -1402,7 +1405,11 @@ takes since one last found the queue empty; when they reach a full
 queue's worth, as one drain from a full queue would take, the drain may have
 followed such a drop (a dropped post leaves a full queue of events behind it for
 that drain or the next), so it asks the main thread for a resync
-(`RESYNC_REQUESTED`), counts again from zero, and the main thread starts it:
+(`RESYNC_REQUESTED`), counts again from zero, and the main thread starts it.
+
+The owner asks for one too each time it has made `RESYNC_SLOTS` (128) slots since it last asked so
+(`SlotTable::resync_due`), so the slots that messages on dead processes' capabilities make
+(§ Wait-set) stay within that count and those made while a walk runs. A resync runs as follows:
 
 1. The owner, at the main thread's call, snapshots the badges of its child
    slots: every badge at or above `log_badges::LOG_BADGE_FIRST_CHILD` with no
@@ -1420,7 +1427,11 @@ that drain or the next), so it asks the main thread for a resync
    `reclaim (resync): badge=<badge> name=<name>` for each (a record with the
    message `reclaim (resync):` and the death drain's fields but `exit_reason`).
    A slot created after the snapshot is no candidate, so a sender that starts
-   during the walk keeps its slot. A failed walk evicts nothing.
+   during the walk keeps its slot. A failed walk evicts nothing. The owner drains
+   the death queue before it evicts, so a death posted by then is taken as one.
+   procmgr posts a death after its teardown, once the process is out of its
+   table: a slot the resync evicted first takes the later death's exit reason,
+   and logd logs the `reclaim:` line beside the resync's.
 
 One walk runs at a time. A request for a resync while one is in flight marks
 another due, and it starts as soon as the current walk ends, so the deaths

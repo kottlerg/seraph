@@ -113,8 +113,9 @@ const SUBSCRIPTION_BIT: u64 = 1;
 /// Resync-notification bit the resync helper thread signals when its walk of
 /// procmgr's live badges ends.
 const RESYNC_WALK_DONE: u64 = 1;
-/// Resync-notification bit a death drain signals when it may have followed a
-/// dropped post: the main thread then starts a [`Resync`].
+/// Resync-notification bit the owner signals when a death drain may have
+/// followed a dropped post, and when a table has made enough slots
+/// ([`ask_resync`]): the main thread then starts a [`Resync`].
 const RESYNC_REQUESTED: u64 = 2;
 
 /// The identity asks the owner's queue holds for the asker thread
@@ -1081,7 +1082,8 @@ fn control_loop(
 
 /// logd's death-queue resync (`services/logd/docs/ipc-interface.md`
 /// § Death-queue resync): after a drain that may have followed a full queue,
-/// evict the slots of children procmgr no longer lists as live.
+/// or enough slots made ([`ask_resync`]), evict the slots of children procmgr
+/// no longer lists as live.
 ///
 /// The main thread runs it. The walk of procmgr's live badges
 /// (`QUERY_LIVE_PROCESSES`) runs on a helper thread, which sends its result
@@ -1743,7 +1745,11 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
     // `answer_subscribe` and `sessions::serve_minter` keep or delete it.
     match admitted.op()
     {
-        LogOp::Stream(op) => serve_stream(st, op, msg.badge, SlotOrigin::SYSTEM, msg, reply),
+        LogOp::Stream(op) =>
+        {
+            serve_stream(st, op, msg.badge, SlotOrigin::SYSTEM, msg, reply);
+            ask_resync(st, logd);
+        }
         LogOp::Read(ReadOp::Slots) => reply.set(slots_answer(st, msg, &|_| true)),
         LogOp::Read(ReadOp::History) => reply.set(history_answer(st, msg, &|_| true)),
         LogOp::Read(ReadOp::Origin) => reply.set(origin_answer(st, msg, &|_| true)),
@@ -1785,6 +1791,17 @@ fn delete_caps(caps: &[u64])
     for &cap in caps
     {
         let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// Ask the main thread for a [`Resync`] once enough slots were made since the
+/// last one asked for so ([`SlotTable::resync_due`]): a message on a dead
+/// process's log capability makes a slot no death evicts.
+fn ask_resync(st: &mut LogdState, logd: &Logd)
+{
+    if st.table.resync_due()
+    {
+        let _ = syscall::notification_send(logd.resync_note, RESYNC_REQUESTED);
     }
 }
 
@@ -1849,6 +1866,7 @@ fn serve_session_line(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
     };
     drain_deaths(st, logd);
     serve_stream(st, op, badge, origin, &msg, reply);
+    ask_resync(st, logd);
 }
 
 /// Serve the session thread's [`internal::SESSION_READ`] call: the session
@@ -2020,6 +2038,8 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
         }
         InternalOp::ResyncEvict =>
         {
+            // A death already posted is taken as one, with its exit reason.
+            drain_deaths(st, logd);
             if let Some(live) = internal::LIVE.owner()
             {
                 evict_missing(st, &live);

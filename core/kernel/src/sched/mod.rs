@@ -4875,6 +4875,43 @@ unsafe fn frame_look(tcb: *mut ThreadControlBlock, mode: FrameAccess) -> FrameLo
     }
 }
 
+/// Whether `tcb`, which [`frame_look`] admitted in the state `hold`, is
+/// `current` on no CPU with its last register save published.
+///
+/// No admitted state can become `current` while its `sched_lock` is held
+/// (dispatch takes it), so the answer holds until the caller releases it. A
+/// thread is `current` on no CPU when it is not `current` on the CPU it
+/// resides on, which `current_on` tells of that CPU, and its save has
+/// published (core/kernel/docs/scheduling-internals.md § `ThreadState`
+/// Transitions, "Residence", R3). A `Created` thread has never run (R0), so no
+/// CPU is asked: the answer comes under that CPU's scheduler lock, and every
+/// new thread names CPU 0, so the writes of new threads' registers would all
+/// queue at one lock.
+///
+/// # Safety
+/// `tcb` must be valid, and the caller holds its `sched_lock`.
+unsafe fn held_still(
+    tcb: *mut ThreadControlBlock,
+    hold: FrameHold,
+    current_on: impl FnOnce(usize) -> bool,
+) -> bool
+{
+    if hold == FrameHold::Created
+    {
+        return true;
+    }
+    // SAFETY: tcb valid; resident_cpu is written under the held sched_lock.
+    let on = current_on(unsafe { (*tcb).resident_cpu } as usize);
+    // SAFETY: context_saved is an atomic; Acquire pairs with the Release that
+    // publishes the switch-out save.
+    let saved = unsafe {
+        (*tcb)
+            .context_saved
+            .load(core::sync::atomic::Ordering::Acquire)
+    } != 0;
+    residence::off_cpu(on, saved)
+}
+
 /// Run `access` on `tcb`'s register frame (`trap_frame`, possibly null) while
 /// the thread is held still, with the state it was found in, and return its
 /// result; `None`, without calling `access`, when `mode` does not admit the
@@ -4932,27 +4969,20 @@ pub unsafe fn with_held_frame<R>(
         } = unsafe { frame_look(tcb, mode) };
         let look = if admitted
         {
-            // No admitted state can become `current` while this sched_lock
-            // is held (dispatch takes it). The thread is `current` on no CPU
-            // when it is not `current` on the CPU it resides on and its save
-            // has published (core/kernel/docs/scheduling-internals.md
-            // § `ThreadState` Transitions, "Residence", R3).
-            // SAFETY: tcb valid; resident_cpu is written under the held
-            // sched_lock.
-            let cpu = unsafe { (*tcb).resident_cpu } as usize;
-            // SAFETY: resident_cpu names a started CPU; scheduler slab
-            // initialised by init().
-            let s = unsafe { scheduler_for(cpu) };
-            // SAFETY: only the sched_lock is held, which orders before every
-            // CPU lock; paired with the unlock_raw below.
-            let f = unsafe { s.lock.lock_raw() };
-            let on = s.current() == tcb;
-            // SAFETY: paired with the lock_raw above.
-            unsafe { s.lock.unlock_raw(f) };
-            // SAFETY: context_saved is an atomic; Acquire pairs with the
-            // Release that publishes the switch-out save.
-            let saved_regs = unsafe { (*tcb).context_saved.load(Ordering::Acquire) } != 0;
-            if residence::off_cpu(on, saved_regs)
+            let current_on = |cpu: usize| {
+                // SAFETY: a thread that has run resides on a started CPU;
+                // scheduler slab initialised by init().
+                let s = unsafe { scheduler_for(cpu) };
+                // SAFETY: only the sched_lock is held, which orders before
+                // every CPU lock; paired with the unlock_raw below.
+                let f = unsafe { s.lock.lock_raw() };
+                let on = s.current() == tcb;
+                // SAFETY: paired with the lock_raw above.
+                unsafe { s.lock.unlock_raw(f) };
+                on
+            };
+            // SAFETY: tcb valid; its sched_lock is held.
+            if unsafe { held_still(tcb, hold, current_on) }
             {
                 // The thread stored its syscall number before the save the
                 // Acquire above observed.
@@ -15784,8 +15814,8 @@ mod outgoing_requeue_tests
 {
     use super::thread::{TCB_MAGIC, ThreadControlBlock, ThreadState};
     use super::{
-        IDLE_PRIORITY, Outgoing, PerCpuScheduler, Preemption, RT_PRIORITY_MIN, Requeue, WakeLink,
-        least_loaded_cpu, requeue_local, tick_switches,
+        FrameHold, IDLE_PRIORITY, Outgoing, PerCpuScheduler, Preemption, RT_PRIORITY_MIN, Requeue,
+        WakeLink, held_still, least_loaded_cpu, requeue_local, tick_switches,
     };
 
     const CPU: usize = 1;
@@ -15825,6 +15855,39 @@ mod outgoing_requeue_tests
         tcb.resident_cpu = u32::try_from(cpu).unwrap();
         tcb.queued_on = core::sync::atomic::AtomicI16::new(-1);
         Box::new(tcb)
+    }
+
+    // Defects guarded: the register write of a thread that never ran waited
+    // for CPU 0's scheduler lock, which every new thread names (#2633); and a
+    // blocked thread taken for held still while its CPU still runs it, or
+    // before its save has published.
+    #[test]
+    fn a_thread_that_never_ran_is_held_still_without_asking_a_cpu()
+    {
+        let mut created = make_tcb(ThreadState::Created, 0);
+        // SAFETY: a live boxed TCB, reached by this thread alone.
+        assert!(unsafe {
+            held_still(&raw mut *created, FrameHold::Created, |_| {
+                panic!("a CPU was asked for a thread that never ran")
+            })
+        });
+
+        let mut blocked = make_tcb(ThreadState::Blocked, 3);
+        for (on, saved, still) in [(true, 1, false), (false, 0, false), (false, 1, true)]
+        {
+            blocked
+                .context_saved
+                .store(saved, core::sync::atomic::Ordering::Relaxed);
+            let mut asked = None;
+            // SAFETY: as above.
+            let held = unsafe {
+                held_still(&raw mut *blocked, FrameHold::Syscall, |cpu| {
+                    asked = Some(cpu);
+                    on
+                })
+            };
+            assert_eq!((held, asked), (still, Some(3)), "on={on} saved={saved}");
+        }
     }
 
     /// What `schedule()` on `sched` reads of its `current`.

@@ -294,7 +294,8 @@ shadow stacks on or off.
   fault, and shadow-stack accesses succeed, since every table entry above the leaf is
   writable. The 2 MiB direct-map leaf is split first, from the guard-page reserve of
   `mm/stack_guard.rs` ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages). A
-  Thread's page gets the encoding in `stack_guard::hole`, under the same hold as its guard.
+  Thread's page gets the encoding in `stack_guard::hole`, after its guard is unmapped and before
+  the guard epoch advances, with no lock held.
   The creating CPU drops its translation of the page there, and every other CPU at its next timer
   tick, or before it runs the thread. Until that tick, at most 1 ms later and longer while the CPU
   runs with interrupts masked, a CPU that had the page cached can still write it through that

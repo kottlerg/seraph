@@ -173,18 +173,23 @@ Testing).
 - The lock is **never taken at interrupt time** — interrupt-time jitter lands in
   a per-CPU buffer and is folded in off the interrupt path — and is never held
   across a blocking operation.
-- The raw pool is never exposed. Callers either `absorb` into it or `draw_seed`
-  from it; consumer-facing output comes only from the per-CPU generators.
+- The raw pool is never exposed. Callers either `absorb` into it, or mix a
+  contribution into it and draw a seed in one hold (`mix_and_draw_seed`, a
+  reseed's whole use of the pool); consumer-facing output comes only from the
+  per-CPU generators.
 - A `SEEDED` flag (`mark_seeded` / `is_seeded`) records that the pool holds its initial
-  seed. `draw_seed` does not consult it; `fill_bytes` debug-asserts it, and the
+  seed. A seed draw does not consult it; `fill_bytes` debug-asserts it, and the
   `SYS_GETRANDOM` handler and the Phase 9 init-layout and image-bias draws check
   `is_seeded` before drawing.
-- Both operations exist in blocking and non-spinning forms (`try_absorb`,
-  `try_draw_seed`, built on `Spinlock::try_lock_raw`). Mandatory reseeds use
-  the blocking forms (short, bounded critical sections); the frequent
-  interval/budget reseeds use the try-forms and defer one draw on contention,
-  so a tight-loop `getrandom` caller cannot amplify cross-CPU interrupts-off
-  tail latency on the pool leaf lock.
+- The seed draw exists in a blocking and a non-spinning form
+  (`try_mix_and_draw_seed`, built on `Spinlock::try_lock_raw`). Only the
+  mandatory reseed of a fresh fill (`fill_bytes`) uses the blocking form (a
+  short, bounded critical section). The frequent interval/budget reseeds use the
+  try-form and defer one draw on contention, so a tight-loop `getrandom` caller
+  cannot amplify cross-CPU interrupts-off tail latency on the pool leaf lock.
+  `next_u32`, which every thread create and every `CSpace` delete calls, uses
+  only the try-form, so those paths never wait for the pool (§ Per-CPU CSPRNG
+  and reseed policy).
 - `SYS_ENTROPY_CONTRIBUTE` takes the lock through the blocking `absorb`, once
   per call, for at most `MAX_ENTROPY_CONTRIBUTE_LEN` (256) bytes, two
   permutations at the 136-byte rate. Only an `EntropyControl` holder can make
@@ -207,13 +212,26 @@ before any byte is served:
 
 | Trigger | Action |
 |---|---|
-| Never seeded (first use, or marked stale) | **Mandatory** — blocking reseed before any output |
+| Never seeded (first use, or marked stale) | **Mandatory** — a reseed before any output, by the path rule below |
 | VMGENID GUID differs from the one last reseeded under | **Mandatory** |
 | Time budget ≥ 2× overdue (`RESEED_TIME_BUDGET_US` × `RESEED_OVERDUE_FACTOR`) | **Mandatory** |
 | `RESEED_DRAW_INTERVAL` (256) draws since last reseed | **Opportunistic** — try-lock reseed; defer one draw on contention |
 | Time budget (`RESEED_TIME_BUDGET_US`, 1 s) elapsed | **Opportunistic** |
 | Otherwise | Draw from current state |
 
+- A mandatory reseed depends on the draw path. A fresh fill (`CpuRng::fill`:
+  `fill_bytes`, `SYS_GETRANDOM`), the path of keys, seeds and layouts, waits
+  for the pool. A small draw (`CpuRng::draw`: `next_u32`), the path of
+  identifiers, tries the pool once. When another CPU holds it, the draw erases
+  the buffered block and absorbs the CPU's jitter contribution, and the live
+  GUID where VMGENID is armed, into its own generator, and serves from that. The
+  bookkeeping stays as it was, so the reseed is due again at the CPU's next draw
+  of either path, and a fresh fill never serves from a generator whose mandatory
+  reseed was replaced so.
+- The fold only adds to a state the pool has already seeded. `CpuRng::draw`
+  asserts that: the boot self-test's fill seeds every CPU's generator before a
+  consumer draws from it (§ Boot-time entropy), and marking a generator stale
+  does not undo it.
 - Each reseed folds that CPU's accumulated jitter into the pool
   (`jitter::collect` — the staging words, the sample count, and the
   instantaneous cycle counter, so every contribution carries fresh timing),
@@ -229,8 +247,11 @@ before any byte is served:
   depends on any single seed without making the reseed cost (a pool lock plus
   permutations) a per-draw expense;
   the time budget bounds it in wall-clock terms and is the riscv64
-  snapshot-resume bound (below). The 2× escalation keeps the budget a hard
-  bound even under sustained pool-lock contention.
+  snapshot-resume bound (below). For fresh fills the 2× escalation keeps the
+  budget a hard bound even under sustained pool-lock contention. How long an
+  identifier can go without the pool's share has no hard bound: each small draw
+  past the escalation tries the pool again, and one that finds it held carries
+  only its CPU's own jitter.
 - The uncalibrated-timer case (`elapsed_us` not yet available) disables only
   the time-budget triggers; first-use and draw-interval policy still apply.
 
@@ -258,27 +279,30 @@ execution history forks.
   protocol v13; zero = absent).
 - **Detection** is per-draw and per-CPU (`entropy::vmgenid`): each generator
   records the GUID it last reseeded under, and every draw, buffered or fresh,
-  volatile-reads the live GUID through the direct map and compares. Because
-  the hypervisor rewrites the GUID before any vCPU resumes, every post-resume
-  draw on every CPU sees the change *before producing output* and performs a
+  volatile-reads the live GUID through the direct map and compares. Because the
+  hypervisor rewrites the GUID before any vCPU resumes, every post-resume draw
+  on every CPU sees the change *before producing output* and performs a
   mandatory reseed that absorbs the new GUID and erases the replayed buffered
   block first — so clone streams diverge, even under identical post-resume
-  jitter. The one exception is a draw snapshotted mid-draw, after its GUID
-  compare: that single in-flight draw completes from replayed state and can
-  repeat across clones; the next draw on that CPU re-reads the GUID and
-  reseeds. There is no cross-CPU detection state:
-  the GUID in guest RAM is the shared authority.
+  jitter. A small draw that finds the pool held absorbs the GUID into its own
+  generator instead, after the same erasure, with the same effect, and the
+  change stays pending until the CPU's next draw that reaches the pool. The one
+  exception is a draw snapshotted mid-draw, after its GUID compare: that single
+  in-flight draw completes from replayed state and can repeat across clones; the
+  next draw on that CPU re-reads the GUID and reseeds. There is no cross-CPU
+  detection state: the GUID in guest RAM is the shared authority.
 - **Observability**: the BSP timer tick polls the same GUID and prints
   `entropy: VM generation change detected` once per change. The reseed
   guarantee never depends on this poll.
 - **riscv64 residual**: QEMU's riscv64 `virt` machine has no VMGENID, so
-  detection stays disarmed there and the reseed **time budget** is the bound:
-  a resumed clone can emit from replayed generator state for at most
+  detection stays disarmed there and the reseed **time budget** is the bound: a
+  resumed clone can emit from replayed generator state for at most
   `RESEED_TIME_BUDGET_US` (opportunistic) to 2× that (hard) of guest time per
-  CPU, and post-window divergence relies on accrued timing jitter differing
-  across clones — two clones resumed simultaneously may collide within that
-  window. No firmware detection channel exists on riscv64 QEMU/EDK2 today;
-  this residual is accepted and bounded, not hidden.
+  CPU (`next_u32` past that, while it finds the pool held, from that state and
+  the CPU's jitter since), and post-window divergence relies on accrued timing
+  jitter differing across clones — two clones resumed simultaneously may collide
+  within that window. No firmware detection channel exists on riscv64 QEMU/EDK2
+  today; this residual is accepted and bounded, not hidden.
 
 ## Boot-time entropy
 
@@ -326,19 +350,20 @@ splits its single seed non-overlapping for the same reason); see
 [boot-flow.md § Step 5c](../../boot/docs/boot-flow.md#step-5c-boot-entropy-seed).
 
 The first *consumer* draw is decoupled from the boot scrape: the Phase 5/8
-self-test capture is each generator's first draw and necessarily seeds from
-the boot-time pool (scrape-dominated on a jitter-only boot, such as riscv64
-with neither `virtio-rng` nor a readable `seed` CSR), so the capture is
-followed by marking the generator stale (`CpuRng::mark_stale`, which also erases
-any buffered block). On the BSP the
-first real consumer draw is Phase 8 idle-thread creation (`sched::alloc_thread_id` via `next_u32`),
-milliseconds after Phase 5. Its mandatory reseed folds an accumulator that
-holds no tick samples yet (`timer_tick` returns before sampling while the BSP
-boot transient is active, from Phase 4 until `sched::enter`), so it adds only
-the instantaneous cycle counter `jitter::collect` reads; the Phase 9 ASLR
-draws then come from that state. An AP's first consumer draw follows
-`sched::enter`, so its mandatory reseed carries the tick/IRQ jitter accrued
-since its capture.
+self-test capture is each generator's first draw and necessarily seeds from the
+boot-time pool (scrape-dominated on a jitter-only boot, such as riscv64 with
+neither `virtio-rng` nor a readable `seed` CSR), so the capture is followed by
+marking the generator stale (`CpuRng::mark_stale`, which also erases any
+buffered block). On the BSP the first real consumer draw is Phase 8 idle-thread
+creation (`sched::alloc_thread_id` via `next_u32`), milliseconds after Phase 5.
+Only the boot CPU draws then, so it finds the pool free. Its mandatory reseed
+folds an accumulator that holds no tick samples yet (`timer_tick` returns before
+sampling while the BSP boot transient is active, from Phase 4 until
+`sched::enter`), so it adds only the instantaneous cycle counter
+`jitter::collect` reads; the Phase 9 ASLR draws then come from that state. An
+AP's first consumer draw follows `sched::enter`, so its mandatory reseed, or the
+fold that stands in for it when the pool is held, carries the tick/IRQ jitter
+accrued since its capture.
 
 The riscv64 *runtime* hardware-RNG path is a virtio-rng/hwrng device owned by a
 userspace driver, the mechanism the RISC-V design intends for lower privilege
@@ -454,12 +479,16 @@ validates the API once per boot.
   block erased on reseed, the refill's ratchet from a rate never output, and
   fresh fills leaving the block alone;
   health-test cutoffs and stuck/biased-source trips; the full reseed-policy
-  decision matrix (boundaries included); the `SYS_ENTROPY_CONTRIBUTE` argument
+  decision matrix (boundaries included); the per-CPU generator against a pool the
+  test holds: a small draw never waits for it, differs with the jitter and with
+  the GUID while it is held, serves no byte of the erased block, and leaves the
+  reseed due, a fresh fill waits, and a generator the pool never seeded serves
+  no small draw; the `SYS_ENTROPY_CONTRIBUTE` argument
   checks in their order (`WouldBlock` included, which no process can reach)
   and the wipe of its stack copy; the Phase 7 mint of the `EntropyControl`
   capability and its descriptor; and the bootloader's VGIA scanner. The sponge,
-  health tests, and reseed policy are pure and host-testable; the pool,
-  per-CPU generators, jitter, VMGENID consumer, self-test, and draw API are
+  health tests, reseed policy and per-CPU generators are pure and
+  host-testable; the pool, jitter, VMGENID consumer, self-test, and draw API are
   hardware-coupled and built only for the kernel target.
 - **Permutation known answers**: the Keccak-f[1600] zero-state vector and the
   SHAKE known answers are `shared/crypto`'s, run on the host and on target on

@@ -8,8 +8,8 @@
 //! § Shared spawn primitives). svcmgr serves the rounds on its only thread,
 //! so a live child that never sends its bootstrap request would hold every
 //! death, stop and restart svcmgr makes; the rounds therefore end at a
-//! deadline, and svcmgr routes a child that has not asked by then as a death
-//! with `EXIT_KILLED`.
+//! deadline, and svcmgr routes a child from which it has received no request by
+//! then as a death with `EXIT_KILLED`.
 
 use core::fmt;
 
@@ -52,7 +52,7 @@ pub const fn round_deadline_ns(started_ns: u64, sink: Option<&SinkStart>) -> u64
 const HUNG_IN_BOOTSTRAP: &str = " hung in bootstrap, after=";
 
 /// svcmgr's line when a child's bootstrap rounds end at their deadline with
-/// no request from it: `<service> hung in bootstrap, after=<t> ms`, `<t>`
+/// no request received from it: `<service> hung in bootstrap, after=<t> ms`, `<t>`
 /// the milliseconds from its `START_PROCESS`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HungInBootstrap<'a>

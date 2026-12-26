@@ -31,6 +31,7 @@ pub mod residence;
 pub mod run_limit;
 pub mod run_queue;
 pub mod sleep_home;
+pub mod split_registry;
 pub mod stages;
 pub mod thread;
 #[cfg(not(test))]
@@ -2860,16 +2861,20 @@ unsafe fn sleep_list_for(cpu: usize) -> &'static SleepList
 /// list.
 ///
 /// # Safety
-/// `tcb` is live, and its current park's `sleep_cpu` store is visible to the
-/// caller (the parker itself, or a caller ordered after the park's commit or
-/// publish, as every claimer of the park is).
+/// `tcb` is live, has armed a park, and its current park's `sleep_cpu` store is
+/// visible to the caller (the parker itself, or a caller ordered after the
+/// park's commit or publish, as every claimer of the park is).
 #[cfg(not(test))]
 unsafe fn home_list(tcb: *mut ThreadControlBlock) -> &'static SleepList
 {
     // SAFETY: tcb is live (contract); sleep_cpu is atomic.
     let cpu = unsafe { (*tcb).sleep_cpu.load(core::sync::atomic::Ordering::Relaxed) };
+    debug_assert!(
+        cpu != thread::NO_SLEEP_CPU,
+        "home_list: the thread has armed no park"
+    );
     // SAFETY: sleep_cpu is a CPU of this boot: the parker stored its own
-    // current_cpu, and a new TCB's 0 is the BSP.
+    // current_cpu (contract).
     unsafe { sleep_list_for(cpu as usize) }
 }
 
@@ -3094,7 +3099,8 @@ pub unsafe fn sleep_list_add(tcb: *mut ThreadControlBlock) -> Result<(), SleepAd
 /// a pending sleep — listed, or committed but not yet added (a later
 /// [`sleep_list_add`] then refuses with [`SleepAddError::Cancelled`]). The
 /// timer pop clears the deadline under the same lock, so exactly one of the
-/// pop and this call observes it non-zero.
+/// pop and this call observes it non-zero. A thread that has armed no park
+/// (`sleep_cpu` is [`thread::NO_SLEEP_CPU`]) has no list and takes no lock.
 /// See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
 ///
 /// # Safety
@@ -3103,9 +3109,19 @@ pub unsafe fn sleep_list_add(tcb: *mut ThreadControlBlock) -> Result<(), SleepAd
 #[cfg(not(test))]
 pub unsafe fn sleep_list_remove(tcb: *mut ThreadControlBlock) -> bool
 {
-    // SAFETY: tcb is live, and the caller is ordered after its park's
-    // sleep_cpu store (contract).
-    let home = unsafe { home_list(tcb) };
+    // The caller is ordered after the thread's last arm, so this read finds
+    // the sentinel only when no arm ever ran: no entry, no deadline, and no
+    // timer pop that could hold a pin.
+    // SAFETY: tcb is live (contract); sleep_cpu is atomic.
+    let cpu = unsafe { (*tcb).sleep_cpu.load(core::sync::atomic::Ordering::Relaxed) };
+    let Some(cpu) = sleep_home::removal_home(cpu)
+    else
+    {
+        return false;
+    };
+    // SAFETY: the thread has armed a park, and sleep_cpu is then a CPU of this
+    // boot: the parker stored its own current_cpu.
+    let home = unsafe { sleep_list_for(cpu) };
     // SAFETY: the list lock is a leaf; paired with the unlock_raw below.
     let saved = unsafe { home.lock.lock_raw() };
     // SAFETY: tcb valid per caller contract.
@@ -3841,7 +3857,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         wake_in_flight: core::sync::atomic::AtomicU32::new(0),
         death_observers: thread::DeathObserverChain::new(),
         exit_reason: 0,
-        sleep_cpu: core::sync::atomic::AtomicU32::new(0),
+        sleep_cpu: core::sync::atomic::AtomicU32::new(thread::NO_SLEEP_CPU),
         sleep_deadline: core::sync::atomic::AtomicU64::new(0),
         sleep_node: crate::sched::deadline_heap::DeadlineNode::new(),
         expiry_pins: core::sync::atomic::AtomicU32::new(0),
@@ -3855,6 +3871,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         // thread it would loop back to a phase 1 that cannot
         // mark it. They are never deallocated or `Blocked`, and
         // the watchdog's per-CPU `current` dump already shows them.
+        registry_cpu: 0,
         registry: crate::sched::registry_list::RegistryLinks::new(),
         idle_halts_mark_cpu: core::sync::atomic::AtomicU32::new(thread::NO_IDLE_HALTS_MARK),
         idle_halts_mark: core::sync::atomic::AtomicU64::new(0),
@@ -4199,6 +4216,11 @@ fn init_per_cpu_storage(cpu_count: u32, allocator: &mut BuddyAllocator)
         unsafe { core::ptr::write(slot, SleepList::new()) };
     }
     SLEEP_LISTS_PTR.store(lists_ptr, core::sync::atomic::Ordering::Release);
+
+    // The live-thread registry's list per CPU.
+    // SAFETY: Phase 4 on the boot thread, once, with n equal to CPU_COUNT; no
+    // thread is registered before Phase 8.
+    unsafe { thread_registry::init_storage(n, allocator) };
 
     // Per-CPU arch data (PerCpuData) and APIC-ID slabs.
     crate::percpu::init_storage(n, sched_ptr, diag_ptr, allocator);
@@ -4626,7 +4648,7 @@ pub unsafe fn exit_current(tcb: *mut ThreadControlBlock, exit_reason: u64) -> Ex
 /// Commit `Exited`, with `exit_reason` when given, over whatever park the
 /// thread holds, cancelling that park first — the commit
 /// `dealloc_object(Thread)` uses; the object-teardown walk, which holds
-/// `THREAD_REGISTRY_LOCK`, makes single passes ([`commit_cancelling_park_once`]).
+/// a registry list lock, makes single passes ([`commit_cancelling_park_once`]).
 ///
 /// Each pass snapshots `(state, park_seq)` under the TCB's `sched_lock`,
 /// runs `cancel_ipc_block` if the snapshot is `Blocked`, then commits under
@@ -4684,13 +4706,13 @@ pub unsafe fn commit_cancelling_park(
 /// refused because the thread parked again after the pass's snapshot, which
 /// leaves that park for another pass. The object-teardown walk
 /// ([`mark_bound_threads`]) makes its passes this way, under
-/// `THREAD_REGISTRY_LOCK`, where no interrupt window may open, and passes a
+/// a registry list lock, where no interrupt window may open, and passes a
 /// thread so refused again on a later walk, once the lock is released.
 ///
 /// # Safety
 /// `tcb` must be a valid TCB pointer. The caller MUST NOT hold the target's
 /// `sched_lock`, any per-CPU scheduler lock, or any IPC source lock
-/// (`cancel_ipc_block`'s contract); it MAY hold `THREAD_REGISTRY_LOCK`.
+/// (`cancel_ipc_block`'s contract); it MAY hold a registry list lock.
 #[cfg(not(test))]
 pub unsafe fn commit_cancelling_park_once(
     tcb: *mut ThreadControlBlock,
@@ -5702,7 +5724,7 @@ unsafe fn mark_bound_threads(
         // because the thread parked again inside it is left for the next
         // walk, which stop_threads_bound_to makes once this one has released
         // the lock; the thread is not `Exited`, so that walk passes it again.
-        // SAFETY: tcb is a valid registered TCB; only THREAD_REGISTRY_LOCK
+        // SAFETY: tcb is a valid registered TCB; only its list's registry lock
         // is held (the caller holds no scheduler, IPC-source or sched_lock),
         // which commit_cancelling_park_once allows.
         let committed = unsafe { commit_cancelling_park_once(tcb, Some(syscall::EXIT_KILLED)) };
@@ -6371,7 +6393,8 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
             let sleep_saved = if listed
             {
                 // SAFETY: tcb is live, and its arm's sleep_cpu store is
-                // ordered before this dequeue (ep.lock).
+                // ordered before this dequeue (ep.lock): only an arm makes
+                // the deadline non-zero.
                 let home = unsafe { home_list(tcb) };
                 // SAFETY: a list lock nests under the held sched_lock as a
                 // leaf; paired with the unlock_raw below.

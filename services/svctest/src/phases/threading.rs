@@ -1015,7 +1015,7 @@ pub fn spawn_backed_phase(_: &Caps)
 
 /// Pin the calling thread to `cpu` and yield, so the pin takes effect before
 /// the caller goes on (a running thread moves at its next schedule).
-fn pin_self(cpu: u32)
+pub(super) fn pin_self(cpu: u32)
 {
     let cap = std::os::seraph::thread::current_thread_cap();
     assert_ne!(cap, 0, "no Thread cap for the calling thread");

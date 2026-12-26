@@ -309,11 +309,15 @@ pub enum KernelAccess
 /// retry: the decision of `paging::kernel_fault_is_spurious` once its walk
 /// found the leaf. A shadow-stack page, writable and not readable, grants a
 /// store no more than a read-only one: only shadow-stack instructions write it.
-/// The hart lets an ordinary load read one, but the kernel makes no such load: it
-/// lays a page out while the page is ordinary memory (`shadow_stack::init_stack`),
-/// and from then until `stack_guard::close` only shadow-stack instructions reach
-/// it. So a load fault on one is a kernel defect, and the leaf is taken to permit
-/// no load, which reports the fault instead of retrying it.
+/// The hart lets an ordinary load read one, and the kernel makes one such load:
+/// the trap entry's return to a landing pad reads the word at `ssp` to drop it.
+/// The hart has by then reached that page by a shadow-stack instruction, the
+/// entry's push or, after a move to this hart, the switch-in's pop, so no stale
+/// entry is left to fault that load. A page is laid out while it is ordinary
+/// memory (`shadow_stack::init_stack`), and from then until `stack_guard::close`
+/// nothing else but shadow-stack instructions reaches it. So a load fault on one
+/// is a kernel defect, and the leaf is taken to permit no load, which reports the
+/// fault instead of retrying it.
 pub(super) fn kernel_leaf_permits(pte: u64, access: KernelAccess) -> bool
 {
     let permits = match access
@@ -620,8 +624,8 @@ mod tests
     }
 
     // Defect caught: an ordinary store to a shadow-stack page, writable and not
-    // readable, taken for a stale entry and retried forever, or an ordinary
-    // load of one, which the kernel never makes, retried instead of reported.
+    // readable, taken for a stale entry and retried forever, or a fault of an
+    // ordinary load of one, never a stale entry, retried instead of reported.
     #[test]
     fn a_shadow_stack_leaf_permits_no_ordinary_access()
     {

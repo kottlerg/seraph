@@ -55,85 +55,65 @@ pub fn absorb(data: &[u8])
     }
 }
 
-/// Absorb `data` into the pool without spinning on the pool lock.
-///
-/// Returns `false` when the lock is contended (nothing absorbed); the caller
-/// defers its contribution. Keeps [`absorb`]'s no-op-before-[`install`]
-/// semantics (returns `true`: there is nothing to defer to).
-pub fn try_absorb(data: &[u8]) -> bool
-{
-    let ptr = POOL_PTR.load(Ordering::Acquire);
-    if ptr.is_null()
-    {
-        return true;
-    }
-    // SAFETY: on `Some`, `saved` is passed verbatim to the `unlock_raw` below.
-    let Some(saved) = (unsafe { POOL_LOCK.try_lock_raw() })
-    else
-    {
-        return false;
-    };
-    // SAFETY: as in `absorb`; the pool lock, held here, serialises all pool
-    // access.
-    unsafe {
-        (*ptr).absorb(data);
-    }
-    // SAFETY: `saved` is the value the `try_lock_raw` above returned.
-    unsafe {
-        POOL_LOCK.unlock_raw(saved);
-    }
-    true
-}
-
-/// Draw seed material from the pool into `out`.
+/// Absorb each part of `mix` into the pool, then draw `seed` from it, in one
+/// hold of the pool lock: a reseed's whole use of the pool.
 ///
 /// # Panics
 /// Debug-asserts the pool was installed; drawing before `init_storage` is a
 /// kernel bug.
-pub fn draw_seed(out: &mut [u8])
+pub fn mix_and_draw_seed(mix: &[&[u8]], seed: &mut [u8])
 {
-    let ptr = POOL_PTR.load(Ordering::Acquire);
-    debug_assert!(!ptr.is_null(), "entropy pool drawn before install");
     // SAFETY: `saved` is passed verbatim to the `unlock_raw` below.
     let saved = unsafe { POOL_LOCK.lock_raw() };
-    // SAFETY: as in `absorb`; the pool lock, held here, serialises all pool
-    // access.
-    unsafe {
-        (*ptr).fill(out);
-    }
+    // SAFETY: the pool lock is held.
+    unsafe { mix_and_draw_seed_locked(mix, seed) };
     // SAFETY: `saved` is the value the `lock_raw` above returned.
     unsafe {
         POOL_LOCK.unlock_raw(saved);
     }
 }
 
-/// Draw seed material without spinning on the pool lock.
+/// [`mix_and_draw_seed`] without spinning on the pool lock.
 ///
-/// Returns `false` when the lock is contended; `out` is untouched and the
-/// caller defers its reseed.
+/// Returns `false` when the lock is contended; the pool and `seed` are
+/// untouched.
 ///
 /// # Panics
-/// Debug-asserts the pool was installed, as in [`draw_seed`].
-pub fn try_draw_seed(out: &mut [u8]) -> bool
+/// As [`mix_and_draw_seed`].
+pub fn try_mix_and_draw_seed(mix: &[&[u8]], seed: &mut [u8]) -> bool
 {
-    let ptr = POOL_PTR.load(Ordering::Acquire);
-    debug_assert!(!ptr.is_null(), "entropy pool drawn before install");
     // SAFETY: on `Some`, `saved` is passed verbatim to the `unlock_raw` below.
     let Some(saved) = (unsafe { POOL_LOCK.try_lock_raw() })
     else
     {
         return false;
     };
-    // SAFETY: as in `absorb`; the pool lock, held here, serialises all pool
-    // access.
-    unsafe {
-        (*ptr).fill(out);
-    }
+    // SAFETY: the pool lock is held.
+    unsafe { mix_and_draw_seed_locked(mix, seed) };
     // SAFETY: `saved` is the value the `try_lock_raw` above returned.
     unsafe {
         POOL_LOCK.unlock_raw(saved);
     }
     true
+}
+
+/// The body of both seed draws.
+///
+/// # Safety
+/// The caller holds [`POOL_LOCK`].
+unsafe fn mix_and_draw_seed_locked(mix: &[&[u8]], seed: &mut [u8])
+{
+    let ptr = POOL_PTR.load(Ordering::Acquire);
+    debug_assert!(!ptr.is_null(), "entropy pool drawn before install");
+    // SAFETY: `ptr` was published by `install` over buddy-allocated storage
+    // sized for one `Prng`; the pool lock, which the caller holds, serialises
+    // all pool access.
+    let pool = unsafe { &mut *ptr };
+    for part in mix
+    {
+        pool.absorb(part);
+    }
+    pool.fill(seed);
 }
 
 /// Mark the pool seeded (initial entropy absorbed).

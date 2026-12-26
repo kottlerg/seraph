@@ -1065,7 +1065,18 @@ leaf table of the same translation. The leaf tables come from the guard-table re
 one frame per 2 MiB chunk of RAM (`stack_guard::reserve_frames`), seeded from the
 pristine buddy in Phase 4 and counted in the kernel reserve, so a split never fails; a
 split chunk stays split and its table stays consumed, and the reserve's unused frames are
-never returned. One leaf lock serialises every hole, every fill and the reserve.
+never returned.
+
+Holes and fills take no lock (`mm/direct_map.rs`), so thread creates and deletes on
+different CPUs do not wait for one another here. A page's leaf entry has one writer at a
+time, the page's owner: `stack_guard::close` restores the entry before the slab returns to
+its Memory capability, whose allocator hands the page to its next owner under a lock, so
+that owner finds the entry as the last one left it, and each edit is one atomic store. Two
+owners can race only to split the 2 MiB leaf that maps both their pages. A split is made
+under the reserve's lock, a leaf lock, at most once for each chunk, and the directory entry
+names the table (a Release store) only after every entry of the table is written, so
+no walk, a CPU's included, finds a table half filled, and no edit precedes the fill that
+could lose it.
 
 Making a thread's hole sends no shootdown and makes no local flush: nothing reaches the
 guard page before the new thread first runs, and every CPU's flush record, the creating
@@ -1144,9 +1155,9 @@ stack's guard and every riscv64 SSE stack's guard are unmapped.
 When the kernel runs on supervisor shadow stacks (CET on x86-64, Zicfiss on riscv64;
 [return-address-integrity.md](return-address-integrity.md)), every shadow stack is one
 4 KiB page whose direct-map leaf has the shadow-stack encoding (on x86-64 present, R/W
-clear, Dirty set; on riscv64 W set, R and X clear; `paging::shadow_direct_map_page`), so
-no ordinary store reaches it. `mm/stack_guard.rs` makes and ends these leaves under the
-same leaf lock and guard-table reserve as the holes:
+clear, Dirty set; on riscv64 W set, R and X clear; `stack_guard::shadow_entry`), so
+no ordinary store reaches it. `mm/stack_guard.rs` makes and ends these leaves by the same
+edits, and from the same guard-table reserve, as the holes:
 
 - Each CPU keeps `shadow_stack::CPU_PAGES` pages (its idle thread's shadow stack and, on
   x86-64, the two IST stacks') from the top of its idle block's spare, directly below the idle

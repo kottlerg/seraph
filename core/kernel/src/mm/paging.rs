@@ -840,8 +840,7 @@ impl<R: Iterator<Item = (u64, u64)> + Clone> DirectMapLayout<R>
 
 /// Fill `table` with the 512 4 KiB leaves `leaf` builds for the pages of the
 /// 2 MiB chunk at `chunk`, in order: the leaf table that splits a large
-/// direct-map leaf into the same translation (each arch's
-/// `hole_direct_map_page`).
+/// direct-map leaf into the same translation (`mm::direct_map`).
 pub fn fill_split_table<E>(table: &mut [E; 512], chunk: u64, leaf: impl Fn(u64) -> E)
 {
     // A chunk is 2 MiB-aligned, so even the last chunk of the address space,

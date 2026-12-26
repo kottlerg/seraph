@@ -401,7 +401,7 @@ states the guarantee for each architecture.
   - a thread-control-block field whose owner
     [scheduling-internals.md § Cross-CPU TCB Ownership](../core/kernel/docs/scheduling-internals.md#cross-cpu-tcb-ownership)
     names (the TCB's own `sched_lock`, a CPU's `scheduler.lock`, the resident-CPU hold of a
-    lifecycle commit, `THREAD_REGISTRY_LOCK`, the lock of the source or wait set the thread is
+    lifecycle commit, a registry list lock, the lock of the source or wait set the thread is
     parked on, the sleep-list lock of the thread's `sleep_cpu` for its sleep-list node, the timer
     pop's batch for the expiry snapshot that batch takes, or, for a field that table assigns to it,
     the claim on the thread's park episode);

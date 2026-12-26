@@ -162,7 +162,7 @@ unsafe fn clear_park_binding(tcb: *mut crate::sched::thread::ThreadControlBlock)
 /// is released, since the source IPC lock orders before the `sched_lock`; a
 /// sleep-list lock nests inside either as a leaf), so it MUST NOT
 /// hold any IPC source lock or sleep-list lock either. The caller MAY hold
-/// `THREAD_REGISTRY_LOCK` (ordered before every lock taken here; the
+/// a registry list lock (ordered before every lock taken here; the
 /// object-teardown walk does), which keeps `tcb` from being freed meanwhile.
 #[cfg(not(test))]
 pub(crate) unsafe fn cancel_ipc_block(tcb: *mut crate::sched::thread::ThreadControlBlock)

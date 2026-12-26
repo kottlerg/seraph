@@ -141,7 +141,7 @@ pub(crate) fn assemble_boot_caps(provided_recv: u64, seeds: Vec<u64>) -> Vec<u64
 /// instead of holding svcmgr's only thread, and with it every death svcmgr
 /// routes, for good. The read is svcmgr's own `cap_info`, which no other
 /// service answers. Then `deadline_ns`, svcmgr's monotonic time, is read: a
-/// live child that has sent no request by then ends the serve
+/// live child from which no request was received by then ends the serve
 /// ([`RoundEnd::Stopped`]). The deadline covers every round, counted from
 /// the child's `START_PROCESS`: the log sink's kill deadline
 /// (`SinkStart::kill_deadline_ns`), and for every other service the
@@ -405,13 +405,17 @@ fn publish_provided(
 /// launch and every restart of that recipe, and a call made through it waits
 /// in the endpoint's queue, svcmgr holding the source, until `def`'s launch
 /// receives on it. The endpoint is then the one [`launch`] takes for `def`.
-/// `None`, logged, with nothing left created or reserved, when the create, a
-/// derive or a publish fails: the seeds of `def`'s names made before its
+/// `None`, logged, with nothing left created or reserved, when svcmgr's
+/// `CSpace` has no headroom for them or the create, a derive or a publish
+/// fails: the seeds of `def`'s names made before its
 /// launch then resolve to nothing, as a seed of a provider not yet launched
 /// does.
 pub(crate) fn precreate(def: &Definition, registry: &mut registry::Registry) -> Option<u64>
 {
-    let Some(endpoint) = std::os::seraph::create_endpoint()
+    let endpoint = crate::headroom::hold_for(def.provides.len())
+        .then(std::os::seraph::create_endpoint)
+        .flatten();
+    let Some(endpoint) = endpoint
     else
     {
         crate::log!(warn: "seed cycle: {} endpoint create failed", def.name);
@@ -636,7 +640,10 @@ fn assemble_provided_boot_caps(
 /// outlives the instance, and the caller routes the death. Returns the
 /// failure if any step fails, the class of the create's own cause
 /// ([`walk_and_create_from_file`]: [`CreateFailure::NotRead`] when the binary
-/// was not read) or [`CreateFailure::Other`] for a step after it;
+/// was not read), [`CreateFailure::OutOfMemory`] when svcmgr's `CSpace` has
+/// no headroom for the launch, which then creates nothing
+/// ([`crate::headroom::hold_for`]), or [`CreateFailure::Other`] for a step
+/// after the create;
 /// in that case the child has been destroyed and any resolved seed caps
 /// and its node handle have been released, and `precreated` is left to the
 /// caller; a create whose reply caps never reach svcmgr (see
@@ -675,6 +682,11 @@ pub fn launch(
     precreated: u64,
 ) -> Result<Launched, CreateFailure>
 {
+    if !crate::headroom::hold_for(def.seed.len().saturating_add(def.provides.len()))
+    {
+        crate::log!(warn: "launch {}: no CSpace headroom", def.name);
+        return Err(CreateFailure::OutOfMemory);
+    }
     let (argv_blob, argv_count) = build_blob(&def.argv);
     let (env_blob, env_count) = build_blob(&def.env);
     let blobs = StartupBlobs {
@@ -820,11 +832,12 @@ fn launch_created(
             delete_caps(&boot_caps);
             Some(exit_reason)
         }
-        Err(RoundEnd::Failed(ServeFailure::Refused(_))) =>
+        Err(RoundEnd::Failed(ServeFailure::Refused)) =>
         {
             crate::log!(warn: "launch {}: bootstrap serve failed", def.name);
-            // The started child is blocked in its bootstrap request; destroy
-            // it rather than leave it waiting on a round that will not come.
+            // The started child was answered an error, or is still blocked in
+            // its request when the receive itself failed. Either way it lacks
+            // capabilities of its set; destroy it.
             delete_caps(&boot_caps);
             let provided = created_endpoint(provided_endpoint, precreated);
             delete_caps(&[provided, stop_endpoint]);
@@ -854,8 +867,8 @@ fn launch_created(
     })
 }
 
-/// The first launch of service `name`, started at `started_ns`, that sent
-/// no bootstrap request by its rounds' deadline: the exit reason its death is
+/// The first launch of service `name`, started at `started_ns`, from which
+/// no bootstrap request was received by its rounds' deadline: the exit reason its death is
 /// routed with, and the reason the log sink ends down instead when procmgr
 /// did not destroy it. The log sink's instance, `sink` its start, is killed
 /// as hung (`kill_hung_round`); any other service's is logged and routed as

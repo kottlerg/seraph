@@ -502,7 +502,7 @@ fn serve_list_round(
             );
             false
         }
-        Err(RoundEnd::Failed(ServeFailure::Refused(_))) =>
+        Err(RoundEnd::Failed(ServeFailure::Refused)) =>
         {
             std::os::seraph::log!(warn: "driver bootstrap round failed");
             false

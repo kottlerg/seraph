@@ -11,9 +11,9 @@
 //! requests on init's bootstrap endpoint to deliver their per-service
 //! capability set.
 
-use crate::BootChild;
 use crate::log_levels::{ArgvEnv, SpawnEnv};
 use crate::logging::{log, log_parts};
+use crate::{BootChild, RoundRefused};
 use crate::{module_name, walk};
 use init_log_levels::Service;
 use init_protocol::{CapType, InitInfo};
@@ -298,8 +298,11 @@ fn start_process(process_handle: u64, ipc_buf: *mut u64, ok_msg: &str, fail_msg:
 }
 
 /// Serve `child` one bootstrap round ([`crate::serve_child`], which halts
-/// init on the child's death). Logs `context` and returns `false` when the
-/// round fails with the child alive; [`serve_checked`] keeps the error code.
+/// init on the child's death).
+///
+/// # Errors
+/// [`RoundRefused`], with `context` logged, when the round fails with the
+/// child alive.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "`done` is the round's done flag, which the reply encodes for the child"
@@ -312,29 +315,7 @@ fn serve(
     caps: &[u64],
     data: &[u64],
     context: &str,
-) -> bool
-{
-    serve_checked(bootstrap_ep, child, ipc_buf, done, caps, data, context).is_ok()
-}
-
-/// [`serve`], returning the round's error code
-/// (`bootstrap_errors::NO_CHILD` when another child's request was received
-/// and refused, so the named child's request is still pending;
-/// `bootstrap_errors::INVALID` otherwise, including a failed reply that has
-/// already woken the child with an error).
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "`done` is the round's done flag, which the reply encodes for the child"
-)]
-fn serve_checked(
-    bootstrap_ep: u64,
-    child: &BootChild,
-    ipc_buf: *mut u64,
-    done: bool,
-    caps: &[u64],
-    data: &[u64],
-    context: &str,
-) -> Result<(), u64>
+) -> Result<(), RoundRefused>
 {
     // SAFETY: ipc_buf is caller's registered IPC buffer.
     unsafe { crate::serve_child(bootstrap_ep, child, ipc_buf, done, caps, data) }
@@ -529,7 +510,7 @@ fn serve_extent_rounds(
         }
         *kind_word = kind::RAM_EXTENT;
         *count_word = n as u64;
-        if !serve(
+        if serve(
             bootstrap_ep,
             child,
             ipc_buf,
@@ -540,6 +521,7 @@ fn serve_extent_rounds(
                 .unwrap_or_default(),
             "devmgr: bootstrap RAM extent round failed",
         )
+        .is_err()
         {
             return false;
         }
@@ -678,7 +660,7 @@ fn serve_module_rounds(
         {
             *dst = src;
         }
-        if !serve(
+        if serve(
             bootstrap_ep,
             child,
             ipc_buf,
@@ -691,6 +673,7 @@ fn serve_module_rounds(
                 .unwrap_or_default(),
             "devmgr: bootstrap module round failed",
         )
+        .is_err()
         {
             return false;
         }
@@ -768,7 +751,7 @@ fn serve_region_rounds(
         }
         *kind_word = round_kind;
         *count_word = n as u64;
-        if !serve(
+        if serve(
             bootstrap_ep,
             child,
             ipc_buf,
@@ -779,6 +762,7 @@ fn serve_region_rounds(
                 .unwrap_or_default(),
             context,
         )
+        .is_err()
         {
             return false;
         }
@@ -961,7 +945,7 @@ pub fn create_devmgr_with_caps(
             r1_cap_count = r1_cap_count.saturating_add(1);
         }
     }
-    if !serve(
+    if serve(
         bootstrap_ep,
         &child,
         ipc_buf,
@@ -971,6 +955,7 @@ pub fn create_devmgr_with_caps(
         &[presence, hw.rsdp_page_base, hw.dtb_page_base, hw.dtb_size],
         "devmgr: bootstrap round 1 failed",
     )
+    .is_err()
     {
         // A failed round moves none of its caps.
         delete_undelivered(&round1_copies);
@@ -1019,7 +1004,7 @@ pub fn create_devmgr_with_caps(
         let wh = u64::from(fb.width) | (u64::from(fb.height) << 32);
         let pf_disc = fb.pixel_format as u32;
         let sf = u64::from(fb.stride) | (u64::from(pf_disc) << 32);
-        if !serve(
+        if serve(
             bootstrap_ep,
             &child,
             ipc_buf,
@@ -1028,6 +1013,7 @@ pub fn create_devmgr_with_caps(
             &[kind::FRAMEBUFFER_INFO, fb.physical_base, wh, sf],
             "devmgr: bootstrap framebuffer-info round failed",
         )
+        .is_err()
         {
             return None;
         }
@@ -1272,7 +1258,7 @@ pub fn create_vfsd_with_caps(
     // Round 1: [service, block class] and the boot device record
     // (`ipc::vfsd_bootstrap`); log + procmgr auto-delivered via ProcessInfo.
     let boot_device = vfsd_boot_device(&info.boot_device).to_words();
-    if !serve(
+    if serve(
         bootstrap_ep,
         &child,
         ipc_buf,
@@ -1281,6 +1267,7 @@ pub fn create_vfsd_with_caps(
         &boot_device,
         "vfsd: bootstrap round 1 failed",
     )
+    .is_err()
     {
         // A failed round moves none of its caps.
         delete_undelivered(&round1_caps);
@@ -1639,15 +1626,8 @@ fn vfsd_sends(vfsd_service_ep: u64) -> [u64; 5]
 ///
 /// Best-effort. The endpoint copies are derived before svcmgr starts; a
 /// failed derive or `START_PROCESS` destroys the unstarted svcmgr. A round
-/// that fails with svcmgr's request still pending (`NO_CHILD`: another
-/// child's request was refused) ends the rounds before it: after a failed
-/// `CAPS` round an empty terminal round ([`end_endowment`]) lets svcmgr
-/// leave its round loop and exit; after a failed `SUBSTRATE` round the real
-/// terminal `LOGD_SOURCES` round follows, and svcmgr runs without the
-/// remaining substrates. A `NO_CHILD` failure of the terminal round itself
-/// leaves svcmgr blocked in its round loop with nothing more from init, and
-/// init skips the handover. Any other failure has already woken svcmgr with
-/// an error (it exits) or left its state unknown, so init receives nothing
+/// that fails ends the endowment: its failure has already woken svcmgr with an
+/// error (it exits) or left its state unknown, so init receives nothing
 /// further. A svcmgr that dies before a round reaches it halts init
 /// ([`crate::serve_child`]).
 ///
@@ -1746,7 +1726,7 @@ fn endow_svcmgr(
     });
     for caps_round in &caps_rounds
     {
-        if let Err(code) = serve_checked(
+        if serve(
             bootstrap_ep,
             child,
             ipc_buf,
@@ -1755,20 +1735,13 @@ fn endow_svcmgr(
             caps_round.data(),
             "phase 3: svcmgr endowment CAPS round failed",
         )
+        .is_err()
         {
-            if code == ipc::bootstrap_errors::NO_CHILD
-            {
-                end_endowment(bootstrap_ep, child, ipc_buf);
-            }
             return false;
         }
     }
 
-    // A substrate round that fails on NO_CHILD leaves svcmgr's request
-    // pending: skip the remaining substrates and serve the real terminal
-    // round below, so svcmgr keeps its log-sink sources.
-    if let Err(code) = serve_substrate_rounds(bootstrap_ep, child, thread_caps, ipc_buf)
-        && code != ipc::bootstrap_errors::NO_CHILD
+    if serve_substrate_rounds(bootstrap_ep, child, thread_caps, ipc_buf).is_err()
     {
         return false;
     }
@@ -1789,14 +1762,14 @@ fn endow_svcmgr(
         logd_round.data(),
         "phase 3: svcmgr endowment LOGD_SOURCES round failed",
     )
+    .is_ok()
 }
 
 /// Serve svcmgr one `SUBSTRATE` round per init-bootstrapped service whose
-/// thread cap init captured, stopping at the first failure with its
-/// round's error code. Each round carries the service's thread cap and
-/// its address-space observer cap ([`Observer`]): for memmgr and procmgr a
-/// `Control`-only derivation of the address space, for devmgr and vfsd the
-/// process handle. An address-space cap that cannot be derived leaves the
+/// thread cap init captured, stopping at the first failure. Each round
+/// carries the service's thread cap and its address-space observer cap
+/// ([`Observer`]): for memmgr and procmgr a `Control`-only derivation of the
+/// address space, for devmgr and vfsd the process handle. An address-space cap that cannot be derived leaves the
 /// round without an observer, logged; svcmgr then observes that service's main
 /// thread only.
 ///
@@ -1809,7 +1782,7 @@ fn serve_substrate_rounds(
     child: &BootChild,
     thread_caps: ServiceThreadCaps,
     ipc_buf: *mut u64,
-) -> Result<(), u64>
+) -> Result<(), RoundRefused>
 {
     let registrations: &[(&[u8], SubstrateCaps)] = &[
         (b"memmgr", thread_caps.memmgr),
@@ -1856,7 +1829,7 @@ fn serve_substrate_rounds(
             }
             continue;
         };
-        serve_checked(
+        serve(
             bootstrap_ep,
             child,
             ipc_buf,
@@ -1867,29 +1840,6 @@ fn serve_substrate_rounds(
         )?;
     }
     Ok(())
-}
-
-/// End a failed endowment with an empty terminal `LOGD_SOURCES` round, so
-/// svcmgr leaves its round loop (`request_round`) rather than block in it.
-/// Called only after a `NO_CHILD` failure, which leaves svcmgr's request
-/// pending, so the receive is answered. A further failure is logged.
-fn end_endowment(bootstrap_ep: u64, child: &BootChild, ipc_buf: *mut u64)
-{
-    let empty = svcmgr_endowment::encode_logd_sources(&svcmgr_endowment::LogdSources {
-        master_log_source: 0,
-        procmgr_death_auth_source: 0,
-        kernel_log_source: 0,
-        pstore_memory_source: 0,
-    });
-    let _ = serve(
-        bootstrap_ep,
-        child,
-        ipc_buf,
-        true,
-        empty.caps(),
-        empty.data(),
-        "phase 3: svcmgr endowment terminal round after a failure failed",
-    );
 }
 
 // ── Phase 3 orchestration ───────────────────────────────────────────────────

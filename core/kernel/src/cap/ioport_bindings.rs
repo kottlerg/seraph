@@ -351,8 +351,10 @@ pub unsafe fn withdraw_everywhere(object: usize)
     }
 }
 
-/// Free the port-binding table of every thread bound to the `CSpace` at
-/// `cspace`, whose pool funded them, before that pool is reclaimed. Each table
+/// Free the port-binding table of every thread bound to the `CSpace` of
+/// `funder`, whose pool funded them, before that pool is reclaimed. A `CSpace`
+/// whose threads hold no table costs one read of its count
+/// (`CSpaceKernelObject::holds_port_tables`), and no walk. Each table
 /// is detached and freed under its thread's `sched_lock`, the lock a bind
 /// installs it and the Thread arm of `dealloc_object` frees it under, so no
 /// table of these threads is freed into the pool after this returns.
@@ -364,16 +366,17 @@ pub unsafe fn withdraw_everywhere(object: usize)
 /// the `CSpace` it binds, and this one's last reference is gone.
 ///
 /// # Safety
-/// `cspace` is a dying `CSpace` whose bound threads are all stopped
-/// (`Exited`), so none binds again; its wrapper is live; no lock is held,
+/// `funder` is the wrapper of a dying `CSpace`, not yet dropped, whose bound
+/// threads are all stopped (`Exited`), so none binds again; no lock is held,
 /// and interrupts may be taken.
 #[cfg(not(test))]
-pub unsafe fn free_tables_bound_to(cspace: *mut crate::cap::cspace::CSpace)
+pub unsafe fn free_tables_bound_to(funder: &crate::cap::object::CSpaceKernelObject)
 {
-    if !crate::arch::current::HAS_IO_PORTS
+    if !crate::arch::current::HAS_IO_PORTS || !funder.holds_port_tables()
     {
         return;
     }
+    let cspace = funder.cspace;
     let free_bound_table = |tcb: *mut crate::sched::thread::ThreadControlBlock| {
         // SAFETY: `for_each` passes a registered TCB, which cannot be freed
         // while the visit runs.
@@ -405,6 +408,10 @@ pub unsafe fn free_tables_bound_to(cspace: *mut crate::cap::cspace::CSpace)
     // SAFETY: the closure takes only each thread's sched_lock, ordered after
     // the registry lock, and the pool lock inside it; it waits on no other CPU.
     unsafe { crate::sched::thread_registry::for_each(free_bound_table) };
+    debug_assert!(
+        !funder.holds_port_tables(),
+        "free_tables_bound_to: a table is out of the pool with no bound thread holding it"
+    );
 }
 
 #[cfg(test)]

@@ -30,21 +30,27 @@ pub fn phases() -> &'static [Phase]
     }]
 }
 
-/// The data word of the round the creator answers the well-formed request
-/// with.
+/// The data word of the first round the creator serves; each later round's is
+/// one more than the round's before it.
 const ROUND_WORD: u64 = 0xB007;
 
 /// A bootstrap endpoint's gate refuses an unknown label, and the request with
 /// a word or a cap too many, on the child's badge, and the request on a badge
-/// of the stop kind for its kind; each refusal ends the round it reached. The
-/// child's next request, well formed, is then served its round. The table's
-/// one row asks for no right, no word and no cap, so no other refusal can be
-/// reached.
+/// of the stop kind for its kind; a refusal on the child's own badge ends the
+/// round it reached, and no other sender's request does. The table's one row
+/// asks for no right, no word and no cap, so no other refusal can be reached.
+///
+/// The creator serves two children in turn on the endpoint, as svcmgr and
+/// devmgr do. The first child takes its two rounds, the second child's request
+/// answered `NO_CHILD` before each, and then, its rounds ended, asks again
+/// while the creator awaits the second child: it is answered `NO_CHILD`, and
+/// the second child is served its round.
 fn bootstrap_gate_phase(_: &Caps)
 {
     let endpoint =
         std::os::seraph::create_endpoint().expect("bootstrap_gate: endpoint creation failed");
-    let badge = bootstrap::draw_child_badge().expect("bootstrap_gate: drawing a badge failed");
+    let draw = || bootstrap::draw_child_badge().expect("bootstrap_gate: drawing a badge failed");
+    let (badge, next_badge) = (draw(), draw());
     let mint = |badge| {
         syscall::cap_derive_badge(
             endpoint,
@@ -54,9 +60,15 @@ fn bootstrap_gate_phase(_: &Caps)
         .expect("bootstrap_gate: badging a SEND of the endpoint failed")
     };
     let child = mint(badge);
+    let next_child = mint(next_badge);
     let stop = mint(stop_labels::STOP_BADGE);
 
-    let creator = thread::spawn(move || serve_until_delivered(endpoint, badge));
+    let creator = thread::spawn(move || {
+        serve_until_delivered(
+            endpoint,
+            &[(badge, false), (badge, true), (next_badge, true)],
+        )
+    });
 
     let through = |send| GateCheck::<'_, bootstrap::Op, BadgeLayout> {
         table: &bootstrap::TABLE,
@@ -70,9 +82,37 @@ fn bootstrap_gate_phase(_: &Caps)
     check.refuses_extra_caps(bootstrap::REQUEST);
     through(stop).refuses_wrong_kind(bootstrap::REQUEST);
 
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    let round = unsafe { bootstrap::request_round(child, ipc_buf) }
+    refused_as_no_child(next_child);
+    takes_round(child, ROUND_WORD, false);
+    refused_as_no_child(next_child);
+    takes_round(child, ROUND_WORD + 1, true);
+    refused_as_no_child(child);
+    takes_round(next_child, ROUND_WORD + 2, true);
+
+    let refused = creator
+        .join()
+        .expect("bootstrap_gate: the creator's thread panicked");
+    assert_eq!(
+        refused,
+        [ServeFailure::Refused; 3],
+        "bootstrap_gate: the creator's rounds did not end as the refusals ask"
+    );
+    for cap in [child, next_child, stop, endpoint]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// Request a round through `send`: the creator answers it with the round of
+/// `word`, the child's last when `last`.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`last` is the round's done flag, compared with the one received"
+)]
+fn takes_round(send: u64, word: u64, last: bool)
+{
+    // SAFETY: the buffer is this thread's registered IPC buffer page.
+    let round = unsafe { bootstrap::request_round(send, std::os::seraph::current_ipc_buf()) }
         .unwrap_or_else(|code| panic!("bootstrap_gate: the round was refused, code={code:#x}"));
     assert_eq!(
         (
@@ -80,55 +120,49 @@ fn bootstrap_gate_phase(_: &Caps)
             round.cap_count,
             round.data.get(..round.data_words)
         ),
-        (true, 0, Some(&[ROUND_WORD][..])),
+        (last, 0, Some(&[word][..])),
         "bootstrap_gate: the child's round is not the one its creator served"
     );
-
-    let refused = creator
-        .join()
-        .expect("bootstrap_gate: the creator's thread panicked");
-    let own = ServeFailure::Refused(bootstrap_errors::INVALID);
-    assert_eq!(
-        refused,
-        [
-            own,
-            own,
-            own,
-            ServeFailure::Refused(bootstrap_errors::NO_CHILD)
-        ],
-        "bootstrap_gate: the creator's rounds did not end as the refusals ask"
-    );
-    for cap in [child, stop, endpoint]
-    {
-        let _ = syscall::cap_delete(cap);
-    }
 }
 
-/// Serve one round to the child of `badge` on `endpoint`, again after each
-/// request that fails it, until the child has it: how each failed round ended.
-fn serve_until_delivered(endpoint: u64, badge: u64) -> Vec<ServeFailure>
+/// Request a round through `send`, the SEND of a child the creator does not
+/// await: it is answered `NO_CHILD`.
+fn refused_as_no_child(send: u64)
+{
+    // SAFETY: the buffer is this thread's registered IPC buffer page.
+    let answer = unsafe { bootstrap::request_round(send, std::os::seraph::current_ipc_buf()) };
+    assert_eq!(
+        answer.map(|round| round.data_words),
+        Err(bootstrap_errors::NO_CHILD),
+        "bootstrap_gate: a child not awaited was not answered NO_CHILD"
+    );
+}
+
+/// Serve `rounds` on `endpoint` in turn, each to the child of its badge and
+/// its last when its flag is set, again after each request that fails it,
+/// until the child has it: how each failed round ended.
+fn serve_until_delivered(endpoint: u64, rounds: &[(u64, bool)]) -> Vec<ServeFailure>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let mut failures = Vec::new();
-    loop
+    for (&(badge, last), word) in rounds.iter().zip(ROUND_WORD..)
     {
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-        let served = unsafe {
+        while let Err(failure) = unsafe {
             bootstrap::serve_round_watched(
                 endpoint,
                 badge,
                 ipc_buf,
-                true,
+                last,
                 &[],
-                &[ROUND_WORD],
+                &[word],
                 WATCH_POLL_MS,
                 || None,
             )
-        };
-        match served
+        }
         {
-            Ok(()) => return failures,
-            Err(failure) => failures.push(failure),
+            failures.push(failure);
         }
     }
+    failures
 }

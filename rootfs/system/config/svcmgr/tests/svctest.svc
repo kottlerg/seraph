@@ -66,7 +66,7 @@
 # the timed_rtc_restart phase kills that driver, and the drivers
 # request-gate phase reaches the RTC driver through.
 # svcmgr.grant is a SEND|GRANT on svcmgr's own service endpoint with no
-# right, svctest's test twin: the svcmgr_stray_cap_flood phase sends
+# right, svctest's test twin: the svcmgr_stray_caps phase sends
 # requests carrying caps through it, which svcmgr must delete.
 # svctest resolves the public pwrmgr.deny right-less twin itself via
 # QUERY_ENDPOINT. debug_authority = yes delivers procmgr's

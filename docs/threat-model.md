@@ -187,10 +187,11 @@ service executes as built, since procmgr verified it.
   serve ([ipc-design.md](ipc-design.md) § Request Contract).
 - A creator that serves its child's bootstrap rounds checks each request on the round endpoint
   through the same gate against `ipc::bootstrap::TABLE`, which admits the one request of the
-  protocol alone, and answers one on any badge but its child's with no round (init, devmgr, svcmgr
-  and std's `Command` through `ipc::bootstrap::serve_round_until`, `shared/ipc/src/bootstrap.rs`;
-  vfsd and sessiond in their own round code, `bootstrap_loop` in `services/vfsd/src/worker.rs` and
-  the `answer` functions of `services/sessiond/src/view.rs` and
+  protocol alone. A request on any badge but its child's is answered with no round and costs the
+  child nothing: the creator goes on waiting for the child, to the same deadline (init, devmgr,
+  svcmgr and std's `Command` through `ipc::bootstrap::serve_round_until`,
+  `shared/ipc/src/bootstrap.rs`; vfsd and sessiond in their own round code, `bootstrap_loop` in
+  `services/vfsd/src/worker.rs` and the `answer` functions of `services/sessiond/src/view.rs` and
   `services/sessiond/src/statement.rs`).
 - init-logd, which serves the master log endpoint until real-logd takes it over, checks each request
   through the same gate against `ipc::init_log::TABLE`: real-logd's rows, so a badge real-logd makes
@@ -574,10 +575,13 @@ service executes as built, since procmgr verified it.
   (`APP_REQUEST_DEADLINE_MS` in `services/procmgr/process-table/src/app_read.rs`), and a capture's
   calls on its account (`ACCOUNT_WAIT_MS` in `services/procmgr/src/snapshot.rs`), and it waits on
   the swap service, before it holds the target and under the hold, for a time of its own
-  (`CAPTURE_SWAP_WAIT_MS` in the same file). The calls these bounds end are also in
+  (`CAPTURE_SWAP_WAIT_MS` in the same file); and vfsd gives each request on its namespace endpoint
+  or a session's endpoint, and each `PATH_ROOT`, one for all its waits on filesystem drivers
+  (`services/vfsd/src/deadline.rs`). The calls these bounds end are also in
   `services/devmgr/src/bind.rs`, `services/devmgr/src/platform.rs`, `services/devmgr/src/spawn.rs`
   and `services/devmgr/src/iommu.rs`, `services/vfsd/src/partition.rs`,
-  `services/vfsd/src/worker_pool.rs` and `services/vfsd/src/sessions/mod.rs`,
+  `services/vfsd/src/worker_pool.rs`, `services/vfsd/src/sessions/mod.rs` and
+  `services/vfsd/src/sessions/drivers.rs`,
   `services/procmgr/src/image.rs`, `services/procmgr/src/client_wait.rs`,
   `services/procmgr/src/app_read.rs`, `services/procmgr/src/unsealed.rs` and
   `services/procmgr/src/trust.rs`, and `services/svcmgr/src/bounded_file.rs`. (3) Each per-client
@@ -753,12 +757,11 @@ service executes as built, since procmgr verified it.
   [#2649](https://github.com/kottlerg/seraph/issues/2649)), and requests of procmgr
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)) and vfsd
   ([#2671](https://github.com/kottlerg/seraph/issues/2671)).
-- A fatal service's receive after its wait set reports a call has no bound, against rule (2), so a
-  caller whose call has since timed out leaves the thread waiting until another call comes: svcmgr's
-  ([#2645](https://github.com/kottlerg/seraph/issues/2645)), and devmgr's of a batch being settled
-  ([#2647](https://github.com/kottlerg/seraph/issues/2647)). A bootstrap round ends on any message,
-  so a request on another child's badge makes the creator give the awaited child up
-  ([#2646](https://github.com/kottlerg/seraph/issues/2646)).
+- devmgr's receive of a batch being settled, after its wait set reports a call, has no bound. That
+  readiness can lapse before the receive ([IPC Design § Waiting on Multiple
+  Sources](ipc-design.md#waiting-on-multiple-sources)), so a caller whose call has since timed out
+  leaves the thread waiting until another call comes, and devmgr unavailable to its other clients
+  meanwhile ([#2647](https://github.com/kottlerg/seraph/issues/2647)).
 - A session's compromised view service can name another verified app than the one sessiond asked it
   for, and that app then runs as the session's leader
   ([#2662](https://github.com/kottlerg/seraph/issues/2662)).

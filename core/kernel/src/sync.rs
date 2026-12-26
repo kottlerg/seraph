@@ -112,6 +112,13 @@ impl Spinlock
         self.next_ticket.load(Ordering::Acquire) == self.now_serving.load(Ordering::Acquire)
     }
 
+    /// The number of tickets ever taken on the lock, modulo 2^32.
+    #[cfg(test)]
+    pub fn tickets_taken(&self) -> u32
+    {
+        self.next_ticket.load(Ordering::Relaxed)
+    }
+
     /// Whether `ticket`, taken on this lock, is served: its holder holds the
     /// lock. Never waits.
     pub fn ticket_served(&self, ticket: &Ticket) -> bool

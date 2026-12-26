@@ -3423,10 +3423,11 @@ checks the refusals without the authority and for svctest itself.
 | `caps[0]` | A memmgr SEND the sender presents, its own or one handed to it (crashd forwards its live-core requester's, services/crashd/docs/operation.md § Live Core), the **account**: procmgr requests the snapshot's frames on it and seals them through it. procmgr deletes the account once it has replied; a `BUSY` refusal carries it back instead (§ Requests that wait on a sender's server) |
 
 A debugger or a core writer that needs a consistent copy of a live process's memory asks for one
-here. procmgr finds the target under the table lock and derives copies of its `AddressSpace` cap,
-its main thread's cap, and an `OBSERVE` copy of each thread it registered (Label 22) and that has
-not exited there, so a teardown meanwhile leaves caps that name the same objects or that the kernel
-refuses; a registered thread whose cap does not derive is left out. It reads there too the target's
+here. procmgr finds the target under the table lock and derives copies of its `AddressSpace` cap and
+its main thread's cap there, so a teardown meanwhile leaves caps that name the same objects or that
+the kernel refuses, and takes the handle its registry keeps of each thread it registered (Label 22)
+and that has not exited: a capture takes no slot of procmgr's `CSpace` for a registered thread, and
+the kernel refuses the handle of one the registry deletes meanwhile. It reads there too the target's
 reference to its image object, when procmgr shares one with it
 ([README.md](../README.md#image-sharing) § Image Sharing), and after the table lock takes, under the
 image cache's lock, a copy of the object's handle and the key of the binary's body: every request to
@@ -3437,38 +3438,49 @@ it as those of any other object. After the locks:
 1. procmgr asks memmgr to count the pages of the target's regions it would write that no mapping
    shows, over the whole user half, and to post each of its chunks on disk to the swap service
    ([services/memmgr/docs/ipc-interface.md](../../memmgr/docs/ipc-interface.md) § Label 31:
-   `CAPTURE_CHUNKS`, `CAPTURE_COUNT`), and asks again after each pause of `CAPTURE_PAUSE_MS`
-   (10 ms) while chunks on disk remain, until none does or `CAPTURE_STALL_PAUSES` (100) pauses in
-   a row leave no fewer. It lists the pages the space maps (`SYS_THREAD_LIST_PAGES`) and requests
-   frames on the account for them and the pages memmgr counted.
+   `CAPTURE_CHUNKS`, `CAPTURE_COUNT`), and asks again after each pause of `CAPTURE_PAUSE_MS` (10 ms)
+   while chunks on disk remain and the wait for the swap service lasts (below). It counts the pages
+   the space maps (`SYS_THREAD_LIST_PAGES`) and requests frames on the account for them and the
+   pages memmgr counted.
 2. It holds the target's address space (`SYS_ASPACE_HOLD`,
    [core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71)):
    no thread of the target runs in user mode until the release, whether it registered with procmgr
-   (Label 22) or not. Under the hold it lists the pages again and has memmgr describe every region
-   of the target and write what it holds of each into the first data frames (`CAPTURE_CHUNKS`), from
-   wherever memmgr holds each chunk in that turn, carrying caps derived from its grants and
-   requesting more frames on the account when memmgr needs them. memmgr reads a chunk once, from one
-   place, so an eviction of the target's chunks meanwhile cannot take a chunk's content out of the
-   capture. A chunk on disk memmgr posts to the swap service: procmgr asks for each such chunk again
-   after each pause of `CAPTURE_PAUSE_MS` until the swap service has restored it, or
-   `CAPTURE_STALL_PAUSES` pauses in a row restore none. It then copies every listed page outside the
-   regions, but those of `PAGE_RUN_NO_COPY` runs, with `SYS_THREAD_READ_MEM` into the next data
-   frame, in address order, through a window of 64 pages of its own address space. It reads the
-   state of each thread it holds a cap to, the main thread and then each registered one, into its
-   heap: the register image and its state word (`SYS_THREAD_READ_REGS`). A thread that has exited or
-   not started, or whose cap was revoked, has no record. A thread that ends of a fault while the
-   capture reads it, its handler having declined it under the hold, ends the target, and the capture
-   fails `INVALID_BADGE` (`process_table::snapshot::unread_thread`). It then releases the space,
-   unless a stop or a dump needs it held.
-3. It builds the layout (§ Snapshot object layout), which holds the thread records and the target's
-   image load bias as `ATTACH_PROCESS` reports it (Label 20), returns to the account each data grant
-   the capture did not use, requests frames for the layout on the account, writes it, and seals the
-   layout's grants and then the data grants into one memory object
+   (Label 22) or not. Under the hold it has memmgr describe every region of the target and write
+   what it holds of each into the first data frames (`CAPTURE_CHUNKS`), from wherever memmgr holds
+   each chunk in that turn, carrying caps derived from its grants and requesting more frames on the
+   account when memmgr needs them. memmgr reads a chunk it holds once, from one place, so an
+   eviction of the target's chunks meanwhile cannot take a chunk's content out of the capture. A
+   chunk on disk memmgr posts to the swap service: procmgr asks for it again, with what follows it,
+   after each pause of `CAPTURE_PAUSE_MS` until the swap service has restored it or the wait is
+   over. It then lists the pages again and copies every listed page outside the regions, but those
+   of `PAGE_RUN_NO_COPY` runs, with `SYS_THREAD_READ_MEM` into a buffer of 16 pages of its own
+   memory, and from there into the next data frames (`SYS_MEMORY_WRITE`), in address order.
+3. Still under the hold it sizes and writes the layout (§ Snapshot object layout). It asks the size
+   of the register image of each thread it holds a cap to, the main thread and then each registered
+   one, requests frames for the layout on the account, and writes the regions, the runs, and each
+   thread's state into them, one register image in its heap at a time: the image and its state word
+   (`SYS_THREAD_READ_REGS`). The header, which holds the target's image load bias as
+   `ATTACH_PROCESS` reports it (Label 20), goes last. A thread that has exited or not started, or
+   whose cap was revoked, has no record. A thread that runs under the hold is on its way, in the
+   kernel, to the end its fault's handler gave it by declining the fault, or belongs to another
+   address space, which its registration does not exclude (Label 22). The main thread's running, and
+   a space whose end is recorded (`CAP_INFO_ASPACE_END`), mean that the target ends, and the capture
+   fails `INVALID_BADGE`. A registered thread that runs is asked again after a pause of
+   `CAPTURE_PAUSE_MS`, at most `THREAD_SETTLE_PAUSES` (10) in one capture, and has no record if it
+   still runs then (`process_table::snapshot::unread_thread`). procmgr checks the space's end once
+   more, and then releases the space, unless a stop or a dump needs it held.
+4. It returns to the account each data grant the capture did not use, and seals the layout's grants
+   and then the data grants into one memory object
    ([services/memmgr/docs/ipc-interface.md](../../memmgr/docs/ipc-interface.md) § Label 27:
    `SEAL_OBJECT`).
 
-The account is a cap the sender presents, and procmgr cannot tell that it names memmgr: each call
-on it (`REQUEST_MEMORY_CAPS`, `RELEASE_MEMORY_CAPS`, `SEAL_OBJECT`, `OBJECT_RELEASE`) waits at most
+One capture waits for the swap service at most `CAPTURE_SWAP_WAIT_MS` (30 s) in all, and ends the
+wait before the hold, and again the wait under it, once `CAPTURE_STALL_PAUSES` (100) pauses in a row
+restore no chunk (`process_table::snapshot::SwapWait`). The chunks still on disk under the hold then
+are absent.
+
+The account is a cap the sender presents, and procmgr cannot tell that it names memmgr: each call on
+it (`REQUEST_MEMORY_CAPS`, `RELEASE_MEMORY_CAPS`, `SEAL_OBJECT`, `OBJECT_RELEASE`) waits at most
 `ACCOUNT_CALL_TIMEOUT_MS` (10 s), and a server behind it that does not answer fails the capture, and
 releases a held target, once the bound passes. The calls of one capture wait `ACCOUNT_WAIT_MS` (30
 s) in all, so a server that grants a page a call just within the bound holds the worker and the
@@ -3477,9 +3489,8 @@ charged to the account. The first failure of any step fails the capture: procmgr
 and returns every grant it took to the account, and then logs a failure it replies `OUT_OF_MEMORY`
 for, naming the step that failed and memmgr's refusal label or the call's error where there is one.
 Under the hold procmgr calls only memmgr, on its own endpoint and on the account, waits on the swap
-service for at most `CAPTURE_STALL_PAUSES` pauses in a row that restore nothing, and writes no log
-line, so a held target that serves procmgr or the swap service, logd among them, cannot stall the
-capture.
+service no longer than the bounds above, and writes no log line, so a held target that serves
+procmgr or the swap service, logd among them, cannot stall the capture.
 
 The capture has two authorities over the target's user half. memmgr's ledger holds every page of a
 region the target registered or attached, mapped or not, so memmgr describes each such page, and
@@ -3497,33 +3508,40 @@ capture could not take is absent (§ Snapshot object layout).
 Every frame of the object is granted on the account, so the snapshot is charged in full to the
 account, as a seal leaves its frames charged to the sealer
 ([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md#memory-objects) § Memory
-objects), and the target's usage does not change. procmgr's own cost is one capture's listing,
-thread state and layout on its heap, a heap refusal failing the capture, and the window's page
-tables.
+objects), and the target's usage does not change. procmgr's own cost is bounded whatever the target
+and the account do ([docs/supervision.md](../../../docs/supervision.md#fatal-services) § Fatal
+Services): the layout's regions and runs on its heap, at most `ENTRIES_MAX` (131,072) together, 4
+MiB, runs that continue one another being joined as they are found; one thread's register image; the
+list of the registered threads; the copy's buffer; and a capability for each grant, at most one
+seal's. It maps none of the account's frames.
 
 Replies `SUCCESS` with `caps[0]` the object's handle, which `ATTACH_OBJECT` and `OBJECT_RELEASE`
 take; `data[0]` the object's pages; and `data[1]` `procmgr_snapshot::SNAPSHOT_COMPLETE` (1) when no
-run of the layout is absent, else `0`. A reply procmgr cannot deliver releases the object. Refusals,
-in order: `INVALID_ARGUMENT` for a null `caps[0]`; `INVALID_BADGE` when no live process carries the
-badge, or the target ended during the capture; `NOT_ATTACHABLE` for a process that declared itself
-undebuggable (Label 21); `BUSY` (29), once the checks above pass and before any call on the account,
-past the bound on the requests that wait on a sender's server, the reply carrying back the request's
-caps (§ Requests that wait on a sender's server); `SPACE_HELD` (20) when another capture of the
-target holds its space, or the hold was interrupted, when nothing was captured and the sender may
-ask again (a stop does not refuse a capture: the capture of a stopped process shares the stop's hold
-and leaves it stopped, [docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop,
-Capture and Dump Holds); `LIMIT` (21) when the max of the account's budget node or of an ancestor
-refused its frames; and `OUT_OF_MEMORY` when the account refused a request otherwise, failed a call
-or did not answer within the bound, granted a cap whose size is not the pages its reply names, or
-the object would take more than `SEAL_OBJECT_MAX_GRANTS` (63) grants, or when procmgr's heap or
-address space refused the capture's own memory. svctest's `procmgr_snapshot` phase snapshots a child
-whose writer thread never registered, requires a capture whose account is a Notification to reply
-`OUT_OF_MEMORY` and procmgr to log its failed step, and checks the refusals without the authority,
-without an account, and for an exited child. It then has a child pass it a copy of the child's own
-address-space cap, and requires that the copy carries no `RIGHTS_AS_HOLD` and that its holds and
-releases, before and during a `SNAPSHOT` of the child, are refused: only procmgr holds a child's
-space, so no delegate of the child can hold the space first and turn a capture into `SPACE_HELD`,
-nor release the capture's hold.
+run of the layout is absent, else `0`. A reply procmgr cannot deliver releases the object, by a call
+that waits at most what the capture's calls on the account left of `ACCOUNT_WAIT_MS`; once that is
+spent procmgr deletes the handle alone. Refusals, in order: `INVALID_ARGUMENT` for a null `caps[0]`;
+`INVALID_BADGE` when no live process carries the badge, or the target ended during the capture;
+`NOT_ATTACHABLE` for a process that declared itself undebuggable (Label 21); `BUSY` (29), once the
+checks above pass and before any call on the account, past the bound on the requests that wait on a
+sender's server, the reply carrying back the request's caps (§ Requests that wait on a sender's
+server); `SPACE_HELD` (20) when another capture of the target holds its space, or the hold was
+interrupted, when nothing was captured and the sender may ask again (a stop does not refuse a
+capture: the capture of a stopped process shares the stop's hold and leaves it stopped,
+[docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop, Capture and Dump Holds);
+`LIMIT` (21) when the max of the account's budget node or of an ancestor refused its frames, or the
+target's regions and runs are more than `ENTRIES_MAX`; and `OUT_OF_MEMORY` when the account refused
+a request otherwise, failed a call or did not answer within the bound, granted more pages than were
+asked for or a cap whose size is not the pages its reply names, or the object would take more than
+`SEAL_OBJECT_MAX_GRANTS` (63) grants, or when procmgr's heap refused the capture's own memory.
+svctest's `procmgr_snapshot` phase snapshots a child whose writer thread never registered, requires
+a capture whose account is a Notification to reply `OUT_OF_MEMORY` and procmgr to log its failed
+step, and checks the refusals without the authority, without an account, and for an exited child. It
+then has a child pass it a copy of the child's own address-space cap, and requires that the copy
+carries no `RIGHTS_AS_HOLD` and that its holds and releases, before and during a `SNAPSHOT` of the
+child, are refused: only procmgr holds a child's space, so no delegate of the child can hold the
+space first and turn a capture into `SPACE_HELD`, nor release the capture's hold. Last, it captures
+a child that registered a running thread of another process, and requires a complete object that
+records the child's own threads alone.
 
 ### Label 34: `QUIESCE`
 
@@ -3565,7 +3583,7 @@ The process's controller, a holder of its process handle, takes a checkpoint of 
 point here ([docs/checkpoint-restore.md](../../../docs/checkpoint-restore.md#checkpoint)
 § Checkpoint); the runtime's call is `std::os::seraph::checkpoint::take`. procmgr finds the
 process's point under the table lock, derives the caps of the capture and reads the process's image
-there as `SNAPSHOT` does, and captures it as `SNAPSHOT` does (§ Label 33, steps 1 to 3), with two
+there as `SNAPSHOT` does, and captures it as `SNAPSHOT` does (§ Label 33, steps 1 to 4), with two
 differences. Under the hold, at once after it takes, procmgr checks under the table lock that the
 point it found is still recorded, derives a Notify-only copy of the point's Notification, and reads
 the process's `ProcessInfo` page through its main thread (`SYS_THREAD_READ_MEM`) for the bootstrap
@@ -3635,9 +3653,10 @@ an exited process.
 The object's first `layout_pages` pages are the layout, its next `data_pages` pages the captured
 bytes; any page past both is padding. The layout is a header at byte 0, then `region_count` region
 entries from byte 152, then `run_count` run entries, each entry 32 bytes, both lists in ascending
-address order, then `thread_count` thread records, `thread_bytes` long together, then, in a
-checkpoint's layout (`SNAPSHOT_CHECKPOINT`), the checkpoint section. Every field is a little-endian
-`u64`, the image's hash and a thread record's state bytes aside.
+address order and at most `ENTRIES_MAX` (131,072) entries together, more of which a reader refuses,
+then `thread_count` thread records, `thread_bytes` long together, then, in a checkpoint's layout
+(`SNAPSHOT_CHECKPOINT`), the checkpoint section. Every field is a little-endian `u64`, the image's
+hash and a thread record's state bytes aside.
 [`shared/ipc/src/procmgr_snapshot.rs`](../../../shared/ipc/src/procmgr_snapshot.rs) defines the
 constants and the encoder and decoder procmgr and a reader share.
 

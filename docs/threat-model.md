@@ -569,20 +569,21 @@ service executes as built, since procmgr verified it.
   chose one deadline in all: a file create or a verified read (`file_deadline` in
   `services/procmgr/process-table/src/client_waits.rs`), an app's or a signed statement's request
   (`APP_REQUEST_DEADLINE_MS` in `services/procmgr/process-table/src/app_read.rs`), and a capture's
-  calls on its account (`ACCOUNT_WAIT_MS` in `services/procmgr/src/snapshot.rs`). The calls these
-  bounds end are also in `services/devmgr/src/bind.rs`, `services/devmgr/src/platform.rs`,
-  `services/devmgr/src/spawn.rs` and `services/devmgr/src/iommu.rs`,
-  `services/vfsd/src/partition.rs`, `services/vfsd/src/worker_pool.rs` and
-  `services/vfsd/src/sessions/mod.rs`, `services/procmgr/src/image.rs`,
-  `services/procmgr/src/client_wait.rs`, `services/procmgr/src/app_read.rs`,
-  `services/procmgr/src/unsealed.rs` and `services/procmgr/src/trust.rs`, and
-  `services/svcmgr/src/bounded_file.rs`. (3) Each per-client resource is bounded: a process's
-  registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
-  `services/procmgr/process-table/src/threads.rs`), its requests in flight that wait on servers its
-  sender chose, file creates, verified reads, reads and creates from an app, a statement's reads and
-  trust extensions, and snapshots and checkpoints, which call an account the sender presents, one
-  per sender and three in all, so they never hold every request worker, of which senders other than
-  the fatal services (system-reserve drivers and services among them) hold two at most, so they
+  calls on its account (`ACCOUNT_WAIT_MS` in `services/procmgr/src/snapshot.rs`), and it waits on
+  the swap service, before it holds the target and under the hold, for a time of its own
+  (`CAPTURE_SWAP_WAIT_MS` in the same file). The calls these bounds end are also in
+  `services/devmgr/src/bind.rs`, `services/devmgr/src/platform.rs`, `services/devmgr/src/spawn.rs`
+  and `services/devmgr/src/iommu.rs`, `services/vfsd/src/partition.rs`,
+  `services/vfsd/src/worker_pool.rs` and `services/vfsd/src/sessions/mod.rs`,
+  `services/procmgr/src/image.rs`, `services/procmgr/src/client_wait.rs`,
+  `services/procmgr/src/app_read.rs`, `services/procmgr/src/unsealed.rs` and
+  `services/procmgr/src/trust.rs`, and `services/svcmgr/src/bounded_file.rs`. (3) Each per-client
+  resource is bounded: a process's registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused
+  in `services/procmgr/process-table/src/threads.rs`), its requests in flight that wait on servers
+  its sender chose, file creates, verified reads, reads and creates from an app, a statement's reads
+  and trust extensions, and snapshots and checkpoints, which call an account the sender presents,
+  one per sender and three in all, so they never hold every request worker, of which senders other
+  than the fatal services (system-reserve drivers and services among them) hold two at most, so they
   never hold off a fatal service, which procmgr records at its create (`WAITS_MAX` and `OTHERS_MAX`
   in `services/procmgr/process-table/src/client_waits.rs`), and the senders of one process tree, a
   session's leader or a process a fatal service created with all it creates, or a session's view
@@ -597,9 +598,12 @@ service executes as built, since procmgr verified it.
   (`MAX_CLASS_WATCHERS`, `services/devmgr/firmware/src/watchers.rs`), what memmgr keeps for a
   process, its regions, sub-nodes and memory objects, charged to the process's budget node
   (`services/memmgr/free-pool/src/budget.rs`), the crash dump procmgr holds a process for, one at a
-  time (`services/procmgr/process-table/src/holds.rs`), the per-session endpoints a filesystem
-  driver serves (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), the observers
-  procmgr binds of one process (`OBSERVERS_MAX` in
+  time (`services/procmgr/process-table/src/holds.rs`), what procmgr keeps of a process it captures
+  or restores, the regions and runs of one layout (`ENTRIES_MAX` in
+  `shared/ipc/src/procmgr_snapshot.rs`) and one register file, the rest being written into the
+  asker's frames as it is read (`services/procmgr/src/snapshot.rs`), the per-session endpoints a
+  filesystem driver serves (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), the
+  observers procmgr binds of one process (`OBSERVERS_MAX` in
   `services/procmgr/process-table/src/observers.rs`), and the interrupt codes procmgr queues for one
   process, held in its entry with the oldest dropped and counted (`QUEUE_MAX` in
   `services/procmgr/process-table/src/events.rs`). (4) A reply from a less-trusted server is taken

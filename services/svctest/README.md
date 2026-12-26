@@ -1283,6 +1283,8 @@ unmatched token falls through to the normal run.
 | `image-sharing`             | `image_sharing` | `procmgr_image_sharing` (reports its image base, waits) |
 | `snapshot-child`            | `snapshot`     | `procmgr_snapshot` (an unregistered writer thread, an object, a zero and a demand fixture, reports their addresses) |
 | `snapshot-delegator`        | `snapshot`     | `procmgr_snapshot` (passes a copy of its own address-space cap on its creator endpoint, waits for the answer) |
+| `snapshot-registrar`        | `snapshot`     | `procmgr_snapshot` (starts `snapshot-spinner` and registers its thread as one of its own) |
+| `snapshot-spinner`          | `snapshot`     | `snapshot-registrar` (one thread that spins until it is destroyed) |
 | `checkpoint-child`          | `checkpoint`   | `procmgr_checkpoint`, `procmgr_job_control`, `procmgr_capture_bound` (quiesces on command, reports each outcome) |
 | `checkpoint-pinned`         | `checkpoint`   | `procmgr_checkpoint` (pinned; sends `QUIESCE`, reports the reply) |
 | `thread-bound-child`        | `thread_bound` | `procmgr_thread_bound` (registers threads to the bound) |

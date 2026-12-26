@@ -55,6 +55,13 @@
 //! thread of the phase makes through it while procmgr snapshots the child is
 //! `InsufficientRights`, the snapshot replying `SUCCESS`, so the delegate
 //! cannot release procmgr's hold.
+//!
+//! And a thread of another space ([`foreign_thread`]): a
+//! `snapshot-registrar` child starts a `snapshot-spinner`, whose one thread
+//! never blocks, and registers that thread with procmgr as its own. The phase
+//! requires a `SNAPSHOT` of the registrar, whose hold stops the registrar's
+//! threads and not the spinner's, to reply `SUCCESS` with a complete object
+//! that records the registrar's main thread and no other.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::{current_ipc_buf, startup_info};
@@ -100,6 +107,14 @@ pub fn reentry_main(role: &str)
     {
         delegator_main();
     }
+    if role == REGISTRAR_ROLE
+    {
+        registrar_main();
+    }
+    if role == SPINNER_ROLE
+    {
+        spinner_main();
+    }
 }
 
 const PHASE: &str = "procmgr_snapshot";
@@ -109,6 +124,13 @@ const CHILD_ROLE: &str = "snapshot-child";
 
 /// argv[1] of the child that hands the phase its own address-space cap.
 const DELEGATOR_ROLE: &str = "snapshot-delegator";
+
+/// argv[1] of the child that registers a thread of the spinner's.
+const REGISTRAR_ROLE: &str = "snapshot-registrar";
+
+/// argv[1] of the registrar's child, whose one thread spins until it is
+/// destroyed.
+const SPINNER_ROLE: &str = "snapshot-spinner";
 
 /// The badge of the delegator's creator endpoint.
 const DELEGATOR_BADGE: u64 = 0xDE1E;
@@ -530,6 +552,7 @@ fn snapshot_phase(caps: &Caps)
     child.finish();
     refusals(authority, badge);
     delegate(authority);
+    foreign_thread(authority);
 }
 
 /// Snapshot the child and check the object; see the module documentation.
@@ -1326,4 +1349,112 @@ fn call_label(handle: u64) -> u64
         "OBJECT_RELEASE",
     )
     .label
+}
+
+// ── A thread of another space ────────────────────────────────────────────────
+
+/// The `snapshot-spinner` role: spin until the registrar destroys this process.
+fn spinner_main() -> !
+{
+    loop
+    {
+        std::hint::spin_loop();
+    }
+}
+
+/// The `snapshot-registrar` role: print `ready` and wait for a line, start a
+/// spinner, register its thread with procmgr as a thread of this process, print
+/// `registered`, and destroy the spinner at the next line or the end of stdin.
+fn registrar_main() -> !
+{
+    use super::budget;
+
+    let mut line = String::new();
+    println!("ready");
+    let _ = std::io::stdin().read_line(&mut line);
+    let what = "the spinner";
+    let reply = budget::try_create_role(SPINNER_ROLE, 0, None, None, None, what);
+    let &[process, thread] = reply.caps()
+    else
+    {
+        panic!(
+            "{PHASE}: CREATE_FROM_FILE of {what} replied {:#x}",
+            reply.label
+        )
+    };
+    budget::start(process, what);
+    let copy = syscall::cap_derive(thread, syscall::RIGHTS_THREAD)
+        .unwrap_or_else(|e| panic!("{PHASE}: deriving {what}'s thread failed ({e})"));
+    budget::expect_reply(
+        startup_info().procmgr_endpoint,
+        &IpcMessage::builder(procmgr_labels::REGISTER_THREAD)
+            .cap(copy)
+            .build(),
+        procmgr_errors::SUCCESS,
+        "REGISTER_THREAD of the spinner's thread",
+    );
+    println!("registered");
+
+    let _ = std::io::stdin().read_line(&mut line);
+    budget::expect_reply(
+        process,
+        &IpcMessage::new(procmgr_labels::DESTROY_PROCESS),
+        procmgr_errors::SUCCESS,
+        "DESTROY_PROCESS of the spinner",
+    );
+    std::process::exit(0);
+}
+
+/// The check of a registered thread of another space; see the module
+/// documentation.
+fn foreign_thread(authority: u64)
+{
+    let before = listed_badges(authority);
+    let mut child = Command::new("/system/tests/svctest")
+        .arg(REGISTRAR_ROLE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{PHASE}: spawning the registrar failed: {e}"));
+    let mut stdin = child.stdin.take().expect("the registrar's stdin is piped");
+    let mut stdout = BufReader::new(
+        child
+            .stdout
+            .take()
+            .expect("the registrar's stdout is piped"),
+    );
+    let mut expect_line = |want: &str| {
+        let mut line = String::new();
+        stdout
+            .read_line(&mut line)
+            .unwrap_or_else(|e| panic!("{PHASE}: reading the registrar's line failed: {e}"));
+        assert_eq!(line.trim(), want, "{PHASE}: the registrar's line");
+    };
+    expect_line("ready");
+    // Found before the spinner, which is listed under the same name, exists.
+    let badge = super::swap::spawned_badge(authority, &before, PHASE);
+    stdin
+        .write_all(b"start\n")
+        .and_then(|()| stdin.flush())
+        .unwrap_or_else(|e| panic!("{PHASE}: writing to the registrar failed: {e}"));
+    expect_line("registered");
+
+    let reply = snapshot(authority, badge, Some(account()), PHASE);
+    assert_eq!(
+        (reply.label, reply.word(1)),
+        (procmgr_errors::SUCCESS, SNAPSHOT_COMPLETE),
+        "{PHASE}: SNAPSHOT of a process that registered a running thread of another space"
+    );
+    let handle = *reply.caps().first().expect("SNAPSHOT replied no handle");
+    let object = Attached::attach(handle, reply.word(0), PHASE);
+    let indices: Vec<u64> = object.threads().iter().map(|t| t.index).collect();
+    object.release();
+    drop(stdin);
+    let status = child.wait().expect("wait of the registrar");
+    assert!(status.success(), "{PHASE}: the registrar exited {status:?}");
+    assert_eq!(
+        indices,
+        [0],
+        "{PHASE}: the threads recorded of a process with one thread in its space"
+    );
 }

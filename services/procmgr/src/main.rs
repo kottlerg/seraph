@@ -2953,12 +2953,10 @@ fn reply_verified_run(
 /// ([`snapshot::capture`]; `services/procmgr/docs/ipc-interface.md`
 /// § Label 33: `SNAPSHOT`). Wire layout: [`procmgr_labels::SNAPSHOT`].
 ///
-/// The request is checked, and the target's address-space and thread caps
-/// derived (the main thread, then each registered thread the sweep leaves
-/// listed), under the table lock, so a teardown of the target meanwhile
-/// leaves caps that name its objects or that the kernel refuses, never
-/// another cap that took the slot. The capture calls the account, a server
-/// its sender chose: a checked request is admitted under the bound on such
+/// The request is checked, and the target taken ([`capture_target`]), under
+/// the table lock, so a teardown of the target meanwhile leaves caps that name
+/// its objects or that the kernel refuses, never another cap that took the
+/// slot. The capture calls the account, a server its sender chose: a checked request is admitted under the bound on such
 /// requests, or refused `BUSY` with every cap it delivered
 /// ([`client_wait::ClientWait::admit`]), and stays counted until its reply
 /// and the release of an object the reply did not deliver are done. The
@@ -3205,16 +3203,15 @@ fn capture_context(ctx: &ProcmgrCtx, ipc_buf: *mut u64) -> snapshot::Context<'_>
 {
     snapshot::Context {
         tables: &ctx.tables,
-        self_aspace: ctx.self_aspace,
         memmgr_ep: ctx.memmgr_ep,
         ipc_buf,
     }
 }
 
-/// The capture target of `entry`, its caps derived under the table lock the
-/// caller holds: its address space and main thread, and its registered
-/// threads ([`derive_registered`]). The image is attached after the lock
-/// ([`with_image`]).
+/// The capture target of `entry`, taken under the table lock the caller
+/// holds: the caps of its address space and main thread, derived, and the
+/// handles of its registered threads ([`registered_threads`]). The image is
+/// attached after the lock ([`with_image`]).
 ///
 /// # Errors
 /// `OUT_OF_MEMORY` when a cap cannot be derived or the heap refuses the
@@ -3233,7 +3230,7 @@ fn capture_target(entry: &mut process::ProcessEntry)
         badge: entry.badge,
         aspace,
         thread,
-        registered: derive_registered(entry)?,
+        registered: registered_threads(entry)?,
         memmgr_badge: entry.memmgr_badge,
         load_bias: entry.image.load_bias,
         image: None,
@@ -3290,7 +3287,7 @@ fn reply_captured(
             let delivered = reply_now(reply, &answer, service_ep, ipc_buf);
             if !delivered
             {
-                snapshot::release_object(captured.handle, ipc_buf);
+                snapshot::release_object(captured.handle, captured.budget, ipc_buf);
             }
             delivered
         }
@@ -3302,14 +3299,13 @@ fn reply_captured(
     }
 }
 
-/// Observe caps to `entry`'s registered threads, swept first so no thread
-/// that exited is listed, each with its `ATTACH_PROCESS` index, for a
-/// `SNAPSHOT` to record their state. A thread whose cap the runtime revoked
-/// since the sweep has none, as one that exited.
+/// The handles of `entry`'s registered threads, swept first so no thread
+/// that exited is listed, each with its `ATTACH_PROCESS` index, for a capture
+/// to record their state ([`snapshot::TargetThread::cap`]).
 ///
 /// # Errors
 /// `OUT_OF_MEMORY` when the heap refuses the list.
-fn derive_registered(
+fn registered_threads(
     entry: &mut process::ProcessEntry,
 ) -> Result<Vec<snapshot::TargetThread>, snapshot::Failure>
 {
@@ -3327,13 +3323,10 @@ fn derive_registered(
         {
             break;
         };
-        if let Ok(cap) = syscall::cap_derive(thread.cap, syscall_abi::RIGHTS_THREAD_OBSERVE)
-        {
-            out.push(snapshot::TargetThread {
-                index: (i as u64).saturating_add(1),
-                cap: process::CapGuard::new(cap),
-            });
-        }
+        out.push(snapshot::TargetThread {
+            index: (i as u64).saturating_add(1),
+            cap: thread.cap,
+        });
     }
     Ok(out)
 }

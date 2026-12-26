@@ -561,29 +561,27 @@ bounded at `FILE_CAP_CALL_TIMEOUT_MS` (10 s), past which the create, or the veri
 `FILE_REQUEST_DEADLINE_MS` (30 s), and for a fatal service 40 ms more for each page of the file, 194
 s at most, the longest one worker is held ([docs/ipc-interface.md](docs/ipc-interface.md) § Label
 13: `CREATE_FROM_FILE`). An agent's create (`CREATE_UNSEALED`) reads its file as `CREATE_FROM_FILE`
-does, under the same bounds. An app read
-(`READ_APP_FILE`) and a create from an app (`CREATE_FROM_APP`) wait on the directory servers their
-sender chose in the same way, each call bounded by what remains of the request's 30 s deadline
-(`APP_REQUEST_DEADLINE_MS`) as well, and so do an index's open (`OPEN_INDEX`), a member's read
-(`READ_MEMBER`) and a trust extension (`TRUST_EXTEND`) on the directory of a signed statement, under
-the same deadline. A `SNAPSHOT` or a `CHECKPOINT` holds one worker, and the target's address space,
-for its capture, and waits on the account the sender presents, each call on it bounded at
-`ACCOUNT_CALL_TIMEOUT_MS` (10 s) and all of them at `ACCOUNT_WAIT_MS` (30 s). A sender has one of
-these ten requests in flight at most (a
-`CHECKPOINT` counted under the process its handle names), and three wait on servers their senders
-chose in all, so they never take the last worker, two at most from senders other than the fatal
-services, so they never take the place kept for the fatal services (recorded at their create,
-`CREATE_FATAL`), and one at most from a process tree, its trees served in the order they were
-refused; a request past a bound is refused `BUSY` with its caps, and its caller sends it
-again after a pause (`process_table::client_waits`;
-[docs/ipc-interface.md](docs/ipc-interface.md) § Requests that wait on a sender's server).
-Under a capture's hold the worker calls only memmgr and writes no log line, so no held target can
-stall it ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 33: `SNAPSHOT`, § Label 35:
-`CHECKPOINT`). A `CHECKPOINT` takes the table lock under the hold too, once, to check that the
-quiesce point it found is still recorded. A caller past the
-four workers waits in the endpoint's queue. procmgr's own `ProcessInfo` names no procmgr endpoint,
-so its threads send no `REGISTER_THREAD` and start without waiting on one
-([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Thread registration).
+does, under the same bounds. An app read (`READ_APP_FILE`) and a create from an app
+(`CREATE_FROM_APP`) wait on the directory servers their sender chose in the same way, each call
+bounded by what remains of the request's 30 s deadline (`APP_REQUEST_DEADLINE_MS`) as well, and so
+do an index's open (`OPEN_INDEX`), a member's read (`READ_MEMBER`) and a trust extension
+(`TRUST_EXTEND`) on the directory of a signed statement, under the same deadline. A `SNAPSHOT` or a
+`CHECKPOINT` holds one worker, and the target's address space, for its capture, and waits on the
+account the sender presents, each call on it bounded at `ACCOUNT_CALL_TIMEOUT_MS` (10 s) and all of
+them at `ACCOUNT_WAIT_MS` (30 s), and on the swap service for `CAPTURE_SWAP_WAIT_MS` (30 s) at most.
+A sender has one of these ten requests in flight at most (a `CHECKPOINT` counted under the process
+its handle names), and three wait on servers their senders chose in all, so they never take the last
+worker, two at most from senders other than the fatal services, so they never take the place kept
+for the fatal services (recorded at their create, `CREATE_FATAL`), and one at most from a process
+tree, its trees served in the order they were refused; a request past a bound is refused `BUSY` with
+its caps, and its caller sends it again after a pause (`process_table::client_waits`;
+[docs/ipc-interface.md](docs/ipc-interface.md) § Requests that wait on a sender's server). Under a
+capture's hold the worker calls only memmgr and writes no log line, so no held target can stall it
+([docs/ipc-interface.md](docs/ipc-interface.md) § Label 33: `SNAPSHOT`, § Label 35: `CHECKPOINT`). A
+`CHECKPOINT` takes the table lock under the hold too, once, to check that the quiesce point it found
+is still recorded. A caller past the four workers waits in the endpoint's queue. procmgr's own
+`ProcessInfo` names no procmgr endpoint, so its threads send no `REGISTER_THREAD` and start without
+waiting on one ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Thread registration).
 
 The shared state is behind these locks:
 

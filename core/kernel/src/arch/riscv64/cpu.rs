@@ -952,7 +952,7 @@ pub fn user_copy_refused_fixup(pc: u64) -> Option<u64>
     let hi = core::ptr::addr_of!(__copy_user_fault_end) as u64;
     (lo..hi)
         .contains(&pc)
-        .then(|| core::ptr::addr_of!(__copy_user_refused) as u64)
+        .then_some(core::ptr::addr_of!(__copy_user_refused) as u64)
 }
 
 // ── Read-once copy ────────────────────────────────────────────────────────────

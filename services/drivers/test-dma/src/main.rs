@@ -1212,7 +1212,15 @@ fn serve(driver: &Driver, service_ep: u64, ipc_buf: *mut u64) -> !
             Err(refused) => refused.reply(),
         };
         // SAFETY: ipc_buf is the registered IPC buffer page.
-        let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+        if unsafe { ipc::ipc_reply(&reply, ipc_buf) }.is_err()
+        {
+            // An undelivered reply moves no cap (docs/ipc-design.md § Message
+            // Format), so a `copy_reply` leaves its copy here.
+            for &copy in reply.caps()
+            {
+                let _ = syscall::cap_delete(copy);
+            }
+        }
         if matches!(admitted, Ok(Op::Exit))
         {
             // Left raised: devmgr releases the device, and frees its

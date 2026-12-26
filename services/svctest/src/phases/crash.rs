@@ -34,8 +34,8 @@
 //! and is given back the same way, with a thread of svctest still waiting in a
 //! receive on it: the take-back ends that receive with `Interrupted`, a third
 //! registration succeeds without waiting for the thread, and the second's cap
-//! receives nothing more. With crashd staged (a manual boot of any other set) the endpoint is
-//! taken and the phase checks only the refusal.
+//! receives nothing more. With crashd staged (a manual boot of any other set)
+//! the endpoint is taken and the phase checks only the refusal.
 
 use std::os::seraph::process::ChildExt;
 use std::process::{Command, Stdio};
@@ -129,8 +129,8 @@ impl Registrant
 }
 
 /// How long [`StaleReceiver`]'s receive waits when nothing ends it: past the
-/// registration that takes its cap back, which takes procmgr's decliner `PARK_CHECK_MS` (100 ms) on
-/// an idle machine.
+/// take-back of its cap and the registration after that, which waits for
+/// procmgr's decliner, `PARK_CHECK_MS` (100 ms) at most on an idle machine.
 const STALE_RECEIVE_MS: u64 = 5_000;
 
 /// A thread of a crash service that is gone, waiting in a receive its cap was

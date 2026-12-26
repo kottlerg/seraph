@@ -19,14 +19,13 @@
 //!
 //! The decliner is a thread of its own so that a receive on the endpoint
 //! never waits behind procmgr's request workers. The handover sends nothing on
-//! the endpoint, which a thread of an earlier crash service can still be
-//! waiting on (below) and would then take: the worker serving the
-//! registration signals the decliner ([`park_decliner`]), which looks for the
-//! signal between two receives, so it parks holding no fault, and signals
-//! back. Its receive waits [`PARK_CHECK_MS`] at most, so the worker waits on
-//! procmgr's own thread alone, for a bounded time. The faults still queued
-//! are the new service's. No stop is involved, and no fault is ever left with
-//! a decliner that does not run.
+//! the endpoint: the worker serving the registration signals the decliner
+//! ([`park_decliner`]), which looks for the signal between two receives, so it
+//! parks holding no fault, and signals back. Its receive waits
+//! [`PARK_CHECK_MS`] at most, so the worker waits on procmgr's own thread
+//! alone, for a bounded time. The faults still queued are the new service's.
+//! No stop is involved, and no fault is ever left with a decliner that does
+//! not run.
 //!
 //! The service's `RECV` cap is derived from one procmgr keeps
 //! ([`Registrant`]) and revokes when it takes the endpoint back. The revoke

@@ -47,7 +47,8 @@
 //! makes and mints every launch view's job badge on; one on the tmpfs
 //! endpoint, one on the apps endpoint, and one drains the ends of launched
 //! processes and jobs, whose locks are their own (`tmpfs`, `apps`,
-//! `launch`). The view is read-only after `INIT`
+//! `launch`); and one waits for memmgr's donation-end signal
+//! ([`start_donation_end`]). The view is read-only after `INIT`
 //! apart from two tables, each behind its own lock, held for a lookup or an
 //! insert in it, never across a call and never with the other: the
 //! forwarded entries' caps and the session's volumes (`tree::Viewd`); the spaces
@@ -611,6 +612,7 @@ fn init_view(
         .collect();
     let [scratch, _] = init.charges;
     let apps = apps::Apps::start(endpoints.apps, scratch, places)?;
+    start_donation_end(tmpfs, apps);
     let rules = viewd_compose::rules::SessionRules {
         image: init.grants.as_ref().and_then(sets::read_grants),
         machine: init
@@ -632,6 +634,25 @@ fn init_view(
         ),
     );
     Ok((Box::leak(Box::new(viewd)), answer.reply(root)))
+}
+
+/// Bytes of stack the donation-end thread touches at its spawn
+/// (`std::os::seraph::thread::BuilderExt::spawn_backed`): more than its wait,
+/// its wake calls and a log line go down, so it takes no stack page when it
+/// first runs, which can be when memory is short.
+const DONATION_END_STACK_TOUCH_BYTES: usize = 32 * 1024;
+
+/// Have memmgr signal viewd the end of every donation it holds pages on, and
+/// start the thread that then has the tmpfs thread and the apps thread end the
+/// sessions whose client is gone. memmgr keeps one registration a process, so
+/// both endpoints share it. Without it, logged, such sessions are ended by
+/// the sweeps their endpoint's `FS_SESSION` requests make.
+fn start_donation_end(tmpfs: &'static tmpfs::Tmpfs, apps: &'static apps::Apps)
+{
+    fs_session::donation::spawn_for_loops::<DONATION_END_STACK_TOUCH_BYTES>(
+        "viewd-donation-end",
+        &[tmpfs.sweep_loop(), apps.sweep_loop()],
+    );
 }
 
 /// The pages memmgr charges viewd's own account (`QUERY_MEMORY_USAGE`

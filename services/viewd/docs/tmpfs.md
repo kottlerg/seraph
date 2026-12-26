@@ -123,7 +123,8 @@ fs-driver protocol's
   `FS_RELEASE_MEMORY` and `FS_CLOSE`.
 - **The un-badged kind.** `FS_MOUNT`, `FS_UNMOUNT`, `FS_ADD_SESSION_ENDPOINT` and
   `FS_END_SESSION_ENDPOINT` answer `UNKNOWN_OPCODE`: the tmpfs endpoint is no vfsd mount, and no
-  copy of it is un-badged.
+  cap on it handed out of the view service is un-badged. The one un-badged SEND is the donation-end
+  thread's, whose wake call the gate refuses (§ Threads and locks).
 
 A removal closes every open of the removed file, and the pages lent on them go back; a
 removed socket or FIFO takes its kernel objects with it (§ Sockets and FIFOs).
@@ -212,6 +213,18 @@ forwards its `/scratch` to, read and write ([launch.md](launch.md) § The launch
 ---
 
 ## Threads and locks
+
+One more thread waits for memmgr's donation-end signal
+([memmgr's IPC interface](../../memmgr/docs/ipc-interface.md) § Label 34), which the view service
+registers for once at `INIT`, for the tmpfs and the apps endpoint together, since memmgr keeps one
+registration a process (`fs_session::donation`, `main.rs`). At a signal it marks a sweep on both
+endpoints, then wakes each with a call. The endpoint's thread takes its mark after its turn's reply
+and ends every session whose client holds no copy of its liveness cap any more, so a client that is
+gone gives back what it held here without another client's `FS_SESSION`. Without the registration,
+logged, those sessions end at the endpoint's next sweep on `FS_SESSION`
+([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) § Label 18). The marks come before the
+wakes, so a signal reaches both; the next signal waits for the wakes, up to one request of the apps
+endpoint ([apps.md](apps.md) § Threads and locks).
 
 One thread receives on the tmpfs endpoint, so the trees see one request at a time; the view
 service's request thread makes a job's tree on a `JOB_BADGE`, and the launch drain thread ends it at

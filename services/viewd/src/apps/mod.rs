@@ -55,7 +55,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use fs_session::charged::PageWindow;
 use fs_session::sessions::Sessions;
-use fs_session::sweep::SweepSchedule;
+use fs_session::sweep::{SweepMark, SweepSchedule};
 use ipc::IpcMessage;
 use ipc::gate::{Admitted, gate};
 use ipc::serve::{Reply, next_request};
@@ -75,6 +75,10 @@ const NODE_WINDOW_PAGES: u64 = 1 << 12;
 
 const _: () =
     assert!(NODE_WINDOW_PAGES >= (files::OPENS_MAX * objsig::app::tree::MAX_NODE_LEVELS) as u64);
+
+/// Left by the donation-end thread when memmgr signals the end of a donation
+/// (`crate::start_donation_end`); the apps thread takes it after a turn.
+static SWEEP: SweepMark = SweepMark::new();
 
 /// What a success reply left in the reply slot hands the client, undone when
 /// that reply is not delivered, since the client then holds no cap through
@@ -191,6 +195,13 @@ impl Apps
         .ok()
     }
 
+    /// The mark the apps thread takes when a donation has ended, and the
+    /// endpoint it is woken on.
+    pub(crate) fn sweep_loop(&self) -> (&'static SweepMark, u64)
+    {
+        (&SWEEP, self.endpoint)
+    }
+
     fn sessions(&self) -> MutexGuard<'_, Sessions<Pages>>
     {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
@@ -242,7 +253,30 @@ impl Apps
                     viewd_apps::REQUEST_DEADLINE_MS
                 );
             }
+            self.sweep_marked(&mut sweeps, &mut pending, &mut reply, ipc_buf);
         }
+    }
+
+    /// Sweep the sessions when a donation has ended since the last turn
+    /// ([`fs_session::donation`]): the turn's reply goes out first, and
+    /// `pending` is settled by it.
+    fn sweep_marked(
+        &self,
+        sweeps: &mut SweepSchedule,
+        pending: &mut Option<Undo>,
+        reply: &mut Reply,
+        ipc_buf: *mut u64,
+    )
+    {
+        if !SWEEP.take()
+        {
+            return;
+        }
+        // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
+        unsafe { reply.flush(self.endpoint, ipc_buf) };
+        self.settle(pending, reply);
+        fs_session::request::sweep_sessions(&self.sessions, sweeps);
+        self.drop_ended_opens();
     }
 
     /// After the send of the slot's reply: undo `pending` when that reply was

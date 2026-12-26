@@ -45,9 +45,11 @@ The crate owns:
   sets of `ENDPOINTS_PER_SET` (64); a session records the tag of the endpoint it was started on
   (`endpoints::tag_of`, zero for the service endpoint), and `Sessions::end_sessions_on` ends
   every session of an ended endpoint.
-- The end of a donation: `donation` registers the donation-end Notification with memmgr, runs
-  the thread that waits on it, marks a sweep pending, and wakes the service loop with a
-  `LOOP_WAKE` call; the sweep schedule (`sweep::SweepSchedule`) sweeps on `FS_SESSION` too.
+- The end of a donation: `donation` registers the donation-end Notification with memmgr and runs
+  the thread that waits on it, which marks a sweep pending on each service loop of the driver
+  (`sweep::SweepMark`) and wakes it with a `LOOP_WAKE` call (`sweep::mark_and_wake`); a driver of
+  several endpoints registers once for all of them. The sweep schedule (`sweep::SweepSchedule`)
+  sweeps on `FS_SESSION` too.
 
 No filesystem notion is in the crate: an open's state words are the driver's own, which the crate
 stores and hands back, and a lent page holds what the driver's closure copies in.
@@ -168,7 +170,7 @@ session/
     ├── paged.rs                # PageSource, PagedWords, PagedU32: tables in granted pages
     ├── pool.rs                 # SessionPool: session, open and lent-page records
     ├── pool_model.rs           # The pool's model-based property (test only)
-    ├── sweep.rs                # SweepSchedule: when FS_SESSION sweeps
+    ├── sweep.rs                # SweepSchedule: when FS_SESSION sweeps; SweepMark: a donation's end
     ├── endpoints.rs            # Endpoints: the per-session endpoints vfsd adds
     ├── charged.rs              # Grant, PageWindow, request_page, release_page (seraph)
     ├── sessions.rs             # Sessions: the driver's table and its cap calls (seraph)

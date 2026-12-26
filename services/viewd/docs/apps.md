@@ -194,12 +194,13 @@ from the label and the kind of cap alone, which handler serves it:
   `FS_OPEN_FIFO_READ` and `FS_OPEN_FIFO_WRITE`, which no app tree has a node for. None changes
   anything. The gate refuses, `REQUEST_REFUSED`, each that a cap's kind or rights do not admit: an
   app cap carries neither `WRITE` nor `MUTATE_DIR`, and the gate admits a mount label only on the
-  un-badged SEND, of which no copy exists. `viewd_apps::action` refuses each the gate admits,
+  un-badged SEND, which no client holds. `viewd_apps::action` refuses each the gate admits,
   `FS_OPEN_FIFO_READ` on a node cap that carries `READ` among them, `PERMISSION_DENIED`, whatever
   rights the cap carries: an `FS_WRITE_MEMORY` source page goes back in the reply, every other cap
   the request carries is deleted.
 - **The un-badged SEND.** The gate admits only `FS_MOUNT`, `FS_UNMOUNT`, `FS_ADD_SESSION_ENDPOINT`
-  and `FS_END_SESSION_ENDPOINT` on it, and refuses every other request on it `REQUEST_REFUSED`.
+  and `FS_END_SESSION_ENDPOINT` on it, and refuses every other request on it `REQUEST_REFUSED`,
+  the donation-end thread's wake call, the one made on it, among them.
 
 An `FS_READ_MEMORY` at or past the file's end answers with no byte and no cap. A reply that hands
 over an open, a session or a page and is not delivered is undone: the open closed, the session
@@ -217,6 +218,9 @@ procmgr's places for the senders other than the fatal services are held by reque
 this endpoint, the request the reach serves among them, neither ends while the thread waits, so the
 verification cannot be admitted: the wait ends at its bound, not earlier, and the app has no tree
 for that request.
+
+After a turn's reply the thread sweeps the sessions when a donation has ended, as the tmpfs thread
+does, on the mark the same donation-end thread leaves ([tmpfs.md](tmpfs.md) § Threads and locks).
 
 The store's file server is another process, which can take a request and never answer it. So every
 request on the apps endpoint has one deadline, `REQUEST_DEADLINE_MS` (8 s) from its receipt: each

@@ -318,7 +318,8 @@ a fifth; each is held for a lookup or a change, never across a call, and never w
 lock, the calls' lock or the walks' lock. One more thread receives on the tmpfs endpoint, under the
 tmpfs backend's own locks ([tmpfs.md](tmpfs.md) § Threads and locks), and one on the apps endpoint,
 under the apps backend's ([apps.md](apps.md) § Threads and locks); a namespace thread's walk to an
-in-memory tree or an app tree is a call to it, never a lock it shares.
+in-memory tree or an app tree is a call to it, never a lock it shares. A last thread waits for
+memmgr's donation-end signal and wakes those two ([tmpfs.md](tmpfs.md) § Threads and locks).
 
 
 

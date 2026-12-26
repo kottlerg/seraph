@@ -11,8 +11,8 @@
 //! kernel keeps the last `CSPACE_IPC_RECV_RESERVE` free slots for IPC
 //! capability transfer, so the general slots run out first: the fixture
 //! then spends that reserve on cap-bearing memmgr grants, which still land.
-//! Once the reserve is gone, memmgr's further grants fail at the reply-side
-//! pre-allocate, and the kernel's `MSG_CAP_SLOTS_MAX` pre-allocate fails every
+//! Once the reserve is gone, memmgr's further grants fail in the reply's
+//! capability transfer, and the kernel's `MSG_CAP_SLOTS_MAX` pre-allocate fails every
 //! `ipc_recv` before parking. The fixture then enters a
 //! `RecvGuard`-protected blocking receive loop on the endpoint, exactly as
 //! services do; the guard's streak escalates and the process exits with
@@ -203,8 +203,8 @@ pub fn main() -> !
     assert!(landed > 0, "no grant landed in the IPC receive reserve");
     std::os::seraph::log!("{landed} grants landed in the IPC receive reserve");
 
-    // A cap-bearing reply into the spent CSpace fails at the kernel's
-    // reply-side pre-allocate, and the caller is woken with a synthetic
+    // A cap-bearing reply into the spent CSpace fails in the kernel's
+    // capability transfer, and the caller is woken with a synthetic
     // IPC_REPLY_TRANSFER_FAILED reply. memmgr must undo each such request: a
     // grant's frames go back to the pool, uncharged from this process, and
     // its derived caps are deleted; a sub-node's handle state is dropped and

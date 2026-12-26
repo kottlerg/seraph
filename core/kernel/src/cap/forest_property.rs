@@ -250,10 +250,9 @@ impl World
     {
         let Space { id, cs } = self.spaces[space];
         // SAFETY: single-threaded test ownership of the leaked CSpace.
-        let idx = unsafe { (*cs).allocate_slot() }.expect("allocate slot");
-        // SAFETY: as above.
-        let slot = unsafe { (*cs).slot(idx.get()) }.expect("slot");
-        slot.fill(tag, Rights::NONE, 0, object_ptr(object));
+        let idx = unsafe { &*cs }
+            .insert_cap(tag, Rights::NONE, 0, object_ptr(object))
+            .expect("insert");
         let s = SlotId::current(id, idx);
         self.live.push(s);
         self.object.insert(key(s), object);
@@ -780,10 +779,9 @@ fn every_seeded_interleaving_of_forest_edits_keeps_the_forest_and_its_reach()
 fn occupy_with(cs: *mut CSpace, id: CSpaceId, object: usize) -> SlotId
 {
     // SAFETY: single-threaded test ownership of the leaked CSpace.
-    let idx = unsafe { (*cs).allocate_slot() }.expect("allocate slot");
-    // SAFETY: as above.
-    let slot = unsafe { (*cs).slot(idx.get()) }.expect("slot");
-    slot.fill(CapTag::Endpoint, Rights::NONE, 0, object_ptr(object));
+    let idx = unsafe { &*cs }
+        .insert_cap(CapTag::Endpoint, Rights::NONE, 0, object_ptr(object))
+        .expect("insert");
     SlotId::current(id, idx)
 }
 

@@ -31,7 +31,7 @@
 //! - `deriv_next_sibling` / `deriv_prev_sibling`: intrusive doubly-linked list
 //!   of slots derived from the same parent
 //!
-//! On a Null slot the derivation fields hold free-list state
+//! On a Null slot the first derivation field links the stack of recycled slots
 //! (core/kernel/docs/capability-internals.md § Free Slot Tracking); do not
 //! read derivation fields on Null slots — every derivation-field access here
 //! resolves through the occupancy gate in `resolve_slot`.
@@ -55,10 +55,9 @@ const WRITE_LOCKED: u32 = u32::MAX;
 /// Shared derivation tree lock.
 ///
 /// Acquire for writing before reading or modifying the `deriv_*` fields of
-/// any occupied slot, in any `CSpace`; the `CSpace` spinlock guards slot
-/// occupancy and the free list instead (see the lock-domain split on
-/// `CSpace` and core/kernel/docs/capability-internals.md § Global Derivation
-/// Lock).
+/// any occupied slot, in any `CSpace`, and before freeing one (see the
+/// lock-domain split on `CSpace` and
+/// core/kernel/docs/capability-internals.md § Global Derivation Lock).
 pub static DERIVATION_LOCK: DerivationLock = DerivationLock::new();
 
 /// Spin-based reader/writer lock protecting the capability derivation tree.
@@ -188,10 +187,20 @@ impl DerivationLock
             );
             loop
             {
-                if self
-                    .state
-                    .compare_exchange_weak(0, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
+                // Read before the compare: a failed one still takes the
+                // word's cache line for writing, so waiters that only
+                // compare pass it among themselves, and the holder's stamps
+                // and its release, on the same line, wait for it.
+                if self.state.load(Ordering::Relaxed) == 0
+                    && self
+                        .state
+                        .compare_exchange_weak(
+                            0,
+                            WRITE_LOCKED,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
                 {
                     break;
                 }
@@ -270,7 +279,7 @@ pub(crate) unsafe fn resolve_slot(id: SlotId) -> Option<&'static super::slot::Ca
     let cs = unsafe { &*cs_ptr };
     let slot = cs.slot(id.index.get())?;
     // Occupancy gate: a Null slot is not a derivation node — its `deriv_*`
-    // fields are free-list state (core/kernel/docs/capability-internals.md
+    // fields hold free-slot links (core/kernel/docs/capability-internals.md
     // § Free Slot Tracking), which a derivation-side write would corrupt
     // into handing out an occupied slot. A stale `SlotId` naming a freed
     // slot resolves to `None` and the caller skips the edit. The gate is
@@ -746,27 +755,13 @@ unsafe fn unlink_free_collect(id: SlotId) -> Option<NonNull<KernelObjectHeader>>
 
     let cs_ptr = crate::cap::lookup_cspace(id.cspace_id, id.epoch)?;
 
-    // Take cspace.lock around the slot read + free_slot so the freelist
-    // mutation cannot tear against a concurrent SYS_CAP_CREATE_* on the
-    // same cspace; it nests inside DERIVATION_LOCK
-    // (core/kernel/docs/scheduling-internals.md § Lock Hierarchy).
-    // SAFETY: cspace registry lookup validated; CSpace pointer lives as
-    // long as the registry entry.
-    let lock = unsafe { &(*cs_ptr).lock };
-    // SAFETY: lock_raw/unlock_raw paired.
-    let saved = unsafe { lock.lock_raw() };
-    // SAFETY: lock held; aliasing prevented.
+    // SAFETY: a registry-resolved CSpace stays allocated while
+    // DERIVATION_LOCK is held.
     let cs = unsafe { &*cs_ptr };
     let obj_ptr = cs
         .slot(id.index.get())
         .and_then(super::slot::CapabilitySlot::object);
     cs.free_slot(id.index.get());
-    // SAFETY: cspace registry lookup validated; CSpace pointer lives as
-    // long as the registry entry.
-    let lock = unsafe { &(*cs_ptr).lock };
-    // SAFETY: paired with lock_raw above.
-    unsafe { lock.unlock_raw(saved) };
-
     obj_ptr
 }
 
@@ -786,9 +781,8 @@ unsafe fn unlink_free_collect(id: SlotId) -> Option<NonNull<KernelObjectHeader>>
 /// production contract; these tests assert only after `write_unlock`, so
 /// a failing assertion unwinds without wedging the other tests on the
 /// lock (the `debug_assert!`s reachable under the hold —
-/// `revoke_subtree_batch`'s hoist-link check and the free-list link
-/// rewrites reached through `free_slot` — guard conditions these tests
-/// never provoke).
+/// `revoke_subtree_batch`'s hoist-link check and `free_slot`'s refusal of an
+/// empty slot — guard conditions these tests never provoke).
 #[cfg(test)]
 pub(crate) mod harness
 {
@@ -810,15 +804,15 @@ pub(crate) mod harness
     pub(crate) fn occupy(cs: *mut CSpace, id: crate::cap::slot::CSpaceId) -> SlotId
     {
         // SAFETY: single-threaded test ownership of the leaked CSpace.
-        let idx = unsafe { (*cs).allocate_slot() }.expect("allocate slot");
-        // SAFETY: as above.
-        let slot = unsafe { (*cs).slot(idx.get()) }.expect("slot");
-        slot.fill(
-            CapTag::Endpoint,
-            crate::cap::slot::Rights::NONE,
-            0,
-            NonNull::dangling(),
-        );
+        let cs = unsafe { &*cs };
+        let idx = cs
+            .insert_cap(
+                CapTag::Endpoint,
+                crate::cap::slot::Rights::NONE,
+                0,
+                NonNull::dangling(),
+            )
+            .expect("insert");
         SlotId::current(id, idx)
     }
 

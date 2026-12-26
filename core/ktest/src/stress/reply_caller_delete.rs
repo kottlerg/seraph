@@ -28,7 +28,7 @@
 //!
 //! Each round binds a fresh caller to a fresh server through a fresh
 //! endpoint, in one of three kinds that rotate by round: a call answered with
-//! a reply carrying one capability (the pre-allocation path), a call answered
+//! a reply carrying one capability (the transfer path), a call answered
 //! with a reply carrying one data word, and a fault (the caller stores to an
 //! unmapped VA, with the endpoint bound as its fault handler) answered with a
 //! `FAULT_REPLY_RESUME` fault reply (the fault-reply path; a resumed faulter

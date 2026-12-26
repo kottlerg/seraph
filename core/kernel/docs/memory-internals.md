@@ -249,7 +249,7 @@ server that hands a page out can tell when the client's mappings are gone. For t
 client's capability must stop new mappings, including a `SYS_MEM_MAP` already past its first handle
 lookup. After pinning its frames and fencing, `SYS_MEM_MAP` resolves the Memory handle a second
 time, and it refuses the map with `InvalidCapability` if the slot no longer names the same object. A
-revoke clears the slot under its CSpace's lock before the issuer's later `CAP_INFO_MEMORY_MAPPINGS`,
+revoke clears the slot before the issuer's later `CAP_INFO_MEMORY_MAPPINGS`,
 which fences before it reads the counts. Either the second lookup sees the cleared slot, or the
 issuer's count sees the pins and then every leaf the map installs. `SYS_MEMORY_ZERO`,
 `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY` resolve their handles again for each batch, after their

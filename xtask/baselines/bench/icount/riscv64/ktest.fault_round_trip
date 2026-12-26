@@ -1,11 +1,11 @@
 # bench baseline, written by `cargo xtask bench-baseline`
 # Format: xtask/README.md (`cargo xtask bench-check`).
-placement=apart leg=total cpus=4 unit=cycles p50=6568
+placement=apart leg=total cpus=4 unit=cycles p50=6503
 placement=same leg=delivery cpus=1 unit=cycles p50=1801
 placement=same leg=delivery cpus=4 unit=cycles p50=1801
-placement=same leg=handler cpus=1 unit=cycles p50=1569
-placement=same leg=handler cpus=4 unit=cycles p50=1569
-placement=same leg=resume cpus=1 unit=cycles p50=1223
-placement=same leg=resume cpus=4 unit=cycles p50=1223
-placement=same leg=total cpus=1 unit=cycles p50=4593
-placement=same leg=total cpus=4 unit=cycles p50=4593
+placement=same leg=handler cpus=1 unit=cycles p50=1563
+placement=same leg=handler cpus=4 unit=cycles p50=1563
+placement=same leg=resume cpus=1 unit=cycles p50=1164
+placement=same leg=resume cpus=4 unit=cycles p50=1164
+placement=same leg=total cpus=1 unit=cycles p50=4528
+placement=same leg=total cpus=4 unit=cycles p50=4528

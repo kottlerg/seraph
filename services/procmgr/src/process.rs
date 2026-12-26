@@ -3723,19 +3723,26 @@ pub fn create_process_from_bytes(
 ///
 /// # Errors
 /// `INVALID_ELF` for an image `process_table::image_load` refuses, or one
-/// with a segment outside the file or with more file data than memory.
+/// with a segment outside the file or with more file data than memory;
+/// `OUT_OF_MEMORY` when the heap refuses the list.
 fn image_segments(ehdr: &elf::Elf64Ehdr, module_bytes: &[u8])
 -> Result<Vec<elf::LoadSegment>, u64>
 {
-    // A segment the iterator refuses counts as nothing here and is refused by
-    // the collect.
+    // A segment the iterator refuses counts as nothing here and is refused
+    // below.
     process_table::image_load::check(
         elf::load_segments(ehdr, module_bytes)
             .map(|segment| segment.map_or((0, 0), |s| (s.vaddr, s.memsz))),
     )?;
-    elf::load_segments(ehdr, module_bytes)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| procmgr_errors::INVALID_ELF)
+    let mut segments = Vec::new();
+    segments
+        .try_reserve_exact(elf::load_segments(ehdr, module_bytes).count())
+        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+    for segment in elf::load_segments(ehdr, module_bytes)
+    {
+        segments.push(segment.map_err(|_| procmgr_errors::INVALID_ELF)?);
+    }
+    Ok(segments)
 }
 
 /// The load bias of an image of `kind` whose load span before the bias is
@@ -3770,18 +3777,29 @@ fn image_bias(
 }
 
 /// The page-rounded `[start, end)` spans of the executable segments of
-/// `segments` at `bias`; `None` when an address overflows.
-fn text_spans(segments: &[elf::LoadSegment], bias: u64) -> Option<Vec<(u64, u64)>>
+/// `segments` at `bias`.
+///
+/// # Errors
+/// `INVALID_ELF` when an address overflows; `OUT_OF_MEMORY` when the heap
+/// refuses the list.
+fn text_spans(segments: &[elf::LoadSegment], bias: u64) -> Result<Vec<(u64, u64)>, u64>
 {
-    segments
+    let span = |seg: &elf::LoadSegment| {
+        let start = seg.vaddr.checked_add(bias)?;
+        let end = start.checked_add(seg.memsz)?.checked_add(0xFFF)?;
+        Some((start & !0xFFF, end & !0xFFF))
+    };
+    let mut spans = Vec::new();
+    spans
+        .try_reserve_exact(segments.len())
+        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+    for seg in segments
         .iter()
         .filter(|seg| seg.executable && seg.memsz != 0)
-        .map(|seg| {
-            let start = seg.vaddr.checked_add(bias)?;
-            let end = start.checked_add(seg.memsz)?.checked_add(0xFFF)?;
-            Some((start & !0xFFF, end & !0xFFF))
-        })
-        .collect()
+    {
+        spans.push(span(seg).ok_or(procmgr_errors::INVALID_ELF)?);
+    }
+    Ok(spans)
 }
 
 /// The bootstrap layout of a process restored from `checkpoint`'s layout
@@ -3797,7 +3815,8 @@ fn text_spans(segments: &[elf::LoadSegment], bias: u64) -> Option<Vec<(u64, u64)
 /// base off a page, or a restore stack pointer outside the stack's
 /// reservation, the `MAX_PROCESS_STACK_PAGES` pages below its top that hold
 /// its committed pages and its demand growth;
-/// `INVALID_ELF` when a segment's address overflows.
+/// `INVALID_ELF` when a segment's address overflows; `OUT_OF_MEMORY` when the
+/// heap refuses the list of the text's spans.
 fn restored_layout(
     checkpoint: &process_table::restore::Layout,
     image_key: &process_table::image_share::ImageKey,
@@ -3810,7 +3829,7 @@ fn restored_layout(
         hash: image_key.hash,
         len: image_key.len,
     };
-    let text = text_spans(segments, bias).ok_or(procmgr_errors::INVALID_ELF)?;
+    let text = text_spans(segments, bias)?;
     if !checkpoint.binds(image, &text)
     {
         return Err(procmgr_errors::NOT_RESTORABLE);
@@ -3875,7 +3894,8 @@ struct SharedImage
 /// child is pinned, the bias is not a whole number of pages (the object's
 /// bytes would depend on it), the layout shares nothing
 /// ([`image_share::share_layout`]), a segment's file range leaves the image
-/// (the private load then refuses it), or the object cannot be had.
+/// (the private load then refuses it), the heap refuses a list, or the object
+/// cannot be had.
 fn share_image(
     self_aspace: u64,
     segments: &[elf::LoadSegment],
@@ -3891,18 +3911,18 @@ fn share_image(
     {
         return None;
     }
-    let spans: Vec<SegmentSpan> = segments
-        .iter()
-        .map(|seg| SegmentSpan {
-            vaddr: seg.vaddr,
-            memsz: seg.memsz,
-            writable: seg.writable,
-        })
-        .collect();
+    let mut spans: Vec<SegmentSpan> = Vec::new();
+    spans.try_reserve_exact(segments.len()).ok()?;
+    spans.extend(segments.iter().map(|seg| SegmentSpan {
+        vaddr: seg.vaddr,
+        memsz: seg.memsz,
+        writable: seg.writable,
+    }));
     let layout = image_share::share_layout(&spans)?;
     // Each shared segment's file bytes, at most its size in memory, and the
     // object byte they start at.
     let mut parts: Vec<(usize, &[u8])> = Vec::new();
+    parts.try_reserve_exact(segments.len()).ok()?;
     for (seg, slot) in segments.iter().zip(&layout.segments)
     {
         let Some(slot) = slot

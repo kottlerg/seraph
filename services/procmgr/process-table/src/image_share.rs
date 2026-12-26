@@ -78,14 +78,16 @@ fn page_span(seg: &SegmentSpan) -> Option<(u64, u64)>
 ///
 /// Returns `None`, so the image is loaded private whole, when no segment is
 /// shared, when a segment's end overflows, when the object's pages overflow,
-/// or when a shared segment's pages meet another segment's, which could then
-/// not both be attached. A create gives it no such image: it refuses one
+/// when the heap refuses the layout, or when a shared segment's pages meet
+/// another segment's, which could then not both be attached. A create gives it no such image: it refuses one
 /// before it loads anything ([`crate::image_load::check`]).
 #[must_use]
 pub fn share_layout(segments: &[SegmentSpan]) -> Option<ShareLayout>
 {
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(segments.len()).ok()?;
     let mut layout = ShareLayout {
-        segments: Vec::with_capacity(segments.len()),
+        segments: slots,
         pages: 0,
     };
     for (i, seg) in segments.iter().enumerate()

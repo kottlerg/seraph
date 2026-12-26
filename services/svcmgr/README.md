@@ -68,6 +68,8 @@ svcmgr/
 │   ├── death_queues.rs            # Death-queue ring capacity and first pool
 │   ├── endowed_servers.rs         # Liveness of vfsd and devmgr before
 │   │                              # reconciliation records them
+│   ├── headroom.rs                # svcmgr's own CSpace held above its
+│   │                              # low-water mark
 │   ├── service.rs                 # ServiceEntry, RestartRecipe, SvcmgrCaps,
 │   │                              # restart-policy constants
 │   ├── sink_bound.rs              # svcmgr's log calls (the crate's log!)
@@ -94,7 +96,8 @@ svcmgr/
 │                                  # parser, the death correlator and
 │                                  # cap decoding (`death_tag`, `death_caps`),
 │                                  # the stop eligibility rule
-│                                  # (`stop::stop_refusal`), the order
+│                                  # (`stop::stop_refusal`), the resolution of
+│                                  # a published name (`resolve`), the order
 │                                  # of the SET_DRIVERS_DIR step and its
 │                                  # liveness reads (`drivers_dir::run`),
 │                                  # the serial clients' deferral and
@@ -218,6 +221,28 @@ svcmgr reads only `/system/config/svcmgr/services/`, through its signed index. T
 either. The test gating contract — copy a `tests/<harness>.svc` into
 `services/` between build and run — is owned by
 [docs/testing.md](../../docs/testing.md).
+
+---
+
+## CSpace headroom
+
+svcmgr keeps a few capabilities for each service it supervises and one for each name it publishes,
+so its `CSpace`'s slots grow with the services it launches. It holds its headroom above a low-water
+mark through `std::os::seraph::CSpaceHeadroom`, whose rule
+[runtime/ruststd/README.md](../../runtime/ruststd/README.md) § CSpace slot headroom states: below
+`CSPACE_LOW_WATER` plus a page's slots, or a growth budget below a page, it funds the slot-page pool
+from memmgr for `CSPACE_TOPUP_SLOTS` ([`headroom.rs`](src/headroom.rs)). The mark is the slots one
+launch takes apart from its recipe's names, 42.
+
+svcmgr holds it before each turn of its main loop and before it stores a `PUBLISH_ENDPOINT`'s
+capability, and, with a slot more for each name the recipe seeds or provides, before each launch,
+each restart, and each endpoint it creates ahead of a seed cycle. A failed top-up is retried at the
+next hold, and the main loop logs a run of them once. While a top-up is refused, a publish is
+answered `REGISTER_REJECTED`, and a launch or restart the free slots do not cover fails as refused
+for want of memory before it creates anything, so a restart waits for memory
+([docs/restart-protocol.md](docs/restart-protocol.md) § Decision tree). Any other request keeps no
+capability. A name's derive that fails for want of a slot all the same leaves the name published
+([docs/ipc-interface.md](docs/ipc-interface.md) § Label 4: `QUERY_ENDPOINT`).
 
 ---
 

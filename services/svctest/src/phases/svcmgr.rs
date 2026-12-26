@@ -42,8 +42,8 @@ pub fn phases() -> &'static [Phase]
             run: svcmgr_published_send_badged_phase,
         },
         Phase {
-            name: "svcmgr_stray_cap_flood",
-            run: svcmgr_stray_cap_flood_phase,
+            name: "svcmgr_stray_caps",
+            run: svcmgr_stray_caps_phase,
         },
         Phase {
             name: "svcmgr_seed_only_names_refused",
@@ -1071,11 +1071,8 @@ fn svcmgr_published_send_badged_phase(_caps: &Caps)
     );
 }
 
-/// Calls of one stray-cap case. Each call through a svcmgr that kept the
-/// caps a request carries leaves `MSG_CAP_SLOTS_MAX` slots taken in its
-/// `CSpace`, so the calls outnumber the slots svcmgr holds free, which it
-/// grows only when it spawns a thread, with margin.
-const STRAY_CAP_CALLS: usize = 512;
+/// Calls of one stray-cap case, each checked before the next.
+const STRAY_CAP_CALLS: usize = 8;
 
 /// A request on `svcmgr.grant`, sent with `MSG_CAP_SLOTS_MAX` caps, and the
 /// refusal it must get.
@@ -1141,20 +1138,18 @@ const STRAY_CAP_CASES: [StrayCapCase; 7] = [
 /// `PUBLISH_ENDPOINT` stores: each [`STRAY_CAP_CASES`] case is sent
 /// [`STRAY_CAP_CALLS`] times on the `svcmgr.grant` seed (`caps[20]`), the
 /// one `SEND|GRANT` svctest holds on svcmgr's endpoint, each call carrying
-/// `MSG_CAP_SLOTS_MAX` stray SENDs, and must get the case's reply, carry no
-/// cap back, and move every cap out of svctest's `CSpace`.
-///
-/// A svcmgr that kept them runs out of `CSpace` slots within one case. Its
-/// receive then fails before it parks (`SYS_IPC_RECV`'s `OutOfMemory`), and
-/// its `RecvGuard` ends it (docs/ipc-design.md § Receive-Failure Policy):
-/// the call in flight is never answered, and svcmgr's death is a system
-/// death (docs/supervision.md § Core Set and System Death), so the boot
-/// ends without its pass marker, or its run timeout classifies it a `HANG`.
-fn svcmgr_stray_cap_flood_phase(caps: &Caps)
+/// `MSG_CAP_SLOTS_MAX` stray SENDs on an endpoint of svctest's, and must get
+/// the case's reply, carry no cap back, move every cap out of svctest's
+/// `CSpace`, and leave svctest's own cap the endpoint's only reference: a cap
+/// svcmgr kept would be another. svcmgr grows its `CSpace` as it fills
+/// (`services/svcmgr/README.md` § `CSpace` headroom), so kept caps would cost it
+/// memory for the boot and no call would fail.
+fn svcmgr_stray_caps_phase(caps: &Caps)
 {
     let grant = caps.svcmgr_grant;
     assert_ne!(grant, 0, "svcmgr stray caps: no svcmgr.grant seed");
     let ipc_buf = std::os::seraph::current_ipc_buf();
+    let probe = std::os::seraph::create_endpoint().expect("svcmgr stray caps: probe endpoint");
     for case in &STRAY_CAP_CASES
     {
         let what = case.what;
@@ -1164,7 +1159,7 @@ fn svcmgr_stray_cap_flood_phase(caps: &Caps)
             let mut sent = [0u64; syscall_abi::MSG_CAP_SLOTS_MAX];
             for stray in &mut sent
             {
-                *stray = syscall::cap_derive(grant, syscall::RIGHTS_EP_SEND)
+                *stray = syscall::cap_derive(probe, syscall::RIGHTS_EP_SEND)
                     .expect("cap_derive of a stray cap");
             }
             let mut builder = ipc::IpcMessage::builder(label).bytes(0, case.name);
@@ -1194,8 +1189,14 @@ fn svcmgr_stray_cap_flood_phase(caps: &Caps)
                     "svcmgr {what} call {call}: a cap it carried stayed with svctest"
                 );
             }
+            assert_eq!(
+                syscall::cap_info(probe, syscall::CAP_INFO_SOLE_REFERENCE),
+                Ok(1),
+                "svcmgr {what} call {call}: svcmgr kept a cap the request carried"
+            );
         }
     }
+    let _ = syscall::cap_delete(probe);
 }
 
 /// The names `svcmgr_seed_only_names_refused_phase` checks `QUERY_ENDPOINT`

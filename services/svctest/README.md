@@ -752,13 +752,13 @@ processes of the system, until a system core is evicted, then faults of its jobs
 chooses, until a system core and then a core of the session's owner have been evicted, the system
 keeping a core throughout; and crashme in its `oom-hold` mode, created by a job-leader session's
 host and ended by `INTERRUPT` with the destroy default, to leave no new core and no new flagged
-slot. The svcmgr stray-cap phase floods svcmgr, through `caps[20]`, with 512 calls of each of seven
+slot. The svcmgr stray-cap phase sends svcmgr, through `caps[20]`, eight calls of each of seven
 cases, every call carrying `MSG_CAP_SLOTS_MAX` caps, each refused `REQUEST_REFUSED` for its own
 reason: an unknown label, `HANDOVER_COMPLETE` and `PUBLISH_ENDPOINT` for their missing right,
 `STOP_CANDIDATE`, `LIST_CANDIDATES` and `LIST_STOP_SOURCES` for the badge's kind, a client one, and
-`QUERY_ENDPOINT` for its cap count. It requires each call's reply, with no cap, and each cap to
-leave svctest's `CSpace`. A svcmgr that kept the caps exhausts its `CSpace` within one case, its
-failing receive ends it, and its death is a system death, so the boot ends without the pass marker.
+`QUERY_ENDPOINT` for its cap count. The caps are SENDs on an endpoint of svctest's. The phase
+requires each call's reply, with no cap, each cap to leave svctest's `CSpace`, and svctest's own cap
+to be the endpoint's only reference afterwards, so svcmgr kept none.
 `caps[6]` is a `SEND|GRANT` on the master log endpoint badged `LOG_QUERY_AUTHORITY` ([logd IPC
 interface](../logd/docs/ipc-interface.md) § Queries); the `logd_death_forward` phase reads the
 retired slots and history of its two dead children, which register one name, through it, requires

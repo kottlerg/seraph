@@ -405,13 +405,17 @@ fn publish_provided(
 /// launch and every restart of that recipe, and a call made through it waits
 /// in the endpoint's queue, svcmgr holding the source, until `def`'s launch
 /// receives on it. The endpoint is then the one [`launch`] takes for `def`.
-/// `None`, logged, with nothing left created or reserved, when the create, a
-/// derive or a publish fails: the seeds of `def`'s names made before its
+/// `None`, logged, with nothing left created or reserved, when svcmgr's
+/// `CSpace` has no headroom for them or the create, a derive or a publish
+/// fails: the seeds of `def`'s names made before its
 /// launch then resolve to nothing, as a seed of a provider not yet launched
 /// does.
 pub(crate) fn precreate(def: &Definition, registry: &mut registry::Registry) -> Option<u64>
 {
-    let Some(endpoint) = std::os::seraph::create_endpoint()
+    let endpoint = crate::headroom::hold_for(def.provides.len())
+        .then(std::os::seraph::create_endpoint)
+        .flatten();
+    let Some(endpoint) = endpoint
     else
     {
         crate::log!(warn: "seed cycle: {} endpoint create failed", def.name);
@@ -636,7 +640,10 @@ fn assemble_provided_boot_caps(
 /// outlives the instance, and the caller routes the death. Returns the
 /// failure if any step fails, the class of the create's own cause
 /// ([`walk_and_create_from_file`]: [`CreateFailure::NotRead`] when the binary
-/// was not read) or [`CreateFailure::Other`] for a step after it;
+/// was not read), [`CreateFailure::OutOfMemory`] when svcmgr's `CSpace` has
+/// no headroom for the launch, which then creates nothing
+/// ([`crate::headroom::hold_for`]), or [`CreateFailure::Other`] for a step
+/// after the create;
 /// in that case the child has been destroyed and any resolved seed caps
 /// and its node handle have been released, and `precreated` is left to the
 /// caller; a create whose reply caps never reach svcmgr (see
@@ -675,6 +682,11 @@ pub fn launch(
     precreated: u64,
 ) -> Result<Launched, CreateFailure>
 {
+    if !crate::headroom::hold_for(def.seed.len().saturating_add(def.provides.len()))
+    {
+        crate::log!(warn: "launch {}: no CSpace headroom", def.name);
+        return Err(CreateFailure::OutOfMemory);
+    }
     let (argv_blob, argv_count) = build_blob(&def.argv);
     let (env_blob, env_count) = build_blob(&def.env);
     let blobs = StartupBlobs {

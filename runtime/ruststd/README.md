@@ -426,6 +426,7 @@ if HEADROOM.failure_to_report() {     // once per run of refused top-ups
 
 The one-at-a-time and failure-run state is the `ruststd-pool-funding` crate's `LowWaterHold`,
 host-tested there. procmgr ([services/procmgr/README.md](../../services/procmgr/README.md)
+§ CSpace headroom), svcmgr ([services/svcmgr/README.md](../../services/svcmgr/README.md)
 § CSpace headroom), devmgr
 ([services/devmgr/docs/responsibilities.md](../../services/devmgr/docs/responsibilities.md)
 § CSpace headroom) and vfsd

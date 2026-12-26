@@ -76,6 +76,7 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use syscall::RIGHTS_EQ_POST;
 
+use logd_slot_table::cursor::{Cursor, Outcome, Step, Written};
 use logd_slot_table::subscriptions::{
     Chunk, FIXED, Pool, READER_CHUNKS, Reader, Refused, Subscription, Subscriptions, chunk_of,
 };
@@ -112,8 +113,9 @@ const SUBSCRIPTION_BIT: u64 = 1;
 /// Resync-notification bit the resync helper thread signals when its walk of
 /// procmgr's live badges ends.
 const RESYNC_WALK_DONE: u64 = 1;
-/// Resync-notification bit a death drain signals when it may have followed a
-/// dropped post: the main thread then starts a [`Resync`].
+/// Resync-notification bit the owner signals when a death drain may have
+/// followed a dropped post, and when a table has made enough slots
+/// ([`ask_resync`]): the main thread then starts a [`Resync`].
 const RESYNC_REQUESTED: u64 = 2;
 
 /// The identity asks the owner's queue holds for the asker thread
@@ -423,13 +425,13 @@ fn main() -> !
 fn declare_no_core(procmgr_ep: u64, ipc_buf: *mut u64)
 {
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let _ = unsafe {
+    let _ = capless(unsafe {
         ipc::ipc_call(
             procmgr_ep,
             &ipc::IpcMessage::new(ipc::procmgr_labels::DECLARE_NO_CORE),
             ipc_buf,
         )
-    };
+    });
 }
 
 /// After the gate, make the driver calls [`resolve_output_drivers`] left past
@@ -611,15 +613,9 @@ impl LogdState
     {
         let settings = self.settings.get(sink.index)?;
         let cursor = self.cursors.get(sink.index)?;
-        let least = settings.level?;
-        (sink.driver.class() != 0 && sink.writer.load(Ordering::Acquire)).then_some(Mark {
-            from: cursor.next,
-            taken: cursor.taken,
-            least,
-            relayed: settings.relayed,
-            previous: settings.previous,
-            pace: settings.pace,
-        })
+        (sink.driver.class() != 0 && sink.writer.load(Ordering::Acquire))
+            .then(|| cursor.mark(settings))
+            .flatten()
     }
 
     /// Which sinks hold senders, a flush and the kernel reader now
@@ -769,7 +765,7 @@ fn install_table(table: SlotTable) -> u64
         {
             if settings.relayed == Relayed::Pass
             {
-                cursor.next = cursor.next.max(relayed_end);
+                cursor.pass_to(relayed_end);
             }
         }
         st.sync_marks();
@@ -791,7 +787,7 @@ fn history_bounds(memmgr: u64, ipc_buf: *mut u64) -> Bounds
     }
     let msg = IpcMessage::new(memmgr_labels::QUERY_POOL_STATUS);
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    match unsafe { ipc::ipc_call_timeout(memmgr, &msg, ipc_buf, SINK_STALL_MS) }
+    match capless(unsafe { ipc::ipc_call_timeout(memmgr, &msg, ipc_buf, SINK_STALL_MS) })
     {
         Ok(reply) if reply.label == ipc::memmgr_errors::SUCCESS => Bounds::for_ram(reply.word(0)),
         _ => Bounds::FLOOR,
@@ -987,7 +983,7 @@ fn register_with_procmgr(procmgr_send: u64, death_eq: u64, ipc_buf: *mut u64)
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page; the cap
     // transfer moves `post_cap` into procmgr's CSpace.
-    let reply = unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) };
+    let reply = capless(unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) });
     // The copy is gone whatever the outcome: one the call moved has a stale
     // handle, whose delete fails, and one a failed call or a refused
     // transfer left here is freed (docs/ipc-design.md § Message Format).
@@ -1086,7 +1082,8 @@ fn control_loop(
 
 /// logd's death-queue resync (`services/logd/docs/ipc-interface.md`
 /// § Death-queue resync): after a drain that may have followed a full queue,
-/// evict the slots of children procmgr no longer lists as live.
+/// or enough slots made ([`ask_resync`]), evict the slots of children procmgr
+/// no longer lists as live.
 ///
 /// The main thread runs it. The walk of procmgr's live badges
 /// (`QUERY_LIVE_PROCESSES`) runs on a helper thread, which sends its result
@@ -1443,7 +1440,7 @@ fn ask_procmgr(procmgr_send: u64, ask: internal::Ask, ipc_buf: *mut u64) -> Opti
         .words(0, &request.words())
         .build();
     // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) }.ok()?;
+    let reply = capless(unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) }).ok()?;
     (reply.label == procmgr_errors::SUCCESS).then_some(reply)
 }
 
@@ -1521,7 +1518,7 @@ fn walk_live_processes(procmgr_send: u64) -> Option<Vec<u64>>
             .word(1, after.unwrap_or(0))
             .build();
         // SAFETY: ipc_buf is this thread's registered IPC buffer.
-        let reply = unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) }.ok()?;
+        let reply = capless(unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) }).ok()?;
         let (page, more) = logd_codec::resync::decode_live_page(&reply, after)?;
         live.try_reserve(page.len()).ok()?;
         live.extend_from_slice(page);
@@ -1748,7 +1745,11 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
     // `answer_subscribe` and `sessions::serve_minter` keep or delete it.
     match admitted.op()
     {
-        LogOp::Stream(op) => serve_stream(st, op, msg.badge, SlotOrigin::SYSTEM, msg, reply),
+        LogOp::Stream(op) =>
+        {
+            serve_stream(st, op, msg.badge, SlotOrigin::SYSTEM, msg, reply);
+            ask_resync(st, logd);
+        }
         LogOp::Read(ReadOp::Slots) => reply.set(slots_answer(st, msg, &|_| true)),
         LogOp::Read(ReadOp::History) => reply.set(history_answer(st, msg, &|_| true)),
         LogOp::Read(ReadOp::Origin) => reply.set(origin_answer(st, msg, &|_| true)),
@@ -1771,12 +1772,36 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
     }
 }
 
+/// The answer `reply` with every capability it carries deleted: the answers
+/// these calls await carry none, and one a server puts in would hold a slot
+/// of logd's capability space for its life (docs/ipc-design.md § Message
+/// Format).
+fn capless<E>(reply: Result<IpcMessage, E>) -> Result<IpcMessage, E>
+{
+    if let Ok(reply) = &reply
+    {
+        delete_caps(reply.caps());
+    }
+    reply
+}
+
 /// Delete each of `caps` from logd's capability space.
 fn delete_caps(caps: &[u64])
 {
     for &cap in caps
     {
         let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// Ask the main thread for a [`Resync`] once enough slots were made since the
+/// last one asked for so ([`SlotTable::resync_due`]): a message on a dead
+/// process's log capability makes a slot no death evicts.
+fn ask_resync(st: &mut LogdState, logd: &Logd)
+{
+    if st.table.resync_due()
+    {
+        let _ = syscall::notification_send(logd.resync_note, RESYNC_REQUESTED);
     }
 }
 
@@ -1841,6 +1866,7 @@ fn serve_session_line(st: &mut LogdState, logd: &Logd, reply: &mut Reply)
     };
     drain_deaths(st, logd);
     serve_stream(st, op, badge, origin, &msg, reply);
+    ask_resync(st, logd);
 }
 
 /// Serve the session thread's [`internal::SESSION_READ`] call: the session
@@ -2012,6 +2038,8 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
         }
         InternalOp::ResyncEvict =>
         {
+            // A death already posted is taken as one, with its exit reason.
+            drain_deaths(st, logd);
             if let Some(live) = internal::LIVE.owner()
             {
                 evict_missing(st, &live);
@@ -2038,6 +2066,13 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
         {
             st.sessions.reap_in_call();
             st.sessions.end(&mut st.table, admitted.word(0));
+            revoke_ended_readers(st);
+            0
+        }
+        InternalOp::SessionRenew =>
+        {
+            st.sessions.reap_in_call();
+            st.sessions.renew(&mut st.table, admitted.word(0));
             revoke_ended_readers(st);
             0
         }
@@ -2074,9 +2109,9 @@ fn serve_writer(
         WriterOp::Next => reply.set(sink.serve_next(st)),
         WriterOp::Attach =>
         {
-            if admitted.word(1) != 0
+            if let Some((written, outcome)) = internal::settled(admitted)
             {
-                sink.advance(st, admitted.word(2), settled(admitted.word(3)));
+                sink.settle(st, written, outcome);
             }
             sink.attach(st);
             reply.set_status(0);
@@ -2088,7 +2123,10 @@ fn serve_writer(
         }
         WriterOp::Done =>
         {
-            sink.advance(st, admitted.word(1), settled(admitted.word(2)));
+            if let Some((written, outcome)) = internal::settled(admitted)
+            {
+                sink.settle(st, written, outcome);
+            }
             reply.set(sink.serve_next(st));
         }
         WriterOp::Release =>
@@ -2097,13 +2135,6 @@ fn serve_writer(
             reply.set_status(0);
         }
     }
-}
-
-/// The write a writer settled, from its call's word that is 1 when the driver
-/// did not take the entry whole.
-fn settled(lost: u64) -> Wrote
-{
-    if lost == 0 { Wrote::All } else { Wrote::Lost }
 }
 
 /// What logd did with a sender's `STREAM_BYTES` or `STREAM_RECORD`
@@ -2558,7 +2589,13 @@ fn answer_sink_list(st: &LogdState, msg: &IpcMessage) -> IpcMessage
         {
             return ipc::log_control::list_end();
         };
-        (sink.state(), cursor.next, cursor.drops, sink.what, settings)
+        (
+            sink.state(),
+            cursor.next(),
+            cursor.drops(),
+            sink.what,
+            settings,
+        )
     }
     else if index == SINKS.len()
     {
@@ -2692,7 +2729,7 @@ fn flush_answer(st: &LogdState, token: Option<u64>) -> FlushAnswer
         .iter()
         .zip(&holding)
         .filter(|&(_, &holds)| holds)
-        .filter_map(|(sink, _)| st.cursors.get(sink.index).map(|c| c.next))
+        .filter_map(|(sink, _)| st.cursors.get(sink.index).map(Cursor::next))
         .min();
     let token = token.unwrap_or(next);
     match behind
@@ -2988,7 +3025,7 @@ fn read_wall_clock(timed: u64)
     let ipc_buf = emit_ipc_buf();
     let msg = IpcMessage::new(ipc::timed_labels::GET_WALL_TIME);
     // SAFETY: ipc_buf is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(timed, &msg, ipc_buf) };
+    let reply = capless(unsafe { ipc::ipc_call(timed, &msg, ipc_buf) });
     let uptime = elapsed_us();
     let _ = syscall::cap_delete(timed);
     let mut buf = SerialFmt::new();
@@ -3144,7 +3181,7 @@ fn hold_passed(st: &mut LogdState, seq: u64) -> bool
             && st
                 .cursors
                 .get(sink.index)
-                .is_some_and(|cursor| cursor.next <= seq)
+                .is_some_and(|cursor| cursor.next() <= seq)
     });
     st.klog_waits = waiting;
     !waiting
@@ -3549,70 +3586,6 @@ struct WriterLent
 /// [`Sink::write_started_us`] while the writer writes nothing.
 const NOT_WRITING: u64 = u64::MAX;
 
-/// A sink's place in the journal, in the owner thread's state.
-#[derive(Clone, Copy, Default)]
-struct Cursor
-{
-    /// The `seq` of the next entry the sink writes or passes: every entry
-    /// before it is written, passed, or dropped.
-    next: u64,
-    /// The entry the sink's writer has copied and is writing, whose eviction
-    /// is no drop of the sink's ([`Mark::taken`]).
-    taken: Option<u64>,
-    /// The `seq` after the last emergency entry the sink moved past: its next
-    /// emergency walk looks back no further, so no entry is walked twice.
-    walked: u64,
-    /// The [`Self::walked`] the emergency entry being written sets once the
-    /// sink moves past it ([`Sink::advance`]); an entry a driver lost with
-    /// its endpoint is taken, and walked, again for the next driver.
-    walk_end: Option<u64>,
-    /// Entries the sink has dropped and not yet reported.
-    dropped: u64,
-    /// Entries the sink has dropped since logd started, which `SINK_LIST`
-    /// reports ([`Self::drop_entries`]).
-    drops: u64,
-    /// A `skip` sink's drop notice the journal holds and the sink has not
-    /// reached: its `seq` and the count it names, which later drops are added
-    /// to, so the notices do not multiply.
-    notice: Option<(u64, u64)>,
-}
-
-impl Cursor
-{
-    /// Start at `next`, owing nothing before it: no drop to report, and no
-    /// notice to add to. An entry the writer has taken, and its walk, stay
-    /// the writer's to settle ([`Sink::advance`], [`Sink::release_taken`]),
-    /// so a walk written meanwhile still moves `walked`.
-    const fn start_at(&mut self, next: u64)
-    {
-        self.next = next;
-        self.dropped = 0;
-        self.notice = None;
-    }
-
-    /// Count `count` more entries the sink dropped, to report and in its
-    /// total.
-    const fn drop_entries(&mut self, count: u64)
-    {
-        self.dropped = self.dropped.saturating_add(count);
-        self.drops = self.drops.saturating_add(count);
-    }
-}
-
-/// What a sink's writer does next ([`Sink::next`]).
-enum Step
-{
-    /// Nothing is left above the cursor.
-    Idle,
-    /// Write the line naming this many dropped entries to the sink's own
-    /// output, in these settings, under logd's own slot's instance number:
-    /// a `hold` sink's drops, before the next entry it writes.
-    Drops(u64, SinkSettings, u32),
-    /// Write the entries of the writer's [`Walk`], then the entry of this
-    /// `seq`, copied into the writer's [`Taken`].
-    Entry(u64),
-}
-
 /// An entry the owner copied out of the journal for a writer, to render
 /// outside it, with the settings of its sink at the copy.
 #[derive(Clone, Copy)]
@@ -3951,24 +3924,20 @@ impl Sink
     /// kernel reader woken when the cursor passed entries.
     fn next(&self, st: &mut LogdState, taken: &mut Taken, walk: &mut Walk) -> Step
     {
-        let before = st.cursors.get(self.index).map(|c| c.next);
+        let before = st.cursors.get(self.index).map(Cursor::next);
         let step = self.step(st, taken, walk);
         st.sync_marks();
-        if st.cursors.get(self.index).map(|c| c.next) != before
+        if st.cursors.get(self.index).map(Cursor::next) != before
         {
             st.progressed();
         }
         step
     }
 
-    /// The writer's next step from its cursor: take the drops the history
-    /// counted for the sink, pass the entries it does not show (below its
-    /// level, or `relayed` ones it passes), report drops (a `hold` sink's
-    /// before the next entry it writes, a `skip` sink's as its notice in the
-    /// journal, [`retain_notice`]), and copy the next entry it shows into
-    /// `taken`, and for an emergency entry the walk back before it into
-    /// `walk`. An `off` sink's cursor follows the newest entry, and it counts
-    /// no drops.
+    /// The writer's next step from its cursor ([`Cursor::step`]), with what it
+    /// writes in `taken` and `walk`: the entry, and for an emergency entry the
+    /// walk back before it, or for the line of a `hold` sink's drops the
+    /// settings it is rendered in.
     fn step(&self, st: &mut LogdState, taken: &mut Taken, walk: &mut Walk) -> Step
     {
         let LogdState {
@@ -3983,56 +3952,26 @@ impl Sink
         {
             return Step::Idle;
         };
-        if settings.level.is_none()
-        {
-            cursor.start_at(table.history().next_seq());
-            cursor.taken = None;
-            cursor.walk_end = None;
-            return Step::Idle;
-        }
-        cursor.drop_entries(table.history_mut().take_evicted(self.index));
-        let mut found = None;
-        while let Some((seq, entry)) = table.history().entry_from(cursor.next)
-        {
-            cursor.next = seq;
-            if cursor.dropped > 0 && settings.pace == Pace::Hold
-            {
-                return Step::Drops(
-                    core::mem::take(&mut cursor.dropped),
-                    settings,
-                    table.name_of(LOG_BADGE_LOGD).1,
-                );
-            }
-            if !settings.shows(entry.level, entry.origin)
-            {
-                cursor.next = seq.saturating_add(1);
-                continue;
-            }
-            taken.copy(entry, table, settings);
-            found = Some(seq);
-            break;
-        }
-        let Some(seq) = found
-        else
-        {
-            if cursor.dropped > 0 && settings.pace == Pace::Skip
-            {
-                retain_notice(self.what, cursor, table);
-            }
-            return Step::Idle;
-        };
-        cursor.taken = Some(seq);
+        let step = cursor.step(self.index, self.what, &settings, elapsed_us, table);
         walk.len = 0;
-        if level_or_info(taken.level) == LEVEL_EMERGENCY
+        match step
         {
-            walk.collect(table.history(), seq, cursor.walked, &settings);
-            cursor.walk_end = Some(seq.saturating_add(1));
+            Step::Idle =>
+            {}
+            Step::Drops(_) => taken.settings = settings,
+            Step::Entry(seq) =>
+            {
+                if let Some((_, entry)) = table.history().entry_from(seq)
+                {
+                    taken.copy(entry, table, settings);
+                }
+                if level_or_info(taken.level) == LEVEL_EMERGENCY
+                {
+                    walk.collect(table.history(), seq, cursor.walked(), &settings);
+                }
+            }
         }
-        if cursor.dropped > 0
-        {
-            retain_notice(self.what, cursor, table);
-        }
-        Step::Entry(seq)
+        step
     }
 
     /// The owner's answer to the writer's [`internal::WRITER_NEXT`]: its next
@@ -4070,14 +4009,10 @@ impl Sink
                 }
                 IpcMessage::new(internal::NEXT_IDLE)
             }
-            Step::Drops(dropped, settings, instance) =>
-            {
-                taken.settings = settings;
-                IpcMessage::builder(internal::NEXT_DROPS)
-                    .word(0, dropped)
-                    .word(1, u64::from(instance))
-                    .build()
-            }
+            Step::Drops(dropped) => IpcMessage::builder(internal::NEXT_DROPS)
+                .word(0, dropped)
+                .word(1, u64::from(st.table.name_of(LOG_BADGE_LOGD).1))
+                .build(),
             Step::Entry(seq) => IpcMessage::builder(internal::NEXT_ENTRY)
                 .word(0, seq)
                 .build(),
@@ -4099,34 +4034,24 @@ impl Sink
         copy_held(st, seq, taken.settings, context)
     }
 
-    /// Move the cursor past entry `seq`, counting it as dropped when the
-    /// driver did not take it whole (`wrote`), and move the sink's mark with
-    /// it.
-    fn advance(&self, st: &mut LogdState, seq: u64, wrote: Wrote)
+    /// Settle what the writer wrote, by its `outcome` ([`Cursor::settle`]),
+    /// and move the sink's mark with its cursor.
+    fn settle(&self, st: &mut LogdState, written: Written, outcome: Outcome)
     {
         if let Some(cursor) = st.cursors.get_mut(self.index)
         {
-            cursor.next = cursor.next.max(seq.saturating_add(1));
-            cursor.taken = None;
-            if let Some(end) = cursor.walk_end.take()
-            {
-                cursor.walked = cursor.walked.max(end);
-            }
-            cursor.drop_entries(u64::from(wrote != Wrote::All));
+            cursor.settle(written, outcome);
         }
         st.sync_marks();
         st.progressed();
     }
 
-    /// Give up the entry the writer copied, which a driver lost with its
-    /// endpoint: the writer takes it again from the journal for the next
-    /// driver, and its eviction meanwhile is the sink's drop.
+    /// Give up what the writer was writing ([`Cursor::release`]).
     fn release_taken(&self, st: &mut LogdState)
     {
         if let Some(cursor) = st.cursors.get_mut(self.index)
         {
-            cursor.taken = None;
-            cursor.walk_end = None;
+            cursor.release();
         }
         st.sync_marks();
     }
@@ -4139,10 +4064,11 @@ impl Sink
     /// answers, however long it is stopped. Before an emergency entry it
     /// writes the entries of its walk back ([`Walk`]). A `skip` sink's cursor
     /// starts at most its `backlog` behind the newest entry each time a
-    /// driver comes up ([`Self::attach`]). An entry the driver lost with its
-    /// endpoint is written again, whole, to the driver resolved next; until
-    /// one is, the sink counts as writing it, so it stalls past
-    /// [`SINK_STALL_MS`]. It settles each entry it wrote with the call that
+    /// driver comes up ([`Self::attach`]). An entry, or a `hold` sink's line
+    /// naming its drops, that the driver lost with its endpoint is written
+    /// again, whole, to the driver resolved next; until one is, the sink
+    /// counts as writing it, so it stalls past [`SINK_STALL_MS`]. It settles
+    /// what it wrote with the call that
     /// asks for its next step ([`internal::WRITER_DONE`]), so an entry costs
     /// it one call to the owner. Told there is nothing to write, it waits on
     /// its Notification, which the next retention signals.
@@ -4155,9 +4081,9 @@ impl Sink
         let index = self.index as u64;
         let mut out = LineBuf::new();
         let mut held = 0u64;
-        // The entry written last, with whether the driver took it whole,
-        // which the call that asks for the next step settles.
-        let mut settle: Option<(u64, u64)> = None;
+        // What was written last and what became of it, which the call that
+        // asks for the next step settles.
+        let mut settle: Option<(Written, Outcome)> = None;
         loop
         {
             let cap = self.driver.await_cap();
@@ -4166,20 +4092,20 @@ impl Sink
                 held = cap;
                 // The attach settles the entry written last first, so the
                 // attach counts no written entry as dropped.
-                let (seq, lost) = settle.unwrap_or((0, 0));
-                let words = [index, u64::from(settle.is_some()), seq, lost];
+                let words = internal::settle_words(index, settle);
                 if internal::call_words(internal::WRITER_ATTACH, &words).is_some()
                 {
                     settle = None;
                 }
             }
-            let asked = match settle
+            let asked = if settle.is_some()
             {
-                Some((seq, lost)) =>
-                {
-                    internal::call_words(internal::WRITER_DONE, &[index, seq, lost])
-                }
-                None => internal::call_words(internal::WRITER_NEXT, &[index]),
+                let words = internal::settle_words(index, settle);
+                internal::call_words(internal::WRITER_DONE, &words)
+            }
+            else
+            {
+                internal::call_words(internal::WRITER_NEXT, &[index])
             };
             let Some(reply) = asked
             else
@@ -4188,37 +4114,35 @@ impl Sink
                 continue;
             };
             settle = None;
-            match reply.label
+            let (written, wrote) = match reply.label
             {
                 internal::NEXT_DROPS =>
                 {
                     let settings = self.lent.lender().taken.settings;
                     let instance = u32::try_from(reply.word(1)).unwrap_or(0);
                     let tag = drop_line(self.what, reply.word(0), &settings, instance, &mut out);
-                    let _ = self.write_driver(cap, &out, tag, ipc_buf);
+                    (Written::Drops, self.write_driver(cap, &out, tag, ipc_buf))
                 }
-                internal::NEXT_ENTRY =>
-                {
-                    let seq = reply.word(0);
-                    match self.write_taken(cap, &mut out, ipc_buf)
-                    {
-                        wrote @ (Wrote::All | Wrote::Lost) =>
-                        {
-                            settle = Some((seq, u64::from(wrote != Wrote::All)));
-                        }
-                        Wrote::Gone =>
-                        {
-                            let _ = internal::call_words(internal::WRITER_RELEASE, &[index]);
-                            self.write_started_us.store(elapsed_us(), Ordering::Relaxed);
-                            self.driver.await_other(cap);
-                            self.write_started_us.store(NOT_WRITING, Ordering::Relaxed);
-                        }
-                    }
-                }
+                internal::NEXT_ENTRY => (
+                    Written::Entry(reply.word(0)),
+                    self.write_taken(cap, &mut out, ipc_buf),
+                ),
                 _ =>
                 {
                     let _ = syscall::notification_wait(note);
+                    continue;
                 }
+            };
+            if wrote == Wrote::Gone
+            {
+                let _ = internal::call_words(internal::WRITER_RELEASE, &[index]);
+                self.write_started_us.store(elapsed_us(), Ordering::Relaxed);
+                self.driver.await_other(cap);
+                self.write_started_us.store(NOT_WRITING, Ordering::Relaxed);
+            }
+            else
+            {
+                settle = Some((written, wrote.outcome()));
             }
         }
     }
@@ -4260,38 +4184,13 @@ impl Sink
             .is_some_and(|reply| reply.label == 1)
     }
 
-    /// A driver came up: a `skip` sink's cursor starts at most its `backlog`
-    /// entries before the newest ([`logd_codec::sink::attach_cursor`]), the
-    /// entries passed that it shows counted as dropped.
+    /// A driver came up ([`Cursor::attach`]).
     fn attach(&self, st: &mut LogdState)
     {
+        if let (Some(cursor), Some(settings)) =
+            (st.cursors.get_mut(self.index), st.settings.get(self.index))
         {
-            let LogdState {
-                table,
-                cursors,
-                settings,
-                ..
-            } = &mut *st;
-            let (Some(cursor), Some(settings)) =
-                (cursors.get_mut(self.index), settings.get(self.index))
-            else
-            {
-                return;
-            };
-            if settings.pace != Pace::Skip || settings.level.is_none()
-            {
-                return;
-            }
-            let next = table.history().next_seq();
-            let start =
-                logd_codec::sink::attach_cursor(cursor.next, next, u64::from(settings.backlog));
-            let passed = table
-                .history()
-                .between(cursor.next, start)
-                .filter(|(_, entry)| settings.shows(entry.level, entry.origin))
-                .count();
-            cursor.drop_entries(passed as u64);
-            cursor.next = cursor.next.max(start);
+            cursor.attach(settings, &st.table);
         }
         st.sync_marks();
     }
@@ -4421,13 +4320,17 @@ impl Sink
             {
                 break;
             }
-            match self.next(st, taken, walk)
+            let (written, wrote) = match self.next(st, taken, walk)
             {
                 Step::Idle => break,
-                Step::Drops(dropped, settings, instance) =>
+                Step::Drops(dropped) =>
                 {
-                    let tag = drop_line(self.what, dropped, &settings, instance, &mut out);
-                    let _ = self.write_coloured(cap, out.bytes(), tag, ipc_buf, bound);
+                    let instance = st.table.name_of(LOG_BADGE_LOGD).1;
+                    let tag = drop_line(self.what, dropped, &taken.settings, instance, &mut out);
+                    (
+                        Written::Drops,
+                        self.write_coloured(cap, out.bytes(), tag, ipc_buf, bound),
+                    )
                 }
                 Step::Entry(seq) =>
                 {
@@ -4440,10 +4343,13 @@ impl Sink
                         }
                     }
                     let tag = taken.render(&mut out);
-                    let wrote = self.write_coloured(cap, out.bytes(), tag, ipc_buf, bound);
-                    self.advance(st, seq, wrote);
+                    (
+                        Written::Entry(seq),
+                        self.write_coloured(cap, out.bytes(), tag, ipc_buf, bound),
+                    )
                 }
-            }
+            };
+            self.settle(st, written, wrote.outcome());
         }
     }
 }
@@ -4461,53 +4367,6 @@ fn copy_held(st: &LogdState, seq: u64, settings: SinkSettings, context: &mut Tak
         }
         _ => false,
     }
-}
-
-/// Retain a `skip` sink's drops as a notice line of logd's in the journal,
-/// so every sink and the history carry the count: add `cursor`'s count to the
-/// sink's notice while the journal still holds it ahead of the cursor, and
-/// otherwise retain a new one, carrying the count of a notice evicted before
-/// the sink reached it (`services/logd/docs/sinks.md` § Drops). The caller
-/// wakes the writers and the subscribers.
-fn retain_notice(what: &str, cursor: &mut Cursor, table: &mut SlotTable)
-{
-    let dropped = core::mem::take(&mut cursor.dropped);
-    let (pending, total) = match cursor.notice
-    {
-        Some((seq, count)) if seq >= cursor.next =>
-        {
-            let held = table
-                .history()
-                .entry_from(seq)
-                .is_some_and(|(at, _)| at == seq);
-            (held.then_some(seq), count.saturating_add(dropped))
-        }
-        _ => (None, dropped),
-    };
-    let text = logd_codec::sink::drop_text(what, total);
-    let seq = if let Some(seq) = pending
-    {
-        table
-            .history_mut()
-            .replace_text(seq, text.as_str().as_bytes());
-        seq
-    }
-    else
-    {
-        let Some((slot, history)) = table.sender_slot(LOG_BADGE_LOGD)
-        else
-        {
-            return;
-        };
-        history.push_text(
-            slot,
-            LOG_BADGE_LOGD,
-            elapsed_us(),
-            LEVEL_NOTICE,
-            text.as_str().as_bytes(),
-        )
-    };
-    cursor.notice = Some((seq, total));
 }
 
 /// Build in `line` the line naming `dropped` entries sink `what` did not
@@ -4751,6 +4610,20 @@ enum Wrote
     Gone,
 }
 
+impl Wrote
+{
+    /// What the cursor settles a write by: one whose driver is gone, where no
+    /// other driver is waited for, is lost.
+    fn outcome(self) -> Outcome
+    {
+        match self
+        {
+            Self::All => Outcome::Whole,
+            Self::Lost | Self::Gone => Outcome::Lost,
+        }
+    }
+}
+
 /// Write `bytes` to the driver behind `cap` with one plain `op` call per
 /// [`SERIAL_CHUNK`] bytes, on the calling thread's page `ipc_buf`, each call
 /// bounded by `bound`; then, when `sent` is not 0, with one zero-length
@@ -4880,7 +4753,7 @@ fn call_chunk(cap: u64, label: u64, chunk: &[u8], ipc_buf: *mut u64, timeout_ms:
     // which the thread holds no request: a writer, the main thread's halt
     // write, or the panic sink, which writes after a request was copied out of
     // the page as it was received.
-    match unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, timeout_ms) }
+    match capless(unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, timeout_ms) })
     {
         Ok(reply) if reply.label == WRITE_SUCCESS => Answer::Taken,
         Ok(reply) if reply.label == ipc::serial_errors::STALLED => Answer::Stalled(reply.word(0)),

@@ -13,8 +13,8 @@
 //! § Hold window), the owner each entry is retained under, by which the byte
 //! bound chooses what it drops (`services/logd/docs/ipc-interface.md`
 //! § History), and the retired slots eviction leaves (§ Retired slots), which
-//! logd's queries read (§ Queries), and its subscriptions
-//! ([`subscriptions`]; § Subscriptions).
+//! logd's queries read (§ Queries), each device sink's place in the journal
+//! ([`cursor`]), and its subscriptions ([`subscriptions`]; § Subscriptions).
 //! Nothing here makes a syscall: logd's owner thread alone drives
 //! it, with no lock.
 //!
@@ -24,6 +24,7 @@
 //! eviction is driven by the death events logd drains
 //! (`services/logd/docs/ipc-interface.md` § Wait-set).
 
+pub mod cursor;
 pub mod subscriptions;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -165,9 +166,17 @@ const RETIRED_SYSTEM_RESERVED: usize = RETIRED_SLOTS / SYSTEM_RESERVED_DIVISOR;
 /// sender's message the owner received before the sender's eviction
 /// and serves after it does not create its slot again
 /// ([`SlotTable::sender_slot`]). A tuning value that bounds no capacity: past
-/// it, such a message creates a live slot, which the next resync evicts. Its
-/// cost, 1 KiB, is paid as evictions occur.
+/// it, such a message creates a live slot, which the next resync evicts, at the
+/// latest the one [`RESYNC_SLOTS`] sets. Its cost, 1 KiB, is paid as evictions
+/// occur.
 pub const EVICTED_BADGES: usize = 128;
+
+/// Number of slots the table makes from one resync to the next that
+/// [`SlotTable::resync_due`] asks for: a tuning value that bounds no capacity.
+/// A send capability can outlive its sender's death by any time, so a message
+/// on one can make a slot no death evicts again; at most this many such slots,
+/// and those made while a walk runs, wait for a resync.
+pub const RESYNC_SLOTS: u64 = 128;
 
 /// Most fields a record holds: each takes at least four payload bytes (a key
 /// length, a one-byte key and a value length), after the message length.
@@ -1265,7 +1274,7 @@ fn history_row<'a>((&seq, e): (&u64, &'a HistoryEntry)) -> HistoryRow<'a>
 }
 
 /// How a slot left the badge table.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Eviction
 {
     /// A death procmgr posted, with its exit reason.
@@ -1440,6 +1449,8 @@ pub struct SlotTable
     history: History,
     /// The serial of the last slot the table created; 0 before the first.
     serials: u64,
+    /// [`Self::serials`] when [`Self::resync_due`] last asked for a resync.
+    resynced: u64,
     /// The instance count of each name a slot registered, over the logd
     /// instance's life, init-logd's counts raising them at the handover.
     names: Names,
@@ -1605,6 +1616,21 @@ impl SlotTable
             origin,
         )?;
         Some((slot, &mut self.history))
+    }
+
+    /// Whether the table has made [`RESYNC_SLOTS`] slots since this last
+    /// answered so, and the caller is to have a resync evict those whose
+    /// sender is dead (`services/logd/docs/ipc-interface.md` § Death-queue
+    /// resync). A slot is made for a dead sender only as any slot is, by its
+    /// message, so the slots made bound those of dead senders.
+    pub const fn resync_due(&mut self) -> bool
+    {
+        if self.serials.saturating_sub(self.resynced) < RESYNC_SLOTS
+        {
+            return false;
+        }
+        self.resynced = self.serials;
+        true
     }
 
     /// The live slot of `badge`, or else its newest retired slot.
@@ -1820,7 +1846,10 @@ impl SlotTable
     /// the reclaim line to name. Called with each death event's correlator,
     /// and by the resync. The badge joins the recent evictions
     /// ([`Self::sender_slot`]) whether or not it has a slot; an unknown badge
-    /// returns `None`. A retired slot of the same badge is replaced; a full
+    /// returns `None`, but for a death of a badge a resync retired: procmgr
+    /// posts a death after it took the process out of its table, so a resync
+    /// between the two retires the slot first, which then takes the death's
+    /// cause and is returned. A retired slot of the same badge is replaced; a full
     /// set drops the one [`Self::retired_victim`] chooses. A replaced or
     /// dropped retired slot's entries leave the history.
     pub fn retire(&mut self, badge: u64, cause: Eviction) -> Option<&Slot>
@@ -1831,7 +1860,11 @@ impl SlotTable
             self.evicted.pop_front();
         }
         self.evicted.push_back(badge);
-        let mut slot = self.slots.remove(&badge)?;
+        let Some(mut slot) = self.slots.remove(&badge)
+        else
+        {
+            return self.retired_late(badge, cause);
+        };
         // An unfinished line is never retained; free its buffer.
         slot.partial = Vec::new();
         if let Some(at) = self.retired.iter().position(|r| r.badge == badge)
@@ -1849,6 +1882,22 @@ impl SlotTable
             self.release_origin(dropped.slot.origin.session);
         }
         self.retired.back().map(|r| &r.slot)
+    }
+
+    /// The retired slot of `badge`, which holds no live slot, given the cause
+    /// of the death `cause` when a resync retired it; `None` for any other.
+    fn retired_late(&mut self, badge: u64, cause: Eviction) -> Option<&Slot>
+    {
+        let late = self
+            .retired
+            .iter_mut()
+            .find(|r| r.badge == badge && r.cause == Eviction::Resync)?;
+        if !matches!(cause, Eviction::Death { .. })
+        {
+            return None;
+        }
+        late.cause = cause;
+        Some(&late.slot)
     }
 
     /// The place of the retired slot a set past [`RETIRED_SLOTS`] drops, never
@@ -2720,6 +2769,71 @@ mod tests
         let mut left: Vec<u64> = table.slots.keys().copied().collect();
         left.sort_unstable();
         assert_eq!(left, [LOG_BADGE_PROCMGR, children[5]]);
+    }
+
+    // Defect caught: the exit reason of a process lost when a resync retired
+    // its slot before logd took the death procmgr posted after its teardown.
+    #[test]
+    fn a_death_after_the_resync_gives_the_retired_slot_its_exit_reason()
+    {
+        use ipc::log_badges::LOG_BADGE_FIRST_CHILD;
+
+        let badge = LOG_BADGE_FIRST_CHILD;
+        let death = Eviction::Death { exit_reason: 7 };
+        let mut table = SlotTable::default();
+        table.register_name(badge, b"child");
+        assert!(table.retire(badge, Eviction::Resync).is_some());
+        assert!(table.retire(badge, Eviction::Resync).is_none());
+        let name = table.retire(badge, death).map(|slot| slot.name().to_vec());
+        assert_eq!(name.as_deref(), Some(&b"child"[..]));
+        assert_eq!(table.retired.len(), 1);
+        assert!(table.retired[0].cause == death);
+        assert!(
+            table.retire(badge, death).is_none(),
+            "one death is one line"
+        );
+    }
+
+    // Defect caught: a dead process's log capability, still held by another,
+    // that makes its slot again once its badge has left the recent evictions,
+    // where no death is posted for it: such slots without bound.
+    #[test]
+    fn slots_made_again_for_dead_senders_are_bounded_by_the_resyncs_asked_for()
+    {
+        use ipc::log_badges::LOG_BADGE_FIRST_CHILD;
+        use logd_codec::resync::evictable;
+
+        let mut table = SlotTable::default();
+        let senders = 2 * EVICTED_BADGES as u64;
+        let messages = 40 * EVICTED_BADGES;
+        let badges = || (0..senders).map(|n| LOG_BADGE_FIRST_CHILD + n);
+        let alive = LOG_BADGE_FIRST_CHILD + senders;
+        assert!(table.sender_slot(alive).is_some());
+        for badge in badges()
+        {
+            table.retire(badge, Eviction::Death { exit_reason: 0 });
+        }
+        let (mut resyncs, mut most) = (0, 0);
+        for badge in badges().cycle().take(messages)
+        {
+            let _ = table.sender_slot(badge);
+            most = most.max(table.slots.len());
+            if table.resync_due()
+            {
+                resyncs += 1;
+                let mut snapshot: Vec<u64> = table.slots.keys().copied().collect();
+                snapshot.sort_unstable();
+                let missing: Vec<u64> = evictable(&snapshot, &[alive]).collect();
+                for badge in missing
+                {
+                    table.retire(badge, Eviction::Resync);
+                }
+                let left: Vec<u64> = table.slots.keys().copied().collect();
+                assert_eq!(left, [alive]);
+            }
+        }
+        assert!(resyncs > 1, "a message made slots again: {resyncs} resyncs");
+        assert!(most as u64 <= RESYNC_SLOTS + 1, "{most} live slots");
     }
 
     // Defect caught: a message refused or taken on a line count that differs

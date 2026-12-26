@@ -27,7 +27,7 @@ request, bounds that handling, and what it cannot report.
    at most `CORE_DIR_BYTES_MAX`, logging a warning when it cuts one to that or one does not parse,
    which then gives `CORE_DIR_BYTES_MAX` ([core-format.md](core-format.md) § Directory), and its
    stall from `CRASHD_OOM_STALL_MS` ([Hold](#hold)).
-4. It sends `REGISTER_CRASH_SERVICE` with a Thread cap of its main thread, and receives a `RECV` cap
+4. It sends `REGISTER_CRASH_SERVICE` with a copy of its own procmgr cap, and receives a `RECV` cap
    on procmgr's crash endpoint, which every process procmgr creates has its exception class bound
    to ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Crash Endpoint and Debug
    Authority).

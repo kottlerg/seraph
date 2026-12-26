@@ -601,11 +601,13 @@ The shared state is behind these locks:
   that call cannot wait on a lock procmgr holds.
 - The init-reap lock guards the init-reap state (§ Init reap). `REGISTER_INIT_TEARDOWN` binds init's
   death observers on the death set while it holds it.
-- The crash-registration lock is held by `REGISTER_CRASH_SERVICE`, by the undoing of a refused
-  registration, and by the check that takes the crash endpoint back from a crash service that is
-  gone, so two registrations cannot both find no registrant. A registration holds it while it waits
-  for the crash decliner to park, at most about `PARK_CHECK_MS`: the decliner is procmgr's own
-  thread and parks without taking any lock.
+- The crash-registration lock guards the record of the registered crash service. It is taken by
+  `REGISTER_CRASH_SERVICE`, by the undoing of a registration whose reply failed, and by the check
+  that takes the crash endpoint back from a crash service that is gone, which every worker makes
+  before it serves a request. A registration claims the record under the lock, waits for the crash
+  decliner to park, at most about `PARK_CHECK_MS`, with no lock held, and takes the lock again to
+  record its service; a second registration is refused meanwhile, and a check finds none to take
+  back.
 - The table lock also guards each process's space holds (`process_table::holds`), a stop's, a
   capture's and a dump's share of the one kernel hold of its address space. A `STOP`, `CONTINUE`,
   capture or dump marks the change in flight under the lock, releases it, makes its
@@ -680,11 +682,11 @@ only the teardowns begun before the wait's first advance of the count's epoch ho
 ends.
 
 The reaper checks, after each pass, for a gone crash service, for gone debuggers and for gone
-dumpers, whose deaths woke it. A registered crash service, or the watch of a debugger or a dumper,
-that is a thread other than its process's main thread posts no death when it exits, so a worker
-makes the same checks before it serves each request. A teardown's stop of a process posts no death
-either ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Exit reason), so the worker
-that serves `DESTROY_PROCESS` makes them again after its teardown.
+dumpers, whose deaths woke it. A worker makes the same checks before it serves each request: the
+watch of a debugger or a dumper that is a thread other than its process's main thread posts no death
+when it exits, and a crash service's death may not have reached the reaper yet. A teardown's stop of
+a process posts no death either ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Exit
+reason), so the worker that serves `DESTROY_PROCESS` makes them again after its teardown.
 
 ---
 

@@ -734,13 +734,15 @@ pub const LIVE_PROCESSES_PAGE: usize = super::MSG_DATA_WORDS_MAX - 1;
 /// crash endpoint, which procmgr binds the exception class of every
 /// process it creates to, badged with its process badge, until the
 /// process sends [`DECLARE_NO_DEBUG`]. Served only on a badge carrying
-/// [`DEBUG_AUTHORITY`]. Caps: `[thread]`, a Thread cap of the service's main
-/// thread, which procmgr keeps to tell when the service is gone and take the
-/// receive side back. Replies `SUCCESS` with one cap, `RECV` on the crash
-/// endpoint; `CRASH_SERVICE_PRESENT` while a registered service lives;
-/// `INVALID_ARGUMENT` for a null thread cap or with no crash endpoint;
-/// `OUT_OF_MEMORY` when the `RECV` cap cannot be derived. Specified in `services/procmgr/docs/ipc-interface.md` §
-/// `REGISTER_CRASH_SERVICE`.
+/// [`DEBUG_AUTHORITY`]. Caps: `[service]`, a copy of the service's own cap on
+/// procmgr's endpoint, whose badge names its process; procmgr takes the
+/// receive side back when that process ends. Replies `SUCCESS` with one cap,
+/// `RECV` on the crash endpoint; `INVALID_ARGUMENT` for a cap that is not on
+/// procmgr's endpoint, or with no crash endpoint; `INVALID_BADGE` when it
+/// names no live process; `CRASH_SERVICE_PRESENT` while a registered service
+/// lives or another registration is being made; `OUT_OF_MEMORY` when a cap
+/// cannot be derived. Specified in `services/procmgr/docs/ipc-interface.md`
+/// § `REGISTER_CRASH_SERVICE`.
 pub const REGISTER_CRASH_SERVICE: u64 = 19;
 
 /// Attach to a process: the Thread caps procmgr holds for it, each with

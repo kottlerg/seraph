@@ -30,20 +30,30 @@
 //!
 //! The service's `RECV` cap is derived from one procmgr keeps
 //! ([`Registrant`]) and revokes when it takes the endpoint back, so no later
-//! receive of that service succeeds. A receive a thread of it was already
-//! waiting in does not end, since procmgr's own cap still carries the right:
-//! that thread, if it outlives the registered one, can take one fault after
-//! the take-back, and the faulting thread waits until it answers or ends. The
+//! receive of that service succeeds. A receive a thread was already waiting
+//! in under it does not end, since procmgr's own cap still carries the right:
+//! that thread, if it outlives the service, can take one fault after the
+//! take-back, and the faulting thread waits until it answers or ends. The
 //! service could hold the same fault while it was registered, and its debug
 //! authority stops any process it can hold a fault of.
 //!
 //! A registration, its undoing, and the check that takes the endpoint back
-//! run on procmgr's request workers and on its reaper thread, so each holds
-//! [`REGISTRATION`] throughout: two registrations cannot both find no
-//! registrant, and a check cannot take back a registration whose decliner
-//! has not parked yet. An undoing runs after its registration released the
-//! lock, so it names the registration by its generation ([`Registered`]) and
-//! undoes nothing once a check has taken that one back.
+//! run on procmgr's request workers and on its reaper thread, on one record
+//! ([`REGISTRATION`]). Every worker makes the check before it serves a request,
+//! so no lock is held while a registration waits for the decliner: the
+//! registration claims the record first ([`Registrant::claim`]), which refuses
+//! a second one and leaves a check nothing to take back, waits, and then
+//! records its service. The service can have ended during the wait, whose
+//! death a check then passed over, so the registration makes the check itself
+//! once it recorded it. An undoing runs later still, so it names the
+//! registration by its generation ([`Registered`]) and undoes nothing once a
+//! check has taken that one back.
+//!
+//! The registered service is a process, which the request names by a copy of
+//! that process's own procmgr cap, and procmgr watches its main thread through
+//! a cap of its own. A Thread cap from the sender would not do: procmgr cannot
+//! ask whose thread it is, and one that outlives the service would keep the
+//! endpoint from the decliner for good.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -53,6 +63,8 @@ use ipc::procmgr_labels::{CRASH_TABLE, CrashOp};
 use ipc::serve::{Reply, next_request_timeout};
 use process_table::crash_registrant::{Registrant, Registration};
 use syscall_abi::{FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_REPLY_KILL, SyscallError};
+
+use crate::process::CapGuard;
 
 /// The crash endpoint (procmgr's full cap on it); 0 when it could not be
 /// created, and no process is then bound to it.
@@ -75,12 +87,10 @@ const PARK_CHECK_MS: u64 = 100;
 
 /// The registered crash service: its Thread cap and the source of its `RECV`
 /// cap in procmgr's `CSpace`, and its registration's generation
-/// ([`Registrant`]). Held by [`register`],
-/// [`unregister`] and [`check_registrant`] for their whole run, apart from
-/// their log lines, which follow its release. [`register`] holds it across
-/// its wait for the decliner to park ([`park_decliner`]): the decliner,
-/// procmgr's own thread, parks without taking any lock, so the wait cannot be
-/// on the lock's holder.
+/// ([`Registrant`]). Held by [`unregister`] and [`check_registrant`] for their
+/// whole run, apart from their log lines, which follow its release, and by
+/// [`register`] while it claims the record and again while it records the
+/// service, not across its wait for the decliner to park ([`park_decliner`]).
 static REGISTRATION: Mutex<Registrant> = Mutex::new(Registrant::new());
 
 fn lock_registration() -> MutexGuard<'static, Registrant>
@@ -158,9 +168,10 @@ fn await_signal(notification: u64)
 }
 
 /// Have the decliner park, and wait until it has: it holds no fault then, and
-/// receives none until [`release`] wakes it. The caller holds
-/// [`REGISTRATION`] and has found no service registered, so the decliner is
-/// receiving, or about to after the wake of the last take-back.
+/// receives none until [`release`] wakes it. The caller holds the claim on
+/// [`REGISTRATION`]'s record, so no other registration signals or waits
+/// meanwhile, and the decliner is receiving, or about to after the wake of the
+/// last take-back.
 fn park_decliner()
 {
     let _ = syscall::notification_send(PARK.load(Ordering::Acquire), 1);
@@ -233,9 +244,12 @@ fn decline(msg: &IpcMessage) -> IpcMessage
 /// Why [`register`] refuses a crash service.
 pub enum RegisterRefusal
 {
-    /// No crash endpoint exists, or no thread cap came with the request.
-    NoEndpointOrThread,
-    /// A registered crash service still lives.
+    /// No crash endpoint exists.
+    NoEndpoint,
+    /// The service has ended.
+    Ended,
+    /// A registered crash service still lives, or another registration is
+    /// being made.
     Present,
     /// The `RECV` cap for the service could not be derived.
     OutOfSlots,
@@ -250,73 +264,92 @@ pub struct Registered
     generation: u64,
 }
 
-/// Register the crash service whose main thread `thread_cap` names (moved
-/// into procmgr's `CSpace` by the request): park the decliner, then return
-/// the `RECV` cap on the crash endpoint to reply with. `thread_cap` is kept
-/// to tell when the service is gone ([`check_registrant`]); on a refusal it
-/// is deleted.
+/// Register as the crash service the process whose main thread `thread`
+/// names, a cap procmgr derived from its own of that thread: park the
+/// decliner, then return the `RECV` cap on the crash endpoint to reply with.
+/// `thread` is kept to tell when the service is gone ([`check_registrant`]);
+/// on a refusal it is deleted. Every refusal known before the park is made
+/// before it, so a request that is refused costs the decliner nothing.
 ///
 /// # Errors
 /// The [`RegisterRefusal`] that refuses it.
-pub fn register(thread_cap: u64) -> Result<Registered, RegisterRefusal>
+pub fn register(thread: CapGuard) -> Result<Registered, RegisterRefusal>
 {
     let ep = endpoint();
-    if ep == 0 || thread_cap == 0
+    if ep == 0
     {
-        delete_nonzero(thread_cap);
-        return Err(RegisterRefusal::NoEndpointOrThread);
+        return Err(RegisterRefusal::NoEndpoint);
+    }
+    if is_gone(thread.cap())
+    {
+        return Err(RegisterRefusal::Ended);
     }
     let mut registration = lock_registration();
     let took_back = take_back_if_gone(&mut registration);
-    let registered = register_locked(&mut registration, ep, thread_cap);
+    let claimed = registration.claim();
     drop(registration);
     if took_back
     {
         log_taken_back();
     }
-    registered
-}
-
-/// [`register`]'s registration, on the [`REGISTRATION`] record the caller
-/// holds locked, once the endpoint is known to exist.
-fn register_locked(
-    registrant: &mut Registrant,
-    ep: u64,
-    thread_cap: u64,
-) -> Result<Registered, RegisterRefusal>
-{
-    if registrant.thread() != 0
+    if !claimed
     {
-        delete_nonzero(thread_cap);
         return Err(RegisterRefusal::Present);
     }
-    let Ok(source) = syscall::cap_derive(ep, syscall_abi::RIGHTS_EP_RECEIVE)
+    let Some((source, recv)) = derive_recv(ep)
     else
     {
-        delete_nonzero(thread_cap);
+        lock_registration().unclaim();
         return Err(RegisterRefusal::OutOfSlots);
     };
+    park_decliner();
+    let mut registration = lock_registration();
+    let generation = registration.register(Registration {
+        thread: thread.disarm(),
+        source,
+    });
+    let ended = take_back_if_gone(&mut registration);
+    drop(registration);
+    if ended
+    {
+        // The take-back revoked `recv` with its source.
+        log_taken_back();
+        return Err(RegisterRefusal::Ended);
+    }
+    Ok(Registered { recv, generation })
+}
+
+/// A `RECV` cap on the crash endpoint `ep` that procmgr keeps, and the one
+/// derived from it for the service; `None`, with neither made, when a derive
+/// fails.
+fn derive_recv(ep: u64) -> Option<(u64, u64)>
+{
+    let source = syscall::cap_derive(ep, syscall_abi::RIGHTS_EP_RECEIVE).ok()?;
     let Ok(recv) = syscall::cap_derive(source, syscall_abi::RIGHTS_EP_RECEIVE)
     else
     {
         let _ = syscall::cap_delete(source);
-        delete_nonzero(thread_cap);
-        return Err(RegisterRefusal::OutOfSlots);
+        return None;
     };
-    park_decliner();
-    let generation = registrant.register(Registration {
-        thread: thread_cap,
-        source,
-    });
-    Ok(Registered { recv, generation })
+    Some((source, recv))
 }
 
-/// Take the receive side back when the registered crash service is gone:
-/// its thread cap revoked (procmgr's teardown of the service revokes every
-/// cap derived from its main thread) or its thread exited. procmgr's reaper
-/// calls it on every pass, which the service's death wakes; a request
-/// worker calls it before it serves each request, since a registered thread
-/// other than its process's main thread posts no death when it exits; and
+/// Whether `thread`, a cap of a service's main thread, names a thread that is
+/// gone: exited, or its cap revoked by the teardown of its process, which
+/// revokes every cap derived from that thread's.
+fn is_gone(thread: u64) -> bool
+{
+    match syscall::cap_info(thread, syscall_abi::CAP_INFO_THREAD_STATE)
+    {
+        Ok(packed) => (packed >> 32) as u32 == syscall_abi::THREAD_STATE_EXITED,
+        Err(_) => true,
+    }
+}
+
+/// Take the receive side back when the registered crash service is gone
+/// ([`is_gone`]). procmgr's reaper calls it on every pass, which the service's
+/// death wakes; a request worker calls it before it serves each request, so a
+/// request made once the service has exited finds the endpoint taken back; and
 /// the worker that destroys a process calls it after the teardown.
 pub fn check_registrant()
 {
@@ -339,11 +372,7 @@ fn take_back_if_gone(registrant: &mut Registrant) -> bool
     {
         return false;
     }
-    let gone = match syscall::cap_info(thread, syscall_abi::CAP_INFO_THREAD_STATE)
-    {
-        Ok(packed) => (packed >> 32) as u32 == syscall_abi::THREAD_STATE_EXITED,
-        Err(_) => true,
-    };
+    let gone = is_gone(thread);
     if gone && let Some(registration) = registrant.take_back()
     {
         release(registration);

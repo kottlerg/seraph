@@ -728,8 +728,9 @@ fn dispatch_ipc(
 )
 {
     let headroom = hold_cspace_headroom(ctx.self_cspace);
-    // A crash service or a debugger watch that is a thread other than its
-    // process's main thread posts no death when it exits, so every request
+    // A debugger's or a dumper's watch that is a thread other than its
+    // process's main thread posts no death when it exits, and a crash
+    // service's death may not have reached the reaper yet, so every request
     // makes the checks before it is served, as the reaper does on a death.
     reap_checks(ctx);
     let req = Request::new(admitted);
@@ -947,10 +948,10 @@ fn dispatch_ipc(
         ProcmgrOp::InitTeardownDone => init_reap::handle_done(req, reply),
         ProcmgrOp::QueryInitReap => init_reap::handle_query(reply),
 
-        // It reads no table and waits for the crash decliner to park.
+        // It waits for the crash decliner to park, with no lock held.
         ProcmgrOp::RegisterCrashService =>
         {
-            handle_register_crash_service(req, ipc_buf, ctx.self_endpoint, reply);
+            handle_register_crash_service(req, ctx, ipc_buf, reply);
         }
         ProcmgrOp::CrashReporter => handle_crash_reporter(req, ctx, reply),
         ProcmgrOp::HoldFaulted =>
@@ -1136,27 +1137,43 @@ fn handle_register_thread(
 /// § `REGISTER_CRASH_SERVICE`).
 ///
 /// Wire format: the caller's badge carries `procmgr_labels::DEBUG_AUTHORITY`;
-/// `caps[0]` is a Thread cap of the service's main thread. Reply: `SUCCESS`
-/// with a `RECV` cap on the crash endpoint; `INVALID_ARGUMENT` for a null
-/// thread cap or with no crash endpoint; `CRASH_SERVICE_PRESENT` while a registered service lives;
-/// `OUT_OF_MEMORY` when the `RECV` cap cannot be derived. The cap of a refused request is deleted. The reply is sent before the registration's log
-/// line, alone from the worker's slot ([`reply_now`]), and one that does not
-/// reach the caller undoes the registration.
+/// `caps[0]` is a copy of the service's own procmgr cap, which names its
+/// process ([`crash_service_thread`]). Reply: `SUCCESS` with a `RECV` cap on
+/// the crash endpoint; `INVALID_ARGUMENT` for a cap that is not on procmgr's
+/// endpoint, or with no crash endpoint; `INVALID_BADGE` when it names no
+/// live process; `CRASH_SERVICE_PRESENT` while a registered service lives or
+/// another registration is being made; `OUT_OF_MEMORY` when a cap cannot be
+/// derived. `caps[0]` is deleted whatever the outcome. The reply is sent
+/// before the registration's log line, alone from the worker's slot
+/// ([`reply_now`]), and one that does not reach the caller undoes the
+/// registration.
 fn handle_register_crash_service(
     req: &Request<'_>,
+    ctx: &ProcmgrCtx,
     ipc_buf: *mut u64,
-    service_ep: u64,
     reply: &mut Reply,
 )
 {
-    match crash::register(req.cap(0))
+    let service = process::CapGuard::new(req.cap(0));
+    let thread = crash_service_thread(ctx, service.cap());
+    drop(service);
+    let thread = match thread
+    {
+        Ok(thread) => thread,
+        Err(code) =>
+        {
+            reply.set_status(code);
+            return;
+        }
+    };
+    match crash::register(thread)
     {
         Ok(registered) =>
         {
             let answer = IpcMessage::builder(procmgr_errors::SUCCESS)
                 .cap(registered.recv)
                 .build();
-            if !reply_now(reply, &answer, service_ep, ipc_buf)
+            if !reply_now(reply, &answer, ctx.self_endpoint, ipc_buf)
             {
                 // The caller holds no RECV cap, so the registration is
                 // undone and the decliner receives again.
@@ -1171,13 +1188,38 @@ fn handle_register_crash_service(
         {
             let code = match refusal
             {
-                crash::RegisterRefusal::NoEndpointOrThread => procmgr_errors::INVALID_ARGUMENT,
+                crash::RegisterRefusal::NoEndpoint => procmgr_errors::INVALID_ARGUMENT,
+                crash::RegisterRefusal::Ended => procmgr_errors::INVALID_BADGE,
                 crash::RegisterRefusal::Present => procmgr_errors::CRASH_SERVICE_PRESENT,
                 crash::RegisterRefusal::OutOfSlots => procmgr_errors::OUT_OF_MEMORY,
             };
             reply.set_status(code);
         }
     }
+}
+
+/// An observe cap of the main thread of the process `service` names, a copy
+/// of that process's own cap on procmgr's endpoint, derived from the cap
+/// procmgr holds of it: the teardown of the process revokes it.
+///
+/// # Errors
+/// The reply code: `INVALID_ARGUMENT` for a cap that is not on procmgr's
+/// endpoint, `INVALID_BADGE` when its badge is no live process's, and
+/// `OUT_OF_MEMORY` when the derive fails.
+fn crash_service_thread(ctx: &ProcmgrCtx, service: u64) -> Result<process::CapGuard, u64>
+{
+    let badge = view_install::handle_badge(ctx, service).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
+    let derived = {
+        let tables = ctx.tables.lock();
+        tables
+            .table
+            .find_by_badge(badge.raw())
+            .map(|entry| syscall::cap_derive(entry.thread_cap, syscall_abi::RIGHTS_THREAD_OBSERVE))
+    };
+    derived
+        .ok_or(procmgr_errors::INVALID_BADGE)?
+        .map(process::CapGuard::new)
+        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)
 }
 
 /// Handle `ATTACH_PROCESS` — reply with the Thread caps procmgr holds for a

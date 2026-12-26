@@ -83,16 +83,18 @@ impl CreateTailCaps
 /// The relay cap is then the last cap, the argv/env cap or the snapshot
 /// handle the one before it (or the last, without a relay), and the charge
 /// node's handle the one before those it follows; each must be a cap of its
-/// own, so a
-/// request needs one cap past the source cap for each tail cap it flags. The
-/// creator endpoint is cap[1] when a cap sits between the source cap and the
-/// flagged tail caps; every cap after it, up to them, is extra.
+/// own, so a request needs one cap past the source cap for each tail cap it
+/// flags. The creator endpoint is cap[1] when a cap sits between the source
+/// cap and the flagged tail caps; every cap after it, up to them, is extra.
 ///
-/// Returns `None` when no cap arrived, cap[0] is zero, the label flags
-/// more tail caps than arrived after the source cap, or it flags both
-/// `CREATE_ARGV_ENV` and `CREATE_RESTORE`, since a restore carries the
-/// checkpoint's argv and env (docs/checkpoint-restore.md § Restore creation).
-/// The caller then releases every transferred cap and refuses the request.
+/// Returns `None` when no cap arrived, the source cap or a flagged tail cap
+/// is zero, as one revoked in transit arrives, the label flags more tail caps
+/// than arrived after the source cap, or it flags both `CREATE_ARGV_ENV` and
+/// `CREATE_RESTORE`, since a restore carries the checkpoint's argv and env
+/// (docs/checkpoint-restore.md § Restore creation). A zero in the split
+/// therefore says that the label does not flag that cap, but for the creator
+/// endpoint's, which no flag announces. The caller then releases every
+/// transferred cap and refuses the request.
 #[must_use]
 pub fn split_create_caps(caps: &[u64], tail: CreateTailCaps) -> Option<CreateCaps<'_>>
 {
@@ -103,8 +105,7 @@ pub fn split_create_caps(caps: &[u64], tail: CreateTailCaps) -> Option<CreateCap
     }
     let (rest, relay) = if tail.death_relay
     {
-        let (&relay, rest) = rest.split_last()?;
-        (rest, relay)
+        tail_cap(rest)?
     }
     else
     {
@@ -112,8 +113,7 @@ pub fn split_create_caps(caps: &[u64], tail: CreateTailCaps) -> Option<CreateCap
     };
     let (rest, blob) = if tail.argv_env || tail.restore
     {
-        let (&blob, rest) = rest.split_last()?;
-        (rest, blob)
+        tail_cap(rest)?
     }
     else
     {
@@ -122,8 +122,7 @@ pub fn split_create_caps(caps: &[u64], tail: CreateTailCaps) -> Option<CreateCap
     let (argv_env, snapshot) = if tail.restore { (0, blob) } else { (blob, 0) };
     let (middle, charge) = if tail.charge_node
     {
-        let (&charge, middle) = rest.split_last()?;
-        (middle, charge)
+        tail_cap(rest)?
     }
     else
     {
@@ -143,6 +142,17 @@ pub fn split_create_caps(caps: &[u64], tail: CreateTailCaps) -> Option<CreateCap
         charge,
         extra,
     })
+}
+
+/// The caps before the last of `caps`, and the last, a tail cap the label
+/// flags; `None` when there is none or it is zero.
+fn tail_cap(caps: &[u64]) -> Option<(&[u64], u64)>
+{
+    match caps.split_last()
+    {
+        Some((&cap, rest)) if cap != 0 => Some((rest, cap)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +275,42 @@ mod tests
         assert_eq!(split_create_caps(&[], NONE), None);
         assert_eq!(split_create_caps(&[], BOTH), None);
         assert_eq!(split_create_caps(&[0, 6], NONE), None);
+    }
+
+    // Defect guarded: a flagged tail cap that arrived as zero read as one the
+    // label does not flag, so a restore makes an ordinary child, a child is
+    // charged to its creator's own node, or a relay or argv is dropped without a
+    // word.
+    #[test]
+    fn a_zero_tail_cap_the_label_flags_is_refused()
+    {
+        use ipc::procmgr_labels::{
+            CREATE_ARGV_ENV, CREATE_CHARGE_NODE, CREATE_DEATH_RELAY, CREATE_FROM_FILE,
+            CREATE_RESTORE,
+        };
+        for flag in [
+            CREATE_ARGV_ENV,
+            CREATE_CHARGE_NODE,
+            CREATE_DEATH_RELAY,
+            CREATE_RESTORE,
+        ]
+        {
+            let tail = CreateTailCaps::of_create(CREATE_FROM_FILE | flag);
+            assert_eq!(split_create_caps(&[5, 6, 0], tail), None, "{flag:#x}");
+            assert_eq!(split_create_caps(&[5, 0], tail), None, "{flag:#x}");
+            // A null creator endpoint is one the request does not give.
+            let split = split_create_caps(&[5, 0, 7], tail).unwrap();
+            assert_eq!(split.creator, 0, "{flag:#x}");
+        }
+        // Each of several, wherever it stands.
+        let all = CreateTailCaps::of_create(
+            CREATE_FROM_FILE | CREATE_CHARGE_NODE | CREATE_RESTORE | CREATE_DEATH_RELAY,
+        );
+        assert!(split_create_caps(&[5, 6, 7, 8], all).is_some());
+        for caps in [[5, 0, 7, 8], [5, 6, 0, 8], [5, 6, 7, 0]]
+        {
+            assert_eq!(split_create_caps(&caps, all), None, "{caps:?}");
+        }
     }
 
     #[test]

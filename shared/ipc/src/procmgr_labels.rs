@@ -142,7 +142,8 @@ pub fn start_numbers(data: &[u64]) -> Result<Option<(u32, u32)>, u64>
 /// LAST cap in the message (procmgr peels it off the tail, so the
 /// `creator_endpoint` slot stays positionally fixed regardless of
 /// relay presence), and it is a cap of its own: a relay request whose
-/// only cap is `file_cap` is refused with `INVALID_ARGUMENT`. Stdio
+/// only cap is `file_cap`, or whose relay arrives null, is refused with
+/// `INVALID_ARGUMENT`. Stdio
 /// pipes are installed via separate [`CONFIGURE_PIPE`] calls between
 /// create and start. A create past procmgr's bound on the requests that wait
 /// on a server their sender chose is refused `procmgr_errors::BUSY` as

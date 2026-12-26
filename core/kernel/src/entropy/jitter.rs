@@ -12,8 +12,9 @@
 //! [entropy.md](../../docs/entropy.md) § Sources and graceful degradation). Each
 //! CPU folds cycle-counter samples — taken at distinct event classes (per-tick,
 //! per-IRQ) — into a small per-CPU buffer at interrupt time: allocation-free
-//! and lock-free, as required of interrupt context. The buffer is folded into
-//! the central pool off the interrupt path, at reseed time.
+//! and lock-free, as required of interrupt context. The buffer is mixed into
+//! the central pool, or into the CPU's own generator, off the interrupt path, at
+//! reseed time.
 //!
 //! The fold here is deliberately non-cryptographic; it only compresses many
 //! samples into a few words without discarding entropy. The pool's sponge
@@ -21,12 +22,15 @@
 
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use super::pool;
 use crate::mm::BuddyAllocator;
 
 /// Staging words per CPU. Samples fold round-robin into them (`n % ACC_WORDS`),
 /// so the 256-bit buffer bounds no sample count.
 const ACC_WORDS: usize = 4;
+
+/// Bytes of one contribution ([`collect`]): the staging words, the sample count
+/// and the cycle counter.
+pub const CONTRIBUTION_BYTES: usize = (ACC_WORDS + 2) * 8;
 
 /// Distinct event classes sampled, for source diversity (`tick`, `irq`).
 #[derive(Clone, Copy)]
@@ -107,17 +111,19 @@ pub fn sample(cpu: usize, source: Source, cycle: u64)
     word.fetch_xor(mixed, Ordering::Relaxed);
 }
 
-/// Serialise CPU `cpu`'s accumulator — staging words, sample count, and the
-/// instantaneous cycle counter (so every contribution carries fresh timing
-/// even when no interrupt-time samples accrued since the last fold). Returns
+/// One contribution of CPU `cpu`'s jitter: its accumulator's staging words and
+/// sample count, and the instantaneous cycle counter (so every contribution
+/// carries fresh timing even when no interrupt-time samples accrued since the
+/// last one). A reseed mixes it into the pool, or, for a small draw whose pool
+/// is held, into the CPU's own generator. Returns
 /// `None` before `init_storage`.
-fn collect(cpu: usize) -> Option<[u8; (ACC_WORDS + 2) * 8]>
+pub fn collect(cpu: usize) -> Option<[u8; CONTRIBUTION_BYTES]>
 {
     let acc = acc_for(cpu)?;
     let words = acc.words.each_ref().map(|w| w.load(Ordering::Relaxed));
     let count = acc.count.load(Ordering::Relaxed);
     let cycle = crate::arch::current::entropy::read_cycle_counter();
-    let mut buf = [0u8; (ACC_WORDS + 2) * 8];
+    let mut buf = [0u8; CONTRIBUTION_BYTES];
     for (bytes, value) in buf
         .as_chunks_mut::<8>()
         .0
@@ -127,25 +133,4 @@ fn collect(cpu: usize) -> Option<[u8; (ACC_WORDS + 2) * 8]>
         *bytes = value.to_le_bytes();
     }
     Some(buf)
-}
-
-/// Fold CPU `cpu`'s accumulated jitter into the central pool. Off the
-/// interrupt path (takes the pool lock).
-pub fn contribute_to_pool(cpu: usize)
-{
-    if let Some(buf) = collect(cpu)
-    {
-        pool::absorb(&buf);
-    }
-}
-
-/// Fold CPU `cpu`'s accumulated jitter without spinning on the pool lock.
-/// Returns `false` when the pool lock is contended (nothing folded).
-pub fn try_contribute_to_pool(cpu: usize) -> bool
-{
-    match collect(cpu)
-    {
-        Some(buf) => pool::try_absorb(&buf),
-        None => true,
-    }
 }

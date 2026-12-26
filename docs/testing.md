@@ -2495,6 +2495,7 @@ or body):
   CPU-scaled kernel reserve); and the element types of the per-CPU arrays and slabs, today
   `PerCpuData`, `PerCpuScheduler`, `ThreadControlBlock` (through `MaybeUninit`), `TssWithIopb`,
   `TagState`, `CpuRng`, `Acc`, `Sample`, `CpuDiag`, `SseHart`, `HardlockupWatch`, `IdleWake`,
+  `SleepList`, `CpuList` (the thread registry's list per CPU),
   `TlbShootdownRequest`, `VectorRow`, `SlotEntry` (the riscv64 IMSIC identity rows, and each
   `VectorRow`'s entries), `DeliveryGate`,
   `CoreSlot` (the per-CPU core key and index of the SMT topology), and `SyscallScratch` (the
@@ -2589,7 +2590,7 @@ S="$S|kernel_reserve_pages|boot_cpu_count|PerCpuData|PerCpuScheduler|ThreadContr
 S="$S|TssWithIopb|TagState|CpuRng|Acc|Sample|CpuDiag|SseHart|HardlockupWatch"
 S="$S|TlbShootdownRequest|VectorRow"
 S="$S|CpuTopology"
-S="$S|SlotEntry|DeliveryGate|SyscallScratch|CoreSlot|IdleWake"
+S="$S|SlotEntry|DeliveryGate|SyscallScratch|CoreSlot|IdleWake|SleepList|CpuList"
 S="$S|madt_cpu_ids|for_each_cpu|cpu_count|record_cpu_id|place_cpu_ids|place_hart_ids"
 S="$S|cpu_id_capacity|madt_cpu_id|CpuWalk|CpuState|record_cpu_prop"
 S="$S|madt_type::(LAPIC|LOCAL_X2APIC|RINTC)|madt_len::(LAPIC|LOCAL_X2APIC|RINTC_ID)"
@@ -2857,7 +2858,7 @@ the cells of every surface a non-inert line of its own diff is on.
 | serial, the RTC drivers, the IOMMU drivers, and the other test-only drivers | `services/drivers/serial/`, `services/drivers/cmos/`, `services/drivers/goldfish-rtc/`, `services/drivers/iommu/`, and `services/drivers/test-fault/` | none: the canonical cells boot their devices (Driver coverage above), and the no-iommu cell runs no IOMMU driver |
 | TPM 2.0, and the bootloader's seed of its registers | `services/drivers/tpm/`, its class protocol crate (`shared/hwrng-protocol/`), which the virtio-rng row lists too, the host test that drives it (`xtask/src/commands/test/tpm.rs`), and the launchers' TPM attachment (`Tpm`, `TpmInterface`, and `tpm_args`); and the bootloader's `TPM2` table seed, which only a boot with a TPM takes (`tpm2_register_window`, `tpm_register_window`, `TPM2_OFF_CONTROL_AREA`, `TPM2_OFF_START_METHOD`, `TPM2_MIN_LEN`, `TPM2_START_FIFO`, and `TPM2_START_CRB`) | tpm |
 | The boot-entropy path of `virtio-rng-pci` | the bootloader's draw (`step5c_fetch_boot_entropy`, `BootEntropy`, and `take_rng_seed`) | none: the canonical cells boot it (Driver coverage above) |
-| The CPU's CET shadow stacks, the kernel's x86_64 shadow-stack path | `core/kernel/src/arch/x86_64/shadow_stack.rs`, the host test that drives it and its gdbstub client (`xtask/src/commands/test/cet.rs` and `xtask/src/qemu_gdb.rs`), and the launchers' pin of the guest CPU's `cet-ss` property (`X86ShadowStack`); every use of the module (`shadow_stack`) and of the Thread slot's shadow-stack page (`shadow_page`, `shadow_offset`, and `set_shadow_stack_pages`); the per-CPU and boot shadow-stack pages (`shadow_on_boot_cpu`, `make_cpu_shadow_pages`, `idle_shadow_pages`, `cpu_shadow_pages`, and `idle_saved_state`); the direct-map encoding and its retry (`shadow_direct_map_page`, `new_shadow_stack_page`, and `kernel_write_fault_is_spurious`); the code that runs on the supervisor shadow stack at every entry from user mode, or decides whether shadow stacks are on (`seraph_enter_from_user`, `__x86_indirect_thunk_r11`, `rewrites_returns`, and `RETURN_REWRITING`); and the paths shadow stacks check or switch (by definition alone: the x86_64 `switch`, `syscall_entry`, and `page_fault_handler`, and `mm::stack_guard`'s `hole` and `close`) | cet |
+| The CPU's CET shadow stacks, the kernel's x86_64 shadow-stack path | `core/kernel/src/arch/x86_64/shadow_stack.rs`, the host test that drives it and its gdbstub client (`xtask/src/commands/test/cet.rs` and `xtask/src/qemu_gdb.rs`), and the launchers' pin of the guest CPU's `cet-ss` property (`X86ShadowStack`); every use of the module (`shadow_stack`) and of the Thread slot's shadow-stack page (`shadow_page`, `shadow_offset`, and `set_shadow_stack_pages`); the per-CPU and boot shadow-stack pages (`shadow_on_boot_cpu`, `make_cpu_shadow_pages`, `idle_shadow_pages`, `cpu_shadow_pages`, and `idle_saved_state`); the direct-map encoding and its retry (`mm::stack_guard`'s `shadow_entry`, `new_shadow_stack_page`, and `kernel_write_fault_is_spurious`); the code that runs on the supervisor shadow stack at every entry from user mode, or decides whether shadow stacks are on (`seraph_enter_from_user`, `__x86_indirect_thunk_r11`, `rewrites_returns`, and `RETURN_REWRITING`); and the paths shadow stacks check or switch (by definition alone: the x86_64 `switch`, `syscall_entry`, and `page_fault_handler`, and `mm::stack_guard`'s `hole` and `close`) | cet |
 | The hart's Zicfiss shadow stacks, the kernel's riscv64 shadow-stack path | `core/kernel/src/arch/riscv64/shadow_stack.rs`, the host test that drives it (`xtask/src/commands/test/zicfiss.rs`), and the launchers' `zicfiss` property (`RiscvZicfiss`) | none: the canonical riscv64 cells boot it, the `zicfiss` case among them |
 
 The 4kn cell runs the virtio-blk and fatfs drivers at 4096-byte blocks; the second-disk,
@@ -2930,7 +2931,7 @@ D="$D|second_disk(_[a-z_]+)?|second_(src|dst|line)|DiskLine"
 D="$D|(FIRST|SECOND|SHARED_LINE_FIRST|MOVED)_DISK_SLOT|first_disk_slot|SecondSlot"
 D="$D|SECOND_DISK_LOCATION"
 D="$D|shadow_stack|shadow_page|shadow_offset|set_shadow_stack_pages|shadow_on_boot_cpu"
-D="$D|make_cpu_shadow_pages|(idle|cpu)_shadow_pages|idle_saved_state|shadow_direct_map_page"
+D="$D|make_cpu_shadow_pages|(idle|cpu)_shadow_pages|idle_saved_state|shadow_entry"
 D="$D|new_shadow_stack_page|kernel_write_fault_is_spurious"
 D="$D|seraph_enter_from_user|__x86_indirect_thunk_r11|rewrites_returns|RETURN_REWRITING"
 D="$D|Tpm|TpmInterface|tpm_args|tpm2?_register_window"

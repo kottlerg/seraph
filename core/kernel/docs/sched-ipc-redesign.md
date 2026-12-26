@@ -221,7 +221,7 @@ each change; the binding statement of the resulting invariants is
   that needs `sched_lock` after a run-queue lock, the inverse of the canonical order) and
   landed together with that consumer plus a host unit test, not ahead of it (an unused
   `pub fn` would have stood as a `dead_code` warning). It has since gained other
-  non-blocking callers: the pull's own run-queue locks, `THREAD_REGISTRY_LOCK`, the
+  non-blocking callers: the pull's own run-queue locks, the registry list locks, the
   entropy `POOL_LOCK`, the watchdog's `SLEEP_LIST_LOCK` read, and the source lock the sleep-list
   timer's expiry takes under a parked thread's `sched_lock` (`ipc::lock_bound_source_bounded`,
   the second inverse-order site, where a syscall-context canceller, and each tick's first retry of

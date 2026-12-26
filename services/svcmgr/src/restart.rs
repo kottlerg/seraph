@@ -1783,7 +1783,7 @@ fn restart_process(
             delete_caps(&boot_caps);
             return Respawn::DiedInBootstrap(exit_reason);
         }
-        Err(RoundEnd::Failed(ServeFailure::Refused(_))) =>
+        Err(RoundEnd::Failed(ServeFailure::Refused)) =>
         {
             lines.restart_step_failed(svc.name_str(), "bootstrap serve");
             // A round MOVES its caps on success; on failure they may or

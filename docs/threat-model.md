@@ -186,7 +186,8 @@ service executes as built, since procmgr verified it.
   refused as one it does not serve ([ipc-design.md](ipc-design.md) § Request Contract).
 - A creator that serves its child's bootstrap rounds checks each request on the round endpoint
   through the same gate against `ipc::bootstrap::TABLE`, which admits the one request of the
-  protocol alone, and answers one on any badge but its child's with no round
+  protocol alone. A request on any badge but its child's is answered with no round and costs the
+  child nothing: the creator goes on waiting for the child, to the same deadline
   (init, devmgr, svcmgr and std's `Command` through `ipc::bootstrap::serve_round_until`; vfsd and
   sessiond in their own round code, `bootstrap_loop` in `services/vfsd/src/worker.rs` and the
   `answer` functions of `services/sessiond/src/view.rs` and `services/sessiond/src/statement.rs`).

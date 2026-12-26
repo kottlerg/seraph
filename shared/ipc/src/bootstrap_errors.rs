@@ -11,6 +11,5 @@
 pub const NO_CHILD: u64 = 2;
 /// Creator's bootstrap plan for this child is already drained.
 pub const EXHAUSTED: u64 = 3;
-/// A round that failed or does not decode; and, to the creator itself, a
-/// message of its child's that the request gate refused.
+/// A round that failed or does not decode.
 pub const INVALID: u64 = 4;

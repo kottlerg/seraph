@@ -114,11 +114,13 @@ scan, with the thread cap init endowed, and a resync right after reconciliation 
 A child that dies after `START_PROCESS` and before its bootstrap request sends none, so svcmgr does
 not wait for a request without bound. Its wait for each of a child's requests
 ([`serve_boot_slots`](../src/definitions/launch.rs), through `ipc::bootstrap::serve_round_until`) is
-a receive bounded at `ipc::bootstrap::WATCH_POLL_MS` (50 ms), and after each one that expires svcmgr
-reads the child's main thread through its own thread cap, as a resync does (the kernel's reason for
-an exited thread, `EXIT_KILLED` for a revoked cap); a round that fails is read the same way. A dead
-child ends the serve: svcmgr releases the caps of the rounds it did not serve and routes the death
-at once through `restart::handle_death`, under the instance's tag, as any other death:
+a receive bounded at `ipc::bootstrap::WATCH_POLL_MS` (50 ms), and after each one that expires, or
+takes the request of another child, whose SEND on the endpoint outlives its rounds and which is
+answered `NO_CHILD`, svcmgr reads the child's main thread through its own thread cap, as a resync
+does (the kernel's reason for an exited thread, `EXIT_KILLED` for a revoked cap); a round that fails
+is read the same way. A dead child ends the serve: svcmgr releases the caps of the rounds it did not
+serve and routes the death at once through `restart::handle_death`, under the instance's tag, as any
+other death:
 
 - On the first launch the service is recorded as launched, and its provided names published, as
   for a child that took its rounds, since the endpoint outlives the instance; its death is routed

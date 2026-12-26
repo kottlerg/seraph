@@ -820,7 +820,7 @@ fn launch_created(
             delete_caps(&boot_caps);
             Some(exit_reason)
         }
-        Err(RoundEnd::Failed(ServeFailure::Refused(_))) =>
+        Err(RoundEnd::Failed(ServeFailure::Refused)) =>
         {
             crate::log!(warn: "launch {}: bootstrap serve failed", def.name);
             // The started child is blocked in its bootstrap request; destroy

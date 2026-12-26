@@ -1537,7 +1537,7 @@ fn serve_round(
         Err(ServeFailure::ChildDied(_)) => {
             Err(io::Error::other("Command::spawn: child died before taking its caps"))
         }
-        Err(ServeFailure::Refused(_)) => Err(io::Error::other("Command::spawn: bootstrap round failed")),
+        Err(ServeFailure::Refused) => Err(io::Error::other("Command::spawn: bootstrap round failed")),
     }
 }
 

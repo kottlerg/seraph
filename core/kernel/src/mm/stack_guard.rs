@@ -14,7 +14,7 @@
 //! guard page while the thread exists ([`hole`], [`close`]).
 //!
 //! With shadow stacks on, the module also gives shadow-stack pages their
-//! encoding in the direct map, under the same lock and from the same reserve
+//! encoding in the direct map, by the same edits and from the same reserve
 //! (`core/kernel/docs/memory-internals.md` § Shadow-Stack Pages): each CPU's
 //! and the handoff stack's in Phase 4 and 5 ([`shadow_on_boot_cpu`]), and each
 //! Thread slot's with its guard ([`hole`], [`close`]). A stale translation of
@@ -26,17 +26,25 @@
 //! the CPU count at every thread creation. [`hole`] advances the guard epoch
 //! and returns it for the new thread's TCB; every switch-in compares the
 //! incoming thread's stamp with the epoch the CPU last flushed at and flushes
-//! the CPU's whole TLB first when the stamp is newer ([`flush_before_run`]). A stale translation of a thread's guard lets an
-//! overflow through only while that thread runs on that CPU, and every run
-//! starts with a switch-in, or, for init's first, with `sched::enter`, which
-//! makes the same check. A fill ([`close`]) flushes only its own CPU; see its
-//! documentation for why the others need no flush.
+//! the CPU's whole TLB first when the stamp is newer ([`flush_before_run`]). A
+//! stale translation of a thread's guard lets an overflow through only while
+//! that thread runs on that CPU, and every run starts with a switch-in, or, for
+//! init's first, with `sched::enter`, which makes the same check. A fill
+//! ([`close`]) flushes only its own CPU; see its documentation for why the
+//! others need no flush.
 //!
 //! A hole in a 2 MiB chunk mapped by one large leaf splits the chunk into a
 //! leaf table first. The leaf tables come from a reserve seeded in Phase 4
 //! from the pristine buddy, one frame for each 2 MiB chunk of RAM
 //! ([`reserve_frames`]), so a split never fails. A split chunk stays split and
 //! its table stays consumed; the reserve's unused frames are never returned.
+//!
+//! The owner of a guard and shadow page edits their entries without a lock
+//! (`mm::direct_map`): creates and deletes on different CPUs wait for one
+//! another here only while one splits a chunk. The edit of a page's last owner
+//! comes before that of its next, because [`close`] runs before the slab
+//! returns to its Memory capability, whose allocator's lock hands it on, and
+//! before any later [`hole`] of that next owner advances the guard epoch.
 
 use boot_protocol::MemoryMapEntry;
 
@@ -87,107 +95,37 @@ const fn is_behind(flushed: u64, epoch: u64) -> bool
 #[cfg(not(test))]
 mod live
 {
-    use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use super::is_behind;
     use crate::arch::current::paging::{
-        CACHES_NOT_PRESENT_ENTRIES, fill_direct_map_page, flush_kernel_page,
+        CACHES_NOT_PRESENT_ENTRIES, KernelEntries, PageTableEntry, flush_kernel_page, root_level,
     };
-    use crate::mm::paging::{PagingError, phys_to_virt};
-    use crate::sync::Spinlock;
-
-    /// The reserve's free list and the lock that serialises it together with
-    /// every direct-map edit this module makes. A leaf lock: nothing is
-    /// acquired while it is held (`core/kernel/docs/scheduling-internals.md`
-    /// § Lock Hierarchy).
-    struct Reserve
-    {
-        lock: Spinlock,
-        /// Head of the free list, or 0 when empty. Each free frame's first
-        /// 8 bytes, reached through the direct map, hold the next frame's
-        /// address. Reached only through [`Reserve::with`], under `lock`.
-        head: UnsafeCell<u64>,
-    }
-
-    // SAFETY: `head` is reached only through `Reserve::with`, which holds
-    // `lock` for the access.
-    unsafe impl Sync for Reserve {}
-
-    impl Reserve
-    {
-        /// Run `f` with the lock held, handing it the free list.
-        fn with<R>(&self, f: impl FnOnce(&mut FreeList) -> R) -> R
-        {
-            // SAFETY: the lock is released below, after `f`, which cannot
-            // retain the list past its call.
-            let saved = unsafe { self.lock.lock_raw() };
-            // SAFETY: the lock is held, so this is the head's only reference.
-            let head = unsafe { self.head.as_mut_unchecked() };
-            let mut list = FreeList { head };
-            let r = f(&mut list);
-            // SAFETY: paired with the acquisition above.
-            unsafe { self.lock.unlock_raw(saved) };
-            r
-        }
-    }
-
-    /// The reserve's free list, borrowed under its lock ([`Reserve::with`]).
-    struct FreeList<'a>
-    {
-        head: &'a mut u64,
-    }
-
-    impl FreeList<'_>
-    {
-        /// Push the frame at `frame`.
-        ///
-        /// # Safety
-        /// `frame` is a page-aligned RAM frame the caller hands over, reached
-        /// through the direct map, and on no list.
-        unsafe fn push(&mut self, frame: u64)
-        {
-            // SAFETY: caller contract; the frame's first word is its link.
-            unsafe { (phys_to_virt(frame) as *mut u64).write(*self.head) };
-            *self.head = frame;
-            REMAINING.fetch_add(1, Ordering::Relaxed);
-        }
-
-        /// Pop a frame, or `None` when the list is empty.
-        fn pop(&mut self) -> Option<u64>
-        {
-            let frame = *self.head;
-            if frame == 0
-            {
-                return None;
-            }
-            // SAFETY: every frame on the list was pushed by `push`, which
-            // wrote its link through the direct map.
-            *self.head = unsafe { (phys_to_virt(frame) as *const u64).read() };
-            REMAINING.fetch_sub(1, Ordering::Relaxed);
-            Some(frame)
-        }
-    }
+    use crate::mm::direct_map::{DirectMap, TableReserve};
+    use crate::mm::paging::{PagingError, kernel_root_table_pa, phys_to_virt};
 
     /// The guard-table reserve.
-    static RESERVE: Reserve = Reserve {
-        lock: Spinlock::new(),
-        head: UnsafeCell::new(0),
-    };
+    static RESERVE: TableReserve<KernelEntries> = TableReserve::new();
+
+    /// The kernel's tables, for the edits of single direct-map pages.
+    fn direct_map() -> DirectMap<'static, KernelEntries>
+    {
+        // SAFETY: Phase 3 built the tables under the kernel root before any
+        // caller of this module runs, they are never freed, and the entries of
+        // the pages this module edits are written nowhere else.
+        unsafe { DirectMap::new(kernel_root_table_pa(), root_level(), &RESERVE) }
+    }
 
     /// Frames [`seed`] put in the reserve.
     static SEEDED: AtomicUsize = AtomicUsize::new(0);
-
-    /// Frames still in the reserve. Diagnostic only.
-    static REMAINING: AtomicUsize = AtomicUsize::new(0);
 
     /// The guard epoch: [`hole`] advances it after each edit and stamps the new
     /// value in the thread's TCB, and [`close`] advances it after a fill that
     /// ends a shadow stack. A CPU whose last flush read an epoch at or past a
     /// thread's stamp holds no stale translation of that thread's guard or
-    /// shadow page, nor a stale entry for a page a [`close`] filled before that
-    /// hole (both edits are made under the reserve's lock, so the fill precedes
-    /// the advance; [`flush_before_run`]).
+    /// shadow page, nor a stale entry for a page of that thread's stack a
+    /// [`close`] filled before (the fill precedes the free of the page, the
+    /// free its next allocation, and that the advance; [`flush_before_run`]).
     static GUARD_EPOCH: AtomicU64 = AtomicU64::new(0);
 
     /// Seed the reserve with `frames` frames from the buddy.
@@ -204,13 +142,9 @@ mod live
             let frame = allocator
                 .alloc(0)
                 .unwrap_or_else(|| crate::fatal("out of memory for the guard-table reserve"));
-            // Each frame is pushed under its own hold, so the lock's hold is
-            // the push alone, never a buddy allocation.
-            RESERVE.with(|list| {
-                // SAFETY: the frame is fresh from the buddy, this call's
-                // alone, and reached through the direct map.
-                unsafe { list.push(frame) };
-            });
+            // SAFETY: the frame is fresh from the buddy, this call's alone,
+            // and reached through the direct map.
+            unsafe { RESERVE.push(frame) };
         }
         SEEDED.store(frames, Ordering::Relaxed);
     }
@@ -224,42 +158,40 @@ mod live
     /// Frames the reserve still holds.
     pub fn remaining_frames() -> usize
     {
-        REMAINING.load(Ordering::Relaxed)
+        RESERVE.remaining()
+    }
+
+    /// The entry that maps the shadow-stack page `phys`: only shadow-stack
+    /// accesses write it; ordinary loads still read it.
+    fn shadow_entry(phys: u64) -> u64
+    {
+        PageTableEntry::new_shadow_stack_page(phys).0
     }
 
     /// Unmap the page at `guard` from the direct map, and give the page at
-    /// `shadow`, if any, the shadow-stack encoding, under one hold of the
-    /// reserve's lock.
+    /// `shadow`, if any, the shadow-stack encoding. On an error neither page
+    /// changed.
     ///
     /// # Safety
     /// As [`hole`].
-    unsafe fn hole_locked(guard: u64, shadow: Option<u64>) -> Result<(), PagingError>
+    unsafe fn edit_pages(guard: u64, shadow: Option<u64>) -> Result<(), PagingError>
     {
-        use crate::arch::current::paging::{
-            fill_direct_map_page, hole_direct_map_page, shadow_direct_map_page,
+        let map = direct_map();
+        // SAFETY: the caller owns the page and keeps everything off it.
+        unsafe { map.set(phys_to_virt(guard), guard, 0) }?;
+        let Some(shadow) = shadow
+        else
+        {
+            return Ok(());
         };
-
-        RESERVE.with(|list| {
-            // SAFETY: the lock serialises the edits and the reserve; the
-            // caller owns the pages and keeps everything off the guard, and
-            // every store but the shadow stack's off the shadow page.
-            unsafe { hole_direct_map_page(phys_to_virt(guard), &mut || list.pop()) }?;
-            let Some(shadow) = shadow
-            else
-            {
-                return Ok(());
-            };
-            // SAFETY: as above.
-            let made =
-                unsafe { shadow_direct_map_page(phys_to_virt(shadow), shadow, &mut || list.pop()) };
-            if made.is_err()
-            {
-                // The caller sees the error with neither page changed.
-                // SAFETY: the hole above left a leaf table; the lock is held.
-                unsafe { fill_direct_map_page(phys_to_virt(guard), guard) };
-            }
-            made
-        })
+        // SAFETY: the caller owns the page, and only its shadow stack writes it.
+        let made = unsafe { map.set(phys_to_virt(shadow), shadow, shadow_entry(shadow)) };
+        if made.is_err()
+        {
+            // SAFETY: the page is the caller's, and was edited above.
+            unsafe { map.restore(phys_to_virt(guard), guard) };
+        }
+        made
     }
 
     /// Give the RAM page at `phys` the shadow-stack encoding in the direct map
@@ -276,13 +208,8 @@ mod live
     pub unsafe fn shadow_on_boot_cpu(phys: u64) -> Result<(), PagingError>
     {
         let virt = phys_to_virt(phys);
-        RESERVE.with(|list| {
-            // SAFETY: the lock serialises the edit and the reserve; caller
-            // contract for the page.
-            unsafe {
-                crate::arch::current::paging::shadow_direct_map_page(virt, phys, &mut || list.pop())
-            }
-        })?;
+        // SAFETY: caller contract for the page.
+        unsafe { direct_map().set(virt, phys, shadow_entry(phys)) }?;
         // SAFETY: ring 0 / S-mode; no other CPU has run, so none caches the
         // translation.
         unsafe { crate::arch::current::paging::flush_kernel_page(virt) };
@@ -304,7 +231,7 @@ mod live
     pub unsafe fn hole_on_boot_cpu(phys: u64) -> Result<(), PagingError>
     {
         // SAFETY: caller contract.
-        unsafe { hole_locked(phys, None) }?;
+        unsafe { edit_pages(phys, None) }?;
         // SAFETY: ring 0 / S-mode; no other CPU has run, so none caches the
         // translation.
         unsafe { crate::arch::current::paging::flush_kernel_page(phys_to_virt(phys)) };
@@ -343,7 +270,7 @@ mod live
     pub unsafe fn hole(guard: u64, shadow: Option<u64>) -> Result<u64, PagingError>
     {
         // SAFETY: caller contract.
-        unsafe { hole_locked(guard, shadow) }?;
+        unsafe { edit_pages(guard, shadow) }?;
         debug_assert!(!is_mapped(guard), "stack_guard: a holed guard is mapped");
         if let Some(shadow) = shadow
         {
@@ -353,9 +280,9 @@ mod live
             // kernel address is always safe.
             unsafe { flush_kernel_page(phys_to_virt(shadow)) };
         }
-        // After the edit, which the reserve lock's release published: a CPU
-        // that reads this epoch or a later one sees the hole.
-        // The epoch wraps, as `fetch_add` does.
+        // Release: after the edits above, and after the fill of any page of the
+        // thread's slab by the `close` of its last owner, so a CPU that reads
+        // this epoch or a later one sees them. Wraps, as `fetch_add` does.
         Ok(GUARD_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1))
     }
 
@@ -457,16 +384,15 @@ mod live
     /// and are not passed to it again until this returns.
     pub unsafe fn close(guard: u64, shadow: Option<u64>)
     {
-        RESERVE.with(|_| {
-            // SAFETY: the reserve's lock serialises the edit; the hole left a
-            // leaf table.
-            unsafe { fill_direct_map_page(phys_to_virt(guard), guard) };
-            if let Some(shadow) = shadow
-            {
-                // SAFETY: as above; the shadow stack left a leaf table.
-                unsafe { fill_direct_map_page(phys_to_virt(shadow), shadow) };
-            }
-        });
+        let map = direct_map();
+        // SAFETY: the page is the caller's until it frees the slab, and its
+        // hole was made by `hole`.
+        unsafe { map.restore(phys_to_virt(guard), guard) };
+        if let Some(shadow) = shadow
+        {
+            // SAFETY: as above; `hole` made the page a shadow stack.
+            unsafe { map.restore(phys_to_virt(shadow), shadow) };
+        }
         // A migration between the fill and these flushes is harmless: the
         // CPU left behind is covered as every other one is (above).
         if CACHES_NOT_PRESENT_ENTRIES
@@ -485,21 +411,29 @@ mod live
         }
     }
 
-    /// Whether the direct map maps the page at `phys`.
+    /// Whether the direct map maps the page at `phys`, which the caller owns.
     pub fn is_mapped(phys: u64) -> bool
     {
-        RESERVE.with(|_| {
-            // SAFETY: the reserve's lock serialises the read against the
-            // edits.
-            unsafe { crate::arch::current::paging::direct_map_page_present(phys_to_virt(phys)) }
-        })
+        direct_map().is_mapped(phys_to_virt(phys))
+    }
+
+    /// The live 4 KiB entry of the kernel address `virt`, for the fault paths
+    /// that tell a stale translation from a real fault, or `None` when no leaf
+    /// table covers it or the kernel's tables are not built yet.
+    pub fn page_entry(virt: u64) -> Option<u64>
+    {
+        if kernel_root_table_pa() == 0
+        {
+            return None;
+        }
+        direct_map().page_entry(virt)
     }
 }
 
 #[cfg(not(test))]
 pub use live::{
-    close, flush_before_run, flush_if_behind, hole, hole_on_boot_cpu, is_mapped, remaining_frames,
-    seed, seeded_frames, shadow_on_boot_cpu,
+    close, flush_before_run, flush_if_behind, hole, hole_on_boot_cpu, is_mapped, page_entry,
+    remaining_frames, seed, seeded_frames, shadow_on_boot_cpu,
 };
 
 #[cfg(test)]

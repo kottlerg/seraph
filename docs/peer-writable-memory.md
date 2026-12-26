@@ -88,7 +88,8 @@ follows the rules.
 | `SpscWriter::write`, `SpscWriter::used`, `SpscReader::read`, `SpscReader::is_empty`, and each end's `peer_progressed` (the header's `head` and `tail`) | `shared/shmem/src/lib.rs` | Following: one atomic load of each index; `write` and `read` bound the copy by the mapped capacity, whatever the peer stored |
 | `SpscHeader::is_closed`, and each end's `peer_waiting` and `take_peer_word` (the `closed` flag and the waiter words) | `shared/shmem/src/lib.rs` | Following: one atomic load or swap, compared with 0 |
 | `File::read_frame` | `runtime/ruststd/src/sys/fs/seraph.rs` | Following: one volatile read per byte into the caller's buffer |
-| `read_raw` | `services/memmgr/src/evict.rs` | Following: one volatile read per word |
+| `compress` | `services/memmgr/src/evict.rs` | Following: one `PeerMemory::read` of each page of an evicting chunk, which a fault can map back into its process meanwhile, into memmgr's own page buffer; the compressor reads that copy |
+| `read_raw` | `services/memmgr/src/evict.rs` | Following: one `PeerMemory::read` of each page into memmgr's own buffer |
 | `copy_argv_chunk` | `services/procmgr/src/process.rs` | Following: one `PeerMemory::read` of each chunk into the child's pages; the strings are checked on that copy |
 | `copy_cache_page`, `read_module` | `services/procmgr/src/image.rs` | Following: one `PeerMemory::read` into procmgr's own buffer |
 | `copy_out` | `services/procmgr/src/trust_store.rs` | Following: one `PeerMemory::read` into procmgr's own memory |

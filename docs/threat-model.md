@@ -187,10 +187,11 @@ service executes as built, since procmgr verified it.
   serve ([ipc-design.md](ipc-design.md) § Request Contract).
 - A creator that serves its child's bootstrap rounds checks each request on the round endpoint
   through the same gate against `ipc::bootstrap::TABLE`, which admits the one request of the
-  protocol alone, and answers one on any badge but its child's with no round (init, devmgr, svcmgr
-  and std's `Command` through `ipc::bootstrap::serve_round_until`, `shared/ipc/src/bootstrap.rs`;
-  vfsd and sessiond in their own round code, `bootstrap_loop` in `services/vfsd/src/worker.rs` and
-  the `answer` functions of `services/sessiond/src/view.rs` and
+  protocol alone. A request on any badge but its child's is answered with no round and costs the
+  child nothing: the creator goes on waiting for the child, to the same deadline (init, devmgr,
+  svcmgr and std's `Command` through `ipc::bootstrap::serve_round_until`,
+  `shared/ipc/src/bootstrap.rs`; vfsd and sessiond in their own round code, `bootstrap_loop` in
+  `services/vfsd/src/worker.rs` and the `answer` functions of `services/sessiond/src/view.rs` and
   `services/sessiond/src/statement.rs`).
 - init-logd, which serves the master log endpoint until real-logd takes it over, checks each request
   through the same gate against `ipc::init_log::TABLE`: real-logd's rows, so a badge real-logd makes
@@ -758,18 +759,10 @@ service executes as built, since procmgr verified it.
   [#2649](https://github.com/kottlerg/seraph/issues/2649)), and requests of procmgr
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)) and vfsd
   ([#2671](https://github.com/kottlerg/seraph/issues/2671)).
-- svcmgr's receive after its wait set reports a call has no bound, so a caller whose call has since
-  timed out leaves svcmgr's one thread waiting until another call comes, and until then it takes no
-  death, restarts no service and runs no timer
-  ([#2645](https://github.com/kottlerg/seraph/issues/2645)). A bootstrap round ends on any message,
-  so a request on another child's badge makes the creator give the awaited child up
-  ([#2646](https://github.com/kottlerg/seraph/issues/2646)).
 - A session's compromised view service can name another verified app than the one sessiond asked it
   for, and that app then runs as the session's leader
   ([#2662](https://github.com/kottlerg/seraph/issues/2662)).
-- memmgr can undo a grant whose reply was not delivered by the wrong descriptors, which leaves a
-  page with two owners ([#2644](https://github.com/kottlerg/seraph/issues/2644)), and fatfs can
-  leave a reader's mapping on a cluster a later file is given
+- fatfs can leave a reader's mapping on a cluster a later file is given
   ([#2649](https://github.com/kottlerg/seraph/issues/2649)).
 - A client of a server it does not trust does not everywhere delete the capabilities of a reply it
   does not take, so such a server can fill the client's `CSpace`

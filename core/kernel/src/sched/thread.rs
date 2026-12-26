@@ -1591,8 +1591,9 @@ pub struct ThreadControlBlock
     /// (`sched::arm_sleep_deadline`), stored before `sleep_deadline`, so every
     /// edge that carries the deadline to a claimer carries it too. Every
     /// operation on the entry (the add, a removal, a reply rebind, the pop)
-    /// locks that CPU's list. Meaningful only while `sleep_deadline` is
-    /// non-zero or the entry is linked. See
+    /// locks that CPU's list. [`NO_SLEEP_CPU`] until the thread's first park,
+    /// and meaningful only while `sleep_deadline` is non-zero or the entry is
+    /// linked. See
     /// core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
     pub sleep_cpu: core::sync::atomic::AtomicU32,
     /// Tick deadline of this thread's pending sleep-list entry (a plain
@@ -1640,17 +1641,20 @@ pub struct ThreadControlBlock
     /// [`ExtendedState`] describes.
     pub extended: ExtendedState,
 
-    // === Diagnostic thread registry ===
-    /// Intrusive links in the global live-thread registry
-    /// (`sched::thread_registry`); both null when this TCB is not on the
+    // === Live-thread registry ===
+    /// The CPU whose list of the live-thread registry holds this thread
+    /// (`sched::thread_registry`): the one that created it. Immutable after
+    /// construction. 0 in an idle thread, which is never registered.
+    pub registry_cpu: u32,
+    /// Intrusive links in that list; both null when this TCB is not on the
     /// registry. Spliced in at construction and removed at dealloc, both under
-    /// `THREAD_REGISTRY_LOCK`. Read by the softlockup watchdog, to enumerate
+    /// the list's lock. Read by the softlockup watchdog, to enumerate
     /// `Blocked` waiters the per-CPU `current` dump cannot reach (#351), by
     /// object teardown (`stop_threads_bound_to`), to find every thread bound to a
     /// dying `CSpace` or `AddressSpace`, by the `IoPort` binding walks, and by
     /// the address-space hold and release, to find every thread of the held
     /// space. Never read on any scheduling hot path.
-    /// Owned by `THREAD_REGISTRY_LOCK` (the Registry row).
+    /// Owned by the lock of `registry_cpu`'s list (the Registry row).
     pub registry: crate::sched::registry_list::RegistryLinks<ThreadControlBlock>,
 
     // === Idle-halt mark ===
@@ -1729,6 +1733,11 @@ pub const NO_IDLE_HALTS_MARK: u32 = u32::MAX;
 /// `SYS_SYSTEM_INFO(FairTicks)` call, as [`NO_IDLE_HALTS_MARK`] is for
 /// `IdleHalts`: no CPU index, and every TCB is constructed with it.
 pub const NO_FAIR_TICKS_MARK: u32 = u32::MAX;
+
+/// `ThreadControlBlock::sleep_cpu` of a thread that has never parked: no CPU
+/// index, and every TCB is constructed with it. The removal of such a thread's
+/// sleep-list entry, which every delete makes, takes no list's lock.
+pub const NO_SLEEP_CPU: u32 = u32::MAX;
 
 #[expect(
     clippy::non_send_fields_in_send_ty,

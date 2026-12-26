@@ -141,10 +141,10 @@ vfsd) whose thread cap init captured; logd is not a substrate. See init's
 | data[0] | `3` (`LOGD_SOURCES`) |
 | data[1] | presence word: bit 0 `MASTER_LOG`, bit 1 `PROCMGR_DEATH_AUTH`, bit 2 `KERNEL_LOG` (`logd_present::KERNEL_LOG`), bit 3 `PSTORE_MEMORY` (`logd_present::PSTORE_MEMORY`) |
 
-After a failed `CAPS` round init ends the endowment with an empty
-`LOGD_SOURCES` round (no caps, presence `0`), so svcmgr leaves its round
-loop and exits. svcmgr logs a malformed `LOGD_SOURCES` round, deletes the
-caps it delivered, and continues with every source absent.
+A round that fails ends the endowment: init serves none after it, and the
+failure reaches svcmgr's request as an error, on which it exits. svcmgr logs
+a malformed `LOGD_SOURCES` round, deletes the caps it delivered, and
+continues with every source absent.
 
 svcmgr holds the sources for the system's life and mints real-logd's
 [`log_sink`](service-definitions.md#log_sink) bootstrap round from them on
@@ -256,7 +256,7 @@ publisher MUST NOT publish through this label a cap whose badge carries a kind o
 | `0` (`SUCCESS`) | Stored |
 | `INVALID_NAME` | `name_len` is 0 or exceeds `svcmgr_labels::NAME_MAX` (64), the message carries more or fewer words than `name_len` needs, or a byte past the name is not zero |
 | `INSUFFICIENT_CAPS` | `caps[0]` is zero |
-| `REGISTER_REJECTED` | Name already registered, or svcmgr's heap cannot grow the registry |
+| `REGISTER_REJECTED` | Name already registered, or svcmgr has no memory to keep the entry: its heap cannot grow the registry, or its `CSpace` headroom is refused ([README.md § CSpace headroom](../README.md#cspace-headroom)) |
 
 ### Label 4: `QUERY_ENDPOINT`
 
@@ -308,7 +308,7 @@ pwrmgr's and acpid's test recipes (an svctest image or a test image), `pwrmgr.de
 |---|---|---|
 | `0` (`SUCCESS`) | `[derived_send]` | Name resolved; cap transferred |
 | `UNKNOWN_NAME` | — | No mapping for `name`, or `name` is seed-only |
-| `INSUFFICIENT_CAPS` | — | Stored cap could not be derived (publisher gone); entry evicted |
+| `INSUFFICIENT_CAPS` | — | Stored cap could not be derived. When it is gone (the publisher's endpoint was revoked), the entry is removed and a later query answers `UNKNOWN_NAME`; on any other failure (svcmgr's `CSpace` short of a slot) the entry stays and a later query may succeed |
 | `INVALID_NAME` | — | `name_len` is 0 or exceeds `svcmgr_labels::NAME_MAX` (64), or the message carries fewer name words than `name_len` needs |
 
 ### Label 5: `STOP_CANDIDATE`

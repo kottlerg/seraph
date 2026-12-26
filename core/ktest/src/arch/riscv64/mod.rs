@@ -125,6 +125,11 @@ pub fn msi_message_plausible(address: u64, data: u64) -> bool
 /// line-status register, at [`MMIO_PROBE_OFFSET`], has no read side effect.
 pub const MMIO_PROBE_PHYS: u64 = serial::UART_PHYS;
 
+/// Whether an access to an address of a device page that no device answers
+/// raises an exception: a load or store access fault on RISC-V, which QEMU
+/// raises past the UART's registers.
+pub const UNASSIGNED_ACCESS_FAULTS: bool = true;
+
 /// Byte offset of the side-effect-free register (LSR) in the [`MMIO_PROBE_PHYS`] page.
 pub const MMIO_PROBE_OFFSET: usize = 5;
 

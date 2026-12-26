@@ -769,6 +769,11 @@ pub unsafe fn set_kernel_trap_stack(stack_top: u64)
 // faulted, which the restartable copies report (`uaccess::fault_va`). A fault in a block
 // resumes at `__copy_user_words` with the window still open: the word loop copies the
 // block again from its start and faults at the faulting word itself, whose fixup is exact.
+//
+// An access the bus refuses (a load or store/AMO access fault: a user mapping of a device
+// page, at an address the device does not answer) resumes at `__copy_user_refused` from any
+// of the loops, which closes SUM and returns `uaccess::COPY_REFUSED`. No byte count goes
+// with it, so a block's accesses are not made again: a device read can have an effect.
 #[cfg(not(test))]
 core::arch::global_asm!(
     ".section .text.copy_user, \"ax\"",
@@ -778,9 +783,11 @@ core::arch::global_asm!(
     ".global __copy_user_words",
     ".global __copy_user_fault_end",
     ".global __copy_user_fixup",
+    ".global __copy_user_refused",
     ".type __copy_user, @function",
     ".type __copy_user_fixup, @function",
-    // fn __copy_user(dst: a0, src: a1, len: a2) -> a0 (bytes not copied)
+    ".type __copy_user_refused, @function",
+    // fn __copy_user(dst: a0, src: a1, len: a2) -> a0 (bytes not copied, or COPY_REFUSED)
     // Clobbers t0-t6 and a3-a6, all caller-saved.
     "__copy_user:",
     "    li    t0, 0x40000",       // SUM = bit 18
@@ -845,12 +852,20 @@ core::arch::global_asm!(
     "    mv    a0, a2",            // bytes from the faulting unit's start: at least 1
     "    ret",
     ".size __copy_user_fixup, . - __copy_user_fixup",
+    "__copy_user_refused:",
+    "    li    t0, 0x40000",
+    "    csrrc zero, sstatus, t0", // close the access window (recovery path)
+    "    li    a0, {refused}",
+    "    ret",
+    ".size __copy_user_refused, . - __copy_user_refused",
+    refused = const crate::uaccess::COPY_REFUSED.cast_signed(),
 );
 
 #[cfg(not(test))]
 unsafe extern "C" {
-    /// Raw user-copy routine (`dst=a0, src=a1, len=a2`); returns 0 on success or,
-    /// if a fault on the user span was recovered, the bytes not copied.
+    /// Raw user-copy routine (`dst=a0, src=a1, len=a2`); returns 0 on success, the
+    /// bytes not copied if a page fault on the user span was recovered, or
+    /// `uaccess::COPY_REFUSED` if an access fault on it was.
     fn __copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize;
     /// First byte of the block loop, whose faults resume at [`__copy_user_words`].
     static __copy_user_block_start: u8;
@@ -863,12 +878,16 @@ unsafe extern "C" {
     static __copy_user_fault_end: u8;
     /// Recovery landing pad: closes the SUM window, returns the bytes left.
     static __copy_user_fixup: u8;
+    /// Recovery landing pad of a refused access: closes the SUM window, returns
+    /// `uaccess::COPY_REFUSED`.
+    static __copy_user_refused: u8;
 }
 
 /// Copy `len` bytes from `src` to `dst` across the SUM window with fault
-/// recovery. Returns 0 on success; when a user-span fault was recovered, the
-/// bytes not copied (at least 1), counted from the start of the faulting
-/// access, so the byte at offset `len - returned` lies in the page that faulted.
+/// recovery. Returns 0 on success; when a page fault on the user span was
+/// recovered, the bytes not copied (at least 1), counted from the start of the
+/// faulting access, so the byte at offset `len - returned` lies in the page that
+/// faulted; and `uaccess::COPY_REFUSED` when an access fault on it was.
 ///
 /// # Safety
 /// Must execute in supervisor mode. The operands must be arranged so the user
@@ -879,7 +898,7 @@ unsafe extern "C" {
 pub unsafe fn copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize
 {
     // SAFETY: forwarded to the asm routine; a fault on the user span is recovered
-    // by the trap dispatcher via user_copy_fixup.
+    // by the trap dispatcher via user_copy_fixup or user_copy_refused_fixup.
     unsafe { __copy_user(dst, src, len) }
 }
 
@@ -920,6 +939,20 @@ pub fn user_copy_fixup(pc: u64) -> Option<u64>
     {
         None
     }
+}
+
+/// If `pc` is a user access of `copy_user`, the address to resume at when the bus
+/// refused it; otherwise `None`. Consulted by the trap dispatcher on an S-mode
+/// load or store/AMO access fault at a user address.
+#[cfg(not(test))]
+pub fn user_copy_refused_fixup(pc: u64) -> Option<u64>
+{
+    // The block loop ends where the word loop begins.
+    let lo = core::ptr::addr_of!(__copy_user_block_start) as u64;
+    let hi = core::ptr::addr_of!(__copy_user_fault_end) as u64;
+    (lo..hi)
+        .contains(&pc)
+        .then_some(core::ptr::addr_of!(__copy_user_refused) as u64)
 }
 
 // ── Read-once copy ────────────────────────────────────────────────────────────

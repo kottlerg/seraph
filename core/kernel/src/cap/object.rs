@@ -469,7 +469,14 @@ pub struct MemoryObject
     /// mint without `Retype` (docs/capability-model.md § Memory) and never take
     /// part in retype or auto-reclaim.
     /// `retype_allocate` debits this; `dealloc_object` auto-reclaim credits
-    /// it back.
+    /// it back. `sys_memory_split` moves a tail's bytes from the parent's to the
+    /// tail's, and `sys_memory_merge` moves them back, by the object's own state
+    /// and never by the rights of the slot it came through
+    /// (`retype::virgin_tail_available`).
+    ///
+    /// This and the bytes under live retypes sum to `size` for a retypable
+    /// object; `credit_freed` takes the two being equal as proof that no retype
+    /// is live.
     pub available_bytes: AtomicU64,
     /// `true` if this Memory cap is responsible for returning `[base, base + size)`
     /// to the buddy allocator on final destruction. Buddy-backed RAM caps and the
@@ -2287,6 +2294,12 @@ pub struct CSpaceKernelObject
     /// [`ArenaPage::next`]. Appended under `cs_pool`'s lock; walked by the
     /// teardown, when no allocation can run.
     arena_pages: AtomicPtr<ArenaPage>,
+    /// Port-binding tables whose pages are out of `cs_pool`, each a table of
+    /// a thread bound to this `CSpace`. Changed under that thread's
+    /// `sched_lock` ([`port_table_taken`](Self::port_table_taken),
+    /// [`port_table_returned`](Self::port_table_returned)), and read by the
+    /// teardown ([`holds_port_tables`](Self::holds_port_tables)).
+    port_tables: AtomicU32,
     /// Intrusive link for the per-CPU deferred reclaim stack
     /// ([`drain_deferred_reclaim`]); see `AddressSpaceObject::deferred_next`.
     pub deferred_next: *mut KernelObjectHeader,
@@ -2682,8 +2695,48 @@ impl CSpaceKernelObject
             cs_pool: PagePool::new(),
             arena_free: AtomicU64::new(0),
             arena_pages: AtomicPtr::new(core::ptr::null_mut()),
+            port_tables: AtomicU32::new(0),
             deferred_next: core::ptr::null_mut(),
         }
+    }
+
+    /// Count a port-binding table whose every page has been taken. The caller
+    /// holds the `sched_lock` of the thread the table is for, not `Exited`,
+    /// until the table is installed.
+    fn port_table_taken(&self)
+    {
+        // Acquire pairs with `holds_port_tables`; see there.
+        self.port_tables.fetch_add(1, Ordering::Acquire);
+    }
+
+    /// Lower `tables`, a wrapper's `port_tables`, by a table whose last page is
+    /// back in the pool. The caller touches that wrapper no more on the table's
+    /// account: a teardown that reads the lowered count goes on without waiting
+    /// for the caller's `sched_lock`, writes the wrapper's plain fields and
+    /// frees it. So this borrows the count alone, never the whole wrapper.
+    fn port_table_returned(tables: &AtomicU32)
+    {
+        // Release: the pages' return is visible to a teardown that reads this.
+        tables.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Whether the table of a thread bound to this `CSpace` still has pages
+    /// out of the pool. Asked by the teardown once every bound thread is
+    /// `Exited`, when no further table can be taken: `false` then means that
+    /// every table is back, and stays so.
+    ///
+    /// A read-modify-write and not a load, since the teardown passes over a
+    /// thread that was already `Exited` on a read of its state without its
+    /// `sched_lock`, which orders nothing with a bind made before that exit.
+    /// Were a table counted only after this read-modify-write, its count would
+    /// acquire this one's Release, which puts the teardown's read of the state
+    /// before the bind, and so before the exit whose store that read saw. That
+    /// cannot be, so every table is counted here.
+    pub fn holds_port_tables(&self) -> bool
+    {
+        // Acquire pairs with `port_table_returned`, Release with
+        // `port_table_taken`.
+        self.port_tables.fetch_add(0, Ordering::AcqRel) != 0
     }
 
     /// Pop a free page from this `CSpace`'s pool, charging the growth budget,
@@ -2958,7 +3011,9 @@ impl CSpaceKernelObject
 /// Allocate a thread's port-binding table from `funder`'s pool, the pool of
 /// the thread's own `CSpace`: the table's page and the pages of its bitmap's
 /// parts, initialised with every port denied
-/// (core/kernel/docs/capability-internals.md § `IoPort` Bindings).
+/// (core/kernel/docs/capability-internals.md § `IoPort` Bindings). The caller
+/// holds the `sched_lock` of that thread, which is not `Exited`, and installs
+/// the table before it lets go of it.
 ///
 /// # Errors
 /// `OutOfMemory` when the pool cannot supply every page; the pages already
@@ -3006,6 +3061,7 @@ pub fn alloc_port_binding_table(
     unsafe {
         IoPortBindings::init_in_place(table, parts, core::ptr::from_ref(funder) as usize, cells);
     }
+    funder.port_table_taken();
     Ok(table)
 }
 
@@ -3017,7 +3073,8 @@ pub fn alloc_port_binding_table(
 /// or its parts any more; its funder is live, which holds while the table's
 /// thread is registered and its `sched_lock` is held, since a `CSpace`'s
 /// teardown frees the tables of its threads under that lock first
-/// (`ioport_bindings::free_tables_bound_to`).
+/// (`ioport_bindings::free_tables_bound_to`), and passes that over only once
+/// no table is left to count.
 #[cfg(not(test))]
 pub unsafe fn free_port_binding_table(table: *mut crate::cap::ioport_bindings::IoPortBindings)
 {
@@ -3040,6 +3097,11 @@ pub unsafe fn free_port_binding_table(table: *mut crate::cap::ioport_bindings::I
     // SAFETY: the table's own page, taken with the parts, with its cell;
     // nothing reads it after this.
     unsafe { funder.free_pool_page(virt_to_phys(table as u64), cells[0] as HolesCell) };
+    // SAFETY: the funder is live until the count falls, by this table's count.
+    // Only the atomic is borrowed: the teardown may write the rest of the
+    // wrapper from then on.
+    let tables = unsafe { &(*(funder_addr as *const CSpaceKernelObject)).port_tables };
+    CSpaceKernelObject::port_table_returned(tables);
 }
 
 /// The wrapper of the `CSpace` at `cspace`: the arena that funds the bodies a
@@ -4926,9 +4988,9 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
                 // The port-binding tables of the threads bound here came from
                 // this pool; they go back before it is reclaimed.
-                // SAFETY: no lock is held; every thread bound to cs_ptr is
-                // stopped, so none binds again.
-                unsafe { crate::cap::ioport_bindings::free_tables_bound_to(cs_ptr) };
+                // SAFETY: no lock is held; every thread bound to this CSpace
+                // is stopped, so none binds again.
+                unsafe { crate::cap::ioport_bindings::free_tables_bound_to(obj) };
 
                 // SAFETY: cs_ptr non-null; allocated at creation.
                 let id = unsafe { (*cs_ptr).id() };
@@ -6212,6 +6274,29 @@ unsafe fn dealloc_thread(
 #[cfg(test)]
 mod tests
 {
+    // A dying CSpace frees its threads' port-binding tables by a walk of every
+    // live thread, and makes that walk only while it counts a table out of its
+    // pool. The defects caught: a new CSpace that counts one, which walks for
+    // nothing; a table that is not counted, whose pages would come back to a
+    // reclaimed pool; and a count that forgets every table once one is back.
+    #[test]
+    fn a_cspace_counts_its_port_tables_until_the_last_is_back()
+    {
+        let obj = super::CSpaceKernelObject::new(
+            super::KernelObjectHeader::new(super::ObjectType::CSpaceObj),
+            core::ptr::null_mut(),
+        );
+        assert!(!obj.holds_port_tables());
+        obj.port_table_taken();
+        obj.port_table_taken();
+        assert!(obj.holds_port_tables());
+        super::CSpaceKernelObject::port_table_returned(&obj.port_tables);
+        assert!(obj.holds_port_tables());
+        super::CSpaceKernelObject::port_table_returned(&obj.port_tables);
+        assert!(!obj.holds_port_tables());
+        assert!(!obj.holds_port_tables(), "reading the count changes it");
+    }
+
     // The walks a teardown batches (the orphan pass, the kept pages' sort,
     // leases and releases, the release pass's leaves, the death-observer
     // nodes, a dead Mmio object's mappings and spill chunks, an address

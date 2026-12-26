@@ -413,11 +413,11 @@ services in the running system are init and
 init serves every bootstrap round it owes a child, memmgr's and procmgr's in the raw bootstrap,
 devmgr's and vfsd's, and svcmgr's endowment, through `serve_child` (`../src/main.rs`), which
 serves with `ipc::bootstrap::serve_round_watched`: the wait for the child's request is a receive
-bounded at `ipc::bootstrap::WATCH_POLL_MS`, and after each one that expires init reads the child's
-main thread through the thread cap it holds (`ipc::bootstrap::thread_cap_death`): memmgr's and
-procmgr's from their raw creation, devmgr's, vfsd's and svcmgr's from procmgr's create reply.
-init deletes svcmgr's once the endowment ends; devmgr's and vfsd's reach svcmgr in the
-`SUBSTRATE` rounds.
+bounded at `ipc::bootstrap::WATCH_POLL_MS`, and after each one that expires or takes another
+child's request, which is answered `NO_CHILD` and ends no round, init reads the child's main thread
+through the thread cap it holds (`ipc::bootstrap::thread_cap_death`): memmgr's and procmgr's from
+their raw creation, devmgr's, vfsd's and svcmgr's from procmgr's create reply. init deletes
+svcmgr's once the endowment ends; devmgr's and vfsd's reach svcmgr in the `SUBSTRATE` rounds.
 
 A child that dies before its round reaches it is system death, which before svcmgr's handover is a
 logged halt ([Supervision § Core Set and System

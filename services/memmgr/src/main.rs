@@ -2134,9 +2134,27 @@ fn zero_grant(
     zeroed
 }
 
-/// Roll back a grant: return its runs to the pool and delete the inner
-/// derivations already minted, `inner`.
-fn rollback_grant(l: &mut MemLedger, grant: &Grant, inner: &[u64])
+/// Return the runs of a grant that no record holds to the pool.
+fn rollback_grant(l: &mut MemLedger, grant: &Grant)
+{
+    take_back_grant(l, NODE_NULL, grant, &[NO_REGION_ID; MAX_GRANT_RUNS], &[]);
+}
+
+/// Take back `grant`, recorded on `rec` whole or in part: delete the inner
+/// derivations already minted, `inner`, take each run off the record by the
+/// region id it was recorded under, `region_ids` in the grant's order, and
+/// return it to the pool. An id finds its run whatever has joined the
+/// record's frame list since the grant did
+/// ([`free_pool::Ledger::withdraw_grant`]). A run under [`NO_REGION_ID`] was
+/// not recorded and goes back as it is; one whose id the record no longer
+/// holds has been taken back already, and is not returned again.
+fn take_back_grant(
+    l: &mut MemLedger,
+    rec: NodeIdx,
+    grant: &Grant,
+    region_ids: &[u64; MAX_GRANT_RUNS],
+    inner: &[u64],
+)
 {
     // The copies go first: a run joins the pool merging with its neighbours,
     // which the kernel refuses while another slot names the run's object.
@@ -2144,8 +2162,12 @@ fn rollback_grant(l: &mut MemLedger, grant: &Grant, inner: &[u64])
     {
         let _ = syscall::cap_delete(slot);
     }
-    for &(o, p, phys) in grant.entries()
+    for (&(o, p, phys), &id) in grant.entries().iter().zip(region_ids)
     {
+        if id != NO_REGION_ID && l.withdraw_grant(rec, id).is_none()
+        {
+            continue;
+        }
         insert_run(
             l,
             FreeRun {
@@ -2154,15 +2176,6 @@ fn rollback_grant(l: &mut MemLedger, grant: &Grant, inner: &[u64])
                 phys_base: phys,
             },
         );
-    }
-}
-
-/// Undo the frame descriptors of `n` grant entries pushed onto `rec`.
-fn pop_frames(l: &mut MemLedger, rec: NodeIdx, n: usize)
-{
-    for _ in 0..n
-    {
-        let _ = l.pop_frame(rec);
     }
 }
 
@@ -2366,7 +2379,7 @@ fn handle_request_memory_caps(
     let Some(node) = node
     else
     {
-        rollback_grant(l, &grant, &[]);
+        rollback_grant(l, &grant);
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
@@ -2374,7 +2387,7 @@ fn handle_request_memory_caps(
     {
         // A run that cannot be cleared stays with memmgr: the grant goes back
         // to the pool whole, and every hand-out zeroes what it takes.
-        rollback_grant(held, &grant, &[]);
+        rollback_grant(held, &grant);
         answer.set_status(memmgr_errors::QUOTA);
         return;
     }
@@ -2386,13 +2399,13 @@ fn handle_request_memory_caps(
         request_target(l, badge_of(req), flags, charge_badge).filter(|&(_, c)| c == charge)
     else
     {
-        rollback_grant(l, &grant, &[]);
+        rollback_grant(l, &grant);
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
     if !ensure_slots(l, GRANT_RUN_SLOTS.saturating_add(link))
     {
-        rollback_grant(l, &grant, &[]);
+        rollback_grant(l, &grant);
         answer.set_status(memmgr_errors::QUOTA);
         return;
     }
@@ -2442,17 +2455,17 @@ fn record_grant(
     // id, then derive the inner copy that ships in the reply. On any failure,
     // roll the entire grant back to the pool.
     let mut inner = [0u64; MAX_GRANT_RUNS];
-    let mut region_ids = [0u64; MAX_GRANT_RUNS];
+    let mut region_ids = [NO_REGION_ID; MAX_GRANT_RUNS];
     for (i, &(outer, pages, phys)) in grant.entries().iter().enumerate()
     {
         let Some(region_id) = l.push_grant(rec, outer, pages, phys, FRAME_VA_UNMAPPED, charge)
         else
         {
             // Entries before `i` already have frame descriptors on the record;
-            // their outers go back to the pool below, so the descriptors must
-            // come off too or process-death reclaim would double-pool the caps.
-            pop_frames(l, rec, i);
-            rollback_grant(l, &grant, inner.get(..i).unwrap_or_default());
+            // their outers go back to the pool, so the descriptors come off
+            // too, or process-death reclaim would double-pool the caps.
+            let made = inner.get(..i).unwrap_or_default();
+            take_back_grant(l, rec, &grant, &region_ids, made);
             answer.set_status(memmgr_errors::QUOTA);
             return;
         };
@@ -2464,8 +2477,8 @@ fn record_grant(
         let Some(d) = derive_for_caller(outer, badge_of(req))
         else
         {
-            pop_frames(l, rec, i.saturating_add(1));
-            rollback_grant(l, &grant, inner.get(..i).unwrap_or_default());
+            let made = inner.get(..i).unwrap_or_default();
+            take_back_grant(l, rec, &grant, &region_ids, made);
             answer.set_status(memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT);
             return;
         };
@@ -2500,7 +2513,13 @@ fn record_grant(
     // its undo takes it back entirely, or the inners stay stranded in
     // memmgr's CSpace and the frames stay accounted to a caller that never
     // received them.
-    answer.set_undoable(builder.build(), Undo::Grant { rec, grant, inner });
+    let undo = Undo::Grant {
+        rec,
+        grant,
+        region_ids,
+        inner,
+    };
+    answer.set_undoable(builder.build(), undo);
 }
 
 fn handle_release_memory_caps(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
@@ -7418,12 +7437,13 @@ fn handle_object_release(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answ
 /// ([`Answer::set_undoable`]).
 enum Undo
 {
-    /// `REQUEST_MEMORY_CAPS`: the grant's frame descriptors on `rec`, its
-    /// runs, and the inner derivations its reply moves.
+    /// `REQUEST_MEMORY_CAPS`: the grant's runs, the region ids they are
+    /// recorded under on `rec`, and the inner derivations its reply moves.
     Grant
     {
         rec: NodeIdx,
         grant: Grant,
+        region_ids: [u64; MAX_GRANT_RUNS],
         inner: [u64; MAX_GRANT_RUNS],
     },
     /// `REGISTER_PROCESS`: the record of `badge`, the SEND cap the reply
@@ -7472,17 +7492,24 @@ impl Undo
     /// Take back the request's effect. No request for the process the request
     /// acted for has run since, as its stripe is still held, so nothing has
     /// faulted in, mapped or named what it made; a node handle's state, which
-    /// its owner's teardown can drop meanwhile, is checked first
+    /// its owner's teardown can drop meanwhile, is checked first. An eviction
+    /// takes no stripe and can have pushed frames on the process's frame list,
+    /// so a grant's runs come off it by region id
     /// (services/memmgr/docs/memory-pool.md § Receive loop, A reply not
     /// delivered).
     fn run(self, l: &mut MemLedger)
     {
         match self
         {
-            Self::Grant { rec, grant, inner } =>
+            Self::Grant {
+                rec,
+                grant,
+                region_ids,
+                inner,
+            } =>
             {
-                pop_frames(l, rec, grant.count);
-                rollback_grant(l, &grant, inner.get(..grant.count).unwrap_or_default());
+                let made = inner.get(..grant.count).unwrap_or_default();
+                take_back_grant(l, rec, &grant, &region_ids, made);
             }
             Self::Registration {
                 badge,

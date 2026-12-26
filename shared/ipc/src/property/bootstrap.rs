@@ -214,9 +214,8 @@ pub(crate) fn spread_holds(caps: &[u64], presence: u64)
 /// [`request_refusal`] answers a bootstrap request: nothing for one
 /// [`bootstrap::TABLE`] admits on `expected_badge`, `NO_CHILD` for one it
 /// admits on another badge, and the gate's refusal, each capability deleted,
-/// for every other message; the code beside it is `NO_CHILD` for a badge other
-/// than `expected_badge` and `INVALID` otherwise. The table's own decisions
-/// are [`super::request_gate_holds`]'s.
+/// for every other message. The table's own decisions are
+/// [`super::request_gate_holds`]'s.
 pub(crate) fn request_refusal_holds(request: &IpcMessage, expected_badge: u64)
 {
     let admitted = request.label == bootstrap::REQUEST
@@ -237,23 +236,11 @@ pub(crate) fn request_refusal_holds(request: &IpcMessage, expected_badge: u64)
         deleted == refused_caps,
         "a refused bootstrap request's capabilities were not each deleted"
     );
-    let Some((reply, code)) = refusal
+    let Some(reply) = refusal
     else
     {
         return;
     };
-    let expected_code = if expected_child
-    {
-        bootstrap_errors::INVALID
-    }
-    else
-    {
-        bootstrap_errors::NO_CHILD
-    };
-    assert!(
-        code == expected_code,
-        "a bootstrap request failed its round with another code"
-    );
     let expected_reply = if admitted
     {
         bootstrap_errors::NO_CHILD

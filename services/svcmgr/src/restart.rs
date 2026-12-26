@@ -1783,13 +1783,14 @@ fn restart_process(
             delete_caps(&boot_caps);
             return Respawn::DiedInBootstrap(exit_reason);
         }
-        Err(RoundEnd::Failed(ServeFailure::Refused(_))) =>
+        Err(RoundEnd::Failed(ServeFailure::Refused)) =>
         {
             lines.restart_step_failed(svc.name_str(), "bootstrap serve");
             // A round MOVES its caps on success; on failure they may or
             // may not have been consumed. Best-effort delete is safe
             // (delete of an already-transferred slot is a no-op). The
-            // started child is blocked in its bootstrap request; destroy it.
+            // started child was answered an error, or is still blocked in its
+            // request when the receive itself failed; destroy it.
             delete_caps(&boot_caps);
             return fail(svc);
         }
@@ -1804,8 +1805,8 @@ fn restart_process(
 }
 
 /// The outcome of a restart whose bootstrap rounds reached their deadline
-/// before the new instance of `svc`, created at `created_ns`, asked for
-/// them. A service other than the log sink dies in its bootstrap as killed,
+/// before a request of the new instance of `svc`, created at `created_ns`,
+/// was received. A service other than the log sink dies in its bootstrap as killed,
 /// and the entry keeps the instance, which the next release destroys; the log
 /// sink (`sink`, its start) is killed as [`kill_hung_round`] says.
 fn hung_in_bootstrap(
@@ -1992,7 +1993,9 @@ fn failure_line(recipe: Option<&RestartRecipe>) -> FailureLine
 
 /// Spawn a fresh instance of `svc` via procmgr from its recorded
 /// `vfs_path` ([`create_from_file`]), with the recipe's create
-/// flags. After create, applies the per-service namespace policy recorded at
+/// flags, once svcmgr's `CSpace` has headroom for the restart
+/// ([`crate::headroom::hold_for`]; `CreateStep::Headroom` when it has not).
+/// After create, applies the per-service namespace policy recorded at
 /// registration via `CONFIGURE_NAMESPACE`; on its failure the child is
 /// destroyed and its node handle released. The error is the cause of the
 /// failure ([`create_from_file`]), a failure after the create its
@@ -2014,6 +2017,14 @@ fn create_process(
         }
         return Err(CreateCause::since(
             CreateStep::Prepare,
+            started_ns,
+            crate::now_ns(),
+        ));
+    }
+    if !crate::headroom::hold_for(recipe.map_or(0, |r| r.seed.len()))
+    {
+        return Err(CreateCause::since(
+            CreateStep::Headroom,
             started_ns,
             crate::now_ns(),
         ));

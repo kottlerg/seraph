@@ -29,6 +29,8 @@
 //! word's snapshot when it retries, so it resolves the newest carried park,
 //! and an older one, which can only lose, is never retried.
 
+use crate::sched::thread::NO_SLEEP_CPU;
+
 /// A carried park's snapshot: its IPC state's code
 /// (`IpcThreadState::carry_code`) and its `park_seq`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,11 +120,38 @@ pub fn carry_join(word: CarryWord, snap: CarrySnap) -> (CarryWord, CarryJoin)
     (CarryWord::queued_with(kept), CarryJoin::Merged)
 }
 
+/// The CPU whose sleep list a removal of the entry of a thread whose
+/// `sleep_cpu` reads `sleep_cpu` locks, or `None` for a thread that has armed
+/// no park: it has no entry, no deadline and no pop that could pin it, so its
+/// removal takes no lock. Every delete makes that removal, and a list named
+/// for such threads would be one lock the whole machine's deletes queue on.
+pub const fn removal_home(sleep_cpu: u32) -> Option<usize>
+{
+    if sleep_cpu == NO_SLEEP_CPU
+    {
+        None
+    }
+    else
+    {
+        Some(sleep_cpu as usize)
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
-    use super::{CarryJoin, CarrySnap, CarryWord, carry_join, later_park};
-    use crate::sched::thread::IpcThreadState;
+    use super::{CarryJoin, CarrySnap, CarryWord, carry_join, later_park, removal_home};
+    use crate::sched::thread::{IpcThreadState, NO_SLEEP_CPU};
+
+    #[test]
+    fn a_thread_that_never_parked_has_no_list_to_lock()
+    {
+        assert_eq!(removal_home(NO_SLEEP_CPU), None);
+        for cpu in [0u8, 1, 127]
+        {
+            assert_eq!(removal_home(u32::from(cpu)), Some(usize::from(cpu)));
+        }
+    }
 
     const fn snap(state: u8, park_seq: u32) -> CarrySnap
     {

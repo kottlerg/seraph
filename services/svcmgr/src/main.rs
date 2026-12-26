@@ -50,6 +50,7 @@ mod death_queues;
 mod definitions;
 mod emergency;
 mod endowed_servers;
+mod headroom;
 mod restart;
 mod service;
 mod sink_bound;
@@ -838,7 +839,8 @@ fn event_loop(
 
     // One guard covers both spin shapes: a failing wait_set_wait, and a
     // level-triggered wait set that keeps reporting ready while the recv in
-    // dispatch_ipc keeps failing. Only a successful recv counts as progress.
+    // dispatch_ipc keeps failing. Only a successful recv counts as progress; a
+    // recv that finds nothing queued is neither.
     let mut guard = ipc::recv_guard::RecvGuard::new(sink_bound::log_recv_failure);
     // The reply of the request the last turn served. No reply rides the wait
     // set's wait, so a turn's last reply goes alone at the top of the next
@@ -848,6 +850,7 @@ fn event_loop(
     {
         // SAFETY: ipc_buf is the registered IPC buffer.
         unsafe { reply.flush(caps.service_ep, ipc_buf) };
+        headroom::hold_and_report();
         // The main loop's timers; one that was due was handled, and the loop
         // goes round again before it waits.
         let Some(timeout_ms) = wait_timeout(state, &restart_ctx)
@@ -1490,6 +1493,11 @@ fn retry_memory_waits(state: &mut SvcmgrState, ctx: &restart::RestartCtx, wake: 
 /// `HANDOVER_COMPLETE` → `reconcile_and_launch` path needs to spawn
 /// `.svc`-defined services. The reply is left in `reply`, empty here, for the loop to send, and
 /// sent at once where work follows it.
+///
+/// The receive does not wait: the readiness the wait set reported can lapse before it, a queued
+/// caller's timed call expiring or the caller dying (docs/ipc-design.md § Waiting on Multiple
+/// Sources), and svcmgr's only thread must then go back to the wait set, which holds its death
+/// queues.
 fn dispatch_ipc(
     service_ep: u64,
     state: &mut SvcmgrState,
@@ -1500,9 +1508,10 @@ fn dispatch_ipc(
 {
     let ipc_buf = ctx.ipc_buf;
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let msg = match unsafe { ipc::ipc_recv(service_ep, ipc_buf) }
+    let msg = match unsafe { ipc::ipc_try_recv(service_ep, ipc_buf) }
     {
         Ok(msg) => msg,
+        Err(e) if e == SyscallError::WouldBlock as i64 => return,
         Err(e) =>
         {
             guard.on_failure(e);
@@ -1592,7 +1601,9 @@ fn dispatch_ipc(
 /// Handle `PUBLISH_ENDPOINT`: add a `name → cap` mapping to the discovery
 /// registry. The name is the request's
 /// (`svcmgr_labels::unpack_named_request`) and the cap the one it carries,
-/// 0 when a revoke freed it in transfer. Every reject path deletes the cap.
+/// 0 when a revoke freed it in transfer. Every reject path deletes the cap,
+/// that of a svcmgr whose `CSpace` headroom could not be held among them,
+/// since a stored cap keeps its slot.
 fn handle_publish_endpoint(request: &Admitted<'_, Op>, registry: &mut registry::Registry) -> u64
 {
     let delivered_cap = request.caps().first().copied().unwrap_or(0);
@@ -1614,9 +1625,10 @@ fn handle_publish_endpoint(request: &Admitted<'_, Op>, registry: &mut registry::
     {
         return ipc::svcmgr_errors::INSUFFICIENT_CAPS;
     }
-    if registry
-        .publish(name, delivered_cap, Visibility::Public)
-        .is_err()
+    if !headroom::hold()
+        || registry
+            .publish(name, delivered_cap, Visibility::Public)
+            .is_err()
     {
         return reject(ipc::svcmgr_errors::REGISTER_REJECTED);
     }
@@ -1628,10 +1640,10 @@ fn handle_publish_endpoint(request: &Admitted<'_, Op>, registry: &mut registry::
 /// [`Visibility::SeedOnlyGrant`] entry, which only [`Resolver::Seed`] resolves,
 /// so `QUERY_ENDPOINT` never yields `GRANT`. A device class's SEND gets a badge
 /// with a holder number of its own ([`registry::Registry::holder_badge`]), so
-/// devmgr tells the clients of a class apart. Evicts the entry on `cap_derive`
-/// failure (publisher's endpoint is gone), so subsequent queries see
-/// `UNKNOWN_NAME` instead of looping on `INSUFFICIENT_CAPS`. Returns a
-/// `svcmgr_errors::*` code on miss or derivation failure.
+/// devmgr tells the clients of a class apart. A derive that finds the stored
+/// cap gone removes the entry, and any other failure keeps it
+/// (`svcmgr_defs::resolve`). Returns a `svcmgr_errors::*` code on miss or
+/// derivation failure.
 ///
 /// Shared by `QUERY_ENDPOINT` (IPC, [`Resolver::Query`]: seed-only names
 /// answer `UNKNOWN_NAME`) and svcmgr's own resolution ([`Resolver::Seed`]:
@@ -1642,40 +1654,29 @@ pub(crate) fn registry_lookup_derived(
     resolver: Resolver,
 ) -> Result<u64, u64>
 {
-    let Some(registry::Resolved { cap, grant, class }) = registry.lookup(name, resolver)
-    else
-    {
-        return Err(ipc::svcmgr_errors::UNKNOWN_NAME);
-    };
-    let rights = if grant
-    {
-        syscall::RIGHTS_EP_SEND_GRANT
-    }
-    else
-    {
-        syscall::RIGHTS_EP_SEND
-    };
-    let derived = match class
-    {
-        Some(class) =>
-        {
-            let Some(badge) = registry.holder_badge(class)
+    svcmgr_defs::resolve::resolve(
+        registry,
+        name,
+        resolver,
+        |found, badge| {
+            let rights = if found.grant
+            {
+                syscall::RIGHTS_EP_SEND_GRANT
+            }
             else
             {
-                return Err(ipc::svcmgr_errors::INSUFFICIENT_CAPS);
+                syscall::RIGHTS_EP_SEND
             };
-            syscall::cap_derive_badge(cap, rights, badge)
-        }
-        None => syscall::cap_derive(cap, rights),
-    };
-    let Ok(derived) = derived
-    else
-    {
-        let _ = registry.remove(name);
-        let _ = syscall::cap_delete(cap);
-        return Err(ipc::svcmgr_errors::INSUFFICIENT_CAPS);
-    };
-    Ok(derived)
+            match badge
+            {
+                Some(badge) => syscall::cap_derive_badge(found.cap, rights, badge),
+                None => syscall::cap_derive(found.cap, rights),
+            }
+        },
+        |cap| {
+            let _ = syscall::cap_delete(cap);
+        },
+    )
 }
 
 /// Handle `QUERY_ENDPOINT`: look up a name in the discovery registry and

@@ -21,7 +21,8 @@
 //! follows a restart whose create failed and when one that waits for memory is
 //! retried ([`memory_wait`]), the create flags a recipe asks procmgr for
 //! ([`create_flags`]), the correlator of a core member's death observers
-//! ([`core_death_correlator`]), and the providers a seed cycle seeds before they
+//! ([`core_death_correlator`]), what a derive that fails does to a published name
+//! ([`resolve`]), and the providers a seed cycle seeds before they
 //! launch, with the registry steps for the endpoints svcmgr creates for them
 //! ([`seed_cycle`]). Nothing here touches a syscall, IPC, or
 //! `std::os::seraph` surface, so the whole crate is host-reachable and
@@ -45,6 +46,7 @@ pub mod parse;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
 pub mod provides;
+pub mod resolve;
 pub mod seed_cycle;
 pub mod serial_clients;
 pub mod sink_watch;

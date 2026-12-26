@@ -475,12 +475,14 @@ impl EndedIdentities
         }
     }
 
-    /// Keep `identity`, of the process `badge` created at `created_us` and
-    /// ended at `ended_us`, in microseconds since boot, in place of the oldest
-    /// when the ring holds [`RECENT_IDENTITIES`]. When the heap cannot grow the
+    /// Keep `identity`, of the process `badge` created at `created_us`, in
+    /// microseconds since boot, whose teardown has begun, in place of the
+    /// oldest when the ring holds [`RECENT_IDENTITIES`]. Its life goes on
+    /// until [`Self::end`], since its threads run until its teardown stops
+    /// them. When the heap cannot grow the
     /// ring, the oldest makes room; an empty ring that cannot grow drops the
     /// identity, so a later ask is refused rather than procmgr failing.
-    pub fn record(&mut self, badge: u64, created_us: u64, ended_us: u64, identity: AppIdentity)
+    pub fn record(&mut self, badge: u64, created_us: u64, identity: AppIdentity)
     {
         if self.ring.len() >= RECENT_IDENTITIES
         {
@@ -494,11 +496,26 @@ impl EndedIdentities
         self.ring.push_back(EndedIdentity {
             badge,
             created_us,
-            ended_us,
+            ended_us: u64::MAX,
             flags: identity.app_flags(),
             app: identity.app,
             root: identity.root,
         });
+    }
+
+    /// End the life of the process `badge`, whose identity
+    /// [`Self::record`] keeps, at `ended_us`, in microseconds since boot.
+    /// Nothing changes when the ring keeps no identity of the badge that has
+    /// not ended.
+    pub fn end(&mut self, badge: u64, ended_us: u64)
+    {
+        if let Some(e) = self
+            .ring
+            .iter_mut()
+            .find(|e| e.badge == badge && e.ended_us == u64::MAX)
+        {
+            e.ended_us = ended_us;
+        }
     }
 
     /// The `IDENTITY_OF_APP` answer of the ended process that held `badge`
@@ -601,8 +618,16 @@ mod tests
     fn an_ended_identity_answers_only_within_its_life()
     {
         let mut ended = EndedIdentities::new();
-        ended.record(0x20, 100, 200, identity(b"org.example.first"));
-        ended.record(0x20, 300, 400, identity(b"org.example.second"));
+        ended.record(0x20, 100, identity(b"org.example.first"));
+        // Until its teardown has stopped it, it may still send.
+        assert_eq!(
+            named(ended.answer(0x20, 1 << 40)),
+            Some(&b"org.example.first"[..])
+        );
+        ended.end(0x21, 150);
+        ended.end(0x20, 200);
+        ended.record(0x20, 300, identity(b"org.example.second"));
+        ended.end(0x20, 400);
         assert_eq!(named(ended.answer(0x20, 99)), None);
         assert_eq!(
             named(ended.answer(0x20, 100)),
@@ -640,7 +665,8 @@ mod tests
         let extra = 3u64;
         for i in 0..RECENT_IDENTITIES as u64 + extra
         {
-            ended.record(0x100 + i, 10 * i, 10 * i + 5, identity(b"org.example.app"));
+            ended.record(0x100 + i, 10 * i, identity(b"org.example.app"));
+            ended.end(0x100 + i, 10 * i + 5);
         }
         assert_eq!(ended.len(), RECENT_IDENTITIES);
         // The bytes each kept identity holds in the ring, beside its record's

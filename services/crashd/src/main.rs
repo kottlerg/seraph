@@ -726,11 +726,11 @@ fn await_log_written(deadline: Instant, ipc_buf: *mut u64)
 }
 
 /// Wait, for at most [`TEARDOWN_BOUND`], until procmgr no longer lists the
-/// process `badge` names, asking every [`TEARDOWN_POLL`]. procmgr tears a
-/// declined process down, its threads first, under the hold of its process
-/// table in which it unlists the process, so once the process is unlisted no
-/// thread of it runs. Until then the threads of the process other than the
-/// declined one go on: a fault of logd's own leaves its owner thread
+/// process `badge` names, asking every [`TEARDOWN_POLL`]. procmgr
+/// unlists a process only once it has stopped the process's threads
+/// (`services/procmgr/docs/ipc-interface.md` § Label 23: `LIST_PROCESSES`),
+/// so once the process is unlisted no thread of it runs. Until then the
+/// threads of the process other than the declined one go on: a fault of logd's own leaves its owner thread
 /// answering log calls with lines that die unwritten with the instance
 /// (`services/logd/docs/ipc-interface.md` § Lines lost by decision). After
 /// the wait, a line crashd logs waits on the log endpoint until logd's next

@@ -83,10 +83,10 @@ Authority). crashd:
 7. declines the fault with the block's id as the decline reason, which the kernel prints on its
    `fault unhandled` line. It declines whatever step 6 ended on: flushed, refused, not answered,
    or out of time;
-8. when the attach named the process, waits until procmgr no longer lists it
-   (`LIST_PROCESSES`, asked every 2 ms, `TEARDOWN_POLL`), for at most 1 s (`TEARDOWN_BOUND`),
-   before it logs anything more. procmgr unlists a process and tears its threads down under one
-   hold of its process table, so once the process is unlisted none of its threads runs;
+8. when the attach named the process, waits until procmgr no longer lists it (`LIST_PROCESSES`,
+   asked every 2 ms, `TEARDOWN_POLL`), for at most 1 s (`TEARDOWN_BOUND`), before it logs anything
+   more. procmgr unlists a process only once it has stopped its threads, so once the process is
+   unlisted none of them runs;
 9. logs the lines of the block logd did not take in step 4, from the first on, on its own log cap,
    under `[crashd]`, so the block reaches the log whole, short of a line logd does not take within
    that log call's bound ([block-format.md](block-format.md#delivery) § Delivery), then deletes the

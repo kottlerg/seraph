@@ -852,15 +852,15 @@ before it died, and the hold stays. Like every badge-gated label, the token can 
 holder of an un-badged SEND on procmgr's endpoint, which only init and svcmgr hold (§
 `REGISTER_INIT_TEARDOWN`).
 
-procmgr replies to a `DESTROY_PROCESS` only once the child is torn down and its
-record parked, by whichever of its threads tore the child down, since a
-teardown takes the child's entry and parks its record in one hold of the table
-lock ([README.md](../README.md) § Concurrency). So a release the creator sends
-after the destroy's reply finds the record parked, whether or not procmgr had
-reaped the child already. A release that
-finds no held record changes nothing: the child is live, was never started or
-never held, or was released already. procmgr never hands a held record's badge
-to a new child.
+procmgr replies to a `DESTROY_PROCESS` only once the child is torn down and its record parked, by
+whichever of its threads tore the child down, since a teardown takes the child's entry and parks its
+record in one hold of the table lock ([README.md](../README.md) § Concurrency). So a release the
+creator sends after the destroy's reply finds the record parked, whether or not procmgr had reaped
+the child already. A release sent while the teardown still releases the child's kernel objects waits
+for its end before procmgr tells memmgr, so memmgr takes no frame back that the child's page tables
+still name. A release that finds no held record changes nothing: the child is live, was never
+started or never held, or was released already. procmgr never hands a held record's badge to a new
+child.
 
 **Reply:**
 
@@ -893,15 +893,15 @@ in the same hold of the table lock, with
 the reason it ended with: its children are re-parented, or destroyed when it was created contained,
 as at its reap (§ Process Tree), so whether the destroy or the reaper comes first changes nothing.
 
-**Reply:** label 0 (success), always, once the subtree is torn down, apart from a child whose
-create procmgr has not answered yet, which that create tears down when procmgr refuses it
-(§ Process Tree). A teardown ends with the steps procmgr takes after its table lock, `PROCESS_DIED`
-to memmgr and the end posts among them, and procmgr replies only once every teardown begun before
-it starts waiting has ended, whichever of this destroy, another destroy and the reaper took the
-entry; before it waits, it tears down the subtree's marked processes that are left, also when the
-reaper took the process itself. So at the reply memmgr holds no record of a process of the
-subtree, apart from a reclaim held for `RELEASE_HOLD` (§ Label 3) and a child whose create is
-unanswered. An unknown or already-destroyed badge is a no-op, answered the same way.
+**Reply:** label 0 (success), always, once the subtree is torn down, apart from a child whose create
+procmgr has not answered yet, which that create tears down when procmgr refuses it (§ Process Tree).
+A teardown ends with the steps procmgr takes after its table lock, the release of the process's
+kernel objects, `PROCESS_DIED` to memmgr and the end posts among them, and procmgr replies only once
+every teardown begun before it starts waiting has ended, whichever of this destroy, another destroy
+and the reaper took the entry; before it waits, it tears down the subtree's marked processes that
+are left, also when the reaper took the process itself. So at the reply memmgr holds no record of a
+process of the subtree, apart from a reclaim held for `RELEASE_HOLD` (§ Label 3) and a child whose
+create is unanswered. An unknown or already-destroyed badge is a no-op, answered the same way.
 
 ### Label 9: `QUERY_PROCESS`
 
@@ -1365,13 +1365,13 @@ Wire format:
 | `data[1]` | The cursor badge when `data[0]` is `1` |
 | caps | None |
 
-Reply `SUCCESS` with `data[0]` = the page's count and `data[1..=count]` = the
-badges of live processes above the cursor, ascending, at most
-`LIVE_PROCESSES_PAGE` (`MSG_DATA_WORDS_MAX - 1` = 63). A page shorter than that
-ends the walk; a full page is followed by a call resuming after its last badge.
-A process that stays live across the whole walk is listed exactly once,
-whatever spawns and deaths happen between pages. `INVALID_ARGUMENT` for a `data[0]` other than 0 or
-1.
+Reply `SUCCESS` with `data[0]` = the page's count and `data[1..=count]` = the badges of live
+processes above the cursor, ascending, at most `LIVE_PROCESSES_PAGE` (`MSG_DATA_WORDS_MAX - 1` =
+63). A page shorter than that ends the walk; a full page is followed by a call resuming after its
+last badge. A process is live until procmgr has stopped its threads and released its kernel objects,
+so one the walk no longer lists runs no thread. A process that stays live across the whole walk is
+listed exactly once, whatever spawns and deaths happen between pages. `INVALID_ARGUMENT` for a
+`data[0]` other than 0 or 1.
 
 Real-logd walks it to resync its slots after its death queue may have dropped a
 post (see [logd IPC interface](../../logd/docs/ipc-interface.md) § Death-queue
@@ -1796,11 +1796,12 @@ the entry, or when procmgr's own `CSpace` is short of its headroom and its top-u
 Reply `SUCCESS` with `data[0]` = the page's count, then, for each live process above the cursor in
 ascending badge order, `LIST_PROCESSES_WORDS_PER_ENTRY` (10) words: its process badge, its name's
 length in bytes, and the name in eight words, little-endian and zero-padded
-(`procmgr_labels::pack_list_entry`, `unpack_list_entry`). A page holds at most
-`LIST_PROCESSES_PAGE` (`(MSG_DATA_WORDS_MAX - 1) / 10` = 6) entries; a page shorter than that ends
-the walk, and a full page is followed by a call resuming after its last badge. A process that stays
-live across the whole walk is listed exactly once, as for `QUERY_LIVE_PROCESSES`; a cursor whose
-process died resumes at the next badge above it.
+(`procmgr_labels::pack_list_entry`, `unpack_list_entry`). A page holds at most `LIST_PROCESSES_PAGE`
+(`(MSG_DATA_WORDS_MAX - 1) / 10` = 6) entries; a page shorter than that ends the walk, and a full
+page is followed by a call resuming after its last badge. A process that stays live across the whole
+walk is listed exactly once, as for `QUERY_LIVE_PROCESSES`; a cursor whose process died resumes at
+the next badge above it. A process that ended stays listed until procmgr has stopped its threads, as
+there, though every request on its badge is already refused.
 
 A process's name is the first string of the argv its creator passed (`CREATE_ARGV_ENV`), up to
 its NUL, truncated to `svcmgr_labels::NAME_MAX` (64) bytes, or empty for a process created
@@ -3269,14 +3270,15 @@ any other with `ipc::gate::REQUEST_REFUSED`. The right already shows its holder 
 badge and end (§ `REGISTER_DEATH_EQ`, § `QUERY_LIVE_PROCESSES`), and this answer names only the app
 a badge's process was created from, so it reaches no process and no capability.
 
-procmgr answers from the process whose life spans the moment: created at or before it and not
-ended by it. It looks first at the live process of the badge, then at the identities of the last
+procmgr answers from the process whose life spans the moment: created at or before it and not ended
+by it. It looks first at the live process of the badge, then at the identities of the last
 `procmgr_labels::RECENT_IDENTITIES` (64) ended processes created from an app, which it keeps in a
 ring for this label (`process_table::EndedIdentities`), the oldest giving way to the next end. A
 process badge is drawn at random and may be drawn again once its process has ended, so the window,
 not the badge alone, names the process. procmgr stamps each process's creation when it inserts its
-entry and its end when the entry leaves the table, each in microseconds since boot. It answers under
-one hold of the table lock, reads no anchor set and allocates nothing.
+entry and its end once its teardown has stopped the process's threads, after which no call of the
+process's is sent, each in microseconds since boot. It answers under one hold of the table lock,
+reads no anchor set and allocates nothing.
 
 **Reply (success):** `procmgr_labels::IdentityAnswer` of `IDENTITY_OF_APP` for that process, laid
 out as for `QUERY_IDENTITY` (§ Label 40): one word, zero, for a process not created from an app, or

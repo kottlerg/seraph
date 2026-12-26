@@ -1246,11 +1246,11 @@ fn handle_list_processes(req: &Request<'_>, table: &process::ProcessTable, reply
     };
     let mut words = [0u64; syscall_abi::MSG_DATA_WORDS_MAX];
     let mut count = 0;
-    for entry in table
-        .entries_after(after)
+    for (badge, name) in table
+        .listed_after(after)
         .take(procmgr_labels::LIST_PROCESSES_PAGE)
     {
-        if procmgr_labels::pack_list_entry(&mut words, count, entry.badge(), entry.name.as_bytes())
+        if procmgr_labels::pack_list_entry(&mut words, count, badge, name.as_bytes())
         {
             // `count` is below `LIST_PROCESSES_PAGE`, the number of entries taken.
             count = count.saturating_add(1);

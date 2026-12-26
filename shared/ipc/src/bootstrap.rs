@@ -393,9 +393,8 @@ impl<const N: usize> SlotAccumulator<N>
 ///
 /// # Errors
 /// * `Err(code)` with the low byte of any reply label other than
-///   [`MORE`] / [`DONE`]: the creator's [`bootstrap_errors::NO_CHILD`],
-///   [`bootstrap_errors::EXHAUSTED`], or [`bootstrap_errors::INVALID`],
-///   `0xFD` when the creator's request gate refused the request
+///   [`MORE`] / [`DONE`]: the creator's [`bootstrap_errors::NO_CHILD`] or
+///   [`bootstrap_errors::INVALID`], `0xFD` when the creator's request gate refused the request
 ///   ([`crate::gate::REQUEST_REFUSED`]), or `0xFF` when the kernel's
 ///   reply-cap transfer failed (`IPC_REPLY_TRANSFER_FAILED`). Any caps such
 ///   a reply delivered are deleted.
@@ -600,9 +599,9 @@ pub unsafe fn reply_error(code: u64, ipc_buf: *mut u64) -> Result<(), i64>
 /// child's bootstrap request ([`serve_round_watched`]) reads whether the
 /// child has died. A tuning value that bounds no capacity: a request wakes the
 /// wait at once, so the interval is only how late a child that died before its
-/// request is seen, at one liveness read per expiry while a live child is slow
-/// to ask. Every creator that serves through [`serve_round_watched`] waits at
-/// this interval.
+/// request is seen, at one liveness read per expiry, and per other sender's
+/// request, while a live child is slow to ask. Every creator that serves
+/// through [`serve_round_watched`] waits at this interval.
 pub const WATCH_POLL_MS: u64 = 50;
 
 /// The longest, in milliseconds, from a child's `START_PROCESS` to the end of
@@ -648,12 +647,11 @@ pub fn thread_cap_death(thread_cap: u64) -> Option<u64>
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ServeFailure
 {
-    /// The round failed, the child still alive: the [`bootstrap_errors`]
-    /// code, `NO_CHILD` when the request received was another child's, which
-    /// was refused, so the named child's request is still pending, and
-    /// `INVALID` otherwise, a failed reply that has already woken the child
-    /// with an error included.
-    Refused(u64),
+    /// The round failed, the child still alive: the request gate refused the
+    /// child's own message, the reply that carried the round failed, which has
+    /// woken the child with an error, or the receive itself failed. Another
+    /// sender's request never fails a round.
+    Refused,
     /// The child died before the round reached it: its exit reason, as the
     /// caller's liveness check read it.
     ChildDied(u64),
@@ -666,23 +664,29 @@ pub enum RoundEnd<X>
     /// The round failed or the child died, as for [`serve_round_watched`].
     Failed(ServeFailure),
     /// The caller's `stop` ended the wait for the child's request, with its
-    /// reason: the child lives and has sent none.
+    /// reason: the child lives and none was received from it. Its request can
+    /// be queued, unanswered, behind other senders'.
     Stopped(X),
 }
 
-/// Receive one bootstrap request on `bootstrap_ep` and answer it with the
-/// round (caps, data and the `done` flag) when the request gate admits it by
-/// [`TABLE`] and its badge is `expected_badge`, a client badge. A message the
-/// gate refuses is answered its refusal, its capabilities deleted, and a
-/// request with another badge [`bootstrap_errors::NO_CHILD`]; either fails the
-/// round.
+/// Receive the bootstrap request of the child badged `expected_badge`, a
+/// client badge, on `bootstrap_ep` and answer it with the round (caps, data
+/// and the `done` flag) when the request gate admits it by [`TABLE`]. A
+/// message the gate refuses is answered its refusal, its capabilities deleted;
+/// one of the child's own fails the round.
+///
+/// The endpoint can serve many children, and each keeps its SEND on it after
+/// its rounds, so a message on another badge says nothing about this child: it
+/// is answered its refusal, or [`bootstrap_errors::NO_CHILD`] when the gate
+/// admits it, and the wait goes on.
 ///
 /// The child can die before its request, so the wait for the request is a
 /// receive bounded at `poll_ms` milliseconds, and after each one that expires
-/// `child_death` is read, which gives the child's exit reason once it has died
-/// and `None` while it lives. A dead child ends the wait. A receive an upcall
-/// or a thread stop cancels (`Interrupted`) took no request, and is read as
-/// an expiry and received again. A round that fails is
+/// or takes another sender's message `child_death` is read, which gives the
+/// child's exit reason once it has died and `None` while it lives. A dead
+/// child ends the wait, however many messages the other senders queue. A
+/// receive an upcall or a thread stop cancels (`Interrupted`) took no request,
+/// and is read as an expiry and received again. A round that fails is
 /// read against `child_death` as well, so a child that died after its request,
 /// before the reply reached it, is a death and not a refusal. A live child that
 /// sends no request is waited for without end, `poll_ms` at a time.
@@ -696,8 +700,7 @@ pub enum RoundEnd<X>
 /// # Errors
 /// * `Err(ServeFailure::ChildDied(reason))` — the child died before the round
 ///   reached it.
-/// * `Err(ServeFailure::Refused(code))` — the round failed, with its
-///   [`bootstrap_errors`] code, and the child lives.
+/// * `Err(ServeFailure::Refused)` — the round failed, and the child lives.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "`done` is the round's terminal flag, sent in the reply label"
@@ -739,19 +742,21 @@ pub unsafe fn serve_round_watched(
 }
 
 /// [`serve_round_watched`] with a caller's end to the wait: after each
-/// receive that expires, `child_death` is read first, then `stop`, and a
-/// `stop` that gives a reason ends the wait with it
-/// ([`RoundEnd::Stopped`]). A creator bounds the round so: `stop` gives a
-/// reason once its deadline has passed. The deadline is so kept to within one
-/// `poll_ms`. A child that dies by then is a death, not a stop.
+/// receive that expires or takes another sender's message, `child_death` is
+/// read first, then `stop`, and a `stop` that gives a reason ends the wait
+/// with it ([`RoundEnd::Stopped`]). A creator bounds the round so: `stop`
+/// gives a reason once its deadline has passed. The deadline is so kept to
+/// within one `poll_ms`, whatever the other senders queue. A child that dies
+/// by then is a death, not a stop.
 ///
 /// # Safety
 /// `ipc_buf` must point to the caller thread's registered IPC buffer page.
 ///
 /// # Errors
 /// * `Err(RoundEnd::Failed(_))` — as [`serve_round_watched`]'s errors.
-/// * `Err(RoundEnd::Stopped(x))` — `stop` gave `x` before the child's
-///   request came; the child lives, and its request may still come.
+/// * `Err(RoundEnd::Stopped(x))` — `stop` gave `x` before a request of the
+///   child's was received; the child lives, and its request can be queued
+///   already, behind other senders', or still come.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "`done` is the round's terminal flag, sent in the reply label"
@@ -774,123 +779,108 @@ pub unsafe fn serve_round_until<X>(
 ) -> Result<(), RoundEnd<X>>
 {
     let poll_ms = poll_ms.clamp(1, syscall::WAIT_TRY_ONCE.saturating_sub(1));
-    let request = await_request(
+    await_request(
+        expected_badge,
         // SAFETY: caller guarantees `ipc_buf` is the registered IPC buffer.
         || unsafe { crate::ipc_recv_timeout(bootstrap_ep, ipc_buf, poll_ms) },
+        |refusal| {
+            // A sender that is gone takes no refusal, and none is owed it.
+            // SAFETY: same invariant.
+            let _ = unsafe { crate::ipc_reply(refusal, ipc_buf) };
+        },
+        |cap| {
+            // A delete that fails leaves nothing to act on, as in `gate::gate`.
+            let _ = syscall::cap_delete(cap);
+        },
         &mut child_death,
         &mut stop,
     )?;
     // SAFETY: same invariant.
-    unsafe { answer_request(&request, expected_badge, ipc_buf, done, caps, data) }
-        .map_err(|code| RoundEnd::Failed(failure(code, &mut child_death)))
+    unsafe { reply_round(done, caps, data, ipc_buf) }
+        .map_err(|_| RoundEnd::Failed(failure(&mut child_death)))
 }
 
-/// The request a watched serve answers: the first message `recv` gives,
-/// reading `child_death`, then `stop`, after each `recv` that expires
-/// (`WouldBlock`) or is cancelled (`Interrupted`, which took no request). A
-/// dead child ends the wait with its exit reason, and a `stop` that gives a
-/// reason with that reason. Any other error of `recv` is
-/// [`bootstrap_errors::INVALID`], or the child's death when it has died.
+/// Wait for the request of the child badged `expected_badge`, which the
+/// caller then answers with the round. Each message `recv` gives that is not
+/// it is refused as [`request_refusal`] says, through `refuse` and `delete`.
+/// A refused message of the child's own ends the wait as the round's failure;
+/// one of another sender's does not.
+///
+/// `child_death`, then `stop`, is read after each `recv` that did not end the
+/// wait: one that expired (`WouldBlock`), was cancelled (`Interrupted`, which
+/// took no request), or took another sender's message, so no flood of those
+/// keeps a dead child or a passed deadline from being seen. A dead child ends
+/// the wait with its exit reason, and a `stop` that gives a reason with that
+/// reason. Any other error of `recv` fails the round, or is the child's death
+/// when it has died.
 fn await_request<X>(
+    expected_badge: u64,
     mut recv: impl FnMut() -> Result<IpcMessage, i64>,
+    mut refuse: impl FnMut(&IpcMessage),
+    mut delete: impl FnMut(u64),
     child_death: &mut impl FnMut() -> Option<u64>,
     stop: &mut impl FnMut() -> Option<X>,
-) -> Result<IpcMessage, RoundEnd<X>>
+) -> Result<(), RoundEnd<X>>
 {
     loop
     {
         match recv()
         {
-            Ok(request) => return Ok(request),
+            Ok(request) =>
+            {
+                let Some(refusal) = request_refusal(&request, expected_badge, &mut delete)
+                else
+                {
+                    return Ok(());
+                };
+                refuse(&refusal);
+                if request.badge == expected_badge
+                {
+                    return Err(RoundEnd::Failed(failure(child_death)));
+                }
+            }
             Err(e)
                 if e == SyscallError::WouldBlock as i64
                     || e == SyscallError::Interrupted as i64 =>
-            {
-                if let Some(reason) = child_death()
-                {
-                    return Err(RoundEnd::Failed(ServeFailure::ChildDied(reason)));
-                }
-                if let Some(reason) = stop()
-                {
-                    return Err(RoundEnd::Stopped(reason));
-                }
-            }
-            Err(_) =>
-            {
-                return Err(RoundEnd::Failed(failure(
-                    bootstrap_errors::INVALID,
-                    child_death,
-                )));
-            }
+            {}
+            Err(_) => return Err(RoundEnd::Failed(failure(child_death))),
+        }
+        if let Some(reason) = child_death()
+        {
+            return Err(RoundEnd::Failed(ServeFailure::ChildDied(reason)));
+        }
+        if let Some(reason) = stop()
+        {
+            return Err(RoundEnd::Stopped(reason));
         }
     }
 }
 
-/// A round that failed with `code`, as a [`ServeFailure`]: the child's death
-/// when `child_death` shows it dead, since no round reaches a dead child.
-fn failure(code: u64, child_death: &mut impl FnMut() -> Option<u64>) -> ServeFailure
+/// A round that failed, as a [`ServeFailure`]: the child's death when
+/// `child_death` shows it dead, since no round reaches a dead child.
+fn failure(child_death: &mut impl FnMut() -> Option<u64>) -> ServeFailure
 {
-    child_death().map_or(ServeFailure::Refused(code), ServeFailure::ChildDied)
+    child_death().map_or(ServeFailure::Refused, ServeFailure::ChildDied)
 }
 
-/// Answer a received `request`: the refusal [`request_refusal`] gives it, its
-/// capabilities deleted when the gate refused it, and the round otherwise.
-///
-/// # Safety
-/// `ipc_buf` must point to the caller thread's registered IPC buffer page.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "`done` is the round's terminal flag, sent in the reply label"
-)]
-unsafe fn answer_request(
-    request: &IpcMessage,
-    expected_badge: u64,
-    ipc_buf: *mut u64,
-    done: bool,
-    caps: &[u64],
-    data: &[u64],
-) -> Result<(), u64>
-{
-    let refusal = request_refusal(request, expected_badge, |cap| {
-        // A delete that fails leaves nothing to act on, as in `gate::gate`.
-        let _ = syscall::cap_delete(cap);
-    });
-    if let Some((reply, code)) = refusal
-    {
-        // SAFETY: caller guarantees `ipc_buf` is the registered IPC buffer.
-        let _ = unsafe { crate::ipc_reply(&reply, ipc_buf) };
-        return Err(code);
-    }
-    // SAFETY: same invariant.
-    unsafe { reply_round(done, caps, data, ipc_buf) }.map_err(|_| bootstrap_errors::INVALID)
-}
-
-/// The refusal a creator answers a received bootstrap `request` with, and the
-/// code the round fails with; `None` for the request it serves. A message
-/// [`TABLE`] does not admit gets the gate's refusal, each capability it
-/// carries passed to `delete`, and an admitted request whose badge is not
-/// `expected_badge` [`bootstrap_errors::NO_CHILD`]. The code is `NO_CHILD`
-/// whenever the badge is not `expected_badge`, so the creator knows its
-/// child's request is still to come, and [`bootstrap_errors::INVALID`] for a
-/// refused message of the child's own.
+/// The refusal a creator answers a received bootstrap `request` with; `None`
+/// for the request it serves. A message [`TABLE`] does not admit gets the
+/// gate's refusal, each capability it carries passed to `delete`, and an
+/// admitted request whose badge is not `expected_badge`
+/// [`bootstrap_errors::NO_CHILD`].
 pub(crate) fn request_refusal(
     request: &IpcMessage,
     expected_badge: u64,
     delete: impl FnMut(u64),
-) -> Option<(IpcMessage, u64)>
+) -> Option<IpcMessage>
 {
-    let code = if request.badge == expected_badge
-    {
-        bootstrap_errors::INVALID
-    }
-    else
-    {
-        bootstrap_errors::NO_CHILD
-    };
     match gate_with(&TABLE, request, delete)
     {
-        Err(refused) => Some((refused.reply(), code)),
-        Ok(_) if request.badge != expected_badge => Some((IpcMessage::new(code), code)),
+        Err(refused) => Some(refused.reply()),
+        Ok(_) if request.badge != expected_badge =>
+        {
+            Some(IpcMessage::new(bootstrap_errors::NO_CHILD))
+        }
         Ok(_) => None,
     }
 }
@@ -1502,6 +1492,10 @@ mod proofs
 #[cfg(test)]
 mod tests
 {
+    extern crate std;
+
+    use std::vec::Vec;
+
     use super::*;
 
     /// The round a child receives for `packed`, as `request_round` builds it.
@@ -1656,11 +1650,69 @@ mod tests
         assert_eq!(unpack_slots(&round), Err(bootstrap_errors::INVALID));
     }
 
-    /// A `recv` that gives each of `results` in turn, then panics.
-    fn script(results: &[Result<u64, i64>]) -> impl FnMut() -> Result<IpcMessage, i64> + '_
+    /// The badge of the child whose request a wait is for, and another
+    /// sender's.
+    const CHILD: u64 = 9;
+    const OTHER: u64 = 8;
+
+    const EXPIRED: Result<IpcMessage, i64> = Err(SyscallError::WouldBlock as i64);
+    const INTERRUPTED: Result<IpcMessage, i64> = Err(SyscallError::Interrupted as i64);
+    const BAD_CAP: Result<IpcMessage, i64> = Err(SyscallError::InvalidCapability as i64);
+
+    /// A well-formed bootstrap request on `badge`.
+    fn request(badge: u64) -> IpcMessage
     {
-        let mut next = results.iter();
-        move || (*next.next().expect("await_request received past its script")).map(IpcMessage::new)
+        IpcMessage {
+            badge,
+            ..IpcMessage::new(REQUEST)
+        }
+    }
+
+    /// A request the gate refuses on `badge`, with two capabilities.
+    fn malformed(badge: u64) -> IpcMessage
+    {
+        IpcMessage {
+            badge,
+            ..IpcMessage::builder(REQUEST).cap(0x41).cap(0x42).build()
+        }
+    }
+
+    /// A `recv` that gives each of `results` in turn, then panics.
+    fn script(
+        results: impl IntoIterator<Item = Result<IpcMessage, i64>>,
+    ) -> impl FnMut() -> Result<IpcMessage, i64>
+    {
+        let mut next = results.into_iter();
+        move || next.next().expect("await_request received past its script")
+    }
+
+    /// Wait for the request of the child badged `expected`: how the wait
+    /// ended, the label of each refusal it answered, and how many
+    /// capabilities it deleted.
+    fn wait<X>(
+        expected: u64,
+        recv: impl FnMut() -> Result<IpcMessage, i64>,
+        mut child_death: impl FnMut() -> Option<u64>,
+        mut stop: impl FnMut() -> Option<X>,
+    ) -> (Result<(), RoundEnd<X>>, Vec<u64>, usize)
+    {
+        let mut refused = Vec::new();
+        let mut deleted = 0;
+        let end = await_request(
+            expected,
+            recv,
+            |refusal| refused.push(refusal.label),
+            |_| deleted += 1,
+            &mut child_death,
+            &mut stop,
+        );
+        (end, refused, deleted)
+    }
+
+    /// A `child_death` of a child that lives.
+    fn alive() -> Option<u64>
+    {
+        None
     }
 
     /// A `stop` that never ends the wait.
@@ -1669,24 +1721,32 @@ mod tests
         None
     }
 
-    const EXPIRED: i64 = SyscallError::WouldBlock as i64;
-    const INTERRUPTED: i64 = SyscallError::Interrupted as i64;
-    const BAD_CAP: i64 = SyscallError::InvalidCapability as i64;
+    /// A `child_death` or `stop` that gives `reason` from its `nth` read on.
+    fn at_read<T: Copy>(nth: u32, reason: T) -> impl FnMut() -> Option<T>
+    {
+        let mut reads = 0;
+        move || {
+            reads += 1;
+            (reads >= nth).then_some(reason)
+        }
+    }
+
+    const DIED: u64 = 0x100e;
 
     #[test]
     fn a_request_after_expiries_is_answered_while_the_child_lives()
     {
         let mut reads = 0u32;
-        let mut alive = || {
-            reads += 1;
-            None
-        };
-        let got = await_request(
-            script(&[Err(EXPIRED), Err(EXPIRED), Ok(REQUEST)]),
-            &mut alive,
-            &mut no_stop,
+        let (end, ..) = wait(
+            CHILD,
+            script([EXPIRED, EXPIRED, Ok(request(CHILD))]),
+            || {
+                reads += 1;
+                None
+            },
+            no_stop,
         );
-        assert_eq!(got.map(|m| m.label), Ok(REQUEST));
+        assert_eq!(end, Ok(()));
         assert_eq!(reads, 2, "the child is read once per expiry");
     }
 
@@ -1695,34 +1755,17 @@ mod tests
     #[test]
     fn a_child_dead_at_an_expiry_ends_the_wait_with_its_reason()
     {
-        let mut deaths = [None, Some(0x100e)].into_iter();
-        let mut child = || deaths.next().flatten();
-        let got = await_request(
-            script(&[Err(EXPIRED), Err(EXPIRED)]),
-            &mut child,
-            &mut no_stop,
-        );
-        assert_eq!(
-            got.map(|m| m.label),
-            Err(RoundEnd::Failed(ServeFailure::ChildDied(0x100e)))
-        );
+        let (end, ..) = wait(CHILD, script([EXPIRED, EXPIRED]), at_read(2, DIED), no_stop);
+        assert_eq!(end, Err(RoundEnd::Failed(ServeFailure::ChildDied(DIED))));
     }
 
     #[test]
     fn a_failed_receive_is_a_refusal_unless_the_child_died()
     {
-        let got = await_request(script(&[Err(BAD_CAP)]), &mut || None, &mut no_stop);
-        assert_eq!(
-            got.map(|m| m.label),
-            Err(RoundEnd::Failed(ServeFailure::Refused(
-                bootstrap_errors::INVALID
-            )))
-        );
-        let got = await_request(script(&[Err(BAD_CAP)]), &mut || Some(0x2000), &mut no_stop);
-        assert_eq!(
-            got.map(|m| m.label),
-            Err(RoundEnd::Failed(ServeFailure::ChildDied(0x2000)))
-        );
+        let (end, ..) = wait(CHILD, script([BAD_CAP]), alive, no_stop);
+        assert_eq!(end, Err(RoundEnd::Failed(ServeFailure::Refused)));
+        let (end, ..) = wait(CHILD, script([BAD_CAP]), at_read(1, DIED), no_stop);
+        assert_eq!(end, Err(RoundEnd::Failed(ServeFailure::ChildDied(DIED))));
     }
 
     // The defect caught: an upcall or a stop that cancelled the creator's
@@ -1732,30 +1775,23 @@ mod tests
     fn an_interrupted_receive_is_received_again_while_the_child_lives()
     {
         let mut reads = 0u32;
-        let mut alive = || {
-            reads += 1;
-            None
-        };
-        let got = await_request(
-            script(&[Err(INTERRUPTED), Err(EXPIRED), Ok(REQUEST)]),
-            &mut alive,
-            &mut no_stop,
+        let (end, ..) = wait(
+            CHILD,
+            script([INTERRUPTED, EXPIRED, Ok(request(CHILD))]),
+            || {
+                reads += 1;
+                None
+            },
+            no_stop,
         );
-        assert_eq!(got.map(|m| m.label), Ok(REQUEST));
+        assert_eq!(end, Ok(()));
         assert_eq!(
             reads, 2,
             "the child is read once per cancelled or expired receive"
         );
 
-        let got = await_request(
-            script(&[Err(INTERRUPTED)]),
-            &mut || Some(0x2000),
-            &mut no_stop,
-        );
-        assert_eq!(
-            got.map(|m| m.label),
-            Err(RoundEnd::Failed(ServeFailure::ChildDied(0x2000)))
-        );
+        let (end, ..) = wait(CHILD, script([INTERRUPTED]), at_read(1, DIED), no_stop);
+        assert_eq!(end, Err(RoundEnd::Failed(ServeFailure::ChildDied(DIED))));
     }
 
     // The defect caught (#1896): a log-sink instance that hung before its
@@ -1764,39 +1800,85 @@ mod tests
     #[test]
     fn a_stop_ends_the_wait_for_a_live_child_after_an_expiry()
     {
-        let mut stops = [None, Some(7u8)].into_iter();
-        let mut stop = || stops.next().flatten();
-        let got = await_request(
-            script(&[Err(EXPIRED), Err(INTERRUPTED)]),
-            &mut || None,
-            &mut stop,
+        let (end, ..) = wait(
+            CHILD,
+            script([EXPIRED, INTERRUPTED]),
+            alive,
+            at_read(2, 7u8),
         );
-        assert_eq!(got.map(|m| m.label), Err(RoundEnd::Stopped(7)));
+        assert_eq!(end, Err(RoundEnd::Stopped(7)));
     }
 
     #[test]
     fn a_child_dead_at_the_stop_is_a_death()
     {
-        let got = await_request(script(&[Err(EXPIRED)]), &mut || Some(0x2000), &mut || {
-            Some(())
-        });
-        assert_eq!(
-            got.map(|m| m.label),
-            Err(RoundEnd::Failed(ServeFailure::ChildDied(0x2000)))
-        );
+        let (end, ..) = wait(CHILD, script([EXPIRED]), at_read(1, DIED), at_read(1, ()));
+        assert_eq!(end, Err(RoundEnd::Failed(ServeFailure::ChildDied(DIED))));
     }
 
     #[test]
     fn a_request_is_answered_whatever_the_stop()
     {
-        let got = await_request(script(&[Ok(REQUEST)]), &mut || None, &mut || Some(()));
-        assert_eq!(got.map(|m| m.label), Ok(REQUEST));
+        let (end, ..) = wait(CHILD, script([Ok(request(CHILD))]), alive, at_read(1, ()));
+        assert_eq!(end, Ok(()));
+    }
+
+    // The defect caught: another child's request, queued before a child's
+    // first round, between its rounds or after its last, failed the round it
+    // was received in, so the creator destroyed the child it awaited.
+    #[test]
+    fn another_senders_request_costs_no_awaited_child_its_round()
+    {
+        const NEXT_CHILD: u64 = 10;
+        let mut queue = script([
+            Ok(request(OTHER)),
+            Ok(request(CHILD)),
+            Ok(request(OTHER)),
+            Ok(malformed(OTHER)),
+            Ok(request(CHILD)),
+            Ok(request(CHILD)),
+            Ok(request(NEXT_CHILD)),
+        ]);
+        let no_child = bootstrap_errors::NO_CHILD;
+        for (expected, refused, deleted) in [
+            (CHILD, &[no_child][..], 0),
+            (CHILD, &[no_child, crate::gate::REQUEST_REFUSED], 2),
+            (NEXT_CHILD, &[no_child], 0),
+        ]
+        {
+            let (end, answers, dropped) = wait(expected, &mut queue, alive, no_stop);
+            assert_eq!(end, Ok(()), "the round of the child badged {expected}");
+            assert_eq!(answers, refused);
+            assert_eq!(dropped, deleted);
+        }
+    }
+
+    #[test]
+    fn a_refused_message_of_the_childs_own_fails_its_round()
+    {
+        let (end, refused, deleted) = wait(CHILD, script([Ok(malformed(CHILD))]), alive, no_stop);
+        assert_eq!(end, Err(RoundEnd::Failed(ServeFailure::Refused)));
+        assert_eq!(refused, [crate::gate::REQUEST_REFUSED]);
+        assert_eq!(deleted, 2);
+    }
+
+    // The defect caught: a wait that reads the clock and the child only when a
+    // receive expires never expires under a flood, so other senders hold the
+    // creator past its deadline or its child's death.
+    #[test]
+    fn a_flood_of_other_senders_requests_outruns_neither_the_stop_nor_a_death()
+    {
+        let flood = || script(core::iter::repeat_with(|| Ok(request(OTHER))).take(5));
+        let (end, refused, _) = wait(CHILD, flood(), alive, at_read(5, 7u8));
+        assert_eq!(end, Err(RoundEnd::Stopped(7)));
+        assert_eq!(refused.len(), 5, "each request before the stop is answered");
+        let (end, ..) = wait(CHILD, flood(), at_read(5, DIED), no_stop);
+        assert_eq!(end, Err(RoundEnd::Failed(ServeFailure::ChildDied(DIED))));
     }
 
     // Defect caught: a bootstrap endpoint admitting a request with words or
     // caps, whose caps would stay in the creator's CSpace, on another kind, or
-    // under another label; or a message of another child's failing the round
-    // as the expected child's.
+    // under another label; or one that serves another child the round.
     #[test]
     fn a_bootstrap_endpoint_answers_the_expected_child_alone()
     {
@@ -1816,35 +1898,27 @@ mod tests
                 ..request.build()
             };
             let mut deleted = 0;
-            let refusal = request_refusal(&request, 9, |_| deleted += 1);
-            (
-                refusal.map(|(reply, code)| (reply.label, reply.word(0), code)),
-                deleted,
-            )
+            let refusal = request_refusal(&request, CHILD, |_| deleted += 1);
+            (refusal.map(|reply| (reply.label, reply.word(0))), deleted)
         };
-        let refused = |why: Refusal, code| Some((REQUEST_REFUSED, why.code(), code));
-        let (invalid, no_child) = (bootstrap_errors::INVALID, bootstrap_errors::NO_CHILD);
-        assert_eq!(decide(REQUEST, 9, 0, 0), (None, 0));
-        assert_eq!(decide(REQUEST, 8, 0, 0), (Some((no_child, 0, no_child)), 0));
-        for (label, badge, words, caps, why, code) in [
-            (REQUEST + 1, 9, 0, 2, Refusal::UnknownLabel, invalid),
-            (REQUEST | (1 << 16), 9, 0, 0, Refusal::UnknownLabel, invalid),
-            (REQUEST, 9, 1, 1, Refusal::WordCount, invalid),
-            (REQUEST, 9, 0, 1, Refusal::CapCount, invalid),
-            (REQUEST, 8, 0, 1, Refusal::CapCount, no_child),
-            (
-                REQUEST,
-                crate::stop_labels::STOP_BADGE,
-                0,
-                0,
-                Refusal::WrongKind,
-                no_child,
-            ),
+        assert_eq!(decide(REQUEST, CHILD, 0, 0), (None, 0));
+        assert_eq!(
+            decide(REQUEST, OTHER, 0, 0),
+            (Some((bootstrap_errors::NO_CHILD, 0)), 0)
+        );
+        let stop = crate::stop_labels::STOP_BADGE;
+        for (label, badge, words, caps, why) in [
+            (REQUEST + 1, CHILD, 0, 2, Refusal::UnknownLabel),
+            (REQUEST | (1 << 16), CHILD, 0, 0, Refusal::UnknownLabel),
+            (REQUEST, CHILD, 1, 1, Refusal::WordCount),
+            (REQUEST, CHILD, 0, 1, Refusal::CapCount),
+            (REQUEST, OTHER, 0, 1, Refusal::CapCount),
+            (REQUEST, stop, 0, 0, Refusal::WrongKind),
         ]
         {
             assert_eq!(
                 decide(label, badge, words, caps),
-                (refused(why, code), caps),
+                (Some((REQUEST_REFUSED, why.code())), caps),
                 "label {label:#x} on {badge:#x}, {words} words, {caps} caps"
             );
         }
@@ -1883,12 +1957,9 @@ mod tests
     #[test]
     fn a_failed_round_to_a_dead_child_is_its_death()
     {
+        assert_eq!(failure(&mut || None), ServeFailure::Refused);
         assert_eq!(
-            failure(bootstrap_errors::NO_CHILD, &mut || None),
-            ServeFailure::Refused(bootstrap_errors::NO_CHILD)
-        );
-        assert_eq!(
-            failure(bootstrap_errors::INVALID, &mut || Some(0x1003)),
+            failure(&mut || Some(0x1003)),
             ServeFailure::ChildDied(0x1003)
         );
     }

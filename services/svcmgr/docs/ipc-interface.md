@@ -141,10 +141,10 @@ vfsd) whose thread cap init captured; logd is not a substrate. See init's
 | data[0] | `3` (`LOGD_SOURCES`) |
 | data[1] | presence word: bit 0 `MASTER_LOG`, bit 1 `PROCMGR_DEATH_AUTH`, bit 2 `KERNEL_LOG` (`logd_present::KERNEL_LOG`), bit 3 `PSTORE_MEMORY` (`logd_present::PSTORE_MEMORY`) |
 
-After a failed `CAPS` round init ends the endowment with an empty
-`LOGD_SOURCES` round (no caps, presence `0`), so svcmgr leaves its round
-loop and exits. svcmgr logs a malformed `LOGD_SOURCES` round, deletes the
-caps it delivered, and continues with every source absent.
+A round that fails ends the endowment: init serves none after it, and the
+failure reaches svcmgr's request as an error, on which it exits. svcmgr logs
+a malformed `LOGD_SOURCES` round, deletes the caps it delivered, and
+continues with every source absent.
 
 svcmgr holds the sources for the system's life and mints real-logd's
 [`log_sink`](service-definitions.md#log_sink) bootstrap round from them on

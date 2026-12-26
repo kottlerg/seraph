@@ -141,7 +141,7 @@ pub(crate) fn assemble_boot_caps(provided_recv: u64, seeds: Vec<u64>) -> Vec<u64
 /// instead of holding svcmgr's only thread, and with it every death svcmgr
 /// routes, for good. The read is svcmgr's own `cap_info`, which no other
 /// service answers. Then `deadline_ns`, svcmgr's monotonic time, is read: a
-/// live child that has sent no request by then ends the serve
+/// live child from which no request was received by then ends the serve
 /// ([`RoundEnd::Stopped`]). The deadline covers every round, counted from
 /// the child's `START_PROCESS`: the log sink's kill deadline
 /// (`SinkStart::kill_deadline_ns`), and for every other service the
@@ -820,11 +820,12 @@ fn launch_created(
             delete_caps(&boot_caps);
             Some(exit_reason)
         }
-        Err(RoundEnd::Failed(ServeFailure::Refused(_))) =>
+        Err(RoundEnd::Failed(ServeFailure::Refused)) =>
         {
             crate::log!(warn: "launch {}: bootstrap serve failed", def.name);
-            // The started child is blocked in its bootstrap request; destroy
-            // it rather than leave it waiting on a round that will not come.
+            // The started child was answered an error, or is still blocked in
+            // its request when the receive itself failed. Either way it lacks
+            // capabilities of its set; destroy it.
             delete_caps(&boot_caps);
             let provided = created_endpoint(provided_endpoint, precreated);
             delete_caps(&[provided, stop_endpoint]);
@@ -854,8 +855,8 @@ fn launch_created(
     })
 }
 
-/// The first launch of service `name`, started at `started_ns`, that sent
-/// no bootstrap request by its rounds' deadline: the exit reason its death is
+/// The first launch of service `name`, started at `started_ns`, from which
+/// no bootstrap request was received by its rounds' deadline: the exit reason its death is
 /// routed with, and the reason the log sink ends down instead when procmgr
 /// did not destroy it. The log sink's instance, `sink` its start, is killed
 /// as hung (`kill_hung_round`); any other service's is logged and routed as

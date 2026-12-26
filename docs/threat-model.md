@@ -534,8 +534,9 @@ service executes as built, since procmgr verified it.
   acpid's and devmgr's of tables and modules (`services/acpid/src/startup.rs`,
   `services/acpid/src/table.rs`, `services/devmgr/src/decls.rs`, `services/devmgr/src/tables.rs`),
   logd's of the pstore region (`services/logd/src/pstore.rs`, `services/logd/codec/src/pstore.rs`),
-  and those of a filesystem driver, the view service and sessiond in the files named above. The
-  kernel copies a caller's memory by the same rule (`core/kernel/src/uaccess.rs`,
+  a filesystem driver's of a disk sector and of a cached page (`services/fs/fat/src/cache.rs`), and
+  those of a filesystem driver, the view service and sessiond in the files named above. The kernel
+  copies a caller's memory by the same rule (`core/kernel/src/uaccess.rs`,
   `core/kernel/src/mm/address_space.rs`, `core/kernel/src/syscall/mem.rs`).
 - A log sender chooses the stamp of its lines only within a bound: logd and init-logd stamp a line
   with its receipt less the age the sender's label carries, which saturates at `AGE_MAX_US` (about
@@ -544,8 +545,8 @@ service executes as built, since procmgr verified it.
   them in that order ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § The record;
   `emitted_at` in `services/logd/src/main.rs`, `ipc::stream_labels::age_of`).
 - A fatal service's inputs follow the four rules of [supervision.md](supervision.md) § Fatal
-  Services, against this attacker as client and as server. (1) Each decoder of less-trusted input
-  carries a property, a fuzz target and proofs, but for those the gaps below name: the request
+  Services, against this attacker as client and as server. (1) These decoders of less-trusted input
+  carry a property, a fuzz target and proofs, and the gaps below state which do not: the request
   decoders of `shared/ipc` and `shared/namespace-protocol` listed below, procmgr's decoders of a
   create request's argv, env and memory max (`decode_header`, `checked_total` and `ArgvEnvTally` in
   `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
@@ -734,7 +735,9 @@ service executes as built, since procmgr verified it.
   ([#2647](https://github.com/kottlerg/seraph/issues/2647)), session opens and interfaces in
   sessiond ([#2662](https://github.com/kottlerg/seraph/issues/2662)), live-core and hold requests in
   crashd ([#2651](https://github.com/kottlerg/seraph/issues/2651)), one partition's regions in the
-  block driver ([#2652](https://github.com/kottlerg/seraph/issues/2652)), and requests of procmgr
+  block driver ([#2652](https://github.com/kottlerg/seraph/issues/2652)), the cached pages a client
+  releases and keeps mapped in fatfs ([#52](https://github.com/kottlerg/seraph/issues/52),
+  [#2649](https://github.com/kottlerg/seraph/issues/2649)), and requests of procmgr
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)) and vfsd
   ([#2671](https://github.com/kottlerg/seraph/issues/2671)).
 - A fatal service's receive after its wait set reports a call has no bound, against rule (2), so a
@@ -753,11 +756,17 @@ service executes as built, since procmgr verified it.
 - A client of a server it does not trust does not everywhere delete the capabilities of a reply it
   does not take, so such a server can fill the client's `CSpace`
   ([#2646](https://github.com/kottlerg/seraph/issues/2646),
+  [#2649](https://github.com/kottlerg/seraph/issues/2649),
   [#2658](https://github.com/kottlerg/seraph/issues/2658)).
-- Some decoders of a fatal service's input carry no property, fuzz target or proof: procmgr's split
-  of a create's capabilities into their roles (`split_create_caps`, `CreateTailCaps::of_create` and
-  `split_app_caps`, [#2648](https://github.com/kottlerg/seraph/issues/2648)), and devmgr's reading
-  of a `QUERY_ACPI_TABLE` and a `QUERY_ACPI_RESOURCES` (`locate_acpi_table`, `query_resources`,
+- Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
+  (1). Many of memmgr's handlers read their request's words themselves, `REGISTER_REGION`'s range,
+  protection and flags among them, and `PressureBits::from_words` reads `REGISTER_PRESSURE`'s
+  ([#2644](https://github.com/kottlerg/seraph/issues/2644)). In procmgr they are the split of a
+  create's capabilities into their roles (`split_create_caps`, `CreateTailCaps::of_create` and
+  `split_app_caps`) and the words its handlers read themselves, the cursors of `LIST_PROCESSES`,
+  `LIST_CHILDREN` and `QUERY_LIVE_PROCESSES` among them
+  ([#2648](https://github.com/kottlerg/seraph/issues/2648)), and in devmgr the reading of a
+  `QUERY_ACPI_TABLE` and a `QUERY_ACPI_RESOURCES` (`locate_acpi_table`, `query_resources`,
   [#2647](https://github.com/kottlerg/seraph/issues/2647)). The fuzz target drives logd's
   `QUERY_ORIGIN` and slot identity decoders (`decode_origin_request`, `origin_entry` and
   `SlotIdentity::decode` in `shared/ipc/src/log_query.rs`), and no proof covers them

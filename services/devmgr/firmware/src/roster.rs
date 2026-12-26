@@ -25,6 +25,7 @@ use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
 use ipc::devmgr_labels::DriverOp;
+use syscall_abi::SyscallError;
 
 /// Where one driver of the batch stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +102,31 @@ pub enum SettleWake
     Timeout,
     /// Any other wake; the loop waits again.
     Other,
+}
+
+/// Wait-set badge of a settling batch's private driver endpoint.
+pub const WS_BADGE_DRIVER: u64 = 2;
+/// Wait-set badge of the driver death queues.
+pub const WS_BADGE_DEATH: u64 = 3;
+
+/// What a bounded wait on a settling batch's wait set reports: the badge of
+/// the ready member, or the wait's syscall error. An interrupted wait names no
+/// source and leaves the set as it was, so the loop waits again, for what is
+/// left of its bound.
+///
+/// # Errors
+/// Returns the error of a wait that cannot be made again.
+pub fn settle_wake(waited: Result<u64, i64>) -> Result<SettleWake, i64>
+{
+    match waited
+    {
+        Ok(WS_BADGE_DEATH) => Ok(SettleWake::Death),
+        Ok(WS_BADGE_DRIVER) => Ok(SettleWake::Driver),
+        Ok(_) => Ok(SettleWake::Other),
+        Err(e) if e == SyscallError::WouldBlock as i64 => Ok(SettleWake::Timeout),
+        Err(e) if e == SyscallError::Interrupted as i64 => Ok(SettleWake::Other),
+        Err(e) => Err(e),
+    }
 }
 
 /// How [`settle`] ended.
@@ -516,6 +542,21 @@ mod tests
     fn post(badge: u64, reason: u64) -> DeathPost
     {
         DeathPost { badge, reason }
+    }
+
+    // Defect caught: an interrupted wait ending the settle, its drivers still
+    // pending withdrawn with it.
+    #[test]
+    fn a_wait_ends_the_settle_only_on_an_error_of_the_set()
+    {
+        assert_eq!(settle_wake(Ok(WS_BADGE_DEATH)), Ok(SettleWake::Death));
+        assert_eq!(settle_wake(Ok(WS_BADGE_DRIVER)), Ok(SettleWake::Driver));
+        assert_eq!(settle_wake(Ok(1)), Ok(SettleWake::Other));
+        let failed = |e: SyscallError| settle_wake(Err(e as i64));
+        assert_eq!(failed(SyscallError::WouldBlock), Ok(SettleWake::Timeout));
+        assert_eq!(failed(SyscallError::Interrupted), Ok(SettleWake::Other));
+        let gone = SyscallError::InvalidCapability;
+        assert_eq!(failed(gone), Err(gone as i64));
     }
 
     #[test]

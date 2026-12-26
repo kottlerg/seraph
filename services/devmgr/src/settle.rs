@@ -35,7 +35,10 @@
 
 use std::time::{Duration, Instant};
 
-use firmware::roster::{self, DeathPost, DriverReply, Roster, SettleEnd, SettleEvents, SettleWake};
+use firmware::roster::{
+    self, DeathPost, DriverReply, Roster, SettleEnd, SettleEvents, SettleWake, WS_BADGE_DEATH,
+    WS_BADGE_DRIVER,
+};
 use ipc::IpcMessage;
 use ipc::devmgr_labels::DRIVER_TABLE;
 use ipc::gate::gate;
@@ -75,10 +78,7 @@ pub const OBSERVERS_PER_DRIVER: u32 = 2;
 
 /// Wait-set badge of the job notification.
 const WS_BADGE_JOB: u64 = 1;
-/// Wait-set badge of a settling batch's private driver endpoint.
-const WS_BADGE_DRIVER: u64 = 2;
-/// Wait-set badge of the driver death queues.
-const WS_BADGE_DEATH: u64 = 3;
+const _: () = assert!(WS_BADGE_JOB != WS_BADGE_DRIVER && WS_BADGE_JOB != WS_BADGE_DEATH);
 /// Members of the wait set other than the death queues: either the job
 /// notification or a settling batch's private endpoint.
 const WS_OTHER_MEMBERS: u32 = 1;
@@ -391,14 +391,10 @@ impl<T> SettleEvents<T> for BatchEvents<'_>
                 return Ok(SettleWake::Timeout);
             }
         };
-        match syscall::wait_set_wait_timeout(self.watch.deaths.ws_cap(), ms)
-        {
-            Ok(WS_BADGE_DEATH) => Ok(SettleWake::Death),
-            Ok(WS_BADGE_DRIVER) => Ok(SettleWake::Driver),
-            Ok(_) => Ok(SettleWake::Other),
-            Err(e) if e == SyscallError::WouldBlock as i64 => Ok(SettleWake::Timeout),
-            Err(e) => Err(e),
-        }
+        roster::settle_wake(syscall::wait_set_wait_timeout(
+            self.watch.deaths.ws_cap(),
+            ms,
+        ))
     }
 
     fn try_death(&mut self) -> Option<DeathPost>

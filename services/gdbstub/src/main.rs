@@ -1051,23 +1051,21 @@ impl Stub
         };
         if let Some(session) = &mut self.session
         {
-            match command
+            if matches!(command, Command::Supported(_))
             {
                 // The first packet of a new connection, whose GDB takes the
                 // target for stopped.
-                Command::Supported(_) => session.connect(&mut self.sys),
+                session.connect(&mut self.sys);
+            }
+            else if matches!(command, Command::HaltReason)
+            {
                 // The answer says the target is stopped.
-                Command::HaltReason =>
-                {
-                    session.interrupt(&mut self.sys);
-                }
-                _ if session.is_running() && control::needs_stopped(&command) =>
-                {
-                    self.error(ipc_buf, 1);
-                    return;
-                }
-                _ =>
-                {}
+                session.interrupt(&mut self.sys);
+            }
+            else if session.is_running() && control::needs_stopped(&command)
+            {
+                self.error(ipc_buf, 1);
+                return;
             }
         }
         else if matches!(command, Command::Supported(_))

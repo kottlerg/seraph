@@ -136,6 +136,7 @@ use dir::{
     write_dot_entries,
 };
 use fat::{chain_next, next_cluster, read_file_data};
+use fat_parse::file_write;
 use file::{Opens, ReadState};
 use fs_session::charged::PageWindow;
 use fs_session::donation::{spawn_donation_end_thread, take_sweep, wake_loop};
@@ -2005,28 +2006,30 @@ fn resolve_dir_cluster(node_id: NodeId, state: &FatState, nodes: &NodeTable) -> 
     Ok(node.cluster)
 }
 
-/// Common cluster-walk-and-write engine used by `FS_WRITE` and
-/// `FS_WRITE_MEMORY`. Walks the file's cluster chain from `offset`, or
-/// from the file's old size when that is lower, allocating new clusters as
-/// needed, and writes zeros up to `offset`, then `data`, in runs of
-/// contiguous sectors of at most a page, one block write each, through
-/// [`PageCache::write_run`] (read-modify-write for a sector holding old
-/// bytes of the file the write leaves, [`fat_parse::sector_write`]; the
-/// sector walk is [`fat_parse::file_write::write_range`]). Returns the
-/// file's (possibly-updated) first cluster and its new size.
+/// The bytes of an `FS_WRITE` or `FS_WRITE_MEMORY`, through
+/// [`file_write::write_range`]:
+/// from `offset`, or from the file's old size when that is lower, zeros up to
+/// `offset`, then `data`, in runs of contiguous sectors of at most a page,
+/// one block write each, through [`PageCache::write_run`]. The gap below
+/// `offset` is written as zeros because the clusters and sectors it covers may
+/// hold an earlier owner's bytes, and every byte below the new size must read
+/// as written or as zero (services/fs/docs/fs-driver-protocol.md § Label 4:
+/// `FS_WRITE`).
 ///
-/// The chain is extended only at its end-of-chain marker: a failed FAT
-/// read or a corrupt link is an error, never a place to link a new
-/// cluster (which would cut the chain's tail off).
+/// The chain is extended only at its end-of-chain marker, past the clusters
+/// the old size needs: a failed FAT read, a corrupt link, or a chain the size
+/// runs past is an error, never a place to link a new cluster. Returns the
+/// file's (possibly updated) first cluster and its new size.
 ///
 /// # Errors
 /// [`FatError::FileTooLarge`] when the write would end past `u32::MAX`
 /// bytes, the largest size a FAT directory entry records, checked before
 /// any cluster is allocated; [`FatError::Corrupt`] when the file's first
-/// cluster or a chain link lies outside the data region; otherwise the
-/// errors of [`allocate_cluster`], [`FatError::Io`] for a failed FAT or
-/// data sector read or write, and [`FatError::NoMemory`] when the heap
-/// cannot hold the write's run buffer.
+/// cluster or a chain link lies outside the data region, or the chain ends
+/// before the clusters the old size needs; otherwise the errors of
+/// [`allocate_cluster`], [`FatError::Io`] for a failed FAT or data sector read
+/// or write, and [`FatError::NoMemory`] when the heap cannot hold the write's
+/// run buffer.
 fn write_file_bytes(
     start_cluster: u32,
     file_size: u32,
@@ -2037,47 +2040,16 @@ fn write_file_bytes(
     ipc_buf: *mut u64,
 ) -> Result<(u32, u32), FatError>
 {
-    if data.is_empty()
-    {
-        return Ok((start_cluster, file_size));
-    }
-    // The client chooses `offset`: bound the end before the walk below
-    // allocates one cluster per index up to it.
-    let end = offset
+    offset
         .checked_add(data.len() as u64)
         .and_then(|end| u32::try_from(end).ok())
         .ok_or(FatError::FileTooLarge)?;
-
-    // Bootstrap: if the file currently holds no chain (size 0 / cluster
-    // 0), allocate the first cluster now.
-    let mut chain_head = start_cluster;
-    if chain_head < 2
+    // The first cluster comes from the directory entry, untrusted on-disk
+    // input; 0 there means the file has no chain.
+    let first_cluster = (start_cluster != 0).then_some(start_cluster);
+    if first_cluster.is_some_and(|first| !state.is_data_cluster(first))
     {
-        chain_head = allocate_cluster(state, None, cache, ipc_buf)?;
-    }
-    else if !state.is_data_cluster(chain_head)
-    {
-        // The first cluster comes from the directory entry, untrusted
-        // on-disk input.
         return Err(FatError::Corrupt);
-    }
-
-    // A write past the file's end writes the gap between the old end and
-    // `offset` as zeros, in the same pass as the payload: the clusters and
-    // sectors it covers may hold an earlier owner's bytes, and every byte
-    // below the new size must read as written or as zero
-    // (services/fs/docs/fs-driver-protocol.md § Label 4: `FS_WRITE`).
-    let start = offset.min(u64::from(file_size));
-    let mut cluster = chain_head;
-    let first = state.file_position(start).ok_or(FatError::Corrupt)?;
-
-    // Walk to the cluster holding `start`. When we hit EOC, the current
-    // `cluster` is the terminal one — `allocate_cluster(Some(cluster))`
-    // links the new cluster after it. `end` fits a `u32`, so the walk ends
-    // within `u32::MAX / cluster_size` steps even on a cyclic chain.
-    for _ in 0..first.cluster_index
-    {
-        cluster = next_or_new_cluster(state, cluster, cache, ipc_buf)?;
     }
 
     // The run buffer: a page, the most one run write carries
@@ -2085,11 +2057,12 @@ fn write_file_bytes(
     // within the default 32 KiB stack envelope when release LTO inlines the
     // nested helpers.
     let mut run = bpb::zeroed(PAGE_BYTES)?;
-    let geometry = fat_parse::file_write::Geometry {
+    let geometry = file_write::Geometry {
         sectors_per_cluster: state.sectors_per_cluster,
         bytes_per_sector: state.bytes_per_sector,
     };
-    let write = fat_parse::file_write::FileWrite {
+    let write = file_write::FileWrite {
+        first_cluster,
         offset,
         old_size: u64::from(file_size),
         data,
@@ -2099,39 +2072,24 @@ fn write_file_bytes(
         cache,
         ipc_buf,
     };
-    fat_parse::file_write::write_range(&mut io, geometry, cluster, &write, &mut run).map_err(
-        |e| match e
+    // Each cluster is reached once, by its index below `end`, which fits a
+    // `u32`, so the walk ends within `u32::MAX / cluster_size` steps even on a
+    // cyclic chain.
+    let written =
+        file_write::write_range(&mut io, geometry, &write, &mut run).map_err(|e| match e
         {
-            fat_parse::file_write::WriteError::Geometry => FatError::Corrupt,
-            fat_parse::file_write::WriteError::Io(e) => e,
-        },
-    )?;
-
-    let new_size = file_size.max(end);
-    Ok((chain_head, new_size))
-}
-
-/// The cluster after `cluster` in its chain, or a cluster allocated and
-/// linked after it when `cluster` ends the chain.
-///
-/// # Errors
-/// As [`chain_next`] and [`allocate_cluster`].
-fn next_or_new_cluster(
-    state: &mut FatState,
-    cluster: u32,
-    cache: &PageCache,
-    ipc_buf: *mut u64,
-) -> Result<u32, FatError>
-{
-    match chain_next(state, cluster, cache, ipc_buf)?
-    {
-        Some(next) => Ok(next),
-        None => allocate_cluster(state, Some(cluster), cache, ipc_buf),
-    }
+            file_write::WriteError::Geometry | file_write::WriteError::ShortChain =>
+            {
+                FatError::Corrupt
+            }
+            file_write::WriteError::Io(e) => e,
+        })?;
+    let size = u32::try_from(written.size).map_err(|_| FatError::FileTooLarge)?;
+    Ok((written.first_cluster.unwrap_or(0), size))
 }
 
 /// The driver's side of a file write's sector walk
-/// ([`fat_parse::file_write::write_range`]): the chain and the allocator
+/// ([`file_write::write_range`]): the chain and the allocator
 /// through `state`, the sectors through the page cache.
 struct CacheIo<'s>
 {
@@ -2140,13 +2098,18 @@ struct CacheIo<'s>
     ipc_buf: *mut u64,
 }
 
-impl fat_parse::file_write::SectorIo for CacheIo<'_>
+impl file_write::SectorIo for CacheIo<'_>
 {
     type Error = FatError;
 
-    fn next_cluster(&mut self, cluster: u32) -> Result<u32, FatError>
+    fn next_cluster(&mut self, cluster: u32) -> Result<Option<u32>, FatError>
     {
-        next_or_new_cluster(self.state, cluster, self.cache, self.ipc_buf)
+        chain_next(self.state, cluster, self.cache, self.ipc_buf)
+    }
+
+    fn allocate(&mut self, last: Option<u32>) -> Result<u32, FatError>
+    {
+        allocate_cluster(self.state, last, self.cache, self.ipc_buf)
     }
 
     fn cluster_sector(&self, cluster: u32) -> u64

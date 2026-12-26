@@ -3,7 +3,8 @@
 
 // services/fs/fat/fat-parse/src/file_write.rs
 
-//! The sector walk of a file write, gathered into runs of contiguous sectors.
+//! The engine of a file write: the walk of the file's cluster chain, and the
+//! sectors written, gathered into runs of contiguous sectors.
 //!
 //! [`write_range`] writes a file's bytes from its old size, or from the
 //! payload's offset when that is lower, to the payload's end: zeros up to the
@@ -17,24 +18,37 @@
 //! block request pays a fixed cost (the driver's DMA mapping through devmgr,
 //! the interrupt, the IPC round trips) that a run pays once for its sectors.
 //!
-//! The chain walk, the allocation of a cluster at the chain's end, and the
-//! device I/O stay with the caller, behind [`SectorIo`].
+//! The write follows the chain's links through the clusters the file's old
+//! size needs, and allocates only past them ([`ChainWalk`]). A chain that ends
+//! before them is corrupt: a cluster linked there would show its earlier
+//! owner's bytes as the file's.
+//!
+//! The FAT and the device I/O stay with the caller, behind [`SectorIo`].
+
+use core::num::NonZeroU64;
 
 use crate::{file_position, sector_write};
 
-/// The I/O and the chain walk a file write needs from the driver.
+/// The I/O, the FAT, and the allocator a file write needs from the driver.
 pub trait SectorIo
 {
     /// The driver's error, which [`write_range`] returns as it is.
     type Error;
 
-    /// The cluster after `cluster` in the file's chain; at the chain's end, a
-    /// cluster newly allocated and linked after it.
+    /// The cluster after `cluster` in the file's chain; `None` when `cluster`
+    /// ends it.
     ///
     /// # Errors
-    /// The driver's, for a chain it cannot read or a volume with no free
-    /// cluster.
-    fn next_cluster(&mut self, cluster: u32) -> Result<u32, Self::Error>;
+    /// The driver's, for a link it cannot read or a corrupt one.
+    fn next_cluster(&mut self, cluster: u32) -> Result<Option<u32>, Self::Error>;
+
+    /// Allocate a cluster, linked after `last`, the file's last cluster, or
+    /// after none for a file with no chain.
+    ///
+    /// # Errors
+    /// The driver's, for a volume with no free cluster or a FAT it cannot
+    /// write.
+    fn allocate(&mut self, last: Option<u32>) -> Result<u32, Self::Error>;
 
     /// The first sector of data cluster `cluster`.
     fn cluster_sector(&self, cluster: u32) -> u64;
@@ -61,13 +75,27 @@ pub struct Geometry
 }
 
 /// One write of a file: `data` at byte `offset`, into a file that held
-/// `old_size` bytes before it.
+/// `old_size` bytes before it, in the chain from `first_cluster` on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileWrite<'a>
 {
+    /// The file's first cluster, a data cluster; `None` for a file with no
+    /// chain.
+    pub first_cluster: Option<u32>,
     pub offset: u64,
     pub old_size: u64,
     pub data: &'a [u8],
+}
+
+/// What a write left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written
+{
+    /// The file's first cluster; `None` when it still has no chain, after a
+    /// write of no bytes.
+    pub first_cluster: Option<u32>,
+    /// The file's size.
+    pub size: u64,
 }
 
 /// Why [`write_range`] failed.
@@ -78,9 +106,60 @@ pub enum WriteError<E>
     /// buffer holds no whole sector, or the write ends past `u64::MAX`; no
     /// I/O was made.
     Geometry,
+    /// The file's chain ends before the clusters its size needs, or the file
+    /// has a size and no chain. Nothing past the chain's end was written.
+    ShortChain,
     /// A [`SectorIo`] call failed with this error. The runs written before it
     /// stay written.
     Io(E),
+}
+
+/// The place of a write in its file's cluster chain.
+struct ChainWalk
+{
+    /// The file's first cluster, once it has one.
+    first: Option<u32>,
+    /// Clusters the file's old size needs.
+    held: u64,
+    /// The cluster the walk stands at, and its index in the chain; `None`
+    /// before the first.
+    at: Option<(u64, u32)>,
+}
+
+impl ChainWalk
+{
+    /// The cluster at `index` in the chain, at or past the one the walk
+    /// stands at, reached by its links. Past the clusters the old size needs
+    /// a chain that ends takes a new cluster.
+    fn reach<I: SectorIo>(&mut self, io: &mut I, index: u64) -> Result<u32, WriteError<I::Error>>
+    {
+        loop
+        {
+            let (walked, last) = match self.at
+            {
+                Some((at, cluster)) if at >= index => return Ok(cluster),
+                Some((at, cluster)) => (at.saturating_add(1), Some(cluster)),
+                None => (0, None),
+            };
+            let next = match last
+            {
+                Some(last) => io.next_cluster(last).map_err(WriteError::Io)?,
+                None => self.first,
+            };
+            let cluster = match next
+            {
+                Some(next) => next,
+                None if walked < self.held => return Err(WriteError::ShortChain),
+                None =>
+                {
+                    let new = io.allocate(last).map_err(WriteError::Io)?;
+                    self.first.get_or_insert(new);
+                    new
+                }
+            };
+            self.at = Some((walked, cluster));
+        }
+    }
 }
 
 /// Sectors composed in the run buffer and not yet written: `len` sectors from
@@ -108,9 +187,9 @@ impl PendingRun
     }
 }
 
-/// Write `write`, whose first byte written (the old size, or the offset when
-/// lower) lies in `cluster`, through `io`, in runs of at most the whole
-/// sectors `run` holds (module docs). A write of no bytes writes nothing.
+/// Write `write` through `io`, in runs of at most the whole sectors `run`
+/// holds (module docs). A write of no bytes writes nothing. The caller has
+/// checked that `first_cluster` lies in the data region.
 ///
 /// The runs are written in file order, each through before the next sector
 /// is composed past it, so the device holds the write once this returns
@@ -119,13 +198,52 @@ impl PendingRun
 /// # Errors
 /// [`WriteError::Geometry`] before any I/O when the geometry or the run
 /// buffer cannot hold a sector or the write's end overflows;
+/// [`WriteError::ShortChain`] for a chain the file's size runs past;
 /// [`WriteError::Io`] with the first failed [`SectorIo`] call's error, which
 /// ends the write there.
 pub fn write_range<I: SectorIo>(
     io: &mut I,
     geometry: Geometry,
-    cluster: u32,
     write: &FileWrite<'_>,
+    run: &mut [u8],
+) -> Result<Written, WriteError<I::Error>>
+{
+    if write.data.is_empty()
+    {
+        return Ok(Written {
+            first_cluster: write.first_cluster,
+            size: write.old_size,
+        });
+    }
+    let end = u64::try_from(write.data.len())
+        .ok()
+        .and_then(|len| write.offset.checked_add(len))
+        .ok_or(WriteError::Geometry)?;
+    let cluster_bytes = u64::from(geometry.bytes_per_sector)
+        .checked_mul(u64::from(geometry.sectors_per_cluster))
+        .and_then(NonZeroU64::new)
+        .ok_or(WriteError::Geometry)?;
+    let mut chain = ChainWalk {
+        first: write.first_cluster,
+        held: write.old_size.div_ceil(cluster_bytes.get()),
+        at: None,
+    };
+    write_sectors(io, geometry, &mut chain, write, end, run)?;
+    Ok(Written {
+        first_cluster: chain.first,
+        size: write.old_size.max(end),
+    })
+}
+
+/// Write the file's bytes from its old size, or from `write.offset` when that
+/// is lower, to `end`, the end of `write.data` at its offset, in the clusters
+/// `chain` reaches.
+fn write_sectors<I: SectorIo>(
+    io: &mut I,
+    geometry: Geometry,
+    chain: &mut ChainWalk,
+    write: &FileWrite<'_>,
+    end: u64,
     run: &mut [u8],
 ) -> Result<(), WriteError<I::Error>>
 {
@@ -135,32 +253,14 @@ pub fn write_range<I: SectorIo>(
         .checked_div(bytes_per_sector)
         .filter(|&sectors| sectors > 0)
         .ok_or(WriteError::Geometry)?;
-    let end = u64::try_from(write.data.len())
-        .ok()
-        .and_then(|len| write.offset.checked_add(len))
-        .ok_or(WriteError::Geometry)?;
-    if write.data.is_empty()
-    {
-        return Ok(());
-    }
-    let place = |at: u64| {
-        file_position(at, geometry.sectors_per_cluster, geometry.bytes_per_sector)
-            .ok_or(WriteError::Geometry)
-    };
     let mut at = write.offset.min(write.old_size);
-    let mut cluster = cluster;
-    let mut cluster_index = place(at)?.cluster_index;
     let mut pending = PendingRun::default();
     let mut rest = write.data;
     while at < end
     {
-        let pos = place(at)?;
-        // The previous sector ended its cluster: move on to the next one.
-        if pos.cluster_index != cluster_index
-        {
-            cluster = io.next_cluster(cluster).map_err(WriteError::Io)?;
-            cluster_index = pos.cluster_index;
-        }
+        let pos = file_position(at, geometry.sectors_per_cluster, geometry.bytes_per_sector)
+            .ok_or(WriteError::Geometry)?;
+        let cluster = chain.reach(io, pos.cluster_index)?;
         let lba = io
             .cluster_sector(cluster)
             .checked_add(u64::from(pos.sector_in_cluster))
@@ -326,13 +426,19 @@ mod tests
     {
         type Error = ModelError;
 
-        fn next_cluster(&mut self, cluster: u32) -> Result<u32, ModelError>
+        fn next_cluster(&mut self, cluster: u32) -> Result<Option<u32>, ModelError>
         {
             let at = self.chain.iter().position(|&c| c == cluster).unwrap();
-            if let Some(&next) = self.chain.get(at + 1)
-            {
-                return Ok(next);
-            }
+            Ok(self.chain.get(at + 1).copied())
+        }
+
+        fn allocate(&mut self, last: Option<u32>) -> Result<u32, ModelError>
+        {
+            assert_eq!(
+                last,
+                self.chain.last().copied(),
+                "a cluster is linked after the chain's last"
+            );
             if self.free.is_empty()
             {
                 return Err(ModelError::NoSpace);
@@ -393,20 +499,19 @@ mod tests
 
     fn run(
         model: &mut Model,
-        first_cluster: u32,
         offset: u64,
         old_size: u64,
         data: &[u8],
         buffer: usize,
-    ) -> Result<(), WriteError<ModelError>>
+    ) -> Result<Written, WriteError<ModelError>>
     {
         let mut run = vec![0u8; buffer];
         let geometry = model.geometry;
         write_range(
             model,
             geometry,
-            first_cluster,
             &FileWrite {
+                first_cluster: model.chain.first().copied(),
                 offset,
                 old_size,
                 data,
@@ -421,7 +526,7 @@ mod tests
         let mut model = Model::new(1, 512, &[2, 3, 4, 5, 6, 7, 8, 9]);
         model.fill_file(4096, 0xAA);
         let data = pattern(4096);
-        run(&mut model, 2, 0, 4096, &data, 4096).unwrap();
+        run(&mut model, 0, 4096, &data, 4096).unwrap();
         assert_eq!(model.runs, vec![(DATA_START, 8)]);
         assert!(model.reads.is_empty(), "whole sectors are not read first");
         assert!((0..4096).all(|i| model.file_byte(i) == data[idx(i)]));
@@ -433,7 +538,7 @@ mod tests
         // Two sectors per cluster; clusters 2 and 3 are adjacent, 5 is not.
         let mut model = Model::new(2, 512, &[2, 3, 5]);
         let data = pattern(3 * 1024);
-        run(&mut model, 2, 0, 3 * 1024, &data, 4096).unwrap();
+        run(&mut model, 0, 3 * 1024, &data, 4096).unwrap();
         let fifth = model.cluster_sector(5);
         assert_eq!(model.runs, vec![(DATA_START, 4), (fifth, 2)]);
         assert!((0..3 * 1024).all(|i| model.file_byte(i) == data[idx(i)]));
@@ -445,7 +550,7 @@ mod tests
         let mut model = Model::new(4, 512, &[2]);
         model.fill_file(2048, 0xAA);
         let data = pattern(1000);
-        run(&mut model, 2, 100, 2048, &data, 4096).unwrap();
+        run(&mut model, 100, 2048, &data, 4096).unwrap();
         // Sectors 0 to 2 of the file, the first and last read first.
         assert_eq!(model.runs, vec![(DATA_START, 3)]);
         assert_eq!(model.reads, vec![DATA_START, DATA_START + 2]);
@@ -471,7 +576,7 @@ mod tests
         let mut model = Model::new(1, 512, &[2]);
         model.free = (3..20).collect();
         let data = pattern(4096);
-        run(&mut model, 2, 3000, 0, &data, 4096).unwrap();
+        run(&mut model, 3000, 0, &data, 4096).unwrap();
         assert_eq!(model.runs, vec![(DATA_START, 8), (DATA_START + 8, 6)]);
         assert!(model.reads.is_empty(), "no sector holds old bytes");
         for i in 0..7096u64
@@ -488,7 +593,7 @@ mod tests
         model.free = vec![3, 9];
         model.fill_file(512, 0xAA);
         let data = pattern(1536);
-        run(&mut model, 2, 0, 512, &data, 4096).unwrap();
+        run(&mut model, 0, 512, &data, 4096).unwrap();
         assert_eq!(model.chain, vec![2, 3, 9]);
         assert_eq!(
             model.runs,
@@ -502,7 +607,7 @@ mod tests
         // 4096-byte sectors: one fills the page-sized run buffer.
         let mut model = Model::new(1, 4096, &[2, 3]);
         let data = pattern(8192);
-        run(&mut model, 2, 0, 8192, &data, 4096).unwrap();
+        run(&mut model, 0, 8192, &data, 4096).unwrap();
         assert_eq!(model.runs, vec![(DATA_START, 1), (DATA_START + 1, 1)]);
     }
 
@@ -513,7 +618,7 @@ mod tests
         model.refuse_write_at = Some(DATA_START);
         let data = pattern(1536);
         assert_eq!(
-            run(&mut model, 2, 0, 1536, &data, 4096),
+            run(&mut model, 0, 1536, &data, 4096),
             Err(WriteError::Io(ModelError::Refused))
         );
         assert!(model.runs.is_empty(), "no run after the refused one");
@@ -527,7 +632,7 @@ mod tests
         model.fill_file(512, 0xAA);
         model.refuse_read_at = Some(DATA_START);
         assert_eq!(
-            run(&mut model, 2, 10, 512, &pattern(10), 4096),
+            run(&mut model, 10, 512, &pattern(10), 4096),
             Err(WriteError::Io(ModelError::Refused))
         );
         assert_eq!(model.runs, Vec::new());
@@ -537,7 +642,7 @@ mod tests
         // still pending, is written.
         let mut model = Model::new(1, 512, &[2]);
         assert_eq!(
-            run(&mut model, 2, 0, 0, &pattern(1024), 4096),
+            run(&mut model, 0, 0, &pattern(1024), 4096),
             Err(WriteError::Io(ModelError::NoSpace))
         );
         assert!(
@@ -551,12 +656,12 @@ mod tests
     {
         let mut zero = Model::new(0, 512, &[2]);
         assert_eq!(
-            run(&mut zero, 2, 0, 0, &pattern(10), 4096),
+            run(&mut zero, 0, 0, &pattern(10), 4096),
             Err(WriteError::Geometry)
         );
         let mut short = Model::new(1, 512, &[2]);
         assert_eq!(
-            run(&mut short, 2, 0, 0, &pattern(10), 256),
+            run(&mut short, 0, 0, &pattern(10), 256),
             Err(WriteError::Geometry)
         );
         assert!(zero.runs.is_empty() && short.runs.is_empty() && short.reads.is_empty());
@@ -566,7 +671,57 @@ mod tests
     fn an_empty_write_writes_nothing()
     {
         let mut model = Model::new(1, 512, &[2]);
-        run(&mut model, 2, 4096, 0, &[], 4096).unwrap();
+        let written = run(&mut model, 4096, 0, &[], 4096).unwrap();
         assert_eq!(model.runs, Vec::new());
+        assert_eq!(written.size, 0);
+        assert_eq!(model.chain, vec![2]);
+    }
+
+    #[test]
+    fn a_file_with_a_size_and_no_chain_takes_no_cluster()
+    {
+        let mut model = Model::new(1, 512, &[]);
+        model.free = (2..20).collect();
+        for offset in [0, 100, 1000, 5000]
+        {
+            assert_eq!(
+                run(&mut model, offset, 1000, &pattern(10), 4096),
+                Err(WriteError::ShortChain),
+                "offset {offset}"
+            );
+        }
+        assert!(model.chain.is_empty() && model.runs.is_empty());
+    }
+
+    #[test]
+    fn a_chain_shorter_than_the_size_takes_no_cluster()
+    {
+        // A size of 1025 bytes needs three clusters of 512; the chain has two.
+        let mut model = Model::new(1, 512, &[2, 3]);
+        model.free = (4..20).collect();
+        for offset in [1024, 1025, 3000]
+        {
+            assert_eq!(
+                run(&mut model, offset, 1025, &pattern(10), 4096),
+                Err(WriteError::ShortChain),
+                "offset {offset}"
+            );
+        }
+        assert_eq!(model.chain, vec![2, 3]);
+        assert_eq!(model.runs, []);
+        // At 1024 bytes the two clusters hold the whole file, and an append
+        // takes the third.
+        run(&mut model, 1024, 1024, &pattern(10), 4096).unwrap();
+        assert_eq!(model.chain, vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn a_chain_longer_than_the_size_is_written_before_a_cluster_is_taken()
+    {
+        let mut model = Model::new(1, 512, &[2, 7]);
+        model.free = vec![3];
+        run(&mut model, 512, 512, &pattern(512), 4096).unwrap();
+        assert_eq!(model.chain, vec![2, 7]);
+        assert_eq!(model.free, vec![3]);
     }
 }

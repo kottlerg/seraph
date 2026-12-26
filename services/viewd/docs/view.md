@@ -165,8 +165,9 @@ reply is the holding server's.
   walk reaches it, from the session's vfsd root or the owner root, with no lock held, and keeps the
   cap for the view's life. Two walks that reach an entry at once may both walk to it; the first cap
   kept stands and the other is deleted.
-- **Bounded.** Each call of a walk to an entry and each forward waits at most 10 s
-  (`CALL_TIMEOUT_MS`); a server that does not answer in it answers the walk `IoError`.
+- **Bounded.** The walk to an entry and the forwards of one request end within 10 s together
+  (`CALL_TIMEOUT_MS`), however many calls they make: a server that does not answer in it, or answers
+  each of many calls late, answers the walk `IoError`.
 - **Re-resolved.** A forward that fails with `InvalidCapability` or `NoReceiver`, its server
   restarted or gone, drops the entry's cap and walks again once, walking to the entry anew from the
   same root; the vfsd root and the owner root are caps on the session's vfsd endpoint, which vfsd
@@ -264,18 +265,19 @@ admits, as a compile-time assertion holds.
 
 Once `INIT` has composed the view, four threads (`NAMESPACE_THREADS`) receive on the namespace
 endpoint. A walk forwarded to an entry, or walking to it, waits on the entry's server for up to
-`CALL_TIMEOUT_MS` (§ Forwarded walks), so a server that does not answer holds each thread that calls
-it. A launch view's call is made only once it is admitted (`viewd_compose::forwards`): while its job
-has fewer than two such calls in flight (`FORWARDS_PER_JOB`), and the launch views together fewer
-than three, the threads less the leader's share (`LEADER_SHARE`, 1). Otherwise the walk is answered
-`Busy` at once and makes no call: nothing was done, and its client sends it again, as std does with
-the pauses and the bound of a launch refused `CWD_BUSY` (below). Every forwarded entry's calls are
-counted but the tmpfs trees', whose thread serves from memory and calls no server a client reaches;
-the session view's are not counted, and neither is the walk of the leader's launch to its child's
-working directory, made in the child's launch view before its job has a process
-(`Launches::counts`). A call that read its launch view just before the job ended is counted as any
-other of the job's. So one namespace thread is always free of the launch views' calls and serves
-the leader's walks, and one job's wedged server holds at most two threads.
+`CALL_TIMEOUT_MS` as a whole (§ Forwarded walks), so a server that does not answer holds each thread
+that calls it so long. A launch view's call is made only once it is admitted
+(`viewd_compose::forwards`): while its job has fewer than two such calls in flight
+(`FORWARDS_PER_JOB`), and the launch views together fewer than three, the threads less the leader's
+share (`LEADER_SHARE`, 1). Otherwise the walk is answered `Busy` at once and makes no call: nothing
+was done, and its client sends it again, as std does with the pauses and the bound of a launch
+refused `CWD_BUSY` (below). Every forwarded entry's calls are counted but the tmpfs trees', whose
+thread serves from memory and calls no server a client reaches; the session view's are not counted,
+and neither is the walk of the leader's launch to its child's working directory, made in the child's
+launch view before its job has a process (`Launches::counts`). A call that read its launch view just
+before the job ended is counted as any other of the job's. So one namespace thread is always free of
+the launch views' calls and serves the leader's walks, and one job's wedged server holds at most two
+threads.
 
 A jobs thread waits on a server only in the walk to a child's working directory: the kernel confirms
 that the launcher's handle is procmgr's before any call on it, the manifest and the seal are read
@@ -296,14 +298,17 @@ read yields: it is held back, not sent, while the main thread's read or a verifi
 on a job's server, nor at procmgr behind more than the jobs' reads already in flight. Another job's
 launch is promised a thread, not a working directory: while two jobs' walks wait, or one of its own
 job's, a launch that names a working directory outside the tmpfs trees is refused `CWD_BUSY` until
-one ends, within `CALL_TIMEOUT_MS` of each call the walk makes. `CWD_BUSY` asks the launcher to send
-the request again, for `BUSY_WAIT_MS` (20 s) at most ([ipc-interface.md](ipc-interface.md) § Label
-5: `LAUNCH_VIEW`), which std does with a pause doubling from 2 ms to 64 ms; a freed place goes to
-whichever launch asks first, not to the one that waited longest, so a launch can still be refused at
-the end of the wait, and std then fails the spawn `ResourceBusy`. The walk to the working directory
-is made in the child's launch view, so past its admission among the jobs threads' walks it is a call
-of the launch views' too: one the namespace threads answer `Busy`, while the job's two calls or the
-launch views' three are held, refuses the launch `CWD_BUSY` as well.
+one ends, within `CALL_TIMEOUT_MS` of its start: the walk has one deadline over all its calls, so a
+server that answers each just in time holds the thread no longer than one that answers none. The
+leader's launch walks to its child's working directory under the same bound. `CWD_BUSY` asks the
+launcher to send the request again, for `BUSY_WAIT_MS` (20 s) at most
+([ipc-interface.md](ipc-interface.md) § Label 5: `LAUNCH_VIEW`), which std does with a pause
+doubling from 2 ms to 64 ms; a freed place goes to whichever launch asks first, not to the one that
+waited longest, so a launch can still be refused at the end of the wait, and std then fails the
+spawn `ResourceBusy`. The walk to the working directory is made in the child's launch view, so past
+its admission among the jobs threads' walks it is a call of the launch views' too: one the namespace
+threads answer `Busy`, while the job's two calls or the launch views' three are held, refuses the
+launch `CWD_BUSY` as well.
 
 One more thread drains the ends of launched processes and jobs procmgr posts ([launch.md](launch.md)
 § Lifetimes). The view is read-only after `INIT` apart from the forwarded entries' caps, whose table

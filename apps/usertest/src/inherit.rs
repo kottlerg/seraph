@@ -60,6 +60,17 @@ const WEDGED_HELD_WAIT: Duration = Duration::from_secs(3);
 /// claims.
 const VIEWD_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The calls the slow server answers, and how long after it received each:
+/// each answer comes within the view service's bound, and a walk of as many
+/// components takes longer than that bound.
+const SLOW_CALLS: u32 = 3;
+const SLOW_ANSWER: Duration = Duration::from_secs(4);
+
+const _: () = assert!(
+    SLOW_ANSWER.as_secs() < VIEWD_CALL_TIMEOUT.as_secs()
+        && SLOW_CALLS as u64 * SLOW_ANSWER.as_secs() > VIEWD_CALL_TIMEOUT.as_secs()
+);
+
 /// How long a leader check made while the forwards are held may take.
 const LEADER_CHECK_LIMIT: Duration = Duration::from_secs(5);
 
@@ -867,7 +878,9 @@ fn held_checks(
 /// `/files`; all within the view service's wait on the first forward. Then the
 /// first process of another job (`wedged-walks`) holds its two forwards with
 /// plain walks, so its launch, admitted among the walks of launches, meets the
-/// forwards' bound and is answered `CWD_BUSY`. The count of failed cases.
+/// forwards' bound and is answered `CWD_BUSY`. Last, the server answers each
+/// call late but in time, one component at a time ([`slow_walk`]). The count
+/// of failed cases.
 pub(crate) fn wedged_forwards(resolver: u64, placer: u64) -> usize
 {
     let Some(receive) = std::os::seraph::create_endpoint()
@@ -880,6 +893,10 @@ pub(crate) fn wedged_forwards(resolver: u64, placer: u64) -> usize
     };
     let mut failed = 0usize;
     let (verdict, checks, walks) = wedged_run(resolver, placer, receive);
+    failed = failed.saturating_add(report(
+        "volume slow: a launch's walk ends within one bound, whatever its calls",
+        slow_walk(resolver, receive),
+    ));
     let _ = syscall::cap_delete(receive);
     if let Some((walk, launch, cwd)) = checks
     {
@@ -903,6 +920,59 @@ pub(crate) fn wedged_forwards(resolver: u64, placer: u64) -> usize
             "volume: a wedged server holds only its job's forwards",
             verdict,
         ))
+}
+
+/// The leader's `LAUNCH_VIEW` of a child of `test.seraph.asks.volume` whose
+/// working directory is three directories below `/volumes/wedged`, whose
+/// server on `receive` answers each call [`SLOW_ANSWER`] after it received
+/// it, one component consumed: every call is answered within the view
+/// service's bound and the three together are not, so the walk ends at its
+/// bound and the launch is refused `IO_ERROR`. The child is destroyed
+/// unstarted.
+///
+/// The defect caught: a walk bounded a call at a time, whose server holds the
+/// thread that serves the leader for as many bounds as the path has components.
+fn slow_walk(resolver: u64, receive: u64) -> Result<(), String>
+{
+    let server = std::thread::spawn(move || {
+        for _ in 0..SLOW_CALLS
+        {
+            // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+            let msg = unsafe { ipc::ipc_recv_timeout(receive, current_ipc_buf(), CALL_WAIT_MS) }
+                .map_err(|e| format!("the slow server received no call ({e})"))?;
+            delete_caps(&msg);
+            std::thread::sleep(SLOW_ANSWER);
+            let directory = syscall::cap_derive(receive, syscall::RIGHTS_EP_SEND_GRANT)
+                .map_err(|e| format!("copying the slow server's endpoint failed ({e})"))?;
+            // A directory reached by one component of the request's path.
+            let reply = IpcMessage::builder(0)
+                .word(0, 1)
+                .word(1, 0)
+                .word(2, 1)
+                .cap(directory)
+                .build();
+            // The last caller's wait ends before its answer, which then finds
+            // no caller.
+            let _ = answer(&reply);
+        }
+        Ok::<(), String>(())
+    });
+    let verdict = job_of(resolver, &["/volumes/wedged"]).and_then(|job| {
+        let launched = create_app_with(resolver, "test.seraph.asks.volume", &["view"], None)
+            .and_then(|handle| {
+                let code = paths_of(&["/volumes/wedged"]).and_then(|paths| {
+                    launch_view(job, (&paths, Some("/volumes/wedged/a/b/c")), handle)
+                });
+                destroy(handle);
+                expect(code?, viewd_errors::IO_ERROR)
+            });
+        let _ = syscall::cap_delete(job);
+        launched
+    });
+    let answered = server
+        .join()
+        .map_err(|_| "the slow server panicked".to_string())?;
+    verdict.and(answered)
 }
 
 /// The body of [`wedged_forwards`] with the server's endpoint `receive`:

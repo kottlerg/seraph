@@ -103,8 +103,8 @@ use crate::tmpfs::pages::JobScratch;
 use crate::tree::Viewd;
 
 // A launcher sends a launch refused `CWD_BUSY` again for the protocol's
-// bound. Each call of a walk is bounded by `CALL_TIMEOUT_MS`, and a walk
-// ends at the first call its server does not answer, so a walk a stalled
+// bound. A walk ends within `CALL_TIMEOUT_MS` as a whole, however many
+// calls it makes and however late its server answers each, so a walk a
 // server holds frees its place within one bound; the protocol's wait covers
 // two, a freed place taken once by another launch first.
 const _: () = assert!(vl::BUSY_WAIT_MS >= 2 * crate::walk::CALL_TIMEOUT_MS as u64);

@@ -915,8 +915,19 @@ impl Viewd
     /// Serve the admitted namespace request `request` and leave its reply in
     /// `reply`. A walk forwarded to an entry whose cap
     /// is stale (`InvalidCapability`, `NoReceiver`) is walked again once,
-    /// to the entry's cap walked to anew.
+    /// to the entry's cap walked to anew. The walks and the forwards the
+    /// request makes end within one [`CALL_TIMEOUT_MS`], so a server holds the
+    /// thread no longer for one request.
     fn serve_node(&self, request: &NodeRequest<'_>, ipc_buf: *mut u64, reply: &mut Reply)
+    {
+        walk::within(CALL_TIMEOUT_MS, || {
+            self.answer_node(request, ipc_buf, reply);
+        });
+    }
+
+    /// The body of [`Self::serve_node`], its calls under the request's
+    /// deadline.
+    fn answer_node(&self, request: &NodeRequest<'_>, ipc_buf: *mut u64, reply: &mut Reply)
     {
         for pass in 0..2
         {
@@ -939,7 +950,12 @@ impl Viewd
             };
             // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
             let upstream = unsafe {
-                ipc::ipc_call_timeout(walk.cap(), &walk.request(), ipc_buf, CALL_TIMEOUT_MS)
+                ipc::ipc_call_within(
+                    walk.cap(),
+                    &walk.request(),
+                    ipc_buf,
+                    Some(walk::call_left()),
+                )
             };
             match upstream
             {

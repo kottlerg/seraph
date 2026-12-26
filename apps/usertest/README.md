@@ -331,7 +331,12 @@ process, of a job of its own granted the volume and running `wedged-walks`, then
 two forwards with walks of `/volumes/wedged/a` and `/volumes/wedged/b` on two receivers, no launch's
 walk among them: its `LAUNCH_VIEW` with the working directory `/volumes/wedged/c` is answered
 `CWD_BUSY` within 5 s, both walks then finding nothing
-(`volume wedged: a launch beside two held walks is answered CWD_BUSY`).
+(`volume wedged: a launch beside two held walks is answered CWD_BUSY`). Last, the same endpoint's
+server answers each call 4 s after it received it, with a directory one component further: the
+leader's `LAUNCH_VIEW` of a child of `test.seraph.asks.volume` with the working directory
+`/volumes/wedged/a/b/c`, three such calls, is refused `IO_ERROR`, the walk having ended at the view
+service's 10 s bound, which holds for the walk as a whole
+(`volume slow: a launch's walk ends within one bound, whatever its calls`).
 
 `launch: the cost of a LAUNCH_VIEW` times 8 `LAUNCH_VIEW`s of the leader's, each of a child of
 `test.seraph.asks.none` created for it as the first process of a job of its own and destroyed

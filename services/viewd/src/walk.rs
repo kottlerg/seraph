@@ -3,24 +3,36 @@
 
 // services/viewd/src/walk.rs
 
-//! Walks to the directories the view forwards to, each call bounded by
-//! [`CALL_TIMEOUT_MS`] and by the calling thread's call deadline
-//! ([`call_left`]): a lookup of a path, and the path made when absent.
+//! Walks to the directories the view forwards to: a lookup of a path, and
+//! the path made when absent. Each walk ends within [`CALL_TIMEOUT_MS`] as a
+//! whole ([`within`]), and by the calling thread's call deadline when that is
+//! nearer, however many calls it makes and however late each is answered.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ipc::{IpcMessage, fs_errors, fs_labels, ns_labels};
 use namespace_protocol::client::PathWalk;
 use namespace_protocol::{NamespaceRights, NodeKind, NsError};
 
-/// The bound on each call a walk or a forward makes: a server that does not
-/// answer in it answers the walk with an error.
+/// The bound on a walk, on a namespace request with the walk and the forwards
+/// it makes, on the read of a seal file, and on each other call a launch
+/// makes: a server that does not answer in it answers with an error.
 pub(crate) const CALL_TIMEOUT_MS: u32 = 10_000;
+
+/// Run `f` with every call it makes on this thread bounded by one deadline,
+/// `ms` from now, or by the thread's own when that is nearer
+/// (`std::os::seraph::with_call_deadline`): a server holds the thread no
+/// longer, whatever the number of calls made to it.
+pub(crate) fn within<R>(ms: u32, f: impl FnOnce() -> R) -> R
+{
+    let now = Instant::now();
+    let deadline = now.checked_add(Duration::from_millis(u64::from(ms)));
+    std::os::seraph::with_call_deadline(deadline.unwrap_or(now), f)
+}
 
 /// The time one call of a walk or a launch is given: [`CALL_TIMEOUT_MS`],
 /// or what remains of the calling thread's call deadline when that is less
-/// (`std::os::seraph::with_call_deadline`, which the answer to an
-/// `ADOPT_LEADER` sets), zero once it has passed, when no call is made.
+/// ([`within`]), zero once it has passed, when no call is made.
 pub(crate) fn call_left() -> Duration
 {
     let bound = Duration::from_millis(u64::from(CALL_TIMEOUT_MS));
@@ -80,8 +92,19 @@ fn first_cap(reply: &IpcMessage) -> Option<u64>
 
 /// The directory at `path` below the directory `from` addresses, at most
 /// `rights`: a new cap, which `from` stays apart from. An empty path is
-/// refused as absent.
+/// refused as absent. The whole walk ends within [`CALL_TIMEOUT_MS`].
 pub(crate) fn directory(
+    from: u64,
+    path: &[u8],
+    rights: NamespaceRights,
+    ipc_buf: *mut u64,
+) -> Result<u64, Unreached>
+{
+    within(CALL_TIMEOUT_MS, || walk_to(from, path, rights, ipc_buf))
+}
+
+/// The body of [`directory`], its calls under the walk's deadline.
+fn walk_to(
     from: u64,
     path: &[u8],
     rights: NamespaceRights,
@@ -205,8 +228,15 @@ fn directory_in(parent: u64, name: &[u8], ipc_buf: *mut u64) -> Result<u64, Unre
 }
 
 /// The directory at `path` below the directory `from` addresses, each
-/// component made when absent: a new cap at the rights `from` gives it.
+/// component made when absent: a new cap at the rights `from` gives it. The
+/// whole walk ends within [`CALL_TIMEOUT_MS`].
 pub(crate) fn made_directory(from: u64, path: &[u8], ipc_buf: *mut u64) -> Result<u64, Unreached>
+{
+    within(CALL_TIMEOUT_MS, || make_to(from, path, ipc_buf))
+}
+
+/// The body of [`made_directory`], its calls under the walk's deadline.
+fn make_to(from: u64, path: &[u8], ipc_buf: *mut u64) -> Result<u64, Unreached>
 {
     let mut held: Option<u64> = None;
     for name in path.split(|&b| b == b'/').filter(|name| !name.is_empty())

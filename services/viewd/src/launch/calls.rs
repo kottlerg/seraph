@@ -402,7 +402,7 @@ enum Failure
 fn call_moving(ep: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Result<(), Failure>
 {
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(ep, msg, ipc_buf) };
+    let reply = unsafe { ipc::ipc_call_within(ep, msg, ipc_buf, Some(walk::call_left())) };
     delete_all(msg.caps());
     let reply = reply.map_err(|_| Failure::Failed)?;
     delete_all(reply.caps());

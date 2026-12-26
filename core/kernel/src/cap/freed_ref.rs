@@ -9,8 +9,7 @@
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 
-use super::object::{KernelObjectHeader, carries_receive};
-use super::slot::{CapTag, Rights};
+use super::object::KernelObjectHeader;
 
 /// The pointer bit that marks a reference whose slot carried the Receive right
 /// on an endpoint: an object's header is aligned beyond it.
@@ -38,18 +37,18 @@ pub struct FreedRef(NonNull<KernelObjectHeader>);
 
 impl FreedRef
 {
-    /// The reference on `object` of a slot that held a `tag` capability with
-    /// `rights`.
-    pub fn new(tag: CapTag, rights: Rights, object: NonNull<KernelObjectHeader>) -> Self
+    /// The reference on `object` of a slot that did not carry the Receive right
+    /// on an endpoint.
+    pub fn new(object: NonNull<KernelObjectHeader>) -> Self
     {
-        if carries_receive(tag, rights)
-        {
-            Self(object.map_addr(|addr| addr | CARRIED_RECEIVE))
-        }
-        else
-        {
-            Self(object)
-        }
+        Self(object)
+    }
+
+    /// The reference on the endpoint `object` of a slot that carried the Receive
+    /// right on it.
+    pub fn of_receiver(object: NonNull<KernelObjectHeader>) -> Self
+    {
+        Self(object.map_addr(|addr| addr | CARRIED_RECEIVE))
     }
 
     /// The object referenced.
@@ -99,29 +98,21 @@ impl DrainRun
 mod tests
 {
     use super::*;
-    use crate::cap::slot::{EpRights, MemRights};
 
     // Guards: a reference that loses or changes its object's address, and a
-    // slot of another type or without the right taken for a receiver's.
+    // mark that is lost or made up. Which slots carry the right:
+    // `cspace::tests::endpoint_receivers_follow_every_fill_and_free_with_receive`.
     #[test]
-    fn a_freed_ref_keeps_its_object_and_marks_only_a_receive_capability()
+    fn a_freed_ref_keeps_its_object_and_its_mark()
     {
         let object = NonNull::<KernelObjectHeader>::dangling();
-        let receive = EpRights::RECEIVE.erase();
-        let send = EpRights::SEND.erase();
-        for (tag, rights, carried) in [
-            (CapTag::Endpoint, receive, true),
-            (CapTag::Endpoint, receive | send, true),
-            (CapTag::Endpoint, send, false),
-            (CapTag::Endpoint, Rights::NONE, false),
-            // The Receive bit's value is another right on another type.
-            (CapTag::Notification, receive, false),
-            (CapTag::Memory, MemRights::NONE.erase(), false),
+        for (freed, carried) in [
+            (FreedRef::new(object), false),
+            (FreedRef::of_receiver(object), true),
         ]
         {
-            let freed = FreedRef::new(tag, rights, object);
-            assert_eq!(freed.object(), object, "{tag:?} {rights:?}");
-            assert_eq!(freed.carried_receive(), carried, "{tag:?} {rights:?}");
+            assert_eq!(freed.object(), object);
+            assert_eq!(freed.carried_receive(), carried);
         }
     }
 
@@ -134,8 +125,8 @@ mod tests
     {
         let headers = [const { core::mem::MaybeUninit::<KernelObjectHeader>::uninit() }; 2];
         let object = |i: usize| NonNull::from(&headers[i]).cast();
-        let receive = |i| FreedRef::new(CapTag::Endpoint, EpRights::RECEIVE.erase(), object(i));
-        let send = |i| FreedRef::new(CapTag::Endpoint, EpRights::SEND.erase(), object(i));
+        let receive = |i| FreedRef::of_receiver(object(i));
+        let send = |i| FreedRef::new(object(i));
         let mut drains = DrainRun::default();
         let owed = [
             send(0),

@@ -1167,16 +1167,6 @@ impl CSpace
         NonZeroU32::new(index).map(|index| (index, named))
     }
 
-    /// The capability `handle` names, to ask later whether it is still there
-    /// ([`NamedCap`]); `None` when no slot backs its index.
-    pub fn named_cap(&self, handle: u64) -> Option<NamedCap<'_>>
-    {
-        Some(NamedCap {
-            header: self.slot(syscall::cap_handle_index(handle))?.header(),
-            generation: syscall::cap_handle_gen(handle),
-        })
-    }
-
     /// Number of allocated leaf pages; leaves `0..leaf_count()` are exactly
     /// the allocated ones (the grow cursor keeps them contiguous).
     ///
@@ -1228,20 +1218,18 @@ impl CSpace
             crate::kprintln!(warn: "cspace: slot freed twice, index={}", index);
             return None;
         }
-        let object = slot.object();
-        if let Some(object) = object
-        {
+        let freed = slot.object().map(|object| {
             // SAFETY: an occupied slot holds a reference on its object, so the
             // object it names is live, of the type its tag names, and its fill
             // counted it.
-            unsafe { super::object::note_slot_released(word.tag(), word.rights(), object) };
-        }
+            unsafe { super::object::note_slot_released(word.tag(), word.rights(), object) }
+        });
         // The free bumps the per-slot generation: every outstanding handle to
         // the prior occupant now carries a stale generation and fails
         // lookup_cap (#349).
         slot.free();
         self.free.push(index, |next| slot.set_next_free(next));
-        object.map(|object| FreedRef::new(word.tag(), word.rights(), object))
+        freed
     }
 
     /// Enter the read section of `slot`, a slot of this `CSpace`, for a lookup
@@ -1420,8 +1408,18 @@ pub struct NamedCap<'a>
     generation: u32,
 }
 
-impl NamedCap<'_>
+impl<'a> NamedCap<'a>
 {
+    /// The capability `handle` names in the slot of `header`, which the caller
+    /// resolved it from.
+    pub fn new(header: &'a SlotHeader, handle: u64) -> Self
+    {
+        Self {
+            header,
+            generation: syscall::cap_handle_gen(handle),
+        }
+    }
+
     /// Whether the slot still holds the capability and no free of it has
     /// begun. `SeqCst` ([`SlotHeader::load_rendezvous`]).
     pub fn held(&self) -> bool
@@ -1952,7 +1950,9 @@ mod tests
         // The slots that name an endpoint with the Receive right are counted
         // on every fill path and uncounted on a free, so a call can tell that
         // no thread can receive again; a slot without the right, a refused
-        // insert, and a double free count nothing.
+        // insert, and a double free count nothing. The reference a free returns
+        // says whether its slot carried the right, or a revoked server's parked
+        // receive would go on taking calls.
         use crate::cap::object::EndpointObject;
         use crate::cap::slot::EpRights;
         use crate::ipc::endpoint::EndpointState;
@@ -1980,15 +1980,25 @@ mod tests
         assert_eq!(count(), 3, "the Send-only slot is not counted");
         // SAFETY: the state is leaked, so live for the test.
         assert!(unsafe { (*state).has_receiver() });
-        cs.free_slot(s.get());
+        assert_eq!(cs.free_slot(s.get()), Some(FreedRef::new(obj)));
         assert_eq!(count(), 3, "freeing the Send-only slot uncounts nothing");
-        cs.free_slot(a.get());
-        cs.free_slot(b.get());
+        for slot in [a, b]
+        {
+            assert_eq!(cs.free_slot(slot.get()), Some(FreedRef::of_receiver(obj)));
+        }
         assert_eq!(count(), 1);
-        cs.free_slot(b.get());
+        assert_eq!(cs.free_slot(b.get()), None);
         assert_eq!(count(), 1, "a double free must not uncount");
-        cs.free_slot(c.get());
+        assert_eq!(cs.free_slot(c.get()), Some(FreedRef::of_receiver(obj)));
         assert_eq!(count(), 0);
+        // The Receive bit's value is another right on another type.
+        let other = cs
+            .insert_cap(CapTag::Notification, recv, 0, NonNull::dangling())
+            .unwrap();
+        assert_eq!(
+            cs.free_slot(other.get()),
+            Some(FreedRef::new(NonNull::dangling()))
+        );
         // SAFETY: the state is leaked, so live for the test.
         assert!(!unsafe { (*state).has_receiver() });
     }

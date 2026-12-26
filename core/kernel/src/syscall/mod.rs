@@ -1380,11 +1380,26 @@ pub(crate) struct PinnedCap
     /// ahead of every handler branch on `rights`: the value
     /// [`Self::rights_mask`] compares.
     hidden_rights: usize,
+    /// The header of the slot resolved, for [`Self::named`].
+    header: core::ptr::NonNull<crate::cap::slot_header::SlotHeader>,
 }
 
 #[cfg(not(test))]
 impl PinnedCap
 {
+    /// The capability itself, resolved from `handle`, to ask later whether it is
+    /// still in its slot. The pin does not keep it there.
+    ///
+    /// # Safety
+    /// The caller is the thread that resolved `self`, in the same syscall: its
+    /// `CSpace`, whose slots never move, outlives the value returned.
+    pub unsafe fn named(&self, handle: u64) -> crate::cap::cspace::NamedCap<'_>
+    {
+        // SAFETY: the header is a slot's of the running thread's CSpace, live
+        // for the syscall (contract).
+        crate::cap::cspace::NamedCap::new(unsafe { self.header.as_ref() }, handle)
+    }
+
     /// The pinned object when the slot's tag is `tag`, else null, selected as
     /// data (`nospec::mask_if`).
     ///
@@ -1689,7 +1704,7 @@ unsafe fn pin_checked(
     let found = Snapshot::read(slot, word, generation, tag, required);
     found.pin();
     slot.header().exit();
-    found.into_pinned()
+    found.into_pinned(slot.header())
 }
 
 /// One read of a slot for [`pin_checked`]: its checks against the handle,
@@ -1762,9 +1777,12 @@ impl Snapshot
         }
     }
 
-    /// The lookup's answer: the pinned capability, or the error its checks
-    /// give.
-    fn into_pinned(self) -> Result<PinnedCap, SyscallError>
+    /// The lookup's answer: the pinned capability, resolved from the slot of
+    /// `header`, or the error its checks give.
+    fn into_pinned(
+        self,
+        header: &crate::cap::slot_header::SlotHeader,
+    ) -> Result<PinnedCap, SyscallError>
     {
         if !self.live || !self.typed
         {
@@ -1781,6 +1799,7 @@ impl Snapshot
             object: self.object,
             hidden_tag: self.hidden_tag,
             hidden_rights: self.hidden_rights,
+            header: core::ptr::NonNull::from(header),
         })
     }
 }

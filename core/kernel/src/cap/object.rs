@@ -558,7 +558,8 @@ pub unsafe fn note_slot_filled(
 /// Uncount a capability slot that names `object` under `tag` and `rights`
 /// and is being freed (`CSpace::free_slot`) or released by its dying
 /// `CSpace` (`dealloc_object(CSpaceObj)`), on the counts
-/// [`note_slot_filled`] raised.
+/// [`note_slot_filled`] raised. Returns the reference the slot held, which
+/// stays the caller's to release.
 ///
 /// # Safety
 /// `object` must be the header of the live object of the type `tag` names,
@@ -568,27 +569,24 @@ pub unsafe fn note_slot_released(
     tag: crate::cap::slot::CapTag,
     rights: crate::cap::slot::Rights,
     object: NonNull<KernelObjectHeader>,
-)
+) -> crate::cap::freed_ref::FreedRef
 {
+    use crate::cap::freed_ref::FreedRef;
+
     if tag == crate::cap::slot::CapTag::Memory
     {
         // SAFETY: caller contract; a Memory tag names a MemoryObject.
         unsafe { MemoryObject::note_slot_released(object) };
-        return;
+        return FreedRef::new(object);
     }
     // SAFETY: caller contract.
-    if let Some(state) = unsafe { receiving_endpoint(tag, rights, object) }
+    let Some(state) = (unsafe { receiving_endpoint(tag, rights, object) })
+    else
     {
-        state.note_receiver_released();
-    }
-}
-
-/// Whether a slot of `tag` and `rights` carries the Receive right on an
-/// endpoint.
-pub fn carries_receive(tag: crate::cap::slot::CapTag, rights: crate::cap::slot::Rights) -> bool
-{
-    tag == crate::cap::slot::CapTag::Endpoint
-        && rights.contains(crate::cap::slot::EpRights::RECEIVE.erase())
+        return FreedRef::new(object);
+    };
+    state.note_receiver_released();
+    FreedRef::of_receiver(object)
 }
 
 /// The state of the endpoint `object` when a slot of `tag` and `rights` on
@@ -602,7 +600,8 @@ unsafe fn receiving_endpoint<'a>(
     object: NonNull<KernelObjectHeader>,
 ) -> Option<&'a crate::ipc::endpoint::EndpointState>
 {
-    if !carries_receive(tag, rights)
+    if tag != crate::cap::slot::CapTag::Endpoint
+        || !rights.contains(crate::cap::slot::EpRights::RECEIVE.erase())
     {
         return None;
     }

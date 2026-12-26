@@ -1293,11 +1293,8 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
     };
     // The capability itself, for the receive to ask later whether it is still
     // there.
-    // SAFETY: cspace_ptr is the running thread's own CSpace, live while it
-    // runs, whose slots never move.
-    let cap = unsafe { &*cspace_ptr }
-        .named_cap(ep_idx)
-        .ok_or(SyscallError::InvalidCapability)?;
+    // SAFETY: this thread resolved `slot` from ep_idx above, in this syscall.
+    let cap = unsafe { slot.named(ep_idx) };
 
     // SAFETY: cspace_ptr validated above: the running thread's own CSpace,
     // live while it runs; tcb is the running thread; no lock is held.
@@ -1592,11 +1589,8 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
     };
     // The capability itself, for the receive to ask later whether it is still
     // there.
-    // SAFETY: cspace_ptr is the running thread's own CSpace, live while it
-    // runs, whose slots never move.
-    let cap = unsafe { &*cspace_ptr }
-        .named_cap(ep_idx)
-        .ok_or(SyscallError::InvalidCapability)?;
+    // SAFETY: this thread resolved `slot` from ep_idx above, in this syscall.
+    let cap = unsafe { slot.named(ep_idx) };
     // SAFETY: cspace_ptr is the running thread's own CSpace, live while it
     // runs; tcb is the running thread; no lock is held.
     unsafe { preallocate_receive(tcb, cspace_ptr) }?;

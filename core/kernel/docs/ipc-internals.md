@@ -1239,10 +1239,11 @@ object lives as long as its own capabilities and pins, and the set does not keep
 Memory capability that funds it, allocated. Whichever of the two is torn down first detaches the
 member, under the source's lock and then the set's, the canonical order:
 
-- **The source first.** The source's dealloc arm (`wait_set::detach_dying_source`), before the
-  source's free, takes the source's lock and, when the back-pointer names a set, that set's lock
-  under it, removes the member with its ring entry, and clears the back-pointer. The member's slot
-  takes a new add. The Notification arm does so after `klog::forget_notification`.
+- **The source first.** The source's teardown (`wait_set::detach_dying_source`), before the
+  source's free and in the first hold of the source's lock that its waiter drain takes, takes the
+  set's lock under it when the back-pointer names a set, removes the member with its ring entry, and
+  clears the back-pointer. A free takes the source's lock no extra time for the detach. The member's
+  slot takes a new add. The Notification arm does so after `klog::forget_notification`.
 - **The set first.** `wait_set_drop` walks the members under the set's lock. For each occupied
   member it takes a ticket on the source's lock (`Spinlock::take_ticket`, which never waits). A
   ticket served at once holds both locks, and the member is removed and the back-pointer cleared.

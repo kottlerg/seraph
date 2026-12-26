@@ -165,8 +165,9 @@ during the mount) retires the partition grant vfsd made: it revokes the caps
 derived from the partition cap and retires its badge with virtio-blk
 (`BLK_RETIRE_PARTITION`), which removes the partition from virtio-blk's
 table and ends the driver's block regions of it. It then revokes the new
-driver's service endpoint, which stops the driver, and deletes the
-driver's process handle and death queue.
+driver's service endpoint, which stops a driver that receives on it, ends
+the driver's process (`DESTROY_PROCESS`), whatever it does, and deletes the
+process handle and the death queue.
 
 When the requested role is the rootfs (`MountRole::Root`, byte `0`),
 vfsd additionally reads the storage statement and auto-mounts the boot

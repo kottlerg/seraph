@@ -216,10 +216,12 @@ impl Membership
     }
 }
 
-/// Revoke and delete a driver's service endpoint: every cap derived from
-/// it (the child's receive copy, vfsd's `SEND_GRANT`, and any badged cap
-/// minted from that) is invalidated, so a running driver loses its service
-/// endpoint and exits, and an unstarted spawn leaves nothing behind.
+/// Revoke and delete a driver's service endpoint: every cap derived from it
+/// (the child's receive copy, vfsd's `SEND_GRANT`, and any badged cap minted
+/// from that) is invalidated, so nothing reaches a running driver through it,
+/// and an unstarted spawn leaves nothing behind. A driver that finds its
+/// endpoint gone exits, but nothing holds it to that: the caller ends its
+/// process too ([`end_child`]).
 pub fn teardown_driver(endpoint: u64)
 {
     if let Err(code) = syscall::cap_revoke_all(endpoint)
@@ -415,13 +417,16 @@ pub fn start_child(reply_caps: &[u64], ipc_buf: *mut u64) -> Option<u64>
 }
 
 /// Destroy the fs driver `process` names (`DESTROY_PROCESS`, a no-op for one
-/// that exited), and delete the handle.
+/// that exited), and delete the handle. A failure of either is logged.
 pub fn end_child(process: u64, ipc_buf: *mut u64)
 {
     let destroy = IpcMessage::new(procmgr_labels::DESTROY_PROCESS);
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
-    let _ = unsafe { ipc::ipc_call(process, &destroy, ipc_buf) };
-    let _ = syscall::cap_delete(process);
+    if let Err(code) = unsafe { ipc::ipc_call(process, &destroy, ipc_buf) }
+    {
+        std::os::seraph::log!(warn: "driver DESTROY_PROCESS failed, code={code}");
+    }
+    crate::log_cap_delete("driver process handle", process);
 }
 
 /// Boot-module spawn path: register the bootstrap order, then issue

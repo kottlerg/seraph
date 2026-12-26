@@ -220,15 +220,11 @@ fn land(
     };
     if !landed
     {
-        // Revoking the new endpoint invalidates `fatfs.send` and stops the
-        // driver, which nothing would reach otherwise.
+        // Revoking the new endpoint invalidates `fatfs.send`.
         std::os::seraph::log!(
             critical: "restart of {shown}: the new driver is not observed"
         );
-        crate::release_partition(partition, ipc_buf);
-        driver::teardown_driver(fatfs.endpoint);
-        crate::log_cap_delete("restarted driver process handle", fatfs.process);
-        crate::log_cap_delete("restarted driver death queue", fatfs.death_queue);
+        crate::discard_driver(fatfs, partition, ipc_buf);
         abandon(rt, idx, ipc_buf);
         return;
     }

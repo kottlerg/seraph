@@ -1993,17 +1993,11 @@ fn teardown_dead_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
     destroy_driver(mount, ipc_buf);
 }
 
-/// Destroy a torn-down driver's process (`DESTROY_PROCESS`, a no-op for one
-/// that exited), and delete its process handle and death queue.
+/// Destroy a torn-down driver's process ([`driver::end_child`]), which it may
+/// have left already, and delete its death queue.
 fn destroy_driver(mount: &Mount, ipc_buf: *mut u64)
 {
-    let destroy = IpcMessage::new(ipc::procmgr_labels::DESTROY_PROCESS);
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    if let Err(code) = unsafe { ipc::ipc_call(mount.process, &destroy, ipc_buf) }
-    {
-        std::os::seraph::log!(warn: "unmount: DESTROY_PROCESS failed, code={code}");
-    }
-    log_cap_delete("driver process handle", mount.process);
+    driver::end_child(mount.process, ipc_buf);
     log_cap_delete("driver death queue", mount.death_queue);
 }
 
@@ -2194,7 +2188,7 @@ fn hold_new_disks(
               registration with virtio-blk, fatfs spawn, synthetic-root install, and \
               namespace-root cap minting share the `partition` / `fatfs` / `driver_ep` locals, \
               and every failure arm after the spawn releases the mount through \
-              `release_failed_mount`; folding a subset into helpers would thread those locals \
+              `discard_driver`; folding a subset into helpers would thread those locals \
               through and hide which arm releases what"
 )]
 fn do_mount_internal(
@@ -2329,9 +2323,8 @@ fn do_mount_internal(
         else
         {
             std::os::seraph::log!(warn: "mount: root fall-through cap derive failed");
-            // Revoking the endpoint also invalidates `caller_root_cap` and
-            // stops the driver, which nothing would reach otherwise.
-            release_failed_mount(&fatfs, partition, ipc_buf);
+            // Revoking the endpoint also invalidates `caller_root_cap`.
+            discard_driver(&fatfs, partition, ipc_buf);
             return Err(ipc::vfsd_errors::IO_ERROR);
         };
         c
@@ -2392,9 +2385,9 @@ fn do_mount_internal(
         // checks before the spawn, the tree holds its most mounts, or it could
         // not grow, or the watch set refused the death queue. Revoking the
         // endpoint invalidates `install_cap` and `caller_root_cap` (both
-        // derive from it) and stops the driver nothing would reach.
+        // derive from it).
         std::os::seraph::log!(warn: "mount: synthetic-root install failed");
-        release_failed_mount(&fatfs, partition, ipc_buf);
+        discard_driver(&fatfs, partition, ipc_buf);
         return Err(ipc::vfsd_errors::TABLE_FULL);
     };
 
@@ -2423,16 +2416,17 @@ fn do_mount_internal(
 }
 
 /// Release what a mount transaction holds once it fails after its driver
-/// started: the partition grant is cut off ([`release_partition`]),
+/// started, or a restart whose new driver took no place in the tree: the
+/// partition grant is cut off ([`release_partition`]),
 /// cutting the driver off its partition; the driver's service endpoint is revoked
-/// ([`driver::teardown_driver`]), invalidating every cap minted from it
-/// and stopping the driver; and the process handle and death queue are
-/// deleted.
-fn release_failed_mount(fatfs: &driver::FatfsDriver, partition: u64, ipc_buf: *mut u64)
+/// ([`driver::teardown_driver`]), invalidating every cap minted from it; and
+/// its process is destroyed ([`driver::end_child`]), since nothing else ends a
+/// driver that does not exit by itself, and its death queue deleted.
+pub(crate) fn discard_driver(fatfs: &driver::FatfsDriver, partition: u64, ipc_buf: *mut u64)
 {
     release_partition(partition, ipc_buf);
     driver::teardown_driver(fatfs.endpoint);
-    log_cap_delete("driver process handle", fatfs.process);
+    driver::end_child(fatfs.process, ipc_buf);
     log_cap_delete("driver death queue", fatfs.death_queue);
 }
 

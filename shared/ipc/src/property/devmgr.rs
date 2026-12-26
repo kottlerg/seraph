@@ -13,8 +13,8 @@
 use super::{Input, block_at, word_of};
 use crate::badge::Rights;
 use crate::devmgr_client::{
-    ClassCallError, ClassWatch, ReadyError, class_call_cap, class_call_location, decline_reply,
-    ready_reply, watch_reply,
+    ClassCallError, ClassSend, ClassWatch, ReadyError, class_call_cap, class_call_location,
+    decline_reply, mint_reply, ready_reply, watch_reply,
 };
 use crate::devmgr_dma_client::{DmaError, DmaFaults, faults_reply, map_reply, unmap_reply};
 use crate::devmgr_labels::{
@@ -234,6 +234,14 @@ pub(crate) fn devmgr_replies_hold(reply: &IpcMessage)
                 ordinals: word_of(reply, 0),
             }),
         "a watch reply was misread"
+    );
+    assert!(
+        mint_reply(reply)
+            == cap.map(|cap| ClassSend {
+                cap,
+                badge: word_of(reply, 0),
+            }),
+        "a mint reply was misread"
     );
     let location = if ok
     {

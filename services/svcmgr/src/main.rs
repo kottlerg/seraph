@@ -1623,14 +1623,15 @@ fn handle_publish_endpoint(request: &Admitted<'_, Op>, registry: &mut registry::
     ipc::svcmgr_errors::SUCCESS
 }
 
-/// Look up `name` in the discovery registry and derive a fresh
-/// `RIGHTS_EP_SEND` cap on the published endpoint, `RIGHTS_EP_SEND_GRANT`
-/// for a [`Visibility::SeedOnlyGrant`] entry, which only [`Resolver::Seed`]
-/// resolves, so `QUERY_ENDPOINT` never yields `GRANT`. Evicts the entry on
-/// `cap_derive` failure (publisher's endpoint is gone), so subsequent
-/// queries see `UNKNOWN_NAME` instead of looping on
-/// `INSUFFICIENT_CAPS`. Returns a `svcmgr_errors::*` code on miss or
-/// derivation failure.
+/// Look up `name` in the discovery registry and derive a fresh `RIGHTS_EP_SEND`
+/// cap on the published endpoint, `RIGHTS_EP_SEND_GRANT` for a
+/// [`Visibility::SeedOnlyGrant`] entry, which only [`Resolver::Seed`] resolves,
+/// so `QUERY_ENDPOINT` never yields `GRANT`. A device class's SEND gets a badge
+/// with a holder number of its own ([`registry::Registry::holder_badge`]), so
+/// devmgr tells the clients of a class apart. Evicts the entry on `cap_derive`
+/// failure (publisher's endpoint is gone), so subsequent queries see
+/// `UNKNOWN_NAME` instead of looping on `INSUFFICIENT_CAPS`. Returns a
+/// `svcmgr_errors::*` code on miss or derivation failure.
 ///
 /// Shared by `QUERY_ENDPOINT` (IPC, [`Resolver::Query`]: seed-only names
 /// answer `UNKNOWN_NAME`) and svcmgr's own resolution ([`Resolver::Seed`]:
@@ -1641,7 +1642,7 @@ pub(crate) fn registry_lookup_derived(
     resolver: Resolver,
 ) -> Result<u64, u64>
 {
-    let Some(registry::Resolved { cap, grant }) = registry.lookup(name, resolver)
+    let Some(registry::Resolved { cap, grant, class }) = registry.lookup(name, resolver)
     else
     {
         return Err(ipc::svcmgr_errors::UNKNOWN_NAME);
@@ -1654,7 +1655,20 @@ pub(crate) fn registry_lookup_derived(
     {
         syscall::RIGHTS_EP_SEND
     };
-    let Ok(derived) = syscall::cap_derive(cap, rights)
+    let derived = match class
+    {
+        Some(class) =>
+        {
+            let Some(badge) = registry.holder_badge(class)
+            else
+            {
+                return Err(ipc::svcmgr_errors::INSUFFICIENT_CAPS);
+            };
+            syscall::cap_derive_badge(cap, rights, badge)
+        }
+        None => syscall::cap_derive(cap, rights),
+    };
+    let Ok(derived) = derived
     else
     {
         let _ = registry.remove(name);

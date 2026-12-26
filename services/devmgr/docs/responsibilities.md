@@ -575,8 +575,9 @@ responsibilities are:
   platform RTC, and netd (design intent; not yet implemented, #30). devmgr
   owns each driver's service endpoint and mints a badged SEND on query. One
   label, `QUERY_DEVICE`, serves every class, sent on a *class SEND*: a SEND on
-  the registry endpoint whose badge is of the class kind and names a class slot and the
-  rights the reply carries (`devmgr_labels::class_badge`). The class and the rights come
+  the registry endpoint whose badge is of the class kind and names a class slot, the
+  rights the reply carries, and the client the SEND was made for, its holder
+  (`devmgr_labels::class_badge`). The class and the rights come
   from the badge, never the message; `data[0]` is the instance ordinal
   (0 is the first), counted over the class's served drivers (those
   that reported their device ready) in PCI segment, bus, device, function
@@ -586,24 +587,20 @@ responsibilities are:
   ordinal replies `WITHDRAWN` (above) and an ordinal past the last served
   driver of the class `NO_DEVICE`. The query logs nothing.
 
-  A second label on a class SEND, `WATCH_CLASS`, registers a watch on the
-  class ([driver-binding.md § Device
-  Classes](../../../docs/driver-binding.md#device-classes)), refused for the
-  kind to a SEND not of the class kind. A class SEND carries no grant
-  right, so devmgr creates the watch's Notification from its own object slab,
-  before it takes the registry lock, and replies with a wait-only copy and the
-  class's ordinal count, read in the hold that adds the watch to the class's
+  A second label on a class SEND, `WATCH_CLASS`, registers a watch on the class ([driver-binding.md
+  § Device Classes](../../../docs/driver-binding.md#device-classes)), refused for the kind to a SEND
+  not of the class kind. A class SEND carries no grant right, so devmgr creates the watch's
+  Notification from its own object slab, before it takes the registry lock, and replies with a
+  wait-only copy and the class's ordinal count, read in the hold that adds the watch to the class's
   watcher list (`firmware::watchers`). devmgr signals every watch of a class
-  (`WATCH_CLASS_CHANGED`), without blocking, in the hold that serves a new
-  driver of the class and in each that withdraws one, so the signal and the
-  ordinal it reports are ordered with every query. Before it signals a watch,
-  and when a registration finds the class at `MAX_CLASS_WATCHERS` (8), devmgr
-  asks whether its own copy is the only reference left to the Notification
-  (`CAP_INFO_SOLE_REFERENCE`); a watch whose consumer deleted its copy or
-  exited is deleted and dropped. A registration past the bound with no watch
-  gone is refused `WATCHERS_FULL`. A class therefore holds at most 8
-  Notifications of 64 B each. The handler logs nothing, as the query does
-  not.
+  (`WATCH_CLASS_CHANGED`), without blocking, in the hold that serves a new driver of the class and
+  in each that withdraws one, so the signal and the ordinal it reports are ordered with every query.
+  Before it signals a watch, and when a registration finds the class at `MAX_CLASS_WATCHERS` (8) or
+  the badge's holder at `MAX_HOLDER_WATCHES` (2) of the class, devmgr asks whether its own copy is
+  the only reference left to the Notification (`CAP_INFO_SOLE_REFERENCE`); a watch whose consumer
+  deleted its copy or exited is deleted and dropped. A registration past either bound with no watch
+  gone is refused `WATCHERS_FULL`, so one holder leaves places to the others. A class therefore
+  holds at most 8 Notifications of 64 B each. The handler logs nothing, as the query does not.
 
   `QUERY_DEVICE_LOCATION` on a class SEND answers where the device of the
   driver at an ordinal sits: the segment, bus, device, and function of the

@@ -159,8 +159,8 @@ pub struct ClassWatch
 /// `ipc_buf` must point to the calling thread's registered IPC buffer page.
 ///
 /// # Errors
-/// [`ClassCallError`]: [`devmgr_errors::WATCHERS_FULL`] for a class that
-/// holds its most watches, and the other refusals
+/// [`ClassCallError`]: [`devmgr_errors::WATCHERS_FULL`] when the class SEND's
+/// holder, or the class, has its most watches, and the other refusals
 /// [`devmgr_labels::WATCH_CLASS`] names.
 pub unsafe fn watch_class(class_send: u64, ipc_buf: *mut u64)
 -> Result<ClassWatch, ClassCallError>
@@ -623,6 +623,16 @@ fn unwatched_outcome(
     }
 }
 
+/// A class SEND devmgr minted ([`devmgr_labels::MINT_CLASS_SEND`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassSend
+{
+    /// The SEND, of holder 0.
+    pub cap: u64,
+    /// Its badge ([`devmgr_labels::class_badge`]).
+    pub badge: u64,
+}
+
 /// Send [`devmgr_labels::MINT_CLASS_SEND`] on `registry`, a registry SEND
 /// carrying [`devmgr_labels::CLASS_AUTHORITY`], for the class named `class`
 /// granting `rights` on its drivers' endpoints, and return the class SEND.
@@ -644,13 +654,25 @@ pub unsafe fn mint_class_send(
     class: &[u8],
     rights: crate::badge::Rights,
     ipc_buf: *mut u64,
-) -> Result<u64, ClassCallError>
+) -> Result<ClassSend, ClassCallError>
 {
     let request = devmgr_labels::mint_message(class, rights)
         .ok_or(ClassCallError::Refused(devmgr_errors::INVALID_REQUEST))?;
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(registry, &request, ipc_buf) }.map_err(ClassCallError::Call)?;
-    class_call_cap(&reply)
+    mint_reply(&reply)
+}
+
+/// The class SEND a [`devmgr_labels::MINT_CLASS_SEND`] reply gives: its cap
+/// and the badge in its `data[0]` when the reply is `SUCCESS` with a cap; as
+/// [`class_call_cap`] otherwise.
+pub(crate) fn mint_reply(reply: &IpcMessage) -> Result<ClassSend, ClassCallError>
+{
+    let cap = class_call_cap(reply)?;
+    Ok(ClassSend {
+        cap,
+        badge: reply.word(0),
+    })
 }
 
 /// The cap of a class call's `SUCCESS` reply: its first cap, which must not

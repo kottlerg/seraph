@@ -531,27 +531,36 @@ fn assert_signalled(note: u64, ms: u64, what: &str)
     );
 }
 
-/// A class holds at most `MAX_CLASS_WATCHERS` watches: with `held` live
-/// watches on the class SEND `class`, fill it, find the next registration
-/// refused with `WATCHERS_FULL`, and find one admitted once a watcher has
-/// deleted its copy, which devmgr's sweep finds gone. Deletes every watch it
-/// registered.
-fn assert_watch_bound(class: u64, held: usize)
+/// A class SEND's holder has at most `MAX_HOLDER_WATCHES` watches of the
+/// class: with `held` live watches on the class SEND `class`, take the rest of
+/// the share, find the next registration refused with `WATCHERS_FULL`, and
+/// find one admitted once a watcher has deleted its copy, which devmgr's
+/// sweep finds gone. `other`, a SEND on the same class seeded apart, is
+/// another holder's: it is admitted a watch while the share is full. Deletes
+/// every watch it registered.
+fn assert_watch_share(class: u64, held: usize, other: Option<u64>)
 {
-    use ipc::devmgr_labels::MAX_CLASS_WATCHERS;
+    use ipc::devmgr_labels::MAX_HOLDER_WATCHES;
 
     let mut notes = Vec::new();
-    for _ in held..MAX_CLASS_WATCHERS
+    for _ in held..MAX_HOLDER_WATCHES
     {
         let watch = watch_class(class)
-            .unwrap_or_else(|l| panic!("devmgr_on_demand_bind: watch below the bound: {l:#x}"));
+            .unwrap_or_else(|l| panic!("devmgr_on_demand_bind: watch below the share: {l:#x}"));
         notes.push(watch.note);
     }
     assert_eq!(
         watch_class(class).map(|w| w.note),
         Err(ipc::devmgr_errors::WATCHERS_FULL),
-        "devmgr_on_demand_bind: a watch past MAX_CLASS_WATCHERS must be refused"
+        "devmgr_on_demand_bind: a watch past MAX_HOLDER_WATCHES must be refused"
     );
+    if let Some(other) = other
+    {
+        let watch = watch_class(other).unwrap_or_else(|l| {
+            panic!("devmgr_on_demand_bind: a full share refused another holder's watch: {l:#x}")
+        });
+        let _ = syscall::cap_delete(watch.note);
+    }
     if let Some(note) = notes.pop()
     {
         let _ = syscall::cap_delete(note);
@@ -687,8 +696,9 @@ fn second_fixture(fault: u64) -> u64
 /// driver's worker thread withdraws it the same way; a second bind over the
 /// same directory binds nothing. A `WATCH_CLASS` watch on the class is
 /// signalled when the bind serves the fixtures and when the dead one is
-/// withdrawn, and the class holds at most `MAX_CLASS_WATCHERS` watches, a gone
-/// one dropped for a new one.
+/// withdrawn, and a holder of a class SEND has at most `MAX_HOLDER_WATCHES`
+/// watches of its class, a gone one dropped for a new one, which leave places
+/// to another holder.
 fn on_demand_bind_phase(caps: &Caps)
 {
     use ipc::devmgr_errors::{NO_DEVICE, SUCCESS};
@@ -800,8 +810,13 @@ fn on_demand_bind_phase(caps: &Caps)
 
     assert_holds_returned(memmgr, free_before);
     let rebind = assert_rebind_binds_nothing(devmgr, fault, bound);
-    assert_watch_bound(fault, 1);
+    assert_watch_share(fault, 1, None);
     let _ = syscall::cap_delete(watch.note);
+    assert!(
+        caps.serial_class != 0 && caps.serial_deny_class != 0,
+        "devmgr_on_demand_bind: no devmgr.class.serial or devmgr.class.serial-deny cap seeded"
+    );
+    assert_watch_share(caps.serial_class, 0, Some(caps.serial_deny_class));
 
     std::os::seraph::log!(
         "devmgr_on_demand_bind: settled at its bound after {settle:?}, rebind settled after \

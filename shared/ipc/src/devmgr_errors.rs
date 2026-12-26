@@ -52,7 +52,8 @@ pub const NO_DEVICE: u64 = 4;
 /// restarts after its death is a new instance, served at the class's next
 /// ordinal (services/devmgr/docs/responsibilities.md § Driver Restart).
 pub const WITHDRAWN: u64 = 5;
-/// The class holds `devmgr_labels::MAX_CLASS_WATCHERS` watches and
+/// The holder of the class SEND has `devmgr_labels::MAX_HOLDER_WATCHES` watches
+/// of the class, or the class holds `devmgr_labels::MAX_CLASS_WATCHERS`, and
 /// none of them is gone (`WATCH_CLASS`).
 pub const WATCHERS_FULL: u64 = 6;
 /// A well-formed request devmgr's policy refuses: an `ACPI_REGION_GRANT`

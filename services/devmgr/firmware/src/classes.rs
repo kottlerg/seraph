@@ -154,9 +154,9 @@ impl<T> Classes<T>
         self.entries.get_mut(slot).map(|e| &mut e.served)
     }
 
-    /// Add the watcher `cap` to the class at `slot` ([`Watchers::add`],
-    /// which drops the watchers `gone` holds for when the class is full),
-    /// and return the ordinals the class has served
+    /// Add the watcher `cap` of the class SEND's `holder` to the class at
+    /// `slot` ([`Watchers::add`], which drops the watchers `gone` holds for
+    /// when the holder or the class is at its bound), and return the ordinals the class has served
     /// ([`Served::ordinals`]), read with the registration.
     ///
     /// # Errors
@@ -164,12 +164,13 @@ impl<T> Classes<T>
     pub fn watch(
         &mut self,
         slot: usize,
+        holder: u32,
         cap: u64,
         gone: impl FnMut(u64) -> bool,
     ) -> Result<usize, WatchError>
     {
         let entry = self.entries.get_mut(slot).ok_or(WatchError::NoClass)?;
-        entry.watchers.add(cap, gone)?;
+        entry.watchers.add(holder, cap, gone)?;
         Ok(entry.served.ordinals())
     }
 
@@ -280,16 +281,16 @@ mod tests
         let mut classes = Classes::new();
         assert_eq!(classes.configure(&class("block")), Ok(0));
         assert_eq!(classes.configure(&class("input")), Ok(1));
-        assert_eq!(classes.watch(0, 10, |_| false), Ok(0));
+        assert_eq!(classes.watch(0, 1, 10, |_| false), Ok(0));
         let block = classes.intern(&class("block")).unwrap();
         block.try_reserve(2).unwrap();
         block.push(1, "disk0").unwrap();
         block.push(2, "disk1").unwrap();
         block.withdraw(1);
         // A withdrawn ordinal still counts: the next driver takes ordinal 2.
-        assert_eq!(classes.watch(0, 11, |_| false), Ok(2));
-        assert_eq!(classes.watch(1, 20, |_| false), Ok(0));
-        assert_eq!(classes.watch(2, 30, |_| false), Err(WatchError::NoClass));
+        assert_eq!(classes.watch(0, 1, 11, |_| false), Ok(2));
+        assert_eq!(classes.watch(1, 1, 20, |_| false), Ok(0));
+        assert_eq!(classes.watch(2, 1, 30, |_| false), Err(WatchError::NoClass));
 
         let mut signalled = Vec::new();
         classes.signal(&class("block"), |cap| {
@@ -311,14 +312,14 @@ mod tests
         let mut classes = Classes::<()>::new();
         classes.configure(&class("serial")).unwrap();
         classes.configure(&class("input")).unwrap();
-        for cap in 0..crate::watchers::MAX_CLASS_WATCHERS as u64
+        for (holder, cap) in (0..).zip(0..crate::watchers::MAX_CLASS_WATCHERS as u64)
         {
-            assert_eq!(classes.watch(0, cap, |_| false), Ok(0));
+            assert_eq!(classes.watch(0, holder, cap, |_| false), Ok(0));
         }
-        assert_eq!(classes.watch(0, 99, |_| false), Err(WatchError::Full));
-        assert_eq!(classes.watch(1, 99, |_| false), Ok(0));
+        assert_eq!(classes.watch(0, 99, 99, |_| false), Err(WatchError::Full));
+        assert_eq!(classes.watch(1, 99, 99, |_| false), Ok(0));
         // A watcher found gone makes room.
-        assert_eq!(classes.watch(0, 100, |cap| cap == 3), Ok(0));
+        assert_eq!(classes.watch(0, 99, 100, |cap| cap == 3), Ok(0));
     }
 
     #[test]

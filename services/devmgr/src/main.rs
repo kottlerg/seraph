@@ -45,7 +45,8 @@ use firmware::roster::{DeathPost, DriverState, Roster};
 use firmware::served::{Lookup, Served};
 use firmware::waits::{REGISTRY_WORKERS, Waits};
 use ipc::IpcMessage;
-use ipc::badge::{Badge, Rights};
+use ipc::badge::Badge;
+use ipc::devmgr_labels::class_badge::{self, ClassBadge};
 use ipc::devmgr_labels::{DriverOp, MintRequest, RegistryOp};
 use ipc::gate::Admitted;
 use ipc::serve::Reply;
@@ -699,15 +700,27 @@ impl RegistryState
 {
     /// `MINT_CLASS_SEND`'s state change: intern the class `mint` names and mark
     /// it configured; then derive from `registry_ep` the SEND badged with the
-    /// class's slot and the request's rights. `Err` with `INVALID_REQUEST` for
-    /// a bad name, a full class table, or a failed derivation.
-    fn mint_class_send(&mut self, registry_ep: u64, mint: &MintRequest<'_>) -> Result<u64, u64>
+    /// class's slot, the request's rights and holder 0. Returns the SEND and
+    /// its badge. `Err` with `INVALID_REQUEST` for a bad name, a full class
+    /// table, or a failed derivation.
+    fn mint_class_send(
+        &mut self,
+        registry_ep: u64,
+        mint: &MintRequest<'_>,
+    ) -> Result<ipc::ClassSend, u64>
     {
         let invalid = ipc::devmgr_errors::INVALID_REQUEST;
         let name = ClassName::class(mint.name).ok_or(invalid)?;
         let slot = self.served.classes.configure(&name).map_err(|_| invalid)?;
-        let badge = ipc::devmgr_labels::class_badge::encode(slot, mint.rights).ok_or(invalid)?;
-        syscall::cap_derive_badge(registry_ep, syscall::RIGHTS_EP_SEND, badge).map_err(|_| invalid)
+        let badge = class_badge::encode(ClassBadge {
+            slot,
+            rights: mint.rights,
+            holder: 0,
+        })
+        .ok_or(invalid)?;
+        let cap = syscall::cap_derive_badge(registry_ep, syscall::RIGHTS_EP_SEND, badge)
+            .map_err(|_| invalid)?;
+        Ok(ipc::ClassSend { cap, badge })
     }
 
     /// `SET_DRIVERS_DIR`'s state change: keep `cap` as the drivers-directory
@@ -1387,13 +1400,13 @@ impl Registry
         }
     }
 
-    /// The slot of the class the class badge of `req` names, and the rights
-    /// the class grants; `UNAUTHORIZED` when the badge names no interned class.
-    /// A class slot, once interned, stays for the boot.
-    fn class_of(&self, req: &Admitted<'_, RegistryOp>) -> Result<(usize, Rights), u64>
+    /// What the class badge of `req` names: the slot of its class, the rights
+    /// the class grants, and the holder; `UNAUTHORIZED` when the badge names no
+    /// interned class. A class slot, once interned, stays for the boot.
+    fn class_of(&self, req: &Admitted<'_, RegistryOp>) -> Result<ClassBadge, u64>
     {
-        ipc::devmgr_labels::class_badge::decode(badge_of(req))
-            .filter(|&(slot, _)| self.lock().served.classes.get_slot(slot).is_some())
+        class_badge::decode(badge_of(req))
+            .filter(|class| self.lock().served.classes.get_slot(class.slot).is_some())
             .ok_or(ipc::devmgr_errors::UNAUTHORIZED)
     }
 
@@ -1406,7 +1419,7 @@ impl Registry
     /// loop, so a log line, a call to logd, would deadlock.
     fn query_device(&self, req: &Admitted<'_, RegistryOp>, ipc_buf: *mut u64, reply: &mut Reply)
     {
-        let (slot, rights) = match self.class_of(req)
+        let ClassBadge { slot, rights, .. } = match self.class_of(req)
         {
             Ok(class) => class,
             Err(code) => return reply.set_status(code),
@@ -1508,10 +1521,12 @@ impl Registry
     /// Notification is created before the lock is taken, since the slab can
     /// call memmgr. A reply that fails deletes the copy, so the watch is
     /// found gone and dropped at the next sweep ([`release_if_gone`]).
+    /// Refused `WATCHERS_FULL` when the badge's holder, or the class, has as
+    /// many watches as it may ([`firmware::watchers`]).
     /// Logs nothing, as `QUERY_DEVICE` does not.
     fn watch_class(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
     {
-        let (slot, _) = match self.class_of(req)
+        let ClassBadge { slot, holder, .. } = match self.class_of(req)
         {
             Ok(class) => class,
             Err(code) => return reply.set_status(code),
@@ -1536,7 +1551,7 @@ impl Registry
             .lock()
             .served
             .classes
-            .watch(slot, note, release_if_gone);
+            .watch(slot, holder, note, release_if_gone);
         let Ok(ordinals) = watched
         else
         {
@@ -1566,7 +1581,8 @@ impl Registry
             {
                 reply.set_or_delete_caps(
                     IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
-                        .cap(send)
+                        .word(0, send.badge)
+                        .cap(send.cap)
                         .build(),
                 );
             }
@@ -1582,7 +1598,7 @@ impl Registry
     /// does not.
     fn decline_restart(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
     {
-        let (slot, _) = match self.class_of(req)
+        let ClassBadge { slot, .. } = match self.class_of(req)
         {
             Ok(class) => class,
             Err(code) => return reply.set_status(code),
@@ -1616,7 +1632,7 @@ impl Registry
     /// `BUSY`, as `QUERY_DEVICE`'s is. Logs nothing, as `QUERY_DEVICE` does not.
     fn query_device_location(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
     {
-        let (slot, _) = match self.class_of(req)
+        let ClassBadge { slot, .. } = match self.class_of(req)
         {
             Ok(class) => class,
             Err(code) => return reply.set_status(code),

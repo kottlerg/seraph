@@ -600,8 +600,9 @@ service executes as built, since procmgr verified it.
   the anchors of each and the watches of its owners directory (`MAX_SESSIONS`, `MAX_ANCHORS` and
   `MAX_OWNER_WATCHES` in `shared/ipc/src/vfsd_labels.rs`) and its mounts (`MAX_MOUNTS` in
   `services/vfsd/root-backend/src/lib.rs`), the watchers of a device class in devmgr
-  (`MAX_CLASS_WATCHERS`, `services/devmgr/firmware/src/watchers.rs`), what memmgr keeps for a
-  process, its regions, sub-nodes and memory objects, charged to the process's budget node
+  (`MAX_CLASS_WATCHERS`, and `MAX_HOLDER_WATCHES` of one holder,
+  `services/devmgr/firmware/src/watchers.rs`), what memmgr keeps for a process, its regions,
+  sub-nodes and memory objects, charged to the process's budget node
   (`services/memmgr/free-pool/src/budget.rs`), the crash dump procmgr holds a process for, one at a
   time (`services/procmgr/process-table/src/holds.rs`), the per-session endpoints a filesystem
   driver serves (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), the observers

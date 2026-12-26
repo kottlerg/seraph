@@ -1324,37 +1324,38 @@ destroyed; `declare`, run so by the `sessiond_operator` phase: it sends `DECLARE
 `DECLARE_NO_CORE` and prints procmgr's two answers; and the crash endpoint: svctest, its recipe
 granting `debug_authority`, registers as the crash service and takes a `crashme` child's forwarded
 page fault, declining it with the child held for a dump (`HOLD_FAULTED`), and the faults of two
-`registry-*` children, whose attach lists their live registered
-threads and none that exited or was joined, and whose spawned thread's crash badge names it; on the
-first of those it acts as a dumper, whose hold refuses a second dump and a debugger until its thread
-is gone, and as a debugger, finding the child with `LIST_PROCESSES` and having procmgr
-restore a registered thread it rebound, by `DETACH_PROCESS` and then by an attach's watch thread
-exiting; acts as the debugger of a `debugger-tag` child, whose thread registering with a gone
-debugger's binding is bound back to the crash endpoint and whose declaration, with svctest attached
-and watched, unbinds svctest's bindings and leaves no watch to bind it back; has procmgr unbind a
-debugger's binding from a thread of its own whose registration it refuses, svctest having declared
-itself undebuggable; then gives the endpoint back and sees a second child declined by procmgr; and,
-for the `oom_policy` phase, an `oom-touch` child whose write crashd holds while memory is critical).
-The devmgr on-demand-bind phase registers a `WATCH_CLASS` watch on `caps[10]`, then sends
-`BIND_DRIVERS` on `caps[3]` over `/system/tests/drivers/`, which no drivers-directory pass at boot
-reads, so devmgr binds the [`test-fault`](../drivers/test-fault/README.md) driver to the QEMU
-`pci-testdev` functions that `--test-devices` attaches, one instance each. The phase asks `caps[10]`
-for the fixtures: the two serving instances hold instance ordinals 0 and 1, and ordinal 2 answers
-`NO_DEVICE`; the request gate of the fixture at ordinal 1 refuses an unknown label, a fault message,
-and a word or a cap its labels do not take; `QUERY_DEVICE_LOCATION` locates ordinals 0 and 1 at the
-`pci-testdev` functions `0000:00:15.0` and `0000:00:16.0` and answers `NO_DEVICE` at ordinal 2; and
-logd's history (`caps[6]`) holds devmgr's line for the death of the instance devmgr binds between
-them, which exits before its next bootstrap request, so devmgr abandoned that bind and went on
-binding; `FAULT_EXIT` on ordinal 0 makes the next `QUERY_DEVICE` and the next
-`QUERY_DEVICE_LOCATION` on it answer `WITHDRAWN`; `FAULT_WORKER` on ordinal 1, whose worker thread
-then faults, returns a call queued on it and makes the next query on it answer `WITHDRAWN`; the free
-pool then returns to its size before the bind, so the instance that never reports ready and the
-instance that fails its bootstrap's terminal round were destroyed; and a second `BIND_DRIVERS` over
-the directory binds nothing. The watch, registered at ordinal count 0, is signalled when the bind
-serves the fixtures and again at each withdrawal. With that watch held, the phase fills the class to
-`MAX_CLASS_WATCHERS` (8): the next registration is refused `WATCHERS_FULL`, and once it deletes one
-watch a new registration is admitted. The DMA confinement phase waits on a `WATCH_CLASS` watch on
-`caps[9]` (bounded by `DEVICE_WAIT_MS`) until devmgr serves the
+`registry-*` children, whose attach lists their live registered threads and none that exited or was
+joined, and whose spawned thread's crash badge names it; on the first of those it acts as a dumper,
+whose hold refuses a second dump and a debugger until its thread is gone, and as a debugger, finding
+the child with `LIST_PROCESSES` and having procmgr restore a registered thread it rebound, by
+`DETACH_PROCESS` and then by an attach's watch thread exiting; acts as the debugger of a
+`debugger-tag` child, whose thread registering with a gone debugger's binding is bound back to the
+crash endpoint and whose declaration, with svctest attached and watched, unbinds svctest's bindings
+and leaves no watch to bind it back; has procmgr unbind a debugger's binding from a thread of its
+own whose registration it refuses, svctest having declared itself undebuggable; then gives the
+endpoint back and sees a second child declined by procmgr; and, for the `oom_policy` phase, an
+`oom-touch` child whose write crashd holds while memory is critical). The devmgr on-demand-bind
+phase registers a `WATCH_CLASS` watch on `caps[10]`, then sends `BIND_DRIVERS` on `caps[3]` over
+`/system/tests/drivers/`, which no drivers-directory pass at boot reads, so devmgr binds the
+[`test-fault`](../drivers/test-fault/README.md) driver to the QEMU `pci-testdev` functions that
+`--test-devices` attaches, one instance each. The phase asks `caps[10]` for the fixtures: the two
+serving instances hold instance ordinals 0 and 1, and ordinal 2 answers `NO_DEVICE`; the request
+gate of the fixture at ordinal 1 refuses an unknown label, a fault message, and a word or a cap its
+labels do not take; `QUERY_DEVICE_LOCATION` locates ordinals 0 and 1 at the `pci-testdev` functions
+`0000:00:15.0` and `0000:00:16.0` and answers `NO_DEVICE` at ordinal 2; and logd's history
+(`caps[6]`) holds devmgr's line for the death of the instance devmgr binds between them, which exits
+before its next bootstrap request, so devmgr abandoned that bind and went on binding; `FAULT_EXIT`
+on ordinal 0 makes the next `QUERY_DEVICE` and the next `QUERY_DEVICE_LOCATION` on it answer
+`WITHDRAWN`; `FAULT_WORKER` on ordinal 1, whose worker thread then faults, returns a call queued on
+it and makes the next query on it answer `WITHDRAWN`; the free pool then returns to its size before
+the bind, so the instance that never reports ready and the instance that fails its bootstrap's
+terminal round were destroyed; and a second `BIND_DRIVERS` over the directory binds nothing. The
+watch, registered at ordinal count 0, is signalled when the bind serves the fixtures and again at
+each withdrawal. With that watch held, the phase takes its holder's share, `MAX_HOLDER_WATCHES` (2):
+the next registration is refused `WATCHERS_FULL`, and once it deletes one watch a new registration
+is admitted. It does the same on `caps[7]`, and with that share full a watch on `caps[11]`, a class
+SEND of the `serial` class seeded apart, is admitted. The DMA confinement phase waits on a
+`WATCH_CLASS` watch on `caps[9]` (bounded by `DEVICE_WAIT_MS`) until devmgr serves the
 [`test-dma`](../drivers/test-dma/README.md) fixture, which devmgr binds to QEMU's `edu` device
 (attached by `--test-devices` on both architectures) by its declaration at `SET_DRIVERS_DIR`, and
 asserts it is served; it then asks the driver to probe: a copy through a mapped page must arrive,

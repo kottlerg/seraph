@@ -1172,7 +1172,7 @@ fn request_block_class(registry_ep: u64, ipc_buf: *mut u64) -> Option<u64>
     {
         log(LEVEL_WARN, "vfsd: devmgr refused the block class SEND");
     }
-    block_class.ok()
+    block_class.ok().map(|send| send.cap)
 }
 
 /// The boot device record the kernel copied into `InitInfo`, in the form

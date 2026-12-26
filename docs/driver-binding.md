@@ -460,22 +460,25 @@ driver:
   the class's name (an optional `class = <name>` key; the file's stem when absent) and the
   client kind and rights devmgr stamps on the SEND it hands out (`grants = client[+<right>]...`).
 - **Publication.** For each class file, svcmgr sends devmgr `MINT_CLASS_SEND`, a label gated on
-  `CLASS_AUTHORITY` that only svcmgr and init hold, and receives a class SEND: a SEND on
-  devmgr's registry endpoint whose badge is of devmgr's class kind and carries the class's
-  rights over its slot. The request carries the rights and the class name (at most
-  `MAX_CLASS_NAME_BYTES` = 32 bytes).
-  svcmgr publishes the class SEND seed-only as `devmgr.class.<stem>` (the file's stem, so a
-  second file publishes a differently attenuated SEND on one class) before it sends
-  `SET_DRIVERS_DIR`. A service reaches a class only when its `.svc` `seed` line names that
-  publication.
+  `CLASS_AUTHORITY` that only svcmgr and init hold, and receives a class SEND: a SEND on devmgr's
+  registry endpoint whose badge is of devmgr's class kind and carries the class's rights over its
+  slot, with the badge itself in the reply. The request carries the rights and the class name (at
+  most `MAX_CLASS_NAME_BYTES` = 32 bytes). svcmgr publishes the class seed-only as
+  `devmgr.class.<stem>` (the file's stem, so a second file publishes a differently attenuated SEND
+  on one class) before it sends `SET_DRIVERS_DIR`. A service reaches a class only when its `.svc`
+  `seed` line names that publication. svcmgr derives each seed of it from its own badge-less SEND on
+  the registry endpoint, with the class's badge and a holder number no other seed was given, so
+  devmgr tells the clients of a class apart and svcmgr's launches wait on no answer of devmgr's.
 - **Bootstrap.** The one class a bootstrap service needs before svcmgr runs is block, for
   vfsd's root mount. init requests it over the same label, with the block protocol's mount
   right, as part of the fixed bootstrap structure (§ Principle), and reads no class file for
   it. Every other consumer, logd included, is launched by svcmgr and reaches its classes
   through svcmgr's publications.
 - **Badge.** One generic badge layout (`devmgr_labels::class_badge`), defined once beside the
-  registry protocol, carries the slot and the rights. No class has an authority bit of its own;
-  `BIND_AUTHORITY` gates only `BIND_DRIVERS`.
+  registry protocol, carries the slot, the rights and a holder number: 0 on the SEND devmgr mints,
+  and one of its own on each SEND svcmgr seeds. devmgr counts what it keeps for a client of a class
+  against that badge ([supervision.md](supervision.md) § Fatal Services, rule 3). No class has an
+  authority bit of its own; `BIND_AUTHORITY` gates only `BIND_DRIVERS`.
 
 Every driver of a class is served under its class file's policy, so no declaration can widen
 access to its class, and a deployment that installs no class file for a class serves it to no
@@ -504,10 +507,11 @@ included. devmgr signals the Notification, without blocking, in the hold of its 
 serves a new driver of the class and in each that withdraws one, so a consumer that registers and
 then probes `QUERY_DEVICE` from its last known ordinal misses no change. A consumer that cannot run
 without a class's driver waits on the watch while the class serves none, and never polls
-`QUERY_DEVICE`. A class holds at most `MAX_CLASS_WATCHERS` = 8 watches, and a registration past it
-is refused `WATCHERS_FULL`. A watch lasts while its consumer holds a copy of the Notification:
-devmgr drops it, the next time it signals the class or finds the class full, once its own copy is
-the only reference left, as it is after the consumer deletes its copy or exits.
+`QUERY_DEVICE`. The holder of a class SEND has at most `MAX_HOLDER_WATCHES` = 2 watches of the
+class, a class holds at most `MAX_CLASS_WATCHERS` = 8, and a registration past either is refused
+`WATCHERS_FULL`. A watch lasts while its consumer holds a copy of the Notification: devmgr drops it,
+the next time it signals the class or refuses a registration for one of the two bounds, once its own
+copy is the only reference left, as it is after the consumer deletes its copy or exits.
 
 A consumer asks where a served driver's device sits with `QUERY_DEVICE_LOCATION` on its class SEND,
 which the request gate refuses like `QUERY_DEVICE` on a SEND not of the class kind. devmgr answers

@@ -160,6 +160,15 @@ fn bpb_u16(count: usize) -> [u8; 2]
         .to_le_bytes()
 }
 
+/// The FAT sector that holds the entry of `cluster`.
+pub fn fat_lba(cluster: u16) -> usize
+{
+    usize::from(cluster)
+        .checked_mul(2)
+        .and_then(|at| FAT_LBA.checked_add(at / SECTOR))
+        .expect("FAT entry sector overflowed")
+}
+
 /// Lock the shared disk, ignoring poison: a panicking holder fails the run
 /// anyway.
 pub fn lock(disk: &SharedDisk) -> MutexGuard<'_, RamDisk>
@@ -211,11 +220,7 @@ impl RamDisk
         let at = usize::from(cluster)
             .checked_mul(2)
             .expect("FAT entry byte offset overflowed");
-        let sector = self.sector(
-            FAT_LBA
-                .checked_add(at / SECTOR)
-                .expect("FAT entry sector overflowed"),
-        );
+        let sector = self.sector(fat_lba(cluster));
         let entry = sector
             .get(at % SECTOR..)
             .and_then(<[u8]>::first_chunk::<2>)

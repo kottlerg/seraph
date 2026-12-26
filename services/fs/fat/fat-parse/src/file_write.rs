@@ -21,7 +21,8 @@
 //! The write follows the chain's links through the clusters the file's old
 //! size needs, and allocates only past them ([`ChainWalk`]). A chain that ends
 //! before them is corrupt: a cluster linked there would show its earlier
-//! owner's bytes as the file's.
+//! owner's bytes as the file's. A write that fails gives back the clusters it
+//! allocated ([`SectorIo::release`]), so it leaves the chain as it was.
 //!
 //! The FAT and the device I/O stay with the caller, behind [`SectorIo`].
 
@@ -47,8 +48,13 @@ pub trait SectorIo
     ///
     /// # Errors
     /// The driver's, for a volume with no free cluster or a FAT it cannot
-    /// write.
+    /// write. The chain is then as it was.
     fn allocate(&mut self, last: Option<u32>) -> Result<u32, Self::Error>;
+
+    /// Take back the clusters `added` names, which a write that failed
+    /// allocated: end the file's chain where it ended before the write, and
+    /// free them.
+    fn release(&mut self, added: Added);
 
     /// The first sector of data cluster `cluster`.
     fn cluster_sector(&self, cluster: u32) -> u64;
@@ -87,6 +93,16 @@ pub struct FileWrite<'a>
     pub data: &'a [u8],
 }
 
+/// The clusters a write allocated, one chain from `first` on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Added
+{
+    /// The file's last cluster before the write, which now links to `first`;
+    /// `None` when the file had no chain.
+    pub after: Option<u32>,
+    pub first: u32,
+}
+
 /// What a write left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Written
@@ -96,6 +112,9 @@ pub struct Written
     pub first_cluster: Option<u32>,
     /// The file's size.
     pub size: u64,
+    /// The clusters the write allocated, which the caller gives back
+    /// ([`SectorIo::release`]) when it cannot record the file's new size.
+    pub added: Option<Added>,
 }
 
 /// Why [`write_range`] failed.
@@ -124,6 +143,8 @@ struct ChainWalk
     /// The cluster the walk stands at, and its index in the chain; `None`
     /// before the first.
     at: Option<(u64, u32)>,
+    /// The clusters allocated so far.
+    added: Option<Added>,
 }
 
 impl ChainWalk
@@ -154,6 +175,10 @@ impl ChainWalk
                 {
                     let new = io.allocate(last).map_err(WriteError::Io)?;
                     self.first.get_or_insert(new);
+                    self.added.get_or_insert(Added {
+                        after: last,
+                        first: new,
+                    });
                     new
                 }
             };
@@ -200,7 +225,8 @@ impl PendingRun
 /// buffer cannot hold a sector or the write's end overflows;
 /// [`WriteError::ShortChain`] for a chain the file's size runs past;
 /// [`WriteError::Io`] with the first failed [`SectorIo`] call's error, which
-/// ends the write there.
+/// ends the write there. A write that fails has given back the clusters it
+/// allocated ([`SectorIo::release`]).
 pub fn write_range<I: SectorIo>(
     io: &mut I,
     geometry: Geometry,
@@ -213,6 +239,7 @@ pub fn write_range<I: SectorIo>(
         return Ok(Written {
             first_cluster: write.first_cluster,
             size: write.old_size,
+            added: None,
         });
     }
     let end = u64::try_from(write.data.len())
@@ -227,12 +254,24 @@ pub fn write_range<I: SectorIo>(
         first: write.first_cluster,
         held: write.old_size.div_ceil(cluster_bytes.get()),
         at: None,
+        added: None,
     };
-    write_sectors(io, geometry, &mut chain, write, end, run)?;
-    Ok(Written {
-        first_cluster: chain.first,
-        size: write.old_size.max(end),
-    })
+    match write_sectors(io, geometry, &mut chain, write, end, run)
+    {
+        Ok(()) => Ok(Written {
+            first_cluster: chain.first,
+            size: write.old_size.max(end),
+            added: chain.added,
+        }),
+        Err(e) =>
+        {
+            if let Some(added) = chain.added
+            {
+                io.release(added);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Write the file's bytes from its old size, or from `write.offset` when that
@@ -361,6 +400,7 @@ mod tests
         /// `(first sector, sectors)` of each run written, in order.
         runs: Vec<(u64, usize)>,
         reads: Vec<u64>,
+        released: Vec<Added>,
         /// A run write starting at this sector fails.
         refuse_write_at: Option<u64>,
         /// A read of this sector fails.
@@ -388,6 +428,7 @@ mod tests
                 sectors: BTreeMap::new(),
                 runs: Vec::new(),
                 reads: Vec::new(),
+                released: Vec::new(),
                 refuse_write_at: None,
                 refuse_read_at: None,
             }
@@ -446,6 +487,18 @@ mod tests
             let next = self.free.remove(0);
             self.chain.push(next);
             Ok(next)
+        }
+
+        fn release(&mut self, added: Added)
+        {
+            let at = self.chain.iter().position(|&c| c == added.first).unwrap();
+            assert_eq!(
+                added.after,
+                at.checked_sub(1).map(|last| self.chain[last]),
+                "the clusters added follow the chain's old last"
+            );
+            self.free.extend(self.chain.drain(at..));
+            self.released.push(added);
         }
 
         fn cluster_sector(&self, cluster: u32) -> u64
@@ -673,7 +726,7 @@ mod tests
         let mut model = Model::new(1, 512, &[2]);
         let written = run(&mut model, 4096, 0, &[], 4096).unwrap();
         assert_eq!(model.runs, Vec::new());
-        assert_eq!(written.size, 0);
+        assert_eq!((written.size, written.added), (0, None));
         assert_eq!(model.chain, vec![2]);
     }
 
@@ -690,7 +743,7 @@ mod tests
                 "offset {offset}"
             );
         }
-        assert!(model.chain.is_empty() && model.runs.is_empty());
+        assert!(model.chain.is_empty() && model.runs.is_empty() && model.released.is_empty());
     }
 
     #[test]
@@ -711,8 +764,15 @@ mod tests
         assert_eq!(model.runs, []);
         // At 1024 bytes the two clusters hold the whole file, and an append
         // takes the third.
-        run(&mut model, 1024, 1024, &pattern(10), 4096).unwrap();
+        let written = run(&mut model, 1024, 1024, &pattern(10), 4096).unwrap();
         assert_eq!(model.chain, vec![2, 3, 4]);
+        assert_eq!(
+            written.added,
+            Some(Added {
+                after: Some(3),
+                first: 4
+            })
+        );
     }
 
     #[test]
@@ -723,5 +783,58 @@ mod tests
         run(&mut model, 512, 512, &pattern(512), 4096).unwrap();
         assert_eq!(model.chain, vec![2, 7]);
         assert_eq!(model.free, vec![3]);
+    }
+
+    #[test]
+    fn a_failed_write_gives_back_the_clusters_it_took()
+    {
+        // No chain before: every cluster taken goes back, at whichever step
+        // the write fails.
+        let mut model = Model::new(1, 512, &[]);
+        model.free = vec![2, 3];
+        assert_eq!(
+            run(&mut model, 0, 0, &pattern(1536), 4096),
+            Err(WriteError::Io(ModelError::NoSpace))
+        );
+        assert_eq!(model.chain, []);
+        assert_eq!(model.free, vec![2, 3]);
+
+        model.refuse_write_at = Some(DATA_START);
+        assert_eq!(
+            run(&mut model, 0, 0, &pattern(512), 4096),
+            Err(WriteError::Io(ModelError::Refused))
+        );
+        assert_eq!(model.chain, []);
+        assert_eq!(model.free.len(), 2);
+
+        // A chain before: it ends where it ended.
+        let mut model = Model::new(1, 512, &[2]);
+        model.free = vec![5, 9];
+        assert_eq!(
+            run(&mut model, 512, 512, &pattern(1536), 4096),
+            Err(WriteError::Io(ModelError::NoSpace))
+        );
+        assert_eq!(model.chain, vec![2]);
+        assert_eq!(model.free, vec![5, 9]);
+        assert_eq!(
+            model.released,
+            vec![Added {
+                after: Some(2),
+                first: 5
+            }]
+        );
+    }
+
+    #[test]
+    fn a_failed_write_that_took_no_cluster_gives_none_back()
+    {
+        let mut model = Model::new(1, 512, &[2]);
+        model.refuse_write_at = Some(DATA_START);
+        assert_eq!(
+            run(&mut model, 0, 512, &pattern(512), 4096),
+            Err(WriteError::Io(ModelError::Refused))
+        );
+        assert_eq!(model.released, []);
+        assert_eq!(model.chain, vec![2]);
     }
 }

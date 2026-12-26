@@ -20,7 +20,8 @@
 //! the device drops leaves every cached sector of the run as it was
 //! (`run_write`). A write past a
 //! file's end over a removed file's clusters reads zeros in its gap (§ Label
-//! 4: `FS_WRITE`). Each case lives in its own directory, and its faults are
+//! 4: `FS_WRITE`), and a file write that fails gives back the clusters it
+//! took (`file_write`). Each case lives in its own directory, and its faults are
 //! armed on that directory's single sector, on its file's data sector, or on
 //! the cluster the directory grows into or `FS_MKDIR` takes.
 //!

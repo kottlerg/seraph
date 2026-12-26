@@ -942,6 +942,10 @@ data, or a block past the old end.
 being written is left as it was, cached and on the device), `NO_SPACE`
 (no free cluster, or the write would end past `u32::MAX` bytes, the
 largest FAT file size; the driver refuses the latter before allocating).
+A failed write leaves the file's length as it was, and the driver gives
+back the storage it took for it
+([crash-safety.md](../fat/docs/crash-safety.md) § Write ordering); bytes
+of the file the write covers may already hold the new data.
 
 ---
 

@@ -125,7 +125,7 @@ use std::os::seraph::{MemoryPressure, StartupInfo, startup_info};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use alloc::{FatError, allocate_cluster};
+use alloc::{FatError, allocate_cluster, release_added};
 use backend::{FatfsBackend, NodeTable};
 use bpb::{FatState, MAX_SECTOR_SIZE};
 use cache::PageCache;
@@ -2006,8 +2006,54 @@ fn resolve_dir_cluster(node_id: NodeId, state: &FatState, nodes: &NodeTable) -> 
     Ok(node.cluster)
 }
 
-/// The bytes of an `FS_WRITE` or `FS_WRITE_MEMORY`, through
-/// [`file_write::write_range`]:
+/// The write `FS_WRITE` and `FS_WRITE_MEMORY` make: `data` at `offset` of the
+/// file `node`, whose id is `node_id`. The sectors and the chain are
+/// [`write_file_bytes`]'s; then the file's directory entry and its node take
+/// the new first cluster and size. When the entry cannot take them, the
+/// clusters the write allocated are given back, unless the device may hold the
+/// entry that names them ([`dir::UpdateFailure::entry_may_be_new`]): they then
+/// stay claimed (services/fs/fat/docs/crash-safety.md § Write ordering).
+///
+/// # Errors
+/// The `fs_errors` code to reply.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the file's node, the write's place and bytes, and the driver state it writes through, \
+              which fatfs passes unbundled throughout"
+)]
+fn write_file(
+    node_id: NodeId,
+    node: &backend::FatNode,
+    offset: u64,
+    data: &[u8],
+    state: &mut FatState,
+    nodes: &mut NodeTable,
+    cache: &PageCache,
+    ipc_buf: *mut u64,
+) -> Result<(), u64>
+{
+    let written = write_file_bytes(node.cluster, node.size, offset, data, state, cache, ipc_buf)
+        .map_err(FatError::fs_code)?;
+    let cluster = written.first_cluster.unwrap_or(0);
+    // The write ends within `u32::MAX`, as `write_file_bytes` checked.
+    let size = u32::try_from(written.size).map_err(|_| FatError::FileTooLarge.fs_code())?;
+    if (cluster != node.cluster || size != node.size) && node.loc.sector_lba != 0
+    {
+        if let Err(failure) = update_entry_metadata(node.loc, cluster, size, cache, ipc_buf)
+        {
+            if let Some(added) = written.added
+                && !failure.entry_may_be_new
+            {
+                release_added(state, added, cache, ipc_buf);
+            }
+            return Err(failure.error.fs_code());
+        }
+        nodes.update_size_and_cluster(node_id, cluster, size);
+    }
+    Ok(())
+}
+
+/// The bytes of a file write, through [`file_write::write_range`]:
 /// from `offset`, or from the file's old size when that is lower, zeros up to
 /// `offset`, then `data`, in runs of contiguous sectors of at most a page,
 /// one block write each, through [`PageCache::write_run`]. The gap below
@@ -2018,8 +2064,8 @@ fn resolve_dir_cluster(node_id: NodeId, state: &FatState, nodes: &NodeTable) -> 
 ///
 /// The chain is extended only at its end-of-chain marker, past the clusters
 /// the old size needs: a failed FAT read, a corrupt link, or a chain the size
-/// runs past is an error, never a place to link a new cluster. Returns the
-/// file's (possibly updated) first cluster and its new size.
+/// runs past is an error, never a place to link a new cluster. A failed write
+/// gives back the clusters it allocated.
 ///
 /// # Errors
 /// [`FatError::FileTooLarge`] when the write would end past `u32::MAX`
@@ -2038,7 +2084,7 @@ fn write_file_bytes(
     state: &mut FatState,
     cache: &PageCache,
     ipc_buf: *mut u64,
-) -> Result<(u32, u32), FatError>
+) -> Result<file_write::Written, FatError>
 {
     offset
         .checked_add(data.len() as u64)
@@ -2055,7 +2101,7 @@ fn write_file_bytes(
     // The run buffer: a page, the most one run write carries
     // (`PageCache::write_run`). Heap-allocated to keep the write-path frame
     // within the default 32 KiB stack envelope when release LTO inlines the
-    // nested helpers.
+    // nested helpers, and taken before the write allocates a cluster.
     let mut run = bpb::zeroed(PAGE_BYTES)?;
     let geometry = file_write::Geometry {
         sectors_per_cluster: state.sectors_per_cluster,
@@ -2075,17 +2121,11 @@ fn write_file_bytes(
     // Each cluster is reached once, by its index below `end`, which fits a
     // `u32`, so the walk ends within `u32::MAX / cluster_size` steps even on a
     // cyclic chain.
-    let written =
-        file_write::write_range(&mut io, geometry, &write, &mut run).map_err(|e| match e
-        {
-            file_write::WriteError::Geometry | file_write::WriteError::ShortChain =>
-            {
-                FatError::Corrupt
-            }
-            file_write::WriteError::Io(e) => e,
-        })?;
-    let size = u32::try_from(written.size).map_err(|_| FatError::FileTooLarge)?;
-    Ok((written.first_cluster.unwrap_or(0), size))
+    file_write::write_range(&mut io, geometry, &write, &mut run).map_err(|e| match e
+    {
+        file_write::WriteError::Geometry | file_write::WriteError::ShortChain => FatError::Corrupt,
+        file_write::WriteError::Io(e) => e,
+    })
 }
 
 /// The driver's side of a file write's sector walk
@@ -2110,6 +2150,11 @@ impl file_write::SectorIo for CacheIo<'_>
     fn allocate(&mut self, last: Option<u32>) -> Result<u32, FatError>
     {
         allocate_cluster(self.state, last, self.cache, self.ipc_buf)
+    }
+
+    fn release(&mut self, added: file_write::Added)
+    {
+        release_added(self.state, added, self.cache, self.ipc_buf);
     }
 
     fn cluster_sector(&self, cluster: u32) -> u64
@@ -2170,38 +2215,17 @@ fn handle_write(
         }
     };
 
-    let (new_cluster, new_size) = match write_file_bytes(
-        node.cluster,
-        node.size,
-        offset,
-        payload,
-        state,
-        cache,
-        ipc_buf,
+    match write_file(
+        node_id, &node, offset, payload, state, nodes, cache, ipc_buf,
     )
     {
-        Ok(r) => r,
-        Err(e) =>
-        {
-            reply_err(e.fs_code(), reply);
-            return;
-        }
-    };
-
-    if (new_cluster != node.cluster || new_size != node.size) && node.loc.sector_lba != 0
-    {
-        if let Err(e) = update_entry_metadata(node.loc, new_cluster, new_size, cache, ipc_buf)
-        {
-            reply_err(e.fs_code(), reply);
-            return;
-        }
-        nodes.update_size_and_cluster(node_id, new_cluster, new_size);
+        Ok(()) => reply.set(
+            IpcMessage::builder(ipc::fs_errors::SUCCESS)
+                .word(0, payload.len() as u64)
+                .build(),
+        ),
+        Err(code) => reply_err(code, reply),
     }
-
-    let answer = IpcMessage::builder(ipc::fs_errors::SUCCESS)
-        .word(0, payload.len() as u64)
-        .build();
-    reply.set(answer);
 }
 
 /// `FS_WRITE_MEMORY`: caller supplies a source Memory cap; data lives
@@ -2375,32 +2399,18 @@ fn handle_write_memory(
         return;
     }
 
-    let (new_cluster, new_size) =
-        match write_file_bytes(node.cluster, node.size, offset, &buf, state, cache, ipc_buf)
-        {
-            Ok(r) => r,
-            Err(e) =>
-            {
-                reply_with(e.fs_code(), reply);
-                return;
-            }
-        };
-
-    if (new_cluster != node.cluster || new_size != node.size) && node.loc.sector_lba != 0
+    match write_file(node_id, &node, offset, &buf, state, nodes, cache, ipc_buf)
     {
-        if let Err(e) = update_entry_metadata(node.loc, new_cluster, new_size, cache, ipc_buf)
+        Ok(()) =>
         {
-            reply_with(e.fs_code(), reply);
-            return;
+            let answer = IpcMessage::builder(ipc::fs_errors::SUCCESS)
+                .word(0, byte_count as u64)
+                .cap(src_cap)
+                .build();
+            reply.set_or_delete_caps(answer);
         }
-        nodes.update_size_and_cluster(node_id, new_cluster, new_size);
+        Err(code) => reply_with(code, reply),
     }
-
-    let answer = IpcMessage::builder(ipc::fs_errors::SUCCESS)
-        .word(0, byte_count as u64)
-        .cap(src_cap)
-        .build();
-    reply.set_or_delete_caps(answer);
 }
 
 /// Lazy process-local VA reservation for `FS_WRITE_MEMORY` source-memory-cap
@@ -3346,9 +3356,9 @@ fn handle_truncate(
     let entry_loc = node.loc;
 
     if entry_loc.sector_lba != 0
-        && let Err(e) = update_entry_metadata(entry_loc, 0, 0, cache, ipc_buf)
+        && let Err(failure) = update_entry_metadata(entry_loc, 0, 0, cache, ipc_buf)
     {
-        reply_err(e.fs_code(), reply);
+        reply_err(failure.error.fs_code(), reply);
         return;
     }
     nodes.update_size_and_cluster(node_id, 0, 0);

@@ -343,6 +343,12 @@ pub extern "C" fn kernel_entry(boot_info: *const BootInfo) -> !
     // Accept or refuse the persistent-store region while `info`'s pointers
     // are identity-mapped: Phase 3 maps an accepted one write-through.
     mm::pstore::accept(info, core::ptr::from_ref(info) as u64);
+    // Cache `BootInfo.kernel_mmio`: Phase 3 maps the MMIO it names after the
+    // identity map of `info` is gone, and later phases read the
+    // bootloader-discovered bases from it instead of compile-time defaults.
+    // SAFETY: single-threaded boot; called exactly once, and nothing has read
+    // the cache.
+    unsafe { platform::capture_kernel_mmio(info) };
 
     // ── Phase 3: kernel page tables ─────────────────────────────────────────
     // Replace the bootloader's minimal page tables with the kernel's own,
@@ -555,12 +561,6 @@ unsafe fn kernel_entry_post_rebase(
     // part of the kernel image and cannot be freed to buddy; its unused portion
     // is accepted waste.
 
-    // Cache `BootInfo.kernel_mmio` so Phase 5 arch hardware init can read
-    // bootloader-discovered MMIO bases instead of compile-time defaults. This
-    // allocates nothing and depends only on the direct physical map (Phase 3).
-    // SAFETY: single-threaded boot; called exactly once, after Phase 3.
-    unsafe { platform::capture_kernel_mmio(boot_info_phys) };
-
     // SAFETY: boot_info_phys was validated in Phase 0 and the direct map covers
     // it and the memory map since Phase 3.
     let memory_map = unsafe { mm::init::memory_map(boot_info_phys) };
@@ -762,7 +762,7 @@ unsafe fn kernel_entry_post_rebase(
     // Svnapot from the bootloader-confirmed hart caps; x86-64: no-op). The
     // paging code uses them unconditionally from here on.
     #[cfg(not(test))]
-    // SAFETY: BSP, single-threaded boot; capture_kernel_mmio ran in Phase 4.
+    // SAFETY: BSP, single-threaded boot; capture_kernel_mmio ran in Phase 2.
     unsafe {
         arch::current::paging::verify_paging_extensions();
     }
@@ -881,7 +881,7 @@ unsafe fn kernel_entry_post_rebase(
 
     // ── Phase 6: platform resource validation ─────────────────────────────────
     // Validate mmio_apertures from BootInfo before Phase 7 mints caps from
-    // them. (kernel_mmio was cached in Phase 4 so Phase 5 arch init can
+    // them. (kernel_mmio was cached in Phase 2 so Phase 5 arch init can
     // read it.)
     // SAFETY: single-threaded boot Phase 6; first and only call.
     let mmio_apertures = unsafe { platform::validate_mmio_apertures(boot_info_phys) };

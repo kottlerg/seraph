@@ -497,27 +497,28 @@ firmware adds to an admitted extension is refused until a kernel change admits i
 reserved and vendor-specific reset types and reasons, whose behaviour the firmware defines and the
 kernel cannot review.
 
-The rejected extensions include the ones the kernel manages internally — TIME (scheduler timer), IPI
-(TLB shootdown / wakeups), RFENCE (remote fences), HSM (hart lifecycle) — whose forwarding would
-break a kernel invariant, and PMU (the Performance Monitoring Unit): a counter counts everything
-that runs on its hart, so programming one is an authority over every process there, not a firmware
-call an `SbiControl` right carries; the counters are reached through a `PmuControl` capability
-instead (§ `PmuControl`). They include CPPC (Collaborative Processor Performance Control) for the
-same reason: a CPPC write sets the performance state of the hart, which governs every thread the
-hart runs, and the caller cannot name the hart its call reaches; frequency control, if one is
-wanted, is a design of its own, not a forwarded call. They also include System Suspend (SUSP) and
-the Debug Console (DBCN), since their arguments name physical addresses: a System Suspend names the
-address at which the hart resumes in S-mode with translation off, so its caller would choose the
+The rejected extensions include TIME (scheduler timer), RFENCE (remote fences) and HSM (hart
+lifecycle), which reach state the kernel manages, and IPI, which would leave pending on a hart a
+software interrupt the kernel neither raises nor takes; forwarding any of them would break a kernel
+invariant. They include PMU (the Performance Monitoring Unit) for another reason: a counter counts
+everything that runs on its hart, so programming one is an authority over every process there, not a
+firmware call an `SbiControl` right carries; the counters are reached through a `PmuControl`
+capability instead (§ `PmuControl`). They include CPPC (Collaborative Processor Performance Control)
+for the same reason as PMU: a CPPC write sets the performance state of the hart, which governs every
+thread the hart runs, and the caller cannot name the hart its call reaches; frequency control, if
+one is wanted, is a design of its own, not a forwarded call. They also include System Suspend (SUSP)
+and the Debug Console (DBCN), since their arguments name physical addresses: a System Suspend names
+the address at which the hart resumes in S-mode with translation off, so its caller would choose the
 code the kernel's privilege runs, and the Debug Console's buffer functions name the address the
 firmware reads or writes with S-mode access, so its caller would read or write any memory the kernel
 can. No path suspends the system today; the design is a sleep entry the kernel owns, which saves its
 own state and resumes at its own address, under a `Suspend` right that no forwarded call takes
 (design intent; not yet implemented; [power-management.md](power-management.md) § The Sleep Entry).
-Bits 1, 2, 4 and 5 of the `SbiControl` rights space are reserved, and no right takes them until
-that one does. Admitting a further function adds one row to the kernel's floor
-(`sbi_floor` in [core/kernel/src/syscall/sbi.rs](../core/kernel/src/syscall/sbi.rs)), reviewed
-against the contract of the kernel's firmware-call wrapper, with its host test and its row in the
-table above; a function of a further extension also adds one `SbiControl` right.
+Bits 1, 2, 4 and 5 of the `SbiControl` rights space are reserved, and no right takes them until that
+one does. Admitting a further function adds one row to the kernel's floor (`sbi_floor` in
+[core/kernel/src/syscall/sbi.rs](../core/kernel/src/syscall/sbi.rs)), reviewed against the contract
+of the kernel's firmware-call wrapper, with its host test and its row in the table above; a function
+of a further extension also adds one `SbiControl` right.
 
 **Distribution is policy, not kernel enforcement.** Each admitted extension has a
 right, but a holder can only forward an extension whose

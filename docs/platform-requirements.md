@@ -262,7 +262,10 @@ Each feature is classified per architecture as one of:
   `KernelMmio.aplics` and supporting MSI delivery mode and forwarding to the boot hart's file as the
   boot probe checks (a domain that fails is refused), and a
   supervisor-level IMSIC file per hart at the layout the firmware tables report (both from
-  `BootInfo.kernel_mmio`). The kernel halts the boot without them (see
+  `BootInfo.kernel_mmio`). The kernel accesses the APLIC domains and the IMSIC files through its
+  direct map, above RAM too, where the paging mode's kernel half must have room for them
+  ([memory-model.md](memory-model.md) § RISC-V (Sv39 / Sv48 / Sv57)): every hart writes the others'
+  files to send its IPIs. The kernel halts the boot without them (see
   [initialization.md](../core/kernel/docs/initialization.md) § Phase 5: Architecture Hardware
   Initialisation). Under Smstateen the M-mode firmware must also grant S-mode the AIA CSRs the
   kernel uses: `siselect` and `sireg` through `mstateen0.CSRIND`, and `stopei` and the IMSIC file

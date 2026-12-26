@@ -536,7 +536,9 @@ pub unsafe fn event_queue_recv(
     Err(())
 }
 
-/// Wake every thread blocked on `eq` with its park stamped
+/// Detach `eq` from the wait set that holds it, if any
+/// ([`detach_dying_source`](crate::ipc::wait_set::detach_dying_source)), and
+/// wake every thread blocked on it with its park stamped
 /// [`PARK_DISPOSITION_INTERRUPTED`], so its `SYS_EVENT_RECV` returns
 /// `Interrupted`.
 ///
@@ -548,7 +550,8 @@ pub unsafe fn event_queue_recv(
 /// [`PARK_DISPOSITION_INTERRUPTED`]: crate::sched::thread::PARK_DISPOSITION_INTERRUPTED
 ///
 /// # Safety
-/// `eq` must be a valid pointer to a live `EventQueueState`. Acquires `eq.lock`
+/// `eq` must be a valid pointer to a live `EventQueueState` whose last
+/// reference is gone. Acquires `eq.lock`
 /// internally to claim the waiters; the caller MUST NOT hold it, or any other
 /// lock, and may take interrupts (the drain opens interrupt windows).
 #[cfg(not(test))]
@@ -566,6 +569,14 @@ pub unsafe fn event_queue_drop(eq: *mut EventQueueState)
     // SAFETY: the returned flags are passed, through the drain, to the
     // unlock_raw below.
     let mut saved = unsafe { lock.lock_raw() };
+    // SAFETY: eq is live until the caller's free, its last reference gone;
+    // eq.lock is held, and no other lock.
+    unsafe {
+        crate::ipc::wait_set::detach_dying_source(
+            eq.cast::<u8>(),
+            crate::ipc::wait_set::WaitSetSourceTag::EventQueue,
+        );
+    }
     // SAFETY: eq is valid (contract).
     let waiters = unsafe { &raw mut (*eq).waiters };
     // SAFETY: eq.lock held with flags `saved`, and no other lock; eq is live

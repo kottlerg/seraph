@@ -2616,6 +2616,9 @@ impl AddressSpace
     /// space cannot be selected as its own eviction victim and so the Dekker
     /// fence below has an active-bit store to order against (see
     /// `core/kernel/docs/memory-internals.md` § Context Switch TLB Handling).
+    /// It MUST be active on no other space: the claim can wait for the tag
+    /// pool, whose holder can be waiting for a space this CPU is active on
+    /// ([`activate_if_tagged`](Self::activate_if_tagged) never waits).
     ///
     /// # Safety
     /// Must be called at ring 0 / S-mode. After this call, all virtual
@@ -2623,7 +2626,7 @@ impl AddressSpace
     #[cfg(not(test))]
     pub unsafe fn activate(&self)
     {
-        use crate::arch::current::paging::{activate, activate_tagged, flush_tag};
+        use crate::arch::current::paging::activate;
         use crate::mm::tag_allocator;
 
         if !tag_allocator::tagging_enabled()
@@ -2666,6 +2669,56 @@ impl AddressSpace
             crate::percpu::record_ctxsw_flush(false);
             return;
         }
+
+        // SAFETY: caller's contract; this space holds `tag`, read or claimed
+        // after the fence above.
+        unsafe { self.load_tagged(tag) };
+    }
+
+    /// Activate this address space on the current CPU as
+    /// [`activate`](Self::activate) does, unless that would claim a tag:
+    /// returns `false`, with nothing loaded, when the space's tag reads 0,
+    /// because it has none or because an eviction has revoked it and is about
+    /// to restore it. It never waits, so the caller may be active on the
+    /// space it switches from as well.
+    ///
+    /// # Safety
+    /// As for [`activate`](Self::activate), but for the other space.
+    #[cfg(not(test))]
+    pub unsafe fn activate_if_tagged(&self) -> bool
+    {
+        if !crate::mm::tag_allocator::tagging_enabled()
+        {
+            // SAFETY: caller's contract; root_phys is a valid page table root.
+            unsafe { crate::arch::current::paging::activate(self.root_phys) };
+            return true;
+        }
+        // As in `activate`: orders the active bit's store before the reads.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let tag = self.tag.load(Ordering::Acquire);
+        if tag == 0
+        {
+            return false;
+        }
+        // SAFETY: caller's contract; this space holds `tag`, read after the
+        // fence above.
+        unsafe { self.load_tagged(tag) };
+        true
+    }
+
+    /// Load this space's root under `tag` without flushing, then flush that
+    /// tag if this CPU's cached entries for it are stale.
+    ///
+    /// # Safety
+    /// Ring 0 / S-mode, tagging enabled; this CPU is marked active on this
+    /// space, and `tag` is the space's non-zero tag, read after a `SeqCst`
+    /// fence that follows that mark.
+    #[cfg(not(test))]
+    #[inline]
+    unsafe fn load_tagged(&self, tag: u16)
+    {
+        use crate::arch::current::paging::{activate_tagged, flush_tag};
+        use crate::mm::tag_allocator;
 
         let tag_gen = self.tag_gen.load(Ordering::Acquire);
         let tlb_gen = self.tlb_gen.load(Ordering::Acquire);

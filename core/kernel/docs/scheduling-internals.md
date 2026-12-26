@@ -1558,13 +1558,14 @@ paths, the link with `schedule()` and the direct switch, run the CPU's threads i
   it is still `Ready` and `links_front_here` still holds; one whose registers a non-idle outgoing
   thread may not wait for is handed back to the head of k's fair queue
   (`PerCpuScheduler::enqueue_handed_back`), as the deferred dispatch hands back a dequeued thread. A
-  thread that an affinity write, a hold or an exit has reached since the reservation is linked as a
-  wake made then links it (`link_passed_held`: the front segment on k, the tail of its level's queue
-  on the CPU its affinity names, or nowhere for a `Stopped` or `Exited` thread), and k then claims
-  its idle thread before that `sched_lock` is released, as the flip claims it for a dequeued thread
-  it refuses. The thread is never `Ready` on no queue once its `sched_lock` is released, and idle's
-  own `schedule()` finds what is queued at once. A re-selection is not made in idle's place: it
-  could select the outgoing thread, whose `next == current` path this `schedule()` has left.
+  thread that a priority or affinity write, a hold or an exit has reached since the reservation is
+  linked as a wake made then links it (`link_passed_held`: the front segment on k, the tail of its
+  level's queue on the CPU its affinity names, or nowhere for a `Stopped` or `Exited` thread), and
+  k then claims its idle thread before that `sched_lock` is released, as the flip claims it for a
+  dequeued thread it refuses. The thread is never `Ready` on no queue once its `sched_lock` is
+  released, and idle's own `schedule()` finds what is queued at once. A re-selection is not made in
+  idle's place: it could select the outgoing thread, whose `next == current` path this
+  `schedule()` has left.
 - **The window.** Between the reservation and the flip the thread is `Ready` and on no queue.
   `sys_thread_set_priority` and `sys_thread_set_affinity` write their fields under its `sched_lock`,
   find it on no queue (`change_level`, `migrate_ready_thread`), and leave it to the reader under
@@ -1904,10 +1905,11 @@ in program order.
    IPI send orders the sender's earlier memory accesses ahead of the interrupt it raises: on
    x86-64, `apic_send_icr` fences before an x2APIC ICR write (`x2apic_wrmsr_fence`; the MSR
    write is not serializing), and an xAPIC ICR store is ordered after earlier stores by x86 store
-   ordering; on riscv64, `sbi_send_ipi_to` issues `fence rw, iorw` before the SBI ecall, since
-   the SBI specification states no memory ordering for `SEND_IPI` and the firmware raises the
-   remote interrupt by a device write (or, under a hypervisor, by memory writes) that RVWMO does
-   not order after the sender's stores without a fence.
+   ordering; on riscv64, `aia::send_ipi` issues `fence rw, o` before its store to the target's
+   IMSIC file, a device write that RVWMO does not order after the sender's memory accesses
+   without a fence. On the target, `aia::claim` issues `fence io, r` after it claims the IPI, so
+   the claim, which reads the pending bit and clears it, precedes the reads that look for what the
+   IPI announces.
 
 2. **The consumer MUST mask interrupts before checking `has_work`, and MUST unmask only to enter
    `schedule()` or at the atomic wait instruction.** This closes the window between observing
@@ -2048,15 +2050,25 @@ a defined purpose and correctness role.
 
 `core/kernel/src/arch/riscv64/interrupts.rs`:
 
-The riscv64 build uses one SBI IPI extension (EID `0x735049`, FID `0`) for both TLB shootdown and
-wakeup. The supervisor-mode trap handler distinguishes the two by side-channel state — the shootdown
-path scans the per-CPU TLB shootdown request slots and services any whose pending mask names this
-hart; a wakeup-only IPI finds no slot naming it and posts its own hart's `PREEMPT` return-work
-bit, exactly mirroring the x86_64 wakeup-vector handler, and `trap_dispatch` runs the return work
-for a trap taken from U-mode (§ Return Work). The request-slot protocol is specified in
-[memory-internals.md](memory-internals.md#smp-tlb-shootdown). The send (`sbi_send_ipi_to`) issues
-`fence rw, iorw` before the SBI ecall, so the request slot or run-queue link an IPI announces is
-visible to the target before it takes the interrupt (§ Wake Protocol Invariants, invariant 1).
+The riscv64 build uses one message for both TLB shootdown and wakeup: a store of identity 1
+(`IPI_EID`) to the target hart's supervisor-level IMSIC file (`aia::send_ipi`, module doc
+§ Interprocessor interrupts of [aia.rs](../src/arch/riscv64/aia.rs)). The store reaches the one
+file it names, takes no lock and enters no firmware, so sends by different harts do not wait on
+one another. The target takes a supervisor external interrupt, whose claim returns the IPI ahead
+of any device's identity, since a file ranks the lowest identity highest; no routed line or
+message target is ever given it. The handler (`handle_ipi`) does the work of both kinds: it scans
+the per-CPU TLB shootdown request slots and services any whose pending mask names this hart (a
+wakeup-only IPI finds no slot naming it), and posts its own hart's `PREEMPT` return-work bit,
+exactly mirroring the x86_64 wakeup-vector handler, and `trap_dispatch` runs the return work for a
+trap taken from U-mode (§ Return Work). The request-slot protocol is specified in
+[memory-internals.md](memory-internals.md#smp-tlb-shootdown). The fences of the send and of the
+claim make the request slot or run-queue link an IPI announces visible to the handler that takes
+it (§ Wake Protocol Invariants, invariant 1). IPIs sent before the target's claim share its one
+pending bit, so one pass of the handler serves them all.
+
+The SBI IPI extension is not used: the reference firmware (OpenSBI) takes a lock the whole machine
+shares on every call, which 128 harts sending at once wait on. What stays on firmware is a hart's
+start (HSM) and the remote instruction fence (RFENCE, `sync_instruction_fetch`).
 
 The same correctness rules apply: shootdown is required for TLB coherence; wakeup is required for
 the wake protocol.
@@ -2210,9 +2222,9 @@ the ordering choice is required for correctness; relaxations would introduce a r
 
 | Atomic | Location | Set ordering | Read ordering | Pairing rationale |
 |---|---|---|---|---|
-| `non_empty` (per PerCpuScheduler) | `core/kernel/src/sched/run_queue.rs` (decl in `PerCpuScheduler`; writes in `enqueue` and `enqueue_at_head` (their shared `link`), `dequeue_highest`, `remove_from_queue`; read in `has_runnable`, `backlog` and `outranked`) | Release on `link.fetch_or`, `dequeue_highest.fetch_and`, `remove_from_queue.fetch_and` | Acquire on `has_runnable.load` and `backlog.load`; Relaxed on `outranked`'s load | Release publishes the queue-mutation stores, `backlog_episode` among them; the lockless idle-loop Acquire is the only synchronisation edge with cross-CPU enqueues on RVWMO, and `backlog`'s Acquire orders its read of `backlog_episode` after the link whose bit it saw. `outranked`'s load only decides whether to enter `schedule()`, which reads the queues under their lock; its freshness is invariant 1's (§ Wake Protocol Invariants). |
+| `non_empty` (per PerCpuScheduler) | `core/kernel/src/sched/run_queue.rs` (decl in `PerCpuScheduler`; writes in `enqueue` and `enqueue_at_head` (their shared `link`), `dequeue_highest`, `remove_from_queue`, `relink`; read in `has_runnable`, `backlog` and `outranked`) | Release on `link.fetch_or`, `dequeue_highest.fetch_and`, `remove_from_queue.fetch_and`, and `relink`'s `fetch_or` of the new queue's bit before its `fetch_and` of the old one's | Acquire on `has_runnable.load` and `backlog.load`; Relaxed on `outranked`'s load | Release publishes the queue-mutation stores, `backlog_episode` among them; the lockless idle-loop Acquire is the only synchronisation edge with cross-CPU enqueues on RVWMO, and `backlog`'s Acquire orders its read of `backlog_episode` after the link whose bit it saw. `outranked`'s load only decides whether to enter `schedule()`, which reads the queues under their lock; its freshness is invariant 1's (§ Wake Protocol Invariants). |
 | `IdleWake` word (per CPU, `AtomicU32`, alone in its cache line of the `IDLE_WAKES` slab) | `core/kernel/src/sched/idle_wake.rs` (decl); `core/kernel/src/sched/mod.rs` (slab `IDLE_WAKES_PTR`, read through `idle_wake_for`); set by `begin_poll` and cleared by `end_poll` in `idle_thread_entry`, cleared by `wake` in `wake_idle_cpu`; watched by `arch::current::cpu::wait_on_word` | AcqRel `swap(POLLING)` (`begin_poll`) and `swap(0)` (`end_poll`), by the CPU's idle thread; Release `fetch_and(!POLLING)` (`wake`), by any CPU | Relaxed load in `wake` before its `fetch_and` (a filter only); Relaxed re-read in `wait_on_word` after the arm (on riscv64 the `lr.w`); `debug_assert` Relaxed load in `schedule()` | Every write is a read-modify-write of the one word, so each reads its predecessor in the word's modification order: a waker whose `fetch_and` reads the flag set sends no IPI, and its Release, read by the idle thread's next `swap` (Acquire), orders its link's `non_empty` publication before the check that follows. The re-read after the arm only decides whether to wait; a clear it misses ends the wait. § Wake Protocol Invariants, invariant 4. |
-| `queued_on` (per TCB, `AtomicI16`) | `core/kernel/src/sched/thread.rs` (decl); writes in `PerCpuScheduler::enqueue` and `enqueue_at_head` (their shared `link`; set to priority), `dequeue_highest` / `remove_from_queue` (set to `-1`); read in the double-link guard of that shared `link`, `schedule()`'s `already_queued` requeue guard, and the `commit_blocked_under_local_lock` debug tripwire | Relaxed `store` | Relaxed `load` | The global single-link tag (#244/#289). Every load-bearing access — set, clear, and the guard reads — is performed under the owning `scheduler.lock` (the `schedule()` guard read under the current CPU's run-queue lock), which supplies all required ordering; the atomic type exists only so a cross-CPU `enqueue_and_wake` guard read of a TCB linked on *another* CPU is well-defined, not for lock-free synchronisation. A `>= 0` value means linked, on the run queue of that level, on the CPU that set it. The `commit_blocked` tripwire reads it Relaxed under `(*tcb).sched_lock` with no run-queue lock — sound because every `-1 → >= 0` writer either classifies the target not-live under that same `sched_lock` (`enqueue_and_wake`, `enqueue_ready_thread` via its not-live caller contract) or runs as / while holding the same lock as the parking thread itself (`schedule()`'s requeue arms and its deferred-dispatch re-link, `relocate_ready_thread`), all excluded while the thread executes its own park commit. (The softlockup-watchdog dump also reads the field, under the walked thread's `sched_lock`; diagnostic-only, not load-bearing.) |
+| `queued_on` (per TCB, `AtomicI16`) | `core/kernel/src/sched/thread.rs` (decl); writes in `PerCpuScheduler::enqueue` and `enqueue_at_head` (their shared `link`; set to priority), `relink` (set to the new priority, the link staying on its CPU), `dequeue_highest` / `remove_from_queue` (set to `-1`); read in the double-link guard of that shared `link`, `schedule()`'s `already_queued` requeue guard, and the `commit_blocked_under_local_lock` debug tripwire | Relaxed `store` | Relaxed `load` | The global single-link tag (#244/#289). Every load-bearing access — set, clear, and the guard reads — is performed under the owning `scheduler.lock` (the `schedule()` guard read under the current CPU's run-queue lock), which supplies all required ordering; the atomic type exists only so a cross-CPU `enqueue_and_wake` guard read of a TCB linked on *another* CPU is well-defined, not for lock-free synchronisation. A `>= 0` value means linked, on the run queue of that level, on the CPU that set it. The `commit_blocked` tripwire reads it Relaxed under `(*tcb).sched_lock` with no run-queue lock — sound because every `-1 → >= 0` writer either classifies the target not-live under that same `sched_lock` (`enqueue_and_wake`, `enqueue_ready_thread` via its not-live caller contract) or runs as / while holding the same lock as the parking thread itself (`schedule()`'s requeue arms and its deferred-dispatch re-link, `relocate_ready_thread`), all excluded while the thread executes its own park commit. (The softlockup-watchdog dump also reads the field, under the walked thread's `sched_lock`; diagnostic-only, not load-bearing.) |
 | `context_saved` (per TCB) | `core/kernel/src/sched/thread.rs` (decl) | Release store of `1` inside `context::switch`, after the rsp/sp swap onto the incoming thread's kstack; **Relaxed clears to `0`** at the park commits (`commit_blocked_under_local_lock` and the IPC pre-clears) and `schedule()`'s switch-away / cross-affinity arms, each performed while the thread is `current` on the storing CPU; **Relaxed restores to `1`** by the IPC primitives when they do not park (payload harvested before parking, or a refused commit's rollback), while the thread is still `current` on the storing CPU | Acquire on the remote-dequeue spin-loop and in `schedule()`'s dispatch-flip read that defers an unpublished `next` when the outgoing thread is not idle (step 3.5); **also Acquire** in the load-balancer liveness gate (`pull_unpinned_ready` / `migrate_ready_thread`, step 11) and the address-space hold's settle check and release (`held_settled`, `start_ready_to_link`) and the register-access gate (`with_held_frame`) | Closes the partial-`SavedState`-visibility race on RVWMO, and (step 11) gates cross-CPU relocation/resume on a committed save — `cs == 1` ⇒ switched out and `current` nowhere; see [Cross-CPU TCB Ownership](#cross-cpu-tcb-ownership) (steps 5/6/9/11) for the full sequence. The Relaxed `0`-clears are sufficient: every consumer reaches the cleared value transitively through a lock release/acquire chain (the waker/relocator hold `sched_lock` and the run-queue lock), the same argument the pre-existing IPC pre-clears rely on. |
 | `trap_frame` (per TCB, `AtomicPtr<TrapFrame>`) | `core/kernel/src/sched/thread.rs` (decl) | Relaxed `store` by `SYS_THREAD_WRITE_REGS` on a `Created` thread (under the target's `sched_lock`) and `sched::enter`, then by the running thread itself at each user-mode entry that can deschedule it (`publish_user_frame`, the syscall dispatcher) and around a fault block (`redirect_user_fault` stores the live frame and restores the prior pointer, on both arches; `syscall::deliver_copy_fault` republishes the syscall frame before a restartable syscall's copy fault blocks) | Relaxed `load` in `with_held_frame` under the target's `sched_lock`, after its `context_saved` Acquire; in `commit_start` under the target's `sched_lock`, which refuses a thread whose registers were never written (the pointer is never reset to null once set); the running thread's own loads | The register syscalls read the pointer only once the target is off every CPU with its save published: the store precedes the switch-out's `context_saved` Release, which their Acquire pairs with, so Relaxed suffices. See [arch-interface.md](arch-interface.md) § `trap_frame`. |
 | `wake_in_flight` (per TCB) | `core/kernel/src/sched/thread.rs` (decl) | Release `store(1)` by a claimer: under the wait object's lock (notification, endpoint, event queue, wait set), save an endpoint call's local claim of a receiver parked in its own CPU's slot, which stores it under no lock inside the claim's pinning window (`RecvParkTable::take_local`, interrupts masked; a removal under the endpoint's lock waits that window out), under its sleep list's lock at the timer pop of a plain sleeper, by `endpoint_call` before it publishes a reply binding and by the receive's send-queue dequeue (`bind_next_sender`), by a server's `dealloc_object(Thread)` claiming a reply- or fault-bound client, and by an upcall's cancel (`cancel_for_upcall`) or a timer expiry (`cancel_for_timeout`) inside the `sched_lock` hold of the claim it won, which, for a plain sleeper, is the `sleep_list_remove` under `sched_lock` (on the `BlockedOnReply` arm it keeps the store the reply binding made). Release `store(0)` by `enqueue_and_wake` (under `sched_lock` on every arm but `Exited`; after releasing it on `Exited`) and by the path whose `reply_tcb` CAS tears down a binding no wake will follow | Acquire spin in the `dealloc_object(Thread)` wake-in-flight gate (drain step 14) before `retype_free`; Relaxed loads by the address-space release (`start_ready_to_link`) under the thread's `sched_lock` and its resident CPU's lock | The gate's Acquire pairs with the clear's Release, so every access the waker made to the TCB precedes the free; on an `Exited` thread the clear is the waker's last touch. Every other arm clears under `sched_lock`, because once the lock drops the thread can park again and a later claim re-pin it, which a delayed clear would erase. The release's Relaxed loads decide whether the thread is settled, under its locks. See [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § `dealloc_object(Thread)` Drain Protocol. |
@@ -2277,9 +2289,10 @@ the ordering choice is required for correctness; relaxations would introduce a r
 ### Lock-free readers of a CPU's run queues
 
 A CPU's run queues, its `non_empty` mask and its `backlog_episode` are written only under its
-`scheduler.lock`, by three writers: `link` (behind `enqueue` and `enqueue_at_head`),
-`dequeue_highest` and `remove_from_queue`. (`queued_on`, which the same writers set, is ordered by
-the lock alone, as its row above says, and no reader below reads it.) These readers take no lock:
+`scheduler.lock`, by four writers: `link` (behind `enqueue` and `enqueue_at_head`),
+`dequeue_highest`, `remove_from_queue` and `relink`. (`queued_on`, which the same writers set,
+is ordered by the lock alone, as its row above says, and no reader below reads it.) These readers
+take no lock:
 
 - `has_runnable` (Acquire): the owning CPU's idle loop, as a hint before it masks interrupts and
   as the masked check before it halts.
@@ -2306,16 +2319,19 @@ the lock alone, as its row above says, and no reader below reads it.) These read
 
 Four invariants make their samples sound:
 
-1. **Publication.** A writer whose read-modify-write of `non_empty` changes a bit (`link` setting
-   one, and `dequeue_highest` or `remove_from_queue` clearing the bit of the queue they leave empty)
-   makes it Release, after its stores to the queues and, in `link` and `remove_from_queue`, to the
-   episode. An Acquire reader that reads the value such a write made therefore sees those stores:
-   `backlog` reads the episode of the link whose bit it saw, or a later one. The Relaxed readers
-   learn the bits alone and read nothing behind them.
-2. **No false empty.** A bit for a queue holding a thread other than the idle thread is cleared only
-   by `dequeue_highest` or `remove_from_queue` taking that queue's last thread. A sample that reads
-   no queued-thread bit therefore read a value written while no thread but the idle thread was
-   queued.
+1. **Publication.** A writer whose read-modify-write of `non_empty` changes a bit (`link`
+   setting one, `relink`, and `dequeue_highest` or `remove_from_queue` clearing the bit of the
+   queue they leave empty) makes it Release, after its stores to the queues and, in `link` and
+   `remove_from_queue`, to the episode. An Acquire reader that reads the value such a write made
+   therefore sees those stores: `backlog` reads the episode of the link whose bit it saw, or a
+   later one. The Relaxed readers learn the bits alone and read nothing behind them.
+2. **No false empty.** A bit for a queue holding a thread other than the idle thread is cleared
+   only by `dequeue_highest` or `remove_from_queue` taking that queue's last thread. `relink`,
+   which moves a thread between the CPU's queues, sets the destination's bit before it clears the
+   source's; both are read-modify-writes of one atomic by one CPU, so every value of the mask, in
+   its modification order, names at least one queue while the thread stays queued. A sample that
+   reads no queued-thread bit therefore read a value written while no thread but the idle thread
+   was queued.
 3. **Episodes.** The episode changes only at `link` into queues holding no thread but the idle
    thread (an even count two on, an odd one back to the even count before it) and at a
    `remove_from_queue` that leaves no such thread queued (the count one lower, odd). `backlog`
@@ -2334,18 +2350,23 @@ Four invariants make their samples sound:
    `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY` between batches decides only whether
    the entry ends as a continuation: a link it misses is read again after the wake IPI, taken in the
    next window, at the next batch's test, or at the syscall's own return, which runs the full
-   decision, so a miss costs at most a batch; a false hit ends the entry early, and the next entry
-   makes the rest of the call. `has_no_work`'s consumers act on one sample with no locked step after
-   it: a missed thread makes the watchdog count the tick idle and restart its stall clock (§
-   Softlockup Watchdog states the cost), and makes the core spread or the sibling hold count the
-   sibling idle ([scheduler.md § SMT Awareness](scheduler.md#smt-awareness)). `ranks`' consumer acts
-   on one sample too: a missed thread, or a level the CPU has since left, places an RT wake behind a
-   thread it does not outrank (§ Wake Protocol Invariants, "The RT rule"). The RT push's consumer
-   re-reads the target's ranks under its lock, so a stale sample costs it a futile lock round, save
-   a running level the target records after its lock release, which costs the push's bound again (§
-   ThreadState Transitions, "The RT push").
+   decision, so a miss costs at most a batch; a false hit, a stale level, ends the entry early, and
+   the next entry makes the rest of the call. `has_no_work`'s consumers act on one sample with no
+   locked step after it: a missed thread makes the watchdog count the tick idle and restart its
+   stall clock (§ Softlockup Watchdog states the cost), and makes the core spread or the sibling
+   hold count the sibling idle ([scheduler.md § SMT Awareness](scheduler.md#smt-awareness)).
+   `ranks`' consumer acts on one sample too: a missed thread, or a level the CPU has since left,
+   places an RT wake behind a thread it does not outrank (§ Wake Protocol Invariants, "The RT
+   rule"). The RT push's consumer re-reads the target's ranks under its lock, so a stale sample
+   costs it a futile lock round, save a running level the target records after its lock release,
+   which costs the push's bound again (§ ThreadState Transitions, "The RT push"). Invariant 2 keeps
+   `relink` from making any reader miss a thread that stays queued.
 
-A new writer of a CPU's run queues MUST keep all four.
+A new writer of a CPU's run queues MUST keep all four: in particular, it moves a queued thread
+with `relink`, never by an unlink and a re-link, which can show the queues empty to a reader
+between the two. The host tests `a_relink_never_shows_a_lock_free_reader_the_queues_empty` and
+`a_relink_moves_the_thread_to_the_new_level_and_keeps_its_episode` (`sched::run_queue`) cover
+invariant 2 and the episode half of invariant 3 for `relink`.
 
 ---
 
@@ -2367,9 +2388,10 @@ The kernel does not auto-cascade IPC unblock on process exit. The contract:
      under both locks, clearing the back-pointer, then wakes every thread blocked on the wait set
      itself, stamped INTERRUPTED.
      See [ipc-internals.md](ipc-internals.md) § Wait Set Add/Remove.
-   - `dealloc_object` Endpoint arm (`core/kernel/src/cap/object.rs`): under `ep.lock`, a batch at
-     a time (rule 5), drains the send and receive queues and wakes every queued thread. Senders are
-     stamped INTERRUPTED (a queued fault sender is stamped KILL); receivers are stamped INTERRUPTED.
+   - `endpoint_drop` (`core/kernel/src/ipc/endpoint.rs`, called by the `dealloc_object` Endpoint
+     arm): under `ep.lock`, a batch at a time (rule 5), releases every queued sender and every
+     parked receiver as `release_waiters` does. Callers and receivers are stamped NO_RECEIVER, a
+     queued fault sender `FAULT_OUTCOME_NO_RECEIVER`.
    - `dealloc_object` Notification arm (`core/kernel/src/cap/object.rs`): under the notification
      lock, a batch at a time (rule 5), claims and wakes every queued waiter, stamped INTERRUPTED.
    - `dealloc_object` Thread arm, dying server (`core/kernel/src/cap/object.rs`): claims the bound
@@ -2939,14 +2961,15 @@ are all already `Exited` and off-CPU, except one left `current` on a CPU that
 `fatal` halted: the re-entry then spins forever on the CPU that drains it.
 
 *AddressSpace root free.* `current` changing hands is not enough for an
-`AddressSpace`: the CPU switching away loads the kernel root and only then
-clears its `active_cpus` bit, after the hand-off and outside the locks
-(`schedule()`'s address-space switch). The `AddressSpace` arm therefore also spins in
-`wait_until_aspace_inactive` (breadcrumb `dealloc:as-active`) until
-`active_cpus` is empty before freeing the root page table; nothing can set a
-bit anew, because every bound thread is `Exited` and off every run queue and
-the dispatch flip aborts on an `Exited` candidate before the switch. This spin
-bails the same way as phase 2 if the running thread is stopped meanwhile.
+`AddressSpace`: the CPU switching away loads another root (the incoming
+space's or the kernel's) and only then clears its `active_cpus` bit, after the
+hand-off and outside the locks (`schedule()`'s address-space switch). The
+`AddressSpace` arm therefore also spins in `wait_until_aspace_inactive`
+(breadcrumb `dealloc:as-active`) until `active_cpus` is empty before freeing
+the root page table; nothing can set a bit anew, because every bound thread is
+`Exited` and off every run queue and the dispatch flip aborts on an `Exited`
+candidate before the switch. This spin bails the same way as phase 2 if the
+running thread is stopped meanwhile.
 
 Stopped threads are dead but not freed — each Thread object lives until its own last capability
 goes, and `dealloc_object(Thread)` then runs its full drain protocol on an already-`Exited` thread

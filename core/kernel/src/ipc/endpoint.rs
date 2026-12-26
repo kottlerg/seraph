@@ -1662,8 +1662,9 @@ pub unsafe fn release_if_unreceivable(
 /// ([`RecvQueue::wait_transits`]), so the endpoint's dealloc frees nothing an
 /// evicting CPU still reaches.
 ///
-/// Run by [`release_if_unreceivable`] and by the endpoint's dealloc, where no
-/// slot names the endpoint, so none with the Receive right does.
+/// Run by [`release_if_unreceivable`] and by the endpoint's dealloc
+/// ([`endpoint_drop`]), where no slot names the endpoint, so none with the
+/// Receive right does.
 ///
 /// Each waiter is popped from its queue under `ep.lock` (its episode claim),
 /// pinned (`wake_in_flight = 1`, the #160 discipline, so a
@@ -1694,14 +1695,56 @@ pub unsafe fn release_waiters(ep: *mut EndpointState)
 {
     // SAFETY: ep is live (contract).
     let lock = unsafe { &(*ep).lock };
+    // SAFETY: the flags go to the drain, which releases the lock.
+    let saved = unsafe { lock.lock_raw() };
+    // SAFETY: the caller's contract; ep.lock is held with flags `saved`.
+    unsafe { release_waiters_locked(ep, saved) };
+}
+
+/// Tear down `ep`, whose last reference is gone: detach it from the wait set
+/// that holds it, if any
+/// ([`detach_dying_source`](crate::ipc::wait_set::detach_dying_source)), and
+/// release every waiter ([`release_waiters`]), the detach in the drain's first
+/// hold of `ep.lock`. The caller, the `Endpoint` arm of
+/// `cap::object::dealloc_object_one`, frees the endpoint afterwards.
+///
+/// # Safety
+/// As for [`release_waiters`], and the endpoint's last reference is gone.
+#[cfg(not(test))]
+pub unsafe fn endpoint_drop(ep: *mut EndpointState)
+{
+    // SAFETY: ep is live (contract).
+    let lock = unsafe { &(*ep).lock };
+    // SAFETY: the flags go to the drain, which releases the lock.
+    let saved = unsafe { lock.lock_raw() };
+    // SAFETY: ep is live until the caller's free, its last reference gone;
+    // ep.lock is held, and no other lock.
+    unsafe {
+        crate::ipc::wait_set::detach_dying_source(
+            ep.cast::<u8>(),
+            crate::ipc::wait_set::WaitSetSourceTag::Endpoint,
+        );
+    }
+    // SAFETY: the caller's contract; ep.lock is held with flags `saved`.
+    unsafe { release_waiters_locked(ep, saved) };
+}
+
+/// The drain of [`release_waiters`], from its first hold of `ep.lock`, which
+/// it releases.
+///
+/// # Safety
+/// As for [`release_waiters`], but that the caller holds `ep.lock`, taken with
+/// flags `saved`, and no other lock.
+#[cfg(not(test))]
+unsafe fn release_waiters_locked(ep: *mut EndpointState, mut saved: u64)
+{
+    // SAFETY: ep is live (contract).
+    let lock = unsafe { &(*ep).lock };
     debug_assert!(
         // SAFETY: ep is live (contract); receivers is atomic.
         !unsafe { (*ep).has_receiver() },
         "release_waiters: the endpoint still has a receiver"
     );
-    // SAFETY: the returned flags are passed, through the drain, to the
-    // unlock_raw below.
-    let mut saved = unsafe { lock.lock_raw() };
     // SAFETY: ep names the live endpoint with provenance over its slot
     // (contract).
     let hints = unsafe { hints(ep) };

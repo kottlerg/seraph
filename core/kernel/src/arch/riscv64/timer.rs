@@ -210,6 +210,12 @@ pub fn handle_tick(user_pc: Option<u64>)
     // stimecmp write also clears the pending STIP condition.
     #[cfg(not(test))]
     {
+        // An IPI sent through the firmware would be lost (its interrupt is not
+        // enabled): a debug boot fails at the next tick instead.
+        debug_assert!(
+            !super::interrupts::software_interrupt_pending(),
+            "riscv64: a supervisor software interrupt is pending; the kernel sends none"
+        );
         let now = read_time();
         let next = now.wrapping_add(period);
         write_stimecmp(next);

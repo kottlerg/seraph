@@ -720,8 +720,9 @@ remapping off only CPUs whose APIC id an I/O APIC can name (below `0xFF`, the br
 part; with it on (`SYS_IRQ_REMAP`) only CPUs whose index is below 302, and under `IRQ_REMAP_ON`
 whose APIC id is below `0xFF`. Each x86-64 CPU has its own 217 device vectors, shared by the
 routed lines and the message targets on that CPU, and a route or mint fails only when no
-eligible CPU has a free vector; on riscv64 a hart's IMSIC identities are shared the same way by
-routed APLIC sources and message targets. The mechanism is specified
+eligible CPU has a free vector; on riscv64 a hart's IMSIC identities, but the one
+the kernel keeps for its IPIs, are shared the same way by routed APLIC sources and message targets.
+The mechanism is specified
 in [core/kernel/docs/arch-interface.md](../core/kernel/docs/arch-interface.md) § `interrupts`.
 
 ### Message-Signaled Interrupts

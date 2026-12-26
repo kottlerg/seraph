@@ -40,9 +40,9 @@
 //!
 //! - **Release** on the `root_phys`/`flush_va`/`pending_cpus` stores, and the
 //!   IPI send's own ordering, ensure remote CPUs see the request before the IPI
-//!   arrives. On RISC-V, `sbi_send_ipi_to` issues `fence rw, iorw` before the
-//!   SBI ecall: the firmware raises the interrupt by a device write, which a
-//!   `SeqCst` fence (`fence rw, rw`) does not order after the stores. On
+//!   arrives. On RISC-V, `aia::send_ipi` issues `fence rw, o` before the store
+//!   that raises the interrupt: it is a device write, which a `SeqCst` fence
+//!   (`fence rw, rw`) does not order after the stores. On
 //!   x86-64, `apic_send_icr` fences ahead of the non-serializing x2APIC ICR
 //!   write, and x86 store ordering keeps the xAPIC ICR store after earlier
 //!   stores.
@@ -436,8 +436,8 @@ pub unsafe fn shootdown_range(
 
     // Publish the request. Release ordering pairs with the Acquire bit test in
     // service_shootdowns; the IPI send orders the stores before the interrupt
-    // (`sbi_send_ipi_to`'s `fence rw, iorw` on RISC-V, `apic_send_icr`'s
-    // ordering on x86-64).
+    // (`aia::send_ipi`'s `fence rw, o` on RISC-V, `apic_send_icr`'s ordering
+    // on x86-64).
     req.root_phys.store(root_phys, Ordering::Release);
     req.flush_va.store(virt, Ordering::Release);
     req.page_count.store(pages.max(1), Ordering::Release);
@@ -446,9 +446,9 @@ pub unsafe fn shootdown_range(
 
     // A full fence between the request's publication and the sends. It does
     // not by itself order the stores before the interrupt: on RISC-V it is
-    // `fence rw, rw`, which does not order the firmware's device write, and
-    // on x86-64 an `mfence`, which does not order a WRMSR; each send path
-    // fences itself (`sbi_send_ipi_to`'s `fence rw, iorw`, `apic_send_icr`).
+    // `fence rw, rw`, which does not order the send's device write, and on
+    // x86-64 an `mfence`, which does not order a WRMSR; each send path fences
+    // itself (`aia::send_ipi`'s `fence rw, o`, `apic_send_icr`).
     core::sync::atomic::fence(Ordering::SeqCst);
 
     // Helper: send IPIs to every CPU in `mask`.

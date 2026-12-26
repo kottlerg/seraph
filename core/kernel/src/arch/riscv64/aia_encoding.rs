@@ -6,8 +6,8 @@
 //! RISC-V Advanced Interrupt Architecture register-map arithmetic: the APLIC
 //! and IMSIC bounds the specification sets, the admission of an APLIC domain
 //! and the location of an interrupt id among the admitted ones, the APLIC
-//! source modes and MSI targets, the IMSIC register count and EID rows, and the
-//! routed-source word (`aia` drives the controllers with them).
+//! source modes and MSI targets, the IMSIC register count and EID rows, the IPI
+//! message and the claimed identity, and the routed-source word (`aia` drives the controllers with them).
 //!
 //! Pure functions of their arguments with no dependency on the rest of the
 //! arch module.
@@ -16,10 +16,9 @@
 /// allows (sources 1..=1023; source 0 is reserved).
 pub(super) const APLIC_MAX_SOURCES: u32 = 1023;
 
-/// Smallest APLIC domain register window: the 16 KiB that hold `domaincfg`,
-/// every `sourcecfg`, the enable and pending registers, and every `target`
-/// (`target[1023]` ends at 0x4000). A reported window below it is refused.
-pub(super) const APLIC_MIN_WINDOW: u64 = 0x4000;
+/// Smallest APLIC domain register window: the 16 KiB of its registers, which
+/// Phase 3 maps. A reported window below it is refused.
+pub(super) const APLIC_MIN_WINDOW: u64 = boot_protocol::layout::APLIC_REGISTERS_SIZE;
 
 /// Fewest interrupt identities an IMSIC interrupt file implements (AIA
 /// specification: identities `1..=ids`, `ids` from 63 to 2047).
@@ -27,6 +26,17 @@ pub(super) const IMSIC_MIN_IDS: u32 = 63;
 
 /// Most interrupt identities an IMSIC interrupt file implements.
 pub(super) const IMSIC_MAX_IDS: u32 = 2047;
+
+/// The identity every hart's supervisor-level file takes its IPIs on: the
+/// lowest, which the file ranks above every other, so a claim returns a pending
+/// IPI ahead of any device's identity. No source is ever given it.
+pub(super) const IPI_EID: u32 = 1;
+
+/// The lowest identity a routed source or a message-signaled target can take:
+/// 0 is no identity, and [`IPI_EID`] is the IPIs'.
+pub(super) const FIRST_DEVICE_EID: u32 = 2;
+const _: () =
+    assert!(IPI_EID != 0 && IPI_EID < FIRST_DEVICE_EID && FIRST_DEVICE_EID < IMSIC_MIN_IDS);
 
 /// Largest hart index an APLIC `target` register holds in MSI delivery mode:
 /// its Hart Index field is bits 31:18, 14 bits wide.
@@ -260,17 +270,51 @@ pub(super) const fn imsic_reg_words(ids: u32) -> u32
     ids.saturating_add(1).div_ceil(64)
 }
 
-/// The lowest free identity in an EID row (`row[eid]` is free when identity
-/// `eid` is; entry 0, the reserved identity 0, is never taken), or `None` when
-/// every identity is taken.
+/// The lowest free identity a source can take in an EID row (`row[eid]` is free
+/// when identity `eid` is), from [`FIRST_DEVICE_EID`]: the entries below it,
+/// identity 0 and the IPIs', are never taken. `None` when every identity from
+/// there is taken.
 pub(super) fn lowest_free_eid(row: &[crate::irq::SlotEntry]) -> Option<u32>
 {
     let (index, _) = row
         .iter()
         .enumerate()
-        .skip(1)
+        .skip(FIRST_DEVICE_EID as usize)
         .find(|(_, entry)| entry.is_free())?;
     u32::try_from(index).ok()
+}
+
+/// The message that raises an IPI at the hart whose hart id is `hart`: the
+/// physical address of its supervisor-level file, whose first register is
+/// `seteipnum_le`, and the identity written there. `None` when `imsic` places
+/// no file for the hart.
+pub(super) fn ipi_message(imsic: &boot_protocol::ImsicLayout, hart: u32) -> Option<(u64, u32)>
+{
+    Some((imsic.s_file_address(u64::from(hart))?, IPI_EID))
+}
+
+/// What a claim through `stopei` returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Claimed
+{
+    /// No enabled identity was pending.
+    Nothing,
+    /// The IPIs' identity, [`IPI_EID`].
+    Ipi,
+    /// A source's identity.
+    Device(u32),
+}
+
+/// The claim a `stopei` value reports: the identity is its bits 26:16, 0 with
+/// nothing pending.
+pub(super) const fn claimed(stopei: u64) -> Claimed
+{
+    match ((stopei >> 16) & 0x7FF) as u32
+    {
+        0 => Claimed::Nothing,
+        IPI_EID => Claimed::Ipi,
+        eid => Claimed::Device(eid),
+    }
 }
 
 /// A routed APLIC source: the logical CPU whose IMSIC file it is delivered to,
@@ -527,21 +571,54 @@ mod tests
     }
 
     // Defect caught: identity 0 handed out (the IMSIC reserves it, so the
-    // source would never be claimed), a taken identity handed out twice, or
-    // a full row not reported.
+    // source would never be claimed) or the IPIs' identity (the source's
+    // interrupts would be taken as IPIs and never delivered), a taken identity
+    // handed out twice, or a full row not reported.
     #[test]
-    fn lowest_free_eid_skips_identity_zero_and_taken_ones()
+    fn lowest_free_eid_skips_the_reserved_identities_and_taken_ones()
     {
         use crate::irq::{Slot, SlotEntry};
-        let row: [SlotEntry; 4] = [const { SlotEntry::free() }; 4];
-        assert_eq!(lowest_free_eid(&row), Some(1));
-        row[1].store(Slot::Line(10));
-        row[3].store(Slot::Unbound);
+        let row: [SlotEntry; 5] = [const { SlotEntry::free() }; 5];
         assert_eq!(lowest_free_eid(&row), Some(2));
-        row[2].store(Slot::Line(0));
-        assert_eq!(lowest_free_eid(&row), None);
-        row[3].store(Slot::Free);
+        row[2].store(Slot::Line(10));
+        row[4].store(Slot::Unbound);
         assert_eq!(lowest_free_eid(&row), Some(3));
+        row[3].store(Slot::Line(0));
+        assert_eq!(lowest_free_eid(&row), None);
+        row[4].store(Slot::Free);
+        assert_eq!(lowest_free_eid(&row), Some(4));
+    }
+
+    // Defect caught: an IPI written to another hart's file, or as an identity
+    // a source can hold, or one sent for a hart the layout places no file for.
+    #[test]
+    fn an_ipi_is_the_reserved_identity_written_to_its_harts_own_file()
+    {
+        let imsic = boot_protocol::ImsicLayout {
+            base: 0x2800_0000,
+            ids: 255,
+            guest_index_bits: 1,
+            hart_index_bits: 2,
+            group_index_bits: 1,
+            group_index_shift: 24,
+        };
+        assert_eq!(ipi_message(&imsic, 0), Some((0x2800_0000, 1)));
+        assert_eq!(ipi_message(&imsic, 3), Some((0x2800_6000, 1)));
+        assert_eq!(ipi_message(&imsic, 5), Some((0x2900_2000, 1)));
+        assert_eq!(ipi_message(&imsic, 8), None);
+        assert_eq!(ipi_message(&boot_protocol::ImsicLayout::zero(), 0), None);
+    }
+
+    // Defect caught: a claimed IPI looked up as a device's identity (the
+    // shootdown or wake it announces is lost), or a device's taken as an IPI.
+    #[test]
+    fn a_claim_tells_the_ipi_from_a_device()
+    {
+        let stopei = |eid: u64| (eid << 16) | eid;
+        assert_eq!(claimed(0), Claimed::Nothing);
+        assert_eq!(claimed(stopei(1)), Claimed::Ipi);
+        assert_eq!(claimed(stopei(2)), Claimed::Device(2));
+        assert_eq!(claimed(stopei(2047)), Claimed::Device(IMSIC_MAX_IDS));
     }
 
     // Defect caught: a field lost or bled into another in the packed word, so
@@ -558,7 +635,7 @@ mod tests
         assert_eq!(SourceRoute::unpack(route.pack()), Some(route));
         let edge = SourceRoute {
             cpu: 0,
-            eid: 1,
+            eid: FIRST_DEVICE_EID,
             level: false,
         };
         assert_eq!(SourceRoute::unpack(edge.pack()), Some(edge));

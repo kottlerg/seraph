@@ -1481,7 +1481,7 @@ pub(crate) fn root_scope_read(msg: &IpcMessage, at: usize) -> Option<(u64, usize
 /// Whether `read` is the root scope at word `at` of `msg`: its scope the
 /// scope word, its label the message's own bytes of the label before the
 /// first NUL, borrowed in place.
-fn root_scope_is(read: &RootScope<'_>, msg: &IpcMessage, at: usize) -> bool
+pub(super) fn root_scope_is(read: &RootScope<'_>, msg: &IpcMessage, at: usize) -> bool
 {
     root_scope_read(msg, at).is_some_and(|(scope, len)| {
         let first = at.saturating_add(1).saturating_mul(WORD);

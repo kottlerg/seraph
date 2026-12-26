@@ -112,8 +112,9 @@ pub fn create_rounds(label: u64, endpoint: u64) -> Result<u32, u64>
 #[cfg(kani)]
 mod proofs
 {
-    /// Every protocol word, cap and label, with or without the send right. No
-    /// loop.
+    /// Every protocol word, cap and label, with or without the send right. The
+    /// one loop takes the two values of the right, so no unwind bound is
+    /// needed.
     #[kani::proof]
     fn every_creator_endpoint_takes_the_rounds_its_request_gives()
     {

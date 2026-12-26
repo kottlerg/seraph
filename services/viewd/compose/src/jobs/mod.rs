@@ -8,10 +8,11 @@
 //!
 //! [`Table`] holds each job and each launch view with what the view service
 //! keeps of it, a value of the caller's, and counts the processes a view is
-//! installed on, or held for ([`Lifetime`]). Every change that ends one takes it out of
-//! the table and hands it back in the same call: under the caller's lock, no
-//! process joins a view between the count that ends it and its removal, and
-//! the caller revokes what it was handed once the lock is dropped.
+//! installed on, or held for (`Lifetime`). Every change that ends one takes
+//! it out of the table and hands it back in the same call: under the caller's
+//! lock, no process joins a view between the count that ends it and its
+//! removal, and the caller revokes what it was handed once the lock is
+//! dropped.
 //!
 //! A process takes a [`Place`] before its install: one of the observers bound
 //! on the event queue procmgr posts the ends to. A place is given back when
@@ -30,6 +31,14 @@
 //! own. A view holds a place for its process, but for the view of a job's first
 //! process once that process ended, so a job's share bounds its views too, to
 //! one more.
+//!
+//! A view's serial names it in a node id, a job badge and an observer's tag, so
+//! the serial of a view that a process was, or may have been, given is never
+//! reused. That of a launch refused before its observer was bound is: no process
+//! holds a cap naming it and no end is posted for it ([`Table::failed`]). Each
+//! job is guaranteed [`VIEWS_GUARANTEED`] serials, and takes more only while
+//! they leave that many for each of the jobs a session holds, so no job's
+//! launches spend the serials of the others.
 //!
 //! Nothing here makes a syscall.
 
@@ -61,6 +70,13 @@ pub const EVENTS: u32 = 2048;
 // of jobs that ended before their observers did: at least one share.
 const _: () = assert!(EVENTS as usize >= (JOBS_MAX + 1) * PROCESSES_PER_JOB as usize);
 
+/// The launch views each job may launch in its life, whatever the other jobs
+/// launch: a job past them takes a serial only while more than as many for
+/// each of [`JOBS_MAX`] jobs are left (docs/limits.md).
+pub const VIEWS_GUARANTEED: u32 = 1 << 16;
+
+const _: () = assert!((JOBS_MAX as u64) * (VIEWS_GUARANTEED as u64) < 1 << SERIAL_BITS);
+
 /// What bounds a [`Table`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds
@@ -73,6 +89,8 @@ pub struct Bounds
     pub places: u32,
     /// The last serial of a job, and of a launch view.
     pub serials: u32,
+    /// The launch views each job is guaranteed.
+    pub guaranteed: u32,
 }
 
 impl Bounds
@@ -83,7 +101,19 @@ impl Bounds
         share: PROCESSES_PER_JOB,
         places: EVENTS,
         serials: (1 << SERIAL_BITS) - 1,
+        guaranteed: VIEWS_GUARANTEED,
     };
+}
+
+impl Bounds
+{
+    /// The view serials kept for the jobs still within their guarantee.
+    fn reserve(&self) -> u32
+    {
+        u32::try_from(self.jobs)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(self.guaranteed)
+    }
 }
 
 /// The identity of a job badge of the job `job` and the view `view`, 0 for the
@@ -317,6 +347,8 @@ struct Job<J>
     launched: bool,
     /// The places it holds, of its share.
     places: u32,
+    /// The serials its launch views took and did not give back.
+    serials: u32,
 }
 
 /// A launch view held.
@@ -329,8 +361,8 @@ struct View<V>
 }
 
 /// The jobs and launch views of a session, `J` what the caller keeps of a
-/// job and `V` of a view. A serial is never reused, so an end or a cap of
-/// one no longer held names nothing.
+/// job and `V` of a view. A job's serial is never reused, nor a view's that a
+/// process was given, so an end or a cap of one no longer held names nothing.
 #[derive(Debug)]
 pub struct Table<J, V>
 {
@@ -339,6 +371,9 @@ pub struct Table<J, V>
     views: BTreeMap<u32, View<V>>,
     next_job: u32,
     next_view: u32,
+    /// The serials below `next_view` given back, taken before it is: at most
+    /// one for each launch refused at once.
+    given_back: Vec<u32>,
     /// The places the jobs that ended left taken: those of the observers
     /// whose end is not received.
     left: u32,
@@ -356,6 +391,7 @@ impl<J, V> Table<J, V>
             views: BTreeMap::new(),
             next_job: 1,
             next_view: 1,
+            given_back: Vec::new(),
             left: 0,
         }
     }
@@ -388,6 +424,7 @@ impl<J, V> Table<J, V>
                 kept,
                 launched: false,
                 places: 0,
+                serials: 0,
             },
         );
         Ok(beside)
@@ -400,7 +437,7 @@ impl<J, V> Table<J, V>
     /// # Errors
     ///
     /// [`Refused::Stale`] when the job is not held, [`Refused::Limit`] when it
-    /// holds its share of the places or the serials are spent, and what `make` fails with; nothing is held then.
+    /// holds its share of the places or no serial is left for it, and what `make` fails with; nothing is held then.
     pub fn launch<T, E>(
         &mut self,
         job: u32,
@@ -408,15 +445,23 @@ impl<J, V> Table<J, V>
         make: impl FnOnce(u32) -> Result<(V, T), E>,
     ) -> Result<(Place, T), Refused<E>>
     {
+        let left = self.serials_left();
         let holder = self.jobs.get_mut(&job).ok_or(Refused::Stale)?;
-        let serial = self.next_view;
-        if holder.places >= self.bounds.share || serial > self.bounds.serials
+        let guaranteed = holder.serials < self.bounds.guaranteed;
+        if holder.places >= self.bounds.share
+            || left == 0
+            || !(guaranteed || left > self.bounds.reserve())
         {
             return Err(Refused::Limit);
         }
+        let serial = self.given_back.last().copied().unwrap_or(self.next_view);
         let (kept, beside) = make(serial).map_err(Refused::Make)?;
         holder.places = holder.places.saturating_add(1);
-        self.next_view = serial.saturating_add(1);
+        holder.serials = holder.serials.saturating_add(1);
+        if self.given_back.pop().is_none()
+        {
+            self.next_view = serial.saturating_add(1);
+        }
         self.views.insert(
             serial,
             View {
@@ -481,6 +526,17 @@ impl<J, V> Table<J, V>
             .is_some_and(|taken| taken <= self.bounds.places)
     }
 
+    /// The view serials left: those never taken, and those given back.
+    fn serials_left(&self) -> u32
+    {
+        let given_back = u32::try_from(self.given_back.len()).unwrap_or(u32::MAX);
+        self.bounds
+            .serials
+            .saturating_add(1)
+            .saturating_sub(self.next_view)
+            .saturating_add(given_back)
+    }
+
     /// Give back a place of the job `job`, or one it left when it ended.
     fn give_back(&mut self, job: u32)
     {
@@ -512,6 +568,10 @@ impl<J, V> Table<J, V>
     /// view's last. The place of a refused `bind` is given back. One bound, or
     /// possibly so, keeps it until its end is received, and a same-app child so
     /// observed keeps its view until then too.
+    ///
+    /// The serial of a launched process's view is given back with its place: no
+    /// install is committed before its observer is bound, so no process was
+    /// given a cap that names the view, and no end is posted that does.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "taking the place by value ends it: an install's outcome is told once"
@@ -521,6 +581,14 @@ impl<J, V> Table<J, V>
         if bind == Bind::Refused
         {
             self.give_back(place.job);
+            if place.joined == Joined::Launched
+            {
+                self.given_back.push(place.view);
+                if let Some(job) = self.jobs.get_mut(&place.job)
+                {
+                    job.serials = job.serials.saturating_sub(1);
+                }
+            }
         }
         let freed = match place.joined
         {

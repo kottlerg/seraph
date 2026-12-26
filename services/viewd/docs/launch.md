@@ -359,8 +359,8 @@ its nodes are those of the session view at the same paths, under the view's seri
 The declarations hold only in a session with owner storage; a session without it holds no
 `/settings`, `/containers` or `/groups` in any view.
 
-A node cap of a freed view names nothing: its serial is never reused in a session, and a lookup on
-it answers `NotFound`.
+A node cap of a freed view names nothing: the serial of a view a process was given is never reused
+in a session (§ Bounds), and a lookup on it answers `NotFound`.
 
 ---
 
@@ -369,7 +369,8 @@ it answers `NotFound`.
 procmgr posts the end of each launched process, and of each job, to one event queue, which a
 thread of the view service drains. Each observer is posted its end alone, which carries its view's
 serial, and an end for a serial no live view holds frees no view, as the end the observer of a
-launch refused after its bind posts: a serial is never reused.
+launch refused after its bind posts: the serial of a view whose observer was, or may have been,
+bound is never reused.
 
 - the first process of a job is observed through its job, as procmgr binds an observer on a handle
   that names a job's first process to the job, so its view lives until the job ends;
@@ -406,7 +407,7 @@ one lock, held for a lookup or a change, never across a call, and never with the
 | `GROUPS_HELD_MAX` | 256 groups in the session's table, never freed ([view.md](view.md) § The tree) | `LAUNCH_VIEW` and `ADOPT_LEADER` refused `LIMIT` |
 | `NAMED_MAX` | 16 named capabilities the session's view holds, `process_abi::GRANTED_MAX` (§ Named capabilities) | `NAMED_CAPS` refused `LIMIT` |
 | `GRANTED_PER_LAUNCH` | 15 named capabilities a launch grants, `GRANTED_MAX` less the job badge's entry, counting the floor entries held, which every install carries first | each further ask left out and logged |
-| Serials | 2^24 - 1 jobs and launch views each per session | refused `LIMIT` |
+| Serials | 2^24 - 1 jobs and launch views each per session; `VIEWS_GUARANTEED`, 65536 launch views for each job, whatever the others launch | refused `LIMIT` |
 | `REFERRALS_PER_JOB` | 4 tickets a job holds at once, pending or ended and unread; 64 a session (`JOBS_MAX` jobs) | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
 | `REFERRAL_TIMEOUT_MS` | 5000 ms a ticket stays pending | the ticket ends timed out |
 | Ticket serials | 2^64 - 1 per session | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
@@ -432,6 +433,12 @@ job starts only while a whole share is left for it beside those of the jobs held
 ended jobs left, so no job's processes refuse another job a launch, the leader's first launch of
 the next job among them. A `JOB_BADGE` is refused `LIMIT` while the places ended jobs left leave no
 whole share, and no end is lost.
+
+A launch takes its view's serial when its view is made. One refused before the child's observer was
+bound gives it back: the install commits only after the bind, so no process was given a capability
+that names the view, and no end names it. A job past `VIEWS_GUARANTEED` launches takes a serial only
+while more than that many for each of `JOBS_MAX` jobs are left, so a job that launches without end
+is refused at last, and leaves the leader and the other jobs theirs.
 
 ---
 

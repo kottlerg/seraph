@@ -219,7 +219,8 @@ const SMALL: Bounds = Bounds {
     jobs: 2,
     share: 3,
     places: 9,
-    serials: 1000,
+    serials: 40,
+    guaranteed: 5,
 };
 
 // Defect caught: a bound of the session that one job fills: its launch views,
@@ -325,4 +326,65 @@ fn a_tag_names_its_job_its_view_and_how_its_process_joined()
             assert_eq!(posted(tag, Posted::JobEnded), (job, view, end));
         }
     }
+}
+
+// Defect caught: a refused launch that spends its view's serial for good, so
+// that refused launches alone end every later launch of the session; or one given
+// back while an end that names it can still be posted.
+#[test]
+fn a_launch_refused_before_its_bind_spends_no_serial()
+{
+    let mut held = Held::new(SMALL);
+    let (job, _) = running(&mut held);
+    for _ in 0..200
+    {
+        let place = launch(&mut held, job, Ends::WithProcess).unwrap();
+        assert_eq!(place.view(), 2);
+        assert_eq!(held.failed(place, Bind::Refused), Some(gone(job, 2)));
+    }
+    // Two refused at once are each reused once.
+    let one = launch(&mut held, job, Ends::WithProcess).unwrap();
+    let two = launch(&mut held, job, Ends::WithProcess).unwrap();
+    assert_eq!((one.view(), two.view()), (2, 3));
+    assert!(held.failed(one, Bind::Refused).is_some());
+    let three = launch(&mut held, job, Ends::WithProcess).unwrap();
+    assert_eq!(three.view(), 2);
+    // One whose observer may be bound is not.
+    let tag = three.correlator();
+    assert!(held.failed(three, Bind::Bound).is_some());
+    assert_eq!(held.ended(tag, Posted::ProcessEnded), Ended::Nothing);
+    let four = launch(&mut held, job, Ends::WithProcess).unwrap();
+    assert_eq!(four.view(), 4);
+}
+
+// Defect caught: one job's launches spending every serial of the session, after
+// which no launch succeeds, the leader's included.
+#[test]
+fn a_job_past_its_guarantee_leaves_each_other_its_own()
+{
+    let mut held = Held::new(SMALL);
+    let (greedy, _) = running(&mut held);
+    let spend = |held: &mut Held, job| {
+        let place = launch(held, job, Ends::WithProcess)?;
+        let tag = installed(held, place);
+        assert!(matches!(
+            held.ended(tag, Posted::ProcessEnded),
+            Ended::View(_)
+        ));
+        Ok::<_, Refused<()>>(())
+    };
+    let mut launches = 1;
+    while spend(&mut held, greedy).is_ok()
+    {
+        launches += 1;
+    }
+    // Two jobs of five serials each are left.
+    assert_eq!(launches, 30);
+    let (other, _) = running(&mut held);
+    for _ in 0..4
+    {
+        assert_eq!(spend(&mut held, other), Ok(()));
+    }
+    assert_eq!(spend(&mut held, other), Err(Refused::Limit));
+    assert_eq!(spend(&mut held, greedy), Err(Refused::Limit));
 }

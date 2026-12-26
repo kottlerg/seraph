@@ -34,14 +34,14 @@
 //! of each launched process, and of each job, to one event queue a thread of
 //! its own drains ([`start`]): a process's end frees its launch view, a
 //! job's end frees the job and every view in it, and each freed badge's
-//! original is revoked, so no copy outlives what it names. A serial is
-//! never reused in a session, so a node cap of a freed view names nothing.
-//! Each observer's end carries its view's serial, and every observer is
-//! bound to be posted its end alone, so the queue holds an entry for each
-//! observer bound whose end is not yet received (`viewd_compose::jobs`). The first
-//! process of a job is observed through the job, as procmgr binds an
-//! observer on a handle that names a job to the job, so its view lives
-//! until the job ends.
+//! original is revoked, so no copy outlives what it names. The serial of a
+//! view a process was given is never reused in a session, so a node cap of a
+//! freed view names nothing. Each observer's end carries its job's and its
+//! view's serial, and every observer is bound to be posted its end alone, so
+//! the queue holds an entry for each observer bound whose end is not yet
+//! received (`viewd_compose::jobs`). The first process of a job is observed
+//! through the job, as procmgr binds an observer on a handle that names a job
+//! to the job, so its view lives until the job ends.
 //!
 //! `INHERIT_VIEW` on a job badge naming a launch view installs that view on a
 //! same-app child of its holder: a program of the view's own app that procmgr

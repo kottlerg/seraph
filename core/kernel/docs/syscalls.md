@@ -2278,7 +2278,10 @@ enumerate or stop the other threads of the space: procmgr's cap-revoke teardown 
 
 ### `SYS_THREAD_SET_PRIORITY` (37)
 
-Change a thread's scheduling priority after creation.
+Change a thread's scheduling priority after creation. In the tree only ktest calls it. It stays
+because no other call changes the level of a thread that exists: `SYS_CAP_CREATE_THREAD` sets one
+at creation alone, and a thread made again at another level loses its state and every capability
+held to it.
 
 **Arguments:**
 

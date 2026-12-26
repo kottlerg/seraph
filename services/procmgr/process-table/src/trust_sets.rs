@@ -25,8 +25,9 @@
 //!
 //! A tree creator is a [`CreatorRecord`]: the set it binds and the process
 //! that holds the session creator it was minted on, under whose identity its
-//! creates are made. It ends at [`TrustSets::release_creator`] or at that
-//! process's end.
+//! creates are made. A process holds at most
+//! `procmgr_labels::TREE_CREATORS_PER_PROCESS`. One ends at
+//! [`TrustSets::release_creator`] or at that process's end.
 //!
 //! An id is a record's slot in its table and the slot's generation, so an id
 //! of an ended record names nothing, never a later record in its slot.
@@ -37,7 +38,7 @@ use ipc::badge::{Badge, Rights};
 use ipc::procmgr_errors;
 use ipc::procmgr_labels::{
     INDEX_ADMIT_MAX, INDEX_HANDLES_PER_PROCESS, OpenIndexRequest, READ_MEMBER_NAME_MAX,
-    VERIFIED_INDEX,
+    TREE_CREATORS_PER_PROCESS, VERIFIED_INDEX,
 };
 
 /// Bits of an id holding the slot: the rest of a badge's 48 identity bits
@@ -331,10 +332,27 @@ pub enum TrustRefusal
 {
     /// The opener holds `INDEX_HANDLES_PER_PROCESS` handles.
     HandleLimit,
+    /// The minter holds `TREE_CREATORS_PER_PROCESS` tree creators.
+    CreatorLimit,
     /// No live record has the id.
     NotFound,
     /// The heap could not hold the record, or its table is full.
     OutOfMemory,
+}
+
+impl TrustRefusal
+{
+    /// The code a request refused so is answered with.
+    #[must_use]
+    pub const fn code(self) -> u64
+    {
+        match self
+        {
+            Self::HandleLimit | Self::CreatorLimit => procmgr_errors::LIMIT,
+            Self::NotFound => procmgr_errors::INVALID_BADGE,
+            Self::OutOfMemory => procmgr_errors::OUT_OF_MEMORY,
+        }
+    }
 }
 
 /// One table of records, by slot and generation.
@@ -529,11 +547,23 @@ impl TrustSets
             .count()
     }
 
+    /// The tree creators minted for `minter`.
+    #[must_use]
+    pub fn creators_of(&self, minter: u64) -> usize
+    {
+        self.creators
+            .live()
+            .filter(|held| held.minter == minter)
+            .count()
+    }
+
     /// Record the set of `roots` roots held in `run`, and the tree creator
     /// that binds it, minted for `minter` with `rights`; return the
     /// creator's id. The creator is the set's first holder.
     ///
     /// # Errors
+    /// [`TrustRefusal::CreatorLimit`] when `minter` holds
+    /// `TREE_CREATORS_PER_PROCESS` tree creators;
     /// [`TrustRefusal::OutOfMemory`] when a table cannot hold its record, or
     /// the list of freed runs cannot be kept room for the set; nothing is
     /// recorded.
@@ -545,6 +575,10 @@ impl TrustSets
         rights: Rights,
     ) -> Result<u64, TrustRefusal>
     {
+        if self.creators_of(minter) >= TREE_CREATORS_PER_PROCESS
+        {
+            return Err(TrustRefusal::CreatorLimit);
+        }
         let room = self.sets.live().count().saturating_add(1);
         self.freed
             .try_reserve(room)
@@ -612,7 +646,15 @@ impl TrustSets
     /// nothing.
     pub fn release_set(&mut self, id: u64)
     {
-        let last = match self.sets.get_mut(id)
+        Self::drop_hold(&mut self.sets, &mut self.freed, id);
+    }
+
+    /// [`Self::release_set`] on the set table `sets` and the freed list
+    /// `freed`, so [`Self::settle`] drops holds while it walks the tree
+    /// creators.
+    fn drop_hold(sets: &mut Slots<SetRecord>, freed: &mut Vec<HeldRun>, id: u64)
+    {
+        let last = match sets.get_mut(id)
         {
             Some(set) =>
             {
@@ -621,10 +663,10 @@ impl TrustSets
             }
             None => false,
         };
-        if last && let Some(Some(run)) = self.sets.remove(id).map(|set| set.run)
+        if last && let Some(Some(run)) = sets.remove(id).map(|set| set.run)
         {
             // Room was reserved when the set was added.
-            self.freed.push(run);
+            freed.push(run);
         }
     }
 
@@ -653,13 +695,18 @@ impl TrustSets
     /// Settle what the ended process `badge` held: end the tree creators
     /// minted for it and drop the hold of its own set `set`, and close its
     /// handles, whose runs and directories are returned for the caller to
-    /// release. Allocates nothing, so a process's end is served with no memory
-    /// left.
+    /// release. One pass over the tree creators, whatever number of them it
+    /// ends, since the caller holds the table lock. Allocates nothing, so a
+    /// process's end is served with no memory left.
     pub fn settle(&mut self, badge: u64, set: Option<u64>) -> IndexHolds
     {
-        while let Some(creator) = self.creators.remove_first(|c| c.minter == badge)
+        for slot in &mut self.creators.slots
         {
-            self.release_set(creator.set);
+            if slot.1.is_some_and(|creator| creator.minter == badge)
+                && let Some(creator) = Slots::take(slot)
+            {
+                Self::drop_hold(&mut self.sets, &mut self.freed, creator.set);
+            }
         }
         if let Some(set) = set
         {
@@ -1008,6 +1055,48 @@ mod tests
         let _ = sets.settle(50, None);
         assert_eq!(sets.tree_creator(minted).err(), Some(INVALID_BADGE));
         assert_eq!(sets.end_tree_creator(minted), Err(INVALID_BADGE));
+    }
+
+    // Defect caught: one holder of a session creator filling the tables every
+    // other shares with anchor sets and tree creators, records on procmgr's
+    // own heap that no account pays for; a released or ended creator still
+    // counted, so a minter at its bound never mints again.
+    #[test]
+    fn a_minter_holds_at_most_its_tree_creators()
+    {
+        let mut sets = TrustSets::default();
+        let mint = |sets: &mut TrustSets, minter| sets.add_set(None, 0, minter, Rights::NONE);
+        let first = mint(&mut sets, 40).unwrap();
+        for _ in 1..TREE_CREATORS_PER_PROCESS
+        {
+            mint(&mut sets, 40).unwrap();
+        }
+        assert_eq!(sets.creators_of(40), TREE_CREATORS_PER_PROCESS);
+        assert_eq!(mint(&mut sets, 40), Err(TrustRefusal::CreatorLimit));
+        // A refused mint records no set either.
+        assert_eq!(sets.sets(), TREE_CREATORS_PER_PROCESS);
+        mint(&mut sets, 50).unwrap();
+        sets.release_creator(first).unwrap();
+        mint(&mut sets, 40).unwrap();
+        assert_eq!(mint(&mut sets, 40), Err(TrustRefusal::CreatorLimit));
+        let _ = sets.settle(40, None);
+        assert_eq!((sets.creators_of(40), sets.creators_of(50)), (0, 1));
+        assert_eq!(sets.sets(), 1);
+        mint(&mut sets, 40).unwrap();
+    }
+
+    // Defect caught: a refusal at a process's own bound answered as a want of
+    // memory, which its sender would wait out.
+    #[test]
+    fn a_bound_is_answered_limit()
+    {
+        assert_eq!(TrustRefusal::HandleLimit.code(), procmgr_errors::LIMIT);
+        assert_eq!(TrustRefusal::CreatorLimit.code(), procmgr_errors::LIMIT);
+        assert_eq!(
+            TrustRefusal::OutOfMemory.code(),
+            procmgr_errors::OUT_OF_MEMORY
+        );
+        assert_eq!(TrustRefusal::NotFound.code(), procmgr_errors::INVALID_BADGE);
     }
 
     // Defect caught: the minter's end leaving its tree creators live, its

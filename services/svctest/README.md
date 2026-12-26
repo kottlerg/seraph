@@ -100,7 +100,7 @@ services/svctest/
         │                      #   then its main thread, each by an exit syscall it is pointed at
         ├── threading.rs       # Threads, per-thread stdio/alloc, TLS, identity, sync primitives;
         │                      # spawn priority; heap lock under cross-class contention
-        ├── procmgr.rs         # `Command` spawn, cwd, errors; refusals; DMA hold;
+        ├── procmgr.rs         # `Command` spawn, cwd, errors; refusals;
         │                      # large-module create; death queues; logd death
         │                      # forward; init reap; the release fixtures refused
         │                      # by both creates (`procmgr_release_refusals`);
@@ -205,7 +205,8 @@ services/svctest/
         │                      #   READ_MEMBER's bad handle refused before
         │                      #   admission
         ├── thread_bound.rs    # The threads one process registers with procmgr, refused
-        │                      #   `THREAD_LIMIT` at `REGISTERED_THREADS_MAX`
+        │                      #   `THREAD_LIMIT` at `REGISTERED_THREADS_MAX`, past the free ones
+        │                      #   for pages of its own account
         ├── job_control.rs     # procmgr STOP, CONTINUE, STOP_SELF and OBSERVE: a call in
         │                      #   flight across a stop, a delegate's hold refused, a stop
         │                      #   of itself, a stopped process destroyed, captures of a

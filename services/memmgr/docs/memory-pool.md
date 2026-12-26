@@ -1957,23 +1957,25 @@ parent outside the reserve; procmgr relays the max the node took to the creator 
 usage with `QUERY_MEMORY_USAGE`.
 
 **Server-side charges.** Memory a server spends on a client's behalf is charged to the server's
-node, not to the client's. procmgr keeps, for each live process, its process-table entry (800
-bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two death-observer nodes
-(40 bytes each), up to 8 observers bound by procmgr's `OBSERVE` (a capability slot and 24 bytes
-each), for a process created from an app, its identity record (at most 894 bytes) and, for the
-first process of a job, the job's record (144 bytes) and up to 8 observers of the job,
-about 1.2 to 4.5 KiB with the growth of their containers, and 96 bytes for each
-thread it registers. Every page of the process itself, at least 55 (its address-space and `CSpace`
-slabs, its thread, its `ProcessInfo` page and the rest of its image), is requested on its own
-account and charged to its own node, in its creator's subtree, so procmgr's share is at most 2.0%
-of what that node pays, and it goes with the process. A create the max of the child's node or of an
-ancestor refuses fails with procmgr's `LIMIT`
-([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 1, **Memory
-max and reserve**). vfsd's lookups keep no per-client state: the capability a lookup derives leaves
-with its reply. A server can charge such state to its client, with a grant charged to the node of a
-charge-only handle the client hands it (Node handles, below). vfsd does so for a session of its
-session minter ([services/vfsd/docs/vfs-ipc-interface.md](../../vfsd/docs/vfs-ipc-interface.md) §
-Session minter), procmgr for the anchor set of a process tree
+node, not to the client's. procmgr keeps, for each live process, its process-table entry (824
+bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two death-observer nodes (40
+bytes each), up to 8 observers bound by procmgr's `OBSERVE` (a capability slot and 24 bytes each),
+for a process created from an app, its identity record (at most 894 bytes) and, for the first
+process of a job, the job's record (144 bytes) and up to 8 observers of the job, about 1.2 to 4.5
+KiB with the growth of their containers, and 96 bytes for each of the first 16 threads it registers
+(past them the process pays a page of its own for every 32,
+[services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 22). Every
+page of the process itself, at least 55 (its address-space and `CSpace` slabs, its thread, its
+`ProcessInfo` page and the rest of its image), is requested on its own account and charged to its
+own node, in its creator's subtree, so procmgr's share is at most 2.8% of what that node pays, and
+it goes with the process. A create the max of the child's node or of an ancestor refuses fails with
+procmgr's `LIMIT` ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) §
+Label 1, **Memory max and reserve**). vfsd's lookups keep no per-client state: the capability a
+lookup derives leaves with its reply. A server can charge such state to its client, with a grant
+charged to the node of a charge-only handle the client hands it (Node handles, below). vfsd does so
+for a session of its session minter
+([services/vfsd/docs/vfs-ipc-interface.md](../../vfsd/docs/vfs-ipc-interface.md) § Session minter),
+procmgr for the anchor set of a process tree
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 57), the
 set's roots held in pages charged to the node until its tree creator and the last process recorded
 with it have ended, and fatfs for a filesystem session

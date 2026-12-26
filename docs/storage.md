@@ -425,9 +425,9 @@ The supported failure-handling primitives are:
   mount below `/`. vfsd stops resolving lookups across it and sends the
   driver `FS_UNMOUNT`; the driver refuses an unforced unmount `BUSY`
   while a file is open, and the mount is kept. Otherwise vfsd tears the
-  driver down without relying on its answer: it revokes the partition
-  cap, revokes the driver's namespace endpoint, waits a bounded time for
-  the driver's death and destroys its process. The endpoint's revocation
+  driver down without relying on its answer: it retires the
+  partition grant, revokes the driver's namespace endpoint, waits a bounded
+  time for the driver's death and destroys its process. The endpoint's revocation
   cascades through the kernel derivation graph and invalidates every cap
   derived from it: vfsd's caps for the mount, the `MOUNT` caller's copy,
   and every node cap, open file and working directory a client holds

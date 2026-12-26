@@ -24,6 +24,7 @@ use std::os::seraph::MemoryPressure;
 use svctest_fixtures::Fixture;
 
 use super::fixtures;
+use super::session_servers::ServersUp;
 use super::sessiond::crashme_path;
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
@@ -231,6 +232,7 @@ fn oom_policy_phase(caps: &Caps)
         return;
     }
     let config = oomd_config(phase);
+    let up = ServersUp::await_all(caps, phase);
     await_level(MemoryPressure::Normal, phase, "before the fill");
     let fixture = super::svcmgr::provided_endpoint(hog::NAME, phase);
     let (first, idle) = probe(fixture, phase, "PROBE before the fill");
@@ -254,11 +256,11 @@ fn oom_policy_phase(caps: &Caps)
 
     if config.mode == oomd_policy::Mode::Stop
     {
-        stop_case(caps, fixture, config, before, phase);
+        stop_case(caps, up, fixture, config, before, phase);
     }
     else
     {
-        no_stop_case(caps, fixture, config, first, before, phase);
+        no_stop_case(caps, up, fixture, config, first, before, phase);
     }
 
     let (next, pages) = probe(fixture, phase, "PROBE after the stop");
@@ -276,7 +278,14 @@ fn oom_policy_phase(caps: &Caps)
 }
 
 /// The stop case of [`oom_policy_phase`].
-fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lines, phase: &str)
+fn stop_case(
+    caps: &Caps,
+    up: ServersUp,
+    fixture: u64,
+    config: oomd_policy::Config,
+    before: Lines,
+    phase: &str,
+)
 {
     let job = fixtures::staged(Fixture::Stopsrc).then(|| Job::start(phase));
     let session = Held::start(caps, phase);
@@ -302,7 +311,7 @@ fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lin
         Toucher::start(caps, phase)
     });
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    let pages = hog_call(fixture, phase);
+    let pages = hog_call(up, fixture, phase);
     // The write waits for oomd to have stopped every program, so that a stop
     // of one frees no memory while it is held. With the gate set, oomd's acts
     // after that stop nothing; once memhog's top-up has taken back the last
@@ -385,6 +394,7 @@ fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lin
 /// `OOMD_STOP=no`).
 fn no_stop_case(
     caps: &Caps,
+    up: ServersUp,
     fixture: u64,
     config: oomd_policy::Config,
     first: u64,
@@ -406,7 +416,7 @@ fn no_stop_case(
         .find(|c| c.name == "memhog")
         .map_or(0, |c| c.key);
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    let pages = hog_call(fixture, phase);
+    let pages = hog_call(up, fixture, phase);
     let _ = syscall::thread_sleep(watch_ms);
     let level = std::os::seraph::memory_pressure();
     let (same, held) = probe(fixture, phase, "PROBE past the grace");
@@ -475,8 +485,9 @@ pub(super) fn gate_staged(phase: &str) -> bool
     staged
 }
 
-/// Hold the level at `CRITICAL` for `phase`, through the `memhog` fixture,
-/// which the staged set must declare ([`super::fixtures`]): wait for
+/// Hold the level at `CRITICAL` for `phase`, which has awaited the boot
+/// servers ([`ServersUp`]), through the `memhog` fixture, which the staged set
+/// must declare ([`super::fixtures`]): wait for
 /// `NORMAL`, have the fixture fill the pool down to the growth floor, run
 /// `during` once the level reads `CRITICAL`, have the fixture stopped once
 /// `during` has returned, and wait for the level to fall back to `NORMAL`.
@@ -496,7 +507,7 @@ pub(super) fn gate_staged(phase: &str) -> bool
 /// within [`NORMAL_WAIT`]. `during`, the reads of the level and the stop must
 /// allocate nothing and write no log line; the stack they use is touched before
 /// the fill.
-pub(super) fn critical_window(caps: &Caps, phase: &str, during: impl FnOnce())
+pub(super) fn critical_window(caps: &Caps, up: ServersUp, phase: &str, during: impl FnOnce())
 {
     let stops = oomd_config(phase).mode == oomd_policy::Mode::Stop;
     await_level(MemoryPressure::Normal, phase, "before the fill");
@@ -531,7 +542,7 @@ pub(super) fn critical_window(caps: &Caps, phase: &str, during: impl FnOnce())
         source
     });
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    let _ = hog_call(fixture, phase);
+    let _ = hog_call(up, fixture, phase);
     await_level(MemoryPressure::Critical, phase, "after the fill");
     during();
     if let Some(source) = gate
@@ -566,10 +577,12 @@ pub(super) fn elapsed_us() -> u64
         .unwrap_or_else(|e| panic!("system_info(ElapsedUs) failed ({e})"))
 }
 
-/// Have the fixture fill the pool down to the growth floor: the pages it holds
-/// once the level has settled at `CRITICAL`. Allocates nothing.
-fn hog_call(fixture: u64, phase: &str) -> u64
+/// Have the fixture fill the pool down to the growth floor, with the boot
+/// servers up: the pages it holds once the level has settled at `CRITICAL`.
+/// Allocates nothing.
+fn hog_call(up: ServersUp, fixture: u64, phase: &str) -> u64
 {
+    up.spend();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { ipc::ipc_call(fixture, &ipc::IpcMessage::new(hog::HOG), ipc_buf) }

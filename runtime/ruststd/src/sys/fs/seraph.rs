@@ -747,7 +747,7 @@ fn walk_components(
     })
 }
 
-/// Delete every capability of `reply`, a reply no result is taken from.
+/// Delete every capability of `reply`, a reply no capability is taken from.
 fn delete_reply_caps(reply: &IpcMessage)
 {
     for &cap in reply.caps()
@@ -953,6 +953,9 @@ fn write_inline(
         // SAFETY: ipc_buf is the registered IPC buffer.
         let reply = unsafe { deadline_call(file_cap, &msg, ipc_buf) }
             .map_err(|e| call_error(file_cap, e, "seraph fs: FS_WRITE ipc_call failed"))?;
+        // No reply of § Label 4 carries one, and a server may answer this
+        // loop many times.
+        delete_reply_caps(&reply);
         if reply.label != fs_errors::EXTENDED
         {
             break reply;

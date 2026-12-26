@@ -1209,6 +1209,17 @@ fn release_gate_refuses(release: u64)
 /// leaves unanswered.
 const STALLED_WRITE: usize = 2;
 
+/// Offset of the `write-child`'s inline write, past every length the fake fs
+/// answers it.
+const FAR_WRITE_AT: u64 = 1 << 20;
+
+/// Its payload, below the frame path's threshold.
+const FAR_WRITE: &[u8] = b"far away";
+
+/// The `FS_WRITE`s of that write the fake fs answers `EXTENDED` before it
+/// takes the payload.
+const EXTENDED_REPLIES: usize = 3;
+
 /// What the fake fs of [`std_frame_write_interrupted_phase`] saw of the
 /// `write-child`'s writes.
 #[derive(Default)]
@@ -1224,6 +1235,8 @@ struct FakeWriteReport
     /// Whether each `FS_WRITE_MEMORY`'s page held that write's bytes
     /// ([`write_fill`]) and zeros after them, in order.
     contents: Vec<bool>,
+    /// The offset and payload length of each `FS_WRITE`.
+    inline_writes: Vec<(u64, u64)>,
 }
 
 /// The byte the `write-child`'s `index`-th write (from 0) fills its chunk
@@ -1281,6 +1294,10 @@ fn lent_page_holds(cap: u64, fill: u8) -> bool
 /// child checks its write-frame memmgr calls after each step
 /// ([`write_child_main`]). The fake also maps each write's page and checks
 /// that it holds that write's bytes, the reused frame's and the fresh one's.
+/// The child then makes one inline write, which the fake answers `EXTENDED`
+/// [`EXTENDED_REPLIES`] times and then takes, each reply with a capability no
+/// `FS_WRITE` reply may carry (services/fs/docs/fs-driver-protocol.md § Label
+/// 4): std sends the same request each time and keeps none of them.
 pub fn std_frame_write_interrupted_phase(_: &Caps)
 {
     use std::os::seraph::process::CommandExt;
@@ -1317,7 +1334,8 @@ pub fn std_frame_write_interrupted_phase(_: &Caps)
         "std_frame_write_interrupted: write-child exited {status}; 2 = the open failed, \
          3/5/9 = a write the fake answered failed, 7 = the unanswered write succeeded, \
          4/6/8/10/11 = its write-frame memmgr calls after the 1st, 2nd, 3rd and 4th write and \
-         the drop were not 1, 1, 1, 2, 3"
+         the drop were not 1, 1, 1, 2, 3, 12 = the inline write failed, 13 = it left the child \
+         more capabilities"
     );
     assert_eq!(
         report.write_caps,
@@ -1334,6 +1352,11 @@ pub fn std_frame_write_interrupted_phase(_: &Caps)
         [true, true, true, true],
         "each FS_WRITE_MEMORY's page must hold that write's bytes and zeros after them"
     );
+    assert_eq!(
+        report.inline_writes,
+        [(FAR_WRITE_AT, FAR_WRITE.len() as u64); EXTENDED_REPLIES + 1],
+        "each EXTENDED answer to FS_WRITE must be met with the same request"
+    );
     assert_eq!(report.closes, 1, "the File's drop must send one FS_CLOSE");
 }
 
@@ -1342,13 +1365,16 @@ pub fn std_frame_write_interrupted_phase(_: &Caps)
 /// memmgr calls (`std::os::seraph::fs::write_frame_memmgr_calls`) after each:
 /// the first takes a frame (1), the second reuses it (1), the third, which the
 /// fake leaves unanswered, fails and abandons it (1), the fourth takes a fresh
-/// one (2), and the drop returns only that one (3). Exit codes: 0 as expected,
-/// 2 the open failed, 3, 5 and 9 an answered write failed, 7 the unanswered
-/// write succeeded, 4, 6, 8, 10 and 11 a count after the 1st, 2nd, 3rd and
-/// 4th write and the drop was wrong.
+/// one (2), and the drop returns only that one (3). Before the drop it writes
+/// [`FAR_WRITE`] inline at [`FAR_WRITE_AT`] and counts its capabilities around
+/// it. Exit codes: 0 as expected, 2 the open failed, 3, 5 and 9 an answered
+/// write failed, 7 the unanswered write succeeded, 4, 6, 8, 10 and 11 a count
+/// after the 1st, 2nd, 3rd and 4th write and the drop was wrong, 12 the inline
+/// write failed, 13 it left more capabilities than before it, or their count
+/// could not be read.
 fn write_child_main() -> !
 {
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
 
     let calls = std::os::seraph::fs::write_frame_memmgr_calls;
     let mut f = std::fs::OpenOptions::new()
@@ -1380,6 +1406,21 @@ fn write_child_main() -> !
         {
             std::process::exit(count_code);
         }
+    }
+    let slots = || {
+        let cspace = std::os::seraph::startup_info().self_cspace;
+        syscall::cap_info(cspace, syscall_abi::CAP_INFO_CSPACE_USED)
+            .unwrap_or_else(|_| std::process::exit(13))
+    };
+    let held = slots();
+    if f.seek(SeekFrom::Start(FAR_WRITE_AT)).is_err()
+        || !matches!(f.write(FAR_WRITE), Ok(n) if n == FAR_WRITE.len())
+    {
+        std::process::exit(12);
+    }
+    if slots() > held
+    {
+        std::process::exit(13);
     }
     drop(f);
     if made() != 3
@@ -1431,11 +1472,44 @@ fn fake_write_memory(
     })
 }
 
+/// The fake fs's `FS_WRITE` on `/a`'s open: record it and answer the first
+/// [`EXTENDED_REPLIES`] `EXTENDED`, each with a longer length, and a later one
+/// as taken whole. Every reply carries a capability, a zero-rights copy of
+/// `ep`, that the protocol does not allow.
+fn fake_inline_write(
+    ep: u64,
+    msg: &ipc::IpcMessage,
+    report: &mut FakeWriteReport,
+) -> ipc::IpcMessage
+{
+    let earlier = report.inline_writes.len();
+    let len = msg.label >> 16;
+    report.inline_writes.push((msg.word(0), len));
+    let (label, word) = if earlier < EXTENDED_REPLIES
+    {
+        // Fewer than three earlier ones, so the OR adds 512 bytes for each.
+        (
+            ipc::fs_errors::EXTENDED,
+            FAKE_FS_FILE_SIZE | ((earlier as u64) << 9),
+        )
+    }
+    else
+    {
+        (ipc::fs_errors::SUCCESS, len)
+    };
+    let extra = syscall::cap_derive(ep, 0).expect("fake fs: extra cap derive failed");
+    ipc::IpcMessage::builder(label)
+        .word(0, word)
+        .cap(extra)
+        .build()
+}
+
 /// Serve the fake fs of [`std_frame_write_interrupted_phase`] on `ep` until
 /// the spawner's stop message: `/a`'s lookup, session and open as
 /// [`fake_fs_serve`] answers them, each `FS_WRITE_MEMORY` on its open as
-/// [`fake_write_memory`] says, and its `FS_CLOSE`, counted. An unanswered
-/// write's caller is released by the next receive. Anything else is refused.
+/// [`fake_write_memory`] says, each `FS_WRITE` as [`fake_inline_write`] says,
+/// and its `FS_CLOSE`, counted. An unanswered write's caller is released by
+/// the next receive. Anything else is refused.
 fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -1487,6 +1561,10 @@ fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
                 Some(reply) => reply,
                 None => continue,
             }
+        }
+        else if opcode == ipc::fs_labels::FS_WRITE && msg.badge == FAKE_FS_OPEN_BASE + 1
+        {
+            fake_inline_write(ep, &msg, &mut report)
         }
         else
         {

@@ -1337,13 +1337,12 @@ pub(crate) unsafe fn current_tcb() -> *mut crate::sched::thread::ThreadControlBl
 /// [`pin_slot`] reads the slot's tag, generation, rights, badge, and object
 /// inside the slot's read section, entered with a compare-and-swap on an
 /// occupied, unclosed header word of the handle's generation, and takes a
-/// reference on the object before it leaves; when it cannot enter, it does
-/// the same under the slot's `CSpace` lock. Every path that frees an occupied
+/// reference on the object before it leaves; a slot too busy for that is
+/// entered under the `CSpace` lock. Every path that frees an occupied
 /// slot closes it, waits for the readers inside to leave, and clears it
 /// before it releases the reference the slot held (the pin invariant of
 /// core/kernel/docs/capability-internals.md § Kernel Object Reference
-/// Counting and § Lockless Lookup), so a slot entered occupied, or found
-/// occupied under the lock, names an object whose count is not zero, and the
+/// Counting and § Lockless Lookup), so a slot entered occupied names an object whose count is not zero, and the
 /// increment cannot revive a freed object. The
 /// reference is a kernel-internal owner: neither a concurrent delete of the
 /// last capability nor a revoke of an ancestor by another holder can free the
@@ -1560,7 +1559,7 @@ pub(crate) fn running_cspace() -> Result<*mut crate::cap::cspace::CSpace, Syscal
 /// `cspace` must be null or the `CSpace` bound to the calling (running)
 /// thread, and the caller must be in syscall context with interrupts disabled
 /// and hold no lock: the slot's read section is entered here, and the
-/// `CSpace` lock is taken when the section cannot be. A bound `CSpace`
+/// `CSpace` lock is taken when the slot is too busy to enter without it. A bound `CSpace`
 /// outlives the call, because its refcount-0 teardown first stops every bound
 /// thread and waits until it is off every CPU (`sched::stop_threads_bound_to`).
 #[cfg(not(test))]
@@ -1595,11 +1594,10 @@ pub(crate) unsafe fn pin_slot(
 /// - Tag mismatch → [`SyscallError::InvalidCapability`].
 /// - Insufficient rights → [`SyscallError::InsufficientRights`].
 ///
-/// Every check reads the header word the read section was entered on (or the
-/// one read under the `CSpace` lock on the fallback), a snapshot no writer
-/// changes while the lookup is inside, so a slot being cleared concurrently
-/// answers `InvalidCapability`, never a rights refusal read from a
-/// half-cleared slot.
+/// Every check reads the header word the read section was entered on, a
+/// snapshot no writer changes while the lookup is inside, so a slot being
+/// cleared concurrently answers `InvalidCapability`, never a rights refusal
+/// read from a half-cleared slot.
 ///
 /// # Safety
 /// As for [`pin_slot`]; the returned [`PinnedCap`] carries the drop rules.
@@ -1625,10 +1623,8 @@ pub(crate) unsafe fn lookup_cap<K: crate::cap::slot::CapKind>(
 /// closes the slot and waits until every lookup inside has left before it
 /// writes the slot or its caller releases the slot's reference, so an
 /// object read inside the section is live while the section's pin lands.
-/// A word that names no capability of the handle's generation answers
-/// without entering. A closing slot, a full reader count, or
-/// [`ENTER_TRIES`](crate::cap::slot_header::ENTER_TRIES) lost entries send
-/// the lookup to the `CSpace` lock instead, under which no free runs.
+/// A word that names no capability of the handle's generation, or whose slot is
+/// closing for a free, answers without entering.
 ///
 /// The checks are folded into the returned object as data: the object pointer
 /// is selected through `nospec::mask_if` over all of them, so on a path that
@@ -1654,8 +1650,6 @@ unsafe fn pin_checked(
     required: crate::cap::slot::Rights,
 ) -> Result<PinnedCap, SyscallError>
 {
-    use crate::cap::slot_header::Entry;
-
     if cspace.is_null()
     {
         return Err(SyscallError::InvalidCapability);
@@ -1685,45 +1679,15 @@ unsafe fn pin_checked(
     {
         return Err(SyscallError::InvalidCapability);
     };
-    let found = match slot.header().enter(generation)
-    {
-        Entry::Entered(word) =>
-        {
-            let found = Snapshot::read(slot, word, generation, tag, required);
-            found.pin();
-            slot.header().exit();
-            found
-        }
-        // No capability of the handle's generation: the answer carries no
-        // object, so no check of the word needs folding into one.
-        Entry::Stale(_) => return Err(SyscallError::InvalidCapability),
-        Entry::Locked => pin_locked(cs, slot, generation, tag, required),
-    };
-    found.into_pinned()
-}
-
-/// [`pin_checked`]'s fallback: read the slot and pin its object under the
-/// `CSpace` lock, under which no free runs. Out of line and cold, so the
-/// lockless path stays small enough to inline into its callers.
-#[cfg(not(test))]
-#[cold]
-#[inline(never)]
-fn pin_locked(
-    cs: &crate::cap::cspace::CSpace,
-    slot: &crate::cap::slot::CapabilitySlot,
-    generation: u32,
-    tag: Option<crate::cap::slot::CapTag>,
-    required: crate::cap::slot::Rights,
-) -> Snapshot
-{
-    let lock = &cs.lock;
-    // SAFETY: lock_raw pairs with the unlock_raw below.
-    let saved = unsafe { lock.lock_raw() };
-    let found = Snapshot::read(slot, slot.word(), generation, tag, required);
+    // No capability of the handle's generation: the answer carries no object,
+    // so no check of the word needs folding into one.
+    let word = cs
+        .enter_slot(slot, generation)
+        .ok_or(SyscallError::InvalidCapability)?;
+    let found = Snapshot::read(slot, word, generation, tag, required);
     found.pin();
-    // SAFETY: paired with the lock_raw above.
-    unsafe { lock.unlock_raw(saved) };
-    found
+    slot.header().exit();
+    found.into_pinned()
 }
 
 /// One read of a slot for [`pin_checked`]: its checks against the handle,
@@ -1745,10 +1709,9 @@ struct Snapshot
 #[cfg(not(test))]
 impl Snapshot
 {
-    /// Check `word`, the slot's header word as entered or as read under the
-    /// lock, against the handle's `generation`, `tag` and `required`, and
-    /// read the slot's badge and object. The object is masked out unless
-    /// every check passes.
+    /// Check `word`, the slot's header word as entered, against the handle's
+    /// `generation`, `tag` and `required`, and read the slot's badge and
+    /// object. The object is masked out unless every check passes.
     fn read(
         slot: &crate::cap::slot::CapabilitySlot,
         word: crate::cap::slot_header::HeaderWord,
@@ -1759,7 +1722,7 @@ impl Snapshot
     {
         use crate::arch::nospec;
 
-        let live = word.live(generation);
+        let live = word.live_entered(generation);
         let typed = tag.is_none() | (tag == Some(word.tag()));
         let held = word.rights().contains(required);
         let usable = nospec::mask_if(live & typed & held);
@@ -1780,20 +1743,19 @@ impl Snapshot
     }
 
     /// Take the caller's reference on the object when every check passed.
-    /// Called inside the slot's read section or under its `CSpace` lock,
-    /// where the slot's own reference keeps the object's count above zero
-    /// until this one lands.
+    /// Called inside the slot's read section, where the slot's own reference
+    /// keeps the object's count above zero until this one lands.
     fn pin(&self)
     {
         // `object` is `Some` only when every check passed: `read` selects it
         // through them.
         if let Some(obj) = self.object
         {
-            // SAFETY: the slot was read occupied inside its read section or
-            // under the held lock. A free closes and drains the section, and
-            // runs under that lock, before its caller releases the slot's
-            // reference, so obj names a live object whose count is at least
-            // one, and this inc_ref lands before any release can reach zero.
+            // SAFETY: the slot was read occupied inside its read section, in
+            // which this call still is. A free closes and drains the section
+            // before its caller releases the slot's reference, so obj names a
+            // live object whose count is at least one, and this inc_ref lands
+            // before any release can reach zero.
             unsafe { obj.as_ref() }.inc_ref();
         }
     }

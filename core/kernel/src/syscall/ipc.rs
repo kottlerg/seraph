@@ -232,7 +232,7 @@ fn write_cap_results(buf: Option<UserPage>, handles: &[u64])
 /// the predicate for every cap-transfer direction — `sys_ipc_call`'s and
 /// `deposit_reply`'s fail-fast rejects on the running thread's own `CSpace`
 /// ([`prevalidate_sender_caps`]), and `transfer_caps`' validation under the
-/// locks it moves under. A refusal detected only after a caller has blocked
+/// lock it moves under. A refusal detected only after a caller has blocked
 /// degrades to zero-cap delivery without notifying the sender, which is why
 /// the call path must run both before parking.
 #[cfg(not(test))]
@@ -251,18 +251,16 @@ fn prevalidate_transfer_slots(cs: &CSpace, handles: &[u64]) -> Result<(), Syscal
             return Err(SyscallError::InvalidArgument);
         }
         let slot = cs.slot(idx).ok_or(SyscallError::InvalidCapability)?;
-        if slot.tag() == CapTag::Null
-        {
-            return Err(SyscallError::InvalidCapability);
-        }
-        // Stale handle to a recycled slot: the wire carries the sender's
+        // One read of the header word, which decides on one capability. A stale
+        // handle to a recycled slot is refused: the wire carries the sender's
         // generation, so a transfer that would otherwise move the slot's
         // current occupant fails closed instead (#349).
-        if slot.generation() != syscall::cap_handle_gen(handle)
+        let word = slot.word();
+        if !word.live(syscall::cap_handle_gen(handle))
         {
             return Err(SyscallError::InvalidCapability);
         }
-        if slot.pinned()
+        if word.pinned()
         {
             return Err(SyscallError::InvalidState);
         }
@@ -271,39 +269,204 @@ fn prevalidate_transfer_slots(cs: &CSpace, handles: &[u64]) -> Result<(), Syscal
 }
 
 /// The fail-fast checks a sender's caps pass before it blocks or its reply
-/// commits, both under `cs`'s lock: [`prevalidate_transfer_slots`], then the
-/// reference ceiling of each cap's object
-/// ([`check_transfer_ref_limits`](crate::cap::transfer::check_transfer_ref_limits)).
-/// The checks are advisory, since the derivation lock is not held (the
-/// in-flight pin can change before the transfer); `transfer_caps` repeats both
-/// under the locks it moves under.
+/// commits: [`prevalidate_transfer_slots`], then the reference ceiling of each
+/// cap's object, read inside its slot's read section, which keeps the object
+/// live. The checks are advisory, since the derivation lock is not held (a slot
+/// can be freed, or gain an in-flight pin, before the transfer);
+/// `transfer_caps` repeats both under the lock it moves under.
 ///
 /// # Safety
 ///
-/// `cs` must be the running thread's bound, live `CSpace`; no `CSpace` lock
-/// may be held by the caller.
+/// `cs` must be the running thread's bound, live `CSpace`, in syscall context
+/// with interrupts disabled and no `CSpace` lock or `DERIVATION_LOCK` held.
 #[cfg(not(test))]
 unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<(), SyscallError>
 {
     // SAFETY: caller contract: cs is the running thread's live CSpace.
-    let lock = unsafe { &(*cs).lock };
-    // SAFETY: lock_raw pairs with the unlock_raw below.
-    let saved = unsafe { lock.lock_raw() };
-    // SAFETY: caller contract: cs is live.
-    let cs_ref = unsafe { &*cs };
-    let r = prevalidate_transfer_slots(cs_ref, handles).and_then(|()| {
-        // SAFETY: caller contract: cs is live.
-        let cs_ref = unsafe { &*cs };
-        // SAFETY: the CSpace lock is held, so the slots validated above stay
-        // occupied, and each occupied slot's object live, for the ceiling
-        // check, which re-resolves every slot under the same hold.
-        unsafe { crate::cap::transfer::check_transfer_ref_limits(cs_ref, handles) }
-    });
-    // SAFETY: caller contract: cs is live.
-    let lock = unsafe { &(*cs).lock };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { lock.unlock_raw(saved) };
-    r
+    let cs = unsafe { &*cs };
+    prevalidate_transfer_slots(cs, handles)?;
+    for &handle in handles
+    {
+        let slot = cs
+            .slot(syscall::cap_handle_index(handle))
+            .ok_or(SyscallError::InvalidCapability)?;
+        let generation = syscall::cap_handle_gen(handle);
+        let word = cs
+            .enter_slot(slot, generation)
+            .ok_or(SyscallError::InvalidCapability)?;
+        let at_limit = slot
+            .object_for(word, generation)
+            // SAFETY: inside the slot's read section, so the slot keeps its
+            // reference on the object.
+            .is_some_and(|o| unsafe { o.as_ref() }.at_ref_limit());
+        slot.header().exit();
+        if at_limit
+        {
+            return Err(SyscallError::QuotaExceeded);
+        }
+    }
+    Ok(())
+}
+
+/// The moves one message's transfer began: what each still owes once
+/// `DERIVATION_LOCK` is released.
+#[cfg(not(test))]
+struct BegunMoves
+{
+    /// The moves with children left to migrate, by the cap's place.
+    pending: [Option<crate::cap::transfer::CapMove>; MSG_CAP_SLOTS_MAX],
+    /// The references of the source slots already freed.
+    releases:
+        [Option<core::ptr::NonNull<crate::cap::object::KernelObjectHeader>>; MSG_CAP_SLOTS_MAX],
+}
+
+/// What [`begin_transfer`] did.
+#[cfg(not(test))]
+enum TransferBegun
+{
+    /// Every move has begun.
+    Moved,
+    /// The receiver's `CSpace` has too few free slots, and nothing moved: it is
+    /// pinned for a grow outside the hold.
+    Short(ReceiverPin),
+}
+
+/// A receiver's `CSpace`, kept live by a reference on its wrapper while a
+/// transfer grows it with no lock held. Dropped with no lock held, in syscall
+/// context with interrupts disabled ([`release_ref`]'s contract).
+///
+/// [`release_ref`]: crate::cap::object::release_ref
+#[cfg(not(test))]
+struct ReceiverPin
+{
+    cspace: *mut CSpace,
+    wrapper: core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
+}
+
+#[cfg(not(test))]
+impl ReceiverPin
+{
+    /// Pin `cspace`; `None` when its last reference is gone.
+    ///
+    /// # Safety
+    /// `cspace` was resolved through the registry under the `DERIVATION_LOCK`
+    /// hold the caller is in, which keeps it and its wrapper allocated.
+    unsafe fn new(cspace: *mut CSpace) -> Option<Self>
+    {
+        // SAFETY: allocated under the hold (contract).
+        let wrapper = unsafe { (*cspace).kobj_ptr() }?;
+        // The wrapper holds its header first.
+        let wrapper = core::ptr::NonNull::new(wrapper.cast())?;
+        // SAFETY: as above; a wrapper is freed only after its `CSpace` left
+        // the registry.
+        let header: &crate::cap::object::KernelObjectHeader = unsafe { wrapper.as_ref() };
+        header.inc_ref_if_live().then_some(Self { cspace, wrapper })
+    }
+
+    fn cspace(&self) -> &CSpace
+    {
+        // SAFETY: the wrapper's reference keeps the `CSpace` live.
+        unsafe { &*self.cspace }
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for ReceiverPin
+{
+    fn drop(&mut self)
+    {
+        // SAFETY: the reference `new` took; no lock is held, in syscall context
+        // with interrupts disabled (the type's contract).
+        unsafe { crate::cap::object::release_ref(self.wrapper) };
+    }
+}
+
+/// One `DERIVATION_LOCK` hold of [`transfer_caps`]: resolve both `CSpace`s,
+/// validate every source slot, and begin every move, into the slots of
+/// `permits` or, when that is `None`, of permits taken here without a grow.
+///
+/// The handles carry the sender's generation, so a stale, recycled handle is
+/// rejected rather than transmitting the slot's current occupant (#349). The
+/// permits and the reference ceilings are settled for the whole message before
+/// the first move, so no move can refuse after another has moved.
+///
+/// # Errors
+/// As for [`transfer_caps`]; nothing has moved, and `permits` are given back.
+///
+/// # Safety
+/// As for [`transfer_caps`]. `permits` are for `src_handles.len()` slots of the
+/// `CSpace` that `dst` names, which the caller pins.
+#[cfg(not(test))]
+unsafe fn begin_transfer(
+    src: crate::cap::CSpaceIdentity,
+    src_handles: &[u64],
+    dst: crate::cap::CSpaceIdentity,
+    permits: Option<crate::cap::cspace::SlotPermits<'_>>,
+    dst_handles_out: &mut [u64; MSG_CAP_SLOTS_MAX],
+    begun: &mut BegunMoves,
+) -> Result<TransferBegun, SyscallError>
+{
+    use crate::cap::transfer::{DestRef, MoveStep, check_transfer_ref_limits, move_cap_begin};
+
+    crate::cap::DERIVATION_LOCK.write_lock();
+    let settled = (|| {
+        let src_cspace = src.lookup().ok_or(SyscallError::InvalidCapability)?;
+        let dst_cspace = dst.lookup().ok_or(SyscallError::InvalidCapability)?;
+        // SAFETY: registry-resolved under DERIVATION_LOCK, so live.
+        let src_ref = unsafe { &*src_cspace };
+        prevalidate_transfer_slots(src_ref, src_handles)?;
+        // SAFETY: DERIVATION_LOCK is held.
+        unsafe { check_transfer_ref_limits(src_ref, src_handles) }?;
+        // SAFETY: as for the source.
+        let dst_ref = unsafe { &*dst_cspace };
+        let Some(permits) = permits.or_else(|| dst_ref.try_transfer_permits(src_handles.len()))
+        else
+        {
+            // SAFETY: registry-resolved under the DERIVATION_LOCK held.
+            return unsafe { ReceiverPin::new(dst_cspace) }
+                .map(TransferBegun::Short)
+                .ok_or(SyscallError::InvalidCapability);
+        };
+
+        // `src_handles` holds at most MSG_CAP_SLOTS_MAX handles, so each has
+        // its entry in the three per-cap arrays, and its permit.
+        let per_cap = dst_handles_out
+            .iter_mut()
+            .zip(begun.releases.iter_mut())
+            .zip(begun.pending.iter_mut());
+        for ((&src_handle, permit), ((out, release_entry), pending_entry)) in
+            src_handles.iter().zip(permits).zip(per_cap)
+        {
+            // SAFETY: DERIVATION_LOCK is held; the source was resolved under it.
+            match unsafe { move_cap_begin(src_cspace, src_handle, permit, DestRef::Prechecked) }
+            {
+                Ok(MoveStep::Done { handle, release }) =>
+                {
+                    *out = handle;
+                    *release_entry = release;
+                }
+                Ok(MoveStep::Pending(mv)) =>
+                {
+                    *out = mv.handle();
+                    *pending_entry = Some(mv);
+                }
+                Ok(MoveStep::Lost(_) | MoveStep::Abandoned { .. }) | Err(_) =>
+                {
+                    // The validation above passed and every destination slot
+                    // is held; this branch is unreachable in correct
+                    // operation. Panic in debug builds only.
+                    debug_assert!(
+                        false,
+                        "begin_transfer: unexpected move failure after validation"
+                    );
+                    *out = 0;
+                }
+            }
+        }
+        Ok(TransferBegun::Moved)
+    })();
+    crate::cap::DERIVATION_LOCK.write_unlock();
+    settled
 }
 
 /// Move the caps named by `src_handles[..cap_count]` from the `CSpace` that
@@ -313,13 +476,16 @@ unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<()
 /// null/invalid, repeated within the same message, pinned by an in-flight
 /// revoke, move, or IPC capability transfer (`CapabilitySlot::pinned`), names
 /// an object whose reference count is at `REF_COUNT_LIMIT` (`QuotaExceeded`),
-/// or the destination is full (`pre_allocate` fails), returns an error and no
-/// caps are transferred.
-/// Validation, destination pre-allocation, and the first batch of every
-/// move run under one `DERIVATION_LOCK` hold with both `CSpace`s resolved
-/// through the registry from the identities the caller copied out of each
-/// thread while it was live; moves that need further batches are driven by
-/// `move_cap_drive` after the locks drop. Registry resolution, batching, and
+/// or the destination is full and cannot grow, returns an error and no caps
+/// are transferred.
+/// Validation and the first batch of every move run under one
+/// `DERIVATION_LOCK` hold with both `CSpace`s resolved through the registry from
+/// the identities the caller copied out of each thread while it was live
+/// ([`begin_transfer`]). That hold takes the destination's slot permits when
+/// so many slots are free. When they are not, the receiver's `CSpace` is
+/// pinned, the permits are taken outside the hold, growing it, and one more
+/// hold moves with them: it cannot fall short again. Moves that need further
+/// batches are driven by `move_cap_drive` after the lock drops. Registry resolution, batching, and
 /// the handle each degraded move delivers follow
 /// core/kernel/docs/capability-internals.md § Capability Transfer in IPC and
 /// § Move.
@@ -333,7 +499,7 @@ unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<()
 /// writing the results to the appropriate IPC buffer.
 ///
 /// # Safety
-/// Syscall context with interrupts disabled and no lock held: the locks are
+/// Syscall context with interrupts disabled and no lock held: the lock is
 /// taken here, and a completed move's freed source reference is dropped
 /// through `release_moved_object`, whose contract excludes every lock it
 /// names.
@@ -345,9 +511,7 @@ unsafe fn transfer_caps(
     dst_handles_out: &mut [u64; MSG_CAP_SLOTS_MAX],
 ) -> Result<usize, SyscallError>
 {
-    use crate::cap::transfer::{
-        CapMove, DestRef, MoveStep, Placement, move_cap_begin, move_cap_drive, release_moved_object,
-    };
+    use crate::cap::transfer::{MoveStep, move_cap_drive, release_moved_object};
 
     let src_handles = leading(src_handles, MSG_CAP_SLOTS_MAX);
     let cap_count = src_handles.len();
@@ -356,112 +520,35 @@ unsafe fn transfer_caps(
         return Ok(0);
     }
 
-    crate::cap::DERIVATION_LOCK.write_lock();
-
-    let (Some(src_cspace), Some(dst_cspace)) = (src.lookup(), dst.lookup())
-    else
-    {
-        crate::cap::DERIVATION_LOCK.write_unlock();
-        return Err(SyscallError::InvalidCapability);
+    let mut begun = BegunMoves {
+        pending: [None; MSG_CAP_SLOTS_MAX],
+        releases: [None; MSG_CAP_SLOTS_MAX],
     };
-
-    // Lock both CSpaces in pointer address order to prevent deadlock when two
-    // threads transfer caps between the same pair of CSpaces concurrently.
-    // SAFETY: both CSpace pointers registry-resolved under the lock;
-    // released via unlock_cspace_pair with the same argument order.
-    let (saved1, saved2) = unsafe { crate::cap::lock_cspace_pair(src_cspace, dst_cspace) };
-
-    // Validate under the locks — the handles carry the sender's generation,
-    // so a stale, recycled handle is rejected rather than transmitting the
-    // slot's current occupant (#349) — then pre-allocate the destination
-    // slots so no move can run out of slots mid-message, and check every
-    // object's reference ceiling so no move refuses its destination's
-    // reference. Failing here keeps the all-or-nothing contract (nothing has
-    // moved yet) and the per-move failure branch below genuinely unreachable.
-    // SAFETY: src_cspace is registry-resolved under DERIVATION_LOCK, so live.
-    let src_ref = unsafe { &*src_cspace };
-    let prepared = prevalidate_transfer_slots(src_ref, src_handles)
-        .and_then(|()| {
-            // SAFETY: src_cspace is registry-resolved under DERIVATION_LOCK,
-            // so live.
-            let src_ref = unsafe { &*src_cspace };
-            // SAFETY: src_cspace's lock is held (lock_cspace_pair above).
-            unsafe { crate::cap::transfer::check_transfer_ref_limits(src_ref, src_handles) }
-        })
-        .and_then(|()| {
-            // SAFETY: dst_cspace is registry-resolved under DERIVATION_LOCK,
-            // so live, and its held lock serialises its slots.
-            unsafe { (*dst_cspace).pre_allocate(cap_count) }.map_err(SyscallError::from)
-        });
-    if let Err(e) = prepared
+    // SAFETY: this function's contract; no permits are passed.
+    let first =
+        unsafe { begin_transfer(src, src_handles, dst, None, dst_handles_out, &mut begun) }?;
+    if let TransferBegun::Short(receiver) = first
     {
-        // SAFETY: saved1 and saved2 came from the lock_cspace_pair call above.
-        unsafe { crate::cap::unlock_cspace_pair(src_cspace, dst_cspace, saved1, saved2) };
-        crate::cap::DERIVATION_LOCK.write_unlock();
-        return Err(e);
+        let permits = Some(receiver.cspace().transfer_permits(cap_count)?);
+        // SAFETY: this function's contract; the permits are for the CSpace
+        // `receiver` pins, which `dst` named in the first hold.
+        let second =
+            unsafe { begin_transfer(src, src_handles, dst, permits, dst_handles_out, &mut begun) }?;
+        debug_assert!(
+            matches!(second, TransferBegun::Moved),
+            "transfer_caps: short of slots with every permit held"
+        );
     }
 
-    let mut pending: [Option<CapMove>; MSG_CAP_SLOTS_MAX] = [None; MSG_CAP_SLOTS_MAX];
-    let mut releases: [Option<core::ptr::NonNull<crate::cap::object::KernelObjectHeader>>;
-        MSG_CAP_SLOTS_MAX] = [None; MSG_CAP_SLOTS_MAX];
-    // `src_handles` holds at most MSG_CAP_SLOTS_MAX handles, so each has its
-    // entry in the three per-cap arrays.
-    let per_cap = dst_handles_out
-        .iter_mut()
-        .zip(releases.iter_mut())
-        .zip(pending.iter_mut());
-    for (&src_handle, ((out, release_entry), pending_entry)) in src_handles.iter().zip(per_cap)
-    {
-        // SAFETY: DERIVATION_LOCK and both CSpace locks held; pointers valid.
-        match unsafe {
-            move_cap_begin(
-                src_cspace,
-                src_handle,
-                dst_cspace,
-                Placement::IpcTransfer,
-                DestRef::Prechecked,
-            )
-        }
-        {
-            Ok(MoveStep::Done { handle, release }) =>
-            {
-                *out = handle;
-                *release_entry = release;
-            }
-            Ok(MoveStep::Pending(mv)) =>
-            {
-                *out = mv.handle();
-                *pending_entry = Some(mv);
-            }
-            Ok(MoveStep::Lost(_) | MoveStep::Abandoned { .. }) | Err(_) =>
-            {
-                // The locked validation above passed and destination slots
-                // are pre-allocated; this branch is unreachable in correct
-                // operation. Panic in debug builds only.
-                debug_assert!(
-                    false,
-                    "transfer_caps: unexpected move failure after locked validation"
-                );
-                *out = 0;
-            }
-        }
-    }
-
-    // SAFETY: saved1 and saved2 came from the lock_cspace_pair call above.
-    unsafe { crate::cap::unlock_cspace_pair(src_cspace, dst_cspace, saved1, saved2) };
-
-    crate::cap::DERIVATION_LOCK.write_unlock();
-
-    for obj in releases.iter().flatten()
+    for obj in begun.releases.iter().flatten()
     {
         // SAFETY: each is a freed source slot's reference; syscall context
-        // with no lock held (`DERIVATION_LOCK` and both `CSpace` locks were
-        // released above; the caller holds none, per this function's
-        // contract).
+        // with no lock held (`DERIVATION_LOCK` was released above; the caller
+        // holds none, per this function's contract).
         unsafe { release_moved_object(*obj) };
     }
     // Still no lock held, as `move_cap_drive` requires.
-    for (out, mv) in dst_handles_out.iter_mut().zip(&pending)
+    for (out, mv) in dst_handles_out.iter_mut().zip(&begun.pending)
     {
         if let Some(mv) = mv
         {
@@ -517,12 +604,14 @@ unsafe fn transfer_caps_between_threads(
 /// Doing the move here keeps the server's resumed `sys_ipc_recv` off the
 /// hazardous path of re-deriving the caller from `reply_tcb`, which a concurrent
 /// `cancel_ipc_block` / `dealloc_object(Thread)` can clear to null or free. The
-/// server pre-allocated worst-case headroom before blocking, so the move cannot
-/// OOM; on failure — reachable when a source cap goes stale or is pinned by an
-/// in-flight revoke, move, or IPC capability transfer between the send and this
-/// transfer, or its object reaches the reference ceiling meanwhile — the
-/// message is delivered without caps (the sender keeps them; the
-/// transfer fails atomically) rather than stranding the already-parked caller.
+/// server found worst-case headroom before blocking, and a move that finds less,
+/// since other transfers into the same `CSpace` took it, grows the `CSpace`. On
+/// failure — reachable when that growth is refused, or when a source cap goes
+/// stale or is pinned by an in-flight revoke, move, or IPC capability transfer
+/// between the send and this transfer, or its object reaches the reference
+/// ceiling meanwhile — the message is delivered without caps (the sender keeps
+/// them; the transfer fails atomically) rather than stranding the
+/// already-parked caller.
 ///
 /// # Safety
 /// `caller_tcb` must be the running thread; `server_tcb` a valid TCB pinned by
@@ -1225,7 +1314,7 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
         // freed. Its message was copied into this thread's ipc_msg, and its
         // CSpace identity into `bound`, under the lock.
         //
-        // Transfer caps from caller to server (if any). The pre_allocate
+        // Transfer caps from caller to server (if any). The pre-allocation
         // above makes a destination OOM unlikely but does not reserve the
         // headroom. A failure here (a source cap gone stale or pinned by an
         // in-flight revoke, move, or IPC capability transfer, a cap's object at
@@ -1268,11 +1357,10 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
 /// (core/kernel/docs/capability-internals.md § IPC Receive Reserve), so this
 /// succeeds without growth on a `CSpace` whose general slots are exhausted;
 /// it fails only once received caps have taken the reserve and the pool
-/// cannot grow. The `CSpace` lock is dropped before `endpoint_recv`, so a
-/// sibling thread's transfer into this `CSpace` can take reserved slots
-/// meanwhile; `transfer_caps`'s locked `pre_allocate` then grows again, and
-/// a failure of that grow fails the transfer, which degrades to zero-cap
-/// delivery.
+/// cannot grow. It holds no slot, so a sibling thread's transfer into this
+/// `CSpace` can take reserved slots meanwhile; `transfer_caps` then grows
+/// again, and a failure of that grow fails the transfer, which degrades to
+/// zero-cap delivery.
 ///
 /// # Errors
 /// `QuotaExceeded` when the `CSpace` directory is structurally full, and
@@ -1294,16 +1382,7 @@ unsafe fn preallocate_receive(
 ) -> Result<(), SyscallError>
 {
     // SAFETY: cspace_ptr is the running thread's own CSpace (contract).
-    let lock = unsafe { &(*cspace_ptr).lock };
-    // SAFETY: lock_raw pairs with the unlock_raw below.
-    let saved = unsafe { lock.lock_raw() };
-    // SAFETY: cspace_ptr is live (as above), and its held lock serialises its
-    // slots.
     let r = unsafe { (*cspace_ptr).pre_allocate(MSG_CAP_SLOTS_MAX) };
-    // SAFETY: cspace_ptr is live (as above).
-    let lock = unsafe { &(*cspace_ptr).lock };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { lock.unlock_raw(saved) };
     r.map_err(|e| {
         log_recv_preallocate_failure(tcb, &e);
         SyscallError::from(e)
@@ -2011,19 +2090,17 @@ unsafe fn reply_to_call(
 /// Stage the reply of [`reply_to_call`] in the claimed `caller`: read the
 /// reply's data words and its cap handles straight into the caller's
 /// `ipc_msg`, which the won claim owns until the wake, pre-validating the
-/// cap slots, pre-allocate the caller's destination slots, move the caps
-/// from `server`'s `CSpace` to the caller's, and replace the handles in the
-/// caller's `ipc_msg` with the cap results, so that `sys_ipc_call` can write
-/// them to the caller's IPC buffer when the caller resumes in its own
-/// address space.
+/// cap slots, move the caps from `server`'s `CSpace` to the caller's, and
+/// replace the handles in the caller's `ipc_msg` with the cap results, so
+/// that `sys_ipc_call` can write them to the caller's IPC buffer when the
+/// caller resumes in its own address space.
 ///
 /// # Errors
-/// [`stage_reply_payload`]'s; the destination pre-allocation's
-/// (`InvalidCapability` for a caller `CSpace` the registry no longer
-/// resolves, or its `CSpace`'s error); and the transfer's, reachable when a
-/// source cap goes stale or gains an in-flight pin between the
-/// pre-validation and the transfer. Each is post-claim: the caller still
-/// takes a deposit ([`reply_to_call`]).
+/// [`stage_reply_payload`]'s; and the transfer's: `InvalidCapability` for a
+/// caller `CSpace` the registry no longer resolves, that `CSpace`'s error when
+/// it is full and cannot grow, or a source cap's when it goes stale or gains
+/// an in-flight pin between the pre-validation and the transfer. Each is
+/// post-claim: the caller still takes a deposit ([`reply_to_call`]).
 ///
 /// # Safety
 /// As for [`reply_to_call`].
@@ -2051,13 +2128,6 @@ unsafe fn stage_call_reply(
     {
         return Ok(());
     }
-    // Pre-allocating here keeps OOM out of the transfer below;
-    // `transfer_caps` pre-allocates again under the locks it moves under, so
-    // a slot consumed meanwhile is still caught.
-    // SAFETY: caller is pinned by the won claim, so its TCB is live; no lock
-    // is held (contract).
-    unsafe { preallocate_reply_slots(caller, cap_count) }?;
-
     // Transfer caps from server to caller. Cap result handles replace the
     // server's handles in the caller's ipc_msg.
     // SAFETY: caller is pinned by the claim, which owns its ipc_msg.
@@ -2074,55 +2144,6 @@ unsafe fn stage_call_reply(
             .set_caps(leading(&dst_handles, transferred));
     }
     Ok(())
-}
-
-/// Pre-allocate `cap_count` destination slots for [`stage_call_reply`] in
-/// the `CSpace` of `caller`, resolved through the registry under the
-/// derivation lock (core/kernel/docs/capability-internals.md § Move).
-///
-/// Out of line: only a reply that carries capabilities runs it, and a copy
-/// inlined into each of the two reply syscalls tips the compiler into calling
-/// the registry lookup out of line on every path that resolves a `CSpace`.
-///
-/// # Errors
-/// `InvalidCapability` for a caller `CSpace` the registry no longer
-/// resolves, or the `CSpace`'s pre-allocation error.
-///
-/// # Safety
-/// `caller` must be a live TCB, pinned by the running server's won reply
-/// claim, in syscall context with no lock held.
-#[cfg(not(test))]
-#[inline(never)]
-unsafe fn preallocate_reply_slots(
-    caller: *mut crate::sched::thread::ThreadControlBlock,
-    cap_count: usize,
-) -> Result<(), SyscallError>
-{
-    crate::cap::DERIVATION_LOCK.write_lock();
-    // SAFETY: caller is pinned by the won claim, so its TCB is live.
-    let caller_cspace = unsafe { crate::cap::CSpaceIdentity::of_thread(caller) };
-    let allocated = match caller_cspace.lookup()
-    {
-        Some(cs) =>
-        {
-            // SAFETY: cs is registry-resolved under the derivation lock, so
-            // live.
-            let lock = unsafe { &(*cs).lock };
-            // SAFETY: lock_raw pairs with the unlock_raw below.
-            let saved = unsafe { lock.lock_raw() };
-            // SAFETY: cs is live (as above), and its held lock serialises its
-            // slots.
-            let r = unsafe { (*cs).pre_allocate(cap_count) };
-            // SAFETY: cs is live (as above).
-            let lock = unsafe { &(*cs).lock };
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
-            r.map_err(SyscallError::from)
-        }
-        None => Err(SyscallError::InvalidCapability),
-    };
-    crate::cap::DERIVATION_LOCK.write_unlock();
-    allocated
 }
 
 /// `SYS_IPC_REPLY` (1): reply to a blocked caller.
@@ -3665,8 +3686,8 @@ mod tests
     }
 
     /// A reply past its claim on a model: the claimed caller's kind, the
-    /// deposit's outcome (`Err` for a staging, pre-allocation or transfer
-    /// failure of a call's reply, or a refused redirect of a fault's), and what
+    /// deposit's outcome (`Err` for a staging or transfer failure of a
+    /// call's reply, or a refused redirect of a fault's), and what
     /// the turn's move finds.
     struct ReplyModel
     {
@@ -3729,7 +3750,7 @@ mod tests
     const TURNS: [Returned; 3] = [Returned::NotHeld, Returned::InTime, Returned::RanOut];
 
     // Defect caught (#1609): a reply whose deposit failed after its claim (a
-    // payload, pre-allocation or capability-transfer failure) woke its caller
+    // payload or capability-transfer failure) woke its caller
     // with no move of the turn, so the server kept the caller's lent turn and
     // ran on it while the caller, linked at the tail, started a fresh one: the
     // turn was copied, not moved.

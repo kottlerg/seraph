@@ -458,7 +458,7 @@ pub const CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES: u64 = 512;
 /// reference through the slot (a derivation, copy, retype, page-pool
 /// donation, binding, or a syscall of its own in flight): no
 /// other process holds a capability through which to add one. The count is
-/// read with the slot re-checked under its `CSpace` lock, so a concurrent
+/// read while the queried slot is held against a free, so a concurrent
 /// delete or revoke of the queried slot answers `InvalidCapability`, never a
 /// false `1`. A user mapping is not a reference; read it with
 /// [`CAP_INFO_MEMORY_MAPPINGS`]. Used by memmgr before it returns a reclaimed

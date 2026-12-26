@@ -52,7 +52,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 }
 
 /// Create a notification, then delete and recreate it `RECYCLES` times on the
-/// same slot (the free list is LIFO). Returns `(stale, live)`: the first
+/// same slot (the slot freed last is the next one handed out). Returns `(stale, live)`: the first
 /// handle and the last occupant's.
 fn recycle_past_one_byte(ctx: &TestContext) -> Result<(u64, u64), &'static str>
 {

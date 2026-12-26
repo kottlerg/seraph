@@ -128,7 +128,7 @@ impl Tmpfs
         else
         {
             // Closing the open deletes its release SEND.
-            self.sessions().close(OpenRef(id), self);
+            self.sessions().close(OpenRef(id));
             return Err(ipc::fs_errors::IO_ERROR);
         };
         Ok((id, cap))
@@ -317,7 +317,7 @@ impl Tmpfs
             Err(code) =>
             {
                 let _ = syscall::cap_delete(open_cap);
-                self.sessions().close(OpenRef(id), self);
+                self.sessions().close(OpenRef(id));
                 reply.set_status(code);
                 None
             }
@@ -393,7 +393,7 @@ impl Tmpfs
         {
             Ok(node) =>
             {
-                self.sessions().close_node(node_id(node), self);
+                self.sessions().close_node(node_id(node));
                 reply.set_status(ipc::fs_errors::SUCCESS);
             }
             Err(code) => reply.set_status(code),

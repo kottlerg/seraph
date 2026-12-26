@@ -1095,11 +1095,11 @@ the object, which halts the boot.
 procmgr copies every image into frames it allocates on the child's account before it verifies it,
 from a file and from a Memory cap alike: a boot module's Memory cap carries full rights
 ([capability-model.md](capability-model.md) § Memory), so its holder can still write the frames,
-and a file server can still write a cache page it lends procmgr. It reads the object once, the
-length the creator gives, page by page from the file server's cache or whole from the Memory cap,
-into frames only procmgr maps; verifies the copy; parses and loads only the body the verifier
-returned; and returns the frames to memmgr once the segments are copied into the child, or into
-its binary's image object
+and a file server can still write a page it lends procmgr. It reads the object once, the
+length the creator gives, page by page from the pages the file server lends or whole from the
+Memory cap, into frames only procmgr maps; verifies the copy; parses and loads only the body the
+verifier returned; and returns the frames to memmgr once the segments are copied into the child, or
+into its binary's image object
 ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Image Verification). Any
 refusal is one reply, `SIGNATURE_REFUSED`, logged with the name and the verifier's reason, and
 creates nothing.
@@ -1465,13 +1465,13 @@ addition or mixing).
 svcmgr reads the index through procmgr's verified read, then each file the index names, refuses a
 body whose SHA-512 is not the one its line holds, and parses only the bodies it accepts. It
 reports, and passes over, a named file that is missing, that procmgr refuses, or whose body does
-not match its line, as it does a file that does not parse; it reports a file of the directory the
-index does not name, and does not read it. When the index is missing or refused, svcmgr reads no
-file of the directory: for `services/` it launches no service from a recipe, and reports each
-service init registered as one without a definition, which it does not supervise; for `classes/`
-it configures no device class. procmgr's refusal and svcmgr's report of each are logged lines on
-the console ([svcmgr Service Definitions](../services/svcmgr/docs/service-definitions.md)
-§ Reconciliation).
+not match its line, as it does a file that does not parse; it reports the files of the directory the
+index does not name, the first of them by name and the others by their count, and does not read
+them. When the index is missing or refused, svcmgr reads no file of the directory: for `services/`
+it launches no service from a recipe, and reports each service init registered as one without a
+definition, which it does not supervise; for `classes/` it configures no device class. procmgr's
+refusal and svcmgr's report of each are logged lines on the console ([svcmgr Service
+Definitions](../services/svcmgr/docs/service-definitions.md) § Reconciliation).
 
 devmgr reads a drivers directory's index the same way, then each driver image the index names, in
 its order, through procmgr's verified read in the driver role under the image's install path, and

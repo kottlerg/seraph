@@ -25,7 +25,7 @@
 //! pages and their restore, a child's attachment of a memory object, its call
 //! of an executable one, procmgr's snapshot of a live child, its refusal of a
 //! child's thread registrations past its bound, and what a mapped
-//! cache page reads across a forced unmount.
+//! lent page reads across a forced unmount.
 //!
 //! Three roles are launched by svcmgr from a test recipe, not spawned by a
 //! phase, so each argv token must match its recipe's `argv`: `reboot`, from

@@ -38,7 +38,7 @@ use death_queues::queues::FIRST_WAIT_SET_MEMBERS;
 use syscall::DeathEvent;
 use syscall_abi::SyscallError;
 
-use crate::members::first_wait_set;
+use crate::members::{Members, Side, Standing, WaitSets, first_wait_set};
 use crate::overflow::drain_queues;
 
 /// The error a create or a wait-set replacement returns when the service's
@@ -75,11 +75,9 @@ pub struct DeathSet
     /// sub-page retype the runtime reclaims itself.
     ws_grant: Cell<Option<ObjectGrant>>,
     /// The members of the main wait set other than the queues, each with its
-    /// badge: the service endpoint, or a counted set's caller's members. Room
-    /// for `reserved` of them is reserved when the set is created.
-    members: RefCell<Vec<(u64, u64)>>,
-    /// The members other than the queues the main wait set has room for.
-    reserved: u32,
+    /// badge: the service endpoint, and the caller's members. Room for every
+    /// one the set reserves is taken when it is created.
+    members: RefCell<Members>,
     death_badge: u64,
     ring: Ring,
     queues: RefCell<DeathQueues>,
@@ -169,10 +167,7 @@ impl DeathSet
         first_observers: u32,
     ) -> Option<Self>
     {
-        let mut members = Vec::new();
-        members
-            .try_reserve_exact(usize::try_from(reserved).ok()?)
-            .ok()?;
+        let mut members = Members::with_room(reserved)?;
         let (ws_cap, ws_grant) = create_wait_set(first_members).ok()?;
         if let Some((cap, badge)) = first_member
         {
@@ -181,7 +176,7 @@ impl DeathSet
                 delete_object(ws_cap, ws_grant);
                 return None;
             }
-            members.push((cap, badge));
+            members.enter(cap, badge, Standing::Fixed);
         }
         let mut policy = DeathQueues::with_members(first_observers, first_members, reserved);
         if matches!(ring, Ring::PerBind)
@@ -192,7 +187,6 @@ impl DeathSet
             ws_cap: Cell::new(ws_cap),
             ws_grant: Cell::new(ws_grant),
             members: RefCell::new(members),
-            reserved,
             death_badge,
             ring,
             queues: RefCell::new(policy),
@@ -215,38 +209,74 @@ impl DeathSet
     /// set reserves room for ([`Self::new`]'s `members`, a counted set's
     /// `reserved`); a replacement of the set moves it.
     ///
+    /// `cap` may be one another process can revoke. The kernel then keeps the
+    /// source in the wait set, where it stays ready while the other process
+    /// posts to it, until the set is replaced: [`Self::remove_member`] does
+    /// that. A replacement for another reason leaves such a source behind and
+    /// [`Self::take_lost`] tells of it.
+    ///
     /// # Errors
     /// `InvalidArgument` when every reserved member is in the set; the
     /// `SYS_WAIT_SET_ADD` error.
     pub fn add_member(&self, cap: u64, badge: u64) -> Result<(), i64>
     {
+        // A stray takes one of the places the wait set has for members.
+        let _ = self.drop_strays();
         let mut members = self.members.borrow_mut();
-        if members.len() >= usize::try_from(self.reserved).unwrap_or(usize::MAX)
+        if !members.has_room()
         {
             return Err(INVALID_ARGUMENT);
         }
         syscall::wait_set_add(self.ws_cap.get(), cap, badge)?;
-        // The room was reserved at creation, so the push does not allocate.
-        members.push((cap, badge));
+        members.enter(cap, badge, Standing::Added);
         Ok(())
     }
 
     /// Take `cap`, a member [`Self::add_member`] added, out of the main wait
-    /// set.
+    /// set. When the kernel refuses the removal, `cap` revoked since, the wait
+    /// set is replaced by one of its size without the source
+    /// ([`Self::drop_strays`]).
     ///
     /// # Errors
-    /// `InvalidArgument` when `cap` is no such member; the
-    /// `SYS_WAIT_SET_REMOVE` error, the member then left out of the set's
-    /// account.
+    /// `InvalidArgument` when `cap` is no such member; [`Self::drop_strays`]'
+    /// error, the member then out of the account and its source in the wait
+    /// set until a later call drops it.
     pub fn remove_member(&self, cap: u64) -> Result<(), i64>
     {
-        let mut members = self.members.borrow_mut();
-        let index = members
-            .iter()
-            .position(|&(member, _)| member == cap)
+        self.members
+            .borrow_mut()
+            .take(cap, |cap| syscall::wait_set_remove(self.ws_cap.get(), cap))
             .ok_or(INVALID_ARGUMENT)?;
-        members.remove(index);
-        syscall::wait_set_remove(self.ws_cap.get(), cap)
+        self.drop_strays()
+    }
+
+    /// Replace the main wait set by one of its size when it holds a source
+    /// [`Self::remove_member`] could not take out of it, which wakes the set
+    /// for as long as it is ready; nothing is done when it holds none. The
+    /// caller calls this again after a failure: on a wake of a member it does
+    /// not know, waiting a moment when this fails.
+    ///
+    /// # Errors
+    /// `OutOfMemory` when the new set cannot be funded; the error that stopped
+    /// the move into it, every member back in the old set.
+    pub fn drop_strays(&self) -> Result<(), i64>
+    {
+        if !self.members.borrow().has_stray()
+        {
+            return Ok(());
+        }
+        let queues = self.queues.borrow();
+        self.replace_wait_set(queues.queues(), queues.ws_members())
+    }
+
+    /// The badge of a member a replacement of the wait set could not carry,
+    /// since its capability was revoked or another process holds the source in
+    /// a wait set of its own: its wakes have ended. Each such member is told
+    /// once, and stays in the account until [`Self::remove_member`].
+    #[must_use]
+    pub fn take_lost(&self) -> Option<u64>
+    {
+        self.members.borrow_mut().take_lost()
     }
 
     /// The main wait set to wait on. It changes when the queues outgrow it,
@@ -321,49 +351,26 @@ impl DeathSet
 
     /// Replace the main wait set with one of `members` members and move the
     /// members other than the queues, the service endpoint among them, and
-    /// every queue in `queues` across. On any failure every member is back in
-    /// the old set and the new one is deleted.
+    /// every queue in `queues` across; the old set is deleted, and with it any
+    /// source it holds that no capability names. On a failure every member
+    /// that can be is back in the old set and the new one is deleted
+    /// ([`Members::move_all`]).
     fn replace_wait_set(&self, queues: &[u64], members: u32) -> Result<(), i64>
     {
         let old = self.ws_cap.get();
-        let others = self.members.borrow();
-        // Reserve before creating the new set, so a heap that cannot hold
-        // the move list leaves no new set behind.
-        let mut moved: Vec<(u64, u64)> = Vec::new();
-        moved
-            // Slice lengths are at most `isize::MAX`, so this cannot saturate.
-            .try_reserve_exact(queues.len().saturating_add(others.len()))
-            .map_err(|_| OUT_OF_MEMORY)?;
         let (new, new_grant) = create_wait_set(members)?;
-        let sources = others
-            .iter()
-            .copied()
-            .chain(queues.iter().map(|&q| (q, self.death_badge)));
-        for (source, badge) in sources
+        let moved =
+            self.members
+                .borrow_mut()
+                .move_all(queues, self.death_badge, &mut Pair { old, new });
+        if let Err(e) = moved
         {
-            // A source is a member of one wait set at a time. The kernel
-            // queues a source that is already ready when it is added, so a
-            // pending caller or death post is not lost in the move.
-            let result = syscall::wait_set_remove(old, source)
-                .and_then(|()| syscall::wait_set_add(new, source, badge));
-            if let Err(e) = result
-            {
-                // `source` is out of the old set if the add failed after the
-                // remove; put it and every moved member back.
-                let _ = syscall::wait_set_add(old, source, badge);
-                for &(m, b) in &moved
-                {
-                    let _ = syscall::wait_set_remove(new, m);
-                    let _ = syscall::wait_set_add(old, m, b);
-                }
-                delete_object(new, new_grant);
-                return Err(e);
-            }
-            moved.push((source, badge));
+            delete_object(new, new_grant);
+            return Err(e);
         }
         self.ws_cap.set(new);
         delete_object(old, self.ws_grant.replace(new_grant));
-        std::os::seraph::log!(debug: "main wait set widened to {members} members");
+        std::os::seraph::log!(debug: "main wait set replaced, {members} members");
         Ok(())
     }
 
@@ -409,6 +416,39 @@ impl DeathSet
             |queue| syscall::event_try_recv_death(queue).ok(),
             f,
         )
+    }
+}
+
+/// The two wait sets a replacement works on.
+struct Pair
+{
+    old: u64,
+    new: u64,
+}
+
+impl Pair
+{
+    /// The wait set `side` names.
+    const fn set(&self, side: Side) -> u64
+    {
+        match side
+        {
+            Side::Old => self.old,
+            Side::New => self.new,
+        }
+    }
+}
+
+impl WaitSets for Pair
+{
+    fn remove(&mut self, side: Side, cap: u64) -> Result<(), i64>
+    {
+        syscall::wait_set_remove(self.set(side), cap)
+    }
+
+    fn add(&mut self, side: Side, cap: u64, badge: u64) -> Result<(), i64>
+    {
+        syscall::wait_set_add(self.set(side), cap, badge)
     }
 }
 

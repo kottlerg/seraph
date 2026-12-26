@@ -21,14 +21,11 @@
 //! syscall is made under the tables' lock.
 
 use ipc::gate::gate;
+use ipc::recv_guard::RecvGuard;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, sessiond_labels as sl};
-use syscall_abi::SyscallError;
 
 use crate::Sessiond;
-
-/// The wait after a failed receive before the next.
-const RECV_RETRY_MS: u64 = 10;
 
 impl Sessiond
 {
@@ -38,19 +35,18 @@ impl Sessiond
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
         let mut reply = Reply::new();
+        let mut receives = RecvGuard::new(recv_pool::log_recv_failure);
         loop
         {
             // SAFETY: ipc_buf is this thread's registered IPC buffer page.
             match unsafe { next_request(endpoint, &mut reply, ipc_buf) }
             {
-                Ok(msg) => reply.set_or_delete_caps(self.answer_resolve(&msg)),
-                Err(e) if e == SyscallError::Interrupted as i64 =>
-                {}
-                Err(e) =>
+                Ok(msg) =>
                 {
-                    std::os::seraph::log!(warn: "resolve receive failed, err={e}");
-                    let _ = syscall::thread_sleep(RECV_RETRY_MS);
+                    receives.on_success();
+                    reply.set_or_delete_caps(self.answer_resolve(&msg));
                 }
+                Err(e) => receives.on_failure(e),
             }
         }
     }

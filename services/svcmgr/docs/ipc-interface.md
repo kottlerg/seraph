@@ -393,7 +393,7 @@ gives the session's profile, 0 when it gives none; `RANK_JOB` is `rank_job(0)` (
 | Field | Value |
 |---|---|
 | data[0] | Entries in this page, `0..=LIST_CANDIDATES_PAGE` |
-| data[1] | The cursor the next call passes, greater than the one asked; svcmgr's is the table's length when the walk reached its end |
+| data[1] | The cursor the next call passes, greater than the one asked (`u64::MAX`, which no walk reaches, is answered with itself); svcmgr's is the table's length when the walk reached its end, or one past a cursor asked at or beyond it |
 | data[2 + 12·i] | Entry `i`: the key [`STOP_CANDIDATE`](#label-5-stop_candidate) names it by |
 | data[3 + 12·i] | Entry `i`: the rank within its source's class, the lower stopped first |
 | data[4 + 12·i] | Entry `i`: the pages its budget node and subtree hold |
@@ -440,7 +440,7 @@ svcmgr's CSpace into the caller's; a reply that does not deliver deletes them.
 | Field | Value |
 |---|---|
 | data[0] | Entries in this page, `0..=LIST_STOP_SOURCES_PAGE` |
-| data[1] | The cursor the next call passes; the table's length when the walk reached its end |
+| data[1] | The cursor the next call passes, greater than the one asked, as [`LIST_CANDIDATES`](#label-6-list_candidates)' is |
 | data[2 + 10·i] | Entry `i`: the class, `stop_labels::CLASS_PROGRAM` (1) for `stop_source = program` |
 | data[3 + 10·i] | Entry `i`: the name's length in bytes |
 | data[4 + 10·i ..= 11 + 10·i] | Entry `i`: the name's bytes, packed as `svcmgr_labels::pack_name` packs them |

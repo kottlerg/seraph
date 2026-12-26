@@ -15,14 +15,14 @@ they may observe after an interrupted operation.
 
 | Operation | Per-block order | Post-crash visible states |
 |---|---|---|
-| `FS_WRITE` (extending) | per new cluster: mark it end-of-chain, then link it after the chain's last cluster (a file with no chain takes its first cluster unlinked) → in file order, the sectors from the old size (or from the offset, when lower) to the write's end: zeros up to the offset, then the data, in runs of up to a page of sectors that follow each other on the device, one device write each; at each cluster boundary the next cluster is allocated and linked (or read from the chain) before the run ending at the previous cluster is written, so that run joins the next cluster when it follows on the device, and a failed allocation or sector read leaves the pending run unwritten → directory `first_cluster` and `size` | (a) old size, nothing changed; (b) old size, new clusters past EOF holding an earlier owner's bytes, zeros, or part of the new data, in an orphan cluster (no chain before) or an orphaned chain past EOF, and data sectors below the old size possibly already rewritten; (c) new size, the gap between the old size and the offset zeroed, new data |
+| `FS_WRITE` (extending) | per new cluster, taken only past the clusters the old size needs: mark it end-of-chain, then link it after the chain's last cluster (a file with no chain takes its first cluster unlinked) → in file order, the sectors from the old size (or from the offset, when lower) to the write's end: zeros up to the offset, then the data, in runs of up to a page of sectors that follow each other on the device, one device write each; at each cluster boundary the next cluster is allocated and linked (or read from the chain) before the run ending at the previous cluster is written, so that run joins the next cluster when it follows on the device, and a failed allocation or sector read leaves the pending run unwritten → directory `first_cluster` and `size` | (a) old size, nothing changed; (b) old size, new clusters past EOF holding an earlier owner's bytes, zeros, or part of the new data, in an orphan cluster (no chain before) or an orphaned chain past EOF, and data sectors below the old size possibly already rewritten; (c) new size, the gap between the old size and the offset zeroed, new data. A failed request on a live system ends the chain where it ended before and then frees the clusters it added: (a), or (b) when a write of that fails too. A request whose offset lies more than 64 KiB past the old size writes 64 KiB of zeros and no data, in the same order, and (c) is then the longer file of zeros |
 | `FS_WRITE` (in-place) | data cluster sectors, in runs of up to a page of contiguous sectors, one device write each | (a) old bytes; (b) new bytes; (c) within one run, some sectors new and the rest old, in any pattern, since the device may land a request's sectors in any order. A partial sector is read-modify-written: each sector holds its old bytes or its new ones, never a mix. |
 | `FS_CREATE` | (none yet — first cluster allocated lazily by the first `FS_WRITE`) → directory entry | (a) no entry; (b) entry present with `first_cluster = 0`, `size = 0` |
-| `FS_MKDIR` | write "."/".." in a free cluster's first sector → zero its other sectors → mark it end-of-chain → directory entry | (a) no entry; (b) orphaned cluster holding "."/".." and zeros (looks like a stray empty directory by inode); (c) entry present pointing at the new cluster. A failed sector write leaves the FAT unchanged, so a failed request claims no cluster, except one whose entry's last write failed with the slot unreadable from the device, which keeps it claimed: (b) or (c) |
+| `FS_MKDIR` | write "."/".." in a free cluster's first sector → zero its other sectors → mark it end-of-chain → directory entry | (a) no entry; (b) orphaned cluster holding "."/".." and zeros (looks like a stray empty directory by inode); (c) entry present pointing at the new cluster. A failed sector write leaves the FAT unchanged, and a failed mark is undone, so a failed request claims no cluster, except one whose entry's last write failed with the slot unreadable from the device, or whose undo failed too, which keeps it claimed: (b) or (c) |
 | `FS_REMOVE` | LFN slots → `0xE5`; 8.3 entry → `0xE5`; FAT chain → free; on a failed slot write with the 8.3 entry still live on the device: restore the LFN slots' first bytes | (a) entry present; (b) LFN run deleted, 8.3 entry present (visible only under its short alias); (c) entry deleted, chain still linked → orphan cluster chain; (d) entry deleted, chain freed |
 | `FS_TRUNCATE` (to zero) | directory entry `first_cluster` and `size` → 0; FAT chain → free | (a) old entry, chain linked; (b) entry empty, old chain still linked → orphan cluster chain; (c) entry empty, chain freed. A failed free on a live system leaves (b) or a partly freed orphan chain, never the entry on freed clusters |
 | `FS_RENAME` | insert dest entry → mark src LFN slots, then src 8.3 entry, `0xE5`; on a failed src write with the src 8.3 entry still live on the device: mark dst slots `0xE5` → restore src LFN slots' first bytes | (a) only src present (after an interrupted undo with its LFN run still deleted, visible only under its short alias); (b) **both** src and dst present (two names referring to the same cluster chain — readers see the file twice; with the src LFN run already deleted, src is visible only under its short alias); (c) only dst present |
-| Directory growth | zero a free cluster → mark it end-of-chain → link it after the directory's last cluster | (a) directory unchanged; (b) directory unchanged, the zeroed cluster orphaned; (c) directory one zeroed cluster longer, which reads as end of directory. A failed zero write leaves the FAT unchanged, and a failed mark or link leaves (b) or (c), so the chain never reaches a cluster holding an earlier owner's bytes |
+| Directory growth | zero a free cluster → mark it end-of-chain → link it after the directory's last cluster | (a) directory unchanged; (b) directory unchanged, the zeroed cluster orphaned; (c) directory one zeroed cluster longer, which reads as end of directory. A failed zero write leaves the FAT unchanged, and a failed mark or link is undone, leaving (a), or (b) or (c) when a write of the undo fails too, so the chain never reaches a cluster holding an earlier owner's bytes |
 
 An insert into a clustered directory (every directory but the FAT16
 fixed root) that finds no run of free slots for the entry first grows
@@ -59,6 +59,16 @@ an entry on a free cluster.
 
 In either case the deleted slots that took a discarded long-name run are
 no longer free, and a later insert does not reuse them.
+
+The entry update of an extending `FS_WRITE` and of `FS_TRUNCATE` rewrites
+one 8.3 slot, and a failed write of it is settled the same way, by reading
+the slot back from the device. A slot that holds the new fields took the
+write, and the request goes on as if the write had not failed. One that
+still holds the old fields fails the request with the old entry, state (a).
+A slot that holds neither, or cannot be read, fails the request with the
+entry in doubt: (a) in the cache, and on the device the old entry or the new
+one. An `FS_WRITE` then keeps the clusters it added claimed, so a remount
+finds its row's (b) or (c), never an entry on free clusters.
 
 The FAT mirror copies (`num_fats == 2` on the default xtask-formatted
 image) are written in `0..num_fats` order. A crash between them
@@ -145,7 +155,17 @@ reported failed succeeds with its cluster claimed; one whose entry write
 is dropped fails and frees its cluster; and one whose dropped entry
 write cannot be read back fails with its cluster still claimed. A write
 past a file's end over a removed file's clusters reads zeros in its gap,
-in the old last cluster and in the clusters the write takes.
+in the old last cluster and in the clusters the write takes. An `FS_WRITE`
+that fails gives back the clusters it took, for a file with no chain and for
+one it extends, when its data write, its link in the FAT or its entry update
+is dropped; one whose entry update lands and is reported failed succeeds;
+and one whose dropped entry update cannot be read back keeps its cluster
+claimed. A write more than two bounds past the end answers `EXTENDED` twice,
+each time with the file one bound longer and reading zeros.
+
+The `fat_parse` host tests of a file's write (`file_write.rs`) confirm that
+a file with a size and no chain, or with a chain shorter than its size, is
+refused before a cluster is allocated.
 
 The `fat_parse` host tests write an insert whose run crosses the
 end-of-directory marker over a directory whose slots past the marker hold

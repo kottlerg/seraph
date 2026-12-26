@@ -63,8 +63,9 @@ pub const STOP_CANDIDATE: u64 = 5;
 
 /// List the candidates the source would stop, one page per call.
 /// `data[0]` is the cursor: 0 starts the walk, and each reply's `data[1]`
-/// is the cursor that resumes it, greater than the one asked. The reply
-/// carries the page's count in `data[0]`, the next cursor in `data[1]`,
+/// is the cursor that resumes it, greater than the one asked (`u64::MAX`,
+/// which no walk reaches, is answered with itself). The reply carries the
+/// page's count in `data[0]`, the next cursor in `data[1]`,
 /// then per entry [`CANDIDATE_WORDS`] words: the key, the rank, the pages
 /// its memory budget subtree holds, its name's length, and the name's
 /// bytes ([`pack_candidate`]); at most [`LIST_CANDIDATES_PAGE`] entries,

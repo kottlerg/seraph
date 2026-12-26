@@ -3,8 +3,9 @@
 
 // services/svcmgr/svc-defs/src/property.rs
 
-//! The contract of svcmgr's parsers of its configuration files as one
-//! property over any input, [`svcmgr_defs_holds`], which the fuzz target
+//! The contract of svcmgr's parsers of its configuration files, and of its
+//! decoders of the words a stop-authority holder sends it, as one property over
+//! any input, [`svcmgr_defs_holds`], which the fuzz target
 //! `svcmgr-defs` (`xtask/fuzz/targets`) drives, the replay test of the
 //! checked-in inputs under `fuzz/svcmgr-defs/` runs on every
 //! `cargo xtask test`, and the `proofs` module of this crate checks on every
@@ -13,9 +14,13 @@
 //! The parsers read files of the root filesystem's configuration role: a
 //! `.svc` recipe ([`parse`]), with each `provides` entry ([`provides::entry`])
 //! and its badge, and a device class file ([`parse_class`]), with its `grants`
-//! value (`class::parse_grants`). Each check states the contract from the
-//! module's documentation and `services/svcmgr/docs/service-definitions.md`,
-//! by its own reading of the bytes, never through the code it checks.
+//! value (`class::parse_grants`). The decoders read a request of a stop-authority
+//! holder, which svcmgr trusts less than itself: the key of a `STOP_CANDIDATE`
+//! ([`DeathTag::from_correlator`]) and the cursor of a `LIST_CANDIDATES` or a
+//! `LIST_STOP_SOURCES` ([`ListCursor`]). Each check states the contract from the
+//! module's documentation, `services/svcmgr/docs/service-definitions.md` and
+//! `services/svcmgr/docs/ipc-interface.md`, by its own reading of the bytes,
+//! never through the code it checks.
 
 use ipc::badge::{IDENTITY_BITS, Rights};
 use ipc::svcmgr_labels::NAME_MAX;
@@ -23,21 +28,24 @@ use ipc::svcmgr_labels::NAME_MAX;
 use crate::class::{self, GrantsRefusal, parse_class, valid_class_name};
 use crate::parse::{ParseError, parse};
 use crate::provides::{self, Entry, PROVIDERS, Refusal};
-use crate::{Definition, NamespaceShape, RestartPolicy};
+use crate::stop::ListCursor;
+use crate::{DeathTag, Definition, NamespaceShape, RestartPolicy};
 
 /// The services an input is read as the recipe of: providers whose recipes
 /// may name a kind with no right (stopsrc) and with one (sessiond, and
 /// pwrmgr, a shutdown actuator's), and one whose may name none.
 const SERVICES: [&str; 4] = ["stopsrc", "sessiond", "x", "pwrmgr"];
 
-/// Check the parsers' contract on `input`: its first byte picks the service
-/// whose recipe the rest is read as ([`SERVICES`]), and the rest is read as a
-/// recipe, as a class file, each of its whitespace-separated tokens as a
-/// `provides` entry, and each of its lines as a `grants` value.
+/// Check the parsers' and the decoders' contract on `input`: its first byte
+/// picks the service whose recipe the rest is read as ([`SERVICES`]), and the
+/// rest is read as a recipe, as a class file, each of its whitespace-separated
+/// tokens as a `provides` entry, each of its lines as a `grants` value, and
+/// each three of its words as the words of stop requests
+/// ([`stop_words_hold`]).
 ///
 /// # Panics
 ///
-/// When a parser breaks its contract on `input`: a defect of the parser.
+/// When a parser or a decoder breaks its contract on `input`: a defect of it.
 pub fn svcmgr_defs_holds(input: &[u8])
 {
     let (selector, rest) = input.split_first().unwrap_or((&0, &[]));
@@ -54,6 +62,10 @@ pub fn svcmgr_defs_holds(input: &[u8])
         entry_holds(service, token);
         canonical_holds(service, token);
     }
+    for words in rest.as_chunks::<24>().0
+    {
+        stop_words_hold(words);
+    }
     let Ok(text) = core::str::from_utf8(rest)
     else
     {
@@ -65,6 +77,77 @@ pub fn svcmgr_defs_holds(input: &[u8])
     }
     recipe_holds(service, text);
     class_file_holds("serial", text);
+}
+
+/// The three little-endian words of `bytes` are each a stop key
+/// ([`stop_key_holds`]), and together a cursor, a table's length and a slot
+/// ([`list_cursor_holds`]), as they are and brought into the range of a table
+/// svcmgr could hold, where the three lie close enough to meet.
+fn stop_words_hold(bytes: &[u8; 24])
+{
+    let mut words = [0u64; 3];
+    for (word, part) in words.iter_mut().zip(bytes.as_chunks::<8>().0)
+    {
+        *word = u64::from_le_bytes(*part);
+        stop_key_holds(*word);
+    }
+    let slots = |word| usize::try_from(word).unwrap_or(usize::MAX);
+    for [asked, len, slot] in [words, words.map(|word| word & 0x3F)]
+    {
+        list_cursor_holds(asked, slots(len), slots(slot));
+    }
+}
+
+/// The key `key` of a `STOP_CANDIDATE` is read as the slot in its low four
+/// bytes and the instance in its high four, whatever its value, and as no other
+/// key: the tag's own correlator is `key`.
+pub(crate) fn stop_key_holds(key: u64)
+{
+    let tag = DeathTag::from_correlator(key);
+    let [s0, s1, s2, s3, i0, i1, i2, i3] = key.to_le_bytes();
+    let slot = u32::from_le_bytes([s0, s1, s2, s3]);
+    assert_eq!(tag.slot, slot, "a stop key's slot misread");
+    assert_eq!(
+        tag.instance,
+        u32::from_le_bytes([i0, i1, i2, i3]),
+        "a stop key's instance misread"
+    );
+    assert_eq!(tag.index(), slot as usize, "a stop key's index misread");
+    assert_eq!(tag.correlator(), key, "a stop key read as another");
+}
+
+/// The cursor `asked` of a list over a table of `len` slots examines exactly
+/// the slots from `asked` to the table's end, which the slot `slot` stands
+/// for; the cursor its reply gives is greater, the largest cursor aside,
+/// whether the page reached the table's end, after which no slot is left, or
+/// stopped before `slot` having examined one, after which the slots from
+/// `slot` on are.
+pub(crate) fn list_cursor_holds(asked: u64, len: usize, slot: usize)
+{
+    let cursor = ListCursor::new(asked);
+    let slots = cursor.slots(len);
+    let examined = slot < len && slot as u64 >= asked;
+    assert_eq!(slots.contains(&slot), examined, "a slot out of its page");
+    assert!(
+        slots.start <= slots.end && slots.end == len,
+        "a page past its table"
+    );
+    let end = cursor.next(len);
+    assert!(end > asked || asked == u64::MAX, "a cursor not advanced");
+    assert!(
+        ListCursor::new(end).slots(len).is_empty(),
+        "a slot left after the table's end"
+    );
+    if examined && slot as u64 > asked
+    {
+        let next = cursor.next(slot);
+        assert!(next > asked, "a cursor not advanced");
+        assert_eq!(
+            ListCursor::new(next).slots(len),
+            slot..len,
+            "a page resumed at another slot"
+        );
+    }
 }
 
 /// Whether `piece` is a number: one or more ASCII digits.

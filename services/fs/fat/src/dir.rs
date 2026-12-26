@@ -695,29 +695,79 @@ fn device_slot(
         .map_err(|_| FatError::Io)
 }
 
+/// A failed [`update_entry_metadata`]: its error, and whether the device may
+/// hold the entry with its new fields although the cache shows the old ones.
+pub struct UpdateFailure
+{
+    /// The error of the step that failed.
+    pub error: FatError,
+    /// The write failed and the device did not read back the entry as it was
+    /// before, so the entry may name the new first cluster there. `false` for
+    /// every other failure, after which the device holds the old entry.
+    pub entry_may_be_new: bool,
+}
+
+impl From<FatError> for UpdateFailure
+{
+    fn from(error: FatError) -> Self
+    {
+        Self {
+            error,
+            entry_may_be_new: false,
+        }
+    }
+}
+
 /// Patch the 8.3 entry at `loc` with new `first_cluster` and `size`
 /// fields. Used after a write extends a file's cluster chain.
+///
+/// # Errors
+/// [`FatError::Io`] when the entry's sector cannot be read or written, and
+/// [`FatError::NoMemory`] when the heap cannot hold its buffer, as an
+/// [`UpdateFailure`]. A write that failed but reached the device is no
+/// failure: the entry is new there, and in the cache once it is read back
+/// (services/fs/fat/docs/crash-safety.md § Write ordering).
 pub fn update_entry_metadata(
     loc: DirEntryLocation,
     new_first_cluster: u32,
     new_size: u32,
     cache: &PageCache,
     ipc_buf: *mut u64,
-) -> Result<(), FatError>
+) -> Result<(), UpdateFailure>
 {
     let mut buf = sector_buffer()?;
     if !cache.read_sector(u64::from(loc.sector_lba), &mut *buf, ipc_buf)
     {
-        return Err(FatError::Io);
+        return Err(FatError::Io.into());
     }
     let raw = slot_mut(&mut buf, loc.offset_in_sector)?;
+    let old = *raw;
     // DIR_FstClusHI holds the high half of the little-endian cluster number,
     // DIR_FstClusLO the low half.
     let cluster = new_first_cluster.to_le_bytes();
     raw[20..22].copy_from_slice(&cluster[2..4]);
     raw[26..28].copy_from_slice(&cluster[0..2]);
     raw[28..32].copy_from_slice(&new_size.to_le_bytes());
-    cache.write_sector(u64::from(loc.sector_lba), &*buf, ipc_buf)
+    let new = *raw;
+    let Err(error) = cache.write_sector(u64::from(loc.sector_lba), &*buf, ipc_buf)
+    else
+    {
+        return Ok(());
+    };
+    // Only a failed device write (`Io`) may have reached the device: a refusal
+    // for want of the heap comes before anything is written.
+    if !matches!(error, FatError::Io)
+    {
+        return Err(error.into());
+    }
+    match device_slot(loc, cache, ipc_buf)
+    {
+        Ok(held) if held == new => Ok(()),
+        held => Err(UpdateFailure {
+            error,
+            entry_may_be_new: !held.is_ok_and(|held| held == old),
+        }),
+    }
 }
 
 /// Check whether the directory whose chain starts at `dir_cluster` holds

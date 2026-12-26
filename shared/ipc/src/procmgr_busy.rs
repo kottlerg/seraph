@@ -26,6 +26,11 @@
 //! within the time after which procmgr drops a tree that stopped asking. One
 //! place is kept for the fatal services, so no other sender holds a fatal
 //! service off.
+//!
+//! sessiond refuses an interface's request that finds no place among those it
+//! serves at once with the same label and the same shape of reply
+//! (`sessiond_labels::BUSY`), so an interface sends it again through [`call`]
+//! too.
 
 // Under `rustc-dep-of-std` the crate root is `no_core`, and a submodule needs
 // its own prelude import (see `recv_guard.rs`).

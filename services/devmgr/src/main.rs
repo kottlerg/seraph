@@ -43,8 +43,11 @@ use firmware::resource::{CarveError, Carved, DeriveError, Span, SpanTable};
 use firmware::restart::{Decline, Teardown};
 use firmware::roster::{DeathPost, DriverState, Roster};
 use firmware::served::{Lookup, Served};
+use firmware::waits::{REGISTRY_WORKERS, Waits};
+use firmware::worker_request;
 use ipc::IpcMessage;
-use ipc::badge::{Badge, Rights};
+use ipc::badge::Badge;
+use ipc::devmgr_labels::class_badge::{self, ClassBadge};
 use ipc::devmgr_labels::{DriverOp, MintRequest, RegistryOp};
 use ipc::gate::Admitted;
 use ipc::serve::Reply;
@@ -67,6 +70,15 @@ fn declare_no_core(procmgr: u64, ipc_buf: *mut u64)
     };
 }
 
+/// End devmgr for a setup failure the caller has logged, with
+/// `EXIT_SETUP_FAILED` (docs/supervision.md § Setup Failure): through
+/// `std::process::exit`, since the log sender still holds the line, which an
+/// exit by system call would lose.
+fn setup_failed() -> !
+{
+    std::process::exit(ipc::setup_failure::EXIT_SETUP_FAILED.cast_signed())
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "devmgr's boot sequence in order (caps, enumeration, IOMMU, hotplug slots, boot \
@@ -77,6 +89,10 @@ fn declare_no_core(procmgr: u64, ipc_buf: *mut u64)
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"devmgr");
+    // The DMA thread and the registry's workers serve drivers and logd, so no
+    // log call of devmgr may wait on logd: its log sender sends its lines
+    // (runtime/ruststd/README.md § Held log lines).
+    std::os::seraph::log::send_from_thread();
     let info = startup_info();
 
     // The IPC buffer is registered by `std::os::seraph::_start` and
@@ -91,7 +107,7 @@ fn main() -> !
     let Some(mut caps) = caps::bootstrap_caps(info, ipc_buf)
     else
     {
-        ipc::setup_failure::exit();
+        setup_failed();
     };
 
     std::os::seraph::log!(
@@ -134,7 +150,7 @@ fn main() -> !
     if caps.registry_ep == 0
     {
         std::os::seraph::log!(emergency: "FATAL: no registry endpoint injected");
-        ipc::setup_failure::exit();
+        setup_failed();
     }
 
     // The drivers the registry serves, by class and instance ordinal, each
@@ -155,7 +171,7 @@ fn main() -> !
     if caps.dma.is_none()
     {
         std::os::seraph::log!(emergency: "FATAL: no DMA service");
-        ipc::setup_failure::exit();
+        setup_failed();
     }
 
     // The IOMMU driver, spawned and settled before any DMA-capable driver:
@@ -243,9 +259,9 @@ fn main() -> !
             &mut watch,
             ipc_buf,
         );
-        acpi.run(&records, &mut caps, &mut irq_range, &hotplug);
+        let acpi_queued = acpi.run(&records, &mut caps, &mut irq_range, &hotplug);
         hotplug.grant(acpi.bridges(), &mut records, &mut caps);
-        hotplug.run(
+        let hotplug_queued = hotplug.run(
             &registry,
             &mut records,
             &mut bind::Carve {
@@ -259,8 +275,17 @@ fn main() -> !
         );
         registry.withdraw_deaths(&watch, &mut caps.slot_bars, ipc_buf);
         // No longer than the earliest create retry is due, so it runs then
-        // whatever else wakes the thread meanwhile.
-        match watch.wait(registry.retry_wait_ms(now_ns()))
+        // whatever else wakes the thread meanwhile; and not for a wake while
+        // a queue may still hold jobs, whose signals an earlier turn took.
+        let timeout_ms = if acpi_queued || hotplug_queued
+        {
+            Some(0)
+        }
+        else
+        {
+            registry.retry_wait_ms(now_ns())
+        };
+        match watch.wait(timeout_ms)
         {
             Ok(_) => guard.on_success(),
             Err(e) => guard.on_failure(e),
@@ -269,8 +294,8 @@ fn main() -> !
 }
 
 /// The death watch of the drivers the boot's records can be given: one per
-/// device record (a record is bound at most once, by whichever pass binds
-/// it) and the IOMMU driver. The watch's first death queue is sized to both
+/// device record (a record's function is bound at most once, by whichever
+/// pass binds it) and the IOMMU driver. The watch's first death queue is sized to both
 /// death observers of each; a driver past them, as a record appended later
 /// gets, binds on a further queue (`settle::DriverWatch::new`). Exits,
 /// logged, when the watch cannot be made.
@@ -281,7 +306,7 @@ fn driver_watch(records: &bind::Records) -> settle::DriverWatch
     else
     {
         std::os::seraph::log!(emergency: "FATAL: no driver death watch");
-        ipc::setup_failure::exit();
+        setup_failed();
     };
     watch
 }
@@ -314,7 +339,7 @@ fn enumerate_records(
     if windows_scanned == 0
     {
         std::os::seraph::log!(emergency: "FATAL: no PCI ECAM window found");
-        ipc::setup_failure::exit();
+        setup_failed();
     }
     std::os::seraph::log!(
         "PCI functions found: {} in {} ECAM windows",
@@ -336,7 +361,7 @@ fn enumerate_records(
     else
     {
         std::os::seraph::log!(emergency: "FATAL: no memory for the device records");
-        ipc::setup_failure::exit();
+        setup_failed();
     };
     (records, modules, slots, platform_grant)
 }
@@ -355,7 +380,8 @@ fn now_ns() -> u64
 /// endpoint, each serving the requests the request gate admits
 /// (`ipc::devmgr_labels::REGISTRY_TABLE`) with [`Registry::handle`], which
 /// first holds devmgr's `CSpace` headroom ([`headroom::hold`]). Exits,
-/// logged, when none can be started; fewer serve, logged, when some cannot.
+/// logged, when none can be started; fewer serve, logged, when some cannot,
+/// and admit fewer requests that wait ([`Waits::set_workers`]).
 fn start_registry_workers(registry: &Arc<Registry>)
 {
     let pool = {
@@ -373,24 +399,24 @@ fn start_registry_workers(registry: &Arc<Registry>)
     {
         Ok(_) =>
         {}
-        Err(e) if e.running > 0 => std::os::seraph::log!(
-            warn: "registry workers started: {} of {}, err={}",
-            e.running as u64,
-            REGISTRY_WORKERS as u64,
-            e.error
-        ),
+        Err(e) if e.running > 0 =>
+        {
+            registry.lock().waits.set_workers(e.running);
+            std::os::seraph::log!(
+                warn: "registry workers started: {} of {}, err={}",
+                e.running as u64,
+                REGISTRY_WORKERS as u64,
+                e.error
+            );
+        }
         Err(e) =>
         {
             std::os::seraph::log!(emergency: "FATAL: no registry worker started, err={}", e.error);
-            ipc::setup_failure::exit();
+            setup_failed();
         }
     }
     pool.open();
 }
-
-/// The registry's worker count: a concurrency setting, which bounds no
-/// capacity (callers beyond it queue on the registry endpoint).
-const REGISTRY_WORKERS: usize = 4;
 
 /// Run the work registry requests left for the control thread, in this
 /// order: the drivers-directory job, the restarts of drivers that died, each
@@ -645,6 +671,9 @@ struct RegistryState
     /// Jobs posted and not yet done. While it is not 0, a query whose
     /// answer a job could still change waits for it ([`Registry::lock_settled`]).
     unsettled: usize,
+    /// The requests that hold a worker while they wait, for a job to be done
+    /// or for the control thread to answer them.
+    waits: Waits,
     /// The `LOOKUP | READ | READDIR`-attenuated `/system/services/drivers/` subtree
     /// cap svcmgr delivers with `SET_DRIVERS_DIR`; 0 until then. Kept once,
     /// so the drivers-directory pass it posts runs at most once per boot, and
@@ -685,15 +714,27 @@ impl RegistryState
 {
     /// `MINT_CLASS_SEND`'s state change: intern the class `mint` names and mark
     /// it configured; then derive from `registry_ep` the SEND badged with the
-    /// class's slot and the request's rights. `Err` with `INVALID_REQUEST` for
-    /// a bad name, a full class table, or a failed derivation.
-    fn mint_class_send(&mut self, registry_ep: u64, mint: &MintRequest<'_>) -> Result<u64, u64>
+    /// class's slot, the request's rights and holder 0. Returns the SEND and
+    /// its badge. `Err` with `INVALID_REQUEST` for a bad name, a full class
+    /// table, or a failed derivation.
+    fn mint_class_send(
+        &mut self,
+        registry_ep: u64,
+        mint: &MintRequest<'_>,
+    ) -> Result<ipc::ClassSend, u64>
     {
         let invalid = ipc::devmgr_errors::INVALID_REQUEST;
         let name = ClassName::class(mint.name).ok_or(invalid)?;
         let slot = self.served.classes.configure(&name).map_err(|_| invalid)?;
-        let badge = ipc::devmgr_labels::class_badge::encode(slot, mint.rights).ok_or(invalid)?;
-        syscall::cap_derive_badge(registry_ep, syscall::RIGHTS_EP_SEND, badge).map_err(|_| invalid)
+        let badge = class_badge::encode(ClassBadge {
+            slot,
+            rights: mint.rights,
+            holder: 0,
+        })
+        .ok_or(invalid)?;
+        let cap = syscall::cap_derive_badge(registry_ep, syscall::RIGHTS_EP_SEND, badge)
+            .map_err(|_| invalid)?;
+        Ok(ipc::ClassSend { cap, badge })
     }
 
     /// `SET_DRIVERS_DIR`'s state change: keep `cap` as the drivers-directory
@@ -741,8 +782,9 @@ impl RegistryState
 /// workers serve from beside it.
 ///
 /// Lock order: the state lock is a leaf. While it is held a thread makes no
-/// IPC call, logs nothing (a log line is a call to logd, which may itself be
-/// waiting on a registry query), spawns no thread, and takes no other lock;
+/// IPC call, logs nothing (a log line takes the log sender's lock, and is a
+/// call to logd, which may itself be waiting on a registry query, where the
+/// sender could not be started), spawns no thread, and takes no other lock;
 /// it runs only table operations and syscalls that do not block. A worker
 /// replies with a SEND derived from a served driver's endpoint before it
 /// releases the lock (a reply does not block), so a withdrawal's revocation
@@ -775,6 +817,7 @@ impl Registry
                 served: ServedDrivers::default(),
                 jobs: Jobs::default(),
                 unsettled: 0,
+                waits: Waits::new(),
                 drivers_dir_cap: 0,
                 drivers_dir_path: DirPath::EMPTY,
                 tables_dir_cap: 0,
@@ -807,10 +850,26 @@ impl Registry
     /// receive gave it. An answer naming a driver, live or withdrawn, is
     /// final once given, since a class's ordinals only grow, so it does not
     /// wait.
-    fn lock_settled(&self, absent: impl Fn(&RegistryState) -> bool)
-    -> MutexGuard<'_, RegistryState>
+    ///
+    /// # Errors
+    /// Returns `BUSY` when the query, of `badge`, would wait and the
+    /// requests that wait already hold every place it could take
+    /// ([`Waits::enter`]).
+    fn lock_settled(
+        &self,
+        badge: u64,
+        absent: impl Fn(&RegistryState) -> bool,
+    ) -> Result<MutexGuard<'_, RegistryState>, u64>
     {
         let mut state = self.lock();
+        if state.unsettled == 0 || !absent(&state)
+        {
+            return Ok(state);
+        }
+        if !state.waits.enter(badge)
+        {
+            return Err(ipc::devmgr_errors::BUSY);
+        }
         while state.unsettled > 0 && absent(&state)
         {
             state = self
@@ -818,7 +877,8 @@ impl Registry
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        state
+        state.waits.leave(badge);
+        Ok(state)
     }
 
     /// Post a job, counted unsettled, when `due` (its flag in [`Jobs`]) is
@@ -1333,15 +1393,15 @@ impl Registry
             {
                 arch::current::reply_shutdown_device(&self.firmware, reply);
             }
-            RegistryOp::AcpiResources if !acpi::on_control(req.word(0)) =>
+            RegistryOp::AcpiResources => match worker_request::fixed_block(req.words())
             {
-                acpi::query_resources(&self.firmware, req.word(0), reply);
-            }
-            // The `QUERY_ACPI_RESOURCES` of the SCI, of `RESET_REG` and of
-            // the sleep registers goes to the control thread, which owns the
-            // interrupt lines and the kept memory grants.
-            RegistryOp::AcpiResources
-            | RegistryOp::RegionGrant
+                Some(block) => acpi::query_block(&self.firmware, block, reply),
+                // The SCI, `RESET_REG` and the sleep registers go to the
+                // control thread, which owns the interrupt lines and the kept
+                // memory grants, and any other word is refused there.
+                None => self.acpi_request(req, reply),
+            },
+            RegistryOp::RegionGrant
             | RegistryOp::PciConfig
             | RegistryOp::OscResult
             | RegistryOp::BridgeWindows
@@ -1355,13 +1415,13 @@ impl Registry
         }
     }
 
-    /// The slot of the class the class badge of `req` names, and the rights
-    /// the class grants; `UNAUTHORIZED` when the badge names no interned class.
-    /// A class slot, once interned, stays for the boot.
-    fn class_of(&self, req: &Admitted<'_, RegistryOp>) -> Result<(usize, Rights), u64>
+    /// What the class badge of `req` names: the slot of its class, the rights
+    /// the class grants, and the holder; `UNAUTHORIZED` when the badge names no
+    /// interned class. A class slot, once interned, stays for the boot.
+    fn class_of(&self, req: &Admitted<'_, RegistryOp>) -> Result<ClassBadge, u64>
     {
-        ipc::devmgr_labels::class_badge::decode(badge_of(req))
-            .filter(|&(slot, _)| self.lock().served.classes.get_slot(slot).is_some())
+        class_badge::decode(badge_of(req))
+            .filter(|class| self.lock().served.classes.get_slot(class.slot).is_some())
             .ok_or(ipc::devmgr_errors::UNAUTHORIZED)
     }
 
@@ -1369,19 +1429,24 @@ impl Registry
     /// the requested ordinal of the class the caller's class badge names, with
     /// the rights the class grants ([`reply_served`]), so a SEND not minted by
     /// `MINT_CLASS_SEND` reaches no driver. A query whose answer would name no
-    /// driver waits while one can still come ([`Registry::lock_settled`]).
-    /// Logs nothing: logd is a caller, blocked in this call outside its log
-    /// loop, so a log line, a call to logd, would deadlock.
+    /// driver waits while one can still come ([`Registry::lock_settled`]), or
+    /// is refused `BUSY`. Logs nothing: logd is a caller, blocked in this call
+    /// outside its log loop, so a log call waiting on it here would deadlock.
     fn query_device(&self, req: &Admitted<'_, RegistryOp>, ipc_buf: *mut u64, reply: &mut Reply)
     {
-        let (slot, rights) = match self.class_of(req)
+        let ClassBadge { slot, rights, .. } = match self.class_of(req)
         {
             Ok(class) => class,
             Err(code) => return reply.set_status(code),
         };
-        let ordinal = instance_ordinal(req);
-        let state =
-            self.lock_settled(|s| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent));
+        let ordinal = worker_request::instance_ordinal(req.words());
+        let absent =
+            |s: &RegistryState| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent);
+        let state = match self.lock_settled(badge_of(req), absent)
+        {
+            Ok(state) => state,
+            Err(code) => return reply.set_status(code),
+        };
         reply_served(
             state.served.slot_lookup(slot, ordinal),
             rights,
@@ -1399,14 +1464,24 @@ impl Registry
     }
 
     /// An acpid request the control thread runs: decoded here, run there
-    /// ([`acpi::run_on_control`]), and replied to from here.
+    /// ([`acpi::run_on_control`]), and replied to from here. It holds this
+    /// worker until the control thread answers, so it takes a place among the
+    /// requests that wait first, and is refused `BUSY` when there is none
+    /// ([`Waits::enter`]).
     fn acpi_request(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
     {
         match firmware::acpid_request::decode(req.op(), req.words())
         {
             Ok(request) =>
             {
+                let badge = badge_of(req);
+                if !self.lock().waits.enter(badge)
+                {
+                    reply.set_status(ipc::devmgr_errors::BUSY);
+                    return;
+                }
                 acpi::run_on_control(&self.acpi, || self.signal_jobs(), request, reply);
+                self.lock().waits.leave(badge);
             }
             Err(code) => reply.set_status(code),
         }
@@ -1461,10 +1536,12 @@ impl Registry
     /// Notification is created before the lock is taken, since the slab can
     /// call memmgr. A reply that fails deletes the copy, so the watch is
     /// found gone and dropped at the next sweep ([`release_if_gone`]).
+    /// Refused `WATCHERS_FULL` when the badge's holder, or the class, has as
+    /// many watches as it may ([`firmware::watchers`]).
     /// Logs nothing, as `QUERY_DEVICE` does not.
     fn watch_class(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
     {
-        let (slot, _) = match self.class_of(req)
+        let ClassBadge { slot, holder, .. } = match self.class_of(req)
         {
             Ok(class) => class,
             Err(code) => return reply.set_status(code),
@@ -1489,7 +1566,7 @@ impl Registry
             .lock()
             .served
             .classes
-            .watch(slot, note, release_if_gone);
+            .watch(slot, holder, note, release_if_gone);
         let Ok(ordinals) = watched
         else
         {
@@ -1519,7 +1596,8 @@ impl Registry
             {
                 reply.set_or_delete_caps(
                     IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
-                        .cap(send)
+                        .word(0, send.badge)
+                        .cap(send.cap)
                         .build(),
                 );
             }
@@ -1535,12 +1613,12 @@ impl Registry
     /// does not.
     fn decline_restart(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
     {
-        let (slot, _) = match self.class_of(req)
+        let ClassBadge { slot, .. } = match self.class_of(req)
         {
             Ok(class) => class,
             Err(code) => return reply.set_status(code),
         };
-        let ordinal = instance_ordinal(req);
+        let ordinal = worker_request::instance_ordinal(req.words());
         let outcome = {
             let mut state = self.lock();
             let sealed = state.drivers_dir().is_some();
@@ -1565,19 +1643,24 @@ impl Registry
     /// `QUERY_DEVICE_LOCATION`: reply where the device of the driver at the
     /// requested ordinal of the class the caller's class badge names sits,
     /// the address of the PCI function devmgr bound it to, or why there is
-    /// none. A query whose answer would name no driver waits as
-    /// `QUERY_DEVICE`'s does. Logs nothing, as `QUERY_DEVICE` does not.
+    /// none. A query whose answer would name no driver waits, or is refused
+    /// `BUSY`, as `QUERY_DEVICE`'s is. Logs nothing, as `QUERY_DEVICE` does not.
     fn query_device_location(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
     {
-        let (slot, _) = match self.class_of(req)
+        let ClassBadge { slot, .. } = match self.class_of(req)
         {
             Ok(class) => class,
             Err(code) => return reply.set_status(code),
         };
-        let ordinal = instance_ordinal(req);
+        let ordinal = worker_request::instance_ordinal(req.words());
+        let absent =
+            |s: &RegistryState| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent);
         let located = {
-            let state = self
-                .lock_settled(|s| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent));
+            let state = match self.lock_settled(badge_of(req), absent)
+            {
+                Ok(state) => state,
+                Err(code) => return reply.set_status(code),
+            };
             match state.served.slot_lookup(slot, ordinal)
             {
                 Lookup::Live(driver) => driver
@@ -1713,13 +1796,6 @@ fn reply_served(
     );
 }
 
-/// The instance ordinal a class request selects, its first word; `None` for
-/// one no `usize` holds, which no instance has.
-fn instance_ordinal(req: &Admitted<'_, RegistryOp>) -> Option<usize>
-{
-    usize::try_from(req.word(0)).ok()
-}
-
 /// `QUERY_DEVICE_INFO` handler, on a settle batch's driver endpoint: set in
 /// `reply` the catalog entry the caller's device badge names
 /// (`ipc::devmgr_labels::device_badge`), or `INVALID_REQUEST` when it names
@@ -1776,8 +1852,8 @@ fn reply_device_info(catalog: &DeviceCatalog, req: &Admitted<'_, DriverOp>, repl
 /// owner; consumers hold no ACPI memory caps of their own.
 fn query_acpi_table(firmware: &caps::Firmware, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
 {
-    let Some((region, table_phys)) =
-        tables::locate_acpi_table(firmware, req.word(0), req.word(1), req.word(2))
+    let Some((region, table_phys)) = worker_request::table_query(req.words())
+        .and_then(|query| tables::locate_acpi_table(firmware, query))
     else
     {
         reply.set_status(ipc::devmgr_errors::NO_DEVICE);

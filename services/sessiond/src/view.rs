@@ -50,12 +50,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::badge::{Badge, Kind, Rights};
 use ipc::gate::gate;
+use ipc::recv_guard::RecvGuard;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, bootstrap, bootstrap_errors, viewd_labels as vl};
 use sessiond_config::launch::LeaderCreate;
 use sessiond_config::profile::Preset;
 use sessiond_table::{OwnerStorage, ViewCaps};
-use syscall_abi::SyscallError;
 
 use crate::Sessiond;
 use crate::calls;
@@ -87,10 +87,6 @@ const RESOLVE_TIMEOUT_MS: u32 = 10_000;
 /// for the answer's own steps once its calls are done and its delivery on a
 /// loaded machine.
 const ADOPT_TIMEOUT_MS: u32 = vl::ADOPT_DEADLINE_MS + 10_000;
-
-/// How long the view round thread waits before it receives again after a
-/// receive that failed, in milliseconds.
-const RECV_RETRY_MS: u64 = 10;
 
 /// The view services' named rounds: the endpoint the view round thread
 /// receives them on, and the rounds owed, each a view service's four
@@ -206,19 +202,18 @@ impl ViewRounds
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
         let mut reply = Reply::new();
+        let mut receives = RecvGuard::new(recv_pool::log_recv_failure);
         loop
         {
             // SAFETY: ipc_buf is this thread's registered IPC buffer page.
             match unsafe { next_request(self.endpoint, &mut reply, ipc_buf) }
             {
-                Ok(msg) => reply.set_or_delete_caps(self.answer(&msg)),
-                Err(e) if e == SyscallError::Interrupted as i64 =>
-                {}
-                Err(e) =>
+                Ok(msg) =>
                 {
-                    std::os::seraph::log!(warn: "view round receive failed, err={e}");
-                    let _ = syscall::thread_sleep(RECV_RETRY_MS);
+                    receives.on_success();
+                    reply.set_or_delete_caps(self.answer(&msg));
                 }
+                Err(e) => receives.on_failure(e),
             }
         }
     }

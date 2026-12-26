@@ -8,28 +8,27 @@
 //! `FS_OPEN`): fatfs keeps a session's records in pages charged to the node
 //! whose charge-only handle the session's client passed.
 //!
-//! The phase is the client. Under a sub-node of its own it makes nodes for
-//! its sessions and checks that a session's first page lands on its node;
-//! that opens in the session take further pages there until the node's max
-//! refuses one with `LIMIT`, while a session on a sibling node, and an open
-//! in svctest's own session (the one std keeps), still open; that the extra
-//! page returns when the opens close, and the first when the close of the
-//! last open finds the session's liveness cap gone, before that close is
-//! answered; that a session whose liveness cap is held outlives that close's
-//! end of another; and that a session whose liveness cap is gone but which
-//! keeps an open ends at the sweep its node's release signals to fatfs. A `fs-session-client` child ([`session_client_main`]) makes a
-//! session on a node of its own and exits holding it, opens and a held page
-//! included: its death returns the charge. It also checks the refusals: a
-//! session with no handle or with a cap that is no node handle, a first page
-//! past the max, an open with no session cap or with a cap that names no live
-//! session, and a session cap used as a node or an open cap; that a session
-//! starts on a mount's root cap as on any node cap of the driver; that std's
-//! session lookup on an empty slot fails `StaleNetworkFileHandle`; and that std
+//! The phase is the client. Under a sub-node of its own it makes nodes for its
+//! sessions and checks that a session's first page lands on its node; that opens in
+//! the session take further pages there until the node's max refuses one with `LIMIT`,
+//! while a session on a sibling node, and an open in svctest's own session (the one
+//! std keeps), still open; that the extra page returns when the opens close, and the
+//! first when the close of the last open finds the session's liveness cap gone, before
+//! that close is answered; that a session whose liveness cap is held outlives that
+//! close's end of another; and that a session whose liveness cap is gone but which
+//! keeps an open ends at the sweep its node's release signals to fatfs. A
+//! `fs-session-client` child ([`session_client_main`]) makes a session on a node of
+//! its own and exits holding it, opens and a held page included: its death returns the
+//! charge. It also checks the refusals: a session with no handle or with a cap that is
+//! no node handle, a first page past the max, an open with no session cap or with a
+//! cap that names no live session, and a session cap used as a node or an open cap;
+//! that a session starts on a mount's root cap as on any node cap of the driver; that
+//! std's session lookup on an empty slot fails `StaleNetworkFileHandle`; and that std
 //! opens a file across the `/data/owners` mount in its session with the `/data/owners`
 //! driver, which the `/esp` driver does not take, nor the other way round. A
-//! `fs-create-at-max` child ([`create_at_max_main`]) fills its node to its max
-//! and creates a file with std: the refused session start fails the create,
-//! and no entry is made.
+//! `fs-create-at-max` child ([`create_at_max_main`]) fills its node to its max and
+//! creates a file with std: the refused session start fails the create, and no entry
+//! is made.
 
 use std::os::seraph::{current_ipc_buf, startup_info};
 use std::time::{Duration, Instant};
@@ -462,13 +461,49 @@ fn close_ends_session(open: u64, liveness: u64, node: u64, ipc_buf: *mut u64)
     release_refused(node, "a session's node");
 }
 
+/// The page a read lends is the session's node's to pay for: at the node's
+/// max `FS_READ_MEMORY` on `open` is refused `LIMIT`, and an inline read,
+/// which needs no page, is served.
+fn reads_inline_at_the_max(open: u64, ipc_buf: *mut u64)
+{
+    assert_eq!(
+        fs_read_memory(open, 0, 1, ipc_buf),
+        Err(fs_errors::LIMIT),
+        "FS_READ_MEMORY at the node's max"
+    );
+    assert!(
+        open_reads(open, ipc_buf),
+        "an inline read was refused at the node's max"
+    );
+}
+
+/// Below the max a read through `open` is lent a page charged to `node`,
+/// which holds the session's first page alone, and the released page stays
+/// there for the session's next read.
+fn lends_a_page_on(node: u64, open: u64, ipc_buf: *mut u64)
+{
+    let (page, valid) = fs_read_memory(open, 0, 1, ipc_buf).expect("FS_READ_MEMORY in a session");
+    assert!(
+        page != 0 && valid > 0,
+        "FS_READ_MEMORY in a session read nothing"
+    );
+    let _ = syscall::cap_delete(page);
+    assert_eq!(fs_release_memory(open, 1, ipc_buf), fs_errors::SUCCESS);
+    assert_eq!(
+        node_usage(node, "NODE_QUERY_USAGE after a read").0,
+        2,
+        "the page a read lent is not on the session's node"
+    );
+}
+
 /// A session charged to node A takes a page there for its first, and opens
 /// in it take one more, until A's max refuses with `LIMIT`; a session on
 /// node B and svctest's own session still open. The extra page returns when
 /// the opens close, the first when the close of the last open finds the
 /// session's liveness cap gone, while B's session, whose liveness cap the
 /// phase keeps, outlives that end of A's, and then ends at the sweep its own
-/// release signals, with its open still in it.
+/// release signals, with its open still in it. The pages A's session is lent
+/// are A's to pay for ([`reads_inline_at_the_max`], [`lends_a_page_on`]).
 fn charged_to_the_client(top: u64, node: u64, ipc_buf: *mut u64)
 {
     let a = sub_node(top, SESSION_MAX, "NODE_CREATE of node A");
@@ -522,19 +557,12 @@ fn charged_to_the_client(top: u64, node: u64, ipc_buf: *mut u64)
     assert_eq!(fs_close(own_open, ipc_buf), fs_errors::SUCCESS);
     let _ = syscall::cap_delete(own_open);
 
-    // A session open reads, and holds and releases a page.
     let Some((&first, rest)) = opens.split_first()
     else
     {
         panic!("a full session holds no open")
     };
-    let (page, valid) = fs_read_memory(first, 0, 1, ipc_buf).expect("FS_READ_MEMORY in a session");
-    assert!(
-        page != 0 && valid > 0,
-        "FS_READ_MEMORY in a session read nothing"
-    );
-    assert_eq!(fs_release_memory(first, 1, ipc_buf), fs_errors::SUCCESS);
-    let _ = syscall::cap_delete(page);
+    reads_inline_at_the_max(first, ipc_buf);
 
     // Closing every open but the first returns the page the opens took.
     for &open in rest
@@ -559,6 +587,8 @@ fn charged_to_the_client(top: u64, node: u64, ipc_buf: *mut u64)
         );
         let _ = syscall::cap_delete(open);
     }
+
+    lends_a_page_on(a, first, ipc_buf);
 
     // B's session, whose liveness cap is held, stays.
     close_ends_session(first, live_a, a, ipc_buf);

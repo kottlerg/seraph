@@ -80,11 +80,12 @@ message any of its threads logs on the installed log cap is queued, at most `SEN
 and a held thread's queue joins it when its hold ends; the sender sends them one at a time
 (`send_next`), so no thread of the process waits on the receiver. A message whose call the receiver
 leaves unanswered is kept and sent again every `SENDER_RETRY_MS` until a call is answered, so the
-lines logged while the receiver is down wait in the queue. A panic, and an exit
-(`flush_sender`), give the sender `LOG_CALL_TIMEOUT_MS` to send what it holds, less under a nearer
-call deadline, and send the rest themselves; once that time has run out, each later wait of the
-process for its sender takes `LOG_CALL_UNANSWERED_TIMEOUT_MS` until a call is answered, so a panic,
-whose message is several log messages, waits out a silent receiver once.
+lines logged while the receiver is down wait in the queue. A panic, an exit and
+`std::os::seraph::log::flush` (`flush_sender`) give the sender `LOG_CALL_TIMEOUT_MS` to send what
+it holds, less under a nearer call deadline, and send the rest themselves; once that time has run
+out, each later wait of the process for its sender takes `LOG_CALL_UNANSWERED_TIMEOUT_MS` until a
+call is answered, so a panic, whose message is several log messages, waits out a silent receiver
+once.
 Every queued message, held or the sender's, keeps the time it was emitted and goes out
 with its age in its label (`ipc::stream_labels::age_bits`), so the receiver stamps it with that
 time. std's `std::os::seraph::log::send_from_thread` starts the sender and installs its source.

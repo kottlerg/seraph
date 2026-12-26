@@ -8,25 +8,25 @@ What acpid does on each start, from loading the tables to the pushes, and how it
 
 The main thread takes the bootstrap round (the RECV on acpid's service endpoint, the `devmgr.acpi`
 seed and the `logd.flush` seed, `caps[2]`, which [README.md](../README.md) § The last line uses),
-spawns the evaluation thread, and waits for any of acpid's threads to end. The
-evaluation thread runs the whole sequence below and then, for acpid's lifetime, every evaluation the
-service needs, so one thread owns the namespace. It blocks only on its work channel, from which it
-takes a power request a receiver forwards, a GPE the event thread found, the power button to enable
-again, or the end of devmgr's job of a hotplug event ([README.md](../README.md) § Power requests, §
-Events and § Hotplug). Two receiver threads serve acpid's endpoint, so one can hold a `WAIT_EVENT`
-while the other serves `SLEEP` and `RESET`; on x86-64 an event thread takes the SCI, and a hotplug
-thread makes the `ACPI_HOTPLUG` calls, so the evaluation thread does not wait while devmgr runs a
-hotplug job. The evaluation thread's stack is the larger of the evaluator's and the parser's stack
-bounds plus 256 KiB for acpid's own frames ([docs/limits.md](../../../docs/limits.md)): a spawned
-thread's stack is at least the size it asks for, while the main thread's grows past its first pages
-only in a demand-paged process. acpid stays alive after the sequence, serving, so that svcmgr does
-not restart it into the same start-up and so that it keeps the grants it holds. When the evaluation
-thread, a receiver, the event thread or the hotplug thread ends, in a panic too, or the evaluation
-thread cannot be spawned, the main thread exits acpid, since a request or an event would wait
-unanswered, and svcmgr restarts it. A failed bootstrap round keeps acpid alive instead, since a
-restart would fail the same way: a round that delivered the service endpoint without the
-`devmgr.acpi` seed has the main thread answer each power request `NO_DEVICE`, and one that delivered
-no endpoint parks it.
+spawns the evaluation thread, and waits for any of acpid's threads to end. The evaluation thread
+runs the whole sequence below and then, for acpid's lifetime, every evaluation the service needs, so
+one thread owns the namespace. It blocks only on its work channel, from which it takes a power
+request a receiver forwards, a GPE the event thread found, a power-button press it found, to log,
+the power button to enable again, or the end of devmgr's job of a hotplug event
+([README.md](../README.md) § Power requests, § Events and § Hotplug). Two receiver threads serve
+acpid's endpoint, so one can hold a `WAIT_EVENT` while the other serves `SLEEP` and `RESET`; on
+x86-64 an event thread takes the SCI, and a hotplug thread makes the `ACPI_HOTPLUG` calls, so the
+evaluation thread does not wait while devmgr runs a hotplug job. The evaluation thread's stack is
+the larger of the evaluator's and the parser's stack bounds plus 256 KiB for acpid's own frames
+([docs/limits.md](../../../docs/limits.md)): a spawned thread's stack is at least the size it asks
+for, while the main thread's grows past its first pages only in a demand-paged process. acpid stays
+alive after the sequence, serving, so that svcmgr does not restart it into the same start-up and so
+that it keeps the grants it holds. When the evaluation thread, a receiver, the event thread or the
+hotplug thread ends, in a panic too, or the evaluation thread cannot be spawned, the main thread
+exits acpid, since a request or an event would wait unanswered, and svcmgr restarts it. A failed
+bootstrap round keeps acpid alive instead, since a restart would fail the same way: a round that
+delivered the service endpoint without the `devmgr.acpi` seed has the main thread answer each power
+request `NO_DEVICE`, and one that delivered no endpoint parks it.
 
 ---
 

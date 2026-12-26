@@ -4,10 +4,9 @@
 // services/svctest/src/phases/fs_faults/pressure.rs
 
 //! fatfs under memory pressure: a fatfs svctest spawns itself gives memmgr
-//! back its idle cache pages when the level turns `Low`, keeps the page a
-//! client still maps and its most recently used idle pages, and goes on
-//! serving
-//! (services/fs/fat/docs/storage-layout.md, Page cache).
+//! back its idle cache pages but its most recently used ones, and the page a
+//! session keeps for its next read, when the level turns `Low`, and goes on
+//! serving (services/fs/fat/docs/storage-layout.md, Page cache).
 
 use std::collections::BTreeSet;
 
@@ -17,12 +16,14 @@ use super::ramdisk::{self, RamDisk, lock};
 use super::{CHUNK, OwnFatfs, slot_cluster};
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{
-    fs_close, fs_create, fs_open, fs_read_bytes, fs_release_memory, fs_write_inline,
+    fs_close, fs_create, fs_open_in, fs_read_bytes, fs_release_memory, fs_session, fs_write_inline,
 };
 use crate::ipc_util::ns::ns_lookup;
+use crate::phases::fs_sessions::{charge_handle, sub_node};
 use crate::phases::memmgr::{
-    hold_low, memory_usage, pool_pressure_status, release_grant, take_pages,
+    hold_low, memory_usage, pool_pressure_status, recheck_deferred, release_grant, take_pages,
 };
+use crate::phases::node_handle::{node_usage, release_refused};
 
 /// The file's name, and its 8.3 entry as the root directory holds it.
 const NAME: &[u8] = b"PRESSURE.BIN";
@@ -58,16 +59,17 @@ fn content_byte(at: usize) -> u8
 ///
 /// 1. svctest writes a file through a fatfs of its own, then starts another
 ///    on the volume, whose cache is empty, and reads the file twice.
-/// 2. svctest takes page A of the file through `FS_READ_MEMORY` and maps it,
-///    and page B, which it does not map; it releases both.
+/// 2. In a session charged to a sub-node, svctest is lent page A of the file
+///    and maps it, and page B, which it does not map; it releases both, and
+///    fatfs keeps B for the session's next read.
 /// 3. svctest drives memmgr's level to `Low`, as `memmgr_pressure` does. The
 ///    pages charged to svctest's children, fatfs's among them, fall by at
-///    least the pages fatfs's cache holds (each page it filled) less A,
-///    which a client still maps, and less the
-///    `fat_parse::RELEASE_KEEP` idle pages fatfs keeps.
-/// 4. A read of the file reads every page of it from the device again but A
-///    and at most `RELEASE_KEEP` kept ones, and returns the file; A's mapping
-///    still reads the file.
+///    least the pages fatfs's cache holds (each page it filled) less the
+///    `fat_parse::RELEASE_KEEP` idle pages fatfs keeps, and the sub-node pays
+///    for B no more.
+/// 4. A read of the file reads every page of it from the device again but at
+///    most `RELEASE_KEEP` kept ones, and returns the file; A's mapping still
+///    reads the file.
 /// 5. svctest releases its grants: the level returns to `Normal`, and memmgr's
 ///    pool total is unchanged and accounts for all of RAM
 ///    (`system_ram == kernel_reserved + pool_total`).
@@ -94,31 +96,31 @@ pub fn fs_pressure_release_phase(_: &Caps)
     assert_eq!(read_file(file), want, "fs_pressure: the file's second read");
 
     // 2. Page A mapped, page B not; both released to fatfs.
-    let open = fs_open(file, 0, ipc_buf).expect("fs_pressure: FS_OPEN");
-    let mapped = expose_pages(open);
-    let page_a = page_base(sector_at(&sectors, MAPPED_AT));
-    let page_b = page_base(sector_at(&sectors, UNMAPPED_AT));
-    assert!(
-        page_a != page_b,
-        "fs_pressure: pages A and B share a cache page"
+    let node = sub_node(
+        std::os::seraph::startup_info().memmgr_endpoint,
+        u64::MAX,
+        "fs_pressure: sub-node",
     );
+    let handle = charge_handle(node, "fs_pressure: charge handle");
+    let (session, liveness) = fs_session(file, handle, ipc_buf).expect("fs_pressure: FS_SESSION");
+    let open = fs_open_in(file, session, 0, ipc_buf).expect("fs_pressure: FS_OPEN");
+    let mapped = lend_pages(open);
     let filled = cache_fills(&lock(&disk).take_reads());
-    assert!(
-        filled.contains(&page_a) && filled.contains(&page_b),
-        "fs_pressure: pages A and B are not among the cache's fills"
-    );
+    recheck_deferred();
+    let charged = node_usage(node, "fs_pressure: usage with B kept").2;
 
     // 3. The level to Low; fatfs gives its idle pages back.
     let (own_before, _, subtree_before) = memory_usage();
     let children_before = subtree_before.saturating_sub(own_before);
     let held = drive_low();
-    // The pages held: each filled one. A stays, and so do the kept ones.
-    let floor = u64::try_from(filled.len().saturating_sub(1 + fat_parse::RELEASE_KEEP))
+    // The pages held: each filled one, less the kept ones.
+    let floor = u64::try_from(filled.len().saturating_sub(fat_parse::RELEASE_KEEP))
         .expect("page count fits u64");
     let released = await_children_drop(children_before, floor);
+    await_kept_page_back(node, charged);
 
-    // 4. Every page but A and the kept ones comes from the device again.
-    expect_reread(file, &disk, &want, &sectors, page_a);
+    // 4. Every page but the kept ones comes from the device again.
+    expect_reread(file, &disk, &want, &sectors);
     mapped.expect_content(&want, "fs_pressure: page A's mapping after the release");
     fs.expect_serving("fs_pressure: after the release");
 
@@ -136,11 +138,12 @@ pub fn fs_pressure_release_phase(_: &Caps)
         fs_errors::SUCCESS,
         "fs_pressure: FS_CLOSE"
     );
-    for cap in [open, file]
+    for cap in [open, session, liveness, file]
     {
         let _ = syscall::cap_delete(cap);
     }
     fs.stop();
+    release_refused(node, "fs_pressure: the session's node");
     std::os::seraph::log!(
         "fs_pressure_release: cache pages given back at Low, released={released} cached={} \
          kept_idle={}",
@@ -174,7 +177,7 @@ fn write_file(fs: &OwnFatfs, disk: &ramdisk::SharedDisk, want: &[u8]) -> (u64, V
 
 /// Take page A of the open's file mapped and page B unmapped through
 /// `FS_READ_MEMORY`, and release both to fatfs; returns A's mapping.
-fn expose_pages(open: u64) -> MappedPage
+fn lend_pages(open: u64) -> MappedPage
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let mapped = MappedPage::take(open, MAPPED_AT, MAPPED_COOKIE);
@@ -192,15 +195,9 @@ fn expose_pages(open: u64) -> MappedPage
 }
 
 /// A read of the file after the release returns `want` and reads every
-/// cache page of it from the device again but `page_a` and at most
+/// cache page of it from the device again but at most
 /// `fat_parse::RELEASE_KEEP` pages fatfs kept.
-fn expect_reread(
-    file: u64,
-    disk: &ramdisk::SharedDisk,
-    want: &[u8],
-    sectors: &[usize],
-    page_a: usize,
-)
+fn expect_reread(file: u64, disk: &ramdisk::SharedDisk, want: &[u8], sectors: &[usize])
 {
     assert_eq!(
         read_file(file),
@@ -213,17 +210,13 @@ fn expect_reread(
         .map(|&lba| page_base(lba))
         .collect::<BTreeSet<usize>>()
         .into_iter()
-        .filter(|&page| page != page_a && !reread.contains(&page))
+        .filter(|page| !reread.contains(page))
         .collect();
     assert!(
         missing.len() <= fat_parse::RELEASE_KEEP,
         "fs_pressure: file pages {missing:?} the read after the release found still cached, \
          more than the {} fatfs keeps",
         fat_parse::RELEASE_KEEP
-    );
-    assert!(
-        !reread.contains(&page_a),
-        "fs_pressure: the page svctest maps was given back and read again"
     );
 }
 
@@ -257,14 +250,6 @@ fn file_sectors(disk: &ramdisk::SharedDisk) -> Vec<usize>
         cluster = lock(disk).fat_entry(cluster);
     }
     sectors
-}
-
-/// The sector holding file offset `at`.
-fn sector_at(sectors: &[usize], at: usize) -> usize
-{
-    *sectors
-        .get(at / ramdisk::SECTOR)
-        .expect("fs_pressure: offset past the file")
 }
 
 /// The first sector of the cache page holding sector `lba`.
@@ -442,6 +427,32 @@ fn await_children_drop(before: u64, floor: u64) -> u64
         assert!(
             start.elapsed() < PRESSURE_WAIT,
             "fs_pressure: the children's charge fell {fall} pages at Low, fewer than {floor}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Poll the charge of the session's node `node` until it is one page under
+/// `before`, B given back, within [`PRESSURE_WAIT`].
+fn await_kept_page_back(node: u64, before: u64)
+{
+    let start = std::time::Instant::now();
+    loop
+    {
+        recheck_deferred();
+        let now = node_usage(node, "fs_pressure: usage at Low").2;
+        if now < before
+        {
+            assert_eq!(
+                now.checked_add(1),
+                Some(before),
+                "fs_pressure: the session's pages after the release"
+            );
+            return;
+        }
+        assert!(
+            start.elapsed() < PRESSURE_WAIT,
+            "fs_pressure: the session's node still pays for {now} of {before} pages at Low"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }

@@ -313,7 +313,8 @@ impl core::fmt::Display for Unowned
 }
 
 /// The owner of `key` that `registry` records, or a new one drawn at
-/// random that it records, writing its file.
+/// random that it records, writing its file, which waits on the filesystem
+/// for as long as the caller's call deadline lets it.
 ///
 /// # Errors
 /// [`Unowned`].

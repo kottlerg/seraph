@@ -54,9 +54,7 @@ static HEADROOM: CSpaceHeadroom = CSpaceHeadroom::new(CSPACE_LOW_WATER, CSPACE_T
 /// that allocates slots, on any devmgr thread: each control-loop turn, each
 /// record's bind before its carves, each driver spawn, each hotplug slot's
 /// grant and add job, each registry request, and each DMA request. Logs
-/// nothing, so a registry
-/// worker or the DMA thread may call it while logd, or a driver logd writes
-/// through, waits on its reply; the control thread reports a failed top-up
+/// nothing; the control thread reports a run of failed top-ups, once
 /// ([`hold_and_report`]).
 ///
 /// Returns `false` when the `CSpace` was short of the mark and its top-up
@@ -64,7 +62,8 @@ static HEADROOM: CSpaceHeadroom = CSpaceHeadroom::new(CSPACE_LOW_WATER, CSPACE_T
 /// record's bind and a driver spawn fail, a hotplug slot's grant waits
 /// (`firmware::hotplug::held_grant`), and a hotplug add job, the registry's
 /// `WATCH_CLASS` and the DMA thread's `DMA_MAP` are refused
-/// (`firmware::headroom`), so the slots left, and the IPC receive reserve
+/// (`firmware::headroom`), as is acpid's region grant of a page devmgr does
+/// not keep yet (`firmware::acpid::Grants::room`), so the slots left, and the IPC receive reserve
 /// the next top-up's reply needs, stay free.
 #[must_use]
 pub fn hold() -> bool
@@ -73,7 +72,7 @@ pub fn hold() -> bool
 }
 
 /// [`hold`], then log a run of failed top-ups, whichever thread's top-up
-/// failed, once per run: the control thread's hold, which may log.
+/// failed, once per run: the control thread's hold, once per turn.
 pub fn hold_and_report()
 {
     // Not acted on: the turn's own work allocates through the binds and

@@ -2229,7 +2229,8 @@ pub(crate) fn ensure_state_dir(name: &str, lines: FailureLine) -> bool
     // Looked up before it is made: the filesystem takes a cluster for a new
     // directory before it finds the name taken, so on a full volume a create
     // alone fails for a directory that is there.
-    // A create the bound ended may have made it, which the next try finds.
+    // A create whose answer never came may have made it, which the next try
+    // finds.
     let made = crate::bounded_file::persisted(|| match std::fs::metadata(&dir)
     {
         Ok(found) if found.is_dir() => Ok(()),

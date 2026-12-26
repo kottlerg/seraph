@@ -27,9 +27,9 @@ pub(crate) fn once<T>(op: impl FnOnce() -> io::Result<T>) -> io::Result<T>
     std::os::seraph::with_call_deadline(deadline, op)
 }
 
-/// [`once`], made again while it fails `TimedOut`, a bounded number of times
-/// (`svcmgr_defs::file_ops::retried`): for an operation whose failure nothing
-/// later makes good.
+/// [`once`], made again while a file server is slow or fails it, a bounded
+/// number of times (`svcmgr_defs::file_ops::retried`): for an operation whose
+/// failure nothing later makes good.
 ///
 /// # Errors
 /// The last try's.

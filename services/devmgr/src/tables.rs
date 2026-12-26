@@ -16,6 +16,7 @@
 use crate::arch;
 use crate::caps::{AcpiRegion, Firmware};
 use firmware::dtb::PciEcams;
+use firmware::worker_request::TableQuery;
 use firmware_tables::EcamLocation;
 use std::os::seraph::reserve_pages;
 use syscall_abi::PAGE_SIZE;
@@ -405,44 +406,23 @@ pub fn platform_tables(firmware: &Firmware) -> PlatformTables
     out
 }
 
-/// Resolve an ACPI-table request to `(region, table_phys)`, per the
-/// `QUERY_ACPI_TABLE` contract: a zero `sig_word` looks `phys` up directly
-/// (e.g. the DSDT, whose address the caller read from the FADT); `DSDT`
-/// names the DSDT the FADT points to, at `index` 0 alone; any other
-/// `sig_word` is a 4-byte signature whose `index`th table is found via the
-/// XSDT. Returns `None` when both are zero, `sig_word` has bits above its
-/// low 32, or the table is not found.
-pub fn locate_acpi_table(
-    firmware: &Firmware,
-    sig_word: u64,
-    phys: u64,
-    index: u64,
-) -> Option<(AcpiRegion, u64)>
+/// The `(region, table_phys)` of the table a `QUERY_ACPI_TABLE` names: the
+/// one at the address it gives, the DSDT the FADT points to, or the listed
+/// one the XSDT finds. `None` when the table is not found or no ACPI region
+/// holds it.
+pub fn locate_acpi_table(firmware: &Firmware, query: TableQuery) -> Option<(AcpiRegion, u64)>
 {
-    let table_phys = if sig_word == 0
+    let table_phys = match query
     {
-        if phys == 0
+        TableQuery::At(phys) => phys,
+        TableQuery::Dsdt =>
         {
-            return None;
-        }
-        phys
-    }
-    else
-    {
-        let sig = u32::try_from(sig_word).ok()?.to_le_bytes();
-        let index = usize::try_from(index).ok()?;
-        if sig == *b"DSDT"
-        {
-            if index != 0
-            {
-                return None;
-            }
             let fadt = locate_table_by_sig(firmware, *b"FACP")?;
             with_acpi_table(firmware, fadt, firmware::acpi::fadt_dsdt_phys)?
         }
-        else
+        TableQuery::Listed { signature, index } =>
         {
-            locate_nth_table_by_sig(firmware, sig, index)?
+            locate_nth_table_by_sig(firmware, signature, index)?
         }
     };
     let region = find_region_for(firmware, table_phys)?;

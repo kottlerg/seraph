@@ -155,11 +155,11 @@ const REQUEST_SLOTS: u64 = Session::CAPS as u64
 
 /// General-allocation headroom of sessiond's `CSpace` below which it tops
 /// the pool up: a session's making for each thread that can take slots
-/// while one tops up. About 1510 slots.
+/// while one tops up. About 1780 slots.
 const CSPACE_LOW_WATER: u64 = THREADS * REQUEST_SLOTS;
 
-/// Headroom a top-up funds: twice the mark, about 54 slot pages, so a top-up
-/// comes only after about 34 more sessions.
+/// Headroom a top-up funds: twice the mark, about 64 slot pages, so a top-up
+/// comes only after about 40 more sessions.
 const CSPACE_TOPUP_SLOTS: u64 = 2 * CSPACE_LOW_WATER;
 
 /// sessiond's `CSpace` headroom, shared by every sessiond thread.

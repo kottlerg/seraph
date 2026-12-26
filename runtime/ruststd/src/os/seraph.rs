@@ -2250,8 +2250,8 @@ impl CSpaceHeadroom {
 //
 // Re-exports from `crate::sys::reserve`. See that module for the per-process
 // arena layout and concurrency model. Used for foreign Memory mappings —
-// MMIO from devmgr, DMA buffers from drivers, shmem backings, zero-copy
-// file pages from fs drivers, ELF-load scratch in procmgr — i.e. every
+// MMIO from devmgr, DMA buffers from drivers, shmem backings, file
+// pages lent by fs drivers, ELF-load scratch in procmgr — i.e. every
 // page-granular VA need that is not the byte heap.
 
 #[stable(feature = "seraph_ext", since = "1.0.0")]
@@ -3019,10 +3019,19 @@ pub mod log {
     }
 
     /// Send what the process's log sender has not sent, after the calling
-    /// thread's held lines, before the process exits (`::log::flush_sender`):
-    /// the exit paths call it, `_start`'s after `main` and
-    /// `std::process::exit`'s, through `sys::stdio::close_all`.
-    pub(crate) fn flush_at_exit() {
+    /// thread's held lines, and return once logd took each line, or once the
+    /// bound ran out: `log::LOG_CALL_TIMEOUT_MS`, less when the calling thread's
+    /// call deadline ([`super::with_call_deadline`]) is nearer
+    /// (runtime/ruststd/README.md § Log sender). Without a log sender only the
+    /// thread's held lines are sent. A line logd has not taken by the end of
+    /// the bound is lost.
+    ///
+    /// The exit paths call it, `_start`'s after `main` and
+    /// `std::process::exit`'s, through `sys::stdio::close_all`. A process
+    /// calls it itself before a step that ends it, or the machine, without its
+    /// exit, when its lines are to be kept.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    pub fn flush() {
         // SAFETY: `current_ipc_buf` is null or this thread's registered IPC
         // buffer page (`_start` and the spawn trampoline set it after
         // registering).

@@ -4,14 +4,13 @@
 // services/fs/fat/src/file.rs
 
 //! What the FAT driver keeps of an open beside the session machinery
-//! (`fs_session::sessions::Sessions`): its held pages in the form the cache
-//! and the eviction worker use ([`OutstandingPage`]), where its memory-cap
-//! reads stand ([`ReadState`], the open's driver state words), and the
-//! cache as the driver the sessions release a held page's slot through.
+//! (`fs_session::sessions::Sessions`): where its memory-cap reads stand
+//! ([`ReadState`], the open's driver state words); and the cache as the
+//! driver whose `CSpace` the session steps top up.
 
 use fat_parse::ChainCursor;
 use fs_session::Driver;
-use fs_session::pool::{HeldPage, OPEN_STATE_WORDS};
+use fs_session::pool::OPEN_STATE_WORDS;
 use fs_session::sessions::Sessions;
 use namespace_protocol::OpenRef;
 use std::os::seraph::startup_info;
@@ -23,63 +22,8 @@ use crate::charge::ChargedPages;
 /// charged outside the system reserve (`crate::charge`).
 pub type Opens = Sessions<ChargedPages>;
 
-/// One outstanding page handed to a client via `FS_READ_MEMORY`.
-#[derive(Clone, Copy)]
-pub struct OutstandingPage
-{
-    /// Caller-visible identifier for this page; round-trips through
-    /// `FS_RELEASE_MEMORY`. Disambiguates which outstanding entry an
-    /// inbound client release or worker-driven eviction targets when
-    /// multiple pages of the same file are mapped concurrently.
-    pub cookie: u64,
-    /// Cache slot index whose refcount is held by this entry.
-    pub slot_idx: usize,
-    /// Per-cookie ancestor cap, derived from the cache slot's parent cap.
-    /// Revoking it kills only this caller's child cap; the cache slot's
-    /// parent cap stays untouched. Lives in the fs's `CSpace` until the
-    /// outstanding entry is dropped.
-    pub ancestor_cap: u64,
-    /// Set when the page has been queued for the eviction worker, so a
-    /// later cache miss picks another page instead of queueing this one
-    /// again. It is never cleared: the entry leaves the table when the
-    /// page is cleaned up.
-    pub eviction_queued: bool,
-}
-
-impl OutstandingPage
-{
-    /// The page as a session's held-page record keeps it: the cache slot is
-    /// its backing.
-    pub fn held(self) -> HeldPage
-    {
-        HeldPage {
-            cookie: self.cookie,
-            backing: u64::try_from(self.slot_idx).unwrap_or(u64::MAX),
-            ancestor_cap: self.ancestor_cap,
-            eviction_queued: self.eviction_queued,
-        }
-    }
-
-    /// The page a session's held-page record keeps.
-    pub fn from_held(page: HeldPage) -> Self
-    {
-        Self {
-            cookie: page.cookie,
-            slot_idx: usize::try_from(page.backing).unwrap_or(usize::MAX),
-            ancestor_cap: page.ancestor_cap,
-            eviction_queued: page.eviction_queued,
-        }
-    }
-}
-
 impl Driver for PageCache
 {
-    /// Drop the held page's reference on its cache slot.
-    fn release_backing(&self, backing: u64)
-    {
-        self.release_slot(usize::try_from(backing).unwrap_or(usize::MAX));
-    }
-
     fn fund_headroom(&self) -> bool
     {
         self.fund_run_time_headroom(startup_info().self_cspace)

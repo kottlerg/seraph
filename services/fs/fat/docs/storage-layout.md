@@ -1,7 +1,7 @@
 # fs-fat storage layout
 
 How `services/fs/fat` lays out its storage engine: the cluster allocator, directory mutation, the
-page cache, the node table, the opens and sessions, and the eviction worker. The wire surface is
+page cache, the node table, and the opens and sessions. The wire surface is
 specified in [fs-driver-protocol.md](../../docs/fs-driver-protocol.md), and the write ordering of
 each mutation in [crash-safety.md](crash-safety.md).
 
@@ -80,52 +80,45 @@ each mutation in [crash-safety.md](crash-safety.md).
   one, so an idle mount pays only for the pages it fills. When memmgr's memory-pressure level turns
   `Low` or `Critical`, a pressure thread, which waits on the runtime's pressure Notification, wakes
   the service loop with an unbadged call on the service endpoint, and the next dispatching thread
-  gives memmgr back every page no reference holds and no client maps, after the mapping check
-  below for a page that went to a client, but the `RELEASE_KEEP` (4) most recently used,
-  which a miss evicts when memmgr refuses a page, as at `Critical`; it gives back every spare page
-  of the quarantine, too, and the slots take pages again on demand. An open holds at most the slot
-  ceiling of outstanding `FS_READ_MEMORY` pages. Cache init funds the fs's own `CSpace` with general
-  headroom for every slot page, the quarantine's replacements, a per-read ancestor cap for every
-  slot (each outstanding page holds one), the two device buffers' caps (`DEVICE_BUFFER_CAPS`, 6:
-  each buffer's Memory cap, region cap and liveness cap), and 64 more
-  (`std::os::seraph::fund_cspace_slot_budget`), so growing the cache, or holding every slot
-  outstanding, never meets an exhausted `CSpace`; a failed funding fails cache init. Before it
-  records an open's release SEND or a session's caps, each `FS_OPEN` and each `FS_SESSION` tops the
-  `CSpace` up so the same funding stays free, less the slot pages and the device buffers' caps the
-  cache already holds, so the opens' caps grow it rather than starve reads. Each `FS_READ_MEMORY`
-  tops it up the same way before it takes its page's ancestor and, in a session, its record's page:
-  every open may hold the ceiling, so the pages outstanding across opens can outnumber the slots,
-  and the top-up keeps the funding free whatever they hold. The init funding is charged to the
-  driver's own node and every top-up to its store node (below); a request whose top-up memmgr
-  refuses is served while the slots one request takes are free, and refused `TOO_MANY_OPEN` once
-  they are not. Write-through: the cached page is updated in place before the on-disk write so any
-  outstanding `FS_READ_MEMORY` cap aliasing the page observes new bytes immediately, and every
-  sector of the run is put back when the write fails. `reload_sector` reads one sector from the
-  device past the cache and refreshes the cached copy; a failed `FS_REMOVE` or `FS_RENAME` whose 8.3
-  slot write failed uses it to learn whether that slot was deleted. A slot whose page went to a
-  client through `FS_READ_MEMORY` is reused only once `SYS_CAP_INFO`'s mappings count shows the
-  cache's own mapping alone. A page a client still maps is quarantined, and the slot gets a
-  replacement page. The cache takes at most 32 pages beyond its slots for replacements, past which a
-  still-mapped slot stays out of service (`src/cache.rs` module docs; [fs-driver-protocol.md § Label
-  8](../../docs/fs-driver-protocol.md#label-8-fs_release_memory)).
+  gives memmgr back every page no reference holds but the `RELEASE_KEEP` (4) most recently used,
+  which a miss evicts when memmgr refuses a page, as at `Critical`, and the page each session keeps
+  for its next read (below); the slots take pages again on demand. Cache init funds the fs's own
+  `CSpace` with general headroom for every slot page, the two device buffers' caps
+  (`DEVICE_BUFFER_CAPS`, 6: each buffer's Memory cap, region cap and liveness cap), and 64 more
+  (`std::os::seraph::fund_cspace_slot_budget`), so growing the cache never meets an exhausted
+  `CSpace`; a failed funding fails cache init. Before it records an open's release SEND or a
+  session's caps, each `FS_OPEN` and each `FS_SESSION` tops the `CSpace` up so the same funding
+  stays free, less the slot pages and the device buffers' caps the cache already holds, so the
+  opens' caps grow it rather than starve reads, and each `FS_READ_MEMORY` does before it takes the
+  page it lends. The init funding is charged to the driver's own node and every top-up to its store
+  node (below); a request whose top-up memmgr refuses is served while the slots one request takes
+  are free, and refused `TOO_MANY_OPEN` once they are not. Write-through: a write puts its bytes in
+  the cached page before the on-disk write, and every sector of the run is put back when the write
+  fails. `reload_sector` reads one sector from the device past the cache and refreshes the cached
+  copy; a failed `FS_REMOVE` or `FS_RENAME` whose 8.3 slot write failed uses it to learn whether
+  that slot was deleted. No capability to a cache page leaves the driver, since a page holds sectors
+  as the disk lays them out: another file's, a directory's, or what a freed file left. A read copies
+  the file's bytes out, into its reply or into the page it lends ([fs-driver-protocol.md § Label
+  7](../../docs/fs-driver-protocol.md#label-7-fs_read_memory)), so no client holds a slot, and a
+  miss may refill any slot no request is inside.
 * **Store node** (`src/charge.rs`): at start the driver makes a sub-node of its own node, with no
   max and without `SUB_NODE_RESERVE` (`CREATE_SUB_NODE`), and takes every page of the stores that
   grow with what clients do as a one-page grant charged to it (`REQUEST_CHARGE_NODE`): the cache's
-  slot and quarantine pages, the node table's and the session index's, each table's mapped into a
-  window reserved at start as the session pages' is, and the pages that top its `CSpace` up past
-  what it funds at start for the slots of sessions, opens and held pages, donated to the `CSpace`
-  (`fund_cspace`). None of them is on the heap, and for the root mount's driver, which vfsd makes a
-  reserve node, none draws on the system reserve: at `CRITICAL` memmgr refuses them, and then a miss
-  evicts, a walk, create or rename that needs a new page of the node table fails (`OutOfResources`,
+  slot pages, the node table's and the session index's, each table's mapped into a window reserved
+  at start as the session pages' is, and the pages that top its `CSpace` up past what it funds at
+  start for the slots of sessions, opens and lent pages, donated to the `CSpace` (`fund_cspace`).
+  None of them is on the heap, and for the root mount's driver, which vfsd makes a reserve node,
+  none draws on the system reserve: at `CRITICAL` memmgr refuses them, and then a miss evicts, a
+  walk, create or rename that needs a new page of the node table fails (`OutOfResources`,
   `OUT_OF_MEMORY`), a refused index page lengthens the index's chains, and a session, an open or a
-  held page is served while the `CSpace` still has the slots one request takes (`REQUEST_SLOTS`, 8)
-  and refused `TOO_MANY_OPEN` once it has not, as is the first session, whose index's first page
-  is refused. A max met on the driver's own node refuses these pages as `CRITICAL` does. What is
+  lent page is served while the `CSpace` still has the slots one request takes (`REQUEST_SLOTS`, 8)
+  and refused `TOO_MANY_OPEN` once it has not, as is the first session, whose index's first page is
+  refused. A max met on the driver's own node refuses these pages as `CRITICAL` does. What is
   charged here is answered, on the requests a read makes (`FS_SESSION`, `FS_OPEN`,
-  `FS_READ_MEMORY`), as a bound of the driver (`TOO_MANY_OPEN`) or a held cache (`IO_ERROR`), never
-  `OUT_OF_MEMORY`, so a reserve service's read never sees `OUT_OF_MEMORY` from outside the reserve;
-  a change that charges a read's memory here keeps that. A driver refused its store node exits at
-  start
+  `FS_READ_MEMORY`), as a bound of the driver (`TOO_MANY_OPEN`) or a cache with no page
+  (`IO_ERROR`), never `OUT_OF_MEMORY`, so a reserve service's read never sees `OUT_OF_MEMORY` from
+  outside the reserve; a change that charges a read's memory here keeps that. A driver refused its
+  store node exits at start
   ([services/memmgr/docs/memory-pool.md](../../../memmgr/docs/memory-pool.md) § Distribution policy,
   **System reserve** and **Server-side charges**).
 * **NodeTable** (`src/backend.rs`): dedupes by on-disk slot
@@ -150,45 +143,38 @@ each mutation in [crash-safety.md](crash-safety.md).
 * **Sessions and opens** (`services/fs/session/`, and `src/file.rs` for the driver's part): every
   `FS_OPEN` is made in a session, and the records of each session and of the opens made in it live
   in pages charged to the node of the session's charge-only handle, in a
-  `fs_session::pool::SessionPool` (its module docs give the layout). Each page is a one-page grant
-  memmgr charges to that node (`REQUEST_CHARGE_NODE`), mapped writable into a window of the driver's
-  address space reserved at start for as many pages as the machine has RAM; a session takes its
-  first page at `FS_SESSION` and holds it for its life, and further ones as its opens and their held
-  pages need them, each given back with `RELEASE_MEMORY_CAPS` when its last record goes. An open
-  holds its release SEND and the records of its outstanding pages, up to the cache's slot count, in
-  the session's pages, and no liveness cap of its own: the session's liveness cap keeps all its
-  opens. An open also keeps the offset its next sequential `FS_READ_MEMORY` takes (the page cache's
-  run fills key on it) and a cursor into the file's cluster chain, `fat_parse::ChainCursor`: the
-  cluster index and cluster its last `FS_READ_MEMORY` reached, so the next one walks on from there
-  instead of from the chain's head (`fat_parse::walk_start`). A cursor serves only a read at or past
-  it on the same first cluster and in the same chain epoch, a counter (`FatState::chain_epoch`) that
-  every FAT entry write moves, so no cursor outlives a change to a link it passed. Session and open
-  ids come from one 54-bit counter that never repeats, indexed through a table of chain heads in
-  pages of the store node that doubles and halves with the live records. A donation-end thread waits
-  on the Notification registered with memmgr (`REGISTER_DONATION_END`) and wakes the service loop,
-  after which the next dispatching thread sweeps the sessions; `FS_SESSION`, on the schedule
-  `fs_session::sweep::SweepSchedule` sets, and `FS_UNMOUNT` sweep them too
-  ([fs-driver-protocol.md § Label
+  `fs_session::pool::SessionPool` (its module docs give the layout), as is each page an
+  `FS_READ_MEMORY` lends. Each page is a one-page grant memmgr charges to that node
+  (`REQUEST_CHARGE_NODE`), mapped writable into a window of the driver's address space reserved at
+  start for as many pages as the machine has RAM; a session takes its first page at `FS_SESSION` and
+  holds it for its life, and further ones as its opens and their lent pages need them, each given
+  back with `RELEASE_MEMORY_CAPS` when its last record goes. An open holds its release SEND and the
+  records of its lent pages, at most `PAGES_PER_OPEN` (16), in the session's pages, and no liveness
+  cap of its own: the session's liveness cap keeps all its opens. A session keeps one page a read
+  gave back for its next read (`Sessions::keeping`), so a client that reads a page at a time makes
+  the driver call memmgr once, not once a read. An open also keeps the offset its next sequential
+  `FS_READ_MEMORY` takes (the page cache's run fills key on it) and a cursor into the file's cluster
+  chain, `fat_parse::ChainCursor`: the cluster index and cluster its last `FS_READ_MEMORY` reached,
+  so the next one walks on from there instead of from the chain's head (`fat_parse::walk_start`). A
+  cursor serves only a read at or past it on the same first cluster and in the same chain epoch, a
+  counter (`FatState::chain_epoch`) that every FAT entry write moves, so no cursor outlives a change
+  to a link it passed. Session and open ids come from one 54-bit counter that never repeats, indexed
+  through a table of chain heads in pages of the store node that doubles and halves with the live
+  records. A donation-end thread waits on the Notification registered with memmgr
+  (`REGISTER_DONATION_END`) and wakes the service loop, after which the next dispatching thread
+  sweeps the sessions; `FS_SESSION`, on the schedule `fs_session::sweep::SweepSchedule` sets, and
+  `FS_UNMOUNT` sweep them too ([fs-driver-protocol.md § Label
   23](../../docs/fs-driver-protocol.md#label-23-fs_session)), and an `FS_CLOSE` that empties a
   session whose liveness cap is gone ends that session.
-* **Helper start** (`src/main.rs`): the eviction worker, the pressure thread, the donation-end
-  thread and the `MAX_WATCHDOGS` (4) release watchdogs act when memory is short, and the first
-  touch of a thread's demand-paged stack takes pages from memmgr. Each is therefore spawned through
-  std's `BuilderExt::spawn_backed`
-  ([ruststd § Backed thread stacks](../../../../runtime/ruststd/README.md#backed-thread-stacks)),
-  which has the thread touch `HELPER_STACK_TOUCH_BYTES` (32 KiB) of its stack as its first action,
-  within the stack's first demand chunk, and returns only once the touch is done; the driver
-  enters its service loop, and so answers `FS_MOUNT`, only once every spawn has returned. A
-  helper starts acting with the pages it runs on already held, and a charge to the driver after
-  its mount is a page it uses, never a helper's stack or thread. A helper whose spawn failed is
-  not waited for.
-* **Eviction worker** (`src/eviction.rs`): the read-side cooperative release. It sends
-  `FS_RELEASE_MEMORY`, waits up to 100 ms for the ack, then revokes the page's caps and drops the
-  slot. The send runs on an idle one of the watchdog threads started at helper start, which a
-  client that never replies leaves blocked; with all of them blocked, the worker revokes without
-  sending. Reuse of the slot is
-  then subject to the page cache's mapping check above. Outstanding write paths return their caps
-  before reply, so they create no eviction pressure.
+* **Helper start** (`src/main.rs`): the pressure thread and the donation-end thread act when memory
+  is short, and the first touch of a thread's demand-paged stack takes pages from memmgr. Each is
+  therefore spawned through std's `BuilderExt::spawn_backed` ([ruststd § Backed thread
+  stacks](../../../../runtime/ruststd/README.md#backed-thread-stacks)), which has the thread touch
+  `HELPER_STACK_TOUCH_BYTES` (32 KiB) of its stack as its first action, within the stack's first
+  demand chunk, and returns only once the touch is done; the driver enters its service loop, and so
+  answers `FS_MOUNT`, only once every spawn has returned. A helper starts acting with the pages it
+  runs on already held, and a charge to the driver after its mount is a page it uses, never a
+  helper's stack or thread. A helper whose spawn failed is not waited for.
 
 ---
 

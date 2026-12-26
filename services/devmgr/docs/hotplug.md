@@ -165,14 +165,20 @@ operator asks to remove. acpid turns each into a job it posts to devmgr with `AC
 Device Check or Bus Check as `HOTPLUG_ADDED` and an Eject Request as `HOTPLUG_REMOVED`, naming the
 port whose secondary bus the slot is on ([acpid's README](../../acpid/README.md#hotplug) § Hotplug).
 devmgr posts the job on the channel the poller posts on (`hotplug::Hotplug::post_acpi`), so the
-control thread runs it in order with the others, each to its end before the next:
+control thread runs it in order with the others, each to its end before the next, one on each turn
+of its loop ([responsibilities.md](responsibilities.md#registry-workers) § Registry Workers):
 
 - a port that is no slot of the boot scan is answered `NO_DEVICE`, and a job for a slot the
   firmware does not drive (managed, waiting for its grant, or not managed) `REFUSED`, each logged;
 - an add job runs the add path (§ Add Job), logged `card added, firmware device check`. One
   for a slot behind which live records lie already, a repeat of the firmware's for a card already
   recorded, records nothing, logged; one the `CSpace` headroom refuses is answered
-  `OUT_OF_RESOURCES` (§ Add Job);
+  `OUT_OF_RESOURCES` (§ Add Job). So is one, logged, that comes once `RESTART_BURST` adds of the
+  slot within `RESTART_WINDOW_NS` recorded a function (`RestartBudget`, one per slot): each such
+  add starts a driver instance, whose device catalog entry devmgr keeps for the boot, so removal and
+  add events sent in turn for a card that stays add entries no faster than a driver's restarts do.
+  acpid reports the refusal through the slot's `_OST`, and the card stays unrecorded until a later
+  event of the slot;
 - a removal job runs the removal path (§ Removal), logged `removing functions: firmware eject
   request`.
 
@@ -208,7 +214,12 @@ downstream port forwards configuration requests to device 0 only. For each funct
    again; a BAR that does not read back at its placed base fails the function;
 4. the page span of each placed BAR moves out of the apertures into devmgr's held BAR pages
    (`DevmgrCaps::slot_bars`, `SpanTable::move_all`), all or none;
-5. its record is appended to the PCI records (`PciRecords::append`), after every earlier record.
+5. its record is added to the PCI records (`PciRecords::append`): in the place of the removed record
+   that held its address, when there is one, under a generation one higher, else after every earlier
+   record. The records are so at most one per address, however often cards come and go. What
+   outlives the removed function names its record with the generation
+   (`firmware::pci_records::PciRecordId`), so a restart or a create retry left pending for it does
+   not reach the new one.
 
 A function whose BARs do not fit (a size not a power of two, no open window the BAR may go in, or
 no room left in it), or do not read back as written, is logged and not recorded, so no driver is
@@ -233,11 +244,11 @@ apertures (§ Removal).
 
 ### Binding
 
-Once an arrival appended a record and the drivers directory is installed (`SET_DRIVERS_DIR`), devmgr
+Once an arrival added a record and the drivers directory is installed (`SET_DRIVERS_DIR`), devmgr
 runs a drivers-directory pass over the directory cap it keeps, against the records still unbound,
-the appended ones among them, under the bounds of the `SET_DRIVERS_DIR` pass, as its own settle
+the added ones among them, under the bounds of the `SET_DRIVERS_DIR` pass, as its own settle
 batch, the hotplug batch ([docs/driver-binding.md](../../../docs/driver-binding.md#hotplug) §
-Hotplug). Before `SET_DRIVERS_DIR` the record is only appended, and the directory's pass binds it. A
+Hotplug). Before `SET_DRIVERS_DIR` the record is only added, and the directory's pass binds it. A
 hot-added function therefore binds from `/system/services/drivers/` at the auxiliary tier whatever
 its class, a disk included: a boot-bundle copy of a driver binds no device after the bootstrap
 ([docs/driver-binding.md](../../../docs/driver-binding.md#declaration-bounds) § Declaration Bounds).

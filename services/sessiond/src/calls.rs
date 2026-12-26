@@ -11,11 +11,18 @@ use ipc::procmgr_labels::{InterruptDefault, LogSource, TreeRound};
 use ipc::viewd_labels::ResolveAnswer;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 use sessiond_config::launch::{LeaderCreate, NO_MAX};
+use std::time::{Duration, Instant};
 use syscall_abi::SyscallError;
 
 /// Priority level, and the band ceiling, of every leader: the least-trusted
 /// processes of the system, below the interface that serves them.
 pub const LEADER_PRIORITY: u8 = 5;
+
+/// How long a request procmgr refuses `BUSY` is sent again before it is
+/// given up, in milliseconds (docs/limits.md): as long as procmgr waits on a
+/// server for one request it admitted (its `FILE_REQUEST_DEADLINE_MS`), so
+/// a request that is refused throughout met more than one such request.
+const PROCMGR_BUSY_WAIT_MS: u64 = 30_000;
 
 /// Call `ep` with `msg` on the calling thread's IPC buffer.
 pub fn call(ep: u64, msg: &IpcMessage) -> Result<IpcMessage, i64>
@@ -165,7 +172,7 @@ pub fn create_file(
     // The tail caps in the order procmgr reads them: the file, the charge
     // node's handle, the argv/env cap, the relay last when there is one.
     let builder = builder.cap(file).cap(charge).cap(argv.cap());
-    let mut req = if options.relay
+    let req = if options.relay
     {
         builder.cap(relay)
     }
@@ -174,32 +181,9 @@ pub fn create_file(
         builder
     }
     .build();
-    // procmgr may refuse the create BUSY while requests of other senders
-    // wait on their own servers; the thread asks again after a pause until
-    // it is admitted in its tree's turn (ipc::procmgr_busy).
-    // SAFETY: current_ipc_buf is the calling thread's registered IPC buffer
-    // page (`call`).
-    let reply = unsafe {
-        ipc::procmgr_busy::call(
-            creator,
-            &mut req,
-            std::os::seraph::current_ipc_buf(),
-            || None,
-        )
-    };
-    argv.settle(reply.as_ref().map_or(0, |r| r.label));
-    // The caps of the last attempt: those procmgr received have stale
-    // handles, whose delete the kernel refuses; a call that failed before
-    // delivery left them here.
-    for &cap in req.caps()
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-    let Ok(reply) = reply
-    else
-    {
-        return Err(0);
-    };
+    let reply = admitted_call(creator, req);
+    argv.settle(reply.as_ref().map_or_else(|&code| code, |r| r.label));
+    let reply = reply?;
     match (reply.label, reply.caps())
     {
         (procmgr_errors::SUCCESS, &[handle, thread, ..]) => Ok((handle, thread)),
@@ -283,7 +267,7 @@ pub fn create_from_app(
         None => builder,
     };
     let builder = builder.cap(charge);
-    let mut req = if options.relay
+    let req = if options.relay
     {
         builder.cap(relay)
     }
@@ -292,27 +276,7 @@ pub fn create_from_app(
         builder
     }
     .build();
-    // procmgr may refuse the create BUSY, as `create_process` says.
-    // SAFETY: current_ipc_buf is the calling thread's registered IPC buffer
-    // page (`call`).
-    let reply = unsafe {
-        ipc::procmgr_busy::call(
-            creator,
-            &mut req,
-            std::os::seraph::current_ipc_buf(),
-            || None,
-        )
-    };
-    // The caps of the last attempt, as `create_process` says.
-    for &cap in req.caps()
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-    let Ok(reply) = reply
-    else
-    {
-        return Err(0);
-    };
+    let reply = admitted_call(creator, req)?;
     match (reply.label, reply.caps())
     {
         (procmgr_errors::SUCCESS, &[handle]) => Ok(handle),
@@ -525,15 +489,57 @@ fn call_moving(ep: u64, msg: &IpcMessage) -> Result<IpcMessage, u64>
     reply.map_err(|_| 0)
 }
 
-/// The code of a reply labelled `code` that did not carry what its request
-/// asks, its caps `caps` deleted: `code`, or 0 for a `SUCCESS` of the wrong
-/// shape.
-fn refused(code: u64, caps: &[u64]) -> u64
+/// Call procmgr's `ep` with `msg`, a request its bound on requests that wait
+/// on a server can refuse `BUSY` (`ipc::procmgr_busy`), sent again after a
+/// pause for up to [`PROCMGR_BUSY_WAIT_MS`]: the reply, `BUSY` when procmgr
+/// admitted it in none of that time, or 0 when the call failed. Only the
+/// resends are bounded, never an attempt, which procmgr may have admitted: a
+/// create cut short would leave a process that no one holds a handle on.
+/// Every cap `msg` carries is moved to procmgr or deleted.
+pub fn admitted_call(ep: u64, mut msg: IpcMessage) -> Result<IpcMessage, u64>
+{
+    let start = Instant::now();
+    let wait = Duration::from_millis(PROCMGR_BUSY_WAIT_MS);
+    let reply = ipc::procmgr_busy::retry(
+        &mut msg,
+        |msg, _| call(ep, msg),
+        |ms| {
+            let _ = syscall::thread_sleep(ms);
+        },
+        delete_all,
+        || Some(wait.saturating_sub(start.elapsed())),
+    );
+    // The caps of the last attempt, or those the last refusal carried back:
+    // the ones procmgr received have stale handles, whose delete the kernel
+    // refuses.
+    delete_all(msg.caps());
+    reply.map_err(|e| {
+        if e == SyscallError::WouldBlock as i64
+        {
+            procmgr_errors::BUSY
+        }
+        else
+        {
+            0
+        }
+    })
+}
+
+/// Delete each of `caps`.
+fn delete_all(caps: &[u64])
 {
     for &cap in caps
     {
         let _ = syscall::cap_delete(cap);
     }
+}
+
+/// The code of a reply labelled `code` that did not carry what its request
+/// asks, its caps `caps` deleted: `code`, or 0 for a `SUCCESS` of the wrong
+/// shape.
+fn refused(code: u64, caps: &[u64]) -> u64
+{
+    delete_all(caps);
     if code == procmgr_errors::SUCCESS
     {
         0

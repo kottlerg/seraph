@@ -694,8 +694,8 @@ fn start_record(
     {
         RecordId::Pci(id) =>
         {
-            let all = records.pci.devices();
-            if let Some(pci_dev) = all.get(id.index()).filter(|d| same(&keys(d)))
+            let all = &records.pci;
+            if let Some(pci_dev) = all.devices().get(id.index()).filter(|d| same(&keys(d)))
             {
                 bind_pci(pci_dev, all, &candidate, Some(source), carve, pass, ipc_buf)
             }
@@ -1444,15 +1444,7 @@ fn bind_pci_records(
                 let restart = records.id(at).and_then(|id| {
                     RestartSource::of(RecordId::Pci(id), candidate, RestartBudget::new())
                 });
-                if bind_pci(
-                    pci_dev,
-                    records.devices(),
-                    candidate,
-                    restart,
-                    carve,
-                    pass,
-                    ipc_buf,
-                )
+                if bind_pci(pci_dev, records, candidate, restart, carve, pass, ipc_buf)
                 {
                     records.mark_bound(at);
                     table.note_bound(index);
@@ -1889,7 +1881,7 @@ fn push_bound(resources: &mut Vec<Resource>, resource: Resource) -> bool
 /// or the spawn fails before the start and is not retried.
 fn bind_pci(
     pci_dev: &pci::PciDevice,
-    records: &[pci::PciDevice],
+    records: &PciRecords,
     candidate: &Candidate<Binary>,
     restart: Option<RestartSource>,
     carve: &mut Carve,
@@ -2019,7 +2011,7 @@ fn bind_pci(
 fn carve_pci_device(
     name: &str,
     pci_dev: &pci::PciDevice,
-    records: &[pci::PciDevice],
+    records: &PciRecords,
     decl: &DriverDecl,
     carve: &mut Carve,
 ) -> Option<PciDeviceCaps>
@@ -2068,7 +2060,7 @@ fn carve_pci_device(
 fn fill_pci_device(
     name: &str,
     pci_dev: &pci::PciDevice,
-    records: &[pci::PciDevice],
+    records: &PciRecords,
     decl: &DriverDecl,
     virtio: Option<&virtio_core::RegisterLayout>,
     carve: &mut Carve,
@@ -2078,7 +2070,7 @@ fn fill_pci_device(
     let (msi, msix) = firmware::pci::deliverable_messages(pci_dev.msi, pci_dev.msix, virtio);
     let spans = msix.map(|m| m.withheld());
     let withheld = spans.as_ref().map_or(&[][..], |w| w.as_slice());
-    carve_bars(name, pci_dev, virtio, withheld, carve.caps, dev)?;
+    carve_bars(name, (pci_dev, records), virtio, withheld, carve.caps, dev)?;
     dev.config = carve_function_config(name, pci_dev, carve.caps)?;
     let Some(badge) = catalog_entry(pci_dev, virtio, carve.catalog)
     else
@@ -2104,7 +2096,14 @@ fn fill_pci_device(
     }
     // After the DMA grant: on riscv64 a message-signaled target's interrupt
     // file enters the device's IOMMU domain before its vectors are enabled.
-    let Ok(given) = give_interrupt(name, (pci_dev, records), (msi, msix), decl, carve, dev)
+    let Ok(given) = give_interrupt(
+        name,
+        (pci_dev, records.devices()),
+        (msi, msix),
+        decl,
+        carve,
+        dev,
+    )
     else
     {
         std::os::seraph::log!(
@@ -2211,11 +2210,13 @@ fn catalog_entry(
 /// ([`firmware::pci::delivered_ranges`]), at most three for a BAR and two
 /// more than the BARs in all, each naming its offset in its BAR. A BAR the
 /// withheld pages cover whole is not delivered. `None`, logged, when a BAR
-/// the `VirtIO` layout names is not an MMIO BAR or no aperture covers a
-/// range. I/O BARs are not delivered.
+/// the `VirtIO` layout names is not an MMIO BAR, no aperture covers a
+/// range, or another function of `records` has an MMIO BAR in a page of one
+/// ([`PciRecords::page_sharer`]), whose registers the driver would reach. I/O
+/// BARs are not delivered.
 fn carve_bars(
     name: &str,
-    pci_dev: &pci::PciDevice,
+    (pci_dev, records): (&pci::PciDevice, &PciRecords),
     virtio: Option<&virtio_core::RegisterLayout>,
     withheld: &[BarSpan],
     caps: &mut caps::DevmgrCaps,
@@ -2236,6 +2237,19 @@ fn carve_bars(
         for &(offset, bytes) in ranges.get(..count).unwrap_or(&[])
         {
             let phys = bar_phys.checked_add(offset)?;
+            if let Some(other) = records.page_sharer(pci_dev, phys, bytes)
+            {
+                std::os::seraph::log!(
+                    warn: "{}: not bound, BAR {} shares a page with a BAR of {}:{}:{}.{}",
+                    name,
+                    index,
+                    other.segment,
+                    other.bus,
+                    other.dev,
+                    other.func
+                );
+                return None;
+            }
             std::os::seraph::log!(
                 debug: "{}: BAR {} offset={:#x} phys={:#x}..{:#x}",
                 name,

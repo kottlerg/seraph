@@ -387,15 +387,18 @@ devmgr is its only consumer, over `ipc::iommu_labels`; it serves no device class
 `bind(device, driver)` is the one path that starts a driver, at boot, at `SET_DRIVERS_DIR`,
 at `BIND_DRIVERS`, and for a hot-added device:
 
-1. Carve one capability per resource of the record the declaration needs: each `Mmio` from
-   the BAR pages devmgr holds where they cover it, else from the apertures, and each `IoPort`
-   from devmgr's port capability, and keep the `Config` page. devmgr holds the BAR pages of the
-   functions behind a managed hotplug slot
+1. Carve one capability per resource of the record the declaration needs: each `Mmio` from the BAR
+   pages devmgr holds where they cover it, else from the apertures, and each `IoPort` from devmgr's
+   port capability, and keep the `Config` page. devmgr holds the BAR pages of the functions behind a
+   managed hotplug slot
    ([services/devmgr/docs/hotplug.md](../services/devmgr/docs/hotplug.md#add-job) § Add Job) and
-   every BAR capability a withdrawal or a failed bind gave back.
-   The BARs of a PCI function devmgr may give MSI-X are carved less the pages holding its MSI-X
-   table and Pending Bit Array, which devmgr keeps and delivers to no driver, so one BAR may be
-   up to three `Mmio` capabilities, each naming its BAR and its offset in it
+   every BAR capability a withdrawal or a failed bind gave back. A PCI function one of whose
+   delivered pages also holds a BAR of another function is not bound ([devmgr's PCI enumeration §
+   Per-Device Capability
+   Creation](../services/devmgr/docs/pci-enumeration.md#per-device-capability-creation)). The BARs
+   of a PCI function devmgr may give MSI-X are carved less the pages holding its MSI-X table and
+   Pending Bit Array, which devmgr keeps and delivers to no driver, so one BAR may be up to three
+   `Mmio` capabilities, each naming its BAR and its offset in it
    ([device-management.md](device-management.md#message-signaled-interrupts) § Message-Signaled
    Interrupts).
 2. For a DMA declaration, give the device its DMA grant, confining it where an IOMMU unit

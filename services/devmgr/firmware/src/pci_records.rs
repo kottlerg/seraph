@@ -22,6 +22,7 @@ extern crate alloc;
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
+use crate::hotplug::{bar_page_span, bar_spans};
 use crate::scan::PciDevice;
 
 /// Where a record stands in the bind passes.
@@ -167,6 +168,27 @@ impl PciRecords
             .enumerate()
             .filter(|(_, (_, standing))| standing.state == RecordState::Unbound)
             .map(|(index, (device, _))| (index, device))
+    }
+
+    /// Another function that has an MMIO BAR in a page of the `bytes` at
+    /// `phys`, a range of `device`'s BARs a bind would deliver; the first of
+    /// one that is not removed. A capability covers whole pages, so the
+    /// driver it is given to would reach that function's registers too. A BAR
+    /// no firmware placed (base 0) is in none.
+    #[must_use]
+    pub fn page_sharer(&self, device: &PciDevice, phys: u64, bytes: u64) -> Option<&PciDevice>
+    {
+        let (base, end) = bar_page_span(phys, bytes);
+        self.devices
+            .iter()
+            .zip(&self.states)
+            .filter(|(other, standing)| {
+                standing.state != RecordState::Removed && address(other) != address(device)
+            })
+            .map(|(other, _)| other)
+            .find(|other| {
+                bar_spans(other).any(|(at, len)| at < end && base < at.saturating_add(len))
+            })
     }
 
     /// Record that the function of the record at `index` is held: a driver
@@ -437,6 +459,45 @@ pub(crate) mod tests
         assert!(!records.mark_bound(0));
         let offered: Vec<usize> = records.unbound().map(|(i, _)| i).collect();
         assert_eq!(offered, [2]);
+    }
+
+    // Defect caught: a driver given the whole page of a BAR shorter than one,
+    // the registers of the next function's BAR in that page with it.
+    #[test]
+    fn a_bar_that_shares_a_page_with_another_functions_is_found()
+    {
+        let with_bar = |dev: u8, phys: u64, size: u64, mmio: bool| {
+            let mut device = function((0, 0, dev, 0), 1, None);
+            device.bar_phys[0] = phys;
+            device.bar_size[0] = size;
+            device.bar_is_mmio[0] = mmio;
+            device.bar_count = 1;
+            device
+        };
+        let short = with_bar(1, 0x8000_0000, 0x100, true);
+        let same_page = with_bar(2, 0x8000_0100, 0x100, true);
+        let next_page = with_bar(3, 0x8000_1000, 0x100, true);
+        let ports = with_bar(4, 0x8000_2000, 0x20, false);
+        let unplaced = with_bar(5, 0, 0x1_0000_0000, true);
+        let two_pages = with_bar(6, 0x8000_1800, 0x1000, true);
+        let sharer = |records: &PciRecords, device: &PciDevice| {
+            let (phys, bytes) = (device.bar_phys[0], device.bar_size[0]);
+            records.page_sharer(device, phys, bytes).map(|d| d.dev)
+        };
+        let mut records =
+            PciRecords::new(vec![short, same_page, next_page, ports, unplaced]).expect("records");
+        assert_eq!(sharer(&records, &short), Some(2));
+        assert_eq!(sharer(&records, &same_page), Some(1));
+        assert_eq!(sharer(&records, &next_page), None, "alone in its page");
+        // An I/O BAR's port numbers and a BAR never placed are in no page.
+        assert!(records.page_sharer(&short, 0x8000_2000, 0x1000).is_none());
+        // A range that ends inside a page reaches the whole of it.
+        records.append(two_pages).expect("room for the record");
+        assert_eq!(sharer(&records, &next_page), Some(6));
+        assert_eq!(sharer(&records, &two_pages), Some(3));
+        // A removed function's registers are gone.
+        assert!(records.remove(1));
+        assert_eq!(sharer(&records, &short), None);
     }
 
     #[test]

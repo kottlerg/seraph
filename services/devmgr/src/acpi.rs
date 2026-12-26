@@ -5,16 +5,21 @@
 
 //! acpid's requests (services/acpid/README.md § Region grants and § Checks).
 //!
-//! `QUERY_ACPI_RESOURCES` of a fixed register block is answered on the
-//! registry worker that receives it, from the FADT alone. Every other
-//! request, the `QUERY_ACPI_RESOURCES` of the SCI, of `RESET_REG` and of
-//! the sleep registers among them ([`on_control`]), runs on the control thread,
-//! which owns the device records, the apertures, the interrupt lines and
-//! the configuration space: the worker posts it as a [`Job`], signals the control thread, and
-//! replies with what it hands back, so a region grant, a configuration
-//! access or a push is decided against records no bind changes meanwhile,
-//! with no lock beyond the ones devmgr already has. A request waits while the
-//! control thread runs a pass and its settle.
+//! `QUERY_ACPI_RESOURCES` of a fixed register block is answered on the registry
+//! worker that receives it, from the FADT alone ([`query_block`]). Every other
+//! request here runs on the control thread, which owns the device records, the
+//! apertures, the interrupt lines and the configuration space. The
+//! `QUERY_ACPI_RESOURCES` of the SCI, whose line it holds, is among them, and
+//! those of `RESET_REG` and the sleep registers, whose memory page it keeps
+//! beside the region grants (`AcpiService::memory_cap`), since one page can
+//! hold them and an operation region. The worker posts the request as a
+//! [`Job`], signals the control thread, and replies with what it hands back, so
+//! a region grant, a configuration access or a push is decided against records
+//! no bind changes meanwhile, with no lock beyond the ones devmgr already has.
+//! A request waits while the control thread runs a pass and its settle, and
+//! holds its worker, so the registry admits a bounded number of them
+//! ([`firmware::waits`]), and the control thread takes a bounded number in one
+//! turn ([`firmware::turn`]).
 //!
 //! A job runs to its end whatever happens to acpid: a reply that fails
 //! deletes only the copy it carried, and a memory grant stays kept for a
@@ -26,13 +31,14 @@
 
 use std::sync::mpsc;
 
-use firmware::acpi::{FixedRegister, ResetRegister, SleepRegister};
+use firmware::acpi::{FadtBlock, FixedRegister, ResetRegister, SleepRegister};
 use firmware::acpid::{
-    Address, ConfigAccess, ConfigError, ConfigOp, Disagreement, Grants, Osc, PrtMode, Push, Range,
-    Space,
+    Address, ConfigAccess, ConfigError, ConfigOp, Disagreement, Grants, HostBus, Osc, PageUse,
+    PrtMode, Push, Range, Space,
 };
 use firmware::acpid_request::Request;
 use firmware::resource::CarveError;
+use firmware::turn::{ACPI_JOBS, Turn};
 use ipc::IpcMessage;
 use ipc::devmgr_errors as errors;
 use ipc::devmgr_labels as labels;
@@ -98,11 +104,11 @@ pub struct Job
 /// The worker's end of the control thread's job channel.
 pub type Jobs = mpsc::Sender<Job>;
 
-/// Post `request` to the control thread through `jobs`, wake it with
-/// `signal`, wait for its reply, and leave that in `reply`. A reply that
-/// is not delivered deletes the cap it carried, a copy of what devmgr
-/// keeps. Replies `INVALID_REQUEST` when the control thread
-/// cannot take the job.
+/// Post `request` to the control thread through `jobs`, wake it with `signal`,
+/// wait for its reply, and leave that in `reply`: the caller holds a place
+/// among the requests that wait ([`firmware::waits::Waits`]). A reply that is
+/// not delivered deletes the cap it carried, a copy of what devmgr keeps.
+/// Replies `INVALID_REQUEST` when the control thread cannot take the job.
 pub fn run_on_control(
     jobs: &Jobs,
     signal: impl FnOnce(),
@@ -140,42 +146,12 @@ pub fn run_on_control(
     reply.set_or_delete_caps(message.build());
 }
 
-/// Whether `QUERY_ACPI_RESOURCES` of `block` runs on the control thread: the
-/// SCI, whose line the control thread holds, and `RESET_REG` and the sleep
-/// registers, whose memory page it keeps beside the region grants
-/// (`AcpiService::memory_cap`), since one page can hold them and an
-/// operation region. The worker answers every other block
-/// ([`query_resources`]).
-pub const fn on_control(block: u64) -> bool
-{
-    matches!(
-        block,
-        labels::ACPI_SCI
-            | labels::ACPI_RESET
-            | labels::ACPI_SLEEP_CONTROL
-            | labels::ACPI_SLEEP_STATUS
-    )
-}
-
-/// `QUERY_ACPI_RESOURCES`, admitted by its gate: reply with a narrow
-/// `IoPort` over the FADT's fixed register block `block` names, its
+/// `QUERY_ACPI_RESOURCES` of a fixed register block, which the registry
+/// worker answers: reply with a narrow `IoPort` over the FADT's `block`, its
 /// first port, its port count, the value the FADT gives with it and its
 /// space, the I/O space.
-pub fn query_resources(firmware: &Firmware, block: u64, reply: &mut ipc::serve::Reply)
+pub fn query_block(firmware: &Firmware, block: FadtBlock, reply: &mut ipc::serve::Reply)
 {
-    use firmware::acpi::FadtBlock;
-    let block = match block
-    {
-        labels::ACPI_PM1A_EVT => FadtBlock::Pm1aEvt,
-        labels::ACPI_PM1A_CNT => FadtBlock::Pm1aCnt,
-        labels::ACPI_GPE0 => FadtBlock::Gpe0,
-        labels::ACPI_SMI_CMD => FadtBlock::SmiCmd,
-        _ =>
-        {
-            reply.set_status(errors::INVALID_REQUEST);
-            return;
-        }
-    };
     let Some((cap, io)) = arch::current::acpi_io_block(firmware, block)
     else
     {
@@ -318,19 +294,21 @@ impl AcpiService
         &self.boot_apertures
     }
 
-    /// Run every job posted, each to its end, handing its reply back. A
-    /// reply the worker can no longer take has its cap deleted. An
-    /// `ACPI_HOTPLUG` job is posted to `hotplug` instead, whose job replies
-    /// ([`Hotplug::post_acpi`]).
+    /// Run the jobs posted, at most [`ACPI_JOBS`], each to its end, handing
+    /// its reply back. A reply the worker can no longer take has its cap
+    /// deleted. An `ACPI_HOTPLUG` job is posted to `hotplug` instead, whose
+    /// job replies ([`Hotplug::post_acpi`]). Returns whether more can be
+    /// posted, so the control loop goes round without waiting.
     pub fn run(
         &mut self,
         records: &bind::Records,
         caps: &mut DevmgrCaps,
         irq_range: &mut IrqRangeAllocator,
         hotplug: &Hotplug,
-    )
+    ) -> bool
     {
-        while let Ok(Job { request, reply }) = self.jobs.try_recv()
+        let mut turn = Turn::new(ACPI_JOBS);
+        while let Some(Job { request, reply }) = turn.next(|| self.jobs.try_recv().ok())
         {
             if let Request::Hotplug { event, port } = request
             {
@@ -344,6 +322,7 @@ impl AcpiService
                 let _ = syscall::cap_delete(cap);
             }
         }
+        turn.spent()
     }
 
     fn answer(
@@ -369,16 +348,22 @@ impl AcpiService
                 bus,
                 osc,
                 asked,
-            } => self.osc(segment, bus, osc, asked),
+            } => host_bus(caps, segment, bus).map_or_else(Reply::status, |host| {
+                self.osc(host, (segment, bus), osc, asked)
+            }),
             Request::Windows {
                 segment,
                 bus,
                 windows,
             } =>
             {
+                let host = match host_bus(caps, segment, bus)
+                {
+                    Ok(host) => host,
+                    Err(status) => return Reply::status(status),
+                };
                 let pushed = self.bridges.push_windows(
-                    segment,
-                    bus,
+                    host,
                     windows,
                     records.live_pci(),
                     &self.boot_apertures,
@@ -403,6 +388,11 @@ impl AcpiService
                 {
                     return Reply::status(errors::INVALID_REQUEST);
                 };
+                let host = match host_bus(caps, segment, bus)
+                {
+                    Ok(host) => host,
+                    Err(status) => return Reply::status(status),
+                };
                 // Checked against the line a function has from its records
                 // alone (its Interrupt Line, or on riscv64 the firmware's
                 // static root routes), never one routed by a table acpid
@@ -410,8 +400,7 @@ impl AcpiService
                 let unrouted = firmware::acpid::Bridges::new();
                 let all = records.pci.devices();
                 let pushed = self.bridges.push_prt(
-                    segment,
-                    bus,
+                    host,
                     bridge,
                     mode,
                     &table,
@@ -428,20 +417,7 @@ impl AcpiService
                     };
                     held.as_ref().map(|h| h.covered)
                 };
-                let what = match mode
-                {
-                    PrtMode::Routes => "_PRT routes",
-                    PrtMode::PicMode => "PIC-mode _PRT routes",
-                };
-                match bridge
-                {
-                    None => self.pushed(what, segment, bus, pushed, covered),
-                    Some((_, b, d, f)) =>
-                    {
-                        let what = format!("{what} of its PCI-to-PCI bridge {b}:{d}.{f}");
-                        self.pushed(&what, segment, bus, pushed, covered)
-                    }
-                }
+                self.pushed(&prt_name(mode, bridge), segment, bus, pushed, covered)
             }
             Request::HostBridge { ordinal } => self.host_bridge(ordinal),
             Request::Sci => self.sci(irq_range),
@@ -573,7 +549,7 @@ impl AcpiService
             // label gives it, where `ACPI_REGION_GRANT` replies `memory_cap`'s
             // own statuses.
             Space::Memory => self
-                .memory_cap(&range, caps)
+                .memory_cap(&range, PageUse::Register, caps)
                 .map(|(_, cap)| cap)
                 .map_err(|_| errors::NO_DEVICE),
         };
@@ -650,7 +626,7 @@ impl AcpiService
                 )
             }
             Space::Memory => self
-                .memory_cap(&range, caps)
+                .memory_cap(&range, PageUse::Region, caps)
                 .map_or_else(Reply::status, |(kept, cap)| Reply::granted(&kept, cap)),
         }
     }
@@ -660,9 +636,16 @@ impl AcpiService
     /// kept for it. Grants are kept a page at a
     /// time, so a page is either kept whole or not carved at all, and a
     /// region grant and a sleep register in the same page share its keep.
-    /// The status to reply otherwise: `REFUSED`, logged, when no aperture
-    /// devmgr holds covers the page, else `INVALID_REQUEST`.
-    fn memory_cap(&mut self, range: &Range, caps: &mut DevmgrCaps) -> Result<(Range, u64), u64>
+    /// The status to reply otherwise: `OUT_OF_RESOURCES`, logged, when
+    /// devmgr keeps no further page for `page` ([`Grants::room`]); `REFUSED`,
+    /// logged, when no aperture devmgr holds covers the page; else
+    /// `INVALID_REQUEST`.
+    fn memory_cap(
+        &mut self,
+        range: &Range,
+        page: PageUse,
+        caps: &mut DevmgrCaps,
+    ) -> Result<(Range, u64), u64>
     {
         let derive = |kept: Range, cap: u64| {
             syscall::cap_derive(cap, syscall::RIGHTS_ALL)
@@ -673,19 +656,24 @@ impl AcpiService
         {
             return derive(kept, cap);
         }
+        // Before the carve, which takes the page from the aperture for good.
+        let room = self
+            .grants
+            .room(page, crate::headroom::hold)
+            .map_err(|why| {
+                std::os::seraph::log!(
+                    warn: "acpid: memory {:#x}..{:#x} refused, not kept: {:?}",
+                    range.base,
+                    range.end,
+                    why
+                );
+                errors::OUT_OF_RESOURCES
+            })?;
         match crate::carve_aperture(caps, range.base, range.len())
         {
             Ok(cap) =>
             {
-                if self.grants.keep(*range, cap).is_err()
-                {
-                    std::os::seraph::log!(
-                        warn: "acpid: memory {:#x}..{:#x} granted unkept: no memory to keep it",
-                        range.base,
-                        range.end
-                    );
-                    return Ok((*range, cap));
-                }
+                room.keep(*range, cap);
                 derive(*range, cap)
             }
             Err(CarveError::NotCovered) =>
@@ -702,10 +690,10 @@ impl AcpiService
     }
 
     /// `OSC_RESULT`: keep the bridge's first result, log a differing later
-    /// one.
-    fn osc(&mut self, segment: u16, bus: u8, osc: Osc, asked: u32) -> Reply
+    /// one. `host` is the bridge at `(segment, bus)`.
+    fn osc(&mut self, host: HostBus, (segment, bus): (u16, u8), osc: Osc, asked: u32) -> Reply
     {
-        match self.bridges.push_osc(segment, bus, osc)
+        match self.bridges.push_osc(host, osc)
         {
             Some(Push::Kept) if osc.evaluated => std::os::seraph::log!(
                 debug: "acpid: bridge {}:{} _OSC control={:#x} asked={:#x} status={:#x}",
@@ -727,11 +715,7 @@ impl AcpiService
             ),
             Some(Push::Same | Push::Refused(_)) =>
             {}
-            None =>
-            {
-                std::os::seraph::log!(warn: "acpid: no memory to record bridge {}:{}", segment, bus);
-                return Reply::status(errors::INVALID_REQUEST);
-            }
+            None => return unrecorded(segment, bus),
         }
         Reply::status(errors::SUCCESS)
     }
@@ -777,11 +761,7 @@ impl AcpiService
                 log_disagreement(what, segment, bus, why);
                 Reply::status(errors::REFUSED)
             }
-            None =>
-            {
-                std::os::seraph::log!(warn: "acpid: no memory to record bridge {}:{}", segment, bus);
-                Reply::status(errors::INVALID_REQUEST)
-            }
+            None => unrecorded(segment, bus),
         }
     }
 
@@ -811,6 +791,45 @@ impl AcpiService
     }
 }
 
+/// The host bridge acpid names on `bus` of `segment`; the status to reply,
+/// `REFUSED`, logged, when no ECAM window devmgr scanned decodes it, so no
+/// device record can lie below the bridge.
+fn host_bus(caps: &DevmgrCaps, segment: u16, bus: u8) -> Result<HostBus, u64>
+{
+    HostBus::decoded(&caps.ecam_windows, segment, bus).ok_or_else(|| {
+        std::os::seraph::log!(
+            warn: "acpid: bridge {}:{} refused, no ECAM window decodes its bus",
+            segment,
+            bus
+        );
+        errors::REFUSED
+    })
+}
+
+/// What devmgr's log calls the `_PRT` of `mode` acpid pushed: the host
+/// bridge's own when `bridge` is `None`, else that of the PCI-to-PCI bridge
+/// there.
+fn prt_name(mode: PrtMode, bridge: Option<Address>) -> String
+{
+    let what = match mode
+    {
+        PrtMode::Routes => "_PRT routes",
+        PrtMode::PicMode => "PIC-mode _PRT routes",
+    };
+    bridge.map_or_else(
+        || what.to_owned(),
+        |(_, b, d, f)| format!("{what} of its PCI-to-PCI bridge {b}:{d}.{f}"),
+    )
+}
+
+/// The reply to a push for a bridge devmgr cannot record, logged: it holds
+/// `firmware::acpid::MAX_HOST_BRIDGES`, or its memory is short.
+fn unrecorded(segment: u16, bus: u8) -> Reply
+{
+    std::os::seraph::log!(warn: "acpid: no room to record bridge {}:{}", segment, bus);
+    Reply::status(errors::OUT_OF_RESOURCES)
+}
+
 /// The `SUCCESS` reply serving byte register `register` through `cap`: its
 /// address, its byte count, `value`, and its space.
 fn register_reply(register: FixedRegister, value: u8, cap: u64) -> Reply
@@ -826,7 +845,8 @@ fn register_reply(register: FixedRegister, value: u8, cap: u64) -> Reply
 }
 
 /// `ACPI_PCI_CONFIG`: make the access `firmware::acpid::config_access`
-/// allows, refusing, logged, a write it does not.
+/// allows, refusing, logged, a write it does not, or one that reaches a
+/// capability acpid may not write (`firmware::config_guard`).
 fn config(
     op: ConfigOp,
     function: Address,
@@ -838,23 +858,23 @@ fn config(
 ) -> Reply
 {
     let state = records.pci_state_at(function);
+    let refused = |why: core::fmt::Arguments<'_>| {
+        let (segment, bus, dev, func) = function;
+        std::os::seraph::log!(
+            warn: "acpid: configuration write at {:#x} of {}:{}:{}.{} refused, {}",
+            offset,
+            segment,
+            bus,
+            dev,
+            func,
+            why
+        );
+        Reply::status(errors::REFUSED)
+    };
     match firmware::acpid::config_access(op, offset, width, state)
     {
         Err(ConfigError::Invalid) => Reply::status(errors::INVALID_REQUEST),
-        Err(ConfigError::Refused) =>
-        {
-            let (segment, bus, dev, func) = function;
-            std::os::seraph::log!(
-                warn: "acpid: configuration write at {:#x} of {}:{}:{}.{} refused, record={:?}",
-                offset,
-                segment,
-                bus,
-                dev,
-                func,
-                state
-            );
-            Reply::status(errors::REFUSED)
-        }
+        Err(ConfigError::Refused) => refused(format_args!("record={state:?}")),
         Ok(ConfigAccess::AllOnes) => Reply::success(&[firmware::acpid::all_ones(width)]),
         Ok(ConfigAccess::Access) =>
         {
@@ -862,13 +882,15 @@ fn config(
             let done = u16::try_from(offset)
                 .ok()
                 .zip(u16::try_from(width).ok())
-                .and_then(|(offset, width)| {
+                .map(|(offset, width)| {
                     bind::acpi_config_access(caps, function, offset, width, write)
                 });
-            done.map_or_else(
-                || Reply::status(errors::INVALID_REQUEST),
-                |read| Reply::success(&[read]),
-            )
+            match done
+            {
+                Some(bind::ConfigDone::Value(read)) => Reply::success(&[read]),
+                Some(bind::ConfigDone::Reserved) => refused(format_args!("reserved capability")),
+                Some(bind::ConfigDone::Unreached) | None => Reply::status(errors::INVALID_REQUEST),
+            }
         }
     }
 }

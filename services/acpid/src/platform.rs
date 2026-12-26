@@ -75,12 +75,6 @@ impl<'a> Platform<'a>
         }
     }
 
-    /// The calls to devmgr this host makes its accesses through.
-    pub const fn devmgr(&self) -> &'a Devmgr
-    {
-        self.devmgr
-    }
-
     /// The hotplug `Notify` calls kept since the last take, in their order.
     pub fn take_hotplug_notes(&mut self) -> Vec<HotplugNote>
     {

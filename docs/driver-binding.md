@@ -342,19 +342,20 @@ over all the record's keys, ranked from most to least specific:
 
 Two declarations equally specific for one device are a conflict: devmgr logs it and binds neither. A
 driver's instance limit counts its devices in record order (the boot scan's PCI functions by
-segment, bus, device, function, then each PCI function appended later in its order of arrival; then
-the platform records in the firmware's table order). A device no declaration matches stays recorded
-and unbound, and a later declaration (a driver installed afterwards, through `BIND_DRIVERS`, or a
-hotplug pass) can still match it. A hotplug pass is a drivers-directory pass over the directory
-`SET_DRIVERS_DIR` installed, run against the records still unbound once a hotplug arrival has
-appended one ([services/devmgr/docs/hotplug.md](../services/devmgr/docs/hotplug.md#binding)
-§ Binding). A limited driver's bound devices are counted by driver name, within a pass and across
-passes, so two declarations of one name share one count and a later pass binds the driver only to
-the devices its limit leaves. A PCI device's hotplug removal returns its instance once the removal
-has withdrawn the driver and removed the record, so the limit bounds the devices the driver serves
-at once, and a later pass can bind the driver to the device that replaces it. A withdrawal for any
-other cause, the driver's death among them, returns nothing: the record stays, and no pass binds a
-record again once its driver is withdrawn.
+segment, bus, device, function, then each PCI function that arrives later in its order of arrival,
+or in the place of the removed function whose address it has; then the platform records in the
+firmware's table order). A device no declaration matches stays recorded and unbound, and a later
+declaration (a driver installed afterwards, through `BIND_DRIVERS`, or a hotplug pass) can still
+match it. A hotplug pass is a drivers-directory pass over the directory `SET_DRIVERS_DIR` installed,
+run against the records still unbound once a hotplug arrival has added one
+([services/devmgr/docs/hotplug.md](../services/devmgr/docs/hotplug.md#binding) § Binding). A limited
+driver's bound devices are counted by driver name, within a pass and across passes, so two
+declarations of one name share one count and a later pass binds the driver only to the devices its
+limit leaves. A PCI device's hotplug removal returns its instance once the removal has withdrawn the
+driver and removed the record, so the limit bounds the devices the driver serves at once, and a
+later pass can bind the driver to the device that replaces it. A withdrawal for any other cause, the
+driver's death among them, returns nothing: the record stays, and no pass binds it again for the
+same function once its driver is withdrawn.
 
 The IOMMU driver is matched by its family key against the IOMMU record (the declaration's
 `IommuFamily` match against `dmar` on x86-64 or `rimt` on riscv64), so one driver process
@@ -386,15 +387,18 @@ devmgr is its only consumer, over `ipc::iommu_labels`; it serves no device class
 `bind(device, driver)` is the one path that starts a driver, at boot, at `SET_DRIVERS_DIR`,
 at `BIND_DRIVERS`, and for a hot-added device:
 
-1. Carve one capability per resource of the record the declaration needs: each `Mmio` from
-   the BAR pages devmgr holds where they cover it, else from the apertures, and each `IoPort`
-   from devmgr's port capability, and keep the `Config` page. devmgr holds the BAR pages of the
-   functions behind a managed hotplug slot
+1. Carve one capability per resource of the record the declaration needs: each `Mmio` from the BAR
+   pages devmgr holds where they cover it, else from the apertures, and each `IoPort` from devmgr's
+   port capability, and keep the `Config` page. devmgr holds the BAR pages of the functions behind a
+   managed hotplug slot
    ([services/devmgr/docs/hotplug.md](../services/devmgr/docs/hotplug.md#add-job) § Add Job) and
-   every BAR capability a withdrawal or a failed bind gave back.
-   The BARs of a PCI function devmgr may give MSI-X are carved less the pages holding its MSI-X
-   table and Pending Bit Array, which devmgr keeps and delivers to no driver, so one BAR may be
-   up to three `Mmio` capabilities, each naming its BAR and its offset in it
+   every BAR capability a withdrawal or a failed bind gave back. A PCI function one of whose
+   delivered pages also holds a BAR of another function is not bound ([devmgr's PCI enumeration §
+   Per-Device Capability
+   Creation](../services/devmgr/docs/pci-enumeration.md#per-device-capability-creation)). The BARs
+   of a PCI function devmgr may give MSI-X are carved less the pages holding its MSI-X table and
+   Pending Bit Array, which devmgr keeps and delivers to no driver, so one BAR may be up to three
+   `Mmio` capabilities, each naming its BAR and its offset in it
    ([device-management.md](device-management.md#message-signaled-interrupts) § Message-Signaled
    Interrupts).
 2. For a DMA declaration, give the device its DMA grant, confining it where an IOMMU unit
@@ -459,22 +463,25 @@ driver:
   the class's name (an optional `class = <name>` key; the file's stem when absent) and the
   client kind and rights devmgr stamps on the SEND it hands out (`grants = client[+<right>]...`).
 - **Publication.** For each class file, svcmgr sends devmgr `MINT_CLASS_SEND`, a label gated on
-  `CLASS_AUTHORITY` that only svcmgr and init hold, and receives a class SEND: a SEND on
-  devmgr's registry endpoint whose badge is of devmgr's class kind and carries the class's
-  rights over its slot. The request carries the rights and the class name (at most
-  `MAX_CLASS_NAME_BYTES` = 32 bytes).
-  svcmgr publishes the class SEND seed-only as `devmgr.class.<stem>` (the file's stem, so a
-  second file publishes a differently attenuated SEND on one class) before it sends
-  `SET_DRIVERS_DIR`. A service reaches a class only when its `.svc` `seed` line names that
-  publication.
+  `CLASS_AUTHORITY` that only svcmgr and init hold, and receives a class SEND: a SEND on devmgr's
+  registry endpoint whose badge is of devmgr's class kind and carries the class's rights over its
+  slot, with the badge itself in the reply. The request carries the rights and the class name (at
+  most `MAX_CLASS_NAME_BYTES` = 32 bytes). svcmgr publishes the class seed-only as
+  `devmgr.class.<stem>` (the file's stem, so a second file publishes a differently attenuated SEND
+  on one class) before it sends `SET_DRIVERS_DIR`. A service reaches a class only when its `.svc`
+  `seed` line names that publication. svcmgr derives each seed of it from its own badge-less SEND on
+  the registry endpoint, with the class's badge and a holder number no other seed was given, so
+  devmgr tells the clients of a class apart and svcmgr's launches wait on no answer of devmgr's.
 - **Bootstrap.** The one class a bootstrap service needs before svcmgr runs is block, for
   vfsd's root mount. init requests it over the same label, with the block protocol's mount
   right, as part of the fixed bootstrap structure (§ Principle), and reads no class file for
   it. Every other consumer, logd included, is launched by svcmgr and reaches its classes
   through svcmgr's publications.
 - **Badge.** One generic badge layout (`devmgr_labels::class_badge`), defined once beside the
-  registry protocol, carries the slot and the rights. No class has an authority bit of its own;
-  `BIND_AUTHORITY` gates only `BIND_DRIVERS`.
+  registry protocol, carries the slot, the rights and a holder number: 0 on the SEND devmgr mints,
+  and one of its own on each SEND svcmgr seeds. devmgr counts what it keeps for a client of a class
+  against that badge ([supervision.md](supervision.md) § Fatal Services, rule 3). No class has an
+  authority bit of its own; `BIND_AUTHORITY` gates only `BIND_DRIVERS`.
 
 Every driver of a class is served under its class file's policy, so no declaration can widen
 access to its class, and a deployment that installs no class file for a class serves it to no
@@ -503,10 +510,11 @@ included. devmgr signals the Notification, without blocking, in the hold of its 
 serves a new driver of the class and in each that withdraws one, so a consumer that registers and
 then probes `QUERY_DEVICE` from its last known ordinal misses no change. A consumer that cannot run
 without a class's driver waits on the watch while the class serves none, and never polls
-`QUERY_DEVICE`. A class holds at most `MAX_CLASS_WATCHERS` = 8 watches, and a registration past it
-is refused `WATCHERS_FULL`. A watch lasts while its consumer holds a copy of the Notification:
-devmgr drops it, the next time it signals the class or finds the class full, once its own copy is
-the only reference left, as it is after the consumer deletes its copy or exits.
+`QUERY_DEVICE`. The holder of a class SEND has at most `MAX_HOLDER_WATCHES` = 2 watches of the
+class, a class holds at most `MAX_CLASS_WATCHERS` = 8, and a registration past either is refused
+`WATCHERS_FULL`. A watch lasts while its consumer holds a copy of the Notification: devmgr drops it,
+the next time it signals the class or refuses a registration for one of the two bounds, once its own
+copy is the only reference left, as it is after the consumer deletes its copy or exits.
 
 A consumer asks where a served driver's device sits with `QUERY_DEVICE_LOCATION` on its class SEND,
 which the request gate refuses like `QUERY_DEVICE` on a SEND not of the class kind. devmgr answers

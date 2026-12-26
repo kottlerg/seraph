@@ -188,13 +188,15 @@ pub mod stopsrc_labels;
 
 pub mod test_dma_labels;
 
+pub mod devmgr_busy;
+
 mod devmgr_client;
 
 pub use devmgr_client::{
-    ClassCallError, ClassWatch, ReadyError, Refresh, await_device, decline_restart, first_device,
-    first_device_from, first_device_from_within, first_device_timeout, mint_class_send,
-    query_device, query_device_location, query_device_timeout, refresh_device, report_driver_ready,
-    watch_class, watch_class_timeout,
+    ClassCallError, ClassSend, ClassWatch, ReadyError, Refresh, await_device, decline_restart,
+    first_device, first_device_from, first_device_from_within, first_device_timeout,
+    mint_class_send, query_device, query_device_location, query_device_timeout, refresh_device,
+    report_driver_ready, watch_class, watch_class_timeout,
 };
 
 pub mod device_info_kind;
@@ -294,12 +296,13 @@ pub mod blk_errors;
 
 // ── Protocol constants ─────────────────────────────────────────────────────
 
-/// The one path limit of svcmgr's recipes, in bytes: a `.svc` `binary`
-/// path and a `namespace = subtree:<path>` path. It bounds no pool: no
-/// message carries a whole path, since svcmgr walks each one a component at
-/// a time and stores each at its own length, so the value (the POSIX
-/// `PATH_MAX`) only refuses a recipe whose path is longer than any recipe
-/// written for this tree, whose paths are tens of bytes.
+/// The longest `namespace = subtree:<path>` path of a `.svc` recipe, in
+/// bytes. A recipe's `binary` path has the lower limit
+/// [`procmgr_labels::CREATE_NAME_MAX`]. This one bounds no pool: no message
+/// carries a whole subtree path, since svcmgr walks it a component at a time
+/// and stores it at its own length, so the value (the POSIX `PATH_MAX`) only
+/// refuses a recipe whose path is longer than any recipe written for this
+/// tree, whose paths are tens of bytes.
 pub const MAX_PATH_LEN: usize = 4096;
 
 // ── IpcMessage ──────────────────────────────────────────────────────────────

@@ -52,21 +52,35 @@ pub const NO_DEVICE: u64 = 4;
 /// restarts after its death is a new instance, served at the class's next
 /// ordinal (services/devmgr/docs/responsibilities.md § Driver Restart).
 pub const WITHDRAWN: u64 = 5;
-/// The class holds `devmgr_labels::MAX_CLASS_WATCHERS` watches and
+/// The holder of the class SEND has `devmgr_labels::MAX_HOLDER_WATCHES` watches
+/// of the class, or the class holds `devmgr_labels::MAX_CLASS_WATCHERS`, and
 /// none of them is gone (`WATCH_CLASS`).
 pub const WATCHERS_FULL: u64 = 6;
-/// A well-formed request devmgr's policy refuses: an
-/// `ACPI_REGION_GRANT` range, an `ACPI_PCI_CONFIG` write, or a
-/// `PRT_TABLE` or `BRIDGE_WINDOWS` push that fails devmgr's check. The
-/// refusal is logged.
+/// A well-formed request devmgr's policy refuses: an `ACPI_REGION_GRANT`
+/// range, a `QUERY_ACPI_RESOURCES` block, an `ACPI_PCI_CONFIG` write, an
+/// `OSC_RESULT`, `PRT_TABLE` or `BRIDGE_WINDOWS` push that fails devmgr's
+/// check, an `ACPI_HOTPLUG` event of a slot whose hotplug is not the
+/// firmware's, or a `DECLINE_RESTART` once `SET_DRIVERS_DIR` has arrived. The
+/// refusal is logged, except of `DECLINE_RESTART`: devmgr logs nothing of a
+/// request on a class SEND, since logd holds one.
 pub const REFUSED: u64 = 7;
 /// devmgr could not hold what the request would keep: its own `CSpace` is
 /// short of its slot headroom and a top-up from memmgr was refused
-/// (services/devmgr/docs/responsibilities.md § `CSpace` headroom), or an
-/// allocation failed. Not a policy refusal and not permanent: the caller may
-/// send the request again. Returned by `WATCH_CLASS`.
+/// (services/devmgr/docs/responsibilities.md § `CSpace` headroom), an
+/// allocation failed, or devmgr holds as many of its kind as it keeps for one
+/// client. Not a policy refusal, and permanent only at that last bound: the
+/// caller may send the request again. Returned by `WATCH_CLASS`,
+/// `ACPI_REGION_GRANT`, `OSC_RESULT`, `BRIDGE_WINDOWS`, `PRT_TABLE` and
+/// `ACPI_HOTPLUG`.
 pub const OUT_OF_RESOURCES: u64 = 8;
 /// The driver a `QUERY_DEVICE_LOCATION` names serves a platform device,
 /// one the firmware tables describe, which is no PCI function and so has no
 /// PCI location.
 pub const NO_LOCATION: u64 = 9;
+/// The request would hold a registry worker while it waits, for devmgr's
+/// control thread or for a job that can still change its answer, and the
+/// caller, or all callers together, already have as many waiting as devmgr
+/// admits (services/devmgr/docs/responsibilities.md § Registry Workers).
+/// devmgr did not act on it: the caller sends it again after a pause, as
+/// [`super::devmgr_busy::call`] does.
+pub const BUSY: u64 = 10;

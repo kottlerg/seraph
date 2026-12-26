@@ -8,13 +8,14 @@
 //! § Device class files), read through the directory's signed index
 //! (`crate::config`): for each file the index names svcmgr asks devmgr for the SEND of
 //! the class the file configures (`ipc::devmgr_labels::MINT_CLASS_SEND`) and
-//! publishes it seed-only as `devmgr.class.<stem>`, the file's name without
-//! `.class`, so a service reaches a class's drivers only when its definition
-//! seeds that name.
+//! publishes the class seed-only as `devmgr.class.<stem>`, the file's name
+//! without `.class`, so a service reaches a class's drivers only when its
+//! definition seeds that name. Each seed is a class SEND of a holder number of
+//! its own (`ipc::devmgr_labels::class_badge`), which svcmgr derives itself, so
+//! a launch or a restart waits on no answer of devmgr's.
 
 use std::ops::ControlFlow;
 
-use registry::Visibility;
 use svcmgr_defs::class::{CLASS_FILE_SUFFIX, CLASSES_DIR, class_publication, parse_class};
 
 use crate::config::IndexedDir;
@@ -22,7 +23,7 @@ use crate::definitions::reconcile::PendingRegistration;
 use crate::endowed_servers;
 
 /// Configure devmgr's classes from [`CLASSES_DIR`] through `devmgr_registry`,
-/// the endowed badge-0 devmgr-registry source, and publish each class SEND.
+/// the endowed badge-0 devmgr-registry source, and publish each class.
 /// The class files are those the directory's signed index names, each read
 /// through procmgr's verified read ([`IndexedDir`]); an index that is missing
 /// or refused configures no class, logged. A file that is missing, refused or
@@ -85,7 +86,11 @@ pub fn configure(
             crate::log!(warn: "{CLASSES_DIR}/{filename}: named by the index, not a class file");
             continue;
         };
-        if configure_one(registry, minter, &dir, class, pending, ipc_buf).is_break()
+        let source = Source {
+            registry: devmgr_registry,
+            minter,
+        };
+        if configure_one(registry, &source, &dir, class, pending, ipc_buf).is_break()
         {
             break;
         }
@@ -107,16 +112,27 @@ fn server_dead(pending: &[PendingRegistration], server: &str, ipc_buf: *mut u64)
     ControlFlow::Continue(())
 }
 
+/// svcmgr's SENDs on devmgr's registry for the class pass.
+struct Source
+{
+    /// The endowed source, which carries no badge: every class SEND svcmgr
+    /// seeds is derived from a copy of it.
+    registry: u64,
+    /// A `CLASS_AUTHORITY` SEND, which mints.
+    minter: u64,
+}
+
 /// Configure the class the file `<CLASSES_DIR>/<class>.class` names and
-/// publish its SEND as `devmgr.class.<class>`, through `minter`, a
-/// `CLASS_AUTHORITY` SEND on devmgr's registry. The file is read from `dir`
+/// publish it as `devmgr.class.<class>`, through `source`: a copy of its
+/// badge-less SEND, with the badge of the SEND devmgr mints, which is deleted
+/// once its badge is known. The file is read from `dir`
 /// through procmgr's verified read. `class` is the file's stem,
 /// which names the class configured only when the file sets no `class` key.
 /// `Break` when the file's read failed and vfsd is dead, or devmgr's mint
 /// failed and devmgr is dead ([`server_dead`]).
 fn configure_one(
     registry: &mut registry::Registry,
-    minter: u64,
+    source: &Source,
     dir: &IndexedDir,
     class: &str,
     pending: &[PendingRegistration],
@@ -162,27 +178,37 @@ fn configure_one(
         }
     };
     // SAFETY: `ipc_buf` is svcmgr's registered IPC buffer.
-    let send =
-        match unsafe { ipc::mint_class_send(minter, def.name.as_bytes(), def.rights, ipc_buf) }
+    let minted =
+        unsafe { ipc::mint_class_send(source.minter, def.name.as_bytes(), def.rights, ipc_buf) };
+    let badge = match minted
+    {
+        Ok(send) =>
         {
-            Ok(send) => send,
-            Err(e) =>
-            {
-                crate::log!(warn: "{CLASSES_DIR}/{filename}: MINT_CLASS_SEND failed, {e}");
-                return server_dead(pending, endowed_servers::DEVMGR, ipc_buf);
-            }
-        };
+            let _ = syscall::cap_delete(send.cap);
+            send.badge
+        }
+        Err(e) =>
+        {
+            crate::log!(warn: "{CLASSES_DIR}/{filename}: MINT_CLASS_SEND failed, {e}");
+            return server_dead(pending, endowed_servers::DEVMGR, ipc_buf);
+        }
+    };
     let Some(name) = class_publication(def.stem.as_bytes())
     else
     {
         crate::log!(warn: "{CLASSES_DIR}/{filename}: class not published, no memory for its name");
-        let _ = syscall::cap_delete(send);
         return ControlFlow::Continue(());
     };
-    if registry.publish(&name, send, Visibility::SeedOnly).is_err()
+    let Ok(cap) = syscall::cap_derive(source.registry, syscall::RIGHTS_EP_SEND)
+    else
+    {
+        crate::log!(warn: "{CLASSES_DIR}/{filename}: class not published, source derive failed");
+        return ControlFlow::Continue(());
+    };
+    if registry.publish_class(&name, cap, badge).is_err()
     {
         crate::log!(warn: "{CLASSES_DIR}/{filename}: class publish failed");
-        let _ = syscall::cap_delete(send);
+        let _ = syscall::cap_delete(cap);
     }
     ControlFlow::Continue(())
 }

@@ -1635,11 +1635,13 @@ fn handle_publish_endpoint(request: &Admitted<'_, Op>, registry: &mut registry::
     ipc::svcmgr_errors::SUCCESS
 }
 
-/// Look up `name` in the discovery registry and derive a fresh
-/// `RIGHTS_EP_SEND` cap on the published endpoint, `RIGHTS_EP_SEND_GRANT`
-/// for a [`Visibility::SeedOnlyGrant`] entry, which only [`Resolver::Seed`]
-/// resolves, so `QUERY_ENDPOINT` never yields `GRANT`. A `cap_derive` that
-/// finds the stored cap gone removes the entry, and any other failure keeps it
+/// Look up `name` in the discovery registry and derive a fresh `RIGHTS_EP_SEND`
+/// cap on the published endpoint, `RIGHTS_EP_SEND_GRANT` for a
+/// [`Visibility::SeedOnlyGrant`] entry, which only [`Resolver::Seed`] resolves,
+/// so `QUERY_ENDPOINT` never yields `GRANT`. A device class's SEND gets a badge
+/// with a holder number of its own ([`registry::Registry::holder_badge`]), so
+/// devmgr tells the clients of a class apart. A derive that finds the stored
+/// cap gone removes the entry, and any other failure keeps it
 /// (`svcmgr_defs::resolve`). Returns a `svcmgr_errors::*` code on miss or
 /// derivation failure.
 ///
@@ -1656,7 +1658,7 @@ pub(crate) fn registry_lookup_derived(
         registry,
         name,
         resolver,
-        |found| {
+        |found, badge| {
             let rights = if found.grant
             {
                 syscall::RIGHTS_EP_SEND_GRANT
@@ -1665,7 +1667,11 @@ pub(crate) fn registry_lookup_derived(
             {
                 syscall::RIGHTS_EP_SEND
             };
-            syscall::cap_derive(found.cap, rights)
+            match badge
+            {
+                Some(badge) => syscall::cap_derive_badge(found.cap, rights, badge),
+                None => syscall::cap_derive(found.cap, rights),
+            }
         },
         |cap| {
             let _ = syscall::cap_delete(cap);

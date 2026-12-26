@@ -1343,7 +1343,7 @@ pub fn remove<S: Copy + PartialEq>(
 mod tests
 {
     use super::*;
-    use crate::acpid::Bridges;
+    use crate::acpid::{Bridges, HostBus};
     use crate::resource::{CarveError, DeriveError, Span, SpanTable};
     use crate::scan::scan;
     use std::cell::RefCell;
@@ -1864,8 +1864,16 @@ mod tests
     fn a_slots_host_bridge_is_the_one_of_its_root_bus_and_segment()
     {
         let mut bridges = Bridges::new();
-        bridges.push_osc(0, 0, osc(0x1F)).unwrap();
-        bridges.push_osc(1, 0, osc(0x1E)).unwrap();
+        let ecam = |segment| firmware_tables::EcamLocation {
+            phys_base: 0xB000_0000,
+            size: 1 << 28,
+            segment,
+            start_bus: 0,
+            end_bus: 0xFF,
+        };
+        let host = |segment| HostBus::decoded(&[ecam(segment)], segment, 0).unwrap();
+        bridges.push_osc(host(0), osc(0x1F)).unwrap();
+        bridges.push_osc(host(1), osc(0x1E)).unwrap();
         let osc_of = |segment, bus| host_bridge(&bridges, segment, bus).and_then(|b| b.osc);
         assert_eq!(osc_of(0, 0), Some(osc(0x1F)));
         assert_eq!(osc_of(1, 0), Some(osc(0x1E)));

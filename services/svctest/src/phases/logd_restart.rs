@@ -112,9 +112,9 @@
 //! history. The line's presence is thus the order of the restart and the
 //! destroy, which the phase checks end to end. No stamp gives that order:
 //! every line of svcmgr's the new instance holds is stamped after its
-//! creation. A process with a log sender (vfsd, fatfs, virtio-blk) sends the
-//! lines it queued while logd was down to the new instance under the times it
-//! wrote them, so lines of theirs there can be stamped before it. A stop line
+//! creation. A process with a log sender (vfsd, fatfs, virtio-blk, devmgr)
+//! sends the lines it queued while logd was down to the new instance under the
+//! times it wrote them, so its lines there can be earlier than it. A stop line
 //! svcmgr writes before the instance's gate waits for it within a log call's
 //! bound rather than being dropped, since svcmgr tells its log client that the
 //! receiver restarted when it creates the instance

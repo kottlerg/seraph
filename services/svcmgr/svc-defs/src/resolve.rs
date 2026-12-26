@@ -13,7 +13,9 @@ use ipc::svcmgr_errors;
 use registry::{Registry, Resolved, Resolver};
 use syscall_abi::SyscallError;
 
-/// Resolve `name` in `registry` for `resolver` to the capability `derive` makes from the entry.
+/// Resolve `name` in `registry` for `resolver` to the capability `derive` makes from the entry,
+/// under the badge it is passed when the entry is a device class: one with a holder number of its
+/// own ([`Registry::holder_badge`]).
 ///
 /// A derive that fails with `InvalidCapability` found the stored capability gone: its publisher's
 /// endpoint was revoked. The entry is then removed and its capability passed to `delete`, so a
@@ -23,12 +25,13 @@ use syscall_abi::SyscallError;
 ///
 /// # Errors
 /// `svcmgr_errors::UNKNOWN_NAME` when the registry holds no such name for `resolver`, and
-/// `svcmgr_errors::INSUFFICIENT_CAPS` when the derive failed, whether or not the entry was removed.
+/// `svcmgr_errors::INSUFFICIENT_CAPS` when the derive failed, whether or not the entry was removed,
+/// or the holder numbers of the classes are used up.
 pub fn resolve(
     registry: &mut Registry,
     name: &[u8],
     resolver: Resolver,
-    derive: impl FnOnce(&Resolved) -> Result<u64, i64>,
+    derive: impl FnOnce(&Resolved, Option<u64>) -> Result<u64, i64>,
     delete: impl FnOnce(u64),
 ) -> Result<u64, u64>
 {
@@ -37,7 +40,16 @@ pub fn resolve(
     {
         return Err(svcmgr_errors::UNKNOWN_NAME);
     };
-    derive(&found).map_err(|e| {
+    let badge = match found.class
+    {
+        Some(class) => Some(
+            registry
+                .holder_badge(class)
+                .ok_or(svcmgr_errors::INSUFFICIENT_CAPS)?,
+        ),
+        None => None,
+    };
+    derive(&found, badge).map_err(|e| {
         if e == SyscallError::InvalidCapability as i64
         {
             let _ = registry.remove(name);
@@ -75,8 +87,8 @@ mod tests
             registry,
             b"timed",
             Resolver::Query,
-            |found| {
-                assert_eq!(found.cap, 7);
+            |found, badge| {
+                assert_eq!((found.cap, badge), (7, None));
                 derived
             },
             |cap| deleted.push(cap),
@@ -104,6 +116,38 @@ mod tests
         }
     }
 
+    // Defect caught: two clients of a device class get one badge, so devmgr counts what it keeps
+    // for both as one client's.
+    #[test]
+    fn each_resolution_of_a_class_derives_under_a_holder_of_its_own()
+    {
+        use ipc::devmgr_labels::class_badge::{ClassBadge, decode, encode};
+
+        let class = ClassBadge {
+            slot: 3,
+            rights: ipc::serial_labels::CLIENT_RIGHTS,
+            holder: 0,
+        };
+        let mut registry = Registry::new();
+        registry
+            .publish_class(b"timed", 7, encode(class).expect("a class badge"))
+            .expect("published");
+        for holder in 1..3
+        {
+            let answer = resolve(
+                &mut registry,
+                b"timed",
+                Resolver::Seed,
+                |_, badge| {
+                    assert_eq!(badge.and_then(decode), Some(ClassBadge { holder, ..class }));
+                    Ok(40)
+                },
+                |_| panic!("nothing to delete"),
+            );
+            assert_eq!(answer, Ok(40));
+        }
+    }
+
     // Defect caught: a name whose publisher is gone answers INSUFFICIENT_CAPS for good, and
     // refuses its next publisher.
     #[test]
@@ -118,7 +162,7 @@ mod tests
             &mut registry,
             b"timed",
             Resolver::Query,
-            |_| panic!("the name resolved after its removal"),
+            |_, _| panic!("the name resolved after its removal"),
             |_| panic!("nothing to delete"),
         );
         assert_eq!(again, Err(svcmgr_errors::UNKNOWN_NAME));

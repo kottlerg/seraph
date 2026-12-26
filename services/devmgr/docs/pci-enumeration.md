@@ -129,8 +129,10 @@ carry, by the function's identity keys: vendor and device ID, and class code
 (class, subclass, programming interface) under a declaration's mask
 ([docs/driver-binding.md](../../../docs/driver-binding.md#matching)
 § Matching). It binds each function at most once, to its most specific
-match, in segment, bus, device, function order, then each function a
-hotplug arrival appended in its order of arrival, in the boot pass over the
+match, in the order of the records: segment, bus, device, function for the
+boot scan's, then each address a hotplug arrival added in its order of
+arrival, a later function at a removed one's address taking that record's
+place ([hotplug.md](hotplug.md#add-job) § Add Job), in the boot pass over the
 boot modules' declarations, the drivers-directory pass at
 `SET_DRIVERS_DIR` ([responsibilities.md](responsibilities.md#responsibilities)
 § Responsibilities), and a hotplug batch's pass
@@ -174,52 +176,47 @@ For each matched device, devmgr:
    presents no layout and is refused, logged. A driver that declares
    another reset is given no layout, and its function is bound as any
    other, whatever it presents.
-2. Carves an `Mmio` sub-cap for each of those BARs out of the BAR pages devmgr
-   holds where they cover it (those of the functions behind a managed hotplug
-   slot, [hotplug.md](hotplug.md#add-job) § Add Job, and every BAR cap a
-   withdrawal or a failed bind gave back), else out of the boot-provided MMIO
-   aperture that covers it, spanning the BAR's first pages up to that reach at
-   most. The driver maps each BAR into that many pages of its register window,
-   and `SYS_MMIO_MAP` maps a cap's whole region, so a larger cap would map past
-   the BAR's share of the window. For a function whose driver is given no
-   layout it carves a sub-cap for every MMIO BAR, whole; I/O BARs are not
-   delivered. For a function devmgr may give MSI-X
-   (`firmware::pci::deliverable_messages`) it leaves out of each BAR the pages
-   holding the MSI-X table and Pending Bit Array, which no driver is delivered
-   (docs/device-management.md § Message-Signaled Interrupts), and carves the
-   rest as up to three sub-caps (`firmware::pci::delivered_ranges`), each
-   recording its offset in its BAR; a BAR those pages cover whole is not
-   delivered. A function whose driver's VirtIO register layout has a region on
-   a page with them may not be given MSI-X, and its BARs are carved without the
-   cut. A BAR the layout names that is not an MMIO BAR, or a range neither the
-   held BAR pages nor an aperture covers, refuses the device, logged, with the
-   caps already carved released. The aperture's lower and upper remainders stay
-   in devmgr's growable aperture table (`firmware::resource::SpanTable`) as caps
-   of their own.
+2. Carves an `Mmio` sub-cap for each of those BARs out of the BAR pages devmgr holds where they
+   cover it (those of the functions behind a managed hotplug slot, [hotplug.md](hotplug.md#add-job)
+   § Add Job, and every BAR cap a withdrawal or a failed bind gave back), else out of the
+   boot-provided MMIO aperture that covers it, spanning the BAR's first pages up to that reach at
+   most. The driver maps each BAR into that many pages of its register window, and `SYS_MMIO_MAP`
+   maps a cap's whole region, so a larger cap would map past the BAR's share of the window. For a
+   function whose driver is given no layout it carves a sub-cap for every MMIO BAR, whole; I/O BARs
+   are not delivered. For a function devmgr may give MSI-X (`firmware::pci::deliverable_messages`)
+   it leaves out of each BAR the pages holding the MSI-X table and Pending Bit Array, which no
+   driver is delivered (docs/device-management.md § Message-Signaled Interrupts), and carves the
+   rest as up to three sub-caps (`firmware::pci::delivered_ranges`), each recording its offset in
+   its BAR; a BAR those pages cover whole is not delivered. A function whose driver's VirtIO
+   register layout has a region on a page with them may not be given MSI-X, and its BARs are carved
+   without the cut. A cap covers whole pages, so a range with a page that also holds an MMIO BAR of
+   another recorded function (one shorter than a page, or not aligned to one;
+   `firmware::pci_records::PciRecords::page_sharer`) refuses the device, logged: its driver would
+   reach that function's registers. devmgr moves no BAR the firmware placed, so neither of two such
+   functions gets a driver that is delivered the shared page. A BAR the layout names that is not an
+   MMIO BAR, or a range neither the held BAR pages nor an aperture covers, refuses the device too,
+   each with the caps already carved released. The aperture's lower and upper remainders stay in
+   devmgr's growable aperture table (`firmware::resource::SpanTable`) as caps of their own.
 3. Carves the `Mmio` cap of the function's configuration page (4 KiB at
-   `firmware::pci::function_config_phys`) out of the kept ECAM window that
-   decodes its segment and bus. devmgr keeps the cap and delegates it to no
-   driver: at the bind it writes the Command register through it (Memory
-   Space Enable on, Bus Master Enable on only for a DMA declaration,
-   Interrupt Disable clear only for a driver given the line), and when it
-   withdraws the driver it clears the function's Bus Master Enable through it
-   before it takes the BAR caps, and sets its Interrupt Disable after (see
-   [responsibilities.md](responsibilities.md#responsibilities)
-   § Responsibilities). A function no kept window decodes, or whose carve
-   fails, refuses the device, logged, with its BAR caps released. For a DMA
-   declaration devmgr then gives the device DMA. Where an IOMMU unit
-   translates the device, it
-   first attaches the device to an IOMMU domain of its own through the IOMMU
-   driver and maps there, at their own addresses, the ranges an RMRR reserves
-   for it, and refuses a device whose reserved ranges cannot be mapped, whose
-   unit it could not hand over, or whose attach fails (see
-   [docs/device-management.md](../../../docs/device-management.md#iommu-discovery-and-programming)
-   § IOMMU Discovery and Programming). It registers the device in its DMA
-   table with that confinement and derives the device's DMA capability, a
-   SEND badged with the device badge on its DMA endpoint
-   ([responsibilities.md](responsibilities.md) § Responsibilities). A device
-   that cannot be given DMA is refused, logged, with its BAR and
-   configuration-page caps released.
+   `firmware::pci::function_config_phys`) out of the kept ECAM window that decodes its segment and
+   bus. devmgr keeps the cap and delegates it to no driver: at the bind it clears the function's MSI
+   Enable and MSI-X Enable through it, whatever interrupt the driver is given, so no message the
+   firmware left enabled is sent once the function is a bus master, and writes the Command register
+   (Memory Space Enable on, Bus Master Enable on only for a DMA declaration, Interrupt Disable clear
+   only for a driver given the line), and when it withdraws the driver it clears the function's Bus
+   Master Enable through it before it takes the BAR caps, and sets its Interrupt Disable after (see
+   [responsibilities.md](responsibilities.md#responsibilities) § Responsibilities). A function no
+   kept window decodes, or whose carve fails, refuses the device, logged, with its BAR caps
+   released. For a DMA declaration devmgr then gives the device DMA. Where an IOMMU unit translates
+   the device, it first attaches the device to an IOMMU domain of its own through the IOMMU driver
+   and maps there, at their own addresses, the ranges an RMRR reserves for it, and refuses a device
+   whose reserved ranges cannot be mapped, whose unit it could not hand over, or whose attach fails
+   (see
+   [docs/device-management.md](../../../docs/device-management.md#iommu-discovery-and-programming) §
+   IOMMU Discovery and Programming). It registers the device in its DMA table with that confinement
+   and derives the device's DMA capability, a SEND badged with the device badge on its DMA endpoint
+   ([responsibilities.md](responsibilities.md) § Responsibilities). A device that cannot be given
+   DMA is refused, logged, with its BAR and configuration-page caps released.
 4. For a declaration that takes an interrupt, gives the device message-signaled
    vectors or its wired line by the rule of
    [docs/device-management.md](../../../docs/device-management.md#message-signaled-interrupts)

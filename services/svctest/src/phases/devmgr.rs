@@ -60,8 +60,11 @@
 //! thread other than the main thread of the fixture at ordinal 1 withdraws
 //! it the same way, that memmgr's
 //! free pool recovers the memory the never-ready and refusing fixtures held,
-//! which only their destruction returns, and that a second `BIND_DRIVERS`
-//! over the same directory binds nothing and settles at once.
+//! which only their destruction returns, that a second `BIND_DRIVERS`
+//! over the same directory binds nothing and settles at once, and that a
+//! third, over a directory svctest serves in front of it, whose first walk to
+//! the fixture's file fails with an error a later one can outlive, walks to
+//! the file again.
 //!
 //! The DMA confinement phase asks the `test-dma` class
 //! (`devmgr.class.test-dma`) for the `test-dma` fixture, which devmgr binds
@@ -128,16 +131,16 @@
 //! addresses, where one page maps once, so without an IOMMU the phase is
 //! skipped.
 //!
-//! The MSI churn phase asks the fixture to delete, while the device raises
-//! its MSI in a loop, the `Interrupt` cap bound to it, and then the bound
+//! The MSI churn phase asks the fixture to delete, while the device raises its
+//! MSI in a loop, the `Interrupt` cap bound to it, and then the bound
 //! notification's last cap and the binding's cap, and asserts that after each
-//! the next binding the fixture makes receives the device's interrupt. The
-//! MSI release phase has the fixture exit with its interrupt raised, waits
-//! for devmgr to withdraw it, and asserts `system_ram == kernel_reserved +
-//! pool_total`; devmgr then releases the device and frees the
-//! message-signaled target, and the later `ram_accounted_identity` phase
-//! asserts the identity again. It runs last of the phases that use the
-//! fixture.
+//! the next binding the fixture makes receives the device's interrupt. The MSI
+//! release phase takes a copy of the fixture's `Interrupt` cap, has the fixture
+//! exit with its interrupt raised, waits for devmgr to withdraw it and to
+//! revoke the copy, and asserts `system_ram == kernel_reserved + pool_total`;
+//! devmgr then releases the device and frees the message-signaled target, and
+//! the later `ram_accounted_identity` phase asserts the identity again. It runs
+//! last of the phases that use the fixture.
 
 use std::os::seraph::startup_info;
 use std::time::{Duration, Instant};
@@ -348,7 +351,8 @@ fn registry_gate_phase(caps: &Caps)
     }
 }
 
-/// `QUERY_DEVICE` on the `input` class SEND selecting `ordinal`.
+/// `QUERY_DEVICE` on the `input` class SEND selecting `ordinal`, asked again
+/// while devmgr is `BUSY`.
 fn query_input(input_class: u64, ordinal: u64) -> ipc::IpcMessage
 {
     let req = ipc::IpcMessage::builder(ipc::devmgr_labels::QUERY_DEVICE)
@@ -356,7 +360,7 @@ fn query_input(input_class: u64, ordinal: u64) -> ipc::IpcMessage
         .build();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    unsafe { ipc::ipc_call(input_class, &req, ipc_buf) }
+    unsafe { ipc::devmgr_busy::call(input_class, &req, ipc_buf, None) }
         .unwrap_or_else(|_| panic!("input QUERY_DEVICE ordinal {ordinal} ipc_call failed"))
 }
 
@@ -530,27 +534,36 @@ fn assert_signalled(note: u64, ms: u64, what: &str)
     );
 }
 
-/// A class holds at most `MAX_CLASS_WATCHERS` watches: with `held` live
-/// watches on the class SEND `class`, fill it, find the next registration
-/// refused with `WATCHERS_FULL`, and find one admitted once a watcher has
-/// deleted its copy, which devmgr's sweep finds gone. Deletes every watch it
-/// registered.
-fn assert_watch_bound(class: u64, held: usize)
+/// A class SEND's holder has at most `MAX_HOLDER_WATCHES` watches of the
+/// class: with `held` live watches on the class SEND `class`, take the rest of
+/// the share, find the next registration refused with `WATCHERS_FULL`, and
+/// find one admitted once a watcher has deleted its copy, which devmgr's
+/// sweep finds gone. `other`, a SEND on the same class seeded apart, is
+/// another holder's: it is admitted a watch while the share is full. Deletes
+/// every watch it registered.
+fn assert_watch_share(class: u64, held: usize, other: Option<u64>)
 {
-    use ipc::devmgr_labels::MAX_CLASS_WATCHERS;
+    use ipc::devmgr_labels::MAX_HOLDER_WATCHES;
 
     let mut notes = Vec::new();
-    for _ in held..MAX_CLASS_WATCHERS
+    for _ in held..MAX_HOLDER_WATCHES
     {
         let watch = watch_class(class)
-            .unwrap_or_else(|l| panic!("devmgr_on_demand_bind: watch below the bound: {l:#x}"));
+            .unwrap_or_else(|l| panic!("devmgr_on_demand_bind: watch below the share: {l:#x}"));
         notes.push(watch.note);
     }
     assert_eq!(
         watch_class(class).map(|w| w.note),
         Err(ipc::devmgr_errors::WATCHERS_FULL),
-        "devmgr_on_demand_bind: a watch past MAX_CLASS_WATCHERS must be refused"
+        "devmgr_on_demand_bind: a watch past MAX_HOLDER_WATCHES must be refused"
     );
+    if let Some(other) = other
+    {
+        let watch = watch_class(other).unwrap_or_else(|l| {
+            panic!("devmgr_on_demand_bind: a full share refused another holder's watch: {l:#x}")
+        });
+        let _ = syscall::cap_delete(watch.note);
+    }
     if let Some(note) = notes.pop()
     {
         let _ = syscall::cap_delete(note);
@@ -604,10 +617,8 @@ fn assert_fixture_gate<Op: Copy>(
 /// devmgr.
 const TEST_DRIVERS_PATH: &str = "/system/tests/drivers";
 
-/// Send `BIND_DRIVERS` on `devmgr.bind` with a cap on `/system/tests/drivers/` and
-/// its path;
-/// asserts devmgr accepts it.
-fn bind_test_drivers(devmgr_bind: u64)
+/// A cap on [`TEST_DRIVERS_PATH`], for a bind of its drivers.
+fn test_drivers_dir() -> u64
 {
     let rights = u64::from(
         namespace_protocol::rights::LOOKUP
@@ -616,8 +627,14 @@ fn bind_test_drivers(devmgr_bind: u64)
     );
     let root = std::os::seraph::root_dir_cap();
     assert!(root != 0, "devmgr_on_demand_bind: no root directory cap");
-    let dir = std::os::seraph::namespace_lookup_dir(root, TEST_DRIVERS_PATH, rights)
-        .unwrap_or_else(|e| panic!("devmgr_on_demand_bind: walk {TEST_DRIVERS_PATH} failed: {e}"));
+    std::os::seraph::namespace_lookup_dir(root, TEST_DRIVERS_PATH, rights)
+        .unwrap_or_else(|e| panic!("devmgr_on_demand_bind: walk {TEST_DRIVERS_PATH} failed: {e}"))
+}
+
+/// Send `BIND_DRIVERS` on `devmgr.bind` with `dir`, which the call moves,
+/// under the path [`TEST_DRIVERS_PATH`]; asserts devmgr accepts it.
+fn bind_test_drivers(devmgr_bind: u64, dir: u64)
+{
     let builder = ipc::IpcMessage::builder(ipc::devmgr_labels::BIND_DRIVERS).cap(dir);
     let Some(builder) = ipc::with_name_block(
         builder,
@@ -686,8 +703,10 @@ fn second_fixture(fault: u64) -> u64
 /// driver's worker thread withdraws it the same way; a second bind over the
 /// same directory binds nothing. A `WATCH_CLASS` watch on the class is
 /// signalled when the bind serves the fixtures and when the dead one is
-/// withdrawn, and the class holds at most `MAX_CLASS_WATCHERS` watches, a gone
-/// one dropped for a new one.
+/// withdrawn, and a holder of a class SEND has at most `MAX_HOLDER_WATCHES`
+/// watches of its class, a gone one dropped for a new one, which leave places
+/// to another holder. A bind whose walk to the driver's file fails with an
+/// error a later walk can outlive walks to it again.
 fn on_demand_bind_phase(caps: &Caps)
 {
     use ipc::devmgr_errors::{NO_DEVICE, SUCCESS};
@@ -716,7 +735,7 @@ fn on_demand_bind_phase(caps: &Caps)
     let free_before = free_bytes(memmgr, ipc_buf);
 
     let start = Instant::now();
-    bind_test_drivers(devmgr);
+    bind_test_drivers(devmgr, test_drivers_dir());
 
     // devmgr's registry workers serve a class already settled while the
     // bind's batch settles, which the never-ready fixture holds until the
@@ -799,8 +818,14 @@ fn on_demand_bind_phase(caps: &Caps)
 
     assert_holds_returned(memmgr, free_before);
     let rebind = assert_rebind_binds_nothing(devmgr, fault, bound);
-    assert_watch_bound(fault, 1);
+    assert_entry_walk_retried(devmgr, fault);
+    assert_watch_share(fault, 1, None);
     let _ = syscall::cap_delete(watch.note);
+    assert!(
+        caps.serial_class != 0 && caps.serial_deny_class != 0,
+        "devmgr_on_demand_bind: no devmgr.class.serial or devmgr.class.serial-deny cap seeded"
+    );
+    assert_watch_share(caps.serial_class, 0, Some(caps.serial_deny_class));
 
     std::os::seraph::log!(
         "devmgr_on_demand_bind: settled at its bound after {settle:?}, rebind settled after \
@@ -976,7 +1001,7 @@ fn assert_holds_returned(memmgr: u64, free_before: u64)
 fn assert_rebind_binds_nothing(devmgr_bind: u64, fault: u64, bound: Duration) -> Duration
 {
     let start = Instant::now();
-    bind_test_drivers(devmgr_bind);
+    bind_test_drivers(devmgr_bind, test_drivers_dir());
     assert_eq!(
         query_class(fault, 2, "test-fault"),
         Err(ipc::devmgr_errors::NO_DEVICE),
@@ -989,6 +1014,90 @@ fn assert_rebind_binds_nothing(devmgr_bind: u64, fault: u64, bound: Duration) ->
          bound {bound:?}, with no driver to start"
     );
     rebind
+}
+
+/// Serve `endpoint` as the directory `dir` until `devmgr` has walked again to
+/// an entry the server refused it: every request is passed to `dir` and its
+/// answer returned, but the first `NS_LOOKUP` of an entry other than the
+/// directory's index, which is refused `IoError`, an error a later walk can
+/// outlive.
+fn serve_flaky_dir(endpoint: u64, dir: u64)
+{
+    // A test wait bound, past the delay of devmgr's first retry (1 s,
+    // `CREATE_RETRY_FIRST_MS`): it limits only how long the server waits for
+    // the next request before the phase fails.
+    const REQUEST_WAIT_MS: u64 = 30_000;
+
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let mut refused: Option<Vec<u8>> = None;
+    loop
+    {
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        let request = unsafe { ipc::ipc_recv_timeout(endpoint, ipc_buf, REQUEST_WAIT_MS) }
+            .unwrap_or_else(|e| {
+                panic!(
+                    "devmgr_on_demand_bind: devmgr did not walk again to the entry refused it, \
+                     refused={refused:?} ({e})"
+                )
+            });
+        let lookup = request.label & 0xFFFF == ipc::ns_labels::NS_LOOKUP;
+        // The path follows the rights word; its length is in the label.
+        let len = usize::try_from((request.label >> 16) & 0xFFFF).unwrap_or(usize::MAX);
+        let path = request
+            .data_bytes()
+            .get(8..)
+            .and_then(|bytes| bytes.get(..len))
+            .unwrap_or(&[]);
+        let refuse = lookup && refused.is_none() && path != b"index";
+        let again = lookup && refused.as_deref() == Some(path);
+        let answer = if refuse
+        {
+            refused = Some(path.to_vec());
+            ipc::IpcMessage::new(namespace_protocol::NsError::IoError.as_label())
+        }
+        else
+        {
+            // SAFETY: as above.
+            unsafe { ipc::ipc_call(dir, &request, ipc_buf) }
+                .unwrap_or_else(|e| panic!("devmgr_on_demand_bind: the directory's call ({e})"))
+        };
+        // SAFETY: as above.
+        unsafe { ipc::ipc_reply(&answer, ipc_buf) }
+            .unwrap_or_else(|e| panic!("devmgr_on_demand_bind: the directory's reply ({e})"));
+        if again
+        {
+            return;
+        }
+    }
+}
+
+/// A walk to a driver's file that fails with an error a later one can outlive
+/// is made again, so a slow file server costs no device its driver: a bind
+/// over the drivers directory served by [`serve_flaky_dir`], whose first walk
+/// to the fixture's file is refused, walks to it a second time. The records
+/// the fixture matches are bound, so the bind starts nothing, and no fixture
+/// joins the `test-fault` class (`fault`).
+fn assert_entry_walk_retried(devmgr_bind: u64, fault: u64)
+{
+    let endpoint = std::os::seraph::create_endpoint()
+        .unwrap_or_else(|| panic!("devmgr_on_demand_bind: endpoint creation failed"));
+    let flaky = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND)
+        .unwrap_or_else(|e| panic!("devmgr_on_demand_bind: deriving the directory's SEND ({e})"));
+    let dir = test_drivers_dir();
+    let server = std::thread::spawn(move || serve_flaky_dir(endpoint, dir));
+    bind_test_drivers(devmgr_bind, flaky);
+    server
+        .join()
+        .unwrap_or_else(|_| panic!("devmgr_on_demand_bind: the flaky directory's server failed"));
+    for cap in [dir, endpoint]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    assert_eq!(
+        query_class(fault, 2, "test-fault"),
+        Err(ipc::devmgr_errors::NO_DEVICE),
+        "devmgr_on_demand_bind: a retried read must bind no device again"
+    );
 }
 
 /// The `test-dma` fixture's reply to `label` with no data, the fixture asked
@@ -1065,7 +1174,7 @@ fn assert_dma_probe(caps: &Caps, phase: &str) -> DmaProbe
     assert_eq!(probe.label, ipc::devmgr_errors::SUCCESS, "DMA_PROBE setup");
     let (outcome, landed, iova) = (probe.word(0), probe.word(1) != 0, probe.word(2));
     let confined = probe.word(3) == ipc::devmgr_dma_labels::DMA_CONFINED;
-    let (faults, last_fault) = (probe.word(4), probe.word(5));
+    let (faults, last_fault, before) = (probe.word(4), probe.word(5), probe.word(6));
     let found = DmaProbe {
         outcome,
         iova,
@@ -1094,8 +1203,9 @@ fn assert_dma_probe(caps: &Caps, phase: &str) -> DmaProbe
         "{phase}: a copy to IOVA {iova:#x} after its unmap reached the page"
     );
     assert!(
-        faults >= 1,
-        "{phase}: no IOMMU fault taken for the device after the unmapped copy"
+        faults > before,
+        "{phase}: no IOMMU fault taken for the device after the unmapped copy ({faults} faults, \
+         {before} before it)"
     );
     assert_eq!(
         last_fault,
@@ -1290,6 +1400,7 @@ fn msi_forge_phase(caps: &Caps)
     let (own, forged_delivered) = (probe.word(2) != 0, probe.word(3) != 0);
     let (address, forged, faults, last_fault) =
         (probe.word(4), probe.word(5), probe.word(6), probe.word(7));
+    let before = probe.word(8);
     if cfg!(target_arch = "x86_64")
     {
         // Bit 4 of the message address: the remappable format.
@@ -1313,8 +1424,8 @@ fn msi_forge_phase(caps: &Caps)
     if cfg!(target_arch = "riscv64")
     {
         assert!(
-            faults >= 1,
-            "{PHASE}: no IOMMU fault taken for the forged write"
+            faults > before,
+            "{PHASE}: no IOMMU fault taken for the forged write ({faults} faults, {before} before it)"
         );
         assert_eq!(
             last_fault,
@@ -1605,7 +1716,8 @@ fn iommu_no_answer_phase(caps: &Caps)
     );
 }
 
-/// The fixture exits with its interrupt raised, devmgr withdraws it, and
+/// The fixture exits with its interrupt raised, devmgr withdraws it, a copy of
+/// its `Interrupt` cap that svctest took before is revoked, and
 /// `system_ram == kernel_reserved + pool_total` holds. devmgr's control
 /// thread releases the device, which frees the message-signaled target devmgr
 /// minted for it, right after the class answers `WITHDRAWN`, and no request
@@ -1616,9 +1728,25 @@ fn iommu_no_answer_phase(caps: &Caps)
 fn msi_release_phase(caps: &Caps)
 {
     // A test wait bound: it limits only how long the phase polls for the
-    // withdrawal before it fails.
+    // withdrawal, and then for the revocation, before it fails.
     const WITHDRAW_POLLS: u32 = 300;
 
+    let copied = call_test_dma(
+        caps,
+        ipc::test_dma_labels::INTERRUPT_COPY,
+        "devmgr_msi_release",
+    );
+    assert_eq!(
+        copied.label,
+        ipc::devmgr_errors::SUCCESS,
+        "devmgr_msi_release: INTERRUPT_COPY status"
+    );
+    let interrupt = copied.caps().first().copied().unwrap_or(0);
+    let alive = |cap| syscall::cap_info(cap, syscall_abi::CAP_INFO_TAG_RIGHTS).is_ok();
+    assert!(
+        alive(interrupt),
+        "devmgr_msi_release: INTERRUPT_COPY carried no live cap"
+    );
     let exit = call_test_dma(
         caps,
         ipc::test_dma_labels::FIXTURE_EXIT,
@@ -1651,6 +1779,18 @@ fn msi_release_phase(caps: &Caps)
         query,
         Err(ipc::devmgr_errors::WITHDRAWN),
         "devmgr_msi_release: the exited fixture was not withdrawn"
+    );
+    for _ in 0..WITHDRAW_POLLS
+    {
+        if !alive(interrupt)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !alive(interrupt),
+        "devmgr_msi_release: a copy of the withdrawn fixture's Interrupt cap outlived it"
     );
     crate::phases::memmgr::ram_accounted_identity_phase(caps);
 }

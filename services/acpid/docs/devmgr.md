@@ -75,22 +75,36 @@ A port grant is an `IoPort` over exactly the range. A memory grant is an `Mmio` 
 carved from an aperture; a memory request that crosses a page boundary is invalid. devmgr keeps
 each carved page's capability and hands acpid a derivation, so a page is granted again to a
 restarted acpid, and whether a page is granted does not depend on which of two overlapping
-regions reached it first. A refused range fails the field access, and the method that made it
-aborts ([startup.md](startup.md) § Failures).
+regions reached it first. devmgr keeps at most `MAX_REGION_PAGES` pages
+([docs/limits.md](../../../docs/limits.md)) for regions: a page past them, and one it does not keep
+yet while its `CSpace` is short of its headroom or its memory is short, is not carved, and the
+request is refused `OUT_OF_RESOURCES`, logged, so acpid cannot grow devmgr's capabilities without
+a bound; a page kept is still granted. A refused range fails the field access, and the method that
+made it aborts ([startup.md](startup.md) § Failures); a page refused `OUT_OF_RESOURCES` is asked for
+again at its next access.
 
 ---
 
 ## Configuration access
 
-A `PCI_Config` field access is one `ACPI_PCI_CONFIG` call. devmgr allows a read of any
-function: one no device record holds, or a removed one, reads all-ones without an access, as an
-absent function does. It allows a write only at offset 0x40 and above, past the header whose
-BARs, Command register and bus numbers devmgr programs, of a function whose record is unbound: no
-driver has been started for it, and devmgr has not taken it as a RISC-V IOMMU unit, whose memory
-decode and bus mastering it turned on for the IOMMU driver, or as the port of a hotplug slot it
-manages, whose Slot Control and Slot Status its poller writes. Any other write is refused and
-logged. The access runs on devmgr's control thread (§ Ordering), so no bind of the function
-interleaves with it.
+A `PCI_Config` field access is one `ACPI_PCI_CONFIG` call. devmgr allows a read of any function: one
+no device record holds, or a removed one, reads all-ones without an access, as an absent function
+does. It allows a write only at offset 0x40 and above, past the header whose BARs, Command register
+and bus numbers devmgr programs, of a function whose record is unbound: no driver has been started
+for it, and devmgr has not taken it as a RISC-V IOMMU unit, whose memory decode and bus mastering it
+turned on for the IOMMU driver, or as the port of a hotplug slot it manages, whose Slot Control and
+Slot Status its poller writes. Of such a function it refuses a write that overlaps, by any byte, a
+capability that chooses where the function's requests go or which addresses it answers
+(`firmware::config_guard`): MSI and MSI-X, Enhanced Allocation, the Flattening Portal Bridge,
+VirtIO's configuration access capability, and the extended capabilities Access Control Services,
+SR-IOV, Multicast, Resizable BAR and VF Resizable BAR. The firmware can leave an unbound function a
+bus master, and the IOMMU translates nothing for a PCI Express port, so a message acpid placed in
+one would be a write to any address. devmgr finds the capabilities by walking the function's own
+lists at each write, so it relies on nothing acpid says. Every other capability stays writable, the
+Power Management, PCI Express and Advanced Error Reporting ones among them, which firmware methods
+write, and a vendor's or a chipset's own registers, which devmgr cannot judge. Any other write is
+refused and logged. The access runs on devmgr's control thread (§ Ordering), so no bind of the
+function interleaves with it.
 
 ---
 
@@ -135,6 +149,12 @@ below it by its own tables alone, by none until one passes:
   ([services/devmgr/docs/pci-enumeration.md](../../devmgr/docs/pci-enumeration.md)
   § Per-Device Capability Creation).
 
+A bridge is recorded only on a bus that an ECAM window devmgr scanned decodes, since no other bus
+has a device record to check or route: a push for another is refused `REFUSED`, logged. devmgr
+records at most `MAX_HOST_BRIDGES` host bridges ([docs/limits.md](../../../docs/limits.md)), each by
+its first push that passes its check, and refuses a push for a further one, or one it has no memory
+for, `OUT_OF_RESOURCES`. acpid logs a refused push and goes on.
+
 A push that disagrees is refused with `REFUSED` and logged with the check it failed. The
 refusal is fail-closed: devmgr holds nothing from it, and the bridge has no windows or routes
 from acpid for the boot unless a later push passes. A consumer then finds them not held
@@ -170,7 +190,9 @@ it, and replies when the job has ended, with the number of functions it recorded
 registry worker that received the call waits for that reply. It replies `NO_DEVICE` to a port that
 is no hotplug slot of its boot scan, and `REFUSED` to a slot it does not leave to the firmware: one
 it manages, one whose grant has not come, and one it could not hold. It replies `OUT_OF_RESOURCES`
-to an add while its `CSpace` headroom is short, which records nothing. A removal's reply comes once
+to an add while its `CSpace` headroom is short, or past the slot's budget of adds
+([services/devmgr/docs/hotplug.md](../../devmgr/docs/hotplug.md#acpi-hotplug) § ACPI Hotplug), which
+records nothing; acpid gives the slot's `_OST` a failure for it. A removal's reply comes once
 the drivers are withdrawn and the records removed, so the `_EJ0` acpid runs on it lets go of a card
 that nothing uses ([services/devmgr/docs/hotplug.md](../../devmgr/docs/hotplug.md#acpi-hotplug) §
 ACPI Hotplug).
@@ -184,9 +206,17 @@ registry worker that receives it, from the FADT alone. The SCI, `RESET_REG`, the
 every other acpid request run on devmgr's control thread, which owns the interrupt lines, the device
 records, the apertures and the configuration space: a region check and its carve, a configuration
 access and a push are decided against records no bind changes meanwhile. A request waits while the
-control thread runs a bind pass and its settle. devmgr never calls acpid, so a dead or stalled acpid
-blocks no devmgr work. A request runs to its end whatever happens to acpid: a reply that cannot be
-delivered deletes only the capability copy it carried.
+control thread runs a bind pass and its settle, and holds one of devmgr's registry workers
+meanwhile. devmgr admits as many of acpid's requests at a time as acpid has threads that call it
+(`devmgr_labels::ACPI_CALLERS`): the evaluation thread and the hotplug thread, one request each.
+acpid makes a `Devmgr` handle for each of those threads, no more, and a handle is neither copied nor
+shared (`src/devmgr.rs`), so a third calling thread needs the count raised. A request that finds no
+place, since other clients' requests hold them, is refused `BUSY`, and acpid sends it again until
+devmgr admits it
+([services/devmgr/docs/responsibilities.md](../../devmgr/docs/responsibilities.md#registry-workers)
+§ Registry Workers). devmgr never calls acpid, so a dead or stalled acpid blocks no devmgr work. A
+request runs to its end whatever happens to acpid: a reply that cannot be delivered deletes only the
+capability copy it carried.
 
 ---
 

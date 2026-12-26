@@ -1346,12 +1346,11 @@ hardware-reduced ACPI with no fixed power button) checks it host-side:
 1. Boot the current sysroot once with a QMP socket, and wait for acpid's `events armed` line,
    which it logs once it has taken the SCI and enabled the fixed power-button event, and the
    terminal's READY line.
-2. Send QMP `system_powerdown`, which on q35 sets `PWRBTN_STS` in the PM1 event block and
-   raises the SCI. acpid's event thread finds the press and logs `power button pressed`; pwrmgr,
+2. Send QMP `system_powerdown`, which on q35 sets `PWRBTN_STS` in the PM1 event block and raises the
+   SCI. acpid's event thread finds the press, which acpid logs as `power button pressed`; pwrmgr,
    waiting in acpid's `WAIT_EVENT`, logs `power button: shutting down`, ends every session through
-   sessiond's `END_SESSIONS` (sessiond logs `every session ended for shutdown`, pwrmgr
-   `sessions ended: `) and powers off through acpid's `SLEEP(5)` (acpid logs
-   `sleep: entering S5, PM1a_CNT=`).
+   sessiond's `END_SESSIONS` (sessiond logs `every session ended for shutdown`, pwrmgr `sessions
+   ended: `) and powers off through acpid's `SLEEP(5)` (acpid logs `sleep: entering S5, PM1a_CNT=`).
 3. The test passes on those lines, awaited in order (acpid's press line and pwrmgr's `power button:
    shutting down`, then sessiond's line, then pwrmgr's `sessions ended: `, then acpid's sleep
    line), a QMP `SHUTDOWN` event whose reason is `guest-shutdown`, and QEMU's own exit.

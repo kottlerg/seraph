@@ -40,6 +40,9 @@
 //!    breakpoint back through a live thread when one is left, answers the
 //!    stops that arrive before procmgr's rebind, and has procmgr restore the
 //!    crash bindings.
+//!    A new connection to the attached session also stops the target and
+//!    writes every breakpoint back ([`Session::connect`]), since its GDB
+//!    knows of neither a resume nor a breakpoint of the one before.
 //! 6. A resume runs only the threads GDB resumed: a thread its plan does not
 //!    name stays held, or held in a call, its upcall at the call's return
 //!    held, and any stop of one the all-stop could not hold is held as it
@@ -1223,6 +1226,51 @@ impl Session
         true
     }
 
+    /// A new GDB connection to the attached target. The one before can have
+    /// vanished with the target running and its breakpoints planted, which
+    /// the new GDB takes for stopped and knows nothing of: stop the target
+    /// ([`Self::interrupt`]), write each breakpoint back, a thread held at a
+    /// hit of one set back to it, and select every thread for a `c` or `s`.
+    /// A breakpoint whose write is refused stays in the table, so a detach
+    /// tries it again.
+    pub fn connect(&mut self, k: &mut impl Kernel)
+    {
+        self.interrupt(k);
+        self.resume_thread = None;
+        let taken = self.breakpoints.take_all();
+        let cap = self.any_cap();
+        for bp in &taken
+        {
+            if !cap.is_some_and(|cap| k.write_text(cap, bp.addr, bp.original()))
+            {
+                self.breakpoints.insert(bp.addr, bp.original());
+            }
+        }
+        for t in &self.threads
+        {
+            if let Some(h) = t.held
+            {
+                self.set_back(k, t.cap, &h.stop, &taken);
+            }
+        }
+    }
+
+    /// Set the thread `cap`, blocked at `stop`, back to the breakpoint of
+    /// `taken` it hit, whose bytes are written back. One whose pointer was
+    /// moved since the stop is left as it is.
+    fn set_back(&self, k: &mut impl Kernel, cap: u64, stop: &Stop, taken: &[Breakpoint])
+    {
+        if let Some(pc) = k.pc(cap).filter(|&pc| pc == stop.ip)
+            && let Some(at) = control::rewound_pc(self.advance, stop.kind, stop.detail, pc, |a| {
+                taken.iter().any(|b| b.addr == a)
+            })
+        {
+            // A refusal means the thread exited after its stop, whose answer
+            // then finds it cancelled.
+            let _ = k.set_pc(cap, at);
+        }
+    }
+
     // ── Resumes ──────────────────────────────────────────────────────────
 
     /// Answer the held stop of each thread `releases` names, and let the
@@ -1460,15 +1508,8 @@ impl Session
             if let Some(cap) = control::thread_index(stop.badge)
                 .and_then(|i| self.threads.get(i))
                 .map(|t| t.cap)
-                && let Some(pc) = k.pc(cap).filter(|&pc| pc == stop.ip)
-                && let Some(at) =
-                    control::rewound_pc(self.advance, stop.kind, stop.detail, pc, |a| {
-                        taken.iter().any(|b| b.addr == a)
-                    })
             {
-                // A refusal means the thread exited after its stop, which the
-                // resume below then finds cancelled.
-                let _ = k.set_pc(cap, at);
+                self.set_back(k, cap, &stop, taken);
             }
             k.reply(stop.receiver, syscall_abi::FAULT_REPLY_RESUME);
         }
@@ -1652,6 +1693,14 @@ impl Session
             }
         }
         Err(self.register_refusal(k, index))
+    }
+
+    /// Whether the target runs: GDB resumed it, and has been told of no stop
+    /// since.
+    #[must_use]
+    pub fn is_running(&self) -> bool
+    {
+        self.running
     }
 
     /// Whether the last all-stop ended with a live thread its creator had
@@ -3733,6 +3782,75 @@ mod tests
         assert!(s.detach(&mut sim));
         assert_eq!(sim.time - start, DRAIN_WAIT);
         assert_eq!(sim.crash_endpoint, [0]);
+        sim.assert_sound();
+    }
+
+    // Defect caught: a GDB that connected after another vanished mid-continue
+    // was told the target was stopped while it ran.
+    #[test]
+    fn a_connection_stops_a_target_the_one_before_left_running()
+    {
+        let mut sim = Sim::new();
+        sim.spawn(Some(0), true);
+        let page = sim.page();
+        let mut s = Session::attach(&mut sim, ADVANCE, page);
+        s.resume_thread = Some(1);
+        resume(&mut sim, &mut s);
+        assert!(s.is_running());
+        s.connect(&mut sim);
+        assert!(!s.is_running());
+        assert!(s.is_held(0) && s.is_held(1));
+        assert_eq!(s.resume_thread, None);
+        // One that connects to a stopped target finds it as it was.
+        s.connect(&mut sim);
+        assert!(s.is_held(0) && s.is_held(1));
+        assert!(s.detach(&mut sim));
+        sim.assert_sound();
+    }
+
+    // Defect caught: a breakpoint of a vanished GDB stayed planted and unknown
+    // to the next one, and a thread held at its hit resumed past the bytes
+    // written back, in the middle of an instruction.
+    #[test]
+    fn a_connection_writes_back_the_breakpoints_the_one_before_left()
+    {
+        for hit in [false, true]
+        {
+            let (mut sim, mut s) = attached();
+            sim.plant(&mut s, 0x100);
+            resume(&mut sim, &mut s);
+            if hit
+            {
+                sim.hit(0, 0x100);
+                assert!(s.poll(&mut sim).is_some());
+                assert_eq!(sim.threads[0].pc, 0x100 + ADVANCE);
+            }
+            s.connect(&mut sim);
+            assert!(sim.planted.is_empty() && !s.breakpoints.contains(0x100));
+            if hit
+            {
+                assert_eq!(sim.threads[0].pc, 0x100);
+            }
+            resume(&mut sim, &mut s);
+            assert!(s.detach(&mut sim));
+            sim.assert_sound();
+        }
+    }
+
+    // Defect caught: a pointer GDB moved off a hit set back to the breakpoint
+    // by the next connection.
+    #[test]
+    fn a_connection_leaves_a_pointer_gdb_moved()
+    {
+        let (mut sim, mut s) = attached();
+        sim.plant(&mut s, 0x100);
+        resume(&mut sim, &mut s);
+        sim.hit(0, 0x100);
+        assert!(s.poll(&mut sim).is_some());
+        sim.threads[0].pc = 0x200;
+        s.connect(&mut sim);
+        assert_eq!(sim.threads[0].pc, 0x200);
+        assert!(s.detach(&mut sim));
         sim.assert_sound();
     }
 

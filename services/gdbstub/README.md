@@ -294,9 +294,9 @@ stub's endpoint.
 
 | Packet | Answer |
 |---|---|
-| `qSupported` | `PacketSize`, `QStartNoAckMode+`, `qXfer:features:read+`, `vContSupported+`; attaches first when detached, and notes whether GDB offered `no-resumed+` |
+| `qSupported` | `PacketSize`, `QStartNoAckMode+`, `qXfer:features:read+`, `vContSupported+`; attaches first when detached, or readies the attached target for a new connection ([Detach](#detach)), and notes whether GDB offered `no-resumed+` |
 | `QStartNoAckMode` | `OK`, then no acknowledgements until the next `qSupported`, which a new GDB connection sends first and which is acknowledged |
-| `?` | `T05` for the current thread; `W00` when detached |
+| `?` | `T05` for the current thread, the target stopped first when it runs; `W00` when detached |
 | `qAttached` | `1`: GDB detaches on quit rather than killing the target |
 | `qOffsets` | the image's load bias, so GDB relocates the host binary's symbols |
 | `qXfer:features:read:target.xml` | the architecture's target description |
@@ -310,6 +310,10 @@ stub's endpoint.
 | `k` | detach; the target is not killed |
 | the interrupt byte `0x03` | stop every thread; `T02` |
 | any other packet | an empty reply |
+
+While the target runs, a packet that reads or writes registers or memory, plants or removes a
+software breakpoint, or resumes is answered `E01`: every thread is held around a text write
+([docs/fault-handling.md](../../docs/fault-handling.md) § Debugging, Text writes).
 
 Hardware breakpoints and watchpoints (`Z1` to `Z4`), non-stop mode, and `vAttach` and `vRun` are
 not served; GDB falls back or reports them unsupported.
@@ -350,8 +354,10 @@ restore waits on the stub's endpoint, which its binding keeps alive, and the res
 again to the crash endpoint (§ Delivery, Resume, and Kill there, Rebind).
 
 The debug port is a byte stream with no connection state: the stub cannot observe a host GDB that
-disconnects without `D`. The target then stays held until a GDB connects again, which finds it
-still attached.
+disconnects without `D`. The target then stays as that GDB left it, held or running with its
+breakpoints planted, until a GDB connects again. A `qSupported`, the first packet of a connection,
+finds it still attached: the stub stops it when it runs, writes every planted breakpoint back, sets
+a thread held at a hit of one back to it, and forgets the thread `Hc` selected.
 
 ---
 

@@ -128,7 +128,7 @@ pub(crate) fn take_items_with<'r, const ITEM: usize>(
 /// Delete every capability of `reply`, which carries no result, with
 /// `delete`, and say why it carries none: refused by a bare nonzero label of
 /// `refusals`, malformed otherwise.
-fn refuse(reply: &IpcMessage, refusals: &[u64], delete: impl FnMut(u64)) -> Fault
+pub(crate) fn refuse(reply: &IpcMessage, refusals: &[u64], delete: impl FnMut(u64)) -> Fault
 {
     let bare = reply.word_count() == 0 && reply.caps().is_empty();
     reply.caps().iter().copied().for_each(delete);

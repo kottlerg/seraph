@@ -45,9 +45,7 @@ use gdbstub::session::{self, Idle, Kernel, Page, RegisterAccess, Resumed, Sessio
 use gdbstub::{regs, signal, stop_signal};
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
-use ipc::{
-    IpcMessage, procmgr_errors, procmgr_labels, serial_errors, serial_labels, svcmgr_labels,
-};
+use ipc::{IpcMessage, procmgr_errors, procmgr_labels, reply, serial_labels, svcmgr_labels};
 
 /// Logged once the stub is attached and serves the debug port; the batch
 /// test connects GDB on seeing it. Kept in sync with
@@ -225,7 +223,11 @@ impl Port
                     .cap(copy)
                     .build();
                 // SAFETY: ipc_buf is the registered IPC buffer.
-                let _ = unsafe { ipc::ipc_call(driver.cap, &req, ipc_buf) };
+                if let Ok(reply) = unsafe { ipc::ipc_call(driver.cap, &req, ipc_buf) }
+                {
+                    // Deletes the caps of a reply that carries any.
+                    let _ = reply::take::<0, 0>(&reply, &[]);
+                }
                 // The copy is gone whatever the outcome: one the call moved
                 // has a stale handle, whose delete fails, and one a failed
                 // call or a refused transfer left here is freed
@@ -251,20 +253,18 @@ impl Port
         {
             return 0;
         };
-        if reply.label & 0xFFFF != serial_errors::SUCCESS
-        {
-            return 0;
-        }
-        let count = usize::try_from((reply.label >> 16) & 0xFFFF).unwrap_or(0);
-        let bytes = reply.data_bytes();
-        let n = count.min(bytes.len()).min(buf.len());
-        let (Some(dst), Some(src)) = (buf.get_mut(..n), bytes.get(..n))
+        let Ok(bytes) = serial_labels::read_reply(&reply)
         else
         {
             return 0;
         };
-        dst.copy_from_slice(src);
-        n
+        let Some(dst) = buf.get_mut(..bytes.len())
+        else
+        {
+            return 0;
+        };
+        dst.copy_from_slice(bytes);
+        bytes.len()
     }
 
     /// Write `bytes`, one message's worth per call. Dropped while the class
@@ -281,7 +281,13 @@ impl Port
             let label = serial_labels::SERIAL_WRITE_BYTES | ((chunk.len() as u64) << 16);
             let req = IpcMessage::builder(label).bytes(0, chunk).build();
             // SAFETY: ipc_buf is the registered IPC buffer.
-            let _ = unsafe { ipc::ipc_call(cap, &req, ipc_buf) };
+            if let Ok(reply) = unsafe { ipc::ipc_call(cap, &req, ipc_buf) }
+            {
+                // The bytes of a refused write are dropped, as those written
+                // to a dead driver are; the call deletes the caps of a reply
+                // that carries any.
+                let _ = reply::take::<0, 0>(&reply, &[]);
+            }
         }
     }
 

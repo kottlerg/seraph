@@ -15,10 +15,11 @@
 //!      `CSpace` (a holder with no thread). The client's call stays queued
 //!      while it does; the teardown of the holder's `CSpace` then releases the
 //!      call with `NoReceiver`, and the next call fails at once.
-//!   3. **`parked_receivers`** — two receivers park on copies of the
-//!      endpoint. The controller revokes the copies, which leaves its own
-//!      Receive-right capability, so both stay parked; deleting that one
-//!      releases both with `NoReceiver`.
+//!   3. **`parked_receivers`** — two receivers, in the controller's own
+//!      `CSpace`, park through the endpoint's only Receive-right capability,
+//!      the controller's. Its delete releases both with `NoReceiver`. (A
+//!      capability that is not the last ends them with `Interrupted`:
+//!      `receive_cap_gone.rs`.)
 //!   4. **`fault_queued`** and **`fault_immediate`** — a child bound to the
 //!      endpoint faults while the fault is queued on it, or after its last
 //!      Receive-right capability went: either way the fault is unhandled and
@@ -29,7 +30,7 @@
 //! are timer-preempted peers).
 
 use syscall::{
-    MsgRegs, cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_revoke,
+    MsgRegs, cap_copy, cap_create_endpoint, cap_create_notification, cap_create_thread, cap_delete,
     notification_send, notification_wait_timeout, raw_ipc_call, raw_ipc_recv, thread_exit,
     thread_sleep, wait_set_add, wait_set_create, wait_set_wait_timeout,
 };
@@ -60,11 +61,11 @@ const FAULT_BADGE: u64 = 0xC0FF_EE1B;
 const RESERVED_VA: u64 = 0x3E_6000_0000;
 
 /// Wall-clock settle after READY so a receiver has, in practice, reached its
-/// park before the revoke, before `crate::scaled_bound`. A receiver that has
-/// not meets its revoked handle (`InvalidCapability`) and reports BAD.
+/// park before the delete, before `crate::scaled_bound`. A receiver that has
+/// not meets its deleted handle (`InvalidCapability`) and reports BAD.
 const SETTLE_SLEEP_MS: u64 = 20;
 
-/// How long a call or receive that must still be waiting is watched for a
+/// How long a call that must still be waiting is watched for a
 /// report it must not make, before `crate::scaled_bound`.
 const STILL_WAITING_MS: u64 = 100;
 
@@ -247,31 +248,31 @@ fn calls(ctx: &TestContext, phase: Phase, objs: &mut Objects, ep: u64, done: u64
     Ok(())
 }
 
-/// Phase 3: two parked receivers, released only by the last Receive right's
-/// delete.
+/// Phase 3: two receivers parked through the endpoint's only Receive right,
+/// released by its delete.
 fn receivers(ctx: &TestContext, objs: &mut Objects, ep: u64, done: u64) -> TestResult
 {
     let mut acc = 0;
     for index in 0..MAX_CHILDREN
     {
-        start_child(
-            ctx,
-            objs,
+        let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
+            .map_err(|_| "integration::endpoint_no_receiver: create receiver failed")?;
+        // Guarded with no `CSpace`: the receiver is bound to ktest's own.
+        let child = objs
+            .children
+            .get_mut(index)
+            .ok_or("integration::endpoint_no_receiver: child index out of range")?
+            .insert(spawn::SpawnedChild { th, cs: 0 });
+        let args = ChildArgs {
             ep,
-            RIGHTS_EP_RECEIVE,
             done,
-            index,
-            receiver_entry,
-        )?;
+            shift: shift(index),
+        };
+        launch(child, index, args, receiver_entry)?;
         acc = wait_for(done, acc, BIT_READY << shift(index))?;
         thread_sleep(crate::scaled_bound(SETTLE_SLEEP_MS))
             .map_err(|_| "integration::endpoint_no_receiver: settle sleep failed")?;
     }
-    // The revoke frees the receivers' copies, but the controller's own cap
-    // still carries the Receive right.
-    cap_revoke(ep).map_err(|_| "integration::endpoint_no_receiver: revoke failed")?;
-    let reports = (0..MAX_CHILDREN).fold(0, |m, index| m | ((BIT_OK | BIT_BAD) << shift(index)));
-    acc = still_waiting(done, acc, reports)?;
     release_ep(objs)?;
     for index in 0..MAX_CHILDREN
     {
@@ -377,19 +378,27 @@ fn start_child(
         .map_err(|_| "integration::endpoint_no_receiver: cap_copy ep failed")?;
     let c_done = cap_copy(done, child.cs, RIGHTS_NTF_NOTIFY)
         .map_err(|_| "integration::endpoint_no_receiver: cap_copy done failed")?;
+    let args = ChildArgs {
+        ep: c_ep,
+        done: c_done,
+        shift: shift(index),
+    };
+    launch(child, index, args, entry)
+}
+
+/// Start `child`, the phase's child `index`, at `entry` with `args` on its
+/// stack.
+fn launch(
+    child: &spawn::SpawnedChild,
+    index: usize,
+    args: ChildArgs,
+    entry: extern "C" fn(u64) -> !,
+) -> TestResult
+{
     // SAFETY: entry `index` belongs to this child alone; phases run
     // sequentially and each phase's children are reaped before the next
     // phase publishes.
-    let arg = unsafe {
-        CHILD_ARGS.publish(
-            index,
-            ChildArgs {
-                ep: c_ep,
-                done: c_done,
-                shift: shift(index),
-            },
-        )
-    };
+    let arg = unsafe { CHILD_ARGS.publish(index, args) };
     // SAFETY: `CHILD_STACKS` is a static array of stacks, reached only through `addr_of!`.
     let stack = unsafe { ChildStack::top_at(core::ptr::addr_of!(CHILD_STACKS), index) }?;
     // SAFETY: the stack is `CHILD_STACKS[index]`, this test's own `ChildStack`,

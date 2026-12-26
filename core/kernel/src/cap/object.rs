@@ -558,7 +558,8 @@ pub unsafe fn note_slot_filled(
 /// Uncount a capability slot that names `object` under `tag` and `rights`
 /// and is being freed (`CSpace::free_slot`) or released by its dying
 /// `CSpace` (`dealloc_object(CSpaceObj)`), on the counts
-/// [`note_slot_filled`] raised.
+/// [`note_slot_filled`] raised. Returns the reference the slot held, which
+/// stays the caller's to release.
 ///
 /// # Safety
 /// `object` must be the header of the live object of the type `tag` names,
@@ -568,19 +569,24 @@ pub unsafe fn note_slot_released(
     tag: crate::cap::slot::CapTag,
     rights: crate::cap::slot::Rights,
     object: NonNull<KernelObjectHeader>,
-)
+) -> crate::cap::freed_ref::FreedRef
 {
+    use crate::cap::freed_ref::FreedRef;
+
     if tag == crate::cap::slot::CapTag::Memory
     {
         // SAFETY: caller contract; a Memory tag names a MemoryObject.
         unsafe { MemoryObject::note_slot_released(object) };
-        return;
+        return FreedRef::new(object);
     }
     // SAFETY: caller contract.
-    if let Some(state) = unsafe { receiving_endpoint(tag, rights, object) }
+    let Some(state) = (unsafe { receiving_endpoint(tag, rights, object) })
+    else
     {
-        state.note_receiver_released();
-    }
+        return FreedRef::new(object);
+    };
+    state.note_receiver_released();
+    FreedRef::of_receiver(object)
 }
 
 /// The state of the endpoint `object` when a slot of `tag` and `rights` on
@@ -1698,7 +1704,9 @@ impl BatchWindows
 /// ([`DerivationLock::write_unlock_between_batches`](crate::cap::derivation::DerivationLock::write_unlock_between_batches))
 /// a dying `CSpace`'s pass over its arena pages
 /// (`CSpaceKernelObject::orphan_arena_pages`), the dealloc cascade between
-/// two teardowns ([`dealloc_object`]), and the teardown walks whose length
+/// two teardowns ([`dealloc_object`]), the end of an endpoint's receives,
+/// before its drain ([`end_receives`](crate::ipc::endpoint::end_receives)),
+/// and the teardown walks whose length
 /// an owner chose: a dying `CSpace`'s release pass and the sort, leases and
 /// release of its kept arena pages, a death-observer chain's release, an
 /// address space's frame release and an Mmio object's mapping withdrawal

@@ -52,6 +52,7 @@ pub mod drain;
 #[cfg(test)]
 mod forest_property;
 pub mod free_slots;
+pub mod freed_ref;
 pub mod ioport_bindings;
 #[cfg(test)]
 mod lookup_model;

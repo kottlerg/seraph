@@ -77,6 +77,7 @@ pub mod pulled_server_keeps_pass;
 pub mod queued_waiters_fifo;
 pub mod range_copy_lineage;
 pub mod read_regs_blocked_syscall;
+pub mod receive_cap_gone;
 pub mod reply_binding_displaced;
 pub mod reply_recv_placement;
 pub mod return_work;
@@ -173,6 +174,7 @@ pub fn run_all(ctx: &TestContext)
         "integration::endpoint_no_receiver",
         endpoint_no_receiver::run(ctx)
     );
+    run_integration_test!("integration::receive_cap_gone", receive_cap_gone::run(ctx));
     run_integration_test!(
         "integration::queued_waiters_fifo",
         queued_waiters_fifo::run(ctx)

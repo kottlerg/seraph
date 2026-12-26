@@ -298,7 +298,8 @@ impl IpcDelivery
 /// thread with no IPC buffer page), `InvalidAddress` (the
 /// IPC buffer page is unmapped), `InvalidState` (a cap slot is
 /// pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
-/// transfer), `NoReceiver` (no capability with the Receive right on the
+/// transfer), `QuotaExceeded` (a cap's object has its reference count at its
+/// 2^30 ceiling), `NoReceiver` (no capability with the Receive right on the
 /// endpoint is left, at the call or while it was queued), or `Interrupted`
 /// (the call was cancelled while blocked, including by the receiver receiving
 /// again before it replied). A `data_count` above `MSG_DATA_WORDS_MAX` or a
@@ -376,8 +377,10 @@ pub fn raw_ipc_call_timeout(
 /// cap transfer), `OutOfMemory` (the `CSpace` slot-page pool is exhausted),
 /// `NoReceiver` (every capability with the Receive right on the endpoint,
 /// `ep` among them, was freed, before the receive or while it was blocked),
-/// or `Interrupted` (this thread was interrupted by an
-/// upcall while the receive was blocked). The first four refuse the receive
+/// or `Interrupted` (an upcall interrupted this thread while the receive was
+/// blocked, or a capability with the Receive right on the endpoint, `ep` or
+/// another, left its slot: `docs/ipc-design.md` § Endpoints; a receiver that
+/// still holds the right receives again). The first four refuse the receive
 /// before any pending reply is released.
 #[doc(hidden)]
 #[inline]
@@ -431,8 +434,10 @@ pub fn raw_ipc_recv_timeout(ep: u64, timeout_ms: u64) -> Result<IpcDelivery, i64
 /// `cap_count > 0` from a thread with no IPC buffer page), `InvalidAddress` (the
 /// IPC buffer page is unmapped), `InvalidState` (a reply cap slot
 /// is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC
-/// capability transfer), or `QuotaExceeded` / `OutOfMemory` (the caller's
-/// `CSpace` cannot accept the reply caps). The reply never blocks, so it never
+/// capability transfer), `QuotaExceeded` (the caller's `CSpace` directory
+/// cannot accept the reply caps, or a reply cap's object has its reference
+/// count at its 2^30 ceiling), or `OutOfMemory` (the caller's `CSpace` slot
+/// pool cannot back them). The reply never blocks, so it never
 /// returns `Interrupted`. A `data_count` above `MSG_DATA_WORDS_MAX` or a
 /// `cap_count` above `MSG_CAP_SLOTS_MAX` is clamped to the maximum, not
 /// rejected. An error consumes the pending reply: a caller that was pending
@@ -1711,7 +1716,9 @@ pub fn cap_bind_sole_reference(cap: u64, event_queue_cap: u64, correlator: u64) 
 /// releases it; likewise when an `Mmio` capability's object records a mapping
 /// into that `AddressSpace`, the stop following when that object is freed).
 /// Deleting an `Mmio` or `IoPort` capability unmaps the mappings and withdraws
-/// the port bindings made through it. Deleting the caller's own Thread
+/// the port bindings made through it. Deleting a capability with the Receive
+/// right on an endpoint ends every receive waiting on that endpoint
+/// ([`raw_ipc_recv`]). Deleting the caller's own Thread
 /// capability is refused instead. A teardown of a Thread left `current` on a
 /// CPU that `fatal` halted, or of a `CSpace` or `AddressSpace` with such a
 /// thread bound, never completes, so the call does not return
@@ -1796,7 +1803,9 @@ pub fn cap_revoke_all(slot: u64) -> Result<(), i64>
 ///
 /// `src_cap` is a capability handle (generation-checked). The source slot
 /// is cleared and every capability derived from it follows the move; the
-/// object refcount is unchanged.
+/// object refcount is unchanged. Moving a capability with the Receive right
+/// on an endpoint ends every receive waiting on that endpoint
+/// ([`raw_ipc_recv`]).
 ///
 /// Returns the destination capability handle.
 ///

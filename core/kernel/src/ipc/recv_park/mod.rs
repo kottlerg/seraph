@@ -24,12 +24,18 @@
 //! A slot is three words: the receive queue it names, the receiver, and a
 //! stamp. The stamp is the claim word. Zero is an empty slot; a value with
 //! none of the flag bits ([`PARK_FLAGS`]) is a live record, unique to it: the
-//! owning CPU counts its records, and a `u64` count does not reach the flag
-//! bits in the system's life. A claim is a compare-and-swap of the stamp the
+//! owning CPU counts its records, and the count does not reach the flag bits
+//! in the system's life. A claim is a compare-and-swap of the stamp the
 //! claimant read, so a claimant that read a record which was claimed since,
 //! and whose slot now holds another, fails, and only the winner reads the
 //! receiver's TCB. The other values are transient:
 //!
+//! - `stamp | PARK_TENTATIVE`: the owning CPU published the record and is
+//!   reading whether the receive may wait (§ Ordering). It takes no lock and
+//!   settles the record a few loads later: to `stamp`, live, or to zero. No
+//!   claim takes the record meanwhile, and a holder of the endpoint's lock
+//!   that meets it waits for the outcome, so no call takes a receive whose
+//!   capability had gone before the call.
 //! - `stamp | PARK_PINNING`: a call on the owning CPU won the record without
 //!   the endpoint's lock and is setting the receiver's `wake_in_flight` pin;
 //!   it stores zero next. A removal under the lock waits for it, so a dying
@@ -50,15 +56,19 @@
 //!
 //! The receiver's publish and the call's scan of the slots meet in a
 //! store-buffer pattern: a receiver publishes, then reads whether a caller is
-//! queued (`EndpointState::send_nonempty`) and whether the endpoint can still
-//! be received on (`EndpointState::receivers`); a caller queues itself and
-//! stores `send_nonempty`, and a release of the last Receive right decrements
-//! `receivers`, then each loads the endpoint's slot hints and the slots they
-//! name. Every one of these accesses, the hint byte's write included, is
-//! `SeqCst`, so the single total order of `SeqCst` operations puts one side's
-//! write before the other side's read: a receiver that misses the caller is
-//! found by the caller's scan, and one that the scan misses reads the caller
-//! and withdraws its record to take the locked path. A slot claim is an
+//! queued (`EndpointState::send_nonempty`), whether the endpoint can still be
+//! received on (`EndpointState::receivers`), and whether its own capability is
+//! still in its slot (`cap::cspace::NamedCap::held`); a caller queues itself
+//! and stores `send_nonempty`, a release of the last Receive right decrements
+//! `receivers`, and the free of any Receive capability closes its slot's
+//! header, then each loads the endpoint's slot hints and the slots they name.
+//! Every one of these accesses, the hint byte's write included, is `SeqCst`,
+//! but for the header's close, which a `SeqCst` fence follows
+//! (`endpoint::end_receives`): so the single total order of `SeqCst`
+//! operations puts one side's write before the other side's read. A receiver
+//! that misses the caller, or the free, is found by the other side's scan, and
+//! one that the scan misses reads the caller, or the free, and withdraws its
+//! record to take the locked path. A slot claim is an
 //! `AcqRel` compare-and-swap: the winner sees the words, and the owner's next
 //! publish into the emptied slot, made after its Acquire read of the empty
 //! stamp, follows every read the winner made.
@@ -116,8 +126,32 @@ const PARK_TAKEN: u64 = 1 << 62;
 /// claimant stores zero once the receiver's `wake_in_flight` pin is set.
 const PARK_PINNING: u64 = 1 << 61;
 
+/// The stamp bit of a record its receiver has published and not yet settled:
+/// the receiver confirms or retracts it once it has read whether it may wait.
+const PARK_TENTATIVE: u64 = 1 << 60;
+
 /// Every stamp bit that is not a record's count.
-const PARK_FLAGS: u64 = PARK_TRANSIT | PARK_TAKEN | PARK_PINNING;
+const PARK_FLAGS: u64 = PARK_TRANSIT | PARK_TAKEN | PARK_PINNING | PARK_TENTATIVE;
+
+/// How a receiver settles the record it published
+/// ([`RecvParkTable::settle`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Settle
+{
+    /// The record goes live: the receiver waits, and a claim may take it.
+    Live,
+    /// The slot is emptied: the receiver does not wait on it.
+    Retracted,
+}
+
+impl Settle
+{
+    /// The settlement of a receiver whose reads say whether it `waits`.
+    pub fn of(waits: impl FnOnce() -> bool) -> Self
+    {
+        if waits() { Self::Live } else { Self::Retracted }
+    }
+}
 
 /// Whether `stamp` is a live record's.
 const fn live(stamp: u64) -> bool
@@ -153,11 +187,11 @@ impl RecvParkSlot
         }
     }
 
-    /// Publish a record: `receiver`, parked on `queue`, under the owning
-    /// CPU's fresh `stamp`. The queue and receiver words go first, the stamp
-    /// last, so a reader whose load of the stamp sees `stamp` sees this
-    /// record's words. `SeqCst`: the store is one of the rendezvous accesses
-    /// of the module's § Ordering.
+    /// Publish a record: `receiver`, parking on `queue`, under the owning
+    /// CPU's fresh `stamp`, tentative until [`Self::settle`]. The queue and
+    /// receiver words go first, the stamp last, so a reader whose load of the
+    /// stamp sees this record's sees its words. `SeqCst`: the store is one of
+    /// the rendezvous accesses of the module's § Ordering.
     ///
     /// The caller is the owning CPU, with interrupts off; the slot is empty or
     /// in the caller's own transit, so no other CPU writes it meanwhile: a
@@ -178,7 +212,27 @@ impl RecvParkSlot
         );
         self.queue.store(queue, Relaxed);
         self.receiver.store(receiver, Relaxed);
-        self.stamp.store(stamp, SeqCst);
+        self.stamp.store(stamp | PARK_TENTATIVE, SeqCst);
+    }
+
+    /// Settle the tentative record `stamp` as `how` says. A plain store, since
+    /// no other CPU writes a tentative stamp.
+    /// Release: a claimant that reads the live stamp sees the record's words,
+    /// and what the receiver wrote before its publish.
+    ///
+    /// The caller is the owning CPU, with interrupts off since its publish.
+    fn settle(&self, stamp: u64, how: Settle)
+    {
+        debug_assert!(
+            self.stamp.load(Relaxed) == stamp | PARK_TENTATIVE,
+            "RecvParkSlot::settle: the slot holds this tentative record"
+        );
+        let settled = match how
+        {
+            Settle::Live => stamp,
+            Settle::Retracted => 0,
+        };
+        self.stamp.store(settled, Release);
     }
 
     /// The slot's record as one read: its stamp with Acquire, then its queue
@@ -325,6 +379,12 @@ impl ParkRecord
     fn untaken_transit(&self) -> bool
     {
         self.stamp & PARK_FLAGS == PARK_TRANSIT
+    }
+
+    /// Whether the read found a record its receiver has not settled.
+    fn tentative(&self) -> bool
+    {
+        self.stamp & PARK_TENTATIVE != 0
     }
 
     /// Whether the read found a record a lock-free claimant is pinning.
@@ -482,10 +542,11 @@ impl RecvParkTable
     }
 
     /// Publish `receiver`, parking on the receive queue `queue` names, in
-    /// slot `index`, pointing this CPU's hint in `hints` at the slot first
-    /// when it names another, and return the record's stamp. `queue` is the queue's
-    /// address, carrying the provenance of its endpoint's whole retype slot,
-    /// which an eviction of the record turns back into the endpoint.
+    /// slot `index`, tentative until [`Self::settle`], pointing this CPU's hint
+    /// in `hints` at the slot first when it names another, and return the
+    /// record's stamp. `queue` is the queue's address, carrying the provenance
+    /// of its endpoint's whole retype slot, which an eviction of the record
+    /// turns back into the endpoint.
     ///
     /// # Safety
     /// The caller is this table's CPU, with interrupts off, and `receiver` is
@@ -518,6 +579,18 @@ impl RecvParkTable
         unsafe { (*receiver).recv_park_slot = core::ptr::from_ref(slot) };
         slot.publish(queue, receiver, stamp);
         stamp
+    }
+
+    /// Settle the record `stamp` this CPU published in slot `index`, after the
+    /// reads of the module's § Ordering: live, for a claim to take, when the
+    /// receive waits, else retracted, which no claim can have forestalled.
+    ///
+    /// The caller is this table's CPU, with interrupts off since the publish.
+    /// Between the two it takes no lock and makes a bounded number of memory
+    /// accesses, which is the bound of every wait for a tentative record.
+    pub fn settle(&self, index: usize, stamp: u64, how: Settle)
+    {
+        self.slot(index).settle(stamp, how);
     }
 
     /// Withdraw this CPU's own record `stamp` from slot `index`: whether the
@@ -621,14 +694,18 @@ impl RecvQueue
     }
 
     /// Append `tcb`, a receiver parking under the lock or one an eviction
-    /// moves here, and clear its slot pointer: a queued receiver is in no
-    /// slot.
+    /// moves here, clear its slot pointer, since a queued receiver is in no
+    /// slot, and record `round`, the endpoint's round
+    /// (`EndpointState::recv_round`), which never falls along the queue.
     ///
     /// # Safety
     /// `tcb` is a valid TCB on no wait queue and in no live slot; the
     /// endpoint's lock is held.
-    pub unsafe fn push(&mut self, tcb: *mut ThreadControlBlock)
+    pub unsafe fn push(&mut self, tcb: *mut ThreadControlBlock, round: u32)
     {
+        // SAFETY: tcb is valid (contract); the field is read and written only
+        // under the lock of the endpoint it is queued on, which is held.
+        unsafe { (*tcb).recv_round = round };
         // SAFETY: forwarded caller contract.
         unsafe { self.waiting.push(tcb) };
         // SAFETY: tcb is valid (contract); its slot pointer is written by
@@ -654,7 +731,9 @@ impl RecvQueue
     /// Returns whether the claim was won; a loss means another claimant owns
     /// the episode. A record a lock-free claimant is pinning is waited out
     /// first, a wait of two stores with interrupts off that takes no lock, so
-    /// the loser sees the pin its dealloc's gate then waits on.
+    /// the loser sees the pin its dealloc's gate then waits on. No tentative
+    /// record of `tcb` is met: a receiver settles its record before its park's
+    /// commit, which sets the binding the caller read.
     ///
     /// # Safety
     /// `tcb` is a valid TCB whose park binding names this queue's endpoint,
@@ -779,39 +858,87 @@ impl RecvQueue
             {
                 break;
             };
-            let slot = table_of(cpu).slot(index);
-            loop
+            let got = claim_in(table_of(cpu).slot(index), queue);
+            if !got.is_null()
             {
-                let rec = slot.scan();
-                if !rec.names(queue)
-                {
-                    break;
-                }
-                if rec.is_live()
-                {
-                    if slot.claim(rec.stamp)
-                    {
-                        return rec.receiver;
-                    }
-                }
-                else if rec.untaken_transit()
-                {
-                    if slot.take_in_transit(rec.stamp)
-                    {
-                        return rec.receiver;
-                    }
-                }
-                else
-                {
-                    break;
-                }
+                return got;
             }
         }
         core::ptr::null_mut()
     }
 
+    /// The next receive `drain` ends, claimed or dequeued, or null when it has
+    /// ended every one it must; the winner owns the receiver's episode.
+    ///
+    /// The drain must end each receive that waited on the endpoint before the
+    /// free it follows, and may end others once. It first takes the receivers
+    /// in the slots of the first `cpus` CPUs, each CPU visited once: a receive
+    /// that publishes in a slot after the visit reads the free, by the
+    /// rendezvous of the module's § Ordering, and does not wait there unless
+    /// its own capability is still held. It then raises `round`, the
+    /// endpoint's, and takes the queued receivers of older rounds. Only then:
+    /// an eviction may queue a receiver from a slot before the drain visits
+    /// it, and that receiver, queued with the round of the time, must come out
+    /// older. Rounds never fall along the queue, so the first receiver of the
+    /// drain's own round or a later one ends it, and a receiver that receives
+    /// again meanwhile, queued with the new round, is not ended again.
+    ///
+    /// Each call visits the CPUs from where the last one stopped, so the whole
+    /// drain makes one pass over them, whatever joins between two holds of the
+    /// lock. Two drains of one endpoint interleave freely: each stops at its
+    /// own round, and what one takes the other needs not.
+    ///
+    /// # Safety
+    /// The endpoint's lock is held; `hints` are its slot hints and `round` its
+    /// round.
+    pub unsafe fn next_interrupted<'t>(
+        &mut self,
+        drain: &mut InterruptDrain,
+        round: &mut u32,
+        hints: &[AtomicU8],
+        cpus: usize,
+        table_of: impl Fn(usize) -> &'t RecvParkTable,
+    ) -> *mut ThreadControlBlock
+    {
+        let queue = core::ptr::from_ref(self);
+        let own = if let Some(own) = drain.round
+        {
+            own
+        }
+        else
+        {
+            while drain.next_cpu < cpus
+            {
+                let cpu = drain.next_cpu;
+                drain.next_cpu = cpu.wrapping_add(1);
+                let Some(index) = hint_of(hints, cpu)
+                else
+                {
+                    break;
+                };
+                let got = claim_in(table_of(cpu).slot(index), queue);
+                if !got.is_null()
+                {
+                    return got;
+                }
+            }
+            *round = round.wrapping_add(1);
+            drain.round = Some(*round);
+            *round
+        };
+        // SAFETY: the lock is held (contract).
+        let head = unsafe { self.waiting.head() };
+        // SAFETY: a queued receiver is a live TCB, and the lock is held.
+        if head.is_null() || !round_before(unsafe { (*head).recv_round }, own)
+        {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: the lock is held (contract).
+        unsafe { self.waiting.pop() }
+    }
+
     /// Whether a slot of the first `cpus` CPUs' tables holds a receiver
-    /// [`Self::claim_parked`] would claim.
+    /// [`Self::claim_parked`] would claim, or one it would wait for.
     ///
     /// # Safety
     /// As [`Self::claim_parked`].
@@ -826,7 +953,7 @@ impl RecvQueue
         (0..cpus).any(|cpu| {
             hint_of(hints, cpu).is_some_and(|index| {
                 let rec = table_of(cpu).slot(index).scan();
-                rec.names(queue) && (rec.is_live() || rec.untaken_transit())
+                rec.names(queue) && (rec.is_live() || rec.untaken_transit() || rec.tentative())
             })
         })
     }
@@ -846,6 +973,8 @@ impl RecvQueue
     /// holder took is not linked, and calls that found no receiver since that
     /// take may be queued.
     ///
+    /// `round` is the endpoint's round, as for [`Self::push`].
+    ///
     /// # Safety
     /// The caller is `table`'s CPU, with interrupts off, and holds the lock of
     /// this queue's endpoint; the record names this queue.
@@ -856,6 +985,7 @@ impl RecvQueue
         stamp: u64,
         receiver: *mut ThreadControlBlock,
         send: &WaitQueue,
+        round: u32,
     ) -> bool
     {
         let held = table.slot(index).stamp.load(Acquire);
@@ -873,7 +1003,7 @@ impl RecvQueue
         );
         // SAFETY: the untaken transit keeps receiver parked and unclaimed, on
         // no queue; the lock is held (contract).
-        unsafe { self.push(receiver) };
+        unsafe { self.push(receiver, round) };
         table.slot(index).mark_linked(stamp | PARK_TRANSIT);
         true
     }
@@ -914,6 +1044,78 @@ impl RecvQueue
     }
 }
 
+/// Claim the receiver `slot` holds for `queue`, live or in an untaken transit,
+/// or null when it holds none. A tentative record is waited out first: its
+/// receiver settles it in a bounded number of memory accesses with interrupts
+/// off, and takes no lock meanwhile ([`RecvParkTable::settle`]).
+///
+/// The caller holds the lock of the endpoint `queue` belongs to.
+#[inline]
+fn claim_in(slot: &RecvParkSlot, queue: *const RecvQueue) -> *mut ThreadControlBlock
+{
+    loop
+    {
+        let rec = slot.scan();
+        if !rec.names(queue)
+        {
+            return core::ptr::null_mut();
+        }
+        if rec.is_live()
+        {
+            if slot.claim(rec.stamp)
+            {
+                return rec.receiver;
+            }
+        }
+        else if rec.untaken_transit()
+        {
+            if slot.take_in_transit(rec.stamp)
+            {
+                return rec.receiver;
+            }
+        }
+        else if rec.tentative()
+        {
+            core::hint::spin_loop();
+        }
+        else
+        {
+            return core::ptr::null_mut();
+        }
+    }
+}
+
+/// Whether round `a` came before round `b`, the two less than half the count
+/// apart: a receiver stays queued through no more raises than there are drains
+/// at work, since each drain dequeues every receiver of a round before its own.
+const fn round_before(a: u32, b: u32) -> bool
+{
+    let ahead = b.wrapping_sub(a);
+    ahead != 0 && ahead < 1 << 31
+}
+
+/// How far a drain that ends an endpoint's receives has come
+/// ([`RecvQueue::next_interrupted`]).
+pub struct InterruptDrain
+{
+    /// The next CPU whose slot it visits.
+    next_cpu: usize,
+    /// The round it raised the endpoint to, once it has visited every CPU.
+    round: Option<u32>,
+}
+
+impl InterruptDrain
+{
+    /// A drain that has ended no receive yet.
+    pub const fn new() -> Self
+    {
+        Self {
+            next_cpu: 0,
+            round: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod model;
 
@@ -922,7 +1124,7 @@ mod proofs
 {
     use core::sync::atomic::Ordering::Relaxed;
 
-    use super::{PARK_PINNING, PARK_TAKEN, PARK_TRANSIT, RecvParkSlot, live};
+    use super::{PARK_PINNING, PARK_TAKEN, PARK_TRANSIT, RecvParkSlot, Settle, live};
 
     /// A slot whose stamp word holds any value, and that value.
     fn any_slot() -> (RecvParkSlot, u64)
@@ -1004,9 +1206,11 @@ mod proofs
     }
 
     /// A record published into an empty slot, or over the owner's own
-    /// transit, is read back whole and is claimed by its own stamp alone.
+    /// transit, is read back whole; no claim, transit or take wins it until
+    /// it is settled, and then it is claimed by its own stamp alone, or the
+    /// slot is empty.
     #[kani::proof]
-    fn a_published_record_is_claimed_by_its_own_stamp_alone()
+    fn a_published_record_is_claimed_by_its_own_stamp_alone_once_settled()
     {
         let (slot, held) = any_slot();
         kani::assume(held == 0 || held & PARK_TRANSIT != 0);
@@ -1016,7 +1220,19 @@ mod proofs
         let receiver = core::ptr::without_provenance_mut(128);
         slot.publish(queue, receiver, stamp);
         let rec = slot.read();
-        assert!(rec.is_live() && rec.stamp & PARK_TRANSIT == 0 && !rec.pinning());
+        assert!(rec.tentative() && !rec.is_live() && !rec.untaken_transit() && !rec.pinning());
+        let any: u64 = kani::any();
+        assert!(!slot.claim(any) && !slot.claim_pinning(any));
+        assert!(!slot.begin_transit(any) && !slot.take_in_transit(any));
+        let waits: bool = kani::any();
+        slot.settle(stamp, Settle::of(|| waits));
+        let rec = slot.read();
+        if !waits
+        {
+            assert_eq!(rec.stamp, 0);
+            return;
+        }
+        assert!(rec.is_live() && !rec.tentative() && !rec.untaken_transit() && !rec.pinning());
         assert_eq!(
             (rec.stamp, rec.queue, rec.receiver),
             (stamp, queue, receiver)
@@ -1033,7 +1249,10 @@ mod tests
 {
     use core::sync::atomic::AtomicU8;
 
-    use super::{ParkChoice, RecvParkTable, RecvQueue, WaitQueue, recv_park_hint_bytes};
+    use super::{
+        InterruptDrain, ParkChoice, RecvParkTable, RecvQueue, Settle, WaitQueue,
+        recv_park_hint_bytes,
+    };
     use crate::sched::MAX_CPUS;
     use crate::sched::thread::ThreadControlBlock;
 
@@ -1060,6 +1279,8 @@ mod tests
         /// The send queue of each receive queue's endpoint.
         sends: Vec<WaitQueue>,
         hints: Vec<Vec<AtomicU8>>,
+        /// The round of each receive queue's endpoint.
+        rounds: Vec<u32>,
         tables: Vec<RecvParkTable>,
         base: usize,
     }
@@ -1088,6 +1309,7 @@ mod tests
                             .collect()
                     })
                     .collect(),
+                rounds: vec![0; queues],
                 tables: (0..tables)
                     .map(|i| {
                         let mut table = RecvParkTable::new();
@@ -1127,7 +1349,7 @@ mod tests
                 ParkChoice::Queue =>
                 {
                     // SAFETY: tcb is a live fixture TCB on no queue.
-                    unsafe { self.queues[q].push(tcb) };
+                    unsafe { self.queues[q].push(tcb, self.rounds[q]) };
                     return choice;
                 }
                 ParkChoice::Slot { index } => index,
@@ -1146,6 +1368,7 @@ mod tests
                                 stamp,
                                 evicted,
                                 &self.sends[q2],
+                                self.rounds[q2],
                             )
                         };
                         assert!(linked);
@@ -1156,8 +1379,45 @@ mod tests
             let key = self.key(q);
             // SAFETY: tcb is a live fixture TCB, parking; the slot is empty or
             // in this table's transit.
-            unsafe { self.tables[cpu].publish(index, key, &self.hints[q], tcb) };
+            let stamp = unsafe { self.tables[cpu].publish(index, key, &self.hints[q], tcb) };
+            self.tables[cpu].settle(index, stamp, Settle::Live);
             choice
+        }
+
+        /// The next receiver `drain` ends on `q`, `visits` counting each CPU's
+        /// table reads.
+        fn interrupt(
+            &mut self,
+            q: usize,
+            drain: &mut InterruptDrain,
+            visits: &core::cell::RefCell<Vec<u32>>,
+        ) -> Option<usize>
+        {
+            static UNBOUND: RecvParkTable = RecvParkTable::new();
+            let (base, tables) = (self.base, &self.tables);
+            let table_of = |c: usize| {
+                visits.borrow_mut()[c] += 1;
+                c.checked_sub(base)
+                    .and_then(|i| tables.get(i))
+                    .unwrap_or(&UNBOUND)
+            };
+            // SAFETY: the test's thread stands for the lock holder.
+            let got = unsafe {
+                self.queues[q].next_interrupted(
+                    drain,
+                    &mut self.rounds[q],
+                    &self.hints[q],
+                    base + tables.len(),
+                    table_of,
+                )
+            };
+            self.index_of(got)
+        }
+
+        /// A fresh count of table reads for [`Self::interrupt`].
+        fn visits(&self) -> core::cell::RefCell<Vec<u32>>
+        {
+            core::cell::RefCell::new(vec![0; self.base + self.tables.len()])
         }
 
         /// The local claim of a call on `q` from table `cpu`'s CPU.
@@ -1263,7 +1523,14 @@ mod tests
             // SAFETY: the test's thread stands for the table's CPU, holding
             // the lock of q's endpoint; the record names q.
             unsafe {
-                self.queues[q].link_evicted(&self.tables[cpu], index, stamp, tcb, &self.sends[q])
+                self.queues[q].link_evicted(
+                    &self.tables[cpu],
+                    index,
+                    stamp,
+                    tcb,
+                    &self.sends[q],
+                    self.rounds[q],
+                )
             }
         }
     }
@@ -1497,8 +1764,108 @@ mod tests
         let key1 = f.key(1);
         // SAFETY: tcb 1 is a fixture TCB, parking; the slot is this table's
         // transit.
-        unsafe { f.tables[0].publish(index, key1, &f.hints[1], f.tcbs[1]) };
+        let stamp = unsafe { f.tables[0].publish(index, key1, &f.hints[1], f.tcbs[1]) };
+        f.tables[0].settle(index, stamp, Settle::Live);
         assert_eq!(f.local(1, 0), Some(1));
+    }
+
+    // Guards: a call that takes a receive whose own checks have not passed,
+    // and a slot a refused receive leaves occupied.
+    #[test]
+    fn a_tentative_record_is_claimed_only_once_its_receiver_settles_it()
+    {
+        let f = Fixture::new(1, 1, 1, 0);
+        let key = f.key(0);
+        for waits in [true, false]
+        {
+            // SAFETY: tcb 0 is a fixture TCB, parking; the slot is empty.
+            let stamp = unsafe { f.tables[0].publish(0, key, &f.hints[0], f.tcbs[0]) };
+            assert_eq!(f.local(0, 0), None);
+            assert!(!f.tables[0].withdraw(0, stamp));
+            assert!(f.has_parked(0), "a drain waits for the record");
+            f.tables[0].settle(0, stamp, Settle::of(|| waits));
+            assert_eq!(f.has_parked(0), waits);
+            assert_eq!(f.claim(0), waits.then_some(0));
+        }
+    }
+
+    // Guards: a receive left waiting by the drain of a freed capability, one
+    // ended twice, and a drain that visits a CPU's slot again.
+    #[test]
+    fn a_drain_ends_every_receive_once_and_leaves_those_that_receive_again()
+    {
+        for base in bases(3)
+        {
+            let mut f = Fixture::new(4, 1, 3, base);
+            f.park(0, 0, 0);
+            f.park(0, 1, 0);
+            f.park(0, 2, 2);
+            let visits = f.visits();
+            let mut drain = InterruptDrain::new();
+            assert_eq!(f.interrupt(0, &mut drain, &visits), Some(0), "base {base}");
+            // Receiver 0 receives again, behind the CPUs the drain visited;
+            // receiver 3 queues before the drain reaches the queue.
+            f.park(0, 0, 0);
+            f.park(0, 3, 0);
+            assert_eq!(f.interrupt(0, &mut drain, &visits), Some(2), "base {base}");
+            assert_eq!(f.interrupt(0, &mut drain, &visits), Some(1), "base {base}");
+            // Receiver 1 receives again, now of the drain's own round.
+            assert_eq!(f.park(0, 1, 0), ParkChoice::Queue);
+            assert_eq!(f.interrupt(0, &mut drain, &visits), Some(3), "base {base}");
+            assert_eq!(f.interrupt(0, &mut drain, &visits), None, "base {base}");
+            assert_eq!(f.interrupt(0, &mut drain, &visits), None, "base {base}");
+            assert!(visits.borrow().iter().all(|&n| n == 1), "base {base}");
+            assert_eq!(f.local(0, 0), Some(0), "base {base}");
+            assert_eq!(f.pop(0), Some(1), "base {base}");
+        }
+    }
+
+    // Guards: the receiver an eviction moves from a slot the drain has yet to
+    // visit to the queue, past a round raised too early.
+    #[test]
+    fn a_drain_ends_a_receive_evicted_before_it_visits_its_slot()
+    {
+        let mut f = Fixture::new(6, 6, 2, 0);
+        f.park(0, 5, 0);
+        for q in 0..4
+        {
+            f.park(q, q, 1);
+        }
+        let visits = f.visits();
+        let mut drain = InterruptDrain::new();
+        assert_eq!(f.interrupt(0, &mut drain, &visits), Some(5));
+        assert!(matches!(f.park(4, 4, 1), ParkChoice::Evict { .. }));
+        assert_eq!(f.interrupt(0, &mut drain, &visits), Some(0));
+        assert_eq!(f.interrupt(0, &mut drain, &visits), None);
+    }
+
+    // Guards: two drains of one endpoint that miss a receive between them, and
+    // the round's wrap at 2^32.
+    #[test]
+    fn two_drains_share_the_queue_and_stop_at_their_own_rounds_across_the_wrap()
+    {
+        for start in [0, u32::MAX - 1, u32::MAX]
+        {
+            let mut f = Fixture::new(4, 1, 1, 0);
+            f.rounds[0] = start;
+            f.park(0, 0, 0);
+            f.park(0, 1, 0);
+            f.park(0, 2, 0);
+            let visits = f.visits();
+            let (mut first, mut second) = (InterruptDrain::new(), InterruptDrain::new());
+            assert_eq!(f.interrupt(0, &mut first, &visits), Some(0), "{start}");
+            assert_eq!(f.interrupt(0, &mut first, &visits), Some(1), "{start}");
+            // Receiver 1 queues with the first drain's round, the second drain
+            // then takes both rounds before its own.
+            f.park(0, 0, 0);
+            f.park(0, 1, 0);
+            assert_eq!(f.interrupt(0, &mut second, &visits), Some(0), "{start}");
+            assert_eq!(f.interrupt(0, &mut second, &visits), Some(2), "{start}");
+            assert_eq!(f.interrupt(0, &mut first, &visits), None, "{start}");
+            assert_eq!(f.interrupt(0, &mut second, &visits), Some(1), "{start}");
+            assert_eq!(f.interrupt(0, &mut second, &visits), None, "{start}");
+            assert!(f.queues[0].is_empty(), "{start}");
+        }
     }
 
     #[test]

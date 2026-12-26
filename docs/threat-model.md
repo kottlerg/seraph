@@ -819,16 +819,10 @@ service executes as built, since procmgr verified it.
   (1) names: `REGISTER_REGION`'s range, protection and flags and, through
   `PressureBits::from_words`, `REGISTER_PRESSURE`'s
   ([#2644](https://github.com/kottlerg/seraph/issues/2644)). These are examples, not the whole list.
-- Revoking a receive capability does not end a receive already waiting on its endpoint
-  ([#2612](https://github.com/kottlerg/seraph/issues/2612)), so each thread left in one can take one
-  message more. At the take-back of the crash endpoint, each thread of the crash service still
-  waiting can take one fault, and the faulting thread, which can be svcmgr's, devmgr's or vfsd's,
-  then waits until that thread answers or ends, so its process neither runs on nor dies
-  (`services/procmgr/src/crash.rs`). The service could hold the same fault while it was registered,
-  and its debug authority stops any process it can hold a fault of. On a server session's endpoint
-  under `endpoint_restart = keep`, a process outside the ended session that was given the receive
-  capability can take one request, with its capabilities, for each thread it left waiting, from the
-  clients of the server's next session, and answer it (`services/sessiond/src/endpoints.rs`).
+- A holder of the Receive right on an endpoint can end the waiting receives of its other receivers
+  at will, by deriving receive capabilities and deleting them ([IPC Design §
+  Endpoints](ipc-design.md#endpoints)). Each receives again, so the cost is their CPU time; the
+  holder gains no right, since it could take their calls instead.
 
 ---
 

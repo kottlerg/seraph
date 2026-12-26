@@ -18,22 +18,20 @@
 //! `SYS_CAP_REVOKE` snapshots each batch's revoked objects
 //! ([`revoke_snapshot`]).
 
-use core::ptr::NonNull;
-
 use crate::cap::derivation::MAX_REVOKE_EDITS;
-use crate::cap::object::KernelObjectHeader;
+use crate::cap::freed_ref::FreedRef;
 
 /// One CPU's scratch buffer: the largest of its users' data, each user
 /// viewing it as its own type. Every bit pattern is a valid value of every
-/// field (bytes, and `Option<NonNull>`, whose all-zero pattern is `None`), so
+/// field (bytes, and `Option<FreedRef>`, whose all-zero pattern is `None`), so
 /// a user may borrow its field whatever the previous user left there.
 #[repr(C)]
 union SyscallScratch
 {
     /// The thread-memory and thread-state syscalls' staged bytes.
     thread_mem: [u8; syscall::MAX_THREAD_MEM_COPY],
-    /// `SYS_CAP_REVOKE`'s copy of one batch's revoked objects.
-    revoke: [Option<NonNull<KernelObjectHeader>>; MAX_REVOKE_EDITS],
+    /// `SYS_CAP_REVOKE`'s copy of the references one batch freed.
+    revoke: [Option<FreedRef>; MAX_REVOKE_EDITS],
 }
 
 /// The scratch slab: one [`SyscallScratch`] per CPU.
@@ -109,8 +107,7 @@ pub unsafe fn thread_mem() -> &'static mut [u8; syscall::MAX_THREAD_MEM_COPY]
 ///
 /// # Safety
 /// As for [`thread_mem`].
-pub unsafe fn revoke_snapshot()
--> &'static mut [Option<NonNull<KernelObjectHeader>>; MAX_REVOKE_EDITS]
+pub unsafe fn revoke_snapshot() -> &'static mut [Option<FreedRef>; MAX_REVOKE_EDITS]
 {
     let scratch = this_cpu();
     #[expect(

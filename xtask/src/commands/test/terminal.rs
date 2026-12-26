@@ -6,7 +6,7 @@
 //! Terminal interactive test (#111, #291). Launches QEMU (headless) with a QMP
 //! control socket and the debug port, with the GDB stub staged on the
 //! virtio-input driver. Waits for the guest `terminal` to print its READY
-//! marker on the serial log, then runs four rounds in one boot:
+//! marker on the serial log, then runs five rounds in one boot:
 //!
 //! 1. **Keyboard round** — inject a known key sequence through the virtio-input
 //!    driver over QMP, assert the terminal's local echo and the child's relayed
@@ -29,6 +29,13 @@
 //!    and the round asserts the echo and the relayed child output, which only
 //!    a terminal reading the new instance shows
 //!    (services/devmgr/docs/responsibilities.md § Driver Restart).
+//! 5. **Serial restart round** — the host kills the serial driver through
+//!    QEMU's gdbstub at a hardware breakpoint in its code (`breakpoint_kill`),
+//!    devmgr restarts it at the class's next ordinal, and the terminal must log
+//!    that it holds the new instance; the sequence written to the guest UART
+//!    again then shows the echo and the relayed child output only when the
+//!    terminal has opened the new instance's receive side
+//!    (`services/drivers/serial/README.md` § Messages).
 //!
 //! The stub holds every thread of the input driver when it attaches, so the
 //! host connects at once and detaches, which releases it, and attaches again
@@ -63,6 +70,7 @@ use std::time::{Duration, Instant};
 use crate::error::{Context as _, Result, bail};
 
 use crate::arch::Arch;
+use crate::breakpoint_kill;
 use crate::commands::test::cases::CaseArgs;
 use crate::context::Context;
 use crate::debug_stub;
@@ -159,6 +167,19 @@ const INPUT_DRIVER: &str = "/system/services/drivers/virtio-input";
 /// class's next ordinal. Kept in sync with `shared/device-tracker`.
 const INPUT_REPLACED: &str = "[terminal] input driver at ordinal 1";
 
+/// The serial driver: its process name (its install path, which devmgr creates
+/// it with as its `argv[0]`), its binary under the sysroot, and the function the
+/// kill breaks on, which the driver runs on every kick of its transmitter, the
+/// terminal's reads among them, and out of line in both profiles. Kept in sync
+/// with `services/drivers/serial/src/main.rs`.
+const SERIAL_DRIVER_NAME: &str = "/system/services/drivers/serial";
+const SERIAL_DRIVER_BINARY: &str = "system/services/drivers/serial";
+const SERIAL_DRIVER_FUNCTION: &str = "<serial::Transmitter>::service";
+
+/// The terminal's line once it holds the serial driver devmgr restarted at the
+/// class's next ordinal. Kept in sync with `shared/device-tracker`.
+const SERIAL_REPLACED: &str = "[terminal] serial driver at ordinal 1";
+
 /// Budget for the stub's answer to the host's first request: the stub
 /// answers once its look for the target at its start has ended
 /// (`services/gdbstub/src/main.rs`).
@@ -167,7 +188,7 @@ const FIRST_ANSWER_TIMEOUT: Duration = Duration::from_mins(2);
 /// Budget for any later answer of the stub.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Overall wall-clock budget for boot, the four rounds, and the restart.
+/// Overall wall-clock budget for boot, the five rounds, and the two restarts.
 const TIMEOUT: Duration = Duration::from_mins(5);
 
 /// Where the test stands.
@@ -186,6 +207,11 @@ enum Round
     Killed,
     /// The keyboard sequence again, after the restart.
     Restarted,
+    /// The serial driver is killed; waiting for the terminal to hold the
+    /// restarted one.
+    SerialKilled,
+    /// The serial sequence again, after the restart.
+    SerialRestarted,
     Passed,
 }
 
@@ -202,6 +228,8 @@ impl Round
             Self::Apps(_) => "app round",
             Self::Killed => "input restart (the terminal never held the restarted driver)",
             Self::Restarted => "input restart round",
+            Self::SerialKilled => "serial restart (the terminal never held the restarted driver)",
+            Self::SerialRestarted => "serial restart round",
             Self::Passed => "none",
         }
     }
@@ -232,6 +260,9 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
     // Removed on every return, after QEMU is reaped below.
     let sockets = SocketDir::create()?;
     let sock_path = sockets.socket("terminal.qmp")?;
+    let gdb_sock = sockets.socket("terminal.gdb")?;
+    let serial_driver =
+        breakpoint_kill::resolve_installed(ctx, SERIAL_DRIVER_BINARY, SERIAL_DRIVER_FUNCTION)?;
     let debug_port = crate::util::debug_port_or_free(None)?;
 
     let spec = QemuLaunchSpec {
@@ -250,7 +281,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
         numa_nodes: 1,
         mem_mib: args.mem,
         display: QemuDisplay::Headless,
-        gdb: GdbMode::Off,
+        gdb: GdbMode::Unix(&gdb_sock),
         qmp_socket: Some(&sock_path),
         qmp_wait: false,
         vmgenid_guid: Some("auto"),
@@ -294,6 +325,8 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
         arch: args.arch,
         qmp: &sock_path,
         debug_port,
+        gdb_sock: &gdb_sock,
+        serial_driver: &serial_driver,
         qemu_stdin,
         round: Round::Boot,
         transcript: String::new(),
@@ -322,7 +355,9 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
     let _ = reader.join();
 
     driven?;
-    step("terminal interactive test: PASS (keyboard + serial input, apps, input restart)");
+    step(
+        "terminal interactive test: PASS (keyboard + serial input, apps, input and serial restart)",
+    );
     Ok(())
 }
 
@@ -334,6 +369,10 @@ struct Test<'a>
     qmp: &'a Path,
     /// The host port the debug port is attached on.
     debug_port: u16,
+    /// QEMU's gdbstub socket, which the serial driver is killed through.
+    gdb_sock: &'a Path,
+    /// The serial driver's function the kill breaks on.
+    serial_driver: &'a breakpoint_kill::Function,
     /// The guest's serial receive line.
     qemu_stdin: ChildStdin,
     round: Round,
@@ -460,10 +499,7 @@ impl Test<'_>
             {
                 // On a fresh transcript, the same sequence on the guest UART.
                 self.next(Round::SerialRx);
-                self.qemu_stdin
-                    .write_all(SERIAL_INPUT)
-                    .and_then(|()| self.qemu_stdin.flush())
-                    .context("serial RX injection failed")?;
+                self.write_serial(SERIAL_INPUT)?;
             }
             Round::SerialRx if round_done => self.app_turn(0)?,
             Round::Apps(turn) =>
@@ -486,22 +522,64 @@ impl Test<'_>
                 self.next(Round::Restarted);
                 qmp::inject_events(self.qmp, EVENTS).context("QMP key injection failed")?;
             }
-            // The shell's prompt came before the transcript was cleared, and the
-            // next one waits on a line no later output ends.
-            Round::Restarted
-                if self.transcript.contains(CHILD_LINE)
-                    && is_subsequence(&self.transcript, ECHO_SUBSEQUENCE) =>
+            Round::Restarted if self.sequence_shown() => self.kill_serial_driver()?,
+            Round::SerialKilled if line.contains(SERIAL_REPLACED) =>
             {
-                self.round = Round::Passed;
+                self.next(Round::SerialRestarted);
+                self.write_serial(SERIAL_INPUT)?;
             }
+            Round::SerialRestarted if self.sequence_shown() => self.round = Round::Passed,
             Round::Boot
             | Round::Keyboard
             | Round::SerialRx
             | Round::Killed
             | Round::Restarted
+            | Round::SerialKilled
+            | Round::SerialRestarted
             | Round::Passed =>
             {}
         }
+        Ok(())
+    }
+
+    /// Whether a restart round's transcript shows the sequence's echo and the
+    /// child's output. The shell's prompt came before the transcript was cleared,
+    /// and the next one waits on a line no later output ends.
+    fn sequence_shown(&self) -> bool
+    {
+        self.transcript.contains(CHILD_LINE) && is_subsequence(&self.transcript, ECHO_SUBSEQUENCE)
+    }
+
+    /// Write `input` to the guest UART.
+    fn write_serial(&mut self, input: &[u8]) -> Result<()>
+    {
+        self.qemu_stdin
+            .write_all(input)
+            .and_then(|()| self.qemu_stdin.flush())
+            .context("serial RX injection failed")
+    }
+
+    /// Kill the serial driver at [`SERIAL_DRIVER_FUNCTION`], which it runs on
+    /// each of the terminal's reads, so no trigger is needed.
+    fn kill_serial_driver(&mut self) -> Result<()>
+    {
+        let lines: Vec<&str> = self.log.lines().collect();
+        let bias = breakpoint_kill::spawn_bias(&lines, SERIAL_DRIVER_NAME).with_context(|| {
+            format!("no procmgr bias line for {SERIAL_DRIVER_NAME} on the serial stream")
+        })?;
+        let killed = breakpoint_kill::kill_at_breakpoint(
+            self.arch,
+            self.gdb_sock,
+            bias,
+            self.serial_driver,
+            breakpoint_kill::Take::Any,
+            || (),
+        )?;
+        step(&format!(
+            "terminal interactive test: moved the serial driver at {:#x} to 0",
+            killed.pc
+        ));
+        self.next(Round::SerialKilled);
         Ok(())
     }
 
@@ -550,10 +628,7 @@ impl Test<'_>
             .context("the app round has no such turn")?;
         self.next(Round::Apps(turn));
         self.turn_shown = false;
-        self.qemu_stdin
-            .write_all(input)
-            .and_then(|()| self.qemu_stdin.flush())
-            .context("serial RX injection failed")
+        self.write_serial(input)
     }
 
     /// Whether the current round has seen the shell's prompt: in its

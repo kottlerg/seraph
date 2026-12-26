@@ -93,9 +93,9 @@ services/svctest/
         │                      #   `run --whole-lines` checks the log
         ├── serial_transmit.rs # With the serial driver's transmitter stopped: numbered lines
         │                      #   written between `serial-burst begin` and `end` answered from
-        │                      #   its ring, a read answered beside a SERIAL_WRITE_SENT write that
-        │                      #   waits until the transmitter is started; `run --whole-lines`
-        │                      #   checks the log
+        │                      #   its ring, a read answered beside more SERIAL_WRITE_SENT writes
+        │                      #   than the driver has service threads, which wait until the
+        │                      #   transmitter is started; `run --whole-lines` checks the log
         ├── thread_exits.rs    # Another process ended through an attach from a worker thread,
         │                      #   then its main thread, each by an exit syscall it is pointed at
         ├── threading.rs       # Threads, per-thread stdio/alloc, TLS, identity, sync primitives;
@@ -575,12 +575,15 @@ The drivers request-gate phase takes granted SENDs on the serial, input, virtio-
 endpoints through `caps[7]`, `caps[8]`, `caps[16]` and `caps[19]` (`QUERY_DEVICE`), and requires
 each driver's gate to refuse, as `GateCheck` (`ipc_util/gate.rs`) checks it, a label the driver does
 not serve, a real fault message, and a word or a cap more or fewer than each of its labels admits,
-the caps deleted. A `SERIAL_WRITE_BYTES` admits every word a message carries, so for it the phase
+the caps deleted. It checks the serial driver's receive side the same way, through a SEND
+`SERIAL_OPEN_RECEIVE` gives it, and that each of the driver's two endpoints refuses the other's
+labels. A `SERIAL_WRITE_BYTES` admits every word a message carries, so for it the phase
 checks that the driver answers `BAD_LENGTH` to one whose words do not carry its length. The
 framebuffer driver is reached through a SEND from `caps[13]`, which has no right, so its gate shows
 the phase its unknown-label and fault refusals alone; on a headless boot, with no framebuffer
-driver, that case logs `framebuffer case skipped`. The drivers rx-notify flood phase sends the
-serial driver 512 `SERIAL_REGISTER_RX_NOTIFY` calls in each of two cases: a stray SEND, which the
+driver, that case logs `framebuffer case skipped`. The drivers rx-notify flood phase opens the
+serial driver's receive side 512 times, giving each SEND back, and sends 512
+`SERIAL_REGISTER_RX_NOTIFY` calls there in each of two cases: a stray SEND, which the
 driver refuses as not a notification it may signal, deleting it and keeping the one registered
 before, and a fresh notification, which each call stores in place of the one kept before, which it
 deletes; the UART line stays bound to the driver's transmitter. It requires each call's reply and

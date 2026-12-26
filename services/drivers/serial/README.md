@@ -16,13 +16,13 @@ serial/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── main.rs                   # Driver entry, bootstrap, the transmitter, the service
-    │                             # threads, and the polled loop
+    ├── main.rs                   # Driver entry, bootstrap, the receive side, the transmitter,
+    │                             # the threads that serve requests, and the polled loop
     ├── lib.rs                    # Host-tested library: the modules below
     ├── ring.rs                   # Single-producer, single-consumer byte ring: TX_RING_BYTES,
     │                             # RX_RING_BYTES
     ├── uart.rs                   # 16550 register offsets and bits, IIR decoding, the IER value
-    ├── wait.rs                   # TX_STALL_MS and the stall watch of a write's wait
+    ├── wait.rs                   # The stall watch of a write's wait
     └── arch/
         ├── mod.rs                # #[cfg(target_arch)] dispatch
         ├── x86_64/mod.rs         # COM1 IoPort (0x3F8): bind the range, read and write a register
@@ -51,6 +51,12 @@ The interrupt cap is optional: without it the driver is polled (§ Transmit and 
 answers reads and writes, and reports `REGISTER_FAILED` to `SERIAL_REGISTER_RX_NOTIFY`, so the
 client's bounded wait polls.
 
+The driver serves two endpoints: the **service endpoint** devmgr creates, for writes, and the
+**receive side**, an endpoint of the driver's own, for reads and RX-notify registrations, which a
+client opens on the service endpoint (§ Messages). The driver makes the receive side beneath the
+service endpoint in the derivation tree, so devmgr's revoke of the service endpoint, when it
+withdraws the driver, takes every client's capability on both.
+
 The driver is debuggable, and a fault of it reaches the crash service like any driver's. logd writes
 every log line to it, each ending with a zero-length `SERIAL_WRITE_SENT` write, from its serial
 sink's writer thread, the only logd thread that waits on the driver; a debug-authority holder that
@@ -64,13 +70,12 @@ for, and answers a write that waits on it `STALLED` after `TX_STALL_MS` (§ Tran
 devmgr creates it with its install path `/system/services/drivers/serial` as its `argv[0]`, under
 which procmgr's `LIST_PROCESSES` names it to a debugger.
 
-The bootstrap is the resource list (`driver_binding::resources`), decoded with
-`PlatformDelivery`: the register resource, the wired line when present, and in the end round the
-service endpoint and the driver's devmgr query cap.
-Once the UART is set up, and with the line the service threads started, the driver reports
-`devmgr_labels::DRIVER_READY` on that cap, immediately before it serves the UART, and exits when
-devmgr refuses it: devmgr serves the
-driver's endpoint only after the report, and withdraws it when the driver dies.
+The bootstrap is the resource list (`driver_binding::resources`), decoded with `PlatformDelivery`:
+the register resource, the wired line when present, and in the end round the service endpoint and
+the driver's devmgr query cap. Once the UART is set up, and with the line the threads that serve
+requests started, the driver reports `devmgr_labels::DRIVER_READY` on that cap, immediately before
+it serves the UART, and exits when devmgr refuses it: devmgr serves the driver's endpoint only after
+the report, and withdraws it when the driver dies.
 
 Clients obtain a read/write cap through devmgr, not svcmgr: a UART is a device,
 not a service
@@ -78,7 +83,8 @@ not a service
 devmgr answers `devmgr_labels::QUERY_DEVICE` by minting
 a `SEND_GRANT` cap on the driver's service endpoint badged with
 `serial_labels::WRITE_AUTHORITY` | `serial_labels::READ_AUTHORITY`. The caller sends it on the
-`serial` class SEND, whose badge carries those rights.
+`serial` class SEND, whose badge carries those rights. logd, the terminal, and svcmgr, for its
+emergency print, hold that class SEND in a default image.
 
 The boot-phase ownership of console output (bootloader → kernel early console →
 init-logd direct-UART fallback → this driver) is described in
@@ -88,21 +94,34 @@ init-logd direct-UART fallback → this driver) is described in
 
 ## Messages
 
-Three synchronous operations. Labels are defined in `shared/ipc::serial_labels`;
-error codes in `shared/ipc::serial_errors`. A read never waits, and a write waits only for room
-in the transmit ring or, when it asks, for its bytes to leave the UART, so a client of the
-endpoint (logd, the terminal's output) is not held by another's write: with the line, several
-service threads serve the endpoint, and a read is answered while a write waits (§ Transmit and
-receive). The debug port's
-[virtio-console driver](../virtio/console/README.md) serves the same three operations with the
-same wire shapes; its README states where its behaviour differs (a write waits for the device,
-and a registration takes any notification cap, where this driver refuses a cap that is not a
-notification with the `NOTIFY` right).
+Four synchronous operations on two endpoints. Labels are defined in `shared/ipc::serial_labels`;
+error codes in `shared/ipc::serial_errors`.
+
+| Endpoint | Operations | Request gate's table |
+|---|---|---|
+| service endpoint | `SERIAL_WRITE_BYTES`, `SERIAL_OPEN_RECEIVE` | `serial_labels::TABLE` |
+| receive side | `SERIAL_READ_BYTES`, `SERIAL_REGISTER_RX_NOTIFY` | `serial_labels::RECEIVE_TABLE` |
+
+An endpoint is one queue, served in order, so a request on the service endpoint waits behind the
+writes ahead of it, whoever sent them: a holder of the write right that keeps writes waiting
+delays logd's lines, the terminal's output and the opening of a receive side by the time its own
+writes take, each of which a stalled UART holds for `TX_STALL_MS` at most (**Stall.** below). A
+read is served on the receive side, so with the line no write delays it (§ Transmit and receive);
+without the line it waits for one write in flight at most.
+
+A client opens the receive side once for each driver instance and keeps the capability; it opens
+it again on the instance devmgr serves after a restart, and registers its notification there again
+(`serial_labels::ReceiveSide` does both). The debug port's
+[virtio-console driver](../virtio/console/README.md) serves the same operations on two endpoints of
+its own, with the same wire shapes and the same answers; its README states what differs in it: a
+write waits for the device whether or not it carries `SERIAL_WRITE_SENT`.
+
 Every request passes the request gate ([docs/ipc-design.md](../../../docs/ipc-design.md) § Request
-Contract) before the driver reads it: one that `serial_labels::TABLE` does not admit, on a badge
+Contract) before the driver reads it: one that its endpoint's table does not admit, on a badge
 without the right each label names below, or with another number of data words or capabilities than
-the label's, is answered `ipc::gate::REQUEST_REFUSED`, its caps deleted. The driver keeps no cap but
-the notification of an accepted `SERIAL_REGISTER_RX_NOTIFY`, and deletes that of a refused one.
+the label's, is answered `ipc::gate::REQUEST_REFUSED`, its caps deleted. The driver keeps no cap of
+a client's but the notification of an accepted `SERIAL_REGISTER_RX_NOTIFY`, and deletes that of a
+refused one.
 
 ### Label 1: `SERIAL_WRITE_BYTES`
 
@@ -143,13 +162,33 @@ flag `SERIAL_WRITE_SENT` in bit 32; the bytes are packed into the data words. Ga
 | label | `0` (`SUCCESS`), `6` (`STALLED` — the transmitter took no byte for `TX_STALL_MS`), or `2` (`BAD_LENGTH` — the label's length is past the bytes the data words carry) |
 | data[0] | with `STALLED`, the count of the call's bytes the driver took (**Stall.** above), at most `byte_len`; no data otherwise |
 
+### Label 4: `SERIAL_OPEN_RECEIVE`
+
+Ask for a capability on the receive side. The reply carries a new `SEND_GRANT` capability on it,
+since a registration transfers a capability, badged with `READ_AUTHORITY` alone. The driver keeps
+nothing of it: a client may open as often as it likes and deletes each capability it is done with,
+and one whose reply finds no caller is deleted. Gated by `READ_AUTHORITY`.
+
+**Request:**
+
+| Field | Value |
+|---|---|
+| label | `4` — `SERIAL_OPEN_RECEIVE` |
+
+**Reply:**
+
+| Field | Value |
+|---|---|
+| label | `0` (`SUCCESS`), or `7` (`OPEN_FAILED` — the driver could not derive the capability) |
+| caps[0] | with `SUCCESS`, the `SEND_GRANT` on the receive side; no cap otherwise |
+
 ### Label 2: `SERIAL_READ_BYTES`
 
-Take the bytes received and not yet read, up to 512. Non-blocking: with the line, the driver
-takes them from its receive ring, which the transmitter fills from the UART on the receive
-interrupt; without, it reads the receive register while the line-status data-ready bit is set.
-It replies at once, and a zero-byte reply is normal. The reply mirrors the write wire shape in
-reverse: the byte count rides the label's high bits, the bytes are packed in the data words.
+On the receive side. Take the bytes received and not yet read, up to 512. Non-blocking: with the
+line, the driver takes them from its receive ring, which the transmitter fills from the UART on the
+receive interrupt; without, it reads the receive register while the line-status data-ready bit is
+set. It waits for no byte, and a zero-byte reply is normal. The reply mirrors the write wire shape
+in reverse: the byte count rides the label's high bits, the bytes are packed in the data words.
 Gated by `READ_AUTHORITY`.
 
 **Request:**
@@ -167,12 +206,12 @@ Gated by `READ_AUTHORITY`.
 
 ### Label 3: `SERIAL_REGISTER_RX_NOTIFY`
 
-Register a notification the driver signals when received bytes arrive: the transmitter signals
-it each time it moves bytes from the UART into the receive ring. The
-client then loops (drain with `SERIAL_READ_BYTES`, wait on its notification
-with a bounded timeout). An accepted registration replaces the one before it, whose notification
-the driver deletes; a refused one deletes the supplied notification and leaves the earlier
-binding in place. Gated by `READ_AUTHORITY`.
+On the receive side. Register a notification the driver signals when received bytes arrive: the
+transmitter signals it each time it moves bytes from the UART into the receive ring. The client then
+loops (drain with `SERIAL_READ_BYTES`, wait on its notification with a bounded timeout). An accepted
+registration replaces the one before it, whose notification the driver deletes; a refused one
+deletes the supplied notification and leaves the earlier binding in place. Gated by
+`READ_AUTHORITY`.
 
 **Request:**
 
@@ -213,14 +252,17 @@ terminal uses 20 ms), which is also how it polls a driver without the line.
 ### Threads
 
 With the line, the driver's main thread is the transmitter, the only thread that touches the UART
-(on x86-64 its I/O port range is bound to that thread), and `SERVICE_THREADS` (3) service
-threads serve the endpoint. They share two rings
-([`src/ring.rs`](src/ring.rs)), each with one producer and one consumer that meet only in
-atomics: the transmit ring (`TX_RING_BYTES`, 4 KiB), which the service threads append to and the
-transmitter drains, and the receive ring (`RX_RING_BYTES`, 1 KiB), which the transmitter fills
-and the service threads take from. The service threads take turns at their side of each ring
-under a lock of its own, which the transmitter never takes, so a transmitter a debugger stopped
-holds no read, and no write but one that waits on it and the writes behind that write's lock.
+(on x86-64 its I/O port range is bound to that thread), `SERVICE_THREADS` (2) service threads serve
+the service endpoint, and one more thread serves the receive side. They share two rings
+([`src/ring.rs`](src/ring.rs)), each with one producer and one consumer that meet only in atomics:
+the transmit ring (`TX_RING_BYTES`, 4 KiB), which the service threads append to and the transmitter
+drains, and the receive ring (`RX_RING_BYTES`, 1 KiB), which the transmitter fills and the receive
+side's thread takes from. The service threads take turns at their side of the transmit ring under a
+lock the transmitter never takes, so a transmitter a debugger stopped holds no write but one that
+waits on it, the writes behind that write's lock, and, once each service thread holds such a write,
+the requests behind them in the service endpoint's queue. It holds no read, but for one behind a
+registration that waits for a transmitter stopped while it signals the notification registered
+before: the two share a lock over that notification.
 
 ### Transmit
 
@@ -256,9 +298,9 @@ stops reading. A read that takes bytes kicks the transmitter, which turns the in
 
 A write waits on the transmitter in two places: for room in the transmit ring, and for `TEMT` when
 it carries `SERIAL_WRITE_SENT`. Each wait ends `STALLED` once the transmitter has made no
-progress for `TX_STALL_MS` (1000 ms): it loaded no byte and saw none leave
+progress for `serial_labels::TX_STALL_MS` (1000 ms): it loaded no byte and saw none leave
 ([`src/wait.rs`](src/wait.rs)). A transmitter that moves slowly holds the writer as long as it
-keeps moving. A read waits on nothing.
+keeps moving. A read waits on neither.
 
 ### The UART
 
@@ -275,10 +317,12 @@ status register whatever the identification register said.
 ### Polled
 
 Without the line, or when the interrupt-driven set-up fails before a service thread runs (a
-notification, a thread, or the line's registration), the main thread alone serves the endpoint
-and drives the UART itself: a write polls the line status register for each byte, and a read
-drains the UART's receive FIFO. A read then waits behind a write in flight, since one thread
-serves both, and an RX-notify registration is refused.
+notification, a thread, or the line's registration), the main thread alone serves both endpoints
+through a wait set and drives the UART itself: a write polls the line status register for each byte,
+and a read drains the UART's receive FIFO. The wait set returns the endpoints that hold a request
+in turn, and the thread takes one request from each at its turn, so a read waits for one write in
+flight at most. That write ends `TX_STALL_MS` after the UART stops taking bytes, so a stalled UART
+holds the read for up to that bound. An RX-notify registration is refused.
 
 ---
 

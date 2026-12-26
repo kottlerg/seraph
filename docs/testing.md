@@ -669,7 +669,7 @@ to one reader. So input is tested *through* the terminal.
 
 `cargo xtask test terminal` boots QEMU with a QMP control socket, waits for the
 terminal's `terminal: READY for injection` marker, then drives both input
-sources and a restart of the input driver in one boot (command reference:
+sources and a restart of the input and of the serial driver in one boot (command reference:
 [xtask/README.md § The `terminal` case](../xtask/README.md#the-terminal-case)):
 
 1. **Keyboard round** — inject a known key sequence via QMP `input-send-event`
@@ -692,6 +692,11 @@ sources and a restart of the input driver in one boot (command reference:
    1, and, on a cleared transcript, the keyboard sequence injected again must give
    the same echo and child output, which a terminal still holding the dead
    driver never shows.
+5. **Serial restart round** — the host kills the serial driver through QEMU's gdbstub, at a hardware
+   breakpoint in its code, and devmgr restarts it. The terminal must log that it holds the instance
+   at ordinal 1, and, on a cleared transcript, the sequence written to the guest UART again must
+   give the same echo and child output, which a terminal that has not opened the new instance's
+   receive side never shows.
 
 Once the rounds pass, the host checks the boot's serial log: init-logd's
 window, up to its `handover complete` line, holds whole console lines only,
@@ -704,7 +709,7 @@ Unlike the other harnesses the verdict is computed by the host (the terminal
 cannot know the expected sequence), and the host kills QEMU on success. The
 driver carries no test hooks — injection happens at the hardware boundary, so
 the whole stack (device → decode/IRQ → IPC → terminal → child → output) is
-exercised as in production. All four rounds run on both arches.
+exercised as in production. All five rounds run on both arches.
 
 The terminal autostarts on a normal boot, and the test stages the GDB stub itself
 and removes it again, so no recipe staging is needed; just build, repack, and run
@@ -1255,33 +1260,33 @@ first or the second check on its boot's own log
 ### Console whole lines
 
 svctest's `console_whole_lines` phase, before the `logd_sinks` phases (whose stopped serial driver
-leaves logd's serial sink dropping lines until it writes again), has four threads log numbered
-lines between `whole-lines begin` and `whole-lines end senders=4 lines=N` for up to 3 s, while the
+leaves logd's serial sink dropping lines until it writes again), has four threads log numbered lines
+between `whole-lines begin` and `whole-lines end senders=4 lines=N` for up to 3 s, while the
 `program-modes relrofault` fixture faults in a loop and `capexhaust` wedges its CSpace. The guest
 cannot read its own serial output, so `cargo xtask run --whole-lines <TAG>` checks a passing run's
 log: between `<TAG> begin` and `<TAG> end ...` every line is one console line and each sender's
 numbered lines arrive whole, in order, none missing. One span is exempt: on a loaded host the
 kernel's log reader can stall, and from the kernel's report of the stall to its record of the
 reader's next attach the kernel writes its lines directly, where they can tear a userspace line
-([core/kernel/docs/kernel-log.md](../core/kernel/docs/kernel-log.md) § Readers). A line inside
-that span that is not one console line is torn and accepted, and a numbered line torn there counts
-as not seen: a sender's numbers may skip, and the end line's counts may exceed the lines seen, by
-no more than the span's torn lines hold, one each. A tear, a skip or a reorder anywhere else
-fails, as does a tear after a stall report with no record of the next attach. A passing run
-whose window a span reached says so in a `note:` line naming the span's log lines. A run whose
-check fails is `FAIL`; a `QEMU-CRASH` run is not checked. svctest's `serial_transmit` phase, right
-after it, writes numbered lines to the serial driver itself between `serial-burst begin` and
-`serial-burst end senders=1 lines=N` while the driver's transmitter is stopped, so their bytes wait
-in the driver's transmit ring until it is started again, and the same check reads them. svctest's
+([core/kernel/docs/kernel-log.md](../core/kernel/docs/kernel-log.md) § Readers). A line inside that
+span that is not one console line is torn and accepted, and a numbered line torn there counts as not
+seen: a sender's numbers may skip, and the end line's counts may exceed the lines seen, by no more
+than the span's torn lines hold, one each. A tear, a skip or a reorder anywhere else fails, as does
+a tear after a stall report with no record of the next attach. A passing run whose window a span
+reached says so in a `note:` line naming the span's log lines. A run whose check fails is `FAIL`; a
+`QEMU-CRASH` run is not checked. svctest's `serial_transmit` phase, right after it, writes numbered
+lines to the serial driver itself between `serial-burst begin` and `serial-burst end senders=1
+lines=N` while the driver's transmitter is stopped, so their bytes wait in the driver's transmit
+ring until it is started again, and the same check reads them. It also requires a read to be
+answered while more `SERIAL_WRITE_SENT` writes wait than the driver has service threads. svctest's
 `logd_flood` phase, before the `logd_sinks` phases, logs probe lines `log-flood t=0 n=<n> len=<len>
 <payload>` between `log-flood begin` and `log-flood end` while two processes flood logd, and the
-same check reads them. The svctest cell's CI boot passes
-`--whole-lines whole-lines --whole-lines serial-burst --whole-lines log-flood`
-([docs/console-model.md](console-model.md);
-[xtask/README.md](../xtask/README.md#classified-boots---runs)). It also passes
-`--fail-also 'logd_sinks: a debug line no default sink shows'`: svctest's `logd_sinks` phase logs
-that line at debug and requires it in logd's history, and the serial sink, at its default level of
-info, must not write it ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Settings).
+same check reads them. The svctest cell's CI boot passes `--whole-lines whole-lines --whole-lines
+serial-burst --whole-lines log-flood` ([docs/console-model.md](console-model.md);
+[xtask/README.md](../xtask/README.md#classified-boots---runs)). It also passes `--fail-also
+'logd_sinks: a debug line no default sink shows'`: svctest's `logd_sinks` phase logs that line at
+debug and requires it in logd's history, and the serial sink, at its default level of info, must not
+write it ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Settings).
 
 The crash service cannot cover every process. init, memmgr, and procmgr are not created by procmgr,
 and the debug port's virtio-console driver and crashd declare themselves undebuggable, as svctest
@@ -2351,8 +2356,8 @@ surface.
     device completes is in the host's page cache: no cell tests that a completed write survives a
     crash of the host, nor what a write costs on storage whose flush is slow;
   - console: the machine's 16550-compatible UART (COM1 on `q35`, the NS16550 on `virt`), through
-    the serial driver: the output of every svctest and usertest boot, and the serial receive round
-    of the `terminal` case;
+    the serial driver: the output of every svctest and usertest boot, and the serial receive and
+    serial restart rounds of the `terminal` case;
   - input: `virtio-keyboard-pci`, through the virtio-input driver: the keyboard and input
     restart rounds of the `terminal` case, and svctest's input checks (the drivers phase's input
     case and the devmgr phase's input ordinal);

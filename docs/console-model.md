@@ -271,7 +271,8 @@ UART interrupt cap — delegated by devmgr at spawn. It is a device driver, not 
 console daemon: no name registry, no log routing, no VT/ANSI. With the interrupt it moves bytes
 through a transmit ring and a receive ring: a write is answered once its bytes are in the
 transmit ring, or with `SERIAL_WRITE_SENT` once they have left the UART, and a read, the
-terminal's serial input source, takes what the receive ring holds without waiting on a write
+terminal's serial input source, is served on an endpoint of its own and takes what the receive ring
+holds without waiting on a write
 ([services/drivers/serial/README.md](../services/drivers/serial/README.md#transmit-and-receive)
 § Transmit and receive). It has no line editing or cooked-mode processing — those live in the
 terminal. Clients

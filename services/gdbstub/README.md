@@ -74,8 +74,9 @@ Framing, command parsing, and the target descriptions are `shared/gdb-rsp`
    [`device_tracker::Device`](../../shared/device-tracker/README.md) on the class, waiting without
    a bound until devmgr serves the class's first live driver, since the port's driver loads with
    devmgr's on-disk batch. The device's tracker keeps the port across devmgr's restart of its
-   driver (logged `debug port driver at ordinal <n>`), and before each read or write the stub
-   registers its RX notification with a driver instance it has not registered with. Bytes the stub
+   driver (logged `debug port driver at ordinal <n>`), and before each read the stub opens the
+   receive side of a driver instance it has not opened, and registers its RX notification there
+   ([services/drivers/serial/README.md](../drivers/serial/README.md) § Messages). Bytes the stub
    writes while the class serves no driver are dropped, as bytes written to a dead one are. A
    missing seed or authority, or a missing target name ends the stub, which logs why; a boot
    without `--debug-port` leaves it waiting.

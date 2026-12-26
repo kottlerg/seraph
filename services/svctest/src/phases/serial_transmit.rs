@@ -4,24 +4,26 @@
 // services/svctest/src/phases/serial_transmit.rs
 
 //! The serial driver answers a write once its bytes are in its transmit ring,
-//! and a read while a write is in flight
+//! and a read whatever writes wait
 //! (`services/drivers/serial/README.md` § Transmit and receive).
 //!
 //! Through the debug authority, the phase attaches to the serial driver and
 //! stops its transmitter, the driver's main thread, the one thread that
-//! touches the UART; its service threads keep serving. On a granted serial
-//! SEND (`devmgr.class.serial`) it then:
+//! touches the UART; its other threads keep serving. On a granted serial
+//! SEND (`devmgr.class.serial`), and on the receive side it opened there before
+//! the stop, it then:
 //!
 //! - writes [`BURST_LINES`] numbered console lines, one `SERIAL_WRITE_BYTES`
 //!   call each, every call to be answered `SUCCESS` within [`CALL_BOUND`]:
 //!   the stopped transmitter takes no byte, so each answer comes from the
 //!   ring;
-//! - starts a zero-length `SERIAL_WRITE_SENT` write on a thread of its own,
-//!   which must stay unanswered while the transmitter is stopped: the burst's
-//!   bytes have not left the UART;
-//! - reads (`SERIAL_READ_BYTES`) while that write is in flight, to be
-//!   answered `SUCCESS` within [`CALL_BOUND`];
-//! - starts the transmitter again, and requires the `SERIAL_WRITE_SENT`
+//! - starts [`SENT_WRITES`] zero-length `SERIAL_WRITE_SENT` writes, more than
+//!   the driver has service threads, each on a thread of its own, which must
+//!   stay unanswered while the transmitter is stopped: the burst's bytes have
+//!   not left the UART;
+//! - reads (`SERIAL_READ_BYTES`) while those writes wait, to be answered
+//!   `SUCCESS` within [`CALL_BOUND`];
+//! - starts the transmitter again, and requires every `SERIAL_WRITE_SENT`
 //!   write to be answered `SUCCESS` after it, once the ring has drained.
 //!
 //! The burst is bracketed by the lines `serial-burst begin` and
@@ -39,7 +41,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ipc::serial_labels::{SERIAL_READ_BYTES, SERIAL_WRITE_BYTES, SERIAL_WRITE_SENT};
+use ipc::serial_labels::{self, SERIAL_READ_BYTES, SERIAL_WRITE_BYTES, SERIAL_WRITE_SENT};
 use ipc::stream_labels::LEVEL_INFO;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, serial_errors};
 
@@ -76,11 +78,16 @@ const PAYLOAD_SPREAD: u64 = 40;
 /// bound (`TX_STALL_MS`, 1 s) and be answered `STALLED`.
 const CALL_BOUND: Duration = Duration::from_millis(500);
 
-/// How long the `SERIAL_WRITE_SENT` write is in flight before the read, so
-/// it has reached a service thread.
+/// The `SERIAL_WRITE_SENT` writes that wait when the read is made: more than
+/// the driver's service threads (`SERVICE_THREADS`, 2), so every one of those
+/// threads holds one and more wait in the service endpoint's queue.
+const SENT_WRITES: usize = 4;
+
+/// How long the `SERIAL_WRITE_SENT` writes are in flight before the read, so
+/// each has reached a service thread or the endpoint's queue.
 const SENT_SETTLE: Duration = Duration::from_millis(50);
 
-/// The bound on the `SERIAL_WRITE_SENT` write's call: past the driver's
+/// The bound on each `SERIAL_WRITE_SENT` write's call: past the driver's
 /// stall bound, so a write the driver refuses is answered, not cut off.
 const SENT_CALL_MS: u32 = 5000;
 
@@ -99,6 +106,9 @@ fn serial_transmit_phase(caps: &Caps)
     let process = super::crash::badge_named(authority, SERIAL_NAME)
         .expect("serial_transmit: LIST_PROCESSES lists no serial driver");
     let lines = burst_lines();
+    // SAFETY: as above.
+    let receive_side = unsafe { serial_labels::open_receive(serial, ipc_buf) }
+        .expect("serial_transmit: the serial driver gave no receive side");
 
     let begin = console_line(&format!("{TAG} begin"));
     let begin_reply = write(serial, 0, &begin, u32::MAX)
@@ -113,7 +123,7 @@ fn serial_transmit_phase(caps: &Caps)
         .first()
         .expect("serial_transmit: the serial attach returned no thread");
     let suspended = Suspended::new(&[transmitter], "serial_transmit: the transmitter");
-    let outcome = with_transmitter_stopped(serial, &lines, suspended);
+    let outcome = with_transmitter_stopped(serial, receive_side, &lines, suspended);
     detach(authority, process, threads);
     let lines_written = outcome.unwrap_or_else(|e| panic!("{e}"));
     let end = console_line(&format!("{TAG} end senders=1 lines={lines_written}"));
@@ -124,9 +134,11 @@ fn serial_transmit_phase(caps: &Caps)
         serial_errors::SUCCESS,
         "serial_transmit: the end line's write refused"
     );
+    let _ = syscall::cap_delete(receive_side);
     let _ = syscall::cap_delete(serial);
     std::os::seraph::log!(
-        "serial_transmit: {lines_written} writes and a read answered with the transmitter stopped"
+        "serial_transmit: {lines_written} writes, and a read beside {SENT_WRITES} waiting \
+         writes, answered with the transmitter stopped"
     );
 }
 
@@ -134,6 +146,7 @@ fn serial_transmit_phase(caps: &Caps)
 /// it run on before they return: the lines written, or the first failure.
 fn with_transmitter_stopped(
     serial: u64,
+    receive_side: u64,
     lines: &[Vec<u8>],
     suspended: Suspended,
 ) -> Result<u64, String>
@@ -141,22 +154,29 @@ fn with_transmitter_stopped(
     let stopped_at = Instant::now();
     let burst = write_burst(serial, lines);
     let answered = Arc::new(AtomicBool::new(false));
-    let sent_write = {
-        let answered = Arc::clone(&answered);
-        std::thread::spawn(move || {
-            let reply = write(serial, SERIAL_WRITE_SENT, &[], SENT_CALL_MS);
-            answered.store(true, Ordering::SeqCst);
-            reply
+    let sent_writes: Vec<_> = (0..SENT_WRITES)
+        .map(|_| {
+            let answered = Arc::clone(&answered);
+            std::thread::spawn(move || {
+                let reply = write(serial, SERIAL_WRITE_SENT, &[], SENT_CALL_MS);
+                answered.store(true, Ordering::SeqCst);
+                reply
+            })
         })
-    };
+        .collect();
     std::thread::sleep(SENT_SETTLE);
-    let read = read(serial);
+    let read = read(receive_side);
     let early = answered.load(Ordering::SeqCst);
     let stopped_ms = stopped_at.elapsed().as_millis();
     drop(suspended);
-    let sent = sent_write
-        .join()
-        .map_err(|_| "serial_transmit: the SERIAL_WRITE_SENT thread panicked".to_string())?;
+    let sent: Vec<_> = sent_writes
+        .into_iter()
+        .map(|sent_write| {
+            sent_write
+                .join()
+                .unwrap_or_else(|_| Err("its thread panicked".to_owned()))
+        })
+        .collect();
     let written = burst?;
     read?;
     if early
@@ -167,16 +187,16 @@ fn with_transmitter_stopped(
              its ring"
         ));
     }
-    match sent
+    if sent
+        .iter()
+        .any(|reply| *reply != Ok(serial_errors::SUCCESS))
     {
-        Ok(serial_errors::SUCCESS) => Ok(written),
-        Ok(label) => Err(format!(
-            "serial_transmit: the SERIAL_WRITE_SENT write was refused ({label:#x})"
-        )),
-        Err(e) => Err(format!(
-            "serial_transmit: the SERIAL_WRITE_SENT write failed ({e})"
-        )),
+        return Err(format!(
+            "serial_transmit: a SERIAL_WRITE_SENT write was not answered SUCCESS once the \
+             transmitter ran again ({sent:?})"
+        ));
     }
+    Ok(written)
 }
 
 /// Write each of `lines` with one plain `SERIAL_WRITE_BYTES` call, each to
@@ -221,29 +241,30 @@ fn write(serial: u64, flags: u64, bytes: &[u8], timeout_ms: u32) -> Result<u64, 
         .map_err(|e| format!("{e:?}"))
 }
 
-/// One `SERIAL_READ_BYTES` call, to be answered `SUCCESS` within
+/// One `SERIAL_READ_BYTES` call on `receive_side`, to be answered `SUCCESS` within
 /// [`CALL_BOUND`].
-fn read(serial: u64) -> Result<(), String>
+fn read(receive_side: u64) -> Result<(), String>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let bound = u32::try_from(CALL_BOUND.as_millis()).unwrap_or(u32::MAX);
     let start = Instant::now();
     let msg = IpcMessage::new(SERIAL_READ_BYTES);
     // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call_timeout(serial, &msg, ipc_buf, bound) }.map_err(|e| {
-        format!("serial_transmit: a read with a write in flight not answered ({e:?})")
-    })?;
+    let reply =
+        unsafe { ipc::ipc_call_timeout(receive_side, &msg, ipc_buf, bound) }.map_err(|e| {
+            format!("serial_transmit: a read beside waiting writes not answered ({e:?})")
+        })?;
     if reply.label & 0xFFFF != serial_errors::SUCCESS
     {
         return Err(format!(
-            "serial_transmit: a read with a write in flight refused ({:#x})",
+            "serial_transmit: a read beside waiting writes refused ({:#x})",
             reply.label
         ));
     }
     if start.elapsed() >= CALL_BOUND
     {
         return Err(format!(
-            "serial_transmit: a read with a write in flight took {} ms",
+            "serial_transmit: a read beside waiting writes took {} ms",
             start.elapsed().as_millis()
         ));
     }

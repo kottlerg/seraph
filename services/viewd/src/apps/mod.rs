@@ -37,7 +37,8 @@
 //!
 //! # Threads and locks
 //!
-//! One thread serves the endpoint; the namespace threads only mint the
+//! One thread serves the endpoint, each request within
+//! `viewd_apps::REQUEST_DEADLINE_MS`; the namespace threads only mint the
 //! roots ([`Apps::root`]), which reads no lock. The sessions, with the
 //! pages they lend, and the trees and opens ([`State`]) each sit under a
 //! lock. The ended opens are dropped with the sessions locked, so the order
@@ -66,6 +67,7 @@ use self::files::OpenFile;
 use self::trees::Trees;
 use crate::tmpfs::pages::Pages;
 use crate::tmpfs::{INDEX_WINDOW_PAGES, SESSION_WINDOW_PAGES};
+use crate::walk;
 
 /// Pages the window of the opens' nodes reserves: room for every open's page
 /// of each level of a tree of the longest file.
@@ -224,7 +226,22 @@ impl Apps
                 }
             };
             guard.on_success();
-            pending = self.answer(&msg, &mut sweeps, &mut reply);
+            // A store's server that does not answer holds the thread to the
+            // request's deadline, and fails that request alone.
+            let (undo, passed) = walk::within(viewd_apps::REQUEST_DEADLINE_MS, || {
+                let undo = self.answer(&msg, &mut sweeps, &mut reply);
+                (undo, walk::call_left().is_zero())
+            });
+            pending = undo;
+            if passed
+            {
+                // The log drops a line past the deadline, so what the request
+                // logged at its failure is lost; this line stands for it.
+                std::os::seraph::log!(
+                    warn: "apps: a request was ended at its deadline of {} ms",
+                    viewd_apps::REQUEST_DEADLINE_MS
+                );
+            }
         }
     }
 

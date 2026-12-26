@@ -38,7 +38,9 @@ mod node;
 pub mod property;
 mod serve;
 
-pub use admit::{First, PROCMGR_BUSY_WAIT_MS, Precedence, Unadmitted, wait_admitted};
+pub use admit::{
+    First, PROCMGR_BUSY_WAIT_MS, Precedence, REQUEST_DEADLINE_MS, Unadmitted, wait_admitted,
+};
 pub use check::{
     Checked, Fault, FileCheck, HeapCache, NodeCache, Sha512Tree, TreeHash, Walk, hash_at,
 };

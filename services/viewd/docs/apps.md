@@ -38,8 +38,9 @@ on a sender's server). The view service then sends it again after `ipc::procmgr_
 `BUSY` past it leaves the app with no tree for that request, logged with `BUSY` as the cause, and
 the next request on the app tries again. procmgr's own read of an app from the tree makes the
 verification at the tree's first reach while its request holds one of the places, and bounds its
-call on the tree at `FILE_CAP_CALL_TIMEOUT_MS` (10 s), so the wait ends within half of that call's
-bound. The verification is kept for the view's life. The
+call on the tree at `FILE_CAP_CALL_TIMEOUT_MS` (10 s), so the view service answers every request on
+a tree, the verification and its wait included, within `REQUEST_DEADLINE_MS` (8 s)
+(§ Threads and locks). The verification is kept for the view's life. The
 view service then reads `seal` and its sub-listings from the store itself, checks the body's SHA-512
 against the seal hash, the identifier the seal states against the row's, and each sub-listing
 against its reference (`objsig::app::Listing::open`), so the lines it builds the tree from are those
@@ -215,7 +216,18 @@ waits behind it, up to `PROCMGR_BUSY_WAIT_MS`. The wait is no guarantee of admis
 procmgr's places for the senders other than the fatal services are held by requests that wait on
 this endpoint, the request the reach serves among them, neither ends while the thread waits, so the
 verification cannot be admitted: the wait ends at its bound, not earlier, and the app has no tree
-for that request. No request reads more of the store than two blocks and the nodes of their paths,
+for that request.
+
+The store's file server is another process, which can take a request and never answer it. So every
+request on the apps endpoint has one deadline, `REQUEST_DEADLINE_MS` (8 s) from its receipt: each
+call it makes, on the store or on procmgr, is given what remains of it
+(`std::os::seraph::with_call_deadline`), and one it ends fails that request with `IO_ERROR`, logged,
+and gives the thread to the next, on an app of another store as on the same. A client that goes on
+asking for an app on such a store holds the thread for that time at each request, and the others'
+requests wait behind it. The deadline ends before the caller's own bound on its call, 10 s for
+procmgr and for a walk of the view, so the caller is there for the answer.
+
+No request reads more of the store than two blocks and the nodes of their paths,
 one a level, or the whole of a seal file, at most `objsig::app::SEAL_OBJECT_MAX`, so a request holds
 the thread for a bounded number of store reads whatever the file's length
 ([docs/limits.md](../../../docs/limits.md) § Other services gives the measured cost). The namespace

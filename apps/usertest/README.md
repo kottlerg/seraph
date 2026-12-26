@@ -102,14 +102,15 @@ which crosses into the owner's storage. The session's in-memory trees are checke
 absent from `/scratch` and one made in `/scratch` from `/temp`; `/temp` holds no `runtime`, and a
 file made in `/runtime` is absent from `/temp`; a socket bound in `/runtime` takes a connection by
 its path, answers a call on the binder's receive cap with the connection's nonzero badge, and once
-removed leaves neither cap in its slot, revoked; and a FIFO made in `/runtime` carries bytes and a
-doorbell from its write end to its read end, and finds a new pipe at the open after an end closed
-it. std reads the socket and the FIFO, by path and in `/runtime`'s listing, as neither a file nor a
-directory. A bind and a FIFO through a cap on `/runtime` whose rights leave the new node's cap none
-are refused `PERMISSION_DENIED` and make nothing; a create that carries a capability it does not
-take makes its file and leaves the view service no copy of it; an `FS_READ` of `/runtime` itself is
-refused `INVALID_BADGE`; and `NS_LOOKUP` of a directory in `/runtime` that holds a file gives it the
-size hint 0. Each file the key `APP_FILES` names is read under `/apps`
+removed leaves neither cap in its slot, revoked; the calls on a socket whose binder has deleted its
+receive cap, one that waits and later ones, return `NoReceiver`; and a FIFO made in `/runtime`
+carries bytes and a doorbell from its write end to its read end, and finds a new pipe at the open
+after an end closed it. std reads the socket and the FIFO, by path and in `/runtime`'s listing, as
+neither a file nor a directory. A bind and a FIFO through a cap on `/runtime` whose rights leave the
+new node's cap none are refused `PERMISSION_DENIED` and make nothing; a create that carries a
+capability it does not take makes its file and leaves the view service no copy of it; an `FS_READ`
+of `/runtime` itself is refused `INVALID_BADGE`; and `NS_LOOKUP` of a directory in `/runtime` that
+holds a file gives it the size hint 0. Each file the key `APP_FILES` names is read under `/apps`
 ([services/viewd/docs/apps.md](../../services/viewd/docs/apps.md)): a file named with its length and
 seed is read whole, through page reads (`FS_READ_MEMORY`) and through inline reads, and across each
 of its blocks' bounds in one `FS_READ`, and found to hold the pattern the pack writes with that

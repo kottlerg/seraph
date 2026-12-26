@@ -1296,9 +1296,11 @@ and the name in `bytes(0, &name)`; it takes neither `FS_CREATE` flag.
 
 **Reply (success)**: `label = 0`, `data[0]` = `NodeKind` (= Socket),
 `caps[0]` = node cap for the socket, carrying the parent cap's rights
-narrowed to the socket's; `caps[1]` = a receive cap on the socket's
-endpoint. No other request hands out a receive cap on it: the binder
-alone answers the socket's connections.
+narrowed to the socket's; `caps[1]` = the one receive cap on the socket's
+endpoint. The driver keeps none and no other request hands one out: the
+binder alone answers the socket's connections, and once its cap is gone
+their calls return `NoReceiver`. A reply that is not delivered removes the
+socket again.
 
 **Errors**: as `FS_MKDIR`'s; and `PERMISSION_DENIED` when the badge
 carries neither `STAT` nor `WRITE`, so the socket's cap would carry no

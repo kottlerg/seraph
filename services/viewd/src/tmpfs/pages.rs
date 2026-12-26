@@ -33,8 +33,8 @@ use super::rendezvous::{FifoObject, RING_CAPACITY, SocketObject};
 
 /// General capability slots below which viewd tops its `CSpace` up before
 /// it takes a page: a request's pages (a write of a page's worth takes a data
-/// page and up to three index pages, and a create a record page), a session's
-/// or an open's slots, the namespace threads' forwards, and the apps
+/// page and up to three index pages, and a create a record page), a session's,
+/// an open's or a socket's slots, the namespace threads' forwards, and the apps
 /// thread's read page and the caps it hands over.
 const CSPACE_LOW_WATER: u64 = 64;
 
@@ -263,22 +263,26 @@ impl Pages
         );
     }
 
-    /// A socket's object: its page and the endpoint retyped from it, beneath
-    /// the anchor.
+    /// A socket's object: its page, the endpoint retyped from it, and its
+    /// caps, beneath an anchor of the socket's own under these pages'.
     fn make_socket(&mut self) -> Option<Object>
     {
         let anchor = self.anchor()?;
         let page = self.grant_unmapped()?;
-        match syscall::cap_create_endpoint_anchored(page.cap, anchor)
-        {
-            Ok(endpoint) => Some(
-                SocketObject {
+        let made = syscall::cap_derive(anchor, syscall_abi::RIGHTS_EP_SEND).and_then(|own| {
+            endpoint_caps(page.cap, own)
+                .inspect_err(|_| Self::end_object(own))
+                .map(|(send, receive)| SocketObject {
                     page,
-                    endpoint,
+                    anchor: own,
+                    send,
                     connections: 0,
-                }
-                .object(),
-            ),
+                    receive,
+                })
+        });
+        match made
+        {
+            Ok(socket) => Some(socket.object()),
             Err(e) =>
             {
                 release_page(page);
@@ -386,7 +390,7 @@ impl Pages
             Kind::Socket =>
             {
                 let socket = SocketObject::of(object);
-                Self::end_object(socket.endpoint);
+                Self::end_object(socket.anchor);
                 release_page(socket.page);
             }
             Kind::Fifo =>
@@ -419,6 +423,19 @@ impl Pages
             std::os::seraph::log!(warn: "tmpfs: a page could not be unmapped; it stays held");
         }
     }
+}
+
+/// An endpoint retyped from `page` beneath `anchor`: a cap on it that sends
+/// and grants, and its one cap that receives. The cap the retype answers has
+/// every right, so it is deleted, which leaves the two beneath `anchor`. On an
+/// error, whatever was made is left beneath `anchor`, for its revoke to end.
+fn endpoint_caps(page: u64, anchor: u64) -> Result<(u64, u64), i64>
+{
+    let endpoint = syscall::cap_create_endpoint_anchored(page, anchor)?;
+    let send = syscall::cap_derive(endpoint, syscall_abi::RIGHTS_EP_SEND_GRANT)?;
+    let receive = syscall::cap_derive(endpoint, syscall_abi::RIGHTS_EP_RECEIVE)?;
+    syscall::cap_delete(endpoint)?;
+    Ok((send, receive))
 }
 
 const _: () = assert!(SOURCE_WORDS >= 2);

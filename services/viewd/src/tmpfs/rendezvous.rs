@@ -10,9 +10,9 @@
 //! § Sockets and FIFOs).
 //!
 //! A socket is an endpoint viewd retypes from a page charged to the tree's
-//! node: its binder holds the only receive cap, and each connect hands out
-//! a send cap badged with a connection number the socket never repeats. A
-//! FIFO is one pipe, shmem's SPSC ring on a page charged to the tree's node
+//! node: its binder holds the only receive cap, so its callers get
+//! `NoReceiver` once the binder is gone, and each connect hands out a send
+//! cap badged with a connection number the socket never repeats. A FIFO is one pipe, shmem's SPSC ring on a page charged to the tree's node
 //! and two notifications, data and space, retyped from a second page: each
 //! open hands out the ring page and the notification its end waits on and
 //! the one it rings. A pipe an end has closed is spent, and the next open
@@ -37,7 +37,7 @@ use viewd_tmpfs::{Error, Kind, OBJECT_WORDS, Object};
 use super::backend::{node_kind, node_ref};
 use super::entries::entry_rights;
 use super::files::reply_keeping_none;
-use super::{Request, Tmpfs};
+use super::{Request, Tmpfs, Undo};
 
 /// The bytes of a FIFO's ring: the largest power of two its page holds
 /// after the ring's header.
@@ -54,11 +54,17 @@ pub(crate) struct SocketObject
 {
     /// The page the endpoint is retyped from, never mapped.
     pub(crate) page: Grant,
-    /// viewd's cap on the endpoint, with every right: the root of every cap
-    /// the socket hands out.
-    pub(crate) endpoint: u64,
+    /// The socket's own cap on the tmpfs endpoint: every cap on the socket's
+    /// endpoint is beneath it, the binder's included, so its revoke ends them.
+    pub(crate) anchor: u64,
+    /// viewd's cap on the endpoint, `SEND` and `GRANT`: the root of every
+    /// connection's.
+    pub(crate) send: u64,
     /// The badge of the last connection handed out; `0` before the first.
     pub(crate) connections: u64,
+    /// The one cap on the endpoint with the Receive right, until the bind that
+    /// made the socket takes it for the binder; `0` from then on.
+    pub(crate) receive: u64,
 }
 
 impl SocketObject
@@ -70,8 +76,10 @@ impl SocketObject
         let mut words = [0; OBJECT_WORDS];
         words[0] = cap;
         words[1] = region;
-        words[2] = self.endpoint;
-        words[3] = self.connections;
+        words[2] = self.anchor;
+        words[3] = self.send;
+        words[4] = self.connections;
+        words[5] = self.receive;
         Object { words }
     }
 
@@ -81,8 +89,10 @@ impl SocketObject
         let w = object.words;
         Self {
             page: Grant::from_words([w[0], w[1]]),
-            endpoint: w[2],
-            connections: w[3],
+            anchor: w[2],
+            send: w[3],
+            connections: w[4],
+            receive: w[5],
         }
     }
 }
@@ -181,12 +191,13 @@ fn delete_made(caps: &[Option<u64>])
 
 impl Tmpfs
 {
-    /// Answer a request of the rendezvous labels by its operation.
-    pub(super) fn rendezvous(&self, request: &Request<'_, '_>, reply: &mut Reply)
+    /// Answer a request of the rendezvous labels by its operation: what to
+    /// undo when the reply is not delivered.
+    pub(super) fn rendezvous(&self, request: &Request<'_, '_>, reply: &mut Reply) -> Option<Undo>
     {
         match request.admitted.op()
         {
-            DriverOp::Bind => self.bind(request, reply),
+            DriverOp::Bind => return self.bind(request, reply),
             DriverOp::Connect => self.connect(request, reply),
             DriverOp::Mkfifo => self.mkfifo(request, reply),
             DriverOp::OpenFifoRead => self.open_fifo(request, FifoEnd::Read, reply),
@@ -213,12 +224,15 @@ impl Tmpfs
                 reply_keeping_none(request.admitted, ipc::fs_errors::UNKNOWN_OPCODE, reply);
             }
         }
+        None
     }
 
-    /// `FS_BIND`: a new socket in the directory, its node cap and the
-    /// receive cap on its endpoint in the reply. A reply whose caps cannot be
-    /// made removes the socket again and answers `IO_ERROR`.
-    fn bind(&self, request: &Request<'_, '_>, reply: &mut Reply)
+    /// `FS_BIND`: a new socket in the directory, its node cap and the one
+    /// receive cap on its endpoint in the reply. A node cap that cannot be
+    /// made removes the socket again and answers `IO_ERROR`; so is the socket
+    /// removed when the reply is not delivered, since no other receive cap can
+    /// be made.
+    fn bind(&self, request: &Request<'_, '_>, reply: &mut Reply) -> Option<Undo>
     {
         let name = match driver::decode_named(request.admitted)
         {
@@ -226,42 +240,53 @@ impl Tmpfs
             Err(code) =>
             {
                 reply.set_status(code);
-                return;
+                return None;
             }
         };
         let Some(dir) = node_ref(request.node)
         else
         {
             reply.set_status(ipc::fs_errors::INVALID_BADGE);
-            return;
+            return None;
         };
         let made = entry_rights(request, Kind::Socket).and_then(|rights| {
             self.trees().apply(dir.tree, |tree, src| {
                 let node = tree.create(src, dir, name, Kind::Socket)?;
                 let (_, object) = tree.object(src, node)?;
-                let endpoint = SocketObject::of(object).endpoint;
-                let cap = self.mint(node, rights);
-                let receive = syscall::cap_derive(endpoint, syscall_abi::RIGHTS_EP_RECEIVE).ok();
-                if let (Some(cap), Some(receive)) = (cap, receive)
+                let mut socket = SocketObject::of(object);
+                let receive = std::mem::take(&mut socket.receive);
+                tree.set_object(src, node, socket.object())?;
+                if let Some(cap) = self.mint(node, rights)
                 {
-                    return Ok(Some((cap, receive)));
+                    return Ok(Some((node, cap, receive)));
                 }
-                delete_made(&[cap, receive]);
-                // Removing the socket revokes and deletes its endpoint.
+                // Removing the socket revokes its receive cap too.
                 tree.remove(src, dir, name).map(|_| None)
             })
         });
         match made
         {
-            Ok(Some((cap, receive))) => reply.set_or_delete_caps(
-                IpcMessage::builder(ipc::fs_errors::SUCCESS)
-                    .word(0, node_kind(Kind::Socket) as u64)
-                    .cap(cap)
-                    .cap(receive)
-                    .build(),
-            ),
-            Ok(None) => reply.set_status(ipc::fs_errors::IO_ERROR),
-            Err(code) => reply.set_status(code),
+            Ok(Some((node, cap, receive))) =>
+            {
+                reply.set_or_delete_caps(
+                    IpcMessage::builder(ipc::fs_errors::SUCCESS)
+                        .word(0, node_kind(Kind::Socket) as u64)
+                        .cap(cap)
+                        .cap(receive)
+                        .build(),
+                );
+                Some(Undo::Socket { dir, node })
+            }
+            Ok(None) =>
+            {
+                reply.set_status(ipc::fs_errors::IO_ERROR);
+                None
+            }
+            Err(code) =>
+            {
+                reply.set_status(code);
+                None
+            }
         }
     }
 
@@ -286,7 +311,7 @@ impl Tmpfs
             socket.connections = socket.connections.checked_add(1).ok_or(Error::NoSpace)?;
             tree.set_object(src, node, socket.object())?;
             Ok(syscall::cap_derive_badge(
-                socket.endpoint,
+                socket.send,
                 syscall_abi::RIGHTS_EP_SEND_GRANT,
                 socket.connections,
             ))

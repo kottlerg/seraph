@@ -66,7 +66,6 @@ use viewd_apps::{Action, AppNode, Held};
 use self::files::OpenFile;
 use self::trees::Trees;
 use crate::tmpfs::pages::Pages;
-use crate::tmpfs::{INDEX_WINDOW_PAGES, SESSION_WINDOW_PAGES};
 use crate::walk;
 
 /// Pages the window of the opens' nodes reserves: room for every open's page
@@ -133,13 +132,15 @@ pub(crate) struct Apps
 
 impl Apps
 {
-    /// Serve the apps `places` names on `endpoint`, the session index in
-    /// pages charged through `scratch`, the session-scratch node's
-    /// charge-only handle, and start the thread that serves them. The
+    /// Serve the apps `places` names on `endpoint`, its sessions in a window
+    /// of `session_window` pages and their index in pages charged through
+    /// `scratch`, the session-scratch node's charge-only handle, and start
+    /// the thread that serves them. The
     /// `viewd_errors` code otherwise.
     pub(crate) fn start(
         endpoint: u64,
         scratch: u64,
+        session_window: u64,
         places: Vec<Place>,
     ) -> Result<&'static Self, u64>
     {
@@ -148,14 +149,7 @@ impl Apps
         let apps: &'static Self = Box::leak(Box::new(Self {
             endpoint,
             places,
-            sessions: Mutex::new(Sessions::new(
-                window(SESSION_WINDOW_PAGES),
-                Pages::new(
-                    window(INDEX_WINDOW_PAGES),
-                    scratch,
-                    ipc::fs_errors::TOO_MANY_OPEN,
-                ),
-            )),
+            sessions: Mutex::new(crate::tmpfs::no_sessions(session_window, scratch)),
             state: Mutex::new(State {
                 trees: Trees::new(),
                 opens: Vec::new(),

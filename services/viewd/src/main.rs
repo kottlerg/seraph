@@ -570,7 +570,9 @@ fn init_view(
     {
         tmpfs::pages::OwnerStorage::InMemory
     };
-    let tmpfs = tmpfs::Tmpfs::start(endpoints.tmpfs, init.charges, owner_storage)?;
+    let [scratch, jobs] = init.charges;
+    let window = tmpfs::session_window_pages(jobs)?;
+    let tmpfs = tmpfs::Tmpfs::start(endpoints.tmpfs, init.charges, owner_storage, window)?;
     let owner = if owner_storage == tmpfs::pages::OwnerStorage::InMemory
     {
         // The owner storage's root: every right a node of it can carry, as
@@ -610,8 +612,7 @@ fn init_view(
             identifier: app.identifier.clone(),
         })
         .collect();
-    let [scratch, _] = init.charges;
-    let apps = apps::Apps::start(endpoints.apps, scratch, places)?;
+    let apps = apps::Apps::start(endpoints.apps, scratch, window, places)?;
     start_donation_end(tmpfs, apps);
     let rules = viewd_compose::rules::SessionRules {
         image: init.grants.as_ref().and_then(sets::read_grants),

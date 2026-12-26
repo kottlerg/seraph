@@ -81,12 +81,22 @@ nothing. Each tree store maps its pages into a window of the view service's addr
 leader's `/scratch`; and one of `SCRATCH_PAGES` for each job tree id, reserved when a job first
 takes the id and kept for the view service's life. A node whose max is above its window, or unset,
 is bound by the window instead, and a tree page past it answers `NO_SPACE`, as a tree's own bounds
-do
-([docs/limits.md](../../../docs/limits.md) § Other services). A page memmgr refuses for want of
+do ([docs/limits.md](../../../docs/limits.md) § Other services). A page memmgr refuses for want of
 memory answers `OUT_OF_MEMORY` (fs-driver-protocol.md § Refusals: memory, bounds, and failures). The
 tmpfs sessions and their opens are charged to each client's own node, through the charge-only handle
 its `FS_SESSION` carries, as every filesystem driver charges them
 ([services/fs/session/README.md](../../fs/session/README.md)).
+
+The sessions' pages and the pages lent to them map into a window of the view service's address
+space, one for the tmpfs endpoint and one for the apps endpoint, each of as many pages as the jobs
+node's max, which the view service asks memmgr at `INIT`, and at most `SESSION_WINDOW_PAGES_MAX`
+(16 GiB) (`viewd_tmpfs::session_pages`). The session's clients are charged beneath that node, so a
+client's own node refuses it before it fills the window every client's sessions share. The index of
+the sessions has a window beside it that the index of a full one fits
+(`viewd_tmpfs::index_pages`). The index takes at most two 4-byte heads for a session or an open,
+three while it grows, against the 64 or 128 bytes its client's node pays for the record. An index
+page the session-scratch node refuses leaves the index as it is, its chains longer, and
+refuses nobody but a session made before the index has its first page.
 
 Each grant the view service holds takes a slot of its `CSpace`, so the tmpfs thread holds the
 `CSpace` 64 slots above its use before it takes a page, and tops it up by 256 slots from the view

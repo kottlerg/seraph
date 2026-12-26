@@ -142,17 +142,17 @@ and of a sub-listing are fixed by their hashes.
 
 An open keeps the nodes of the last block's path, one node a level of its file's tree, each in a
 page of its own: at most `objsig::app::tree::MAX_NODE_LEVELS` (9) pages for a file of any length,
-three for a file of 1 GiB, none for a file of one block. The open takes them at `FS_OPEN`, so a
-read takes no page but the one `FS_READ_MEMORY` lends. Both are one-page grants from memmgr
-charged through the charge-only handle the open's session carries (`REQUEST_CHARGE_NODE`,
-`fs_session::charged::request_page`; `fs_session::sessions::Sessions::charge_handle`), so the
-client that opens a file pays for its nodes and its pages, as it pays for its session's records. A
-page past the client's node's max answers `LIMIT`, and one memmgr refuses for want of memory
+three for a file of 1 GiB, none for a file of one block. The open takes them at `FS_OPEN`, so a read
+takes no page but the one `FS_READ_MEMORY` lends. Both are one-page grants from memmgr charged
+through the charge-only handle the open's session carries (`REQUEST_CHARGE_NODE`,
+`fs_session::charged::request_page`; `fs_session::sessions::Sessions::charge_handle`), so the client
+that opens a file pays for its nodes and its pages, as it pays for its session's records. A page
+past the client's node's max answers `LIMIT`, and one memmgr refuses for want of memory
 `OUT_OF_MEMORY`. The index of the sessions is charged to the session-scratch node, as the tmpfs
-sessions' index is ([tmpfs.md](tmpfs.md) § Charging). Only the view service maps the node pages,
-in a window of its address space, `NODE_WINDOW_PAGES` (2^12 pages), which holds every open's node
-pages at once. A lent page stays mapped in the sessions' window (`SESSION_WINDOW_PAGES`, 2^18 pages)
-for as long as the session holds it.
+sessions' index is ([tmpfs.md](tmpfs.md) § Charging). Only the view service maps the node pages, in
+a window of its address space, `NODE_WINDOW_PAGES` (2^12 pages), which holds every open's node pages
+at once. A lent page stays mapped in the sessions' window, which is sized as the tmpfs endpoint's is
+([tmpfs.md](tmpfs.md) § Charging), for as long as the session holds it.
 
 An open of a seal file keeps no node and takes no page at `FS_OPEN`; its `FS_READ_MEMORY` lends
 a page as any read does. The whole file a read of it checks is in a buffer on the view service's

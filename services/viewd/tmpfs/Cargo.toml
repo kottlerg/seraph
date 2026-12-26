@@ -21,5 +21,10 @@ fs-session = { path = "../../fs/session" }
 # The name form a tree's entries take (`namespace_protocol::validate_name`).
 namespace-protocol = { path = "../../../shared/namespace-protocol" }
 
+[dev-dependencies]
+# The boxed pages the window sizes are tested against the session pool with
+# (`fs_session::paged::test_source`).
+fs-session = { path = "../../fs/session", features = ["test-source"] }
+
 [lints]
 workspace = true

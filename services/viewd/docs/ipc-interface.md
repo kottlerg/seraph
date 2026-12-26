@@ -150,6 +150,7 @@ verified-index handle once it has composed the view.
 | `ALREADY_INIT` | The view is composed already |
 | `SET_REFUSED` | A set, or one of its sub-listings, cannot be read, does not verify or does not parse; logged |
 | `OUT_OF_MEMORY` | The in-memory trees cannot be made, their thread started, or the leader's root or the in-memory owner root minted |
+| `IO_ERROR` | memmgr does not state the max of the jobs node, which sizes the windows of the sessions ([tmpfs.md](tmpfs.md) § Charging) |
 
 A refused `INIT`'s caps are deleted.
 

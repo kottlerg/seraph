@@ -133,8 +133,9 @@ pub const JOB_NAME: &str = "viewd.job";
 /// [`InitAnswer`] reads in its data words.
 /// `INVALID_ARGUMENT` for a request [`decode_init`] refuses or a set path
 /// that is not a set's install path, `ALREADY_INIT` for a second `INIT`,
-/// `SET_REFUSED` when a set cannot be read or does not verify, and
-/// `OUT_OF_MEMORY`. Specified in `services/viewd/docs/ipc-interface.md`
+/// `SET_REFUSED` when a set cannot be read or does not verify,
+/// `OUT_OF_MEMORY`, and `IO_ERROR` when memmgr does not state the jobs
+/// node's max. Specified in `services/viewd/docs/ipc-interface.md`
 /// § `INIT`.
 pub const INIT: u64 = 1;
 /// Resolve a command name of `/commands` to the app that exports it, from

@@ -1322,8 +1322,11 @@ virtio-blk while logd is down failed so. A hold keeps a lock's holders off the l
   reply,** opts in to the log sender at its start: virtio-blk, fatfs and vfsd, whose callers on
   the path bound their calls (procmgr's file reads, svcmgr's walk). procmgr logs before a reply on
   that path too, but svcmgr's create call to it has no bound, so its wait delays the restart and
-  cannot fail it; memmgr logs nothing; devmgr is not on the path
+  cannot fail it; memmgr logs nothing
   ([svcmgr restart protocol](../../services/svcmgr/docs/restart-protocol.md)).
+- **A server that logs on a thread other processes' requests wait on, as many lines as one of its
+  clients causes,** opts in too: devmgr, whose one DMA thread logs the IOMMU faults a driver's
+  device raises ([devmgr § Log Sender](../../services/devmgr/docs/responsibilities.md#log-sender)).
 - **Any other process** sends its lines as it logs them.
 
 `std::os::seraph::log::hold()` returns a `LogHold`. While it is alive, every log message the

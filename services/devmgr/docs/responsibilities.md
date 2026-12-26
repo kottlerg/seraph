@@ -498,16 +498,15 @@ responsibilities are:
   `SYS_IPC_REPLY` from the pooled worker, which never blocks, so it adds no
   unbounded wait to the lock.
 
-  The settle does not deadlock against the log path as long as the drivers'
-  synchronous log calls reach a receiver that does not wait on devmgr. During
-  the boot settle, before handover, that receiver is init-logd, which never
-  calls devmgr; the serial and framebuffer drivers do not log at all. During
-  the on-disk settle it may be logd. logd calls devmgr only from its main thread, to
-  register a `WATCH_CLASS` watch on the serial and the framebuffer class and resolve both
-  drivers. It does so before its `HANDOVER_PULL`, while init-logd still drains the log endpoint,
-  and resolves a driver again only when devmgr signals that class's watch; its emit path never
-  calls devmgr, so no receive worker waits on a query that names no driver while the control
-  thread's own log lines during the on-disk job wait on logd.
+  The settle does not deadlock against the log path as long as the drivers' synchronous log calls
+  reach a receiver that does not wait on devmgr. During the boot settle, before handover, that
+  receiver is init-logd, which never calls devmgr; the serial and framebuffer drivers do not log at
+  all. During the on-disk settle it may be logd. logd calls devmgr only from its main thread, to
+  register a `WATCH_CLASS` watch on the serial and the framebuffer class and resolve both drivers.
+  It does so before its `HANDOVER_PULL`, while init-logd still drains the log endpoint, and resolves
+  a driver again only when devmgr signals that class's watch; its emit path never calls devmgr, so
+  no receive worker of logd waits on a query that names no driver while a driver the on-disk job
+  settles waits on a log call.
 
   Driver binaries are sourced from one of two places:
 
@@ -805,8 +804,8 @@ devmgr holds it before each turn of the control thread's loop (acpid's requests,
 withdrawals, and the bind passes they start), before each record's carves (PCI and platform), before
 each driver spawn (the IOMMU driver's included), before each hotplug slot's grant and each hotplug
 add job, before each registry request a worker serves, and before each DMA request. A failed top-up
-is retried at the next hold; the control thread logs a run of them once, since a registry worker or
-the DMA thread may be serving logd, or a driver logd writes through, and must not log.
+is retried at the next hold; the control thread logs a run of them once, whichever thread's top-up
+failed.
 
 While the headroom is short of the mark and its top-up was refused, devmgr takes no capability it
 would keep, so the slots left and the IPC receive reserve the next top-up's reply needs stay free: a
@@ -828,6 +827,26 @@ which the drivers-directory job deletes), once per boot; `BIND_DRIVERS` one whil
 pending; `QUERY_ACPI_RESOURCES` the page of each of the three registers the FADT can place in
 memory; and acpid's configuration access and a hotplug removal's quiesce the configuration page of
 the function they reach, which devmgr keeps once per function for the boot (`bind::config_page`).
+
+---
+
+## Log Sender
+
+devmgr starts its log sender before anything else (`std::os::seraph::log::send_from_thread`,
+[runtime/ruststd/README.md](../../../runtime/ruststd/README.md#log-sender) § Log sender), so no
+thread of devmgr waits on the log receiver: a line is queued, and the sender sends it. The
+registry's workers serve logd, and the one DMA thread serves every device's `DMA_MAP` and
+`DMA_UNMAP`, those of the disk a restart of logd is read from among them. The DMA thread logs each
+IOMMU fault it takes for a `DMA_FAULTS`, as many as a driver makes its device raise, and each
+mapping whose frames it keeps; neither may add a wait on logd to another driver's request. Lines
+past the queue's 16 KiB are dropped and counted, as the lines logd refuses past a process's window
+are.
+
+A sender that cannot be started leaves devmgr sending its lines as it logs them, warned once. The
+handlers of the requests logd makes, `QUERY_DEVICE` and `WATCH_CLASS` among them, therefore log
+nothing, and no line is logged under the registry's lock. A setup failure ends devmgr through
+`std::process::exit`, which drains the sender first
+([docs/supervision.md](../../../docs/supervision.md#setup-failure) § Setup Failure).
 
 ---
 

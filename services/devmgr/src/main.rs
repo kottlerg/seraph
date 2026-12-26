@@ -70,6 +70,15 @@ fn declare_no_core(procmgr: u64, ipc_buf: *mut u64)
     };
 }
 
+/// End devmgr for a setup failure the caller has logged, with
+/// `EXIT_SETUP_FAILED` (docs/supervision.md § Setup Failure): through
+/// `std::process::exit`, since the log sender still holds the line, which an
+/// exit by system call would lose.
+fn setup_failed() -> !
+{
+    std::process::exit(ipc::setup_failure::EXIT_SETUP_FAILED.cast_signed())
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "devmgr's boot sequence in order (caps, enumeration, IOMMU, hotplug slots, boot \
@@ -80,6 +89,10 @@ fn declare_no_core(procmgr: u64, ipc_buf: *mut u64)
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"devmgr");
+    // The DMA thread and the registry's workers serve drivers and logd, so no
+    // log call of devmgr may wait on logd: its log sender sends its lines
+    // (runtime/ruststd/README.md § Held log lines).
+    std::os::seraph::log::send_from_thread();
     let info = startup_info();
 
     // The IPC buffer is registered by `std::os::seraph::_start` and
@@ -94,7 +107,7 @@ fn main() -> !
     let Some(mut caps) = caps::bootstrap_caps(info, ipc_buf)
     else
     {
-        ipc::setup_failure::exit();
+        setup_failed();
     };
 
     std::os::seraph::log!(
@@ -137,7 +150,7 @@ fn main() -> !
     if caps.registry_ep == 0
     {
         std::os::seraph::log!(emergency: "FATAL: no registry endpoint injected");
-        ipc::setup_failure::exit();
+        setup_failed();
     }
 
     // The drivers the registry serves, by class and instance ordinal, each
@@ -158,7 +171,7 @@ fn main() -> !
     if caps.dma.is_none()
     {
         std::os::seraph::log!(emergency: "FATAL: no DMA service");
-        ipc::setup_failure::exit();
+        setup_failed();
     }
 
     // The IOMMU driver, spawned and settled before any DMA-capable driver:
@@ -293,7 +306,7 @@ fn driver_watch(records: &bind::Records) -> settle::DriverWatch
     else
     {
         std::os::seraph::log!(emergency: "FATAL: no driver death watch");
-        ipc::setup_failure::exit();
+        setup_failed();
     };
     watch
 }
@@ -326,7 +339,7 @@ fn enumerate_records(
     if windows_scanned == 0
     {
         std::os::seraph::log!(emergency: "FATAL: no PCI ECAM window found");
-        ipc::setup_failure::exit();
+        setup_failed();
     }
     std::os::seraph::log!(
         "PCI functions found: {} in {} ECAM windows",
@@ -348,7 +361,7 @@ fn enumerate_records(
     else
     {
         std::os::seraph::log!(emergency: "FATAL: no memory for the device records");
-        ipc::setup_failure::exit();
+        setup_failed();
     };
     (records, modules, slots, platform_grant)
 }
@@ -399,7 +412,7 @@ fn start_registry_workers(registry: &Arc<Registry>)
         Err(e) =>
         {
             std::os::seraph::log!(emergency: "FATAL: no registry worker started, err={}", e.error);
-            ipc::setup_failure::exit();
+            setup_failed();
         }
     }
     pool.open();
@@ -769,8 +782,9 @@ impl RegistryState
 /// workers serve from beside it.
 ///
 /// Lock order: the state lock is a leaf. While it is held a thread makes no
-/// IPC call, logs nothing (a log line is a call to logd, which may itself be
-/// waiting on a registry query), spawns no thread, and takes no other lock;
+/// IPC call, logs nothing (a log line takes the log sender's lock, and is a
+/// call to logd, which may itself be waiting on a registry query, where the
+/// sender could not be started), spawns no thread, and takes no other lock;
 /// it runs only table operations and syscalls that do not block. A worker
 /// replies with a SEND derived from a served driver's endpoint before it
 /// releases the lock (a reply does not block), so a withdrawal's revocation
@@ -1416,8 +1430,8 @@ impl Registry
     /// the rights the class grants ([`reply_served`]), so a SEND not minted by
     /// `MINT_CLASS_SEND` reaches no driver. A query whose answer would name no
     /// driver waits while one can still come ([`Registry::lock_settled`]), or
-    /// is refused `BUSY`. Logs nothing: logd is a caller, blocked in this call outside its log
-    /// loop, so a log line, a call to logd, would deadlock.
+    /// is refused `BUSY`. Logs nothing: logd is a caller, blocked in this call
+    /// outside its log loop, so a log call waiting on it here would deadlock.
     fn query_device(&self, req: &Admitted<'_, RegistryOp>, ipc_buf: *mut u64, reply: &mut Reply)
     {
         let ClassBadge { slot, rights, .. } = match self.class_of(req)

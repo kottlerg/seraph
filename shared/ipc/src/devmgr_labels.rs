@@ -61,7 +61,7 @@ use crate::{
 /// names a served driver is answered at once.
 ///
 /// The handler logs nothing: logd is a caller, blocked in this call
-/// outside its log loop, so a log line here would deadlock.
+/// outside its log loop, so a log call that waited on it here would deadlock.
 pub const QUERY_DEVICE: u64 = 20;
 /// Watch a device class: register a Notification devmgr signals,
 /// without blocking, each time the class gains a served driver (a new

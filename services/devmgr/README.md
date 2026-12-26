@@ -67,7 +67,7 @@ devmgr/
 │   └── tables.rs                   # Firmware-table mapping: ECAM discovery, ACPI table lookup
 └── docs/
     ├── responsibilities.md         # Responsibilities, bootstrap capabilities, CSpace headroom,
-    │                               #   driver authority
+    │                               #   log sender, driver authority
     ├── pci-enumeration.md          # PCI enumeration via ECAM MMIO
     └── hotplug.md                  # Hotplug event sources, native and ACPI slots, add, removal
 ```
@@ -91,7 +91,7 @@ capabilities devmgr receives at bootstrap, and its relationship to driver proces
 
 | Document | Content |
 |---|---|
-| [docs/responsibilities.md](docs/responsibilities.md) | Responsibilities, bootstrap capabilities, registry workers, CSpace headroom, authority over drivers |
+| [docs/responsibilities.md](docs/responsibilities.md) | Responsibilities, bootstrap capabilities, registry workers, CSpace headroom, log sender, authority over drivers |
 | [docs/pci-enumeration.md](docs/pci-enumeration.md) | PCI enumeration via ECAM MMIO |
 | [docs/hotplug.md](docs/hotplug.md) | Hotplug event sources, native and ACPI hotplug slots, the add and removal paths |
 | [docs/device-management.md](../../docs/device-management.md) | Full device management design, DMA safety, security boundary |

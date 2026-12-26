@@ -752,6 +752,10 @@ pub fn run_all(ctx: &TestContext)
         sole_reference::leftover_posts_while_their_cpu_stays_in_the_kernel(ctx)
     );
     run_test!(
+        "sole_reference::stay_late_polls_use_up_no_attempt",
+        sole_reference::stay_late_polls_use_up_no_attempt(ctx)
+    );
+    run_test!(
         "sole_reference::stay_source_funds_its_largest_pool",
         sole_reference::stay_source_funds_its_largest_pool(ctx)
     );

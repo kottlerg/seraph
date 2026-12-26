@@ -108,7 +108,10 @@ exited, and the next `qSupported`, a new GDB connection, tries the walk and the 
 looking for the target `REATTACH_ATTEMPTS` times ([Limits](#limits)), well inside the 30 s
 `remotetimeout` of the GDB command line xtask prints. Each attach first declines any stop left
 over from an earlier session (below), so none is taken for one of its own, as the stub does with
-every stop that arrives while it is detached.
+every stop that arrives while it is detached. It takes at most `MAX_RECEIVERS` stops before it
+looks at the port again: each receiver passes one stop on and waits for its answer, so that many
+reaches every stop that had arrived, and a target that keeps stopping does not keep the stub from
+the port.
 
 ---
 

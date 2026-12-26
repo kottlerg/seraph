@@ -749,9 +749,7 @@ impl Stub
     {
         // A stop left over from an earlier session is declined, not taken
         // for one of this attach's.
-        let now = self.sys.now();
-        while session::decline_detached(&mut self.sys, now)
-        {}
+        session::decline_detached(&mut self.sys);
         let mut badge = None;
         for i in 0..attempts
         {
@@ -844,9 +842,7 @@ impl Stub
         let Some(session) = &mut self.session
         else
         {
-            let now = self.sys.now();
-            while session::decline_detached(&mut self.sys, now)
-            {}
+            session::decline_detached(&mut self.sys);
             return;
         };
         let stopped = match session.poll(&mut self.sys)

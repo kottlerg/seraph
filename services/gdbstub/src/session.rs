@@ -1699,24 +1699,27 @@ fn settle_beside(held: &Held, stop: &Stop) -> Unclaimed
     )
 }
 
-/// Answer a stop that arrives while no session is attached: one of a thread
-/// procmgr did not rebind at the detach (it never registered) and that
-/// kept the stub's binding, or a late one of the last session. It is
-/// declined as no thread's ([`control::decline_label`]). Waits until
-/// `until` at most; returns whether a stop came.
-pub fn decline_detached(k: &mut impl Kernel, until: u64) -> bool
+/// Answer the stops that have arrived while no session is attached: those of
+/// a thread procmgr did not rebind at the detach (it never registered) and
+/// that kept the stub's binding, and late ones of the last session. Each is
+/// declined as no thread's ([`control::decline_label`]). At most
+/// [`MAX_RECEIVERS`] are taken, which reaches every stop passed on before the
+/// call: a receiver passes one on and waits for its answer, so a target that
+/// keeps stopping cannot hold the caller here.
+pub fn decline_detached(k: &mut impl Kernel)
 {
-    match k.next_stop(until)
+    for _ in 0..MAX_RECEIVERS
     {
-        Some(stop) =>
+        let now = k.now();
+        let Some(stop) = k.next_stop(now)
+        else
         {
-            k.reply(
-                stop.receiver,
-                control::decline_label(stop.kind, stop.detail),
-            );
-            true
-        }
-        None => false,
+            return;
+        };
+        k.reply(
+            stop.receiver,
+            control::decline_label(stop.kind, stop.detail),
+        );
     }
 }
 
@@ -1834,6 +1837,11 @@ mod tests
         /// their next register read, which then finds the upcall's delivery
         /// queued for the session's receive (`THREAD_REGS_FAULT`).
         queue_at_read: Vec<usize>,
+        /// Milliseconds the clock moves at each stop handed over.
+        stop_cost: u64,
+        /// A thread the stub cannot bind spawns another, which faults at
+        /// once, whenever a stop is answered with a kill.
+        successors: bool,
     }
 
     fn cap_of(t: usize) -> u64
@@ -1875,6 +1883,8 @@ mod tests
                 exit_mid_list: Vec::new(),
                 leave_at_read: Vec::new(),
                 queue_at_read: Vec::new(),
+                stop_cost: 0,
+                successors: false,
             };
             sim.spawn(None, true);
             sim
@@ -2065,6 +2075,7 @@ mod tests
             if let Some(d) = taken
             {
                 self.busy += 1;
+                self.time += self.stop_cost;
                 self.ds[d].taken = true;
                 let x = &self.ds[d];
                 Some(Stop {
@@ -2112,6 +2123,11 @@ mod tests
             {
                 self.threads[t].killed = true;
                 self.exit(t);
+                if self.successors
+                {
+                    let next = self.spawn(Some(t), false);
+                    self.fault(next);
+                }
                 return;
             }
             if self.exit_on_resume.contains(&t)
@@ -3611,6 +3627,44 @@ mod tests
             assert_eq!(s.read_registers(&mut sim, a, &mut file, access), Err(1));
         }
         assert!(s.detach(&mut sim));
+        sim.assert_sound();
+    }
+
+    // Defect caught: a target that kept a stop queued held the detached stub
+    // in its drain without end, so it never read the debug port again.
+    #[test]
+    fn a_detached_drain_ends_while_stops_keep_arriving()
+    {
+        let (mut sim, s) = attached();
+        let stray = sim.spawn(Some(0), false);
+        assert!(s.detach(&mut sim));
+        sim.successors = true;
+        sim.fault(stray);
+        decline_detached(&mut sim);
+        let answered = sim.ds.iter().filter(|d| d.answers != 0).count();
+        assert!(answered <= MAX_RECEIVERS + 1, "{answered} stops answered");
+        assert_eq!(sim.queue.len(), 1, "the next stop waits for the next drain");
+        sim.assert_sound();
+    }
+
+    // Defect caught: a bound on the detached drain that left stops already
+    // passed on for the next attach to take for its own.
+    #[test]
+    fn a_detached_drain_declines_every_stop_that_has_arrived()
+    {
+        let (mut sim, s) = attached();
+        let strays: Vec<usize> = (0..MAX_RECEIVERS)
+            .map(|_| sim.spawn(Some(0), false))
+            .collect();
+        assert!(s.detach(&mut sim));
+        sim.receivers = MAX_RECEIVERS;
+        for &t in &strays
+        {
+            sim.fault(t);
+        }
+        decline_detached(&mut sim);
+        assert!(sim.queue.is_empty());
+        assert!(strays.iter().all(|&t| sim.threads[t].killed));
         sim.assert_sound();
     }
 

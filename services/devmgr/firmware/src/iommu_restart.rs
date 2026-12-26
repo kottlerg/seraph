@@ -266,7 +266,7 @@ pub trait ReplayCalls
     fn attach(&mut self, domain: &Domain) -> Result<(u64, u64), u64>;
 
     /// Install the device's reserved ranges, interrupt files and mappings in
-    /// the attached domain `domain` (`MAP_RESERVED`, `MAP_MSI`, `MAP`); the
+    /// the attached domain `domain` (`MAP_RESERVED`, `MAP_MSI`, `MAP_HELD`); the
     /// mappings installed.
     ///
     /// # Errors

@@ -85,7 +85,7 @@ use driver_binding::resources::{
 };
 use firmware::binding::{Choice, MatchTable, RecordKeys, Source};
 use firmware::dma::{
-    Confinement, DeviceReplay, ReservedError, ReservedRange, has_iova_space, iova_limit,
+    Confinement, DeviceReplay, HeldRange, ReservedError, ReservedRange, has_iova_space, iova_limit,
     reserved_ranges,
 };
 use firmware::dmar::{self, Bdf, Resolved};
@@ -876,6 +876,18 @@ fn map_msg(handle: u64, iova: u64, access: u64, source: u64) -> Option<IpcMessag
             .cap(copy)
             .build(),
     )
+}
+
+/// `MAP_HELD` of `range` in the domain `handle`.
+fn map_held_msg(handle: u64, range: &HeldRange) -> IpcMessage
+{
+    IpcMessage::builder(iommu_labels::MAP_HELD)
+        .word(0, handle)
+        .word(1, range.device_addr)
+        .word(2, range.access)
+        .word(3, range.base.get())
+        .word(4, range.len)
+        .build()
 }
 
 /// `MAP_RESERVED` of `len` bytes at `base` in the domain `handle`.
@@ -2850,8 +2862,8 @@ impl Iommu
     /// by `until`: for each confined device of the DMA table
     /// (`firmware::dma::DmaTable::replay`) `ATTACH` its function with its
     /// recorded handle and domain ID, `MAP_RESERVED` each firmware-reserved
-    /// range, `MAP_MSI` each held interrupt file and `MAP` each mapping it
-    /// may reach; and on VT-d set the interrupt remapping table up again on
+    /// range, `MAP_MSI` each held interrupt file and `MAP_HELD` each mapping
+    /// it may reach; and on VT-d set the interrupt remapping table up again on
     /// devmgr's cap and write each entry recorded. A device whose replay
     /// fails is blocked in the instance and counted in the [`Outcome`], which
     /// forgets its domain once the attempt commits.
@@ -2975,8 +2987,7 @@ impl iommu_restart::ReplayCalls for ReplayOn<'_>
         }
         for m in &self.device.mappings
         {
-            let msg = map_msg(domain.handle, m.device_addr, m.access, m.cap)
-                .ok_or(iommu_errors::OUT_OF_RESOURCES)?;
+            let msg = map_held_msg(domain.handle, m);
             self.client.send(self.to, &msg, self.until)?;
         }
         Ok(self.device.mappings.len())

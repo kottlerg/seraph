@@ -31,7 +31,10 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   its access needs, that a range is page-aligned, nonempty, within the unit's width, and clear of
   the domain's other ranges, and the bounds on domains and ranges
   ([docs/limits.md](../../../../docs/limits.md)). It keeps a mapped cap while its range is installed
-  and deletes it at `UNMAP`, at `BLOCK`, or at once on a refusal. A `MAP_RESERVED` range, a
+  and deletes it at `UNMAP`, at `BLOCK`, or at once on a refusal. A `MAP_HELD` range, one devmgr
+  recorded and holds the frames of, comes with its physical address and no cap, is taken only
+  between an adoption and its `COMMIT` with the checks of a `MAP`, and is withdrawn like one by
+  `UNMAP` and `BLOCK`. A `MAP_RESERVED` range, a
   firmware-reserved range devmgr names by its physical address, is installed at that address,
   read-write, with no cap; `UNMAP` refuses it and `BLOCK` withdraws it. A `MAP_MSI` page, an
   interrupt file devmgr names by its physical address, is installed the same way by the family's
@@ -62,7 +65,7 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
 - **Physical bases.** A `MAP` request carries a driver's frames, whose caps lack the Memory `Phys`
   right, so `KernelCaps` reads their physical bases presenting a credential: a page the driver
   takes from memmgr at startup (`KernelCaps::new`), which keeps the right because devmgr spawns
-  the driver phys-class
+  the driver phys-class. A `MAP_HELD` names the base devmgr read the same way
   ([docs/device-management.md](../../../../docs/device-management.md#physical-addresses)
   § Physical Addresses).
 - **Slots.** The driver keeps the cap of each mapped range, so its `CSpace` grows with the ranges

@@ -1437,7 +1437,10 @@ raised. The IOMMU driver restart phase (`devmgr_iommu_restart`) has the fixture 
 copies through it in a loop. Where an IOMMU confines the device, the phase waits for at least eight
 rounds, kills the IOMMU driver through the debug authority, and waits for a new instance of it and
 for the line devmgr logs when it restarted the driver, read from logd's history, which must report
-at least one mapping installed again and one hold released. The stream must then make further rounds
+at least two mappings installed again and one hold released. Before the kill svctest maps a page of
+its own for the same device through a copy of the fixture's DMA endpoint (`DMA_SEND_COPY`) and
+revokes the page's cap; the page must refuse to back a kernel object until its `DMA_UNMAP` on the
+new instance, since devmgr holds it, and back one after. The stream must then make further rounds
 with none failed, at the same device address, and with the device's fault count unchanged; the
 fixture's DMA probe and interrupt probe must pass as in the phases above, and a read of the
 bootstrap bundle's header from the root filesystem must succeed. Without an IOMMU confining the

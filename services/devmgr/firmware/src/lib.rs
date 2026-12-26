@@ -28,7 +28,8 @@
 //! again (`restart`), whether the IOMMU driver is, and the domains and
 //! remapping entries its restart rebuilds (`iommu_restart`), holds which
 //! instance of that driver devmgr calls and whether it serves (`iommu_link`),
-//! keeps each DMA-capable device's DMA mappings (`dma`), walks the DMA Remapping table's
+//! keeps each DMA-capable device's DMA mappings (`dma`), orders the steps that
+//! hold, install and withdraw one (`dma_flow`), walks the DMA Remapping table's
 //! device scopes for the VT-d units and the functions each translates (`dmar`),
 //! and walks the RISC-V IO Mapping Table for the RISC-V IOMMUs that are PCI
 //! functions and the functions each translates (`rimt`), walks a DSDT or SSDT's
@@ -69,6 +70,7 @@ pub mod binding;
 pub mod classes;
 pub mod config_guard;
 pub mod dma;
+pub mod dma_flow;
 pub mod dmar;
 pub mod dtb;
 pub mod flr;

@@ -571,19 +571,22 @@ RISC-V, its fault queue, and builds into staging root pages of its own. Once it 
 every unit width devmgr knows, those the boot instance reported (`QUERY_UNIT`), devmgr replays its
 records into it: for each confined device of the `DmaTable`, `ATTACH` with the recorded handle and
 domain ID, `MAP_RESERVED` for each reserved range, `MAP_MSI` for each interrupt file it reaches
-(riscv64), and `MAP` for each mapping it may reach, standing or with its unmap in flight; on VT-d,
-`REMAP_SETUP` on the kept table, then `REMAP_SET` for each entry set. `COMMIT` then copies each
-staged root entry into the anchor, one aligned 64-bit store per entry wherever the old entry matches
-devmgr's records, so a function sees either its old or its new context, both of which translate as
-devmgr's records say, and runs a global invalidation with drain; on VT-d it then clears each
-remapping entry not set since the restart. With no table in devmgr's records, it turns interrupt
-remapping off instead: a `REMAP_SETUP` the dead instance did not answer can have turned it on, which
-blocks every interrupt message in the format the kernel then still uses, and devmgr holds that
-table's pages for the boot, since a unit may read them. The replay's calls and the commit share one
-answer bound. From the commit the instance serves: every call waiting for the restart is made on it,
-as is a `MAP` or `UNMAP` the dead instance answered or left unanswered, and devmgr destroys every
-dead instance and releases its hold, now that no unit walks its pages, and logs the restart with the
-domains and mappings rebuilt and the holds released.
+(riscv64), and `MAP_HELD` for each mapping it may reach, standing or with its unmap in flight, which
+names the mapping by the physical base and length devmgr recorded when it held the frames, with no
+cap, since the driver that lent the frames may have revoked its cap, which withdraws no mapping; the
+instance takes it only between its adoption of the units and its commit. On VT-d, `REMAP_SETUP` on
+the kept table, then `REMAP_SET` for each entry set. `COMMIT` then copies each staged root entry
+into the anchor, one aligned 64-bit store per entry wherever the old entry matches devmgr's records,
+so a function sees either its old or its new context, both of which translate as devmgr's records
+say, and runs a global invalidation with drain; on VT-d it then clears each remapping entry not set
+since the restart. With no table in devmgr's records, it turns interrupt remapping off instead: a
+`REMAP_SETUP` the dead instance did not answer can have turned it on, which blocks every interrupt
+message in the format the kernel then still uses, and devmgr holds that table's pages for the boot,
+since a unit may read them. The replay's calls and the commit share one answer bound. From the
+commit the instance serves: every call waiting for the restart is made on it, as is a `MAP` or
+`UNMAP` the dead instance answered or left unanswered, and devmgr destroys every dead instance and
+releases its hold, now that no unit walks its pages, and logs the restart with the domains and
+mappings rebuilt and the holds released.
 
 **Failure.** A device whose replay fails has its driver withdrawn without a restart: devmgr blocks
 the domain again when a step after its `ATTACH` is refused, so the domain is absent from the new
@@ -608,8 +611,10 @@ No DMA-capable driver reads a physical address, and none can: every address it p
 device address `DMA_MAP` returns for an unconfined device, which is the frames' physical address by
 necessity. Two processes read physical addresses, devmgr and the IOMMU driver, the phys-class
 processes: devmgr turns a driver's cap into a device mapping, reading the frames' physical base for
-an unconfined device, and the IOMMU driver programs its units with the physical addresses of its own
-table pages and of every frame `MAP` installs. init creates devmgr, and devmgr the IOMMU driver,
+an unconfined device's address, and for a confined device to record it with the mapping once its
+hold maps the frames, for a restarted IOMMU driver (§ IOMMU Driver Restart); and the IOMMU driver
+programs its units with the physical addresses of its own table pages, of every frame `MAP` installs
+and of every one `MAP_HELD` names. init creates devmgr, and devmgr the IOMMU driver,
 with `procmgr_labels::CREATE_PHYS_ACCESS`, so memmgr's grants to them keep the Memory `Phys` right
 ([capability-model.md](capability-model.md#memory) § Memory); every other process's grants, every
 device driver's included, lack it, and memmgr's grant reply names its runs by opaque region ids,

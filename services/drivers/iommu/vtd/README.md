@@ -66,7 +66,8 @@ the caches when a unit does not snoop them. It reads their physical bases, and t
 the frames each `MAP` installs, with `CAP_INFO_MEMORY_PHYS_BASE`: the units are programmed with
 physical addresses, which makes the IOMMU driver the one driver class that reads them. devmgr
 spawns it phys-class, so its grants carry the Memory `Phys` right, and it reads a driver's frames,
-whose caps lack it, presenting a page of its own as the credential (`iommu_core::KernelCaps`; see
+whose caps lack it, presenting a page of its own as the credential (`iommu_core::KernelCaps`), but
+takes the base of a `MAP_HELD` range from the request, which devmgr read the same way (see
 [docs/device-management.md](../../../../docs/device-management.md#physical-addresses)
 § Physical Addresses). No table page is
 ever returned, and devmgr spawns the driver `CREATE_DMA_HOLD` and releases a dead instance's hold

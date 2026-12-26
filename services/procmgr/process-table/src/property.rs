@@ -4,13 +4,13 @@
 // services/procmgr/process-table/src/property.rs
 
 //! The contract of the decoders procmgr runs on a create request's caps, argv,
-//! env and memory max as one property over any input,
-//! [`create_request_holds`], which the fuzz target `procmgr-create`
-//! (`xtask/fuzz/targets`) drives, the replay test of the checked-in inputs
-//! under `fuzz/procmgr-create/` runs on every `cargo xtask test`, and the
-//! proofs of `request_caps.rs`, `create_blobs.rs` and `names.rs` check on
-//! every input up to their bounds (docs/testing.md § Fuzzing, § Bounded
-//! verification). A creator chooses every word of the request, how many caps
+//! env and memory max, and on the rounds protocol a creator endpoint serves, as
+//! one property over any input, [`create_request_holds`], which the fuzz target
+//! `procmgr-create` (`xtask/fuzz/targets`) drives, the replay test of the
+//! checked-in inputs under `fuzz/procmgr-create/` runs on every
+//! `cargo xtask test`, and the proofs of `request_caps.rs`, `creator.rs`,
+//! `create_blobs.rs` and `names.rs` check on every input up to their bounds
+//! (docs/testing.md § Fuzzing, § Bounded verification). A creator chooses every word of the request, how many caps
 //! it carries and what each names, the size of the cap that carries the
 //! blobs, and every blob byte.
 //! Each check reads the words and the bytes itself, with sums a `u128` holds,
@@ -18,14 +18,18 @@
 //! of the check that failed.
 
 use ipc::IpcMessage;
+use ipc::procmgr_errors::INVALID_ARGUMENT;
 use ipc::procmgr_labels::{
     ARGV_ENV_HEADER_WORDS, ArgvEnvHeader, CREATE_APP_INTERPRETER, CREATE_ARGV_ENV,
-    CREATE_CHARGE_NODE, CREATE_DEATH_RELAY, CREATE_MEMORY_MAX, CREATE_RESTORE,
+    CREATE_CHARGE_NODE, CREATE_CREATOR_NAMED, CREATE_DEATH_RELAY, CREATE_MEMORY_MAX,
+    CREATE_RESTORE,
 };
 use ipc::svcmgr_labels::NAME_MAX;
+use process_abi::{CREATOR_ROUNDS_NAMED, CREATOR_ROUNDS_OWN};
 use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
 
 use crate::app_create::split_app_caps;
+use crate::creator::{CreatorRequest, check_request, create_rounds};
 use crate::{
     ArgvEnvRefusal, ArgvEnvTally, BudgetRefusal, CreateCaps, CreateTailCaps, checked_total,
     decode_header, decode_memory_max, split_create_caps,
@@ -114,7 +118,9 @@ impl<'a> Request<'a>
 
 /// Check the decoders' contract on `input`, read as [`Request::read`] does:
 /// the split of its caps, which are its data words, as many as a message
-/// carries caps; the header and the memory max of the request, the bound on
+/// carries caps; the rounds protocol of a creator endpoint, its label, cap and
+/// protocol word the request's label and first two words; the header and the
+/// memory max of the request, the bound on
 /// the header's lengths, and the tally of the blobs under two headers, the
 /// request's own and one that counts the blobs' strings as they are
 /// ([`counted`]), so any input whose blobs end in NULs reaches a tally that
@@ -127,6 +133,7 @@ pub fn create_request_holds(input: &[u8])
 {
     let request = Request::read(input);
     create_caps_hold(request.caps(), request.msg.label);
+    creator_rounds_hold(request.msg.label, request.msg.word(0), request.msg.word(1));
     header_holds(&request.msg, request.first_word);
     memory_max_holds(&request.msg, request.first_word);
     if let Ok(header) = decode_header(&request.msg, request.first_word)
@@ -240,6 +247,50 @@ fn roles_hold(caps: &[u64], tail: CreateTailCaps, head: usize, got: Option<(u64,
     assert!(
         split.extra.len() == extra.len() && split.extra.iter().zip(extra).all(|(a, b)| a == b),
         "a cap the layout does not name was not given back as extra"
+    );
+}
+
+/// `creator::check_request` takes a `CONFIGURE_CREATOR` request exactly when
+/// its cap `cap` is nonzero and holds the send right and its `data[0]`,
+/// `protocol`, is one of the two protocols, which it gives; and
+/// `creator::create_rounds` gives a create labelled `label` with the creator
+/// endpoint `cap` the named protocol exactly when the label asks for it, for
+/// an endpoint it carries and no restore, and refuses the flag otherwise.
+pub(crate) fn creator_rounds_hold(label: u64, cap: u64, protocol: u64)
+{
+    for send in [false, true]
+    {
+        let checked = check_request(CreatorRequest {
+            cap,
+            send,
+            protocol,
+        });
+        let known = protocol == u64::from(CREATOR_ROUNDS_OWN)
+            || protocol == u64::from(CREATOR_ROUNDS_NAMED);
+        assert!(
+            match checked
+            {
+                Ok(rounds) => cap != 0 && send && known && u64::from(rounds) == protocol,
+                Err(code) => code == INVALID_ARGUMENT && !(cap != 0 && send && known),
+            },
+            "a CONFIGURE_CREATOR request was judged otherwise"
+        );
+    }
+    let expected = if label & CREATE_CREATOR_NAMED == 0
+    {
+        Ok(CREATOR_ROUNDS_OWN)
+    }
+    else if cap != 0 && label & CREATE_RESTORE == 0
+    {
+        Ok(CREATOR_ROUNDS_NAMED)
+    }
+    else
+    {
+        Err(INVALID_ARGUMENT)
+    };
+    assert!(
+        create_rounds(label, cap) == expected,
+        "a create's rounds were taken from another flag"
     );
 }
 

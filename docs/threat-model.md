@@ -552,8 +552,9 @@ service executes as built, since procmgr verified it.
   `split_create_caps` in `services/procmgr/process-table/src/request_caps.rs`, `split_app_caps` in
   `services/procmgr/process-table/src/app_create.rs`, `decode_header`, `checked_total` and
   `ArgvEnvTally` in `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
-  `services/procmgr/process-table/src/lib.rs`), vfsd's partition-table decoder (`services/vfsd/gpt`,
-  § Disk Images), devmgr's decoder of acpid's requests
+  `services/procmgr/process-table/src/lib.rs`) and of the rounds protocol a creator endpoint serves
+  (`check_request` and `create_rounds` in `services/procmgr/process-table/src/creator.rs`), vfsd's
+  partition-table decoder (`services/vfsd/gpt`, § Disk Images), devmgr's decoder of acpid's requests
   (`services/devmgr/firmware/src/acpid_request.rs`), and its PCI scan (§ Devices). (2) Each wait on
   a less-trusted server is bounded, by a time derived from the server's own bounds or from an honest
   server's slowest answer: a request of devmgr's, vfsd's or procmgr's to a filesystem driver
@@ -664,37 +665,39 @@ service executes as built, since procmgr verified it.
   (`InterruptRequest::decode`, `ExitAsRequest::decode`), its `OBSERVE` request
   (`ObserveRequest::decode`), a `START_PROCESS` request's numbers (`start_numbers`), its
   `INSTALL_VIEW` round (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`)
-  and `LIST_JOBS` request (`list_jobs_after`), a job root holder's decode of a `LIST_JOBS` reply
-  (`unpack_job_entry`), a process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an
-  observer's decode of its events (`ObserverEvent::decode`), logd's sink control and flush requests
-  and a client's decode of their replies, memmgr's grant reply, a stream label, vfsd's boot device
-  record, a stop source's candidates, procmgr's process and child list entries, a PCI function word,
-  a `MINT_CLASS_SEND`, `SET_DRIVERS_DIR` or `BIND_DRIVERS` request's block, an input event word, the
-  reason a `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, a
-  bootstrap round's (`ipc::bootstrap::TABLE`), svcmgr's, pwrmgr's, timed's, crashd's two, the
-  `stopsrc`, `memhog` and `crasher` fixtures' and a debugger's (`procmgr_labels::DEBUGGER_TABLE`),
-  memmgr's `memmgr_labels::TABLE`, logd's master-endpoint and session-endpoint tables
-  (`log_labels::TABLE`, `SESSION_TABLE`), init-logd's (`init_log::TABLE`), std's release handler's
-  (`fs_release::TABLE`) and logd's read of each minter request, devmgr's, acpid's and the IOMMU
-  drivers' tables, the serial, framebuffer, input, RTC and block drivers' (`serial_labels::TABLE`,
-  `fb_labels::TABLE`, `input_labels::TABLE`, `rtc_labels::TABLE`, `blk_labels::TABLE`) with their
-  read of a byte write (`serial_labels::decode_write`, `fb_labels::decode_write`), the `test-fault`
-  and `test-dma` fixtures' (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`), procmgr's tables
-  of its service and crash endpoints (`procmgr_labels::TABLE`, `CRASH_TABLE`), vfsd's of its service
-  endpoint (`vfsd_labels::TABLE`) and its read of each request (`decode_mount`, `decode_unmount`,
-  `decode_minter`), swapd's (`swapd_labels::TABLE`) and the view service's `viewd_labels::TABLE`
-  (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT`, `RESOLVE_COMMAND`,
-  `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and sessiond's, a resolver's and
-  the leader's of their answers (`viewd_labels`), a filesystem driver's decode of
-  `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's
-  of their reply (`fs_labels::endpoint_reply`) and of an `FS_UNMOUNT`'s
-  (`fs_labels::unmount_reply`), the reply gate on the shapes the fatal services take
-  (`shared/ipc/src/reply.rs`), and the decoders inside the syscall wrappers: a creator's bootstrap
-  round, its positional slots, its named entries and a child's request
-  (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
-  (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
-  `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a pull
-  request whose change can affect it runs it locally (`cargo xtask fuzz ipc`), as it runs
+  and `LIST_JOBS` request (`list_jobs_after`), the cursor of its `LIST_PROCESSES`, `LIST_CHILDREN`
+  and `QUERY_LIVE_PROCESSES` requests (`list_after`), a `CONFIGURE_PIPE` request's direction
+  (`pipe_direction`), its `QUIESCE` request (`QuiesceRequest::decode`), a job root holder's decode
+  of a `LIST_JOBS` reply (`unpack_job_entry`), a process's decode of its `TAKE_EVENTS` reply
+  (`TakenEvents::decode`), an observer's decode of its events (`ObserverEvent::decode`), logd's sink
+  control and flush requests and a client's decode of their replies, memmgr's grant reply, a stream
+  label, vfsd's boot device record, a stop source's candidates, procmgr's process and child list
+  entries, a PCI function word, a `MINT_CLASS_SEND`, `SET_DRIVERS_DIR` or `BIND_DRIVERS` request's
+  block, an input event word, the reason a `QUERY_PROCESS` answer gives, the request gate's decision
+  on sessiond's three tables, a bootstrap round's (`ipc::bootstrap::TABLE`), svcmgr's, pwrmgr's,
+  timed's, crashd's two, the `stopsrc`, `memhog` and `crasher` fixtures' and a debugger's
+  (`procmgr_labels::DEBUGGER_TABLE`), memmgr's `memmgr_labels::TABLE`, logd's master-endpoint and
+  session-endpoint tables (`log_labels::TABLE`, `SESSION_TABLE`), init-logd's (`init_log::TABLE`),
+  std's release handler's (`fs_release::TABLE`) and logd's read of each minter request, devmgr's,
+  acpid's and the IOMMU drivers' tables, the serial, framebuffer, input, RTC and block drivers'
+  (`serial_labels::TABLE`, `fb_labels::TABLE`, `input_labels::TABLE`, `rtc_labels::TABLE`,
+  `blk_labels::TABLE`) with their read of a byte write (`serial_labels::decode_write`,
+  `fb_labels::decode_write`), the `test-fault` and `test-dma` fixtures' (`test_fault_labels::TABLE`,
+  `test_dma_labels::TABLE`), procmgr's tables of its service and crash endpoints
+  (`procmgr_labels::TABLE`, `CRASH_TABLE`), vfsd's of its service endpoint (`vfsd_labels::TABLE`)
+  and its read of each request (`decode_mount`, `decode_unmount`, `decode_minter`), swapd's
+  (`swapd_labels::TABLE`) and the view service's `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`),
+  the view service's decode of its `INIT`, `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET`
+  and `ADD_VOLUME` requests and sessiond's, a resolver's and the leader's of their answers
+  (`viewd_labels`), a filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and
+  `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's of their reply
+  (`fs_labels::endpoint_reply`) and of an `FS_UNMOUNT`'s (`fs_labels::unmount_reply`), the reply
+  gate on the shapes the fatal services take (`shared/ipc/src/reply.rs`), and the decoders inside
+  the syscall wrappers: a creator's bootstrap round, its positional slots, its named entries and a
+  child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and
+  DMA calls (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and
+  procmgr's `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a
+  pull request whose change can affect it runs it locally (`cargo xtask fuzz ipc`), as it runs
   `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
 - The `proofs` modules of `shared/ipc/src` prove the same decoders, but for those the gaps below
   name: a record and a history reply by their steps (each field at any offset of a payload past its
@@ -710,17 +713,20 @@ service executes as built, since procmgr verified it.
   (`services/procmgr/process-table/src/property.rs`) over a create request's label and words, the
   sizes of its argv/env cap and region, and the blobs the cap carries, from the seeds in
   `services/procmgr/process-table/fuzz/procmgr-create/seeds/`: the split of its caps into their
-  roles, the argv/env header, the bound on its lengths, the memory max, and the tally of the blobs'
-  strings with the process name it reads, fed in chunks of any length; a pull request whose change
-  can affect it runs it locally (`cargo xtask fuzz procmgr-create`), as it runs `hwrng-protocol`,
-  and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
+  roles, the rounds protocol a creator endpoint serves, the argv/env header, the bound on its
+  lengths, the memory max, and the tally of the blobs' strings with the process name it reads, fed
+  in chunks of any length; a pull request whose change can affect it runs it locally (`cargo xtask
+  fuzz procmgr-create`), as it runs `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on
+  each push to `master`.
 - The `proofs` modules of `services/procmgr/process-table/src/request_caps.rs`,
+  `services/procmgr/process-table/src/creator.rs`,
   `services/procmgr/process-table/src/create_blobs.rs`,
   `services/procmgr/process-table/src/names.rs` and `services/procmgr/process-table/src/lib.rs`
-  prove the split of the caps on every label and every count of them, the header and the memory max
-  on every message, the lengths' sum and its refusals on every header, cap and region, and the tally
-  and the name by their steps (a chunk from any state) and whole to a short bound
-  ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
+  prove the split of the caps on every label and every count of them, the rounds protocol on every
+  label, cap and word, the header and the memory max on every message, the lengths' sum and its
+  refusals on every header, cap and region, and the tally and the name by their steps (a chunk from
+  any state) and whole to a short bound ([testing.md](testing.md) § Bounded verification); CI's
+  `kani` jobs run them.
 - `devmgr-acpid` (`xtask/fuzz/targets/src/bin/devmgr-acpid.rs`) drives
   `devmgr_firmware::property::acpid_holds` over a label and the data words of a message, from the
   seeds in `services/devmgr/firmware/fuzz/devmgr-acpid/seeds/`, one or more of each request acpid
@@ -764,12 +770,10 @@ service executes as built, since procmgr verified it.
   [#2649](https://github.com/kottlerg/seraph/issues/2649),
   [#2658](https://github.com/kottlerg/seraph/issues/2658)).
 - Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
-  (1). Many handlers of memmgr, procmgr, devmgr and svcmgr read words of their requests themselves,
-  outside the decoders rule (1) names: in memmgr, `REGISTER_REGION`'s range, protection and flags
-  and, through `PressureBits::from_words`, `REGISTER_PRESSURE`'s
-  ([#2644](https://github.com/kottlerg/seraph/issues/2644)); in procmgr, the cursors of
-  `LIST_PROCESSES`, `LIST_CHILDREN` and `QUERY_LIVE_PROCESSES`
-  ([#2648](https://github.com/kottlerg/seraph/issues/2648)); in devmgr, the access word of a
+  (1). Many handlers of memmgr, devmgr and svcmgr read words of their requests themselves, outside
+  the decoders rule (1) names: in memmgr, `REGISTER_REGION`'s range, protection and flags and,
+  through `PressureBits::from_words`, `REGISTER_PRESSURE`'s
+  ([#2644](https://github.com/kottlerg/seraph/issues/2644)); in devmgr, the access word of a
   `DMA_MAP` (`check_access`), the ordinal of a class request (`instance_ordinal`) and the words of a
   `QUERY_ACPI_TABLE` and a `QUERY_ACPI_RESOURCES` (`locate_acpi_table`, `query_resources`,
   [#2647](https://github.com/kottlerg/seraph/issues/2647)); and in svcmgr, the key of a

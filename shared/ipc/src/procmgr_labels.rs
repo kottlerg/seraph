@@ -4096,6 +4096,71 @@ pub fn list_jobs_after(req: &crate::IpcMessage) -> Option<Option<u64>>
     }
 }
 
+/// Where a [`LIST_PROCESSES`], [`LIST_CHILDREN`] or
+/// [`QUERY_LIVE_PROCESSES`] request `req` starts: `Some(None)` for the
+/// listing's first page (`data[0]` 0, whatever `data[1]` holds),
+/// `Some(Some(badge))` to resume after `badge` (`data[0]` 1, `data[1]` the
+/// badge, 0 when it was not sent); `None` for any other `data[0]`, which
+/// procmgr refuses `INVALID_ARGUMENT`.
+#[must_use]
+pub fn list_after(req: &crate::IpcMessage) -> Option<Option<u64>>
+{
+    match req.word(0)
+    {
+        0 => Some(None),
+        1 => Some(Some(req.word(1))),
+        _ => None,
+    }
+}
+
+/// The direction a [`CONFIGURE_PIPE`] request `req` names, `data[0]`:
+/// [`PIPE_DIR_STDIN`], [`PIPE_DIR_STDOUT`] or [`PIPE_DIR_STDERR`]; `None`
+/// for any other word, which procmgr refuses `INVALID_ARGUMENT`.
+#[must_use]
+pub fn pipe_direction(req: &crate::IpcMessage) -> Option<u64>
+{
+    match req.word(0)
+    {
+        direction @ (PIPE_DIR_STDIN | PIPE_DIR_STDOUT | PIPE_DIR_STDERR) => Some(direction),
+        _ => None,
+    }
+}
+
+/// What a [`QUIESCE`] request asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuiesceRequest
+{
+    /// Record a quiesce point: the restore stack pointer `data[0]` and the
+    /// Notification `caps[0]`, each nonzero.
+    Enter
+    {
+        /// The stack pointer a restore resumes the main thread on.
+        restore_sp: u64,
+        /// The cap signalled once a complete checkpoint has been delivered,
+        /// whose kind and rights the handler checks.
+        notify: u64,
+    },
+    /// End the point, if any: `data[0]` zero and no cap, or a null one.
+    End,
+}
+
+impl QuiesceRequest
+{
+    /// What `req` asks, or `None`, which procmgr refuses
+    /// `INVALID_ARGUMENT`: a stack pointer without a cap, or a cap without a
+    /// stack pointer.
+    #[must_use]
+    pub fn decode(req: &crate::IpcMessage) -> Option<Self>
+    {
+        match (req.word(0), req.caps().first().copied().unwrap_or(0))
+        {
+            (0, 0) => Some(Self::End),
+            (0, _) | (_, 0) => None,
+            (restore_sp, notify) => Some(Self::Enter { restore_sp, notify }),
+        }
+    }
+}
+
 /// Write entry `index` of a [`LIST_JOBS`] reply into `words`, as
 /// [`pack_child_entry`] writes a child's: the job's key, its first
 /// process's name and its pages. Returns `false`, writing nothing, when the
@@ -5735,6 +5800,25 @@ mod proofs
         property::procmgr::list_jobs_request_holds(&property::any_message::<3>());
     }
 
+    /// Every request of up to 3 data words has its cursor read as a
+    /// `LIST_PROCESSES`, `LIST_CHILDREN` or `QUERY_LIVE_PROCESSES` request's
+    /// (`property::procmgr::list_request_holds`), its pipe direction as a
+    /// `CONFIGURE_PIPE` request's (`property::procmgr::pipe_direction_holds`),
+    /// and is read as a `QUIESCE` request
+    /// (`property::procmgr::quiesce_request_holds`); 3 words reach a request
+    /// one word too long. The longest loop is the builder's walk of the
+    /// message's caps, up to `MSG_CAP_SLOTS_MAX` (4), so an unwind bound of 5
+    /// covers it.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_cursor_pipe_and_quiesce_request_is_read_exactly()
+    {
+        let req = property::any_message::<3>();
+        property::procmgr::list_request_holds(&req);
+        property::procmgr::pipe_direction_holds(&req);
+        property::procmgr::quiesce_request_holds(&req);
+    }
+
     /// Every reply of up to `EVENTS_MAX` + 2 data words is read as a
     /// `TAKE_EVENTS` reply exactly when it holds the count and at most
     /// `EVENTS_MAX` codes below 2^32, and written back as it was read
@@ -5879,6 +5963,51 @@ mod tests
     use crate::{IpcMessage, MSG_DATA_WORDS_MAX, procmgr_labels, svcmgr_labels};
 
     use super::LocalRoot;
+
+    // Defect guarded: a listing resumed from its first page or started past
+    // it, a pipe installed for a direction the child has no stream for, or a
+    // quiesce point recorded with no stack pointer or no Notification.
+    #[test]
+    fn a_cursor_a_pipe_direction_and_a_quiesce_are_read_from_their_words()
+    {
+        use super::{
+            CONFIGURE_PIPE, LIST_PROCESSES, PIPE_DIR_STDERR, QUIESCE, QuiesceRequest, list_after,
+            pipe_direction,
+        };
+        let msg = |label: u64, words: &[u64], caps: &[u64]| {
+            let mut msg = IpcMessage::builder(label);
+            for (i, &word) in words.iter().enumerate()
+            {
+                msg = msg.word(i, word);
+            }
+            for &cap in caps
+            {
+                msg = msg.cap(cap);
+            }
+            msg.build()
+        };
+        let list = |words: &[u64]| list_after(&msg(LIST_PROCESSES, words, &[]));
+        assert_eq!(list(&[0]), Some(None));
+        assert_eq!(list(&[0, 9]), Some(None));
+        assert_eq!(list(&[1, 9]), Some(Some(9)));
+        assert_eq!(list(&[2, 9]), None);
+        let pipe = |word: u64| pipe_direction(&msg(CONFIGURE_PIPE, &[word, 4096], &[5, 6, 7]));
+        assert_eq!(pipe(PIPE_DIR_STDERR), Some(PIPE_DIR_STDERR));
+        assert_eq!(pipe(3), None);
+        assert_eq!(pipe(1 << 32), None);
+        let quiesce =
+            |words: &[u64], caps: &[u64]| QuiesceRequest::decode(&msg(QUIESCE, words, caps));
+        assert_eq!(quiesce(&[], &[]), Some(QuiesceRequest::End));
+        assert_eq!(
+            quiesce(&[0x7000], &[5]),
+            Some(QuiesceRequest::Enter {
+                restore_sp: 0x7000,
+                notify: 5
+            })
+        );
+        assert_eq!(quiesce(&[0x7000], &[]), None);
+        assert_eq!(quiesce(&[0], &[5]), None);
+    }
 
     /// A request of label `label` with `words` data words and `caps` caps,
     /// on the badge `badge`.

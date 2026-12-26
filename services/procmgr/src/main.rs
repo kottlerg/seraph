@@ -1238,15 +1238,11 @@ fn attach_reply(entry: &process::ProcessEntry, named: u64, caps: &[u64]) -> IpcM
 /// `INVALID_ARGUMENT` for a `data[0]` other than 0 or 1.
 fn handle_list_processes(req: &Request<'_>, table: &process::ProcessTable, reply: &mut Reply)
 {
-    let after = match req.word(0)
+    let Some(after) = procmgr_labels::list_after(req.message())
+    else
     {
-        0 => None,
-        1 => Some(req.word(1)),
-        _ =>
-        {
-            reply.set_status(procmgr_errors::INVALID_ARGUMENT);
-            return;
-        }
+        reply.set_status(procmgr_errors::INVALID_ARGUMENT);
+        return;
     };
     let mut words = [0u64; syscall_abi::MSG_DATA_WORDS_MAX];
     let mut count = 0;
@@ -1765,15 +1761,11 @@ fn start_in_job(badge: u64, numbers: Option<(u32, u32)>, ctx: &ProcmgrCtx) -> u6
 /// `INVALID_ARGUMENT` for a `data[0]` other than 0 or 1.
 fn handle_list_children(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    let after = match req.word(0)
+    let Some(after) = procmgr_labels::list_after(req.message())
+    else
     {
-        0 => None,
-        1 => Some(req.word(1)),
-        _ =>
-        {
-            reply.set_status(procmgr_errors::INVALID_ARGUMENT);
-            return;
-        }
+        reply.set_status(procmgr_errors::INVALID_ARGUMENT);
+        return;
     };
     let mut page =
         [(0u64, process_table::ProcessName::EMPTY, 0u64); procmgr_labels::LIST_CHILDREN_PAGE];
@@ -1889,15 +1881,11 @@ fn handle_register_end_queue(
 /// or 1.
 fn handle_query_live_processes(req: &Request<'_>, table: &process::ProcessTable, reply: &mut Reply)
 {
-    let after = match req.word(0)
+    let Some(after) = procmgr_labels::list_after(req.message())
+    else
     {
-        0 => None,
-        1 => Some(req.word(1)),
-        _ =>
-        {
-            reply.set_status(procmgr_errors::INVALID_ARGUMENT);
-            return;
-        }
+        reply.set_status(procmgr_errors::INVALID_ARGUMENT);
+        return;
     };
     let mut page = [0u64; procmgr_labels::LIVE_PROCESSES_PAGE];
     let count = table.live_badges_after(after, &mut page);
@@ -2095,16 +2083,20 @@ fn handle_configure_pipe(
 )
 {
     let badge = req.badge();
-    let direction = req.word(0);
     let (memory_cap, data_notification, space_notification) = (req.cap(0), req.cap(1), req.cap(2));
-    let code = match table.configure_pipe(
-        badge,
-        self_aspace,
-        direction,
-        memory_cap,
-        data_notification,
-        space_notification,
-    )
+    let configured = procmgr_labels::pipe_direction(req.message())
+        .ok_or(procmgr_errors::INVALID_ARGUMENT)
+        .and_then(|direction| {
+            table.configure_pipe(
+                badge,
+                self_aspace,
+                direction,
+                memory_cap,
+                data_notification,
+                space_notification,
+            )
+        });
+    let code = match configured
     {
         Ok(()) => procmgr_errors::SUCCESS,
         Err(code) => code,
@@ -3012,11 +3004,10 @@ fn handle_snapshot(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply
 fn handle_quiesce(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let notify = process::CapGuard::new(req.cap(0));
-    let restore_sp = req.word(0);
     let mut recorded = None;
-    let code = match (restore_sp, notify.cap())
+    let code = match procmgr_labels::QuiesceRequest::decode(req.message())
     {
-        (0, 0) =>
+        Some(procmgr_labels::QuiesceRequest::End) =>
         {
             let ended = ctx.tables.lock().table.quiesce_end(req.badge());
             ended.map_or_else(
@@ -3027,9 +3018,10 @@ fn handle_quiesce(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply:
                 },
             )
         }
-        (0, _) | (_, 0) => procmgr_errors::INVALID_ARGUMENT,
-        (_, cap) if !is_notify_cap(cap) => procmgr_errors::INVALID_ARGUMENT,
-        (_, cap) =>
+        Some(procmgr_labels::QuiesceRequest::Enter {
+            restore_sp,
+            notify: cap,
+        }) if is_notify_cap(cap) =>
         {
             let entered = ctx
                 .tables
@@ -3048,6 +3040,7 @@ fn handle_quiesce(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply:
                 Err(code) => code,
             }
         }
+        _ => procmgr_errors::INVALID_ARGUMENT,
     };
     let delivered = reply_status_now(reply, code, ctx.self_endpoint, ipc_buf);
     if let Some(generation) = recorded.filter(|_| !delivered)

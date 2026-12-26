@@ -68,9 +68,12 @@ fn config_path(name: &str) -> String
 ///    machine store. viewd logs the set's `sequence` composed. Its
 ///    `/commands` lists the app's entry, and the leader's identity names the
 ///    machine scope and the trust file's label.
-/// 2. With the older statement in place of the test statement, a session's
-///    view refuses its machine set, whose `sequence` is below the one this
-///    boot has seen, and logs it; the session's `/apps` lists no app of it.
+/// 2. With the older statement in place of the test statement, sessiond
+///    refuses it, its `sequence` below that of the statement step 1's session
+///    ran on, though no statement is applied yet, and logs it: a session's
+///    `/apps` lists no app of its machine set, and the leader of a
+///    `machine-unadmitted` session is refused as in step 3, since its trust
+///    roots reach no tree.
 /// 3. With an unsigned index in place of the test statement's, sessiond logs
 ///    the statement refused, and the leader of a `machine-unadmitted`
 ///    session, the same machine app, listed by an image set, is refused: the
@@ -347,26 +350,30 @@ fn machine_leader(operator: u64, query: u64)
     session.close(PHASE);
 }
 
-/// Step 2: a set older than the boot has seen composes none of its apps.
+/// Step 2: a statement older than one a session of this boot ran on gives a
+/// session neither its machine set nor its trust roots.
 fn older_refused(operator: u64, query: u64)
 {
     let since = Since::now(query);
     let mut session = Session::open_profile(operator, b"app-leader", PHASE);
     session.expect(PROMPT, PHASE);
-    since.logged(
-        PHASE,
-        &format!("machine set refused: its sequence {OLDER_SEQUENCE} is below {SEQUENCE}"),
-        "the older statement",
-    );
+    since.logged(PHASE, &older_line(), "the older statement");
     let apps = apps_listed(&mut session);
     assert!(
         !apps.iter().any(|name| name == MACHINE_APP),
         "{PHASE}: under the older statement, /apps lists {apps:?}"
     );
     session.close(PHASE);
+    unadmitted(operator, query, &older_line(), "the older statement");
 }
 
-/// Steps 3 and 4: the machine app, listed by an image set, is refused as the
+/// The line sessiond logs when it refuses the older statement.
+fn older_line() -> String
+{
+    format!("the machine's statement of sequence {OLDER_SEQUENCE} is below one applied")
+}
+
+/// Steps 2 to 4: the machine app, listed by an image set, is refused as the
 /// leader of a session whose tree was given no machine root, and the log
 /// holds `line`, sessiond's account of why, under `what`.
 fn unadmitted(operator: u64, query: u64, line: &str, what: &str)

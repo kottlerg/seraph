@@ -272,16 +272,14 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     ([svcmgr IPC interface § Label 4](../../svcmgr/docs/ipc-interface.md#label-4-query_endpoint)
     lists every name seeded so). svctest
     is the only recipe seeding it.
-  - `devmgr.class.<stem>` — one class SEND per class file of
-    `/system/config/devmgr/classes/`, minted by devmgr on `MINT_CLASS_SEND` and
-    published seed-only ([svcmgr service definitions § Device class
-    files](../../svcmgr/docs/service-definitions.md#device-class-files)):
-    `services/terminal` seeds `devmgr.class.input`, `devmgr.class.framebuffer`, and
-    `devmgr.class.serial`; timed seeds `devmgr.class.rtc`; the `debug-echo` fixture, which
-    only the `debug-port` case stages, and the GDB stub, which only the
-    `--debug-target` option of `cargo xtask run`, and
-    the `debug-port` case's GDB stub boot, stage, are the only recipes seeding
-    `devmgr.class.debug-port`.
+  - `devmgr.class.<stem>` — one class per class file of `/system/config/devmgr/classes/`, its badge
+    given by devmgr on `MINT_CLASS_SEND`, each seed a class SEND svcmgr derives from the endowed
+    source, published seed-only ([svcmgr service definitions § Device class
+    files](../../svcmgr/docs/service-definitions.md#device-class-files)): `services/terminal` seeds
+    `devmgr.class.input`, `devmgr.class.framebuffer`, and `devmgr.class.serial`; timed seeds
+    `devmgr.class.rtc`; the `debug-echo` fixture, which only the `debug-port` case stages, and the
+    GDB stub, which only the `--debug-target` option of `cargo xtask run`, and the `debug-port`
+    case's GDB stub boot, stage, are the only recipes seeding `devmgr.class.debug-port`.
   - `vfsd.mount` / `vfsd.deny` — the endowed `MOUNT_AUTHORITY`-badged and
     `DENY_BADGE`-badged SENDs on vfsd's service endpoint, published as
     they arrive; svctest is the only recipe seeding them.
@@ -415,11 +413,11 @@ services in the running system are init and
 init serves every bootstrap round it owes a child, memmgr's and procmgr's in the raw bootstrap,
 devmgr's and vfsd's, and svcmgr's endowment, through `serve_child` (`../src/main.rs`), which
 serves with `ipc::bootstrap::serve_round_watched`: the wait for the child's request is a receive
-bounded at `ipc::bootstrap::WATCH_POLL_MS`, and after each one that expires init reads the child's
-main thread through the thread cap it holds (`ipc::bootstrap::thread_cap_death`): memmgr's and
-procmgr's from their raw creation, devmgr's, vfsd's and svcmgr's from procmgr's create reply.
-init deletes svcmgr's once the endowment ends; devmgr's and vfsd's reach svcmgr in the
-`SUBSTRATE` rounds.
+bounded at `ipc::bootstrap::WATCH_POLL_MS`, and after each one that expires or takes another
+child's request, which is answered `NO_CHILD` and ends no round, init reads the child's main thread
+through the thread cap it holds (`ipc::bootstrap::thread_cap_death`): memmgr's and procmgr's from
+their raw creation, devmgr's, vfsd's and svcmgr's from procmgr's create reply. init deletes
+svcmgr's once the endowment ends; devmgr's and vfsd's reach svcmgr in the `SUBSTRATE` rounds.
 
 A child that dies before its round reaches it is system death, which before svcmgr's handover is a
 logged halt ([Supervision § Core Set and System

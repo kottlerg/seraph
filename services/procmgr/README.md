@@ -280,17 +280,18 @@ procmgr/
 
 ## Image Sharing
 
-The instances of one binary share the pages of its image that no relocation touches: its text
-and read-only data. The first time a demand-paged process is created from a binary, procmgr
-fills fresh frames with the segments that are not writable, laid out as the loader lays them in
-the child (zeroed, each segment's file bytes at its offset in its first page), and seals them
-into one memmgr memory object (`SEAL_OBJECT`). It attaches the object shared to that process and
-to every later instance of the binary (`ATTACH_OBJECT`): text readable and executable, read-only
-data read-only. The writable segments (data, `.bss`, and the `PT_GNU_RELRO` pages relocations
-write) are loaded private, as is any page a writable segment shares with one that is not. memmgr
-maps an attached page read-only on the instance's first fault on it
-([services/memmgr/docs/memory-pool.md](../memmgr/docs/memory-pool.md#memory-objects)
-§ Memory objects), so no instance can write it.
+The instances of one binary share the pages of its image that no relocation touches: its text and
+read-only data. The first time a demand-paged process is created from a binary, procmgr fills fresh
+frames with the segments that are not writable, laid out as the loader lays them in the child
+(zeroed, each segment's file bytes at its offset in its first page), and seals them into one memmgr
+memory object (`SEAL_OBJECT`). It attaches the object shared to that process and to every later
+instance of the binary (`ATTACH_OBJECT`): text readable and executable, read-only data read-only.
+The writable segments (data, `.bss`, and the `PT_GNU_RELRO` pages relocations write) are loaded
+private. An image in which two segments touch one page is refused (`INVALID_ELF`,
+`process_table::image_load`), so no page holds bytes of both kinds. memmgr maps an attached page
+read-only on the instance's first fault on it
+([services/memmgr/docs/memory-pool.md](../memmgr/docs/memory-pool.md#memory-objects) § Memory
+objects), so no instance can write it.
 
 - **Key.** An object is the image of one verified body: the body's hash and length, as the
   signature check returned them (§ Responsibilities, Image verification) or, for an app's
@@ -561,29 +562,27 @@ bounded at `FILE_CAP_CALL_TIMEOUT_MS` (10 s), past which the create, or the veri
 `FILE_REQUEST_DEADLINE_MS` (30 s), and for a fatal service 40 ms more for each page of the file, 194
 s at most, the longest one worker is held ([docs/ipc-interface.md](docs/ipc-interface.md) § Label
 13: `CREATE_FROM_FILE`). An agent's create (`CREATE_UNSEALED`) reads its file as `CREATE_FROM_FILE`
-does, under the same bounds. An app read
-(`READ_APP_FILE`) and a create from an app (`CREATE_FROM_APP`) wait on the directory servers their
-sender chose in the same way, each call bounded by what remains of the request's 30 s deadline
-(`APP_REQUEST_DEADLINE_MS`) as well, and so do an index's open (`OPEN_INDEX`), a member's read
-(`READ_MEMBER`) and a trust extension (`TRUST_EXTEND`) on the directory of a signed statement, under
-the same deadline. A `SNAPSHOT` or a `CHECKPOINT` holds one worker, and the target's address space,
-for its capture, and waits on the account the sender presents, each call on it bounded at
-`ACCOUNT_CALL_TIMEOUT_MS` (10 s) and all of them at `ACCOUNT_WAIT_MS` (30 s). A sender has one of
-these ten requests in flight at most (a
-`CHECKPOINT` counted under the process its handle names), and three wait on servers their senders
-chose in all, so they never take the last worker, two at most from senders other than the fatal
-services, so they never take the place kept for the fatal services (recorded at their create,
-`CREATE_FATAL`), and one at most from a process tree, its trees served in the order they were
-refused; a request past a bound is refused `BUSY` with its caps, and its caller sends it
-again after a pause (`process_table::client_waits`;
-[docs/ipc-interface.md](docs/ipc-interface.md) § Requests that wait on a sender's server).
-Under a capture's hold the worker calls only memmgr and writes no log line, so no held target can
-stall it ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 33: `SNAPSHOT`, § Label 35:
-`CHECKPOINT`). A `CHECKPOINT` takes the table lock under the hold too, once, to check that the
-quiesce point it found is still recorded. A caller past the
-four workers waits in the endpoint's queue. procmgr's own `ProcessInfo` names no procmgr endpoint,
-so its threads send no `REGISTER_THREAD` and start without waiting on one
-([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Thread registration).
+does, under the same bounds. An app read (`READ_APP_FILE`) and a create from an app
+(`CREATE_FROM_APP`) wait on the directory servers their sender chose in the same way, each call
+bounded by what remains of the request's 30 s deadline (`APP_REQUEST_DEADLINE_MS`) as well, and so
+do an index's open (`OPEN_INDEX`), a member's read (`READ_MEMBER`) and a trust extension
+(`TRUST_EXTEND`) on the directory of a signed statement, under the same deadline. A `SNAPSHOT` or a
+`CHECKPOINT` holds one worker, and the target's address space, for its capture, and waits on the
+account the sender presents, each call on it bounded at `ACCOUNT_CALL_TIMEOUT_MS` (10 s) and all of
+them at `ACCOUNT_WAIT_MS` (30 s), and on the swap service for `CAPTURE_SWAP_WAIT_MS` (30 s) at most.
+A sender has one of these ten requests in flight at most (a `CHECKPOINT` counted under the process
+its handle names), and three wait on servers their senders chose in all, so they never take the last
+worker, two at most from senders other than the fatal services, so they never take the place kept
+for the fatal services (recorded at their create, `CREATE_FATAL`), and one at most from a process
+tree, its trees served in the order they were refused; a request past a bound is refused `BUSY` with
+its caps, and its caller sends it again after a pause (`process_table::client_waits`;
+[docs/ipc-interface.md](docs/ipc-interface.md) § Requests that wait on a sender's server). Under a
+capture's hold the worker calls only memmgr and writes no log line, so no held target can stall it
+([docs/ipc-interface.md](docs/ipc-interface.md) § Label 33: `SNAPSHOT`, § Label 35: `CHECKPOINT`). A
+`CHECKPOINT` takes the table lock under the hold too, once, to check that the quiesce point it found
+is still recorded. A caller past the four workers waits in the endpoint's queue. procmgr's own
+`ProcessInfo` names no procmgr endpoint, so its threads send no `REGISTER_THREAD` and start without
+waiting on one ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Thread registration).
 
 The shared state is behind these locks:
 
@@ -656,19 +655,25 @@ taking the parent from the reservation, so no other worker sees a half-built chi
 whose creator a destroy has marked meanwhile is refused. The entry stays the create's until the
 create reply delivers the child: a destroy that marks it first leaves it, and the create refuses
 itself and destroys the child without posting to its relay. A destroy (`DESTROY_PROCESS`,
-`DESTROY_CHILD`) marks its whole subtree in one hold of the table lock, then tears the marked
-entries down one per hold; in that hold, a process that has already ended and is not reaped yet is
-reaped instead, as the reaper would. A teardown, by the reaper or by a destroy, takes the entry,
-re-parents or marks its children, records the exit, releases the child's kernel objects, and parks a
-held reclaim in one hold of the table lock, and sends `PROCESS_DIED` to memmgr and posts the end to
-the child's death relay and end queue after releasing it. So a destroy that finds no entry finds the
-child's kernel objects released, and a `RELEASE_HOLD` after it finds the reclaim parked. The table
-lock also guards the count of the teardowns whose steps after it still run
-(`process_table::teardowns`). Before it replies, a destroy tears down the marked entries left,
-also when the reaper took the process first, then waits, on a condition variable of the table lock
-with the lock released, until every teardown begun before its wait has ended, so its reply follows
-the `PROCESS_DIED` of each process of its subtree, whichever thread took the entry. Each of those
-steps is a call to memmgr, which calls no procmgr label, or a syscall that waits on no process, and
+`DESTROY_CHILD`) marks its whole subtree in one hold of the table lock, reading each entry of the
+table a fixed number of times whatever the subtree's shape, then tears the marked entries down one
+per hold; in that hold, a process that has already ended and is not reaped yet is reaped instead, as
+the reaper would. A teardown, by the reaper or by a destroy, takes the entry, re-parents or marks
+its children, records the exit, and parks a held reclaim in one hold of the table lock. After
+releasing it, it stops the child's threads (`SYS_ASPACE_HOLD`), releases the child's kernel objects,
+whose cost grows with the capabilities the child held, sends `PROCESS_DIED` to memmgr, and posts the
+end to the child's death relay and end queue. So one child with many capabilities delays no request
+that reads the table. Until its kernel objects are released, the table lists the process as one
+being torn down: `LIST_PROCESSES` and `QUERY_LIVE_PROCESSES` still name it, so a process neither
+names runs no thread, and no create draws its badge. The table lock also guards the count of the
+teardowns whose steps after it still run (`process_table::teardowns`); a `RELEASE_HOLD`, which finds
+the reclaim parked, waits for them too before it sends the `PROCESS_DIED`, so memmgr takes the
+child's frames back only once its page tables are gone. Before it replies, a destroy tears down the
+marked entries left, also when the reaper took the process first, then waits, on a condition
+variable of the table lock with the lock released, until every teardown begun before its wait has
+ended, so its reply follows the `PROCESS_DIED` of each process of its subtree, whichever thread took
+the entry. Each of those steps is a call to memmgr, which calls no procmgr label, or a syscall that
+waits on no process, a revoke among them that ends after the finite capabilities of one child, and
 only the teardowns begun before the wait's first advance of the count's epoch hold it, so the wait
 ends.
 

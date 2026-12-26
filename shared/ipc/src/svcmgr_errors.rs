@@ -13,13 +13,15 @@ pub const TABLE_FULL: u64 = 1;
 pub const INVALID_NAME: u64 = 2;
 /// A cap could not be used: `PUBLISH_ENDPOINT`'s `caps[0]` is the handle 0,
 /// a cap a revoke freed in transfer, or `QUERY_ENDPOINT` could not derive
-/// from the stored cap (its publisher is gone; the entry is evicted).
+/// from the stored cap: its publisher is gone, and the entry is removed, or
+/// svcmgr was short of a slot, and the entry stays.
 pub const INSUFFICIENT_CAPS: u64 = 3;
 /// Reserved; not emitted by the current svcmgr.
 pub const EVENT_QUEUE_FAILED: u64 = 4;
 /// Discovery registry lookup: name is not published.
 pub const UNKNOWN_NAME: u64 = 5;
-/// Discovery registry publish: table full or duplicate name.
+/// Discovery registry publish: duplicate name, or no memory in svcmgr to
+/// keep the entry.
 pub const REGISTER_REJECTED: u64 = 6;
 /// `HANDOVER_COMPLETE`: the handover has already run.
 pub const UNAUTHORIZED: u64 = 8;

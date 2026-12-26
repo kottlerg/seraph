@@ -51,7 +51,7 @@
 //!   from the start and charged. A refusal ([`Refused::Retried`]) for want of
 //!   memory that the wait's entry admits for the service (for a reserve
 //!   service, only a walk refused for memory; procmgr's `OUT_OF_MEMORY`
-//!   moves a reserve service to *down* at once) moves it back to *waiting*,
+//!   or svcmgr's own headroom refused moves a reserve service to *down* at once) moves it back to *waiting*,
 //!   counting a timed retry made below `CRITICAL`, and to *down* once the counted retries reach
 //!   [`MEMORY_RETRY_LIMIT`]; any other failure moves it to *down*. The log
 //!   sink's refusals, for memory or not, move it back to *waiting*, counting
@@ -204,8 +204,10 @@ fn word_ends(text: &[u8]) -> bool
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CreateFailure
 {
-    /// procmgr replied `OUT_OF_MEMORY`, or the walk to the binary was
-    /// refused for want of memory ([`WalkError::OutOfMemory`]).
+    /// procmgr replied `OUT_OF_MEMORY`, the walk to the binary was
+    /// refused for want of memory ([`WalkError::OutOfMemory`]), or memmgr
+    /// refused svcmgr the memory for its `CSpace` headroom
+    /// ([`CreateStep::Headroom`]).
     OutOfMemory,
     /// The binary was not read: the walk to it answered an I/O error, which
     /// vfsd's bound on a call that falls through to the root filesystem
@@ -266,6 +268,9 @@ pub struct CreateCause
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CreateStep
 {
+    /// svcmgr's `CSpace` had no headroom for the create and memmgr refused
+    /// the memory to grow it, so none of its steps was made.
+    Headroom,
     /// A step of svcmgr's own before the walk: the argv/env cap, the
     /// bootstrap badge's mint, svcmgr's root cap, the create's name, or the
     /// recipe's binary path.
@@ -364,6 +369,8 @@ const WALK_ERROR: &str = "walk error=";
 const CALL_ERROR: &str = "call error=";
 /// The text before procmgr's error label.
 const REFUSED_LABEL: &str = "create label=0x";
+/// The hold of svcmgr's `CSpace` headroom.
+const HEADROOM: &str = "headroom";
 /// The step before the walk.
 const PREPARE: &str = "prepare";
 /// The step after the create.
@@ -386,8 +393,8 @@ impl CreateCause
     }
 
     /// The class of the failure, on which the restart path decides:
-    /// [`CreateFailure::OutOfMemory`] for procmgr's `OUT_OF_MEMORY` and a
-    /// walk refused for want of memory;
+    /// [`CreateFailure::OutOfMemory`] for procmgr's `OUT_OF_MEMORY`, a
+    /// walk refused for want of memory and svcmgr's own headroom refused;
     /// [`CreateFailure::NotRead`] for a walk that answered an I/O error or
     /// was not answered in time, and for procmgr's `IO_ERROR`, its failed
     /// read of the file; [`CreateFailure::Other`] for every other.
@@ -397,7 +404,8 @@ impl CreateCause
         match self.step
         {
             CreateStep::Refused(ipc::procmgr_errors::OUT_OF_MEMORY)
-            | CreateStep::Walk(WalkError::OutOfMemory) => CreateFailure::OutOfMemory,
+            | CreateStep::Walk(WalkError::OutOfMemory)
+            | CreateStep::Headroom => CreateFailure::OutOfMemory,
             CreateStep::Walk(WalkError::TimedOut | WalkError::Io)
             | CreateStep::Refused(ipc::procmgr_errors::IO_ERROR) => CreateFailure::NotRead,
             CreateStep::Prepare
@@ -461,6 +469,10 @@ impl CreateCause
             })?;
             (CreateStep::Refused(label), rest)
         }
+        else if let Some(rest) = text.strip_prefix(HEADROOM.as_bytes())
+        {
+            (CreateStep::Headroom, rest)
+        }
         else if let Some(rest) = text.strip_prefix(PREPARE.as_bytes())
         {
             (CreateStep::Prepare, rest)
@@ -479,12 +491,13 @@ impl core::fmt::Display for CreateCause
 {
     /// `step=<step> elapsed_ms=<ms>`, `<step>` one of `walk error=<error>`
     /// (`timed-out`, `io`, `out-of-memory` or `failed`), `call error=<code>`,
-    /// `create label=0x<label>`, `prepare` and `start`.
+    /// `create label=0x<label>`, `headroom`, `prepare` and `start`.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
     {
         f.write_str(STEP)?;
         match self.step
         {
+            CreateStep::Headroom => f.write_str(HEADROOM)?,
             CreateStep::Prepare => f.write_str(PREPARE)?,
             CreateStep::Walk(error) => write!(f, "{WALK_ERROR}{}", error.word())?,
             CreateStep::Call(code) => write!(f, "{CALL_ERROR}{code}")?,
@@ -582,12 +595,13 @@ impl Retry
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WaitPath
 {
-    /// A service outside the system reserve: it waits on `OUT_OF_MEMORY`
-    /// while svcmgr has the pressure Notification.
+    /// A service outside the system reserve: it waits on
+    /// [`CreateFailure::OutOfMemory`] while svcmgr has the pressure Notification.
     Ordinary,
     /// A service created in the system reserve (`reserve = yes`), not the log
     /// sink: procmgr's `OUT_OF_MEMORY` puts it down at once, since its
-    /// account's refusal means the reserve itself is spent; a walk refused for
+    /// account's refusal means the reserve itself is spent, and so does
+    /// [`CreateStep::Headroom`], svcmgr's account being in the reserve; a walk refused for
     /// memory puts it in the wait as any service, since that refusal comes from
     /// the root filesystem's charge outside the reserve
     /// ([`WalkError::OutOfMemory`]).
@@ -851,8 +865,8 @@ impl MemoryWaits
     /// Where a create refused with `cause` leaves the restart of a service on
     /// `path`: `Some` the wait it is in, `None` down ([`WaitPath`]). A reserve
     /// service waits only on a walk refused for memory; any other service on
-    /// that and on procmgr's `OUT_OF_MEMORY`; each while svcmgr has the
-    /// Notification, up to [`MEMORY_RETRY_LIMIT`] counted retries. The log
+    /// that, on procmgr's `OUT_OF_MEMORY` and on svcmgr's headroom refused;
+    /// each while svcmgr has the Notification, up to [`MEMORY_RETRY_LIMIT`] counted retries. The log
     /// sink waits on any failure, Notification or not, up to
     /// [`LOG_SINK_RETRY_LIMIT`].
     #[must_use]
@@ -1018,6 +1032,10 @@ mod tests
                 exit_reason: KILLED,
             };
             assert_eq!(at(level).on_refusal(refused, OUT_OF_MEMORY, Reserve), None);
+            assert_eq!(
+                at(level).on_refusal(refused, cause(CreateStep::Headroom, 0), Reserve),
+                None
+            );
             assert_eq!(at(level).on_refusal(refused, OTHER, Ordinary), None);
             assert_eq!(at(level).on_refusal(refused, OTHER, Reserve), None);
         }
@@ -1495,7 +1513,7 @@ mod tests
     // Each step a create can fail at, with its text on the waited line: the
     // line names the failure's class first, which the restart path decided
     // on, then the step, how it failed, and when.
-    fn causes() -> [(CreateCause, &'static str); 12]
+    fn causes() -> [(CreateCause, &'static str); 13]
     {
         [
             (
@@ -1507,6 +1525,10 @@ mod tests
                 "out-of-memory step=create label=0x2 elapsed_ms=3",
             ),
             (OTHER, "other step=prepare elapsed_ms=0"),
+            (
+                cause(CreateStep::Headroom, 4),
+                "out-of-memory step=headroom elapsed_ms=4",
+            ),
             (
                 cause(CreateStep::Walk(WalkError::Io), 10_004),
                 "not-read step=walk error=io elapsed_ms=10004",
@@ -1576,14 +1598,15 @@ mod tests
     }
 
     // A walk that answered an I/O error or was not answered in time, and
-    // procmgr's IO_ERROR, are the binary not read; procmgr's OUT_OF_MEMORY is
-    // the want of memory; every other step and error is another failure.
+    // procmgr's IO_ERROR, are the binary not read; procmgr's OUT_OF_MEMORY and
+    // svcmgr's own headroom refused are the want of memory; every other step and error is another failure.
     #[test]
     fn a_cause_is_of_the_class_the_restart_path_decides_on()
     {
         let classes = [
             (OUT_OF_MEMORY, CreateFailure::OutOfMemory),
             (WALK_OUT_OF_MEMORY, CreateFailure::OutOfMemory),
+            (cause(CreateStep::Headroom, 0), CreateFailure::OutOfMemory),
             (OTHER, CreateFailure::Other),
             (
                 cause(CreateStep::Walk(WalkError::Io), 0),

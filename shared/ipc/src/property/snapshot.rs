@@ -10,7 +10,7 @@ use syscall_abi::PAGE_SIZE;
 
 use super::{Input, MAX_INPUT, WORD, le64, same};
 use crate::procmgr_snapshot::{
-    CHECKPOINT_BYTES, Checkpoint, ENTRY_BYTES, HEADER_BYTES, Header, IMAGE_HASH_BYTES,
+    CHECKPOINT_BYTES, Checkpoint, ENTRIES_MAX, ENTRY_BYTES, HEADER_BYTES, Header, IMAGE_HASH_BYTES,
     LAYOUT_VERSION, MAGIC, RegionEntry, Run, THREAD_HEAD_BYTES, ThreadRecord, checkpoint_offset,
     layout_pages, threads_offset,
 };
@@ -102,9 +102,9 @@ pub(crate) fn layout_holds(entries: u64, tail: u64)
 /// [`Header::decode`] reads the header's eight words from byte 0, the
 /// image's hash at bytes 64..128 and three words after it; it refuses a header
 /// not all in `bytes`, another magic or version, a flag past the three it
-/// defines, a layout of no page, and a header whose entries, thread records
-/// and checkpoint section do not fit its layout pages; [`Header::encode`]
-/// writes a header it takes to the same bytes.
+/// defines, a layout of no page or of more than [`ENTRIES_MAX`] entries, and a
+/// header whose entries, thread records and checkpoint section do not fit its
+/// layout pages; [`Header::encode`] writes a header it takes to the same bytes.
 pub(crate) fn header_holds(bytes: &[u8])
 {
     let got = Header::decode(bytes);
@@ -126,6 +126,7 @@ pub(crate) fn header_holds(bytes: &[u8])
         && w(8) == LAYOUT_VERSION
         && flags & !SNAPSHOT_FLAGS == 0
         && w(24) != 0
+        && entries <= u128::from(ENTRIES_MAX)
         && need <= u128::from(u64::MAX)
         && pages_of(need) <= u128::from(w(24));
     let Some(header) = got

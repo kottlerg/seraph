@@ -196,11 +196,18 @@ profile to the authority its processes receive, stay in sessiond and out of ever
   key has svcmgr give sessiond's procmgr SEND the session-creator capability (§ procmgr Mechanism).
 - **Requirements.** sessiond carries every session on the machine and is not a fatal service, so
   its availability is every session's:
-  - its tables grow on demand, with a quota per interface in place of a global cap, and slots
-    reserved for local-console logins and server restarts, so no interface fills it and the
-    console and the servers always start; a console is an interface whose badge carries the
-    console right, the terminal's `sessiond.console` seed;
-  - several threads receive on a wait set, and the view services' rounds are answered at once by a
+  - its session table grows on demand, with a quota per operator badge in place of a global cap, and
+    slots reserved for local-console logins and server restarts, so no interface fills it, however
+    many nonces its holder registers, and the console and the servers always start; the interface
+    table is shared the same way; a console is an interface whose badge carries the console right,
+    the terminal's `sessiond.console` seed. Every holder of one published name carries one badge, so
+    two interfaces seeded one name share one quota;
+  - several threads receive on a wait set, and an interface's requests that wait on another process
+    are served one at a time a badge and two in all, one of them kept for the console, the others
+    refused `BUSY` and sent again, so a thread is always free for `END_SESSIONS`, for deaths and
+    for interfaces' ends
+    ([services/sessiond/README.md](../services/sessiond/README.md) § Service threads); the view
+    services' rounds are answered at once by a
     thread of their own, never by one that blocks on the view service it serves; a client's
     resolve of a server's endpoint is answered by a thread of its own too, so it delays no open
     and no stop;
@@ -342,16 +349,19 @@ excludes the machine scope (§ Profiles) is given no machine directory: sessiond
 for it, asks no `TRUST_EXTEND` and passes its view service no machine set, so its tree holds no
 machine root and reads nothing of the statement.
 
-sessiond passes the view service the handle in `INIT`, with the highest machine-set `sequence` a
-view service has reported this boot, and closes the handle once `INIT` is answered. The view
-service reads the machine set through the handle, refuses and logs a set below that mark,
-composing none of its apps, and replies the `sequence` it accepted, to which sessiond raises the
-mark ([services/viewd/docs/view.md](../services/viewd/docs/view.md)); sessiond compares a number and
-parses no trust material. A process holds at most `INDEX_HANDLES_PER_PROCESS` (2) verified-index
+sessiond refuses, and logs, a statement whose index's `sequence` is below the floor (§ The
+configuration reader) or below the mark, the highest `sequence` a session of this boot was started
+on; an open that passes both raises the mark ([Signing](signing.md) § Scopes, The statement's
+`sequence`). sessiond passes the view service the handle in `INIT` and closes the handle once `INIT`
+is answered. The view service reads the machine set through the handle
+([services/viewd/docs/view.md](../services/viewd/docs/view.md)), and nothing it answers changes what
+a later session is given. A process holds at most `INDEX_HANDLES_PER_PROCESS` (2) verified-index
 handles ([limits.md](limits.md)), so a session's open holds one of two permits from `OPEN_INDEX` to
-`INIT`'s reply, and a third open waits for one. A statement procmgr refuses, or a refused
-`TRUST_EXTEND`, is logged, and the session runs on the boot store alone: its creates are made on the
-session creator and its view composes no machine set.
+`INIT`'s reply, and a third open waits for one. The walk to the statement's directory, on a
+filesystem whose driver may not answer, is bounded by `STATE_TIMEOUT_MS` (10 s), as a read or a
+write of the floor's record is, so it gives its permit back. A statement procmgr refuses, or a
+refused `TRUST_EXTEND`, is logged, and the session runs on the boot store alone: its creates are
+made on the session creator and its view composes no machine set.
 
 ---
 
@@ -424,7 +434,8 @@ still finds its owner ([sessiond Owner Registry](../services/sessiond/docs/owner
 **The sequence floor.** sessiond records the highest statement `sequence` it has applied in
 `/data/machine/state/sessiond/statement` (a 32-byte record with a checksum, written in place),
 and every `OPEN_INDEX` it makes, the reader's and each session's machine scope, compares the
-reply's `sequence` with it: an index below it is refused as no machine configuration and logged.
+reply's `sequence` with it, and with the mark a session's start raises (§ The machine scope): an
+index below either is refused as no machine configuration and logged.
 After an apply, the statement's `sequence` is written when above the floor. An absent record is no
 floor, a machine's first statement; a damaged one refuses every statement until the statement's
 writer, off the machine, rewrites or removes it with the statement ([signing.md](signing.md)
@@ -460,7 +471,7 @@ endpoints, held for the profile, excepted: § sessiond, **Restart**), drops its 
 the session's nodes. The leader's death relay reports the leader's end to the interface once
 (§ procmgr Mechanism). sessiond ends the session once it takes the leader's death from its own
 death queue, which procmgr posts with no order against the relay, so the session can still count
-toward the interface's session quota after the relay is read. The interface opens a new session if
+toward its badge's session quota after the relay is read. The interface opens a new session if
 it wants one; the terminal does.
 
 - **Hangup.** The loss of the interface a session was opened through is a hangup of that session:

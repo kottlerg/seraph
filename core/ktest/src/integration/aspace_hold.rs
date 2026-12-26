@@ -51,7 +51,7 @@ use syscall_abi::{
     EXIT_FAULT_BASE, EXIT_KILLED, FAULT_KIND_EXCEPTION, FAULT_KIND_VM, FAULT_LABEL,
     FAULT_REPLY_KILL, FAULT_REPLY_RESUME, MSG_REGS_DATA_MAX, PAGE_SIZE, SYS_ASPACE_HOLD,
     SYS_IPC_CALL, SyscallError, THREAD_REGS_FAULT, THREAD_REGS_STOPPED, THREAD_REGS_SYSCALL,
-    WAIT_TRY_ONCE, ipc_call_count_arg,
+    ipc_call_count_arg,
 };
 
 use crate::arch::TRAP_FRAME_BYTES;
@@ -81,6 +81,9 @@ const DEATH_CORR: u64 = 0xDEAD_0000_0000_0011;
 /// Data words of the request and the reply: one past the message registers.
 const BUF_WORDS: usize = MSG_REGS_DATA_MAX + 1;
 
+/// Milliseconds E waits for the post of the space's end, applied through
+/// [`crate::scaled_bound`].
+const POST_WAIT_MS: u64 = 2000;
 /// Milliseconds a "stays unchanged" check sleeps before it compares.
 const SETTLE_MS: u64 = 10;
 /// Times F sets its timed call up before it gives up on holding the space
@@ -476,7 +479,10 @@ fn exception_ended_during_hold(ctx: &TestContext, end: FaultEnd) -> TestResult
     {
         return Err("aspace_hold: the unhandled exception's thread did not exit with its fault");
     }
-    let death = event_recv_entry(queue.0, WAIT_TRY_ONCE)
+    // The fault path commits `Exited` before it posts the space's end
+    // (core/kernel/docs/thread-lifecycle-and-sleep.md § Lifecycle State
+    // Machine), so the post is awaited, bounded, rather than read at once.
+    let death = event_recv_entry(queue.0, crate::scaled_bound(POST_WAIT_MS))
         .map_err(|_| "aspace_hold: the held space's end was not posted")?;
     if (death.payload, death.tag) != (want, DEATH_CORR)
     {

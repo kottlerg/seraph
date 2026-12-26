@@ -3019,10 +3019,19 @@ pub mod log {
     }
 
     /// Send what the process's log sender has not sent, after the calling
-    /// thread's held lines, before the process exits (`::log::flush_sender`):
-    /// the exit paths call it, `_start`'s after `main` and
-    /// `std::process::exit`'s, through `sys::stdio::close_all`.
-    pub(crate) fn flush_at_exit() {
+    /// thread's held lines, and return once logd took each line, or once the
+    /// bound ran out: `log::LOG_CALL_TIMEOUT_MS`, less when the calling thread's
+    /// call deadline ([`super::with_call_deadline`]) is nearer
+    /// (runtime/ruststd/README.md § Log sender). Without a log sender only the
+    /// thread's held lines are sent. A line logd has not taken by the end of
+    /// the bound is lost.
+    ///
+    /// The exit paths call it, `_start`'s after `main` and
+    /// `std::process::exit`'s, through `sys::stdio::close_all`. A process
+    /// calls it itself before a step that ends it, or the machine, without its
+    /// exit, when its lines are to be kept.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    pub fn flush() {
         // SAFETY: `current_ipc_buf` is null or this thread's registered IPC
         // buffer page (`_start` and the spawn trampoline set it after
         // registering).
@@ -4402,7 +4411,9 @@ pub mod checkpoint {
     /// `ResourceBusy` when the process is at no quiesce point
     /// (`NOT_QUIESCED`); `NotFound` when it ended; `PermissionDenied` when
     /// the cap is not a process handle, which a launcher handle is not either;
-    /// `QuotaExceeded` when the account's max refused the frames;
+    /// `QuotaExceeded` when the account's max refused the frames, or the
+    /// process's memory is split into more regions and runs than a layout
+    /// holds (`ipc::procmgr_snapshot::ENTRIES_MAX`);
     /// `Unsupported` when memmgr refused the checkpoint mark, so no restore
     /// would accept the object (`NOT_RESTORABLE`); `WouldBlock` when another capture holds the
     /// process's space, or the hold was interrupted, so the caller may ask

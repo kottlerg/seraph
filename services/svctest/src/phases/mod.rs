@@ -211,6 +211,7 @@ pub mod session_minters;
 mod session_restart;
 mod session_scratch;
 mod session_servers;
+mod session_share;
 pub mod session_trust;
 pub mod sessiond;
 pub mod setup_failure;
@@ -324,6 +325,14 @@ fn stdio_phases(out: &mut Vec<Phase>)
     out.extend_from_slice(std_runtime::phases());
 }
 
+/// The phases of sessiond's interface: its labels, then the bounds on what one
+/// holder of an operator SEND may take, in order.
+fn sessiond_phases(out: &mut Vec<Phase>)
+{
+    out.extend_from_slice(sessiond::phases());
+    out.extend_from_slice(session_share::phases());
+}
+
 /// The phases after the startup and fixture-check ones, in order.
 fn ordered() -> Vec<Phase>
 {
@@ -386,7 +395,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(fs_ipc::relative_only());
     out.extend_from_slice(pwrmgr::gate_only());
     out.extend_from_slice(svcmgr::phases());
-    out.extend_from_slice(sessiond::phases());
+    sessiond_phases(&mut out);
     out.extend_from_slice(crash_origin::phases());
     out.extend_from_slice(session_trust::phases());
     // After session_trust, whose older statement sessiond would refuse below

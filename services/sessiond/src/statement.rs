@@ -114,7 +114,8 @@ pub enum Refusal
     Policy,
     /// procmgr refused the index with this code, or none is there.
     Index(u64),
-    /// The index's `sequence`, this one, is below the floor.
+    /// The index's `sequence`, this one, is below the floor or the mark, or
+    /// the floor is damaged (`crate::trust`).
     Sequence(u64),
     /// The reader ended other than by an exit of 0 (a fault, an interrupt or
     /// a destroy, a stop by oomd included): the
@@ -703,13 +704,17 @@ impl Sessiond
         let buffer = self.reader.run(self.session_creator, &opened, mode)?;
         let (sequence, pin) = (opened.sequence(), *opened.pin());
         drop(opened);
-        let judged = machine::judge(
-            &self.loaded,
-            &buffer,
-            (sequence, &pin),
-            self.named.test_seeds_held(),
-            &mut self.registry(),
-        )
+        // One bound on the new owners' writes together: this thread holds
+        // the reader's lock and the registry's until the last is made.
+        let judged = trust::bounded(|| {
+            machine::judge(
+                &self.loaded,
+                &buffer,
+                (sequence, &pin),
+                self.named.test_seeds_held(),
+                &mut self.registry(),
+            )
+        })
         .map_err(|unjudged| {
             std::os::seraph::log!(warn: "the configuration reader's records refused: {unjudged:?}");
             Refusal::Records

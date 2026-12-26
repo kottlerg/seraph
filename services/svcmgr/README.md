@@ -68,6 +68,8 @@ svcmgr/
 │   ├── death_queues.rs            # Death-queue ring capacity and first pool
 │   ├── endowed_servers.rs         # Liveness of vfsd and devmgr before
 │   │                              # reconciliation records them
+│   ├── headroom.rs                # svcmgr's own CSpace held above its
+│   │                              # low-water mark
 │   ├── service.rs                 # ServiceEntry, RestartRecipe, SvcmgrCaps,
 │   │                              # restart-policy constants
 │   ├── sink_bound.rs              # svcmgr's log calls (the crate's log!)
@@ -94,7 +96,8 @@ svcmgr/
 │                                  # parser, the death correlator and
 │                                  # cap decoding (`death_tag`, `death_caps`),
 │                                  # the stop eligibility rule
-│                                  # (`stop::stop_refusal`), the order
+│                                  # (`stop::stop_refusal`), the resolution of
+│                                  # a published name (`resolve`), the order
 │                                  # of the SET_DRIVERS_DIR step and its
 │                                  # liveness reads (`drivers_dir::run`),
 │                                  # the serial clients' deferral and
@@ -221,6 +224,28 @@ either. The test gating contract — copy a `tests/<harness>.svc` into
 
 ---
 
+## CSpace headroom
+
+svcmgr keeps a few capabilities for each service it supervises and one for each name it publishes,
+so its `CSpace`'s slots grow with the services it launches. It holds its headroom above a low-water
+mark through `std::os::seraph::CSpaceHeadroom`, whose rule
+[runtime/ruststd/README.md](../../runtime/ruststd/README.md) § CSpace slot headroom states: below
+`CSPACE_LOW_WATER` plus a page's slots, or a growth budget below a page, it funds the slot-page pool
+from memmgr for `CSPACE_TOPUP_SLOTS` ([`headroom.rs`](src/headroom.rs)). The mark is the slots one
+launch takes apart from its recipe's names, 42.
+
+svcmgr holds it before each turn of its main loop and before it stores a `PUBLISH_ENDPOINT`'s
+capability, and, with a slot more for each name the recipe seeds or provides, before each launch,
+each restart, and each endpoint it creates ahead of a seed cycle. A failed top-up is retried at the
+next hold, and the main loop logs a run of them once. While a top-up is refused, a publish is
+answered `REGISTER_REJECTED`, and a launch or restart the free slots do not cover fails as refused
+for want of memory before it creates anything, so a restart waits for memory
+([docs/restart-protocol.md](docs/restart-protocol.md) § Decision tree). Any other request keeps no
+capability. A name's derive that fails for want of a slot all the same leaves the name published
+([docs/ipc-interface.md](docs/ipc-interface.md) § Label 4: `QUERY_ENDPOINT`).
+
+---
+
 ## Service definitions
 
 The authoritative spec lives in
@@ -275,7 +300,7 @@ column). The handover endowment and
 | `devmgr.shutdown` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| SHUTDOWN_DEVICE_AUTHORITY`-badged SEND on devmgr's registry endpoint (seeded by pwrmgr only) | no |
 | `devmgr.bind` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| BIND_AUTHORITY`-badged `SEND\|GRANT` on devmgr's registry endpoint, gating `BIND_DRIVERS`, which moves a directory cap (seeded by svctest only) | no |
 | `devmgr.acpi` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| ACPI_AUTHORITY`-badged SEND on devmgr's registry endpoint, gating the labels acpid calls (seeded by acpid only) | no |
-| `devmgr.class.<stem>` | svcmgr (a `MINT_CLASS_SEND` reply, one per class file) | class SEND on devmgr's registry endpoint: the badge names the class's slot and the class file's rights ([Device class files](docs/service-definitions.md#device-class-files)) | no |
+| `devmgr.class.<stem>` | svcmgr (from the endowed devmgr-registry source, with the badge of a `MINT_CLASS_SEND` reply, one per class file) | class SEND on devmgr's registry endpoint: the badge names the class's slot, the class file's rights and a holder number of the seed's own ([Device class files](docs/service-definitions.md#device-class-files)) | no |
 | `vfsd.mount` | svcmgr (endowed `MOUNT_AUTHORITY` SEND) | `MOUNT_AUTHORITY`-badged SEND on vfsd's service endpoint (seeded by svctest and the hotplug-check disk mode) | no |
 | `vfsd.deny` | svcmgr (endowed `DENY_BADGE` SEND) | no-authority (`DENY_BADGE`) SEND on vfsd's service endpoint, the negative-test twin (seeded by svctest only) | no |
 | `vfsd.swap` | svcmgr (endowed `SWAP_AUTHORITY` SEND) | `SWAP_AUTHORITY`-badged SEND on vfsd's service endpoint, the `GET_SWAP_PARTITION` surface (seeded by swapd's recipe; by svctest's too, to drive only the request gate's refusal of `GET_SWAP_PARTITION`) | no |

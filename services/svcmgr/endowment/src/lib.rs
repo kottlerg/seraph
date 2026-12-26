@@ -474,8 +474,8 @@ pub fn decode_substrate(caps: &[u64], data: &[u64]) -> Result<Substrate, DecodeE
 }
 
 /// Encode the `LOGD_SOURCES` round. A source of `0` is left off the cap
-/// list and its presence bit clear, so both sources absent encode the empty
-/// terminal round init serves after a failed `CAPS` round.
+/// list and its presence bit clear, so every source absent encodes a round
+/// with no capability.
 #[must_use]
 pub fn encode_logd_sources(sources: &LogdSources) -> Round
 {

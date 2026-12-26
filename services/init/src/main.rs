@@ -229,6 +229,10 @@ pub(crate) struct BootChild
     pub(crate) thread: u64,
 }
 
+/// A bootstrap round failed with its child alive.
+#[derive(Debug)]
+pub(crate) struct RoundRefused;
+
 /// Serve `child` one bootstrap round on `bootstrap_ep` through
 /// `ipc::bootstrap::serve_round_watched`, reading the child's main thread
 /// (`ipc::bootstrap::thread_cap_death`) each time the wait for its request
@@ -240,7 +244,7 @@ pub(crate) struct BootChild
 /// `ipc_buf` must be init's registered IPC buffer.
 ///
 /// # Errors
-/// The round's `bootstrap_errors` code when it fails with the child alive
+/// [`RoundRefused`] when the round fails with the child alive
 /// (`ipc::bootstrap::ServeFailure::Refused`).
 #[expect(
     clippy::fn_params_excessive_bools,
@@ -253,7 +257,7 @@ pub(crate) unsafe fn serve_child(
     done: bool,
     caps: &[u64],
     data: &[u64],
-) -> Result<(), u64>
+) -> Result<(), RoundRefused>
 {
     // SAFETY: the caller's contract: `ipc_buf` is init's registered IPC buffer.
     let served = unsafe {
@@ -271,7 +275,7 @@ pub(crate) unsafe fn serve_child(
     match served
     {
         Ok(()) => Ok(()),
-        Err(ipc::bootstrap::ServeFailure::Refused(code)) => Err(code),
+        Err(ipc::bootstrap::ServeFailure::Refused) => Err(RoundRefused),
         Err(ipc::bootstrap::ServeFailure::ChildDied(reason)) => bootstrap_death(child.name, reason),
     }
 }

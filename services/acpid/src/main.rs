@@ -109,6 +109,7 @@ fn main() -> !
         server::refuse(caps.service);
     }
     let aspace = info.self_aspace;
+    let [evaluation, hotplug] = devmgr::Devmgr::handles(caps.registry);
     // Each thread acpid runs reports its end here, in a panic too.
     let (ended, end) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
@@ -116,12 +117,7 @@ fn main() -> !
         .stack_size(EVAL_THREAD_STACK)
         .spawn(move || {
             let _watched = server::Watched::new("evaluation", ended.clone());
-            startup::run(
-                &devmgr::Devmgr::new(caps.registry),
-                aspace,
-                caps.service,
-                &ended,
-            )
+            startup::run(&evaluation, hotplug, aspace, caps.service, &ended)
         });
     match spawned
     {

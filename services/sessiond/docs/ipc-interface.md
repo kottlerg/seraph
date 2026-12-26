@@ -96,15 +96,21 @@ reply codes of each label below answer the refusals sessiond makes on a request'
 transfer failed after the sender was committed with none ([IPC Design](../../../docs/ipc-design.md)
 § Receive-Failure Policy); sessiond refuses it with `INVALID_ARGUMENT` and ends the session, as it
 does a cap of the wrong type. Every cap an admitted request carries that sessiond does not keep or
-move is deleted, whatever the reply.
+move is deleted, whatever the reply but `BUSY`, which carries them back (§ Requests in flight).
 
 ---
 
 ## Names
 
 - **Nonce.** An interface names itself by a nonzero random value it draws and registers. The nonce
-  confers nothing beyond the badge of the call that carries it; a new sessiond instance knows no
-  nonce, and answers `UNKNOWN_INTERFACE` until the interface registers again.
+  names it among the interfaces registered on the same badge: a request on another badge names no
+  interface by it and is answered `UNKNOWN_INTERFACE`, while a holder of the same badge who learns
+  it acts as that interface. A new sessiond instance knows no nonce, and answers `UNKNOWN_INTERFACE`
+  until the interface registers again.
+- **Share.** sessiond counts what an interface takes against its badge: its interfaces
+  (`INTERFACES_PER_BADGE`), their sessions (`SESSIONS_PER_BADGE`), and its requests that wait on
+  another process, one at a time (§ Requests in flight). Every holder of one published name holds
+  one badge, so they share one count.
 - **Key.** A session is named by its key, to its interface and to a stop-authority holder alike: a
   value with bit 63 set, a generation and the session's table slot. A job is named, to a
   stop-authority holder, by the key procmgr's `LIST_JOBS` gave it, nonzero and below 2^47, so never
@@ -115,6 +121,18 @@ move is deleted, whatever the reply.
   instance handed out names a session of a later one with a probability of about 2^-31, and procmgr
   draws every job's key afresh at each listing, unique among its live jobs, so a job key of an
   earlier listing names a job of a later one with a probability of about 2^-47 a job.
+
+---
+
+## Requests in flight
+
+`OPEN_SESSION`, `SESSION_STDIO`, `START_SESSION` and `READ_STATEMENT` may wait on another process,
+so sessiond serves `IN_FLIGHT` (2) of them at once: one a badge, and one of the two kept for a badge
+that carries `CONSOLE_AUTHORITY`. One that finds no place is answered `BUSY` before anything is done
+for it, and the reply carries back every capability the request delivered, in the request's order.
+The interface sends it again with them after a pause, through `ipc::procmgr_busy::call`: the value
+and the shape are those of procmgr's `BUSY`. The other labels wait on no other process and are never
+answered `BUSY`.
 
 ---
 
@@ -145,10 +163,10 @@ The relay reports the leader's end: procmgr posts it once, after it has torn the
 the leader's exit reason, its fault, or `EXIT_KILLED` for a destroy. sessiond ends the session
 once it takes the leader's death from its own death queue, which procmgr posts with no order
 against the relay, so after the relay is read `STOP_CANDIDATE` of the key can still reply
-`SUCCESS` and the session can still count toward `SESSIONS_PER_INTERFACE`. No ring
+`SUCCESS` and the session can still count toward `SESSIONS_PER_BADGE`. No ring
 is mapped by a leader before step 2, so after a refusal at step 1 no leader holds one. A refusal at
-step 2 other than `UNKNOWN_INTERFACE`, `NO_SESSION` and the gate's `REQUEST_REFUSED`, and a
-refusal at step 3 other than those three, ends the session, and its relay is posted. ruststd's
+step 2 other than `UNKNOWN_INTERFACE`, `NO_SESSION`, `BUSY` and the gate's `REQUEST_REFUSED`,
+and a refusal at step 3 other than those four, ends the session, and its relay is posted. ruststd's
 `std::os::seraph::process::SessionStdio` makes the three pipes and the relay, hands over their
 caps, and returns each ring to memmgr once the relay has been read, or at once after a refusal at
 step 1 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)).
@@ -163,7 +181,8 @@ step 1 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)).
 | `caps[0]` | A RECV cap on the end queue the interface registered on itself with procmgr's `REGISTER_END_QUEUE`; kept on success |
 
 sessiond adds the queue to its wait set, and ends every session of the interface when the queue
-receives an entry, the interface's end, whatever ended it. A badge that carries `CONSOLE_AUTHORITY`
+receives an entry, the interface's end, whatever ended it, or when it finds the queue's capability
+revoked. A badge that carries `CONSOLE_AUTHORITY`
 registers a local console, whose opens may take the slots kept for local-console logins
 (Label 2). The interface's id, under which image policy binds it profiles
 (`sessiond_labels::interface_id`), is `console` for a badge carrying `CONSOLE_AUTHORITY` and
@@ -179,8 +198,8 @@ argument the nonce is an ordinary one.
 | Reply | When |
 |---|---|
 | `SUCCESS` (0) | Registered |
-| `INVALID_ARGUMENT` (5) | A zero nonce, a nonce already registered, a cap that is not an EventQueue with `RECV`, or a queue the wait set refuses |
-| `TABLE_FULL` (4) | `INTERFACE_MAX` interfaces are registered |
+| `INVALID_ARGUMENT` (5) | A zero nonce, a nonce already registered on the badge, a cap that is not an EventQueue with `RECV`, or a queue the wait set refuses |
+| `TABLE_FULL` (4) | The badge has `INTERFACES_PER_BADGE` interfaces, or no slot of the `INTERFACE_MAX` is free to it: a badge without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_INTERFACES` slots kept for local consoles that no console interface holds |
 
 ---
 
@@ -196,18 +215,19 @@ argument the nonce is an ordinary one.
 | Reply | When |
 |---|---|
 | `SUCCESS` (0) | The leader is created, suspended; `data[0]` is the session's key, and `data[1]` the profile opened: `OPENED_ASKED` (0) the one named, `OPENED_RECOVERY` (1) the interface's recovery console, opened in its place (below) |
-| `UNKNOWN_INTERFACE` (2) | No interface holds the nonce |
+| `UNKNOWN_INTERFACE` (2) | No interface of the badge holds the nonce |
 | `INVALID_ARGUMENT` (5) | A cap that is not an EventQueue with `POST`, or a name block other than the one `pack_open` makes |
 | `PROFILE_REFUSED` (9) | sessiond holds no profile of the name that image policy binds to the interface's id and that starts on an open (`start = open`): a name no profile file carries, a profile sessiond refused at start, a boot profile, or one bound to no interface or to another; logged |
 | `NOT_READY` (10) | A profile the opened one `requires` has no started session yet, the opened one being the named profile while the owner storage it uses is present, and otherwise the recovery console opened in its place (below); the interface asks again after its retry wait |
 | `OWNERS_ABSENT` (11) | The profile uses owner storage, as every profile but one with `persist = none` does, and vfsd's last report finds no mount at `/data/owners` while image policy names the interface no recovery console, or vfsd answers the owner's root `NO_MOUNT` (`OWNER_ROOT`), or a loss of it is read while the session is opened; the interface asks again after its retry wait |
 | `MEMORY_CRITICAL` (3) | memmgr's pressure level reads `CRITICAL`; the interface waits for it to change and asks again |
-| `TABLE_FULL` (4) | The interface holds `SESSIONS_PER_INTERFACE` sessions, or no slot is free to it and the table did not grow: an interface without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_RESERVE` slots kept for local consoles that no console session holds, and the table grows on demand unless the heap cannot hold the larger table |
+| `BUSY` (29) | No place for the request (§ Requests in flight) |
+| `TABLE_FULL` (4) | The badge's interfaces hold `SESSIONS_PER_BADGE` sessions, or no slot is free to it and the table did not grow: an interface without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_RESERVE` slots kept for local consoles that no console session holds, and the table grows on demand unless the heap cannot hold the larger table |
 | `SHUTTING_DOWN` (8) | `END_SESSIONS` was received and no `RESUME_SESSIONS` after it: sessiond opens no session until the power-off or reset is found not to have taken effect; also when the shutdown step or the interface's end ended the session while it was being opened |
 | `CREATE_FAILED` (6) | A budget node or the leader was not made, vfsd refused the session's endpoint, its root or its owner's root, the view service was not made, refused a `NAMED_CAPS`, or did not answer its `NAMED_CAPS` and `INIT` within `INIT_TIMEOUT_MS`, the view service refused the leader's `RESOLVE_APP`, or the walk to its app tree `/apps/<identifier>` on the leader's view root, or did not answer either within `RESOLVE_TIMEOUT_MS`, procmgr refused the leader's view install (`MINT_VIEW_INSTALLER`, `INSTALL_VIEW`), procmgr refused to mark the leader a job root, procmgr refused the view installer over the leader, or the view service refused its `ADOPT_LEADER` or did not answer it within `ADOPT_TIMEOUT_MS`; `data[0]` is memmgr's, vfsd's, the view service's or procmgr's error, or 0 for a step of sessiond's own (a derivation, the leader's or the view service's observation, the view service's start, the funding of sessiond's `CSpace`), and for a refused or unanswered walk to the leader's app tree |
 
-On every refusal no leader exists: the relay is deleted, or posted when a leader was made and
-destroyed again because its death could not be watched.
+On every refusal no leader exists: the relay is carried back by `BUSY`, and otherwise deleted, or
+posted when a leader was made and destroyed again because its death could not be watched.
 
 While vfsd's last report finds no mount at `/data/owners`, an open of a profile that uses owner
 storage, whatever it requires, opens instead the interface's recovery console, the profile image
@@ -229,13 +249,14 @@ of owners' storage). A recovery console whose own `requires` have no started ses
 | `data[1]` | The session's key |
 | `data[2]` | The direction: `PIPE_DIR_STDIN` (0), `PIPE_DIR_STDOUT` (1) or `PIPE_DIR_STDERR` (2) |
 | `data[3]` | The ring capacity in bytes |
-| `caps[0..3]` | The ring's memory cap, its data notification and its space notification; moved to procmgr, or deleted |
+| `caps[0..3]` | The ring's memory cap, its data notification and its space notification; moved to procmgr, carried back by `BUSY`, or deleted |
 
 | Reply | When |
 |---|---|
 | `SUCCESS` (0) | Installed |
-| `UNKNOWN_INTERFACE` (2) | No interface holds the nonce |
-| `NO_SESSION` (7) | The key names no session of the interface that has not started |
+| `BUSY` (29) | No place for the request (§ Requests in flight) |
+| `UNKNOWN_INTERFACE` (2) | No interface of the badge holds the nonce |
+| `NO_SESSION` (7) | The key names no session of the interface that has not started, or one hung up since its open, which never starts |
 | `INVALID_ARGUMENT` (5) | A direction past `PIPE_DIR_STDERR`, or a cap missing or of the wrong type or rights (a Memory cap with `MAP\|WRITE`, two Notifications with `NOTIFY\|WAIT`); the session is ended |
 | `CREATE_FAILED` (6) | procmgr refused `CONFIGURE_PIPE`; `data[0]` is its error, or 0 for a failed call; the session is ended |
 
@@ -254,8 +275,9 @@ sessiond sends the leader `START_PROCESS` alone: its view was installed at its c
 | Reply | When |
 |---|---|
 | `SUCCESS` (0) | The leader runs; the session is a candidate |
-| `UNKNOWN_INTERFACE` (2) | No interface holds the nonce |
-| `NO_SESSION` (7) | The key names no session of the interface that has not started |
+| `BUSY` (29) | No place for the request (§ Requests in flight) |
+| `UNKNOWN_INTERFACE` (2) | No interface of the badge holds the nonce |
+| `NO_SESSION` (7) | The key names no session of the interface that has not started, or one hung up since its open, which never starts |
 | `CREATE_FAILED` (6) | procmgr refused a step; `data[0]` is its error, or 0 for a failed call or copy; the session is ended |
 
 ---
@@ -358,7 +380,7 @@ capability of an ended session dead with them. Without the argument every reques
 | Reply | When |
 |---|---|
 | `SUCCESS` (0) | Copies, in order, of the session's vfsd root, its owner root, the root of its view and its resolver, each when sessiond holds it; a session that uses owner storage holds all four, and one whose profile has `persist = none` holds no owner root |
-| `UNKNOWN_INTERFACE` (2) | No interface holds the nonce |
+| `UNKNOWN_INTERFACE` (2) | No interface of the badge holds the nonce |
 | `NO_SESSION` (7) | The key names no live session of the interface with a vfsd root |
 | `INVALID_ARGUMENT` (5) | sessiond runs without `HOLD_ARG` |
 
@@ -382,7 +404,8 @@ while the service thread holds the pending reply. Without the argument every req
 | Reply | When |
 |---|---|
 | `SUCCESS` (0) | The statement was read: `data[0]` its `sequence`, `data[1]` the machine profiles taken, `data[2]` those refused, each logged, and `data[3]` 1 when this read applied the statement, else 0 |
-| `STATEMENT_REFUSED` (12) | The statement was refused as a whole, logged: `data[0]` the cause and `data[1]` its code. Causes: `REFUSED_POLICY` (1), image policy admits no statement; `REFUSED_INDEX` (2), procmgr refused the statement's index, or none is at `/data/machine/config`, the code procmgr's; `REFUSED_SEQUENCE` (3), the index's `sequence` is below the one sessiond recorded, or the record of it is damaged; `REFUSED_READER` (4), the reader crashed, exited other than 0, was interrupted or destroyed (a stop by oomd included), or outlived its deadline; `REFUSED_RECORDS` (5), the reader's records did not decode; `REFUSED_UNMADE` (6), sessiond could not make the reader, its node, its buffer or its rounds. The code is procmgr's for `REFUSED_INDEX`, the index's `sequence` for `REFUSED_SEQUENCE`, the `procmgr_labels::ObserverEvent` word of the reader's end for `REFUSED_READER` (its cause and code, as procmgr posted them; 0 only for its deadline), the failed call's code for `REFUSED_UNMADE`, and 0 otherwise |
+| `STATEMENT_REFUSED` (12) | The statement was refused as a whole, logged: `data[0]` the cause and `data[1]` its code. Causes: `REFUSED_POLICY` (1), image policy admits no statement; `REFUSED_INDEX` (2), procmgr refused the statement's index, or none is at `/data/machine/config`, the code procmgr's; `REFUSED_SEQUENCE` (3), the index's `sequence` is below the one sessiond recorded or one a session of this boot was started on, or the record is damaged; `REFUSED_READER` (4), the reader crashed, exited other than 0, was interrupted or destroyed (a stop by oomd included), or outlived its deadline; `REFUSED_RECORDS` (5), the reader's records did not decode; `REFUSED_UNMADE` (6), sessiond could not make the reader, its node, its buffer or its rounds. The code is procmgr's for `REFUSED_INDEX`, the index's `sequence` for `REFUSED_SEQUENCE`, the `procmgr_labels::ObserverEvent` word of the reader's end for `REFUSED_READER` (its cause and code, as procmgr posted them; 0 only for its deadline), the failed call's code for `REFUSED_UNMADE`, and 0 otherwise |
+| `BUSY` (29) | No place for the request (§ Requests in flight) |
 | `INVALID_ARGUMENT` (5) | sessiond runs without `HOLD_ARG`, or `data[0]` names no mode |
 
 ---

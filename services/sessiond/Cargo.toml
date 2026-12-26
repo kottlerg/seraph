@@ -32,6 +32,8 @@ sessiond-owners = { path = "owners" }
 sessiond-table = { path = "table" }
 # The one copy of the configuration reader's buffer out of its mapping.
 shmem = { path = "../../shared/shmem" }
+# The log line of a failing receive loop (`ipc::recv_guard::RecvGuard`'s hook).
+recv-pool = { path = "../../shared/recv-pool" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }
 

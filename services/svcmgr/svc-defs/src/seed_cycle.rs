@@ -144,8 +144,8 @@ fn unreserve(registry: &mut Registry, provides: &[ProvidedName], delete: &mut im
 
 /// Remove `p`'s reservation from `registry` and return its cap; `None`, removing nothing, when the
 /// registry holds no entry of the name or holds a public one, which is no reservation: svcmgr
-/// evicts an entry whose cap no longer derives (`registry_lookup_derived`), after which another
-/// publisher may take the name.
+/// removes an entry whose cap is gone ([`crate::resolve`]), after which another publisher may take
+/// the name.
 fn take_reserved(registry: &mut Registry, p: &ProvidedName) -> Option<u64>
 {
     let name = p.name.as_bytes();

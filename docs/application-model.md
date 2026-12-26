@@ -85,8 +85,8 @@ app whose manifest disagrees on purpose, so that the view service's refusal of i
 tested ([xtask/README.md](../xtask/README.md)). Each session's view service reads the sets its
 profile lists, the image set unless the profile names others, and,
 where image policy admits a provisioning statement and the profile's `trust` rule names the machine
-scope, the machine set through the statement's verified-index handle sessiond passes it, refusing
-one below the highest machine-set `sequence` this boot has seen (§ Stores and sets), and composes
+scope, the machine set through the statement's verified-index handle sessiond passes it, opened on
+no statement older than one this boot ran on (§ Stores and sets), and composes
 the session's `/apps` and `/commands` from them, such a session's process tree verifying the
 machine set's apps against the boot store with the machine roots ([Signing and Chain of
 Trust](signing.md) § Scopes) (§ Discovery;
@@ -279,10 +279,11 @@ record that passes.
 
 **A set** is a signed listing that maps each identifier to one (root pin, seal hash) with the
 app's listing: the command names of its unhidden `terminal` and `none` entries, and whether it
-has a `display` entry. A set carries a `sequence`, the rollback floor of its apps within a
-boot, kept for each set apart: a machine set below the highest machine-set `sequence` accepted this
-boot is refused, and so is an owner's set below the highest accepted for that owner (#2172). The
-image set's `sequence` and the machine set's are unrelated. The image set is
+has a `display` entry. A set carries a `sequence`, which orders its releases, kept for each set
+apart. A machine set is as fresh as the provisioning statement that holds it: sessiond refuses a
+statement whose index's `sequence` is below one it applied or one a session of this boot ran on
+([signing.md](signing.md) § Scopes). An owner's set below the highest accepted for that owner is
+refused by its own (#2172). The image set is
 `/system/config/apps.set`. The machine set is the `apps.set` of the provisioning statement under
 `/data/machine/config/`, read through the verification of the statement's index.
 

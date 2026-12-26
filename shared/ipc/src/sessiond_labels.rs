@@ -45,13 +45,19 @@
 //! and an interface opens a session of a profile bound to it alone.
 //!
 //! An interface names itself by a nonce, a random nonzero value it draws and
-//! registers ([`REGISTER_INTERFACE`]); the nonce confers nothing beyond the
-//! badge the call carries. A session is named, to its interface and to a
-//! stop-authority holder alike, by its key: a value with bit 63 set. A
-//! stop-authority holder's key without that bit names a job of a session, by
-//! the nonzero key below 2^47 that procmgr drew for it in the latest listing
-//! of the session's jobs (`procmgr_labels::LIST_JOBS`): each listing's first
-//! page draws fresh keys, and none is a process badge.
+//! registers ([`REGISTER_INTERFACE`]). The nonce names it among the interfaces
+//! registered on one badge: a request on another badge names no interface by
+//! it ([`UNKNOWN_INTERFACE`]), while a holder of the same badge who learns it
+//! acts as that interface. sessiond counts what an interface takes against
+//! its badge: its interfaces, their sessions, and the requests of theirs it
+//! serves at once that wait on another process ([`BUSY`]). Every holder of
+//! one published name holds one badge, so they share one count.
+//!
+//! A session is named, to its interface and to a stop-authority holder alike,
+//! by its key: a value with bit 63 set. A stop-authority holder's key without
+//! that bit names a job of a session, by the nonzero key below 2^47 that
+//! procmgr drew for it in the latest listing of the session's jobs (`procmgr_labels::LIST_JOBS`): each
+//! listing's first page draws fresh keys, and none is a process badge.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
 // defines functions, imports the prelude the crate root imports.
@@ -133,10 +139,12 @@ pub fn interface_id(rights: Rights) -> Option<&'static str>
 /// cap on the end queue the interface registered on itself with procmgr
 /// (`procmgr_labels::REGISTER_END_QUEUE`). sessiond ends the interface's
 /// sessions when the queue receives the interface's end. Replies
-/// [`SUCCESS`]; [`INVALID_ARGUMENT`] for a zero or registered nonce or a
-/// cap that is not such a RECV cap; [`TABLE_FULL`] when no interface slot is
-/// free. A badge that carries [`CONSOLE_AUTHORITY`] registers a local
-/// console. The cap of a refused request is deleted.
+/// [`SUCCESS`]; [`INVALID_ARGUMENT`] for a zero nonce, one already registered
+/// on the badge, or a cap that is not such a RECV cap; [`TABLE_FULL`] when the
+/// badge holds its quota of interfaces or no interface slot is free to it (the
+/// free slots are the console's reserve). A badge that carries
+/// [`CONSOLE_AUTHORITY`] registers a local console. The cap of a refused
+/// request is deleted.
 pub const REGISTER_INTERFACE: u64 = 1;
 
 /// Open a session of a profile for the interface whose nonce is `data[0]`:
@@ -161,18 +169,20 @@ pub const REGISTER_INTERFACE: u64 = 1;
 /// console opened in its place, `requires` has no session started; [`OWNERS_ABSENT`] while the profile uses owner storage,
 /// no mount is at `/data/owners` and image policy names the interface no
 /// recovery console, or when the mount is lost during the open;
-/// [`MEMORY_CRITICAL`] while memmgr's pressure level reads `CRITICAL`; [`TABLE_FULL`] when the interface holds its quota of
-/// sessions or no slot is free to it (the table cannot grow, or the free slots
-/// are the console's reserve); [`SHUTTING_DOWN`] from [`END_SESSIONS`] until
-/// a [`RESUME_SESSIONS`]; [`INVALID_ARGUMENT`] without a cap;
+/// [`MEMORY_CRITICAL`] while memmgr's pressure level reads `CRITICAL`;
+/// [`TABLE_FULL`] when the badge's interfaces hold its quota of sessions or no
+/// slot is free to it (the table cannot grow, or the free slots are the
+/// console's reserve); [`BUSY`] when no place is free to it;
+/// [`SHUTTING_DOWN`] from [`END_SESSIONS`] until a [`RESUME_SESSIONS`];
+/// [`INVALID_ARGUMENT`] without a cap;
 /// [`CREATE_FAILED`] when the node, the leader, the session's vfsd endpoint or
 /// root or its view service is not made, or the view service refuses or does
 /// not answer a request (to resolve or adopt the leader among them), with
 /// `data[0]` the label of memmgr's, procmgr's, vfsd's or the view service's
 /// (`viewd_errors`) refusal, or 0 for a step of sessiond's own (a derivation)
 /// and for a call that went unanswered. On every refusal no leader exists: the
-/// relay is deleted, or posted when a leader made was destroyed again (a death
-/// binding failed).
+/// relay is carried back by [`BUSY`], and otherwise deleted, or posted when a
+/// leader made was destroyed again (a death binding failed).
 pub const OPEN_SESSION: u64 = 2;
 
 /// [`OPEN_SESSION`]'s `data[1]` on [`SUCCESS`]: the session is of the
@@ -194,18 +204,20 @@ pub const OPENED_RECOVERY: u64 = 1;
 /// ring's memory cap and its data and space notifications, which sessiond
 /// passes to procmgr as `procmgr_labels::CONFIGURE_PIPE` on the leader.
 /// Replies [`SUCCESS`]; [`UNKNOWN_INTERFACE`]; [`NO_SESSION`] when the key
-/// names no session of the interface that has not started;
-/// [`INVALID_ARGUMENT`] for a direction past `PIPE_DIR_STDERR` or a cap
-/// missing; [`CREATE_FAILED`] with `data[0]` procmgr's error. The caps
-/// are moved or deleted whatever the reply, and a refusal other than
-/// [`UNKNOWN_INTERFACE`] and [`NO_SESSION`] ends the session, its relay
-/// then posted.
+/// names no session of the interface that has not started, or one hung up
+/// ([`HANGUP_CODE`]); [`INVALID_ARGUMENT`] for a direction past
+/// `PIPE_DIR_STDERR` or a cap missing; [`CREATE_FAILED`] with `data[0]`
+/// procmgr's error; [`BUSY`]. The caps are carried back by [`BUSY`], and moved
+/// or deleted with any other reply, and a refusal other than
+/// [`UNKNOWN_INTERFACE`], [`NO_SESSION`] and [`BUSY`] ends the session, its
+/// relay then posted.
 pub const SESSION_STDIO: u64 = 3;
 
 /// Start the session the key in `data[1]` names, of the interface whose
 /// nonce is `data[0]`: sessiond starts the leader, whose view and granted
 /// table its create installed. Replies [`SUCCESS`]; [`UNKNOWN_INTERFACE`];
-/// [`NO_SESSION`]; [`CREATE_FAILED`] with `data[0]` procmgr's error, the
+/// [`NO_SESSION`], also for a session hung up ([`HANGUP_CODE`]) before its
+/// start, which never starts; [`BUSY`]; [`CREATE_FAILED`] with `data[0]` procmgr's error, the
 /// session then ended and its relay posted.
 pub const START_SESSION: u64 = 4;
 
@@ -357,7 +369,8 @@ pub const HOLD_ROOTS: u64 = 9;
 /// reader's end for [`REFUSED_READER`] (0 only for its deadline),
 /// the failed call's code for [`REFUSED_UNMADE`], else 0). Without the
 /// argument every request is refused [`INVALID_ARGUMENT`], and so is a
-/// mode word that names no mode.
+/// mode word that names no mode; either is refused [`BUSY`] first when no
+/// thread is free to the badge.
 pub const READ_STATEMENT: u64 = 10;
 
 /// [`READ_STATEMENT`]'s mode: a read as sessiond's boot read makes it.
@@ -384,7 +397,8 @@ pub const REFUSED_POLICY: u64 = 1;
 /// none is at `/data/machine/config`.
 pub const REFUSED_INDEX: u64 = 2;
 /// [`STATEMENT_REFUSED`]'s cause: the index's `sequence` is below the one
-/// sessiond recorded, or the record of it is damaged.
+/// sessiond recorded or one a session of this boot was started on, or the
+/// record is damaged.
 pub const REFUSED_SEQUENCE: u64 = 3;
 /// [`STATEMENT_REFUSED`]'s cause: the reader crashed, exited other than 0,
 /// was interrupted or destroyed (a stop by oomd included), or outlived its
@@ -413,17 +427,19 @@ pub const READER_RECORDS_NAME: &str = "sessiond.records";
 /// of every session it hangs up: each session that holds owner storage when
 /// vfsd reports `/data/owners` torn down, and any session whose view service
 /// ends. The leader has its profile's `hangup_grace` before sessiond ends the
-/// session. The ASCII of `hang`, below 2^32 as an interrupt code is.
+/// session; one that has not started when its session is hung up never starts,
+/// and is destroyed at the same time. The ASCII of `hang`, below 2^32 as an interrupt code is.
 pub const HANGUP_CODE: u64 = 0x6861_6e67;
 
 /// The reply label of a handled request.
 pub const SUCCESS: u64 = 0;
-/// No registered interface holds the nonce: the interface registers again.
+/// No interface registered on the request's badge holds the nonce: the
+/// interface registers again.
 pub const UNKNOWN_INTERFACE: u64 = 2;
 /// [`OPEN_SESSION`]: memory is critical. The interface waits for the level
 /// to change and asks again.
 pub const MEMORY_CRITICAL: u64 = 3;
-/// No interface or session slot is free.
+/// No interface or session slot is free to the request's badge.
 pub const TABLE_FULL: u64 = 4;
 /// A request's words or caps are out of protocol.
 pub const INVALID_ARGUMENT: u64 = 5;
@@ -435,7 +451,8 @@ pub const INVALID_ARGUMENT: u64 = 5;
 /// For [`RESOLVE_ENDPOINT`], no SEND was made, or the endpoint is not made at
 /// present; the client may ask again.
 pub const CREATE_FAILED: u64 = 6;
-/// The key names no session of the interface that has not started.
+/// The key names no session of the interface that has not started, or one
+/// that has been hung up.
 pub const NO_SESSION: u64 = 7;
 /// [`OPEN_SESSION`]: no profile of the name is bound to the interface and
 /// starts on an open (logged).
@@ -455,6 +472,15 @@ pub const SHUTTING_DOWN: u64 = 8;
 /// asks again after its retry wait, and the open is admitted once vfsd
 /// reports the partition mounted again.
 pub const OWNERS_ABSENT: u64 = 11;
+/// [`OPEN_SESSION`], [`SESSION_STDIO`], [`START_SESSION`] and
+/// [`READ_STATEMENT`]: the badge has a request of these in sessiond already,
+/// or the places for such requests are taken or kept for the console
+/// (services/sessiond/README.md § Service threads). sessiond did nothing for
+/// the request, and the reply carries back every capability the request
+/// delivered, in the order the request carried them. The value and the shape
+/// are procmgr's for a request it refuses so, so the interface sends the
+/// request again through [`crate::procmgr_busy::call`].
+pub const BUSY: u64 = crate::procmgr_errors::BUSY;
 /// [`RESOLVE_ENDPOINT`]: the endpoint's server profile is closed, its
 /// restarts spent; no SEND on it is handed out again in this instance's life.
 /// An endpoint of an open profile that sessiond could not make is

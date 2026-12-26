@@ -726,10 +726,11 @@ fn between_turns(
 /// reported it is not served, and neither is one whose caller left before the
 /// receive. A request that found the block device gone wakes the service
 /// loop, which ends the driver (module docs, Dispatch), and the thread ends.
-/// The set is never deleted while the driver runs, so its wait fails only
-/// when the thread is interrupted, which is waited out, or for good, which
-/// ends the driver (docs/ipc-design.md § Receive-Failure Policy): one thread's
-/// end alone would leave the set's endpoints unserved.
+/// A wait or a receive that fails goes to the guard, which paces the next one
+/// and ends the driver when the failure lasts (docs/ipc-design.md §
+/// Receive-Failure Policy): the set reports a waiting caller again at once,
+/// so a receive that keeps failing would otherwise spin. One thread's end
+/// alone would leave the set's endpoints unserved.
 fn set_loop(sh: &'static Shared, set: u64) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -752,7 +753,6 @@ fn set_loop(sh: &'static Shared, set: u64) -> !
                 continue;
             }
         };
-        guard.on_success();
         let mut d = sh.lock();
         let found = u16::try_from(token).ok().and_then(|slot| {
             d.endpoints.get(slot).map(|(_, held)| Ep {
@@ -767,11 +767,21 @@ fn set_loop(sh: &'static Shared, set: u64) -> !
             continue;
         };
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        let Ok(msg) = (unsafe { ipc::ipc_try_recv(ep.receive, ipc_buf) })
-        else
+        let msg = match unsafe { ipc::ipc_try_recv(ep.receive, ipc_buf) }
         {
-            continue;
+            Ok(msg) => msg,
+            // The caller left before the receive.
+            Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 => continue,
+            Err(e) =>
+            {
+                // With the lock free, as in the service loop: the guard
+                // sleeps, and at a wedge ends the driver.
+                drop(d);
+                guard.on_failure(e);
+                continue;
+            }
         };
+        guard.on_success();
         serve(&msg, ep, &mut d, sh, ipc_buf, &mut reply, &mut pending);
         // The slot sends alone, so the endpoint is not read.
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.

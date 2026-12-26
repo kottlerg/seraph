@@ -1185,8 +1185,8 @@ own, and neither spawn can deadlock with such a request:
   it, on a path no request takes every time. While no logd receives (on a restart; on the first
   launch init-logd still serves the endpoint), each such line, and each line another of its
   workers writes meanwhile, waits out its bound (`LOG_CALL_TIMEOUT_MS`, or
-  `LOG_CALL_UNANSWERED_TIMEOUT_MS` once a call of procmgr's has gone unanswered); a registration
-  served with none of them waits on no logd.
+  `LOG_CALL_UNANSWERED_TIMEOUT_MS` once procmgr's calls have waited that long unanswered); a
+  registration served with none of them waits on no logd.
 
 Two patterns would deadlock once they hold every one of procmgr's request workers, and no in-tree
 process follows either: a spawner that waits on its new thread without bound while procmgr waits on
@@ -1399,7 +1399,8 @@ process waits on the log receiver. It is called once, at the start; there is no 
 - **Panic and exit.** A panic, and the process's exit (`main`'s return or `std::process::exit`),
   move the thread's held lines to the queue, give the sender up to `LOG_CALL_TIMEOUT_MS` to send
   what it holds, less when the calling thread's call deadline is nearer, and send the rest from the
-  calling thread; then the panic's message follows. A drain that ran out makes the process's later
+  calling thread within as long again, the lines left then dropped and counted; then the panic's
+  message follows. A drain that ran out makes the process's later
   ones wait `LOG_CALL_UNANSWERED_TIMEOUT_MS` (10 ms) until a log call is answered, so a panic, whose
   message is several log messages, waits out a silent receiver once. Only
   the message the sender is sending when that bound ends, which the receiver has left unanswered

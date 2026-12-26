@@ -104,6 +104,8 @@ pub enum SettleWake
     Other,
 }
 
+/// Wait-set badge of the control thread's job notification.
+pub const WS_BADGE_JOB: u64 = 1;
 /// Wait-set badge of a settling batch's private driver endpoint.
 pub const WS_BADGE_DRIVER: u64 = 2;
 /// Wait-set badge of the driver death queues.
@@ -125,6 +127,40 @@ pub fn settle_wake(waited: Result<u64, i64>) -> Result<SettleWake, i64>
         Ok(_) => Ok(SettleWake::Other),
         Err(e) if e == SyscallError::WouldBlock as i64 => Ok(SettleWake::Timeout),
         Err(e) if e == SyscallError::Interrupted as i64 => Ok(SettleWake::Other),
+        Err(e) => Err(e),
+    }
+}
+
+/// What woke the control thread's wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlWake
+{
+    /// The job notification was signalled.
+    Job,
+    /// A death queue holds at least one post.
+    Death,
+    /// The wait's timeout passed with nothing ready.
+    Timeout,
+    /// Any other wake, an interrupted wait among them; the caller waits again.
+    Other,
+}
+
+/// What a wait of the control thread on the death watch's wait set reports:
+/// the badge of the ready member, or the wait's syscall error. An interrupted
+/// wait names no source and leaves the set as it was, so it is no failure and
+/// ends no caller's loop.
+///
+/// # Errors
+/// Returns the error of a wait that cannot be made again.
+pub fn control_wake(waited: Result<u64, i64>) -> Result<ControlWake, i64>
+{
+    match waited
+    {
+        Ok(WS_BADGE_JOB) => Ok(ControlWake::Job),
+        Ok(WS_BADGE_DEATH) => Ok(ControlWake::Death),
+        Ok(_) => Ok(ControlWake::Other),
+        Err(e) if e == SyscallError::WouldBlock as i64 => Ok(ControlWake::Timeout),
+        Err(e) if e == SyscallError::Interrupted as i64 => Ok(ControlWake::Other),
         Err(e) => Err(e),
     }
 }
@@ -555,6 +591,21 @@ mod tests
         let failed = |e: SyscallError| settle_wake(Err(e as i64));
         assert_eq!(failed(SyscallError::WouldBlock), Ok(SettleWake::Timeout));
         assert_eq!(failed(SyscallError::Interrupted), Ok(SettleWake::Other));
+        let gone = SyscallError::InvalidCapability;
+        assert_eq!(failed(gone), Err(gone as i64));
+    }
+
+    // Defect caught: an interrupted wait ending the wait for the boot IOMMU
+    // driver's death post, the boot devices then bound with no driver serving.
+    #[test]
+    fn a_control_wait_fails_only_on_an_error_of_the_set()
+    {
+        assert_eq!(control_wake(Ok(WS_BADGE_JOB)), Ok(ControlWake::Job));
+        assert_eq!(control_wake(Ok(WS_BADGE_DEATH)), Ok(ControlWake::Death));
+        assert_eq!(control_wake(Ok(WS_BADGE_DRIVER)), Ok(ControlWake::Other));
+        let failed = |e: SyscallError| control_wake(Err(e as i64));
+        assert_eq!(failed(SyscallError::WouldBlock), Ok(ControlWake::Timeout));
+        assert_eq!(failed(SyscallError::Interrupted), Ok(ControlWake::Other));
         let gone = SyscallError::InvalidCapability;
         assert_eq!(failed(gone), Err(gone as i64));
     }

@@ -2936,13 +2936,13 @@ failed query, counts `0`.
 | `data[0]` | A key of the root's latest listing (§ Label 52) |
 | caps | none |
 
-procmgr destroys every process of the job the key names, one member at a time, each with every
-process below it as `DESTROY_PROCESS` destroys it (§ Process Tree, **Subtree destroy**), until no
-member no destroy has marked is left. Each round first marks every create of the job in progress,
-whatever its creator, so its insert is refused: a create whose creator exited while it was in
-flight does not outlive the destroy. A create a member starts after a round's mark joins the job
-and is taken by a later round. The reply follows every teardown the destroy began, and the job's
-observers are posted its end after its last process's.
+procmgr destroys every process of the job the key names, each with every process below it as
+`DESTROY_PROCESS` destroys it (§ Process Tree, **Subtree destroy**). It marks them all, and every
+create of the job in progress, whatever its creator, in one hold of its table lock, so no member
+adds another during the destroy, and a create whose creator exited while it was in flight does not
+outlive it. A member that had already ended is reaped instead, as its end would be (§ Label 8). The
+reply follows every teardown the destroy began, and the job's observers are posted its end after its
+last process's.
 
 **Reply (success):** `SUCCESS`.
 

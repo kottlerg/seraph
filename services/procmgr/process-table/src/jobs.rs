@@ -70,6 +70,18 @@ pub struct Job
     pub observers: Observers,
 }
 
+/// What one hold of a destroy of a job did ([`ProcessTable::doom_job`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JobDoom
+{
+    /// Whether the hold found a create of the job in progress, or a member no
+    /// destroy had marked.
+    pub found: bool,
+    /// The member with the lowest badge of those that had ended and stay
+    /// unmarked, for the caller to reap; `None` when none is left.
+    pub ended: Option<u64>,
+}
+
 /// A job verb [`ProcessTable::begin_job_verb`] began: the job's id, the
 /// members to act on, and whether it changed the job's state, so the job's
 /// observers are posted its event.
@@ -557,15 +569,41 @@ impl ProcessTable
         }
     }
 
-    /// A live member of the job `id` no destroy has marked, the next a
-    /// destroy of the job takes; `None` when none is left.
-    #[must_use]
-    pub fn next_job_member(&self, id: u64) -> Option<u64>
+    /// Begin a destroy of the job `id`: mark every member doomed, with
+    /// everything below it and every create one of them has in progress, and
+    /// every create in progress that joins the job
+    /// ([`Self::doom_job_creates`]), so from this hold on none of them adds a
+    /// member. A member `ended` finds already ended is left for the caller to
+    /// reap as its end would ([`Self::take_ended`]), one at a time
+    /// ([`JobDoom::ended`]), unless it is below a marked one. It runs no
+    /// thread, so it sends no further request.
+    ///
+    /// The marks read each entry a fixed number of times, whatever the job's
+    /// members, and `ended` is asked once of each member not yet marked.
+    pub fn doom_job(&mut self, id: u64, mut ended: impl FnMut(&ProcessEntry) -> bool) -> JobDoom
     {
-        self.entries
-            .iter()
-            .find(|e| e.tree.job == id && id != 0 && !e.doomed)
-            .map(|e| e.badge)
+        if id == 0
+        {
+            return JobDoom::default();
+        }
+        let mut found = self.doom_job_creates(id);
+        for entry in self
+            .entries
+            .iter_mut()
+            .filter(|e| e.tree.job == id && !e.doomed)
+        {
+            found = true;
+            entry.doomed = !ended(entry);
+        }
+        let _ = self.doom_descendants();
+        JobDoom {
+            found,
+            ended: self
+                .entries
+                .iter()
+                .find(|e| e.tree.job == id && !e.doomed)
+                .map(|e| e.badge),
+        }
     }
 
     /// Mark every create in progress that joins the job `id` doomed, so
@@ -1348,9 +1386,14 @@ mod tests
         // member's subtree, and no live member is left to destroy.
         assert_eq!(end(&mut table, 0x31), []);
         assert_eq!(end(&mut table, 0x30), []);
-        assert_eq!(table.next_job_member(a), None);
         assert!(table.job_named(0x30).is_some());
-        assert!(table.doom_job_creates(a));
+        assert_eq!(
+            table.doom_job(a, |_| panic!("no member is left to ask of")),
+            JobDoom {
+                found: true,
+                ended: None
+            }
+        );
         assert_eq!(
             table.insert(entry_with_badge(0x34)),
             Err(InsertError::CreatorEnded)
@@ -1362,6 +1405,77 @@ mod tests
         assert_eq!(table.reserve_badge(0x41, LEADER, CreateOn::Other), Ok(()));
         assert!(!table.doom_job_creates(job_of(&table, 0x40)));
         assert!(!table.doom_job_creates(0));
+        assert_eq!(table.doom_job(0, |_| false), JobDoom::default());
+    }
+
+    // Defect caught: a destroy of a job that marks one member's subtree at a
+    // time, so the members it has not reached go on creating members and the
+    // destroy never ends.
+    #[test]
+    fn a_job_destroy_marks_every_member_at_once()
+    {
+        let mut table = table_with_root();
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        create(&mut table, 0x32, 0x30, CreateOn::Other);
+        let a = job_of(&table, 0x30);
+        // The first process ends, so its children are two subtrees.
+        assert_eq!(end(&mut table, 0x30), []);
+        assert_eq!(table.job_top_members(a), Ok(vec![0x31, 0x32]));
+        assert_eq!(
+            table.doom_job(a, |_| false),
+            JobDoom {
+                found: true,
+                ended: None
+            }
+        );
+        for member in [0x31, 0x32]
+        {
+            assert_eq!(
+                table.reserve_badge(0x40, member, CreateOn::Other),
+                Err(InsertError::CreatorEnded)
+            );
+        }
+        let mut taken = Vec::new();
+        while let Some(entry) = table.take_doomed(|_| panic!("no member is re-parented"))
+        {
+            taken.push(entry.badge);
+            let _ = table.settle_jobs(&entry);
+        }
+        assert_eq!(taken, [0x31, 0x32]);
+        assert!(table.job_named(0x30).is_none());
+        // The root and its other processes are not the job's.
+        assert!(table.find_by_badge(LEADER).is_some_and(|e| !e.doomed));
+        assert_eq!(table.doom_job(a, |_| false), JobDoom::default());
+    }
+
+    // Defect caught: a member that had ended torn down as a destroyed one,
+    // or left out of the destroy, so whether the reaper or the destroy came
+    // first changes its end.
+    #[test]
+    fn a_job_destroy_leaves_ended_members_to_their_reap()
+    {
+        let mut table = table_with_root();
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        create(&mut table, 0x32, 0x31, CreateOn::Other);
+        let a = job_of(&table, 0x30);
+        // 0x30 has ended; 0x32 has too, below 0x31, which runs.
+        let mut has_ended = |e: &ProcessEntry| matches!(e.badge, 0x30 | 0x32);
+        assert_eq!(
+            table.doom_job(a, &mut has_ended),
+            JobDoom {
+                found: true,
+                ended: Some(0x30)
+            }
+        );
+        assert!(
+            [0x31, 0x32]
+                .iter()
+                .all(|&b| table.find_by_badge(b).is_some_and(|e| e.doomed))
+        );
+        assert_eq!(end(&mut table, 0x30), []);
+        assert_eq!(table.doom_job(a, &mut has_ended), JobDoom::default());
     }
 
     // Defect caught: a job's end posted while a member lives, or not at all
@@ -1580,7 +1694,6 @@ mod tests
             table.begin_job_verb(0x31, JobVerbKind::Stop),
             Err(procmgr_errors::INVALID_BADGE)
         );
-        assert_eq!(table.next_job_member(a), Some(0x30));
     }
 
     // Defect caught: a member of a stopped job started with no hold of its

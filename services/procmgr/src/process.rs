@@ -4291,39 +4291,54 @@ pub fn destroy_process(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &T
 }
 
 /// Destroy every process of the job `id` (`DESTROY_JOB`, or `DESTROY_PROCESS`
-/// on a handle naming the job): one member at a time, each as
-/// [`destroy_process`] destroys it with every process below it, until no
-/// member no destroy has marked is left, then wait for every teardown tail
-/// begun before the wait. Each round first marks every create of the job in
-/// progress, so its insert is refused, whatever its creator
-/// (`process_table::ProcessTable::doom_job_creates`): a create from a member
-/// a round has not reached is refused with it, and one whose creator ended
-/// in flight, in no member's subtree, does not outlive the destroy. Returns
-/// whether a member or a create of the job was found.
+/// on a handle naming the job). One hold of the table lock marks every
+/// member, with every process below it, and every create of the job in
+/// progress, whatever its creator (`process_table::ProcessTable::doom_job`),
+/// so nothing joins the job after it but a child of a create an ended member
+/// had already asked for, which the next hold marks. The marked processes are
+/// torn down as [`destroy_process`] tears one down, and a member that had
+/// ended is reaped instead, one per hold, as [`take_if_ended`] reaps it. A
+/// round without one is the last, so the rounds are bounded by the members
+/// that had ended and the requests they had sent. Then it waits for every
+/// teardown tail begun before the wait. Returns whether a member or a create
+/// of the job was found.
 #[inline(never)]
 pub fn destroy_job(id: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables) -> bool
 {
     let mut found = false;
     loop
     {
-        let next = {
-            let mut state = tables.lock();
-            found |= state.table.doom_job_creates(id);
-            state.table.next_job_member(id)
-        };
-        let Some(member) = next
-        else
+        let mut reaps = false;
+        found |= destroy_subtree(memmgr_ep, ipc_buf, tables, |state| {
+            let doom = state
+                .table
+                .doom_job(id, |entry| ended_exit_reason(entry).is_some());
+            let Some(member) = doom.ended
+            else
+            {
+                return if doom.found
+                {
+                    Target::Marked
+                }
+                else
+                {
+                    Target::Absent
+                };
+            };
+            reaps = true;
+            if let Some(tail) = take_if_ended(state, member)
+            {
+                return Target::Ended(tail);
+            }
+            // A second reading of its end failed: it is marked, so each round
+            // takes one member at least out of the next.
+            let _ = state.table.doom_subtree(member);
+            Target::Marked
+        });
+        if !reaps
         {
             break;
-        };
-        found |= destroy_subtree(memmgr_ep, ipc_buf, tables, |state| {
-            match take_if_ended(state, member)
-            {
-                Some(tail) => Target::Ended(tail),
-                None if state.table.doom_subtree(member) => Target::Marked,
-                None => Target::Absent,
-            }
-        });
+        }
     }
     tables.await_teardowns();
     found

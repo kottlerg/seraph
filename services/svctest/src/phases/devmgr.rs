@@ -128,16 +128,16 @@
 //! addresses, where one page maps once, so without an IOMMU the phase is
 //! skipped.
 //!
-//! The MSI churn phase asks the fixture to delete, while the device raises
-//! its MSI in a loop, the `Interrupt` cap bound to it, and then the bound
+//! The MSI churn phase asks the fixture to delete, while the device raises its
+//! MSI in a loop, the `Interrupt` cap bound to it, and then the bound
 //! notification's last cap and the binding's cap, and asserts that after each
-//! the next binding the fixture makes receives the device's interrupt. The
-//! MSI release phase has the fixture exit with its interrupt raised, waits
-//! for devmgr to withdraw it, and asserts `system_ram == kernel_reserved +
-//! pool_total`; devmgr then releases the device and frees the
-//! message-signaled target, and the later `ram_accounted_identity` phase
-//! asserts the identity again. It runs last of the phases that use the
-//! fixture.
+//! the next binding the fixture makes receives the device's interrupt. The MSI
+//! release phase takes a copy of the fixture's `Interrupt` cap, has the fixture
+//! exit with its interrupt raised, waits for devmgr to withdraw it and to
+//! revoke the copy, and asserts `system_ram == kernel_reserved + pool_total`;
+//! devmgr then releases the device and frees the message-signaled target, and
+//! the later `ram_accounted_identity` phase asserts the identity again. It runs
+//! last of the phases that use the fixture.
 
 use std::os::seraph::startup_info;
 use std::time::{Duration, Instant};
@@ -1621,7 +1621,8 @@ fn iommu_no_answer_phase(caps: &Caps)
     );
 }
 
-/// The fixture exits with its interrupt raised, devmgr withdraws it, and
+/// The fixture exits with its interrupt raised, devmgr withdraws it, a copy of
+/// its `Interrupt` cap that svctest took before is revoked, and
 /// `system_ram == kernel_reserved + pool_total` holds. devmgr's control
 /// thread releases the device, which frees the message-signaled target devmgr
 /// minted for it, right after the class answers `WITHDRAWN`, and no request
@@ -1632,9 +1633,25 @@ fn iommu_no_answer_phase(caps: &Caps)
 fn msi_release_phase(caps: &Caps)
 {
     // A test wait bound: it limits only how long the phase polls for the
-    // withdrawal before it fails.
+    // withdrawal, and then for the revocation, before it fails.
     const WITHDRAW_POLLS: u32 = 300;
 
+    let copied = call_test_dma(
+        caps,
+        ipc::test_dma_labels::INTERRUPT_COPY,
+        "devmgr_msi_release",
+    );
+    assert_eq!(
+        copied.label,
+        ipc::devmgr_errors::SUCCESS,
+        "devmgr_msi_release: INTERRUPT_COPY status"
+    );
+    let interrupt = copied.caps().first().copied().unwrap_or(0);
+    let alive = |cap| syscall::cap_info(cap, syscall_abi::CAP_INFO_TAG_RIGHTS).is_ok();
+    assert!(
+        alive(interrupt),
+        "devmgr_msi_release: INTERRUPT_COPY carried no live cap"
+    );
     let exit = call_test_dma(
         caps,
         ipc::test_dma_labels::FIXTURE_EXIT,
@@ -1667,6 +1684,18 @@ fn msi_release_phase(caps: &Caps)
         query,
         Err(ipc::devmgr_errors::WITHDRAWN),
         "devmgr_msi_release: the exited fixture was not withdrawn"
+    );
+    for _ in 0..WITHDRAW_POLLS
+    {
+        if !alive(interrupt)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !alive(interrupt),
+        "devmgr_msi_release: a copy of the withdrawn fixture's Interrupt cap outlived it"
     );
     crate::phases::memmgr::ram_accounted_identity_phase(caps);
 }

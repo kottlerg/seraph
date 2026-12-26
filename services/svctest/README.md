@@ -1405,59 +1405,61 @@ top of the fixture's own, and withdraws each mapping. The no-answer phase
 answers nothing and does not die, and asks for the DMA probe: devmgr must destroy the driver at its
 answer bound (`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s), restart it, and serve the probe's
 mapping on the new instance, under another badge, with the MSI still delivered. Without an IOMMU
-confining the device both are skipped. The MSI release phase sends `FIXTURE_EXIT`, after which the
-fixture leaves its interrupt raised and exits; the phase polls `caps[9]` until devmgr answers
-`WITHDRAWN` and asserts `system_ram == kernel_reserved + pool_total`. devmgr releases the device,
-which frees the message-signaled target it minted for it, on its control thread right after the
-class answers `WITHDRAWN`, and no request svctest makes observes the release end, so the
-`ram_accounted_identity` phase that ends the run asserts the identity again after it. The release
-phase runs last of the phases that use the fixture, since no fixture serves the class again in that
-boot. The `fs_block_faults` phase spawns a fatfs of its own from `/system/services/fs/fatfs` through
-procmgr, delivers it a block endpoint a thread of its own serves from a RAM FAT16 volume, and tears
-it down with `DESTROY_PROCESS`. Its first case checks from the block server's log of writes that a 4
-KiB `FS_WRITE_MEMORY` over consecutive clusters is one `BLK_WRITE_REGION` of its sectors, and that a
-run write the server drops fails the write and leaves the run's cached sectors as they were. A later
-case mounts a second driver on a volume the first one wrote and fails the read of a directory's
-sector: `NS_LOOKUP` and `NS_READDIR` must answer `IoError`, and `FS_REMOVE`, `FS_RENAME` and an
-`FS_CREATE` that opens an existing file `IO_ERROR`, never an absent name, the end of the listing, or
-a new entry. Its last cases end their driver themselves, each observed through an event queue bound
-to the driver's main thread: the block server revokes every capability derived from its endpoint,
-two more drivers, each on a volume of its own, take `FS_UNMOUNT`, and a fourth loses its service
-endpoint as vfsd ends a driver it cannot use and must exit at its next receive; a fifth's mount, on
-a device that refuses its region registrations at its region bound (`REGION_LIMIT`), fails with
-`LIMIT`. A sixth, spawned with a node handle to its budget node (`CREATE_NODE_HANDLE`), as every
-driver of the phase is, has its max set below its usage, so memmgr refuses the driver's own memory:
-its first `FS_SESSION`, whose session index cannot have its first page, must be refused
-`TOO_MANY_OPEN` (a bound of the driver, however the index would be funded) with the driver still
-serving, and the same request must succeed once the max is lifted. A last case, on a partition whose
-length is no multiple of a cache page's sectors, reads a file on the volume's last clusters through
-`FS_READ_MEMORY` and inline and writes its last sector: from the block server's log of reads, each
-fill of the page holding those sectors reads up to the partition's end, past which the server
-refuses a request. The `fs_pressure_release` phase before it starts a fatfs the same way, reads a
-file twice, drives memmgr's level to `Low` and back as `memmgr_pressure` does, and checks from the
-block server's log of reads that the driver gave back every idle cache page but the one svctest
-still maps and the few it keeps, with its children's charge falling to match and memmgr's pool total
-unchanged. The `fs_run_fill` phase after it starts fatfs the same way four times on one volume: from
-the block server's log of reads, a sequential `FS_READ_MEMORY` scan of a file fills runs of more
-than a page and at most `fat_parse::RUN_PAGES` pages, and a read off the sequence fills one page; a
-scan whose first run read the device fails is served by its page's own fill (a run of one page
-through the run buffer's region), and later misses of the scan fill runs again; then an open whose
-chain cursor stands deep in the file reads the file's new bytes after a truncate and rewrite give
-the file the same first cluster and different later links. The FS, namespace, and procmgr phases
-read `/system/tests/data/test.txt` on the root volume; the FS phases also read the build-synthesised
-`/data/owners/svctest/large.bin`, which the `fs_eviction_routes_release_to_its_open` phase also
-holds open, and write their scratch files under `/data/owners/svctest/`; `fsbench`, spawned by the
-`fs_crossover_bench` phase, reads the build-synthesised `/system/tests/data/bench.bin` and creates,
-rewrites and removes the scratch file `/data/owners/svctest/fsbench-write.bin`. svctest's cwd is
-`/data/owners`. The vfsd unmount phases hold `/data/owners/svctest/large.bin` open twice across an
-unforced and a forced unmount of `/data/owners`, and a `stale-map-child` maps a cache page of it.
-While the data partition is unmounted, `/data/owners` is vfsd's empty synthetic directory:
-`/data/owners/svctest` is not found, though the root volume of the services image carries a decoy
-copy of it, no spelling of the file's path that the root volume's FAT driver would match (another
-case, a trailing dot) resolves, and `/data` lists `machine` beside `owners`. A `MOUNT` of the free
-data partition at `/data`, `/data/machine` and `/data/machine/log` is refused `TABLE_FULL`. The
-phases then mount the data partition over `/system/config/svcmgr/tests`, the root filesystem's
-directory of svctest's own recipe, read `svctest/large.bin` there, and after unmounting it read
+confining the device both are skipped. The MSI release phase takes a copy of the fixture's
+`Interrupt` cap (`INTERRUPT_COPY`) and sends `FIXTURE_EXIT`, after which the fixture leaves its
+interrupt raised and exits; the phase polls `caps[9]` until devmgr answers `WITHDRAWN`, then waits
+until the copy it holds is revoked, and asserts `system_ram == kernel_reserved + pool_total`. devmgr
+releases the device, which frees the message-signaled target it minted for it, on its control thread
+right after the class answers `WITHDRAWN`, and no request svctest makes observes the release end, so
+the `ram_accounted_identity` phase that ends the run asserts the identity again after it. The
+release phase runs last of the phases that use the fixture, since no fixture serves the class again
+in that boot. The `fs_block_faults` phase spawns a fatfs of its own from `/system/services/fs/fatfs`
+through procmgr, delivers it a block endpoint a thread of its own serves from a RAM FAT16 volume,
+and tears it down with `DESTROY_PROCESS`. Its first case checks from the block server's log of
+writes that a 4 KiB `FS_WRITE_MEMORY` over consecutive clusters is one `BLK_WRITE_REGION` of its
+sectors, and that a run write the server drops fails the write and leaves the run's cached sectors
+as they were. A later case mounts a second driver on a volume the first one wrote and fails the read
+of a directory's sector: `NS_LOOKUP` and `NS_READDIR` must answer `IoError`, and `FS_REMOVE`,
+`FS_RENAME` and an `FS_CREATE` that opens an existing file `IO_ERROR`, never an absent name, the end
+of the listing, or a new entry. Its last cases end their driver themselves, each observed through an
+event queue bound to the driver's main thread: the block server revokes every capability derived
+from its endpoint, two more drivers, each on a volume of its own, take `FS_UNMOUNT`, and a fourth
+loses its service endpoint as vfsd ends a driver it cannot use and must exit at its next receive; a
+fifth's mount, on a device that refuses its region registrations at its region bound
+(`REGION_LIMIT`), fails with `LIMIT`. A sixth, spawned with a node handle to its budget node
+(`CREATE_NODE_HANDLE`), as every driver of the phase is, has its max set below its usage, so memmgr
+refuses the driver's own memory: its first `FS_SESSION`, whose session index cannot have its first
+page, must be refused `TOO_MANY_OPEN` (a bound of the driver, however the index would be funded)
+with the driver still serving, and the same request must succeed once the max is lifted. A last
+case, on a partition whose length is no multiple of a cache page's sectors, reads a file on the
+volume's last clusters through `FS_READ_MEMORY` and inline and writes its last sector: from the
+block server's log of reads, each fill of the page holding those sectors reads up to the partition's
+end, past which the server refuses a request. The `fs_pressure_release` phase before it starts a
+fatfs the same way, reads a file twice, drives memmgr's level to `Low` and back as `memmgr_pressure`
+does, and checks from the block server's log of reads that the driver gave back every idle cache
+page but the one svctest still maps and the few it keeps, with its children's charge falling to
+match and memmgr's pool total unchanged. The `fs_run_fill` phase after it starts fatfs the same way
+four times on one volume: from the block server's log of reads, a sequential `FS_READ_MEMORY` scan
+of a file fills runs of more than a page and at most `fat_parse::RUN_PAGES` pages, and a read off
+the sequence fills one page; a scan whose first run read the device fails is served by its page's
+own fill (a run of one page through the run buffer's region), and later misses of the scan fill runs
+again; then an open whose chain cursor stands deep in the file reads the file's new bytes after a
+truncate and rewrite give the file the same first cluster and different later links. The FS,
+namespace, and procmgr phases read `/system/tests/data/test.txt` on the root volume; the FS phases
+also read the build-synthesised `/data/owners/svctest/large.bin`, which the
+`fs_eviction_routes_release_to_its_open` phase also holds open, and write their scratch files under
+`/data/owners/svctest/`; `fsbench`, spawned by the `fs_crossover_bench` phase, reads the
+build-synthesised `/system/tests/data/bench.bin` and creates, rewrites and removes the scratch file
+`/data/owners/svctest/fsbench-write.bin`. svctest's cwd is `/data/owners`. The vfsd unmount phases
+hold `/data/owners/svctest/large.bin` open twice across an unforced and a forced unmount of
+`/data/owners`, and a `stale-map-child` maps a cache page of it. While the data partition is
+unmounted, `/data/owners` is vfsd's empty synthetic directory: `/data/owners/svctest` is not found,
+though the root volume of the services image carries a decoy copy of it, no spelling of the file's
+path that the root volume's FAT driver would match (another case, a trailing dot) resolves, and
+`/data` lists `machine` beside `owners`. A `MOUNT` of the free data partition at `/data`,
+`/data/machine` and `/data/machine/log` is refused `TABLE_FULL`. The phases then mount the data
+partition over `/system/config/svcmgr/tests`, the root filesystem's directory of svctest's own
+recipe, read `svctest/large.bin` there, and after unmounting it read
 `/system/config/svcmgr/tests/svctest.svc` through the fall-through again. The `vfsd_driver_death`
 phase holds `/data/owners/svctest/large.bin` open and kills the data mount's fs driver (found by its
 name `fatfs:/data/owners`) through a debug attach `RESTART_BURST` times; the first time a worker

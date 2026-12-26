@@ -565,10 +565,12 @@ impl Driver
             && match op
             {
                 Op::Probe | Op::InterruptProbe | Op::InterruptChurn | Op::MsiForge => true,
-                Op::Exit | Op::StreamStart | Op::StreamCount | Op::StreamStop | Op::SendCopy =>
-                {
-                    false
-                }
+                Op::Exit
+                | Op::StreamStart
+                | Op::StreamCount
+                | Op::StreamStop
+                | Op::SendCopy
+                | Op::InterruptCopy => false,
             }
     }
 
@@ -1006,11 +1008,11 @@ fn receive(creator: u64, ipc_buf: *mut u64) -> Option<(u64, u64, Option<ListedIr
     (eps.dma != 0 && eps.service != 0).then_some((cap, pages, irq, eps))
 }
 
-/// The reply to `DMA_SEND_COPY`: a copy of `dma_ep`, or `INVALID_REQUEST` when
-/// the kernel derives none.
-fn dma_send_copy_reply(dma_ep: u64) -> IpcMessage
+/// The reply to `DMA_SEND_COPY` and to `INTERRUPT_COPY`: a copy of `cap` with
+/// `rights`, or `INVALID_REQUEST` when the kernel derives none.
+fn copy_reply(cap: u64, rights: u64) -> IpcMessage
 {
-    match syscall::cap_derive(dma_ep, syscall::RIGHTS_EP_SEND_GRANT)
+    match syscall::cap_derive(cap, rights)
     {
         Ok(copy) => IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
             .cap(copy)
@@ -1136,7 +1138,11 @@ fn op_reply(driver: &Driver, op: Op, ipc_buf: *mut u64) -> IpcMessage
         }
         Op::Exit => IpcMessage::new(ipc::devmgr_errors::SUCCESS),
         Op::MsiForge => forge_reply(driver.msi_forge(ipc_buf)),
-        Op::SendCopy => dma_send_copy_reply(driver.dma_ep),
+        Op::SendCopy => copy_reply(driver.dma_ep, syscall::RIGHTS_EP_SEND_GRANT),
+        Op::InterruptCopy => copy_reply(
+            driver.irq.get().map_or(0, |irq| irq.cap),
+            syscall::RIGHTS_ALL,
+        ),
         Op::Probe => probe_reply(driver, ipc_buf),
     }
 }

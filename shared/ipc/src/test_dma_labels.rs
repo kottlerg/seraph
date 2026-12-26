@@ -159,6 +159,11 @@ pub const DMA_STREAM_STOP: u64 = 8;
 /// Reply: `SUCCESS` with `caps[0]` = the copy; any other reply label is a
 /// failed derivation.
 pub const DMA_SEND_COPY: u64 = 9;
+/// Hand out a copy of the `Interrupt` cap the fixture holds, so the harness
+/// can check that it ends with the fixture's withdrawal. Request: no data.
+/// Reply: `SUCCESS` with `caps[0]` = the copy; any other reply label when the
+/// fixture holds no interrupt or none is derived.
+pub const INTERRUPT_COPY: u64 = 10;
 
 /// The operations of the test-dma protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +187,8 @@ pub enum Op
     StreamStop,
     /// [`DMA_SEND_COPY`].
     SendCopy,
+    /// [`INTERRUPT_COPY`].
+    InterruptCopy,
 }
 
 /// A row of the test-dma protocol: `op` on the whole label `opcode`, from a client
@@ -200,7 +207,7 @@ const fn row(op: Op, opcode: u64) -> Row<Op>
 }
 
 /// The endpoint's gate rows.
-const ROWS: [Row<Op>; 9] = [
+const ROWS: [Row<Op>; 10] = [
     row(Op::Probe, DMA_PROBE),
     row(Op::InterruptProbe, INTERRUPT_PROBE),
     row(Op::InterruptChurn, INTERRUPT_CHURN),
@@ -210,6 +217,7 @@ const ROWS: [Row<Op>; 9] = [
     row(Op::StreamCount, DMA_STREAM_COUNT),
     row(Op::StreamStop, DMA_STREAM_STOP),
     row(Op::SendCopy, DMA_SEND_COPY),
+    row(Op::InterruptCopy, INTERRUPT_COPY),
 ];
 
 /// The table the fixture checks every request on its service endpoint
@@ -217,7 +225,7 @@ const ROWS: [Row<Op>; 9] = [
 pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label the fixture's service endpoint serves.
-pub const LABELS: [u64; 9] = [
+pub const LABELS: [u64; 10] = [
     DMA_PROBE,
     INTERRUPT_PROBE,
     INTERRUPT_CHURN,
@@ -227,6 +235,7 @@ pub const LABELS: [u64; 9] = [
     DMA_STREAM_COUNT,
     DMA_STREAM_STOP,
     DMA_SEND_COPY,
+    INTERRUPT_COPY,
 ];
 
 const _: () = core::assert!(

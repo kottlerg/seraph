@@ -2402,16 +2402,30 @@ struct Message
     data: u64,
 }
 
+/// Revoke every copy derived from `cap`, an `Interrupt` cap devmgr gave a
+/// driver a copy of, wherever the driver sent it: a holder of one could keep
+/// a shared line masked for the other devices on it, or a message target from
+/// being freed, for as long as it lived. Logged when a copy could not be
+/// revoked.
+fn revoke_interrupt(cap: u64)
+{
+    if let Err(e) = syscall::cap_revoke_all(cap)
+    {
+        std::os::seraph::log!(warn: "a copy of a device's interrupt cap not revoked, err={e}");
+    }
+}
+
 /// Release devmgr's cap `cap` on a message target: clear the target's
 /// remapping entry when remapping is on (`remap`), so the function it was
-/// given to reaches no later source through it, then delete the cap, which
-/// frees the target once no copy remains.
+/// given to reaches no later source through it, then revoke every copy of the
+/// cap ([`revoke_interrupt`]) and delete it, which frees the target.
 pub fn release_message(remap: Option<&crate::intremap::InterruptRemap>, cap: u64)
 {
     if let Some(remap) = remap
     {
         let _ = remap.clear(cap);
     }
+    revoke_interrupt(cap);
     let _ = syscall::cap_delete(cap);
 }
 
@@ -3010,17 +3024,19 @@ impl PciDeviceCaps
         self.dma.as_ref().is_some_and(dma::DmaGrant::confined)
     }
 
-    /// Release every cap devmgr keeps for the device: its resources, its
-    /// MSI-X table's pages, its DMA grant, and its configuration page. A
-    /// device given message-signaled vectors first has them disabled
+    /// Release every cap devmgr keeps for the device: its resources, its MSI-X
+    /// table's pages, its DMA grant, and its configuration page. A device given
+    /// message-signaled vectors first has them disabled
     /// ([`FunctionConfig::disable_messages`]), so it signals none of its
     /// targets once they are freed and minted for another device, and each
     /// target's remapping entry is cleared before its cap is deleted
-    /// ([`release_message`]), so a message the device writes all the same
-    /// is blocked. The caps on its BARs, its `Mmio` resources' and its MSI-X
-    /// table's, are deleted and their pages given back to the held BAR pages
-    /// `held` ([`return_bar`]), so the pages stay devmgr's: a later bind carves
-    /// them again, and a hotplug removal returns them to the apertures.
+    /// ([`release_message`]), so a message the device writes all the same is
+    /// blocked. Every copy of an `Interrupt` cap is revoked before the cap is
+    /// deleted ([`revoke_interrupt`]). The caps on its BARs, its `Mmio`
+    /// resources' and its MSI-X table's, are deleted and their pages given back
+    /// to the held BAR pages `held` ([`return_bar`]), so the pages stay
+    /// devmgr's: a later bind carves them again, and a hotplug removal returns
+    /// them to the apertures.
     pub fn release(&self, held: &mut SpanTable<u64>)
     {
         if self.config.cap != 0 && self.has_messages()
@@ -3037,12 +3053,18 @@ impl PciDeviceCaps
                     ..
                 } => release_message(self.remap.as_deref(), *cap),
                 Resource::Interrupt {
+                    cap,
                     kind: InterruptKind::Wired,
                     ..
-                }
-                | Resource::IoPort { .. } =>
+                } =>
                 {
-                    let _ = syscall::cap_delete(resource.cap());
+                    revoke_interrupt(*cap);
+                    let _ = syscall::cap_delete(*cap);
+                }
+                Resource::IoPort { cap, .. } =>
+                {
+                    let _ = syscall::cap_revoke_all(*cap);
+                    let _ = syscall::cap_delete(*cap);
                 }
                 // Released with the other BAR caps below; one not recorded
                 // there is deleted here.
@@ -3119,12 +3141,13 @@ impl PciDeviceCaps
     /// revocation removes before it returns), set the function's Interrupt
     /// Disable, so it no longer asserts a line it may share, clear its MSI
     /// Enable and MSI-X Enable, so it signals no message-signaled interrupt,
+    /// revoke every copy of its interrupt caps ([`revoke_interrupt`]),
     /// and reset the device as its driver declared, in that order. Returns
     /// whether the device is confirmed quiet: Bus Master Enable read back
     /// clear, every BAR copy revoked, and the reset confirmed. A device with
     /// no declared reset is never confirmed quiet. Interrupt Disable is logged
-    /// when it is not confirmed; neither it nor the message disable decides
-    /// quiet, which concerns DMA alone.
+    /// when it is not confirmed; neither it, nor the message disable, nor the
+    /// interrupt caps' revocation decides quiet, which concerns DMA alone.
     fn stop_and_reset(&self) -> bool
     {
         let bus_master_clear = self.config.clear_bus_master();
@@ -3143,6 +3166,13 @@ impl PciDeviceCaps
         }
         let _ = self.config.disable_interrupt();
         let _ = self.config.disable_messages();
+        for resource in self.resources()
+        {
+            if let Resource::Interrupt { cap, .. } = *resource
+            {
+                revoke_interrupt(cap);
+            }
+        }
         let reset = match self.reset
         {
             StopReset::Virtio(reset) => reset.reset(),

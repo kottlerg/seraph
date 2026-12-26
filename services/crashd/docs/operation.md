@@ -364,7 +364,11 @@ Its steps, in order, under the dump's bound ([Bounds](#bounds)):
    hold left them; crashd stops no thread and copies none of the process's pages itself. A refusal
    is replied `SNAPSHOT_REFUSED`, with procmgr's label in `data[0]`, and `NOT_FOUND` when the
    process ended first.
-5. It attaches the object's layout pages read-only and checks the layout.
+5. It attaches the object's layout pages read-only, at most `LAYOUT_PAGES_MAX` of them, and checks
+   the layout. The server behind the account can hand crashd an object it sealed itself, so no
+   number in the layout sizes what crashd takes: more runs than the per-core budget has program
+   headers for, and notes past that budget, are refused before the memory for them is asked for, and
+   memory the heap refuses ends the request `NOT_WRITTEN`.
 6. It attaches the process (`ATTACH_PROCESS`) again to read its declarations as they stand after
    the capture, so a declaration the process made before the capture's hold is always seen, one
    made since step 3 among them. A process that declared itself on the core path

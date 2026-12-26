@@ -100,6 +100,18 @@ pub enum LayoutError
 {
     /// The header, program headers and notes alone exceed the budget.
     HeadOverBudget,
+    /// The heap refused the layout's memory.
+    Memory,
+}
+
+/// Most `PT_LOAD` headers a core of `budget` bytes can hold beside its ELF
+/// header and its `PT_NOTE`'s: [`plan`] refuses more runs than this as
+/// [`LayoutError::HeadOverBudget`], up to the [`MAX_LOADS`] it records.
+#[must_use]
+pub fn loads_within(budget: u64) -> usize
+{
+    let headers = budget.saturating_sub(EHDR_BYTES) / PHDR_BYTES;
+    usize::try_from(headers.saturating_sub(1)).map_or(MAX_LOADS, |n| n.min(MAX_LOADS))
 }
 
 /// Lay out the core of `runs` (in address order) with `notes` on `machine`,
@@ -111,7 +123,9 @@ pub enum LayoutError
 /// # Errors
 ///
 /// [`LayoutError::HeadOverBudget`] when no page bytes would fit at all
-/// because the head alone exceeds `budget`.
+/// because the head alone exceeds `budget`; [`LayoutError::Memory`] when the
+/// heap refuses the layout's own memory, which is asked for once the head is
+/// known to fit.
 pub fn plan(
     machine: Machine,
     notes: &[u8],
@@ -127,7 +141,10 @@ pub fn plan(
     {
         return Err(LayoutError::HeadOverBudget);
     };
-    let mut kept = alloc::vec![false; runs.len()];
+    let mut kept = Vec::new();
+    kept.try_reserve_exact(runs.len())
+        .map_err(|_| LayoutError::Memory)?;
+    kept.resize(runs.len(), false);
     let order = first
         .iter()
         .filter_map(|&addr| runs.iter().position(|run| run.holds(addr)))
@@ -147,7 +164,10 @@ pub fn plan(
         left = left.saturating_sub(run.bytes());
     }
 
-    let mut loads = Vec::with_capacity(runs.len());
+    let mut loads = Vec::new();
+    loads
+        .try_reserve_exact(runs.len())
+        .map_err(|_| LayoutError::Memory)?;
     let mut offset = head_bytes;
     for (run, keep) in runs.iter().zip(kept)
     {
@@ -159,9 +179,12 @@ pub fn plan(
         });
         offset = offset.saturating_add(file_bytes);
     }
-    let head = head(machine, notes, &loads);
+    let mut out = Vec::new();
+    out.try_reserve_exact(usize::try_from(head_bytes).map_err(|_| LayoutError::Memory)?)
+        .map_err(|_| LayoutError::Memory)?;
+    head(machine, notes, &loads, &mut out);
     Ok(Core {
-        head,
+        head: out,
         loads,
         size: offset,
     })
@@ -178,43 +201,43 @@ fn head_size(notes: &[u8], runs: usize) -> u64
     raw.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE)
 }
 
-/// The head's bytes: the ELF header, the `PT_NOTE` header, a `PT_LOAD` header
+/// Write the head's bytes to `out`, empty and with room for
+/// [`head_size`]: the ELF header, the `PT_NOTE` header, a `PT_LOAD` header
 /// per load, the notes, and zeros to the page.
-fn head(machine: Machine, notes: &[u8], loads: &[Load]) -> Vec<u8>
+fn head(machine: Machine, notes: &[u8], loads: &[Load], out: &mut Vec<u8>)
 {
-    let mut out = Vec::new();
     let phnum = u16::try_from(loads.len().saturating_add(1)).unwrap_or(u16::MAX);
     out.extend_from_slice(b"\x7fELF");
     // ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ELFOSABI_NONE, then padding.
     out.extend_from_slice(&[2, 1, 1, 0]);
     out.resize(16, 0);
-    put_u16(&mut out, ET_CORE);
+    put_u16(out, ET_CORE);
     put_u16(
-        &mut out,
+        out,
         match machine
         {
             Machine::X86_64 => EM_X86_64,
             Machine::Riscv64 => EM_RISCV,
         },
     );
-    put_u32(&mut out, 1);
+    put_u32(out, 1);
     // e_entry, e_phoff, e_shoff.
-    put_u64(&mut out, 0);
-    put_u64(&mut out, EHDR_BYTES);
-    put_u64(&mut out, 0);
+    put_u64(out, 0);
+    put_u64(out, EHDR_BYTES);
+    put_u64(out, 0);
     // e_flags, e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx.
-    put_u32(&mut out, 0);
-    put_u16(&mut out, 64);
-    put_u16(&mut out, 56);
-    put_u16(&mut out, phnum);
-    put_u16(&mut out, 0);
-    put_u16(&mut out, 0);
-    put_u16(&mut out, 0);
+    put_u32(out, 0);
+    put_u16(out, 64);
+    put_u16(out, 56);
+    put_u16(out, phnum);
+    put_u16(out, 0);
+    put_u16(out, 0);
+    put_u16(out, 0);
 
     let notes_offset = EHDR_BYTES.saturating_add(u64::from(phnum).saturating_mul(PHDR_BYTES));
     let notes_bytes = u64::try_from(notes.len()).unwrap_or(u64::MAX);
     phdr(
-        &mut out,
+        out,
         PT_NOTE,
         0,
         notes_offset,
@@ -226,7 +249,7 @@ fn head(machine: Machine, notes: &[u8], loads: &[Load]) -> Vec<u8>
     for load in loads
     {
         phdr(
-            &mut out,
+            out,
             PT_LOAD,
             flags(load.run.prot),
             load.offset,
@@ -237,8 +260,7 @@ fn head(machine: Machine, notes: &[u8], loads: &[Load]) -> Vec<u8>
         );
     }
     out.extend_from_slice(notes);
-    pad_to(&mut out, usize::try_from(PAGE_SIZE).unwrap_or(1));
-    out
+    pad_to(out, usize::try_from(PAGE_SIZE).unwrap_or(1));
 }
 
 /// Append one program header.
@@ -395,5 +417,23 @@ mod tests
         let core = plan(Machine::X86_64, &[], &runs, &[], u64::MAX).unwrap();
         assert_eq!(core.loads.len(), MAX_LOADS);
         assert_eq!(u16_at(&core.head, 56), 0xfffe);
+    }
+
+    #[test]
+    fn no_more_loads_than_the_budgets_headers_hold_are_laid_out()
+    {
+        let budget = 2 * PAGE;
+        let most = loads_within(budget);
+        let runs: Vec<Run> = (0..=most as u64)
+            .map(|i| run(i * 2 * PAGE, 1, RW))
+            .collect();
+        let core = plan(Machine::X86_64, &[], &runs[..most], &[], budget).unwrap();
+        assert_eq!(core.loads.len(), most);
+        assert_eq!(
+            plan(Machine::X86_64, &[], &runs, &[], budget),
+            Err(LayoutError::HeadOverBudget)
+        );
+        assert_eq!(loads_within(0), 0);
+        assert_eq!(loads_within(u64::MAX), MAX_LOADS);
     }
 }

@@ -23,7 +23,7 @@ use ipc::procmgr_snapshot::{
     REGION_ZERO, RUN_ZERO, RegionEntry, Run, SNAPSHOT_CHECKPOINT, SNAPSHOT_COMPLETE,
     checkpoint_offset,
 };
-use syscall_abi::{PAGE_RUN_EXECUTE, PAGE_SIZE};
+use syscall_abi::{MAP_EXECUTABLE, PAGE_RUN_EXECUTE, PAGE_SIZE};
 
 /// Pages of one demand chunk, the unit a `FILL_REGION` mask names pages of.
 const CHUNK_PAGES: u64 = DEMAND_CHUNK_BYTES / PAGE_SIZE;
@@ -227,14 +227,21 @@ impl Layout
         })
     }
 
-    /// Whether the checkpoint is of the verified body `image` and every
+    /// Whether the checkpoint is of the verified body `image` and no
+    /// executable byte of the restored process comes from the snapshot: every
     /// executable run lies in one of the `text` spans (`[start, end)`), the
     /// pages of the image's executable segments at the checkpoint's load
-    /// bias, so no executable byte comes from the snapshot.
+    /// bias, and no region that is made again ([`Layout::remake`]) is
+    /// executable, since its fills ([`Layout::fills`]) would put the
+    /// snapshot's bytes there, over the image's own where the two overlap.
     #[must_use]
     pub fn binds(&self, image: Image, text: &[(u64, u64)]) -> bool
     {
         self.checkpoint.image == image
+            && !self
+                .regions
+                .iter()
+                .any(|region| region.flags & MAP_EXECUTABLE != 0 && Self::remake(region).is_some())
             && self
                 .runs
                 .iter()
@@ -713,6 +720,36 @@ mod tests
         assert!(!past.binds(IMG, &text));
         let outside = layout(&[], &[run(0x6000_0000, 1, RX, 1)]);
         assert!(!outside.binds(IMG, &text));
+    }
+
+    // Defect guarded: a region the restore makes again over the image's text,
+    // whose fill puts the snapshot's bytes where procmgr verified the body.
+    // Its runs lie in the text, so only the region tells it from the image.
+    #[test]
+    fn a_checkpoint_with_an_executable_region_of_its_own_is_not_bound()
+    {
+        let text = [(0x4000_0000, 0x4000_4000)];
+        let runs = [
+            run(0x4000_0000, 1, RX | RUN_IMAGE, 0),
+            run(0x4000_1000, 1, RX, 1),
+            run(0x4000_2000, 2, RX | RUN_IMAGE, 2),
+        ];
+        let executable = |class| {
+            let mut entry = region(0x4000_1000, 1, class, 0);
+            entry.flags = (entry.flags & !REGION_PROT_MASK) | RX;
+            entry
+        };
+        assert!(!layout(&[executable(REGION_DEMAND)], &runs).binds(IMG, &text));
+        // An executable attachment of the zero object, which memmgr makes
+        // none of, is refused the same way.
+        assert!(!layout(&[executable(REGION_ZERO)], &runs).binds(IMG, &text));
+        // One without a run, whose first fetch would back it.
+        assert!(!layout(&[executable(REGION_DEMAND)], &[]).binds(IMG, &text));
+        // The image's own attachment is executable and is not made again, and
+        // a region that carries no execute bit runs nothing.
+        assert!(layout(&[executable(REGION_IMAGE)], &runs).binds(IMG, &text));
+        let data = region(0x5000_0000, 2, REGION_DEMAND, 0);
+        assert!(layout(&[data], &[run(0x5000_0000, 2, RW, 1)]).binds(IMG, &text));
     }
 
     #[test]

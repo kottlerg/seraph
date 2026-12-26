@@ -213,7 +213,8 @@ services/svctest/
         │                      #   bound, each end and stop posted, the wrong kinds refused
         ├── restore.rs         # Command::restore of a checkpoint: each held value refusing the
         │                      #   quiesce, two restores resumed with their state and every
-        │                      #   handle rebound, distinct HashMap keys; the refusals
+        │                      #   handle rebound, distinct HashMap keys; the refusals, that of
+        │                      #   a child that replaced a page of its text among them
         ├── swap.rs            # memmgr evicts a child's cold chunks into its store under a
         │                      #   held `LOW` level and restores them: debugger reads and
         │                      #   `MAKE_RESIDENT`; at `CRITICAL`, restores from the restore
@@ -1287,7 +1288,7 @@ unmatched token falls through to the normal run.
 | `thread-bound-child`        | `thread_bound` | `procmgr_thread_bound` (registers threads to the bound) |
 | `job-caller`                | `job_control`  | `procmgr_job_control` (passes a copy of its own address-space cap on its creator endpoint, exits with the answer's word) |
 | `job-self-stopper`          | `job_control`  | `procmgr_job_control` (`STOP_SELF`, then exits 9) |
-| `restore-child`             | `restore`      | `procmgr_restore` (holds each value on command, quiesces, reports its restore) |
+| `restore-child`             | `restore`      | `procmgr_restore` (holds each value on command, or replaces a page of its text; quiesces, reports its restore) |
 | `swap-fixture`              | `swap`         | `memmgr_swap`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`, `swapd` (evicted regions, threads) |
 | `swap-commit-writer`        | `swap_commit`  | `memmgr_swap_commit`, `memmgr_commit_lend` (writes past the draw room) |
 | `blk-region-child`          | `blk_regions`  | `blk_regions` (registers a region, killed)  |

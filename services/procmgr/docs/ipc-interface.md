@@ -560,20 +560,20 @@ object with memmgr's `OBJECT_READ` on its own memmgr cap, the handle presented a
 ([services/memmgr/docs/ipc-interface.md](../../memmgr/docs/ipc-interface.md) § Label 35), and
 refuses the create `NOT_RESTORABLE` (23), having created nothing, unless memmgr reports the object
 marked as a checkpoint, the verified body's SHA-512 and length are the checkpoint's, and its layout
-is a complete checkpoint's whose executable runs lie in the image's executable segments. It then
-loads the image at the checkpoint's load bias and its bootstrap surfaces at the checkpoint's
-addresses, gives the child the checkpoint's argv and env and the bytes of its writable segments,
-stack and TLS block, private when the checkpoint declares its image private, applies its
-declarations, having memmgr mark a child declared undebuggable no-lend first as Label 21 does (a
-failed mark failing the create with `OUT_OF_MEMORY`), and sets `ProcessInfo.restore_sp` to its
-restore stack pointer. Once the child exists it makes every region of the checkpoint again on the
-child's memmgr record and backs each page the checkpoint holds bytes of (`REGISTER_REGION`,
-`ATTACH_OBJECT` of the zero object, `FILL_REGION` on a copy of the child's memmgr SEND), charged to
-the child; a refusal there destroys the child and fails
-the create with memmgr's code. procmgr deletes its copy of the handle on every path. A request that
-sets the flag with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD` is
-refused `INVALID_ARGUMENT` before any resource is acquired, as is one whose handle memmgr takes for
-no object handle.
+is a complete checkpoint's whose executable runs lie in the image's executable segments and whose
+demand regions and attachments of the zero object are none of them executable. It then loads the
+image at the checkpoint's load bias and its bootstrap surfaces at the checkpoint's addresses, gives
+the child the checkpoint's argv and env and the bytes of its writable segments, stack and TLS block,
+private when the checkpoint declares its image private, applies its declarations, having memmgr mark
+a child declared undebuggable no-lend first as Label 21 does (a failed mark failing the create with
+`OUT_OF_MEMORY`), and sets `ProcessInfo.restore_sp` to its restore stack pointer. Once the child
+exists it makes every region of the checkpoint again on the child's memmgr record and backs each
+page the checkpoint holds bytes of (`REGISTER_REGION`, `ATTACH_OBJECT` of the zero object,
+`FILL_REGION` on a copy of the child's memmgr SEND), charged to the child; a refusal there destroys
+the child and fails the create with memmgr's code. procmgr deletes its copy of the handle on every
+path. A request that sets the flag with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or
+`CREATE_DMA_HOLD` is refused `INVALID_ARGUMENT` before any resource is acquired, as is one whose
+handle memmgr takes for no object handle.
 
 **DMA hold flag.** The label's bit 28 (`CREATE_DMA_HOLD`, in the window shared with
 `CREATE_FROM_FILE`) holds back the child's memory reclaim. Once the child has been started, its

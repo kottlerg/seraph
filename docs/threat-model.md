@@ -745,8 +745,9 @@ service executes as built, since procmgr verified it.
   [#2649](https://github.com/kottlerg/seraph/issues/2649)), and requests of procmgr
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)) and vfsd
   ([#2671](https://github.com/kottlerg/seraph/issues/2671)).
-- A fatal service's receive after its wait set reports a call has no bound, against rule (2), so a
-  caller whose call has since timed out leaves the thread waiting until another call comes: svcmgr's
+- svcmgr's receive after its wait set reports a call has no bound, so a caller whose call has since
+  timed out leaves svcmgr's one thread waiting until another call comes, and until then it takes no
+  death, restarts no service and runs no timer
   ([#2645](https://github.com/kottlerg/seraph/issues/2645)). A bootstrap round ends on any message,
   so a request on another child's badge makes the creator give the awaited child up
   ([#2646](https://github.com/kottlerg/seraph/issues/2646)).

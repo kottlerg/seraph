@@ -562,9 +562,10 @@ elsewhere (`mm::pstore::cache_mode`), for the direct map and for every user mapp
 frame mapped under two types is undefined on x86-64. Phase 3 maps the kernel's own x86-64 MMIO
 pages (the xAPIC and I/O APIC registers) `Uncacheable` in the direct map: a 2 MiB direct-map chunk
 holding one is mapped as 4 KiB pages, the MMIO pages strong UC and the rest write-back, so
-their memory type does not depend on the firmware's MTRRs. The riscv64 APLIC, IMSIC and UART stay in
-the large-page direct map and take their device memory type from the platform PMAs
-(PBMT=PMA). W^X is enforced at the memory syscall layer
+their memory type does not depend on the firmware's MTRRs. A riscv64 APLIC, IMSIC or UART
+window below the RAM ceiling stays in the large-page direct map and takes its device memory type
+from the platform PMAs (PBMT=PMA); one above it is mapped in 4 KiB `Uncacheable` pages.
+W^X is enforced at the memory syscall layer
 (`syscall::mem` map/protect reject a writable-and-executable request with
 `SyscallError::WxViolation`; see [syscalls.md](syscalls.md) § Memory Syscalls); the arch
 mapping primitives require the caller to have already validated W^X.
@@ -1486,8 +1487,7 @@ These items in otherwise arch-private submodules are also contract surface, beca
 architecture-neutral code calls them:
 `gdt::{load_iopb, permit_port_range, invalidate_all_iopbs, load_boot_segments, init_ap,
 bsp_tss_ptr}`,
-`platform::{console_mmio, uart_base_for_boot_info, collect_mmio_direct_map_regions,
-MMIO_DIRECT_MAP_REGIONS}`,
+`platform::{console_mmio, uart_base_for_boot_info, mmio_direct_map_regions}`,
 `fpu::{switch_out_save, switch_in_restore, report_save_area, init_save_area}`, `idt::load`, and
 `ap_trampoline::{setup_trampoline, start_ap, firmware_start_status}` (the `gdt` items are stubs on
 RISC-V); the rest of those modules is arch-private:
@@ -1550,15 +1550,13 @@ pub fn platform::console_mmio() -> Option<(u64, u64)>;
 /// UART physical base for Phase 1 console init: the discovered UART base (or a
 /// compiled-in default) on RISC-V; 0 on x86-64 (I/O-port COM1).
 pub fn platform::uart_base_for_boot_info(km: &KernelMmio) -> u64;
-/// Write the kernel-internal MMIO `(base, size)` regions Phase 3 maps above the
-/// RAM ceiling into `out` and return their count: the LAPIC and every I/O APIC
-/// on x86-64; 0 on RISC-V (APLIC, IMSIC and UART lie inside the RAM direct map).
-pub fn platform::collect_mmio_direct_map_regions(km: &KernelMmio, out: &mut [(u64, u64)]) -> usize;
-/// The most regions `collect_mmio_direct_map_regions` writes, which sizes the
-/// Phase 3 buffer: the producer's own bound,
-/// `boot_protocol::layout::MAX_MMIO_DIRECT_MAP_REGIONS`, re-exported
-/// (`1 + MAX_IOAPICS` on x86-64, 0 on RISC-V).
-pub const platform::MMIO_DIRECT_MAP_REGIONS: usize;
+/// The kernel-internal MMIO regions Phase 3 maps uncacheable, each as
+/// `(base, size)`: the LAPIC and every I/O APIC on x86-64, wherever they lie; on
+/// RISC-V the UART, APLIC and IMSIC windows at or above `ram_ceiling`, the 2
+/// MiB-rounded top of RAM (one below it lies inside the RAM direct map).
+pub fn platform::mmio_direct_map_regions(
+    km: &KernelMmio, ram_ceiling: u64,
+) -> impl Iterator<Item = (u64, u64)> + Clone;
 
 /// Copy the AP trampoline into the page at `trampoline_pa`; call once before
 /// the first `start_ap`.

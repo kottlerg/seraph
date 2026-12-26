@@ -14,16 +14,9 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use boot_protocol::KernelMmio;
+use boot_protocol::layout::{DEFAULT_UART_SIZE, uart_window};
 
 use super::encoding::page_round_up;
-
-/// Default ns16550-compatible UART physical base. Matches the QEMU `virt`
-/// machine layout and every UEFI-on-RISC-V firmware observed in this
-/// project's test set.
-const DEFAULT_UART_BASE: u64 = 0x1000_0000;
-
-/// Default UART MMIO window size when the bootloader did not report one.
-const DEFAULT_UART_SIZE: u64 = 0x1000;
 
 static CACHED_UART_BASE: AtomicU64 = AtomicU64::new(0);
 static CACHED_UART_SIZE: AtomicU64 = AtomicU64::new(0);
@@ -46,7 +39,7 @@ pub fn console_mmio() -> Option<(u64, u64)>
 }
 
 /// UART physical base. Returns the bootloader-discovered value when non-zero,
-/// otherwise [`DEFAULT_UART_BASE`].
+/// otherwise `boot_protocol::layout::DEFAULT_UART_BASE`.
 #[must_use]
 pub fn uart_base() -> u64
 {
@@ -56,14 +49,7 @@ pub fn uart_base() -> u64
         return cached;
     }
     let km = crate::platform::kernel_mmio();
-    let v = if km.uart_base != 0
-    {
-        km.uart_base
-    }
-    else
-    {
-        DEFAULT_UART_BASE
-    };
+    let (v, _) = uart_window(km.uart_base, km.uart_size);
     CACHED_UART_BASE.store(v, Ordering::Relaxed);
     v
 }
@@ -78,14 +64,7 @@ pub fn uart_size() -> u64
         return cached;
     }
     let km = crate::platform::kernel_mmio();
-    let raw = if km.uart_size != 0
-    {
-        km.uart_size
-    }
-    else
-    {
-        DEFAULT_UART_SIZE
-    };
+    let (_, raw) = uart_window(km.uart_base, km.uart_size);
     // A size whose rounding passes the end of the address space is not a UART's.
     let v = page_round_up(raw).unwrap_or(DEFAULT_UART_SIZE);
     CACHED_UART_SIZE.store(v, Ordering::Relaxed);
@@ -95,47 +74,17 @@ pub fn uart_size() -> u64
 /// UART physical base for Phase 1 console init.
 ///
 /// Reads `km` directly because Phase 1 runs before the `kernel_mmio` cache
-/// is populated. Falls back to [`DEFAULT_UART_BASE`] if the bootloader did
-/// not discover a UART (e.g. ACPI-only firmware without an SPCR table).
+/// is populated. Falls back to `boot_protocol::layout::DEFAULT_UART_BASE` if the
+/// bootloader did not discover a UART (e.g. ACPI-only firmware without an SPCR
+/// table).
 #[must_use]
 pub fn uart_base_for_boot_info(km: &KernelMmio) -> u64
 {
-    if km.uart_base != 0
-    {
-        km.uart_base
-    }
-    else
-    {
-        DEFAULT_UART_BASE
-    }
+    uart_window(km.uart_base, km.uart_size).0
 }
 
 // The direct-map region derivation is shared with the bootloader's KASLR
-// window selection through `boot_protocol::layout`; the riscv64 variant
-// always returns 0 (APLIC, IMSIC and UART lie inside the RAM direct map).
-pub use boot_protocol::layout::collect_mmio_direct_map_regions;
-
-/// The most entries [`collect_mmio_direct_map_regions`] writes, which sizes
-/// the Phase 3 buffer: the producer's own bound, so the two cannot disagree.
-pub use boot_protocol::layout::MAX_MMIO_DIRECT_MAP_REGIONS as MMIO_DIRECT_MAP_REGIONS;
-
-#[cfg(test)]
-mod tests
-{
-    use super::*;
-
-    #[test]
-    fn riscv_direct_map_always_empty()
-    {
-        let mut km = KernelMmio::zero();
-        km.aplics.push(boot_protocol::AplicDomain {
-            base: 0xC000_0000,
-            size: 0x8000,
-            sources: 96,
-            gsi_base: 0,
-        });
-        km.uart_base = 0x1000_0000;
-        let mut out = [(0u64, 0u64); 4];
-        assert_eq!(collect_mmio_direct_map_regions(&km, &mut out), 0);
-    }
-}
+// window selection through `boot_protocol::layout`, so both sides agree on
+// which of the UART, APLIC and IMSIC windows Phase 3 maps above the RAM
+// ceiling.
+pub use boot_protocol::layout::mmio_direct_map_regions;

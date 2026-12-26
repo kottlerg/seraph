@@ -19,11 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 // what Phase 3 maps above the RAM ceiling.
 #[cfg(test)]
 use boot_protocol::layout::MMIO_REGION_SIZE;
-pub use boot_protocol::layout::collect_mmio_direct_map_regions;
-
-/// The most entries [`collect_mmio_direct_map_regions`] writes, which sizes
-/// the Phase 3 buffer: the producer's own bound, so the two cannot disagree.
-pub use boot_protocol::layout::MAX_MMIO_DIRECT_MAP_REGIONS as MMIO_DIRECT_MAP_REGIONS;
+pub use boot_protocol::layout::mmio_direct_map_regions;
 use boot_protocol::layout::{DEFAULT_IOAPIC_BASE, DEFAULT_LAPIC_BASE};
 use boot_protocol::{IoApicEntry, KernelMmio};
 
@@ -129,9 +125,8 @@ mod tests
     fn direct_map_default_when_kernel_mmio_zero()
     {
         let km = km_zero();
-        let mut out = [(0u64, 0u64); 16];
-        let n = collect_mmio_direct_map_regions(&km, &mut out);
-        assert_eq!(n, 2);
+        let out: Vec<_> = mmio_direct_map_regions(&km, 0).collect();
+        assert_eq!(out.len(), 2);
         assert_eq!(out[0], (DEFAULT_LAPIC_BASE, MMIO_REGION_SIZE));
         assert_eq!(out[1], (DEFAULT_IOAPIC_BASE, MMIO_REGION_SIZE));
     }
@@ -152,9 +147,8 @@ mod tests
             phys_base: 0xBEEF_0000,
             gsi_base: 24,
         };
-        let mut out = [(0u64, 0u64); 16];
-        let n = collect_mmio_direct_map_regions(&km, &mut out);
-        assert_eq!(n, 3);
+        let out: Vec<_> = mmio_direct_map_regions(&km, 0).collect();
+        assert_eq!(out.len(), 3);
         assert_eq!(out[0], (0xDEAD_0000, MMIO_REGION_SIZE));
         assert_eq!(out[1], (0xCAFE_0000, MMIO_REGION_SIZE));
         assert_eq!(out[2], (0xBEEF_0000, MMIO_REGION_SIZE));

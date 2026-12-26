@@ -16,10 +16,9 @@
 /// allows (sources 1..=1023; source 0 is reserved).
 pub(super) const APLIC_MAX_SOURCES: u32 = 1023;
 
-/// Smallest APLIC domain register window: the 16 KiB that hold `domaincfg`,
-/// every `sourcecfg`, the enable and pending registers, and every `target`
-/// (`target[1023]` ends at 0x4000). A reported window below it is refused.
-pub(super) const APLIC_MIN_WINDOW: u64 = 0x4000;
+/// Smallest APLIC domain register window: the 16 KiB of its registers, which
+/// Phase 3 maps. A reported window below it is refused.
+pub(super) const APLIC_MIN_WINDOW: u64 = boot_protocol::layout::APLIC_REGISTERS_SIZE;
 
 /// Fewest interrupt identities an IMSIC interrupt file implements (AIA
 /// specification: identities `1..=ids`, `ids` from 63 to 2047).
@@ -292,18 +291,6 @@ pub(super) fn lowest_free_eid(row: &[crate::irq::SlotEntry]) -> Option<u32>
 pub(super) fn ipi_message(imsic: &boot_protocol::ImsicLayout, hart: u32) -> Option<(u64, u32)>
 {
     Some((imsic.s_file_address(u64::from(hart))?, IPI_EID))
-}
-
-/// Whether the 4 KiB register page of the file at `file` lies below `ram_top`,
-/// where the direct map covers every address (`mm::init::ram_top`), so any hart
-/// can write the file through it.
-pub(super) const fn file_direct_mapped(file: u64, ram_top: u64) -> bool
-{
-    match file.checked_add(0x1000)
-    {
-        Some(end) => end <= ram_top,
-        None => false,
-    }
 }
 
 /// What a claim through `stopei` returned.
@@ -620,17 +607,6 @@ mod tests
         assert_eq!(ipi_message(&imsic, 5), Some((0x2900_2000, 1)));
         assert_eq!(ipi_message(&imsic, 8), None);
         assert_eq!(ipi_message(&boot_protocol::ImsicLayout::zero(), 0), None);
-    }
-
-    // Defect caught: a file past the direct map admitted, so the first IPI to
-    // its hart faults in the kernel.
-    #[test]
-    fn a_file_past_the_direct_map_is_refused()
-    {
-        assert!(file_direct_mapped(0x2800_0000, 0x8000_0000));
-        assert!(file_direct_mapped(0x7FFF_F000, 0x8000_0000));
-        assert!(!file_direct_mapped(0x8000_0000, 0x8000_0000));
-        assert!(!file_direct_mapped(u64::MAX - 0xFFF, u64::MAX));
     }
 
     // Defect caught: a claimed IPI looked up as a device's identity (the

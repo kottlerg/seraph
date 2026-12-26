@@ -126,8 +126,8 @@ use boot_protocol::MAX_APLICS;
 use super::aia_encoding::{
     APLIC_MAX_HART_INDEX, Claimed, Domain, DomainCheck, FIRST_DEVICE_EID, IMSIC_MAX_IDS, IPI_EID,
     SourceRoute, admit_domain, aplic_mode_is_level, aplic_msi_target, aplic_source_mode, claimed,
-    domains_below, file_direct_mapped, id_limit, imsic_ids_valid, imsic_reg_words, ipi_message,
-    locate, lowest_free_eid,
+    domains_below, id_limit, imsic_ids_valid, imsic_reg_words, ipi_message, locate,
+    lowest_free_eid,
 };
 use crate::irq::{Slot, SlotEntry};
 use crate::mm::paging::phys_to_virt;
@@ -304,22 +304,19 @@ fn eid_row(cpu: usize) -> Option<&'static [SlotEntry]>
 
 /// Halt the boot unless the hart with hart id `hart` can be an APLIC MSI target:
 /// its id fits the `target` register's hart index, and its supervisor-level
-/// file lies where the reported IMSIC layout places it; and unless every hart
-/// can write that file through the direct map, as [`send_ipi`] does.
+/// file lies where the reported IMSIC layout places it. Every file the layout
+/// places is in the direct map, which [`send_ipi`] writes it through: below the
+/// RAM ceiling, or in a window Phase 3 maps
+/// (`boot_protocol::layout::riscv_mmio_windows`).
 fn require_hart_target(hart: u32)
 {
     let message = ipi_message(&crate::platform::kernel_mmio().imsic, hart);
-    let Some((file, _)) = message.filter(|_| hart <= APLIC_MAX_HART_INDEX)
-    else
+    if message.is_none() || hart > APLIC_MAX_HART_INDEX
     {
         crate::fatal(
             "riscv64: a hart id is past the APLIC target's hart index or outside the \
              IMSIC layout",
         );
-    };
-    if !file_direct_mapped(file, crate::mm::init::ram_top())
-    {
-        crate::fatal("riscv64: a hart's IMSIC file lies above the direct map");
     }
 }
 
@@ -363,8 +360,9 @@ pub unsafe fn init_bsp()
         )
         .and_then(|admitted| {
             // SAFETY: the domain's window was checked to hold every
-            // register `bring_up` writes; the direct map covers it (below
-            // the RAM ceiling). Interrupts are disabled (caller contract).
+            // register `bring_up` writes; the direct map covers them (Phase 3
+            // maps them when they lie above the RAM ceiling). Interrupts are
+            // disabled (caller contract).
             if unsafe { bring_up(admitted) }
             {
                 Ok(admitted)

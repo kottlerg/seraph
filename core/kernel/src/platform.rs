@@ -5,9 +5,9 @@
 
 //! Platform resources from `BootInfo`: the `kernel_mmio` cache and MMIO-aperture validation.
 //!
-//! [`capture_kernel_mmio`] caches `BootInfo.kernel_mmio` during Phase 4; Phase 5 arch hardware
-//! init and later arch code (interrupt-controller and UART bases, the riscv64 timebase and hart
-//! capabilities) read it through [`kernel_mmio`]. [`validate_mmio_apertures`] validates the
+//! [`capture_kernel_mmio`] caches `BootInfo.kernel_mmio` at the end of Phase 2; Phase 3 (the MMIO
+//! the direct map covers), Phase 5 arch hardware init and later arch code (interrupt-controller and
+//! UART bases, the riscv64 timebase and hart capabilities) read it through [`kernel_mmio`]. [`validate_mmio_apertures`] validates the
 //! coarse `mmio_apertures` slice during Phase 6, before Phase 7 mints capabilities from it.
 //!
 //! The Phase 6 checks and failure modes are specified in
@@ -29,13 +29,13 @@ use crate::{kprintln, kprintln_serial};
 
 /// Module-local cache of `BootInfo.kernel_mmio`.
 ///
-/// Populated once, before Phase 5 arch hardware init, via
-/// [`capture_kernel_mmio`], and read by arch code for bootloader-discovered
-/// platform values (interrupt-controller and UART bases, the riscv64
-/// timebase and hart capabilities).
+/// Populated once, before Phase 3, via [`capture_kernel_mmio`], and read by
+/// Phase 3 and arch code for bootloader-discovered platform values
+/// (interrupt-controller and UART bases, the riscv64 timebase and hart
+/// capabilities).
 ///
 /// # Safety
-/// Written exactly once, single-threaded, before Phase 5. Concurrent
+/// Written exactly once, single-threaded, before Phase 3. Concurrent
 /// readers are always observing a fully-written value because the write
 /// precedes SMP bring-up.
 struct KernelMmioCell(UnsafeCell<KernelMmio>);
@@ -49,8 +49,8 @@ static KERNEL_MMIO_CELL: KernelMmioCell = KernelMmioCell(UnsafeCell::new(KernelM
 /// The cached `kernel_mmio`, by reference: the record is large, and riscv64
 /// reads a field of it on every IPI it sends.
 ///
-/// Called only once [`capture_kernel_mmio`] has returned (before Phase 5 arch
-/// hardware init), so no reference is live across the one write.
+/// Called only once [`capture_kernel_mmio`] has returned (before Phase 3), so
+/// no reference is live across the one write.
 #[must_use]
 pub fn kernel_mmio() -> &'static KernelMmio
 {
@@ -63,13 +63,10 @@ pub fn kernel_mmio() -> &'static KernelMmio
 /// Capture `BootInfo.kernel_mmio` into [`KERNEL_MMIO_CELL`].
 ///
 /// # Safety
-/// Must be called exactly once, single-threaded, after Phase 3 (direct map
-/// active) and before Phase 5 arch hardware init reads the cache.
-pub unsafe fn capture_kernel_mmio(boot_info_phys: u64)
+/// Must be called exactly once, single-threaded, before anything reads the
+/// cache ([`kernel_mmio`]), Phase 3 first.
+pub unsafe fn capture_kernel_mmio(info: &BootInfo)
 {
-    // SAFETY: boot_info_phys was validated in Phase 0; direct map active
-    // since Phase 3.
-    let info: &BootInfo = unsafe { &*(phys_to_virt(boot_info_phys) as *const BootInfo) };
     // SAFETY: single-writer pre-SMP per the function's contract.
     unsafe {
         *KERNEL_MMIO_CELL.0.get() = info.kernel_mmio;

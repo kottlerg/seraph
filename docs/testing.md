@@ -2523,7 +2523,7 @@ or body):
   initialisers;
 - IPI send and receive: `send_wakeup_ipi`, `send_tlb_shootdown_ipi`, `send_init_ipi`, `send_sipi`,
   `send_nmi_to`, the riscv64 message, its send and its claim (`IPI_EID`, `ipi_message`,
-  `file_direct_mapped`, `send_ipi`, `imsic_claim`, and `claimed`), `wait_for_ack`, `IpiWaitCtx`, the
+  `send_ipi`, `imsic_claim`, and `claimed`), `wait_for_ack`, `IpiWaitCtx`, the
   NMI backtrace request and the watchdog's wait for it (`nmi_backtrace_request`,
   `request_nmi_backtrace`, `dump_remote_frame`, `NMI_BACKTRACES_PRINTED`, and
   `REMOTE_FRAME_BUDGET_US`), the
@@ -2598,7 +2598,7 @@ S="$S|allocate_cpu_ids|cpus\.count|cpus\.ids_phys|info\.cpu_count|boot_cpu_ids"
 S="$S|step5_discover_cpu_topology|start_ap|discover_boot_hart_id|bsp_hardware_id"
 S="$S|sbi_hart_start|kernel_entry_ap|init_ap(_[a-z_]+)?|send_(wakeup|tlb_shootdown|init)_ipi"
 S="$S|send_sipi|send_nmi_to|wait_for_ack|IpiWaitCtx"
-S="$S|IPI_EID|ipi_message|file_direct_mapped|send_ipi|imsic_claim|claimed"
+S="$S|IPI_EID|ipi_message|send_ipi|imsic_claim|claimed"
 S="$S|nmi_backtrace_request|request_nmi_backtrace|dump_remote_frame|NMI_BACKTRACES_PRINTED"
 S="$S|REMOTE_FRAME_BUDGET_US|nmi_stub|nmi_handler|nmi_sources|nmi_plan"
 S="$S|IPI_VECTOR_[A-Z_]+|ipi_[a-z_]+_(stub|handler)|apic_send_icr|wait_icr_idle"

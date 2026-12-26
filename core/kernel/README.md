@@ -30,7 +30,7 @@ core/kernel/
 │   ├── numa.rs                 # NUMA topology: checked BootInfo.numa copy, node readers
 │   ├── percpu.rs               # Per-CPU private state
 │   ├── perfmon.rs              # User performance counters: per-CPU description, configure, bind
-│   ├── platform.rs             # kernel_mmio cache (Phase 4), Phase 6 MMIO-aperture validation
+│   ├── platform.rs             # kernel_mmio cache (Phase 2), Phase 6 MMIO-aperture validation
 │   ├── stack_depth.rs          # Kernel stack paint and deepest-use report (StackHighWater)
 │   ├── sync.rs                 # Kernel synchronisation primitives
 │   ├── topology.rs             # SMT sibling topology: per-CPU core keys and sibling rings

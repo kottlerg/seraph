@@ -29,7 +29,7 @@ pub mod riscv_paging;
 pub mod role_guids;
 pub mod x86_paging;
 
-pub use layout::{collect_mmio_direct_map_regions, direct_map_ceiling, max_ram_address};
+pub use layout::{direct_map_ceiling, max_ram_address, mmio_direct_map_regions};
 
 /// Current boot protocol version. Increment on every breaking change to the
 /// protocol: the `BootInfo` layout, what a field holds, a requirement on a
@@ -126,7 +126,7 @@ pub use layout::{collect_mmio_direct_map_regions, direct_map_ceiling, max_ram_ad
 ///     [`KASLR_IMAGE_RANDOMIZED`], and the kernel halts at Phase 0
 ///     otherwise. The shared layout helpers
 ///     ([`max_ram_address`], [`direct_map_ceiling`],
-///     [`collect_mmio_direct_map_regions`]) keep the bootloader's window
+///     [`mmio_direct_map_regions`]) keep the bootloader's window
 ///     selection and the kernel's Phase-3 guard on identical arithmetic.
 /// v15: riscv64 `KernelMmio` gained `plic_ndev: u64`, the number of PLIC
 ///     interrupt sources the firmware reports (DTB `riscv,ndev`, or the ACPI
@@ -212,7 +212,11 @@ pub use layout::{collect_mmio_direct_map_regions, direct_map_ceiling, max_ram_ad
 /// v31: `hart_caps` gained bit 6 ([`HART_CAP_ZICFISS`]). No layout change. The
 ///     kernel runs on supervisor shadow stacks when it is confirmed and the
 ///     firmware lets it, and without them otherwise.
-pub const BOOT_PROTOCOL_VERSION: u32 = 31;
+/// v32: On riscv64 [`direct_map_ceiling`], which `direct_map_base` must leave
+///     room for, covers the UART, the APLIC domains and the IMSIC files that lie
+///     above RAM ([`layout::riscv_mmio_windows`]), as it covers the x86-64
+///     interrupt controllers. No layout change.
+pub const BOOT_PROTOCOL_VERSION: u32 = 32;
 
 // ── Memory map ───────────────────────────────────────────────────────────────
 

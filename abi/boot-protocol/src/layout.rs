@@ -12,7 +12,7 @@
 //! `direct_map_base + phys` — so the arithmetic lives here, in the one
 //! crate both link against, instead of being duplicated and drifting.
 
-use crate::{FramebufferInfo, KernelMmio, MemoryMapEntry, MemoryType};
+use crate::{AplicDomains, FramebufferInfo, ImsicLayout, KernelMmio, MemoryMapEntry, MemoryType};
 
 /// Direct-map large-page size: the direct map is built from 2 MiB leaves,
 /// so every ceiling here is rounded to this granule.
@@ -202,7 +202,7 @@ pub fn max_ram_address(entries: &[MemoryMapEntry]) -> u64
 /// Exclusive upper bound of everything Phase 3 maps at
 /// `direct_map_base + phys`, rounded to [`DIRECT_MAP_ALIGN`]: RAM
 /// ([`max_ram_address`]), the framebuffer when it lies above RAM, and the
-/// kernel-internal MMIO regions ([`collect_mmio_direct_map_regions`]).
+/// kernel-internal MMIO regions ([`mmio_direct_map_regions`]).
 ///
 /// `direct_map_base + direct_map_ceiling(..) <= kernel_virtual_base` is the
 /// no-overlap invariant between the direct map and the kernel image window;
@@ -215,7 +215,8 @@ pub fn direct_map_ceiling(
     kernel_mmio: &KernelMmio,
 ) -> u64
 {
-    let mut ceiling = align_up_2m(max_ram_address(entries));
+    let ram_ceiling = align_up_2m(max_ram_address(entries));
+    let mut ceiling = ram_ceiling;
 
     if framebuffer.physical_base != 0
     {
@@ -225,25 +226,13 @@ pub fn direct_map_ceiling(
         ceiling = ceiling.max(align_up_2m(fb_end));
     }
 
-    let mut regions = [(0u64, 0u64); MAX_MMIO_DIRECT_MAP_REGIONS];
-    let count = collect_mmio_direct_map_regions(kernel_mmio, &mut regions);
-    for &(base, size) in regions.iter().take(count)
+    for (base, size) in mmio_direct_map_regions(kernel_mmio, ram_ceiling)
     {
         ceiling = ceiling.max(align_up_2m(base.saturating_add(size)));
     }
 
     ceiling
 }
-
-/// Upper bound of entries [`collect_mmio_direct_map_regions`] can produce: one
-/// LAPIC window plus one per I/O APIC, `1 + MAX_IOAPICS` (129) on x86-64.
-#[cfg(target_arch = "x86_64")]
-pub const MAX_MMIO_DIRECT_MAP_REGIONS: usize = 1 + crate::MAX_IOAPICS;
-
-/// Upper bound of entries [`collect_mmio_direct_map_regions`] can produce:
-/// none on riscv64.
-#[cfg(target_arch = "riscv64")]
-pub const MAX_MMIO_DIRECT_MAP_REGIONS: usize = 0;
 
 // ── Kernel-internal MMIO regions mapped through the direct map ──────────────
 
@@ -267,10 +256,15 @@ pub const MMIO_REGION_SIZE: u64 = 0x1000;
 /// during Phase 3, derived from [`KernelMmio`] with the kernel's compiled-in
 /// fallbacks: the LAPIC window (discovered base or [`DEFAULT_LAPIC_BASE`])
 /// and every discovered I/O APIC (or [`DEFAULT_IOAPIC_BASE`] when the MADT
-/// reported none). Returns the number of `(base, size)` pairs written.
+/// reported none), each as `(base, size)`.
+///
+/// A region below `_ram_ceiling` is yielded too: the kernel maps its pages
+/// uncacheable there, which splits the direct map's large page.
 #[cfg(target_arch = "x86_64")]
-#[must_use]
-pub fn collect_mmio_direct_map_regions(km: &KernelMmio, out: &mut [(u64, u64)]) -> usize
+pub fn mmio_direct_map_regions(
+    km: &KernelMmio,
+    _ram_ceiling: u64,
+) -> impl Iterator<Item = (u64, u64)> + Clone
 {
     let lapic = if km.lapic_base != 0
     {
@@ -286,33 +280,107 @@ pub fn collect_mmio_direct_map_regions(km: &KernelMmio, out: &mut [(u64, u64)]) 
         .iter()
         .take(km.ioapic_count as usize)
         .map(|entry| (entry.phys_base, MMIO_REGION_SIZE));
-    let regions = core::iter::once((lapic, MMIO_REGION_SIZE))
+    core::iter::once((lapic, MMIO_REGION_SIZE))
         .chain(default_ioapic)
-        .chain(ioapics);
-
-    let mut n: usize = 0;
-    for (slot, region) in out.iter_mut().zip(regions)
-    {
-        *slot = region;
-        // `n` counts slots of `out`, so it cannot saturate.
-        n = n.saturating_add(1);
-    }
-    n
+        .chain(ioapics)
 }
 
-/// riscv64: no kernel-internal MMIO lies above the RAM ceiling — the APLIC
-/// and UART on the `virt` machine sit below it and are covered by the RAM
-/// direct map. Always returns 0.
+/// Kernel-internal MMIO regions the kernel maps at `direct_map_base + phys`
+/// during Phase 3: [`riscv_mmio_windows`] of [`KernelMmio`], the UART at
+/// [`DEFAULT_UART_BASE`] when the bootloader reported none. `ram_ceiling` is
+/// [`max_ram_address`] rounded up to [`DIRECT_MAP_ALIGN`].
 #[cfg(target_arch = "riscv64")]
-#[must_use]
-pub fn collect_mmio_direct_map_regions(_km: &KernelMmio, _out: &mut [(u64, u64)]) -> usize
+pub fn mmio_direct_map_regions(
+    km: &KernelMmio,
+    ram_ceiling: u64,
+) -> impl Iterator<Item = (u64, u64)> + Clone
 {
-    0
+    let uart = uart_window(km.uart_base, km.uart_size);
+    riscv_mmio_windows(uart, &km.aplics, &km.imsic, ram_ceiling)
+}
+
+// The riscv64 windows are derived on every arch, so the derivation is
+// host-tested; only the `KernelMmio` that carries their fields is gated.
+
+/// Default ns16550-compatible UART physical base on riscv64, used when the
+/// bootloader discovered none: the QEMU `virt` machine's.
+pub const DEFAULT_UART_BASE: u64 = 0x1000_0000;
+
+/// Default size of the riscv64 UART's register window, used when the
+/// bootloader reported none.
+pub const DEFAULT_UART_SIZE: u64 = 0x1000;
+
+/// Size of an APLIC domain's registers, the part of its window the kernel
+/// accesses: the 16 KiB that hold `domaincfg`, every `sourcecfg`, the enable and
+/// pending registers, and every `target` (`target[1023]` ends at 0x4000).
+pub const APLIC_REGISTERS_SIZE: u64 = 0x4000;
+
+/// The riscv64 UART's `(base, size)` for the `KernelMmio` fields `base` and
+/// `size`, each replaced by its default when zero.
+#[must_use]
+pub const fn uart_window(base: u64, size: u64) -> (u64, u64)
+{
+    (
+        if base == 0 { DEFAULT_UART_BASE } else { base },
+        if size == 0 { DEFAULT_UART_SIZE } else { size },
+    )
+}
+
+/// The MMIO windows the riscv64 kernel accesses through the direct map that lie
+/// at or above `ram_ceiling`, each as `(base, size)`: the UART's `uart`, the
+/// registers of each APLIC domain whose window holds them (the kernel refuses
+/// any other domain unread), and one run for each group of the IMSIC layout,
+/// which holds the group's interrupt files.
+///
+/// A window below `ram_ceiling` is left out, and one across it is cut there:
+/// the direct map of RAM covers every address below, in large pages, and the
+/// platform's physical memory attributes give the window its memory type.
+pub fn riscv_mmio_windows(
+    uart: (u64, u64),
+    aplics: &AplicDomains,
+    imsic: &ImsicLayout,
+    ram_ceiling: u64,
+) -> impl Iterator<Item = (u64, u64)> + Clone
+{
+    let domains = aplics
+        .as_slice()
+        .iter()
+        .filter(|domain| domain.base != 0 && domain.size >= APLIC_REGISTERS_SIZE)
+        .map(|domain| (domain.base, APLIC_REGISTERS_SIZE));
+    core::iter::once(uart)
+        .chain(domains)
+        .chain(imsic_group_windows(*imsic))
+        .filter_map(move |(base, size)| {
+            let start = base.max(ram_ceiling);
+            let above = base.saturating_add(size).saturating_sub(start);
+            (above != 0).then_some((start, above))
+        })
+}
+
+/// The run of interrupt files of each group of `imsic`, as `(base, size)`: the
+/// files of every hart index, the guest files between the supervisor-level ones
+/// included. None for a layout that places no file.
+fn imsic_group_windows(imsic: ImsicLayout) -> impl Iterator<Item = (u64, u64)> + Clone
+{
+    let hart_bits = u32::from(imsic.hart_index_bits);
+    let run_shift = hart_bits
+        .saturating_add(u32::from(imsic.guest_index_bits))
+        .saturating_add(12);
+    (0u64..).map_while(move |group| {
+        // The group's hart index 0. The layout places no file past its last
+        // group, the 128th at most, which ends the walk.
+        let first = imsic.s_file_address(group.checked_shl(hart_bits)?)?;
+        Some((first, 1u64.checked_shl(run_shift)?))
+    })
 }
 
 #[cfg(test)]
 mod tests
 {
+    extern crate std;
+
+    use std::vec::Vec;
+
     use super::*;
 
     fn ram(base: u64, size: u64) -> MemoryMapEntry
@@ -382,6 +450,121 @@ mod tests
         let km = KernelMmio::zero();
         let ceiling = direct_map_ceiling(&entries, &fb, &km);
         assert!(ceiling >= align_up_2m(0x8_0000_0000 + 4096 * 768));
+    }
+
+    /// A layout of two groups of four harts, two files a hart, its groups 1 TiB
+    /// apart.
+    fn two_groups(base: u64) -> ImsicLayout
+    {
+        ImsicLayout {
+            base,
+            ids: 255,
+            guest_index_bits: 1,
+            hart_index_bits: 2,
+            group_index_bits: 1,
+            group_index_shift: 40,
+        }
+    }
+
+    // Defect caught: a window above RAM the kernel writes and Phase 3 does not
+    // map (its first access faults), or one below RAM returned, which splits the
+    // large page an IPI's store goes through.
+    #[test]
+    fn exactly_the_riscv_windows_above_ram_are_returned()
+    {
+        let mut aplics = AplicDomains::zero();
+        let mut domain = |base, size| {
+            aplics.push(crate::AplicDomain {
+                base,
+                size,
+                sources: 96,
+                gsi_base: 0,
+            });
+        };
+        domain(0xD00_0000, 0x8000);
+        domain(0x20_0000_0000, 0x8000);
+        // Refused by the kernel before it reads a register: too small, no base.
+        domain(0x30_0000_0000, APLIC_REGISTERS_SIZE - 4);
+        domain(0, 0x8000);
+        let imsic = two_groups(0x2800_0000);
+        let ceiling = 0x1_0000_0000;
+        let out: Vec<_> =
+            riscv_mmio_windows((0x10_0000_0000, 0x100), &aplics, &imsic, ceiling).collect();
+        assert_eq!(
+            out,
+            [
+                (0x10_0000_0000, 0x100),
+                (0x20_0000_0000, APLIC_REGISTERS_SIZE),
+                (0x100_2800_0000, 0x8000),
+            ]
+        );
+        // QEMU `virt`: every window below the end of RAM.
+        let low = ImsicLayout {
+            group_index_bits: 0,
+            ..imsic
+        };
+        let mut virt = AplicDomains::zero();
+        virt.push(aplics.domains[0]);
+        assert_eq!(
+            riscv_mmio_windows(uart_window(0, 0), &virt, &low, ceiling).count(),
+            0
+        );
+    }
+
+    // Defect caught: a hart's interrupt file left out of the windows, so the
+    // first IPI to it faults in the sender.
+    #[test]
+    fn every_harts_file_above_ram_lies_in_a_window()
+    {
+        let imsic = two_groups(0x8_0000_0000);
+        let out: Vec<_> =
+            riscv_mmio_windows((0, 0), &AplicDomains::zero(), &imsic, 0x1_0000_0000).collect();
+        assert_eq!(out.len(), 2);
+        for hart in 0..8
+        {
+            let file = imsic.s_file_address(hart).unwrap();
+            assert!(
+                out.iter()
+                    .any(|&(base, size)| base <= file && file + 0x1000 <= base + size),
+                "hart {hart}"
+            );
+        }
+        assert_eq!(imsic.s_file_address(8), None);
+    }
+
+    // Defect caught: a window across the end of RAM mapped from its base, over
+    // the direct map's large page, or dropped.
+    #[test]
+    fn a_window_across_the_ram_ceiling_is_cut_there()
+    {
+        let imsic = ImsicLayout {
+            group_index_bits: 0,
+            ..two_groups(0x7FFF_C000)
+        };
+        let out: Vec<_> =
+            riscv_mmio_windows((0, 0), &AplicDomains::zero(), &imsic, 0x8000_0000).collect();
+        assert_eq!(out, [(0x8000_0000, 0x4000)]);
+    }
+
+    // Defect caught: a group of the widest layout left out, or a layout past the
+    // specification's widths read as one of some other shape.
+    #[test]
+    fn every_group_of_a_valid_layout_has_a_window_and_an_invalid_layout_none()
+    {
+        let imsic = ImsicLayout {
+            group_index_bits: 7,
+            ..two_groups(0x8_0000_0000)
+        };
+        assert_eq!(imsic_group_windows(imsic).count(), 128);
+        for hart_index_bits in [16, 64, 255]
+        {
+            let wide = ImsicLayout {
+                hart_index_bits,
+                ..imsic
+            };
+            assert_eq!(imsic_group_windows(wide).count(), 0);
+        }
+        assert_eq!(imsic_group_windows(ImsicLayout::zero()).count(), 0);
     }
 
     #[test]

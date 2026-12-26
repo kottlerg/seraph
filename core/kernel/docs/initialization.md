@@ -142,6 +142,9 @@ has accepted the platform.
    ranges, the framebuffer, and the device tree blob's header). A refused region logs
    "pstore: region refused, <defect>", stays Loaded memory no one uses, and the boot runs
    with no region ([boot-flow.md](../../boot/docs/boot-flow.md) § Persistent store)
+5. Cache BootInfo.kernel_mmio (platform::capture_kernel_mmio): Phase 3 maps the MMIO it
+   names once BootInfo's identity map is gone, and later phases read the bootloader-discovered
+   bases from the cache
 ```
 
 The buddy allocator's free-list links live in the free pages
@@ -222,9 +225,9 @@ again from the recorded BootInfo address.
    the kernel image base; overlap is fatal.
    Then map the remaining boot-time windows: the framebuffer at direct_map_base() + phys
    when it lies above the RAM ceiling; the arch kernel MMIO regions above that ceiling,
-   uncacheable (xAPIC and I/O APIC on x86-64; none on RISC-V, whose APLIC, IMSIC and UART take
-   their memory type from the platform PMAs); and the AP trampoline page as a 4 KiB RWX
-   identity page, retired in Phase 8. BootInfo and boot modules are not mapped: after
+   uncacheable (xAPIC and I/O APIC on x86-64; UART, APLIC and IMSIC on RISC-V, where one below
+   the ceiling takes its memory type from the platform PMAs); and the AP trampoline page as a
+   4 KiB RWX identity page, retired in Phase 8. BootInfo and boot modules are not mapped: after
    activation the kernel reaches them through the direct map.
 6. Activate the root again, which drops any translation cached while stage 2 filled
    entries stage 1 left empty, and record the carve frames stage 2 used
@@ -298,16 +301,14 @@ address, the reason, and the span's end.
    ([capability-internals.md](capability-internals.md) § Body Arena).
    The phase carries no setup cost; the machinery is live once `SEED_MEMORY`
    is installed in Phase 7.
-2. Cache the bootloader-discovered kernel MMIO bases from `BootInfo` for
-   Phase 5 (`platform::capture_kernel_mmio`), and seed the guard-table reserve, one frame
-   per 2 MiB chunk of RAM, from which the kernel-stack guard pages split the direct map
-   (`mm::stack_guard::seed`; [memory-internals.md](memory-internals.md) § Kernel Stack
-   Guards). Decide whether the kernel runs on shadow stacks: on x86-64 when the BSP
-   reports CET shadow stacks and the step-5 selection of Phase 1 rewrites no return, on
-   riscv64 when every hart has Zicfiss and the firmware lets the boot hart turn its shadow
-   stacks on (`shadow_stack::decide`;
-   [return-address-integrity.md](return-address-integrity.md)); with them on, every
-   Thread slot ends in a shadow-stack page (`thread_slot::set_shadow_stack_pages`)
+2. Seed the guard-table reserve, one frame per 2 MiB chunk of RAM, from which the kernel-stack
+   guard pages split the direct map (`mm::stack_guard::seed`;
+   [memory-internals.md](memory-internals.md) § Kernel Stack Guards). Decide whether the kernel
+   runs on shadow stacks: on x86-64 when the BSP reports CET shadow stacks and the step-5
+   selection of Phase 1 rewrites no return, on riscv64 when every hart has Zicfiss and the
+   firmware lets the boot hart turn its shadow stacks on (`shadow_stack::decide`;
+   [return-address-integrity.md](return-address-integrity.md)); with them on, every Thread slot
+   ends in a shadow-stack page (`thread_slot::set_shadow_stack_pages`)
 3. Fix every CPU set's width at the boot's CPU count (`cpu_mask::set_boot_cpu_count`,
    `cpu_count.div_ceil(64)` words), then allocate per-CPU subsystem storage from the buddy
    allocator while it still holds large contiguous blocks (before the Phase-7 user-cap
@@ -506,9 +507,8 @@ or `hardlockup: not armed reason=<r>` ([scheduling-internals.md](scheduling-inte
 Then the BSP initialises its own interrupt-controller state that needs its per-CPU pointer
 (`interrupts::init_bsp_local`; x86-64 has none). RISC-V initialises the BSP's supervisor-level IMSIC
 file, the one the layout places at the BSP's hart id (`BootInfo.cpu_ids[0]`, which need not be 0;
-halts when that id is past the APLIC target's 14-bit hart index or outside the IMSIC layout, or when
-the file lies at or above the end of RAM, where the direct map every hart sends its IPIs through
-does not reach): its first access to the AIA CSRs (`siselect`, `sireg`, `stopei`) recovers from a
+halts when that id is past the APLIC target's 14-bit hart index or outside the IMSIC layout): its
+first access to the AIA CSRs (`siselect`, `sireg`, `stopei`) recovers from a
 trap and halts the boot by name when the firmware keeps them from S-mode (`mstateen0.CSRIND` or
 `mstateen0.IMSIC` clear), then delivery off, threshold 0, every identity's pending bit cleared and
 enable bit set, then delivery on. It runs after the per-CPU install because the trap entry reads the
@@ -567,7 +567,7 @@ and the syscall entry mechanism is installed.
 ## Phase 6: Platform Resource Validation
 
 Validates `mmio_apertures` before Phase 7 mints capabilities from it
-(`kernel_mmio` was captured into the kernel-local cache in Phase 4).
+(`kernel_mmio` was captured into the kernel-local cache in Phase 2).
 
 ```
 1. If mmio_apertures.count == 0: skip aperture validation, proceed with empty set.

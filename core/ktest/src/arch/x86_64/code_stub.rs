@@ -3,11 +3,9 @@
 
 // core/ktest/src/arch/x86_64/code_stub.rs
 
-//! x86-64 machine-code encoders for the stubs `crate::unit::retype` and
-//! `crate::integration::aspace_exit_notification` and
-//! `crate::integration::aspace_hold` map executable in a fresh address space,
-//! and `crate::bench::ipc`'s `aspace=` cases in a fresh one or ktest's own,
-//! and run a child thread from. Each returns the stub's bytes.
+//! x86-64 machine-code encoders for the stubs a case maps executable and runs a child
+//! thread from, in a fresh address space or, for `crate::bench::ipc`'s
+//! `aspace=` cases, ktest's own. Each returns the stub's bytes.
 
 use syscall_abi::{SYS_ASPACE_EXIT, SYS_CAP_DELETE};
 
@@ -19,6 +17,13 @@ const SPIN: [u8; 2] = [0xEB, 0xFE];
 pub fn spin() -> [u8; 2]
 {
     SPIN
+}
+
+/// Encode an illegal instruction, `ud2`.
+#[must_use]
+pub fn illegal_instruction() -> [u8; 2]
+{
+    [0x0F, 0x0B]
 }
 
 /// Encode `cap_delete(handle); loop {}`.

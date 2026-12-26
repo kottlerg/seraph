@@ -348,7 +348,7 @@ pub fn thread_retype_bytes_funds_one_thread(ctx: &TestContext) -> TestResult
             .checked_sub(1)
             .ok_or("sysinfo::thread_retype_bytes: no pages in a slot")?,
     )?;
-    let refused = cap_create_thread(short, ctx.aspace_cap, ctx.cspace_cap, 0, 0);
+    let refused = cap_create_thread(short, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0);
     if let Ok(thread) = refused
     {
         let _ = cap_delete(thread);
@@ -361,7 +361,7 @@ pub fn thread_retype_bytes_funds_one_thread(ctx: &TestContext) -> TestResult
     }
 
     let exact = split_top(ctx, pages)?;
-    let made = cap_create_thread(exact, ctx.aspace_cap, ctx.cspace_cap, 0, 0);
+    let made = cap_create_thread(exact, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0);
     let left = cap_info(exact, CAP_INFO_MEMORY_AVAILABLE);
     if let Ok(thread) = made
     {
@@ -469,7 +469,7 @@ pub fn live_cspace_count(ctx: &TestContext) -> TestResult
     {
         return Err("system_info(LiveCSpaceCount) does not count ktest's own CSpace");
     }
-    let cs = cap_create_cspace(ctx.memory_base, 0, 4)
+    let cs = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "sysinfo::live_cspace_count: cap_create_cspace failed")?;
     let during = count();
     cap_delete(cs).map_err(|_| "sysinfo::live_cspace_count: cap_delete failed")?;

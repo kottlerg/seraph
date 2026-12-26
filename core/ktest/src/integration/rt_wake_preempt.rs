@@ -296,7 +296,7 @@ fn start_child(
     cpu: u32,
 ) -> Result<spawn::SpawnedChild, &'static str>
 {
-    let child = spawn::new_child_at(ctx, ctx.sched_control_cap, priority)
+    let child = spawn::new_child_at(ctx, ctx.sched_control_cap, priority, 0)
         .map_err(|_| "rt_wake_preempt: spawn::new_child_at failed")?;
     let mut slots = [0u64; 3];
     for (slot, (cap, rights)) in slots.iter_mut().zip(caps)

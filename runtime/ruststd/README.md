@@ -208,7 +208,7 @@ A map into a retype-backed `AddressSpace` draws its intermediate page tables
 from that AS's page-table growth pool, and fails with `OutOfMemory` when the
 pool is exhausted. `fund_aspace_pt_budget(self_aspace, n)` tops the pool up: it
 asks memmgr for the pool's shortfall against the worst case for `n` pages and
-augments the pool via `cap_create_aspace` with each run memmgr grants. A pool
+donates each run memmgr grants to the pool with `pool_donate`. A pool
 takes pages, not a run, so the request is best-effort, without
 `REQUIRE_CONTIGUOUS`: a free pool cut into short runs, as eviction leaves it,
 still funds it, and a grant short of the shortfall is followed by a request for
@@ -300,10 +300,10 @@ whole process
 The stack probes and the guard's width hold for it as for a demand stack. If the reservation, the
 grant, or the map fails, the spawn releases what it took and fails with the error.
 
-Before starting the thread, the spawn copies the spawning thread's fault-handler bindings onto it
-(`SYS_THREAD_INHERIT_FAULT_HANDLER`), the pager of a demand-paged process among them, and a
-refused copy fails the spawn with the error rather than starting a thread whose demand faults (its
-stack's, when the stack is demand-backed) no pager would serve. `join` frees the stack once the
+The kernel gives the new thread the spawning thread's fault-handler bindings when it creates it
+([docs/fault-handling.md](../../docs/fault-handling.md) § Inheritance at thread creation), the pager
+of a demand-paged process among them, which serves the thread's demand faults (its stack's, when the
+stack is demand-backed) from its first instruction. `join` frees the stack once the
 thread has left user mode: a demand stack through
 [`UNREGISTER_REGION`](../../services/memmgr/docs/ipc-interface.md#label-9-unregister_region) and,
 once memmgr has answered, release of its reservation (kept when no answer comes, since memmgr may
@@ -330,8 +330,8 @@ process: a one-page page reservation with no guard, mapped read-write through `m
 makes. It is never a heap page and never a pager page: the kernel's IPC-buffer copies are not
 restartable, so a fault on the page fails the IPC instead of reaching the pager
 ([docs/fault-handling.md § Kernel Copies](../../docs/fault-handling.md#kernel-copies)), and a
-page the process maps from its own grant stays mapped until the process unmaps it. The thread
-registers the page with `SYS_IPC_BUFFER_SET` on entry. If the reservation, the grant, or the map
+page the process maps from its own grant stays mapped until the process unmaps it. The page is
+an argument of the thread's creation. If the reservation, the grant, or the map
 fails, the spawn releases what it took and fails with the error. The thread's reclaim, at join or
 by the reaper as for its stack, unmaps the page, releases its reservation, deletes the grant's
 cap, and returns the grant's run to memmgr's pool, keeping all of them for the process's lifetime
@@ -340,7 +340,7 @@ when the unmap fails. The grant's cap occupies one `CSpace` slot while the threa
 ### CSpace slot headroom
 
 A `CSpace` keeps its last `CSPACE_IPC_RECV_RESERVE` free slots for IPC capability transfer, so
-its general allocations (`cap_create_*`, `cap_copy`, `cap_derive`, splits) fail with
+its general allocations (`cap_create_*`, `cap_copy`, `cap_derive`, memory splits) fail with
 `OutOfMemory` before its receives do
 ([docs/capability-model.md](../../docs/capability-model.md) § Address-space and CSpace growth
 budgets). Two functions of `std::os::seraph` keep that headroom funded, mirroring the page-table
@@ -353,18 +353,17 @@ std::os::seraph::fund_cspace_slot_budget(self_cspace, n);       // ensure >= n o
 
 - **`cspace_slot_headroom`** returns `CAP_INFO_CSPACE_CAPACITY` less `CAP_INFO_CSPACE_USED`
   and the reserve.
-- **`fund_cspace_slot_budget`** asks memmgr for pages when the headroom falls short of `n`
-  plus a page's slots, or the growth budget (`CAP_INFO_CSPACE_BUDGET`) below a page, and donates
-  each run memmgr grants with augment-mode `cap_create_cspace`, sized by
-  `syscall_abi::cspace_topup_pages`. The request is best-effort, as for the page-table pool
-  above, so a fragmented free pool funds it. The page beyond `n` is for the `CSpace`'s body
-  arena, which a split or a range-capability copy draws on. It donates the shortfall it reads,
-  in at most `FUND_ROUNDS` (2) rounds of one donation or more, one for each run memmgr grants
-  (the `ruststd-pool-funding` crate), and returns `false`
-  only when a donation was refused. The headroom is shared by every capability allocation of
-  the process, so another thread's allocations can take the donated slots first; a headroom that
-  reads short after donations that were made is no failure, and the caller's own allocation
-  decides, failing with the refillable `OutOfMemory`.
+- **`fund_cspace_slot_budget`** asks memmgr for pages when the headroom falls short of `n` plus a
+  page's slots, or the growth budget (`CAP_INFO_CSPACE_BUDGET`) below a page, and donates each run
+  memmgr grants with `pool_donate`, sized by `syscall_abi::cspace_topup_pages`. The request is
+  best-effort, as for the page-table pool above, so a fragmented free pool funds it. The page beyond
+  `n` is for the `CSpace`'s body arena, which a memory split or a derivation of a range capability
+  draws on. It donates the shortfall it reads, in at most `FUND_ROUNDS` (2) rounds of one donation
+  or more, one for each run memmgr grants (the `ruststd-pool-funding` crate), and returns `false`
+  only when a donation was refused. The headroom is shared by every capability allocation of the
+  process, so another thread's allocations can take the donated slots first; a headroom that reads
+  short after donations that were made is no failure, and the caller's own allocation decides,
+  failing with the refillable `OutOfMemory`.
 
 A process calls it before a known burst of capability acquisitions; fatfs funds its page cache
 this way.
@@ -380,8 +379,8 @@ heap bootstrap, and the process holds its pages and one slot for its lifetime. E
 runtime requests (the top-ups, the heap's growth, the object slabs, pipe rings, thread stacks and
 IPC buffers, file pages) goes through one call, `request_memory_caps`: a reply that arrives as
 `IPC_REPLY_TRANSFER_FAILED` while the `CSpace` has fewer free slots than a reply carries caps
-(`MSG_CAP_SLOTS_MAX`) makes it donate the reserve to the `CSpace` with augment-mode
-`cap_create_cspace`, which carves a cap the caller holds and takes no slot, make the request again
+(`MSG_CAP_SLOTS_MAX`) makes it donate the reserve to the `CSpace` with
+`pool_donate`, which carves a cap the caller holds and takes no slot, make the request again
 once, and take a new reserve with an ordinary grant. A `fund_cspace_slot_budget` that leaves the
 `CSpace` funded takes one too when the process holds none. So a `CSpace` with no free slot is
 topped up while memmgr can grant, with no cap deleted first; the reserve covers one exhaustion at a
@@ -406,20 +405,19 @@ if HEADROOM.failure_to_report() {     // once per run of refused top-ups
 
 - **`hold`** tops the pool up, through `fund_cspace_slot_budget` for `TOPUP_SLOTS`, when the
   headroom is below `LOW_WATER` plus a page's slots or the growth budget below a page
-  (`syscall_abi::cspace_topup_pages`). One thread at a time reads and funds the pool; a thread
-  that finds another doing so goes on at once, so the mark is sized to cover every allocation
-  the process's threads make while one tops up. A refused top-up is retried at the next hold.
-  `hold` returns `false` when the headroom was short and its top-up was refused, and the result
-  must be used: a capability received by IPC takes a general slot while one is free and then a
-  slot of the IPC receive reserve, which the next top-up's own reply needs past the one
-  exhaustion the slot reserve above recovers, so after `false` an
-  operation that receives capabilities goes on only while `cspace_slot_headroom` covers what it
-  receives, and otherwise fails as if refused for memory. A caller whose intake it does not yet
-  bound discards the result explicitly and says so where it does.
-  The body arena takes its pages from the same growth budget and lowers the capacity by a page's
-  slots for each, so the page beyond the mark covers the first arena page an operation takes,
-  and a service whose operations take more (many splits or range-capability copies) counts
-  those pages in its mark, a page's slots each.
+  (`syscall_abi::cspace_topup_pages`). One thread at a time reads and funds the pool; a thread that
+  finds another doing so goes on at once, so the mark is sized to cover every allocation the
+  process's threads make while one tops up. A refused top-up is retried at the next hold. `hold`
+  returns `false` when the headroom was short and its top-up was refused, and the result must be
+  used: a capability received by IPC takes a general slot while one is free and then a slot of the
+  IPC receive reserve, which the next top-up's own reply needs past the one exhaustion the slot
+  reserve above recovers, so after `false` an operation that receives capabilities goes on only
+  while `cspace_slot_headroom` covers what it receives, and otherwise fails as if refused for
+  memory. A caller whose intake it does not yet bound discards the result explicitly and says so
+  where it does. The body arena takes its pages from the same growth budget and lowers the capacity
+  by a page's slots for each, so the page beyond the mark covers the first arena page an operation
+  takes, and a service whose operations take more (many memory splits or derivations of range
+  capabilities) counts those pages in its mark, a page's slots each.
 - **`failure_to_report`** answers `true` once per run of refused top-ups, to the first caller
   that asks, whichever thread's top-up was refused; a hold that finds the pool covered or tops it
   up ends the run. `hold` logs nothing, since a thread serving logd, or a driver logd writes

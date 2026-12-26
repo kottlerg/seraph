@@ -14,7 +14,7 @@
 //! # Capacity
 //! The ring has `capacity + 1` slots internally; full and empty are detected
 //! from `count`, not the index gap. The user-visible capacity is the value
-//! passed to `SYS_CAP_CREATE_EVENT_Q`.
+//! passed to `SYS_CAP_CREATE`.
 //!
 //! # Thread safety
 //! All operations serialise internally on `eq.lock`; callers must not hold it.
@@ -42,8 +42,7 @@ pub struct EventEntry
 /// One node of an event queue's observer pool: a [`DeathObserver`], and the
 /// object and group links of a sole-reference binding.
 ///
-/// A death binding (`SYS_THREAD_BIND_NOTIFICATION`,
-/// `SYS_ASPACE_BIND_NOTIFICATION`) uses the `death` prefix alone. A
+/// A death binding (`SYS_CAP_BIND_DEATH`) uses the `death` prefix alone. A
 /// sole-reference binding (`SYS_CAP_BIND_SOLE_REFERENCE`) names its object in
 /// `object` and links into the sole-reference table: the object's first node
 /// on its bucket's chain through `death.next`, the object's other nodes off
@@ -98,7 +97,7 @@ pub struct EventQueueState
     /// no separate free is required at drop.
     pub ring: *mut EventEntry,
     /// User-visible capacity (max concurrent entries). `u32` holds it and the
-    /// `count`, `write_idx` and `read_idx` it bounds: `sys_cap_create_event_queue`
+    /// `count`, `write_idx` and `read_idx` it bounds: `build_event_queue`
     /// refuses a capacity above `EVENT_QUEUE_MAX_CAPACITY`.
     pub capacity: u32,
     /// Current number of entries in the ring: the lockless readiness signal that
@@ -506,11 +505,11 @@ pub unsafe fn event_queue_recv(
     {
         // Refused park; dequeue the caller again. eq.lock has been held
         // across publish/commit/rollback, so the rollback owns the episode.
-        // A stop-won or upcall refusal stamps INTERRUPTED; a coalesced-wake
+        // A teardown or upcall refusal stamps INTERRUPTED; a coalesced-wake
         // refusal leaves the deposit for the resume to deliver.
         // SAFETY: caller was pushed above; eq.lock held throughout.
         unsafe { eq.waiters.remove(caller) };
-        if committed == crate::sched::ParkCommit::RefusedStop
+        if committed == crate::sched::ParkCommit::RefusedCancel
         {
             // SAFETY: caller is a valid TCB; episode owned per the above.
             unsafe {

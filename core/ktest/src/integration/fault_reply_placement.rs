@@ -446,12 +446,18 @@ fn rounds(
         })
     };
     // Create H's child, copy its caps, then start it.
-    *handler = spawn::new_child_at(ctx, ctx.sched_control_cap, case.handler_level())
-        .map_err(|_| "fault_reply_placement: spawn handler failed")?;
+    let handler_page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), HANDLER)?;
+    *handler = spawn::new_child_at(
+        ctx,
+        ctx.sched_control_cap,
+        case.handler_level(),
+        handler_page,
+    )
+    .map_err(|_| "fault_reply_placement: spawn handler failed")?;
     let args = h_ep_args(handler)?;
     start_prepared(handler, (HANDLER, P), handler_entry, args)?;
 
-    *faulter = spawn::new_child_at(ctx, ctx.sched_control_cap, FAIR)
+    *faulter = spawn::new_child_at(ctx, ctx.sched_control_cap, FAIR, 0)
         .map_err(|_| "fault_reply_placement: spawn faulter failed")?;
     crate::bind_fault_handler_classes(faulter.th, ep, FAULT_BADGE, syscall_abi::FAULT_CLASS_VM)
         .map_err(|_| "fault_reply_placement: thread_set_fault_handler failed")?;
@@ -755,12 +761,12 @@ fn store_deltas(rows: &[&[AtomicU32; ROUNDS as usize]], index: usize, before: &[
     }
 }
 
-/// Receive a fault on `ep` through the registered IPC buffer `buf`; its
+/// Receive a fault on `ep` through the IPC buffer `buf`; its
 /// faulting address. Out of line, so the message's frame is not the caller's.
 #[inline(never)]
 fn recv_fault(ep: u64, buf: *mut u64) -> Result<u64, i64>
 {
-    // SAFETY: buf is the caller's registered per-thread IPC buffer.
+    // SAFETY: buf is the caller's IPC buffer.
     unsafe { ipc::ipc_recv(ep, buf) }.map(|msg| msg.word(1))
 }
 
@@ -770,7 +776,7 @@ fn recv_fault(ep: u64, buf: *mut u64) -> Result<u64, i64>
 fn resume_and_recv(ep: u64, buf: *mut u64) -> Result<u64, i64>
 {
     let reply = IpcMessage::builder(FAULT_REPLY_RESUME).build();
-    // SAFETY: buf is the caller's registered per-thread IPC buffer.
+    // SAFETY: buf is the caller's IPC buffer.
     unsafe { ipc::ipc_reply_recv(ep, &reply, buf, 0) }.map(|msg| msg.word(1))
 }
 
@@ -822,13 +828,9 @@ extern "C" fn handler_entry(arg: u64) -> !
         slot,
         ..
     } = unsafe { spawn::child_args(arg) };
-    let Some(buf) = ({
-        let addr = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), slot).ok();
-        // SAFETY: entry `slot` of `IPC_PAGES` is H's own IPC page; no Rust object
-        // lives in it.
-        addr.filter(|&a| unsafe { syscall::ipc_buffer_set(a) }.is_ok())
-            .map(|a| a as *mut u64)
-    })
+    let Some(buf) = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), slot)
+        .ok()
+        .map(|a| a as *mut u64)
     else
     {
         fail();

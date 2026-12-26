@@ -19,13 +19,14 @@
 //!     the second page), `SYS_THREAD_READ_REGS` on an unmapped page, and
 //!     `SYS_THREAD_READ_MEM` of a ktest static into an unmapped page: the
 //!     harness backs the page and resumes, and the re-executed call succeeds.
-//!   - **Resume, copy from the buffer.** `SYS_THREAD_WRITE_REGS` on a stopped
-//!     helper from an unmapped page: the harness backs it with the helper's own
-//!     registers and resumes. `SYS_THREAD_WRITE_MEM` into a ktest static from
-//!     an unmapped page: the harness backs it with a pattern and resumes, and
-//!     the static holds the pattern. `SYS_MEMORY_WRITE` of one page from an
-//!     unmapped page into a pool frame: the harness backs the page with a
-//!     pattern and resumes, and the frame holds the pattern.
+//!   - **Resume, copy from the buffer.** `SYS_THREAD_WRITE_REGS` on a helper
+//!     that is never started, from an unmapped page: the harness backs it with
+//!     the child's own registers, a file the call admits, and resumes.
+//!     `SYS_THREAD_WRITE_MEM` into a ktest static from an unmapped page: the
+//!     harness backs it with a pattern and resumes, and the static holds the
+//!     pattern. `SYS_MEMORY_WRITE` of one page from an unmapped page into a
+//!     pool frame: the harness backs the page with a pattern and resumes, and
+//!     the frame holds the pattern.
 //!   - **Resume past a store's first page.** `SYS_MEMORY_WRITE` of two pages
 //!     into a two-page piece from a buffer whose first page is mapped and
 //!     second is not: the entry that wrote the first page ends at the second
@@ -66,8 +67,8 @@ use ipc::IpcMessage;
 use syscall::{
     MAP_READ, cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, mem_map,
     mem_unmap, mem_unmap_reclaim, memory_merge, memory_split, memory_zero, notification_send,
-    notification_wait, notification_wait_timeout, thread_exit, thread_read_regs, thread_stop,
-    wait_set_add, wait_set_create, wait_set_wait,
+    notification_wait, notification_wait_timeout, thread_exit, thread_read_regs, wait_set_add,
+    wait_set_create, wait_set_wait,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_SIZE, FAULT_ACCESS_PRESENT, FAULT_ACCESS_READ, FAULT_ACCESS_WRITE,
@@ -75,6 +76,7 @@ use syscall_abi::{
     RIGHTS_ALL, SYS_MEMORY_WRITE, SyscallError,
 };
 
+use crate::upcall::Suspender;
 use crate::{ChildStack, TestContext, TestResult};
 
 /// Scratch pages (crate docs § Scratch VAs) the cases' buffers lie on, two
@@ -145,9 +147,9 @@ enum Call
 {
     /// `SYS_GETRANDOM` of `len` bytes at the buffer.
     Getrandom,
-    /// `SYS_THREAD_READ_REGS` of the stopped helper into the buffer.
+    /// `SYS_THREAD_READ_REGS` of the suspended helper into the buffer.
     ReadRegs,
-    /// `SYS_THREAD_WRITE_REGS` of the stopped helper from the buffer.
+    /// `SYS_THREAD_WRITE_REGS` of a helper never started from the buffer.
     WriteRegs,
     /// `SYS_THREAD_READ_MEM` of [`MEM_SOURCE`], through the helper's cap,
     /// into the buffer.
@@ -165,8 +167,7 @@ enum Call
 
 impl Call
 {
-    /// Whether the call reaches another thread, the helper the case starts
-    /// and stops.
+    /// Whether the call reaches another thread, the case's helper.
     fn reaches_a_thread(self) -> bool
     {
         match self
@@ -196,7 +197,7 @@ impl Call
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answer
 {
-    /// Back the faulting page (for `WriteRegs`, with the helper's registers;
+    /// Back the faulting page (for `WriteRegs`, with the child's registers;
     /// for `WriteMem` and the `SYS_MEMORY_WRITE` cases, with
     /// [`MEM_PATTERN`]) and resume: the call re-executes and succeeds.
     Resume,
@@ -604,6 +605,8 @@ struct Case
     ws: u64,
     caller: Option<crate::spawn::SpawnedChild>,
     helper: Option<crate::spawn::SpawnedChild>,
+    /// Holds the helper still; deleted after it.
+    suspender: Option<Suspender>,
     frames: [Option<(u64, u64)>; 2],
     /// The `MemoryWrite` case's destination, a pool frame mapped nowhere.
     dest: Option<u64>,
@@ -618,6 +621,7 @@ impl Drop for Case
     {
         drop(self.caller.take());
         drop(self.helper.take());
+        drop(self.suspender.take());
         for (va, mem) in self.frames.iter_mut().filter_map(Option::take)
         {
             // SAFETY: `va` is a scratch VA (crate docs § Scratch VAs) this case
@@ -663,6 +667,7 @@ impl Case
             ws: 0,
             caller: None,
             helper: None,
+            suspender: None,
             frames: [None, None],
             dest: None,
             piece: None,
@@ -748,13 +753,11 @@ fn run_case(ctx: &TestContext, spec: &Spec, page: u64) -> TestResult
 
     let helper = if spec.call.reaches_a_thread()
     {
-        let helper = case.helper.insert(start_helper(ctx)?);
-        thread_stop(helper.th).map_err(|_| "fault_syscall_buffer: stop the helper failed")?;
-        Some(helper.th)
+        case_helper(ctx, &mut case, spec.call)?
     }
     else
     {
-        None
+        0
     };
 
     let caller = case.caller.insert(
@@ -762,11 +765,14 @@ fn run_case(ctx: &TestContext, spec: &Spec, page: u64) -> TestResult
     );
     let c_done = cap_copy(done, caller.cs, RIGHTS_ALL)
         .map_err(|_| "fault_syscall_buffer: cap_copy(done) failed")?;
-    let c_helper = match helper
+    let c_helper = if helper == 0
     {
-        Some(th) => cap_copy(th, caller.cs, RIGHTS_ALL)
-            .map_err(|_| "fault_syscall_buffer: cap_copy(helper) failed")?,
-        None => 0,
+        0
+    }
+    else
+    {
+        cap_copy(helper, caller.cs, RIGHTS_ALL)
+            .map_err(|_| "fault_syscall_buffer: cap_copy(helper) failed")?
     };
     let c_memory = match spec.call
     {
@@ -813,14 +819,14 @@ fn run_case(ctx: &TestContext, spec: &Spec, page: u64) -> TestResult
                     the handler",
         );
     }
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "fault_syscall_buffer: ipc_recv failed")?;
     let mut regs = [0u8; FRAME_BYTES];
-    thread_read_regs(caller_th, &mut regs)
+    thread_read_regs(caller_th, 0, &mut regs)
         .map_err(|_| "fault_syscall_buffer: read the fault-blocked child failed")?;
     check_fault(&msg, spec, fault_va, &regs)?;
-    answer_fault(ctx, &mut case, spec, fault_va, helper, caller_th, &mut regs)?;
+    answer_fault(ctx, &mut case, spec, fault_va, caller_th, &mut regs)?;
 
     let bits = notification_wait_timeout(done, crate::scaled_bound(REPORT_MS))
         .map_err(|_| "fault_syscall_buffer: waiting for the report failed")?;
@@ -1012,13 +1018,12 @@ fn check_fault(msg: &IpcMessage, spec: &Spec, fault_va: u64, regs: &[u8]) -> Tes
 
 /// Answer the fault of `spec` at `fault_va` as the case says. `regs` is the
 /// fault-blocked child's register file, which a redirect edits and writes
-/// back.
+/// back, and which a resumed register write finds in its buffer.
 fn answer_fault(
     ctx: &TestContext,
     case: &mut Case,
     spec: &Spec,
     fault_va: u64,
-    helper: Option<u64>,
     caller: u64,
     regs: &mut [u8; FRAME_BYTES],
 ) -> TestResult
@@ -1041,7 +1046,7 @@ fn answer_fault(
                 // nothing else reads it during the write.
                 unsafe { core::ptr::write_bytes(fault_va as *mut u8, MEM_PATTERN, len) };
             }
-            if let (Call::WriteRegs, Some(th)) = (spec.call, helper)
+            if spec.call == Call::WriteRegs
             {
                 // SAFETY: the page at `fault_va` is mapped writable just above
                 // and holds no Rust object; this slice is the only reference
@@ -1049,8 +1054,7 @@ fn answer_fault(
                 // re-executed call reads the page.
                 let page =
                     unsafe { core::slice::from_raw_parts_mut(fault_va as *mut u8, FRAME_BYTES) };
-                thread_read_regs(th, page)
-                    .map_err(|_| "fault_syscall_buffer: read the helper failed")?;
+                page.copy_from_slice(regs);
             }
             FAULT_REPLY_RESUME
         }
@@ -1073,17 +1077,32 @@ fn answer_fault(
             }
         }
     };
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(label), ctx.ipc_buf) }
         .map_err(|_| "fault_syscall_buffer: ipc_reply failed")
 }
 
-/// Start the helper, a thread of ktest's address space that parks on a
-/// notification nothing signals, for a register case to stop and copy.
-fn start_helper(ctx: &TestContext) -> Result<crate::spawn::SpawnedChild, &'static str>
+/// Create the case's helper, the thread `call` reaches, in `case`: never
+/// started for a register write, which reaches a thread in that state, and
+/// started and suspended for the other calls. Returns its thread cap.
+fn case_helper(ctx: &TestContext, case: &mut Case, call: Call) -> Result<u64, &'static str>
 {
-    let helper =
-        crate::spawn::new_child(ctx).map_err(|_| "fault_syscall_buffer: new_child failed")?;
+    let helper = case.helper.insert(
+        crate::spawn::new_child(ctx).map_err(|_| "fault_syscall_buffer: new_child failed")?,
+    );
+    if call != Call::WriteRegs
+    {
+        start_helper(ctx, helper)?;
+        let suspender = case.suspender.insert(Suspender::new(ctx, helper.th)?);
+        suspender.suspend(helper.th)?;
+    }
+    Ok(helper.th)
+}
+
+/// Start `helper`, a thread of ktest's address space, which parks on a
+/// notification nothing signals, for a case to suspend.
+fn start_helper(ctx: &TestContext, helper: &crate::spawn::SpawnedChild) -> TestResult
+{
     let park = cap_create_notification(ctx.memory_base)
         .map_err(|_| "fault_syscall_buffer: cap_create_notification (park) failed")?;
     let c_park = cap_copy(park, helper.cs, RIGHTS_ALL);
@@ -1093,9 +1112,8 @@ fn start_helper(ctx: &TestContext) -> Result<crate::spawn::SpawnedChild, &'stati
     let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(HELPER_STACK)) };
     // SAFETY: the stack is `HELPER_STACK`, this test's own `ChildStack`, on
     // which no other live thread runs (`ChildStack`'s rule).
-    unsafe { crate::spawn::configure_and_start(&helper, helper_entry, stack_top, c_park) }
-        .map_err(|_| "fault_syscall_buffer: start the helper failed")?;
-    Ok(helper)
+    unsafe { crate::spawn::configure_and_start(helper, helper_entry, stack_top, c_park) }
+        .map_err(|_| "fault_syscall_buffer: start the helper failed")
 }
 
 /// The helper: park on `park` until the case deletes the thread.
@@ -1134,10 +1152,12 @@ extern "C" fn caller_entry(arg: u64) -> !
         Call::ReadRegs =>
         {
             // SAFETY: as for `Getrandom`.
-            let r = unsafe { syscall::thread_read_regs_raw(a.helper, a.buf as *mut u8, a.len) };
+            let r = unsafe { syscall::thread_read_regs_raw(a.helper, 0, a.buf as *mut u8, a.len) };
             if a.succeed
             {
-                r == Ok((FRAME_BYTES as u64, syscall_abi::THREAD_REGS_STOPPED))
+                r.is_ok_and(|read| {
+                    read.copied == FRAME_BYTES as u64 && read.held == syscall_abi::THREAD_REGS_FAULT
+                })
             }
             else
             {
@@ -1147,9 +1167,8 @@ extern "C" fn caller_entry(arg: u64) -> !
         Call::WriteRegs =>
         {
             // SAFETY: the span is a scratch page no Rust object occupies,
-            // which the handler fills with the stopped helper's own frame
-            // before resuming, so the helper is written back where it
-            // stopped.
+            // which the handler fills with this thread's own frame before
+            // resuming; the helper it is written to is never started.
             let r = unsafe { syscall::thread_write_regs_raw(a.helper, a.buf as *const u8, a.len) };
             if a.succeed
             {

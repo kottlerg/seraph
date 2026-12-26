@@ -19,7 +19,8 @@ pub const DEVICE_STATUS_UNSUPP: u64 = 2;
 /// unregistration, at its partition's retire, at its client's lease end, and
 /// when its client revoked the Memory cap it registered).
 pub const OUT_OF_BOUNDS: u64 = 3;
-/// Partition registration rejected (no authority or bad args).
+/// Partition registration rejected: a range that is empty or past the
+/// device's end, or no badge, table entry or capability left for it.
 pub const REGISTER_REJECTED: u64 = 4;
 /// Memory cap rejected: a `BLK_REGISTER_REGION` cap missing the rights its
 /// access needs, empty, or absent, or an access outside the two the label
@@ -30,13 +31,6 @@ pub const REGISTER_REJECTED: u64 = 4;
 /// included). The `u32` limit is the length field of a `VirtIO` descriptor;
 /// a larger transfer takes more requests.
 pub const INVALID_MEMORY_CAP: u64 = 5;
-/// Caller's compiled `BLK_LABELS_VERSION` does not match the receiver's.
-/// `REGISTER_PARTITION`, `BLK_GET_GEOMETRY` and the four region labels
-/// carry the caller's version as `data[0]` (with `REGISTER_PARTITION`'s
-/// `base_lba` shifted to `data[1]` and `length_lba` to `data[2]`);
-/// mismatch here means the caller was built against a different revision of
-/// `shared/ipc`.
-pub const LABEL_VERSION_MISMATCH: u64 = 6;
 /// The request got no usable completion: devmgr refused to map a region
 /// for the device for a reason other than room, the device did not complete
 /// a transfer within the driver's timeout, published a malformed completion,
@@ -57,5 +51,3 @@ pub const DEVICE_FAULT: u64 = 7;
 /// liveness post is applied; no unregistration makes room for a region
 /// larger than `MAX_MAPPING_BYTES`.
 pub const REGION_LIMIT: u64 = 8;
-/// Unknown opcode on block endpoint.
-pub const UNKNOWN_OPCODE: u64 = 0xFF;

@@ -367,7 +367,7 @@ pub fn refuses_below_the_retype_cursor(ctx: &TestContext) -> TestResult
 {
     let src = Piece::new(ctx, SRC_VA, 1, src_word)?;
     let piece = Piece::new(ctx, DST_VA, 0, |_| PATTERN)?;
-    let cspace = cap_create_cspace(piece.cap, 0, 1)
+    let cspace = cap_create_cspace(piece.cap, 1)
         .map_err(|_| "memory_write: retype a CSpace from the piece failed")?;
     // SAFETY: the piece is mapped nowhere in ktest; the call is refused or
     // writes the piece's own pages.

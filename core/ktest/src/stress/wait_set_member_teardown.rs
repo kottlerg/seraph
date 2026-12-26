@@ -223,7 +223,7 @@ fn report(before: (u64, u64), after: (u64, u64)) -> TestResult
 fn start_peer(ctx: &TestContext, done: u64, slot: &mut Option<u64>) -> TestResult
 {
     let th = *slot.insert(
-        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
             .map_err(|_| "stress::wait_set_member_teardown: create peer failed")?,
     );
     // Stress stack 0 belongs to this cell's peer; stress tests run

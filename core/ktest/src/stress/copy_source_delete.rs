@@ -9,10 +9,10 @@
 //!
 //! ## The hazard
 //!
-//! `SYS_CAP_COPY`, `SYS_CAP_DERIVE`, and `SYS_CAP_DERIVE_BADGE` resolve their
-//! source handle, take a reference on the source's object for the new slot,
-//! and only then revalidate the source slot under the derivation lock before
-//! they link the new capability. A source resolved without taking a reference
+//! `SYS_CAP_DERIVE`, whether it copies to another `CSpace`, derives within its
+//! own, or badges, resolves its source handle, takes a reference on the source's
+//! object for the new slot, and only then revalidates the source slot under the
+//! derivation lock before it links the new capability. A source resolved without taking a reference
 //! left the increment to land on an object that a sibling's delete of its last
 //! capability, or a foreign holder's revoke of an ancestor followed by the
 //! delete of that ancestor, had already freed: a kernel write into freed or
@@ -286,7 +286,7 @@ fn phase(ctx: &TestContext, free: Free) -> Result<[u32; 4], &'static str>
 fn start_caller(ctx: &TestContext, done: u64, slot: &mut Option<u64>) -> TestResult
 {
     let th = *slot.insert(
-        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
             .map_err(|_| "stress::copy_source_delete: create caller failed")?,
     );
     // Stress stack 0 belongs to this test's caller. Stress tests run

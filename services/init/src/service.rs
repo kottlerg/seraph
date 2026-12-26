@@ -212,7 +212,7 @@ fn configure_child_namespace(
 
     let cwd_cap = if let Some((path, rights)) = cwd
     {
-        // SAFETY: `ipc_buf` is init's main-thread IPC buffer (`INIT_IPC_BUF_VA`,
+        // SAFETY: `ipc_buf` is init's main-thread IPC buffer (`INIT_IPC_BUFFER_VA`,
         // registered in `run`), passed down unchanged.
         let Some(c) = (unsafe { walk::walk_to_dir(system_root_cap, path, rights, ipc_buf) })
         else
@@ -1351,7 +1351,7 @@ pub fn create_svcmgr_from_file(
     ipc_buf: *mut u64,
 ) -> Option<(u64, BootChild)>
 {
-    // SAFETY: `ipc_buf` is init's main-thread IPC buffer (`INIT_IPC_BUF_VA`,
+    // SAFETY: `ipc_buf` is init's main-thread IPC buffer (`INIT_IPC_BUFFER_VA`,
     // registered in `run`), passed down unchanged.
     let walked = unsafe { walk::walk_to_file(system_root_cap, SVCMGR_PATH, 0xFFFF, ipc_buf) }?;
 

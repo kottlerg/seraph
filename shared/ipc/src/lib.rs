@@ -55,38 +55,6 @@ use syscall_abi::{
 //
 // Per-service IPC operation labels. Namespaced by service because label
 // numbers are only meaningful relative to a specific endpoint.
-//
-// Each `*_LABELS_VERSION` constant declares the wire-protocol version of
-// its namespace. When it is bumped, and what each of the two categories
-// below means, is specified in shared/ipc/README.md § Wire Stability; this
-// block keeps the per-namespace assignment, with the handshake each check
-// rides on. An assignment holds until the namespace's server serves its
-// requests through the request gate (`gate`): from then on no request of it
-// carries a version, and its constant names nothing and is checked nowhere.
-//
-//   Handshake-checked at first contact (`data[0]` unless noted):
-//     BLK_LABELS_VERSION    — blk_labels::REGISTER_PARTITION   (vfsd ↔ virtio-blk),
-//                             blk_labels::BLK_GET_GEOMETRY
-//                             (vfsd, fatfs ↔ virtio-blk), and every
-//                             blk_labels region request (block client ↔
-//                             virtio-blk)
-//
-//   Marker-only (no clean parent-channel handshake exists, and per-message
-//   inlining would conflict with existing label-bit usage or cost wire bytes
-//   on every call; PROCESS_ABI_VERSION at process startup gives
-//   coarse-grained coverage in lockstep with workspace-inherited versioning):
-//     PROCMGR_LABELS_VERSION
-//     STOP_LABELS_VERSION
-//     PWRMGR_LABELS_VERSION
-//     RTC_LABELS_VERSION
-//     TIMED_LABELS_VERSION
-//     SERIAL_LABELS_VERSION
-//     FB_LABELS_VERSION
-//     INPUT_LABELS_VERSION
-//     CRASHD_LABELS_VERSION
-//     STREAM_LABELS_VERSION — stream caps arrive pre-installed in
-//                             ProcessInfo.log_send_cap (init derives its
-//                             own), not via a handshake
 
 /// Append a name block to a request whose words before `at` are already
 /// set: word `at` holds `name`'s length in bytes, and the bytes follow from
@@ -130,9 +98,6 @@ pub fn name_block(req: &IpcMessage, at: usize, max: usize) -> Option<&[u8]>
     req.data_bytes().get(start..start.checked_add(len)?)
 }
 
-/// Wire-protocol version of [`procmgr_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const PROCMGR_LABELS_VERSION: u32 = 46;
 pub mod procmgr_labels;
 
 pub mod procmgr_busy;
@@ -151,9 +116,6 @@ pub use procmgr_debug_client::{
 
 pub mod sched_policy;
 
-/// Wire-protocol version of [`memmgr_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const MEMMGR_LABELS_VERSION: u32 = 31;
 pub mod memmgr_labels;
 
 pub mod memmgr_capture;
@@ -170,14 +132,8 @@ pub mod memmgr_bootstrap;
 
 pub mod procmgr_process_state;
 
-/// Wire-protocol version of [`svcmgr_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const SVCMGR_LABELS_VERSION: u32 = 21;
 pub mod svcmgr_labels;
 
-/// Wire-protocol version of [`stop_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const STOP_LABELS_VERSION: u32 = 3;
 pub mod stop_labels;
 
 pub mod sessiond_labels;
@@ -188,65 +144,38 @@ pub mod viewd_labels;
 
 pub mod viewd_errors;
 
-/// Wire-protocol version of [`crashd_labels`]; bumped as the block comment
-/// above the label modules describes, which also lists its runtime check, if any.
-pub const CRASHD_LABELS_VERSION: u32 = 2;
 pub mod crashd_labels;
 
 pub mod crashd_errors;
 
 pub mod published_names;
 
-/// Wire-protocol version of [`rtc_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const RTC_LABELS_VERSION: u32 = 2;
 pub mod rtc_labels;
 
 pub mod rtc_errors;
 
-/// Wire-protocol version of [`timed_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const TIMED_LABELS_VERSION: u32 = 1;
 pub mod timed_labels;
 
 pub mod timed_errors;
 
-/// Wire-protocol version of [`pwrmgr_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const PWRMGR_LABELS_VERSION: u32 = 5;
 pub mod pwrmgr_labels;
 
 pub mod pwrmgr_errors;
 
-/// Wire-protocol version of [`acpid_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const ACPID_LABELS_VERSION: u32 = 6;
 pub mod acpid_labels;
 
 pub mod acpid_errors;
 
-/// Wire-protocol version of [`vfsd_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const VFSD_LABELS_VERSION: u32 = 7;
 pub mod vfsd_labels;
 
 pub mod vfsd_bootstrap;
 
-/// Wire-protocol version of [`ns_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const NS_LABELS_VERSION: u32 = 4;
 pub mod ns_labels;
 
-/// Wire-protocol version of [`fs_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const FS_LABELS_VERSION: u32 = 12;
 pub mod fs_labels;
 
 pub mod fs_release;
 
-/// Wire-protocol version of [`devmgr_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const DEVMGR_LABELS_VERSION: u32 = 32;
 pub mod devmgr_labels;
 
 pub mod test_fault_labels;
@@ -270,9 +199,6 @@ pub use devmgr_client::{
 
 pub mod device_info_kind;
 
-/// Wire-protocol version of [`devmgr_dma_labels`]; bumped as the block comment
-/// above the label modules describes, which also lists its runtime check.
-pub const DEVMGR_DMA_LABELS_VERSION: u32 = 3;
 pub mod devmgr_dma_labels;
 
 pub mod devmgr_dma_errors;
@@ -281,44 +207,26 @@ mod devmgr_dma_client;
 
 pub use devmgr_dma_client::{DmaError, DmaFaults, dma_faults, dma_map, dma_unmap};
 
-/// Wire-protocol version of [`iommu_labels`]; bumped as the block comment
-/// above the label modules describes, which also lists its runtime check.
-pub const IOMMU_LABELS_VERSION: u32 = 6;
 pub mod iommu_labels;
 
 pub mod iommu_errors;
 
-/// Wire-protocol version of [`blk_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const BLK_LABELS_VERSION: u32 = 6;
 pub mod blk_labels;
 
-/// Wire-protocol version of [`serial_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const SERIAL_LABELS_VERSION: u32 = 5;
 pub mod serial_labels;
 
 pub mod serial_errors;
 
-/// Wire-protocol version of [`fb_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const FB_LABELS_VERSION: u32 = 3;
 pub mod fb_labels;
 
 pub mod fb_errors;
 
-/// Wire-protocol version of [`input_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const INPUT_LABELS_VERSION: u32 = 2;
 pub mod input_labels;
 
 pub mod input_errors;
 
 pub mod keysym;
 
-/// Wire-protocol version of [`stream_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const STREAM_LABELS_VERSION: u32 = 8;
 pub mod stream_labels;
 
 pub mod badge;
@@ -329,9 +237,6 @@ pub mod swapd_labels;
 
 pub mod log_badges;
 
-/// Wire-protocol version of [`log_labels`]; bumped as the block comment above
-/// the label modules describes, which also lists its runtime check, if any.
-pub const LOG_LABELS_VERSION: u32 = 18;
 pub mod log_labels;
 
 pub mod init_log;
@@ -560,7 +465,7 @@ impl IpcMessage
     ///
     /// # Safety
     /// `ipc_buf` must point to the caller thread's 4 KiB-aligned IPC
-    /// buffer page as registered via `ipc_buffer_set`.
+    /// buffer page as given to `syscall::cap_create_thread`.
     #[must_use]
     pub unsafe fn stage_send(&self, ipc_buf: *mut u64) -> MsgRegs
     {
@@ -619,7 +524,7 @@ impl IpcMessage
     ///
     /// # Safety
     /// `ipc_buf` must point to the caller thread's 4 KiB-aligned IPC
-    /// buffer page as registered via `ipc_buffer_set`.
+    /// buffer page as given to `syscall::cap_create_thread`.
     #[must_use]
     pub unsafe fn from_delivery(ipc_buf: *const u64, delivery: &syscall::IpcDelivery) -> Self
     {
@@ -953,14 +858,14 @@ impl IpcMessageBuilder
 ///
 /// # Safety
 /// `ipc_buf` must point to the caller thread's 4 KiB-aligned IPC buffer
-/// page as registered via `syscall::ipc_buffer_set`.
+/// page as given to `syscall::cap_create_thread`.
 ///
 /// # Errors
 /// Returns a negative `i64` error code if the endpoint cap is invalid, the
 /// caller has insufficient rights (`GRANT` missing on a cap-bearing call),
 /// a cap slot is stale or Null (`InvalidCapability`), a cap slot is
 /// repeated in the message (`InvalidArgument`), a cap slot is pinned by an
-/// in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC capability transfer, or range split
+/// in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability transfer
 /// (`InvalidState`), a cap's object has its reference count at its 2^30
 /// ceiling (`QuotaExceeded`), no capability with the Receive right on the
 /// endpoint is left, at the call or while it was queued (`NoReceiver`), or the
@@ -1117,7 +1022,7 @@ pub const fn call_may_have_reached(err: i64) -> bool
 ///
 /// # Safety
 /// `ipc_buf` must point to the caller thread's 4 KiB-aligned IPC buffer
-/// page as registered via `syscall::ipc_buffer_set`.
+/// page as given to `syscall::cap_create_thread`.
 ///
 /// # Errors
 /// Returns a negative `i64` error code:
@@ -1192,21 +1097,21 @@ pub unsafe fn ipc_try_recv(ep: u64, ipc_buf: *mut u64) -> Result<IpcMessage, i64
 /// all-or-nothing with the reply. An `Err` return consumes the pending
 /// reply either way: when a caller was claimed it has already been woken
 /// with the synthetic `IPC_REPLY_TRANSFER_FAILED` label (a reply cap slot
-/// stale, repeated, pinned by an in-flight revoke, move, IPC capability
-/// transfer, or range split, naming an object at its reference ceiling, or unacceptable to
+/// stale, repeated, pinned by an in-flight revoke, move, or IPC capability
+/// transfer, naming an object at its reference ceiling, or unacceptable to
 /// its `CSpace`), and when none was pending
 /// there is nothing to wake — in both cases the reply must not be retried.
 ///
 /// # Safety
 /// `ipc_buf` must point to the caller thread's 4 KiB-aligned IPC buffer
-/// page as registered via `syscall::ipc_buffer_set`.
+/// page as given to `syscall::cap_create_thread`.
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability` (no pending
 /// reply target, or a reply cap slot is stale or Null), `InvalidArgument`
 /// (a cap slot repeated in the reply), `InvalidState` (a reply cap slot is
-/// pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC capability
-/// transfer, or range split), `QuotaExceeded` (the caller's `CSpace` directory cannot accept
+/// pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
+/// transfer), `QuotaExceeded` (the caller's `CSpace` directory cannot accept
 /// the reply caps, or a reply cap's object has its reference count at its
 /// 2^30 ceiling), or `OutOfMemory` (the caller's `CSpace` slot pool cannot
 /// back them). The reply never blocks, so it never returns
@@ -1234,7 +1139,7 @@ pub unsafe fn ipc_reply(msg: &IpcMessage, ipc_buf: *mut u64) -> Result<(), i64>
 ///
 /// # Safety
 /// `ipc_buf` must point to the caller thread's 4 KiB-aligned IPC buffer
-/// page as registered via `syscall::ipc_buffer_set`.
+/// page as given to `syscall::cap_create_thread`.
 ///
 /// # Errors
 /// Returns a negative `i64` error code, in the order the kernel checks them:

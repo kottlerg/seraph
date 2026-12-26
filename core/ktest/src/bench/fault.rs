@@ -395,13 +395,13 @@ fn fault_of(msg: &IpcMessage) -> (u64, u64)
     (msg.label, msg.word(1))
 }
 
-/// Receive the first fault on `ep` through the registered IPC buffer
+/// Receive the first fault on `ep` through the thread's IPC buffer
 /// `ipc_buf`; its [`fault_of`]. Out of line, so the message's frame is not
 /// [`serve_faults`]'s.
 #[inline(never)]
 fn recv_fault(ep: u64, ipc_buf: *mut u64) -> Result<(u64, u64), i64>
 {
-    // SAFETY: ipc_buf is the caller's registered per-thread IPC buffer.
+    // SAFETY: ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_recv(ep, ipc_buf) }.map(|msg| fault_of(&msg))
 }
 
@@ -411,7 +411,7 @@ fn recv_fault(ep: u64, ipc_buf: *mut u64) -> Result<(u64, u64), i64>
 fn resume_and_recv(ep: u64, ipc_buf: *mut u64) -> Result<(u64, u64), i64>
 {
     let reply = IpcMessage::builder(FAULT_REPLY_RESUME).build();
-    // SAFETY: ipc_buf is the caller's registered per-thread IPC buffer.
+    // SAFETY: ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply_recv(ep, &reply, ipc_buf, 0) }.map(|msg| fault_of(&msg))
 }
 
@@ -420,7 +420,7 @@ fn resume_and_recv(ep: u64, ipc_buf: *mut u64) -> Result<(u64, u64), i64>
 fn resume(ipc_buf: *mut u64) -> Result<(), i64>
 {
     let reply = IpcMessage::builder(FAULT_REPLY_RESUME).build();
-    // SAFETY: ipc_buf is the caller's registered per-thread IPC buffer.
+    // SAFETY: ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&reply, ipc_buf) }
 }
 

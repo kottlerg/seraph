@@ -104,7 +104,7 @@ impl<'a> Fixture<'a>
         // One leaf table per 512 pages, and room for the upper tables.
         let pool = (pages / 512).saturating_add(16).max(32);
         let space = Space(
-            cap_create_aspace(ctx.memory_base, 0, pool)
+            cap_create_aspace(ctx.memory_base, pool)
                 .map_err(|_| "mapping_windows: create the address space failed")?,
         );
         Ok(Self {

@@ -1,9 +1,9 @@
 # serial-deny: a SEND on the `serial` class granting none of the class's rights.
 #
 # It grants the drivers' client kind with no right, so every gated label sent
-# through a driver SEND it yields replies the driver's UNAUTHORIZED; svctest's
-# drivers deny phase asserts that. svcmgr publishes it seed-only as
-# `devmgr.class.serial-deny`, which only svctest seeds.
+# through a driver SEND it yields is refused REQUEST_REFUSED for the missing
+# right; svctest's drivers deny phase asserts that. svcmgr publishes it
+# seed-only as `devmgr.class.serial-deny`, which only svctest seeds.
 # Test-only: this directory is not scanned; the svctest recipe copies the
 # file into /system/config/devmgr/classes/ (docs/testing.md).
 class = serial

@@ -2399,13 +2399,6 @@ fn kernel_leaf_permits_write(pte: u64) -> bool
 /// x86-64.
 pub const CACHES_NOT_PRESENT_ENTRIES: bool = false;
 
-/// Whether the guard epoch, not a shootdown, ends the other CPUs' stale
-/// translations of a thread's shadow page (`mm::stack_guard`): false on x86-64,
-/// where thread creation shoots the page down, and a store through a stale
-/// shadow-stack entry after the thread's end faults as a store to a read-only
-/// page does, which the kernel's spurious-write retry resolves.
-pub const SHADOW_STACKS_BY_EPOCH: bool = false;
-
 /// Invalidate every translation this CPU caches, in every address space:
 /// INVPCID's all-context form with tagged TLBs; without them every entry
 /// sits under PCID 0 and is not global, so a CR3 reload drops it.
@@ -3039,6 +3032,35 @@ mod tests
     {
         let pte = PageTableEntry(0);
         assert!(!pte.is_present());
+    }
+
+    // The defect caught: a direct-map entry with the Global bit (bit 8), which
+    // the CR3 reload that is `flush_all_contexts` without tagged TLBs leaves in
+    // the TLB, so a CPU the guard epoch says is up to date would keep a stale
+    // translation (`mm::stack_guard`).
+    #[test]
+    fn no_entry_the_kernel_builds_is_global()
+    {
+        const GLOBAL: u64 = 1 << 8;
+        for cache in [CacheMode::WriteBack, CacheMode::Uncacheable]
+        {
+            for (writable, executable) in [(false, false), (false, true), (true, false)]
+            {
+                let flags = PageFlags {
+                    readable: true,
+                    writable,
+                    executable,
+                    cache,
+                };
+                assert_eq!(PageTableEntry::new_page(0x3000, flags).0 & GLOBAL, 0);
+                assert_eq!(
+                    PageTableEntry::new_large_page(0x20_0000, flags).0 & GLOBAL,
+                    0
+                );
+            }
+        }
+        assert_eq!(PageTableEntry::new_table(0x3000).0 & GLOBAL, 0);
+        assert_eq!(PageTableEntry::new_shadow_stack_page(0x3000).0 & GLOBAL, 0);
     }
 
     // ── Shadow stacks ─────────────────────────────────────────────────────────

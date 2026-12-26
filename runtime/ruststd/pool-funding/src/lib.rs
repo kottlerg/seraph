@@ -6,16 +6,15 @@
 //! Growth-pool funding policy of the seraph std overlay, as pure host-tested
 //! logic.
 //!
-//! The kernel draws the intermediate page tables of a map into an address
-//! space from that address space's page-table growth pool, and a `CSpace`'s
-//! slot pages and body-arena pages from that `CSpace`'s growth pool. The
-//! process tops either pool up by donating Memory to it (augment-mode
-//! `cap_create_aspace` or `cap_create_cspace`; docs/capability-model.md
-//! § Address-space and `CSpace` growth budgets). Each pool is shared by every
-//! allocation of the process that draws on it (every mapping, the pager's
-//! included, or every capability allocation), so a top-up cannot be reserved
-//! for the allocation it was made for: another thread can draw it first. Two
-//! rules follow:
+//! The kernel draws the intermediate page tables of a map into an address space
+//! from that address space's page-table growth pool, and a `CSpace`'s slot
+//! pages and body-arena pages from that `CSpace`'s growth pool. The process
+//! tops either pool up by donating Memory to it (`pool_donate`;
+//! docs/capability-model.md § Address-space and `CSpace` growth budgets). Each
+//! pool is shared by every allocation of the process that draws on it (every
+//! mapping, the pager's included, or every capability allocation), so a top-up
+//! cannot be reserved for the allocation it was made for: another thread can
+//! draw it first. Two rules follow:
 //!
 //! - [`top_up`] reports whether the donations it needed were made, not whether
 //!   the pool still covers the need when it is read afterwards, a reading
@@ -58,15 +57,13 @@ use core::prelude::rust_2024::*;
 /// donates it, in as many donations as the grants' runs take
 /// ([`donate_runs`]).
 ///
-/// The kernel keeps a donation's first page as its own donation bookkeeping
-/// once per record page, for either pool (see `SYS_CAP_CREATE_ASPACE` and
-/// `SYS_CAP_CREATE_CSPACE`), so a round seeds a page fewer than it carried for
-/// each record page its donations open. The second round donates what those
-/// pages kept, and with no other thread drawing the pool it covers the
-/// shortfall unless its own donations open a record page. A shortfall another thread's allocation causes is not
-/// chased: the allocation that needs the pages decides (for a map,
-/// [`map_with_top_ups`]). The bound limits no capacity: a top-up that still
-/// reads short is no failure.
+/// The kernel keeps a donation's first page as its own donation bookkeeping once per record page,
+/// for either pool (see `SYS_POOL_DONATE`), so a round seeds a page fewer than it carried for each
+/// record page its donations open. The second round donates what those pages kept, and with no
+/// other thread drawing the pool it covers the shortfall unless its own donations open a record
+/// page. A shortfall another thread's allocation causes is not chased: the allocation that needs
+/// the pages decides (for a map, [`map_with_top_ups`]). The bound limits no capacity: a top-up that
+/// still reads short is no failure.
 pub const FUND_ROUNDS: u32 = 2;
 
 /// Top-ups one [`map_with_top_ups`] makes at most, each followed by one more
@@ -160,8 +157,8 @@ pub struct GrantRun
 
 /// Donate `pages` pages to a growth pool from grants of runs of any length.
 ///
-/// A growth pool takes pages, not a run (augment-mode `cap_create_aspace` and
-/// `cap_create_cspace` take any count of one page or more), so the pages are
+/// A growth pool takes pages, not a run (`pool_donate` takes any count of one
+/// page or more), so the pages are
 /// asked for best-effort: a pool whose free pages lie in runs shorter than
 /// `pages` still serves them. `request(left)` asks memmgr for `left` pages and
 /// returns the runs it granted, the first `count` of the array, or `None` on a

@@ -16,43 +16,35 @@
 //!      the `ecall` itself, not yet stepped past), which
 //!      `SYS_THREAD_READ_REGS` of the held thread reads too, and its reply
 //!      resumes the thread, which yields on.
-//!   3. **Nesting and stop.** A post during a delivery is accepted and
-//!      delivered after the reply, at the same syscall return; a post to a
-//!      stopped thread is kept (a second is `QueueFull`) and delivered once
-//!      the thread is started.
+//!   3. **Nesting.** A post during a delivery is accepted and delivered after
+//!      the reply, at the same syscall return; a second one meanwhile is
+//!      `QueueFull`.
 //!   4. **Pending.** A thread that makes no syscall keeps a syscall-point
 //!      upcall pending, so a second post is refused with `QueueFull`;
 //!      `CAP_INFO_THREAD_UPCALL` reads it pending alone.
 //!   5. **Any-instruction delivery.** A thread spinning with no syscall takes
 //!      an `UPCALL_ANY_INSTRUCTION` upcall at an interrupt's return; the
 //!      handler redirects it into a recovery routine, which reports.
-//!   6. **Mask.** A thread that masks upcalls sleeps through a post
-//!      uninterrupted and takes the upcall at its unmask's return;
-//!      `CAP_INFO_THREAD_UPCALL` reads it pending and masked, not in a call.
-//!   7. **Cancel during block.** A thread blocked in a notification wait, and
+//!   6. **Cancel during block.** A thread blocked in a notification wait, and
 //!      one in a sleep, has the wait return `Interrupted` and takes the upcall
 //!      at that return.
-//!   8. **Recursion.** An upcall posted while the thread's page fault is held
+//!   7. **Recursion.** An upcall posted while the thread's page fault is held
 //!      waits for the fault: it is delivered after the fault's reply, at the
-//!      thread's next syscall. A stop of the thread during an upcall delivery
-//!      cancels it: the handler's late reply finds no pending reply, the
-//!      restart delivers the upcall again with its cookie, and after its reply
-//!      the thread takes a new post.
-//!   9. **Calls.** An upcall never cuts a call: a call posted while queued on
+//!      thread's next syscall, and after its reply the thread takes a new post.
+//!   8. **Calls.** An upcall never cuts a call: a call posted while queued on
 //!      an endpoint, one posted while awaiting the reply to a message the
 //!      controller received, and one entered with the upcall already pending
 //!      each park, read in a call (`CAP_INFO_THREAD_UPCALL`), and return the
 //!      controller's reply; the upcall is delivered at that return, before
 //!      the thread runs on, and the reply is intact after it.
-//!  10. **Refused park.** A thread that a post reaches while it spins with no
+//!   9. **Refused park.** A thread that a post reaches while it spins with no
 //!      syscall has its next blocking syscall, a notification wait, refused:
 //!      the wait returns `Interrupted` at once, and the upcall is delivered at
 //!      its return.
-//!  11. **Rights.** A Thread cap without `UPCALL` is refused
+//!  10. **Rights.** A Thread cap without `UPCALL` is refused
 //!      (`InsufficientRights`), an `UPCALL`-only cap posts at the syscall point
 //!      but not with `UPCALL_ANY_INSTRUCTION`, and an undefined flag bit is
-//!      refused (`InvalidArgument`), as is a mask argument other than 0 or 1,
-//!      which leaves the mask unchanged.
+//!      refused (`InvalidArgument`).
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -60,15 +52,14 @@ use ipc::IpcMessage;
 use syscall::{
     cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_derive,
     notification_send, notification_wait, notification_wait_timeout, thread_post_upcall,
-    thread_read_regs, thread_set_upcall_mask, thread_sleep, thread_start, thread_stop,
-    thread_write_regs, thread_yield,
+    thread_read_regs, thread_sleep, thread_write_regs, thread_yield,
 };
 use syscall_abi::{
     CAP_INFO_THREAD_UPCALL, FAULT_CLASS_UPCALL, FAULT_CLASS_VM, FAULT_KIND_UPCALL, FAULT_KIND_VM,
     FAULT_LABEL, FAULT_REPLY_RESUME, RIGHTS_EP_SEND, RIGHTS_NTF_NOTIFY, RIGHTS_NTF_WAIT,
-    RIGHTS_THREAD_CONTROL, RIGHTS_THREAD_OBSERVE, RIGHTS_THREAD_UPCALL, SYS_THREAD_SET_UPCALL_MASK,
-    SyscallError, THREAD_UPCALL_IN_CALL, THREAD_UPCALL_MASKED, THREAD_UPCALL_PENDING,
-    UPCALL_ANY_INSTRUCTION, UPCALL_POINT_INTERRUPT, UPCALL_POINT_SYSCALL,
+    RIGHTS_THREAD_CONTROL, RIGHTS_THREAD_OBSERVE, RIGHTS_THREAD_UPCALL, SyscallError,
+    THREAD_UPCALL_IN_CALL, THREAD_UPCALL_PENDING, UPCALL_ANY_INSTRUCTION, UPCALL_POINT_INTERRUPT,
+    UPCALL_POINT_SYSCALL,
 };
 
 use crate::{ChildStack, TestContext, TestResult, spawn};
@@ -90,10 +81,6 @@ const PROGRESS_POLLS: u32 = 2000;
 /// Applied through [`crate::scaled_bound`].
 const REPORT_MS: u64 = 1000;
 
-/// The masked child's sleep, in milliseconds: long enough that a post lands
-/// inside it.
-const MASKED_SLEEP_MS: u64 = 100;
-
 /// The sleeping child's sleep, in milliseconds: far past the test's run, so
 /// only the upcall's cancel ends it.
 const LONG_SLEEP_MS: u64 = 600_000;
@@ -102,15 +89,15 @@ const LONG_SLEEP_MS: u64 = 600_000;
 const BUF: usize = 512;
 const _: () = assert!(BUF as u64 >= crate::arch::TRAP_FRAME_BYTES);
 
-/// Children: 0 yields (syscall delivery, nesting, stop, rights), 1 spins with
-/// a pending syscall-point upcall, 2 spins for the any-instruction delivery,
-/// 3 masks, 4 waits on a notification, 5 sleeps, 6 faults (recursion), 7 is
-/// never started, 8, 9 and 11 call (posted while queued, while awaiting a
-/// reply, and before the call), and 10 spins and then waits (refused park).
-const CHILDREN: usize = 12;
+/// Children: 0 yields (syscall delivery, nesting, rights), 1 spins with a
+/// pending syscall-point upcall, 2 spins for the any-instruction delivery,
+/// 3 waits on a notification, 4 sleeps, 5 faults (recursion), 6 is never
+/// started, 7, 8 and 10 call (posted while queued, while awaiting a reply, and
+/// before the call), and 9 spins and then waits (refused park).
+const CHILDREN: usize = 11;
 
-/// The child index of each calling child, by its arm of phase 9.
-const CALLERS: [usize; 3] = [8, 9, 11];
+/// The child index of each calling child, by its arm of phase 8.
+const CALLERS: [usize; 3] = [7, 8, 10];
 
 static mut STACKS: [ChildStack; CHILDREN] = [ChildStack::ZERO; CHILDREN];
 
@@ -121,7 +108,7 @@ static mut CALL_PAGES: [crate::IpcPage; 3] = [
     crate::IpcPage::ZERO,
 ];
 
-/// The reply word the controller answers arm `k` of phase 9 with, `k` in its
+/// The reply word the controller answers arm `k` of phase 8 with, `k` in its
 /// low bits.
 const CALL_REPLY_WORD: u64 = 0x5150_0C00;
 
@@ -130,8 +117,6 @@ static YIELDS: AtomicU64 = AtomicU64::new(0);
 /// The instruction pointer the yielding child's yield reports
 /// (`arch::yield_reporting_ip`), stored after each yield returns.
 static YIELD_IP: AtomicU64 = AtomicU64::new(0);
-static MASK_STAGE: AtomicU64 = AtomicU64::new(0);
-static MASK_SLEEP: AtomicU64 = AtomicU64::new(0);
 static WAIT_STAGE: AtomicU64 = AtomicU64::new(0);
 static WAIT_RESULT: AtomicU64 = AtomicU64::new(0);
 static SLEEP_STAGE: AtomicU64 = AtomicU64::new(0);
@@ -229,10 +214,9 @@ fn phases(ctx: &TestContext, parts: &mut Parts) -> TestResult
         .ok_or("integration::thread_upcall: no yielding child")?
         .th;
     syscall_delivery(ctx, yielder, ep_up)?;
-    nesting_and_stop(ctx, yielder, ep_up)?;
+    nesting(ctx, yielder, ep_up)?;
     pending(ctx, parts, ep_up)?;
     any_instruction(ctx, parts, ep_up, sig)?;
-    mask(ctx, parts, ep_up)?;
     cancel_during_block(ctx, parts, ep_up, never)?;
     recursion(ctx, parts, ep_up, ep_vm)?;
     let ep_queued = *parts
@@ -253,13 +237,13 @@ fn phases(ctx: &TestContext, parts: &mut Parts) -> TestResult
 fn no_handler(ctx: &TestContext, parts: &mut Parts, ep_up: u64) -> TestResult
 {
     let refused = Err(SyscallError::InvalidState as i64);
-    let unstarted = spawn_child(ctx, parts, 7)?;
+    let unstarted = spawn_child(ctx, parts, 6, 0)?;
     bind_upcall(unstarted, ep_up)?;
     if thread_post_upcall(unstarted, 1, 0) != refused
     {
         return Err("integration::thread_upcall: a post to an unstarted thread was accepted");
     }
-    let th = spawn_child(ctx, parts, 0)?;
+    let th = spawn_child(ctx, parts, 0, 0)?;
     start_child(parts, 0, yield_entry, 0)?;
     wait_for(&YIELDS, 1)?;
     if thread_post_upcall(th, 1, 0) != refused
@@ -290,7 +274,7 @@ fn syscall_delivery(ctx: &TestContext, th: u64, ep_up: u64) -> TestResult
         );
     }
     let mut regs = [0u8; BUF];
-    thread_read_regs(th, &mut regs)
+    thread_read_regs(th, 0, &mut regs)
         .map_err(|_| "integration::thread_upcall: thread_read_regs (held yielder) failed")?;
     if crate::spawn::reg_word(&regs, crate::arch::IP_OFFSET)? != site
     {
@@ -309,27 +293,20 @@ fn syscall_delivery(ctx: &TestContext, th: u64, ep_up: u64) -> TestResult
     )
 }
 
-/// Phase 3: a post during a delivery, and a post to a stopped thread.
-fn nesting_and_stop(ctx: &TestContext, th: u64, ep_up: u64) -> TestResult
+/// Phase 3: a post during a delivery, and a second one.
+fn nesting(ctx: &TestContext, th: u64, ep_up: u64) -> TestResult
 {
     thread_post_upcall(th, 0x5150_0011, 0)
         .map_err(|_| "integration::thread_upcall: post (first) failed")?;
     expect_upcall(ctx, ep_up, 0x5150_0011, UPCALL_POINT_SYSCALL)?;
     thread_post_upcall(th, 0x5150_0012, 0)
         .map_err(|_| "integration::thread_upcall: a post during a delivery was refused")?;
+    if thread_post_upcall(th, 0x5150_0013, 0) != Err(SyscallError::QueueFull as i64)
+    {
+        return Err("integration::thread_upcall: a second post during a delivery was accepted");
+    }
     reply_resume(ctx)?;
     expect_upcall(ctx, ep_up, 0x5150_0012, UPCALL_POINT_SYSCALL)?;
-    reply_resume(ctx)?;
-
-    thread_stop(th).map_err(|_| "integration::thread_upcall: thread_stop (yielder) failed")?;
-    let posted = thread_post_upcall(th, 0x5150_0013, 0);
-    let second = thread_post_upcall(th, 0x5150_0014, 0);
-    thread_start(th).map_err(|_| "integration::thread_upcall: thread_start (yielder) failed")?;
-    if posted.is_err() || second != Err(SyscallError::QueueFull as i64)
-    {
-        return Err("integration::thread_upcall: a stopped thread did not keep its upcall");
-    }
-    expect_upcall(ctx, ep_up, 0x5150_0013, UPCALL_POINT_SYSCALL)?;
     reply_resume(ctx)
 }
 
@@ -337,7 +314,7 @@ fn nesting_and_stop(ctx: &TestContext, th: u64, ep_up: u64) -> TestResult
 /// syscall, and a second post is refused.
 fn pending(ctx: &TestContext, parts: &mut Parts, ep_up: u64) -> TestResult
 {
-    let th = spawn_child(ctx, parts, 1)?;
+    let th = spawn_child(ctx, parts, 1, 0)?;
     bind_upcall(th, ep_up)?;
     start_child(parts, 1, spin_entry, 0)?;
     thread_post_upcall(th, 0x5150_0002, 0)
@@ -357,7 +334,7 @@ fn pending(ctx: &TestContext, parts: &mut Parts, ep_up: u64) -> TestResult
 /// redirect into the recovery routine.
 fn any_instruction(ctx: &TestContext, parts: &mut Parts, ep_up: u64, sig: u64) -> TestResult
 {
-    let th = spawn_child(ctx, parts, 2)?;
+    let th = spawn_child(ctx, parts, 2, 0)?;
     bind_upcall(th, ep_up)?;
     let child_sig = cap_copy(sig, child_cs(parts, 2)?, RIGHTS_NTF_NOTIFY)
         .map_err(|_| "integration::thread_upcall: cap_copy notification failed")?;
@@ -367,7 +344,7 @@ fn any_instruction(ctx: &TestContext, parts: &mut Parts, ep_up: u64, sig: u64) -
         .map_err(|_| "integration::thread_upcall: post (any instruction) failed")?;
     expect_upcall(ctx, ep_up, 0x5150_0004, UPCALL_POINT_INTERRUPT)?;
     let mut regs = [0u8; BUF];
-    thread_read_regs(th, &mut regs[..BUF])
+    thread_read_regs(th, 0, &mut regs)
         .map_err(|_| "integration::thread_upcall: thread_read_regs failed")?;
     spawn::redirect_to_entry(&mut regs[..], recovery_entry as *const () as u64)?;
     // SAFETY: the frame was read from this child, so its stack pointer lies on
@@ -386,42 +363,15 @@ fn any_instruction(ctx: &TestContext, parts: &mut Parts, ep_up: u64, sig: u64) -
     Ok(())
 }
 
-/// Phase 6: a masked thread's sleep is not interrupted, and the upcall is
-/// delivered at the unmask's return.
-fn mask(ctx: &TestContext, parts: &mut Parts, ep_up: u64) -> TestResult
-{
-    let th = spawn_child(ctx, parts, 3)?;
-    bind_upcall(th, ep_up)?;
-    start_child(parts, 3, masked_entry, 0)?;
-    wait_for(&MASK_STAGE, 1)?;
-    thread_post_upcall(th, 0x5150_0005, 0)
-        .map_err(|_| "integration::thread_upcall: post (masked) failed")?;
-    // The post lands inside the MASKED_SLEEP_MS sleep, as the stage check
-    // below requires too, so the thread reads masked with the upcall pending,
-    // and in no call.
-    expect_flags(
-        th,
-        THREAD_UPCALL_PENDING | THREAD_UPCALL_MASKED,
-        "integration::thread_upcall: a masked thread did not read pending and masked",
-    )?;
-    expect_upcall(ctx, ep_up, 0x5150_0005, UPCALL_POINT_SYSCALL)?;
-    if MASK_STAGE.load(Ordering::Acquire) != 2 || MASK_SLEEP.load(Ordering::Acquire) != RESULT_OK
-    {
-        return Err("integration::thread_upcall: a masked thread took the upcall early");
-    }
-    reply_resume(ctx)?;
-    wait_for(&MASK_STAGE, 3)
-}
-
-/// Phase 7: a notification wait and a sleep return `Interrupted`, and the
+/// Phase 6: a notification wait and a sleep return `Interrupted`, and the
 /// upcall is delivered at that return.
 fn cancel_during_block(ctx: &TestContext, parts: &mut Parts, ep_up: u64, never: u64) -> TestResult
 {
-    let waiter = spawn_child(ctx, parts, 4)?;
+    let waiter = spawn_child(ctx, parts, 3, 0)?;
     bind_upcall(waiter, ep_up)?;
-    let child_never = cap_copy(never, child_cs(parts, 4)?, RIGHTS_NTF_WAIT)
+    let child_never = cap_copy(never, child_cs(parts, 3)?, RIGHTS_NTF_WAIT)
         .map_err(|_| "integration::thread_upcall: cap_copy notification failed")?;
-    start_child(parts, 4, wait_entry, child_never)?;
+    start_child(parts, 3, wait_entry, child_never)?;
     wait_for(&WAIT_STAGE, 1)?;
     thread_post_upcall(waiter, 0x5150_0006, 0)
         .map_err(|_| "integration::thread_upcall: post (waiter) failed")?;
@@ -433,9 +383,9 @@ fn cancel_during_block(ctx: &TestContext, parts: &mut Parts, ep_up: u64, never: 
         return Err("integration::thread_upcall: an interrupted wait did not fail Interrupted");
     }
 
-    let sleeper = spawn_child(ctx, parts, 5)?;
+    let sleeper = spawn_child(ctx, parts, 4, 0)?;
     bind_upcall(sleeper, ep_up)?;
-    start_child(parts, 5, sleep_entry, 0)?;
+    start_child(parts, 4, sleep_entry, 0)?;
     wait_for(&SLEEP_STAGE, 1)?;
     thread_post_upcall(sleeper, 0x5150_0007, 0)
         .map_err(|_| "integration::thread_upcall: post (sleeper) failed")?;
@@ -449,8 +399,8 @@ fn cancel_during_block(ctx: &TestContext, parts: &mut Parts, ep_up: u64, never: 
     Ok(())
 }
 
-/// Phase 8: an upcall waits for a held fault, and a stop during an upcall
-/// delivery makes the start deliver it again.
+/// Phase 7: an upcall waits for a held fault, and the thread takes a new post
+/// after it.
 #[expect(
     clippy::large_stack_frames,
     reason = "the received `fault` and the reply `IpcMessage` (568 B each), the `Result` \
@@ -459,12 +409,12 @@ fn cancel_during_block(ctx: &TestContext, parts: &mut Parts, ep_up: u64, never: 
 )]
 fn recursion(ctx: &TestContext, parts: &mut Parts, ep_up: u64, ep_vm: u64) -> TestResult
 {
-    let th = spawn_child(ctx, parts, 6)?;
+    let th = spawn_child(ctx, parts, 5, 0)?;
     bind_upcall(th, ep_up)?;
     crate::bind_fault_handler_classes(th, ep_vm, BADGE_VM, FAULT_CLASS_VM)
         .map_err(|_| "integration::thread_upcall: bind (VM) failed")?;
-    start_child(parts, 6, store_entry, 0)?;
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    start_child(parts, 5, store_entry, 0)?;
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let fault = unsafe { ipc::ipc_recv(ep_vm, ctx.ipc_buf) }
         .map_err(|_| "integration::thread_upcall: ipc_recv (fault) failed")?;
     if fault.label != FAULT_LABEL || fault.badge != BADGE_VM || fault.word(0) != FAULT_KIND_VM
@@ -475,7 +425,7 @@ fn recursion(ctx: &TestContext, parts: &mut Parts, ep_up: u64, ep_vm: u64) -> Te
     thread_post_upcall(th, 0x5150_0008, 0)
         .map_err(|_| "integration::thread_upcall: post (held fault) failed")?;
     let mut regs = [0u8; BUF];
-    thread_read_regs(th, &mut regs[..BUF])
+    thread_read_regs(th, 0, &mut regs)
         .map_err(|_| "integration::thread_upcall: thread_read_regs (fault) failed")?;
     spawn::redirect_to_entry(&mut regs[..], fault_yield_entry as *const () as u64)?;
     // SAFETY: as in phase 5; `fault_yield_entry` never returns.
@@ -488,15 +438,6 @@ fn recursion(ctx: &TestContext, parts: &mut Parts, ep_up: u64, ep_vm: u64) -> Te
         return Err("integration::thread_upcall: the upcall did not wait for the fault");
     }
 
-    // A stop during the delivery cancels it; the start delivers it again.
-    thread_stop(th).map_err(|_| "integration::thread_upcall: thread_stop failed")?;
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
-    if unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }.is_ok()
-    {
-        return Err("integration::thread_upcall: a stopped delivery took its reply");
-    }
-    thread_start(th).map_err(|_| "integration::thread_upcall: thread_start failed")?;
-    expect_upcall(ctx, ep_up, 0x5150_0008, UPCALL_POINT_SYSCALL)?;
     reply_resume(ctx)?;
     let before = FAULT_YIELDS.load(Ordering::Acquire);
     wait_for(
@@ -506,12 +447,12 @@ fn recursion(ctx: &TestContext, parts: &mut Parts, ep_up: u64, ep_vm: u64) -> Te
             .ok_or("integration::thread_upcall: fault-yield count overflows")?,
     )?;
     thread_post_upcall(th, 0x5150_0009, 0)
-        .map_err(|_| "integration::thread_upcall: post after the redelivered upcall failed")?;
+        .map_err(|_| "integration::thread_upcall: post after the held upcall failed")?;
     expect_upcall(ctx, ep_up, 0x5150_0009, UPCALL_POINT_SYSCALL)?;
     reply_resume(ctx)
 }
 
-/// Phase 9: an upcall never cuts a call. Arm 0 calls an endpoint no one
+/// Phase 8: an upcall never cuts a call. Arm 0 calls an endpoint no one
 /// receives on and is posted while queued; arm 1 is posted while its call,
 /// which the controller received, awaits the reply; arm 2 is posted while it
 /// spins with no syscall and then calls, so it parks with the upcall pending.
@@ -542,7 +483,8 @@ fn ipc_arms(ctx: &TestContext, parts: &mut Parts, ep_up: u64, eps: [u64; 3]) -> 
         {
             return Err("integration::thread_upcall: call arm index out of range");
         };
-        let th = spawn_child(ctx, parts, index)?;
+        let page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(CALL_PAGES), k)?;
+        let th = spawn_child(ctx, parts, index, page)?;
         bind_upcall(th, ep_up)?;
         let slot = cap_copy(ep, child_cs(parts, index)?, RIGHTS_EP_SEND)
             .map_err(|_| "integration::thread_upcall: cap_copy endpoint failed")?;
@@ -577,7 +519,7 @@ fn ipc_arms(ctx: &TestContext, parts: &mut Parts, ep_up: u64, eps: [u64; 3]) -> 
             recv_call(ctx, ep)?;
         }
         let word = CALL_REPLY_WORD | k as u64;
-        // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
         unsafe { ipc::ipc_reply(&IpcMessage::builder(0).word(0, word).build(), ctx.ipc_buf) }
             .map_err(|_| "integration::thread_upcall: the post cut a call short")?;
         expect_upcall(ctx, ep_up, cookie, UPCALL_POINT_SYSCALL)?;
@@ -615,21 +557,21 @@ fn post_caller(th: u64, cookie: u64, want: u64) -> TestResult
 /// Receive a calling child's call on `ep`, leaving its reply pending.
 fn recv_call(ctx: &TestContext, ep: u64) -> TestResult
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map(|_| ())
         .map_err(|_| "integration::thread_upcall: ipc_recv (call) failed")
 }
 
-/// Phase 10: a post that finds the thread running refuses its next park.
+/// Phase 9: a post that finds the thread running refuses its next park.
 fn refused_park(ctx: &TestContext, parts: &mut Parts, ep_up: u64, never: u64) -> TestResult
 {
-    let th = spawn_child(ctx, parts, 10)?;
+    let th = spawn_child(ctx, parts, 9, 0)?;
     bind_upcall(th, ep_up)?;
-    let slot = cap_copy(never, child_cs(parts, 10)?, RIGHTS_NTF_WAIT)
+    let slot = cap_copy(never, child_cs(parts, 9)?, RIGHTS_NTF_WAIT)
         .map_err(|_| "integration::thread_upcall: cap_copy notification failed")?;
     REFUSE_NEVER.store(slot, Ordering::Release);
-    start_child(parts, 10, refuse_entry, 0)?;
+    start_child(parts, 9, refuse_entry, 0)?;
     wait_for(&REFUSE_STAGE, 1)?;
     thread_post_upcall(th, 0x5150_0030, 0)
         .map_err(|_| "integration::thread_upcall: post (spinning) failed")?;
@@ -644,8 +586,7 @@ fn refused_park(ctx: &TestContext, parts: &mut Parts, ep_up: u64, never: u64) ->
     Ok(())
 }
 
-/// Phase 11: the rights a post needs, its flag check, and the mask's argument
-/// check.
+/// Phase 10: the rights a post needs, and its flag check.
 fn rights(ctx: &TestContext, th: u64, ep_up: u64) -> TestResult
 {
     let observe = cap_derive(th, RIGHTS_THREAD_OBSERVE | RIGHTS_THREAD_CONTROL)
@@ -659,16 +600,6 @@ fn rights(ctx: &TestContext, th: u64, ep_up: u64) -> TestResult
     if thread_post_upcall(th, 1, 1 << 1) != Err(SyscallError::InvalidArgument as i64)
     {
         return Err("integration::thread_upcall: an undefined flag was accepted");
-    }
-    // SAFETY: raw_syscall3's four conditions hold: SYS_THREAD_SET_UPCALL_MASK
-    // takes no pointer and uses no IPC buffer, changes no mapping and no
-    // CSpace slot, and acts only on the calling thread, whose mask a refused
-    // argument leaves unchanged.
-    let refused = unsafe { syscall::raw_syscall3(SYS_THREAD_SET_UPCALL_MASK, 2, 0, 0) };
-    let unchanged = thread_set_upcall_mask(false);
-    if refused != SyscallError::InvalidArgument as i64 || unchanged != Ok(false)
-    {
-        return Err("integration::thread_upcall: a mask argument other than 0 or 1 was accepted");
     }
     let upcall_only = cap_derive(th, RIGHTS_THREAD_UPCALL)
         .map_err(|_| "integration::thread_upcall: cap_derive (upcall) failed")?;
@@ -696,15 +627,24 @@ fn upcall_only_posts(ctx: &TestContext, cap: u64, ep_up: u64) -> TestResult
     reply_resume(ctx)
 }
 
-/// Spawn child `index`; returns its Thread cap. The child is configured and
-/// started by [`start_child`].
-fn spawn_child(ctx: &TestContext, parts: &mut Parts, index: usize) -> Result<u64, &'static str>
+/// Spawn child `index`, its IPC buffer page at `ipc_buffer` (0 for none);
+/// returns its Thread cap. The child is configured and started by
+/// [`start_child`].
+fn spawn_child(
+    ctx: &TestContext,
+    parts: &mut Parts,
+    index: usize,
+    ipc_buffer: u64,
+) -> Result<u64, &'static str>
 {
     let child = parts
         .children
         .get_mut(index)
         .ok_or("integration::thread_upcall: child index out of range")?
-        .insert(spawn::new_child(ctx).map_err(|_| "integration::thread_upcall: spawn failed")?);
+        .insert(
+            spawn::new_child_with_buffer(ctx, ipc_buffer)
+                .map_err(|_| "integration::thread_upcall: spawn failed")?,
+        );
     Ok(child.th)
 }
 
@@ -758,7 +698,7 @@ fn expect_upcall_ip(
     point: u64,
 ) -> Result<u64, &'static str>
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep_up, ctx.ipc_buf) }
         .map_err(|_| "integration::thread_upcall: ipc_recv (upcall) failed")?;
     if msg.label != FAULT_LABEL || msg.badge != BADGE_UP || msg.word(0) != FAULT_KIND_UPCALL
@@ -779,7 +719,7 @@ fn expect_upcall_ip(
 /// Reply RESUME to the upcall or fault the controller holds.
 fn reply_resume(ctx: &TestContext) -> TestResult
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
         .map_err(|_| "integration::thread_upcall: reply failed")
 }
@@ -853,8 +793,8 @@ extern "C" fn yield_entry(_arg: u64) -> !
     }
 }
 
-/// Child entry: register IPC page `k` and call the endpoint published for
-/// arm `k` of phase 9 ([`CALLERS`]), arm 2 first spinning with no syscall
+/// Child entry: call the endpoint published for arm `k` of phase 8
+/// ([`CALLERS`]) through IPC page `k`, arm 2 first spinning with no syscall
 /// until released, recording the result and the reply's first word.
 extern "C" fn call_entry(k: u64) -> !
 {
@@ -877,13 +817,6 @@ extern "C" fn call_entry(k: u64) -> !
     // Page `k` belongs to this child alone (one calling child per page, each
     // run once), and no reference to it is formed.
     let buf = page.cast::<u64>();
-    // SAFETY: `buf` is this thread's own page-aligned IPC page, registered by
-    // one thread at a time; no Rust object lives in it, and the thread
-    // reaches it only through the raw `buf` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf as u64) }.is_err()
-    {
-        syscall::thread_exit()
-    }
     stage.store(1, Ordering::Release);
     if k == 2
     {
@@ -893,7 +826,7 @@ extern "C" fn call_entry(k: u64) -> !
         }
     }
     let ep = call_ep.load(Ordering::Acquire);
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     let called = unsafe { ipc::ipc_call(ep, &IpcMessage::new(0), buf) };
     if let Ok(r) = &called
     {
@@ -928,22 +861,6 @@ extern "C" fn refuse_entry(_arg: u64) -> !
 /// Child entry: spin with no syscall.
 extern "C" fn spin_entry(_arg: u64) -> !
 {
-    loop
-    {
-        core::hint::spin_loop();
-    }
-}
-
-/// Child entry: mask upcalls, sleep, then unmask.
-extern "C" fn masked_entry(_arg: u64) -> !
-{
-    let _ = thread_set_upcall_mask(true);
-    MASK_STAGE.store(1, Ordering::Release);
-    let slept = result_word(thread_sleep(MASKED_SLEEP_MS).map(|()| 0));
-    MASK_SLEEP.store(slept, Ordering::Release);
-    MASK_STAGE.store(2, Ordering::Release);
-    let _ = thread_set_upcall_mask(false);
-    MASK_STAGE.store(3, Ordering::Release);
     loop
     {
         core::hint::spin_loop();

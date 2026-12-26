@@ -17,15 +17,15 @@
 //!    kernel decodes the whole register and truncates nothing.
 //! 3. A call that transfers the stale handle is refused before it blocks: the
 //!    IPC buffer's cap block carries the full handle, generation included.
-//! 4. A cap-bearing call or reply with no IPC buffer registered is refused
-//!    with `InvalidArgument`, since the cap handles travel in that page; the
-//!    reply's refusal takes precedence over its missing reply capability.
+//! 4. A cap-bearing call or reply of a thread created with no IPC buffer is
+//!    refused with `InvalidArgument`, since the cap handles travel in that
+//!    page; the reply's refusal takes precedence over its missing reply
+//!    capability.
 
 use ipc::IpcMessage;
 use syscall::{
     MsgRegs, cap_create_endpoint, cap_create_notification, cap_create_thread, cap_delete,
-    ipc_buffer_set, notification_send, notification_wait_timeout, raw_ipc_call, raw_ipc_reply,
-    thread_exit,
+    notification_send, notification_wait_timeout, raw_ipc_call, raw_ipc_reply, thread_exit,
 };
 use syscall_abi::{
     CAP_GEN_MASK, SyscallError, cap_handle_encode, cap_handle_gen, cap_handle_index,
@@ -115,126 +115,139 @@ fn check_live_and_stale(ctx: &TestContext, stale: u64, live: u64) -> TestResult
     result
 }
 
+/// Cases (3) and (4), each a child thread of ktest's own `CSpace` that makes
+/// the call: one the kernel wrongly accepts leaves the child blocked on `ep`,
+/// and the bounded wait of [`in_child`] reports it.
 fn check_call_paths(ctx: &TestContext, ep: u64, stale: u64) -> TestResult
 {
-    stale_call_refused(ctx, ep, stale)?;
-
-    // (4) With no IPC buffer registered, a cap-bearing call or reply cannot
-    // name its caps. Deregister, issue both, and re-register the page before
-    // any check can return, so later tests keep their buffer. The reply has
-    // no caller bound, so its `InvalidArgument` also shows the payload check
-    // keeps precedence over the missing reply capability.
-    // SAFETY: deregistering (0) dedicates no page.
-    unsafe { ipc_buffer_set(0) }.map_err(|_| "cap_generation_wide: ipc_buffer_set(0) failed")?;
-    let unbuffered_call = raw_ipc_call(ep, 1, 0, 1, &MsgRegs::default());
-    let unbuffered_reply = raw_ipc_reply(1, 0, 1, &MsgRegs::default());
-    // SAFETY: ctx.ipc_buf is the page ktest registered at startup, dedicated
-    // to the kernel's IPC access under the contract it was first registered
-    // with; re-registering it restores that state.
-    unsafe { ipc_buffer_set(ctx.ipc_buf as u64) }
-        .map_err(|_| "cap_generation_wide: re-registering the IPC buffer failed")?;
-    match unbuffered_call
-    {
-        Err(e) if e == SyscallError::InvalidArgument as i64 =>
-        {}
-        Ok(_) => return Err("cap_generation_wide: cap-bearing call with no IPC buffer succeeded"),
-        Err(_) =>
-        {
-            return Err(
-                "cap_generation_wide: unbuffered cap-bearing call failed with the wrong error",
-            );
-        }
-    }
-    match unbuffered_reply
-    {
-        Err(e) if e == SyscallError::InvalidArgument as i64 => Ok(()),
-        _ => Err("cap_generation_wide: unbuffered cap-bearing reply did not fail InvalidArgument"),
-    }
+    let done = cap_create_notification(ctx.memory_base)
+        .map_err(|_| "cap_generation_wide: cap_create_notification(done) failed")?;
+    let args = CallArgs { ep, done, stale };
+    let page = IpcPage::addr(core::ptr::addr_of_mut!(CALL_IPC_PAGE));
+    let result = in_child(ctx, args, page, stale_call_entry)
+        .and_then(|()| in_child(ctx, args, 0, unbuffered_entry));
+    cap_delete(done).ok();
+    result
 }
 
-/// Bound on the wait for the stale-handle caller's report, in milliseconds:
-/// a call the kernel wrongly accepted blocks on the unserved endpoint, and
-/// surfaces as a failure rather than a wedged harness.
-const STALE_CALL_WAIT_MS: u64 = 10_000;
+/// Bound on the wait for a child's report, in milliseconds: a call the kernel
+/// wrongly accepted blocks on the unserved endpoint, and surfaces as a failure
+/// rather than a wedged harness.
+const REPORT_WAIT_MS: u64 = 10_000;
 
-/// Child report: the call was refused with `InvalidCapability`.
-const CALL_REFUSED: u64 = 0x1;
-/// Child report: the call returned any other way.
-const CALL_OTHER: u64 = 0x2;
+/// Child report: every call was refused with the error it must be.
+const REFUSED: u64 = 0x1;
+/// Child report: a transfer of the stale handle returned any other way.
+const STALE_OTHER: u64 = 0x2;
+/// Child report: an unbuffered cap-bearing call returned any other way.
+const CALL_OTHER: u64 = 0x4;
+/// Child report: an unbuffered cap-bearing reply returned any other way.
+const REPLY_OTHER: u64 = 0x8;
 
 #[derive(Clone, Copy)]
-struct StaleCallArgs
+struct CallArgs
 {
     ep: u64,
     done: u64,
     stale: u64,
 }
 
-static STALE_CALL_ARGS: ArgBlock<StaleCallArgs, 1> = ArgBlock::new(StaleCallArgs {
+static CALL_ARGS: ArgBlock<CallArgs, 1> = ArgBlock::new(CallArgs {
     ep: 0,
     done: 0,
     stale: 0,
 });
-static mut STALE_CALL_STACK: ChildStack = ChildStack::ZERO;
+/// Stack of the one child live at a time.
+static mut CALL_STACK: ChildStack = ChildStack::ZERO;
 /// IPC page of the [`stale_call_entry`] child.
-static mut STALE_CALL_IPC_PAGE: IpcPage = IpcPage::ZERO;
+static mut CALL_IPC_PAGE: IpcPage = IpcPage::ZERO;
 
-/// (3) A call transferring `stale` is refused before it blocks: the cap block
-/// carries the full handle. A child thread in ktest's own `CSpace` makes the
-/// call, so a wrongly accepted handle leaves it blocked on `ep` (nothing
-/// receives there) and the bounded wait below reports it.
-fn stale_call_refused(ctx: &TestContext, ep: u64, stale: u64) -> TestResult
+/// Run `entry` in a child created with `ipc_buffer` and require its report of
+/// [`REFUSED`].
+fn in_child(
+    ctx: &TestContext,
+    args: CallArgs,
+    ipc_buffer: u64,
+    entry: extern "C" fn(u64) -> !,
+) -> TestResult
 {
-    let done = cap_create_notification(ctx.memory_base)
-        .map_err(|_| "cap_generation_wide: cap_create_notification(done) failed")?;
-    let result = stale_call_in_child(ctx, ep, done, stale);
-    cap_delete(done).ok();
-    result
-}
-
-fn stale_call_in_child(ctx: &TestContext, ep: u64, done: u64, stale: u64) -> TestResult
-{
-    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
-        .map_err(|_| "cap_generation_wide: cap_create_thread failed")?;
+    let th = cap_create_thread(
+        ctx.memory_base,
+        ctx.aspace_cap,
+        ctx.cspace_cap,
+        0,
+        0,
+        ipc_buffer,
+    )
+    .map_err(|_| "cap_generation_wide: cap_create_thread failed")?;
     // Bound to ktest's own `CSpace`: the guard deletes only the thread.
     let _child = SpawnedChild { th, cs: 0 };
-    // SAFETY: the single child has not been started yet.
-    let arg = unsafe { STALE_CALL_ARGS.publish(0, StaleCallArgs { ep, done, stale }) };
-    // SAFETY: `STALE_CALL_STACK` is a static stack, reached only through `addr_of!`.
-    let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(STALE_CALL_STACK)) };
-    // SAFETY: the stack is `STALE_CALL_STACK`, this test's own `ChildStack`,
-    // on which no other live thread runs (`ChildStack`'s rule).
-    unsafe { crate::spawn::configure_and_start_thread(th, stale_call_entry, stack_top, arg) }
+    // SAFETY: no child is live: the guard of an earlier one deleted it.
+    let arg = unsafe { CALL_ARGS.publish(0, args) };
+    // SAFETY: `CALL_STACK` is a static stack, reached only through `addr_of!`.
+    let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(CALL_STACK)) };
+    // SAFETY: the stack is `CALL_STACK`, this test's own `ChildStack`, on
+    // which no other live thread runs (`ChildStack`'s rule).
+    unsafe { crate::spawn::configure_and_start_thread(th, entry, stack_top, arg) }
         .map_err(|_| "cap_generation_wide: configure_and_start_thread failed")?;
-    match notification_wait_timeout(done, STALE_CALL_WAIT_MS)
+    match notification_wait_timeout(args.done, REPORT_WAIT_MS)
     {
-        Ok(CALL_REFUSED) => Ok(()),
-        Ok(0) => Err("cap_generation_wide: call transferring a stale handle blocked (accepted)"),
-        _ => Err("cap_generation_wide: stale-handle call failed with the wrong error"),
+        Ok(REFUSED) => Ok(()),
+        Ok(0) => Err("cap_generation_wide: a call that must be refused blocked (accepted)"),
+        Ok(STALE_OTHER) =>
+        {
+            Err("cap_generation_wide: stale-handle call did not fail InvalidCapability")
+        }
+        Ok(CALL_OTHER) =>
+        {
+            Err("cap_generation_wide: unbuffered cap-bearing call did not fail InvalidArgument")
+        }
+        Ok(REPLY_OTHER) =>
+        {
+            Err("cap_generation_wide: unbuffered cap-bearing reply did not fail InvalidArgument")
+        }
+        _ => Err("cap_generation_wide: waiting on a child's report failed"),
     }
 }
 
-/// Child for [`stale_call_refused`]: calls with the stale handle and reports
-/// how the call returned.
+/// Case (3): a call transferring the stale handle is refused before it blocks:
+/// the cap block carries the full handle.
 extern "C" fn stale_call_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry the test published for this child.
-    let StaleCallArgs { ep, done, stale } = unsafe { child_args(arg) };
-    let buf_addr = IpcPage::addr(core::ptr::addr_of_mut!(STALE_CALL_IPC_PAGE));
-    // SAFETY: `STALE_CALL_IPC_PAGE` is this child's own IPC page, used by one
-    // thread at a time (`IpcPage`'s rule); no Rust object lives in it, and
-    // the child reaches it only through the raw `buf_addr` pointer.
-    if unsafe { ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(done, CALL_OTHER).ok();
-        thread_exit()
-    }
+    let CallArgs { ep, done, stale } = unsafe { child_args(arg) };
+    let buf_addr = IpcPage::addr(core::ptr::addr_of_mut!(CALL_IPC_PAGE));
     let msg = IpcMessage::builder(1).cap(stale).build();
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     let bits = match unsafe { ipc::ipc_call(ep, &msg, buf_addr as *mut u64) }
     {
-        Err(e) if e == SyscallError::InvalidCapability as i64 => CALL_REFUSED,
-        _ => CALL_OTHER,
+        Err(e) if e == SyscallError::InvalidCapability as i64 => REFUSED,
+        _ => STALE_OTHER,
+    };
+    notification_send(done, bits).ok();
+    thread_exit()
+}
+
+/// Case (4): in a thread with no IPC buffer, a cap-bearing call, then a
+/// cap-bearing reply, cannot name their caps. The reply has no caller bound, so
+/// its `InvalidArgument` also shows the payload check keeps precedence over the
+/// missing reply capability.
+extern "C" fn unbuffered_entry(arg: u64) -> !
+{
+    // SAFETY: `arg` is the entry the test published for this child.
+    let CallArgs { ep, done, .. } = unsafe { child_args(arg) };
+    let invalid = Some(SyscallError::InvalidArgument as i64);
+    let bits = if raw_ipc_call(ep, 1, 0, 1, &MsgRegs::default()).err() != invalid
+    {
+        CALL_OTHER
+    }
+    else if raw_ipc_reply(1, 0, 1, &MsgRegs::default()).err() != invalid
+    {
+        REPLY_OTHER
+    }
+    else
+    {
+        REFUSED
     };
     notification_send(done, bits).ok();
     thread_exit()

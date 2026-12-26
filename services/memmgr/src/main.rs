@@ -1416,7 +1416,7 @@ const PT_FUND_ROUNDS: u32 = 4;
 
 /// Fund memmgr's own page-table growth pool from its free pool: donate a
 /// contiguous run of [`ASPACE_TOPUP_PAGES`] (or two pages when no such run is
-/// free) with augment-mode `cap_create_aspace` against its own `AddressSpace`,
+/// free) to its own `AddressSpace` (`pool_donate`),
 /// then delete the frame's cap (the donation holds its own reference). The
 /// pages leave the pool for good and stay in `pool_total` as memmgr-owned
 /// metadata. A refused donation returns the run to the pool.
@@ -1429,7 +1429,7 @@ fn fund_self_page_tables(l: &mut MemLedger) -> bool
         return false;
     };
     let (outer, pages, phys) = grant.entries[0];
-    if syscall::cap_create_aspace(outer, self_aspace(), u64::from(pages)).is_ok()
+    if syscall::pool_donate(outer, self_aspace(), u64::from(pages)).is_ok()
     {
         l.add_own_pages(u64::from(pages));
         let _ = syscall::cap_delete(outer);
@@ -4363,8 +4363,8 @@ fn window_class(l: &MemLedger, home: Option<u16>) -> u8
 ///
 /// The request's badge is the derivation badge of the Endpoint cap bound by
 /// `SYS_THREAD_SET_FAULT_HANDLER` (procmgr binds the process's own badged
-/// memmgr cap on its main thread, and the runtime copies that binding onto each
-/// thread it spawns with `SYS_THREAD_INHERIT_FAULT_HANDLER`), so attribution
+/// memmgr cap on its main thread, and each thread the process creates in its own
+/// address space starts with its creator's), so attribution
 /// rests on the derivation-locked badge
 /// (`services/memmgr/docs/ipc-interface.md` § Badge Discipline). Words are
 /// `[kind, faulting_va, access, ip]` (same document, § Kernel-origin fault
@@ -5988,7 +5988,7 @@ fn fund_and_place(
 /// Fund the page-table growth pool of the client address space of `target`
 /// from memmgr's free pool: donate a contiguous run of [`ASPACE_TOPUP_PAGES`]
 /// (or [`CLIENT_TOPUP_MIN_PAGES`] when no such run is free, or the process's
-/// budget admits only that) with augment-mode `cap_create_aspace`, and account
+/// budget admits only that) with `pool_donate`, and account
 /// the run to the client's record like a grant memmgr did not map
 /// ([`FRAME_VA_UNMAPPED`], no region id). The donation is admitted beside the
 /// `pending` pages of the demand run whose map needs it, which are charged
@@ -6079,7 +6079,7 @@ fn fund_client_page_tables(
         insert_run(l, run);
         return Err(FundRefusal::Failed);
     }
-    if syscall::cap_create_aspace(outer, aspace_cap, u64::from(pages)).is_ok()
+    if syscall::pool_donate(outer, aspace_cap, u64::from(pages)).is_ok()
     {
         // A drawn donation was not admitted: draw it from the reservation, so
         // the charge `push_frame` made is the reservation's, not a second one.
@@ -7592,7 +7592,7 @@ impl Answer
     ///
     /// # Safety
     /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer
-    /// page as registered via `syscall::ipc_buffer_set`, and the answer must
+    /// page as given to `syscall::cap_create_thread`, and the answer must
     /// stay on that thread, the only one that sends through it.
     const unsafe fn new(ep: u64, ipc_buf: *mut u64, space: ChunkSpace) -> Self
     {
@@ -7834,18 +7834,16 @@ fn cspace_headroom(self_cspace: u64) -> u64
         .saturating_sub(syscall_abi::CSPACE_IPC_RECV_RESERVE)
 }
 
-/// Keep memmgr's `CSpace` above [`CSPACE_LOW_WATER`] general slots, with a
-/// page of growth budget beyond them for its body arena, by
-/// donating pool frames to its slot-page pool (augment-mode
-/// `cap_create_cspace`), so its own splits and derivations never meet an
-/// exhausted `CSpace` and its receives keep the IPC receive reserve
-/// (services/memmgr/docs/memory-pool.md § `CSpace` headroom). The donated
-/// pages leave the free pool for good, like the metadata arena's: they stay
-/// in `pool_total` as memmgr-owned metadata. memmgr cannot ask anyone else
-/// for this memory, which is why it funds itself from its own pool. A
-/// failed top-up (no contiguous run, or the augment refused) is retried
-/// after the next turn that holds G exclusively; a refused augment returns
-/// the frame to the pool.
+/// Keep memmgr's `CSpace` above [`CSPACE_LOW_WATER`] general slots, with a page
+/// of growth budget beyond them for its body arena, by donating pool frames to
+/// its slot-page pool (`pool_donate`), so its own splits and derivations never
+/// meet an exhausted `CSpace` and its receives keep the IPC receive reserve
+/// (services/memmgr/docs/memory-pool.md § `CSpace` headroom). The donated pages
+/// leave the free pool for good, like the metadata arena's: they stay in
+/// `pool_total` as memmgr-owned metadata. memmgr cannot ask anyone else for
+/// this memory, which is why it funds itself from its own pool. A failed top-up
+/// (no contiguous run, or the donation refused) is retried after the next turn
+/// that holds G exclusively; a refused donation returns the frame to the pool.
 ///
 /// The headroom is read with G released, after a turn that held G
 /// exclusively has taken its slots and before its thread's next receive
@@ -7899,7 +7897,7 @@ fn top_up_cspace(l: &mut MemLedger, self_cspace: u64)
         return;
     };
     let (outer, pages, phys) = grant.entries[0];
-    if syscall::cap_create_cspace(outer, self_cspace, u64::from(pages)).is_ok()
+    if syscall::pool_donate(outer, self_cspace, u64::from(pages)).is_ok()
     {
         l.add_own_pages(u64::from(pages));
         // The donation holds its own reference on the frame's Memory object;
@@ -8094,19 +8092,11 @@ fn dispatch(held: &mut Held, req: &Request<'_>, answer: &mut Answer, boot: &Init
 
 fn main(startup: &StartupInfo, sched_control: u64) -> !
 {
-    // SAFETY: init maps `startup.ipc_buffer` as memmgr's own IPC page
-    // (`place_stack_and_ipc`), apart from its image and stack; memmgr reaches
-    // it only through the raw pointer below, holding no reference across an
-    // IPC syscall.
-    if unsafe { syscall::ipc_buffer_set(startup.ipc_buffer as u64) }.is_err()
-    {
-        syscall::thread_exit();
-    }
-
-    #[expect(
-        clippy::cast_ptr_alignment,
-        reason = "IPC buffer is page-aligned and registered"
-    )]
+    // init maps `startup.ipc_buffer` as this thread's IPC page
+    // (`place_stack_and_ipc`), apart from its image and stack, and created the
+    // thread with it; memmgr reaches it only through the raw pointer below,
+    // holding no reference across an IPC syscall.
+    #[expect(clippy::cast_ptr_alignment, reason = "the IPC buffer is page-aligned")]
     let ipc_buf = startup.ipc_buffer.cast::<u64>();
 
     let Some(boot) = bootstrap_from_init(
@@ -8288,6 +8278,7 @@ fn make_receive_thread(
         self_cspace,
         sched,
         ipc::sched_policy::MEMMGR_PRIORITY,
+        ipc_page,
     )
     else
     {
@@ -8305,7 +8296,8 @@ fn make_receive_thread(
     }
     // SAFETY: `receive_entry` is an `extern "C" fn(u64) -> !` that never
     // returns; `top` tops the stack mapped above, which nothing else uses; no
-    // TLS block is set, and memmgr reads none.
+    // TLS block is set, and memmgr reads none. The IPC page is mapped in the
+    // thread's slot for it alone, which reaches it only through a raw pointer.
     let configured = unsafe {
         syscall::thread_configure(thread, receive_entry as *const () as u64, top, ipc_page)
     };
@@ -8492,17 +8484,11 @@ fn refill_slots(held: &mut Held, answer: &mut Answer, fill: CacheFill)
     }
 }
 
-/// A receive thread other than the main one: register its IPC buffer page,
-/// `ipc_page`, and serve, with the chunk buffer of its slot and the chunk
-/// window of its CPU.
+/// A receive thread other than the main one: serve, through its IPC buffer
+/// page, `ipc_page`, with the chunk buffer of its slot and the chunk window of
+/// its CPU.
 extern "C" fn receive_entry(ipc_page: u64) -> !
 {
-    // SAFETY: `ipc_page` is this thread's IPC buffer page, mapped in its slot
-    // of the receive-thread zone for it alone (`make_receive_thread`).
-    if unsafe { syscall::ipc_buffer_set(ipc_page) }.is_err()
-    {
-        syscall::thread_exit();
-    }
     let Some(boot) = BOOT.get()
     else
     {

@@ -8,8 +8,8 @@
 //! harvest reports exactly the pages touched.
 //!
 //! A child thread of ktest's address space, bound to the harness as its fault
-//! handler, registers the last of eight scratch pages as its IPC buffer and
-//! parks on a notification. The harness, which never touches the pages,
+//! handler, is created with the last of eight scratch pages as its IPC buffer
+//! and parks on a notification. The harness, which never touches the pages,
 //! harvests them (all eight read accessed, the unmapped page after them
 //! clear) and releases the child. The child then:
 //!
@@ -47,7 +47,7 @@ const VA: u64 = 0x1_9100_0000;
 /// Pages the cell maps from [`VA`]; the page after them stays unmapped.
 const PAGES: usize = 8;
 
-/// The page the child registers as its IPC buffer.
+/// The page that is the child's IPC buffer.
 const IPC_PAGE: usize = 7;
 
 /// Badge bound with the fault handler.
@@ -192,7 +192,8 @@ fn setup(ctx: &TestContext, cell: &mut Cell) -> TestResult
     let (ep, srv, done, go) = (cell.ep, cell.srv, cell.done, cell.go);
 
     let child = cell.child.insert(
-        crate::spawn::new_child(ctx).map_err(|_| "aspace_harvest_no_fault: new_child failed")?,
+        crate::spawn::new_child_with_buffer(ctx, page_va(IPC_PAGE))
+            .map_err(|_| "aspace_harvest_no_fault: new_child failed")?,
     );
     crate::bind_fault_handler(child.th, ep, FAULT_BADGE)
         .map_err(|_| "aspace_harvest_no_fault: thread_set_fault_handler failed")?;
@@ -226,7 +227,7 @@ fn setup(ctx: &TestContext, cell: &mut Cell) -> TestResult
 /// reports and the second harvest.
 fn drive(ctx: &TestContext, srv: u64, done: u64, go: u64, ws: u64) -> TestResult
 {
-    // The child is ready: it registered its IPC buffer and is parked on `go`.
+    // The child is ready: it is parked on `go`.
     let bound = crate::scaled_bound(WAIT_MS);
     match wait_set_wait_timeout(ws, bound)
     {
@@ -251,7 +252,7 @@ fn drive(ctx: &TestContext, srv: u64, done: u64, go: u64, ws: u64) -> TestResult
     // The child's kernel write of these words lands on page 7, a page whose
     // accessed bit the harvest cleared.
     let msg = IpcMessage::builder(0x5EED).words(0, &PATTERN).build();
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let reply = unsafe {
         ipc::ipc_call_timeout(
             srv,
@@ -320,19 +321,13 @@ fn finish(done: u64, bits: u64) -> !
     thread_exit()
 }
 
-/// The child: register page 7 as the IPC buffer, report ready, wait for the
-/// harvest, touch pages, copy into a page, and receive the harness's call.
+/// The child, created with page 7 as its IPC buffer: report ready, wait for
+/// the harvest, touch pages, copy into a page, and receive the harness's call.
 extern "C" fn child_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the `CHILD_ARGS` entry `run` published.
     let a: ChildArgs = unsafe { crate::spawn::child_args(arg) };
     let buf = page_va(IPC_PAGE);
-    // SAFETY: page 7 is a scratch page `run` mapped, holding no Rust object,
-    // and dedicated to this thread as its IPC buffer.
-    if unsafe { syscall::ipc_buffer_set(buf) }.is_err()
-    {
-        finish(a.done, BIT_BAD);
-    }
     notification_send(a.done, BIT_READY).ok();
     if notification_wait(a.go).is_err()
     {
@@ -347,7 +342,7 @@ extern "C" fn child_entry(arg: u64) -> !
     let random = unsafe { syscall::getrandom_raw(random_dst, RANDOM_LEN) };
     let random_ok = random == Ok(RANDOM_LEN as u64);
 
-    // SAFETY: `buf` is this thread's registered IPC buffer.
+    // SAFETY: `buf` is this thread's IPC buffer.
     let words_ok = match unsafe { ipc::ipc_recv(a.srv, buf as *mut u64) }
     {
         Ok(msg) =>
@@ -360,7 +355,7 @@ extern "C" fn child_entry(arg: u64) -> !
         }
         Err(_) => false,
     };
-    // SAFETY: `buf` is this thread's registered IPC buffer.
+    // SAFETY: `buf` is this thread's IPC buffer.
     let replied = unsafe { ipc::ipc_reply(&IpcMessage::new(0), buf as *mut u64) }.is_ok();
     finish(
         a.done,

@@ -260,7 +260,7 @@ fn redirect_user_access(ctx: &TestContext, parts: &mut Parts, objects: &Objects)
         return Err("integration::fault_redirect: the redirected message is not the fault's");
     }
     let mut regs = [0u8; BUF];
-    thread_read_regs(th, &mut regs[..BUF]).map_err(
+    thread_read_regs(th, 0, &mut regs).map_err(
         |_| "integration::fault_redirect: thread_read_regs of the redirected fault failed",
     )?;
     back_page(parts, 0, STORE_VA, objects)?;
@@ -451,7 +451,7 @@ fn expect_fault_at(
 /// Receive a fault message on `ep`.
 fn recv_fault(ctx: &TestContext, ep: u64) -> Result<Fault, &'static str>
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "integration::fault_redirect: ipc_recv failed")?;
     if msg.label != FAULT_LABEL
@@ -489,7 +489,7 @@ fn send_reply(ctx: &TestContext, label: u64, word: Option<u64>, cap: Option<u64>
     {
         msg = msg.cap(cap);
     }
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&msg.build(), ctx.ipc_buf) }
 }
 

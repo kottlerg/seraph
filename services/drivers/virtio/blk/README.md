@@ -54,7 +54,7 @@ carrying `MOUNT_AUTHORITY`. The delegation chain is owned by
 [docs/storage.md](../../../../docs/storage.md) § Capability Delegation Chain.
 
 Two access tiers exist on this endpoint, distinguished by the kernel-supplied
-caller badge; unbadged callers are rejected:
+caller badge; a request on an un-badged cap reaches nothing:
 
 1. **Whole-disk (client badge carrying `MOUNT_AUTHORITY`, right 0, over identity 1)** — minted by
    devmgr on `QUERY_DEVICE` on the `block` class and held by vfsd. Reads and writes are bounded only
@@ -70,16 +70,15 @@ caller badge; unbadged callers are rejected:
 Either tier's cap may register regions (`BLK_REGISTER_REGION`). Each region
 gets its own **region cap**, a `SEND` on this endpoint the driver mints with
 a region badge (`blk_labels::region_badge`): of the region kind (kind 1), over the region's
-identity. A region
-cap serves only the three region labels, and names its one
+identity. The request gate admits only the three region labels on a region cap, and
+those labels on no other; the cap names its one
 region, bounded by the range of the badge that registered it; every holder of
 a partition cap shares the partition badge, so the partition badge alone names
 no region. A partition badge is of the client kind and a region badge of the region kind, so
 the kinds never collide. Each registration takes a fresh
 identity from a counter that only grows, so a region cap of an ended
-registration names nothing. One more region badge, of the reserved identity `IDENTITY_MASK`
-(the identity field's largest value), above every region's, is held only by the driver's own
-sweeper thread (§ DMA Discipline).
+registration names nothing. One badge of a third kind (`blk_labels::DRIVER`, kind 2) is held
+only by the driver's own sweeper thread (§ DMA Discipline).
 
 ---
 
@@ -130,11 +129,18 @@ it, and no granter grants it again.
 All operations use `SYS_IPC_CALL` (synchronous call/reply). Labels are
 defined in `shared/ipc::blk_labels`; error codes in `shared/ipc::blk_errors`.
 
+The driver's request gate
+([docs/ipc-design.md](../../../../docs/ipc-design.md) § Request Contract) checks every request
+against `blk_labels::TABLE` before a handler runs. A request whose label the driver does not
+define (3 and 4 among them, which name no request), whose badge is of another kind than its
+label's or lacks the right it needs, or whose data words and caps are not the counts stated below
+is answered `ipc::gate::REQUEST_REFUSED`, its caps deleted.
+
 ### Label 2: `REGISTER_PARTITION`
 
 Register a partition LBA range and receive a partition-badged `SEND_GRANT`
-cap scoped to it. Callable only with a `MOUNT_AUTHORITY`-badged cap (the
-whole-disk cap); callers whose badge lacks it receive `REGISTER_REJECTED`.
+cap scoped to it. Admitted only on a `MOUNT_AUTHORITY`-badged cap (the
+whole-disk cap).
 Each registration is a new grant under a fresh badge, a range already
 registered included, until `BLK_RETIRE_PARTITION` retires it, or until the
 reply carrying its cap fails to reach the caller (§ Grants and regions). The
@@ -146,22 +152,15 @@ fixed size.
 | Field | Value |
 |---|---|
 | label | 2 |
-| data[0] | Caller's `BLK_LABELS_VERSION` |
-| data[1] | Base LBA |
-| data[2] | Length in blocks (`>= 1`; base + length within device capacity) |
+| data[0] | Base LBA |
+| data[1] | Length in blocks (`>= 1`; base + length within device capacity) |
 
 **Reply:**
 
 | Field | Value |
 |---|---|
-| label | 0 (success), `REGISTER_REJECTED` (4), or `LABEL_VERSION_MISMATCH` (6) |
+| label | 0 (success), or `REGISTER_REJECTED` (4) for a range that is empty or past the capacity, or a grant the driver cannot make |
 | caps[0] | On success, the partition-badged `SEND_GRANT` cap on this endpoint |
-
-### Labels 3 and 4
-
-Not served: a request with either label is answered `UNKNOWN_OPCODE`
-(`0xFF`), as any label the driver does not define. Every block transfer
-moves through a registered region (§ Label 7, § Label 8).
 
 ### Label 5: `BLK_GET_GEOMETRY`
 
@@ -176,13 +175,12 @@ is fixed for the device's life.
 | Field | Value |
 |---|---|
 | label | 5 |
-| data[0] | Caller's `BLK_LABELS_VERSION` |
 
 **Reply:**
 
 | Field | Value |
 |---|---|
-| label | 0 (success), `OUT_OF_BOUNDS` (3) for a badge naming no range, or `LABEL_VERSION_MISMATCH` (6) |
+| label | 0 (success), or `OUT_OF_BOUNDS` (3) for a badge naming no range |
 | data[0] | On success, the logical block size in bytes (a power of two, 512 to 4096) |
 | data[1] | On success, the length in blocks: the device capacity, or the partition's length |
 
@@ -205,8 +203,7 @@ so the client copies data out once before it parses or checks it.
 | Field | Value |
 |---|---|
 | label | 6 |
-| data[0] | Caller's `BLK_LABELS_VERSION` |
-| data[1] | The device's access: `REGION_DEVICE_READS` (1), the device only reads the region, which serves `BLK_WRITE_REGION` alone; or `REGION_DEVICE_READS_WRITES` (3), which serves both transfer labels |
+| data[0] | The device's access: `REGION_DEVICE_READS` (1), the device only reads the region, which serves `BLK_WRITE_REGION` alone; or `REGION_DEVICE_READS_WRITES` (3), which serves both transfer labels |
 | caps[0] | Memory cap over the region, `MAP`, and `MAP | WRITE` for access 3; the driver keeps it (the caller keeps a copy) |
 
 **Reply:**
@@ -222,8 +219,7 @@ so the client copies data out once before it parses or checks it.
 | Code | Name | Meaning |
 |---|---|---|
 | 3 | `OUT_OF_BOUNDS` | The badge is neither a whole-disk badge nor a registered partition's (a retired partition's is not) |
-| 5 | `INVALID_MEMORY_CAP` | The cap is absent, not a Memory cap, empty, or missing the rights the access needs; or `data[1]` names no access |
-| 6 | `LABEL_VERSION_MISMATCH` | `data[0]` is not the driver's `BLK_LABELS_VERSION` |
+| 5 | `INVALID_MEMORY_CAP` | The cap is absent, not a Memory cap, empty, or missing the rights the access needs; or `data[0]` names no access |
 | 7 | `DEVICE_FAULT` | The driver has failed stop after a lost request, or devmgr refused the mapping for a reason other than its bounds |
 | 8 | `REGION_LIMIT` | The partition already holds `MAX_REGIONS_PER_PARTITION` (4) regions, devmgr refused the mapping (`TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE`; `OUT_OF_RESOURCES` for a region larger than its `MAX_MAPPING_BYTES` or for want of device address space or memory), or the driver could not fund the region's table entry, sweep queue (its `MAX_SWEEP_QUEUES` queues full included) or capabilities |
 
@@ -240,13 +236,12 @@ offset and makes no call to devmgr.
 | Field | Value |
 |---|---|
 | label | 7 |
-| data[0] | Caller's `BLK_LABELS_VERSION` |
-| data[1] | Starting LBA, relative to the base of the partition that registered the region |
-| data[2] | Block count (`>= 1`) |
-| data[3] | Byte offset in the region, a multiple of the logical block size |
+| data[0] | Starting LBA, relative to the base of the partition that registered the region |
+| data[1] | Block count (`>= 1`) |
+| data[2] | Byte offset in the region, a multiple of the logical block size |
 
 **Reply:** label 0 (success) or one of the error codes below; no data, no
-cap. A cap the request carries is deleted.
+cap.
 
 **Error codes:**
 
@@ -256,7 +251,6 @@ cap. A cap the request carries is deleted.
 | 2 | `DEVICE_STATUS_UNSUPP` | VirtIO device returned `VIRTIO_BLK_S_UNSUPP` |
 | 3 | `OUT_OF_BOUNDS` | The cap names no live region, or the run leaves the partition; or the Memory cap the driver kept for the region no longer answers `cap_info`, its client having revoked the cap it registered, and the driver has unregistered the region as label 9 does, before programming the device |
 | 5 | `INVALID_MEMORY_CAP` | The offset is not a block multiple, the run passes the region's end, the count is 0 or past the u32 descriptor length, or the region is one the device only reads |
-| 6 | `LABEL_VERSION_MISMATCH` | `data[0]` is not the driver's `BLK_LABELS_VERSION` |
 | 7 | `DEVICE_FAULT` | No usable completion: the request could not be queued, the device wrote a status outside `VirtIO`'s set, or the device lost the request; after a lost request, every later request (see DMA Discipline). The region stays registered |
 
 ### Label 8: `BLK_WRITE_REGION`
@@ -267,26 +261,23 @@ serves it.
 
 ### Label 9: `BLK_UNREGISTER_REGION`
 
-Unregister the region. Sent on its region cap, `data[0]` the caller's
-`BLK_LABELS_VERSION`. Before the reply the driver withdraws the region's
+Unregister the region. Sent on its region cap, with no data word. Before the
+reply the driver withdraws the region's
 mapping (`DMA_UNMAP`, which replies once the device reaches none of its
 frames), deletes the Memory cap it kept, and revokes every copy of the
 region cap and of the liveness cap. Served after the driver has failed stop
-too. Reply: label 0 (success), `OUT_OF_BOUNDS` (3) for a cap naming no live
-region (a second unregistration included), or `LABEL_VERSION_MISMATCH` (6).
+too. Reply: label 0 (success), or `OUT_OF_BOUNDS` (3) for a cap naming no
+live region (a second unregistration included).
 
 ### Label 10: `BLK_RETIRE_PARTITION`
 
-Retire the partition badge of the cap the request is sent on, `data[0]` the
-caller's `BLK_LABELS_VERSION` (§ Grants and regions). The driver removes the
-badge, so it serves no later request carrying it, and unregisters every
-region registered through it as `BLK_UNREGISTER_REGION` does, all before the
-reply: once the reply arrives the device reaches no frame of them and no copy
-of their region or liveness caps is left. Served after the driver has failed
-stop too. Reply: label 0 (success), whether or not the badge held a region;
-`OUT_OF_BOUNDS` (3) on any other badge, a retired partition badge (a second
-retire included), a whole-disk, region or unbadged cap; or
-`LABEL_VERSION_MISMATCH` (6).
+Retire the partition badge of the cap the request is sent on, with no data word (§ Grants and
+regions). The driver removes the badge, so it serves no later request carrying it, and unregisters
+every region registered through it as `BLK_UNREGISTER_REGION` does, all before the reply: once the
+reply arrives the device reaches no frame of them and no copy of their region or liveness caps is
+left. Served after the driver has failed stop too. Reply: label 0 (success), whether or not the
+badge held a region; or `OUT_OF_BOUNDS` (3) on any other client badge: a retired partition badge (a
+second retire included), or a whole-disk or un-badged cap.
 
 A region outlives the partition cap it was registered on: its region cap is
 minted from this endpoint, so a revoke of the partition cap does not reach it.
@@ -312,8 +303,10 @@ or its process ends, and the granter then grants the range to no new holder.
 `virtio_blk::SWEEP` (`0x100`) is the sweeper thread's request to the service
 loop, `data[0]` the correlator of a sole-reference post and `data[1]` the
 sweep queue it came from (§ DMA Discipline).
-The driver honours it only from `SWEEPER_BADGE`, which only the sweeper
-holds; any other caller is answered `UNKNOWN_OPCODE`.
+The service loop checks a request whose badge is of the `blk_labels::DRIVER` kind, which
+only the sweeper's `SWEEPER_BADGE` is, against `virtio_blk::SWEEP_TABLE`,
+whose one row this is; on any other badge the label is one the driver does not
+define.
 
 ---
 

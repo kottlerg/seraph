@@ -9,8 +9,8 @@
 //! devmgr receives raw firmware access (ACPI RSDP / reclaimable regions,
 //! DTB blob), a full-rights derivation of the root Interrupt range cap,
 //! and the MMIO aperture list from init. It parses MCFG / DTB to locate
-//! every PCI ECAM window, narrows MMIO apertures via `mmio_split`, and splits
-//! single-IRQ caps off that range via `irq_split` before delegating to driver processes.
+//! every PCI ECAM window, and derives from its MMIO apertures and its interrupt
+//! range the narrow caps it delegates to driver processes (`cap_derive_range`).
 //!
 //! See `services/devmgr/docs/responsibilities.md` for devmgr's responsibilities
 //! and driver authority, and `docs/device-management.md` for the system-scope
@@ -39,7 +39,7 @@ use driver_binding::decl::{ClassName, DriverName};
 use firmware::classes::{Classes, MAX_CLASSES, Mismatch};
 use firmware::hotplug::Slot;
 use firmware::lines::{HeldLines, LineError};
-use firmware::resource::{CarveError, Span, SpanTable, SplitError};
+use firmware::resource::{CarveError, Carved, DeriveError, Span, SpanTable};
 use firmware::restart::{Decline, Teardown};
 use firmware::roster::{DeathPost, DriverState, Roster};
 use firmware::served::{Lookup, Served};
@@ -86,7 +86,6 @@ fn main() -> !
     let ipc_buf = info.ipc_buffer.cast::<u64>();
 
     declare_no_core(info.procmgr_endpoint, ipc_buf);
-    refuse_translatable_aspace(info.self_aspace);
 
     // `bootstrap_caps` has logged why it failed.
     let Some(mut caps) = caps::bootstrap_caps(info, ipc_buf)
@@ -1949,34 +1948,33 @@ fn keep_ecam(caps: &mut caps::DevmgrCaps, loc: &firmware_tables::EcamLocation, e
     }
 }
 
-// ── Aperture splitting helper ───────────────────────────────────────────────
+// ── Aperture carving ────────────────────────────────────────────────────────
 
 /// Carve a narrow `Mmio` cap of `(phys, size)`, its end rounded up to a
 /// page, out of the held BAR pages ([`caps::DevmgrCaps::slot_bars`]) that
-/// cover it, else out of whichever aperture covers it. The lower remainder
-/// `[ap_base, phys)` and the upper remainder stay in their table as
-/// caps of their own: the surrounding range may host other useful MMIO
-/// (e.g. the framebuffer lives below the ECAM in the same parent aperture on
-/// x86-64 QEMU+OVMF). Returns `None` when no aperture covers the range, the
-/// table cannot grow, or a split fails.
+/// cover it, else out of whichever aperture covers it. What the covering span
+/// held below and above it stays in its table: the surrounding range may host
+/// other useful MMIO (e.g. the framebuffer lives below the ECAM in the same
+/// parent aperture on x86-64 QEMU+OVMF). Returns `None` when no aperture covers
+/// the range, the table cannot grow, or the derivation fails.
 pub fn carve_subrange(caps: &mut caps::DevmgrCaps, phys: u64, size: u64) -> Option<u64>
 {
-    carve_bar(caps, phys, size).map(|span| span.slot)
+    carve_bar(caps, phys, size).map(|carved| carved.cap)
 }
 
 /// [`carve_subrange`], returning the carved cap with the range it covers,
-/// under which a withdrawal gives a BAR's cap back to the held BAR pages
+/// under which a withdrawal gives a BAR's pages back to the held BAR pages
 /// (`bind::PciDeviceCaps::release`).
-pub fn carve_bar(caps: &mut caps::DevmgrCaps, phys: u64, size: u64) -> Option<Span<u64>>
+pub fn carve_bar(caps: &mut caps::DevmgrCaps, phys: u64, size: u64) -> Option<Carved<u64>>
 {
-    let carved = match caps.slot_bars.carve_span(phys, size, PAGE_SIZE, split_mmio)
+    let carved = match caps.slot_bars.carve(phys, size, PAGE_SIZE, derive_mmio)
     {
-        Err(CarveError::NotCovered) => caps.apertures.carve_span(phys, size, PAGE_SIZE, split_mmio),
+        Err(CarveError::NotCovered) => caps.apertures.carve(phys, size, PAGE_SIZE, derive_mmio),
         carved => carved,
     };
     match carved
     {
-        Ok(span) => Some(span),
+        Ok(carved) => Some(carved),
         Err(CarveError::NotCovered) => None,
         Err(e) =>
         {
@@ -1990,7 +1988,7 @@ pub fn carve_bar(caps: &mut caps::DevmgrCaps, phys: u64, size: u64) -> Option<Sp
                 }
                 else
                 {
-                    "split"
+                    "not derived"
                 }
             );
             None
@@ -2008,40 +2006,27 @@ pub fn carve_bar(caps: &mut caps::DevmgrCaps, phys: u64, size: u64) -> Option<Sp
 pub fn carve_aperture(caps: &mut caps::DevmgrCaps, phys: u64, size: u64)
 -> Result<u64, CarveError>
 {
-    caps.apertures.carve(phys, size, PAGE_SIZE, split_mmio)
+    caps.apertures
+        .carve(phys, size, PAGE_SIZE, derive_mmio)
+        .map(|carved| carved.cap)
 }
 
-/// Split the `Mmio` cap of `span` at the absolute address `at`
-/// (`SYS_MMIO_SPLIT`), for a carve out of an aperture table.
+/// The `Mmio` cap over `span`, derived with its source's rights from the
+/// aperture (`SYS_CAP_DERIVE`), for a carve out of an aperture table.
 ///
 /// # Errors
-/// [`SplitError::Failed`] when the split fails.
-pub fn split_mmio(span: &Span<u64>, at: u64) -> Result<(u64, u64), SplitError>
+/// [`DeriveError::Failed`] when the derivation fails. The tables record each
+/// aperture's exact range, so none asked for falls outside its source.
+pub fn derive_mmio(span: &Span<u64>) -> Result<u64, DeriveError>
 {
-    // `mmio_split` takes the split point as an offset into the cap; the
-    // tables record each cap's exact range, so no split asked for falls
-    // outside its cap.
-    let offset = at.checked_sub(span.base).ok_or(SplitError::Failed)?;
-    syscall::mmio_split(span.slot, offset).map_err(|_| SplitError::Failed)
-}
-
-/// Merge the `Mmio` caps of `lower` and `upper`, two adjacent spans of an
-/// aperture table, into one cap over their joined range (`SYS_MMIO_MERGE`),
-/// for a range given back to the table. `None` when the kernel refuses
-/// them: caps that are not derivation siblings (pieces of two aperture caps
-/// with different derivation parents), a cap with a derivation of its own,
-/// or a joined cap the `CSpace` cannot back. Neither cap is changed then, and the table keeps
-/// both.
-#[must_use]
-pub fn merge_mmio(lower: &Span<u64>, upper: &Span<u64>) -> Option<u64>
-{
-    syscall::mmio_merge(lower.slot, upper.slot).ok()
+    syscall::cap_derive_range(span.source, syscall::RIGHTS_ALL, span.offset(), span.size())
+        .map_err(|_| DeriveError::Failed)
 }
 
 // ── Interrupt range allocator ───────────────────────────────────────────────
 
-/// `SYS_IRQ_SPLIT`'s error for a split point outside the cap's range.
-const IRQ_SPLIT_OUT_OF_RANGE: i64 = syscall_abi::SyscallError::InvalidArgument as i64;
+/// `SYS_CAP_DERIVE`'s error for a line outside the range cap's.
+const LINE_OUT_OF_RANGE: i64 = syscall_abi::SyscallError::InvalidArgument as i64;
 
 /// devmgr's interrupt lines: single-line `Interrupt` caps carved out of its
 /// Interrupt range cap, in any order (every line not yet carved stays in the
@@ -2063,10 +2048,8 @@ struct IrqRangeAllocator
     /// A copy of the range cap carrying `RIGHTS_IRQ_MINT` alone, the
     /// authority every message-signaled target is minted through
     /// ([`Self::mint_message`]); 0 when devmgr holds no range or the copy
-    /// could not be derived. Derived before any split: `SYS_IRQ_SPLIT`
-    /// re-links a split cap's derivation children under its parent, so the
-    /// copy outlives every split of the range. Also the authority of the
-    /// kernel's interrupt remapping switch (`intremap::enable`).
+    /// could not be derived. Also the authority of the kernel's interrupt
+    /// remapping switch (`intremap::enable`).
     mint: u64,
     /// Interrupt remapping, when devmgr turned it on: every line routed and
     /// every target minted has its remapping entry written before a device
@@ -2077,8 +2060,8 @@ struct IrqRangeAllocator
 impl IrqRangeAllocator
 {
     /// Exclusive upper bound recorded for the range cap: its true end is not
-    /// queryable, and `SYS_IRQ_SPLIT` reports a split past it as out of
-    /// range, which [`SpanTable::carve`] reads as the cap ending there.
+    /// queryable, and `SYS_CAP_DERIVE` refuses a line past it, which
+    /// [`SpanTable::carve`] answers as a line no range covers.
     const RANGE_END_BOUND: u64 = 1 << 32;
 
     fn new(range_slot: u64, overrides: Vec<firmware::acpi::SourceOverride>) -> Self
@@ -2192,9 +2175,9 @@ impl IrqRangeAllocator
     /// held cap stays with devmgr.
     ///
     /// # Errors
-    /// [`LineError::Hold`] with [`HoldError::Split`]`(`[`CarveError::NotCovered`]`)`
+    /// [`LineError::Hold`] with [`HoldError::Carve`]`(`[`CarveError::NotCovered`]`)`
     /// when no held range contains the line (it lies outside the range cap,
-    /// or devmgr holds no range), another carve error when the split fails,
+    /// or devmgr holds no range), another carve error when the derivation fails,
     /// or [`HoldError::NoMemory`]; [`LineError::Derive`] with the
     /// [`route`](Self::route) or `SYS_CAP_DERIVE` error, the line staying
     /// held.
@@ -2222,7 +2205,7 @@ impl IrqRangeAllocator
     ///
     /// # Errors
     /// [`ExclusiveLineError::Carve`] with [`CarveError::NotCovered`] when no
-    /// held range contains the line, or another carve error when the split
+    /// held range contains the line, or another carve error when the derivation
     /// fails; [`ExclusiveLineError::Route`] with the [`route`](Self::route)
     /// error, the cap deleted.
     fn exclusive_line(&mut self, id: u32, mode: u64) -> Result<u64, ExclusiveLineError>
@@ -2240,19 +2223,22 @@ impl IrqRangeAllocator
     /// [`CarveError::NotCovered`] when no held range contains it.
     fn isolate_one(ranges: &mut SpanTable<u64>, id: u32) -> Result<u64, CarveError>
     {
-        ranges.carve(u64::from(id), 1, 1, |span: &Span<u64>, at| {
-            let at = u32::try_from(at).map_err(|_| SplitError::OutOfRange)?;
-            syscall::irq_split(span.slot, at).map_err(|e| {
-                if e == IRQ_SPLIT_OUT_OF_RANGE
-                {
-                    SplitError::OutOfRange
-                }
-                else
-                {
-                    SplitError::Failed
-                }
-            })
-        })
+        let derive = |span: &Span<u64>| {
+            syscall::cap_derive_range(span.source, syscall::RIGHTS_ALL, span.offset(), span.size())
+                .map_err(|e| {
+                    if e == LINE_OUT_OF_RANGE
+                    {
+                        DeriveError::OutOfRange
+                    }
+                    else
+                    {
+                        DeriveError::Failed
+                    }
+                })
+        };
+        ranges
+            .carve(u64::from(id), 1, 1, derive)
+            .map(|carved| carved.cap)
     }
 }
 
@@ -2997,30 +2983,4 @@ fn retry_driver(
     );
     registry.hold_retries(&mut retries);
     registry.finish_job(|_| ());
-}
-
-/// Exit when devmgr's own address space cap carries `RIGHTS_AS_READ`, or
-/// its rights cannot be read: procmgr mints every child's address space
-/// without the right, a phys-class child's included, so no process translates
-/// a child's pages (services/devmgr/docs/responsibilities.md § Capabilities
-/// Received). devmgr is the phys-class child every boot creates, and no other
-/// process checks its address space, so a mint that kept the right stops the
-/// boot here instead of passing unseen.
-fn refuse_translatable_aspace(self_aspace: u64)
-{
-    match syscall::cap_info(self_aspace, syscall::CAP_INFO_TAG_RIGHTS)
-    {
-        Ok(rights) if rights & syscall::RIGHTS_AS_READ == 0 =>
-        {}
-        Ok(_) =>
-        {
-            std::os::seraph::log!(emergency: "FATAL: own address space carries RIGHTS_AS_READ");
-            ipc::setup_failure::exit();
-        }
-        Err(e) =>
-        {
-            std::os::seraph::log!(emergency: "FATAL: own address space rights unreadable, err={e}");
-            ipc::setup_failure::exit();
-        }
-    }
 }

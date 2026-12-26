@@ -3,9 +3,9 @@
 
 // core/ktest/src/integration/pmu.rs
 
-//! Integration: the PMU syscalls (`SYS_PMU_INFO`, `SYS_PMU_CONFIGURE`, `SYS_PMU_BIND`) program a
-//! CPU's counters and grant a thread their direct reads (docs/capability-model.md
-//! § `PmuControl`).
+//! Integration: the PMU syscalls (`CAP_INFO_PMU_COUNTERS`, `SYS_PMU_CONFIGURE`,
+//! `SYS_PMU_BIND`) program a CPU's counters and grant a thread their direct
+//! reads (docs/capability-model.md § `PmuControl`).
 //!
 //! Where the CPU has counters, the case checks, in order: the refusals that
 //! hold on any CPU (an unpinned caller, more than eight events, an unknown or
@@ -117,9 +117,9 @@ pub fn run(ctx: &TestContext) -> TestResult
             {
                 return no_counters(ctx, pmu);
             }
-            return Err("integration::pmu: SYS_PMU_INFO reports no counters on riscv64");
+            return Err("integration::pmu: CAP_INFO_PMU_COUNTERS reports no counters on riscv64");
         }
-        Err(_) => return Err("integration::pmu: SYS_PMU_INFO failed"),
+        Err(_) => return Err("integration::pmu: CAP_INFO_PMU_COUNTERS failed"),
     };
     if !info.present()
         || info.counters < 2
@@ -262,8 +262,8 @@ fn refusals(ctx: &TestContext, unpinned: SyscallError) -> TestResult
     weak_result?;
     expect_err(
         pmu_info(ctx.thread_cap),
-        SyscallError::InvalidCapability,
-        "integration::pmu: info on a Thread cap was not refused InvalidCapability",
+        SyscallError::InvalidArgument,
+        "integration::pmu: info on a Thread cap was not refused InvalidArgument",
     )?;
     // SAFETY: SYS_PMU_BIND takes capability handles and a flag; the call
     // changes no mapping, IPC page or thread entry state, as raw_syscall3's
@@ -527,7 +527,7 @@ fn expect_fault(
     missing: &'static str,
 ) -> TestResult
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv_timeout(ep, ctx.ipc_buf, crate::scaled_bound(FAULT_WAIT_MS)) }
         .map_err(|_| missing)?;
     if msg.label != FAULT_LABEL || msg.badge != FAULT_BADGE || msg.word(0) != FAULT_KIND_EXCEPTION
@@ -545,7 +545,7 @@ fn expect_fault(
     }
 
     let mut regs = [0u8; BUF];
-    thread_read_regs(child.th, &mut regs[..])
+    thread_read_regs(child.th, 0, &mut regs)
         .map_err(|_| "integration::pmu: thread_read_regs failed")?;
     crate::spawn::redirect_to_entry(&mut regs[..], exit_entry as *const () as u64)?;
     // SAFETY: the frame was read from this fault-blocked child, so its stack
@@ -555,7 +555,7 @@ fn expect_fault(
     // ABI's alignment on that same stack.
     unsafe { thread_write_regs(child.th, &regs[..]) }
         .map_err(|_| "integration::pmu: thread_write_regs failed")?;
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
         .map_err(|_| "integration::pmu: ipc_reply(RESUME) failed")?;
     Ok(())

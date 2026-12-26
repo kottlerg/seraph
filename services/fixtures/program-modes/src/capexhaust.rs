@@ -19,8 +19,8 @@
 //! `EXIT_RECV_WEDGE`.
 //!
 //! Termination of the derive loop is architectural: the `CSpace`'s slot-page
-//! pool is the fixed slab procmgr seeded at spawn, this fixture never
-//! augments it, and each successful derive consumes one slot — the loop ends
+//! pool is the fixed slab procmgr seeded at spawn, this fixture
+//! donates nothing to it, and each successful derive consumes one slot — the loop ends
 //! at pool exhaustion (`OutOfMemory`) with the reserve still free.
 //!
 //! With the reserve spent, the fixture also validates memmgr's undo of a

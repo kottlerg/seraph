@@ -74,7 +74,11 @@
 //! fixture reads from devmgr (`DMA_FAULTS`). Without an IOMMU the phase
 //! checks the mapped copies only.
 //!
-//! The DMA gate phase takes a copy of the fixture's SEND on devmgr's DMA
+//! The DMA gate phase asserts that the fixture refuses the requests its own
+//! table (`ipc::test_dma_labels::TABLE`) does not admit, as the on-demand bind
+//! phase asserts of the `test-fault` fixture at ordinal 1: an unknown label, a
+//! forged fault message, and a word or a cap on a label, none of which takes
+//! one. It then takes a copy of the fixture's SEND on devmgr's DMA
 //! endpoint (`DMA_SEND_COPY`) and asserts that devmgr refuses through it the
 //! requests its table (`ipc::devmgr_dma_labels::TABLE`) does not admit, each
 //! cap they carry deleted: an unknown label, a word or a cap too few or too
@@ -123,7 +127,7 @@ use std::os::seraph::startup_info;
 use std::time::{Duration, Instant};
 
 use ipc::devmgr_labels::{REGISTRY_TABLE, RegistryOp};
-use ipc::gate::BadgeLayout;
+use ipc::gate::{BadgeLayout, Table};
 
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
@@ -544,6 +548,33 @@ fn call_fixture(cap: u64, label: u64) -> Result<ipc::IpcMessage, i64>
     unsafe { ipc::ipc_call(cap, &ipc::IpcMessage::new(label), ipc_buf) }
 }
 
+/// The test-only driver `server` refuses, on `send`, each request its `table`
+/// does not admit: a label it does not serve, a forged fault message, and a data
+/// word or a capability on any of `labels`, every one it serves, none of which
+/// takes one. devmgr's SENDs carry `GRANT`.
+fn assert_fixture_gate<Op: Copy>(
+    send: u64,
+    server: &str,
+    table: &'static Table<Op, BadgeLayout>,
+    labels: &[u64],
+    phase: &str,
+)
+{
+    let check = GateCheck {
+        table,
+        send,
+        server,
+        phase,
+    };
+    check.refuses_unknown_label();
+    check.refuses_fault();
+    for &label in labels
+    {
+        check.refuses_extra_words(label);
+        check.refuses_extra_caps(label);
+    }
+}
+
 /// The absolute path of the directory the on-demand bind walks and names to
 /// devmgr.
 const TEST_DRIVERS_PATH: &str = "/system/tests/drivers";
@@ -589,6 +620,35 @@ fn bind_test_drivers(devmgr_bind: u64)
         ipc::devmgr_errors::SUCCESS,
         "devmgr_on_demand_bind: BIND_DRIVERS status"
     );
+}
+
+/// The bind served the `test-fault` class SEND `fault` a second fixture at
+/// ordinal 1, whose request gate refuses what its table does not admit, and
+/// none after it. Returns the SEND on it.
+fn second_fixture(fault: u64) -> u64
+{
+    // The function devmgr binds after the one whose fixture exits before its
+    // next bootstrap request: served only when devmgr's wait for that request
+    // saw the death and the bind went on.
+    let second = query_class(fault, 1, "test-fault").unwrap_or_else(|l| {
+        panic!(
+            "devmgr_on_demand_bind: test-fault ordinal 1 status {l:#x}; a bind stopped at the \
+             fixture that died before its bootstrap request leaves it unbound"
+        )
+    });
+    assert_eq!(
+        query_class(fault, 2, "test-fault"),
+        Err(ipc::devmgr_errors::NO_DEVICE),
+        "devmgr_on_demand_bind: only the two serving fixtures may be served"
+    );
+    assert_fixture_gate(
+        second,
+        "the test-fault fixture",
+        &ipc::test_fault_labels::TABLE,
+        &ipc::test_fault_labels::LABELS,
+        "devmgr_on_demand_bind",
+    );
+    second
 }
 
 /// devmgr binds a directory's drivers on demand, in a settle batch of its
@@ -679,20 +739,7 @@ fn on_demand_bind_phase(caps: &Caps)
          with a fixture that never reports ready"
     );
     assert_death_in_bootstrap_logged(caps.logd_query);
-    // The function devmgr binds after the one whose fixture exits before its
-    // next bootstrap request: served only when devmgr's wait for that request
-    // saw the death and the bind went on.
-    let second = query_class(fault, 1, "test-fault").unwrap_or_else(|l| {
-        panic!(
-            "devmgr_on_demand_bind: test-fault ordinal 1 status {l:#x}; a bind stopped at the \
-             fixture that died before its bootstrap request leaves it unbound"
-        )
-    });
-    assert_eq!(
-        query_class(fault, 2, "test-fault"),
-        Err(NO_DEVICE),
-        "devmgr_on_demand_bind: only the two serving fixtures may be served"
-    );
+    let second = second_fixture(fault);
     assert_fixture_locations(fault);
     // Take the bits of the second fixture's serving, which the query above
     // waited for, so the next wait sees the withdrawal's.
@@ -924,6 +971,16 @@ fn assert_rebind_binds_nothing(devmgr_bind: u64, fault: u64, bound: Duration) ->
 /// names the caller in a failure.
 fn call_test_dma(caps: &Caps, label: u64, phase: &str) -> ipc::IpcMessage
 {
+    let fixture = served_test_dma(caps, phase);
+    let reply = call_fixture(fixture, label)
+        .unwrap_or_else(|e| panic!("{phase}: test-dma call {label:#x} failed: {e}"));
+    let _ = syscall::cap_delete(fixture);
+    reply
+}
+
+/// The SEND on the `test-dma` fixture devmgr serves, for `phase` to delete.
+fn served_test_dma(caps: &Caps, phase: &str) -> u64
+{
     let class = caps.test_dma_class;
     assert!(
         class != 0,
@@ -931,7 +988,7 @@ fn call_test_dma(caps: &Caps, label: u64, phase: &str) -> ipc::IpcMessage
     );
     // Served once the settle of devmgr's drivers-directory pass ends, as the
     // input driver is.
-    let fixture = match await_class(class, "test-dma")
+    match await_class(class, "test-dma")
     {
         Ok(cap) => cap,
         Err(ipc::devmgr_errors::NO_DEVICE) => panic!(
@@ -939,11 +996,7 @@ fn call_test_dma(caps: &Caps, label: u64, phase: &str) -> ipc::IpcMessage
              {TEST_DEVICES_HINT}"
         ),
         Err(status) => panic!("{phase}: test-dma QUERY_DEVICE status {status:#x}"),
-    };
-    let reply = call_fixture(fixture, label)
-        .unwrap_or_else(|e| panic!("{phase}: test-dma call {label:#x} failed: {e}"));
-    let _ = syscall::cap_delete(fixture);
-    reply
+    }
 }
 
 /// A copy through a mapped page arrives; behind an IOMMU, a copy to the
@@ -1027,13 +1080,23 @@ fn assert_dma_probe(caps: &Caps, phase: &str) -> DmaProbe
     found
 }
 
-/// devmgr refuses each request on its DMA endpoint its table does not admit,
-/// sent through a copy of the fixture's own SEND.
+/// The `test-dma` fixture refuses each request on its service endpoint its table
+/// does not admit, and devmgr each request on its DMA endpoint its table does
+/// not, sent through a copy of the fixture's own SEND.
 fn dma_gate_phase(caps: &Caps)
 {
     use ipc::devmgr_dma_labels::{DMA_MAP, DMA_UNMAP, LABELS, TABLE};
     const PHASE: &str = "devmgr_dma_gate";
 
+    let fixture = served_test_dma(caps, PHASE);
+    assert_fixture_gate(
+        fixture,
+        "the test-dma fixture",
+        &ipc::test_dma_labels::TABLE,
+        &ipc::test_dma_labels::LABELS,
+        PHASE,
+    );
+    let _ = syscall::cap_delete(fixture);
     let reply = call_test_dma(caps, ipc::test_dma_labels::DMA_SEND_COPY, PHASE);
     assert_eq!(
         reply.label,

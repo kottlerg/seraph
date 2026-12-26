@@ -16,6 +16,7 @@ use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
+use crate::suspend::Suspended;
 
 pub fn phases() -> &'static [Phase]
 {
@@ -620,8 +621,8 @@ pub fn grant_retyped_unmappable_phase(_: &Caps)
 
     let info = startup_info();
     let (grant, _region_id) = request_one_page();
-    syscall::cap_create_cspace(grant, info.self_cspace, 1)
-        .expect("augment of svctest's CSpace from the grant failed");
+    syscall::pool_donate(grant, info.self_cspace, 1)
+        .expect("donation of the grant's page to svctest's CSpace failed");
 
     let range = std::os::seraph::reserve_pages(1).expect("reserve_pages");
     let va = range.va_start();
@@ -1623,10 +1624,8 @@ fn assert_draws_avoid(held: u64, draws: &[(u64, u64)], what: &str)
 /// § Physical-address surfaces): memmgr's grant reply carries a region id in
 /// place of the physical base, and the grant itself lacks `RIGHTS_MEM_PHYS`,
 /// so `CAP_INFO_MEMORY_PHYS_BASE` refuses it, alone and with the grant
-/// presented as its own credential. svctest's own `AddressSpace` cap lacks
-/// `RIGHTS_AS_READ`, so `SYS_ASPACE_QUERY` refuses to translate a page it
-/// maps, and an address space it creates from a grant is minted without that
-/// right either. The grant still maps, and its region id still releases it.
+/// presented as its own credential. The grant still maps, and its region id
+/// still releases it.
 pub fn phys_base_withheld_phase(_: &Caps)
 {
     let info = startup_info();
@@ -1666,36 +1665,11 @@ pub fn phys_base_withheld_phase(_: &Caps)
         )
     }
     .expect("phys_base_withheld: mem_map of the grant failed");
-    assert_eq!(
-        syscall::aspace_query(info.self_aspace, va),
-        Err(refused),
-        "phys_base_withheld: SYS_ASPACE_QUERY translated a page for a process without the right"
-    );
     // SAFETY: `va` is the page mapped just above, in this process's own
     // address space, and no Rust reference points into it.
     unsafe { syscall::mem_unmap(info.self_aspace, va, 1) }
         .expect("phys_base_withheld: mem_unmap of the grant failed");
     std::os::seraph::unreserve_pages(range);
-
-    let aspace_grant =
-        std::os::seraph::object_slab_retype_reclaimable(2 * syscall_abi::PAGE_SIZE, |slab| {
-            syscall::cap_create_aspace(slab, 0, 2).ok()
-        })
-        .expect("phys_base_withheld: cap_create_aspace from a grant failed");
-    let (aspace, slab_grant) = aspace_grant;
-    let aspace_rights = syscall::cap_info(aspace, syscall::CAP_INFO_TAG_RIGHTS)
-        .expect("phys_base_withheld: TAG_RIGHTS of the created address space")
-        & 0xFFFF_FFFF;
-    assert_eq!(
-        aspace_rights & syscall::RIGHTS_AS_READ,
-        0,
-        "phys_base_withheld: an address space created from a grant carries RIGHTS_AS_READ"
-    );
-    syscall::cap_delete(aspace).expect("phys_base_withheld: cap_delete of the address space");
-    if let Some(slab_grant) = slab_grant
-    {
-        std::os::seraph::object_slab_release(slab_grant);
-    }
 
     release_grant(grant, region_id);
 }
@@ -1988,7 +1962,7 @@ const PRESSURE_OWN_BIT: u64 = 1 << 5;
 /// bound: memmgr sends nothing at a steady level.
 const DRAW_ROOM_ONLY_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// How many times [`pressure_phase`] stops and starts the thread waiting in
+/// How many times [`pressure_phase`] suspends the thread waiting in
 /// [`std::os::seraph::wait_memory_pressure`].
 const PRESSURE_WAITER_STOPS: u32 = 3;
 
@@ -2096,14 +2070,14 @@ pub(crate) fn hold_low(held: &mut Vec<(u64, u64)>, target: u64) -> u64
 
 /// Spawn a helper thread that waits for the level to change
 /// ([`std::os::seraph::wait_memory_pressure`]) on the runtime's Notification
-/// `sig`, and stop and start it [`PRESSURE_WAITER_STOPS`] times, each time
-/// once it is parked in that wait; return its handle.
+/// `sig`, and suspend it and let it run on [`PRESSURE_WAITER_STOPS`] times,
+/// each time once it is parked in that wait; return its handle.
 ///
 /// At `Low` memmgr evicts pages of svctest's in the background, so the
-/// helper can be blocked on a fault at any of its own instructions, and a
-/// stop there cancels the fault's delivery, which the start makes again
-/// (`docs/fault-handling.md` § Delivery, Resume, and Kill), not the wait. So
-/// each stop is made only once [`crate::thread_util::parked_in_syscall`]
+/// helper can be blocked on a fault at any of its own instructions, where
+/// the upcall that suspends it waits for the fault to resolve and cancels no
+/// wait (`docs/fault-handling.md` § Asynchronous Upcalls). So each stop is
+/// made only once [`crate::thread_util::parked_in_syscall`]
 /// reads the helper parked in the wait, and cancels the wait, the case the
 /// phase drives. The caller keeps a
 /// registration other than the runtime's in place meanwhile, so memmgr
@@ -2142,8 +2116,7 @@ fn stop_parked_waiter(
             );
             std::thread::sleep(PRESSURE_WAITER_LOOK_GAP);
         }
-        syscall::thread_stop(waiter_cap).expect("stopping the waiter");
-        syscall::thread_start(waiter_cap).expect("starting the waiter");
+        drop(Suspended::new(&[waiter_cap], "the pressure waiter"));
     }
     waiter
 }

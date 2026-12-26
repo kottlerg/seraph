@@ -110,8 +110,8 @@ core/kernel/
 │   │   ├── object.rs           # Kernel object headers and wrappers, page pools, teardown
 │   │   ├── registry.rs         # RAM-sized CSpaceId registry arena (id → CSpace, epoch, free list)
 │   │   ├── retype.rs           # Memory-cap retype allocator (object carving)
-│   │   ├── split.rs            # Shared tail of the range-cap split syscalls
 │   │   ├── sole_reference.rs   # Sole-reference observers: the flagged count's table and drain
+│   │   ├── sub_range.rs        # The part of a range capability a derive gives the child
 │   │   └── transfer.rs         # Batched capability move (SYS_CAP_MOVE, IPC transfer)
 │   ├── entropy/                # Entropy subsystem and per-CPU CSPRNG
 │   │   ├── mod.rs              # Storage alloc, seeding, draw API (fill_bytes)
@@ -148,15 +148,16 @@ core/kernel/
 │   │   ├── stages.rs           # Stage breakdown of schedule(), the sched-stages feature
 │   │   └── run_queue.rs        # Per-CPU run queues and priority levels
 │   └── syscall/                # Syscall dispatch
-│       ├── mod.rs              # Dispatch; yield/exit/sleep, IPC-buffer and notification binding
+│       ├── mod.rs              # Dispatch; yield/exit/sleep, death-notification binding
 │       ├── cap.rs              # Capability syscall implementations
+│       ├── create.rs           # SYS_CAP_CREATE and SYS_POOL_DONATE
 │       ├── entropy.rs          # SYS_GETRANDOM, SYS_ENTROPY_CONTRIBUTE
-│       ├── hw.rs               # MMIO, IRQ, and I/O-port syscalls and their splits
+│       ├── hw.rs               # MMIO, IRQ, and I/O-port syscalls
 │       ├── ipc.rs              # IPC syscall implementations
 │       ├── klog.rs             # SYS_KERNEL_LOG_READ and SYS_KERNEL_LOG_BIND
 │       ├── long_call.rs        # When a caller-sized call stops between two batches
 │       ├── mem.rs              # Memory syscall implementations
-│       ├── pmu.rs              # SYS_PMU_INFO, SYS_PMU_CONFIGURE, SYS_PMU_BIND
+│       ├── pmu.rs              # SYS_PMU_CONFIGURE, SYS_PMU_BIND
 │       ├── sbi.rs              # SYS_SBI_CALL (riscv64)
 │       ├── sysinfo.rs          # SYS_SYSTEM_INFO
 │       └── thread.rs           # Thread lifecycle and control syscalls
@@ -224,13 +225,13 @@ bitmask. `derivation.rs` maintains the global derivation tree used for revocatio
 posts them (§ Sole-Reference Observers of the same document).
 `object.rs` defines the kernel object headers and wrappers, the page pools that back
 address-space page tables and CSpace slot pages, the CSpace body arena that funds the objects a
-split or a range-capability copy creates (its pure logic in `arena.rs`), and their allocation and
-teardown, including
-the withdrawal of the MMIO mappings an Mmio object records; `ioport_bindings.rs` records each
+memory split or a range derive creates (its pure logic in `arena.rs`), and their allocation and
+teardown, including the
+withdrawal of the MMIO mappings an Mmio object records; `ioport_bindings.rs` records each
 thread's I/O-port bindings and withdraws those made through a freed IoPort object;
 `registry.rs` is the RAM-sized arena that maps each `CSpaceId` to its live CSpace and epoch;
 `retype.rs` is the allocator that carves kernel objects out of Memory-cap
-backing; `split.rs` is the tail shared by the range-capability split syscalls;
+backing; `sub_range.rs` is the part of a range capability `SYS_CAP_DERIVE` gives the child;
 `transfer.rs` moves a capability, with its derived children, to another slot in
 batches — the mechanism behind `SYS_CAP_MOVE` and IPC capability transfer.
 See [`docs/capability-internals.md`](docs/capability-internals.md).

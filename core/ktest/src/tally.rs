@@ -12,16 +12,10 @@
 //! tally is the channel through which a child's failure reaches the
 //! verdict. [`log_error`] prints a syscall error word the way the tallies
 //! record it, [`log_cell_u64`] prints a value under a cell's name,
-//! [`await_report`] is a cell's bounded wait for a child's report bits,
-//! [`await_all`] its wait for every child's bit, and
-//! [`recv_diag`] is the diagnostic hook the cells' blocking receive loops
-//! hand their `RecvGuard`
-//! ([docs/ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure
-//! Policy).
+//! [`await_report`] is a cell's bounded wait for a child's report bits, and
+//! [`await_all`] its wait for every child's bit.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-
-use ipc::recv_guard::RecvFailureStage;
 
 use crate::TestResult;
 
@@ -107,25 +101,6 @@ pub fn log_error(label: &str, error: i64)
 {
     #[expect(clippy::cast_sign_loss, reason = "the raw error word is only logged")]
     crate::log_u64(label, error as u64);
-}
-
-/// Diagnostic hook for a cell's `RecvGuard`: log the stage and the error
-/// word. ktest logs each cell's name before running it, so the line names
-/// none. At the fatal stage the guard then calls `SYS_ASPACE_EXIT` with
-/// `EXIT_RECV_WEDGE`, which records the end of ktest's address space and
-/// ends the calling thread alone, with that exit reason: the kernel stops no
-/// other thread, and ktest has no procmgr to reap the rest of the process
-/// (core/kernel/docs/syscalls.md § `SYS_ASPACE_EXIT`). Every cell wait
-/// that depends on the receiver is bounded or polls its exit, so the dead
-/// receiver fails the cell's round rather than hanging the harness.
-pub fn recv_diag(stage: RecvFailureStage, error: i64)
-{
-    let label = match stage
-    {
-        RecvFailureStage::First => "blocking receive failing, backing off; error=",
-        RecvFailureStage::Fatal => "blocking receive wedged, exiting; error=",
-    };
-    log_error(label, error);
 }
 
 /// Each [`await_report`] or [`await_all`] waits in slices of this many

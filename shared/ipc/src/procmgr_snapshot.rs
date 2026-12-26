@@ -267,13 +267,13 @@ pub struct Run
     pub object_page: u64,
 }
 
-/// One thread's state as the capture read it under the hold: the
-/// `SYS_THREAD_READ_REGS` register file and its state word, and the
-/// `SYS_THREAD_READ_EXT_REGS` image.
+/// One thread's state as the capture read it under the hold: its
+/// `SYS_THREAD_READ_REGS` image, split into the general registers and the
+/// extended state, and the state word read with it.
 ///
 /// In the layout a record is [`THREAD_HEAD_BYTES`] of head (the index, the
-/// state, the register file's bytes, the extended state's bytes), then the
-/// register file and the extended state, each padded with zeros to 8 bytes.
+/// state, the general registers' bytes, the extended state's bytes), then the
+/// general registers and the extended state, each padded with zeros to 8 bytes.
 /// The records follow one another in ascending index order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadRecord<'a>

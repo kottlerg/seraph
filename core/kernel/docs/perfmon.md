@@ -58,13 +58,13 @@ execution, a disclosure channel. Each hart probes this itself first
 reads `sie` back and clears the bit. The bit holds only on a hart with Sscofpmf whose firmware
 delegates that interrupt to S-mode; a hart where it reads back zero, including one whose firmware
 has Sscofpmf but keeps the interrupt, reports no counters. Harts that differ report different
-descriptions, each its own through `SYS_PMU_INFO` on that CPU. The delegated overflow interrupt
-is also what the kernel's reserved counter needs. On a hart with Smcntrpmf, OpenSBI answers
-`Cycles` or `Instructions` with the fixed `cycle` or `instret` counter when no offered counter
-counts it, after writing the request's inhibit flags into that counter's `mcyclecfg` or
-`minstretcfg`. Such an answer is no claim (`pmu::riscv::claimed_index`): the claim flags never clear
-or start a counter, so the fixed counter's value is untouched, and its filter is written back at
-once to the one bring-up gives it, counting every mode but M-mode (`reset_fixed`).
+descriptions, each its own through `SYS_CAP_INFO` (`CAP_INFO_PMU_COUNTERS`) on that CPU. The
+delegated overflow interrupt is also what the kernel's reserved counter needs. On a hart with
+Smcntrpmf, OpenSBI answers `Cycles` or `Instructions` with the fixed `cycle` or `instret` counter
+when no offered counter counts it, after writing the request's inhibit flags into that counter's
+`mcyclecfg` or `minstretcfg`. Such an answer is no claim (`pmu::riscv::claimed_index`): the claim
+flags never clear or start a counter, so the fixed counter's value is untouched, and its filter is
+written back at once to the one bring-up gives it, counting every mode but M-mode (`reset_fixed`).
 
 A configuration replaces the CPU's previous one, whoever made it: its counters are stopped at
 zero (released, on riscv64) before the new events are programmed. A configuration of no events

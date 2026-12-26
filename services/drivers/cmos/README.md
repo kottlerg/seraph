@@ -59,18 +59,18 @@ report, and withdraws it when the driver dies.
 
 ## IPC Interface
 
-* **`rtc_labels::RTC_GET_EPOCH_TIME`** — no payload. The driver
-  re-reads the CMOS hardware on every request (no caching). Caller's
+* **`rtc_labels::RTC_GET_EPOCH_TIME`** — no data word and no cap. The
+  driver re-reads the CMOS hardware on every request (no caching). Caller's
   badge must carry `rtc_labels::READ_AUTHORITY`
   ([devmgr](../../devmgr/docs/responsibilities.md#responsibilities) stamps it
-  on every SEND minted from `QUERY_DEVICE` on the `rtc` class); the driver replies
-  `rtc_errors::UNAUTHORIZED` otherwise. Reply label is a
+  on every SEND minted from `QUERY_DEVICE` on the `rtc` class). Reply label is a
   [`rtc_errors`](../../../shared/ipc/src/rtc_errors.rs) status code; on
   `SUCCESS`, `data[0]` is `u64` microseconds since the Unix epoch.
 
-No label takes a cap. devmgr's client SENDs carry `GRANT`, so a request can carry caps; the
-driver deletes every cap a request carries before it serves it, whatever the label or badge, and
-any other label is answered `rtc_errors::UNKNOWN_OPCODE`.
+The driver's request gate ([docs/ipc-design.md](../../../docs/ipc-design.md) § Request Contract)
+checks every request against `rtc_labels::TABLE` and answers any other request
+`ipc::gate::REQUEST_REFUSED`. devmgr's client SENDs carry `GRANT`, so a refused request can carry
+caps; the gate deletes them.
 
 The driver does not maintain a wall-clock offset or compute drift;
 that is `timed`'s responsibility.

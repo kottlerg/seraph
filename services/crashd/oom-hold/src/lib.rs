@@ -37,7 +37,7 @@
 //! A redirected fault reaches its slot's endpoint only when its thread next
 //! runs, so a hold ends when its memory is there only once its fault has
 //! arrived ([`Holds::arrived`]). A
-//! held fault the kernel withdraws from its slot after it arrived (a stop, a
+//! held fault the kernel withdraws from its slot after it arrived (a
 //! destroy, a rebind) ends with nothing to answer and is not remembered; one
 //! that has not arrived when its stall passes is undelivered, and its slot's
 //! endpoint is replaced before the slot is used again. The state takes the time as an argument
@@ -507,15 +507,15 @@ impl Holds
     /// no fault, or when its memory came back before the fault arrived, which
     /// keeps the hold until the fault arrives or its deadline passes.
     ///
-    /// A fault found is resumed when its memory came back, and remembered for the
-    /// repeat rule until its deadline, or declined when its deadline passed.
-    /// One re-asked is resumed and remembered as well, and its slot kept for
-    /// its repeat as [`Holds::admit`] says.
-    /// Nothing found after the fault arrived means it was withdrawn: its
-    /// thread was stopped (a debugger's attach), destroyed with its process,
-    /// or its exception class rebound, and the kernel ended or redelivered
-    /// it, so crashd neither replies to it nor remembers it. Nothing found
-    /// at the deadline before the fault arrived leaves it undelivered.
+    /// A fault found is resumed when its memory came back, and remembered for
+    /// the repeat rule until its deadline, or declined when its deadline
+    /// passed. One re-asked is resumed and remembered as well, and its slot
+    /// kept for its repeat as [`Holds::admit`] says. Nothing found after the
+    /// fault arrived means it was withdrawn: its thread was destroyed with its
+    /// process, or its exception class rebound (a debugger's attach), and the
+    /// kernel ended or redelivered it, so crashd neither replies to it nor
+    /// remembers it. Nothing found at the deadline before the fault arrived
+    /// leaves it undelivered.
     pub fn end(&mut self, slot: usize, why: Why, found: Found) -> Option<Ended>
     {
         let cell = self.held.get_mut(slot)?;
@@ -946,7 +946,7 @@ mod tests
     #[test]
     fn a_withdrawn_fault_frees_its_slot_and_is_not_remembered()
     {
-        // A debugger's attach stops the held thread, or its process is
+        // A debugger's attach rebinds the held thread, or its process is
         // destroyed: the slot's endpoint holds nothing when crashd ends the
         // hold, whichever way it ends.
         let mut holds = Holds::new(STALL);

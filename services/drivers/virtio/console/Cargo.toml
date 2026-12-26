@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-# Host-testable gate and receive-buffer logic (bins are test = false).
+# Host-testable receive-buffer logic (bins are test = false).
 [lib]
 name = "virtio_console"
 path = "src/lib.rs"

@@ -189,9 +189,7 @@ fn partition(vfsd: u64, ipc_buf: *mut u64) -> u64
 /// The partition's geometry from the block driver.
 fn geometry(partition: u64, ipc_buf: *mut u64) -> Geometry
 {
-    let msg = IpcMessage::builder(blk_labels::BLK_GET_GEOMETRY)
-        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
-        .build();
+    let msg = IpcMessage::new(blk_labels::BLK_GET_GEOMETRY);
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(partition, &msg, ipc_buf) }
         .unwrap_or_else(|e| fail(format_args!("BLK_GET_GEOMETRY failed, err={e}")));
@@ -234,8 +232,7 @@ fn buffer(partition: u64, ipc_buf: *mut u64, lost: &mut bool) -> Buffer
     let lent = syscall::cap_derive(cap, syscall::RIGHTS_MEM_MAP_RW)
         .unwrap_or_else(|e| fail(format_args!("buffer lent cap derive failed, err={e}")));
     let msg = IpcMessage::builder(blk_labels::BLK_REGISTER_REGION)
-        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
-        .word(1, blk_labels::REGION_DEVICE_READS_WRITES)
+        .word(0, blk_labels::REGION_DEVICE_READS_WRITES)
         .cap(lent)
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
@@ -340,10 +337,9 @@ fn call(ep: u64, msg: &IpcMessage, what: &str) -> IpcMessage
 fn transfer(swap: &Swap, label: u64, extent: Extent, buf: &Buffer) -> Transfer
 {
     let msg = IpcMessage::builder(label)
-        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
-        .word(1, extent.lba)
-        .word(2, extent.count)
-        .word(3, 0)
+        .word(0, extent.lba)
+        .word(1, extent.count)
+        .word(2, 0)
         .build();
     let live = |cap: u64| syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_ok();
     loop

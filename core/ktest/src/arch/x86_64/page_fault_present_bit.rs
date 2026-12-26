@@ -205,7 +205,7 @@ impl Access
 )]
 fn expect_fault(ctx: &TestContext, ep: u64, child_th: u64, va: u64, access: Access) -> TestResult
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "page_fault_present_bit: ipc_recv failed")?;
     if msg.label != FAULT_LABEL || msg.badge != FAULT_BADGE || msg.word(0) != FAULT_KIND_VM
@@ -237,7 +237,7 @@ fn expect_fault(ctx: &TestContext, ep: u64, child_th: u64, va: u64, access: Acce
     }
 
     let mut regs = [0u8; BUF];
-    thread_read_regs(child_th, &mut regs[..BUF])
+    thread_read_regs(child_th, 0, &mut regs[..BUF])
         .map_err(|_| "page_fault_present_bit: thread_read_regs failed")?;
     let next_ip = ip
         .checked_add(2)
@@ -248,7 +248,7 @@ fn expect_fault(ctx: &TestContext, ep: u64, child_th: u64, va: u64, access: Acce
     // function, on the child's own stack.
     unsafe { thread_write_regs(child_th, &regs[..BUF]) }
         .map_err(|_| "page_fault_present_bit: thread_write_regs failed")?;
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
         .map_err(|_| "page_fault_present_bit: ipc_reply(RESUME) failed")
 }

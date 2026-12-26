@@ -309,7 +309,7 @@ fn start_and_wake(
     let _ = notification_wait_timeout(done, 1);
     *worker = match rt
     {
-        Some(level) => spawn::new_child_at(ctx, ctx.sched_control_cap, level),
+        Some(level) => spawn::new_child_at(ctx, ctx.sched_control_cap, level, 0),
         None => spawn::new_child(ctx),
     }
     .map_err(|_| "numa_wake_placement: spawn worker failed")?;

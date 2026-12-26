@@ -253,7 +253,8 @@ fn bench_context_switch_harness(ctx: &crate::TestContext, h: &mut Harness)
         return h.skip(NAME, "cap_create_notification failed");
     };
     // PRIORITY_MAX == INIT_PRIORITY: the level this (init-loaded) thread runs at.
-    let Ok(mut child) = spawn::new_child_at(ctx, ctx.sched_control_cap, syscall_abi::PRIORITY_MAX)
+    let Ok(mut child) =
+        spawn::new_child_at(ctx, ctx.sched_control_cap, syscall_abi::PRIORITY_MAX, 0)
     else
     {
         cap_delete(done).ok();
@@ -424,7 +425,7 @@ fn iopb_pair(
     {
         // PRIORITY_MAX == INIT_PRIORITY: the level of the harness, which
         // waits, and of each other.
-        *child = spawn::new_child_at(ctx, ctx.sched_control_cap, syscall_abi::PRIORITY_MAX)
+        *child = spawn::new_child_at(ctx, ctx.sched_control_cap, syscall_abi::PRIORITY_MAX, 0)
             .map_err(|_| "a child could not be created")?;
         *handle = cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
             .map_err(|_| "cap_copy into a child failed")?;
@@ -433,7 +434,7 @@ fn iopb_pair(
     {
         // The bind takes the timer's port-binding table from its `CSpace`'s
         // growth budget, which `new_child_at` sizes for a few caps alone.
-        syscall::cap_create_cspace(
+        syscall::pool_donate(
             ctx.memory_base,
             timer.cs,
             syscall_abi::IOPORT_BINDING_TABLE_PAGES,

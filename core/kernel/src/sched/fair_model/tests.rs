@@ -117,7 +117,7 @@ fn events(m: &Model, levels: &[u8]) -> Vec<Event>
     all.retain(|&e| {
         let owes = ticks(m, e).is_some_and(|cpu| {
             let c = &m.cpus[cpu];
-            c.displaced || c.owes || c.stale
+            c.displaced || c.owes
         });
         m.enabled(e) && !owes
     });
@@ -796,6 +796,53 @@ fn a_server_raised_after_its_answer_leaves_once_it_has_run_its_new_quantum()
         run.apply(Event::ReplyReceive(0));
     }
     panic!("the answered caller never ran");
+}
+
+/// A server, a caller on a long slice and a thread that computes, on one CPU.
+const LENDER: Threads = &[(2, Some(0)), (20, Some(0)), (2, Some(0))];
+
+// Defect caught: a thread lowered as it runs that leaves its CPU before the
+// return that applies the level, and has more than one quantum of its old level
+// run on what it held; or a bit left for the next thread that changes it.
+#[test]
+fn a_lowered_thread_that_calls_before_its_return_lends_one_old_quantum_at_most()
+{
+    let mut run = Pair::new(1, LENDER);
+    run.apply_all(&[Event::Wake(0, 0), Event::Dispatch(0), Event::Receive(0)]);
+    run.apply_all(&[Event::Wake(1, 0), Event::Dispatch(0), Event::Wake(2, 0)]);
+    run.apply_all(&[Event::Level(1, 2), Event::Call(0, 0)]);
+    assert_eq!(run.model.cpus[0].runs, Some(0), "the server runs");
+    assert!(
+        run.model.cpus[0].stale,
+        "the bit outlives the caller's stay"
+    );
+    let held = run.model.threads[0].slice;
+    run.apply(Event::Return(0));
+    assert_eq!(run.model.threads[0].slice, held);
+    let mut lent = 0;
+    while run.model.threads[0].turn.callers()
+    {
+        lent += 1;
+        run.apply_all(&[Event::Tick(0), Event::Return(0)]);
+    }
+    assert_eq!(lent, 20);
+    // From its next turn on the caller runs quanta of its new level.
+    for _ in 0..200
+    {
+        if run.model.cpus[0].runs == Some(0)
+        {
+            run.apply(Event::ReplyReceive(0));
+        }
+        else if run.model.cpus[0].runs.is_none()
+        {
+            run.apply(Event::Dispatch(0));
+        }
+        else
+        {
+            run.apply_all(&[Event::Tick(0), Event::Return(0)]);
+        }
+    }
+    assert!(run.model.threads[1].slice <= 2);
 }
 
 /// As [`REFILLED`], with a second caller on the first CPU and a thread that

@@ -39,10 +39,10 @@ static mut CHILD_STACK: ChildStack = ChildStack::ZERO;
 
 pub fn run(ctx: &TestContext) -> TestResult
 {
-    let Some(held) = super::ioport::carve_port_range(PORT, 1)
+    let Some(held) = super::ioport::derive_ports(PORT, 1)
     else
     {
-        crate::log("integration::ioport_revoke SKIP (cannot carve port 0x4D0)");
+        crate::log("integration::ioport_revoke SKIP (cannot derive port 0x4D0)");
         return Ok(());
     };
     let result = check(ctx, held);

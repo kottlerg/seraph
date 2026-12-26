@@ -13,7 +13,7 @@
 //! syscall's use of the buffer ends before the next one's begins.
 //!
 //! Users: `SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM` and
-//! `SYS_THREAD_READ_EXT_REGS` stage the bytes they move, and
+//! `SYS_THREAD_READ_REGS` stage the bytes they move, and
 //! `SYS_THREAD_LIST_PAGES` the runs it builds ([`thread_mem`]), and
 //! `SYS_CAP_REVOKE` snapshots each batch's revoked objects
 //! ([`revoke_snapshot`]).

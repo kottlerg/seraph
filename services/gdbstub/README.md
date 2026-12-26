@@ -90,10 +90,11 @@ Framing, command parsing, and the target descriptions are `shared/gdb-rsp`
    `procmgr_labels::DEBUGGER_TABLE`, so only a fault of a thread it bound is a stop ([procmgr IPC
    Interface](../procmgr/docs/ipc-interface.md) § Label 20: `ATTACH_PROCESS`). A thread whose bind
    fails keeps its place in the table, so the indices after it stay those of procmgr's list, and is
-   not shown to GDB. A refused or failed page deletes the caps already taken and has procmgr drop
-   the watch again (`DETACH_PROCESS`). A list whose walk a thread's exit can have torn ([Stop
-   Model](#stop-model), Crediting a stop) is taken again, `REFRESH_TRIES` walks in all; the attach
-   keeps a list still torn then and refreshes its table no more.
+   not shown to GDB. A refused or failed page, that of a process held for its core dump included,
+   deletes the caps already taken and has procmgr drop the watch again (`DETACH_PROCESS`). A list
+   whose walk a thread's exit can have torn ([Stop Model](#stop-model), Crediting a stop) is taken
+   again, `REFRESH_TRIES` walks in all; the attach keeps a list still torn then and refreshes its
+   table no more.
 5. It stops every thread ([Stop Model](#stop-model)) and logs
    `attached to <name>`. A target its creator had not started at that
    all-stop's last read of it, at most `START_POLL` before its end, holds no stop, and once

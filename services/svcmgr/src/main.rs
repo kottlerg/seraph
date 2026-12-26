@@ -260,13 +260,13 @@ fn observe_core_deaths(info: &StartupInfo, pending: &[PendingRegistration]) -> u
 /// whether either bound.
 fn bind_core_member(queue: u64, name: &str, thread: u64, aspace: u64, correlator: u64) -> bool
 {
-    let thread_bound = syscall::thread_bind_notification(thread, queue, correlator).is_ok();
+    let thread_bound = syscall::cap_bind_death(thread, queue, correlator).is_ok();
     if !thread_bound
     {
         crate::log!(error: "main-thread core-death observer of {name} not bound");
     }
     let aspace_bound = aspace != 0
-        && syscall::aspace_bind_notification(
+        && syscall::cap_bind_death(
             aspace,
             queue,
             correlator | ipc::pwrmgr_labels::CORE_DEATH_ADDRESS_SPACE,

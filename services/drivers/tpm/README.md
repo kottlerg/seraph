@@ -15,7 +15,7 @@ tpm/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs                 # Interface id, TPM2_GetRandom loop, READ gate (host-tested)
+    ├── lib.rs                 # Interface id, TPM2_GetRandom loop (host-tested)
     ├── command.rs             # TPM2 command marshalling, response checks (host-tested)
     ├── regs.rs                # Register access, wait bound, and fault types the interfaces run on
     ├── fifo.rs                # FIFO (TIS) interface state machine (host-tested)
@@ -47,15 +47,16 @@ Responsibilities](../../devmgr/docs/responsibilities.md#responsibilities)).
 
 ## Messages
 
-Synchronous call/reply (`SYS_IPC_CALL`). The label, its reply codec, the right and the error
-codes live in [`shared/hwrng-protocol`](../../../shared/hwrng-protocol/README.md), which
-specifies the wire shape. No label takes a cap: the driver deletes every cap a request carries
-before it replies.
+Synchronous call/reply (`SYS_IPC_CALL`). The label, its reply codec, the right, the gate table
+and the error codes live in [`shared/hwrng-protocol`](../../../shared/hwrng-protocol/README.md),
+which specifies the wire shape. The driver's request gate checks every request against
+`hwrng_protocol::TABLE` and answers any other request than the one below
+`ipc::gate::REQUEST_REFUSED` at once, its caps deleted, before a command reaches the TPM.
 
 ### Label 1: `READ`
 
-**Request:** `data[0]` is `n`, the most bytes the caller takes. Gated by `READ_AUTHORITY`: a
-caller whose badge lacks it gets `UNAUTHORIZED` (`2`) at once, and no command reaches the TPM.
+**Request:** `data[0]` is `n`, the most bytes the caller takes; no cap. The caller's badge must
+carry `READ_AUTHORITY`.
 
 **Reply (`SUCCESS`):** `data[0]` is the byte count `k`, at most `min(n, MAX_READ_BYTES)`
 (504), and the bytes follow from `data[1]`, packed little-endian. A read sends

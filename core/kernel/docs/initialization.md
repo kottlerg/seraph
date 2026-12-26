@@ -296,8 +296,8 @@ address, the reason, and the span's end.
 1. No kernel heap is set up: the kernel runs no `GlobalAlloc`, and every
    kernel-object body is carved out of a Memory capability by retype
    (`core/kernel/src/cap/retype.rs`) — the SEED reserve for the objects the boot mints from
-   Phase 7 on, a caller-supplied capability at each `cap_create_*` syscall — or placed in a
-   chunk of the body arena of the `CSpace` a split or range-capability copy inserts into
+   Phase 7 on, a caller-supplied capability at each `SYS_CAP_CREATE` or `SYS_CAP_CREATE_THREAD` — or
+   placed in a chunk of the body arena of the `CSpace` a memory split or range derive inserts into
    ([capability-internals.md](capability-internals.md) § Body Arena).
    The phase carries no setup cost; the machinery is live once `SEED_MEMORY`
    is installed in Phase 7.
@@ -645,8 +645,8 @@ Phase 7.
    pages: one wrapper page plus a slot-page pool holding at least every capability body the boot
    mints (`boot_body_bound`), ROOT_CSPACE_BOOT_EXTRA_SLOTS = 4 (slot 0 and init's AddressSpace,
    Thread and CSpace caps), and ROOT_CSPACE_INIT_HEADROOM_SLOTS = 1280 slots for init's bootstrap,
-   and ROOT_CSPACE_BODY_PAGES = 1 page for the body of init's first split, after which init funds
-   its own bodies) and register it as CSpace id 0:
+   and ROOT_CSPACE_BODY_PAGES = 1 page for the body of init's first memory split, after which
+   init funds its own bodies) and register it as CSpace id 0:
    - Slot 0 is permanently null
 3. Populate the root CSpace with initial capabilities:
    a. Memory capabilities for the RAM drained from the buddy allocator in step 1: one per
@@ -663,13 +663,13 @@ Phase 7.
       Userspace narrows these into per-device sub-caps and distributes them
       to drivers.
    c. One SchedControl capability spanning the full userspace priority range
-      `[1, PRIORITY_MAX]` — holding it (plus its band) authorises setting thread
-      priorities within that band. Init splits it into a baseline band and an
-      elevated remainder and delegates copies per policy (see
+      `[1, PRIORITY_MAX]` — holding it (plus its band) authorises creating a thread at a priority
+      within that band. Init narrows it by derivation into a baseline band and an
+      elevated remainder and delegates derivations per policy (see
       [capability-model.md § SchedControl](../../../docs/capability-model.md))
    d. One root Interrupt range capability (Notify and Mint rights) covering every valid
       IRQ id on the architecture (ROOT_IRQ_COUNT: 32768 on both);
-      userspace narrows it to single-IRQ children via SYS_IRQ_SPLIT.
+      userspace narrows it to single-IRQ children via SYS_CAP_DERIVE.
    e. Map-only Memory capabilities over firmware tables (not retypable, not
       buddy-backed): one per `AcpiReclaimable` memory-map region (as many
       as the map reports), then the page holding `BootInfo.acpi_rsdp`, then the
@@ -682,7 +682,7 @@ Phase 7.
       64K I/O port space, which init subdivides for services that need port
       I/O; or one SbiControl capability (RISC-V only) carrying every
       sanctioned SBI right, for init to forward sanctioned SBI extensions and
-      attenuate per-consumer copies.
+      attenuate per-consumer derivations.
    g. One EntropyControl capability carrying Contribute, authorising the holder to
       contribute bytes to the entropy pool through SYS_ENTROPY_CONTRIBUTE; init finds it by
       its `CapDescriptor` (`CapType::EntropyControl`, `aux0 = aux1 = 0`)
@@ -690,9 +690,9 @@ Phase 7.
       through SYS_KERNEL_LOG_READ and to bind a notification to it through SYS_KERNEL_LOG_BIND;
       init finds it by its `CapDescriptor` (`CapType::KernelLog`, `aux0 = aux1 = 0`)
    i. One PmuControl capability carrying Configure, authorising the holder to describe,
-      configure and bind the user performance counters through SYS_PMU_INFO,
-      SYS_PMU_CONFIGURE and SYS_PMU_BIND; init finds it by its `CapDescriptor`
-      (`CapType::PmuControl`, `aux0 = aux1 = 0`)
+      configure and bind the user performance counters through SYS_CAP_INFO
+      (CAP_INFO_PMU_COUNTERS), SYS_PMU_CONFIGURE and SYS_PMU_BIND; init finds it by its
+      `CapDescriptor` (`CapType::PmuControl`, `aux0 = aux1 = 0`)
    j. Memory capabilities for the boot module images, via
       `cap::mint_module_memory_caps` (one per `BootInfo.modules` entry), which
       also writes each module's name entry into the `InitInfo` module-name
@@ -1081,11 +1081,11 @@ Secondary CPU failures after Phase 9 (user-mode entry) are handled by `fatal()` 
 that CPU only; the BSP and other CPUs continue until one needs the halted CPU: it acks no
 further IPI, so the next TLB shootdown that names it ends in the IPI watchdog's `fatal` (see
 [scheduling-internals.md](scheduling-internals.md#ipi-watchdog-ladder) § IPI Watchdog Ladder).
-A teardown of the thread it interrupted does not complete, and a stop of it does not return
-through its drain until a teardown commits `Exited` over it (see
+A teardown of the thread it interrupted does not complete, and a `SYS_ASPACE_HOLD` of its address
+space does not return (see
 [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)
 § `dealloc_object(Thread)` Drain Protocol, invariant 3, and
-[§ `sys_thread_stop` Cross-CPU Stop Protocol](thread-lifecycle-and-sleep.md#sys_thread_stop-cross-cpu-stop-protocol)).
+[§ Address-Space Hold](thread-lifecycle-and-sleep.md#address-space-hold)).
 The expiry of the halted CPU's own sleep list and carry queue ends with it, as for the BSP above.
 
 ---

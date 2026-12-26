@@ -5,7 +5,7 @@
 
 //! Integration: `SYS_ASPACE_EXIT` from any thread ends its address space as
 //! a terminal fault does (core/kernel/docs/syscalls.md § `SYS_ASPACE_EXIT`
-//! and § `SYS_ASPACE_BIND_NOTIFICATION`; kernel side: `sys_aspace_exit`,
+//! and § `SYS_CAP_BIND_DEATH`; kernel side: `sys_aspace_exit`,
 //! which calls `sched::record_aspace_end` before the caller's `Exited`
 //! commit and posts the space's observers after its thread observers).
 //!
@@ -29,9 +29,9 @@
 //! `CAP_INFO_ASPACE_END`; one that posts the space per end fails the count.
 
 use syscall::{
-    aspace_bind_notification, cap_create_aspace, cap_create_cspace, cap_create_thread, cap_delete,
-    cap_info, event_queue_create, event_queue_create_observed, event_try_recv,
-    event_try_recv_death, thread_bind_notification, thread_configure, thread_sleep, thread_start,
+    cap_bind_death, cap_create_aspace, cap_create_cspace, cap_create_thread, cap_delete, cap_info,
+    event_queue_create, event_queue_create_observed, event_try_recv, event_try_recv_death,
+    thread_configure, thread_sleep, thread_start,
 };
 use syscall_abi::{
     CAP_INFO_ASPACE_END, CAP_INFO_THREAD_STATE, EXIT_FAULT_BASE, SyscallError, THREAD_STATE_ALIVE,
@@ -194,7 +194,7 @@ fn round(ctx: &TestContext, code: u32) -> TestResult
     let late = event_queue_create(ctx.memory_base, CAPACITY)
         .map_err(|_| "aspace_exit_notification: event_queue_create failed")?;
     caps.queues[2] = late;
-    aspace_bind_notification(caps.aspace, late, LATE_CORR)
+    cap_bind_death(caps.aspace, late, LATE_CORR)
         .map_err(|_| "aspace_exit_notification: bind onto the ended space failed")?;
     expect_one(late, LATE_CORR, reason, "the late-bound observer")
 }
@@ -204,11 +204,11 @@ fn round(ctx: &TestContext, code: u32) -> TestResult
 fn setup(ctx: &TestContext, code: u32) -> Result<RoundCaps, &'static str>
 {
     let mut caps = RoundCaps {
-        aspace: cap_create_aspace(ctx.memory_base, 0, 8)
+        aspace: cap_create_aspace(ctx.memory_base, 8)
             .map_err(|_| "aspace_exit_notification: cap_create_aspace failed")?,
         ..RoundCaps::default()
     };
-    caps.cspace = cap_create_cspace(ctx.memory_base, 0, 4)
+    caps.cspace = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "aspace_exit_notification: cap_create_cspace failed")?;
     caps.stub = Some(crate::spawn::install_stub(
         ctx,
@@ -223,12 +223,12 @@ fn setup(ctx: &TestContext, code: u32) -> Result<RoundCaps, &'static str>
         *queue = event_queue_create_observed(ctx.memory_base, CAPACITY, 1)
             .map_err(|_| "aspace_exit_notification: event_queue_create failed")?;
     }
-    aspace_bind_notification(caps.aspace, caps.queues[0], ASPACE_CORR)
-        .map_err(|_| "aspace_exit_notification: aspace_bind_notification failed")?;
+    cap_bind_death(caps.aspace, caps.queues[0], ASPACE_CORR)
+        .map_err(|_| "aspace_exit_notification: cap_bind_death failed")?;
     let entries = [SPIN_VA, STUB_VA, UNMAPPED_ENTRY];
     for (slot, entry) in caps.threads.iter_mut().zip(entries)
     {
-        let thread = cap_create_thread(ctx.memory_base, caps.aspace, caps.cspace, 0, 0)
+        let thread = cap_create_thread(ctx.memory_base, caps.aspace, caps.cspace, 0, 0, 0)
             .map_err(|_| "aspace_exit_notification: cap_create_thread failed")?;
         *slot = thread;
         // SAFETY: the thread is bound to the dedicated address space created
@@ -237,8 +237,8 @@ fn setup(ctx: &TestContext, code: u32) -> Result<RoundCaps, &'static str>
         unsafe { thread_configure(thread, entry, STACK, 0) }
             .map_err(|_| "aspace_exit_notification: thread_configure failed")?;
     }
-    thread_bind_notification(caps.threads[1], caps.queues[1], THREAD_CORR)
-        .map_err(|_| "aspace_exit_notification: thread_bind_notification failed")?;
+    cap_bind_death(caps.threads[1], caps.queues[1], THREAD_CORR)
+        .map_err(|_| "aspace_exit_notification: cap_bind_death failed")?;
     if cap_info(caps.aspace, CAP_INFO_ASPACE_END) != Ok(0)
     {
         return Err("aspace_exit_notification: a fresh space read ended");

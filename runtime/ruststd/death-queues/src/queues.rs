@@ -7,7 +7,7 @@
 //!
 //! Each death-observer bind takes one node from the pool of the queue it
 //! names, and a queue's pool is fixed when the queue is created
-//! (`SYS_CAP_CREATE_EVENT_Q`). [`DeathQueues`] keeps the queues its user has
+//! (`SYS_CAP_CREATE`). [`DeathQueues`] keeps the queues its user has
 //! created and decides where a bind goes: the newest queue first, then the
 //! older ones, whose nodes return as their observed threads and address
 //! spaces are destroyed, and, only when every queue refuses for want of a

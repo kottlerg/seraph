@@ -216,7 +216,7 @@ fn rounds(
         }
         else
         {
-            spawn::new_child_at(ctx, ctx.sched_control_cap, WORKER_PRIORITY)
+            spawn::new_child_at(ctx, ctx.sched_control_cap, WORKER_PRIORITY, 0)
         }
         .map_err(|_| "rt_wake_placement: spawn spinner failed")?;
         start(spinner, spinner_entry, slot.saturating_add(1), 0, cpu)?;
@@ -230,7 +230,7 @@ fn rounds(
     let worker = worker
         .first_mut()
         .ok_or("rt_wake_placement: no worker slot")?;
-    *worker = spawn::new_child_at(ctx, ctx.sched_control_cap, WORKER_PRIORITY)
+    *worker = spawn::new_child_at(ctx, ctx.sched_control_cap, WORKER_PRIORITY, 0)
         .map_err(|_| "rt_wake_placement: spawn worker failed")?;
     let me = cap_copy(worker.th, worker.cs, syscall_abi::RIGHTS_THREAD_CONTROL)
         .map_err(|_| "rt_wake_placement: cap_copy thread failed")?;

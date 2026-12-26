@@ -2140,10 +2140,10 @@ mod tests
     #[test]
     fn the_selection_reaches_ktest_builds_only()
     {
-        let focused = build_args(BuildComponent::All, Some("stress::stop_"));
+        let focused = build_args(BuildComponent::All, Some("stress::waiter_"));
         assert_eq!(
             selection_env(&focused, &["init", "ktest"]),
-            Some((KTEST_SELECTION_VAR, "stress::stop_".to_string()))
+            Some((KTEST_SELECTION_VAR, "stress::waiter_".to_string()))
         );
         assert_eq!(selection_env(&focused, &["init", "procmgr"]), None);
         assert_eq!(

@@ -283,7 +283,7 @@ mod tests
             }
             if self.fault == Some(Fault::Retire)
             {
-                return Step::of_retire(Ok(ipc::blk_errors::LABEL_VERSION_MISMATCH));
+                return Step::of_retire(Ok(ipc::gate::REQUEST_REFUSED));
             }
             Step::of_retire(self.serve_retire(cap))
         }
@@ -447,11 +447,12 @@ mod tests
     #[test]
     fn a_retire_reply_counts_an_already_retired_badge_as_done()
     {
-        use ipc::blk_errors::{LABEL_VERSION_MISMATCH, OUT_OF_BOUNDS, SUCCESS};
+        use ipc::blk_errors::{OUT_OF_BOUNDS, SUCCESS};
+        use ipc::gate::REQUEST_REFUSED;
         use syscall_abi::SyscallError;
         assert_eq!(Step::of_retire(Ok(SUCCESS)), Step::Done);
         assert_eq!(Step::of_retire(Ok(OUT_OF_BOUNDS)), Step::Done);
-        assert_eq!(Step::of_retire(Ok(LABEL_VERSION_MISMATCH)), Step::Failed);
+        assert_eq!(Step::of_retire(Ok(REQUEST_REFUSED)), Step::Failed);
         assert_eq!(
             Step::of_retire(Err(SyscallError::NoReceiver as i64)),
             Step::DriverGone

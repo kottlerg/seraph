@@ -80,7 +80,10 @@ pub const END_QUEUE_PRESENT: u64 = 19;
 /// `procmgr_labels::STOP` or `STOP_SELF` refused: a hold procmgr did not take
 /// holds the space. `procmgr_labels::START_PROCESS` refused: the process is a
 /// member of a stopped job, and the kernel refused the hold it would start
-/// under; it is not started.
+/// under; it is not started. `procmgr_labels::HOLD_FAULTED` refused: another
+/// dump, or a hold procmgr did not take, holds the space, or the hold was
+/// interrupted. `procmgr_labels::ATTACH_PROCESS` with a debugger's watch
+/// refused: a dump holds the process.
 pub const SPACE_HELD: u64 = 20;
 /// A charge procmgr made for the request on a process's memmgr account (the
 /// child's for a create, the sender's for a request on its own account) was

@@ -14,26 +14,26 @@ endpoint, the devmgr query cap, and the device's DMA capability.
 
 The driver checks the device's identification register, binds its interrupt to a notification of its
 own (`SYS_IRQ_REGISTER`), reports ready, and answers `ipc::test_dma_labels::INTERRUPT_PROBE`,
-`INTERRUPT_CHURN`, `FIXTURE_EXIT`, `DMA_PROBE`, `MSI_FORGE`, `DMA_STREAM_START`,
-`DMA_STREAM_COUNT` and `DMA_STREAM_STOP`. The interrupt probe has the device
-raise its interrupt (register `0x60`), waits for the notification for at most
-`test_dma_labels::INTERRUPT_WAIT_MS`, acknowledges it at the device (register `0x64`) and with
-`SYS_IRQ_ACK`, and reports whether it was delivered and the kind of interrupt the driver holds.
-`ipc::test_dma_labels::INTERRUPT_CHURN` has a thread of the driver raise and acknowledge the
-interrupt in a loop while the driver deletes its bound `Interrupt` cap, then, in a second case, its
-notification's last cap and the binding's cap. Before each case it derives a spare copy of the cap;
-after it, it binds the spare to a new notification and runs the interrupt probe through it. It
-reports the cases whose next binding received the interrupt, the kind of interrupt, and the raises
-the loop made. `ipc::test_dma_labels::FIXTURE_EXIT` has the driver reply, raise the interrupt and
-leave it raised, and exit after `test_dma_labels::EXIT_DELAY_MS`, so devmgr withdraws the driver and
-releases the device, freeing its message-signaled target, with the interrupt asserted. No driver
-serves the class afterwards. The DMA probe maps one page of the driver's memory for the device
-(`DMA_MAP`), has the device's DMA engine copy a pattern from the page into its 4 KiB buffer and back
-to the page's second half, unmaps the page (`DMA_UNMAP`), clears the second half, and has the device
-copy its buffer to the same device address once more. It reports whether the mapped copies arrived,
-whether the copy after the unmap reached the page, and the device address. Where an IOMMU confines
-the device that last copy is stopped and the IOMMU records a fault. The driver then asks devmgr for
-its device's faults (`devmgr_dma_labels::DMA_FAULTS`) until the stopped copy is counted, for at most
+`INTERRUPT_CHURN`, `FIXTURE_EXIT`, `DMA_PROBE`, `MSI_FORGE`, `DMA_STREAM_START`, `DMA_STREAM_COUNT`,
+`DMA_STREAM_STOP` and `DMA_SEND_COPY`. The interrupt probe has the device raise its interrupt
+(register `0x60`), waits for the notification for at most `test_dma_labels::INTERRUPT_WAIT_MS`,
+acknowledges it at the device (register `0x64`) and with `SYS_IRQ_ACK`, and reports whether it was
+delivered and the kind of interrupt the driver holds. `ipc::test_dma_labels::INTERRUPT_CHURN` has a
+thread of the driver raise and acknowledge the interrupt in a loop while the driver deletes its
+bound `Interrupt` cap, then, in a second case, its notification's last cap and the binding's cap.
+Before each case it derives a spare copy of the cap; after it, it binds the spare to a new
+notification and runs the interrupt probe through it. It reports the cases whose next binding
+received the interrupt, the kind of interrupt, and the raises the loop made.
+`ipc::test_dma_labels::FIXTURE_EXIT` has the driver reply, raise the interrupt and leave it raised,
+and exit after `test_dma_labels::EXIT_DELAY_MS`, so devmgr withdraws the driver and releases the
+device, freeing its message-signaled target, with the interrupt asserted. No driver serves the class
+afterwards. The DMA probe maps one page of the driver's memory for the device (`DMA_MAP`), has the
+device's DMA engine copy a pattern from the page into its 4 KiB buffer and back to the page's second
+half, unmaps the page (`DMA_UNMAP`), clears the second half, and has the device copy its buffer to
+the same device address once more. It reports whether the mapped copies arrived, whether the copy
+after the unmap reached the page, and the device address. Where an IOMMU confines the device that
+last copy is stopped and the IOMMU records a fault. The driver then asks devmgr for its device's
+faults (`devmgr_dma_labels::DMA_FAULTS`) until the stopped copy is counted, for at most
 `test_dma_labels::FAULT_WAIT_MS`, and reports with the probe whether an IOMMU confines the device,
 the fault count, and the latest fault's IOVA. The fixture declares 28 address bits, so with no IOMMU
 a page above 256 MiB is not copied to; the test launch widens the device's DMA mask to 32 bits so
@@ -56,11 +56,12 @@ when the page's device address lies past the device's 28-bit reach), the device 
 IOMMU confines the device, and the faults devmgr has taken for it. `DMA_STREAM_COUNT` reports the
 rounds that arrived and failed so far; `DMA_STREAM_STOP` ends the thread after its round, unmaps the
 page, and reports the rounds, the device address, and the faults. While a stream runs the driver
-refuses `DMA_PROBE`, `INTERRUPT_PROBE`, `INTERRUPT_CHURN` and `MSI_FORGE`. The driver waits
-for every transfer by reading the device's command register with a sleep between reads, never a
-yield: it runs at the auxiliary driver level, above logd and svctest, and on one CPU a loop that
-never blocked would hold the CPU from them, under a stream until svctest, which it starves, stopped
-it.
+refuses `DMA_PROBE`, `INTERRUPT_PROBE`, `INTERRUPT_CHURN` and `MSI_FORGE`. `DMA_SEND_COPY` replies
+with a copy of the driver's SEND on devmgr's DMA endpoint, through which svctest checks that
+endpoint's request gate. The driver waits for every transfer by reading the device's command
+register with a sleep between reads, never a yield: it runs at the auxiliary driver level, above
+logd and svctest, and on one CPU a loop that never blocked would hold the CPU from them, under a
+stream until svctest, which it starves, stopped it.
 
 [svctest](../../svctest/README.md)'s DMA confinement, MSI delivery, forge, and churn, IOMMU driver
 restart, and MSI release phases reach it through the `test-dma` class (`QUERY_DEVICE`) and drive it.

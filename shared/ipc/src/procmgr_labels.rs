@@ -155,9 +155,9 @@ pub const CREATE_FROM_FILE: u64 = 13;
 /// delegates the child `AddressSpace` cap to memmgr via
 /// `memmgr_labels::DELEGATE_ASPACE`, and advertises the pager in
 /// `ProcessInfo` (`pager_endpoint_cap` / `pager_badge`), which tells the
-/// runtime the process is demand-paged; the runtime copies the spawning
-/// thread's bindings, the pager among them, onto each thread it spawns
-/// (`SYS_THREAD_INHERIT_FAULT_HANDLER`). Set this flag only for a process
+/// runtime the process is demand-paged; each thread the runtime spawns starts
+/// with its spawner's bindings, the pager among them
+/// (`SYS_CAP_CREATE_THREAD`). Set this flag only for a process
 /// that cannot depend on the fault path — a driver doing DMA, whose memory
 /// a device may write before a demand fault could back it. Occupies bit 16
 /// of the `[16..31]` label window. init, memmgr, and procmgr are pre-pager
@@ -235,7 +235,7 @@ pub const CREATE_ARGV_ENV: u64 = 1 << 29;
 /// Label flag (bit 30) for [`CREATE_PROCESS`] / [`CREATE_FROM_FILE`]:
 /// create the child phys-class, so memmgr's grants to it keep
 /// `RIGHTS_MEM_PHYS` and it can read physical addresses
-/// (`CAP_INFO_MEMORY_PHYS_BASE`, `SYS_ASPACE_QUERY`). Honoured only from
+/// (`CAP_INFO_MEMORY_PHYS_BASE`). Honoured only from
 /// an un-badged creator (init, svcmgr) or a phys-class one; procmgr
 /// refuses it from any other creator (`INVALID_ARGUMENT`). init sets it
 /// for devmgr and devmgr for the IOMMU driver. Specified in
@@ -761,7 +761,8 @@ pub const REGISTER_CRASH_SERVICE: u64 = 19;
 /// request, at most [`ATTACH_THREADS_PAGE`]; `INVALID_BADGE` when no live
 /// process carries the badge (memmgr and procmgr, which procmgr did not
 /// create, among them); `NOT_ATTACHABLE` when the target sent
-/// [`DECLARE_NO_DEBUG`]. Specified in
+/// [`DECLARE_NO_DEBUG`]; `SPACE_HELD` for a request with a watch while a dump
+/// holds the target ([`HOLD_FAULTED`]). Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `ATTACH_PROCESS`.
 pub const ATTACH_PROCESS: u64 = 20;
 
@@ -807,6 +808,28 @@ pub const ATTACH_FLAG_RESERVE: u64 = 1 << 1;
 /// process's source. Specified in `services/procmgr/docs/ipc-interface.md` §
 /// Label 63: `CRASH_REPORTER`.
 pub const CRASH_REPORTER: u64 = 63;
+
+/// Hold the address space of a process one of whose threads is held at a
+/// fault, for its core dump: from the reply on no thread of it executes a
+/// user instruction, and each reads (`SYS_THREAD_READ_REGS`), whatever the
+/// fault's handler then replies (docs/process-lifecycle.md § Stop, Capture and
+/// Dump Holds). Sent on a client badge carrying [`DEBUG_AUTHORITY`], `data[0]`
+/// naming the faulted thread as [`ATTACH_PROCESS`]'s target does: a process
+/// badge for the process's main thread, or a thread's crash badge. `caps[0]`
+/// is the dumper's own Thread cap with `OBSERVE`, its **watch**. There is no
+/// release request: the hold stands until the process is torn down, or until
+/// the watched thread is destroyed while the named thread's fault still
+/// stands, when the process runs again once that fault is answered.
+///
+/// Replies `SUCCESS` once the space is held. `INVALID_BADGE` and
+/// `NOT_ATTACHABLE` as for [`ATTACH_PROCESS`]; `INVALID_ARGUMENT` when the
+/// named thread is held at no fault, or `caps[0]` is no Thread cap;
+/// `SPACE_HELD` when a dump holds the process already, or a hold procmgr did
+/// not take does; `OUT_OF_MEMORY` when procmgr's `CSpace` refused the copy of
+/// the space's cap the hold names. The watch of a refused request is deleted.
+/// Specified in `services/procmgr/docs/ipc-interface.md` § Label 64:
+/// `HOLD_FAULTED`.
+pub const HOLD_FAULTED: u64 = 64;
 
 /// The caller declares itself on the core path, the processes a core dump
 /// waits on, on its own procmgr cap (its process badge names it): procmgr
@@ -2652,7 +2675,7 @@ pub fn launcher_rights_for(kind: Kind, rights: Rights) -> Option<Rights>
 /// Stop the process a handle names: procmgr holds its address space, so
 /// none of its threads executes a user instruction until a [`CONTINUE`], and
 /// a call one of them has in flight completes and returns after it
-/// (docs/process-lifecycle.md § Stop and Capture Holds). Sent on a launcher
+/// (docs/process-lifecycle.md § Stop, Capture and Dump Holds). Sent on a launcher
 /// handle carrying [`LAUNCHER_RIGHT_STOP`], a job-control handle carrying
 /// [`JOB_RIGHT_STOP`], or a process handle, with no data word and no
 /// capability; procmgr's request gate ([`TABLE`]) refuses any other
@@ -2675,8 +2698,8 @@ pub fn launcher_rights_for(kind: Kind, rights: Rights) -> Option<Rights>
 pub const STOP: u64 = 41;
 
 /// Continue a stopped process: procmgr ends the stop and releases its hold of
-/// the space, unless a capture holds it, whose end releases it then
-/// (docs/process-lifecycle.md § Stop and Capture Holds). Sent as [`STOP`]
+/// the space, unless a capture or a dump holds it, whose end releases it then
+/// (docs/process-lifecycle.md § Stop, Capture and Dump Holds). Sent as [`STOP`]
 /// is, on a handle carrying [`LAUNCHER_RIGHT_CONTINUE`] or
 /// [`JOB_RIGHT_CONTINUE`], or on a process handle.
 ///
@@ -2723,7 +2746,7 @@ pub const OBSERVE: u64 = 44;
 /// badge (kind 0), with no data word and no capability. procmgr holds the
 /// sender's space while the sender waits in this call, then replies; the
 /// reply reaches the sender after a [`CONTINUE`] (docs/process-lifecycle.md
-/// § Stop and Capture Holds).
+/// § Stop, Capture and Dump Holds).
 ///
 /// Replies `SUCCESS`, and posts a stop ([`OBSERVE_CAUSE_SELF`]) to the
 /// sender's observers that asked for stops and continues
@@ -2743,8 +2766,8 @@ pub const STOP_SELF: u64 = 46;
 /// [`INTERRUPT_WORDS`] data words and no capability; procmgr's request gate
 /// ([`TABLE`]) refuses any other request with
 /// `gate::REQUEST_REFUSED`. The upcall of a stopped process is delivered
-/// after its [`CONTINUE`] (docs/process-lifecycle.md § Stop and Capture
-/// Holds). On a handle that names a job (its identity the badge of a live
+/// after its [`CONTINUE`] (docs/process-lifecycle.md § Stop, Capture and
+/// Dump Holds). On a handle that names a job (its identity the badge of a live
 /// job's first process) the interrupt is made on every member, and the reply
 /// says that a default applied when one member's did
 /// (`services/procmgr/docs/ipc-interface.md` § Jobs).
@@ -4354,6 +4377,8 @@ pub enum ProcmgrOp
     ListProcesses,
     /// [`CRASH_REPORTER`].
     CrashReporter,
+    /// [`HOLD_FAULTED`].
+    HoldFaulted,
     /// [`MAKE_RESIDENT`].
     MakeResident,
     /// [`MAKE_PRIVATE`].
@@ -4440,7 +4465,7 @@ const fn create_row(
 /// rights, and the sender's record where a label reads it. The counts are
 /// each label's wire layout. Those of a constant are written as numbers, since
 /// a count is a `u8`, and the assert after [`LABELS`] holds them to it.
-const ROWS: [crate::gate::Row<ProcmgrOp>; 82] = {
+const ROWS: [crate::gate::Row<ProcmgrOp>; 83] = {
     use crate::gate::{Count, Need};
     [
         create_row(
@@ -5020,6 +5045,14 @@ const ROWS: [crate::gate::Row<ProcmgrOp>; 82] = {
             Count::exactly(0),
         ),
         row(
+            ProcmgrOp::HoldFaulted,
+            HOLD_FAULTED,
+            Kind::CLIENT,
+            Need::Every(DEBUG_AUTHORITY),
+            Count::exactly(1),
+            Count::exactly(1),
+        ),
+        row(
             ProcmgrOp::MakeResident,
             MAKE_RESIDENT,
             Kind::CLIENT,
@@ -5084,7 +5117,7 @@ pub const TABLE: crate::gate::Table<ProcmgrOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&ROWS);
 
 /// Every label of procmgr's endpoint, which [`TABLE`] serves.
-pub const LABELS: [u64; 58] = [
+pub const LABELS: [u64; 59] = [
     CREATE_PROCESS,
     CREATE_FROM_FILE,
     CREATE_FROM_APP,
@@ -5136,6 +5169,7 @@ pub const LABELS: [u64; 58] = [
     DETACH_PROCESS,
     LIST_PROCESSES,
     CRASH_REPORTER,
+    HOLD_FAULTED,
     MAKE_RESIDENT,
     MAKE_PRIVATE,
     QUERY_RESIDENCY,
@@ -5243,9 +5277,9 @@ const _: () = core::assert!(DEBUGGER_TABLE.serves_labels(&[]));
 /// Right of a client badge on procmgr's main endpoint, right 1 of kind 0,
 /// that authorises [`REGISTER_CRASH_SERVICE`], [`ATTACH_PROCESS`], [`LIST_PROCESSES`],
 /// [`DETACH_PROCESS`], [`MAKE_RESIDENT`], [`MAKE_PRIVATE`], [`SNAPSHOT`],
-/// [`QUERY_RESIDENCY`] and [`CRASH_REPORTER`]. svcmgr mints it for a service whose definition sets
-/// `debug_authority = yes`, over identity 0; no other path mints it. Who
-/// holds it is in `services/procmgr/docs/ipc-interface.md`
+/// [`QUERY_RESIDENCY`], [`CRASH_REPORTER`] and [`HOLD_FAULTED`]. svcmgr mints
+/// it for a service whose definition sets `debug_authority = yes`, over
+/// identity 0; no other path mints it. Who holds it is in `services/procmgr/docs/ipc-interface.md`
 /// § `ATTACH_PROCESS`.
 pub const DEBUG_AUTHORITY: Rights = Rights::bit::<1>();
 
@@ -6047,9 +6081,9 @@ mod tests
         use crate::gate::{Refusal, gate_with};
         use procmgr_labels::{
             ATTACH_PROCESS, CLIENT_RIGHTS, CRASH_REPORTER, DEATH_EQ_AUTHORITY, DEBUG_AUTHORITY,
-            DETACH_PROCESS, LIST_PROCESSES, MAKE_PRIVATE, MAKE_RESIDENT, PROCESS_HANDLE,
-            ProcmgrOp as Op, QUERY_LIVE_PROCESSES, QUERY_RESIDENCY, QUERY_SENDER_IDENTITY,
-            REGISTER_CRASH_SERVICE, REGISTER_DEATH_EQ, SNAPSHOT, TABLE,
+            DETACH_PROCESS, HOLD_FAULTED, LIST_PROCESSES, MAKE_PRIVATE, MAKE_RESIDENT,
+            PROCESS_HANDLE, ProcmgrOp as Op, QUERY_LIVE_PROCESSES, QUERY_RESIDENCY,
+            QUERY_SENDER_IDENTITY, REGISTER_CRASH_SERVICE, REGISTER_DEATH_EQ, SNAPSHOT, TABLE,
         };
         let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
         let decide = |msg: &IpcMessage| {
@@ -6086,6 +6120,7 @@ mod tests
             (DETACH_PROCESS, Op::DetachProcess, debug, (1, 1), (0, 0)),
             (LIST_PROCESSES, Op::ListProcesses, debug, (1, 2), (0, 0)),
             (CRASH_REPORTER, Op::CrashReporter, debug, (1, 1), (0, 0)),
+            (HOLD_FAULTED, Op::HoldFaulted, debug, (1, 1), (1, 1)),
             (MAKE_RESIDENT, Op::MakeResident, debug, (3, 3), (0, 0)),
             (MAKE_PRIVATE, Op::MakePrivate, debug, (3, 3), (0, 0)),
             (QUERY_RESIDENCY, Op::QueryResidency, debug, (3, 4), (0, 0)),

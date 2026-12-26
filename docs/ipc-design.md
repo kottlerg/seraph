@@ -19,7 +19,7 @@ Two processes that do not share an IPC capability cannot communicate.
 ### Endpoints
 
 An endpoint is a kernel object through which synchronous IPC occurs. It is created with
-`SYS_CAP_CREATE_ENDPOINT` — by the server itself or, commonly, by init or a parent on its
+`SYS_CAP_CREATE` — by the server itself or, commonly, by init or a parent on its
 behalf — and referenced by capability. Holding a send capability to an endpoint allows
 a process to call the server; only the process holding the receive capability can accept
 calls on it.
@@ -110,8 +110,8 @@ A message consists of:
   The transfer is all-or-nothing at commit: either every capability's move
   begins with the message (the sender loses access as each completes), or none
   does. A refused transfer — a source slot gone stale, repeated within the
-  message, or pinned by an in-flight revocation, move, IPC capability
-  transfer, or range split, a capability whose object already holds its ceiling of 2^30
+  message, or pinned by an in-flight revocation, move, or IPC capability
+  transfer, a capability whose object already holds its ceiling of 2^30
   references, a sender's or receiver's CSpace already torn down, or a receiving
   CSpace (the server's on a call, the caller's on a reply) that cannot supply the
   destination slots — never delivers a partial set. On the call/receive
@@ -132,20 +132,19 @@ message of at most `MSG_REGS_DATA_MAX` (6) data words carries them all in six **
 registers**, in both directions: the kernel reads them from the sender's saved registers and
 writes them to the receiver's, touching neither thread's memory. The registers are named per
 architecture in [syscalls.md](../core/kernel/docs/syscalls.md) § Calling Convention. A longer
-message travels through a per-thread **IPC buffer page**, which a thread registers once via
-`SYS_IPC_BUFFER_SET`: the kernel reads from the sender's page and writes to the receiver's page
-directly — no arbitrary user pointer dereference, no heap allocation — and its message registers
-are ignored. The error surface of a missing or unmapped page, on the sending and the delivery
-side, is specified in [syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_IPC_BUFFER_SET`.
-The IPC buffer page also carries the capability handles, in a cap block after the
-data words: the sender writes the full handles of the caps it transfers there
-(one `u64` handle per word from `MSG_CAP_HANDLES_WORD`), and the kernel writes the
-delivered destination handles to the same words of the receiver's page, after the
-delivered count at word `MSG_DATA_WORDS_MAX`, only when it delivers a capability. A message
-that transfers caps therefore needs a registered page, as one of more than
-`MSG_REGS_DATA_MAX` data words does, and a capless message within the register limit needs
-none. Message labels, counts, and badges travel in registers: the delivered data-word count and
-cap count share one register, so a receiver learns that no cap arrived without reading the page.
+message travels through a per-thread **IPC buffer page**, whose address the thread's creator names
+in `SYS_CAP_CREATE_THREAD` and which holds for the thread's life: the kernel reads from the sender's
+page and writes to the receiver's page directly — no arbitrary user pointer dereference, no heap
+allocation — and its message registers are ignored. The error surface of a missing or unmapped page,
+on the sending and the delivery side, is specified in [syscalls.md](../core/kernel/docs/syscalls.md)
+§ IPC Buffer. The IPC buffer page also carries the capability handles, in a cap block after the data
+words: the sender writes the full handles of the caps it transfers there (one `u64` handle per word
+from `MSG_CAP_HANDLES_WORD`), and the kernel writes the delivered destination handles to the same
+words of the receiver's page, after the delivered count at word `MSG_DATA_WORDS_MAX`, only when it
+delivers a capability. A message that transfers caps therefore needs a buffer page, as one of more
+than `MSG_REGS_DATA_MAX` data words does, and a capless message within the register limit needs
+none. Message labels, counts, and badges travel in registers: the delivered data-word count and cap
+count share one register, so a receiver learns that no cap arrived without reading the page.
 
 For bulk data, pass a shared memory capability instead.
 
@@ -166,8 +165,8 @@ threads of such a server follow these rules. `shared/recv-pool` provides a pool 
 for std services ([shared/recv-pool/README.md](../shared/recv-pool/README.md)); a `no_std`
 server keeps them in its own code.
 
-- Each thread MUST make every IPC syscall on its own IPC buffer page, the one it registered with
-  `SYS_IPC_BUFFER_SET` (§ Message Format). A page two threads share holds whichever message the
+- Each thread MUST make every IPC syscall on its own IPC buffer page, the one named at its creation
+  (§ Message Format). A page two threads share holds whichever message the
   kernel wrote to it last.
 - A received message is copied out of the page as the receive returns (`IpcMessage`), so a thread
   MAY make a nested call on its own page while it serves the request. Words read from the page
@@ -251,16 +250,16 @@ A **wait set** aggregates any combination of endpoints, notifications, and event
 member capacity its creator chose and paid for. A thread waits on the set and is woken when any
 member becomes ready; the result identifies a source that was ready when the wait returned, or
 when its readiness woke the waiter. That readiness can lapse before the thread's receive on the
-source (a queued sender stopped, say), so the receive can find nothing. Several threads may wait
-on one set, as a pool of workers sharing its sources: they queue in arrival order, and each
-arrival of work on a member (a queued call, a posted entry, a send) wakes the one that has
-waited longest, so a burst of arrivals wakes as many waiters. Ready sources are returned in turn,
-so one that keeps receiving work does not hold back another. A returned source reserves nothing
-for the thread it was returned to, so another thread of the pool can take what made it ready, and
-that thread's receive finds nothing. A wake hands one arrival to one thread: if that thread does
-not take the work, it stays ready on the set for the next wait, and no parked thread is woken for
-it. Destroying the set wakes every waiter with `Interrupted`.
-See [syscalls.md § `SYS_WAIT_SET_WAIT`](../core/kernel/docs/syscalls.md#sys_wait_set_wait-28).
+source (a queued sender's call timed out, say), so the receive can find nothing. Several threads may
+wait on one set, as a pool of workers sharing its sources: they queue in arrival order, and each
+arrival of work on a member (a queued call, a posted entry, a send) wakes the one that has waited
+longest, so a burst of arrivals wakes as many waiters. Ready sources are returned in turn, so one
+that keeps receiving work does not hold back another. A returned source reserves nothing for the
+thread it was returned to, so another thread of the pool can take what made it ready, and that
+thread's receive finds nothing. A wake hands one arrival to one thread: if that thread does not take
+the work, it stays ready on the set for the next wait, and no parked thread is woken for it.
+Destroying the set wakes every waiter with `Interrupted`. See [syscalls.md §
+`SYS_WAIT_SET_WAIT`](../core/kernel/docs/syscalls.md#sys_wait_set_wait-28).
 
 ---
 
@@ -289,10 +288,7 @@ and the fault is unhandled in the same way. A fault delivered to an endpoint wit
 capability left ([§ Endpoints](#endpoints)) is unhandled at once, and so is one queued there when
 the last such capability goes. A change of the binding of the fault's class before a reply claims
 the fault cancels the delivery, and the fault is delivered again under the binding current then,
-unhandled when none is bound. A stop of the thread before any reply claims the fault cancels the
-delivery in the same way, and the fault is delivered again when the thread is next started; a stop
-after a reply claims it leaves that reply's disposition, which takes effect only if the thread is
-started again. This reuses the
+unhandled when none is bound. This reuses the
 call/reply machinery above — the suspended thread occupies the caller's role and the handler
 services it with the ordinary receive/reply cycle. See [Fault Handling](fault-handling.md).
 
@@ -300,18 +296,11 @@ services it with the ordinary receive/reply cycle. See [Fault Handling](fault-ha
 
 ## Request Contract
 
-Implementation status: the gate, its table type, the refusal reply and the capability-deletion
-rule below are implemented in `shared/ipc` (`ipc::gate`), and the servers and requests
-[shared/ipc/README.md](../shared/ipc/README.md) § Serving lists are served through them. Every other
-request moving to them is design intent; not yet implemented
-([#1911](https://github.com/kottlerg/seraph/issues/1911) to
-[#1918](https://github.com/kottlerg/seraph/issues/1918)). Until its labels move, a protocol's
-dispatcher checks its own labels, word counts and badges
-([threat-model.md](threat-model.md) § IPC Handlers).
-
 Every server checks each request it receives against one constant table before any handler runs,
-through one generic gate in `shared/ipc`. A request the table does not admit is refused by the gate
-with one reply, and no handler sees it.
+through one generic gate in `shared/ipc` (`ipc::gate`). A request the table does not admit is
+refused by the gate with one reply, and no handler sees it.
+[shared/ipc/README.md](../shared/ipc/README.md) § Serving lists each server's table, and the
+receives that have none and why, test stand-ins among them.
 
 ### Gate table
 
@@ -399,10 +388,6 @@ fault again.
 
 ## Interface Versions
 
-Until its server serves its requests through the request gate (§ Request Contract), a protocol
-keeps its version constant and its check, as [shared/ipc/README.md](../shared/ipc/README.md)
-§ Wire Stability lists them.
-
 The rules are [conventions.md](conventions.md) § ABI / wire-protocol versions: a released label
 keeps its request shape, reply shape and meaning, and from v1.0.0 a change adds a label and retires
 the old one only at a release whose notes announce it; every binary declares the release it was
@@ -488,9 +473,9 @@ Two mechanisms make the condition diagnosable:
   route its waits through it too, as the VirtIO drivers' interrupt-service loop,
   `virtio_core::isr::serve_interrupts`, does, so
   `EXIT_RECV_WEDGE` also ends a driver whose interrupt wait wedged. `Interrupted` receives are
-  exempt — expected during thread stop/start, they neither extend nor reset the streak. Non-blocking
-  drain loops (`event_try_recv`) do not use the guard, nor do loops over the other try-once or
-  bounded waits (`ipc_try_recv`, `ipc_recv_timeout`, `notification_try_wait`,
+  exempt — an upcall that cancels a receive returns one, so they neither extend nor reset the
+  streak. Non-blocking drain loops (`event_try_recv`) do not use the guard, nor do loops over the
+  other try-once or bounded waits (`ipc_try_recv`, `ipc_recv_timeout`, `notification_try_wait`,
   `wait_set_wait_timeout`, and the rest), for which `WouldBlock` is an expected outcome, not a
   failure.
 

@@ -317,7 +317,7 @@ fn start_queued(
 /// delivered with `badge`.
 fn receive_fault(ctx: &TestContext, ep: u64, badge: u64) -> TestResult
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "integration::fault_handler_rebind: fault ipc_recv failed")?;
     if msg.label != FAULT_LABEL
@@ -346,7 +346,7 @@ fn expect_fault_exit(th: u64) -> TestResult
 /// the fault the controller received.
 fn expect_no_pending_reply(ctx: &TestContext) -> TestResult
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let late = unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) };
     if late != Err(SyscallError::InvalidCapability as i64)
     {
@@ -360,7 +360,7 @@ fn expect_no_pending_reply(ctx: &TestContext) -> TestResult
 fn resume_into_recovery(ctx: &TestContext, th: u64, sig: u64) -> TestResult
 {
     let mut reg_buf = [0u8; BUF];
-    thread_read_regs(th, &mut reg_buf[..BUF])
+    thread_read_regs(th, 0, &mut reg_buf)
         .map_err(|_| "integration::fault_handler_rebind: thread_read_regs failed")?;
     spawn::redirect_to_entry(&mut reg_buf[..], recovery_entry as *const () as u64)?;
     // SAFETY: the frame was read from this faulter, so its stack pointer lies
@@ -370,7 +370,7 @@ fn resume_into_recovery(ctx: &TestContext, th: u64, sig: u64) -> TestResult
     // entry ABI's alignment on that same stack.
     unsafe { thread_write_regs(th, &reg_buf[..BUF]) }
         .map_err(|_| "integration::fault_handler_rebind: thread_write_regs failed")?;
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
         .map_err(|_| "integration::fault_handler_rebind: reply (RESUME) failed")?;
     let bits = notification_wait_timeout(sig, crate::scaled_bound(REPORT_MS))

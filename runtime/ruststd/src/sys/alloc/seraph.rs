@@ -1049,8 +1049,8 @@ pub fn slab_request_pages(memmgr_ep: u64, min_pages: u64) -> Option<(u64, u64, u
 
 /// Donate `pages` pages of memmgr's pool to a growth pool of this process
 /// through `donate`, which carves the whole of the Memory cap `cap`, `n` pages
-/// long, into the pool: an augment-mode `cap_create_cspace` or
-/// `cap_create_aspace`, either of which takes any page count of one or more.
+/// long, into the pool (`pool_donate`, which takes any page count of one or
+/// more).
 ///
 /// A growth pool takes pages, not a run, so the pages are requested
 /// best-effort, without `REQUIRE_CONTIGUOUS`: a pool whose free pages lie in
@@ -1176,9 +1176,9 @@ fn release_reply_caps(
 // `CSpace` with no free slot cannot take the grant that would grow it: the
 // kernel replaces the reply with `IPC_REPLY_TRANSFER_FAILED` and memmgr undoes
 // the grant. The process holds one grant of its own from start, the slot
-// reserve, and grows its `CSpace` from it when a reply finds no slot, since an
-// augment-mode `cap_create_cspace` carves a cap the caller holds and takes no
-// slot. runtime/ruststd/README.md § CSpace slot headroom describes it.
+// reserve, and grows its `CSpace` from it when a reply finds no slot, since
+// `pool_donate` carves a cap the caller holds and takes no slot.
+// runtime/ruststd/README.md § CSpace slot headroom describes it.
 
 /// Pages of the slot reserve: the donation `syscall_abi::cspace_topup_pages`
 /// sizes for a `CSpace` with no free slot to regain its IPC receive reserve
@@ -1236,8 +1236,8 @@ pub fn refill_cspace_reserve() {
 }
 
 /// Grow `self_cspace`, the process's own `CSpace`, from the slot reserve:
-/// donate every page of the reserve's grant with augment-mode
-/// `cap_create_cspace`, which takes no slot, and delete its cap. The pool holds
+/// donate every page of the reserve's grant with `pool_donate`,
+/// which takes no slot, and delete its cap. The pool holds
 /// the grant's Memory object, and the run stays charged to the process until it
 /// dies, as a donated run does ([`donate_pool_pages`]).
 ///
@@ -1250,7 +1250,7 @@ fn augment_from_reserve(self_cspace: u64) -> bool {
     };
     let pages = syscall::cap_info(grant.cap, syscall_abi::CAP_INFO_MEMORY_AVAILABLE).unwrap_or(0)
         / PAGE_SIZE;
-    let donated = pages != 0 && syscall::cap_create_cspace(grant.cap, self_cspace, pages).is_ok();
+    let donated = pages != 0 && syscall::pool_donate(grant.cap, self_cspace, pages).is_ok();
     let _ = syscall::cap_delete(grant.cap);
     if !donated {
         slab_release_fresh(grant.region_id);
@@ -1540,7 +1540,7 @@ pub fn slab_release_fresh(region_id: u64) {
 /// pool ledger only when `retype` returns `Some`. Page-aligned classes
 /// draw a fresh dedicated grant: on success the source cap slot is
 /// deleted (the retyped object holds its own ancestor reference on the
-/// grant's MemoryObject, `cap_create_aspace` augment mode included); on
+/// grant's MemoryObject, as a pool it was donated to does); on
 /// failure the virgin grant is deleted and its run returned to memmgr's
 /// pool.
 ///
@@ -1756,13 +1756,13 @@ pub fn register_pressure() {
 /// retype-backed `AddressSpace`.
 ///
 /// Requests Memory from memmgr in runs of any length ([`donate_pool_pages`])
-/// and retypes each onto the AS's PT pool with `cap_create_aspace` in augment
-/// mode, so the kernel draws the region's intermediate page tables from this
-/// caller-funded, memmgr-accounted budget rather than the fixed kernel PT
-/// reserve. The need is `pool_funding::pt_pages_for(region_pages)`, the
-/// worst case for a contiguous run, and only the pool's shortfall against
-/// it is donated, in at most `pool_funding::FUND_ROUNDS` rounds of one
-/// donation or more (`pool_funding::top_up`).
+/// and donates each to the AS's PT pool with `pool_donate`, so the kernel draws
+/// the region's intermediate page tables from this caller-funded,
+/// memmgr-accounted budget rather than the fixed kernel PT reserve. The need is
+/// `pool_funding::pt_pages_for(region_pages)`, the worst case for a contiguous
+/// run, and only the pool's shortfall against it is donated, in at most
+/// `pool_funding::FUND_ROUNDS` rounds of one donation or more
+/// (`pool_funding::top_up`).
 ///
 /// The pool is shared by every mapping of the process, the pager's
 /// included, so the top-up is not reserved for the region: another thread's
@@ -1791,7 +1791,7 @@ pub fn fund_aspace_pt_budget(self_aspace: u64, region_pages: u64) -> bool {
             / PAGE_SIZE
     };
     let donate = |pages: u64| {
-        donate_pool_pages(pages, |cap, n| syscall::cap_create_aspace(cap, self_aspace, n).is_ok())
+        donate_pool_pages(pages, |cap, n| syscall::pool_donate(cap, self_aspace, n).is_ok())
     };
     let need = pool_funding::pt_pages_for(region_pages);
     pool_funding::top_up(|| need.saturating_sub(budget_pages()), donate)
@@ -1894,10 +1894,11 @@ pub fn cspace_general_headroom(self_cspace: u64) -> u64 {
 /// (`CAP_INFO_CSPACE_BUDGET`) and, when either falls short of
 /// `syscall_abi::cspace_topup_pages`, requests Memory from memmgr in runs of
 /// any length ([`donate_pool_pages`]) and donates each to the pool with
-/// augment-mode `cap_create_cspace`. After a success, `slots` general allocations succeed,
-/// and the body arena can still take one more page: up to 31 further bodies
-/// (split children, `Mmio`, `IoPort`, or `Interrupt` copies, spilled mapping
-/// records). A burst of `n` splits therefore needs `slots` of at least `n`
+/// `pool_donate`. After a success, `slots` general allocations succeed, and the
+/// body arena can still take one more page: up to 31 further bodies (memory
+/// split children, `Mmio`, `IoPort`, or `Interrupt` derivations, `SchedControl`
+/// derivations of part of a range, spilled mapping records). A burst of `n`
+/// such operations therefore needs `slots` of at least `n`
 /// plus 56 for each 31 bodies past the first page. Call before a known burst
 /// of cap acquisitions, or periodically to keep headroom above a low-water
 /// mark, so a service never meets the hard `OutOfMemory` of an exhausted
@@ -1928,7 +1929,7 @@ pub fn fund_cspace_slot_budget(self_cspace: u64, slots: u64) -> bool {
         syscall_abi::cspace_topup_pages(cspace_general_headroom(self_cspace), budget, slots)
     };
     let donate = |pages: u64| {
-        donate_pool_pages(pages, |cap, n| syscall::cap_create_cspace(cap, self_cspace, n).is_ok())
+        donate_pool_pages(pages, |cap, n| syscall::pool_donate(cap, self_cspace, n).is_ok())
     };
     let funded = pool_funding::top_up(short, donate);
     if funded {

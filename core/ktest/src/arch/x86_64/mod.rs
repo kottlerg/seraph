@@ -6,7 +6,7 @@
 //! x86-64 ktest code.
 //!
 //! Infrastructure:
-//! - `ioport.rs` — per-thread I/O port access (the root `IoPort` cap, carved
+//! - `ioport.rs` — per-thread I/O port access (a range of the root `IoPort` cap derived
 //!   per consumer)
 //! - `serial.rs` — COM1 serial output
 //! - `acpi_shutdown.rs` — ACPI S5 shutdown
@@ -20,7 +20,7 @@
 //!   is programmed, for `integration::varstore_isolation`
 //!
 //! Tier 1 tests:
-//! - `ioport_syscalls.rs` — `SYS_IOPORT_BIND` and `SYS_IOPORT_SPLIT`
+//! - `ioport_syscalls.rs` — `SYS_IOPORT_BIND` and derived port ranges
 //! - `ioport_withdraw_cost.rs` — withdrawing a binding from a thread costs no more
 //!   for the width of the bindings it keeps
 //! - `ioport_withdraw_windows.rs` — the withdrawal of a freed `IoPort` object's bindings
@@ -177,6 +177,11 @@ pub const MMIO_PROBE_OFFSET: usize = 0;
 /// `TrapFrame`), as the ABI publishes it.
 pub const TRAP_FRAME_BYTES: u64 = syscall_abi::REGS_X86_64_SIZE as u64;
 
+/// Whether `SYS_THREAD_WRITE_REGS` refuses a stack pointer or a TLS base
+/// outside the user half, as it does an instruction pointer. `iretq` and the
+/// write of `IA32_FS_BASE` fault in ring 0 on a non-canonical one.
+pub const NON_USER_STACK_AND_TLS_REFUSED: bool = true;
+
 /// Byte offset of the instruction pointer (`rip`) in the register file: the
 /// field a register-file edit redirects.
 pub const IP_OFFSET: usize = syscall_abi::REGS_X86_64_IP_OFFSET;
@@ -188,10 +193,10 @@ pub const IP_OFFSET: usize = syscall_abi::REGS_X86_64_IP_OFFSET;
 /// fault (docs/fault-handling.md § Kernel Copies).
 pub const FAULT_REPORTS_PRESENT: bool = true;
 
-/// End of the window the framebuffer is mapped into from `FB_VA`: the low
-/// scratch band, as x86-64 maps no other fixed device window (its serial
+/// End of the window the framebuffer is mapped into from `FB_VA`: the main
+/// thread's IPC page, as x86-64 maps no other fixed device window (its serial
 /// port is I/O-port based).
-pub const FB_WINDOW_END: u64 = crate::SCRATCH_LOW_BASE;
+pub const FB_WINDOW_END: u64 = init_protocol::INIT_IPC_BUFFER_VA;
 
 /// Byte offset of the stack pointer (`rsp`) in the register file.
 pub const SP_OFFSET: usize = syscall_abi::REGS_X86_64_SP_OFFSET;
@@ -326,31 +331,21 @@ pub fn software_breakpoint() -> u64
 }
 
 /// A fresh range-capability lineage root for `integration::range_copy_lineage`:
-/// an `IoPort` cap for two otherwise unused ports, split off the wide cap.
-///
-/// Carves move upward through the wide cap, so this carve of 0x4E0 must run
-/// after `integration::ioport_revoke` carves 0x4D0 and `integration::ioport_switch`
-/// carves 0x4D1 and 0x4D2 (`integration::run_all`
-/// runs `crate::arch::run_integration` before `range_copy_lineage`);
-/// reordering them turns that case into a SKIP.
+/// an `IoPort` cap over two otherwise unused ports, derived from the root cap.
 pub fn fresh_range_root(_ctx: &TestContext) -> Option<u64>
 {
-    ioport::carve_port_range(0x4E0, 2)
+    ioport::derive_ports(0x4E0, 2)
 }
 
 /// An `IoPort` capability ktest holds, for a bind to a thread that never runs
-/// (`integration::arena_reclaim`'s case 5): the wide cap
-/// ([`ioport::wide_cap`]), which a bind leaves in place, so it carves nothing
-/// and moves no later carve. Its handle is the one its split returned, not a
-/// slot index, which names only a slot never recycled.
+/// (`integration::arena_reclaim`'s case 5): the root cap ([`ioport::root_cap`]).
 pub fn io_port_cap() -> Option<u64>
 {
-    ioport::wide_cap()
+    ioport::root_cap()
 }
 
-/// Seed the I/O port subdivider ([`ioport::init`]) from the root `IoPort` cap
-/// in `info`. Called once from `main::run`, before [`serial`] and [`shutdown`]
-/// carve their ports.
+/// Record the root `IoPort` cap in `info` ([`ioport::init`]). Called once from
+/// `main::run`, before [`serial`] and [`shutdown`] derive their ports.
 pub fn init_io_ports(info: &InitInfo)
 {
     ioport::init(info);
@@ -371,7 +366,10 @@ pub fn run_unit(ctx: &TestContext)
         "hw::ioport_bind_teardown",
         ioport_syscalls::bind_table_outlives_no_pool(ctx)
     );
-    crate::run_test!("hw::ioport_split", ioport_syscalls::split(ctx));
+    crate::run_test!(
+        "hw::ioport_derive_range",
+        ioport_syscalls::derive_range(ctx)
+    );
     crate::run_test!(
         "hw::ioport_withdraw_cost",
         ioport_withdraw_cost::withdraw_cost_ignores_kept_widths(ctx)

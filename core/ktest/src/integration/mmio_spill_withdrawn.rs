@@ -17,7 +17,7 @@
 //! after the capability is gone.
 
 use init_protocol::{CapType, InitInfo};
-use syscall::{aspace_query, cap_delete, cap_derive, mmio_map};
+use syscall::{cap_delete, cap_derive, mmio_map};
 
 use crate::{TestContext, TestResult};
 
@@ -71,7 +71,7 @@ fn place_va(i: u64) -> Result<u64, &'static str>
 /// Whether the address space has a mapping at place `i`.
 fn place_mapped(ctx: &TestContext, i: u64) -> Result<bool, &'static str>
 {
-    Ok(aspace_query(ctx.aspace_cap, place_va(i)?).is_ok())
+    crate::page_view::is_mapped(ctx.thread_cap, place_va(i)?)
 }
 
 fn map_all(ctx: &TestContext, granted: u64) -> TestResult

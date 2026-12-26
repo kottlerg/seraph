@@ -81,7 +81,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "fault_resume_modifies_pc: configure_and_start failed")?;
 
     // Receive the fault and verify it is the expected VM fault.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "fault_resume_modifies_pc: ipc_recv failed")?;
     if msg.label != FAULT_LABEL || msg.badge != FAULT_BADGE || msg.word(0) != FAULT_KIND_VM
@@ -92,7 +92,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 
     // Read the fault-blocked thread's registers (permitted in BlockedOnFault).
     let mut reg_buf = [0u8; BUF];
-    thread_read_regs(child.th, &mut reg_buf[..BUF])
+    thread_read_regs(child.th, 0, &mut reg_buf)
         .map_err(|_| "fault_resume_modifies_pc: thread_read_regs failed")?;
     let ip = u64::from_le_bytes(
         reg_buf[IP_OFFSET..IP_OFFSET + 8]
@@ -116,7 +116,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     unsafe { thread_write_regs(child.th, &reg_buf[..BUF]) }
         .map_err(|_| "fault_resume_modifies_pc: thread_write_regs failed")?;
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
         .map_err(|_| "fault_resume_modifies_pc: ipc_reply(RESUME) failed")?;
 

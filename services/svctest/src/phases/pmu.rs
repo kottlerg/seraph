@@ -7,14 +7,15 @@
 //! `PmuControl` copy its `pmu_authority` recipe names, and svctest counts a
 //! loop through `bench::EventCounters`, the columns a benchmark reports.
 //!
-//! The copy carries `Configure` alone, and `SYS_PMU_INFO` through it answers
-//! or refuses `NotSupported`, which the kernel returns only after the
-//! capability checks pass. On a CPU with counters a pinned thread opens
-//! `Instructions` and `Cycles`, counts a loop of known length, and closes
-//! them; riscv64 has counters under QEMU (Sscofpmf), so a refusal there
-//! fails. On a CPU with none (x86-64 under QEMU, which gives the guest no
-//! PMU) the open is refused `NotSupported`. Both check that a set of events a
-//! reading cannot hold is refused `InvalidArgument` before any syscall.
+//! The copy carries `Configure` alone, and a `SYS_CAP_INFO` of
+//! `CAP_INFO_PMU_COUNTERS` through it answers or refuses `NotSupported`, which
+//! the kernel returns only after the capability checks pass. On a CPU with
+//! counters a pinned thread opens `Instructions` and `Cycles`, counts a loop of
+//! known length, and closes them; riscv64 has counters under QEMU (Sscofpmf),
+//! so a refusal there fails. On a CPU with none (x86-64 under QEMU, which gives
+//! the guest no PMU) the open is refused `NotSupported`. Both check that a set
+//! of events a reading cannot hold is refused `InvalidArgument` before any
+//! syscall.
 
 use bench::EventCounters;
 use pmu::client::Pmu;
@@ -75,11 +76,11 @@ fn pmu_phase(caps: &Caps)
     {
         Ok(info) => info.present(),
         Err(code) if code == SyscallError::NotSupported as i64 => false,
-        Err(code) => panic!("pmu_authority: SYS_PMU_INFO failed: {code}"),
+        Err(code) => panic!("pmu_authority: CAP_INFO_PMU_COUNTERS failed: {code}"),
     };
     assert!(
         counting || !cfg!(target_arch = "riscv64"),
-        "pmu_authority: SYS_PMU_INFO reports no counters on riscv64"
+        "pmu_authority: CAP_INFO_PMU_COUNTERS reports no counters on riscv64"
     );
     let counted = std::thread::spawn(move || {
         let thread = pin_self();

@@ -7,7 +7,7 @@
 //! the queue's last capability is deleted, until the observed owner's
 //! teardown releases it.
 //!
-//! Each binding (`SYS_THREAD_BIND_NOTIFICATION`, `SYS_ASPACE_BIND_NOTIFICATION`)
+//! Each binding (`SYS_CAP_BIND_DEATH`, `SYS_CAP_BIND_DEATH`)
 //! holds a reference on its queue (core/kernel/docs/syscalls.md, the two
 //! sections' Lifetime paragraphs). Without it, deleting the queue's last cap
 //! freed it while the binding still named it, and the death post wrote into
@@ -24,9 +24,8 @@
 //! the bindings, and both frames must come back whole.
 
 use syscall::{
-    aspace_bind_notification, cap_create_aspace, cap_create_cspace, cap_create_thread, cap_delete,
-    cap_info, event_queue_create_observed, thread_bind_notification, thread_configure,
-    thread_start,
+    cap_bind_death, cap_create_aspace, cap_create_cspace, cap_create_thread, cap_delete, cap_info,
+    event_queue_create_observed, thread_configure, thread_start,
 };
 use syscall_abi::{CAP_INFO_MEMORY_AVAILABLE, EXIT_FAULT_BASE};
 
@@ -135,20 +134,20 @@ fn run_with(ctx: &TestContext, parts: &mut Parts) -> TestResult
     let queues = made.map(|m| m.2);
     let occupied = made.map(|m| m.3);
 
-    let aspace = cap_create_aspace(ctx.memory_base, 0, 8)
+    let aspace = cap_create_aspace(ctx.memory_base, 8)
         .map_err(|_| "death_observer_outlives_queue_caps: cap_create_aspace failed")?;
     parts.aspace = Some(aspace);
-    let cspace = cap_create_cspace(ctx.memory_base, 0, 4)
+    let cspace = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "death_observer_outlives_queue_caps: cap_create_cspace failed")?;
     parts.cspace = Some(cspace);
-    let thread = cap_create_thread(ctx.memory_base, aspace, cspace, 0, 0)
+    let thread = cap_create_thread(ctx.memory_base, aspace, cspace, 0, 0, 0)
         .map_err(|_| "death_observer_outlives_queue_caps: cap_create_thread failed")?;
     parts.thread = Some(thread);
 
-    thread_bind_notification(thread, queues[0], 0x5390)
-        .map_err(|_| "death_observer_outlives_queue_caps: thread_bind_notification failed")?;
-    aspace_bind_notification(aspace, queues[1], 0x5391)
-        .map_err(|_| "death_observer_outlives_queue_caps: aspace_bind_notification failed")?;
+    cap_bind_death(thread, queues[0], 0x5390)
+        .map_err(|_| "death_observer_outlives_queue_caps: cap_bind_death failed")?;
+    cap_bind_death(aspace, queues[1], 0x5391)
+        .map_err(|_| "death_observer_outlives_queue_caps: cap_bind_death failed")?;
 
     // Delete the last capability to each queue: the bindings must keep both.
     for slot in &mut parts.queues

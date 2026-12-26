@@ -72,6 +72,7 @@ use logd_slot_table::HOLD_WINDOW;
 
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
+use crate::suspend::Suspended;
 
 pub fn phases() -> &'static [Phase]
 {
@@ -349,9 +350,9 @@ fn logd_flood_phase(caps: &Caps)
     .collect::<Vec<_>>();
     drop(flood_stop);
     drop(resend_stop);
-    if let Some((process, threads)) = fb
+    if let Some((process, threads, suspended)) = fb
     {
-        super::logd_sinks::start(&threads, "framebuffer");
+        drop(suspended);
         super::logd_sinks::detach(caps.debug_authority, process, threads, "framebuffer");
     }
     let flooded = flooded.unwrap_or_else(|e| panic!("{e}"));
@@ -426,13 +427,13 @@ fn logd_flood_phase(caps: &Caps)
 }
 
 /// Stop every thread of the framebuffer driver, when the boot has one: its
-/// process and thread caps.
-fn stop_framebuffer(authority: u64) -> Option<(u64, Vec<u64>)>
+/// process, its thread caps, and what holds the threads until it is dropped.
+fn stop_framebuffer(authority: u64) -> Option<(u64, Vec<u64>, Suspended)>
 {
     let fb = super::crash::badge_named(authority, super::logd_sinks::FRAMEBUFFER_NAME)?;
     let threads = super::logd_sinks::attach(authority, fb, "framebuffer");
-    super::logd_sinks::stop(&threads, "framebuffer");
-    Some((fb, threads))
+    let suspended = super::logd_sinks::stop(&threads, "framebuffer");
+    Some((fb, threads, suspended))
 }
 
 /// Spawn svctest in `role`, with its stdin piped: the child, and its

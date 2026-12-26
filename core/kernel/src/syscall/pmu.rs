@@ -5,12 +5,11 @@
 
 //! Performance counter syscall handlers.
 //!
-//! `SYS_PMU_INFO` (80) describes the calling CPU's counters,
-//! `SYS_PMU_CONFIGURE` (81) programs them, and `SYS_PMU_BIND` (82) grants or
-//! revokes a thread's direct user-mode reads. Each takes a `PmuControl`
-//! capability carrying `Configure`. The call contracts are in
-//! `core/kernel/docs/syscalls.md` § `SYS_PMU_INFO` (80),
-//! § `SYS_PMU_CONFIGURE` (81) and § `SYS_PMU_BIND` (82); the mechanism is in
+//! `SYS_PMU_CONFIGURE` (81) programs the calling CPU's counters, and
+//! `SYS_PMU_BIND` (82) grants or revokes a thread's direct user-mode reads.
+//! Each takes a `PmuControl` capability carrying `Configure`. The call
+//! contracts are in `core/kernel/docs/syscalls.md` § `SYS_PMU_CONFIGURE` (81)
+//! and § `SYS_PMU_BIND` (82); the mechanism is in
 //! `core/kernel/docs/perfmon.md`.
 
 #[cfg(not(test))]
@@ -45,31 +44,6 @@ fn authority(handle: u64) -> Result<(PinnedCap, *mut crate::cap::cspace::CSpace)
     Ok((pin, cspace))
 }
 
-/// `SYS_PMU_INFO` (80): describe the calling CPU's performance counters.
-///
-/// arg0 = `PmuControl` capability handle (requires `Configure`).
-///
-/// Returns the description packed at the `PMU_INFO_*` shifts: the counters a
-/// configuration may take, their width in bits, and the supported events,
-/// one bit per event id.
-///
-/// # Errors
-/// - `InvalidCapability` — the handle names no `PmuControl` capability.
-/// - `InsufficientRights` — the capability lacks `Configure`.
-/// - `NotSupported` — the calling CPU has no counters the kernel drives.
-#[cfg(not(test))]
-pub fn sys_pmu_info(tf: UserFrame) -> Result<u64, SyscallError>
-{
-    let _authority = authority(tf.arg(0))?;
-    // SAFETY: syscall context on a CPU whose per-CPU pointer is installed.
-    let info = unsafe { crate::perfmon::info() };
-    if !info.present()
-    {
-        return Err(SyscallError::NotSupported);
-    }
-    Ok(info.pack())
-}
-
 /// `SYS_PMU_CONFIGURE` (81): program the calling CPU's user counters, or
 /// release them.
 ///
@@ -83,7 +57,8 @@ pub fn sys_pmu_info(tf: UserFrame) -> Result<u64, SyscallError>
 /// it. The caller's hard affinity must name the CPU it runs on.
 ///
 /// # Errors
-/// - `InvalidCapability`, `InsufficientRights` — as for `SYS_PMU_INFO`.
+/// - `InvalidCapability`, `InsufficientRights` — the handle names no
+///   `PmuControl` capability, or one without `Configure`.
 /// - `InvalidArgument` — more than `PMU_CONFIGURE_MAX` events, an unknown or
 ///   repeated event id, or a mode word that names no mode.
 /// - `NotSupported` — the CPU has no counters, has fewer than the events, or

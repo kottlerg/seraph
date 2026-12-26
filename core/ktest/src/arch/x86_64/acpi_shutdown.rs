@@ -14,9 +14,9 @@
 //! Passthrough).
 //!
 //! I/O port permission for `PM1a_CNT_BLK` is obtained at shutdown time via
-//! `ioport::bind_port_range`, which carves a narrow `IoPort` cap
-//! covering exactly the `PM1a` control register from the residual wide
-//! cap left by earlier consumers.
+//! `ioport::bind_port_range`, which derives a narrow `IoPort` cap
+//! covering exactly the `PM1a` control register from the root
+//! cap.
 
 use init_protocol::{CapType, InitInfo};
 

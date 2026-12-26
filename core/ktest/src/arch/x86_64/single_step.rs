@@ -136,7 +136,7 @@ fn steps(ctx: &TestContext, child: &spawn::SpawnedChild, ep: u64, sig: u64) -> T
 /// reported instruction pointer.
 fn expect_exception(ctx: &TestContext, ep: u64, code: u64) -> Result<u64, &'static str>
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "integration::single_step: ipc_recv failed")?;
     if msg.label != FAULT_LABEL
@@ -153,7 +153,7 @@ fn expect_exception(ctx: &TestContext, ep: u64, code: u64) -> Result<u64, &'stat
 fn edit_flags(th: u64, edit: impl FnOnce(u64) -> u64) -> TestResult
 {
     let mut regs = [0u8; BUF];
-    thread_read_regs(th, &mut regs[..BUF])
+    thread_read_regs(th, 0, &mut regs[..BUF])
         .map_err(|_| "integration::single_step: thread_read_regs failed")?;
     super::edit_rflags(&mut regs, edit)?;
     // SAFETY: the frame was read from this child, fault-blocked; only the
@@ -166,7 +166,7 @@ fn edit_flags(th: u64, edit: impl FnOnce(u64) -> u64) -> TestResult
 /// Reply RESUME to the fault the controller holds.
 fn reply_resume(ctx: &TestContext) -> TestResult
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
         .map_err(|_| "integration::single_step: reply failed")
 }

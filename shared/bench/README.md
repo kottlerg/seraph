@@ -98,10 +98,10 @@ each group of them.
 
 `read` reads the cycle counter, then each hardware counter in the order of the events, with no
 syscall, so the span between two reads holds the hardware counters' reads of the first and the
-cycle counter's read of the second. The hardware counters are as wide as `SYS_PMU_INFO` reports,
-which may be narrower than 64 bits, so two of their readings are subtracted with
-`EventCounters::since`, which is `Reading::since_width` at the counters' width. `Counters`, which
-the kernel's `sched-stages` build reads, makes no PMU call in either build.
+cycle counter's read of the second. The hardware counters are as wide as
+`CAP_INFO_PMU_COUNTERS` reports, which may be narrower than 64 bits, so two of their readings are
+subtracted with `EventCounters::since`, which is `Reading::since_width` at the counters' width.
+`Counters`, which the kernel's `sched-stages` build reads, makes no PMU call in either build.
 
 ---
 

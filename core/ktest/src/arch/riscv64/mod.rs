@@ -18,7 +18,7 @@
 //!   is programmed, for `integration::varstore_isolation`
 //!
 //! Tier 1 tests:
-//! - `ioport_syscalls.rs` — `SYS_IOPORT_BIND` and `SYS_IOPORT_SPLIT` return
+//! - `ioport_syscalls.rs` — `SYS_IOPORT_BIND` returns
 //!   `NotSupported`
 //! - `sbi_call.rs` — `SYS_SBI_CALL` reaches the SBI firmware
 //! - `fp_refusal.rs` — an F/D instruction the hart refuses with the thread's
@@ -60,35 +60,12 @@ pub fn core_key(cpu: u32) -> u32
 }
 
 /// A fresh range-capability lineage root for `integration::range_copy_lineage`:
-/// the low page split off a copy of a boot `Mmio` aperture cap of at least two
-/// pages (riscv64 has no I/O ports). The apertures are taken from `InitInfo`'s
-/// descriptors, whose slots were never recycled, so their handles carry
-/// generation 0; one an earlier test consumed refuses the derive and is
-/// skipped.
+/// a cap over the first page of a boot `Mmio` aperture (riscv64 has no I/O
+/// ports).
 pub fn fresh_range_root(ctx: &TestContext) -> Option<u64>
 {
-    // SAFETY: the kernel maps the read-only InitInfo page at init_info_va for
-    // ktest's lifetime.
-    let info = unsafe { &*(ctx.init_info_va as *const InitInfo) };
-    for d in crate::init_info::descriptors(info)
-    {
-        if d.cap_type != init_protocol::CapType::Mmio || d.aux1 < 0x2000
-        {
-            continue;
-        }
-        let Ok(copy) = syscall::cap_derive(d.slot, syscall::RIGHTS_ALL)
-        else
-        {
-            continue;
-        };
-        if let Ok((low, high)) = syscall::mmio_split(copy, 0x1000)
-        {
-            syscall::cap_delete(high).ok();
-            return Some(low);
-        }
-        syscall::cap_delete(copy).ok();
-    }
-    None
+    crate::unit::hw::boot_caps(ctx, init_protocol::CapType::Mmio)
+        .find_map(|d| syscall::cap_derive_range(d.slot, syscall::RIGHTS_ALL, 0, 0x1000).ok())
 }
 
 /// Whether the architecture has an I/O port space, so `IoPort` capabilities
@@ -154,6 +131,11 @@ pub const MMIO_PROBE_OFFSET: usize = 5;
 /// Size of the register file `thread_read_regs` returns (the kernel
 /// `TrapFrame`), as the ABI publishes it.
 pub const TRAP_FRAME_BYTES: u64 = syscall_abi::REGS_RISCV64_SIZE as u64;
+
+/// Whether `SYS_THREAD_WRITE_REGS` refuses a stack pointer or a TLS base
+/// outside the user half, as it does an instruction pointer. The kernel loads
+/// `sp` and `tp` into user mode only, where a bad one faults the thread itself.
+pub const NON_USER_STACK_AND_TLS_REFUSED: bool = false;
 
 /// Byte offset of the instruction pointer (`sepc`) in the register file: the
 /// field a register-file edit redirects.
@@ -306,7 +288,6 @@ pub fn shutdown(info: &InitInfo)
 pub fn run_unit(ctx: &TestContext)
 {
     crate::run_test!("hw::ioport_bind", ioport_syscalls::bind(ctx));
-    crate::run_test!("hw::ioport_split", ioport_syscalls::split(ctx));
     crate::run_test!(
         "hw::sbi_call_get_spec_version",
         sbi_call::get_spec_version(ctx)

@@ -27,17 +27,18 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use syscall::{
     aspace_harvest_raw, cap_create_endpoint, cap_create_notification, cap_create_thread,
-    cap_delete, entropy_contribute_raw, getrandom_raw, ipc_buffer_set, kernel_log_read_raw,
-    memory_write, notification_send, notification_wait, raw_syscall4, system_info, thread_exit,
-    thread_read_mem_raw, thread_read_regs_raw, thread_stop, thread_write_mem_raw,
-    thread_write_regs_raw, wait_set_add, wait_set_create, wait_set_wait_timeout,
+    cap_delete, entropy_contribute_raw, getrandom_raw, kernel_log_read_raw, memory_write,
+    notification_send, notification_wait, raw_syscall4, system_info, thread_exit,
+    thread_read_mem_raw, thread_read_regs_raw, thread_write_mem_raw, thread_write_regs_raw,
+    wait_set_add, wait_set_create, wait_set_wait_timeout,
 };
 use syscall_abi::{
-    KLOG_RECORD_MAX, PAGE_SIZE, PageRun, SYS_THREAD_LIST_PAGES, SYS_THREAD_READ_EXT_REGS,
-    SyscallError, SystemInfoType, USER_VA_FLOOR,
+    KLOG_RECORD_MAX, PAGE_SIZE, PageRun, SYS_THREAD_LIST_PAGES, SyscallError, SystemInfoType,
+    USER_VA_FLOOR,
 };
 
 use crate::spawn::{ArgBlock, SpawnedChild, child_args, configure_and_start};
+use crate::upcall::Suspender;
 use crate::{ChildStack, TestContext, TestResult};
 
 /// A kernel-half address, canonical on both architectures.
@@ -78,7 +79,10 @@ const REPORT_MS: u64 = 5000;
 struct Args
 {
     aspace: u64,
-    /// A stopped thread of ktest's address space.
+    cspace: u64,
+    /// The Memory cap a thread would be created from.
+    pool: u64,
+    /// A suspended thread of ktest's address space.
     helper: u64,
     /// A pool frame mapped nowhere.
     memory: u64,
@@ -115,6 +119,8 @@ static RETURNED: AtomicU64 = AtomicU64::new(0);
 
 static ARGS: ArgBlock<Args, 1> = ArgBlock::new(Args {
     aspace: 0,
+    cspace: 0,
+    pool: 0,
     helper: 0,
     memory: 0,
     entropy: 0,
@@ -127,8 +133,8 @@ static mut CHILD_STACK: ChildStack = ChildStack::ZERO;
 static mut HELPER_STACK: ChildStack = ChildStack::ZERO;
 
 /// Every syscall that copies user memory. The one that registers memory for
-/// later copies, `SYS_IPC_BUFFER_SET`, comes last.
-const CALLS: [Call; 14] = [
+/// later copies, `SYS_CAP_CREATE_THREAD` with its IPC buffer, comes last.
+const CALLS: [Call; 13] = [
     Call {
         name: "user_span: SYS_GETRANDOM",
         len: LEN,
@@ -167,8 +173,10 @@ const CALLS: [Call; 14] = [
         name: "user_span: SYS_THREAD_READ_REGS",
         len: FRAME_BYTES,
         align: 8,
-        // SAFETY: the kernel refuses the span, so it writes nothing.
-        make: |a, buf| code(unsafe { thread_read_regs_raw(a.helper, buf as *mut u8, FRAME_BYTES) }),
+        make: |a, buf| {
+            // SAFETY: the kernel refuses the span, so it writes nothing.
+            code(unsafe { thread_read_regs_raw(a.helper, 0, buf as *mut u8, FRAME_BYTES) })
+        },
     },
     Call {
         name: "user_span: SYS_THREAD_WRITE_REGS",
@@ -181,21 +189,12 @@ const CALLS: [Call; 14] = [
         },
     },
     Call {
-        name: "user_span: SYS_THREAD_READ_EXT_REGS",
-        len: LEN,
+        name: "user_span: SYS_THREAD_LIST_PAGES",
+        len: core::mem::size_of::<PageRun>(),
         align: 8,
         // SAFETY: raw_syscall4's four conditions hold: the call takes no
         // pointer the kernel follows, since it refuses the buffer, and changes
         // no mapping, IPC page or thread entry state.
-        make: |a, buf| unsafe {
-            raw_syscall4(SYS_THREAD_READ_EXT_REGS, a.helper, 0, buf, LEN as u64)
-        },
-    },
-    Call {
-        name: "user_span: SYS_THREAD_LIST_PAGES",
-        len: core::mem::size_of::<PageRun>(),
-        align: 8,
-        // SAFETY: as for SYS_THREAD_READ_EXT_REGS.
         make: |a, buf| unsafe { raw_syscall4(SYS_THREAD_LIST_PAGES, a.helper, 0, buf, 1) },
     },
     Call {
@@ -245,12 +244,10 @@ const CALLS: [Call; 14] = [
         make: |a, src| code(unsafe { memory_write(a.memory, 0, 1, src) }),
     },
     Call {
-        name: "user_span: SYS_IPC_BUFFER_SET",
+        name: "user_span: SYS_CAP_CREATE_THREAD (IPC buffer)",
         len: PAGE_BYTES,
         align: PAGE_SIZE,
-        // SAFETY: the kernel refuses the page, so the child, which makes no IPC
-        // call, keeps no buffer registered.
-        make: |_, page| code(unsafe { ipc_buffer_set(page) }),
+        make: |a, page| code(cap_create_thread(a.pool, a.aspace, a.cspace, 0, 0, page)),
     },
 ];
 
@@ -303,6 +300,8 @@ struct Held
 {
     child: SpawnedChild,
     helper: SpawnedChild,
+    /// Holds the helper still; dropped after its deletion.
+    suspender: Option<Suspender>,
     memory: Option<u64>,
     /// The endpoint, the notifications and the wait set; 0 holds none.
     caps: [u64; 4],
@@ -341,6 +340,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     let mut held = Held {
         child: SpawnedChild::EMPTY,
         helper: SpawnedChild::EMPTY,
+        suspender: None,
         memory: None,
         caps: [0; 4],
     };
@@ -371,7 +371,8 @@ pub fn run(ctx: &TestContext) -> TestResult
     // which no other live thread runs (`ChildStack`'s rule).
     unsafe { configure_and_start(&held.helper, helper_entry, helper_top, park) }
         .map_err(|_| "integration::user_span: start the helper failed")?;
-    thread_stop(held.helper.th).map_err(|_| "integration::user_span: stop the helper failed")?;
+    let suspender = held.suspender.insert(Suspender::new(ctx, held.helper.th)?);
+    suspender.suspend(held.helper.th)?;
 
     held.child.th = new_thread(ctx)?;
     crate::bind_fault_handler(held.child.th, ep, FAULT_BADGE)
@@ -382,6 +383,8 @@ pub fn run(ctx: &TestContext) -> TestResult
             0,
             Args {
                 aspace: ctx.aspace_cap,
+                cspace: ctx.cspace_cap,
+                pool: ctx.memory_base,
                 helper: held.helper.th,
                 memory,
                 entropy: ctx.entropy_control_cap,
@@ -433,11 +436,12 @@ fn log_failure(top: u64)
 /// A thread in ktest's own `CSpace`, so the handles its calls take are ktest's.
 fn new_thread(ctx: &TestContext) -> Result<u64, &'static str>
 {
-    cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+    cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
         .map_err(|_| "integration::user_span: cap_create_thread failed")
 }
 
-/// The helper: park on `park` until the test stops the thread and deletes it.
+/// The helper: park on `park` until the test suspends the thread and deletes
+/// it.
 extern "C" fn helper_entry(park: u64) -> !
 {
     loop

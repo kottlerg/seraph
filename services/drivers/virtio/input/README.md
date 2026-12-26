@@ -15,7 +15,7 @@ virtio/input/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs                 # READ_AUTHORITY right gate (host-tested)
+    ├── lib.rs                 # Eventq completion length check (host-tested)
     ├── main.rs                # Driver entry, PCI bring-up, IPC service loop
     ├── input.rs              # Event virtqueue receive-buffer ring + event struct
     └── decode.rs             # Keycode → keysym tables + modifier-state FSM
@@ -48,19 +48,21 @@ One device, one client for v0.1.0; multi-device fan-out is out of scope.
 
 Synchronous call/reply (`SYS_IPC_CALL`). Labels and the keysym ABI live in
 `shared/ipc::input_labels`, `shared/ipc::input_errors`, and
-`shared/ipc::keysym`. No label takes a cap: the driver deletes every cap a request carries before
-it replies.
+`shared/ipc::keysym`. The driver's request gate
+([docs/ipc-design.md](../../../../docs/ipc-design.md) § Request Contract) checks every request
+against `input_labels::TABLE` and answers any other request than the one below
+`ipc::gate::REQUEST_REFUSED`, its caps deleted.
 
 ### Label 1: `INPUT_READ_EVENTS`
 
 Read a batch of pending keyboard events. **Blocking**: the driver does not
 reply until at least one event is available.
 
-**Request:** empty body. Gated by `READ_AUTHORITY`: a caller whose badge
-lacks it gets an `UNAUTHORIZED` (`4`) reply with no events as soon as the
-driver reaches the request, without waiting for input. The driver serves one
-request at a time, so that request still waits behind any authorized read
-already blocked for a key (the terminal's keyboard loop keeps one pending).
+**Request:** no data word and no cap, on a badge carrying `READ_AUTHORITY`.
+The gate refuses any other request as soon as the driver reaches it, without
+waiting for input. The driver serves one request at a time, so a refused
+request still waits behind any admitted read already blocked for a key (the
+terminal's keyboard loop keeps one pending).
 
 **Reply (`SUCCESS`):**
 

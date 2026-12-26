@@ -31,18 +31,23 @@
 //! copy, and the file the fixture wrote, which the copy does not hold, reads
 //! back. It logs [`MOUNTED_MARKER`].
 //!
-//! It then stops every thread of the root mount's driver through an attach
-//! with the debug authority it holds: a lookup at `/` that falls through
+//! It then suspends every thread of the root mount's driver by an upcall,
+//! through an attach with the debug authority it holds: a lookup at `/` that falls through
 //! to the stopped driver ends in an error within vfsd's bound, and a read
 //! under `/data/owners` still answers. It logs its verdict and, on a pass, kills
 //! the root mount's driver: it points the main thread's instruction pointer
-//! at an unmapped address and starts the threads again. vfsd exits on the
+//! at an unmapped address and lets the threads run on. vfsd exits on the
 //! loss of its root, and svcmgr shuts the system down; the host checks both.
 
 use std::io::Read;
 use std::time::{Duration, Instant};
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, vfsd_errors, vfsd_labels};
+
+use syscall_abi::{
+    CAP_INFO_THREAD_UPCALL, FAULT_CLASS_UPCALL, FAULT_REPLY_RESUME, THREAD_REGS_FAULT,
+    THREAD_UPCALL_PENDING, UPCALL_ANY_INSTRUCTION,
+};
 
 use crate::arch::current::{IP_OFFSET, REGS_SIZE};
 use crate::{FAIL_MARKER, PASS_MARKER};
@@ -106,6 +111,10 @@ const POLL: Duration = Duration::from_millis(200);
 /// main thread is pointed at.
 const UNMAPPED_IP: u64 = 0;
 
+/// How long the root driver's threads may take to be suspended. One in a call
+/// is suspended at the call's return.
+const SUSPEND_WAIT: Duration = Duration::from_secs(10);
+
 /// Run the disk mode and log its verdict; on a pass, kill the root mount's
 /// driver.
 pub fn run(info: &std::os::seraph::StartupInfo, ipc_buf: *mut u64)
@@ -123,7 +132,7 @@ pub fn run(info: &std::os::seraph::StartupInfo, ipc_buf: *mut u64)
                 stopped.fallthrough,
                 stopped.took.as_millis()
             );
-            if let Err(why) = kill(&stopped.threads)
+            if let Err(why) = kill(&stopped.threads, stopped.suspended)
             {
                 std::os::seraph::log!("{FAIL_MARKER}: killing the root driver: {why}");
             }
@@ -136,9 +145,10 @@ pub fn run(info: &std::os::seraph::StartupInfo, ipc_buf: *mut u64)
 /// The root mount's driver, stopped, and what the fall-through lookup did.
 struct Stopped
 {
-    /// The thread caps the attach returned, the main thread first, each
-    /// stopped.
+    /// The thread caps the attach returned, the main thread first.
     threads: Vec<u64>,
+    /// What keeps the threads from running.
+    suspended: Suspended,
     /// The error the fall-through lookup ended in.
     fallthrough: std::io::ErrorKind,
     /// How long it took.
@@ -186,18 +196,16 @@ fn check(info: &std::os::seraph::StartupInfo, ipc_buf: *mut u64) -> Result<Stopp
     let _ = syscall::cap_delete(mount);
 
     let threads = attach(authority, root, ipc_buf)?;
-    let stopped = stop_and_look_up(&threads);
-    if stopped.is_err()
+    let checked = Suspended::new(&threads)
+        .and_then(|suspended| look_up_stopped().map(|found| (suspended, found)));
+    if checked.is_err()
     {
-        for &thread in &threads
-        {
-            let _ = syscall::thread_start(thread);
-        }
         release(&threads);
     }
-    let (fallthrough, took) = stopped?;
+    let (suspended, (fallthrough, took)) = checked?;
     Ok(Stopped {
         threads,
+        suspended,
         fallthrough,
         took,
     })
@@ -428,16 +436,76 @@ fn attach(authority: u64, process: u64, ipc_buf: *mut u64) -> Result<Vec<u64>, S
     Ok(threads)
 }
 
-/// Stop each of `threads`, then look up [`FALLTHROUGH_PATH`], which falls
-/// through to the stopped root driver, and read [`FILE_PATH`] under the
-/// healthy mount; the error the lookup ended in and how long it took.
-fn stop_and_look_up(threads: &[u64]) -> Result<(std::io::ErrorKind, Duration), String>
+/// The threads of the root driver suspended, each in the delivery of an upcall
+/// posted to it (`docs/fault-handling.md` § Asynchronous Upcalls), queued on
+/// an endpoint of this process's. Dropping it deletes the endpoints, which
+/// drops the upcalls, and the threads run on.
+struct Suspended
 {
-    for &thread in threads
+    /// The endpoint of the main thread's delivery.
+    main: u64,
+    /// The endpoint of every other thread's.
+    others: u64,
+}
+
+impl Suspended
+{
+    /// Suspend each of `threads`, the main thread first, and wait until the
+    /// last is, within [`SUSPEND_WAIT`].
+    fn new(threads: &[u64]) -> Result<Self, String>
     {
-        syscall::thread_stop(thread)
-            .map_err(|e| format!("stopping a thread of the root driver ({e})"))?;
+        let endpoint = || std::os::seraph::create_endpoint().ok_or("creating an upcall endpoint");
+        let main = endpoint()?;
+        let others = endpoint().inspect_err(|_| release(&[main]))?;
+        // Built now, so its drop deletes both whatever fails below.
+        let suspended = Self { main, others };
+        for (i, &thread) in threads.iter().enumerate()
+        {
+            let endpoint = if i == 0 { main } else { others };
+            syscall::thread_set_fault_handler(thread, endpoint, FAULT_CLASS_UPCALL)
+                .map_err(|e| format!("binding a thread's upcall class ({e})"))?;
+            syscall::thread_post_upcall(thread, 0, UPCALL_ANY_INSTRUCTION)
+                .map_err(|e| format!("posting a thread an upcall ({e})"))?;
+        }
+        let start = Instant::now();
+        while !threads.iter().copied().all(is_suspended)
+        {
+            if start.elapsed() > SUSPEND_WAIT
+            {
+                return Err(format!(
+                    "a thread of the root driver was not suspended within {SUSPEND_WAIT:?}"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(suspended)
     }
+}
+
+impl Drop for Suspended
+{
+    fn drop(&mut self)
+    {
+        release(&[self.main, self.others]);
+    }
+}
+
+/// Whether `thread` is suspended in the delivery of the upcall posted to it,
+/// which took the pending upcall.
+fn is_suspended(thread: u64) -> bool
+{
+    let mut word = [0u8; 8];
+    syscall::cap_info(thread, CAP_INFO_THREAD_UPCALL)
+        .is_ok_and(|flags| flags & THREAD_UPCALL_PENDING == 0)
+        && syscall::thread_read_regs(thread, 0, &mut word)
+            .is_ok_and(|read| read.held == THREAD_REGS_FAULT)
+}
+
+/// With the root driver's threads suspended, look up [`FALLTHROUGH_PATH`],
+/// which falls through to it, and read [`FILE_PATH`] under the healthy mount;
+/// the error the lookup ended in and how long it took.
+fn look_up_stopped() -> Result<(std::io::ErrorKind, Duration), String>
+{
     let start = Instant::now();
     let looked_up = std::fs::metadata(FALLTHROUGH_PATH);
     let took = start.elapsed();
@@ -463,14 +531,20 @@ fn stop_and_look_up(threads: &[u64]) -> Result<(std::io::ErrorKind, Duration), S
     Ok((kind, took))
 }
 
-/// Kill the stopped root driver: point its main thread, the first of
-/// `threads`, at [`UNMAPPED_IP`] and start every thread, so it takes a
-/// fault no handler resolves.
-fn kill(threads: &[u64]) -> Result<(), String>
+/// Kill the root driver, its `threads` `suspended`: receive the delivery of its
+/// main thread, the first of them, point the thread at [`UNMAPPED_IP`], and
+/// let every thread run on, so the main thread takes a fault no handler
+/// resolves.
+fn kill(threads: &[u64], suspended: Suspended) -> Result<(), String>
 {
     let &main = threads.first().ok_or("no main thread")?;
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page. The
+    // delivery is queued, so the receive does not wait.
+    unsafe { ipc::ipc_recv(suspended.main, ipc_buf) }
+        .map_err(|e| format!("receiving its main thread's upcall ({e})"))?;
     let mut regs = [0u8; REGS_SIZE];
-    syscall::thread_read_regs(main, &mut regs)
+    syscall::thread_read_regs(main, 0, &mut regs)
         .map_err(|e| format!("reading its main thread's registers ({e})"))?;
     regs.get_mut(IP_OFFSET..IP_OFFSET + 8)
         .ok_or("the instruction pointer lies outside the register file")?
@@ -480,18 +554,18 @@ fn kill(threads: &[u64]) -> Result<(), String>
     // memory; the write only makes it fault.
     unsafe { syscall::thread_write_regs(main, &regs) }
         .map_err(|e| format!("writing its instruction pointer ({e})"))?;
-    for &thread in threads
-    {
-        syscall::thread_start(thread).map_err(|e| format!("starting a thread ({e})"))?;
-    }
+    // SAFETY: as for the receive above.
+    unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ipc_buf) }
+        .map_err(|e| format!("resuming its main thread ({e})"))?;
+    drop(suspended);
     Ok(())
 }
 
-/// Delete the thread caps `threads`.
-fn release(threads: &[u64])
+/// Delete the caps `caps`.
+fn release(caps: &[u64])
 {
-    for &thread in threads
+    for &cap in caps
     {
-        let _ = syscall::cap_delete(thread);
+        let _ = syscall::cap_delete(cap);
     }
 }

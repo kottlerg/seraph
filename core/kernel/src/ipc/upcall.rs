@@ -9,22 +9,21 @@
 //! A post ([`post`], `SYS_THREAD_POST_UPCALL`) marks one upcall pending on a
 //! thread. The thread takes it at its next delivery point, a syscall's return
 //! or, for a post with `UPCALL_ANY_INSTRUCTION`, an interrupt's return to user
-//! mode ([`deliver_at_syscall`], [`deliver_at_interrupt`]), unless it masks
-//! upcalls ([`set_mask`]). The delivery is a fault delivery of
+//! mode ([`deliver_at_syscall`], [`deliver_at_interrupt`]). The delivery is a fault delivery of
 //! `FAULT_KIND_UPCALL` through the thread's [`CLASS_UPCALL`] binding
 //! ([`fault::fault_dispatch`]): the thread is suspended fault-blocked, the
 //! handler reads and edits its registers, and any disposition resumes it,
-//! a decline or a cancellation from the handler's side dropping the upcall;
-//! a stop's cancellation delivers it again when the thread next runs.
+//! a decline or a cancellation from the handler's side dropping the upcall.
 //!
-//! A thread blocked when the post arrives has its block cancelled as a stop
-//! cancels it, and is woken: its syscall returns `Interrupted`, and the upcall
-//! is delivered at that return. A park committed after the post is refused for
-//! the same reason (`sched::commit_blocked_under_local_lock`), so no post finds
-//! a thread between its check and its park. A call (`SYS_IPC_CALL`) is the
-//! exception: it is atomic with respect to upcalls, so its park is neither
-//! cancelled nor refused, and the upcall is delivered at the call's own
-//! return, with the call's result in the registers
+//! A thread blocked when the post arrives has its block cancelled
+//! (`syscall::thread::cancel_ipc_block`), and is woken: its syscall returns
+//! `Interrupted`, and the upcall is delivered at that return. A park committed
+//! after the post is refused for the same reason
+//! (`sched::commit_blocked_under_local_lock`), so no post finds a thread
+//! between its check and its park. A call (`SYS_IPC_CALL`) is the exception: it
+//! is atomic with respect to upcalls, so its park is neither cancelled nor
+//! refused, and the upcall is delivered at the call's own return, with the
+//! call's result in the registers
 //! (core/kernel/docs/thread-lifecycle-and-sleep.md § Upcall Cancel-and-Wake
 //! Protocol).
 
@@ -40,10 +39,10 @@ use syscall::SyscallError;
 /// Refused with `InvalidState` when `target` is `Created` or `Exited`, or has
 /// no handler bound for the upcall class (a right with no handler is inert),
 /// and with `QueueFull` when an upcall is already pending on it; nothing is
-/// then changed. Otherwise the upcall is pending, and, unless `target` masks
-/// upcalls, its block is cancelled and it is woken (a call's block is left to
-/// the call's return), or, for an `any_instruction` post, a CPU running it is
-/// interrupted so it reaches an interrupt's return.
+/// then changed. Otherwise the upcall is pending, and the block of `target` is
+/// cancelled and it is woken (a call's block is left to the call's return), or,
+/// for an `any_instruction` post, a CPU running it is interrupted so it reaches
+/// an interrupt's return.
 ///
 /// # Safety
 /// `target` must be a valid TCB the caller pins (its capability lookup); the
@@ -71,7 +70,7 @@ pub unsafe fn post(
     )]
     // SAFETY: target valid per contract; the upcall fields, the state and the
     // binding are read and written under its sched_lock.
-    let (refusal, masked, running_on) = unsafe {
+    let (refusal, running_on) = unsafe {
         let refusal = if matches!((*target).state, ThreadState::Created | ThreadState::Exited)
             || (*target).fault_handlers[CLASS_UPCALL]
                 .load(Ordering::Acquire)
@@ -98,17 +97,11 @@ pub unsafe fn post(
         // pending upcall and posts it (`sched::schedule`).
         let running_on =
             ((*target).state == ThreadState::Running).then(|| (*target).resident_cpu as usize);
-        (
-            refusal,
-            (*target).upcall_masked.load(Ordering::Relaxed),
-            running_on,
-        )
+        (refusal, running_on)
     };
     // The CPU running the target owes the upcall at its next return of the
-    // upcall's kind (core/kernel/docs/scheduling-internals.md § Return Work);
-    // a masked upcall is posted by the unmask instead (`set_mask`).
+    // upcall's kind (core/kernel/docs/scheduling-internals.md § Return Work).
     if refusal.is_none()
-        && !masked
         && let Some(cpu) = running_on
     {
         let bit = if any_instruction
@@ -127,10 +120,6 @@ pub unsafe fn post(
     if let Some(e) = refusal
     {
         return Err(e);
-    }
-    if masked
-    {
-        return Ok(());
     }
 
     // Cancel the target's block, in one pass. A lost claim leaves nothing to
@@ -175,11 +164,11 @@ pub unsafe fn post(
 }
 
 /// The return-work bit a thread being dispatched owes the CPU it runs on: its
-/// pending upcall's, unless it masks upcalls, else 0.
+/// pending upcall's, else 0.
 ///
 /// # Safety
 /// `tcb` must be a valid TCB whose `sched_lock` the caller holds, the lock
-/// the post, the mask and the take write the upcall fields under.
+/// the post and the take write the upcall fields under.
 #[cfg(not(test))]
 pub unsafe fn return_work_of(tcb: *mut ThreadControlBlock) -> u32
 {
@@ -188,14 +177,13 @@ pub unsafe fn return_work_of(tcb: *mut ThreadControlBlock) -> u32
         reason = "every access reads an atomic upcall field of tcb under its held sched_lock"
     )]
     // SAFETY: tcb valid and its sched_lock held (contract).
-    let (pending, masked, any) = unsafe {
+    let (pending, any) = unsafe {
         (
             (*tcb).upcall_pending.load(Ordering::Relaxed),
-            (*tcb).upcall_masked.load(Ordering::Relaxed),
             (*tcb).upcall_any_instruction.load(Ordering::Relaxed),
         )
     };
-    if !pending || masked
+    if !pending
     {
         0
     }
@@ -209,9 +197,9 @@ pub unsafe fn return_work_of(tcb: *mut ThreadControlBlock) -> u32
     }
 }
 
-/// The `CAP_INFO_THREAD_UPCALL` word of `tcb`: its pending, masked, and
-/// in-a-call bits, read in one hold of its `sched_lock`, under which the post,
-/// the mask, and the park commit write them. In a call means `Blocked` in a
+/// The `CAP_INFO_THREAD_UPCALL` word of `tcb`: its pending and in-a-call
+/// bits, read in one hold of its `sched_lock`, under which the post and the
+/// park commit write them. In a call means `Blocked` in a
 /// call's park (`BlockedOnSend` outside a fault or upcall delivery, or
 /// `BlockedOnReply`), the parks an upcall waits out
 /// (`syscall::thread::upcall_may_cancel`).
@@ -233,7 +221,7 @@ pub unsafe fn info(tcb: *mut ThreadControlBlock) -> u64
     )]
     // SAFETY: tcb valid; the state, the binding, in_fault_delivery and the
     // upcall fields are written under the held sched_lock.
-    let (pending, masked, in_call) = unsafe {
+    let (pending, in_call) = unsafe {
         let in_call = (*tcb).state == ThreadState::Blocked
             && match (*tcb).ipc_state
             {
@@ -246,77 +234,28 @@ pub unsafe fn info(tcb: *mut ThreadControlBlock) -> u64
                 | IpcThreadState::BlockedOnEventQueue
                 | IpcThreadState::BlockedOnWaitSet => false,
             };
-        (
-            (*tcb).upcall_pending.load(Ordering::Relaxed),
-            (*tcb).upcall_masked.load(Ordering::Relaxed),
-            in_call,
-        )
+        ((*tcb).upcall_pending.load(Ordering::Relaxed), in_call)
     };
     // SAFETY: paired with the lock_raw above.
     unsafe { sched_lock.unlock_raw(saved) };
     let bit = |set: bool, b: u64| if set { b } else { 0 };
-    bit(pending, syscall::THREAD_UPCALL_PENDING)
-        | bit(masked, syscall::THREAD_UPCALL_MASKED)
-        | bit(in_call, syscall::THREAD_UPCALL_IN_CALL)
-}
-
-/// Set or clear the calling thread's upcall mask; returns the previous mask.
-/// Clearing it leaves a pending upcall to this syscall's own return, which the
-/// clear posts on this CPU (core/kernel/docs/scheduling-internals.md § Return
-/// Work).
-///
-/// # Safety
-/// `tcb` must be the calling thread's TCB; no lock is held.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "`masked` is data: the upcall mask the function stores in `upcall_masked`"
-)]
-#[cfg(not(test))]
-pub unsafe fn set_mask(tcb: *mut ThreadControlBlock, masked: bool) -> bool
-{
-    // SAFETY: tcb is the running thread (contract).
-    let sched_lock = unsafe { &(*tcb).sched_lock };
-    // SAFETY: lock_raw paired with the unlock_raw below.
-    let saved = unsafe { sched_lock.lock_raw() };
-    // SAFETY: tcb is the running thread; the mask is written under its
-    // sched_lock, the lock a post and the park commit read it under.
-    let previous = unsafe { (*tcb).upcall_masked.swap(masked, Ordering::Relaxed) };
-    // SAFETY: tcb is the running thread, whose sched_lock is held.
-    let owed = unsafe { return_work_of(tcb) };
-    if owed != 0
-    {
-        // SAFETY: syscall context on the running thread's CPU, which the held
-        // sched_lock (interrupts disabled) keeps it on.
-        unsafe { crate::percpu::post_return_work(owed) };
-    }
-    // SAFETY: paired with the lock_raw above.
-    unsafe { sched_lock.unlock_raw(saved) };
-    previous
+    bit(pending, syscall::THREAD_UPCALL_PENDING) | bit(in_call, syscall::THREAD_UPCALL_IN_CALL)
 }
 
 /// Take the pending upcall of `tcb` for a delivery at `point`, clearing it:
-/// its cookie, or `None` when none is pending, the thread masks upcalls, the
-/// upcall waits for a syscall's return and `point` is an interrupt's, or the
-/// thread is no longer `Running` (a stop has committed and the thread has not
-/// yet left its CPU), which keeps the upcall pending for a delivery point
-/// after the thread is started.
+/// its cookie, or `None` when none is pending, the upcall waits for a
+/// syscall's return and `point` is an interrupt's, or the thread is no longer
+/// `Running` (another CPU has committed its end and the thread has not yet
+/// left its CPU), which leaves the upcall pending.
 ///
 /// # Safety
 /// `tcb` must be the calling CPU's running thread; no lock is held.
 #[cfg(not(test))]
 unsafe fn take(tcb: *mut ThreadControlBlock, point: u64) -> Option<u64>
 {
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "every access reads an atomic upcall field of tcb, the running thread's own TCB"
-    )]
     // SAFETY: tcb valid; the lock-free check decides nothing, the take
     // re-reads under the sched_lock the post wrote under.
-    let idle = unsafe {
-        !(*tcb).upcall_pending.load(Ordering::Acquire)
-            || (*tcb).upcall_masked.load(Ordering::Relaxed)
-    };
-    if idle
+    if unsafe { !(*tcb).upcall_pending.load(Ordering::Acquire) }
     {
         return None;
     }
@@ -334,7 +273,6 @@ unsafe fn take(tcb: *mut ThreadControlBlock, point: u64) -> Option<u64>
     let taken = unsafe {
         ((*tcb).state == ThreadState::Running
             && (*tcb).upcall_pending.load(Ordering::Relaxed)
-            && !(*tcb).upcall_masked.load(Ordering::Relaxed)
             && (point == syscall::UPCALL_POINT_SYSCALL
                 || (*tcb).upcall_any_instruction.load(Ordering::Relaxed)))
         .then(|| {
@@ -356,8 +294,8 @@ unsafe fn take(tcb: *mut ThreadControlBlock, point: u64) -> Option<u64>
 /// thread resumes whatever its disposition: a decline, a cancellation from
 /// the handler's side (the handler's destruction, its next receive), or a
 /// binding found cleared drops the upcall, the outcome it has with no handler
-/// bound; a stop of the thread or a binding change makes the delivery again
-/// (`fault_dispatch`), so the upcall is not lost.
+/// bound; a binding change makes the delivery again (`fault_dispatch`), so
+/// the upcall is not lost.
 ///
 /// # Safety
 /// `tcb` must be the calling CPU's running thread and `frame` its live user

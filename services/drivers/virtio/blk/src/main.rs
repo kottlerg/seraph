@@ -21,6 +21,9 @@
 
 mod io;
 
+use ipc::badge::Badge;
+use ipc::blk_labels::Op;
+use ipc::gate::{Admitted, gate};
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, blk_labels, devmgr_labels, memmgr_errors, memmgr_labels};
 use std::os::seraph::{StartupInfo, reserve_pages, startup_info};
@@ -28,7 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use syscall_abi::PAGE_SIZE;
 use virtio_blk::{
-    Caller, Geometry, Grants, IoOutcome, Placement, Post, Region, RegionAccess, RegionId,
+    Geometry, Grants, IoOutcome, OwnOp, Placement, Post, Region, RegionAccess, RegionId,
     RegionRefusal, RequestTiming, Scope, SweepQueues,
 };
 use virtio_core::bootstrap::{DeliveredDevice, DeviceInterrupt};
@@ -744,6 +747,9 @@ fn isr_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     }
 }
 
+/// A client's request the gate admitted.
+type Request<'a> = Admitted<'a, Op>;
+
 /// Handle incoming IPC requests on the service endpoint.
 fn service_loop(service_ep: u64, ipc_buf: *mut u64, rt: &mut BlkRuntime) -> !
 {
@@ -778,51 +784,51 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, rt: &mut BlkRuntime) -> !
         };
         guard.on_success();
 
-        match msg.label
+        // The driver's own thread sends on a badge of a kind no client's cap
+        // carries, which has a table of its own.
+        if Badge::from_raw(msg.badge).kind() == blk_labels::DRIVER
         {
-            blk_labels::REGISTER_PARTITION =>
+            match gate(&virtio_blk::SWEEP_TABLE, &msg)
             {
-                handle_register_partition(&msg, rt, &mut reply);
+                Ok(admitted) => match admitted.op()
+                {
+                    OwnOp::Sweep => handle_sweep(&admitted, ipc_buf, rt, &mut reply),
+                },
+                Err(refused) => reply.set(refused.reply()),
             }
-            blk_labels::BLK_GET_GEOMETRY =>
-            {
-                handle_get_geometry(&msg, rt, &mut reply);
-            }
-            blk_labels::BLK_REGISTER_REGION =>
-            {
-                handle_register_region(&msg, ipc_buf, rt, &mut reply);
-            }
-            blk_labels::BLK_READ_REGION =>
-            {
-                handle_region_transfer(&msg, ipc_buf, rt, io::IoDirection::Read, &mut reply);
-            }
-            blk_labels::BLK_WRITE_REGION =>
-            {
-                handle_region_transfer(&msg, ipc_buf, rt, io::IoDirection::Write, &mut reply);
-            }
-            blk_labels::BLK_UNREGISTER_REGION =>
-            {
-                handle_unregister_region(&msg, ipc_buf, rt, &mut reply);
-            }
-            blk_labels::BLK_RETIRE_PARTITION =>
-            {
-                handle_retire_partition(&msg, ipc_buf, rt, &mut reply);
-            }
-            virtio_blk::SWEEP if Caller::of(msg.badge) == Caller::Sweeper =>
-            {
-                handle_sweep(&msg, ipc_buf, rt, &mut reply);
-            }
-            _ =>
-            {
-                drop_caps(msg.caps());
-                reply.set_status(ipc::blk_errors::UNKNOWN_OPCODE);
-            }
+            continue;
+        }
+        match gate(&blk_labels::TABLE, &msg)
+        {
+            Ok(admitted) => serve(&admitted, ipc_buf, rt, &mut reply),
+            Err(refused) => reply.set(refused.reply()),
         }
     }
 }
 
-/// Delete every cap in `caps` from the driver's `CSpace`: caps a request
-/// carried that its handler neither uses nor returns, which would otherwise
+/// Serve the request `msg` the gate admitted.
+fn serve(msg: &Request<'_>, ipc_buf: *mut u64, rt: &mut BlkRuntime, reply: &mut Reply)
+{
+    match msg.op()
+    {
+        Op::ReadRegion =>
+        {
+            reply.set_status(region_transfer(msg, ipc_buf, rt, io::IoDirection::Read));
+        }
+        Op::WriteRegion =>
+        {
+            reply.set_status(region_transfer(msg, ipc_buf, rt, io::IoDirection::Write));
+        }
+        Op::GetGeometry => handle_get_geometry(msg, rt, reply),
+        Op::RegisterRegion => handle_register_region(msg, ipc_buf, rt, reply),
+        Op::UnregisterRegion => handle_unregister_region(msg, ipc_buf, rt, reply),
+        Op::RegisterPartition => handle_register_partition(msg, rt, reply),
+        Op::RetirePartition => handle_retire_partition(msg, ipc_buf, rt, reply),
+    }
+}
+
+/// Delete every cap in `caps` from the driver's `CSpace`: caps a handler
+/// was given or made and neither keeps nor returns, which would otherwise
 /// accumulate there for the driver's lifetime.
 fn drop_caps(caps: &[u64])
 {
@@ -945,8 +951,7 @@ fn quiesce_device(rt: &mut BlkRuntime)
 /// * A partition badge (`blk_labels::partition_badge`) issued by
 ///   [`handle_register_partition`]; bounded by the registered partition,
 ///   and refused once retired.
-/// * `badge == 0` → un-badged caller; rejected. Every consumer of
-///   this endpoint holds a badged cap.
+/// * Any other badge, 0 among them → rejected.
 fn resolve_lba(badge: u64, lba: u64, rt: &BlkRuntime) -> Result<u64, u64>
 {
     let bound = match rt.grants.scope(badge)
@@ -971,13 +976,11 @@ fn resolve_lba(badge: u64, lba: u64, rt: &BlkRuntime) -> Result<u64, u64>
 
 /// Handle a `REGISTER_PARTITION` request.
 ///
-/// Authority: caller's badge must be a client badge carrying
-/// [`MOUNT_AUTHORITY`] (`blk_labels::is_whole_disk`). Un-badged callers and
-/// partition-badged callers are rejected — the
-/// latter is already partition-scoped and has no authority to create
-/// additional scopes.
+/// Authority: the gate admits a client badge carrying [`MOUNT_AUTHORITY`]
+/// alone. A partition badge carries no right: it is already
+/// partition-scoped and has no authority to create additional scopes.
 ///
-/// Data words: `[BLK_LABELS_VERSION, base_lba, length_lba]`, in logical
+/// Data words: `[base_lba, length_lba]`, in logical
 /// blocks. The driver registers the range as a new grant under a fresh badge
 /// ([`Grants::register_partition`]), derives a badged `SEND_GRANT` cap on
 /// its own service endpoint scoped to that badge, and returns the cap in
@@ -986,32 +989,13 @@ fn resolve_lba(badge: u64, lba: u64, rt: &BlkRuntime) -> Result<u64, u64>
 /// [`MOUNT_AUTHORITY`] caps are badged and the kernel rejects
 /// re-badging of a badged source — the caller cannot mint partition
 /// caps itself.
-fn handle_register_partition(msg: &IpcMessage, rt: &mut BlkRuntime, out: &mut Reply)
+fn handle_register_partition(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut Reply)
 {
-    // REGISTER_PARTITION takes no cap; one a request carries is deleted.
-    drop_caps(msg.caps());
     let reject = |out: &mut Reply| {
         out.set_status(ipc::blk_errors::REGISTER_REJECTED);
     };
-
-    if !ipc::blk_labels::is_whole_disk(msg.badge)
-    {
-        reject(out);
-        return;
-    }
-
-    if msg.word_count() < 3
-    {
-        reject(out);
-        return;
-    }
-    if msg.word(0) != u64::from(ipc::BLK_LABELS_VERSION)
-    {
-        out.set_status(ipc::blk_errors::LABEL_VERSION_MISMATCH);
-        return;
-    }
-    let base_lba = msg.word(1);
-    let length_lba = msg.word(2);
+    let base_lba = msg.word(0);
+    let length_lba = msg.word(1);
 
     // Bound must fit inside device capacity.
     let end = base_lba.saturating_add(length_lba);
@@ -1053,38 +1037,27 @@ fn handle_register_partition(msg: &IpcMessage, rt: &mut BlkRuntime, out: &mut Re
 /// the caller's addressable length in blocks, the whole device for a
 /// [`MOUNT_AUTHORITY`] badge and the registered range for a partition badge.
 ///
-/// `data[0]` carries the caller's `BLK_LABELS_VERSION`; a mismatch is
-/// answered `LABEL_VERSION_MISMATCH`, and a badge naming no range (unbadged,
-/// or never registered) `OUT_OF_BOUNDS`. The geometry is fixed for the
-/// device's life, so a client reads it once.
+/// A badge naming no range (never registered, or retired) is answered
+/// `OUT_OF_BOUNDS`. The geometry is fixed for the device's life, so a client
+/// reads it once.
 ///
 /// [`MOUNT_AUTHORITY`]: ipc::blk_labels::MOUNT_AUTHORITY
-fn handle_get_geometry(msg: &IpcMessage, rt: &BlkRuntime, out: &mut Reply)
+fn handle_get_geometry(msg: &Request<'_>, rt: &BlkRuntime, out: &mut Reply)
 {
-    // BLK_GET_GEOMETRY takes no cap; one a request carries is deleted.
-    drop_caps(msg.caps());
-    let reply = if msg.word(0) == u64::from(ipc::BLK_LABELS_VERSION)
+    let length = match rt.grants.scope(msg.badge())
     {
-        let length = match rt.grants.scope(msg.badge)
-        {
-            Some(Scope::WholeDisk) => Some(rt.geometry.capacity),
-            Some(Scope::Partition(bound)) => Some(bound.length_lba),
-            None => None,
-        };
-        match length
-        {
-            Some(length) => IpcMessage::builder(ipc::blk_errors::SUCCESS)
-                .word(0, u64::from(rt.geometry.block_size))
-                .word(1, length)
-                .build(),
-            None => IpcMessage::new(ipc::blk_errors::OUT_OF_BOUNDS),
-        }
-    }
-    else
-    {
-        IpcMessage::new(ipc::blk_errors::LABEL_VERSION_MISMATCH)
+        Some(Scope::WholeDisk) => Some(rt.geometry.capacity),
+        Some(Scope::Partition(bound)) => Some(bound.length_lba),
+        None => None,
     };
-    out.set(reply);
+    out.set(match length
+    {
+        Some(length) => IpcMessage::builder(ipc::blk_errors::SUCCESS)
+            .word(0, u64::from(rt.geometry.block_size))
+            .word(1, length)
+            .build(),
+        None => IpcMessage::new(ipc::blk_errors::OUT_OF_BOUNDS),
+    });
 }
 
 // ── Registered regions ─────────────────────────────────────────────────────
@@ -1107,10 +1080,16 @@ struct RegionCaps
 /// covers ([`register_region`]) and reply its region cap and its liveness
 /// cap. A refused request deletes the Memory cap, of which the client keeps
 /// its own copy.
-fn handle_register_region(msg: &IpcMessage, ipc_buf: *mut u64, rt: &mut BlkRuntime, out: &mut Reply)
+fn handle_register_region(
+    msg: &Request<'_>,
+    ipc_buf: *mut u64,
+    rt: &mut BlkRuntime,
+    out: &mut Reply,
+)
 {
+    // A request whose cap transfer failed arrives with none; slot 0 names no
+    // Memory cap, so it is refused as one.
     let mem_cap = msg.caps().first().copied().unwrap_or(0);
-    drop_caps(msg.caps().get(1..).unwrap_or(&[]));
     match register_region(msg, mem_cap, ipc_buf, rt)
     {
         // A reply the client cannot take deletes both caps; the liveness
@@ -1134,7 +1113,7 @@ fn handle_register_region(msg: &IpcMessage, ipc_buf: *mut u64, rt: &mut BlkRunti
 /// return the client's region cap and liveness cap; `Err` carries the
 /// `blk_errors` code to reply.
 ///
-/// The caller is a partition or whole-disk badge, and the access `data[1]`
+/// The caller is a partition or whole-disk badge, and the access `data[0]`
 /// names needs `MAP`, and `MAP|WRITE` when the device writes. The region
 /// takes an identifier and the room for its entry in the [`RegionTable`]
 /// and a place in a sweep queue ([`sweep_queue`]), so it is paid for before
@@ -1145,18 +1124,14 @@ fn handle_register_region(msg: &IpcMessage, ipc_buf: *mut u64, rt: &mut BlkRunti
 ///
 /// [`RegionTable`]: virtio_blk::RegionTable
 fn register_region(
-    msg: &IpcMessage,
+    msg: &Request<'_>,
     mem_cap: u64,
     ipc_buf: *mut u64,
     rt: &mut BlkRuntime,
 ) -> Result<(u64, u64), u64>
 {
-    if msg.word(0) != u64::from(ipc::BLK_LABELS_VERSION)
-    {
-        return Err(ipc::blk_errors::LABEL_VERSION_MISMATCH);
-    }
     // A whole-disk or registered partition badge, a retired one refused.
-    let partition = msg.badge;
+    let partition = msg.badge();
     if rt.grants.scope(partition).is_none()
     {
         return Err(ipc::blk_errors::OUT_OF_BOUNDS);
@@ -1165,7 +1140,7 @@ fn register_region(
     {
         return Err(ipc::blk_errors::DEVICE_FAULT);
     }
-    let access = RegionAccess::from_wire(msg.word(1)).ok_or(ipc::blk_errors::INVALID_MEMORY_CAP)?;
+    let access = RegionAccess::from_wire(msg.word(0)).ok_or(ipc::blk_errors::INVALID_MEMORY_CAP)?;
     let required = if access.device_writes()
     {
         syscall::RIGHTS_MEM_MAP_RW
@@ -1331,26 +1306,13 @@ fn release_region(dma_ep: u64, region: &Region, kept: &RegionCaps, ipc_buf: *mut
     let _ = syscall::cap_delete(kept.liveness);
 }
 
-/// Handle a `BLK_READ_REGION` (`dir` = [`io::IoDirection::Read`]) or
-/// `BLK_WRITE_REGION` (`dir` = [`io::IoDirection::Write`]) request on a
-/// region cap (README § Label 7: `BLK_READ_REGION`), whose reply carries no
-/// cap; one the request carries is deleted.
-fn handle_region_transfer(
-    msg: &IpcMessage,
-    ipc_buf: *mut u64,
-    rt: &mut BlkRuntime,
-    dir: io::IoDirection,
-    out: &mut Reply,
-)
-{
-    drop_caps(msg.caps());
-    out.set_status(region_transfer(msg, ipc_buf, rt, dir));
-}
-
-/// Run the transfer a region request names, and return the reply label.
+/// Run the transfer a `BLK_READ_REGION` (`dir` = [`io::IoDirection::Read`])
+/// or `BLK_WRITE_REGION` (`dir` = [`io::IoDirection::Write`]) request on a
+/// region cap names (README § Label 7: `BLK_READ_REGION`), and return the
+/// reply label.
 ///
-/// `data[1]` is the LBA within the region's partition, `data[2]` the block
-/// count and `data[3]` the byte offset in the region; the run must lie within
+/// `data[0]` is the LBA within the region's partition, `data[1]` the block
+/// count and `data[2]` the byte offset in the region; the run must lie within
 /// the partition and within the region ([`Region::span`]), and a read needs a
 /// region the device writes. The chain is programmed at the region's device
 /// address plus the offset, with no call to devmgr. A request the device
@@ -1367,17 +1329,13 @@ fn handle_region_transfer(
 /// ends such a region at its next transfer, rather than once its client
 /// unregisters it or dies.
 fn region_transfer(
-    msg: &IpcMessage,
+    msg: &Request<'_>,
     ipc_buf: *mut u64,
     rt: &mut BlkRuntime,
     dir: io::IoDirection,
 ) -> u64
 {
-    if msg.word(0) != u64::from(ipc::BLK_LABELS_VERSION)
-    {
-        return ipc::blk_errors::LABEL_VERSION_MISMATCH;
-    }
-    let Caller::Region(id) = Caller::of(msg.badge)
+    let Some(id) = RegionId::from_correlator(msg.identity())
     else
     {
         return ipc::blk_errors::OUT_OF_BOUNDS;
@@ -1407,7 +1365,7 @@ fn region_transfer(
     {
         return ipc::blk_errors::INVALID_MEMORY_CAP;
     }
-    let (lba, block_count, offset) = (msg.word(1), msg.word(2), msg.word(3));
+    let (lba, block_count, offset) = (msg.word(0), msg.word(1), msg.word(2));
     let Some((data_addr, data_len)) = region.span(rt.geometry, offset, block_count)
     else
     {
@@ -1428,7 +1386,7 @@ fn region_transfer(
         dir,
         sector,
         block_count,
-        badge: msg.badge,
+        badge: msg.badge(),
     };
     let submitted = Instant::now();
     let mut device = io::Device {
@@ -1467,39 +1425,23 @@ fn region_transfer(
 /// has the reply. Served after a lost request too, since the reset device
 /// reaches nothing. A badge naming no live region is answered `OUT_OF_BOUNDS`.
 fn handle_unregister_region(
-    msg: &IpcMessage,
+    msg: &Request<'_>,
     ipc_buf: *mut u64,
     rt: &mut BlkRuntime,
     out: &mut Reply,
 )
 {
-    drop_caps(msg.caps());
-    let code = if msg.word(0) == u64::from(ipc::BLK_LABELS_VERSION)
+    let removed =
+        RegionId::from_correlator(msg.identity()).and_then(|id| rt.grants.remove_region(id));
+    out.set_status(match removed
     {
-        let removed = match Caller::of(msg.badge)
-        {
-            Caller::Region(id) => rt.grants.remove_region(id),
-            Caller::Unbadged
-            | Caller::WholeDisk(_)
-            | Caller::Partition(_)
-            | Caller::Sweeper
-            | Caller::Unknown => None,
-        };
-        if let Some((region, kept)) = removed
+        Some((region, kept)) =>
         {
             release_region(rt.dma_ep, &region, &kept, ipc_buf);
             ipc::blk_errors::SUCCESS
         }
-        else
-        {
-            ipc::blk_errors::OUT_OF_BOUNDS
-        }
-    }
-    else
-    {
-        ipc::blk_errors::LABEL_VERSION_MISMATCH
-    };
-    out.set_status(code);
+        None => ipc::blk_errors::OUT_OF_BOUNDS,
+    });
 }
 
 /// Handle a `BLK_RETIRE_PARTITION` request on a partition cap (README
@@ -1510,32 +1452,26 @@ fn handle_unregister_region(
 /// retired one among them, is answered `OUT_OF_BOUNDS`. Served after a lost
 /// request too, since the reset device reaches nothing.
 fn handle_retire_partition(
-    msg: &IpcMessage,
+    msg: &Request<'_>,
     ipc_buf: *mut u64,
     rt: &mut BlkRuntime,
     out: &mut Reply,
 )
 {
-    drop_caps(msg.caps());
-    let code = if msg.word(0) == u64::from(ipc::BLK_LABELS_VERSION)
-    {
-        let dma_ep = rt.dma_ep;
-        if rt.grants.retire(msg.badge, |region, kept| {
-            release_region(dma_ep, &region, &kept, ipc_buf);
-        })
+    let dma_ep = rt.dma_ep;
+    let retired = rt.grants.retire(msg.badge(), |region, kept| {
+        release_region(dma_ep, &region, &kept, ipc_buf);
+    });
+    out.set_status(
+        if retired
         {
             ipc::blk_errors::SUCCESS
         }
         else
         {
             ipc::blk_errors::OUT_OF_BOUNDS
-        }
-    }
-    else
-    {
-        ipc::blk_errors::LABEL_VERSION_MISMATCH
-    };
-    out.set_status(code);
+        },
+    );
 }
 
 /// Handle the sweeper's [`virtio_blk::SWEEP`] request: `data[1]` names
@@ -1545,9 +1481,8 @@ fn handle_retire_partition(
 /// liveness cap any more, its process gone or its cap deleted, so the region
 /// is released ([`release_region`]); a post that names no live region (one
 /// whose unregistration or retire made the post) is dropped.
-fn handle_sweep(msg: &IpcMessage, ipc_buf: *mut u64, rt: &mut BlkRuntime, out: &mut Reply)
+fn handle_sweep(msg: &Admitted<'_, OwnOp>, ipc_buf: *mut u64, rt: &mut BlkRuntime, out: &mut Reply)
 {
-    drop_caps(msg.caps());
     let _ = rt.sweep.posted(msg.word(1));
     if let Post::Ended(region, kept) = rt.grants.post(msg.word(0))
     {

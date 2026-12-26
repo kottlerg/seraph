@@ -104,7 +104,7 @@ fn threads(ctx: &TestContext, funder: &Owned) -> Result<[Owned; THREADS], &'stat
     let mut threads = [const { Owned(0) }; THREADS];
     for thread in &mut threads
     {
-        thread.0 = cap_create_thread(ctx.memory_base, ctx.aspace_cap, funder.0, 0, 0)
+        thread.0 = cap_create_thread(ctx.memory_base, ctx.aspace_cap, funder.0, 0, 0, 0)
             .map_err(|_| "hw::ioport_withdraw_cost: create a thread failed")?;
     }
     Ok(threads)
@@ -131,7 +131,7 @@ pub fn withdraw_cost_ignores_kept_widths(ctx: &TestContext) -> TestResult
 fn compare_deletes(ctx: &TestContext, wide: u64, copies: &mut [Owned]) -> TestResult
 {
     let funder = Owned(
-        cap_create_cspace(ctx.memory_base, 0, FUNDER_PAGES)
+        cap_create_cspace(ctx.memory_base, FUNDER_PAGES)
             .map_err(|_| "hw::ioport_withdraw_cost: create the funding CSpace failed")?,
     );
     let empty = threads(ctx, &funder)?;

@@ -346,7 +346,8 @@ fn start_child(
     cpu: u32,
 ) -> TestResult
 {
-    *child = spawn::new_child_at(ctx, ctx.sched_control_cap, FAIR)
+    let ipc_page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), slot)?;
+    *child = spawn::new_child_at(ctx, ctx.sched_control_cap, FAIR, ipc_page)
         .map_err(|_| "reply_recv_placement: spawn child failed")?;
     let me = cap_copy(child.th, child.cs, syscall_abi::RIGHTS_THREAD_CONTROL)
         .map_err(|_| "reply_recv_placement: cap_copy thread failed")?;
@@ -601,14 +602,10 @@ fn counts(me: u64) -> Option<[u32; 4]>
     Some(out)
 }
 
-/// Register IPC page `slot` as this thread's IPC buffer.
+/// IPC page `slot`, the IPC buffer this thread was created with.
 fn ipc_buffer(slot: usize) -> Option<*mut u64>
 {
     let addr = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), slot).ok()?;
-    // SAFETY: entry `slot` of `IPC_PAGES` is this child's own IPC page, used by
-    // one thread at a time (`IpcPage`'s rule); no Rust object lives in it, and
-    // the child reaches it only through the raw pointer returned.
-    unsafe { syscall::ipc_buffer_set(addr) }.ok()?;
     Some(addr as *mut u64)
 }
 
@@ -645,7 +642,7 @@ extern "C" fn server_entry(arg: u64) -> !
         .get(CASE.load(Ordering::Acquire) as usize)
         .copied()
         .unwrap_or(Case::Parks);
-    // SAFETY: buf is this thread's registered IPC buffer.
+    // SAFETY: buf is this thread's IPC buffer.
     let Ok(mut request) = (unsafe { ipc::ipc_recv(ep, buf) })
     else
     {
@@ -756,7 +753,7 @@ extern "C" fn caller_entry(arg: u64) -> !
             fail();
         }
         let before = counts(me);
-        // SAFETY: buf is this thread's registered IPC buffer.
+        // SAFETY: buf is this thread's IPC buffer.
         if unsafe { ipc::ipc_call(ep, &IpcMessage::new(u64::from(round)), buf) }.is_err()
         {
             fail();
@@ -821,7 +818,7 @@ extern "C" fn second_entry(arg: u64) -> !
             break;
         }
         SECOND_CALLED.store(round, Ordering::Release);
-        // SAFETY: buf is this thread's registered IPC buffer.
+        // SAFETY: buf is this thread's IPC buffer.
         if unsafe { ipc::ipc_call(ep, &IpcMessage::new(0), buf) }.is_err()
         {
             fail();

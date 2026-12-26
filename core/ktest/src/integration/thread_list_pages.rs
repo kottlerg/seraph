@@ -28,7 +28,7 @@
 
 use syscall::{
     MAP_EXECUTABLE, MAP_READ, MAP_WRITABLE, PageRun, cap_create_aspace, cap_create_cspace,
-    cap_create_thread, cap_delete, cap_derive, mem_map, mmio_map, mmio_split, raw_syscall4,
+    cap_create_thread, cap_delete, cap_derive, cap_derive_range, mem_map, mmio_map, raw_syscall4,
     thread_list_pages,
 };
 use syscall_abi::{
@@ -147,15 +147,15 @@ pub fn run(ctx: &TestContext) -> TestResult
 /// then refused.
 fn in_space(ctx: &TestContext, frames: [u64; 4]) -> TestResult
 {
-    let b = cap_create_aspace(ctx.memory_base, 0, 8)
+    let b = cap_create_aspace(ctx.memory_base, 8)
         .map_err(|_| "integration::thread_list_pages: cap_create_aspace failed")?;
-    let Ok(cs) = cap_create_cspace(ctx.memory_base, 0, 4)
+    let Ok(cs) = cap_create_cspace(ctx.memory_base, 4)
     else
     {
         cap_delete(b).ok();
         return Err("integration::thread_list_pages: cap_create_cspace failed");
     };
-    let Ok(th) = cap_create_thread(ctx.memory_base, b, cs, 0, 0)
+    let Ok(th) = cap_create_thread(ctx.memory_base, b, cs, 0, 0, 0)
     else
     {
         cap_delete(cs).ok();
@@ -207,46 +207,26 @@ fn map_all(b: u64, [w0, w1, ro, text]: [u64; 4]) -> TestResult
     mapped.map_err(|_| "integration::thread_list_pages: B text mem_map failed")
 }
 
-/// Map a device page into B when the boot hands ktest an `Mmio` (a Map-only
-/// copy of the first boot `Mmio` cap, its handle the `InitInfo` descriptor's
-/// ([`crate::unit::hw::boot_caps`]), one page carved off it, as
+/// Map a device page into B when the boot hands ktest an `Mmio` (through a
+/// Map-only cap over the first page of the first boot `Mmio` cap, as
 /// `crate::integration::thread_memory` does), then run the listing checks,
 /// with the device page expected when it was mapped.
 fn with_device(ctx: &TestContext, b: u64, th: u64) -> TestResult
 {
-    for boot in crate::unit::hw::boot_caps(ctx, init_protocol::CapType::Mmio)
+    let Some(page) = crate::unit::hw::boot_caps(ctx, init_protocol::CapType::Mmio)
+        .find_map(|boot| cap_derive_range(boot.slot, RIGHTS_MMIO_MAP, 0, PAGE).ok())
+    else
     {
-        let Ok(copy) = cap_derive(boot.slot, RIGHTS_MMIO_MAP)
-        else
-        {
-            continue;
-        };
-        // A one-page region cannot be split at its first page
-        // (`InvalidArgument`); any other refusal moves on to the next.
-        let lo = match mmio_split(copy, PAGE)
-        {
-            Ok((lo, hi)) =>
-            {
-                cap_delete(hi).ok();
-                lo
-            }
-            Err(e) if e == SyscallError::InvalidArgument as i64 => copy,
-            Err(_) =>
-            {
-                cap_delete(copy).ok();
-                continue;
-            }
-        };
-        // SAFETY: `b` is an address space this test created, not ktest's own.
-        let result = unsafe { mmio_map(b, lo, B_DEVICE, 0) }
-            .map_err(|_| "integration::thread_list_pages: mmio_map of the device page failed")
-            .and_then(|()| listings(th, Some(B_DEVICE)));
-        // Deleting the page's cap withdraws its mapping from B.
-        cap_delete(lo).ok();
-        return result;
-    }
-    crate::log("integration::thread_list_pages device page SKIP (no Mmio)");
-    listings(th, None)
+        crate::log("integration::thread_list_pages device page SKIP (no Mmio)");
+        return listings(th, None);
+    };
+    // SAFETY: `b` is an address space this test created, not ktest's own.
+    let result = unsafe { mmio_map(b, page, B_DEVICE, 0) }
+        .map_err(|_| "integration::thread_list_pages: mmio_map of the device page failed")
+        .and_then(|()| listings(th, Some(B_DEVICE)));
+    // Deleting the page's cap withdraws its mapping from B.
+    cap_delete(page).ok();
+    result
 }
 
 /// The listing checks, then the refusals; `device` is the VA of B's device

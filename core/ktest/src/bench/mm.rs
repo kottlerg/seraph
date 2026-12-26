@@ -258,7 +258,7 @@ fn harvest_page(base: u64, i: usize) -> u64
 ///
 /// The frames are the pool's first [`HARVEST_PAGES`], one run from a
 /// 64 KiB-aligned physical address ([`crate::frame_pool::POOL_ALIGN`]) when
-/// no earlier test still holds a pool frame; a run that is not logs the cases'
+/// no earlier test still holds one of them; a run that is not logs the cases'
 /// SKIP lines, since its pages would form other groups.
 pub(super) fn bench_aspace_harvest(ctx: &crate::TestContext, h: &mut Harness)
 {

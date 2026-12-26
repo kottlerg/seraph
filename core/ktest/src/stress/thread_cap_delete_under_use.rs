@@ -9,26 +9,23 @@
 //!
 //! ## The hazard
 //!
-//! A syscall resolves its capability handles once, at entry, and then works
-//! on the object the slot named for the rest of its body. `SYS_THREAD_STOP`
-//! drains a remote target until its CPU has descheduled it and published its
-//! register save (`drain_remote_stopped`, `await_stopped_save`), locking the
-//! target's `sched_lock` on every pass; `SYS_THREAD_START` commits under its
-//! `sched_lock` and its resident CPU's lock after a settle loop over the target's state;
-//! `SYS_THREAD_READ_REGS` and `SYS_THREAD_WRITE_REGS` copy the target's frame
-//! while holding it still (`sched::with_held_frame`); `SYS_THREAD_SET_AFFINITY`
-//! writes the target's affinity and may migrate it; and
-//! `SYS_THREAD_SET_FAULT_HANDLER` swaps the target's binding and releases the
-//! old endpoint's reference. A sibling's delete of the target's last Thread
+//! A syscall resolves its capability handles once, at entry, and then works on
+//! the object the slot named for the rest of its body. `SYS_THREAD_POST_UPCALL`
+//! records the upcall in the target under its `sched_lock` and prods the CPU
+//! running it; `SYS_THREAD_READ_REGS` and `SYS_THREAD_WRITE_REGS` copy the
+//! target's frame while holding it still (`sched::with_held_frame`);
+//! `SYS_THREAD_SET_AFFINITY` writes the target's affinity and may migrate it;
+//! and `SYS_THREAD_SET_FAULT_HANDLER` swaps the target's binding and releases
+//! the old endpoint's reference. A sibling's delete of the target's last Thread
 //! capability, or a foreign holder's revoke of an ancestor followed by the
 //! delete of that ancestor (the kill-process pattern), frees the TCB when the
 //! last reference goes. A lookup that took no reference left each of these
 //! bodies working on a TCB the free could reclaim under it: a kernel read, and
 //! for the register write and the binding swap a kernel write, through freed
 //! memory (#502). The lookup now pins the object it resolves for the syscall
-//! (`syscall::lookup_cap`, `PinnedCap`; core/kernel/docs/capability-internals.md
-//! § Kernel Object Reference Counting), so the free completes only once the
-//! syscall drops its pin.
+//! (`syscall::lookup_cap`, `PinnedCap`;
+//! core/kernel/docs/capability-internals.md § Kernel Object Reference
+//! Counting), so the free completes only once the syscall drops its pin.
 //!
 //! ## How this exercises it
 //!
@@ -39,15 +36,20 @@
 //! controller, pinned to CPU 0; both live in ktest's own `CSpace`, so the
 //! controller's delete is the target's last reference. The controller runs
 //! [`CYCLES`] rounds.
-//! Each round creates a fresh target, pinned to CPU 2, that spins in user mode
-//! counting, publishes the handle the caller is to use (the target's own cap,
-//! or a copy derived from it in the revoke phase), and opens the round. The
-//! caller loops over one group of calls through that handle until a call
-//! finds it gone: set the target's affinity; bind the target's fault handler
-//! to an endpoint, then unbind it; stop the target (a remote drain); read its
-//! registers and write them back unchanged (the target is stopped); start it
-//! again. The caller flags the call it is inside. The controller aims each
-//! round at one of the seven calls in turn: it waits, bounded by
+//! Each round creates a fresh target, pinned to CPU 2, publishes the handle the
+//! caller is to use (the target's own cap, or a copy derived from it in the
+//! revoke phase), and opens the round. The caller loops over one group of calls
+//! through that handle until a call finds it gone: set the target's affinity;
+//! bind the target's fault handler, every class, to an endpoint nothing
+//! receives on; work on its registers; unbind the handler. In most rounds the
+//! target runs, spinning in user mode, and the register work is an upcall
+//! posted to it, whose delivery suspends it, queued on that endpoint, and a
+//! read of its registers, retried until the delivery has suspended it; the
+//! unbind drops the upcall and lets the target run on. In the rounds aimed at
+//! the register write the target is never started, the state a write reaches
+//! its frame in without a handler's receive, and the register work is a write
+//! of its first frame. The caller flags the call it is inside. The controller aims each
+//! round at one of the six calls in turn: it waits, bounded by
 //! [`ROUND_WAIT_US`], until the caller flags that call (a round whose aim
 //! never shows up proceeds anyway), spins a varying few hundred iterations,
 //! notes which call the caller is inside, and frees the target. The caller
@@ -59,22 +61,19 @@
 //! - every call: `InvalidCapability` once the handle is gone, which ends the
 //!   caller's round;
 //! - set affinity, bind, unbind: `Ok`;
-//! - stop: `Ok`, or `InvalidState` when the target is already stopped (a
-//!   start of the previous group refused);
-//! - read registers: `Ok`, or `InvalidState` when the target is not stopped
-//!   and descheduled; write registers runs only after a read that returned
-//!   `Ok`, with that frame, and accepts the same;
-//! - start: `Ok`, or `InvalidArgument` when the target is not stopped (its
-//!   stop refused).
+//! - write registers: `Ok`;
+//! - post: `Ok`, or `QueueFull` while an earlier group's upcall is still
+//!   pending on the target;
+//! - read registers: `Ok`, or `InvalidState` when the upcall's delivery has not
+//!   suspended the target within the retries.
 //!
 //! Required, per phase: no bad result; the caller saw every round's handle
-//! go; the stop, the register read, and the register write each returned
+//! go; the post, the register read, and the register write each returned
 //! `Ok` in some round (the calls reached their bodies); and some free was
 //! issued while the caller was flagged inside a call through the handle (the
 //! race armed). The flag is set just before the syscall and cleared after it
 //! returns, so a free noted inside a call landed during, or just around, that
-//! call's kernel body: within it for most frees aimed at the stop, whose
-//! drain spans a slice expiry on the target's CPU. The kernel's debug
+//! call's kernel body. The kernel's debug
 //! assertions (a freed TCB's magic word, the scheduler's link and park
 //! tripwires, the refcount underflow check) are the tripwires for a call that
 //! touches the freed target; the cell itself cannot see a read of freed memory
@@ -87,10 +86,12 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use syscall::{
     RIGHTS_ALL, cap_create_endpoint, cap_create_notification, cap_create_thread, cap_delete,
     cap_derive, cap_revoke, notification_send, system_info, thread_configure, thread_exit,
-    thread_read_regs, thread_set_affinity, thread_set_fault_handler, thread_sleep, thread_start,
-    thread_stop, thread_write_regs,
+    thread_post_upcall, thread_read_regs, thread_set_affinity, thread_set_fault_handler,
+    thread_sleep, thread_start,
 };
-use syscall_abi::{EXIT_VOLUNTARY, FAULT_CLASS_ALL, SyscallError, SystemInfoType};
+use syscall_abi::{
+    EXIT_VOLUNTARY, FAULT_CLASS_ALL, SyscallError, SystemInfoType, UPCALL_ANY_INSTRUCTION,
+};
 
 use crate::tally::{BadTally, await_report, log_cell_u64};
 use crate::{ChildStack, TestContext, TestResult, spawn};
@@ -123,6 +124,10 @@ const ROUND_WAIT_US: u64 = 200_000;
 /// Polls a bounded wait spins busily before it polls in 1 ms sleeps.
 const BUSY_POLLS: u32 = 100_000;
 
+/// Register reads the caller makes, at most, before a posted upcall's delivery
+/// has suspended the target.
+const READ_TRIES: u32 = 10_000;
+
 /// Bound on the wait for the caller to exit, in 1 ms polls.
 const EXIT_POLLS: u32 = 2000;
 
@@ -136,39 +141,40 @@ const _: () = assert!(REGS_BUF as u64 >= crate::arch::TRAP_FRAME_BYTES);
 const BIT_VANISHED: u64 = 1 << 0;
 
 /// The calls of the caller's group, as flagged in [`IN_CALL`]; `NONE` is no
-/// call. The controller aims round `n` at `FIRST + n % CALLS`.
+/// call. The controller aims round `n` at `FIRST + n % CALLS`; the target of a
+/// round aimed at [`WRITE_REGS`] is never started ([`TARGET_RUNS`]).
 const NONE: u32 = 0;
 const AFFINITY: u32 = 1;
 const BIND: u32 = 2;
-const UNBIND: u32 = 3;
-const STOP: u32 = 4;
-const READ_REGS: u32 = 5;
-const WRITE_REGS: u32 = 6;
-const START: u32 = 7;
+const POST: u32 = 3;
+const READ_REGS: u32 = 4;
+const WRITE_REGS: u32 = 5;
+const UNBIND: u32 = 6;
 const FIRST: u32 = AFFINITY;
-const CALLS: u32 = 7;
+const CALLS: u32 = 6;
+
+/// One entry per call flag value, `NONE` included.
+const FLAGS: usize = CALLS as usize + 1;
 
 /// Log suffixes, by call flag value: the call's `Ok` results, and the frees
 /// issued while the caller was inside it (`NONE`: outside any call).
-const OK_LABELS: [&str; 8] = [
+const OK_LABELS: [&str; FLAGS] = [
     "",
     " affinity oks=",
     " bind oks=",
-    " unbind oks=",
-    " stop oks=",
+    " post oks=",
     " read_regs oks=",
     " write_regs oks=",
-    " start oks=",
+    " unbind oks=",
 ];
-const LANDED_LABELS: [&str; 8] = [
+const LANDED_LABELS: [&str; FLAGS] = [
     " frees outside a call=",
     " frees inside affinity=",
     " frees inside bind=",
-    " frees inside unbind=",
-    " frees inside stop=",
+    " frees inside post=",
     " frees inside read_regs=",
     " frees inside write_regs=",
-    " frees inside start=",
+    " frees inside unbind=",
 ];
 
 /// Set by the controller once a phase's rounds are done; the caller exits at
@@ -182,13 +188,18 @@ static ROUND: AtomicU32 = AtomicU32::new(0);
 /// The handle the caller uses in the open round, published before the round
 /// opens.
 static HANDLE: AtomicU64 = AtomicU64::new(0);
+/// Whether the open round's target was started (1), or never is (0); published
+/// with the handle.
+static TARGET_RUNS: AtomicU32 = AtomicU32::new(0);
+/// The top of the first target stack, which the caller's register writes name.
+static TARGET_TOP: AtomicU64 = AtomicU64::new(0);
 /// The phase's endpoint, which the caller binds as the target's fault
 /// handler.
 static ENDPOINT: AtomicU64 = AtomicU64::new(0);
 /// The call the caller is inside (one of the call constants), or `NONE`.
 static IN_CALL: AtomicU32 = AtomicU32::new(NONE);
 /// Per call, the results that returned `Ok`.
-static OKS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static OKS: [AtomicU32; FLAGS] = [const { AtomicU32::new(0) }; FLAGS];
 /// Rounds whose handle the caller saw gone.
 static VANISHED_ROUNDS: AtomicU32 = AtomicU32::new(0);
 /// Results outside the accepted set (with the last such result word).
@@ -245,9 +256,9 @@ fn phases(ctx: &TestContext) -> TestResult
 }
 
 /// Log a phase's tallies, then check them: no bad result, every round's
-/// handle seen gone, the stop and the register calls reached their bodies,
+/// handle seen gone, the post and the register calls reached their bodies,
 /// and some free landed inside a call.
-fn report(landed: &[u32; 8]) -> TestResult
+fn report(landed: &[u32; FLAGS]) -> TestResult
 {
     for (label, oks) in OK_LABELS
         .iter()
@@ -272,7 +283,7 @@ fn report(landed: &[u32; 8]) -> TestResult
     {
         return Err("stress::thread_cap_delete_under_use: the caller missed a round's free");
     }
-    for call in [STOP, READ_REGS, WRITE_REGS]
+    for call in [POST, READ_REGS, WRITE_REGS]
     {
         let oks = OKS
             .get(call as usize)
@@ -280,7 +291,7 @@ fn report(landed: &[u32; 8]) -> TestResult
         if oks.load(Ordering::Acquire) == 0
         {
             return Err(
-                "stress::thread_cap_delete_under_use: the stop or a register call never \
+                "stress::thread_cap_delete_under_use: the post or a register call never \
                  returned Ok",
             );
         }
@@ -299,7 +310,7 @@ fn report(landed: &[u32; 8]) -> TestResult
 /// run the rounds, end the caller, and delete everything whatever the
 /// outcome. Returns, per call flag, the frees issued while the caller was
 /// inside that call (`NONE`: outside any).
-fn phase(ctx: &TestContext, free: Free) -> Result<[u32; 8], &'static str>
+fn phase(ctx: &TestContext, free: Free) -> Result<[u32; FLAGS], &'static str>
 {
     for counter in [&QUIT, &CALLER_EXITED, &ROUND, &IN_CALL, &VANISHED_ROUNDS]
     {
@@ -311,6 +322,11 @@ fn phase(ctx: &TestContext, free: Free) -> Result<[u32; 8], &'static str>
         counter.store(0, Ordering::Release);
     }
     BAD.reset();
+    let [first_stack, _] = TARGET_STACKS;
+    // SAFETY: `STRESS_STACKS` is a static array of stacks, reached only through `addr_of!`.
+    let top =
+        unsafe { ChildStack::top_at(core::ptr::addr_of!(super::STRESS_STACKS), first_stack) }?;
+    TARGET_TOP.store(top, Ordering::Release);
 
     let ep = cap_create_endpoint(ctx.memory_base)
         .map_err(|_| "stress::thread_cap_delete_under_use: create endpoint failed")?;
@@ -322,7 +338,7 @@ fn phase(ctx: &TestContext, free: Free) -> Result<[u32; 8], &'static str>
         return Err("stress::thread_cap_delete_under_use: create done failed");
     };
     let mut caller = None;
-    let mut landed = [0u32; 8];
+    let mut landed = [0u32; FLAGS];
     let ran = start_caller(ctx, done, &mut caller).and_then(|()| {
         (0..CYCLES).try_for_each(|cycle| round(ctx, free, cycle, done, &mut landed))
     });
@@ -365,7 +381,7 @@ fn create_thread(
 ) -> Result<u64, &'static str>
 {
     let th = *slot.insert(
-        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
             .map_err(|_| "stress::thread_cap_delete_under_use: create thread failed")?,
     );
     // stress stacks 0 to 2 belong to this test: 0 to the caller, 1
@@ -391,18 +407,28 @@ fn create_thread(
 /// wait for the caller's report that the handle is gone. Tallies, in
 /// `landed`, which call the caller was flagged inside when the free was
 /// issued.
-fn round(ctx: &TestContext, free: Free, cycle: u32, done: u64, landed: &mut [u32; 8])
--> TestResult
+fn round(
+    ctx: &TestContext,
+    free: Free,
+    cycle: u32,
+    done: u64,
+    landed: &mut [u32; FLAGS],
+) -> TestResult
 {
     let mut target = None;
     let stack = TARGET_STACKS
         .get((cycle & 1) as usize)
         .copied()
         .ok_or("stress::thread_cap_delete_under_use: target stack index out of range")?;
+    let aim = FIRST.saturating_add(cycle % CALLS);
+    let runs = aim != WRITE_REGS;
     let created =
         create_thread(ctx, &mut target, target_entry, stack, TARGET_CPU, 0).and_then(|th| {
-            thread_start(th)
-                .map_err(|_| "stress::thread_cap_delete_under_use: start target failed")?;
+            if runs
+            {
+                thread_start(th)
+                    .map_err(|_| "stress::thread_cap_delete_under_use: start target failed")?;
+            }
             match free
             {
                 Free::Delete => Ok((th, th)),
@@ -427,8 +453,8 @@ fn round(ctx: &TestContext, free: Free, cycle: u32, done: u64, landed: &mut [u32
     };
 
     HANDLE.store(handle, Ordering::Release);
+    TARGET_RUNS.store(u32::from(runs), Ordering::Release);
     ROUND.fetch_add(1, Ordering::AcqRel);
-    let aim = FIRST.saturating_add(cycle % CALLS);
     // A round whose aim never shows up frees the target anyway; only the
     // clock failing fails the wait.
     let _ = await_within(crate::scaled_bound(ROUND_WAIT_US), || {
@@ -553,13 +579,11 @@ extern "C" fn caller_entry(arg: u64) -> !
     }
 }
 
-/// Run one group of calls through `handle`; returns `false` once a call has
-/// found the handle gone.
+/// Run one group of calls through `handle`, the open round's; returns `false`
+/// once a call has found the handle gone.
 fn group(handle: u64, regs: &mut [u8; REGS_BUF]) -> bool
 {
     let ep = ENDPOINT.load(Ordering::Acquire);
-    let refused = SyscallError::InvalidState as i64;
-    let start_refused = SyscallError::InvalidArgument as i64;
     if call(AFFINITY, None, || {
         thread_set_affinity(handle, TARGET_CPU).map(|()| 0)
     })
@@ -568,55 +592,68 @@ fn group(handle: u64, regs: &mut [u8; REGS_BUF]) -> bool
             thread_set_fault_handler(handle, ep, FAULT_CLASS_ALL).map(|()| 0)
         })
         .is_err()
-        || call(UNBIND, None, || {
-            thread_set_fault_handler(handle, 0, FAULT_CLASS_ALL).map(|()| 0)
-        })
-        .is_err()
-    {
-        return false;
-    }
-    let Ok(stopped) = call(STOP, Some(refused), || thread_stop(handle).map(|()| 0))
-    else
-    {
-        return false;
-    };
-    if stopped.is_some()
-    {
-        let Ok(read) = call(READ_REGS, Some(refused), || {
-            thread_read_regs(handle, &mut regs[..REGS_BUF]).map(|(bytes, _)| bytes)
-        })
+        || !(if TARGET_RUNS.load(Ordering::Acquire) != 0
+        {
+            post_and_read(handle, regs)
+        }
         else
         {
-            return false;
-        };
-        if let Some(len) = read
-        {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "the read returned at most REGS_BUF"
-            )]
-            let len = len as usize;
-            if call(WRITE_REGS, Some(refused), || {
-                // A read longer than the buffer is no accepted result: it is
-                // recorded as bad.
-                let frame = regs
-                    .get(..len)
-                    .ok_or(SyscallError::InvalidArgument as i64)?;
-                // SAFETY: `regs` holds the frame just read from this stopped thread,
-                // written back unchanged, so it resumes where it stopped, on its own
-                // stack; a handle the delete already invalidated is refused.
-                unsafe { thread_write_regs(handle, frame) }.map(|()| 0)
-            })
-            .is_err()
-            {
-                return false;
-            }
-        }
+            write_first_frame(handle)
+        })
+    {
+        return false;
     }
-    call(START, Some(start_refused), || {
-        thread_start(handle).map(|()| 0)
+    // A suspended target delivers its upcall again when it next runs, and drops
+    // it if it finds no binding.
+    call(UNBIND, None, || {
+        thread_set_fault_handler(handle, 0, FAULT_CLASS_ALL).map(|()| 0)
     })
     .is_ok()
+}
+
+/// Post an upcall to the running target and read its registers once the
+/// delivery suspends it; returns `false` once a call has found the handle gone.
+fn post_and_read(handle: u64, regs: &mut [u8; REGS_BUF]) -> bool
+{
+    call(POST, Some(SyscallError::QueueFull as i64), || {
+        thread_post_upcall(handle, 0, UPCALL_ANY_INSTRUCTION).map(|()| 0)
+    })
+    .is_ok()
+        && call(READ_REGS, Some(SyscallError::InvalidState as i64), || {
+            read_suspended(handle, regs)
+        })
+        .is_ok()
+}
+
+/// Write the first frame of the target, which is never started; returns
+/// `false` once the call has found the handle gone.
+fn write_first_frame(handle: u64) -> bool
+{
+    let top = TARGET_TOP.load(Ordering::Acquire);
+    call(WRITE_REGS, None, || {
+        // SAFETY: the entry is an `extern "C" fn(u64) -> !` of the entry ABI,
+        // and the target is never started, so no thread runs on `top`, a
+        // stack this test's targets own.
+        unsafe { thread_configure(handle, target_entry as *const () as u64, top, 0) }.map(|()| 0)
+    })
+    .is_ok()
+}
+
+/// Read the target's register frame, retried while the target runs on
+/// (`InvalidState`), at most [`READ_TRIES`] reads; the bytes read.
+fn read_suspended(handle: u64, regs: &mut [u8; REGS_BUF]) -> Result<u64, i64>
+{
+    let refused = Err(SyscallError::InvalidState as i64);
+    let mut read = refused;
+    for _ in 0..READ_TRIES
+    {
+        read = thread_read_regs(handle, 0, regs).map(|r| r.copied);
+        if read != refused
+        {
+            break;
+        }
+    }
+    read
 }
 
 /// A call found the handle gone (`InvalidCapability`).
@@ -660,9 +697,8 @@ fn call(
     }
 }
 
-/// Target: spin in user mode until freed. It makes no syscall, so a stop
-/// always finds it running in user mode or descheduled from it, and its
-/// register frame is always a user-mode frame a write can restore.
+/// Target: spin in user mode until freed. It makes no syscall, so its upcalls
+/// are all delivered between two of its instructions.
 extern "C" fn target_entry(_arg: u64) -> !
 {
     loop

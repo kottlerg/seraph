@@ -253,7 +253,7 @@ pub fn refuses_a_malformed_range(ctx: &TestContext) -> TestResult
 pub fn refuses_below_the_retype_cursor(ctx: &TestContext) -> TestResult
 {
     let piece = Piece::split(ctx, PIECE_PAGES)?;
-    let cspace = cap_create_cspace(piece.cap, 0, 1)
+    let cspace = cap_create_cspace(piece.cap, 1)
         .map_err(|_| "memory_zero: retype a CSpace from the piece failed")?;
     // SAFETY: the piece is mapped nowhere in ktest; the call is refused or
     // zeroes the piece's own pages.

@@ -1004,8 +1004,8 @@ impl KernelMmio
 /// Each entry the kernel's Phase 6 validates is a region from which the kernel
 /// mints one `Mmio` capability (MAP | WRITE) and hands it to init; Phase 6
 /// rejects an entry that intersects RAM (`core/kernel/docs/initialization.md`
-/// § Phase 6). Userspace narrows these to per-device ranges via
-/// `SYS_MMIO_SPLIT` and distributes them to drivers. Apertures are
+/// § Phase 6). Userspace narrows these to per-device ranges with
+/// `SYS_CAP_DERIVE` and distributes them to drivers. Apertures are
 /// intentionally coarse; device-level enumeration is `devmgr`'s job from
 /// ACPI/DTB passthrough.
 #[repr(C)]

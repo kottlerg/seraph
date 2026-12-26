@@ -60,14 +60,14 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "fault_handler_declines_kills: configure_and_start failed")?;
 
     // Receive the fault and decline it.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "fault_handler_declines_kills: ipc_recv failed")?;
     if msg.label != FAULT_LABEL || msg.badge != FAULT_BADGE
     {
         return Err("fault_handler_declines_kills: unexpected fault message");
     }
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_KILL), ctx.ipc_buf) }
         .map_err(|_| "fault_handler_declines_kills: ipc_reply(KILL) failed")?;
 

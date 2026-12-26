@@ -85,7 +85,7 @@ pub fn check_user_base(virt_base: u64) -> Result<(), syscall::SyscallError>
 /// The span of the `page_count` pages from `virt_base` that a memory syscall
 /// (`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT`, `SYS_MMIO_MAP`,
 /// `SYS_ASPACE_HARVEST`, the source of `SYS_MEMORY_WRITE`) names, or of the
-/// page `SYS_IPC_BUFFER_SET` registers, once checked to lie wholly in the user
+/// IPC buffer page `SYS_CAP_CREATE_THREAD` names, once checked to lie wholly in the user
 /// range.
 ///
 /// The span is [`UserSpan::new`]'s, clamped as data: on a path past a

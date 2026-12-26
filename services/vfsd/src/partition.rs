@@ -38,7 +38,7 @@ use ipc::{
 use syscall_abi::MAP_WRITABLE;
 
 /// Byte offset in the scratch page's region where each GPT block read lands
-/// (`BLK_READ_REGION`'s `data[3]`).
+/// (`BLK_READ_REGION`'s `data[2]`).
 const SECTOR_OFFSET_IN_MEMORY: u64 = 0;
 
 /// One block device vfsd holds: devmgr's whole-disk cap on its driver, the
@@ -305,7 +305,7 @@ enum BlockDeviceReply
     /// A reply other than `SUCCESS` or `WITHDRAWN`, as
     /// [`ClassCallError::Refused`] with its label: past the last driver, or
     /// devmgr's refusal at a live ordinal (a failed badge derivation, an
-    /// unauthorized caller, a label-version mismatch). Discovery ends.
+    /// unauthorized caller). Discovery ends.
     End(ClassCallError),
     /// `WITHDRAWN`: the driver at this ordinal died after devmgr served it;
     /// discovery continues at the next ordinal.
@@ -383,9 +383,7 @@ fn request_one_page(memmgr_ep: u64, ipc_buf: *mut u64) -> Option<u64>
 /// refuses or replies a size the GPT parser does not take.
 fn query_geometry(blk_ep: u64, ipc_buf: *mut u64) -> Option<(usize, u64)>
 {
-    let msg = IpcMessage::builder(blk_labels::BLK_GET_GEOMETRY)
-        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
-        .build();
+    let msg = IpcMessage::new(blk_labels::BLK_GET_GEOMETRY);
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(blk_ep, &msg, ipc_buf) }.ok()?;
     for &cap in reply.caps()
@@ -419,8 +417,7 @@ fn register_scratch(
         return None;
     };
     let msg = IpcMessage::builder(blk_labels::BLK_REGISTER_REGION)
-        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
-        .word(1, blk_labels::REGION_DEVICE_READS_WRITES)
+        .word(0, blk_labels::REGION_DEVICE_READS_WRITES)
         .cap(lent)
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
@@ -461,9 +458,7 @@ fn register_scratch(
 /// (services/drivers/virtio/blk/README.md § Label 6).
 fn unregister_scratch(ordinal: u64, region: u64, liveness: u64, ipc_buf: *mut u64)
 {
-    let msg = IpcMessage::builder(blk_labels::BLK_UNREGISTER_REGION)
-        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
-        .build();
+    let msg = IpcMessage::new(blk_labels::BLK_UNREGISTER_REGION);
     // SAFETY: ipc_buf is the registered IPC buffer page.
     match unsafe { ipc::ipc_call(region, &msg, ipc_buf) }
     {
@@ -501,10 +496,9 @@ fn read_block_sector(
 ) -> bool
 {
     let msg = IpcMessage::builder(blk_labels::BLK_READ_REGION)
-        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
-        .word(1, lba)
-        .word(2, 1)
-        .word(3, SECTOR_OFFSET_IN_MEMORY)
+        .word(0, lba)
+        .word(1, 1)
+        .word(2, SECTOR_OFFSET_IN_MEMORY)
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let Ok(reply) = (unsafe { ipc::ipc_call(region, &msg, ipc_buf) })

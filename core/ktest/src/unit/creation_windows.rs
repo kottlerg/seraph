@@ -7,7 +7,7 @@
 //! pool are as large as the caller asks. The creation zeroes the ring and
 //! builds the pool in batches with an interrupt window between them, before
 //! the queue is reachable (core/kernel/docs/syscalls.md
-//! § `SYS_CAP_CREATE_EVENT_Q` (9)), so a TLB shootdown of its CPU issued
+//! § `SYS_CAP_CREATE` (7)), so a TLB shootdown of its CPU issued
 //! while it runs is acknowledged before it returns, within the
 //! `crate::latency` rig's bound. The ring's zeroing is nearly all of the
 //! call, so the call is judged whole, as `unit::memory_zero`'s zero is.

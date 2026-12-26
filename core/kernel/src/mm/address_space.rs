@@ -75,6 +75,15 @@ use syscall::SyscallError;
 pub use init_protocol::INIT_STACK_PAGES;
 use process_layout::{INIT_INFO_WINDOW, INIT_STACK_GUARD_WINDOW, STACK_GUARD_PAGES};
 
+// The IPC buffer page of init's first thread, at its protocol address, lies
+// below every window the kernel places init's pages from.
+const _: () = {
+    let end = init_protocol::INIT_IPC_BUFFER_VA + PAGE_SIZE as u64;
+    assert!(end <= INIT_INFO_WINDOW.base);
+    assert!(end <= INIT_STACK_GUARD_WINDOW.base);
+    assert!(end <= process_layout::IMAGE_WINDOW.base);
+};
+
 /// Degraded-fallback base of the read-only `InitInfo` region mapped into init,
 /// used only when the entropy pool is unavailable at the layout draw. The
 /// region spans up to `INIT_INFO_MAX_PAGES` contiguous pages from this address,
@@ -264,11 +273,11 @@ pub struct AddressSpace
     /// `correlator` (mirroring `ThreadControlBlock::death_observers`).
     /// Semantics are defined in `docs/capability-model.md` § "Kill process"
     /// pattern and `core/kernel/docs/syscalls.md` §
-    /// `SYS_ASPACE_BIND_NOTIFICATION`. Owned by `death_lock`.
+    /// `SYS_CAP_BIND_DEATH`. Owned by `death_lock`.
     death_observers: crate::sched::thread::DeathObserverChain,
     /// Serialises `death_observers` and the retained
     /// terminal-end state below against a concurrent bind
-    /// (`sys_aspace_bind_notification`) and the terminal-end record
+    /// ([`Self::bind_or_retained`]) and the terminal-end record
     /// (`record_aspace_end`) — the address-space analogue of a
     /// thread's `sched_lock` role for `ThreadControlBlock::death_observers`.
     /// Those three fields are bare under the exception of
@@ -893,7 +902,7 @@ impl AddressSpace
     /// Allocate a fresh user address space backed by a caller-supplied root
     /// page-table frame.
     ///
-    /// Used by both typed-memory creation paths (`sys_cap_create_aspace` and the
+    /// Used by both typed-memory creation paths (`build_address_space` and the
     /// Phase 9 `boot_retype_aspace`): the caller passes page 1 of the
     /// create-time slab (page 0 is the wrapper page, the rest seed the
     /// page-table pool; see `core/kernel/docs/memory-internals.md` § Lifecycle).
@@ -968,8 +977,8 @@ impl AddressSpace
     /// ended — return the retained reason for the caller to deliver
     /// to the new observer immediately.
     ///
-    /// The address-space analogue of `sys_thread_bind_notification`'s
-    /// retained-delivery branch. Serialises on `death_lock` against the
+    /// The address-space half of `SYS_CAP_BIND_DEATH`, whose thread half is
+    /// [`crate::sched::bind_or_retained`]. Serialises on `death_lock` against the
     /// terminal-end record ([`crate::sched::record_aspace_end`]),
     /// so an end concurrent with a bind is delivered exactly once and never
     /// dropped — closing the bind-after-end window for an observer bound after
@@ -2286,22 +2295,6 @@ impl AddressSpace
         self.pt_unlock();
         crate::percpu::preempt_enable();
         resume
-    }
-
-    /// Translate a user virtual address to its mapped physical address.
-    ///
-    /// Performs a read-only page table walk. Returns `Some((phys_addr,
-    /// raw_pte_bits))` if the page is present at every level, or `None`
-    /// if the address is not mapped.
-    ///
-    /// The page-alignment of `virt` is not enforced here; the caller is
-    /// responsible for aligning to `PAGE_SIZE` before calling if desired.
-    #[cfg(not(test))]
-    pub fn query_page(&self, virt: u64) -> Option<(u64, u64)>
-    {
-        use crate::arch::current::paging::translate_user_page;
-        // SAFETY: root_virt is the direct-map VA of a valid root page table.
-        unsafe { translate_user_page(self.root_virt, virt) }
     }
 
     /// Copy between `span` of this address space and a kernel buffer of its

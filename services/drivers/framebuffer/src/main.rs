@@ -42,7 +42,8 @@ mod arch;
 
 use boot_protocol::FramebufferInfo;
 use driver_binding::resources::{self, PlatformDelivery, Resource};
-use framebuffer::{authority, render};
+use framebuffer::render;
+use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, devmgr_labels, fb_errors, fb_labels};
 use std::os::seraph::startup_info;
@@ -123,103 +124,101 @@ fn query_framebuffer_info(devmgr_ep: u64, ipc_buf: *mut u64) -> Option<Framebuff
 
 // ── Service loop ───────────────────────────────────────────────────────────
 
+/// Serve the request `msg` the gate admits, or refuse it, and return the
+/// reply.
 fn handle_request(
     msg: &IpcMessage,
     writer: &mut render::FramebufferWriter,
     decoder: &mut Utf8Decoder,
-    out: &mut Reply,
-)
+) -> IpcMessage
 {
-    // Label encoding (`fb_labels::FB_WRITE_BYTES`): opcode in bits 0-15,
-    // payload byte length in bits 16-31.
-    let reply = if !authority::authorized(msg.label, msg.badge)
+    let admitted = match gate(&fb_labels::TABLE, msg)
     {
-        IpcMessage::new(fb_errors::UNAUTHORIZED)
-    }
-    else if msg.label & 0xFFFF == fb_labels::FB_WRITE_BYTES
+        Ok(admitted) => admitted,
+        Err(refused) => return refused.reply(),
+    };
+    match admitted.op()
     {
-        // The mask bounds the length to 16 bits, so the conversion cannot fail.
-        // 16 label bits exceed the 512 bytes one message's data words carry,
-        // and the loop stops at those bytes.
-        let byte_len = usize::try_from((msg.label >> 16) & 0xFFFF).unwrap_or(0);
-        for &b in msg.data_bytes().iter().take(byte_len)
+        fb_labels::Op::Write => match fb_labels::decode_write(&admitted)
         {
-            // Each unsafe call below draws through `writer`, whose base is the
-            // framebuffer mapping `main` made for the framebuffer's geometry
-            // and never unmaps; the FramebufferWriter advances its own cursor
-            // within that geometry.
-            match b
+            Ok(bytes) => draw(bytes, writer, decoder),
+            Err(code) => return IpcMessage::new(code),
+        },
+        // Sticky for the glyphs drawn from now on.
+        fb_labels::Op::SetAttrs =>
+        {
+            let attrs = fb_labels::decode_attrs(&admitted);
+            writer.set_attrs(attrs.foreground, attrs.background);
+        }
+    }
+    IpcMessage::new(fb_errors::SUCCESS)
+}
+
+/// Draw the UTF-8 `bytes` at the writer's cursor, `decoder` holding a
+/// sequence they end or leave unfinished.
+fn draw(bytes: &[u8], writer: &mut render::FramebufferWriter, decoder: &mut Utf8Decoder)
+{
+    for &b in bytes
+    {
+        // Each unsafe call below draws through `writer`, whose base is the
+        // framebuffer mapping `main` made for the framebuffer's geometry
+        // and never unmaps; the FramebufferWriter advances its own cursor
+        // within that geometry.
+        match b
+        {
+            // `\n` and `\r` short-circuit the decoder, but drop
+            // any in-flight UTF-8 sequence first — a half-
+            // assembled lead byte stranded by a newline would
+            // otherwise eat the next codepoint.
+            b'\n' =>
             {
-                // `\n` and `\r` short-circuit the decoder, but drop
-                // any in-flight UTF-8 sequence first — a half-
-                // assembled lead byte stranded by a newline would
-                // otherwise eat the next codepoint.
-                b'\n' =>
+                decoder.reset();
+                // SAFETY: the writer's framebuffer mapping stays valid and
+                // writable (above).
+                unsafe { writer.newline() };
+            }
+            b'\r' =>
+            {
+                decoder.reset();
+                writer.carriage_return();
+            }
+            // Backspace moves the cursor back one column; the terminal
+            // pairs it with an overwriting space for a destructive erase.
+            b'\x08' =>
+            {
+                decoder.reset();
+                writer.backspace();
+            }
+            _ =>
+            {
+                let mut outcome = decoder.push(b);
+                if outcome == DecodeOutcome::Truncated
                 {
-                    decoder.reset();
-                    // SAFETY: the writer's framebuffer mapping stays valid and
-                    // writable (above).
-                    unsafe { writer.newline() };
+                    // SAFETY: the writer's framebuffer mapping stays valid
+                    // and writable (above).
+                    unsafe { render_at(writer, REPLACEMENT_CODEPOINT) };
+                    outcome = decoder.push(b);
                 }
-                b'\r' =>
+                match outcome
                 {
-                    decoder.reset();
-                    writer.carriage_return();
-                }
-                // Backspace moves the cursor back one column; the terminal
-                // pairs it with an overwriting space for a destructive erase.
-                b'\x08' =>
-                {
-                    decoder.reset();
-                    writer.backspace();
-                }
-                _ =>
-                {
-                    let mut outcome = decoder.push(b);
-                    if outcome == DecodeOutcome::Truncated
+                    DecodeOutcome::Codepoint(cp) =>
                     {
-                        // SAFETY: the writer's framebuffer mapping stays valid
-                        // and writable (above).
+                        // SAFETY: the writer's framebuffer mapping stays
+                        // valid and writable (above).
+                        unsafe { render_at(writer, cp) };
+                    }
+                    DecodeOutcome::Invalid | DecodeOutcome::Truncated =>
+                    {
+                        // SAFETY: the writer's framebuffer mapping stays
+                        // valid and writable (above).
                         unsafe { render_at(writer, REPLACEMENT_CODEPOINT) };
-                        outcome = decoder.push(b);
                     }
-                    match outcome
-                    {
-                        DecodeOutcome::Codepoint(cp) =>
-                        {
-                            // SAFETY: the writer's framebuffer mapping stays
-                            // valid and writable (above).
-                            unsafe { render_at(writer, cp) };
-                        }
-                        DecodeOutcome::Invalid | DecodeOutcome::Truncated =>
-                        {
-                            // SAFETY: the writer's framebuffer mapping stays
-                            // valid and writable (above).
-                            unsafe { render_at(writer, REPLACEMENT_CODEPOINT) };
-                        }
-                        DecodeOutcome::NeedMore =>
-                        {}
-                    }
+                    DecodeOutcome::NeedMore =>
+                    {}
                 }
             }
         }
-        IpcMessage::new(fb_errors::SUCCESS)
     }
-    else if msg.label & 0xFFFF == fb_labels::FB_SET_ATTRS
-    {
-        // Sticky fg/bg for subsequent glyph blits. Payload is six bytes:
-        // [fg_r, fg_g, fg_b, bg_r, bg_g, bg_b].
-        if let &[fg_r, fg_g, fg_b, bg_r, bg_g, bg_b, ..] = msg.data_bytes()
-        {
-            writer.set_attrs([fg_r, fg_g, fg_b], [bg_r, bg_g, bg_b]);
-        }
-        IpcMessage::new(fb_errors::SUCCESS)
-    }
-    else
-    {
-        IpcMessage::new(fb_errors::UNKNOWN_OPCODE)
-    };
-    out.set(reply);
 }
 
 /// Render one Unicode codepoint at the writer's cursor. Multi-glyph
@@ -258,14 +257,7 @@ fn service_loop(service_ep: u64, mut writer: render::FramebufferWriter, ipc_buf:
             }
         };
         guard.on_success();
-        // No label takes a cap: delete every cap the request carries before
-        // it is served, a refused badge's and an unknown label's included. A
-        // cap left here would take a slot of this driver's `CSpace` for good.
-        for &cap in msg.caps()
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-        handle_request(&msg, &mut writer, &mut decoder, &mut reply);
+        reply.set(handle_request(&msg, &mut writer, &mut decoder));
     }
 }
 

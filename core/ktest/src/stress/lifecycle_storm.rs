@@ -6,11 +6,12 @@
 //! Stress: drive the thread lifecycle syscalls concurrently from every CPU.
 //!
 //! One worker per CPU spins and yields, pinned to its CPU. One controller
-//! per CPU, pinned to the next CPU, runs [`ROUNDS`] rounds on its worker: a
-//! stop, a register read of the settled worker, a priority change, and a
-//! start; every [`RECREATE_PERIOD`]th round it also deletes the worker's last
-//! Thread capability while the worker runs, then creates, pins and starts a
-//! fresh worker. All controllers start from one release flag, so every CPU
+//! per CPU, pinned to the next CPU, runs [`ROUNDS`] rounds on its worker: an
+//! upcall that suspends it, received on the controller's own endpoint, a
+//! register read of the suspended worker, and the reply that resumes it; every
+//! [`RECREATE_PERIOD`]th round it also deletes the worker's last Thread
+//! capability while the worker runs, then creates, pins and starts a fresh
+//! worker. All controllers start from one release flag, so every CPU
 //! issues lifecycle calls at once. Every stack guard is unmapped before the
 //! first thread starts, and the controllers wait for the flag by yielding, so
 //! neither a TLB shootdown nor the sleep path enters the measured storm.
@@ -23,8 +24,10 @@
 //! the storm, from the release to the last controller's report, and, for each
 //! step of the storm, the time the controllers spent in it, summed, and its
 //! longest call, so a growth of the cell's time can be placed in its setup,
-//! its storm, or one step. The four calls that make a replacement worker (the
-//! create, the configure, the pin and the first start) are steps of their own.
+//! its storm, or one step. The five calls that make a replacement worker (the
+//! create, the bind of its upcalls, the configure, the pin and the start) are
+//! steps of their own.
+//!
 //! The kernel design it exercises is core/kernel/docs/scheduling-internals.md
 //! § Lock Hierarchy and § `ThreadState` Transitions.
 //!
@@ -44,11 +47,13 @@ use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use syscall::{
-    cap_create_thread, cap_delete, system_info, thread_configure, thread_exit, thread_read_regs,
-    thread_set_affinity, thread_set_priority, thread_sleep, thread_start, thread_stop,
-    thread_yield,
+    MsgRegs, cap_create_endpoint, cap_create_thread, cap_delete, raw_ipc_recv, raw_ipc_reply,
+    system_info, thread_configure, thread_exit, thread_post_upcall, thread_read_regs,
+    thread_set_affinity, thread_set_fault_handler, thread_sleep, thread_start, thread_yield,
 };
-use syscall_abi::SystemInfoType;
+use syscall_abi::{
+    FAULT_CLASS_UPCALL, FAULT_KIND_UPCALL, FAULT_LABEL, FAULT_REPLY_RESUME, SystemInfoType,
+};
 
 use crate::{GuardedStack, TestContext, TestResult, spawn};
 
@@ -58,7 +63,7 @@ const CELL: &str = "stress::lifecycle_storm";
 /// Most CPUs the cell drives; a wider boot uses its first this many.
 const MAX_CPUS: usize = 128;
 
-/// Rounds of stop, read, set-priority and start each controller runs.
+/// Rounds of suspend, read and resume each controller runs.
 const ROUNDS: u32 = 16;
 
 /// A controller replaces its worker after every this many rounds.
@@ -67,15 +72,10 @@ const RECREATE_PERIOD: u32 = 4;
 /// Busy iterations a worker spins between yields.
 const SPINS: u32 = 200;
 
-/// The two priorities a controller alternates its worker between, the
-/// levels other cells give ordinary threads.
-const PRIORITY_LOW: u8 = 5;
-const PRIORITY_HIGH: u8 = 11;
+/// A worker's priority, a level other cells give ordinary threads.
+const WORKER_PRIORITY: u8 = 5;
 
-/// A worker's creation priority.
-const WORKER_PRIORITY: u8 = PRIORITY_LOW;
-
-/// A controller's priority. It and both worker levels are fair-class levels,
+/// A controller's priority. It and the workers' are fair-class levels,
 /// where a level is a weight, the thread's slice in ticks, and grants no
 /// precedence (core/kernel/docs/scheduler.md § Scheduling Classes): what
 /// bounds a controller's wait for the CPU it shares with a worker is the fair
@@ -86,7 +86,7 @@ const CONTROLLER_PRIORITY: u8 = 12;
 /// applied through [`crate::scaled_polls`].
 const WAIT_POLLS: u32 = 60_000;
 
-/// Register-file buffer, in bytes, for the settled-worker read.
+/// Register-file buffer, in bytes, for the suspended-worker read.
 const REGS_BUF: usize = 512;
 const _: () = assert!(REGS_BUF as u64 >= crate::arch::TRAP_FRAME_BYTES);
 
@@ -111,6 +111,8 @@ static MEMORY: AtomicU64 = AtomicU64::new(0);
 static ASPACE: AtomicU64 = AtomicU64::new(0);
 static CSPACE: AtomicU64 = AtomicU64::new(0);
 static SCHED: AtomicU64 = AtomicU64::new(0);
+/// The endpoint controller `c` receives its worker's upcalls on (0 for none).
+static ENDPOINTS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Each CPU's current worker Thread handle (0 for none), for the teardown.
 static WORKER_TH: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Each controller's error count.
@@ -156,25 +158,25 @@ impl StepTime
 }
 
 const STEP_CREATE: u32 = 1;
-const STEP_CONFIGURE: u32 = 2;
-const STEP_PIN: u32 = 3;
-const STEP_FIRST_START: u32 = 4;
-const STEP_STOP: u32 = 5;
-const STEP_READ_REGS: u32 = 6;
-const STEP_SET_PRIORITY: u32 = 7;
-const STEP_START: u32 = 8;
+const STEP_BIND: u32 = 2;
+const STEP_CONFIGURE: u32 = 3;
+const STEP_PIN: u32 = 4;
+const STEP_FIRST_START: u32 = 5;
+const STEP_SUSPEND: u32 = 6;
+const STEP_READ_REGS: u32 = 7;
+const STEP_RESUME: u32 = 8;
 const STEP_DELETE: u32 = 9;
 /// One more than the highest step.
 const STEP_COUNT: usize = 10;
 
 /// The storm's steps whose time the cell logs, with each one's name there.
 const TIMED_STEPS: [(u32, &str); 9] = [
-    (STEP_STOP, "stop"),
+    (STEP_SUSPEND, "suspend"),
     (STEP_READ_REGS, "read_regs"),
-    (STEP_SET_PRIORITY, "set_priority"),
-    (STEP_START, "start"),
+    (STEP_RESUME, "resume"),
     (STEP_DELETE, "delete"),
     (STEP_CREATE, "create"),
+    (STEP_BIND, "bind"),
     (STEP_CONFIGURE, "configure"),
     (STEP_PIN, "pin"),
     (STEP_FIRST_START, "first_start"),
@@ -189,16 +191,13 @@ fn step_message(step: u32) -> &'static str
     match step
     {
         STEP_CREATE => "stress::lifecycle_storm: a controller's cap_create_thread failed",
+        STEP_BIND => "stress::lifecycle_storm: a worker's SYS_THREAD_SET_FAULT_HANDLER failed",
         STEP_CONFIGURE => "stress::lifecycle_storm: a worker's SYS_THREAD_CONFIGURE failed",
         STEP_PIN => "stress::lifecycle_storm: a worker's SYS_THREAD_SET_AFFINITY failed",
-        STEP_FIRST_START => "stress::lifecycle_storm: a worker's first SYS_THREAD_START failed",
-        STEP_STOP => "stress::lifecycle_storm: a controller's SYS_THREAD_STOP failed",
+        STEP_FIRST_START => "stress::lifecycle_storm: a worker's SYS_THREAD_START failed",
+        STEP_SUSPEND => "stress::lifecycle_storm: a controller's upcall post or receive failed",
         STEP_READ_REGS => "stress::lifecycle_storm: a controller's SYS_THREAD_READ_REGS failed",
-        STEP_SET_PRIORITY =>
-        {
-            "stress::lifecycle_storm: a controller's SYS_THREAD_SET_PRIORITY failed"
-        }
-        STEP_START => "stress::lifecycle_storm: a controller's SYS_THREAD_START failed",
+        STEP_RESUME => "stress::lifecycle_storm: a controller's reply to its upcall failed",
         STEP_DELETE => "stress::lifecycle_storm: a controller's thread delete failed",
         _ => "stress::lifecycle_storm: a controller failed in an unknown step",
     }
@@ -226,7 +225,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     ASPACE.store(ctx.aspace_cap, Ordering::Release);
     CSPACE.store(ctx.cspace_cap, Ordering::Release);
     SCHED.store(ctx.sched_control_cap, Ordering::Release);
-    for slot in &WORKER_TH
+    for slot in WORKER_TH.iter().chain(&ENDPOINTS)
     {
         slot.store(0, Ordering::Release);
     }
@@ -276,12 +275,13 @@ pub fn run(ctx: &TestContext) -> TestResult
             result = Err("stress::lifecycle_storm: delete controller failed");
         }
     }
-    for slot in WORKER_TH.iter().take(n)
+    // Each worker before the endpoint its upcalls go to.
+    for slot in WORKER_TH.iter().take(n).chain(ENDPOINTS.iter().take(n))
     {
-        let th = slot.swap(0, Ordering::AcqRel);
-        if th != 0 && cap_delete(th).is_err() && result.is_ok()
+        let cap = slot.swap(0, Ordering::AcqRel);
+        if cap != 0 && cap_delete(cap).is_err() && result.is_ok()
         {
-            result = Err("stress::lifecycle_storm: delete worker failed");
+            result = Err("stress::lifecycle_storm: delete worker or endpoint failed");
         }
     }
     result?;
@@ -339,6 +339,12 @@ fn spawn_all(n: usize, controllers: &mut [u64; MAX_CPUS], created: &mut usize) -
     for c in 0..n
     {
         let cpu = u32::try_from(c).map_err(|_| "stress::lifecycle_storm: cpu index overflow")?;
+        let ep = cap_create_endpoint(MEMORY.load(Ordering::Acquire))
+            .map_err(|_| "stress::lifecycle_storm: create endpoint failed")?;
+        ENDPOINTS
+            .get(c)
+            .ok_or("stress::lifecycle_storm: controller index out of range")?
+            .store(ep, Ordering::Release);
         create_worker(c, cpu).map_err(|(step, _)| step_message(step))?;
     }
     for c in 0..n
@@ -354,6 +360,7 @@ fn spawn_all(n: usize, controllers: &mut [u64; MAX_CPUS], created: &mut usize) -
             CSPACE.load(Ordering::Acquire),
             SCHED.load(Ordering::Acquire),
             CONTROLLER_PRIORITY,
+            0,
         )
         .map_err(|_| "stress::lifecycle_storm: create controller failed")?;
         *controllers
@@ -375,7 +382,8 @@ fn spawn_all(n: usize, controllers: &mut [u64; MAX_CPUS], created: &mut usize) -
 }
 
 /// Create a worker thread in the harness's `CSpace`, record its handle in
-/// [`WORKER_TH`], and configure, pin to `cpu` and start it on its stack.
+/// [`WORKER_TH`], bind its upcalls to controller `c`'s endpoint, and
+/// configure, pin to `cpu` and start it on its stack.
 /// The earlier worker of slot `c`, if any, is already deleted.
 fn create_worker(c: usize, cpu: u32) -> Result<u64, Failure>
 {
@@ -386,12 +394,17 @@ fn create_worker(c: usize, cpu: u32) -> Result<u64, Failure>
             CSPACE.load(Ordering::Acquire),
             SCHED.load(Ordering::Acquire),
             WORKER_PRIORITY,
+            0,
         )
     })?;
     WORKER_TH
         .get(c)
         .ok_or((STEP_CREATE, 0))?
         .store(th, Ordering::Release);
+    let ep = endpoint(c).ok_or((STEP_BIND, 0))?;
+    timed(STEP_BIND, || {
+        thread_set_fault_handler(th, ep, FAULT_CLASS_UPCALL)
+    })?;
     // SAFETY: `WORKER_STACKS` is a static array of stacks, reached only through `addr_of!`.
     let top = unsafe { WorkerStack::top_at(core::ptr::addr_of!(WORKER_STACKS), c) }
         .map_err(|_| (STEP_CONFIGURE, 0))?;
@@ -404,6 +417,28 @@ fn create_worker(c: usize, cpu: u32) -> Result<u64, Failure>
     timed(STEP_PIN, || thread_set_affinity(th, cpu))?;
     timed(STEP_FIRST_START, || thread_start(th))?;
     Ok(th)
+}
+
+/// Controller `c`'s endpoint.
+fn endpoint(c: usize) -> Option<u64>
+{
+    ENDPOINTS.get(c).map(|slot| slot.load(Ordering::Acquire))
+}
+
+/// Suspend `worker`: post an upcall to it and receive the upcall on `ep`,
+/// which leaves the worker waiting for the reply.
+fn suspend(worker: u64, ep: u64) -> Result<(), i64>
+{
+    thread_post_upcall(worker, 0, 0)?;
+    let msg = raw_ipc_recv(ep)?;
+    if msg.label == FAULT_LABEL && msg.regs[0] == FAULT_KIND_UPCALL
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(0)
+    }
 }
 
 /// Poll, in 1 ms sleeps and bounded, until every controller has reported done.
@@ -446,13 +481,12 @@ fn timed<T>(step: u32, call: impl FnOnce() -> Result<T, i64>) -> Result<T, Failu
     result
 }
 
-/// Controller `c`'s rounds on its worker, then the stop and delete that end
-/// them, each step's time counted in [`STEP_TIMES`]. Stops at the first failing
-/// step.
+/// Controller `c`'s rounds on its worker, then the delete that ends them, each
+/// step's time counted in [`STEP_TIMES`]. Stops at the first failing step.
 fn drive(c: usize) -> Result<(), Failure>
 {
     let cpu = u32::try_from(c).map_err(|_| (STEP_CREATE, 0))?;
-    let sched = SCHED.load(Ordering::Acquire);
+    let ep = endpoint(c).ok_or((STEP_CREATE, 0))?;
     let mut th = WORKER_TH
         .get(c)
         .ok_or((STEP_CREATE, 0))?
@@ -460,20 +494,11 @@ fn drive(c: usize) -> Result<(), Failure>
     let mut regs = [0u8; REGS_BUF];
     for round in 0..ROUNDS
     {
-        timed(STEP_STOP, || thread_stop(th))?;
-        timed(STEP_READ_REGS, || thread_read_regs(th, &mut regs))?;
-        let priority = if round & 1 == 0
-        {
-            PRIORITY_LOW
-        }
-        else
-        {
-            PRIORITY_HIGH
-        };
-        timed(STEP_SET_PRIORITY, || {
-            thread_set_priority(th, priority, sched)
+        timed(STEP_SUSPEND, || suspend(th, ep))?;
+        timed(STEP_READ_REGS, || thread_read_regs(th, 0, &mut regs))?;
+        timed(STEP_RESUME, || {
+            raw_ipc_reply(FAULT_REPLY_RESUME, 0, 0, &MsgRegs::default())
         })?;
-        timed(STEP_START, || thread_start(th))?;
         if round.saturating_add(1).checked_rem(RECREATE_PERIOD) == Some(0)
         {
             // The last Thread capability, deleted while the worker runs.
@@ -485,7 +510,6 @@ fn drive(c: usize) -> Result<(), Failure>
             th = create_worker(c, cpu)?;
         }
     }
-    timed(STEP_STOP, || thread_stop(th))?;
     timed(STEP_DELETE, || cap_delete(th))?;
     WORKER_TH
         .get(c)

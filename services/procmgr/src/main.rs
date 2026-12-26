@@ -286,14 +286,16 @@ fn reap_loop(ctx: &ProcmgrCtx) -> !
 /// teardown it ran itself, since a teardown's stop of a process posts no
 /// death to wake the reaper (docs/process-lifecycle.md, `EXIT_KILLED`):
 /// take the crash endpoint's receive side back from a crash
-/// service that is gone, and restore the crash bindings of every process
-/// whose debugger is gone.
+/// service that is gone, restore the crash bindings of every process
+/// whose debugger is gone, and end the dump of every process whose dumper is
+/// gone while the dumped fault stands.
 fn reap_checks(ctx: &ProcmgrCtx)
 {
     crash::check_registrant();
     // The guard drops at the end of the statement, so the log lines below
     // follow the lock's release.
     let restored = process::check_debuggers(&mut ctx.tables.lock().table);
+    job_control::check_dumps(&ctx.tables);
     for _ in 0..restored
     {
         std::os::seraph::log!("debugger gone; crash bindings restored");
@@ -361,7 +363,7 @@ pub(crate) fn thread_retype_pages() -> Option<u64>
 /// bootstrap surfaces across distinct 64 GiB window strides — one shared
 /// PDPT plus up to 3 pages per surface (~13 pooled pages) where the
 /// pre-ASLR clustered layout shared one PDPT/PD/PT triple. Larger
-/// processes refill via augment-mode `cap_create_aspace`.
+/// processes refill by `pool_donate`.
 pub(crate) const ASPACE_RETYPE_PAGES: u64 = 48;
 
 /// Pages requested from memmgr for the child's `CSpace` retype slab.
@@ -372,9 +374,11 @@ pub(crate) const ASPACE_RETYPE_PAGES: u64 = 48;
 /// Seeded for the expected startup population of a spawned child
 /// (bootstrap caps plus working headroom); a child that outgrows the
 /// pool sees the refillable `OutOfMemory` and self-funds via
-/// augment-mode `cap_create_cspace`. All 7 pages reach the kernel: page
-/// 0 is the wrapper, the 6 slot pages give 6 × 56 − 1 = 335 usable slots.
-pub(crate) const CSPACE_RETYPE_PAGES: u64 = 7;
+/// `pool_donate`. All 8 pages reach the kernel: page 0 is the wrapper, one
+/// holds the bodies of the child's own derivations, its `SchedControl` band
+/// (`process::populate_child_info`) the first of them, and the 6 slot pages give
+/// 6 × 56 − 1 = 335 usable slots.
+pub(crate) const CSPACE_RETYPE_PAGES: u64 = 8;
 
 /// Register a new child with memmgr as `budget` says
 /// (`memmgr_labels::REGISTER_PROCESS`: its class and reserve membership in
@@ -936,6 +940,10 @@ fn dispatch_ipc(
             handle_register_crash_service(req, ipc_buf, ctx.self_endpoint, reply);
         }
         ProcmgrOp::CrashReporter => handle_crash_reporter(req, ctx, reply),
+        ProcmgrOp::HoldFaulted =>
+        {
+            reply.set_status(job_control::handle_hold_faulted(req, &ctx.tables));
+        }
 
         // These call memmgr outside the table lock.
         ProcmgrOp::MakeResident =>
@@ -1135,8 +1143,11 @@ fn handle_register_crash_service(
 /// registration order, those that are gone swept out first, so no exited
 /// thread is listed. The request's badge may be a thread crash badge, which
 /// names its process and, in the reply's named-thread word, that thread.
-/// `caps[0]`, when the request carries one, is the debugger watch: an attach that succeeds keeps it as the target's, from before its
-/// reply is sent (`process::watch_debugger`), and every other deletes it.
+/// `caps[0]`, when the request carries one, is the debugger watch: an attach
+/// that succeeds keeps it as the target's, from before its reply is sent
+/// (`process::watch_debugger`), and every other deletes it. A request that
+/// carries one is refused while a dump holds the process
+/// (`ProcessEntry::takes_debugger`).
 /// The reply goes under the table lock, alone from the worker's slot
 /// ([`reply_now`]), since what follows it reads whether it was delivered.
 fn handle_attach_process(
@@ -1158,6 +1169,12 @@ fn handle_attach_process(
             return;
         }
     };
+    if watch != 0 && !entry.takes_debugger()
+    {
+        release_caps(&[watch]);
+        reply.set_status(procmgr_errors::SPACE_HELD);
+        return;
+    }
     let first = usize::try_from(req.word(1)).unwrap_or(usize::MAX);
     let mut page = Err(PageFailed::Gone);
     for _ in 0..ATTACH_PAGE_TRIES
@@ -1595,18 +1612,15 @@ fn handle_bind_death_observer(req: &Request<'_>, table: &process::ProcessTable, 
         match table.find_by_badge(req.badge())
         {
             None => procmgr_errors::INVALID_BADGE,
-            Some(entry) =>
+            Some(entry) => match syscall::cap_bind_death(entry.aspace_cap, queue, req.word(0))
             {
-                match syscall::aspace_bind_notification(entry.aspace_cap, queue, req.word(0))
+                Ok(()) => procmgr_errors::SUCCESS,
+                Err(e) if e == syscall_abi::SyscallError::OutOfMemory as i64 =>
                 {
-                    Ok(()) => procmgr_errors::SUCCESS,
-                    Err(e) if e == syscall_abi::SyscallError::OutOfMemory as i64 =>
-                    {
-                        procmgr_errors::OUT_OF_MEMORY
-                    }
-                    Err(_) => procmgr_errors::INVALID_ARGUMENT,
+                    procmgr_errors::OUT_OF_MEMORY
                 }
-            }
+                Err(_) => procmgr_errors::INVALID_ARGUMENT,
+            },
         }
     };
     if queue != 0

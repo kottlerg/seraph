@@ -441,8 +441,8 @@ The mechanism uses existing kernel surfaces.
 
 svcmgr creates one event queue at startup, the core-death queue, with room for an entry from each
 observer, and binds six death observers on it, two for each member of the core set: one on its own
-main thread (`SYS_THREAD_BIND_NOTIFICATION`, through `ProcessInfo.self_thread_cap`) and one on its
-own address space (`SYS_ASPACE_BIND_NOTIFICATION`, through `ProcessInfo.self_aspace_cap`), which the
+main thread (`SYS_CAP_BIND_DEATH`, through `ProcessInfo.self_thread_cap`) and one on its
+own address space (the same call, through `ProcessInfo.self_aspace_cap`), which the
 first terminal end of any svcmgr thread posts to; and the same two on memmgr and on procmgr,
 through the thread cap and the Control-only address-space cap init endows for each in its
 `SUBSTRATE` round, before svcmgr's reconciliation. Each binding carries its member's correlator
@@ -459,11 +459,10 @@ create, an observer it cannot bind, or a wait set pwrmgr cannot make, is logged 
 the deaths it would carry then go unobserved; svcmgr keeps the queue when one of its binds holds.
 
 svcmgr binds the observers because every bind needs Control on the observed object ([Syscall
-Interface Specification](../core/kernel/docs/syscalls.md) § `SYS_THREAD_BIND_NOTIFICATION` (47)
-and § `SYS_ASPACE_BIND_NOTIFICATION` (53)), and Control on a thread carries writes to its registers
-and to the memory of its address space ([Capability Model § Thread](capability-model.md#thread)): a
-capability pwrmgr could bind with would give pwrmgr all of that member's authority. The receive
-right gives pwrmgr only the death entries.
+Interface Specification](../core/kernel/docs/syscalls.md) § `SYS_CAP_BIND_DEATH` (47)), and Control
+on a thread carries writes to its registers and to the memory of its address space ([Capability
+Model § Thread](capability-model.md#thread)): a capability pwrmgr could bind with would give pwrmgr
+all of that member's authority. The receive right gives pwrmgr only the death entries.
 
 The bindings are on the members' own threads and address spaces, so they survive every pwrmgr
 restart, and each pwrmgr instance receives a fresh derivation of the same queue. An entry posted
@@ -477,9 +476,8 @@ pwrmgr that is down when a core member dies leaves that death unobserved.
 Each item below is specified above or in the document it names, and is not yet implemented:
 
 - procmgr tears down the processes a dead pager other than memmgr served: #229.
-- Every fatal service meets the four input rules of § Fatal Services: the request gate's
-  conversions (#1911 to #1915) and #1922; the gaps are listed in [Threat Model §
-  IPC Handlers](threat-model.md#ipc-handlers).
+- Every fatal service meets the four input rules of § Fatal Services: #1922; the gaps are listed in
+  [Threat Model § IPC Handlers](threat-model.md#ipc-handlers).
 - The enumeration of USB devices runs in a restartable process, and devmgr parses no USB
   descriptor: #1985.
 

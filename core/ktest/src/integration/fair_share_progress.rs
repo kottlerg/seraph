@@ -99,7 +99,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "fair_share_progress: cap_create_notification (done) failed")?;
 
     // ── Hog: spawn at the highest fair level, pin to CPU 0. ───────────────────
-    let mut hog = crate::spawn::new_child_at(ctx, sched_cap, HOG_PRIORITY)
+    let mut hog = crate::spawn::new_child_at(ctx, sched_cap, HOG_PRIORITY, 0)
         .map_err(|_| "fair_share_progress: spawn::new_child_at (hog) failed")?;
     let mut low = crate::spawn::SpawnedChild::EMPTY;
     let result = run_children(ctx, sched_cap, done, &mut hog, &mut low);
@@ -147,7 +147,7 @@ fn run_children(
     thread_sleep(20).map_err(|_| "fair_share_progress: sleep after hog failed")?;
 
     // ── Low: spawn at the lowest level, pin to CPU 0. ─────────────────────────
-    *low = crate::spawn::new_child_at(ctx, sched_cap, LOW_PRIORITY)
+    *low = crate::spawn::new_child_at(ctx, sched_cap, LOW_PRIORITY, 0)
         .map_err(|_| "fair_share_progress: spawn::new_child_at (low) failed")?;
     let low_done = cap_copy(done, low.cs, RIGHTS_NOTIFY)
         .map_err(|_| "fair_share_progress: cap_copy low_done failed")?;

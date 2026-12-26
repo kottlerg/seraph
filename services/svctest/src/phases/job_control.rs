@@ -8,7 +8,7 @@
 //! (services/procmgr/docs/ipc-interface.md § Label 41: `STOP`, § Label 42:
 //! `CONTINUE`, § Label 44: `OBSERVE`, § Label 46: `STOP_SELF`), and the
 //! arbitration of a stop's hold of a space with a capture's
-//! (docs/process-lifecycle.md § Stop and Capture Holds). The job-control
+//! (docs/process-lifecycle.md § Stop, Capture and Dump Holds). The job-control
 //! handle a launcher narrows to is `procmgr_app_create`'s
 //! (`super::app_create`).
 //!

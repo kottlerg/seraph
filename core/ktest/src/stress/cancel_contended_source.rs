@@ -1,44 +1,42 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// core/ktest/src/stress/stop_contended_source.rs
+// core/ktest/src/stress/cancel_contended_source.rs
 
-//! Stress: stop a waiter parked on a notification whose lock two other CPUs
-//! take in a tight loop, so the stop's cancellation takes its place in the
+//! Stress: cancel the wait of a thread parked on a notification whose lock two
+//! other CPUs take in a tight loop, so the cancellation takes its place in the
 //! lock's ticket queue among a steady stream of other takers.
 //!
 //! ## The hazard
 //!
-//! A stop of a thread parked on a notification cancels the park under the
-//! notification's lock, reached through `ipc::lock_bound_source`: it takes a
+//! An upcall posted to a thread parked on a notification cancels the park under
+//! the notification's lock, reached through `ipc::lock_bound_source`: it takes a
 //! ticket on that ticket spinlock while it holds the parked thread's
 //! `sched_lock`, and when the ticket is not served at once, waits for it with the
-//! `sched_lock` released. It once try-locked the source and retried, with
-//! interrupts masked; a lock that other CPUs take back to back, so that it never
-//! has a free instant, starved that retry, and the stop never returned. The
-//! stop now queues in the lock's ticket queue and is served in its turn.
+//! `sched_lock` released. A cancel that try-locked the source and retried would
+//! starve on a lock that other CPUs take back to back, so that it never has a
+//! free instant, and the post would never return.
 //!
 //! ## How this exercises it
 //!
-//! One notification, to which nothing is ever sent, so nothing but a stop ends
+//! One notification, to which nothing is ever sent, so nothing but an upcall ends
 //! the waiter's wait. A waiter pinned to CPU 1 loops on `notification_wait`,
 //! counting each wait it enters and each result by kind (`Interrupted` or anything
 //! else). Two hammers, pinned to CPUs 2 and 3, loop on `notification_try_wait` of the
 //! same notification, which takes its lock on every call and returns
 //! `WouldBlock`, each counting its calls; they run for the whole cell, across
-//! every stop. The controller, pinned to CPU 0, runs [`ROUNDS`] rounds. Each waits,
+//! every cancel. The controller, pinned to CPU 0, runs [`ROUNDS`] rounds. Each waits,
 //! bounded by [`ROUND_WAIT_US`], until the waiter has entered a new wait and reads
-//! blocked in it, reads both hammers' counters, stops the waiter, reads it
-//! `Stopped`, requires both hammers to have advanced past their counters, and
-//! restarts the waiter, which must return `Interrupted` from the stopped wait
-//! (core/kernel/docs/thread-lifecycle-and-sleep.md § `sys_thread_stop` Cross-CPU
-//! Stop Protocol; core/kernel/docs/syscalls.md § `SYS_THREAD_STOP`), bounded by the
-//! same wait. Any other result of a wait fails the cell.
+//! blocked in it, reads both hammers' counters, posts an upcall to the waiter
+//! ([`UpcallHandler`], on the waiter's CPU, resumes it), and requires both hammers
+//! to advance past their counters and the waiter to return `Interrupted` from the
+//! cancelled wait (core/kernel/docs/syscalls.md § `SYS_THREAD_POST_UPCALL`),
+//! bounded by the same wait. Any other result of a wait fails the cell.
 //!
 //! The guest cannot force the lock to have no free instant, so the cell cannot
-//! reliably fail the old retry. It pins the new protocol's liveness under
-//! contention: a ticket never served, or a stop that waits for the hammers to
-//! end, hangs the stop and fails the cell
+//! reliably fail such a retry. It pins the protocol's liveness under
+//! contention: a ticket never served, or a cancel that waits for the hammers to
+//! end, hangs the post and fails the cell
 //! (core/kernel/docs/scheduling-internals.md § Lock Hierarchy, rule 7).
 //!
 //! Needs **≥ 4 CPUs**: the controller, the waiter and both hammers each take
@@ -49,20 +47,18 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use syscall::{
     cap_create_notification, cap_create_thread, cap_delete, notification_send,
     notification_try_wait, notification_wait, system_info, thread_configure, thread_exit,
-    thread_read_regs, thread_set_affinity, thread_start, thread_stop,
+    thread_read_regs, thread_set_affinity, thread_start,
 };
-use syscall_abi::{
-    REGS_RISCV64_SIZE, REGS_X86_64_SIZE, SyscallError, SystemInfoType, THREAD_REGS_STOPPED,
-    THREAD_REGS_SYSCALL,
-};
+use syscall_abi::{SyscallError, SystemInfoType, THREAD_REGS_SYSCALL};
 
 use crate::tally::{BadTally, log_cell_u64, log_error};
+use crate::upcall::UpcallHandler;
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
 /// This cell's log name.
-const CELL: &str = "stress::stop_contended_source";
+const CELL: &str = "stress::cancel_contended_source";
 
-/// Stop rounds.
+/// Cancel rounds.
 const ROUNDS: u32 = 512;
 
 /// CPUs needed: the controller, the waiter and two hammers.
@@ -81,18 +77,13 @@ const WAITER_STACK: usize = 0;
 const HAMMER_STACKS: [usize; HAMMERS] = [1, 2];
 
 /// Bound on each of the controller's waits in a round (the waiter's entry
-/// into a wait and its block, a hammer's progress after the stop, the
-/// restarted wait's return), and on its wait for the children to exit, in
+/// into a wait and its block, a hammer's progress after the post, the
+/// cancelled wait's return), and on its wait for the children to exit, in
 /// microseconds.
 ///
 /// Applied through [`crate::scaled_bound`], which stretches it past
 /// [`crate::UNSCALED_CPUS`] CPUs.
 const ROUND_WAIT_US: u64 = 2_000_000;
-
-/// Size of the buffer the waiter's state is read into: at least either
-/// architecture's register file.
-const REGS_BUF_SIZE: usize = 512;
-const _: () = assert!(REGS_BUF_SIZE >= REGS_X86_64_SIZE && REGS_BUF_SIZE >= REGS_RISCV64_SIZE);
 
 /// Set by the controller to end the waiter at its next loop top.
 static QUIT: AtomicU32 = AtomicU32::new(0);
@@ -135,17 +126,17 @@ struct Parts
 pub fn run(ctx: &TestContext) -> TestResult
 {
     let cpus = system_info(SystemInfoType::CpuCount as u64)
-        .map_err(|_| "stress::stop_contended_source: system_info(CpuCount) failed")?;
+        .map_err(|_| "stress::cancel_contended_source: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("stress::stop_contended_source SKIP (need 4+ CPUs)");
+        crate::log("stress::cancel_contended_source SKIP (need 4+ CPUs)");
         return Ok(());
     }
     thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
-        .map_err(|_| "stress::stop_contended_source: pin controller failed")?;
+        .map_err(|_| "stress::cancel_contended_source: pin controller failed")?;
     let result = cell(ctx);
     let restore = thread_set_affinity(ctx.thread_cap, u32::MAX)
-        .map_err(|_| "stress::stop_contended_source: restore controller affinity failed");
+        .map_err(|_| "stress::cancel_contended_source: restore controller affinity failed");
     result?;
     restore
 }
@@ -171,15 +162,16 @@ fn cell(ctx: &TestContext) -> TestResult
     }
     BAD_WAITS.reset();
 
+    let upcalls = UpcallHandler::start(ctx, WAITER_CPU)?;
     let mut parts = Parts::default();
-    let result = setup(ctx, &mut parts).and_then(|()| {
+    let result = setup(ctx, &upcalls, &mut parts).and_then(|()| {
         let waiter = parts
             .waiter
-            .ok_or("stress::stop_contended_source: no waiter")?;
+            .ok_or("stress::cancel_contended_source: no waiter")?;
         let sig = parts
             .sig
-            .ok_or("stress::stop_contended_source: no notification")?;
-        let ran = rounds(waiter);
+            .ok_or("stress::cancel_contended_source: no notification")?;
+        let ran = rounds(waiter, &upcalls);
         for (i, calls) in HAMMER_CALLS.iter().enumerate()
         {
             log_cell_u64(CELL, format_label(i), calls.load(Ordering::Acquire));
@@ -189,14 +181,14 @@ fn cell(ctx: &TestContext) -> TestResult
         {
             BAD_WAITS.check(
                 CELL,
-                "stress::stop_contended_source: a wait returned a wrong result",
+                "stress::cancel_contended_source: a wait returned a wrong result",
             )?;
         }
         ran?;
         ended?;
         BAD_WAITS.check(
             CELL,
-            "stress::stop_contended_source: a wait returned a wrong result",
+            "stress::cancel_contended_source: a wait returned a wrong result",
         )
     });
     // On a failed path a child may still run: stop them, then delete.
@@ -218,12 +210,13 @@ fn format_label(index: usize) -> &'static str
 }
 
 /// Create the notification, publish the children's arguments, create the
-/// waiter and the hammers in ktest's own `CSpace`, and start them.
-fn setup(ctx: &TestContext, parts: &mut Parts) -> TestResult
+/// waiter, its upcalls served by `upcalls`, and the hammers in ktest's own
+/// `CSpace`, and start them.
+fn setup(ctx: &TestContext, upcalls: &UpcallHandler, parts: &mut Parts) -> TestResult
 {
     let sig = *parts.sig.insert(
         cap_create_notification(ctx.memory_base)
-            .map_err(|_| "stress::stop_contended_source: create notification failed")?,
+            .map_err(|_| "stress::cancel_contended_source: create notification failed")?,
     );
     // SAFETY: each entry is published once, before its child starts; the
     // previous run's children have exited and been deleted.
@@ -241,6 +234,7 @@ fn setup(ctx: &TestContext, parts: &mut Parts) -> TestResult
         waiter_arg,
         WAITER_CPU,
     )?;
+    upcalls.serve(parts.waiter.unwrap_or(0))?;
     for (((slot, arg), stack), cpu) in parts
         .hammers
         .iter_mut()
@@ -256,7 +250,7 @@ fn setup(ctx: &TestContext, parts: &mut Parts) -> TestResult
         .chain(core::iter::once(&parts.waiter))
         .flatten()
     {
-        thread_start(*th).map_err(|_| "stress::stop_contended_source: start child failed")?;
+        thread_start(*th).map_err(|_| "stress::cancel_contended_source: start child failed")?;
     }
     Ok(())
 }
@@ -274,8 +268,8 @@ fn create_thread(
 ) -> TestResult
 {
     let th = *slot.insert(
-        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
-            .map_err(|_| "stress::stop_contended_source: create thread failed")?,
+        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
+            .map_err(|_| "stress::cancel_contended_source: create thread failed")?,
     );
     // Stress stacks 0 to 2 belong to this cell's children; stress cells run
     // sequentially, and the previous cell's children have exited and been
@@ -286,52 +280,41 @@ fn create_thread(
     // stack is this child's own, on which no other live thread runs (`ChildStack`'s
     // rule, as noted where the stack is chosen).
     unsafe { thread_configure(th, entry as *const () as u64, top, arg) }
-        .map_err(|_| "stress::stop_contended_source: thread_configure failed")?;
-    thread_set_affinity(th, cpu).map_err(|_| "stress::stop_contended_source: pin thread failed")
+        .map_err(|_| "stress::cancel_contended_source: thread_configure failed")?;
+    thread_set_affinity(th, cpu).map_err(|_| "stress::cancel_contended_source: pin thread failed")
 }
 
-/// Run [`ROUNDS`] stop and restart rounds on the waiter.
-fn rounds(waiter: u64) -> TestResult
+/// Run [`ROUNDS`] cancel rounds on the waiter.
+fn rounds(waiter: u64, upcalls: &UpcallHandler) -> TestResult
 {
-    // The waiter's entry count at its last stop: a wait entered since has a
-    // count above it.
-    let mut entered_base = 0u32;
+    // The waiter's entry count when the last cancelled wait had ended: the
+    // round's wait is the first entered since.
+    let mut waits_ended = 0u32;
     for round in 0..ROUNDS
     {
         await_round(round, "no new blocked wait", || {
-            WAITS_ENTERED.load(Ordering::Acquire) != entered_base
-                && matches!(waiter_state(waiter), Ok(Some(THREAD_REGS_SYSCALL)))
+            WAITS_ENTERED.load(Ordering::Acquire) != waits_ended
+                && matches!(is_blocked(waiter), Ok(true))
         })?;
         let before = hammer_calls();
-        thread_stop(waiter).map_err(|e| {
-            log_round(round, "thread_stop failed");
-            log_error("stress::stop_contended_source thread_stop error=", e);
-            "stress::stop_contended_source: thread_stop of the waiter failed"
-        })?;
-        if !matches!(waiter_state(waiter), Ok(Some(THREAD_REGS_STOPPED)))
-        {
-            log_round(round, "the waiter did not read Stopped");
-            return Err("stress::stop_contended_source: the stopped waiter did not read Stopped");
-        }
-        // Stopped and off its CPU: its counts are stable until the restart.
-        entered_base = WAITS_ENTERED.load(Ordering::Acquire);
+        waits_ended = WAITS_ENTERED.load(Ordering::Acquire);
         let interrupted = INTERRUPTED.load(Ordering::Acquire);
-        // Every stop is followed by the hammers' progress: they run across
-        // the stop and after it, not only before it.
-        await_round(round, "a hammer did not advance across the stop", || {
+        upcalls.post(waiter).map_err(|e| {
+            log_round(round, "thread_post_upcall failed");
+            log_error("stress::cancel_contended_source post error=", e);
+            "stress::cancel_contended_source: thread_post_upcall to the waiter failed"
+        })?;
+        // Every cancel is followed by the hammers' progress: they run across
+        // the cancel and after it, not only before it.
+        await_round(round, "a hammer did not advance across the cancel", || {
             hammer_calls()
                 .iter()
                 .zip(before)
                 .all(|(now, then)| *now > then)
         })?;
-        thread_start(waiter).map_err(|e| {
-            log_round(round, "thread_start failed");
-            log_error("stress::stop_contended_source thread_start error=", e);
-            "stress::stop_contended_source: thread_start of the waiter failed"
-        })?;
         await_round(
             round,
-            "the restarted wait did not return Interrupted",
+            "the cancelled wait did not return Interrupted",
             || {
                 INTERRUPTED.load(Ordering::Acquire) != interrupted
                     || BAD_WAITS_COUNTED.load(Ordering::Acquire) != 0
@@ -383,21 +366,19 @@ fn await_round(round: u32, what: &str, done: impl FnMut() -> bool) -> TestResult
         " interrupted=",
         u64::from(INTERRUPTED.load(Ordering::Acquire)),
     );
-    Err("stress::stop_contended_source: a round's wait timed out")
+    Err("stress::cancel_contended_source: a round's wait timed out")
 }
 
-/// The waiter's state as `SYS_THREAD_READ_REGS` reads it:
-/// [`THREAD_REGS_SYSCALL`] when blocked in a syscall, [`THREAD_REGS_STOPPED`] when
-/// stopped, and `None` for a thread in neither state (refused with
-/// `InvalidState`, which is no failure).
-fn waiter_state(waiter: u64) -> Result<Option<u64>, &'static str>
+/// Whether the waiter reads blocked in a syscall (`SYS_THREAD_READ_REGS`); a
+/// running thread is refused with `InvalidState`, which is no failure.
+fn is_blocked(waiter: u64) -> Result<bool, &'static str>
 {
-    let mut regs = [0u8; REGS_BUF_SIZE];
-    match thread_read_regs(waiter, &mut regs)
+    let mut regs = [0u8; 8];
+    match thread_read_regs(waiter, 0, &mut regs)
     {
-        Ok((_, state)) => Ok(Some(state)),
-        Err(e) if e == SyscallError::InvalidState as i64 => Ok(None),
-        Err(_) => Err("stress::stop_contended_source: read of the waiter's state failed"),
+        Ok(read) => Ok(read.held == THREAD_REGS_SYSCALL),
+        Err(e) if e == SyscallError::InvalidState as i64 => Ok(false),
+        Err(_) => Err("stress::cancel_contended_source: read of the waiter's state failed"),
     }
 }
 
@@ -412,16 +393,16 @@ fn finish(sig: u64) -> TestResult
     let children = hammers.saturating_add(1);
     super::require_within(
         bound,
-        "stress::stop_contended_source: a hammer did not exit",
+        "stress::cancel_contended_source: a hammer did not exit",
         || EXITED.load(Ordering::Acquire) == hammers,
     )?;
     QUIT.store(1, Ordering::Release);
     // Wakes the waiter if it is parked; a bit left behind by an exited waiter
     // is deleted with the notification.
-    notification_send(sig, 1).map_err(|_| "stress::stop_contended_source: end waiter failed")?;
+    notification_send(sig, 1).map_err(|_| "stress::cancel_contended_source: end waiter failed")?;
     super::require_within(
         bound,
-        "stress::stop_contended_source: the waiter did not exit",
+        "stress::cancel_contended_source: the waiter did not exit",
         || EXITED.load(Ordering::Acquire) == children,
     )
 }
@@ -450,7 +431,7 @@ fn release(parts: &Parts) -> TestResult
     }
     else
     {
-        Err("stress::stop_contended_source: teardown failed")
+        Err("stress::cancel_contended_source: teardown failed")
     }
 }
 

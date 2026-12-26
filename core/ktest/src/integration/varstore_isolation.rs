@@ -309,7 +309,7 @@ fn measure_at(
     base: u64,
 ) -> Result<Option<Verdict>, &'static str>
 {
-    let window = carve_window(aperture, base)
+    let window = window_cap(aperture, base)
         .ok_or("varstore_isolation: carving the window out of its aperture failed")?;
     // SAFETY: WINDOW_VA is a scratch VA (crate docs § Scratch VAs), so the span
     // holds no Rust object or IPC page of ktest. The case and its children
@@ -434,40 +434,12 @@ fn overlapping_aperture(info: &InitInfo, base: u64) -> Option<&init_protocol::Ca
     })
 }
 
-/// Carve a cap for exactly `[base, base + WINDOW_BYTES)` out of a derived
-/// copy of `covering`, which covers it, leaving the boot cap and its mappings
-/// untouched.
-fn carve_window(covering: &init_protocol::CapDescriptor, base: u64) -> Option<u64>
+/// A cap for exactly `[base, base + WINDOW_BYTES)`, derived from `covering`,
+/// which covers it; the boot cap and its mappings are untouched.
+fn window_cap(covering: &init_protocol::CapDescriptor, base: u64) -> Option<u64>
 {
-    let end = base.checked_add(WINDOW_BYTES)?;
-    let aperture_end = covering.aux0.checked_add(covering.aux1)?;
-    let mut cap = syscall::cap_derive(covering.slot, syscall::RIGHTS_ALL).ok()?;
-    // Drop the prefix [aux0, base) when the aperture starts below the window,
-    // then the remainder above it.
-    let prefix = base.checked_sub(covering.aux0)?;
-    if prefix > 0
-    {
-        let Ok((lower, upper)) = syscall::mmio_split(cap, prefix)
-        else
-        {
-            syscall::cap_delete(cap).ok();
-            return None;
-        };
-        syscall::cap_delete(lower).ok();
-        cap = upper;
-    }
-    if aperture_end > end
-    {
-        let Ok((head, rest)) = syscall::mmio_split(cap, WINDOW_BYTES)
-        else
-        {
-            syscall::cap_delete(cap).ok();
-            return None;
-        };
-        syscall::cap_delete(rest).ok();
-        cap = head;
-    }
-    Some(cap)
+    let offset = base.checked_sub(covering.aux0)?;
+    syscall::cap_derive_range(covering.slot, syscall::RIGHTS_ALL, offset, WINDOW_BYTES).ok()
 }
 
 /// `bytes` rounded up to the records' four-byte alignment.

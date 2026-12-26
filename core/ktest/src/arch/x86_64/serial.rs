@@ -16,14 +16,14 @@ const COM1: u16 = 0x3F8;
 /// COM1 register width — 8 ports starting at [`COM1`].
 const COM1_PORTS: u16 = 8;
 
-/// The `IoPort` cap covering exactly COM1's ports, which [`init`] carves and
+/// The `IoPort` cap covering exactly COM1's ports, which [`init`] derives and
 /// keeps in ktest's `CSpace`; 0 before it.
 static COM1_CAP: AtomicU64 = AtomicU64::new(0);
 
 /// Initialise COM1 serial output; returns whether the UART is ready.
 ///
-/// Carves a narrow `IoPort` cap covering exactly COM1's 8 ports from the root
-/// cap (via [`super::ioport::carve_port_range`]), keeps it ([`COM1_CAP`]) for
+/// Derives a narrow `IoPort` cap covering exactly COM1's 8 ports from the root
+/// cap (via [`super::ioport::derive_ports`]), keeps it ([`COM1_CAP`]) for
 /// [`grant_tx_interrupt`], and binds it to the thread `thread_cap` names, then
 /// programs the UART to 115200 8N1. `InitInfo` is consumed centrally by
 /// [`super::ioport::init`]; serial only needs the narrow COM1 bind, so `_info`
@@ -34,10 +34,10 @@ static COM1_CAP: AtomicU64 = AtomicU64::new(0);
 /// [`super::init_io_ports`] has run.
 pub unsafe fn init(_info: &InitInfo, _aspace_cap: u64, thread_cap: u64) -> bool
 {
-    let Some(cap) = super::ioport::carve_port_range(COM1, COM1_PORTS)
+    let Some(cap) = super::ioport::derive_ports(COM1, COM1_PORTS)
     else
     {
-        return false; // no IoPort cap, or the carve failed
+        return false; // no IoPort cap, or the derive failed
     };
     if syscall::ioport_bind(thread_cap, cap).is_err()
     {

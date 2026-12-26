@@ -22,7 +22,6 @@ use firmware::hotplug::{
 };
 use firmware::pci_records::RecordState;
 use firmware::resource::SpanTable;
-use firmware::resource::SplitError;
 use firmware::scan::{ConfigSpace, MAX_BARS, PciDevice};
 use std::os::seraph::thread::BuilderExt;
 use syscall_abi::PAGE_SIZE;
@@ -1279,13 +1278,9 @@ fn admit(
         }
     }
     let spans = spans.get(..count).unwrap_or(&[]);
-    if let Err(e) = caps.apertures.move_all(
-        &mut caps.slot_bars,
-        spans,
-        PAGE_SIZE,
-        crate::split_mmio,
-        crate::merge_mmio,
-    )
+    if let Err(e) = caps
+        .apertures
+        .move_all(&mut caps.slot_bars, spans, PAGE_SIZE)
     {
         std::os::seraph::log!(
             warn: "hotplug: {}:{}:0.{} {:04x}:{:04x} not recorded, BAR pages not held, err={:?}",
@@ -1344,7 +1339,7 @@ fn admit(
 
 /// Hold the BAR pages of the functions behind `slot` that the apertures
 /// still hold: move the part of the page span ([`hp::bar_spans`]) of each
-/// MMIO BAR of each live record behind it that each aperture cap covers out
+/// MMIO BAR of each live record behind it that each aperture span covers out
 /// of the apertures into the held BAR pages
 /// ([`caps::DevmgrCaps::slot_bars`]), so no placement in the slot's windows,
 /// which takes only what the apertures hold, lands on them, and a bind
@@ -1379,36 +1374,24 @@ fn hold_behind(
         }
     }
     caps.apertures
-        .move_all(
-            &mut caps.slot_bars,
-            &held,
-            PAGE_SIZE,
-            crate::split_mmio,
-            crate::merge_mmio,
-        )
+        .move_all(&mut caps.slot_bars, &held, PAGE_SIZE)
         .ok()?;
     Some(held)
 }
 
 /// Return the held BAR pages `spans`, each a span [`hold_behind`] or
 /// [`add`] moved whole, from [`caps::DevmgrCaps::slot_bars`] to the
-/// apertures, each merged there with the spans beside it
-/// ([`crate::merge_mmio`]). Moved back whole, a span splits nothing; one the
-/// apertures cannot grow to hold stays held, logged, where only a bind
+/// apertures, each joined there with the spans of its aperture beside it. One
+/// the apertures cannot grow to hold stays held, logged, where only a bind
 /// reaches it.
 fn release(caps: &mut caps::DevmgrCaps, spans: &[(u64, u64)])
 {
     let mut kept = 0usize;
     for &(base, size) in spans
     {
-        let returned = caps.slot_bars.move_merged(
-            &mut caps.apertures,
-            base,
-            size,
-            PAGE_SIZE,
-            |_, _| Err(SplitError::Failed),
-            crate::merge_mmio,
-        );
+        let returned = caps
+            .slot_bars
+            .move_back(&mut caps.apertures, base, size, PAGE_SIZE);
         if returned.is_err()
         {
             kept = kept.saturating_add(1);
@@ -1420,16 +1403,13 @@ fn release(caps: &mut caps::DevmgrCaps, spans: &[(u64, u64)])
     }
 }
 
-/// The removal job of `slot` ([`hp::remove`]): withdraw the driver of each
-/// live record behind it ([`Registry::withdraw_at`]), its device's BAR caps
-/// given back to the held BAR pages; quiesce each function
-/// ([`hp::quiesce`]); return the held BAR pages inside their BARs to the
-/// apertures, whole, each merged there with the spans beside it
-/// ([`crate::merge_mmio`]); mark the records removed; and return each removed
-/// record's instance to its driver's instance limit
-/// ([`bind::Records::release_removed`]). A driver that does not answer
-/// cannot delay it: a withdrawal asks the driver nothing. Returns the number
-/// of records removed.
+/// The removal job of `slot` ([`hp::remove`]): withdraw the driver of each live record behind it
+/// ([`Registry::withdraw_at`]), the pages of its device's BAR caps given back to the held BAR
+/// pages; quiesce each function ([`hp::quiesce`]); return the held BAR pages inside their BARs to
+/// the apertures, whole, each joined there with the spans of its aperture beside it; mark the
+/// records removed; and return each removed record's instance to its driver's instance limit
+/// ([`bind::Records::release_removed`]). A driver that does not answer cannot delay it: a
+/// withdrawal asks the driver nothing. Returns the number of records removed.
 fn remove(
     slot: &Slot,
     registry: &Registry,
@@ -1457,7 +1437,6 @@ fn remove(
             let (_, bus, dev, func) = at;
             let _ = with_function(caps, at, |cfg| hp::quiesce(cfg, (bus, dev, func)));
         },
-        crate::merge_mmio,
     );
     caps.slot_bars = held;
     caps.apertures = free;

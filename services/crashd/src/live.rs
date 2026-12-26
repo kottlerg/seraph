@@ -406,7 +406,13 @@ impl Object
             {
                 Err(e) if e == SyscallError::Interrupted as i64 =>
                 {}
-                _ => break,
+                Ok(reply) =>
+                {
+                    // memmgr's reply carries no cap; another server's may.
+                    delete_caps(reply.caps());
+                    break;
+                }
+                Err(_) => break,
             }
         }
         let _ = syscall::cap_delete(self.handle);

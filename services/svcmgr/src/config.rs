@@ -30,6 +30,7 @@ use std::os::seraph::fs::DirEntryExt;
 use std::os::seraph::{VerifiedData, VerifiedRole, namespace_lookup_file, read_verified};
 
 use objsig::{INDEX_NAME, Index};
+use svcmgr_defs::file_ops::retried;
 use svcmgr_defs::unnamed::{MAX_DIR_ENTRIES, scan};
 
 use crate::bounded_file;
@@ -163,7 +164,9 @@ impl IndexedDir
 }
 
 /// `<dir>/<name>`, read through procmgr's verified read in the
-/// configuration role under that install path.
+/// configuration role under that install path, and read again while a file
+/// server is slow or fails the read, a bounded number of times
+/// (`svcmgr_defs::file_ops::retried`): nothing reads it later.
 fn read(dir: &str, name: &str) -> io::Result<VerifiedData>
 {
     let mut path = String::new();
@@ -172,7 +175,11 @@ fn read(dir: &str, name: &str) -> io::Result<VerifiedData>
     path.push_str(dir);
     path.push('/');
     path.push_str(name);
-    let (cap, size) =
-        bounded_file::persisted(|| namespace_lookup_file(std::os::seraph::root_dir_cap(), &path))?;
-    read_verified(cap, size, &path, VerifiedRole::Configuration)
+    // The walk and the read are tried together, since a read spends the walk's
+    // capability. procmgr bounds the read itself, on its own deadline.
+    retried(|| {
+        let (cap, size) =
+            bounded_file::once(|| namespace_lookup_file(std::os::seraph::root_dir_cap(), &path))?;
+        read_verified(cap, size, &path, VerifiedRole::Configuration)
+    })
 }

@@ -324,6 +324,14 @@ impl WalkError
         !matches!(self, Self::OutOfMemory)
     }
 
+    /// Whether the walk says only that a file server was slow or failed a read,
+    /// not that the file is absent or refused: another try may find it.
+    #[must_use]
+    pub const fn unread(self) -> bool
+    {
+        matches!(self, Self::TimedOut | Self::Io)
+    }
+
     /// The error a walk that failed with `kind` is.
     #[must_use]
     pub fn of(kind: std::io::ErrorKind) -> Self
@@ -406,10 +414,10 @@ impl CreateCause
             CreateStep::Refused(ipc::procmgr_errors::OUT_OF_MEMORY)
             | CreateStep::Walk(WalkError::OutOfMemory)
             | CreateStep::Headroom => CreateFailure::OutOfMemory,
-            CreateStep::Walk(WalkError::TimedOut | WalkError::Io)
-            | CreateStep::Refused(ipc::procmgr_errors::IO_ERROR) => CreateFailure::NotRead,
+            CreateStep::Walk(error) if error.unread() => CreateFailure::NotRead,
+            CreateStep::Refused(ipc::procmgr_errors::IO_ERROR) => CreateFailure::NotRead,
             CreateStep::Prepare
-            | CreateStep::Walk(WalkError::Failed)
+            | CreateStep::Walk(_)
             | CreateStep::Call(_)
             | CreateStep::Refused(_)
             | CreateStep::Start => CreateFailure::Other,

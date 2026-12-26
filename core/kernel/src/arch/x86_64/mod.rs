@@ -98,5 +98,5 @@ pub fn init_ap_percpu_storage(cpu_count: usize, allocator: &mut crate::mm::Buddy
 }
 
 // MMIO regions that must be direct-mapped during Phase 3 page-table setup are
-// supplied by [`platform::collect_mmio_direct_map_regions`], which reads
+// supplied by [`platform::mmio_direct_map_regions`], which reads
 // xAPIC + I/O APIC bases from `BootInfo.kernel_mmio`.

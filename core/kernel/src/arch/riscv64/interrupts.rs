@@ -8,16 +8,14 @@
 //! Sets up the supervisor-mode trap infrastructure:
 //! 1. Installs `trap_entry` in `stvec` (direct mode).
 //! 2. Clears `sstatus.SIE`, `sstatus.SPP`, `sstatus.SUM` for a clean initial state.
-//! 3. Enables `sie.SSIP` (IPIs), `sie.STIP` (timer), and `sie.SEIP` (external) bits.
+//! 3. Enables the timer and the external interrupt in `sie`, and no other.
 //! 4. Brings up AIA ([`super::aia`]): each APLIC domain in MSI delivery mode, probed
 //!    on the boot hart, and each hart's IMSIC interrupt file.
 //!
 //! The trap vector dispatches:
-//! - Software interrupt (scause = 1 | MSB) → `handle_software_interrupt` (TLB shootdown /
-//!   wakeup)
 //! - Timer interrupt (scause = 5 | MSB) → `timer::handle_tick()`
-//! - External interrupt (scause = 9 | MSB) → IMSIC claim (`aia::claim`) →
-//!   `dispatch_external`
+//! - External interrupt (scause = 9 | MSB) → `dispatch_external`: IMSIC claim
+//!   (`aia::claim`) → `handle_ipi` (TLB shootdown / wakeup) or the device's dispatch
 //! - U-mode illegal instruction on an F/D/V opcode with FS Off (scause = 2) → the
 //!   first-use trap, `fpu::first_use_trap`
 //! - U-mode ecall (scause = 8) → `crate::syscall::dispatch`, called by the vector itself
@@ -36,6 +34,12 @@
 //! external-interrupt trap claims the identity and dispatches the source its entry
 //! names; masking and unmasking are APLIC register writes any hart can make.
 //!
+//! # IPIs
+//! A TLB shootdown and a wake of another hart are one message, a store to that hart's
+//! IMSIC file ([`super::aia::send_ipi`]), taken as an external interrupt ahead of any
+//! device's (`handle_ipi`). The supervisor software interrupt is unused: it is enabled
+//! on no hart, and nothing in the kernel raises it.
+//!
 //! # Modification notes
 //! - Device IRQs need no per-device code here: `route_device_irq` picks the source's
 //!   target and leaves it masked, and `dispatch_external` forwards every claimed
@@ -45,7 +49,6 @@
 //!   the identity's entry (`slot_entry`) anchors the target, and its claim dispatches
 //!   it like a routed source.
 
-use super::encoding::sbi_hart_mask;
 use super::trap_frame::TrapFrame;
 use crate::klog::Level;
 use crate::mm::paging::UserAccess;
@@ -518,32 +521,17 @@ extern "C" fn syscall_return_sepc_corrupt(frame: *const TrapFrame) -> !
 ///
 /// Services any per-CPU shootdown request that names this hart (flush + ack),
 /// then posts this hart's `percpu::return_work::PREEMPT` for a wakeup IPI.
+///
+/// Called with the IPI claimed (`aia::claim`), never before: the claim clears
+/// the one pending bit every IPI shares, so an IPI that arrives after the scan
+/// below pends the bit again and traps again, while a scan made first would
+/// miss a request stored after it and have the claim take that request's IPI.
+/// `aia::claim` orders the claim before the reads made here.
 #[cfg(not(test))]
-fn handle_software_interrupt()
+fn handle_ipi()
 {
-    // On RISC-V, both TLB shootdown and wakeup IPIs arrive as supervisor
-    // software interrupts (scause=1); a wakeup-only IPI simply finds no
-    // request naming this hart below.
-
-    // Clear SSIP *before* servicing requests. This is critical for
-    // correctness: if a new IPI arrives between our scan and sret, the
-    // 0→1 transition on SSIP generates a fresh interrupt after sret.
-    //
-    // Clearing SSIP *after* the scan is racy: a wakeup IPI sets SSIP, we
-    // enter and find no request (the shootdown store hasn't happened yet),
-    // then the shootdown IPI arrives (SSIP already 1, no new edge), and
-    // clear_sip_ssip wipes both notifications — the shootdown is never processed.
-    // The initiator's slot stores precede the IPI's SSIP-set, since
-    // `sbi_send_ipi_to` issues `fence rw, iorw` before the ecall (a SeqCst
-    // fence, `fence rw, rw`, would not order the firmware's device write), so
-    // any IPI whose SSIP-set precedes our clear has a slot store visible to
-    // the scan; any later IPI re-triggers via a fresh SSIP edge.
-    //
-    // SAFETY: sip.SSIP write clears supervisor software interrupt pending.
-    unsafe {
-        clear_sip_ssip();
-    }
-
+    // A shootdown and a wakeup share the identity; a wakeup-only IPI simply
+    // finds no request naming this hart below.
     let hart_id = super::cpu::current_cpu() as usize;
     // SAFETY: IPI-handler context on hart_id in S-mode; issuing sfence.vma here
     // is valid.
@@ -564,23 +552,6 @@ fn handle_software_interrupt()
     // cannot be told apart, posts it too, and its return decides nothing.
     // SAFETY: interrupt context on a hart whose per-CPU pointer is installed.
     unsafe { crate::percpu::post_return_work(crate::percpu::return_work::PREEMPT) };
-}
-
-/// Clear the supervisor software interrupt pending bit (SIP.SSIP).
-///
-/// # Safety
-/// Must be called in supervisor mode.
-#[cfg(not(test))]
-unsafe fn clear_sip_ssip()
-{
-    // SAFETY: csrc sip, 2 clears bit 1 (SSIP) in supervisor interrupt pending register
-    unsafe {
-        core::arch::asm!(
-            "csrc sip, {mask}",
-            mask = in(reg) 2u64,
-            options(nostack, preserves_flags),
-        );
-    }
 }
 
 /// End the idle halt's stamp for an interrupt other than the tick that
@@ -691,12 +662,6 @@ fn handle_trap(frame: *mut TrapFrame) -> u64
     {
         match cause_code
         {
-            1 =>
-            {
-                end_halt_from_s_mode(sstatus_at_entry);
-                // Supervisor software interrupt — TLB shootdown or wakeup IPI.
-                handle_software_interrupt();
-            }
             5 =>
             {
                 // Supervisor timer interrupt, with the interrupted pc when it
@@ -709,7 +674,7 @@ fn handle_trap(frame: *mut TrapFrame) -> u64
             {
                 end_halt_from_s_mode(sstatus_at_entry);
                 // Supervisor external interrupt: this hart's IMSIC file has a
-                // pending identity.
+                // pending identity, an IPI's or a device's.
                 dispatch_external();
             }
             _ =>
@@ -1387,23 +1352,31 @@ pub fn irq_line_count() -> u32
     super::aia::id_count()
 }
 
-/// Claim this hart's top pending IMSIC identity and dispatch it to the source its
-/// entry in this hart's EID row names.
+/// Claim this hart's top pending IMSIC identity and handle it: an IPI
+/// ([`handle_ipi`]), which is claimed ahead of any device's, or the source its entry
+/// in this hart's EID row names.
 ///
 /// Called from `trap_dispatch` on a supervisor external interrupt. The claim
-/// (`aia::claim`) clears the identity's pending bit and returns its entry; a claim
-/// that finds nothing pending dispatches nothing, and a free identity's entry
-/// signals nothing. A further pending identity keeps SEIP set and traps again.
-/// Routing is handled by [`crate::irq::dispatch_device_irq`], which masks a wired
-/// source and calls [`acknowledge`].
+/// (`aia::claim`) clears the identity's pending bit; a claim that finds nothing pending
+/// dispatches nothing, and a free identity's entry signals nothing. A further pending
+/// identity keeps SEIP set and traps again. An IPI is handled here, outside the
+/// hart's delivery gate, which is a device interrupt's alone: that one's routing is
+/// [`crate::irq::dispatch_device_irq`]'s, which masks a wired source and calls
+/// [`acknowledge`].
 #[cfg(not(test))]
 fn dispatch_external()
 {
-    if let Some(entry) = super::aia::claim()
+    match super::aia::claim()
     {
-        // SAFETY: called from trap_dispatch in interrupt context with
-        // sstatus.SIE clear; `entry` is a slot of this hart's row.
-        unsafe { crate::irq::dispatch_device_irq(entry) };
+        None =>
+        {}
+        Some(super::aia::Claim::Ipi) => handle_ipi(),
+        Some(super::aia::Claim::Device(entry)) =>
+        {
+            // SAFETY: called from trap_dispatch in interrupt context with
+            // sstatus.SIE clear; `entry` is a slot of this hart's row.
+            unsafe { crate::irq::dispatch_device_irq(entry) };
+        }
     }
 }
 
@@ -1438,6 +1411,57 @@ pub unsafe fn install_trap_vector()
 /// No preconditions; `unsafe` only for signature parity with the non-test item.
 #[cfg(test)]
 pub unsafe fn install_trap_vector() {}
+
+/// `sie`/`sip` bit of the supervisor software interrupt, which the kernel
+/// neither raises nor enables.
+#[cfg(not(test))]
+const SIP_SSIP: u64 = 1 << 1;
+
+/// `sie` bits of the interrupts the kernel takes: the supervisor timer (bit 5),
+/// for preemption, and the supervisor external interrupt (bit 9), for this
+/// hart's IMSIC file, which carries the IPIs and the device interrupts.
+#[cfg(not(test))]
+const SIE_TAKEN: u64 = (1 << 5) | (1 << 9);
+
+/// Enable the interrupts of [`SIE_TAKEN`] on this hart, and no other: `sie` is
+/// written whole, since what firmware left in it is not specified. They are taken
+/// once `sstatus.SIE` is set, by the idle loop or an `sret`. A software
+/// interrupt firmware left pending is dropped, so one pending later came from a
+/// send by the kernel ([`software_interrupt_pending`]).
+///
+/// # Safety
+/// S-mode at this hart's bring-up, `sstatus.SIE` clear.
+#[cfg(not(test))]
+unsafe fn enable_interrupt_causes()
+{
+    // SAFETY: csrw sie sets this hart's interrupt enables in S-mode (caller
+    // contract); it touches no memory, and with sstatus.SIE clear no interrupt
+    // is taken here.
+    unsafe {
+        core::arch::asm!("csrw sie, {}", in(reg) SIE_TAKEN, options(nostack, nomem));
+    }
+    // SAFETY: csrc sip clears SSIP on this hart, alone, in S-mode (caller
+    // contract); it touches no memory.
+    unsafe {
+        core::arch::asm!("csrc sip, {}", in(reg) SIP_SSIP, options(nostack, nomem));
+    }
+}
+
+/// Whether a supervisor software interrupt is pending on this hart. Nothing
+/// clears one after bring-up, so it stays pending for the tick's check
+/// (`timer::handle_tick`): the kernel sends every IPI to a hart's IMSIC file,
+/// and an IPI sent through the firmware instead (the SBI IPI extension), which
+/// arrives as this interrupt, would never be taken.
+#[cfg(not(test))]
+pub(super) fn software_interrupt_pending() -> bool
+{
+    let sip: u64;
+    // SAFETY: a CSR read in S-mode; it changes no state and touches no memory.
+    unsafe {
+        core::arch::asm!("csrr {}, sip", out(reg) sip, options(nostack, nomem));
+    }
+    sip & SIP_SSIP != 0
+}
 
 /// `scounteren.CY` (bit 0): U-mode reads of the `cycle` counter.
 #[cfg(not(test))]
@@ -1531,20 +1555,8 @@ pub unsafe fn init(allocator: &mut crate::mm::BuddyAllocator)
         super::fpu::enable_fpu_vector();
     }
 
-    // Enable SSIP (bit 1), STIP (bit 5), and SEIP (bit 9) in sie.
-    // SSIP: supervisor software interrupts — used for wakeup IPIs and TLB
-    //   shootdown IPIs (both delivered via SBI IPI extension).
-    // STIP: supervisor timer interrupts — scheduler preemption.
-    // SEIP: supervisor external interrupts — this hart's IMSIC file (device
-    //   interrupts, forwarded by the APLIC).
-    // SAFETY: csrs sie is a privileged S-mode instruction; caller ensures S-mode.
-    unsafe {
-        core::arch::asm!(
-            "csrs sie, {mask}",
-            mask = in(reg) (1u64 << 1) | (1u64 << 9) | (1u64 << 5),
-            options(nostack, nomem),
-        );
-    }
+    // SAFETY: S-mode on the BSP (caller contract) with SIE clear (above).
+    unsafe { enable_interrupt_causes() };
 
     // Grant U-mode the counters of USER_COUNTERS, and only them.
     // SAFETY: caller ensures S-mode on the BSP.
@@ -1648,16 +1660,8 @@ pub unsafe fn init_ap()
     // init before any AP starts; the check may halt the boot.
     unsafe { super::fpu::check_ap_vlenb() };
 
-    // Enable SSIP, STIP, SEIP in sie (SIE is still 0; these only take
-    // effect when SIE is re-enabled by the idle loop or sret).
-    // SAFETY: S-mode on this AP (caller contract); sie is per-hart.
-    unsafe {
-        core::arch::asm!(
-            "csrs sie, {mask}",
-            mask = in(reg) (1u64 << 1) | (1u64 << 9) | (1u64 << 5),
-            options(nostack, nomem),
-        );
-    }
+    // SAFETY: S-mode on this AP (caller contract) with SIE clear (above).
+    unsafe { enable_interrupt_causes() };
 
     // Grant U-mode the same counters as the BSP; scounteren is per-hart.
     // SAFETY: S-mode on this AP (caller contract).
@@ -1742,75 +1746,32 @@ pub fn acknowledge(_irq: u32) {}
 
 // ── IPI infrastructure ────────────────────────────────────────────────────────
 
-/// Send a TLB shootdown IPI to a target hart via SBI IPI.
+/// Send a TLB shootdown IPI to a target hart ([`super::aia::send_ipi`]).
 ///
-/// Sends a supervisor software interrupt to the target hart. The
-/// software-interrupt handler (scause=1) on the target clears SSIP, then services every
-/// shootdown request naming it per core/kernel/docs/memory-internals.md § SMP TLB
-/// Shootdown (flush, then clear its bit in `pending_cpus`).
-///
-/// Note: this uses SBI IPI (not RFENCE) because RFENCE is a blocking
-/// firmware call that performs the flush internally without generating a
-/// supervisor interrupt. The shootdown protocol requires the target to
-/// clear its bit in `pending_cpus` via the handler.
+/// The target's handler (`handle_ipi`) services every shootdown request naming
+/// it per core/kernel/docs/memory-internals.md § SMP TLB Shootdown (flush, then
+/// clear its bit in `pending_cpus`). SBI's remote fence is not used: it flushes
+/// without an interrupt, and the protocol needs the target to clear its bit.
 ///
 /// # Safety
 /// - `target_hart_id` must be a valid hart ID of an online hart
 /// - Caller must ensure the TLB shootdown protocol state is set up correctly
+#[cfg(not(test))]
 pub unsafe fn send_tlb_shootdown_ipi(target_hart_id: u32)
 {
-    // SAFETY: caller guarantees the target hart is online (this function's
-    // safety contract), satisfying sbi_send_ipi_to's contract.
-    unsafe { sbi_send_ipi_to(target_hart_id) };
+    super::aia::send_ipi(target_hart_id);
 }
 
-/// Send a wakeup IPI to a target hart.
+/// Send a wakeup IPI to a target hart ([`super::aia::send_ipi`]).
 ///
 /// Used to break an idle hart out of `wfi` when work is enqueued on its run queue.
-/// On RISC-V this is implemented via the SBI IPI extension, which sends a supervisor
-/// software interrupt to the target hart.
 ///
 /// # Safety
 /// `target_hart_id` must be a valid online hart ID.
 #[cfg(not(test))]
 pub unsafe fn send_wakeup_ipi(target_hart_id: u32)
 {
-    // SAFETY: caller guarantees the target hart is online (this function's
-    // safety contract), satisfying sbi_send_ipi_to's contract.
-    unsafe { sbi_send_ipi_to(target_hart_id) };
-}
-
-/// Send a supervisor software interrupt to `target_hart_id` via the SBI IPI
-/// extension (EID=0x735049 'sPI', FID=0 `SEND_IPI`).
-///
-/// The caller's earlier memory accesses (a run-queue link, a shootdown request)
-/// are visible to the target before the interrupt arrives: the SBI
-/// specification states no memory ordering for `SEND_IPI`, and the firmware
-/// raises the interrupt by a device write (an M-mode software-interrupt or
-/// IMSIC register) or, under a hypervisor, by memory writes, neither of which
-/// RVWMO orders after this hart's earlier stores without a fence, so this
-/// function issues `fence rw, iorw` before the call.
-///
-/// # Safety
-/// `target_hart_id` must be a valid hart ID of an online hart.
-unsafe fn sbi_send_ipi_to(target_hart_id: u32)
-{
-    let (hart_mask, hart_mask_base) = sbi_hart_mask(target_hart_id);
-    // SAFETY: `fence rw, iorw` orders memory accesses only; it clobbers no
-    // register or flag. Without `nomem` the compiler also keeps earlier memory
-    // accesses ahead of the block.
-    unsafe {
-        core::arch::asm!("fence rw, iorw", options(nostack, preserves_flags));
-    }
-    // SAFETY: SBI call with EID=sPI, FID=0; caller guarantees the target hart
-    // is online.
-    let err = unsafe { sbi_call_2(0x0073_5049, 0, hart_mask, hart_mask_base) };
-    if err != 0
-    {
-        // A refused IPI is a silent lost wakeup; dying loudly here beats a
-        // wedged hart. SEND_IPI errors are parameter-class, not transient.
-        crate::fatal("sbi_send_ipi_to: SBI SEND_IPI returned an error");
-    }
+    super::aia::send_ipi(target_hart_id);
 }
 
 /// Send an NMI-equivalent to a target hart. RISC-V has no S-mode NMI
@@ -1923,28 +1884,6 @@ pub unsafe fn wait_for_ack(mut cond: impl FnMut() -> bool, ctx: &IpiWaitCtx<'_>)
             }
         }
     }
-}
-
-/// Make SBI call with 2 arguments.
-///
-/// # Safety
-/// Caller must ensure the SBI extension and function are valid.
-unsafe fn sbi_call_2(ext_id: u64, fid: u64, arg0: u64, arg1: u64) -> u64
-{
-    let ret: u64;
-    // SAFETY: SBI ecall convention, inputs in a7/a6/a0/a1, result in a0.
-    unsafe {
-        core::arch::asm!(
-            "ecall",
-            in("a7") ext_id,
-            in("a6") fid,
-            in("a0") arg0,
-            in("a1") arg1,
-            lateout("a0") ret,
-            options(nostack),
-        );
-    }
-    ret
 }
 
 // ── Fault diagnostics ────────────────────────────────────────────────────────

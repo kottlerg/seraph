@@ -114,7 +114,6 @@ pub fn init_ap_percpu_storage(cpu_count: usize, allocator: &mut crate::mm::Buddy
 }
 
 // MMIO regions that must be direct-mapped during Phase 3 page-table setup
-// are supplied by [`platform::collect_mmio_direct_map_regions`], which always
-// returns 0 entries on RISC-V: the APLIC, the IMSIC and the UART on the QEMU
-// `virt` machine sit below the RAM ceiling, inside the [0, ceiling) span the
-// large-page direct map already covers.
+// are supplied by [`platform::mmio_direct_map_regions`]: the UART, APLIC
+// and IMSIC windows above the RAM ceiling. The large-page direct map covers the
+// ones below it (all of them on the QEMU `virt` machine).

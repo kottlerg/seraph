@@ -113,10 +113,11 @@ pub const ROUTABLE_HIGH_IRQ_IDS: &[u32] = &[96];
 /// Whether `address` and `data` are a message `unit::hw` expects
 /// `SYS_CAP_INFO` to give a message-signaled Interrupt cap: a hart's
 /// supervisor-level IMSIC interrupt file (a page-aligned, nonzero physical
-/// address), and an interrupt identity of it (1-2047).
+/// address), and an interrupt identity of it a source can hold (2-2047: identity
+/// 1 is the kernel's IPIs', so a mint that returned it would take them).
 pub fn msi_message_plausible(address: u64, data: u64) -> bool
 {
-    address != 0 && address.trailing_zeros() >= 12 && (1..=2047).contains(&data)
+    address != 0 && address.trailing_zeros() >= 12 && (2..=2047).contains(&data)
 }
 
 /// Physical base of an MMIO register page that a test may read without side

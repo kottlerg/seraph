@@ -3,8 +3,7 @@
 
 // core/kernel/src/arch/riscv64/encoding.rs
 
-//! RISC-V register-map and instruction-encoding arithmetic: the SBI hart-mask
-//! window, page rounding, the timer's tick and microsecond conversions, the
+//! RISC-V register-map and instruction-encoding arithmetic: page rounding, the timer's tick and microsecond conversions, the
 //! F/D/V opcode decode and the `sstatus` test the extended-state first-use
 //! trap uses, the Zkr `seed` CSR's
 //! status decode and the word the hardware RNG builds from its samples, the
@@ -16,18 +15,6 @@
 //! arch module.
 
 use crate::mm::paging::{CacheMode, LeafGrant, PagingError};
-
-/// Split a hart ID into the SBI `(hart_mask, hart_mask_base)` pair.
-///
-/// The SBI hart-mask convention addresses a 64-hart window: `hart_mask_base`
-/// is the first hart ID of the window and `hart_mask` is a bitmask relative
-/// to that base, so any hart ID up to the platform limit is reachable.
-pub(super) fn sbi_hart_mask(target_hart_id: u32) -> (u64, u64)
-{
-    let base = u64::from(target_hart_id) & !63;
-    let mask = 1u64 << (u64::from(target_hart_id) & 63);
-    (mask, base)
-}
 
 /// `n` rounded up to a whole 4 KiB page, or `None` when that passes the end of
 /// the address space.
@@ -322,6 +309,11 @@ pub enum KernelAccess
 /// retry: the decision of `paging::kernel_fault_is_spurious` once its walk
 /// found the leaf. A shadow-stack page, writable and not readable, grants a
 /// store no more than a read-only one: only shadow-stack instructions write it.
+/// The hart lets an ordinary load read one, but the kernel makes no such load: it
+/// lays a page out while the page is ordinary memory (`shadow_stack::init_stack`),
+/// and from then until `stack_guard::close` only shadow-stack instructions reach
+/// it. So a load fault on one is a kernel defect, and the leaf is taken to permit
+/// no load, which reports the fault instead of retrying it.
 pub(super) fn kernel_leaf_permits(pte: u64, access: KernelAccess) -> bool
 {
     let permits = match access
@@ -450,18 +442,6 @@ pub(super) fn user_leaf_flags(pte: u64) -> Option<crate::mm::paging::PageFlags>
 mod tests
 {
     use super::*;
-
-    #[test]
-    fn sbi_hart_mask_windows()
-    {
-        assert_eq!(sbi_hart_mask(0), (1, 0));
-        assert_eq!(sbi_hart_mask(63), (1 << 63, 0));
-        assert_eq!(sbi_hart_mask(64), (1, 64));
-        assert_eq!(sbi_hart_mask(65), (1 << 1, 64));
-        assert_eq!(sbi_hart_mask(127), (1 << 63, 64));
-        assert_eq!(sbi_hart_mask(128), (1, 128));
-        assert_eq!(sbi_hart_mask(511), (1 << 63, 448));
-    }
 
     #[test]
     fn period_ticks_for_10ms_at_10_mhz()
@@ -640,12 +620,14 @@ mod tests
     }
 
     // Defect caught: an ordinary store to a shadow-stack page, writable and not
-    // readable, taken for a stale entry and retried forever.
+    // readable, taken for a stale entry and retried forever, or an ordinary
+    // load of one, which the kernel never makes, retried instead of reported.
     #[test]
-    fn a_shadow_stack_leaf_permits_no_ordinary_store()
+    fn a_shadow_stack_leaf_permits_no_ordinary_access()
     {
         let shadow = PTE_VALID | PTE_WRITE;
         assert!(!kernel_leaf_permits(shadow, KernelAccess::Store));
+        assert!(!kernel_leaf_permits(shadow, KernelAccess::Load));
     }
 
     // Defect caught: a retry of a fault on an invalid leaf loops forever.
@@ -960,7 +942,7 @@ mod proofs
         KernelAccess, PTE_EXECUTE, PTE_GRANT_EXECUTE, PTE_GRANT_WRITE, PTE_PBMT_MASK, PTE_PBMT_NC,
         PTE_READ, PTE_USER, PTE_VALID, PTE_WRITE, SSTATUS_FS_MASK, SeedError, SeedPoll,
         decode_seed, grant_bits, is_first_use_trap, kernel_leaf_permits, page_round_up,
-        protected_leaf, sbi_hart_mask, seed_word, user_leaf_flags, user_leaf_grant,
+        protected_leaf, seed_word, user_leaf_flags, user_leaf_grant,
     };
     use crate::mm::paging::{CacheMode, LeafGrant, PagingError};
 
@@ -968,17 +950,6 @@ mod proofs
     fn opst(value: u64) -> u64
     {
         (value >> 30) & 0b11
-    }
-
-    /// The SBI window of any hart ID names that hart alone: one bit of the
-    /// mask, at the hart's offset from a 64-aligned base.
-    #[kani::proof]
-    fn the_hart_mask_window_names_its_hart_alone()
-    {
-        let hart: u32 = kani::any();
-        let (mask, base) = sbi_hart_mask(hart);
-        assert!(mask.is_power_of_two() && base.is_multiple_of(64));
-        assert_eq!(base + u64::from(mask.trailing_zeros()), u64::from(hart));
     }
 
     /// Rounding up gives the least page boundary at or above `n`, and fails
@@ -1000,8 +971,10 @@ mod proofs
     /// The first-use trap needs the F/D unit Off and a nonzero instruction,
     /// and a `seed` value decodes by its `OPST` field alone, `ES16`
     /// carrying the low 16 bits; the leaf decodes read their bits: a kernel
-    /// leaf permits an access only when valid and granting it, and a user
-    /// leaf decodes only when valid and user-accessible.
+    /// leaf permits a load exactly when valid and readable, and a store exactly
+    /// when valid, readable and writable, so a shadow-stack leaf (W without R)
+    /// permits neither; and a user leaf decodes only when valid and
+    /// user-accessible.
     #[kani::proof]
     fn every_trap_seed_and_leaf_decode_reads_its_own_bits()
     {
@@ -1030,7 +1003,7 @@ mod proofs
         );
         assert_eq!(
             kernel_leaf_permits(pte, KernelAccess::Store),
-            pte & PTE_VALID != 0 && pte & PTE_WRITE != 0
+            pte & PTE_VALID != 0 && pte & PTE_READ != 0 && pte & PTE_WRITE != 0
         );
         match user_leaf_flags(pte)
         {

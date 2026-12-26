@@ -49,11 +49,10 @@ pub fn fence_stores_before_signal()
 /// Returns the SBI return value pair (error in a0, value in a1).
 ///
 /// The call orders the caller's memory accesses for the compiler only. A call
-/// that signals another hart (an IPI, an RFENCE request, an HSM start) orders
-/// nothing for that hart under the SBI specification: a caller that needs the
-/// target to see its earlier stores fences them first, with
-/// [`fence_stores_before_signal`], or as `interrupts::sbi_send_ipi_to` does
-/// with its own fence.
+/// that signals another hart (an RFENCE request, an HSM start) orders nothing
+/// for that hart under the SBI specification: a caller that needs the target to
+/// see its earlier stores fences them first, with
+/// [`fence_stores_before_signal`].
 ///
 /// # Safety
 /// - Each address an argument names, of data or of code, is in the form the

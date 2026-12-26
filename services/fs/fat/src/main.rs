@@ -33,12 +33,12 @@
 //! `file::Opens`). Per-open badges are minted by `FS_OPEN`, which a session
 //! cap must accompany (badge = `(open id, NamespaceRights)` with
 //! `namespace_protocol::OPEN_INSTANCE` set): each names one open made in that
-//! session, which holds the pages that open was lent and its release SEND, and
-//! resolves to its node for the stateless file ops. A session keeps one
-//! liveness Notification for all its opens, and ends, with them, once its
-//! client holds no copy of it (`fs_session::sessions::Sessions::sweep_sessions`), at the latest
-//! when memmgr signals the end of a donation (module docs, Session end), or
-//! when vfsd ends the per-session endpoint it was started on
+//! session, which holds the pages that open was lent, and resolves to its node
+//! for the stateless file ops. A session keeps one liveness Notification for
+//! all its opens, and ends, with them, once its client holds no copy of it
+//! (`fs_session::sessions::Sessions::sweep_sessions`), at the latest when
+//! memmgr signals the end of a donation (module docs, Session end), or when
+//! vfsd ends the per-session endpoint it was started on
 //! (`FS_END_SESSION_ENDPOINT`). Write-side metadata patching uses the node's
 //! cached `DirEntryLocation`.
 //!
@@ -1571,10 +1571,9 @@ fn handle_session_node_cap(
 }
 
 /// `FS_OPEN` against a file node cap (services/fs/docs/fs-driver-protocol.md
-/// § Label 18). The open is made in the session the request's session cap
-/// names ([`request_session`], [`open_in_session`]), with the release SEND
-/// `caps[1]` carries. Returns what the loop undoes when the reply is not
-/// delivered.
+/// § Label 18). The open is made in the session the request's session cap names
+/// ([`request_session`], [`open_in_session`]). Returns what the loop undoes
+/// when the reply is not delivered.
 #[expect(
     clippy::too_many_arguments,
     reason = "the request, its node and rights, and the driver state an open touches (node table, \
@@ -1596,7 +1595,7 @@ fn handle_open_node_cap(
         reply_dropping_caps(admitted, ipc::fs_errors::INVALID_BADGE, reply);
         return None;
     }
-    let (id, release_send) = match request_session(admitted.caps(), ep.receive)
+    let id = match request_session(admitted.caps(), ep.receive)
     {
         Ok(session) => session,
         Err(code) =>
@@ -1611,7 +1610,6 @@ fn handle_open_node_cap(
             node_id,
             rights,
             service: ep.mint,
-            release_send,
         },
         opens,
         cache,
@@ -1644,7 +1642,6 @@ fn open_in_session(
     let Some(open_cap) = open.mint(id)
     else
     {
-        // Closing the open deletes its release SEND.
         opens
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1763,9 +1760,8 @@ fn handle_read_memory_open_cap(
 /// Reply `code` to a request the gate admitted, holding none of the caps it
 /// carried: an `FS_WRITE_MEMORY` source page goes back in the reply, as
 /// § Label 12 promises of every request the gate admits, and any other cap (an
-/// `FS_OPEN` session cap or release SEND, an `FS_SESSION` handle) is
-/// deleted. Used for requests refused before any cap they carry is recorded
-/// or consumed.
+/// `FS_OPEN` session cap, an `FS_SESSION` handle) is deleted. Used for requests
+/// refused before any cap they carry is recorded or consumed.
 fn reply_dropping_caps(admitted: &Admitted<'_, DriverOp>, code: u64, reply: &mut Reply)
 {
     let mut builder = IpcMessage::builder(code);
@@ -1809,10 +1805,10 @@ fn handle_release_memory_open_cap(
 }
 
 /// `FS_CLOSE` against an open cap: remove the open, which retires its
-/// identifier, and take back its pages and its release SEND. Other opens of the
-/// node are untouched, and the node lives until its entry is removed
-/// ([`NodeTable`]); a session lives on with its other opens. The kernel-side
-/// cap reference is dropped by the caller's paired `cap_delete`.
+/// identifier, and take back its pages. Other opens of the node are untouched,
+/// and the node lives until its entry is removed ([`NodeTable`]); a session
+/// lives on with its other opens. The kernel-side cap reference is dropped by
+/// the caller's paired `cap_delete`.
 fn handle_close_open_cap(open: OpenRef, opens: &Mutex<Opens>, reply: &mut Reply)
 {
     let closed = opens
@@ -2807,7 +2803,6 @@ fn create_and_open(
         ep,
         reply,
     )?;
-    // Closing the open deletes its release SEND.
     let mut refuse = |code: u64| {
         let _ = syscall::cap_delete(prepared.open_cap);
         opens
@@ -2897,7 +2892,7 @@ fn prepare_create_open(
         reply_dropping_caps(admitted, ipc::fs_errors::PERMISSION_DENIED, reply);
         return None;
     }
-    let (session, release_send) = match request_session(admitted.caps(), ep.receive)
+    let session = match request_session(admitted.caps(), ep.receive)
     {
         Ok(session) => session,
         Err(code) =>
@@ -2912,14 +2907,13 @@ fn prepare_create_open(
         node_id: NodeId::ROOT,
         rights,
         service: ep.mint,
-        release_send,
     };
     let parent_cluster = match resolve_dir_cluster(node_id, state, nodes)
     {
         Ok(cluster) => cluster,
         Err(code) =>
         {
-            reply_err(open.refuse(code), reply);
+            reply_err(code, reply);
             return None;
         }
     };
@@ -2946,7 +2940,6 @@ fn prepare_create_open(
         }),
         Err(code) =>
         {
-            // Closing the open deletes its release SEND.
             opens
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)

@@ -6,7 +6,6 @@
 //! `std::fs` surface (PAL layer over the FS-IPC contract).
 
 use crate::bootstrap::Caps;
-use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
 
 const STD_BULK_LEN: usize = 16 * 1024;
@@ -79,14 +78,14 @@ pub fn phases() -> &'static [Phase]
             run: std_open_options_invalid_phase,
         },
         Phase {
-            name: "std_release_matched_by_open",
-            run: std_release_matched_by_open_phase,
+            name: "std_files_in_one_session",
+            run: std_files_in_one_session_phase,
         },
     ]
 }
 
-/// Role token for [`release_child_main`].
-const RELEASE_CHILD_ROLE: &str = "release-child";
+/// Role token for [`session_files_child_main`].
+const SESSION_FILES_CHILD_ROLE: &str = "session-files-child";
 
 /// Role token for [`write_child_main`].
 const WRITE_CHILD_ROLE: &str = "write-child";
@@ -96,9 +95,9 @@ const WRITE_CHILD_ROLE: &str = "write-child";
 /// caller.
 pub fn reentry_main(role: &str)
 {
-    if role == RELEASE_CHILD_ROLE
+    if role == SESSION_FILES_CHILD_ROLE
     {
-        release_child_main();
+        session_files_child_main();
     }
     if role == WRITE_CHILD_ROLE
     {
@@ -718,23 +717,15 @@ fn fake_fs_byte(at: u64) -> u8
 /// read at offset 0 takes the frame path.
 const FAKE_FS_FILE_SIZE: u64 = 8192;
 
-/// The std release handler's longest wait for a read of a released page:
-/// the driver's cooperative-release window (fs-driver-protocol.md § Label 8).
-const RELEASE_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// A driver release's reply label and round-trip time.
-type ReleaseReply = (u64, std::time::Duration);
-
 /// Badge offset of the fake fs's open caps: node `n`'s open is badged
 /// `FAKE_FS_OPEN_BASE + n`.
 const FAKE_FS_OPEN_BASE: u64 = 0x100;
 
-/// Badge of the session cap the fake fs mints for the `release-child`'s
+/// Badge of the session cap the fake fs mints for the `session-files-child`'s
 /// `FS_SESSION`.
 const FAKE_FS_SESSION_BADGE: u64 = 0x200;
 
-/// What the fake fs saw of the `release-child`'s requests, and the replies
-/// to the releases it sent while `/b`'s read was unanswered.
+/// What the fake fs saw of the `session-files-child`'s requests.
 #[derive(Default)]
 struct FakeFsReport
 {
@@ -752,69 +743,59 @@ struct FakeFsReport
     refused: usize,
     /// The offset and length of each `FS_READ` on `/a`.
     inline_reads: Vec<(u64, u64)>,
-    /// A release of `/b`'s mid-read cookie on `/a`'s release SEND.
-    cross: Option<ReleaseReply>,
-    /// Two releases of it on `/b`'s own release SEND.
-    own: Option<(ReleaseReply, ReleaseReply)>,
+    /// The cookie of `/b`'s `FS_READ_MEMORY`.
+    lent: Option<u64>,
+    /// The cookie of each `FS_RELEASE_MEMORY` on `/b`'s open.
+    given_back: Vec<u64>,
     /// `FS_CLOSE`s each open received, by node: the child's exit hook sends
     /// one for each `File` it never drops.
     closes: [usize; 2],
 }
 
-/// The std client starts one session with a driver and opens each `File`
-/// in it, handing a `SEND`-only copy of the session cap and the `File`'s
-/// release SEND to the driver on its `FS_OPEN` and none on
-/// `FS_READ_MEMORY`, and its release handler matches a
-/// driver `FS_RELEASE_MEMORY` against the pages of the `File` whose SEND it
-/// arrived on: it waits out a read of the cookie's page for at most the
-/// driver's release window, waits once per cookie, and discards a read whose
-/// copy that wait outlasted. The phase serves a fake fs root to a
-/// `release-child`, which opens `/a` and `/b` and reads a page of `/b`.
-/// The child first reads `/a`, each of whose `FS_READ_MEMORY`s the fake
-/// refuses, for want of memory or at a bound; std then reads the bytes with
-/// `FS_READ`.
-/// While that `FS_READ_MEMORY` is still unanswered, so its cookie is
-/// mid-read, the fake sends a release of the cookie on `/a`'s SEND, which
-/// names a `File` that holds no such page and is acked at once, and then
-/// two on `/b`'s. Between the two files' releases it sends `/a`'s SEND what the
-/// release endpoint's gate refuses ([`release_gate_refuses`]).
-/// The child exits through `std::process::exit` holding both
-/// `File`s, so its exit hook must send one `FS_CLOSE` on each open.
-pub fn std_release_matched_by_open_phase(_: &Caps)
+/// The std client starts one session with a driver and opens each `File` in it,
+/// handing the driver a `SEND`-only copy of the session cap on its `FS_OPEN`,
+/// that cap alone, and none on `FS_READ_MEMORY`. The phase serves a fake fs
+/// root to a `session-files-child`, which opens `/a` and `/b` and reads both.
+/// The fake refuses each `FS_READ_MEMORY` of `/a`, for want of memory or at a
+/// bound; std then reads the bytes with `FS_READ`. It lends the page `/b`'s
+/// asks for, which std gives back once, by its cookie. The child exits through
+/// `std::process::exit` holding both `File`s, so its exit hook must send one
+/// `FS_CLOSE` on each open.
+pub fn std_files_in_one_session_phase(_: &Caps)
 {
     use std::os::seraph::process::CommandExt;
 
     let ep = std::os::seraph::create_endpoint()
-        .expect("std_release_matched_by_open: endpoint creation failed");
+        .expect("std_files_in_one_session: endpoint creation failed");
     let root = syscall::cap_derive(ep, syscall::RIGHTS_EP_SEND)
-        .expect("std_release_matched_by_open: root SEND derive failed");
+        .expect("std_files_in_one_session: root SEND derive failed");
     let stop = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND, FAKE_FS_STOP_BADGE)
-        .expect("std_release_matched_by_open: stop SEND derive failed");
+        .expect("std_files_in_one_session: stop SEND derive failed");
 
     let server = std::thread::Builder::new()
         .name("fake_fs".into())
         .spawn(move || fake_fs_serve(ep))
-        .expect("std_release_matched_by_open: fake fs thread spawn failed");
+        .expect("std_files_in_one_session: fake fs thread spawn failed");
     let status = std::process::Command::new("/system/tests/svctest")
-        .arg(RELEASE_CHILD_ROLE)
+        .arg(SESSION_FILES_CHILD_ROLE)
         .namespace_cap(root)
         .status()
-        .expect("std_release_matched_by_open: spawning release-child failed");
+        .expect("std_files_in_one_session: spawning session-files-child failed");
 
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
     unsafe { ipc::ipc_call(stop, &ipc::IpcMessage::new(0), ipc_buf) }
-        .expect("std_release_matched_by_open: stopping the fake fs failed");
+        .expect("std_files_in_one_session: stopping the fake fs failed");
     let report = server
         .join()
-        .expect("std_release_matched_by_open: fake fs thread panicked");
+        .expect("std_files_in_one_session: fake fs thread panicked");
     let _ = syscall::cap_delete(stop);
     let _ = syscall::cap_delete(ep);
 
     assert!(
         status.success(),
-        "std_release_matched_by_open: release-child exited {status}; 2 = an open failed, \
-         3 = /b's stalled read did not return Interrupted, 4 = /b's position moved, \
+        "std_files_in_one_session: session-files-child exited {status}; 2 = an open failed, \
+         3 = /b's read did not return the lent page's bytes, \
          5 = a read of /a the fake lent no page for did not return its bytes"
     );
     assert_eq!(
@@ -833,8 +814,8 @@ pub fn std_release_matched_by_open_phase(_: &Caps)
     );
     assert_eq!(
         report.open_caps,
-        [Some(2), Some(2)],
-        "each File's FS_OPEN must carry its session cap and its release SEND, and only them"
+        [Some(1), Some(1)],
+        "each File's FS_OPEN must carry its session cap alone"
     );
     assert_eq!(
         report.open_sessions,
@@ -846,61 +827,27 @@ pub fn std_release_matched_by_open_phase(_: &Caps)
         Some(0),
         "FS_READ_MEMORY must carry no cap (None: the fake saw no read of /b)"
     );
-    let (cross, cross_rtt) = report
-        .cross
-        .expect("std_release_matched_by_open: the fake fs saw no read of /b");
     assert_eq!(
-        cross,
-        ipc::fs_labels::FS_RELEASE_ACK,
-        "a release on /a's SEND names a File that holds no such page and must be acked"
-    );
-    assert!(
-        cross_rtt < RELEASE_WINDOW,
-        "a release on another File's SEND waited ({cross_rtt:?}) for /b's read"
+        report.given_back,
+        report.lent.into_iter().collect::<Vec<u64>>(),
+        "std must give /b's page back once, by the cookie it asked for it with"
     );
     assert_eq!(
         report.closes,
         [1, 1],
         "the exit hook must send one FS_CLOSE on each open File (counts for /a, /b)"
     );
-    let ((first, first_rtt), (repeat, repeat_rtt)) = report
-        .own
-        .expect("std_release_matched_by_open: the fake fs sent no release on /b's SEND");
-    assert_eq!(
-        first,
-        ipc::fs_errors::IO_ERROR,
-        "a release of /b's mid-read cookie on /b's SEND must wait out the read and be \
-         refused, not acked"
-    );
-    assert!(
-        first_rtt >= RELEASE_WINDOW,
-        "the release of a mid-read cookie returned after {first_rtt:?}, before the release \
-         window"
-    );
-    assert_eq!(
-        repeat,
-        ipc::fs_errors::IO_ERROR,
-        "a repeated release of a stalled cookie must be refused"
-    );
-    assert!(
-        repeat_rtt < RELEASE_WINDOW,
-        "a repeated release of a stalled cookie waited again ({repeat_rtt:?} after \
-         {first_rtt:?})"
-    );
 }
 
-/// `release-child`: open `/a` and `/b` from the fake fs root its spawner
-/// delivered, then read a page of `/b`. The fake answers the read with a
-/// frame only after a release of its cookie on `/b`'s SEND has waited out the
-/// window, so the copy is stalled and must be discarded: the read returns
-/// `Interrupted` and the position stays at 0. Exits through
-/// `std::process::exit` before the `File`s drop, so the exit hook closes them.
-/// Exit codes: 0 as expected, 2 an open failed, 3 `/b`'s read did not return
-/// `Interrupted`, 4 `/b`'s position moved, 5 a read of `/a`, which the fake
-/// lends no page for, did not return its bytes.
-fn release_child_main() -> !
+/// `session-files-child`: open `/a` and `/b` from the fake fs root its spawner
+/// delivered, read `/a` in pieces the fake lends no page for, and read the page
+/// of `/b` it lends. Exits through `std::process::exit` before the `File`s
+/// drop, so the exit hook closes them. Exit codes: 0 as expected, 2 an open
+/// failed, 3 `/b`'s read did not return the lent page's bytes, 5 a read of `/a`
+/// did not return its bytes.
+fn session_files_child_main() -> !
 {
-    use std::io::{ErrorKind, Read, Seek};
+    use std::io::Read;
 
     let open = |path| std::fs::File::open(path).unwrap_or_else(|_| std::process::exit(2));
     let mut a = open("/a");
@@ -915,13 +862,12 @@ fn release_child_main() -> !
             std::process::exit(5);
         }
     }
-    if !matches!(b.read(&mut buf), Err(e) if e.kind() == ErrorKind::Interrupted)
+    // The lent page is a new one from memmgr, which reads as zeros.
+    buf.fill(0xFF);
+    let n = b.read(&mut buf).unwrap_or(0);
+    if n as u64 != FAKE_FS_FRAME_BYTES || !buf.iter().take(n).all(|&byte| byte == 0)
     {
         std::process::exit(3);
-    }
-    if !matches!(b.stream_position(), Ok(0))
-    {
-        std::process::exit(4);
     }
     std::process::exit(0);
 }
@@ -967,15 +913,9 @@ fn fake_fs_inline_read(msg: &ipc::IpcMessage, report: &mut FakeFsReport) -> ipc:
         .build()
 }
 
-/// The fake fs's `FS_OPEN` on node 1 or 2 (the badge): record what it
-/// carried, keep its release SEND (`caps[1]`) in `releases`, delete the
-/// rest, and reply with the node's open cap.
-fn fake_fs_open(
-    ep: u64,
-    msg: &ipc::IpcMessage,
-    report: &mut FakeFsReport,
-    releases: &mut [u64; 2],
-) -> ipc::IpcMessage
+/// The fake fs's `FS_OPEN` on node 1 or 2 (the badge): record what it carried,
+/// delete it, and reply with the node's open cap.
+fn fake_fs_open(ep: u64, msg: &ipc::IpcMessage, report: &mut FakeFsReport) -> ipc::IpcMessage
 {
     // The badge is 1 or 2, so the node's index is 0 or 1.
     let idx = usize::from(msg.badge == 2);
@@ -990,16 +930,9 @@ fn fake_fs_open(
         .open_sessions
         .get_mut(idx)
         .expect("fake fs: node index") = Some(in_session);
-    for (i, &cap) in carried.iter().enumerate()
+    for &cap in carried
     {
-        if i == 1
-        {
-            *releases.get_mut(idx).expect("fake fs: node index") = cap;
-        }
-        else
-        {
-            let _ = syscall::cap_delete(cap);
-        }
+        let _ = syscall::cap_delete(cap);
     }
     // The badge (1 or 2) lies below the base's bit, so the OR adds it.
     let open_badge = FAKE_FS_OPEN_BASE | msg.badge;
@@ -1017,22 +950,19 @@ fn fake_fs_open(
 /// `FS_SESSION` a session cap badged [`FAKE_FS_SESSION_BADGE`] with
 /// `IDENTIFY` and a liveness cap (a zero-rights copy of the endpoint, which
 /// nothing sweeps), and each node's `FS_OPEN` an open `SEND_GRANT` badged
-/// [`FAKE_FS_OPEN_BASE`] plus the node, keeping the release SEND it carries
-/// in `caps[1]`. `/b`'s `FS_READ_MEMORY` is answered,
-/// after one release of its cookie on `/a`'s release SEND and two on
-/// `/b`'s, with a one-page frame (a read-only derivation of a page from
-/// memmgr). Each open's `FS_CLOSE` is counted and answered. Anything else is
-/// refused.
+/// [`FAKE_FS_OPEN_BASE`] plus the node. `/b`'s `FS_READ_MEMORY` is answered
+/// with a one-page frame (a read-only derivation of a page from memmgr), and
+/// each `FS_RELEASE_MEMORY` on its open is recorded and answered. Each open's
+/// `FS_CLOSE` is counted and answered. Anything else is refused.
 #[expect(
     clippy::large_stack_frames,
-    reason = "the `reply` and the builder temporaries of its nine reply arms (`IpcMessage`s, 568 B \
+    reason = "the `reply` and the builder temporaries of its ten reply arms (`IpcMessage`s, 568 B \
               each); on the stack of the `fake_fs` thread, 64 KiB at the least"
 )]
 fn fake_fs_serve(ep: u64) -> FakeFsReport
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let mut next_badge = 1;
-    let mut releases = [0u64; 2];
     let mut frame_page = 0;
     let mut report = FakeFsReport::default();
     loop
@@ -1047,7 +977,7 @@ fn fake_fs_serve(ep: u64) -> FakeFsReport
         else if opcode == ipc::ns_labels::NS_LOOKUP
         {
             // GRANT: the client's FS_SESSION on a node carries its charge
-            // handle, and its FS_OPEN its session cap and release SEND.
+            // handle, and its FS_OPEN its session cap.
             let node = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND_GRANT, next_badge)
                 .expect("fake fs: node SEND derive failed");
             next_badge = next_badge.checked_add(1).expect("fake fs: node badge");
@@ -1065,7 +995,7 @@ fn fake_fs_serve(ep: u64) -> FakeFsReport
         }
         else if opcode == ipc::fs_labels::FS_OPEN && matches!(msg.badge, 1 | 2)
         {
-            fake_fs_open(ep, &msg, &mut report, &mut releases)
+            fake_fs_open(ep, &msg, &mut report)
         }
         else if opcode == ipc::fs_labels::FS_CLOSE
             && (msg.badge == FAKE_FS_OPEN_BASE + 1 || msg.badge == FAKE_FS_OPEN_BASE + 2)
@@ -1096,12 +1026,7 @@ fn fake_fs_serve(ep: u64) -> FakeFsReport
                 let _ = syscall::cap_delete(cap);
             }
             let cookie = msg.word(1);
-            report.cross = Some(release_once(releases[0], cookie));
-            release_gate_refuses(releases[0]);
-            report.own = Some((
-                release_once(releases[1], cookie),
-                release_once(releases[1], cookie),
-            ));
+            report.lent = Some(cookie);
             frame_page = fake_fs_page();
             let frame = syscall::cap_derive(frame_page, syscall::RIGHTS_MEM_MAP)
                 .expect("fake fs: frame derive failed");
@@ -1111,6 +1036,11 @@ fn fake_fs_serve(ep: u64) -> FakeFsReport
                 .word(2, 0)
                 .cap(frame)
                 .build()
+        }
+        else if opcode == ipc::fs_labels::FS_RELEASE_MEMORY && msg.badge == FAKE_FS_OPEN_BASE + 2
+        {
+            report.given_back.push(msg.word(0));
+            ipc::IpcMessage::new(ipc::fs_errors::SUCCESS)
         }
         else
         {
@@ -1124,10 +1054,6 @@ fn fake_fs_serve(ep: u64) -> FakeFsReport
         let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
         if msg.badge == FAKE_FS_STOP_BADGE
         {
-            for cap in releases
-            {
-                let _ = syscall::cap_delete(cap);
-            }
             let _ = syscall::cap_delete(frame_page);
             return report;
         }
@@ -1157,52 +1083,6 @@ fn fake_fs_page() -> u64
         .caps()
         .first()
         .expect("fake fs: REQUEST_MEMORY_CAPS returned no cap")
-}
-
-/// Send `FS_RELEASE_MEMORY` for `cookie` on `release` once, from a helper
-/// thread so the caller's unanswered `FS_READ_MEMORY` stays pending, and
-/// return the reply's label (`u64::MAX` when the call fails) and round-trip
-/// time.
-fn release_once(release: u64, cookie: u64) -> ReleaseReply
-{
-    std::thread::spawn(move || {
-        let ipc_buf = std::os::seraph::current_ipc_buf();
-        let msg = ipc::IpcMessage::builder(ipc::fs_labels::FS_RELEASE_MEMORY)
-            .word(0, cookie)
-            .build();
-        let start = std::time::Instant::now();
-        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-        let label = unsafe { ipc::ipc_call(release, &msg, ipc_buf) }.map_or(u64::MAX, |r| r.label);
-        (label, start.elapsed())
-    })
-    .join()
-    .expect("fake fs: release thread panicked")
-}
-
-/// The release handler of the `File` whose release SEND is `release` refuses,
-/// by its request gate (`ipc::fs_release::TABLE`), a label it does not serve,
-/// the driver's own labels among them, and a release with no cookie or a word
-/// past it. The SEND a driver holds carries no `GRANT` and one badge of the
-/// kind the table admits, whose rows ask no right, so no driver can send the
-/// gate's other refusals. From a helper thread, as [`release_once`].
-fn release_gate_refuses(release: u64)
-{
-    use ipc::fs_labels::{FS_READ_MEMORY, FS_RELEASE_MEMORY};
-
-    std::thread::spawn(move || {
-        let check = GateCheck {
-            table: &ipc::fs_release::TABLE,
-            send: release,
-            server: "std's release handler",
-            phase: "std_release_matched_by_open",
-        };
-        check.refuses_unknown_label();
-        check.refuses_other_label(FS_READ_MEMORY);
-        check.refuses_too_few_words(FS_RELEASE_MEMORY);
-        check.refuses_extra_words(FS_RELEASE_MEMORY);
-    })
-    .join()
-    .expect("fake fs: release gate thread panicked");
 }
 
 /// The index, from 0, of the `write-child`'s `FS_WRITE_MEMORY` the fake fs
@@ -1513,7 +1393,6 @@ fn fake_inline_write(
 fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let mut releases = [0u64; 2];
     let mut opens = FakeFsReport::default();
     let mut kept = 0;
     let mut report = FakeWriteReport::default();
@@ -1544,7 +1423,7 @@ fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
         }
         else if opcode == ipc::fs_labels::FS_OPEN && msg.badge == 1
         {
-            fake_fs_open(ep, &msg, &mut opens, &mut releases)
+            fake_fs_open(ep, &msg, &mut opens)
         }
         else if opcode == ipc::fs_labels::FS_CLOSE && msg.badge == FAKE_FS_OPEN_BASE + 1
         {
@@ -1578,10 +1457,6 @@ fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
         let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
         if msg.badge == FAKE_FS_STOP_BADGE
         {
-            for cap in releases
-            {
-                let _ = syscall::cap_delete(cap);
-            }
             let _ = syscall::cap_delete(kept);
             return report;
         }

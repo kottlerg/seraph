@@ -55,7 +55,7 @@
 //! timestamp work in issue #85 lands a clock source;
 //! `FileAttr::modified()` surfaces `Unsupported` in that case.
 //!
-//! ## Per-`File` open, session and release endpoint
+//! ## Per-`File` open and session
 //! An open of an existing file ends with [`fs_labels::FS_OPEN`] on the file
 //! node cap the walk returned, and the node cap is deleted. A create
 //! (`create` or `create_new`) is one [`fs_labels::FS_CREATE`] with
@@ -71,15 +71,10 @@
 //! § Filesystem sessions): the driver records the open in the session's
 //! pages, charged to this process's node, and refuses an open without one.
 //! A create therefore needs a parent cap that carries `RIGHTS_EP_GRANT`,
-//! through which alone the kernel moves the caps.
-//! In `caps[1]` it carries a badged SEND on the per-process release endpoint
-//! owned by [`release_handler`], with a badge drawn for this `File`; the
-//! driver keeps it on the open. A driver's [`fs_labels::FS_RELEASE_MEMORY`]
-//! for this `File`'s pages would come on it; no driver sends one
-//! (services/fs/docs/fs-driver-protocol.md § Label 8). The session's
-//! liveness cap, which the session table keeps for the process's
-//! life, keeps every open made in it: a process that dies without closing a
-//! `File` loses its sessions, and their opens, with its `CSpace`.
+//! through which alone the kernel moves the cap. The session's liveness cap,
+//! which the session table keeps for the process's life, keeps every open made
+//! in it: a process that dies without closing a `File` loses its sessions, and
+//! their opens, with its `CSpace`.
 //!
 //! ## Path anchoring
 //! Absolute paths walk from `root_dir_cap()`; relative paths walk
@@ -98,7 +93,7 @@ pub use crate::sys::fs::common::{Dir, ExtraHomeDirs, ExtraMediaDirs};
 use crate::boxed::Box;
 use crate::cell::Cell;
 use crate::sync::atomic::{AtomicU64, Ordering};
-use crate::sync::{Arc, Mutex, PoisonError};
+use crate::sync::{Mutex, PoisonError};
 use crate::vec::Vec;
 use crate::sys::time::SystemTime;
 use crate::sys::{unsupported, unsupported_err};
@@ -112,19 +107,14 @@ use namespace_protocol::client::{self, PathWalk};
 use namespace_protocol::{NodeKind, NsError, validate_name};
 use syscall_abi::{MSG_DATA_WORDS_MAX, PAGE_SIZE};
 
-// `release_handler` lives in a sibling file (not a subdirectory),
-// because the upstream `library/std/src/sys/fs/` directory mixes
-// per-target single-file modules (`unsupported.rs`, `motor.rs`, …) with
-// per-target subdirectory modules (`unix/`, `windows/`). The explicit
-// `#[path]` keeps our extra file alongside `seraph.rs` rather than
-// forcing a `seraph/` directory just to host it.
-#[path = "release_handler.rs"]
-mod release_handler;
+// `session` lives in a sibling file (not a subdirectory), because the upstream
+// `library/std/src/sys/fs/` directory mixes per-target single-file modules
+// (`unsupported.rs`, `motor.rs`, …) with per-target subdirectory modules
+// (`unix/`, `windows/`). The explicit `#[path]` keeps our extra file alongside
+// `seraph.rs` rather than forcing a `seraph/` directory just to host it.
 #[path = "session.rs"]
 mod session;
 
-use release_handler::{FileEntry, OutstandingMapping};
-pub(crate) use release_handler::rebind_release_handler;
 pub(crate) use session::{rebind_fs_sessions, session_copy};
 use session::keep_unclosed;
 
@@ -1072,61 +1062,15 @@ fn acquire_write_frame(aspace: u64, memmgr_ep: u64) -> io::Result<WriteFrame>
     Ok(WriteFrame { cap, region_id, range })
 }
 
-/// A cookie's read-in-progress mark in the release registry, from before its
-/// `FS_READ_MEMORY` until the local copy from the mapped page is done. A
-/// driver release of the cookie waits on the mark, up to the driver's release
-/// window, so the page is not unmapped, or acked back to the driver,
-/// mid-copy; a copy outlasting the window gets no ack, and the driver never
-/// fills the page again while it stays mapped here. Dropping the mark ends
-/// the read on every early return.
-struct ReadMark<'a>
-{
-    entry: &'a FileEntry,
-    cookie: u64,
-    ended: bool,
-}
-
-impl<'a> ReadMark<'a>
-{
-    fn begin(entry: &'a FileEntry, cookie: u64) -> Self
-    {
-        release_handler::begin_read(entry, cookie);
-        Self {
-            entry,
-            cookie,
-            ended: false,
-        }
-    }
-
-    /// End the read, registering the page's mapping for release. Returns
-    /// whether a driver release's wait for the read ran out during it.
-    fn finish(mut self, mapping: OutstandingMapping) -> bool
-    {
-        self.ended = true;
-        release_handler::end_read(self.entry, self.cookie, Some(mapping))
-    }
-}
-
-impl Drop for ReadMark<'_>
-{
-    fn drop(&mut self)
-    {
-        if !self.ended
-        {
-            release_handler::end_read(self.entry, self.cookie, None);
-        }
-    }
-}
-
-/// Tear a write frame down and return its run to memmgr: unmap it, revoke
-/// the derivations lent to the driver, delete the cap, and release the run
-/// by its region id. The release relies on the driver holding no mapping
-/// of the frame past the copy, which services/fs/docs/fs-driver-protocol.md
-/// § Label 12 requires of it; revocation withdraws a derivation the driver
-/// kept but not a mapping it made. A frame whose unmap fails stays mapped,
-/// reserved, and accounted to this process until it exits. Called when the
-/// `File` that holds the frame drops, and for a frame a concurrent write of
-/// the same `File` found the slot already refilled for.
+/// Tear a write frame down and return its run to memmgr: unmap it, revoke the
+/// derivations lent to the driver, delete the cap, and release the run by its
+/// region id. The release relies on the driver holding no mapping of the frame
+/// past the copy, which services/fs/docs/fs-driver-protocol.md § Label 12
+/// requires of it; revocation withdraws a derivation the driver kept but not a
+/// mapping it made. A frame whose unmap fails stays mapped, reserved, and
+/// accounted to this process until it exits. Called when the `File` that holds
+/// the frame drops, and for a frame a concurrent write of the same `File` found
+/// the slot already refilled for.
 fn release_write_frame(frame: WriteFrame, aspace: u64)
 {
     // SAFETY: the frame owns its reserved page, which holds no Rust object;
@@ -1355,21 +1299,15 @@ fn write_frame_chunk(
 /// Send `FS_CLOSE` on the open cap of every `File` not yet dropped, and of
 /// every open the session table keeps unclosed (`session::close_unclosed`):
 /// the process-exit hook, run by `std::os::seraph::_start` once `main` returns
-/// and by `std::process::exit`, before the exit syscall. A `File` the
-/// process never drops would otherwise leave its open, and the release
-/// SEND it handed the driver, in the fs driver past the process's death
-/// (fs-driver-protocol.md § Label 18) until the driver next finds its
-/// session's liveness cap gone with the process. The caps are left for the
-/// exit to free. A crash or a kill runs no exit hook and sends no
-/// `FS_CLOSE`; the driver releases such an open with its session once it
-/// finds the session's liveness cap gone.
+/// and by `std::process::exit`, before the exit syscall. A `File` the process
+/// never drops would otherwise leave its open in the fs driver past the
+/// process's death (fs-driver-protocol.md § Label 18) until the driver next
+/// finds its session's liveness cap gone with the process. The caps are left
+/// for the exit to free. A crash or a kill runs no exit hook and sends no
+/// `FS_CLOSE`; the driver releases such an open with its session once it finds
+/// the session's liveness cap gone.
 pub(crate) fn close_open_files()
 {
-    let Some(state) = release_handler::state()
-    else
-    {
-        return;
-    };
     let ipc_buf = crate::os::seraph::current_ipc_buf();
     if ipc_buf.is_null()
     {
@@ -1377,7 +1315,7 @@ pub(crate) fn close_open_files()
     }
     session::close_unclosed(ipc_buf);
     let close = IpcMessage::new(fs_labels::FS_CLOSE);
-    for cap in release_handler::open_caps(state)
+    for cap in session::open_caps()
     {
         // SAFETY: ipc_buf is the registered IPC buffer.
         let _ = unsafe { deadline_call(cap, &close, ipc_buf) };
@@ -1406,22 +1344,12 @@ fn close_open(open_cap: u64, ipc_buf: *mut u64)
 }
 
 /// Send `FS_OPEN` on the file node cap `node_cap`, moving `session` (a
-/// SEND-only copy of this process's session cap with the node's driver) and
-/// `release_send` (this `File`'s badged SEND on the release endpoint) to the
-/// driver in `caps[0]` and `caps[1]`, and return the open cap the reply
-/// carries (fs-driver-protocol.md § Label 18). Every other reply cap is
-/// deleted.
-fn file_open(
-    node_cap: u64,
-    session: u64,
-    release_send: u64,
-    ipc_buf: *mut u64,
-) -> io::Result<u64>
+/// SEND-only copy of this process's session cap with the node's driver) to the
+/// driver in `caps[0]`, and return the open cap the reply carries
+/// (fs-driver-protocol.md § Label 18). Every other reply cap is deleted.
+fn file_open(node_cap: u64, session: u64, ipc_buf: *mut u64) -> io::Result<u64>
 {
-    let msg = IpcMessage::builder(fs_labels::FS_OPEN)
-        .cap(session)
-        .cap(release_send)
-        .build();
+    let msg = IpcMessage::builder(fs_labels::FS_OPEN).cap(session).build();
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { deadline_call(node_cap, &msg, ipc_buf) }
         .map_err(|e| call_error(node_cap, e, "seraph fs: FS_OPEN ipc_call failed"))?;
@@ -1461,21 +1389,18 @@ fn file_truncate_zero(file_cap: u64, ipc_buf: *mut u64) -> io::Result<()>
 /// `CREATE_OPEN` on the parent directory's cap
 /// (services/fs/docs/fs-driver-protocol.md § Label 13), and return the open
 /// cap and the file's size. The request carries a copy of this process's
-/// session with the parent's driver, taken first, and `release_send`, which
-/// the driver keeps on the open; the caller keeps its own handle to
-/// `release_send` and deletes it. The driver records the open before it
-/// writes the entry, so a session start or an open this process's node
-/// refuses (`QuotaExceeded`, `OutOfMemory`) fails the call with no file
+/// session with the parent's driver, taken first. The driver records the open
+/// before it writes the entry, so a session start or an open this process's
+/// node refuses (`QuotaExceeded`, `OutOfMemory`) fails the call with no file
 /// created. The session is the new file's: the session table finds a node's
 /// session by the driver endpoint the node cap names
 /// (`SYS_ENDPOINT_IDENTIFY`), and the parent and the file are nodes of one
 /// driver.
 ///
 /// The kernel moves a capability only through a cap that carries
-/// `RIGHTS_EP_GRANT`, and the request moves the session cap and
-/// `release_send`, so a parent cap without it (an anchor its creator
-/// installed `SEND`-only, or vfsd's synthetic root) is refused
-/// `PermissionDenied` before any request.
+/// `RIGHTS_EP_GRANT`, and the request moves the session cap, so a parent cap
+/// without it (an anchor its creator installed `SEND`-only, or vfsd's synthetic
+/// root) is refused `PermissionDenied` before any request.
 ///
 /// When `allow_existing` is false an existing entry of that name is
 /// `AlreadyExists` (the `OpenOptions::create_new` path). When true the
@@ -1485,11 +1410,10 @@ fn create_and_open_at(
     path: &Path,
     ipc_buf: *mut u64,
     allow_existing: bool,
-    release_send: u64,
 ) -> io::Result<(u64, u64)>
 {
     let split = split_parent_and_leaf(path, ipc_buf)?;
-    let result = create_and_open_in(&split, ipc_buf, allow_existing, release_send);
+    let result = create_and_open_in(&split, ipc_buf, allow_existing);
     release_split_parent(&split);
     result
 }
@@ -1499,7 +1423,6 @@ fn create_and_open_in(
     split: &SplitParent,
     ipc_buf: *mut u64,
     allow_existing: bool,
-    release_send: u64,
 ) -> io::Result<(u64, u64)>
 {
     // A parent an unmount revoked reads as dead, as the call on it would
@@ -1528,7 +1451,6 @@ fn create_and_open_in(
     let msg = IpcMessage::builder(label)
         .bytes(0, &split.leaf)
         .cap(session)
-        .cap(release_send)
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { deadline_call(split.parent_cap, &msg, ipc_buf) };
@@ -1557,12 +1479,11 @@ fn create_and_open_in(
 }
 
 /// Open the existing file at `path` (`File::open` without `create` or
-/// `create_new`): walk to its node, then `FS_OPEN` it in this process's
-/// session with its driver, handing the driver `release_send`, and return
-/// the open cap and the size the walk reported. The node cap goes once the
-/// open exists: every later file-scoped request goes to the open cap. The
-/// caller keeps its own handle to `release_send` and deletes it.
-fn open_existing(path: &Path, ipc_buf: *mut u64, release_send: u64) -> io::Result<(u64, u64)>
+/// `create_new`): walk to its node, then `FS_OPEN` it in this process's session
+/// with its driver, and return the open cap and the size the walk reported. The
+/// node cap goes once the open exists: every later file-scoped request goes to
+/// the open cap.
+fn open_existing(path: &Path, ipc_buf: *mut u64) -> io::Result<(u64, u64)>
 {
     let path_str = path.to_str().ok_or_else(|| {
         io::const_error!(io::ErrorKind::InvalidInput, "seraph fs: non-UTF-8 path")
@@ -1586,7 +1507,7 @@ fn open_existing(path: &Path, ipc_buf: *mut u64, release_send: u64) -> io::Resul
     }
     let walked = walk_path_to_file(anchor_cap, path_str, ipc_buf)?;
     let opened = session_copy(walked.file_cap, ipc_buf).and_then(|session| {
-        let opened = file_open(walked.file_cap, session, release_send, ipc_buf);
+        let opened = file_open(walked.file_cap, session, ipc_buf);
         // As in `create_and_open_in`: an unmoved cap is still ours.
         let _ = syscall::cap_delete(session);
         opened
@@ -1604,7 +1525,6 @@ fn open_descriptor(
     node_cap: u64,
     opts: &OpenOptions,
     ipc_buf: *mut u64,
-    release_send: u64,
 ) -> io::Result<(u64, u64)>
 {
     if opts.create_new
@@ -1623,7 +1543,7 @@ fn open_descriptor(
         ));
     }
     let session = session_copy(node_cap, ipc_buf)?;
-    let opened = file_open(node_cap, session, release_send, ipc_buf);
+    let opened = file_open(node_cap, session, ipc_buf);
     // As in `create_and_open_in`: an unmoved cap is still ours.
     let _ = syscall::cap_delete(session);
     Ok((opened?, attr.size))
@@ -1892,12 +1812,6 @@ struct NodeFile
     /// FS_WRITE_MEMORY, FS_TRUNCATE, FS_CLOSE, synchronous
     /// client-initiated FS_RELEASE_MEMORY).
     file_cap: u64,
-    /// Badge keying this `File`'s entry in the release-handler registry,
-    /// so `Drop` can unregister it. It is also the badge of the release
-    /// SEND the `FS_OPEN` handed the driver, so a driver
-    /// `FS_RELEASE_MEMORY` for one of this `File`'s pages arrives with it
-    /// (fs-driver-protocol.md § Label 8).
-    badge: u64,
     /// Process aspace cap, captured at open for `mem_map` / `mem_unmap`.
     aspace: u64,
     /// memmgr endpoint cap captured at open; used by the write-frame
@@ -1909,8 +1823,6 @@ struct NodeFile
     /// `Drop`. The lock is held only to take or put the frame, never across
     /// a call.
     write_frame: Mutex<Option<Box<WriteFrame>>>,
-    /// Per-file outstanding-mappings registration in the handler.
-    entry: Arc<FileEntry>,
     /// Current read/write offset; advanced by every successful op.
     pos: AtomicU64,
     /// Live file size. Initial value from the open walk's size hint;
@@ -1952,49 +1864,24 @@ impl NodeFile
         // deadline, before this open adds one.
         session::close_unclosed(ipc_buf);
 
-        // ── Release-handler plumbing ─────────────────────────────────
-        //
-        // `FS_OPEN`, or the `FS_CREATE` that opens a new file, moves a copy
-        // of this process's session cap with the node's driver, and a badged
-        // SEND on the release endpoint, to the driver, which keeps the SEND
-        // on this `File`'s open.
-        // A refused open registers nothing with the release handler. Set up
-        // before the file cap is resolved, so that a failure here creates
-        // no file.
-        let state = release_handler::ensure_started()?;
-        let Some(badge) = release_handler::allocate_badge()
-        else
-        {
-            return Err(io::Error::other("seraph fs: release-badge entropy draw failed"));
-        };
-        let release_ep = release_handler::release_endpoint(state);
-        let Ok(release_send) = syscall::cap_derive_badge(release_ep, syscall::RIGHTS_EP_SEND, badge)
-        else
-        {
-            return Err(io::Error::other("seraph fs: cap_derive_badge (release send) failed"));
-        };
-
         // ── Create or open ───────────────────────────────────────
         //
         // A create opens the file in the same request, so an open this
         // process's node refuses creates nothing (`create_and_open_at`).
         let opened = if let Some(node_cap) = descriptor
         {
-            open_descriptor(node_cap, opts, ipc_buf, release_send)
+            open_descriptor(node_cap, opts, ipc_buf)
         }
         else if opts.create_new || opts.create
         {
             // `create_new` fails if the leaf already exists; `create` opens
             // it then.
-            create_and_open_at(path, ipc_buf, !opts.create_new, release_send)
+            create_and_open_at(path, ipc_buf, !opts.create_new)
         }
         else
         {
-            open_existing(path, ipc_buf, release_send)
+            open_existing(path, ipc_buf)
         };
-        // A moved SEND left its slot empty, so the delete succeeds without
-        // effect; the result is ignored.
-        let _ = syscall::cap_delete(release_send);
         let (file_cap, mut size) = opened?;
 
         // ── Optional truncate-to-zero on an existing file ────────────
@@ -2011,21 +1898,18 @@ impl NodeFile
             size = 0;
         }
 
-        // Registered once the open exists, so the exit hook
-        // (`close_open_files`) closes it; no driver release can name one of
-        // its pages before its first read.
-        let entry = release_handler::register(state, badge, file_cap);
+        // Noted once the open exists, so the exit hook (`close_open_files`)
+        // closes it.
+        session::note_open(file_cap);
 
         // ── Initial position: EOF for append, 0 otherwise ────────────
         let initial_pos = if opts.append { size } else { 0 };
 
         Ok(NodeFile {
             file_cap,
-            badge,
             aspace: info.self_aspace,
             memmgr_ep: info.memmgr_endpoint,
             write_frame: Mutex::new(None),
-            entry,
             pos: AtomicU64::new(initial_pos),
             size: AtomicU64::new(size),
             writable,
@@ -2153,10 +2037,6 @@ impl NodeFile
         {
             return Err(io::Error::other("seraph fs: read cookie entropy draw failed"));
         };
-        // Registered before the request, so a driver release that arrives
-        // on our release SEND before the reply waits for the copy
-        // (release_handler) instead of finding no such cookie.
-        let mark = ReadMark::begin(self.entry.as_ref(), cookie);
         let msg = IpcMessage::builder(fs_labels::FS_READ_MEMORY)
             .word(0, pos)
             .word(1, cookie)
@@ -2201,34 +2081,13 @@ impl NodeFile
             // than a data race.
             *byte = unsafe { core::ptr::read_volatile(src.add(i)) };
         }
-        // The copy is done: hand the mapping to the registry, where a driver
-        // release that waited on the read can now take it.
-        let stalled = mark.finish(OutstandingMapping {
-            cookie,
-            range,
-            memory_cap,
-        });
 
-        // Unmap first (take_mapping is a no-op if the handler thread already
-        // took the mapping on a forced release), then the proactive
-        // FS_RELEASE_MEMORY on the file cap, which gives the page back. In
-        // this order the driver finds the page mapped by itself alone and can
-        // fill it for the session's next read, with no call to memmgr.
-        release_handler::release_one_local(self.entry.as_ref(), self.aspace, cookie);
+        // Unmap first, then the FS_RELEASE_MEMORY on the file cap, which gives
+        // the page back. In this order the driver finds the page mapped by
+        // itself alone and can fill it for the session's next read, with no
+        // call to memmgr.
+        self.unmap_frame(memory_cap, range);
         self.release_frame(cookie);
-
-        // A driver release whose wait ran out during the copy means the
-        // driver's window had passed. The driver does not refill a page this
-        // process still maps, so the bytes are its file's; they are dropped
-        // anyway as defence in depth: the position stays, and `Interrupted`
-        // asks the caller to read again.
-        if stalled
-        {
-            return Err(io::const_error!(
-                io::ErrorKind::Interrupted,
-                "seraph fs: read page released during the copy",
-            ));
-        }
         self.pos.fetch_add(copy_len as u64, Ordering::Relaxed);
         Ok(Some(copy_len))
     }
@@ -2276,6 +2135,26 @@ impl NodeFile
             return Err(io::Error::other("seraph fs: mem_map failed"));
         }
         Ok(range)
+    }
+
+    /// Unmap the read frame `memory_cap` from `range`, where
+    /// [`Self::map_frame`] mapped it, and delete the cap. The VA returns to the
+    /// reservation arena only once the unmap succeeds; a range still mapped
+    /// stays reserved until this process exits, so no later reservation can
+    /// land on the driver's page.
+    fn unmap_frame(&self, memory_cap: u64, range: crate::sys::reserve::ReservedRange)
+    {
+        // SAFETY: `range` is the reservation `map_frame` made, arena VA that
+        // holds no Rust object; `read_frame` reads the page only through raw
+        // volatile reads, which end before it calls this, so no Rust reference
+        // into it is live.
+        let unmapped =
+            unsafe { syscall::mem_unmap(self.aspace, range.va_start(), range.page_count()) }.is_ok();
+        let _ = syscall::cap_delete(memory_cap);
+        if unmapped
+        {
+            crate::sys::reserve::unreserve_pages(range);
+        }
     }
 
     /// Validate an `FS_READ_MEMORY` success reply as wire input before the
@@ -2455,7 +2334,6 @@ impl fmt::Debug for NodeFile
     {
         f.debug_struct("File")
             .field("file_cap", &self.file_cap)
-            .field("badge", &self.badge)
             .field("size", &self.size.load(Ordering::Relaxed))
             .finish()
     }
@@ -2465,14 +2343,11 @@ impl Drop for NodeFile
 {
     fn drop(&mut self)
     {
-        // FS_CLOSE: fs walks this open's outstanding-page table and
-        // revokes every per-cookie ancestor cap, decrementing each
-        // cache-slot refcount, and deletes the release SEND the open
-        // kept; other opens of the file keep theirs. The revoke
-        // invalidates our derived caps but leaves
-        // their mappings in place; fs refills none of those pages while we
-        // map it, but each held page shrinks its cache, so each VA must
-        // still be unmapped, its reservation freed, and its cap deleted.
+        // Forgotten before the close frees the cap's slot, so the exit hook
+        // never sends an `FS_CLOSE` on what the slot holds next.
+        session::forget_open(self.file_cap);
+        // Every read unmapped and gave back its page before it returned, so the
+        // open holds none of this process's.
         close_open(self.file_cap, crate::os::seraph::current_ipc_buf());
 
         // The kept write frame, idle: every write that held it has ended.
@@ -2480,23 +2355,6 @@ impl Drop for NodeFile
             self.write_frame.get_mut().unwrap_or_else(PoisonError::into_inner).take()
         {
             release_write_frame(*frame, self.aspace);
-        }
-
-        // Drain the registry entry. A driver release that arrives after
-        // unregister, on whichever badge, finds no entry and is acked
-        // without action. One already dispatched may take a mapping first
-        // and discard it itself; `drain_mappings` and the handler each
-        // take a mapping out of `idle` under its lock, so they split the
-        // mappings without overlap.
-        if let Some(state) = release_handler::state()
-        {
-            if let Some(entry) = release_handler::unregister(state, self.badge)
-            {
-                for m in release_handler::drain_mappings(entry.as_ref())
-                {
-                    release_handler::discard_mapping(m, self.aspace);
-                }
-            }
         }
     }
 }
@@ -2647,8 +2505,6 @@ fn map_fs_error(reply: &ipc::IpcMessage) -> io::Error
             io::const_error!(io::ErrorKind::ResourceBusy, "fs: too many open files"),
         fs_errors::INVALID_BADGE =>
             io::const_error!(io::ErrorKind::Other, "fs: file badge invalid"),
-        fs_errors::RELEASE_TIMEOUT =>
-            io::const_error!(io::ErrorKind::TimedOut, "fs: release timeout"),
         fs_errors::BAD_MEMORY_OFFSET =>
             io::const_error!(io::ErrorKind::InvalidInput, "fs: bad frame offset"),
         fs_errors::PERMISSION_DENIED =>

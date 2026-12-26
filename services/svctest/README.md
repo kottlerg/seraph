@@ -933,14 +933,11 @@ too many or with a cap; and through each, an unknown label. The `svcmgr_publishe
 requires the published `svcmgr` SEND to be badged and the gate to refuse the publish and the
 handover through it for their missing right.
 
-Two phases, and `bootstrap_gate` below, check the gate of an endpoint svctest or its child serves
-with the shared code a service serves its own with. `recv_pool` requires a `RecvPool` to refuse an
+The `recv_pool` phase, and `bootstrap_gate` below, check the gate of an endpoint svctest serves with
+the shared code a service serves its own with. `recv_pool` requires a `RecvPool` to refuse an
 unknown label, a request with a word too few, one with a cap, one for a missing right and one for
-the badge's kind. `std_release_matched_by_open` has its fake file server send a `File`'s release
-SEND an unknown label, another label of the driver's and a release without its cookie or with a word
-too many, all that the SEND, which carries no `GRANT` and one badge, lets a driver send that std's
-release handler must refuse. init-logd has exited before svctest starts, so host tests check its
-table (`shared/ipc/src/init_log.rs`).
+the badge's kind. init-logd has exited before svctest starts, so host tests check its table
+(`shared/ipc/src/init_log.rs`).
 
 The `stopsrc_gate` phase skips when the staged fixture set does not declare `stopsrc`; declared, it
 requires the fixture's request gate to refuse, through `caps[32]`, an unknown label, each of the
@@ -1278,7 +1275,7 @@ unmatched token falls through to the normal run.
 | `end-queue-child`           | `process_tree` | `process_tree_end_queue` (end queue)       |
 | `exit-fault-child`          | `process_tree` | `process_tree_end_posted_once` (one post)  |
 | `logd-name-probe-child`     | `logd_restart` | `logd_restart` (named-sender refusals)      |
-| `release-child`             | `fs_std`       | `std_release_matched_by_open` (fake fs)     |
+| `session-files-child`       | `fs_std`       | `std_files_in_one_session` (fake fs)        |
 | `open-reclaim-child`        | `fs_opens`     | `fs_reclaims_dead_opens` (killed client)    |
 | `session-undeliverable-child` | `fs_opens` | `fs_reclaims_dead_opens` (failed session reply) |
 | `read-undeliverable-child` | `fs_opens` | `fs_reclaims_dead_opens` (failed memory-cap read replies) |

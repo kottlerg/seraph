@@ -501,7 +501,6 @@ Every entry here is `correct as is`; none is tracked.
 | `READ_INLINE_THRESHOLD`, `WRITE_INLINE_THRESHOLD` | `runtime/ruststd/src/sys/fs/seraph.rs` | 504 | ABI width (`MSG_DATA_WORDS_MAX`) | none | correct as is | Larger transfers use frames (#87) |
 | Rename name-sum limit | `runtime/ruststd/src/sys/fs/seraph.rs` | 496 B | ABI width (`MSG_DATA_WORDS_MAX`) | none | correct as is | None (#89) |
 | Path component limit | `runtime/ruststd/src/sys/fs/seraph.rs` | 255 (`MAX_NAME_LEN`) | ABI width (namespace protocol) | none | correct as is | None |
-| `READ_WAIT` | `runtime/ruststd/src/sys/fs/release_handler.rs` | 100 ms | ABI width (the driver's cooperative-release window) | none | correct as is | None |
 | Filesystem session sub-node max | `runtime/ruststd/src/sys/fs/session.rs` | none (`u64::MAX` at `CREATE_SUB_NODE`): one sub-node of the process's node per filesystem driver it opens files on, charged every page of its session with that driver | policy (a design decision: the process's node, and its ancestors, bound what its sessions charge, so the sub-node needs no max of its own, and a fixed max would cap the files a process can hold open whatever memory its creator granted it) | the sub-node's arena slots, charged as metadata to the process's node until the sub-node is freed (a page when they start one); then the session's first page at the first open on a driver, charged to the process's node | correct as is | None |
 | `KEPT_CLOSE_DRAIN` | `runtime/ruststd/src/sys/fs/session.rs` | 50 ms for one drain of the closes kept for `File`s dropped past their thread's call deadline | tuning (far above a driver's time to answer an `FS_CLOSE`; a close it stops stays kept for the next drain, so it bounds a wait, not a capacity) | none | correct as is | None |
 | `RESOLVE_WAIT_US` | `runtime/ruststd/src/sys/time/seraph.rs` | 100 ms | tuning (many registry round trips, on the kernel's clock) | none | correct as is | None |
@@ -809,7 +808,7 @@ Every entry here is `correct as is`; none is tracked.
 | svc-defs argv and env limit (`check_startup_blobs`) | `services/svcmgr/svc-defs/src/parse.rs` | argv and env together at most `ARGV_ENV_MAX_BYTES` | the process ABI's argv/env region | none | correct as is | None |
 | reconcile correlator (`ServiceTable::reserve`) | `services/svcmgr/src/definitions/reconcile.rs` | `DeathTag`, `(instance << 32) \| slot` | encoding artefact (slots are never reused; a stale post for a restarted instance is dropped on its instance) | none | correct as is | None |
 | endowment `CAPS_SLOTS`, `ROUND_DATA_WORDS`, `CAPS_ROUNDS` | `services/svcmgr/endowment/src/lib.rs` | 12 / `SUBSTRATE_HEADER_WORDS` + `NAME_WORDS` / derived | provably unreachable (enumerated roles; a round's name is bounded by the shared svcmgr name limit, `NAME_MAX`) | none | correct as is | None |
-| bootstrap badge, and the badge of a `File`'s SEND on its process's release endpoint | `shared/ipc/src/badge.rs` (`Badge::draw_client`) | 48 random bits of nonzero identity in the `u64` badge, a client badge with no right | ABI width (the badge's identity field) | none | correct as is | None |
+| bootstrap badge | `shared/ipc/src/badge.rs` (`Badge::draw_client`) | 48 random bits of nonzero identity in the `u64` badge, a client badge with no right | ABI width (the badge's identity field) | none | correct as is | None |
 
 ### vfsd and namespace
 

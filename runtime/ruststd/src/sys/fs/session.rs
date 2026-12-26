@@ -32,14 +32,16 @@
 //! `File` dropped when its thread cannot send the close (its call deadline
 //! has passed, or it has no IPC buffer) leaves the open cap here
 //! ([`keep_unclosed`]), and the next `File::open` or the exit hook sends the
-//! close ([`close_unclosed`]), so a process that goes on opening files does
-//! not accumulate opens it no longer reaches.
+//! close ([`close_unclosed`]), so a process that goes on opening files does not
+//! accumulate opens it no longer reaches. The open caps of the `File`s not yet
+//! dropped are noted here too ([`note_open`]), for the exit hook to close.
 
 use ipc::{IpcMessage, fs_errors, fs_labels, memmgr_errors, memmgr_labels};
 use syscall_abi::SyscallError;
 use fs_sessions::{Found, lookup};
 
 use crate::cell::Cell;
+use crate::collections::BTreeSet;
 use crate::io;
 use crate::os::seraph::checkpoint::{FILE, Held};
 use crate::os::seraph::{call_time_left, deadline_call, memmgr_call, memmgr_call_until_answered};
@@ -82,6 +84,37 @@ static UNCLOSED: Mutex<Vec<(u64, Held<FILE>)>> = Mutex::new(Vec::new());
 fn unclosed() -> MutexGuard<'static, Vec<(u64, Held<FILE>)>>
 {
     UNCLOSED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The open caps of the `File`s not yet dropped, which the exit hook closes
+/// (`close_open_files`). They are slots of this process's `CSpace`, so a
+/// restore forgets them ([`rebind_fs_sessions`]).
+// restore: rebound
+static OPENS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+fn opens() -> MutexGuard<'static, BTreeSet<u64>>
+{
+    OPENS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Note `open_cap`, the open cap of a new `File`, for the exit hook.
+pub(crate) fn note_open(open_cap: u64)
+{
+    opens().insert(open_cap);
+}
+
+/// Forget `open_cap`, whose `File` is dropping. Called before the cap is
+/// deleted, since its slot can then hold another `File`'s open.
+pub(crate) fn forget_open(open_cap: u64)
+{
+    opens().remove(&open_cap);
+}
+
+/// The open caps noted and not forgotten: a copy, so the caller's IPC runs with
+/// the lock free.
+pub(crate) fn open_caps() -> Vec<u64>
+{
+    opens().iter().copied().collect()
 }
 
 /// Keep `open_cap`, an open cap whose `FS_CLOSE` the dropping thread could
@@ -168,12 +201,14 @@ pub(crate) fn close_unclosed(ipc_buf: *mut u64)
 /// (docs/checkpoint-restore.md § Restore entry and handle rebinding): their
 /// caps name slots of the captured process, and their nodes' handle states
 /// went with it. Nothing is deleted or released; the next open starts a new
-/// session. The kept unclosed opens ([`UNCLOSED`]) are forgotten with them,
-/// though a quiesce point leaves none, since each refuses it.
+/// session. The opens noted ([`OPENS`]) and the unclosed ones kept
+/// ([`UNCLOSED`]) are forgotten with them, though a quiesce point leaves none,
+/// since each refuses it.
 // restore: reset
 pub(crate) fn rebind_fs_sessions()
 {
     SESSIONS.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    OPENS.lock().unwrap_or_else(PoisonError::into_inner).clear();
     UNCLOSED.lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
 

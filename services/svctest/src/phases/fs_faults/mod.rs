@@ -417,9 +417,9 @@ fn unmount_busy_while_open_live()
     let fs = OwnFatfs::start(&disk);
     let live = create_with_content(fs.root, b"U1LIVE.TXT");
     let dead = create_with_content(fs.root, b"U1DEAD.TXT");
-    let open = fs_open(live, 0, ipc_buf).expect("U1: FS_OPEN of the live open");
+    let open = fs_open(live, ipc_buf).expect("U1: FS_OPEN of the live open");
     let (session, dead_liveness, dead_node) = own_session(dead, "U1: the dead session's node");
-    let dead_open = fs_open_in(dead, session, 0, ipc_buf).expect("U1: FS_OPEN of the dead open");
+    let dead_open = fs_open_in(dead, session, ipc_buf).expect("U1: FS_OPEN of the dead open");
     // The dead open's client is gone once no copy of its session's liveness
     // cap is left outside the driver.
     let _ = syscall::cap_delete(dead_liveness);
@@ -468,7 +468,7 @@ fn unmount_forced_releases_opens()
     let fs = OwnFatfs::start(&disk);
     let file = create_with_content(fs.root, b"U2.TXT");
     let (session, liveness, node) = own_session(file, "U2: the session's node");
-    let open = fs_open_in(file, session, 0, ipc_buf).expect("U2: FS_OPEN");
+    let open = fs_open_in(file, session, ipc_buf).expect("U2: FS_OPEN");
     let (page, _) = fs_read_memory(open, 0, 1, ipc_buf).expect("U2: FS_READ_MEMORY");
     assert_ne!(page, 0, "U2: FS_READ_MEMORY returned no page");
 

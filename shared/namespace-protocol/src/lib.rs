@@ -352,9 +352,8 @@ pub trait NamespaceBackend
         dst: &mut [u8],
     ) -> Result<usize, NsError>;
 
-    /// Memory-cap read: return a Memory cap covering a page that holds
-    /// `file`'s bytes at `offset`, with `cookie` recorded for cooperative
-    /// release.
+    /// Memory-cap read: return a Memory cap covering a page that holds `file`'s
+    /// bytes at `offset`, with `cookie` recorded for its release.
     ///
     /// # Errors
     ///
@@ -368,9 +367,8 @@ pub trait NamespaceBackend
     ) -> Result<MemoryReply, NsError>;
 
     /// Best-effort release of a previously-issued page for `file`
-    /// keyed by `cookie`. A cookie not currently outstanding is
-    /// silently ignored. Drives the cooperative-release side of the
-    /// eviction protocol.
+    /// keyed by `cookie`. A cookie not currently outstanding is silently
+    /// ignored.
     fn release_memory(&mut self, file: NodeId, cookie: u64);
 
     /// Best-effort cleanup hint when a holder is closing its cap on
@@ -1016,12 +1014,11 @@ fn walk_path<B: NamespaceBackend>(
 /// [`NsError::OutOfResources`] when `cap_derive_badge` fails.
 fn mint_node_cap(endpoint: u64, node: NodeId, rights: NamespaceRights) -> Result<u64, NsError>
 {
-    // SEND_GRANT lets the holder attach caps to IPC requests through the
-    // node cap (e.g. the session cap and the release-endpoint SEND that travel
-    // in `caps[0]` and `caps[1]` of `FS_OPEN`, or `FS_WRITE_MEMORY`'s source
-    // page), across a mount as on this server. It does not widen authority:
-    // the recipient still validates every received cap. SEND-only would force
-    // the kernel to reject any cap-bearing IPC.
+    // SEND_GRANT lets the holder attach caps to IPC requests through the node
+    // cap (e.g. the session cap that travels in `caps[0]` of `FS_OPEN`, or
+    // `FS_WRITE_MEMORY`'s source page), across a mount as on this server. It
+    // does not widen authority: the recipient still validates every received
+    // cap. SEND-only would force the kernel to reject any cap-bearing IPC.
     syscall::cap_derive_badge(
         endpoint,
         syscall_abi::RIGHTS_EP_SEND_GRANT,

@@ -539,8 +539,7 @@ impl Apps
     /// `FS_OPEN` on a file's node cap: the file's length and its tree
     /// file's top node checked against its line, a page for each level of
     /// its tree charged through the session's handle, and an open in the
-    /// session the request's session cap names, with the release SEND it
-    /// carries; its open cap in the reply.
+    /// session the request's session cap names; its open cap in the reply.
     pub(super) fn open(
         &self,
         request: &Request<'_, '_>,
@@ -557,7 +556,7 @@ impl Apps
                 return None;
             }
         };
-        let (session, release_send) = match request_session(request.admitted.caps(), self.endpoint)
+        let session = match request_session(request.admitted.caps(), self.endpoint)
         {
             Ok(session) => session,
             Err(code) =>
@@ -570,7 +569,6 @@ impl Apps
             node_id: request.node,
             rights: request.rights,
             service: self.endpoint,
-            release_send,
         };
         match self.open_file(session, app, served, open, sweeps)
         {
@@ -592,7 +590,7 @@ impl Apps
     }
 
     /// [`Self::open`]'s steps: the open's id and its cap, or the code to
-    /// answer, nothing of the open kept and its release SEND deleted.
+    /// answer, nothing of the open kept.
     fn open_file(
         &self,
         session: u64,
@@ -611,12 +609,12 @@ impl Apps
         }
         if self.state().opens.len() >= OPENS_MAX
         {
-            return Err(open.refuse(ipc::fs_errors::TOO_MANY_OPEN));
+            return Err(ipc::fs_errors::TOO_MANY_OPEN);
         }
         let Some(handle) = self.sessions().charge_handle(session)
         else
         {
-            return Err(open.refuse(ipc::fs_errors::INVALID_BADGE));
+            return Err(ipc::fs_errors::INVALID_BADGE);
         };
         let opened = match served
         {
@@ -624,15 +622,14 @@ impl Apps
                 .open_line(app, line, handle)
                 .map(|line| Opened::Line(Box::new(line))),
             Served::Seal(seal) => self.seal_store_file(app, &seal).map(|_| Opened::Seal(seal)),
-        }
-        .map_err(|code| open.refuse(code))?;
+        }?;
         let fail = |opened: Opened, code| {
             opened.release(&mut self.state().window);
             code
         };
         if self.state().opens.try_reserve(1).is_err()
         {
-            return Err(fail(opened, open.refuse(ipc::fs_errors::OUT_OF_MEMORY)));
+            return Err(fail(opened, ipc::fs_errors::OUT_OF_MEMORY));
         }
         let id = match record_open(session, open, &self.sessions, self)
         {
@@ -647,7 +644,6 @@ impl Apps
         let Some(cap) = open.mint(id)
         else
         {
-            // Closing the open deletes its release SEND.
             self.sessions().close(OpenRef(id));
             self.drop_ended_opens();
             return Err(ipc::fs_errors::IO_ERROR);

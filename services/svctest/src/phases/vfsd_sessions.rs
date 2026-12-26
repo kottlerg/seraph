@@ -908,7 +908,7 @@ fn driver_caps_phase(caps: &Caps)
     let (fs_session_cap, liveness) = fs_session(file, charge_handle(fs_node, phase), ipc_buf)
         .unwrap_or_else(|e| panic!("{phase}: FS_SESSION replied {e:#x}"));
     let _ = syscall::cap_delete(liveness);
-    let opened = fs_open_in(file, fs_session_cap, 0, ipc_buf)
+    let opened = fs_open_in(file, fs_session_cap, ipc_buf)
         .unwrap_or_else(|e| panic!("{phase}: FS_OPEN replied {e:#x}"));
     let owner = owner_root(minter, &session, OWNER, vfsd_errors::SUCCESS).unwrap_or(0);
     // vfsd's roots are minted on the session's endpoint, the driver's caps on

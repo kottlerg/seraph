@@ -93,18 +93,13 @@ pager and the image is `ET_DYN`, registers the main-thread stack's demand-growth
 rustc-synthesised `main`, which drives `std::rt::lang_start` and the binary's idiomatic
 `fn main()`; when `main` returns, `_start` sends `FS_CLOSE` for every `std::fs::File` still open,
 and for every open of a `File` dropped past its thread's call deadline (§ Call deadline),
-closes the stdio pipes, and exits the process with its return code. `std::process::exit` runs
-the same two steps before its exit syscall, so the fs driver drops the opens, and the release
-SENDs they hold, of `File`s the process never drops
-([services/fs/docs/fs-driver-protocol.md](../../services/fs/docs/fs-driver-protocol.md)
+closes the stdio pipes, and exits the process with its return code. `std::process::exit` runs the
+same two steps before its exit syscall, so the fs driver drops the opens of `File`s the process
+never drops ([services/fs/docs/fs-driver-protocol.md](../../services/fs/docs/fs-driver-protocol.md)
 § Label 18). A crash or a kill runs neither, and sends no `FS_CLOSE`. Each open is made in the
-process's session with its driver, whose liveness cap the process's `CSpace` takes with it, so
-the driver releases such an open, with its release SEND, when it ends the session at the sweep
-memmgr's signal of the process's death starts (§ Filesystem sessions). Until then the endpoint that
-SEND names outlives the process, and memmgr holds the frame it lives in out of its pool until the
-SEND goes
-([services/memmgr/docs/memory-pool.md](../../services/memmgr/docs/memory-pool.md#reclamation) §
-Reclamation).
+process's session with its driver, whose liveness cap the process's `CSpace` takes with it, so the
+driver releases such an open when it ends the session at the sweep memmgr's signal of the process's
+death starts (§ Filesystem sessions).
 
 `std::os::seraph::StartupInfo` is std's own type, not a re-export of `process_abi::StartupInfo`
 (which only memmgr's bespoke runtime constructs); a binary reads it through
@@ -663,9 +658,9 @@ only in a session, which names that node
   open that the max of the process's node, or of an ancestor's, refuses fails with
   `ErrorKind::QuotaExceeded` (the driver's `LIMIT`), and the other clients of the driver go on.
 - **The open.** `FS_OPEN` carries a SEND-only copy of the session cap, without the Identify right,
-  in `caps[0]` and the `File`'s release SEND in `caps[1]`; the reply carries the open cap alone.
+  in `caps[0]`, its one cap; the reply carries the open cap alone.
 - **The create.** `create` and `create_new` send one `FS_CREATE` with `CREATE_OPEN` on the parent
-  directory's cap, carrying the same two caps, with the session taken first; `create` adds
+  directory's cap, carrying the same cap, with the session taken first; `create` adds
   `CREATE_OPEN_EXISTING`, so the driver opens a file of that name that already exists. The driver
   records the open before it writes the entry, so a session start or an open the process's node
   refuses fails the call with no file created. The kernel moves a cap only through a cap that
@@ -1200,30 +1195,27 @@ does (`FILE_REQUEST_DEADLINE_MS`, 30 s, and for a fatal service's read up to 194
 
 ## Runtime threads
 
-The runtime starts three threads of its own. `std::os::seraph::log::send_from_thread` starts the
+The runtime starts two threads of its own. `std::os::seraph::log::send_from_thread` starts the
 process's log sender (§ Held log lines), which waits for messages to send. `Command::spawn` starts a
 child's death bridge for a child with any piped standard stream (`bridge_main` in
 `src/sys/process/seraph.rs`): it waits on the child's end, then marks the pipes' peer dead, rings
-their notifications, and completes `Child::wait` (§ Pipes). The process's first `std::fs::File` open
-starts the fs release handler, which serves a filesystem driver's `FS_RELEASE_MEMORY`, checked
-through the request gate first (`src/sys/fs/release_handler.rs`, `ipc::fs_release`), though no
-driver sends one. All three are spawned through `thread::runtime_spawn` (`src/os/seraph.rs`), which
-leaves them out of the application's thread count (§ Checkpoint) and returns only once the new
-thread is at its wait: the thread's main signals its spawner right before its first blocking wait,
-and runs nothing between the signal and the wait but the signal's own store and wake. What the wait
-itself needs it makes before the signal: the log sender, which waits on a condition variable, makes
-its park notification (§ Synchronization primitives) by a park of no time, so the wait takes no
-memory from the heap.
+their notifications, and completes `Child::wait` (§ Pipes). Both are spawned through
+`thread::runtime_spawn` (`src/os/seraph.rs`), which leaves them out of the application's thread
+count (§ Checkpoint) and returns only once the new thread is at its wait: the thread's main signals
+its spawner right before its first blocking wait, and runs nothing between the signal and the wait
+but the signal's own store and wake. What the wait itself needs it makes before the signal: the log
+sender, which waits on a condition variable, makes its park notification (§ Synchronization
+primitives) by a park of no time, so the wait takes no memory from the heap.
 
 Every page a runtime thread touches on its way to its wait is therefore charged to the process
-before `Command::spawn`, the first open, or `send_from_thread` returns: its demand stack's top chunk
-above all, the `DEMAND_CHUNK_PAGES` (16) pages its first instruction faults in (§ Spawned-thread
-stacks; [memmgr's Memory Pool](../../services/memmgr/docs/memory-pool.md) § Demand faults). At its
-wait it touches nothing; it runs again only when it wakes, the death bridge on the child's end, the
-release handler on a driver's release, and the log sender on a queued message. A process that reads
-its own account (`QUERY_MEMORY_USAGE`) after a spawn returns thus finds the spawn's whole charge,
-which svctest's `crashd_live_core` phase checks with the death bridge kept off every CPU until the
-spawner blocks ([services/fixtures/crashme/README.md](../../services/fixtures/crashme/README.md)).
+before `Command::spawn` or `send_from_thread` returns: its demand stack's top chunk above all, the
+`DEMAND_CHUNK_PAGES` (16) pages its first instruction faults in (§ Spawned-thread stacks; [memmgr's
+Memory Pool](../../services/memmgr/docs/memory-pool.md) § Demand faults). At its wait it touches
+nothing; it runs again only when it wakes, the death bridge on the child's end and the log sender on
+a queued message. A process that reads its own account (`QUERY_MEMORY_USAGE`) after a spawn
+returns thus finds the spawn's whole charge, which svctest's `crashd_live_core` phase checks with
+the death bridge kept off every CPU until the spawner blocks
+([services/fixtures/crashme/README.md](../../services/fixtures/crashme/README.md)).
 
 The wait covers the thread's registration with procmgr (§ Thread registration), which the thread
 makes under its spawner's call deadline, if any (§ Call deadline), so a deadline that bounds the
@@ -1263,18 +1255,16 @@ trust to answer, as crashd bounds a fault's report and a core dump
   dropped line from the log. Such a call may have reached its server, which may have acted on it,
   and whose reply then finds no caller. A spawn's wait for its child's bootstrap requests
   (§ Bootstrap caps), which is a receive, ends at the deadline too, and fails the spawn `TimedOut`.
-  The runtime thread that a piped `Command::spawn` or a process's first `File::open` starts
-  (§ Runtime threads) makes its registration with procmgr under the caller's deadline, so the
-  call's wait for that thread to reach its wait ends by the deadline too. A registration the
-  deadline cuts before procmgr received it leaves the thread unregistered, and one cut after has
-  been carried out (§ Thread registration). A `File` dropped past
-  the deadline sends no `FS_CLOSE`: the session table keeps its open cap, and the process's next
-  `File::open`, or its exit hook, sends the close within a bound of its own for the whole drain
-  (`KEPT_CLOSE_DRAIN`) and that thread's deadline, whichever ends first, so a thread with no
-  deadline does not wait without limit on a driver that did not answer; a close the bound stops
-  stays kept. Until then the
-  open stays in the process's session with its driver, its records charged to the process's node,
-  and counts as an open `File` for a quiesce point (§ Checkpoint)
+  The runtime thread that a piped `Command::spawn` starts (§ Runtime threads) makes its registration
+  with procmgr under the caller's deadline, so the call's wait for that thread to reach its wait
+  ends by the deadline too. A registration the deadline cuts before procmgr received it leaves the
+  thread unregistered, and one cut after has been carried out (§ Thread registration). A `File`
+  dropped past the deadline sends no `FS_CLOSE`: the session table keeps its open cap, and the
+  process's next `File::open`, or its exit hook, sends the close within a bound of its own for the
+  whole drain (`KEPT_CLOSE_DRAIN`) and that thread's deadline, whichever ends first, so a thread
+  with no deadline does not wait without limit on a driver that did not answer; a close the bound
+  stops stays kept. Until then the open stays in the process's session with its driver, its records
+  charged to the process's node, and counts as an open `File` for a quiesce point (§ Checkpoint)
   ([Filesystem Driver Protocol](../../services/fs/docs/fs-driver-protocol.md) § Label 23:
   `FS_SESSION`).
 - **Not bounded.** The calls to memmgr (the heap, the stacks, the registration of demand-paged
@@ -1540,13 +1530,12 @@ runtime's `checkpoint::Held` type: the count is taken when the value is made and
 dropped, so it cannot drift from the values alive. A value the application forgets (`mem::forget`)
 keeps its count, and every later `quiesce` of the process is refused; that is accepted, as the leak
 of the capability is. The runtime's own threads (§ Runtime threads) are spawned through
-`thread::runtime_spawn` and not counted: their spawn returns once they are at their wait. The fs
-release handler and a child's death bridge are idle there whenever the counts are zero. The log
-sender (§ Log sender) is not while it holds a line, and would then write the process's memory
-through the point, so `quiesce` first gives it `LOG_CALL_TIMEOUT_MS`, or `timeout` when that is
-shorter, to send what it holds, and is refused when it has not. The filesystem session table
-(§ Filesystem sessions) keeps its sessions' caps past a quiesce point in a `rebound` static, which
-the restore entry forgets.
+`thread::runtime_spawn` and not counted: their spawn returns once they are at their wait. A child's
+death bridge is idle there whenever the counts are zero. The log sender (§ Log sender) is not while
+it holds a line, and would then write the process's memory through the point, so `quiesce` first
+gives it `LOG_CALL_TIMEOUT_MS`, or `timeout` when that is shorter, to send what it holds, and is
+refused when it has not. The filesystem session table (§ Filesystem sessions) keeps its sessions'
+caps past a quiesce point in a `rebound` static, which the restore entry forgets.
 
 ### Restore classes
 

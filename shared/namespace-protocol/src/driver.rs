@@ -308,7 +308,7 @@ const ROWS: [Row<DriverOp>; 30] = {
             NODE,
             ANY_RIGHT,
             none,
-            Count::between(0, 2),
+            Count::between(0, 1),
         ),
         row(
             Op::Close,
@@ -380,7 +380,7 @@ const ROWS: [Row<DriverOp>; 30] = {
             NODE,
             mutate,
             name,
-            Count::between(0, 2),
+            Count::between(0, 1),
         ),
         row(
             Op::Remove,
@@ -506,9 +506,8 @@ const ROWS: [Row<DriverOp>; 30] = {
 /// endpoint against.
 pub const TABLE: Table<DriverOp, DriverLayout> = Table::new(&ROWS);
 
-/// Every label [`TABLE`] serves: every request label a driver answers on
-/// its namespace endpoint. `FS_RELEASE_ACK` and `END_OF_DIR` are reply
-/// labels, never a driver's request.
+/// Every label [`TABLE`] serves: every request label a driver answers on its
+/// namespace endpoint. `END_OF_DIR` is a reply label, never a driver's request.
 pub const LABELS: [u64; 26] = [
     ns_labels::NS_LOOKUP,
     ns_labels::NS_STAT,
@@ -855,11 +854,24 @@ mod tests
         );
         let create = fs_labels::FS_CREATE | (5 << 16) | fs_labels::CREATE_OPEN;
         assert_eq!(
-            admit(create, node(rights::MUTATE_DIR), 1, 2),
+            admit(create, node(rights::MUTATE_DIR), 1, 1),
             Ok(DriverOp::Create)
         );
         assert_eq!(
-            admit(create, node(rights::MUTATE_DIR), 1, 3),
+            admit(create, node(rights::MUTATE_DIR), 1, 2),
+            Err(Refusal::CapCount)
+        );
+        // An open carries its session cap alone. One whose transfer failed
+        // arrives with none, and its handler refuses it.
+        for caps in [0, 1]
+        {
+            assert_eq!(
+                admit(fs_labels::FS_OPEN, node(rights::READ), 0, caps),
+                Ok(DriverOp::Open)
+            );
+        }
+        assert_eq!(
+            admit(fs_labels::FS_OPEN, node(rights::READ), 0, 2),
             Err(Refusal::CapCount)
         );
         assert_eq!(
@@ -885,7 +897,7 @@ mod tests
             Err(Refusal::WrongKind)
         );
         assert_eq!(
-            admit(fs_labels::FS_RELEASE_ACK, open(rights::READ), 0, 0),
+            admit(fs_labels::END_OF_DIR, open(rights::READ), 0, 0),
             Err(Refusal::UnknownLabel)
         );
     }

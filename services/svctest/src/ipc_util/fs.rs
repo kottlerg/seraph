@@ -185,36 +185,27 @@ pub fn fs_read_bytes(
 
 /// `FS_OPEN` on file node cap `node_cap` in svctest's own session with the
 /// node's driver, the one std keeps (`std::os::seraph::fs::session_for`,
-/// runtime/ruststd/README.md § Filesystem sessions), carrying `release` (a
-/// release endpoint SEND, moved to fatfs) in `caps[1]` when it is non-zero.
-/// Returns the open cap, or the wire error code (`u64::MAX` when the session
-/// cannot be had or the call fails).
-pub fn fs_open(node_cap: u64, release: u64, ipc_buf: *mut u64) -> Result<u64, u64>
+/// runtime/ruststd/README.md § Filesystem sessions). Returns the open cap, or
+/// the wire error code (`u64::MAX` when the session cannot be had or the call
+/// fails).
+pub fn fs_open(node_cap: u64, ipc_buf: *mut u64) -> Result<u64, u64>
 {
     let copy = std::os::seraph::fs::session_for(node_cap).map_err(|_| u64::MAX)?;
-    send_open(node_cap, copy, release, ipc_buf)
+    send_open(node_cap, copy, ipc_buf)
 }
 
-/// Send `FS_OPEN` on `node_cap` carrying `session`, a session cap copy
-/// moved to the driver, in `caps[0]` and `release` in `caps[1]` when it is
-/// non-zero; each is deleted when the kernel did not move it.
-fn send_open(node_cap: u64, session: u64, release: u64, ipc_buf: *mut u64) -> Result<u64, u64>
+/// Send `FS_OPEN` on `node_cap` carrying `session`, a session cap copy moved to
+/// the driver, in `caps[0]`; it is deleted when the kernel did not move it.
+fn send_open(node_cap: u64, session: u64, ipc_buf: *mut u64) -> Result<u64, u64>
 {
-    let mut builder = ipc::IpcMessage::builder(ipc::fs_labels::FS_OPEN).cap(session);
-    if release != 0
-    {
-        builder = builder.cap(release);
-    }
-    let msg = builder.build();
+    let msg = ipc::IpcMessage::builder(ipc::fs_labels::FS_OPEN)
+        .cap(session)
+        .build();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(node_cap, &msg, ipc_buf) };
     // A cap the kernel did not move is still svctest's; a moved one's
     // handle is stale, and the delete is refused.
     let _ = syscall::cap_delete(session);
-    if release != 0
-    {
-        let _ = syscall::cap_delete(release);
-    }
     let reply = reply.map_err(|_| u64::MAX)?;
     if reply.label != ipc::fs_errors::SUCCESS
     {
@@ -260,13 +251,10 @@ pub fn fs_session(node_cap: u64, handle: u64, ipc_buf: *mut u64) -> Result<(u64,
     }
 }
 
-/// `FS_OPEN` on file node cap `node_cap` in the session `session` names: a
-/// copy of the session cap in `caps[0]`, and `release` (a release endpoint
-/// SEND, moved to fatfs) in `caps[1]` when it is non-zero. Returns the open
-/// cap, the reply's one cap (services/fs/docs/fs-driver-protocol.md
-/// § Label 18), or the wire error code.
-pub fn fs_open_in(node_cap: u64, session: u64, release: u64, ipc_buf: *mut u64)
--> Result<u64, u64>
+/// `FS_OPEN` on file node cap `node_cap` in the session `session` names: a copy
+/// of the session cap in `caps[0]`. Returns the open cap, the reply's one cap
+/// (services/fs/docs/fs-driver-protocol.md § Label 18), or the wire error code.
+pub fn fs_open_in(node_cap: u64, session: u64, ipc_buf: *mut u64) -> Result<u64, u64>
 {
     let copy = syscall::cap_copy(
         session,
@@ -274,7 +262,7 @@ pub fn fs_open_in(node_cap: u64, session: u64, release: u64, ipc_buf: *mut u64)
         syscall::RIGHTS_EP_SEND,
     )
     .map_err(|_| u64::MAX)?;
-    send_open(node_cap, copy, release, ipc_buf)
+    send_open(node_cap, copy, ipc_buf)
 }
 
 /// `FS_CLOSE` on `cap`; returns the reply label (`u64::MAX` when the call
@@ -318,4 +306,43 @@ pub fn fs_release_memory(open: u64, cookie: u64, ipc_buf: *mut u64) -> u64
         .build();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
     unsafe { ipc::ipc_call(open, &msg, ipc_buf) }.map_or(u64::MAX, |r| r.label)
+}
+
+/// Check that the driver `server` refuses, by its request gate, an `FS_OPEN` on
+/// the node cap `node`, which carries `GRANT`, that carries a second
+/// capability, and deletes both: an open is made in a session and takes its cap
+/// alone (services/fs/docs/fs-driver-protocol.md § Label 18). `phase` names the
+/// caller in a failure.
+pub fn second_open_cap_refused(node: u64, server: &str, phase: &str, ipc_buf: *mut u64)
+{
+    let endpoint = std::os::seraph::create_endpoint()
+        .unwrap_or_else(|| panic!("{phase}: creating an endpoint to copy failed"));
+    let [first, second] = [(); 2].map(|()| {
+        syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND)
+            .unwrap_or_else(|e| panic!("{phase}: copying the endpoint's cap failed: {e}"))
+    });
+    let msg = ipc::IpcMessage::builder(ipc::fs_labels::FS_OPEN)
+        .cap(first)
+        .cap(second)
+        .build();
+    // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(node, &msg, ipc_buf) }
+        .unwrap_or_else(|e| panic!("{phase}: {server}'s FS_OPEN with two caps failed: {e}"));
+    assert_eq!(
+        (reply.label, ipc::gate::refusal_of(&reply)),
+        (
+            ipc::gate::REQUEST_REFUSED,
+            Some(ipc::gate::Refusal::CapCount)
+        ),
+        "{phase}: {server}'s FS_OPEN with two caps replied {:#x}",
+        reply.label
+    );
+    // The call moved both caps, so what refers to the endpoint besides
+    // svctest's own cap is a cap the driver kept.
+    assert_eq!(
+        syscall::cap_info(endpoint, syscall::CAP_INFO_SOLE_REFERENCE),
+        Ok(1),
+        "{phase}: {server} kept a cap of the FS_OPEN it refused"
+    );
+    let _ = syscall::cap_delete(endpoint);
 }

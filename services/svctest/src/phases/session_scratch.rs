@@ -18,7 +18,10 @@
 
 use std::time::Instant;
 
+use svctest_fixtures::apps::LEADER_APP;
+
 use super::sessiond::{POLL, ROOT_DEATH_WAIT, Session, answers, hold_roots, serves_a_directory};
+use crate::ipc_util::fs::second_open_cap_refused;
 
 /// The services layer's profile whose sessions keep their owner's storage in
 /// memory (`rootfs/system/config/sessiond/tests/scratch.profile`).
@@ -43,12 +46,35 @@ fn run(session: &mut Session, line: &str, printed: &str, phase: &str)
     session.expect(printed, phase);
 }
 
+/// Check that the server of the view's writable trees, of whose roots `tree` is
+/// one, and the server of its app trees each refuse an `FS_OPEN` that carries a
+/// second capability.
+fn second_open_caps_refused(view: u64, tree: u64, phase: &str)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let rights = u64::from(namespace_protocol::NamespaceRights::ALL.raw());
+    let (apps, _, _) = crate::ipc_util::ns::ns_lookup(view, b"apps", rights, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of apps on the view replied {e:#x}"));
+    // `/apps` is the view's own directory; each app's tree under it is the app
+    // server's.
+    let (app, _, _) = crate::ipc_util::ns::ns_lookup(apps, LEADER_APP.as_bytes(), rights, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of apps/{LEADER_APP} replied {e:#x}"));
+    second_open_cap_refused(tree, "the view's tree server", phase, ipc_buf);
+    second_open_cap_refused(app, "the view's app server", phase, ipc_buf);
+    for cap in [apps, app]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
 /// A session of the operator profile, whose owner storage is on disk:
 ///
 /// - its leader writes a file in `/temp` and reads it back, writes one in
 ///   `/scratch` and one in `/runtime`, and each tree lists its own file
 ///   alone, so no tree is another's directory; the `/temp` file removed
 ///   reads as missing;
+/// - the server of these trees, and the one of the view's app trees, each refuse
+///   an `FS_OPEN` that carries a second capability;
 /// - the root of each tree, walked to from the view's root, serves a
 ///   directory while the session runs, and none answers once the session
 ///   has ended: sessiond revoked the original of the view service's tmpfs
@@ -79,6 +105,7 @@ fn trees_apart(operator: u64, phase: &str)
         );
         cap
     });
+    second_open_caps_refused(view, roots[0], phase);
     let _ = syscall::cap_delete(view);
     run(
         &mut session,

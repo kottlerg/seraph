@@ -223,8 +223,8 @@ pub fn fs_removed_node_id_stays_dead_phase(_: &Caps)
 
     let (cap_a, _) = fs_create(svctest, name_a, ipc_buf).expect("FS_CREATE epocha failed");
     fs_write_inline(cap_a, 0, b"AAAA", ipc_buf).expect("FS_WRITE epocha failed");
-    let closed = fs_open(cap_a, 0, ipc_buf).expect("FS_OPEN epocha");
-    let live = fs_open(cap_a, 0, ipc_buf).expect("FS_OPEN epocha again");
+    let closed = fs_open(cap_a, ipc_buf).expect("FS_OPEN epocha");
+    let live = fs_open(cap_a, ipc_buf).expect("FS_OPEN epocha again");
     assert_eq!(
         fs_close(closed, ipc_buf),
         ipc::fs_errors::SUCCESS,
@@ -305,7 +305,7 @@ pub fn fs_rights_attenuation_phase(_: &Caps)
     std::os::seraph::log!("fs_rights_attenuation: FS_READ refused on STAT-only cap");
 
     // An open of the STAT-only cap carries its rights and no more.
-    let stat_open = fs_open(stat_cap, 0, ipc_buf)
+    let stat_open = fs_open(stat_cap, ipc_buf)
         .expect("fs_rights_attenuation: FS_OPEN of the STAT-only cap failed");
     driver_gate(stat_open, "fatfs", "fs_rights_attenuation")
         .refuses_missing_right(ipc::fs_labels::FS_READ_MEMORY);
@@ -1292,12 +1292,12 @@ pub fn fs_long_name_insert_phase(_: &Caps)
     let _ = syscall::cap_delete(svctest);
 }
 
-/// `FS_READ_MEMORY` at `offset` with `cookie` through a fresh open of file
-/// node cap `cap`, opting out of cooperative release. Returns `bytes_valid`
-/// after releasing the page it returned, if any, and closing the open.
+/// `FS_READ_MEMORY` at `offset` with `cookie` through a fresh open of file node
+/// cap `cap`. Returns `bytes_valid` after releasing the page it returned, if
+/// any, and closing the open.
 fn read_memory_bytes_valid(cap: u64, offset: u64, cookie: u64, ipc_buf: *mut u64) -> u64
 {
-    let open = fs_open(cap, 0, ipc_buf).expect("FS_OPEN for FS_READ_MEMORY");
+    let open = fs_open(cap, ipc_buf).expect("FS_OPEN for FS_READ_MEMORY");
     let (page, bytes_valid) = fs_read_memory(open, offset, cookie, ipc_buf)
         .unwrap_or_else(|e| panic!("FS_READ_MEMORY at {offset} status {e}"));
     if page != 0
@@ -1402,8 +1402,8 @@ pub fn fs_carried_caps_dropped_phase(_: &Caps)
     // the pages the cache already holds. The slots free when the requests
     // start are at most that funding (about the slot ceiling) plus the few
     // slot pages a funding rounds up to, and what earlier phases took and gave
-    // back: the release SEND of each open, two for each lent page, and the
-    // three of each session (the reclaim phase starts sessions until a
+    // back: two for each lent page, one for each page of a session's records,
+    // and the three of each session (the reclaim phase starts sessions until a
     // scheduled sweep, at most twice `fs_session::sweep::SWEEP_FLOOR` in a
     // svctest boot). Four times the ceiling and 1024 more clears that at every
     // RAM size.

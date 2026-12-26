@@ -15,18 +15,17 @@
 //! drop teardown, procmgr's teardown of a
 //! child whose create reply it cannot deliver, procmgr's death forward to
 //! logd, procmgr's post of a process's end to its end queue and, once, to its
-//! death relay, the fs release handler's cookie matching, fatfs's release of
-//! the open of a killed client and of one whose open reply it cannot deliver,
-//! fatfs's return of the session pages of a client that dies holding a
-//! session, virtio-blk's end of the registered region of a client that dies,
-//! memmgr's hold on a dead child's frame that a live kernel object still
-//! occupies, memmgr's hold of a child to the memory max its creator
-//! set, its commitment of a heap's growth, memmgr's eviction of a child's cold
-//! pages and their restore, a child's attachment of a memory object, its call
-//! of an executable one, procmgr's snapshot of a live child, its refusal of a
-//! child's thread registrations past its bound, its registration of a child as
-//! the crash service, and what a mapped lent page reads across a forced
-//! unmount.
+//! death relay, std's opens of its files in one session, fatfs's release of the
+//! open of a killed client and of one whose open reply it cannot deliver,
+//! fatfs's return of the session pages of a client that dies holding a session,
+//! virtio-blk's end of the registered region of a client that dies, memmgr's
+//! hold on a dead child's frame that a live kernel object still occupies,
+//! memmgr's hold of a child to the memory max its creator set, its commitment
+//! of a heap's growth, memmgr's eviction of a child's cold pages and their
+//! restore, a child's attachment of a memory object, its call of an executable
+//! one, procmgr's snapshot of a live child, its refusal of a child's thread
+//! registrations past its bound, its registration of a child as the crash
+//! service, and what a mapped lent page reads across a forced unmount.
 //!
 //! Three roles are launched by svcmgr from a test recipe, not spawned by a
 //! phase, so each argv token must match its recipe's `argv`: `reboot`, from

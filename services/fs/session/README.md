@@ -29,7 +29,7 @@ The crate owns:
   `charged::release_page` gives it back (`RELEASE_MEMORY_CAPS`).
 - The table: `sessions::Sessions` puts the pool behind the operations a driver calls under one
   lock, and makes the cap calls each takes (the liveness inquiry, the revocation of a client's cap
-  on a lent page and of a session's liveness copies, the deletion of an open's release SEND).
+  on a lent page and of a session's liveness copies).
 - The request steps: `request` holds `FS_SESSION` after the driver's node check, the session and the
   record of an `FS_OPEN`, the page an `FS_READ_MEMORY` lends (`request::lend_page`), the liveness
   Notification, and the mint of the session and open caps on the endpoint the driver passes.

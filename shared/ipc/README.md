@@ -180,8 +180,6 @@ from `stop_labels::rows`. The requests served this way are:
   sessions' endpoints (`namespace_protocol::driver::TABLE`);
 - a filesystem driver's on its service endpoint and its per-session endpoints
   (`namespace_protocol::driver::TABLE`);
-- a filesystem driver's on a process's release endpoint, which std's release handler serves
-  (`fs_release::TABLE`);
 - the faults memmgr redirects to swapd (`swapd_labels::TABLE`);
 - devmgr's on its registry, its drivers' query endpoints and its DMA endpoint
   (`devmgr_labels::REGISTRY_TABLE`, `DRIVER_TABLE`, `devmgr_dma_labels::TABLE`);
@@ -198,10 +196,10 @@ A receive that serves no protocol has no table. devmgr answers every call queued
 driver's endpoint with one status, and reads none of them (`drain` in
 `services/devmgr/src/iommu.rs`). The other receives with no table are in test programs and in
 `ubench`, whose server answers a benchmark's calls. Most take a fault message or a label the test
-defines. Some stand in for a file server, a release endpoint or a memory account, and answer labels
-of those protocols: the component under test is their only caller, the badges are the test's own,
-and the test checks or withholds each answer itself. svctest's ramdisk stands in for a whole block
-driver and serves by `blk_labels::TABLE`.
+defines. Some stand in for a file server or a memory account, and answer labels of those protocols:
+the component under test is their only caller, the badges are the test's own, and the test checks or
+withholds each answer itself. svctest's ramdisk stands in for a whole block driver and serves by
+`blk_labels::TABLE`.
 
 ---
 

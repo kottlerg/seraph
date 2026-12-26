@@ -18,8 +18,7 @@ this document covers the labels that remain fs-driver-specific:
   request names.
 - `FS_READ` — inline read on a file node cap or open cap.
 - `FS_READ_MEMORY` / `FS_RELEASE_MEMORY` — memory-cap reads of an open, each
-  lent in a page of its own that the client pays for (`FS_RELEASE_ACK`
-  answers a release no driver sends, § Label 9).
+  lent in a page of its own that the client pays for and gives back.
 - `FS_CLOSE` — release an open's driver-side bookkeeping; the holder
   still `cap_delete`s its open cap.
 - `FS_WRITE` / `FS_WRITE_MEMORY` — inline and memory-cap writes on a
@@ -221,10 +220,10 @@ it; every open left is live. Without `UNMOUNT_FORCE`, a live open makes the
 driver reply `BUSY`, with the number of live opens in `data[0]`, and serve
 on; a session with no open does not count. Otherwise it releases every open
 as [`FS_CLOSE`](#label-3-fs_close) does: it revokes the open's outstanding
-pages and deletes its release SEND. It ends every session left, which revokes
-the copies of the session's liveness cap and gives its pages back to memmgr.
-It then writes the volume's `FSInfo` hints (FAT32), replies success, and
-exits with `fs_labels::EXIT_UNMOUNTED` ([§ Driver exit](#driver-exit)).
+pages. It ends every session left, which revokes the copies of the session's
+liveness cap and gives its pages back to memmgr. It then writes the volume's
+`FSInfo` hints (FAT32), replies success, and exits with
+`fs_labels::EXIT_UNMOUNTED` ([§ Driver exit](#driver-exit)).
 
 Only opens make the driver busy. A node cap, such as a client's working
 directory, is not counted, since the driver cannot count the holders of a
@@ -350,13 +349,12 @@ carries the node cap's rights in bits 40..48, and sets the `OPEN_INSTANCE`
 kind bit (48)
 ([`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md)
 § Badge shape). Every open is distinct: two opens of one file, by one client
-or two, are two opens, each with its own outstanding pages and release
-endpoint. The open's records live in the session's pages, charged to the
-client's node, and the open lives no longer than its session. Every open is
-made in a session, so every record the driver keeps of a client's opens is
-paid for by that client's node, and a client at its node's max is refused
-while other clients' opens go on: an `FS_OPEN` without a session cap is
-refused.
+or two, are two opens, each with its own outstanding pages. The open's records
+live in the session's pages, charged to the client's node, and the open lives
+no longer than its session. Every open is made in a session, so every record
+the driver keeps of a client's opens is paid for by that client's node, and a
+client at its node's max is refused while other clients' opens go on: an
+`FS_OPEN` without a session cap is refused.
 
 **Request**
 
@@ -365,16 +363,15 @@ refused.
 | `label` | `18` |
 | body | empty (target identified by the node cap's badge) |
 | `caps[0]` | A copy of the session cap, with any rights (std and procmgr send a `SEND`-only copy) |
-| `caps[1]` | Optional release-endpoint SEND for a [driver-to-client release](#driver-to-client-release), which no driver sends |
 
 The badge must carry a non-empty rights mask and name a file. The driver
 reads the badge of `caps[0]` on its own endpoint and deletes the cap
 once read. No `caps[0]`, or a capability on any other endpoint, is
 refused `INVALID_ARGUMENT`; a capability on the driver's endpoint whose
-badge names no live session (an ended session's cap, an open cap, a node
-cap) is refused `INVALID_BADGE`. The driver keeps the release SEND on
-the open until the open ends, and sends nothing on it; a client MAY omit
-it.
+badge names no live session (an ended session's cap, an open cap, a node cap)
+is refused `INVALID_BADGE`. The session cap is the request's one capability:
+the request gate refuses a second (`REQUEST_REFUSED`, `CapCount`), and deletes
+both.
 
 **Reply (success)**
 
@@ -384,7 +381,7 @@ it.
 | `caps[0]` | Open cap (`SEND_GRANT`, the node cap's rights) |
 
 [`FS_READ_MEMORY`](#label-7-fs_read_memory),
-[`FS_RELEASE_MEMORY`](#client-to-driver-release), and
+[`FS_RELEASE_MEMORY`](#label-8-fs_release_memory), and
 [`FS_CLOSE`](#label-3-fs_close) MUST be sent on the open cap. The stateless
 file labels ([`FS_READ`](#label-2-fs_read), [`FS_WRITE`](#label-4-fs_write),
 [`FS_WRITE_MEMORY`](#label-12-fs_write_memory),
@@ -405,9 +402,8 @@ it for want of memory: the free pool is at a floor the session's node
 may not take; or the driver's own memory for the open is refused: its
 heap, or the page tables the page's map needs), `IO_ERROR` (the driver
 could not mint the cap, memmgr's call fails or its reply carries no
-usable page, or the kernel refuses the page's map otherwise). Every
-refusal deletes the carried caps
-([Refusals](#refusals-memory-bounds-and-failures)).
+usable page, or the kernel refuses the page's map otherwise). Every refusal
+deletes the carried cap ([Refusals](#refusals-memory-bounds-and-failures)).
 
 **Lifetime and bounds of an open.** It lives until its
 `FS_CLOSE`, until an [`FS_REMOVE`](#label-14-fs_remove) or
@@ -433,14 +429,10 @@ process exits normally, through `main` returning or `std::process::exit`
 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Process
 Entry and `StartupInfo`); a crash or a kill sends none, and the open goes
 when its session ends, at the sweep memmgr's signal of the process's death
-starts (§ Label 23, **Session end**). Until then its release SEND keeps the
-client's release endpoint alive past the client's death, so memmgr holds the
-frame the endpoint lives in out of its pool until the SEND goes
-([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md#reclamation)
-§ Reclamation). procmgr opens the file of each image read in a session of
-its own for that read
-([procmgr IPC interface](../../procmgr/docs/ipc-interface.md#label-13-create_from_file)
-§ Label 13, **Read session**).
+starts (§ Label 23, **Session end**). procmgr opens the file of each image
+read in a session of its own for that read ([procmgr IPC
+interface](../../procmgr/docs/ipc-interface.md#label-13-create_from_file) §
+Label 13, **Read session**).
 
 ## Label 23: `FS_SESSION`
 
@@ -528,12 +520,11 @@ goes.
 What stays on the driver's own node: for each session the slots of three
 capabilities (the handle, the liveness object's parent, the first page's
 Memory cap) and the liveness Notification, from the driver's own memory; a
-capability slot for each further page; for each open in a session the slot
-of its release SEND, when it carried one, and for each page it holds the
-slot of the page's capability; and the index from ids to records, at most
-two 4-byte heads per live session or open. The fat driver keeps the index,
-and the pages that grow its `CSpace` for these slots past what it funds at
-start, on a sub-node of its own outside the system reserve, and at
+capability slot for each further page; for each page an open in a session
+holds the slot of the page's capability; and the index from ids to records, at
+most two 4-byte heads per live session or open. The fat driver keeps the
+index, and the pages that grow its `CSpace` for these slots past what it funds
+at start, on a sub-node of its own outside the system reserve, and at
 `CRITICAL`, with those pages refused, serves a request while the slots one
 request takes are free and refuses it `TOO_MANY_OPEN` once they are not
 ([storage-layout.md](../fat/docs/storage-layout.md) § Components). The
@@ -644,8 +635,8 @@ into a page of their own and lends the client that page: a single-page
 Memory cap with attenuated rights (`MAP` only: read-only mapping
 authority). The client maps the memory cap, reads up to `bytes_valid`
 bytes starting at `memory_data_offset`, unmaps it, and gives it back by
-sending [`FS_RELEASE_MEMORY`](#client-to-driver-release) on the open cap.
-The request MUST be sent on an open cap whose badge carries `READ`.
+sending [`FS_RELEASE_MEMORY`](#label-8-fs_release_memory) on the open cap. The
+request MUST be sent on an open cap whose badge carries `READ`.
 
 The request `offset` has no alignment requirement; the driver reports
 where the file's content for `offset` lies within the lent page
@@ -701,7 +692,7 @@ zero.
 
 The request carries no caps. The lent page is an outstanding page of
 the open the badge names, and of no other: the open's own
-[`FS_RELEASE_MEMORY`](#client-to-driver-release) or
+[`FS_RELEASE_MEMORY`](#label-8-fs_release_memory) or
 [`FS_CLOSE`](#label-3-fs_close), or its session's end, gives it back. A
 success reply whose memory cap the client's `CSpace` cannot take arrives as
 `IPC_REPLY_TRANSFER_FAILED` with no cap, and the driver then takes the page
@@ -798,43 +789,12 @@ memory-cap read would serve it.
 
 ## Label 8: `FS_RELEASE_MEMORY`
 
-Gives back a page a [`FS_READ_MEMORY`](#label-7-fs_read_memory) lent. The
-client sends it after a read.
-
-### Driver-to-client release
-
-No driver sends this. A lent page takes nothing from its driver, so a driver never asks for one
-back. The request is specified because a client MAY pass a release SEND with its
-[`FS_OPEN`](#label-18-fs_open), and std's `File` does, and serves it in
-[release_handler.rs](../../../runtime/ruststd/src/sys/fs/release_handler.rs).
-
-**Request**
-
-| Field | Value |
-|---|---|
-| `label` | `8` |
-| `data[0]` | Release cookie identifying the Memory cap |
-
-The release endpoint serves this request alone. The client checks it through the request gate
-against `ipc::fs_release::TABLE` ([IPC Design](../../../docs/ipc-design.md) § Request Contract): any
-other label, another word count or a capability is refused `REQUEST_REFUSED`.
-
-The client unmaps the matching Memory cap and replies with
-[`FS_RELEASE_ACK`](#label-9-fs_release_ack). The release arrives on the
-SEND of the open that read the page, whose badge the client chose, so the
-client can match the cookie among that open's pages. If a local copy
-from the page is still in progress, the client holds its reply until
-the copy ends, for at most 100 ms and once per cookie (a repeated
-release of a cookie whose wait ran out is refused at once); this covers
-a release that arrives before the reply to the cookie's
-[`FS_READ_MEMORY`](#label-7-fs_read_memory). A client that cannot unmap the
-page, or whose copy outlasts the wait, replies `IO_ERROR` (2).
-
-### Client-to-driver release
-
-Sent by the client on the open cap the page was read through, once it
-has finished reading the page and unmapped it. No release endpoint and no
-[`FS_RELEASE_ACK`](#label-9-fs_release_ack) are involved.
+Gives back a page an [`FS_READ_MEMORY`](#label-7-fs_read_memory) lent. The
+client sends it on the open cap the page was read through, once it has
+finished reading the page and unmapped it. Release has this one direction: a
+lent page takes nothing from its driver, so a driver never asks for one back
+([docs/storage.md](../../../docs/storage.md#failure-and-revocation-invariants)
+§ Failure and Revocation Invariants, **Lent pages and revocation**).
 
 **Request**
 
@@ -859,29 +819,14 @@ open.
 
 ---
 
-## Label 9: `FS_RELEASE_ACK`
-
-Synchronous client-to-driver reply to a
-[driver-to-client release](#driver-to-client-release), which no driver sends.
-Empty body. It tells the driver the client unmapped the page in time.
-
-**Reply**
-
-| Field | Value |
-|---|---|
-| `label` | `9` |
-
----
-
 ## Label 3: `FS_CLOSE`
 
 End the open the open cap names: the driver takes back that open's
 outstanding [`FS_READ_MEMORY`](#label-7-fs_read_memory) pages as
-[`FS_RELEASE_MEMORY`](#client-to-driver-release) would, deletes its
-recorded release endpoint, and retires its id, so the open cap answers
-`INVALID_BADGE` from then on. Other opens of the file, by this client or
-another, keep their pages. The node itself is not freed: every holder of
-the entry shares it, so it lives until
+[`FS_RELEASE_MEMORY`](#label-8-fs_release_memory) would, and retires its id,
+so the open cap answers `INVALID_BADGE` from then on. Other opens of the file,
+by this client or another, keep their pages. The node itself is not freed:
+every holder of the entry shares it, so it lives until
 [`FS_REMOVE`](#label-14-fs_remove) or [`FS_RENAME`](#label-16-fs_rename)
 unlinks the entry, and the node cap the open was made from still reaches
 its file. The open cap is **not** freed here — the holder still
@@ -1012,7 +957,6 @@ in the same request. Badge = parent-directory cap; the badge must carry the
 | `label` | `FS_CREATE \| (name_len << 16)`, with the flags below in bits 32 and 33 |
 | `bytes(0, &name)` | Name bytes starting at byte 0 |
 | `caps[0]` | With `CREATE_OPEN` only: a copy of the session cap, as [`FS_OPEN`](#label-18-fs_open) takes it |
-| `caps[1]` | With `CREATE_OPEN` only: optional release-endpoint SEND for the open, as `FS_OPEN` takes it |
 
 The flags (`ipc::fs_labels`):
 

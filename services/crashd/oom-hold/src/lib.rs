@@ -47,8 +47,13 @@
 #![cfg_attr(not(test), no_std)]
 
 /// Faults crashd holds at once, and resumed faults it remembers for the
-/// repeat rule. Each slot costs crashd one endpoint, made at start.
+/// repeat rule.
 pub const SLOTS: usize = 16;
+
+/// The slots crashd makes, one endpoint each at start: [`SLOTS`], and the one
+/// a fault past them takes while the hold that makes room for it is ended
+/// ([`Holds::crowded`]).
+pub const SLOTS_MADE: usize = SLOTS + 1;
 
 /// The longest stall crashd takes, in milliseconds: ten minutes. A longer
 /// `CRASHD_OOM_STALL_MS` is clamped to it.
@@ -202,12 +207,15 @@ impl Rooms
     }
 }
 
-/// The faulting thread and page a fault names: the fault message's badge,
-/// which names the thread, and the faulting address's page.
+/// The faulting thread and page a fault names, with the thread's process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key
 {
+    /// The process the thread is of, by which the slots are shared.
+    pub process: u64,
+    /// The fault message's badge, which names the thread.
     pub badge: u64,
+    /// The faulting address's page.
     pub page: u64,
 }
 
@@ -230,7 +238,7 @@ pub enum Admit
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal
 {
-    /// Every slot holds a fault.
+    /// Every slot holds a fault, each of another process.
     SlotsFull,
     /// It repeats a fault crashd resumed that waits on the level, and the
     /// level is not `CRITICAL`.
@@ -269,6 +277,9 @@ pub enum Why
     /// Its room reads short and memmgr not evicting for it
     /// ([`Holds::reasks`]).
     Reask,
+    /// Its process holds the most slots, and a fault past the last one needs
+    /// a slot ([`Holds::crowded`]).
+    Crowded,
 }
 
 /// What crashd's receive on a held fault's slot endpoint found.
@@ -291,7 +302,7 @@ pub enum Ended
     /// Resume the fault as a re-ask, which crashd remembers for the repeat
     /// rule and keeps its slot for, as [`Holds::admit`] lends it.
     Reasked(Held),
-    /// Report and decline the fault: its stall passed.
+    /// Report and decline the fault: its stall passed, or its slot was needed.
     Decline(Held),
     /// The fault arrived and was no longer queued on the slot's endpoint;
     /// nothing to answer.
@@ -318,14 +329,14 @@ struct Resumed
 pub struct Holds
 {
     stall_ms: u64,
-    held: [Option<Held>; SLOTS],
+    held: [Option<Held>; SLOTS_MADE],
     /// Slots crashd took out of use, their endpoints gone ([`Holds::retire`]).
-    retired: [bool; SLOTS],
+    retired: [bool; SLOTS_MADE],
     resumed: [Option<Resumed>; SLOTS],
     /// The slots kept for the repeat of a re-asked fault, each until its
     /// first hold's deadline, its thread's fault at another page, or a new
     /// fault that finds no other slot free.
-    kept: [Option<Resumed>; SLOTS],
+    kept: [Option<Resumed>; SLOTS_MADE],
 }
 
 impl Holds
@@ -336,10 +347,10 @@ impl Holds
     {
         Self {
             stall_ms,
-            held: [None; SLOTS],
-            retired: [false; SLOTS],
+            held: [None; SLOTS_MADE],
+            retired: [false; SLOTS_MADE],
             resumed: [None; SLOTS],
-            kept: [None; SLOTS],
+            kept: [None; SLOTS_MADE],
         }
     }
 
@@ -437,14 +448,25 @@ impl Holds
                 .filter(|k| k.deadline > now)
                 .map(|k| k.key)
         };
-        let free = |slot: usize| {
-            self.held.get(slot).is_some_and(Option::is_none)
-                && !self.retired.get(slot).copied().unwrap_or(true)
+        // The last free slot goes to a fault only where a hold can then be
+        // ended for it: some process has two with this fault's counted.
+        let crowds = || {
+            self.holds_of(key.process) > 0
+                || self
+                    .held
+                    .iter()
+                    .flatten()
+                    .any(|h| self.holds_of(h.key.process) > 1)
         };
-        let own = (0..SLOTS).find(|&slot| free(slot) && kept_for(slot) == Some(key));
-        let unkept = || (0..SLOTS).find(|&slot| free(slot) && kept_for(slot).is_none());
+        if self.free_slots() < 2 && !crowds()
+        {
+            return Admit::Decline(Refusal::SlotsFull);
+        }
+        let free = |slot: usize| self.is_free(slot);
+        let own = (0..SLOTS_MADE).find(|&slot| free(slot) && kept_for(slot) == Some(key));
+        let unkept = || (0..SLOTS_MADE).find(|&slot| free(slot) && kept_for(slot).is_none());
         let lent = || {
-            (0..SLOTS).filter(|&slot| free(slot)).min_by_key(|&slot| {
+            (0..SLOTS_MADE).filter(|&slot| free(slot)).min_by_key(|&slot| {
                 self.kept
                     .get(slot)
                     .copied()
@@ -473,6 +495,60 @@ impl Holds
             });
         }
         Admit::Hold { slot, deadline }
+    }
+
+    /// Whether `slot` holds no fault and is in use.
+    fn is_free(&self, slot: usize) -> bool
+    {
+        self.held.get(slot).is_some_and(Option::is_none)
+            && !self.retired.get(slot).copied().unwrap_or(true)
+    }
+
+    /// The slots free for a fault.
+    fn free_slots(&self) -> usize
+    {
+        (0..SLOTS_MADE).filter(|&slot| self.is_free(slot)).count()
+    }
+
+    /// The slots `process` holds.
+    fn holds_of(&self, process: u64) -> usize
+    {
+        self.held
+            .iter()
+            .flatten()
+            .filter(|h| h.key.process == process)
+            .count()
+    }
+
+    /// Whether the next fault may find no slot of its own, so that crashd
+    /// first frees each whose fault was withdrawn.
+    #[must_use]
+    pub fn nearly_full(&self) -> bool
+    {
+        self.free_slots() < 2
+    }
+
+    /// The hold to end ([`Why::Crowded`]) once a fault took the last free
+    /// slot, so the next finds one: the process that holds the most slots, two
+    /// or more, loses its newest hold, one that has arrived before one that
+    /// has not, since only an arrived fault can be reported. `None` while a
+    /// slot is free or no process holds two. So no process keeps a slot from
+    /// another by holding several.
+    #[must_use]
+    pub fn crowded(&self) -> Option<usize>
+    {
+        if self.free_slots() > 0
+        {
+            return None;
+        }
+        self.held
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, held)| held.map(|h| (slot, h)))
+            .map(|(slot, h)| (slot, h, self.holds_of(h.key.process)))
+            .filter(|&(_, _, holds)| holds > 1)
+            .max_by_key(|&(_, h, holds)| (holds, h.key.process, h.arrived, h.since))
+            .map(|(slot, ..)| slot)
     }
 
     /// Record that the fault held in `slot` was seen queued on the slot's
@@ -509,7 +585,7 @@ impl Holds
     ///
     /// A fault found is resumed when its memory came back, and remembered for
     /// the repeat rule until its deadline, or declined when its deadline
-    /// passed. One re-asked is resumed and remembered as well, and its slot
+    /// passed or its slot was needed. One re-asked is resumed and remembered as well, and its slot
     /// kept for its repeat as [`Holds::admit`] says. Nothing found after the
     /// fault arrived means it was withdrawn: its thread was destroyed with its
     /// process, or its exception class rebound (a debugger's attach), and the
@@ -552,7 +628,7 @@ impl Holds
                 }
                 Ended::Reasked(held)
             }
-            (Found::Fault, Why::Due) => Ended::Decline(held),
+            (Found::Fault, Why::Due | Why::Crowded) => Ended::Decline(held),
         })
     }
 

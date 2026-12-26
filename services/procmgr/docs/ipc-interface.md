@@ -629,15 +629,17 @@ left, and the reply's data[0] carries the max the node took. Without the flag, o
 data[0] is `u64::MAX`. A max too small for the pages procmgr allocates on the child's account fails
 the create with `LIMIT` (21), as does a max of the node's ancestors (the creator's node, or the node
 a `CREATE_CHARGE_NODE` handle names), so a creator tells its own bound from the system's shortage,
-which replies `OUT_OF_MEMORY`. The child's node goes under that node, so a budget chain, and with it
-a chain of creators, is at most `memmgr_labels::MAX_NODE_DEPTH` (256) nodes deep: a create whose
-node would go under a node that deep fails with `LIMIT` too
-([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md#distribution-policy)
-§ Distribution policy). Once the child runs, a grant past
-the max fails with `memmgr_errors::LIMIT`, and a demand fault past it is declined with code 10,
-which the kernel forwards to the faulting thread's exception handler
-([services/memmgr/docs/ipc-interface.md](../../memmgr/docs/ipc-interface.md)
-§ Kernel-origin fault message).
+which replies `OUT_OF_MEMORY`. The child's node goes under that node, and a budget chain is at most
+`memmgr_labels::MAX_NODE_DEPTH` (256) nodes deep: a create whose node would go under a node that
+deep fails with `LIMIT` too. That bounds a chain of creators only while each child is charged to its
+creator's node: a child charged to a node handle can sit no deeper than its creator, so a chain of
+creators has no bound, and no walk of the process tree may take this one for its own
+([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md#distribution-policy) §
+Distribution policy). Once the child runs, a grant past the max fails with `memmgr_errors::LIMIT`,
+and a demand fault past it is declined with code 10, which the kernel forwards to the faulting
+thread's exception handler
+([services/memmgr/docs/ipc-interface.md](../../memmgr/docs/ipc-interface.md) § Kernel-origin fault
+message).
 
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
 entry (800 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer

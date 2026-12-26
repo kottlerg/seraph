@@ -57,9 +57,10 @@ pub const NO_MAX: u64 = u64::MAX;
 /// event, the free of a chain) visits at most this many nodes, so each
 /// stretch under the ledger lock that walks chains is bounded by the walks it
 /// makes times this (`services/memmgr/docs/memory-pool.md` § Concurrency, Run
-/// limit). procmgr registers each child under its creator's node, so it
-/// bounds a spawn chain as well as nested sub-nodes. A tuning value: a
-/// nesting depth does not grow with the machine, and the deepest chain the
+/// limit). procmgr registers each child under its creator's node or the node
+/// a `CREATE_CHARGE_NODE` handle names, so it bounds nested sub-nodes, and a
+/// spawn chain only while each child is charged to its creator's node. A
+/// tuning value: a nesting depth does not grow with the machine, and the deepest chain the
 /// default image makes is about 7 (docs/limits.md § memmgr).
 pub const MAX_NODE_DEPTH: u32 = 256;
 

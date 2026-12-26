@@ -1203,21 +1203,26 @@ impl CSpace
     #[inline]
     pub fn enter_slot(&self, slot: &CapabilitySlot, generation: u32) -> Option<HeaderWord>
     {
+        match slot.header().enter_first(generation)
+        {
+            Some(word) => Some(word),
+            None => self.enter_slot_again(slot, generation),
+        }
+    }
+
+    /// [`Self::enter_slot`] after its first try failed: the other tries, then
+    /// the entry under the `CSpace` lock. Out of line and cold, so the first
+    /// try stays small enough to inline.
+    #[cold]
+    #[inline(never)]
+    fn enter_slot_again(&self, slot: &CapabilitySlot, generation: u32) -> Option<HeaderWord>
+    {
         match slot.header().enter(generation)
         {
             Entry::Entered(word) => Some(word),
             Entry::Stale(_) => None,
-            Entry::Locked => self.enter_busy_slot(slot, generation),
+            Entry::Locked => self.with_lock(|| slot.header().enter_held(generation)),
         }
-    }
-
-    /// [`Self::enter_slot`]'s fallback, under the `CSpace` lock. Out of line
-    /// and cold, so the lockless path stays small enough to inline.
-    #[cold]
-    #[inline(never)]
-    fn enter_busy_slot(&self, slot: &CapabilitySlot, generation: u32) -> Option<HeaderWord>
-    {
-        self.with_lock(|| slot.header().enter_held(generation))
     }
 
     /// Take a general permit and fill a slot with the given capability and

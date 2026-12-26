@@ -201,6 +201,19 @@ impl HeaderWord
         (self.0 & TAG_MASK != 0) & !(self.closing() | self.held()) & (self.readers() < READERS_MAX)
     }
 
+    /// Whether a lookup of a `generation` handle may enter on this word:
+    /// [`Self::resolves`] and [`Self::enterable`] in one test, for the first
+    /// try of every lookup. The generation is compared with the word's whole
+    /// upper half; the held bit there is tested too, since a malformed
+    /// handle's generation can carry it.
+    pub const fn admits(self, generation: u32) -> bool
+    {
+        self.0 >> GEN_SHIFT == generation as u64
+            && self.0 & TAG_MASK != 0
+            && self.0 & (CLOSING | HELD) == 0
+            && self.readers() < READERS_MAX
+    }
+
     /// The word with the read section's state and the pin cleared: the
     /// capability's identity, as two snapshots of one capability compare.
     pub const fn identity(self) -> Self
@@ -253,16 +266,32 @@ impl SlotHeader
             .map_err(HeaderWord)
     }
 
-    /// Enter the slot's read section for a lookup of a `generation` handle:
-    /// load the word and enter on it, at most [`ENTER_TRIES`] times, each
-    /// failed entry deciding again on the word it found.
+    /// The first try of a lookup of a `generation` handle to enter the slot's
+    /// read section: the word entered on, or `None` when the word does not
+    /// admit the lookup or changed under it, for [`Self::enter`] to decide.
+    /// Inlined, since it is all an uncontended lookup of a live handle runs.
+    #[inline]
+    pub fn enter_first(&self, generation: u32) -> Option<HeaderWord>
+    {
+        let word = self.load();
+        if !word.admits(generation)
+        {
+            return None;
+        }
+        self.try_enter(word).ok()
+    }
+
+    /// Enter the slot's read section for a lookup of a `generation` handle
+    /// whose first try ([`Self::enter_first`]) failed: load the word and enter
+    /// on it, at most [`ENTER_TRIES`] times with the first, each failed entry
+    /// deciding again on the word it found.
     ///
     /// The wait is bounded: [`ENTER_TRIES`] compares, each one atomic
     /// operation, whatever the CPU count or the other lookups' rate.
     pub fn enter(&self, generation: u32) -> Entry
     {
         let mut word = self.load();
-        for _ in 0..ENTER_TRIES
+        for _ in 1..ENTER_TRIES
         {
             if !word.resolves(generation)
             {
@@ -581,11 +610,20 @@ mod tests
         );
         assert_eq!(h.enter(4), Entry::Entered(w));
         h.exit();
+        assert_eq!((h.enter_first(3), h.enter_first(4)), (None, Some(w)));
+        h.exit();
+        assert_eq!(h.load(), w);
         h.hold();
+        assert_eq!(h.enter_first(4), None);
         assert_eq!(
             h.enter(4),
             Entry::Locked,
             "a held slot sends the lookup to the lock"
+        );
+        let malformed = 4 | (syscall::CAP_GEN_MASK + 1);
+        assert!(
+            !h.load().admits(malformed) && matches!(h.enter(malformed), Entry::Stale(_)),
+            "a generation above the field names no capability of a held slot"
         );
         h.unhold();
         h.close();
@@ -695,6 +733,17 @@ mod proofs
         assert_eq!(o.generation(), generation & syscall::CAP_GEN_MASK);
         assert!(o.enterable() && !o.pinned());
         assert_eq!(o.identity(), o);
+    }
+
+    #[kani::proof]
+    fn a_word_admits_the_lookups_it_resolves_and_has_room_for()
+    {
+        let w = any_word();
+        let generation: u32 = kani::any();
+        assert_eq!(
+            w.admits(generation),
+            w.resolves(generation) && w.enterable()
+        );
     }
 
     #[kani::proof]

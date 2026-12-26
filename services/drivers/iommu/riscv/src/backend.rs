@@ -799,7 +799,10 @@ impl Backend for Riscv
     }
 
     /// Nothing to turn off: [`Self::remap_enable`] turns nothing on.
-    fn remap_disable(&mut self) {}
+    fn remap_disable(&mut self) -> Result<(), BackendError>
+    {
+        Ok(())
+    }
 
     /// Refused, as [`Self::remap_enable`] is.
     fn remap_set(&mut self, _handle: u16, _entry: RemapEntry) -> Result<(), BackendError>

@@ -50,7 +50,8 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   name an entry below the table's size, and a set's destination, vector (16 and above), trigger,
   and source ID are checked within their widths before the backend runs. The RISC-V IOMMU's
   backend refuses the setup, its MSIs being reached through `MAP_MSI`. A remapping command that
-  times out fails the remapping, and every later remapping request is refused.
+  times out, one that turns remapping off included, answers `HARDWARE_TIMEOUT` and fails the
+  remapping: every later remapping request but one to turn it off is refused.
 - **Faults.** A thread of the driver's own polls the units' fault records every `FAULT_POLL_MS`
   into a bounded queue, and `TAKE_FAULTS` polls once more and hands devmgr the oldest, each with
   the unit's reason code in 16 bits (VT-d's 8-bit fault reason, the RISC-V IOMMU's 12-bit

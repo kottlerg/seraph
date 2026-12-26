@@ -276,7 +276,8 @@ pub struct Service<B: Backend, C: CapOps>
     next_handle: u64,
     remap: Option<Remap>,
     /// A unit timed out on a remapping command: every later remapping
-    /// request is refused with `HARDWARE_TIMEOUT`.
+    /// request but one to turn remapping off is refused with
+    /// `HARDWARE_TIMEOUT`.
     remap_failed: bool,
     faults: FaultQueue,
     /// The driver adopts its units and has not yet committed its tables
@@ -769,7 +770,9 @@ impl<B: Backend, C: CapOps> Service<B, C>
             Ok(Some(setup)) => setup,
             Ok(None) =>
             {
-                self.backend.remap_disable();
+                self.backend
+                    .remap_disable()
+                    .map_err(|e| self.remap_failure(e))?;
                 self.remap = None;
                 return Ok(false);
             }
@@ -1178,9 +1181,11 @@ mod tests
             Ok(extended && self.offers_extended)
         }
 
-        fn remap_disable(&mut self)
+        fn remap_disable(&mut self) -> Result<(), BackendError>
         {
+            self.fail()?;
             self.remapping = None;
+            Ok(())
         }
 
         fn remap_set(&mut self, handle: u16, entry: RemapEntry) -> Result<(), BackendError>
@@ -2030,6 +2035,30 @@ mod tests
         let r = ask(&mut s, &req(iommu_labels::REMAP_SETUP, &[512, 0], &[3]));
         assert_eq!(r.label, iommu_errors::SUCCESS);
         assert_eq!(s.backend.table, Some(3));
+    }
+
+    /// Defect caught: a unit that did not turn remapping off, and so still
+    /// blocked every compatibility-format interrupt, was answered as off.
+    #[test]
+    fn a_unit_that_does_not_turn_remapping_off_is_reported()
+    {
+        let mut s = service();
+        remap_setup(&mut s, 1024, 0);
+        s.backend.fail_next = Some(BackendError::Timeout);
+        assert_eq!(
+            remap_setup(&mut s, 0, 0).label,
+            iommu_errors::HARDWARE_TIMEOUT
+        );
+        assert_eq!(s.backend.remapping, Some(1024));
+        assert_eq!(remap_set(&mut s, SET), iommu_errors::HARDWARE_TIMEOUT);
+        // Asked again, the unit may comply; no table is set up after it.
+        assert_eq!(remap_setup(&mut s, 0, 0).label, iommu_errors::SUCCESS);
+        assert_eq!(s.backend.remapping, None);
+        assert_eq!(
+            remap_setup(&mut s, 1024, 0).label,
+            iommu_errors::HARDWARE_TIMEOUT
+        );
+        assert_eq!(deleted(&s), [TABLE]);
     }
 
     /// Defect caught: one shared table, whose entries name a requester with

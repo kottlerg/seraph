@@ -241,9 +241,9 @@ pub trait Backend
     /// interrupts, when a unit offers no interrupt remapping, or, adopting,
     /// when a unit does not remap from `table`;
     /// [`BackendError::OutOfMemory`] when the table cannot be mapped;
-    /// [`BackendError::Timeout`] when a unit does not complete a command.
-    /// Interrupt remapping is off on every unit after an error, except on
-    /// units the backend adopted, which are left as they stood.
+    /// [`BackendError::Timeout`] when a unit does not complete a command,
+    /// after which any unit may be remapping. Any other error leaves every
+    /// unit's remapping as it was.
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "`extended` is the units' extended interrupt mode, which each backend writes to \
@@ -256,10 +256,14 @@ pub trait Backend
         table: u64,
     ) -> Result<bool, BackendError>;
 
-    /// Turn interrupt remapping off on every unit [`Self::remap_enable`]
-    /// turned it on for; none on units the backend adopted, whose remapping
-    /// [`Self::commit`] settles.
-    fn remap_disable(&mut self);
+    /// Turn interrupt remapping off on every unit, one the backend adopted
+    /// included.
+    ///
+    /// # Errors
+    /// [`BackendError::Timeout`] when a unit does not complete the command,
+    /// and may still be remapping; every other unit was turned off or timed
+    /// out as well.
+    fn remap_disable(&mut self) -> Result<(), BackendError>;
 
     /// Make entry `handle` of the remapping table deliver as `entry` says,
     /// replacing what it held.

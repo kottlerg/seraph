@@ -131,14 +131,20 @@ pub const MAP_MSI: u64 = 8;
 /// ask for 32-bit destinations, 0 for 8-bit ones; `caps[0]` = a Memory
 /// cap on the table, physically contiguous, zeroed when devmgr allocated
 /// it, and of at least 16 bytes an entry, which the driver keeps; none
-/// when turning remapping off. Reply: label `SUCCESS` with `data[0]` = 1
-/// when the destinations are 32-bit, 0 when they are 8-bit; or an error
-/// code, with remapping off (a restarted driver's left as it stood):
-/// `INVALID_REQUEST` for a size outside the bound, a missing or short
-/// table cap, a table already set up, units that translate more than
-/// one PCI segment (an entry names its requester by a source ID with no
-/// segment), an IOMMU family or unit that does not remap interrupts, or
-/// a restarted driver whose units do not remap from the table given.
+/// when turning remapping off, which covers a restarted driver's units
+/// too. Reply: label `SUCCESS` with `data[0]` = 1 when the destinations
+/// are 32-bit, 0 when they are 8-bit; or an error code.
+/// `HARDWARE_TIMEOUT`: a unit did not complete a command, one that
+/// turns remapping off included, now or in an earlier remapping
+/// request; any unit may still remap from the table, and block every
+/// interrupt in the compatibility format. Any other code leaves
+/// remapping as it was: `OUT_OF_RESOURCES` when the table cannot be
+/// mapped, `INVALID_REQUEST` for a size outside the bound, a missing or
+/// short table cap, a table already set up, units that translate more
+/// than one PCI segment (an entry names its requester by a source ID
+/// with no segment), an IOMMU family or unit that does not remap
+/// interrupts, or a restarted driver whose units do not remap from the
+/// table given.
 pub const REMAP_SETUP: u64 = 9;
 /// Make one entry of the remapping table deliver to a CPU's vector for
 /// one requester, replacing what it held; the reply follows the

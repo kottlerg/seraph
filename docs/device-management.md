@@ -808,6 +808,11 @@ any vector on any CPU whose APIC id is below `0xFF`, the exception vectors 16 to
 an IOMMU or not; its driver cannot do so through the MSI-X table, which only devmgr writes. On
 riscv64 behind the RISC-V IOMMU a device's writes reach only the interrupt files its domain maps.
 
+A VT-d unit that does not complete a command of the setup, or of turning remapping off after the
+kernel refused it, can go on remapping while the kernel hands out the compatibility format, which
+that unit then blocks. devmgr logs this at ERROR and goes on: a blocked interrupt is lost and
+reaches no CPU, so the devices behind the unit may stop working, and none gains a vector by it.
+
 ---
 
 ## Relationship to Other Services

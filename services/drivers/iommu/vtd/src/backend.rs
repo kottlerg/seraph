@@ -768,7 +768,9 @@ impl Backend for Vtd
         {
             return;
         }
-        self.remap_disable();
+        // The driver reports its failure already, and has set no table up
+        // yet: remapping still on is an earlier owner's.
+        let _ = self.remap_disable();
         for u in &mut self.units
         {
             if u.enabled && u.disable(regs::G_TE).is_ok()
@@ -978,8 +980,8 @@ impl Backend for Vtd
                 {
                     if let Err(e) = self.remap_unit(unit, table, entries)
                     {
-                        self.remap_disable();
-                        return Err(e);
+                        // A unit left remapping is the error to report.
+                        return Err(self.remap_disable().err().unwrap_or(e));
                     }
                 }
             }
@@ -1009,16 +1011,14 @@ impl Backend for Vtd
         Ok(table.extended)
     }
 
-    fn remap_disable(&mut self)
+    fn remap_disable(&mut self) -> Result<(), BackendError>
     {
-        if self.start == Start::Reset
-        {
-            for u in &self.units
-            {
-                let _ = u.remap_off();
-            }
-        }
         self.remap = None;
+        // Every unit is asked, whatever an earlier one answered.
+        self.units
+            .iter()
+            .map(Unit::remap_off)
+            .fold(Ok(()), Result::and)
     }
 
     /// An entry that already holds `entry` is left as it is, so a repeated

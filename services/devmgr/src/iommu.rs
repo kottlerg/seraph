@@ -737,10 +737,14 @@ impl IommuClient
 
     /// Turn interrupt remapping off again (`REMAP_SETUP` of no entries),
     /// deleting the table's cap devmgr kept. The kernel refused to switch to
-    /// the remappable formats, so no entry is in use. Refused or unanswered,
-    /// a unit may still read the table, whose pages then stay held for the
-    /// boot; a restarted instance turns remapping off at its commit.
-    pub fn remap_off(&self)
+    /// the remappable formats, so no entry is in use.
+    ///
+    /// # Errors
+    /// The driver's error label, or `HARDWARE_TIMEOUT` when none serves or
+    /// the call fails: a unit may still remap from the table, whose pages
+    /// then stay held for the boot. A restarted instance turns remapping
+    /// off at its commit.
+    pub fn remap_off(&self) -> Result<(), u64>
     {
         let off = self.call::<1>(
             &IpcMessage::builder(iommu_labels::REMAP_SETUP)
@@ -753,6 +757,7 @@ impl IommuClient
         {
             let _ = syscall::cap_delete(cap);
         }
+        off.map(|_| ())
     }
 
     /// Make remapping entry `handle` deliver `vector` to the CPU whose

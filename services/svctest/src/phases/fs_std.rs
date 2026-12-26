@@ -918,12 +918,18 @@ const FAKE_FS_OPEN_BASE: u64 = 0x100;
 /// `FS_SESSION`.
 const FAKE_FS_SESSION_BADGE: u64 = 0x200;
 
+/// Badge of the node cap the fake fs mints for `/bad`, whose `FS_SESSION` it
+/// answers with a data word more than the label's reply carries.
+const FAKE_FS_BAD_NODE: u64 = 3;
+
 /// What the fake fs saw of the `session-files-child`'s requests.
 #[derive(Default)]
 struct FakeFsReport
 {
-    /// `FS_SESSION`s the fake fs answered.
+    /// `FS_SESSION`s on `/a` and `/b` the fake fs answered.
     sessions: usize,
+    /// `FS_SESSION`s on `/bad` the fake fs answered.
+    bad_sessions: usize,
     /// Caps each node's `FS_OPEN` carried, by node (1 = `/a`, 2 = `/b`).
     open_caps: [Option<usize>; 2],
     /// Whether each node's `FS_OPEN` carried in `caps[0]` a copy of the
@@ -951,7 +957,9 @@ struct FakeFsReport
 /// The std client starts one session with a driver and opens each `File` in it,
 /// handing the driver a `SEND`-only copy of the session cap on its `FS_OPEN`,
 /// that cap alone, and none on `FS_READ_MEMORY`. The phase serves a fake fs
-/// root to a `session-files-child`, which opens `/a` and `/b` and reads both.
+/// root to a `session-files-child`, whose open of `/bad` fails `InvalidData`,
+/// since the fake's `FS_SESSION` reply carries a data word too many, and which
+/// then opens `/a` and `/b` in a new session and reads both.
 /// The fake refuses each `FS_READ_MEMORY` of `/a`, for want of memory or at a
 /// bound; std then reads the bytes with `FS_READ`. It lends the page `/b`'s
 /// asks for, which std gives back once, by its cookie. The child exits through
@@ -992,7 +1000,12 @@ pub fn std_files_in_one_session_phase(_: &Caps)
         status.success(),
         "std_files_in_one_session: session-files-child exited {status}; 2 = an open failed, \
          3 = /b's read did not return the lent page's bytes, \
-         5 = a read of /a the fake lent no page for did not return its bytes"
+         5 = a read of /a the fake lent no page for did not return its bytes, \
+         6 = the open of /bad did not fail InvalidData"
+    );
+    assert_eq!(
+        report.bad_sessions, 1,
+        "the open of /bad must start one session, which its malformed reply refuses"
     );
     assert_eq!(
         report.refused,
@@ -1099,17 +1112,23 @@ fn silent_close_child_main() -> !
     std::process::exit(0);
 }
 
-/// `session-files-child`: open `/a` and `/b` from the fake fs root its spawner
-/// delivered, read `/a` in pieces the fake lends no page for, and read the page
-/// of `/b` it lends. Exits through `std::process::exit` before the `File`s
-/// drop, so the exit hook closes them. Exit codes: 0 as expected, 2 an open
-/// failed, 3 `/b`'s read did not return the lent page's bytes, 5 a read of `/a`
-/// did not return its bytes.
+/// `session-files-child`: open `/bad`, whose session's reply is malformed, then
+/// `/a` and `/b` from the fake fs root its spawner delivered, read `/a` in
+/// pieces the fake lends no page for, and read the page of `/b` it lends. Exits
+/// through `std::process::exit` before the `File`s drop, so the exit hook closes
+/// them. Exit codes: 0 as expected, 2 an open failed, 3 `/b`'s read did not
+/// return the lent page's bytes, 5 a read of `/a` did not return its bytes, 6
+/// the open of `/bad` did not fail `InvalidData`.
 fn session_files_child_main() -> !
 {
     use std::io::Read;
 
     let open = |path| std::fs::File::open(path).unwrap_or_else(|_| std::process::exit(2));
+    if std::fs::File::open("/bad").map_err(|e| e.kind()).err()
+        != Some(std::io::ErrorKind::InvalidData)
+    {
+        std::process::exit(6);
+    }
     let mut a = open("/a");
     let mut b = open("/b");
     let mut buf = vec![0u8; 4096];
@@ -1134,11 +1153,20 @@ fn session_files_child_main() -> !
 
 /// The fake fs's `FS_SESSION` on a node: count it, delete the carried
 /// handle, and reply with a session cap badged [`FAKE_FS_SESSION_BADGE`]
-/// with `IDENTIFY` and a zero-rights liveness cap.
+/// with `IDENTIFY` and a zero-rights liveness cap, and on `/bad` with a data
+/// word besides.
 fn fake_fs_session(ep: u64, msg: &ipc::IpcMessage, report: &mut FakeFsReport) -> ipc::IpcMessage
 {
-    report.sessions = report
-        .sessions
+    let bad = msg.badge == FAKE_FS_BAD_NODE;
+    let count = if bad
+    {
+        &mut report.bad_sessions
+    }
+    else
+    {
+        &mut report.sessions
+    };
+    *count = count
         .checked_add(1)
         .expect("fake fs: session counter overflow");
     for &cap in msg.caps()
@@ -1152,9 +1180,46 @@ fn fake_fs_session(ep: u64, msg: &ipc::IpcMessage, report: &mut FakeFsReport) ->
     )
     .expect("fake fs: session cap derive failed");
     let liveness = syscall::cap_derive(ep, 0).expect("fake fs: liveness cap derive failed");
-    ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS)
+    let reply = ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS)
         .cap(session)
-        .cap(liveness)
+        .cap(liveness);
+    if bad
+    {
+        reply.word(0, 0).build()
+    }
+    else
+    {
+        reply.build()
+    }
+}
+
+/// The fake fs's `NS_LOOKUP`: a file node badged [`FAKE_FS_BAD_NODE`] for
+/// `/bad`, and for any other path `next_badge`, which goes up by one.
+fn fake_fs_lookup(ep: u64, msg: &ipc::IpcMessage, next_badge: &mut u64) -> ipc::IpcMessage
+{
+    // The path's bytes follow the rights word, their count in the label's
+    // bits 16..32.
+    let len = ((msg.label >> 16) & 0xFFFF) as usize;
+    let badge = if msg.data_bytes().get(8..).and_then(|bytes| bytes.get(..len)) == Some(b"bad")
+    {
+        FAKE_FS_BAD_NODE
+    }
+    else
+    {
+        let badge = *next_badge;
+        *next_badge = badge.checked_add(1).expect("fake fs: node badge");
+        badge
+    };
+    // GRANT: the client's FS_SESSION on a node carries its charge handle, and
+    // its FS_OPEN its session cap.
+    let node = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND_GRANT, badge)
+        .expect("fake fs: node SEND derive failed");
+    ipc::IpcMessage::builder(0)
+        .word(0, namespace_protocol::NodeKind::File as u64)
+        .word(1, FAKE_FS_FILE_SIZE)
+        // Every path opened here (`/a`, `/b`, `/bad`) has one component.
+        .word(2, 1)
+        .cap(node)
         .build()
 }
 
@@ -1206,7 +1271,8 @@ fn fake_fs_open(ep: u64, msg: &ipc::IpcMessage, report: &mut FakeFsReport) -> ip
 }
 
 /// Serve the fake fs on `ep` until the spawner's stop message: each
-/// `NS_LOOKUP` gets a file node SEND badged 1, 2, ... in order, each node's
+/// `NS_LOOKUP` gets a file node SEND badged 1, 2, ... in order, or
+/// [`FAKE_FS_BAD_NODE`] for `/bad`, each node's
 /// `FS_SESSION` a session cap badged [`FAKE_FS_SESSION_BADGE`] with
 /// `IDENTIFY` and a liveness cap (a zero-rights copy of the endpoint, which
 /// nothing sweeps), and each node's `FS_OPEN` an open `SEND_GRANT` badged
@@ -1216,15 +1282,10 @@ fn fake_fs_open(ep: u64, msg: &ipc::IpcMessage, report: &mut FakeFsReport) -> ip
 /// `FS_CLOSE` is counted and answered; with `hold`, the first is first held
 /// until `hold` is sent to, or for [`SILENT_CLOSE_HOLD`]. Anything else is
 /// refused.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the `reply` and the builder temporaries of its ten reply arms (`IpcMessage`s, 568 B \
-              each); on the stack of the `fake_fs` thread, 64 KiB at the least"
-)]
 fn fake_fs_serve(ep: u64, mut hold: Option<std::sync::mpsc::Receiver<()>>) -> FakeFsReport
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let mut next_badge = 1;
+    let mut next_badge: u64 = 1;
     let mut frame_page = 0;
     let mut report = FakeFsReport::default();
     loop
@@ -1238,20 +1299,10 @@ fn fake_fs_serve(ep: u64, mut hold: Option<std::sync::mpsc::Receiver<()>>) -> Fa
         }
         else if opcode == ipc::ns_labels::NS_LOOKUP
         {
-            // GRANT: the client's FS_SESSION on a node carries its charge
-            // handle, and its FS_OPEN its session cap.
-            let node = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND_GRANT, next_badge)
-                .expect("fake fs: node SEND derive failed");
-            next_badge = next_badge.checked_add(1).expect("fake fs: node badge");
-            ipc::IpcMessage::builder(0)
-                .word(0, namespace_protocol::NodeKind::File as u64)
-                .word(1, FAKE_FS_FILE_SIZE)
-                // Every path opened here (`/a`, `/b`) has one component.
-                .word(2, 1)
-                .cap(node)
-                .build()
+            fake_fs_lookup(ep, &msg, &mut next_badge)
         }
-        else if opcode == ipc::fs_labels::FS_SESSION && matches!(msg.badge, 1 | 2)
+        else if opcode == ipc::fs_labels::FS_SESSION
+            && matches!(msg.badge, 1 | 2 | FAKE_FS_BAD_NODE)
         {
             fake_fs_session(ep, &msg, &mut report)
         }

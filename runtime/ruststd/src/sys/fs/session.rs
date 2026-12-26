@@ -36,7 +36,7 @@
 //! accumulate opens it no longer reaches. The open caps of the `File`s not yet
 //! dropped are noted here too ([`note_open`]), for the exit hook to close.
 
-use ipc::{IpcMessage, fs_errors, fs_labels, memmgr_errors, memmgr_labels};
+use ipc::{IpcMessage, fs_labels, memmgr_errors, memmgr_labels};
 use syscall_abi::SyscallError;
 use fs_sessions::{Found, lookup};
 
@@ -429,32 +429,18 @@ fn start(node_cap: u64, ipc_buf: *mut u64) -> io::Result<Entry>
             return Err(super::call_error(node_cap, code, "seraph fs: FS_SESSION ipc_call failed"));
         }
     };
-    match (reply.label, reply.caps())
+    match super::take_reply(&reply, "seraph fs: malformed FS_SESSION reply")
     {
-        (fs_errors::SUCCESS, &[session, liveness]) => Ok(Entry {
+        Ok(([], [session, liveness])) => Ok(Entry {
             session,
             liveness,
             node,
             dead: Cell::new(false),
         }),
-        (label, caps) =>
+        Err(refused) =>
         {
-            for &cap in caps
-            {
-                let _ = syscall::cap_delete(cap);
-            }
             release(0);
-            Err(if label == fs_errors::SUCCESS
-            {
-                io::const_error!(
-                    io::ErrorKind::Other,
-                    "seraph fs: FS_SESSION reply carries no session cap and liveness cap"
-                )
-            }
-            else
-            {
-                super::map_fs_error(&reply)
-            })
+            Err(refused)
         }
     }
 }

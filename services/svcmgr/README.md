@@ -237,7 +237,8 @@ launch takes apart from its recipe's names, 42.
 svcmgr holds it before each turn of its main loop and before it stores a `PUBLISH_ENDPOINT`'s
 capability, and, with a slot more for each name the recipe seeds or provides, before each launch,
 each restart, and each endpoint it creates ahead of a seed cycle. A failed top-up is retried at the
-next hold, and the main loop logs a run of them once. While a top-up is refused, a publish is
+next hold, and the main loop logs a run of them once, after the log sink's wait when the run
+outlasts one, since no log sink receives a line meanwhile. While a top-up is refused, a publish is
 answered `REGISTER_REJECTED`, and a launch or restart the free slots do not cover fails as refused
 for want of memory before it creates anything, so a restart waits for memory
 ([docs/restart-protocol.md](docs/restart-protocol.md) § Decision tree). Any other request keeps no

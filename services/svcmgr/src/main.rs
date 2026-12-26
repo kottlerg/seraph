@@ -850,7 +850,7 @@ fn event_loop(
     {
         // SAFETY: ipc_buf is the registered IPC buffer.
         unsafe { reply.flush(caps.service_ep, ipc_buf) };
-        headroom::hold_and_report();
+        headroom::hold_and_report(memory_waiters(state));
         // The main loop's timers; one that was due was handled, and the loop
         // goes round again before it waits.
         let Some(timeout_ms) = wait_timeout(state, &restart_ctx)
@@ -1275,7 +1275,7 @@ fn retry_launches(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
 }
 
 /// Which services wait for memory to restart: none, some, or the log sink
-/// among them (`MemoryWaits::poll_timer`).
+/// among them (`MemoryWaits::poll_timer`, `Waiters::takes_line`).
 fn memory_waiters(state: &SvcmgrState) -> Waiters
 {
     state

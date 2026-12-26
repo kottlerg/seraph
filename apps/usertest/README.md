@@ -299,10 +299,10 @@ On a job whose ceiling is `/temp`, `LAUNCH_VIEW` of `test.seraph.asks.volume` wi
 `/volumes/media`, beyond the ceiling, it answers `PENDING`, and `REFERRAL_NEXT` reads the ticket
 with the volume's bit read-write, index 0 as the session's first volume, which the leader refuses.
 
-`apps: the opens of a client that ended make room` launches `test.seraph.asks.none` twice, one child
-after the other, each running `opens:200`: it opens its own program 200 times, of the 256 opens of
-the app trees the view service holds over every session, and ends by the exit syscall with them
-open, as a killed client does, so the second's fit only once the first's were ended.
+`apps: one client's opens refuse no other's` holds 300 opens of the program of
+`test.seraph.asks.none` in its app tree while a child of that app, in a job of its own, reads the
+program whole and opens it 200 times (`opens:200`), ending by the exit syscall with them open, as a
+killed client does. The first and the last of the 300 then read the whole program.
 
 `volume: a wedged server holds only its job's forwards` places an endpoint of usertest's own as the
 volume `wedged`, whose receiver threads each take one forwarded call and hold it unanswered. A job
@@ -331,7 +331,12 @@ process, of a job of its own granted the volume and running `wedged-walks`, then
 two forwards with walks of `/volumes/wedged/a` and `/volumes/wedged/b` on two receivers, no launch's
 walk among them: its `LAUNCH_VIEW` with the working directory `/volumes/wedged/c` is answered
 `CWD_BUSY` within 5 s, both walks then finding nothing
-(`volume wedged: a launch beside two held walks is answered CWD_BUSY`).
+(`volume wedged: a launch beside two held walks is answered CWD_BUSY`). Last, the same endpoint's
+server answers each call 4 s after it received it, with a directory one component further: the
+leader's `LAUNCH_VIEW` of a child of `test.seraph.asks.volume` with the working directory
+`/volumes/wedged/a/b/c`, three such calls, is refused `IO_ERROR`, the walk having ended at the view
+service's 10 s bound, which holds for the walk as a whole
+(`volume slow: a launch's walk ends within one bound, whatever its calls`).
 
 `launch: the cost of a LAUNCH_VIEW` times 8 `LAUNCH_VIEW`s of the leader's, each of a child of
 `test.seraph.asks.none` created for it as the first process of a job of its own and destroyed
@@ -370,11 +375,13 @@ the apps the case names, each from its own `RESOLVE_APP`. Each case has a job of
   there, and launches a child of `test.seraph.nested` running `scratch-member` on its job badge with
   the working directory `/scratch/d`, which the view service accepts on a launch view's badge. It
   passes usertest a cap on `/scratch/d` in a call, which usertest holds while that process waits on
-  it: a lookup of `keep` in it succeeds, and a child of `test.seraph.asks.none` launched in a job of
-  its own sees `/scratch` empty and writable. Then the child starts, reads `/scratch/shared`, writes
-  and removes `here` in its working directory, finds `viewd.job` in its granted table, and calls the
-  socket. Once the job has ended, within 10 s a lookup of `keep` in the kept cap answers not found:
-  the job's tree ended with the job.
+  it: a lookup of `keep` in it succeeds, usertest makes three FIFOs there, maps the ring of each and
+  removes it, and a child of `test.seraph.asks.none` launched in a job of its own sees `/scratch`
+  empty and writable. Then the child starts, reads `/scratch/shared`, writes and removes `here` in
+  its working directory, finds `viewd.job` in its granted table, and calls the socket. Once the job
+  has ended, within 10 s a lookup of `keep` in the kept cap answers not found: the job's tree ended
+  with the job. The three rings still read as they did, and once usertest unmaps them, within 10 s
+  the node the jobs are charged to holds three pages fewer.
 
 ---
 

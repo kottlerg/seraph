@@ -54,7 +54,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use fs_session::charged::PageWindow;
 use fs_session::sessions::Sessions;
-use fs_session::sweep::SweepSchedule;
+use fs_session::sweep::{SweepMark, SweepSchedule};
 use ipc::IpcMessage;
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
@@ -70,14 +70,52 @@ use self::pages::{JobScratch, OwnerStorage, Pages, Trees};
 /// (docs/limits.md).
 const TREE_WINDOW_PAGES: u64 = 1 << 18;
 
-/// Pages the window of the session pages and the lent pages reserves: a
-/// session, an open or a lent page past it is refused `TOO_MANY_OPEN`
-/// (docs/limits.md).
-pub(crate) const SESSION_WINDOW_PAGES: u64 = 1 << 18;
+/// The pages an endpoint's session window reserves
+/// (`viewd_tmpfs::session_pages`), from the max of the session's jobs node,
+/// which the charge-only handle `jobs` names.
+///
+/// # Errors
+///
+/// `IO_ERROR` when memmgr does not state it.
+pub(crate) fn session_window_pages(jobs: u64) -> Result<u64, u64>
+{
+    let request = IpcMessage::new(ipc::memmgr_labels::NODE_QUERY_USAGE);
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+    match unsafe { ipc::ipc_call(jobs, &request, std::os::seraph::current_ipc_buf()) }
+    {
+        Ok(reply) if reply.label == ipc::memmgr_errors::SUCCESS =>
+        {
+            Ok(viewd_tmpfs::session_pages(reply.word(1)))
+        }
+        _ =>
+        {
+            std::os::seraph::log!(error: "the jobs node's max does not read");
+            Err(ipc::viewd_errors::IO_ERROR)
+        }
+    }
+}
 
-/// Pages the window of the session index reserves, a session or an open past
-/// it refused `TOO_MANY_OPEN` (docs/limits.md).
-pub(crate) const INDEX_WINDOW_PAGES: u64 = 1 << 12;
+/// The table of an endpoint's sessions, none yet: their pages and the pages
+/// lent to them in a window of `pages` pages of viewd's address space, and
+/// their index in one that a full window's fits, its pages charged through
+/// `scratch`, the session-scratch node's charge-only handle. A page past a
+/// window is refused `TOO_MANY_OPEN` (docs/limits.md).
+pub(crate) fn no_sessions(pages: u64, scratch: u64) -> Sessions<Pages>
+{
+    let aspace = std::os::seraph::startup_info().self_aspace;
+    Sessions::new(
+        PageWindow::reserve(pages, aspace),
+        Pages::new(
+            PageWindow::reserve(viewd_tmpfs::index_pages(pages), aspace),
+            scratch,
+            ipc::fs_errors::TOO_MANY_OPEN,
+        ),
+    )
+}
+
+/// Left by the donation-end thread when memmgr signals the end of a donation
+/// (`crate::start_donation_end`); the tmpfs thread takes it after a turn.
+static SWEEP: SweepMark = SweepMark::new();
 
 /// What a success reply left in the reply slot hands the client, undone when
 /// that reply is not delivered, since the client then holds no cap through
@@ -137,8 +175,9 @@ impl Tmpfs
 {
     /// Make the trees on the charge-only handles `charges` (the
     /// session-scratch node's, then the jobs node's), the owner tree too when
-    /// `owner` keeps the owner storage in memory, served on `endpoint`, and
-    /// start the thread that serves them.
+    /// `owner` keeps the owner storage in memory, served on `endpoint` with
+    /// its sessions in a window of `window` pages, and start the thread that
+    /// serves them.
     /// The `viewd_errors` code otherwise; the handles are then the caller's
     /// still, and the pages taken stay charged until viewd ends, which the
     /// refused `INIT` brings.
@@ -146,10 +185,10 @@ impl Tmpfs
         endpoint: u64,
         charges: [u64; 2],
         owner: OwnerStorage,
+        window: u64,
     ) -> Result<&'static Self, u64>
     {
         let aspace = std::os::seraph::startup_info().self_aspace;
-        let window = |pages| PageWindow::reserve(pages, aspace);
         let [scratch, _] = charges;
         let trees = make_trees(endpoint, charges, owner, aspace)?;
         let copy_va = std::os::seraph::reserve_pages(1)
@@ -158,14 +197,7 @@ impl Tmpfs
         let tmpfs: &'static Self = Box::leak(Box::new(Self {
             endpoint,
             trees: Mutex::new(trees),
-            sessions: Mutex::new(Sessions::new(
-                window(SESSION_WINDOW_PAGES),
-                Pages::new(
-                    window(INDEX_WINDOW_PAGES),
-                    scratch,
-                    ipc::fs_errors::TOO_MANY_OPEN,
-                ),
-            )),
+            sessions: Mutex::new(no_sessions(window, scratch)),
             copy_va,
         }));
         std::thread::Builder::new()
@@ -258,6 +290,13 @@ impl Tmpfs
         .ok()
     }
 
+    /// The mark the tmpfs thread takes when a donation has ended, and the
+    /// endpoint it is woken on.
+    pub(crate) fn sweep_loop(&self) -> (&'static SweepMark, u64)
+    {
+        (&SWEEP, self.endpoint)
+    }
+
     fn trees(&self) -> MutexGuard<'_, Trees>
     {
         self.trees.lock().unwrap_or_else(PoisonError::into_inner)
@@ -294,7 +333,29 @@ impl Tmpfs
             };
             guard.on_success();
             pending = self.answer(&msg, &mut sweeps, &mut reply);
+            self.sweep_marked(&mut sweeps, &mut pending, &mut reply, ipc_buf);
         }
+    }
+
+    /// Sweep the sessions when a donation has ended since the last turn
+    /// ([`fs_session::donation`]): the turn's reply goes out first, and
+    /// `pending` is settled by it.
+    fn sweep_marked(
+        &self,
+        sweeps: &mut SweepSchedule,
+        pending: &mut Option<Undo>,
+        reply: &mut Reply,
+        ipc_buf: *mut u64,
+    )
+    {
+        if !SWEEP.take()
+        {
+            return;
+        }
+        // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
+        unsafe { reply.flush(self.endpoint, ipc_buf) };
+        self.settle(pending, reply);
+        fs_session::request::sweep_sessions(&self.sessions, sweeps);
     }
 
     /// After the send of the slot's reply: undo `pending` when that reply was
@@ -353,7 +414,8 @@ impl Tmpfs
         let (node, rights, open) = match driver::holder(&admitted)
         {
             // The tmpfs endpoint is no vfsd mount: nothing is served on an
-            // un-badged SEND, which no copy of the endpoint carries.
+            // un-badged SEND, which only the donation-end thread's wake cap
+            // carries, for a call that asks for nothing.
             Holder::Service =>
             {
                 files::reply_keeping_none(&admitted, ipc::fs_errors::UNKNOWN_OPCODE, reply);

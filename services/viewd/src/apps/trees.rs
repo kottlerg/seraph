@@ -18,7 +18,9 @@
 //! place among the requests that wait on a sender's server, and the request
 //! is sent again after `ipc::procmgr_busy`'s pause, for
 //! `viewd_apps::PROCMGR_BUSY_WAIT_MS` at most (`viewd_apps::wait_admitted`),
-//! the apps thread serving nothing meanwhile. The verification
+//! the apps thread serving nothing meanwhile. The verification and the reads
+//! of a build are the request's own, under its deadline
+//! (`viewd_apps::REQUEST_DEADLINE_MS`). The verification
 //! is kept for the view's life. viewd then reads the seal and
 //! its sub-listings from the store itself, the body checked against the
 //! seal hash and each sub-listing against its reference, so the lines it
@@ -105,12 +107,12 @@ impl Apps
     pub(super) fn tree(&self, app: usize) -> Option<Arc<Index>>
     {
         let verified = {
-            let mut state = self.state();
-            if let Some(tree) = state.trees.get(app)
+            let mut trees = self.trees();
+            if let Some(tree) = trees.get(app)
             {
                 return Some(tree);
             }
-            state.trees.verified.contains(&app)
+            trees.verified.contains(&app)
         };
         let place = self.places.get(app)?;
         let ident = String::from_utf8_lossy(&place.identifier);
@@ -131,10 +133,10 @@ impl Apps
                 }
                 return None;
             }
-            let mut state = self.state();
-            if state.trees.verified.try_reserve(1).is_ok()
+            let mut trees = self.trees();
+            if trees.verified.try_reserve(1).is_ok()
             {
-                state.trees.verified.push(app);
+                trees.verified.push(app);
             }
         }
         let tree = match read_tree(place)
@@ -146,7 +148,7 @@ impl Apps
                 return None;
             }
         };
-        Some(self.state().trees.hold(app, tree))
+        Some(self.trees().hold(app, tree))
     }
 }
 
@@ -155,7 +157,8 @@ impl Apps
 /// `NOT_IN_SEAL` answers that it did; a read it makes, of a seal that lists
 /// the name after all, is given back unread. A `BUSY` refusal is sent again
 /// for `viewd_apps::PROCMGR_BUSY_WAIT_MS` at most (`viewd_apps::wait_admitted`),
-/// and `BUSY` is the code once that has passed. procmgr's refusal code
+/// and `BUSY` is the code once that has passed. Each attempt is given what
+/// remains of the request's deadline. procmgr's refusal code
 /// otherwise, or `IO_ERROR` when the store directory is not reached or a call
 /// fails.
 fn verify(place: &Place) -> Result<(), u64>
@@ -187,7 +190,7 @@ fn verify(place: &Place) -> Result<(), u64>
     let reply = viewd_apps::wait_admitted(
         &mut msg,
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-        |msg, _| unsafe { ipc::ipc_call(procmgr, msg, ipc_buf) },
+        |msg, until| unsafe { ipc::ipc_call_within(procmgr, msg, ipc_buf, until) },
         || false,
         |ms| {
             let _ = syscall::thread_sleep(ms);
@@ -199,7 +202,7 @@ fn verify(place: &Place) -> Result<(), u64>
             }
         },
         || start.elapsed(),
-        || None,
+        std::os::seraph::call_time_left,
     );
     drop(first);
     // The directory cap is gone whatever the outcome: the request's cap is
@@ -269,8 +272,17 @@ pub(crate) enum Unread
 
 /// The bytes of the file `name` of the store directory `directory`, which is
 /// read only when it holds at most `max` bytes, and never past the length
-/// checked.
+/// checked. The open, the reads and the close end within
+/// `walk::CALL_TIMEOUT_MS` together, so a store's server that does not answer
+/// holds the calling thread, the main thread's and a jobs thread's among them,
+/// no longer.
 pub(crate) fn read_bounded(directory: &[u8], name: &str, max: usize) -> Result<Vec<u8>, Unread>
+{
+    walk::within(walk::CALL_TIMEOUT_MS, || read_whole(directory, name, max))
+}
+
+/// The body of [`read_bounded`], its calls under the read's deadline.
+fn read_whole(directory: &[u8], name: &str, max: usize) -> Result<Vec<u8>, Unread>
 {
     let directory = core::str::from_utf8(directory).map_err(|_| Unread::Failed)?;
     let file = File::open(format!("{directory}/{name}")).map_err(|_| Unread::Failed)?;

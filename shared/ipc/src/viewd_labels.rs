@@ -133,8 +133,9 @@ pub const JOB_NAME: &str = "viewd.job";
 /// [`InitAnswer`] reads in its data words.
 /// `INVALID_ARGUMENT` for a request [`decode_init`] refuses or a set path
 /// that is not a set's install path, `ALREADY_INIT` for a second `INIT`,
-/// `SET_REFUSED` when a set cannot be read or does not verify, and
-/// `OUT_OF_MEMORY`. Specified in `services/viewd/docs/ipc-interface.md`
+/// `SET_REFUSED` when a set cannot be read or does not verify,
+/// `OUT_OF_MEMORY`, and `IO_ERROR` when memmgr does not state the jobs
+/// node's max. Specified in `services/viewd/docs/ipc-interface.md`
 /// § `INIT`.
 pub const INIT: u64 = 1;
 /// Resolve a command name of `/commands` to the app that exports it, from
@@ -259,7 +260,8 @@ pub const LAUNCH_VIEW: u64 = 5;
 /// `SUCCESS` with no word and no cap. `INVALID_ARGUMENT` for a request
 /// [`decode_adopt`] refuses or an instance that is not of the entry-name
 /// form, `NOT_INIT` before [`INIT`], `ALREADY_ADOPTED` for a second,
-/// `NOT_ADMITTED` for a handle procmgr does not answer on or for a leader
+/// `NOT_ADMITTED` for an installer or a handle that is not on procmgr's
+/// endpoint, for a handle procmgr does not answer on or for a leader
 /// it records an app of that no set row of the session maps, `LIMIT` for
 /// an app whose groups do not fit the session's table, and
 /// `MANIFEST_REFUSED` and `IO_ERROR` as for [`LAUNCH_VIEW`]'s manifest.

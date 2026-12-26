@@ -13,6 +13,7 @@ use std::os::seraph::{
     ReservedRange, current_ipc_buf, namespace_lookup_dir, namespace_lookup_file, reserve_pages,
     root_dir_cap, startup_info, unreserve_pages,
 };
+use std::sync::atomic::Ordering;
 
 use ipc::{IpcMessage, fs_errors, fs_labels};
 use shmem::{SpscHeader, SpscReader, SpscWriter};
@@ -114,7 +115,7 @@ fn neither_file_nor_dir(name: &str) -> Result<(), String>
 }
 
 /// The caps a check holds, deleted when it ends.
-struct Caps(Vec<u64>);
+pub(crate) struct Caps(pub(crate) Vec<u64>);
 
 impl Caps
 {
@@ -138,7 +139,7 @@ impl Drop for Caps
 
 /// What a successful reply carried: its first word and its caps, which
 /// `caps` of [`call`] holds.
-struct Answer
+pub(crate) struct Answer
 {
     word: u64,
     caps: Vec<u64>,
@@ -147,7 +148,7 @@ struct Answer
 impl Answer
 {
     /// The reply's cap `at`.
-    fn cap(&self, at: usize, what: &str) -> Result<u64, String>
+    pub(crate) fn cap(&self, at: usize, what: &str) -> Result<u64, String>
     {
         self.caps
             .get(at)
@@ -159,7 +160,7 @@ impl Answer
 /// Call `cap` with `label`, naming `name` in a directory when it is not
 /// empty, else with `words`: what the reply carried, its caps held in
 /// `caps`, or why the call or the reply failed.
-fn call(
+pub(crate) fn call(
     cap: u64,
     label: u64,
     (name, words): (&[u8], &[u64]),
@@ -428,7 +429,7 @@ fn socket() -> Result<(), String>
 }
 
 /// One end of a FIFO, opened and its ring page mapped.
-struct End
+pub(crate) struct End
 {
     range: Option<ReservedRange>,
     va: u64,
@@ -440,7 +441,7 @@ struct End
 impl End
 {
     /// Open an end of the FIFO `node` with `label` and map its ring.
-    fn open(node: u64, label: u64, caps: &mut Caps) -> Result<Self, String>
+    pub(crate) fn open(node: u64, label: u64, caps: &mut Caps) -> Result<Self, String>
     {
         let what = if label == fs_labels::FS_OPEN_FIFO_READ
         {
@@ -481,6 +482,13 @@ impl End
             wait: opened.cap(1, what)?,
             notify: opened.cap(2, what)?,
         })
+    }
+
+    /// Whether the mapped page still reads as the ring's: its header holds
+    /// the ring's capacity.
+    pub(crate) fn holds_ring(&self) -> bool
+    {
+        self.header().capacity.load(Ordering::Acquire) == RING
     }
 
     /// The ring's header.

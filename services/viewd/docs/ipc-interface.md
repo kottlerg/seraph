@@ -347,7 +347,7 @@ and ended with the job ([tmpfs.md](tmpfs.md) § A job's scratch).
 | `INVALID_ARGUMENT` | The paths do not decode, a path names no root entry a launch grants, or memmgr refuses `cap[0]` as a node handle |
 | `NOT_INIT` | No `INIT` has composed the view |
 | `NOT_IN_VIEW` | The leader's view does not hold a path, a volume the session has not placed or a space it does not hold among them |
-| `LIMIT` | The view service holds `JOBS_MAX` (16) jobs, the session has spent its job serials, or no job tree id is free |
+| `LIMIT` | The view service holds `JOBS_MAX` (16) jobs, the places its ended jobs left taken leave no share of `PROCESSES_PER_JOB` (96) for one more ([launch.md](launch.md) § Bounds), the session has spent its job serials, or no job tree id is free |
 | `IO_ERROR` | The call to memmgr for the `/scratch` root's page failed |
 | `OUT_OF_MEMORY` | The badge could not be minted, or the node gave no page for the `/scratch` root |
 
@@ -419,7 +419,7 @@ stays unstarted. `TICKET` on the same badge reads the referral's end (§ Label 8
 | `REFERRALS_FULL` | A path, or with `LAUNCH_ASKS` a part an ask places, lies beyond the job's ceiling or is covered only by an ask on consent while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
 | `CWD_ABSENT` | The child's composed view does not hold the working directory |
 | `CWD_BUSY` | The walk to a working directory outside the tmpfs trees is not admitted while other walks wait on servers (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all), checked once the request decodes and its badge resolves, before any refusal or referral that needs procmgr or the composition (a path naming no entry a launch grants among them), which a request sent again once a walk ends then meets; or, once the launch reaches the walk, the walk is not admitted among the launch views' forwarded calls (`FORWARDS_PER_JOB` 2 a job, `LAUNCH_FORWARDS_MAX` 3 in all); nothing was installed, and the request may be sent again on the same launcher handle until one ends, for `viewd_labels::BUSY_WAIT_MS` (20 s) at most, by when a walk a stalled server holds has ended. Not `LIMIT`, which stays until the launcher or its job frees something |
-| `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views or observes `PROCESSES_MAX` (96) processes, holds `EVENTS` (256) observers whose end it has not received, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256) |
+| `LIMIT` | The job holds its `PROCESSES_PER_JOB` (96) places, one for each of its processes and each observer whose end the view service has not received, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr or a read failed, or the walk to the working directory failed |
 | `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |
@@ -612,7 +612,7 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 | `NOT_ADMITTED` | As for `LAUNCH_VIEW`, for the launcher handle |
 | `CWD_ABSENT` | The view does not hold the working directory |
 | `CWD_BUSY` | As for `LAUNCH_VIEW`: the walk to a working directory outside the tmpfs trees is not admitted while other walks wait on servers (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all), checked once the request decodes and its badge resolves, before any refusal that needs procmgr, which a request sent again once a walk ends then meets; or, once the launch reaches the walk, the walk is not admitted among the launch views' forwarded calls (`FORWARDS_PER_JOB` 2 a job, `LAUNCH_FORWARDS_MAX` 3 in all); nothing was installed, and the request may be sent again on the same launcher handle until one ends, for `viewd_labels::BUSY_WAIT_MS` (20 s) at most, by when a walk a stalled server holds has ended. Not `LIMIT`, which stays until the launcher or its job frees something |
-| `LIMIT` | The view service observes `PROCESSES_MAX` (96) processes or holds `EVENTS` (256) observers whose end it has not received |
+| `LIMIT` | The job holds its `PROCESSES_PER_JOB` (96) places, as for `LAUNCH_VIEW` |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr failed, or the walk to the working directory failed |
 | `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |

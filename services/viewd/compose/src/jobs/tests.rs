@@ -212,3 +212,117 @@ fn what_is_not_made_is_not_held()
     assert_eq!(held.places(), 1);
     assert_eq!(held.view(2), None);
 }
+
+/// Bounds small enough to fill: two jobs of three places each, and one share
+/// for what ended jobs leave.
+const SMALL: Bounds = Bounds {
+    jobs: 2,
+    share: 3,
+    places: 9,
+    serials: 1000,
+};
+
+// Defect caught: a bound of the session that one job fills: its launch views,
+// its processes and its refused launches whose ends are not received, past which
+// every other job's launch, and the leader's next, would be refused.
+#[test]
+fn a_job_at_its_share_leaves_every_other_its_own()
+{
+    let mut held = Held::new(SMALL);
+    let (job, _) = running(&mut held);
+    // A launched process, and a launch refused after its observer was bound.
+    let place = launch(&mut held, job, Ends::WithProcess).unwrap();
+    let view = place.view();
+    let tag = installed(&mut held, place);
+    let place = launch(&mut held, job, Ends::WithProcess).unwrap();
+    assert_eq!(
+        held.failed(place, Bind::Bound).map(|gone| gone.job),
+        Some(job)
+    );
+    assert_eq!(
+        launch(&mut held, job, Ends::WithProcess),
+        Err(Refused::Limit)
+    );
+    assert_eq!(join(&mut held, job, view), Err(Refused::Limit));
+    // The leader's next job has its whole share.
+    let (other, _) = running(&mut held);
+    for _ in 0..2
+    {
+        let place = launch(&mut held, other, Ends::WithProcess).unwrap();
+        let _ = installed(&mut held, place);
+    }
+    assert_eq!(
+        launch(&mut held, other, Ends::WithProcess),
+        Err(Refused::Limit)
+    );
+    // An end gives the full job one place back.
+    assert_eq!(
+        held.ended(tag, Posted::ProcessEnded),
+        Ended::View(gone(job, view))
+    );
+    let place = launch(&mut held, job, Ends::WithProcess).unwrap();
+    let _ = installed(&mut held, place);
+    assert_eq!(start(&mut held), Err(Refused::Limit));
+    assert_eq!(held.places(), 6);
+}
+
+// Defect caught: the observers of an ended job, whose ends are still to come,
+// left out of the queue's entries, so that a later job's end finds the queue
+// full; or never given back, so that no job starts again.
+#[test]
+fn a_job_starts_only_while_a_share_is_free()
+{
+    let mut held = Held::new(SMALL);
+    let mut kept = Vec::new();
+    // Two jobs in turn end with two places each still taken: a same-app child in
+    // a job of its own outlives its view's.
+    for _ in 0..2
+    {
+        let (job, first) = running(&mut held);
+        for _ in 0..2
+        {
+            let view = names(first).1;
+            let child = join(&mut held, job, view).unwrap();
+            kept.push(installed(&mut held, child));
+        }
+        assert!(matches!(
+            held.ended(first, Posted::JobEnded),
+            Ended::Job(..)
+        ));
+    }
+    assert_eq!(held.places(), 4);
+    // Beside those four, the nine places hold one job's share, not two.
+    let (job, _) = running(&mut held);
+    assert_eq!(start(&mut held), Err(Refused::Limit));
+    assert_eq!(
+        held.ended(kept.remove(0), Posted::ProcessEnded),
+        Ended::Nothing
+    );
+    assert_eq!(start(&mut held).map(|_| ()), Ok(()));
+    assert_eq!(held.job(job), Some(&job));
+    for tag in kept
+    {
+        assert_eq!(held.ended(tag, Posted::ProcessEnded), Ended::Nothing);
+    }
+    assert_eq!(held.places(), 1);
+}
+
+// Defect caught: a job's or a view's serial, or the mark of a same-app child,
+// read back as another.
+#[test]
+fn a_tag_names_its_job_its_view_and_how_its_process_joined()
+{
+    let last = (1 << SERIAL_BITS) - 1;
+    for (job, view) in [(1, 0), (last, last), (1, last), (last, 1)]
+    {
+        assert_eq!(names(identity(job, view)), (job, view));
+        for (joined, end) in [
+            (Joined::Launched, Posted::JobEnded),
+            (Joined::Inherited, Posted::ProcessEnded),
+        ]
+        {
+            let tag = Place { job, view, joined }.correlator();
+            assert_eq!(posted(tag, Posted::JobEnded), (job, view, end));
+        }
+    }
+}

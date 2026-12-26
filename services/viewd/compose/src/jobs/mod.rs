@@ -22,6 +22,15 @@
 //! one entry in its life (services/procmgr/docs/ipc-interface.md § Label 44),
 //! so a queue with an entry for each place never refuses a post.
 //!
+//! The places are the jobs': each job holds at most its share, live processes
+//! and refused launches together, and a job starts only while the queue has a
+//! whole share left for it beside those of the jobs held and the places jobs
+//! that ended left behind ([`Table::start`]). A job at its share is refused
+//! alone: every other job, and the next one the leader starts, still has its
+//! own. A view holds a place for its process, but for the view of a job's first
+//! process once that process ended, so a job's share bounds its views too, to
+//! one more.
+//!
 //! Nothing here makes a syscall.
 
 use alloc::collections::BTreeMap;
@@ -38,22 +47,19 @@ pub const SERIAL_BITS: u32 = 24;
 /// Jobs the view service holds at once (docs/limits.md).
 pub const JOBS_MAX: usize = 16;
 
-/// Launch views the view service holds at once (docs/limits.md).
-pub const LAUNCH_VIEWS_MAX: usize = 64;
-
-/// Processes the view service observes at once, each launched or
-/// same-app child of a launch view (docs/limits.md).
-pub const PROCESSES_MAX: usize = 96;
+/// A job's share of the places: the processes the view service observes for
+/// it at once, each a launched or a same-app child under one of its launch
+/// views (docs/limits.md).
+pub const PROCESSES_PER_JOB: u32 = 96;
 
 /// Entries the event queue holds, and the places a session has: the
 /// observers bound on the queue, or held for a bind, whose end the view
 /// service has not received (docs/limits.md).
-pub const EVENTS: u32 = 256;
+pub const EVENTS: u32 = 2048;
 
-const _: () = assert!(PROCESSES_MAX >= LAUNCH_VIEWS_MAX);
-// Each process observed holds a place, so the places refuse no launch the
-// processes admit while no observer outlives its view.
-const _: () = assert!(EVENTS as usize >= PROCESSES_MAX);
+// Every job held has its share, and as many places again are left for those
+// of jobs that ended before their observers did: at least one share.
+const _: () = assert!(EVENTS as usize >= (JOBS_MAX + 1) * PROCESSES_PER_JOB as usize);
 
 /// What bounds a [`Table`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,10 +67,8 @@ pub struct Bounds
 {
     /// Jobs held at once.
     pub jobs: usize,
-    /// Launch views held at once.
-    pub views: usize,
-    /// Processes the launch views count at once.
-    pub processes: usize,
+    /// Places one job takes at once.
+    pub share: u32,
     /// Places taken at once: the event queue's entries.
     pub places: u32,
     /// The last serial of a job, and of a launch view.
@@ -76,11 +80,27 @@ impl Bounds
     /// A session's.
     pub const SESSION: Self = Self {
         jobs: JOBS_MAX,
-        views: LAUNCH_VIEWS_MAX,
-        processes: PROCESSES_MAX,
+        share: PROCESSES_PER_JOB,
         places: EVENTS,
         serials: (1 << SERIAL_BITS) - 1,
     };
+}
+
+/// The identity of a job badge of the job `job` and the view `view`, 0 for the
+/// session view, the leader's.
+#[must_use]
+pub fn identity(job: u32, view: u32) -> u64
+{
+    (u64::from(job) << SERIAL_BITS) | u64::from(view)
+}
+
+/// The job and the view a job badge's `identity` names.
+#[must_use]
+pub fn names(identity: u64) -> (u32, u32)
+{
+    let mask = (1u64 << SERIAL_BITS) - 1;
+    let serial = |bits: u64| u32::try_from(bits & mask).unwrap_or(u32::MAX);
+    (serial(identity >> SERIAL_BITS), serial(identity))
 }
 
 /// What ends a launch view.
@@ -105,13 +125,13 @@ pub enum Posted
     ProcessEnded,
 }
 
-/// The bit of an observer's correlator, above every serial, that marks a
+/// The bit of an observer's correlator, above every [`identity`], that marks a
 /// same-app child's (`INHERIT_VIEW`): procmgr binds a child's observer to
 /// its job when the child is a job's first process, and that job is not
 /// necessarily its view's, so an end posted to it, a job's end included, is
 /// one process's ([`posted`]). Only the observer of a job's first process,
 /// which `LAUNCH_VIEW` binds, frees a job.
-const INHERITED: u64 = 1 << 32;
+const INHERITED: u64 = 1 << (2 * SERIAL_BITS);
 
 /// How a child came under a launch view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,21 +143,21 @@ enum Joined
     Inherited,
 }
 
-/// The launch view a post tagged `tag` is for, and the end it is, of
-/// `cause` as procmgr's cause reads: an end posted to a same-app child's
-/// observer ([`INHERITED`]) is one process's. `None` for a tag no
-/// [`Place::correlator`] makes.
-fn posted(tag: u64, cause: Posted) -> Option<(u32, Posted)>
+/// The job and the launch view a post tagged `tag` is for, and the end it is,
+/// of `cause` as procmgr's cause reads: an end posted to a same-app child's
+/// observer ([`INHERITED`]) is one process's.
+fn posted(tag: u64, cause: Posted) -> (u32, u32, Posted)
 {
-    let serial = u32::try_from(tag & !INHERITED).ok()?;
-    if tag & INHERITED == 0
+    let (job, view) = names(tag);
+    let end = if tag & INHERITED == 0
     {
-        Some((serial, cause))
+        cause
     }
     else
     {
-        Some((serial, Posted::ProcessEnded))
-    }
+        Posted::ProcessEnded
+    };
+    (job, view, end)
 }
 
 /// What an end frees.
@@ -210,6 +230,7 @@ impl Lifetime
 #[must_use = "a place is held until its install's outcome is told"]
 pub struct Place
 {
+    job: u32,
     view: u32,
     joined: Joined,
 }
@@ -223,16 +244,16 @@ impl Place
         self.view
     }
 
-    /// The correlator of the process's observer: the view's serial, with
-    /// [`INHERITED`] for a same-app child.
+    /// The correlator of the process's observer: the [`identity`] of its job
+    /// and view, with [`INHERITED`] for a same-app child.
     #[must_use]
     pub fn correlator(&self) -> u64
     {
-        let serial = u64::from(self.view);
+        let identity = identity(self.job, self.view);
         match self.joined
         {
-            Joined::Launched => serial,
-            Joined::Inherited => serial | INHERITED,
+            Joined::Launched => identity,
+            Joined::Inherited => identity | INHERITED,
         }
     }
 }
@@ -294,6 +315,8 @@ struct Job<J>
     kept: J,
     /// Whether its first process was launched.
     launched: bool,
+    /// The places it holds, of its share.
+    places: u32,
 }
 
 /// A launch view held.
@@ -316,8 +339,9 @@ pub struct Table<J, V>
     views: BTreeMap<u32, View<V>>,
     next_job: u32,
     next_view: u32,
-    /// The places taken.
-    places: u32,
+    /// The places the jobs that ended left taken: those of the observers
+    /// whose end is not received.
+    left: u32,
 }
 
 impl<J, V> Table<J, V>
@@ -332,7 +356,7 @@ impl<J, V> Table<J, V>
             views: BTreeMap::new(),
             next_job: 1,
             next_view: 1,
-            places: 0,
+            left: 0,
         }
     }
 
@@ -341,7 +365,8 @@ impl<J, V> Table<J, V>
     ///
     /// # Errors
     ///
-    /// [`Refused::Limit`] past a bound, and what `make` fails with; nothing
+    /// [`Refused::Limit`] past a bound, or when the places the ended jobs left
+    /// taken leave no share for one more job beside those held, and what `make` fails with; nothing
     /// is held then.
     pub fn start<T, E>(
         &mut self,
@@ -349,7 +374,9 @@ impl<J, V> Table<J, V>
     ) -> Result<T, Refused<E>>
     {
         let serial = self.next_job;
-        if self.jobs.len() >= self.bounds.jobs || serial > self.bounds.serials
+        if self.jobs.len() >= self.bounds.jobs
+            || serial > self.bounds.serials
+            || !self.has_a_share()
         {
             return Err(Refused::Limit);
         }
@@ -360,6 +387,7 @@ impl<J, V> Table<J, V>
             Job {
                 kept,
                 launched: false,
+                places: 0,
             },
         );
         Ok(beside)
@@ -371,8 +399,8 @@ impl<J, V> Table<J, V>
     ///
     /// # Errors
     ///
-    /// [`Refused::Stale`] when the job is not held, [`Refused::Limit`] past a
-    /// bound, and what `make` fails with; nothing is held then.
+    /// [`Refused::Stale`] when the job is not held, [`Refused::Limit`] when it
+    /// holds its share of the places or the serials are spent, and what `make` fails with; nothing is held then.
     pub fn launch<T, E>(
         &mut self,
         job: u32,
@@ -380,18 +408,14 @@ impl<J, V> Table<J, V>
         make: impl FnOnce(u32) -> Result<(V, T), E>,
     ) -> Result<(Place, T), Refused<E>>
     {
-        if !self.jobs.contains_key(&job)
-        {
-            return Err(Refused::Stale);
-        }
+        let holder = self.jobs.get_mut(&job).ok_or(Refused::Stale)?;
         let serial = self.next_view;
-        if self.views.len() >= self.bounds.views
-            || !self.admits_process()
-            || serial > self.bounds.serials
+        if holder.places >= self.bounds.share || serial > self.bounds.serials
         {
             return Err(Refused::Limit);
         }
         let (kept, beside) = make(serial).map_err(Refused::Make)?;
+        holder.places = holder.places.saturating_add(1);
         self.next_view = serial.saturating_add(1);
         self.views.insert(
             serial,
@@ -401,8 +425,8 @@ impl<J, V> Table<J, V>
                 lifetime: Lifetime::launched(ends),
             },
         );
-        self.places = self.places.saturating_add(1);
         let place = Place {
+            job,
             view: serial,
             joined: Joined::Launched,
         };
@@ -416,8 +440,8 @@ impl<J, V> Table<J, V>
     /// # Errors
     ///
     /// [`Refused::Stale`] when no such view of the job is held,
-    /// [`Refused::Limit`] past a bound, and what `make` fails with; nothing is
-    /// held then.
+    /// [`Refused::Limit`] when the job holds its share of the places, and what
+    /// `make` fails with; nothing is held then.
     pub fn join<T, E>(
         &mut self,
         job: u32,
@@ -425,30 +449,46 @@ impl<J, V> Table<J, V>
         make: impl FnOnce(&V) -> Result<T, E>,
     ) -> Result<(Place, T), Refused<E>>
     {
-        let admitted = self.admits_process();
+        let holder = self.jobs.get_mut(&job).ok_or(Refused::Stale)?;
         let held = self
             .views
             .get_mut(&view)
             .filter(|held| held.job == job)
             .ok_or(Refused::Stale)?;
-        if !admitted
+        if holder.places >= self.bounds.share
         {
             return Err(Refused::Limit);
         }
         let beside = make(&held.kept).map_err(Refused::Make)?;
         held.lifetime.inherit();
-        self.places = self.places.saturating_add(1);
+        holder.places = holder.places.saturating_add(1);
         let place = Place {
+            job,
             view,
             joined: Joined::Inherited,
         };
         Ok((place, beside))
     }
 
-    /// Whether one more process fits the bounds.
-    fn admits_process(&self) -> bool
+    /// Whether the places hold one more share beside that of each job held
+    /// and the places ended jobs left taken.
+    fn has_a_share(&self) -> bool
     {
-        self.processes() < self.bounds.processes && self.places < self.bounds.places
+        u32::try_from(self.jobs.len())
+            .ok()
+            .and_then(|held| held.checked_add(1)?.checked_mul(self.bounds.share))
+            .and_then(|shares| shares.checked_add(self.left))
+            .is_some_and(|taken| taken <= self.bounds.places)
+    }
+
+    /// Give back a place of the job `job`, or one it left when it ended.
+    fn give_back(&mut self, job: u32)
+    {
+        let places = self
+            .jobs
+            .get_mut(&job)
+            .map_or(&mut self.left, |job| &mut job.places);
+        *places = places.saturating_sub(1);
     }
 
     /// The process `place` is held for was installed, its observer bound: its
@@ -460,12 +500,8 @@ impl<J, V> Table<J, V>
     )]
     pub fn installed(&mut self, place: Place)
     {
-        let job = match (place.joined, self.views.get(&place.view))
-        {
-            (Joined::Launched, Some(view)) => view.job,
-            _ => return,
-        };
-        if let Some(job) = self.jobs.get_mut(&job)
+        if place.joined == Joined::Launched
+            && let Some(job) = self.jobs.get_mut(&place.job)
         {
             job.launched = true;
         }
@@ -484,7 +520,7 @@ impl<J, V> Table<J, V>
     {
         if bind == Bind::Refused
         {
-            self.places = self.places.saturating_sub(1);
+            self.give_back(place.job);
         }
         let freed = match place.joined
         {
@@ -512,18 +548,13 @@ impl<J, V> Table<J, V>
     /// it. An end for a view no longer held takes nothing.
     pub fn ended(&mut self, tag: u64, cause: Posted) -> Ended<J, V>
     {
-        self.places = self.places.saturating_sub(1);
-        let Some((serial, posted)) = posted(tag, cause)
+        let (job, serial, posted) = posted(tag, cause);
+        self.give_back(job);
+        let Some(view) = self.views.get_mut(&serial).filter(|view| view.job == job)
         else
         {
             return Ended::Nothing;
         };
-        let Some(view) = self.views.get_mut(&serial)
-        else
-        {
-            return Ended::Nothing;
-        };
-        let job = view.job;
         match view.lifetime.ended(posted)
         {
             Freed::Nothing => Ended::Nothing,
@@ -550,6 +581,7 @@ impl<J, V> Table<J, V>
         {
             return Ended::Nothing;
         };
+        self.left = self.left.saturating_add(job.places);
         let views = self
             .views
             .extract_if(.., |_, view| view.job == serial)
@@ -590,19 +622,12 @@ impl<J, V> Table<J, V>
             .map(|held| &held.kept)
     }
 
-    /// The processes the launch views are installed on, or held for, that
-    /// have not ended.
-    fn processes(&self) -> usize
-    {
-        self.views.values().fold(0usize, |count, view| {
-            count.saturating_add(view.lifetime.processes as usize)
-        })
-    }
-
-    /// The places taken.
+    /// The places taken: each job's, and those left.
     #[cfg(test)]
-    const fn places(&self) -> u32
+    fn places(&self) -> u32
     {
-        self.places
+        self.jobs
+            .values()
+            .fold(self.left, |count, job| count.saturating_add(job.places))
     }
 }

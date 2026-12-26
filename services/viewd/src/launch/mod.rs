@@ -89,7 +89,7 @@ use objsig::app::seal::{Callers, Seal};
 use viewd_compose::forwards::LaunchWalks;
 pub(crate) use viewd_compose::jobs::JOBS_MAX;
 use viewd_compose::jobs::{
-    Bind, Bounds, EVENTS, Ended, Ends, Gone, Place, Posted, Refused, SERIAL_BITS, Table,
+    self, Bind, Bounds, EVENTS, Ended, Ends, Gone, Place, Posted, Refused, Table,
 };
 use viewd_compose::launch::{
     self as compose, Access, CwdRefusal, Entry, Grant, Groups, Holdings, Launched, LaunchedBy,
@@ -635,8 +635,8 @@ impl Launches
 /// the view `view` on `endpoint`, and a copy of it to hand out.
 fn mint(endpoint: u64, rights: ipc::badge::Rights, job: u32, view: u32) -> Result<(u64, u64), u64>
 {
-    let identity = (u64::from(job) << SERIAL_BITS) | u64::from(view);
-    let badge = Badge::new(vl::JOB, rights, identity).ok_or(viewd_errors::LIMIT)?;
+    let badge =
+        Badge::new(vl::JOB, rights, jobs::identity(job, view)).ok_or(viewd_errors::LIMIT)?;
     let original = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND_GRANT, badge.raw())
         .map_err(|_| viewd_errors::OUT_OF_MEMORY)?;
     let Ok(copy) = syscall::cap_derive(original, syscall::RIGHTS_EP_SEND_GRANT)
@@ -656,14 +656,6 @@ fn revoke(original: u64)
         std::os::seraph::log!(warn: "launch: a job badge's revoke failed ({e})");
     }
     let _ = syscall::cap_delete(original);
-}
-
-/// The job and the view a job badge's identity `identity` names.
-fn badge_names(identity: u64) -> (u32, u32)
-{
-    let mask = (1u64 << SERIAL_BITS) - 1;
-    let serial = |bits: u64| u32::try_from(bits & mask).unwrap_or(u32::MAX);
-    (serial(identity >> SERIAL_BITS), serial(identity))
 }
 
 /// The code a launch answers the refusal `refusal` with.
@@ -907,7 +899,7 @@ fn inherit(
         .transpose()?;
     let records = viewd.launches();
     let installer = records.state().installer.ok_or(viewd_errors::NOT_ADOPTED)?;
-    let (job, serial) = badge_names(admitted.identity());
+    let (job, serial) = jobs::names(admitted.identity());
     // The leader's badge names the session view, which no child runs under.
     if serial == 0
     {
@@ -986,7 +978,7 @@ impl Caller
 /// process was launched.
 fn caller_of(viewd: &Viewd, identity: u64, rights: ipc::badge::Rights) -> Result<Caller, u64>
 {
-    let (job, view) = badge_names(identity);
+    let (job, view) = jobs::names(identity);
     let leader = rights.contains(vl::JOB_RIGHT_LEADER);
     let state = viewd.launches().state();
     let held = state.jobs.job(job).ok_or(viewd_errors::STALE_JOB)?;
@@ -1056,7 +1048,7 @@ fn view_in(
 /// of the job.
 pub(crate) fn resolvable(viewd: &Viewd, identity: u64) -> Result<(bool, Option<Vec<usize>>), u64>
 {
-    let (job, view) = badge_names(identity);
+    let (job, view) = jobs::names(identity);
     let state = viewd.launches().state();
     if state.jobs.job(job).is_none()
     {
@@ -1337,7 +1329,7 @@ fn launch(
     // nothing and holds nothing of the caller's: the leader answers its ticket.
     if !composed.referred.is_empty()
     {
-        let badge = (caller.job, badge_names(admitted.identity()).1);
+        let badge = (caller.job, jobs::names(admitted.identity()).1);
         return records
             .refer(badge, composed.referred, &identity)
             .map(Outcome::Referred);
@@ -1449,7 +1441,7 @@ pub(crate) fn ticket(viewd: &Viewd, admitted: &Admitted<'_, ViewOp>) -> u64
         drop_signal();
         return viewd_errors::INVALID_ARGUMENT;
     }
-    let badge = badge_names(admitted.identity());
+    let badge = jobs::names(admitted.identity());
     let mut state = viewd.launches().state();
     if !state.holds(badge.0, badge.1)
     {
@@ -1624,7 +1616,7 @@ fn launched_by(admitted: &Admitted<'_, ViewOp>) -> LaunchedBy
 /// session view.
 fn admitted_is_leader(admitted: &Admitted<'_, ViewOp>) -> bool
 {
-    badge_names(admitted.identity()).1 == 0
+    jobs::names(admitted.identity()).1 == 0
 }
 
 /// The manifest of the app at `app` that `identity` records, read from its

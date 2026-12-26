@@ -350,7 +350,9 @@ service executes as built, since procmgr verified it.
   so no request holds the request endpoint's thread on a server its caller chose, and a launch
   view's calls through a forwarded entry and walks are admitted by job and in all, so no job holds
   the leader's thread ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Threads); a
-  launch beyond its job's ceiling is referred to the leader without holding a thread, a `TICKET`
+  job's launch views and the processes observed for it are bounded by a share of its own
+  (`PROCESSES_PER_JOB`), so no job's processes refuse another job's launch or the leader's; a launch
+  beyond its job's ceiling is referred to the leader without holding a thread, a `TICKET`
   reads only its own job's and view's tickets, and a job holds `REFERRALS_PER_JOB` (4) tickets at
   most, so no job fills the leader's queue, while the one capability a referral keeps of its caller,
   a Notification's notify right alone, checked by `cap_info`, is only sent to, without blocking; a

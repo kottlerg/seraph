@@ -300,28 +300,32 @@ pub(crate) unsafe fn arm_timed_park(tcb: *mut ThreadControlBlock, deadline: u64,
 pub(crate) const DRAIN_BATCH_WAITERS: u32 = 16;
 
 /// Run a multi-waiter drain of a source whose lock the caller holds: call
-/// `release_next` while `has_waiter` holds, each call releasing one waiter
+/// `release_next` while `has_waiter` holds, each call releasing one waiter, or
+/// none when it finds the last one gone
 /// (popped from a queue of the source, claimed, stamped, and woken under the
 /// lock), and between batches of [`DRAIN_BATCH_WAITERS`] release the lock,
 /// open an [`interrupt_window`](crate::cap::object::interrupt_window), and take
 /// the lock again (core/kernel/docs/scheduling-internals.md § Lock Hierarchy
 /// rule 5, the multi-waiter drain). No window opens before the first release
-/// or after the last.
+/// or once `has_waiter` is false.
 ///
 /// The waiters not yet released stay queued and unclaimed while the lock is
 /// dropped, so a canceller, a timed park's expiry, or the waiter's own dealloc
 /// claims one by its usual removal under the lock, and the drain never meets
 /// it again; each released waiter is pinned (`wake_in_flight`) and woken in
-/// the hold that popped it. With no waiter joining (the caller's guarantee)
-/// every queue only shrinks, so the drain ends.
+/// the hold that popped it. The caller's `has_waiter` turns false after a
+/// bounded number of releases, so the drain ends: no waiter joins a source
+/// that is dying or unreceivable, whose queues only shrink, and a drain of a
+/// source that waiters still join counts only those it must release
+/// (`endpoint::interrupt_receives`).
 ///
 /// # Safety
 /// The caller holds `lock`, the source's lock, with the flags `*saved` its
 /// `lock_raw` returned, holds no other lock, and runs where interrupts may be
 /// taken; on return the lock is held, with its flags in `*saved`. The source
-/// stays live, and no thread joins its queues, until the drain returns.
-/// `has_waiter` and `release_next` run under the lock, and `release_next`
-/// runs only after `has_waiter` held in the same hold.
+/// stays live until the drain returns, and `has_waiter` turns false whatever
+/// joins its queues meanwhile. `has_waiter` and `release_next` run under the
+/// lock, and `release_next` runs only after `has_waiter` held in the same hold.
 #[cfg(not(test))]
 pub(crate) unsafe fn drain_in_batches(
     lock: &crate::sync::Spinlock,

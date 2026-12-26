@@ -42,6 +42,7 @@ mod merge_tail_create;
 mod msg_inject_delete_race;
 mod mutual_hold;
 mod priority_dealloc_race;
+mod receive_cap_race;
 mod recv_thread_delete_call;
 mod reply_caller_delete;
 mod reply_pair_delete;
@@ -239,6 +240,7 @@ pub fn run_all(ctx: &TestContext)
         "stress::recv_thread_delete_call",
         recv_thread_delete_call::run(ctx)
     );
+    run_integration_test!("stress::receive_cap_race", receive_cap_race::run(ctx));
     run_integration_test!(
         "stress::thread_cap_delete_under_use",
         thread_cap_delete_under_use::run(ctx)

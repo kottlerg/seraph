@@ -421,9 +421,10 @@ impl Index
                 },
             });
         }
-        // Stable, so each directory's entries keep the byte order of their
-        // paths, which is that of their names.
-        parents.sort_by_key(|&(parent, _)| parent);
+        // By directory, then by number, which is the byte order of the paths,
+        // so each directory's entries keep that of their names. In place: a
+        // stable sort takes a buffer from the heap, which it cannot refuse.
+        parents.sort_unstable();
         let mut entries = with_room(parents.len())?;
         for (at, &(parent, number)) in parents.iter().enumerate()
         {

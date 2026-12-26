@@ -2764,13 +2764,24 @@ fn bind_exception_class(thread: u64, badge: u64) -> bool
 
 // ── Thread registry ─────────────────────────────────────────────────────────
 
+/// Why [`register_thread`] registered nothing.
+pub enum Unregistered
+{
+    /// The registry holds all the pages its process paid for cover
+    /// (`process_table::RegisterRefusal::Unpaid`): the call is repeated with
+    /// the answer of the process's account.
+    Unpaid,
+    /// Refused, with this reply code.
+    Refused(u64),
+}
+
 /// Register the thread `thread_cap` names with the process the request's
 /// `badge` names (`REGISTER_THREAD`), consuming the cap on success.
 ///
 /// The cap must be a Thread cap with `RIGHTS_THREAD`. A registry whose sweep
-/// is due (`ThreadRegistry::needs_sweep`: its sweep count, or the bound, and
-/// enough requests since the last sweep) first drops the threads that are
-/// gone ([`thread_is_listed`]). A thread whose exception class is bound under the
+/// is due (`ThreadRegistry::needs_sweep`: its sweep count, all its pages
+/// cover, or the bound, and enough requests since the last sweep) first drops
+/// the threads that are gone ([`thread_is_listed`]). A thread whose exception class is bound under the
 /// sender's process badge or a crash badge (`ProcessEntry::is_crash_binding`), as one
 /// that copied its spawner's bindings is, or under a debugger's badge while
 /// the process has no debugger watched, as one that copied a debugger's
@@ -2785,27 +2796,32 @@ fn bind_exception_class(thread: u64, badge: u64) -> bool
 /// records whose thread the binding showed before any rebind, carried
 /// through a thread procmgr already lists under that binding
 /// (`ProcessTable::origin_of`), which decides what a restore binds back. A
-/// thread refused at the bound, for the heap, or under
-/// [`process_table::Headroom::Short`] (procmgr's own `CSpace` short of its
-/// headroom, which the registry's Thread cap would draw) runs unregistered,
-/// so a debugger's binding on it is taken back then, under the process
-/// badge; one
-/// refused because its process declared itself undebuggable is unbound as
-/// the declaration unbinds its threads.
+/// thread refused at the bound, for the heap, for a page its process's account
+/// refused, or under [`process_table::Headroom::Short`] (procmgr's own
+/// `CSpace` short of its headroom, which the registry's Thread cap would draw)
+/// runs unregistered, so a debugger's binding on it is taken back then, under
+/// the process badge; one refused because its process declared itself
+/// undebuggable is unbound as the declaration unbinds its threads.
 ///
 /// # Errors
-/// The reply code: `INVALID_BADGE` when no live process carries `badge`,
-/// `NOT_ATTACHABLE` when it declared itself undebuggable,
+/// [`Unregistered::Refused`] with the reply code: `INVALID_BADGE` when no live
+/// process carries `badge`, `NOT_ATTACHABLE` when it declared itself undebuggable,
 /// `INVALID_ARGUMENT` when the cap is not a Thread cap with `RIGHTS_THREAD`,
-/// `THREAD_LIMIT` at `procmgr_labels::REGISTERED_THREADS_MAX`, and
+/// `THREAD_LIMIT` at `procmgr_labels::REGISTERED_THREADS_MAX`,
 /// `OUT_OF_MEMORY` when the heap cannot hold the entry or under
-/// `Headroom::Short`. The caller deletes the cap on every error.
+/// `Headroom::Short`, and the code of a refused page (`offer`) when the
+/// registry holds all its pages cover. The caller deletes the cap on every
+/// one of these. [`Unregistered::Unpaid`], after which nothing changed but a
+/// sweep due, asks for a page: the caller repeats the call with the account's
+/// answer in `offer`, off the table lock in between, and gives back a page
+/// that `offer` still holds after it.
 pub fn register_thread(
     badge: u64,
     thread_cap: u64,
     table: &mut ProcessTable,
     headroom: process_table::Headroom,
-) -> Result<(), u64>
+    offer: &mut process_table::PageOffer,
+) -> Result<(), Unregistered>
 {
     // A crash badge the thread copied from a spawner that has exited, and
     // that a sweep dropped, is still procmgr's: its kind tells it. A cap that
@@ -2826,13 +2842,13 @@ pub fn register_thread(
             {
                 unbind_declared(entry, thread_cap);
             }
-            return Err(procmgr_errors::NOT_ATTACHABLE);
+            return Err(Unregistered::Refused(procmgr_errors::NOT_ATTACHABLE));
         }
-        Err(_) => return Err(procmgr_errors::INVALID_BADGE),
+        Err(_) => return Err(Unregistered::Refused(procmgr_errors::INVALID_BADGE)),
     };
     if !is_full_thread_cap(thread_cap)
     {
-        return Err(procmgr_errors::INVALID_ARGUMENT);
+        return Err(Unregistered::Refused(procmgr_errors::INVALID_ARGUMENT));
     }
     let rebind = entry.rebinds_on_register(current);
     // With no debugger watched, a debugger's upcall binding the thread
@@ -2844,8 +2860,13 @@ pub fn register_thread(
             .threads
             .sweep(|t| thread_is_listed(t.cap), release_registered_thread);
     }
-    if let Err(r) = entry.threads.reserve_within(headroom)
+    if let Err(refusal) = entry.threads.reserve_within(headroom, offer)
     {
+        let Some(code) = refusal.code()
+        else
+        {
+            return Err(Unregistered::Unpaid);
+        };
         // The thread runs unregistered, so no attach lists it and no restore
         // reaches it later: a debugger's binding it copied, a watched one's
         // too, goes back to the crash endpoint under the process badge,
@@ -2858,11 +2879,7 @@ pub fn register_thread(
             }
             release_debugger_upcall(thread_cap);
         }
-        return Err(match r
-        {
-            process_table::RegisterRefusal::Limit => procmgr_errors::THREAD_LIMIT,
-            process_table::RegisterRefusal::OutOfMemory => procmgr_errors::OUT_OF_MEMORY,
-        });
+        return Err(Unregistered::Refused(code));
     }
     let crash_badge = if rebind { table.mint_crash_badge() } else { 0 };
     let bound = crash_badge != 0 && bind_exception_class(thread_cap, crash_badge);
@@ -2872,7 +2889,7 @@ pub fn register_thread(
     }
     let entry = table
         .find_mut_by_badge(badge)
-        .ok_or(procmgr_errors::INVALID_BADGE)?;
+        .ok_or(Unregistered::Refused(procmgr_errors::INVALID_BADGE))?;
     entry.threads.push(process_table::RegisteredThread::new(
         thread_cap,
         if bound { crash_badge } else { 0 },
@@ -2902,6 +2919,21 @@ pub fn thread_is_listed(cap: u64) -> bool
 {
     syscall::cap_info(cap, syscall_abi::CAP_INFO_THREAD_STATE)
         .is_ok_and(|packed| (packed >> 32) as u32 != syscall_abi::THREAD_STATE_EXITED)
+}
+
+/// Release what a process's registry holds, at its teardown: every thread
+/// ([`release_registered_thread`]), and the caps of the pages the process paid
+/// for, which memmgr frees with the rest of its record.
+fn release_registry(mut registry: process_table::ThreadRegistry)
+{
+    registry
+        .take_all()
+        .into_iter()
+        .for_each(release_registered_thread);
+    for page in registry.take_pages()
+    {
+        let _ = syscall::cap_delete(page);
+    }
 }
 
 /// Release one registered thread: revoke the caps `ATTACH_PROCESS` derived
@@ -2993,12 +3025,9 @@ pub fn restore_crash_bindings(table: &mut ProcessTable, badge: u64)
     let Some(entry) = table.find_mut_by_badge(badge)
     else
     {
-        // Nothing above removes the entry; were it gone, its threads' caps
-        // are released as its teardown would have.
-        threads
-            .take_all()
-            .into_iter()
-            .for_each(release_registered_thread);
+        // Nothing above removes the entry; were it gone, its registry is
+        // released as its teardown would have.
+        release_registry(threads);
         return;
     };
     entry.threads = threads;
@@ -4484,27 +4513,28 @@ pub fn destroy_interrupted(
 /// destroy has marked it, whose teardown then ends it.
 pub fn exit_as(badge: u64, end: End, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables) -> bool
 {
-    let tail = {
-        let mut state = tables.lock();
-        let Some(entry) = state.table.find_by_badge(badge).filter(|e| !e.doomed)
-        else
-        {
-            return false;
-        };
-        let end = End::of(ended_exit_reason(entry), Some(end));
-        let Some(entry) = state.table.take_ended(badge, delete_relay)
-        else
-        {
-            return false;
-        };
-        state.recent.record(badge, end.reason, crate::now_ns());
-        let tail = teardown_entry(entry, end, &mut state);
-        drop(state);
-        tail
+    let tail = take_as(&mut tables.lock(), badge, end);
+    let Some(tail) = tail
+    else
+    {
+        return false;
     };
     tail.finish(memmgr_ep, ipc_buf, tables);
     drain_doomed(memmgr_ep, ipc_buf, tables);
     true
+}
+
+/// The hold of the table lock [`exit_as`] takes: take the live process
+/// `badge` names with the end `end`, or its own when it ended first, and
+/// record it. `None`, with nothing done, when no live process holds `badge`
+/// or a destroy has marked it.
+fn take_as(state: &mut TableState, badge: u64, end: End) -> Option<TeardownTail>
+{
+    let entry = state.table.find_by_badge(badge).filter(|e| !e.doomed)?;
+    let end = End::of(ended_exit_reason(entry), Some(end));
+    let entry = state.table.take_ended(badge, delete_relay)?;
+    state.recent.record(badge, end.reason, crate::now_ns());
+    Some(teardown_entry(entry, end, state))
 }
 
 /// Destroy the child `child` of the process `parent` together with every
@@ -4933,7 +4963,7 @@ pub fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState)
         objects: Objects {
             aspace: entry.aspace_cap,
             thread: entry.thread_cap,
-            threads: entry.threads.take_all(),
+            threads: core::mem::take(&mut entry.threads),
             revoked: [
                 entry.cspace_cap,
                 entry.aspace_cap,
@@ -4973,8 +5003,8 @@ struct Objects
     aspace: u64,
     /// The child's main thread.
     thread: u64,
-    /// The threads it registered.
-    threads: Vec<process_table::RegisteredThread>,
+    /// The threads it registered, with the pages it paid for them.
+    threads: process_table::ThreadRegistry,
     /// The other caps whose every copy goes with procmgr's, in the order they
     /// are released: the `CSpace`, which owns every cap the child held, the
     /// runtime's own thread caps among them, before the address space, whose
@@ -5014,7 +5044,7 @@ impl Objects
         // out, go with procmgr's.
         let _ = syscall::cap_revoke_all(self.thread);
         let _ = syscall::cap_delete(self.thread);
-        self.threads.into_iter().for_each(release_registered_thread);
+        release_registry(self.threads);
         for cap in self.revoked.into_iter().filter(|cap| *cap != 0)
         {
             let _ = syscall::cap_revoke_all(cap);

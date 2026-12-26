@@ -39,15 +39,14 @@ use gdb_rsp::command::{
 };
 use gdb_rsp::frame::{AckMode, Event, PacketReader, PacketWriter, unescape};
 use gdb_rsp::target::TARGET_XML_ANNEX;
+use gdbstub::attach::{Procmgr, attach_process};
 use gdbstub::breakpoints;
 use gdbstub::control::{self, Plan, ResumeSelect};
 use gdbstub::session::{self, Idle, Kernel, Page, RegisterAccess, Resumed, Session, Stop};
 use gdbstub::{regs, signal, stop_signal};
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
-use ipc::{
-    IpcMessage, procmgr_errors, procmgr_labels, serial_errors, serial_labels, svcmgr_labels,
-};
+use ipc::{IpcMessage, procmgr_errors, procmgr_labels, reply, serial_labels, svcmgr_labels};
 
 /// Logged once the stub is attached and serves the debug port; the batch
 /// test connects GDB on seeing it. Kept in sync with
@@ -225,7 +224,11 @@ impl Port
                     .cap(copy)
                     .build();
                 // SAFETY: ipc_buf is the registered IPC buffer.
-                let _ = unsafe { ipc::ipc_call(driver.cap, &req, ipc_buf) };
+                if let Ok(reply) = unsafe { ipc::ipc_call(driver.cap, &req, ipc_buf) }
+                {
+                    // Deletes the caps of a reply that carries any.
+                    let _ = reply::take::<0, 0>(&reply, &[]);
+                }
                 // The copy is gone whatever the outcome: one the call moved
                 // has a stale handle, whose delete fails, and one a failed
                 // call or a refused transfer left here is freed
@@ -251,20 +254,18 @@ impl Port
         {
             return 0;
         };
-        if reply.label & 0xFFFF != serial_errors::SUCCESS
-        {
-            return 0;
-        }
-        let count = usize::try_from((reply.label >> 16) & 0xFFFF).unwrap_or(0);
-        let bytes = reply.data_bytes();
-        let n = count.min(bytes.len()).min(buf.len());
-        let (Some(dst), Some(src)) = (buf.get_mut(..n), bytes.get(..n))
+        let Ok(bytes) = serial_labels::read_reply(&reply)
         else
         {
             return 0;
         };
-        dst.copy_from_slice(src);
-        n
+        let Some(dst) = buf.get_mut(..bytes.len())
+        else
+        {
+            return 0;
+        };
+        dst.copy_from_slice(bytes);
+        bytes.len()
     }
 
     /// Write `bytes`, one message's worth per call. Dropped while the class
@@ -281,7 +282,13 @@ impl Port
             let label = serial_labels::SERIAL_WRITE_BYTES | ((chunk.len() as u64) << 16);
             let req = IpcMessage::builder(label).bytes(0, chunk).build();
             // SAFETY: ipc_buf is the registered IPC buffer.
-            let _ = unsafe { ipc::ipc_call(cap, &req, ipc_buf) };
+            if let Ok(reply) = unsafe { ipc::ipc_call(cap, &req, ipc_buf) }
+            {
+                // The bytes of a refused write are dropped, as those written
+                // to a dead driver are; the call deletes the caps of a reply
+                // that carries any.
+                let _ = reply::take::<0, 0>(&reply, &[]);
+            }
         }
     }
 
@@ -387,6 +394,15 @@ struct Sys
 
 impl Sys
 {
+    /// The syscalls of an attach walk on the stub's debug authority.
+    fn calls(&self) -> Calls
+    {
+        Calls {
+            debug: self.debug,
+            ipc_buf: self.ipc_buf,
+        }
+    }
+
     /// Write `bytes` at `addr` of the target's text, through the kernel's
     /// text route (`THREAD_MEM_TEXT`), with every thread of the target held
     /// on `cap`'s process. A page that maps a frame of a memory object other
@@ -599,7 +615,7 @@ impl Kernel for Sys
 
     fn list(&mut self, first: u64, room: usize) -> Option<Page>
     {
-        attach_process(self.debug, self.target, first, None, room, self.ipc_buf).map(|a| a.page)
+        attach_process(&mut self.calls(), self.target, first, None, room).map(|a| a.page)
     }
 
     fn prepare_step(&mut self, cap: u64) -> bool
@@ -635,34 +651,33 @@ impl Kernel for Sys
         {
             // The registers were not written; only a planted c.ebreak needs
             // taking back.
-            arch::finish_step_text(cap, undo);
+            let _ = arch::finish_step_text(cap, undo);
             return false;
         }
         self.step = Some(undo);
         true
     }
 
-    fn undo_step_text(&mut self, cap: u64)
+    fn undo_step_text(&mut self, cap: u64) -> bool
     {
-        if let Some(undo) = self.step
+        let undone = self
+            .step
+            .is_none_or(|undo| arch::finish_step_text(cap, undo));
+        if undone
         {
-            arch::finish_step_text(cap, undo);
+            self.step = None;
         }
+        undone
     }
 
     fn undo_step_regs(&mut self, cap: u64)
     {
-        let Some(undo) = self.step.take()
-        else
-        {
-            return;
-        };
         let mut file = [0u8; 512];
         let size = regs::file_size(ARCH);
         if let Some(part) = file.get_mut(..size)
             && syscall::thread_read_regs(cap, 0, part).is_ok()
         {
-            arch::finish_step_regs(undo, part);
+            arch::finish_step_regs(part);
             // SAFETY: read from this held thread just above; only the step's
             // trap flag changed.
             let _ = unsafe { syscall::thread_write_regs(cap, part) };
@@ -671,7 +686,6 @@ impl Kernel for Sys
 
     fn step_abandoned(&mut self, _cap: u64)
     {
-        self.step = None;
         if ARCH == gdb_rsp::target::Arch::X86_64
         {
             std::os::seraph::log!(warn: "step abandoned with its trap flag set");
@@ -749,9 +763,7 @@ impl Stub
     {
         // A stop left over from an earlier session is declined, not taken
         // for one of this attach's.
-        let now = self.sys.now();
-        while session::decline_detached(&mut self.sys, now)
-        {}
+        session::decline_detached(&mut self.sys);
         let mut badge = None;
         for i in 0..attempts
         {
@@ -772,17 +784,11 @@ impl Stub
             return;
         };
         let watch = Some(self.self_thread);
-        let Some(attached) = attach_process(
-            self.sys.debug,
-            badge,
-            0,
-            watch,
-            session::MAX_THREADS,
-            self.sys.ipc_buf,
-        )
+        let Some(attached) =
+            attach_process(&mut self.sys.calls(), badge, 0, watch, session::MAX_THREADS)
         else
         {
-            std::os::seraph::log!(warn: "attach to {} refused", self.name);
+            std::os::seraph::log!(warn: "attach to {} failed", self.name);
             return;
         };
         self.sys.target = badge;
@@ -844,9 +850,7 @@ impl Stub
         let Some(session) = &mut self.session
         else
         {
-            let now = self.sys.now();
-            while session::decline_detached(&mut self.sys, now)
-            {}
+            session::decline_detached(&mut self.sys);
             return;
         };
         let stopped = match session.poll(&mut self.sys)
@@ -1043,7 +1047,26 @@ impl Stub
             self.error(ipc_buf, 1);
             return;
         };
-        if self.session.is_none() && matches!(command, Command::Supported(_))
+        if let Some(session) = &mut self.session
+        {
+            if matches!(command, Command::Supported(_))
+            {
+                // The first packet of a new connection, whose GDB takes the
+                // target for stopped.
+                session.connect(&mut self.sys);
+            }
+            else if matches!(command, Command::HaltReason)
+            {
+                // The answer says the target is stopped.
+                session.interrupt(&mut self.sys);
+            }
+            else if session.is_running() && control::needs_stopped(&command)
+            {
+                self.error(ipc_buf, 1);
+                return;
+            }
+        }
+        else if matches!(command, Command::Supported(_))
         {
             self.attach(REATTACH_ATTEMPTS);
         }
@@ -1594,106 +1617,47 @@ fn find_process(debug: u64, name: &[u8], ipc_buf: *mut u64) -> Option<u64>
     }
 }
 
-/// What [`attach_process`] took from procmgr.
-struct AttachPage
+/// The syscalls of an attach walk ([`attach_process`]).
+struct Calls
 {
-    /// The image's load bias.
-    bias: u64,
-    /// The page of the thread list, at most the room given.
-    page: Page,
+    /// The debug authority on procmgr.
+    debug: u64,
+    ipc_buf: *mut u64,
 }
 
-/// Attach to the process `badge` names (`ATTACH_PROCESS`), paging its
-/// thread list from index `first`, at most `room` threads. With `watch`, the
-/// stub's own main thread goes to procmgr as the debugger watch, so the
-/// target's crash bindings come back if the stub dies attached. A refusal
-/// or a failed call on any page deletes the caps already taken, and, when
-/// the watch was given, has procmgr drop it again (`DETACH_PROCESS`).
-fn attach_process(
-    debug: u64,
-    badge: u64,
-    first: u64,
-    watch: Option<u64>,
-    room: usize,
-    ipc_buf: *mut u64,
-) -> Option<AttachPage>
+impl Procmgr for Calls
 {
-    let mut caps = Vec::new();
-    let mut next = first;
-    let mut watched = false;
-    let fail = |caps: &[u64], watched: bool| {
-        for &cap in caps
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-        if watched
-        {
-            let req = IpcMessage::builder(procmgr_labels::DETACH_PROCESS)
-                .word(0, badge)
-                .build();
-            // SAFETY: ipc_buf is the registered IPC buffer.
-            let _ = unsafe { ipc::ipc_call(debug, &req, ipc_buf) };
-        }
-    };
-    loop
+    fn derive_watch(&mut self, thread: u64) -> Option<u64>
+    {
+        syscall::cap_derive(thread, syscall_abi::RIGHTS_THREAD_OBSERVE).ok()
+    }
+
+    fn attach(&mut self, badge: u64, first: u64, watch: Option<u64>) -> Option<IpcMessage>
     {
         let mut req = IpcMessage::builder(procmgr_labels::ATTACH_PROCESS)
             .word(0, badge)
-            .word(1, next);
-        // The watch carries `OBSERVE` alone: procmgr only reads the thread's
-        // state, which takes no right.
-        let mut sent = None;
-        if !watched
-            && let Some(thread) = watch
-            && let Ok(cap) = syscall::cap_derive(thread, syscall_abi::RIGHTS_THREAD_OBSERVE)
+            .word(1, first);
+        if let Some(cap) = watch
         {
             req = req.cap(cap);
-            sent = Some(cap);
         }
-        // SAFETY: ipc_buf is the registered IPC buffer.
-        let reply = unsafe { ipc::ipc_call(debug, &req.build(), ipc_buf) };
-        // The watch is gone whatever the outcome: one the call moved has a
-        // stale handle, whose delete fails, and one a failed call or a
-        // refused transfer left here is freed (docs/ipc-design.md § Message
-        // Format).
-        if let Some(cap) = sent
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-        let reply = match reply
-        {
-            Ok(reply) if reply.label == procmgr_errors::SUCCESS => reply,
-            _ =>
-            {
-                fail(&caps, watched);
-                return None;
-            }
-        };
-        watched |= watch.is_some();
-        let count = reply.word(0);
-        let page = reply.caps();
-        for &cap in page
-        {
-            if caps.len() < room
-            {
-                caps.push(cap);
-            }
-            else
-            {
-                let _ = syscall::cap_delete(cap);
-            }
-        }
-        next = next.saturating_add(page.len() as u64);
-        if page.is_empty() || next >= count || caps.len() >= room
-        {
-            return Some(AttachPage {
-                bias: reply.word(1),
-                page: Page {
-                    count,
-                    complete: first.saturating_add(caps.len() as u64) >= count,
-                    caps,
-                },
-            });
-        }
+        // SAFETY: `ipc_buf` is the registered IPC buffer.
+        unsafe { ipc::ipc_call(self.debug, &req.build(), self.ipc_buf) }
+            .ok()
+            .filter(|reply| reply.label == procmgr_errors::SUCCESS)
+    }
+
+    fn detach(&mut self, badge: u64)
+    {
+        let req = IpcMessage::builder(procmgr_labels::DETACH_PROCESS)
+            .word(0, badge)
+            .build();
+        // SAFETY: `ipc_buf` is the registered IPC buffer.
+        let _ = unsafe { ipc::ipc_call(self.debug, &req, self.ipc_buf) };
+    }
+
+    fn delete(&mut self, cap: u64) -> bool
+    {
+        syscall::cap_delete(cap).is_ok()
     }
 }

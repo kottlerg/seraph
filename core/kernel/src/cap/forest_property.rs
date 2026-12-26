@@ -423,7 +423,7 @@ impl World
         let (objects, status) = unsafe { revoke_subtree_batch_with_budget(root, budget) };
         let mut collected: Vec<usize> = objects
             .iter()
-            .map(|o| o.expect("a freed slot's object").as_ptr() as usize / 64 - 1)
+            .map(|o| o.expect("a freed slot's object").object().as_ptr() as usize / 64 - 1)
             .collect();
         DERIVATION_LOCK.write_unlock();
         self.revoke_batches += 1;
@@ -892,7 +892,7 @@ fn a_creators_teardown_leaves_its_anchored_objects_copies_in_the_ancestors_revok
         objects.extend(
             batch
                 .iter()
-                .map(|o| o.expect("an object").as_ptr() as usize / 64 - 1),
+                .map(|o| o.expect("an object").object().as_ptr() as usize / 64 - 1),
         );
         DERIVATION_LOCK.write_unlock();
         assert_ne!(status, BatchStatus::DeadLink);

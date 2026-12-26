@@ -1382,6 +1382,52 @@ pub fn call_duplicate_cap_slot_rejected(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
+/// `sys_ipc_call` refuses the label of the kernel's fault messages with
+/// `InvalidArgument` before any other check or effect: with a cap in the
+/// message, which stays the caller's, and on a handle that names no endpoint,
+/// whose lookup would fail with `InvalidCapability`.
+///
+/// The label proves a message is the kernel's only while no call can carry it
+/// (docs/fault-handling.md § Security).
+pub fn call_fault_label_refused(ctx: &TestContext) -> TestResult
+{
+    let refused = |ep: u64, msg: &IpcMessage| {
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer. The call is
+        // bounded, since nobody receives on the endpoint.
+        let attempt =
+            unsafe { ipc::ipc_call_timeout(ep, msg, ctx.ipc_buf, FAULT_LABEL_CALL_BOUND_MS) };
+        attempt.is_err_and(|code| code == syscall_abi::SyscallError::InvalidArgument as i64)
+    };
+    let ep = cap_create_endpoint(ctx.memory_base)
+        .map_err(|_| "cap_create_endpoint for fault_label test failed")?;
+    let xfer = cap_create_notification(ctx.memory_base)
+        .map_err(|_| "cap_create_notification for fault_label test failed")?;
+
+    if !refused(
+        ep,
+        &IpcMessage::builder(syscall_abi::FAULT_LABEL)
+            .cap(xfer)
+            .build(),
+    )
+    {
+        return Err("fault_label: a call with the fault label was not refused");
+    }
+    notification_send(xfer, 0x1).map_err(|_| "fault_label: cap lost after the refused call")?;
+    // Handle 0 is the permanently null slot.
+    if !refused(0, &IpcMessage::new(syscall_abi::FAULT_LABEL))
+    {
+        return Err("fault_label: the endpoint was looked up before the label was refused");
+    }
+
+    cap_delete(xfer).ok();
+    cap_delete(ep).ok();
+    Ok(())
+}
+
+/// Bound on the calls of [`call_fault_label_refused`], which wait it out only
+/// when the kernel sends them.
+const FAULT_LABEL_CALL_BOUND_MS: u32 = 1_000;
+
 /// A reply that names the same cap slot twice is refused with
 /// `InvalidArgument` at the server, and the waiting caller un-parks with
 /// the synthetic `IPC_REPLY_TRANSFER_FAILED` label instead of being

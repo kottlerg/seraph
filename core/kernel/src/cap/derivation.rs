@@ -44,10 +44,9 @@
 //! Resolve `SlotId`s via `resolve_slot`, which applies the occupancy
 //! gate on top of [`crate::cap::lookup_cspace`].
 
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
-use super::object::KernelObjectHeader;
+use super::freed_ref::FreedRef;
 use super::slot::SlotId;
 
 const WRITE_LOCKED: u32 = u32::MAX;
@@ -534,8 +533,7 @@ pub const MAX_REVOKE_EDITS: usize = 256;
 /// Output buffer for [`revoke_subtree_batch`]. `static mut` because the
 /// surrounding `DERIVATION_LOCK` write lock guarantees a single in-flight
 /// caller across all CPUs.
-static mut REVOKE_OBJECTS: [Option<NonNull<KernelObjectHeader>>; MAX_REVOKE_EDITS] =
-    [None; MAX_REVOKE_EDITS];
+static mut REVOKE_OBJECTS: [Option<FreedRef>; MAX_REVOKE_EDITS] = [None; MAX_REVOKE_EDITS];
 
 /// How a [`revoke_subtree_batch`] call ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -555,8 +553,8 @@ pub enum BatchStatus
 }
 
 /// Revoke descendants of `root` with at most [`MAX_REVOKE_EDITS`] O(1) tree
-/// edits, returning a slice of object pointers for the caller to
-/// `dec_ref`/deallocate outside the lock, and how the batch ended.
+/// edits, returning the references the freed slots held, for the caller to
+/// release outside the lock, and how the batch ended.
 ///
 /// The root slot itself is NOT touched. On [`BatchStatus::MoreWork`] the
 /// caller must call again, re-acquiring the lock and revalidating the root
@@ -576,9 +574,7 @@ pub enum BatchStatus
 /// (core/kernel/docs/capability-internals.md § Revocation Algorithm); a link
 /// that fails to resolve is contained: the walk truncates the chain hanging
 /// from it, logs it, and reports [`BatchStatus::DeadLink`].
-pub unsafe fn revoke_subtree_batch(
-    root: SlotId,
-) -> (&'static [Option<NonNull<KernelObjectHeader>>], BatchStatus)
+pub unsafe fn revoke_subtree_batch(root: SlotId) -> (&'static [Option<FreedRef>], BatchStatus)
 {
     // SAFETY: the caller's contract is this function's.
     unsafe { revoke_batch(root, MAX_REVOKE_EDITS) }
@@ -595,7 +591,7 @@ pub unsafe fn revoke_subtree_batch(
 pub(crate) unsafe fn revoke_subtree_batch_with_budget(
     root: SlotId,
     budget: usize,
-) -> (&'static [Option<NonNull<KernelObjectHeader>>], BatchStatus)
+) -> (&'static [Option<FreedRef>], BatchStatus)
 {
     // SAFETY: the caller's contract is this function's.
     unsafe { revoke_batch(root, budget.clamp(1, MAX_REVOKE_EDITS)) }
@@ -607,10 +603,8 @@ pub(crate) unsafe fn revoke_subtree_batch_with_budget(
 /// # Safety
 ///
 /// As [`revoke_subtree_batch`].
-unsafe fn revoke_batch(
-    root: SlotId,
-    max_edits: usize,
-) -> (&'static [Option<NonNull<KernelObjectHeader>>], BatchStatus)
+unsafe fn revoke_batch(root: SlotId, max_edits: usize)
+-> (&'static [Option<FreedRef>], BatchStatus)
 {
     // SAFETY: DERIVATION_LOCK held → single-threaded access to the static
     // output buffer. Entries are written before `out_count` advances and
@@ -691,10 +685,7 @@ unsafe fn revoke_batch(
 /// The first `count` entries of the revoke output buffer, the objects one
 /// [`revoke_subtree_batch`] call collected. `count` counts the entries
 /// written, so it never passes the buffer's end.
-fn collected(
-    out: &'static [Option<NonNull<KernelObjectHeader>>],
-    count: usize,
-) -> &'static [Option<NonNull<KernelObjectHeader>>]
+fn collected(out: &'static [Option<FreedRef>], count: usize) -> &'static [Option<FreedRef>]
 {
     out.get(..count).unwrap_or_default()
 }
@@ -741,14 +732,14 @@ pub(crate) unsafe fn truncate_dead_link(owner: SlotId, dead: SlotId, context: &s
 }
 
 /// Unlink `id` from the derivation tree, free its slot in its owning
-/// `CSpace`, and return its object pointer for the caller to queue for
-/// deallocation (`None` if the slot held no object or its `CSpace` is gone).
+/// `CSpace`, and return the reference it held for the caller to release after
+/// the lock (`None` if the slot held no object or its `CSpace` is gone).
 ///
 /// # Safety
 ///
 /// Caller must hold `DERIVATION_LOCK` write lock. `id` must be childless —
 /// its subtree already cleared or hoisted away.
-unsafe fn unlink_free_collect(id: SlotId) -> Option<NonNull<KernelObjectHeader>>
+unsafe fn unlink_free_collect(id: SlotId) -> Option<FreedRef>
 {
     // SAFETY: DERIVATION_LOCK held (caller contract).
     unsafe { unlink_node(id) };
@@ -758,11 +749,7 @@ unsafe fn unlink_free_collect(id: SlotId) -> Option<NonNull<KernelObjectHeader>>
     // SAFETY: a registry-resolved CSpace stays allocated while
     // DERIVATION_LOCK is held.
     let cs = unsafe { &*cs_ptr };
-    let obj_ptr = cs
-        .slot(id.index.get())
-        .and_then(super::slot::CapabilitySlot::object);
-    cs.free_slot(id.index.get());
-    obj_ptr
+    cs.free_slot(id.index.get())
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -810,7 +797,7 @@ pub(crate) mod harness
                 CapTag::Endpoint,
                 crate::cap::slot::Rights::NONE,
                 0,
-                NonNull::dangling(),
+                core::ptr::NonNull::dangling(),
             )
             .expect("insert");
         SlotId::current(id, idx)

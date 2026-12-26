@@ -869,7 +869,8 @@ impl IpcMessageBuilder
 /// Returns a negative `i64` error code if the endpoint cap is invalid, the
 /// caller has insufficient rights (`GRANT` missing on a cap-bearing call),
 /// a cap slot is stale or Null (`InvalidCapability`), a cap slot is
-/// repeated in the message (`InvalidArgument`), a cap slot is pinned by an
+/// repeated in the message or its label is `syscall_abi::FAULT_LABEL`, which
+/// only the kernel sends (`InvalidArgument`), a cap slot is pinned by an
 /// in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability transfer
 /// (`InvalidState`), a cap's object has its reference count at its 2^30
 /// ceiling (`QuotaExceeded`), no capability with the Receive right on the
@@ -1040,7 +1041,9 @@ pub const fn call_may_have_reached(err: i64) -> bool
 /// - `NoReceiver` — no capability with the Receive right on the endpoint is
 ///   left, at the receive or while it was blocked.
 /// - `Interrupted` — this thread was stopped or interrupted by an upcall while
-///   the receive was blocked.
+///   the receive was blocked, or a capability with the Receive right on the
+///   endpoint, `ep` or another, left its slot (`docs/ipc-design.md`
+///   § Endpoints). A receiver that still holds the right receives again.
 ///
 /// The first four refuse the receive before any pending reply is released,
 /// so a pending caller stays bound.

@@ -238,11 +238,16 @@ A sink that dropped entries reports the count in one line of logd's, at notice:
 
 - A `hold` sink writes the line to its own output before the next entry it writes. The line is
   the sink's own output: it is not retained, not written to another sink, and not counted in any
-  window.
+  window. The count stays owed until the driver has taken the line whole.
 - A `skip` sink retains the line in the journal as an entry of logd's, so every sink and the
-  history carry the count. A sink keeps at most one such entry ahead of its cursor: a drop before
-  the sink reaches it adds to its count, and the count of one evicted before the sink reached it
-  goes into the next.
+  history carry the count, before it looks for its next entry. A sink keeps at most one such entry
+  ahead of its cursor: a drop before the sink reaches it adds to its count, and the count of one
+  evicted before the sink reached it, or that the sink's driver did not take, goes into the next.
+- A report the driver did not take is made again only after the sink has taken another entry, or
+  once another driver is served, so a driver that refuses every write is not sent reports without
+  end. One lost with its driver's endpoint is written first to the next driver.
+
+The cursor and its counts are `logd_slot_table::cursor`, host-tested.
 
 `SINK_LIST` reports each device sink's drop count. An external sink writes its own
 drop line to its own output in its own format.

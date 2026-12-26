@@ -359,8 +359,8 @@ its nodes are those of the session view at the same paths, under the view's seri
 The declarations hold only in a session with owner storage; a session without it holds no
 `/settings`, `/containers` or `/groups` in any view.
 
-A node cap of a freed view names nothing: its serial is never reused in a session, and a lookup on
-it answers `NotFound`.
+A node cap of a freed view names nothing: the serial of a view a process was given is never reused
+in a session (§ Bounds), and a lookup on it answers `NotFound`.
 
 ---
 
@@ -369,17 +369,20 @@ it answers `NotFound`.
 procmgr posts the end of each launched process, and of each job, to one event queue, which a
 thread of the view service drains. Each observer is posted its end alone, which carries its view's
 serial, and an end for a serial no live view holds frees no view, as the end the observer of a
-launch refused after its bind posts: a serial is never reused.
+launch refused after its bind posts: the serial of a view whose observer was, or may have been,
+bound is never reused.
 
 - the first process of a job is observed through its job, as procmgr binds an observer on a handle
   that names a job's first process to the job, so its view lives until the job ends;
 - any other launched process is observed itself, and so is a same-app child, through its own job
   when it is a job's first process; a same-app child's observer is tagged as one
-  (`viewd_compose::launch::correlator`), so every end posted to it, its job's included, is that
+  (`viewd_compose::jobs::Place::correlator`), so every end posted to it, its job's included, is that
   child's end alone, and only the observer of a view's own first process frees a job;
-- a view counts the processes it is installed on (`viewd_compose::launch::Lifetime`): a view other
-  than a job's first process's is freed by the end of its last, so it outlives its launcher while
-  a same-app child runs under it. A same-app child whose install failed before its observer could
+- a view counts the processes it is installed on (`viewd_compose::jobs`): a view other than a job's
+  first process's is freed by the end of its last, so it outlives its launcher while a same-app
+  child runs under it. The end that frees a view takes it out of the table in the same hold of the
+  lock, so an `INHERIT_VIEW` meanwhile is counted before the end, and keeps the view, or finds none
+  and is refused `STALE_JOB`. A same-app child whose install failed before its observer could
   be bound (procmgr refused `OBSERVE`, the kernel refused the call before delivering it
   (`ipc::call_may_have_reached`), or the call was never made) leaves the count at once; one whose
   `OBSERVE` call failed after it may have reached procmgr counts as observed, since procmgr may
@@ -400,16 +403,15 @@ one lock, held for a lookup or a change, never across a call, and never with the
 |---|---|---|
 | `JOBS_MAX` | 16 jobs held at once | `JOB_BADGE` refused `LIMIT` |
 | Job tree ids | `JOBS_MAX` + 2, each reused until its generations are spent ([tmpfs.md](tmpfs.md) § A job's scratch) | `JOB_BADGE` refused `LIMIT` |
-| `LAUNCH_VIEWS_MAX` | 64 launch views held at once | `LAUNCH_VIEW` refused `LIMIT` |
-| `PROCESSES_MAX` | 96 processes observed at once, each launched or same-app child under a launch view | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
+| `PROCESSES_PER_JOB` | 96 places a job holds at once, each a process launched or a same-app child under one of its launch views, or an observer whose view was freed first; so at most 97 launch views | `LAUNCH_VIEW` and `INHERIT_VIEW` of that job refused `LIMIT` |
 | `GROUPS_HELD_MAX` | 256 groups in the session's table, never freed ([view.md](view.md) § The tree) | `LAUNCH_VIEW` and `ADOPT_LEADER` refused `LIMIT` |
 | `NAMED_MAX` | 16 named capabilities the session's view holds, `process_abi::GRANTED_MAX` (§ Named capabilities) | `NAMED_CAPS` refused `LIMIT` |
 | `GRANTED_PER_LAUNCH` | 15 named capabilities a launch grants, `GRANTED_MAX` less the job badge's entry, counting the floor entries held, which every install carries first | each further ask left out and logged |
-| Serials | 2^24 - 1 jobs and launch views each per session | refused `LIMIT` |
+| Serials | 2^24 - 1 jobs and launch views each per session; `VIEWS_GUARANTEED`, 65536 launch views for each job, whatever the others launch | refused `LIMIT` |
 | `REFERRALS_PER_JOB` | 4 tickets a job holds at once, pending or ended and unread; 64 a session (`JOBS_MAX` jobs) | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
 | `REFERRAL_TIMEOUT_MS` | 5000 ms a ticket stays pending | the ticket ends timed out |
 | Ticket serials | 2^64 - 1 per session | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
-| `EVENTS` | 256 event queue entries, and as many observers bound on the queue whose end the view service has not received | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
+| `EVENTS` | 2048 event queue entries, and as many places: a share of `PROCESSES_PER_JOB` for each job held, and the places jobs that ended left taken | `JOB_BADGE` refused `LIMIT` when no whole share is left |
 | `FORWARDS_PER_JOB` | 2 calls a job's launch views make through forwarded entries at once ([view.md](view.md) § Threads) | the walk answered `Busy`, sent again for `BUSY_WAIT_MS` (20 s) at most |
 | Launch views' calls | 3 at once, `NAMESPACE_THREADS` (4) less `LEADER_SHARE` (1) | the walk answered `Busy`, sent again for `BUSY_WAIT_MS` (20 s) at most |
 | Working-directory walks outside the tmpfs trees | 1 a job and 2 in all at once, `JOB_THREADS` (3) less one ([view.md](view.md) § Threads) | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `CWD_BUSY`, sent again for `BUSY_WAIT_MS` (20 s) at most |
@@ -418,13 +420,25 @@ A job whose first process was never launched is never observed, and holds its pl
 session ends. The view service binds each observer with no flags, so procmgr posts it its end
 alone, one entry in its life
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 44). An
-observer holds its place against `EVENTS` from before its bind until its end is received, whether
-its view lives or not, so the queue holds an entry for each observer held and never drops an end.
-An observer whose view is freed first, as a launch's refused after its bind or a same-app child's
-that outlives its view's job, holds its place until its end. One whose `OBSERVE` call failed after
-it may have reached procmgr counts as bound, since no call tells whether procmgr bound it, and
-holds its place until the session ends when procmgr did not. A session whose places are all held
-so sees its later launches refused `LIMIT`, never an end lost.
+observer holds a place of its job from before its install until its end is received, whether its
+view lives or not, so the queue holds an entry for each observer held and never drops an end. An
+observer whose view is freed first, as a launch's refused after its bind, holds its place until its
+end; a same-app child's that outlives its view's job leaves the place taken when the job ends, and
+its end gives it back. One whose `OBSERVE` call failed after it may have reached procmgr counts as
+bound, since no call tells whether procmgr bound it, and holds its place until the session ends when
+procmgr did not.
+
+The places are shared by job (`viewd_compose::jobs`): a job at its share is refused alone, and a
+job starts only while a whole share is left for it beside those of the jobs held and the places
+ended jobs left, so no job's processes refuse another job a launch, the leader's first launch of
+the next job among them. A `JOB_BADGE` is refused `LIMIT` while the places ended jobs left leave no
+whole share, and no end is lost.
+
+A launch takes its view's serial when its view is made. One refused before the child's observer was
+bound gives it back: the install commits only after the bind, so no process was given a capability
+that names the view, and no end names it. A job past `VIEWS_GUARANTEED` launches takes a serial only
+while more than that many for each of `JOBS_MAX` jobs are left, so a job that launches without end
+is refused at last, and leaves the leader and the other jobs theirs.
 
 ---
 

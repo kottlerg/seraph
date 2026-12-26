@@ -16,10 +16,17 @@
 //! from which it derives the badged senders of the session's processes and
 //! services.
 //!
+//! - `logd_dead_senders`: a session's senders, each of a process badge no
+//!   process has, as a dead process's is, send a line each, which makes each
+//!   a slot no death evicts. Within twice `RESYNC_SLOTS` of them logd asks
+//!   for a resync that evicts them, with no death queue full. It runs before
+//!   the phases below, whose senders have such badges too, so that the next
+//!   resync for slots made is about `RESYNC_SLOTS` slots away from them.
 //! - `logd_sessions`: `RESET_SESSIONS` through the test minter replies
 //!   `SESSION_OK` with no cap, since the end-queue copy goes to sessiond's
 //!   minter only. `OPEN_SESSION` replies `SESSION_OK` and a session id, and
-//!   `SESSION_INVALID` for a request of no cap, a profile name longer than
+//!   `SESSION_INVALID` for a request of no cap, a signalled Notification or
+//!   an endpoint cap without RECEIVE for its cap, a profile name longer than
 //!   its bound and a class code outside the two; the gate refuses a request
 //!   of a second cap by its count; on `logd.query`, a client
 //!   badge, the gate refuses it by kind. A process's badge on the
@@ -48,6 +55,13 @@
 //!   receives on the endpoint no more, and `QUERY_ORIGIN` still reads the
 //!   origin, ended, while the slot holds its line. `RESET_SESSIONS` replies the count of the sessions it drops, one
 //!   for a second session opened after.
+//! - `logd_session_receive_revoked`: svctest revokes the receive side it
+//!   handed logd for one session, and sends a line on that endpoint, which
+//!   nothing receives, so logd's session wait set reports the endpoint for as
+//!   long as the call is queued. logd ends that session itself: its origin
+//!   reads ended while its slot holds a line. Another session open meanwhile
+//!   is served, as is one opened after, and `RESET_SESSIONS` then drops those
+//!   two alone.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,8 +75,8 @@ use ipc::log_labels::{
     SESSION_INVALID, SESSION_OK, SESSION_SERVICE, Scope, SessionId, minter_message,
 };
 use ipc::log_query::{
-    OriginEntry, QUERY_OK, SLOT_LIVE, SlotEntry, origin_entry, origin_request, reply_more,
-    reply_status, slot_entry, slots_request,
+    OriginEntry, QUERY_OK, SLOT_EVICTED_RESYNC, SLOT_LIVE, SlotEntry, origin_entry, origin_request,
+    reply_more, reply_status, slot_entry, slots_request,
 };
 use ipc::stream_labels::{
     LEVEL_INFO, NAME_REFUSED, STREAM_BYTES, STREAM_REGISTER_NAME, WINDOW_FULL, length_bits,
@@ -74,10 +88,20 @@ use crate::runner::Phase;
 
 pub fn phases() -> &'static [Phase]
 {
-    &[Phase {
-        name: "logd_sessions",
-        run: logd_sessions_phase,
-    }]
+    &[
+        Phase {
+            name: "logd_dead_senders",
+            run: dead_senders_phase,
+        },
+        Phase {
+            name: "logd_sessions",
+            run: logd_sessions_phase,
+        },
+        Phase {
+            name: "logd_session_receive_revoked",
+            run: receive_revoked_phase,
+        },
+    ]
 }
 
 /// Bound on each call: logd answers each of these at once. A test wait bound,
@@ -118,6 +142,29 @@ const PROCESS_D: u64 = 0x5e55_0004;
 
 /// The identity of the badge derived from the original after the end.
 const PROCESS_E: u64 = 0x5e55_0005;
+
+/// The identities of the process badges of the `logd_session_receive_revoked`
+/// phase: the session's whose receive side is revoked, the one's open beside
+/// it, and the one's opened after.
+const REVOKED: u64 = 0x5e55_0010;
+const BESIDE: u64 = 0x5e55_0011;
+const AFTER: u64 = 0x5e55_0012;
+
+/// The identity of the first sender badge of the `logd_dead_senders` phase.
+const DEAD_FIRST: u64 = 0x5e56_0000;
+
+/// The end of the identities of the `logd_dead_senders` phase's senders: 256
+/// of them, twice the slots logd makes from one resync it asks for to the next
+/// (`RESYNC_SLOTS`, docs/limits.md), so one falls among them.
+const DEAD_END: u64 = DEAD_FIRST + 256;
+
+/// The senders of the `logd_dead_senders` phase between two looks at the
+/// slots.
+const DEAD_SENDERS_LOOK: usize = 16;
+
+/// How long svctest waits between two looks at a session's origin, or at
+/// logd's slots.
+const LOOK_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The text each line the ending session's sender sends starts with.
 const DRAIN_LINE: &str = "logd_sessions drain line ";
@@ -432,6 +479,7 @@ fn logd_sessions_phase(caps: &Caps)
     let fresh = Fresh::new(phase);
     let id = open(minter, &fresh, phase);
     check_open_refusals(minter, query, phase);
+    check_receive_side_refusals(minter, phase);
     let senders = Senders::derive(&fresh, phase);
     send_lines(&senders, phase);
     let session = check_slots(query, phase);
@@ -527,6 +575,33 @@ fn check_open_refusals(minter: u64, query: u64, phase: &str)
         phase,
     );
     client.delete();
+}
+
+/// logd refuses `OPEN_SESSION` a cap that is no endpoint's receive side.
+fn check_receive_side_refusals(minter: u64, phase: &str)
+{
+    let none = Fresh::new(phase);
+    // logd's session wait set would report the signalled Notification without
+    // end, and no receive takes it.
+    let (signalled, notify) = super::node_handle::notification();
+    syscall::notification_send(notify, 1)
+        .unwrap_or_else(|e| panic!("{phase}: signalling the Notification failed ({e})"));
+    let send_only = syscall::cap_derive(none.original, syscall::RIGHTS_EP_SEND)
+        .unwrap_or_else(|e| panic!("{phase}: deriving a SEND failed ({e})"));
+    for (cap, what) in [
+        (signalled, "OPEN_SESSION with a Notification"),
+        (
+            send_only,
+            "OPEN_SESSION with an endpoint cap without RECEIVE",
+        ),
+    ]
+    {
+        let mut msg = open_request(&none, phase);
+        msg.replace_caps(&[cap]);
+        minter_call(minter, &msg, SESSION_INVALID, what);
+    }
+    let _ = syscall::cap_delete(notify);
+    none.delete();
 }
 
 /// A process and a service send on the session's endpoint.
@@ -885,4 +960,170 @@ fn check_reset_count(minter: u64, phase: &str)
         reply.word(0)
     );
     second.delete();
+}
+
+/// Send a line as process `identity` on `fresh`'s session, asserting logd
+/// answers it. The SEND it went on.
+fn send_as(fresh: &Fresh, identity: u64, phase: &str) -> u64
+{
+    let badge = badge_of(Kind::CLIENT, identity);
+    let send = syscall::cap_derive_badge(fresh.parent, syscall::RIGHTS_EP_SEND, badge)
+        .unwrap_or_else(|e| panic!("{phase}: deriving a process's SEND failed ({e})"));
+    assert_served(
+        send,
+        &stream(STREAM_BYTES, LINE),
+        "STREAM_BYTES of a session served",
+        phase,
+    );
+    send
+}
+
+/// See the module documentation.
+fn dead_senders_phase(caps: &Caps)
+{
+    let phase = "logd_dead_senders";
+    let minter = caps.logd_sessions_test;
+    let query = caps.logd_query;
+    assert_ne!(minter, 0, "{phase}: no logd.sessions.test seed in slot 27");
+    assert_ne!(query, 0, "{phase}: no logd.query seed");
+
+    let fresh = Fresh::new(phase);
+    open(minter, &fresh, phase);
+    let senders: Vec<u64> = (DEAD_FIRST..DEAD_END).collect();
+    let badges: Vec<u64> = senders
+        .iter()
+        .map(|&identity| badge_of(Kind::CLIENT, identity))
+        .collect();
+    let evicted = || {
+        slots(query, phase)
+            .iter()
+            .any(|slot| slot.state == SLOT_EVICTED_RESYNC && badges.contains(&slot.badge))
+    };
+    let mut sent = 0usize;
+    let mut seen = false;
+    for some in senders.chunks(DEAD_SENDERS_LOOK)
+    {
+        for &identity in some
+        {
+            let _ = syscall::cap_delete(send_as(&fresh, identity, phase));
+        }
+        sent = sent.saturating_add(some.len());
+        std::thread::sleep(LOOK_INTERVAL);
+        seen = evicted();
+        if seen
+        {
+            break;
+        }
+    }
+    let start = Instant::now();
+    while !seen
+    {
+        assert!(
+            start.elapsed() < Duration::from_millis(u64::from(CALL_BOUND_MS)),
+            "{phase}: no resync evicted a slot of {sent} dead senders"
+        );
+        std::thread::sleep(LOOK_INTERVAL);
+        seen = evicted();
+    }
+    let reply = minter_call(
+        minter,
+        &minter_message(&MinterRequest::Reset),
+        SESSION_OK,
+        "RESET_SESSIONS after the resync",
+    );
+    drop_caps(&reply);
+    fresh.delete();
+    std::os::seraph::log!("{phase}: a resync evicted the slots of {sent} dead senders");
+}
+
+/// See the module documentation.
+fn receive_revoked_phase(caps: &Caps)
+{
+    let phase = "logd_session_receive_revoked";
+    let minter = caps.logd_sessions_test;
+    let query = caps.logd_query;
+    assert_ne!(minter, 0, "{phase}: no logd.sessions.test seed in slot 27");
+    assert_ne!(query, 0, "{phase}: no logd.query seed");
+
+    // The receive side logd is handed is the child of one svctest keeps, whose
+    // revoke reaches logd's alone.
+    let mut fresh = Fresh::new(phase);
+    let kept = fresh.receive;
+    fresh.receive = syscall::cap_derive(kept, syscall::RIGHTS_EP_RECEIVE)
+        .unwrap_or_else(|e| panic!("{phase}: deriving the receive side failed ({e})"));
+    open(minter, &fresh, phase);
+    let beside = Fresh::new(phase);
+    open(minter, &beside, phase);
+    let sender = send_as(&fresh, REVOKED, phase);
+    let beside_sender = send_as(&beside, BESIDE, phase);
+    let session = slot_of(
+        &slots(query, phase),
+        badge_of(Kind::CLIENT, REVOKED),
+        "the process's badge",
+        phase,
+    )
+    .session;
+    assert_ne!(session, 0, "{phase}: the slot has no session reference");
+
+    syscall::cap_revoke(kept)
+        .unwrap_or_else(|e| panic!("{phase}: revoking the receive side failed ({e})"));
+    let queued =
+        std::thread::spawn(move || try_call(sender, &stream(STREAM_BYTES, LINE), CALL_BOUND_MS));
+    let start = Instant::now();
+    while !origin(
+        query,
+        session,
+        "of the session whose receive side is gone",
+        phase,
+    )
+    .ended
+    {
+        assert!(
+            start.elapsed() < Duration::from_millis(u64::from(CALL_BOUND_MS)),
+            "{phase}: logd has not ended the session within {CALL_BOUND_MS} ms"
+        );
+        std::thread::sleep(LOOK_INTERVAL);
+    }
+
+    assert_served(
+        beside_sender,
+        &stream(STREAM_BYTES, LINE),
+        "STREAM_BYTES of the session beside the ended one",
+        phase,
+    );
+    let after = Fresh::new(phase);
+    open(minter, &after, phase);
+    let after_sender = send_as(&after, AFTER, phase);
+
+    // The end of the caps that receive, svctest's own, ends the queued call.
+    let _ = syscall::cap_delete(kept);
+    fresh.delete();
+    let answer = queued
+        .join()
+        .unwrap_or_else(|_| panic!("{phase}: the queued call's thread panicked"));
+    assert!(
+        answer.is_err(),
+        "{phase}: logd answered on a receive side that was revoked"
+    );
+    let reply = minter_call(
+        minter,
+        &minter_message(&MinterRequest::Reset),
+        SESSION_OK,
+        "RESET_SESSIONS after the revoke",
+    );
+    drop_caps(&reply);
+    assert_eq!(
+        reply.word(0),
+        2,
+        "{phase}: RESET_SESSIONS dropped another count of sessions than the two served"
+    );
+    for cap in [sender, beside_sender, after_sender]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    beside.delete();
+    after.delete();
+    std::os::seraph::log!(
+        "{phase}: logd ended the session whose receive side was revoked and served the others"
+    );
 }

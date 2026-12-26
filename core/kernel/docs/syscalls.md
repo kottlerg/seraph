@@ -417,10 +417,16 @@ timeout elapses.
 | # | Name | Description |
 |---|---|---|
 | 0 | `endpoint_cap` | Send capability to an IPC endpoint |
-| 1 | `label` | Message label (opaque word; passed to server as-is) |
+| 1 | `label` | Message label (opaque word; passed to server as-is), any but `FAULT_LABEL` |
 | 2 | `data_count`, `timeout_ms` | Bits 0–31: number of data words (0–MSG_DATA_WORDS_MAX). Bits 32–63: `timeout_ms`, `0` = no timeout (`syscall_abi::ipc_call_count_arg` packs both) |
 | 3 | `cap_count` | Number of capabilities to transfer (0–MSG_CAP_SLOTS_MAX) |
 | 4, 5 | (unused) | Ignored as arguments: their registers are MR0 and MR1 (**Data words** below) |
+
+**Reserved label:** `FAULT_LABEL` marks the fault messages the kernel sends
+([fault-handling.md](../../../docs/fault-handling.md) § Fault Message). A call with it fails with
+`InvalidArgument` before any other check and without effect: the endpoint is not looked up, no
+message is staged, and the caller keeps its capabilities. A reply may carry any label, this one
+included, since it reaches only the caller it answers, never a receiver.
 
 **Timeout:** A non-zero `timeout_ms` bounds the whole call, its wait for a receiver and its
 wait for the reply, at timer-tick granularity. On expiry the call returns `WouldBlock`: a
@@ -464,8 +470,9 @@ otherwise. No arbitrary user pointer is dereferenced (see
 when the message carries capabilities.
 
 **Errors:** `InvalidCapability` (also: a cap slot is stale or Null),
-`InsufficientRights`, `InvalidArgument` (a cap slot repeated in one message, or
-`data_count` above `MSG_REGS_DATA_MAX` or `cap_count` > 0 from a thread with no IPC buffer page;
+`InsufficientRights`, `InvalidArgument` (the label is `FAULT_LABEL`, which is checked first; a cap
+slot repeated in one message; or `data_count` above `MSG_REGS_DATA_MAX` or `cap_count` > 0 from a
+thread with no IPC buffer page;
 a `data_count` or `cap_count` above its maximum is clamped, not refused),
 `InvalidAddress` (registered IPC buffer page unmapped), `InvalidState` (a cap
 slot is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
@@ -608,19 +615,19 @@ Endpoint capability bound by `SYS_THREAD_SET_FAULT_HANDLER` (see
 
 **Capability requirement:** `endpoint_cap` must have Receive rights.
 
-**Errors:** `InvalidCapability`, `InsufficientRights`, `QuotaExceeded` (server's CSpace
-directory cannot supply `MSG_CAP_SLOTS_MAX` free slots), `OutOfMemory` (fewer than
-`MSG_CAP_SLOTS_MAX` slots free and the slot-page pool exhausted) — both checked before the
-receive parks, whether or not a message carries caps. The free slots counted include the IPC
-receive reserve that general allocations leave free
-([capability-internals.md](capability-internals.md) § IPC Receive Reserve), so only received
-caps that have spent the reserve fail a receive
-(see [ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure Policy),
-`NoReceiver` (the last capability with the Receive right on the endpoint went while the
-receive was parked, in any timeout mode), `Interrupted`, `WouldBlock` (a try-once found no
-caller, or a bounded wait elapsed). If an
-already-queued sender's cap transfer is refused (a source slot went stale
-or is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
+**Errors:** `InvalidCapability`, `InsufficientRights`, `QuotaExceeded` (server's CSpace directory
+cannot supply `MSG_CAP_SLOTS_MAX` free slots), `OutOfMemory` (fewer than `MSG_CAP_SLOTS_MAX` slots
+free and the slot-page pool exhausted) — both checked before the receive parks, whether or not a
+message carries caps. The free slots counted include the IPC receive reserve that general
+allocations leave free ([capability-internals.md](capability-internals.md) § IPC Receive Reserve),
+so only received caps that have spent the reserve fail a receive (see
+[ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure Policy), `NoReceiver` (the last
+capability with the Receive right on the endpoint went during the receive, in any timeout mode),
+`Interrupted` (an upcall ended the receive's park, or a capability with the Receive right on the
+endpoint, `endpoint_cap` or another, was deleted, revoked or moved during the receive and others are
+left: [ipc-design.md](../../../docs/ipc-design.md) § Endpoints), `WouldBlock` (a try-once found no
+caller, or a bounded wait elapsed). If an already-queued sender's cap transfer is refused (a source
+slot went stale or is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
 transfer, a cap's object has its reference count at its 2^30 ceiling, or the server's CSpace cannot
 supply the destination slots, which the pre-park grow makes unlikely but does not reserve), the
 message is still delivered — with zero caps; the sender keeps its capabilities (see
@@ -1150,6 +1157,11 @@ the source. When the source CSpace dies, the move completes where it stands, and
 the drain re-links the destination and the source's unmigrated children under
 the source's parent.
 
+Moving a capability with the Receive right on an endpoint ends the receives waiting on that
+endpoint, as `SYS_CAP_DELETE` describes, before the call returns; so does its transfer in a message,
+before the syscall that made the transfer returns. The right is not lost, so they return
+`Interrupted`.
+
 **Arguments:**
 
 | # | Name | Description |
@@ -1379,6 +1391,9 @@ with `InvalidState`. A `SYS_CAP_MOVE` or IPC transfer in flight pins its source 
 slots the same way (see
 [capability-internals.md](capability-internals.md) § Revocation Algorithm).
 
+Revoking a capability with the Receive right on an endpoint ends the receives waiting on that
+endpoint, as `SYS_CAP_DELETE` describes, before the call returns.
+
 **Errors:** `InvalidCapability`; `InvalidState` (another revoke, a move, or an IPC
 capability transfer is already in flight on this slot, or a corrupted derivation
 link was found — the revoke is incomplete and the dangling chain was cut); `Interrupted` (liveness
@@ -1431,6 +1446,11 @@ Notification, fault delivery through its pin on the endpoint, the death post thr
 binding's reference; see
 [capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel Object
 Reference Counting). The caller's own `Thread` object is treated differently, as below.
+
+Deleting a capability with the Receive right on an endpoint ends every receive waiting on that
+endpoint, whichever capability it was made through, before the call returns: with `Interrupted`, or,
+when the capability was the last such one, with `NoReceiver`, as every queued call ends then
+([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
 
 Refused for two cases, both returning `InvalidState` with the capability left in
 place: a thread may not delete any capability to its **own running**
@@ -2757,10 +2777,10 @@ the same endpoint with the same badge cancels nothing (see
 only a valid `Endpoint` cap — `Control` on the thread is the authority; the endpoint cap names where
 the thread's faults are delivered and, by its derivation badge (`0` for an unbadged cap), how they
 are attributed: the fault message carries that badge, which the binder cannot choose. The kernel
-synthesizes fault delivery via the binding and distributes no send capability to the endpoint, so a
-handler that hands out no `SEND` to it receives `FAULT_LABEL` only from the kernel; a handler that
-also serves clients on that
-endpoint attributes the message by badge, with the guarantees of an ordinary send's badge (see
+synthesizes fault delivery via the binding and distributes no send capability to the endpoint. A
+handler receives `FAULT_LABEL` only from the kernel (`SYS_IPC_CALL` refuses it); a handler that also
+serves clients on that endpoint, whose holders can bind their own threads to it, attributes the
+message by badge, with the guarantees of an ordinary send's badge (see
 [fault-handling.md](../../../docs/fault-handling.md) § Security).
 
 Page faults (`FAULT_KIND_VM`), the faults of a restartable syscall's user copy among them
@@ -4145,10 +4165,12 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   returns it when the receiving thread receives again before replying or is destroyed before
   replying. `SYS_IPC_CALL`, `SYS_IPC_RECV` and `SYS_IPC_REPLY_RECV` queued on an endpoint return
   `NoReceiver`, not `Interrupted`, when the last capability with the Receive right goes or the
-  endpoint is destroyed under them. `SYS_IPC_REPLY_RECV` returns these errors, and `WouldBlock`,
-  from its receive, after its reply was delivered and its caller woken: a retry receives with
-  `SYS_IPC_RECV` and does not reply again. A hold of the thread's address space interrupts none of
-  them (§ `SYS_ASPACE_HOLD`).
+  endpoint is destroyed under them; while others are left, a capability with the right that leaves
+  its slot ends both receives with `Interrupted`, and a receiver that still holds the right receives
+  again ([ipc-design.md](../../../docs/ipc-design.md) § Endpoints). `SYS_IPC_REPLY_RECV` returns
+  these errors, and `WouldBlock`, from its receive, after its reply was delivered and its caller
+  woken: a retry receives with `SYS_IPC_RECV` and does not reply again. A hold of the thread's
+  address space interrupts none of them (§ `SYS_ASPACE_HOLD`).
 
 - **Blocking syscalls and `SYS_THREAD_YIELD` reset the run-limit count.** Entry to each syscall
   the bullet above names as one that can block, whether or not it then blocks, and to

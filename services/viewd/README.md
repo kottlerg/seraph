@@ -60,7 +60,7 @@ revokes every capability minted on them
   lists them and the seal's own files, served read-only from its store directory once procmgr has
   verified the seal, every block a client reads checked against the seal first (a file's block by
   its path in the hash tree the store keeps beside the file, a seal file whole), but for a seal
-  object's trailer, with the nodes and pages an open needs charged to its client
+  object's trailer, with an open's record and the pages lent on it charged to its client
   ([docs/apps.md](docs/apps.md)).
 
 Every request on the request, jobs and namespace endpoints passes the request gate on one table,
@@ -88,9 +88,11 @@ viewd/
 ├── apps/                  # The app trees, their block checks, the read-only decision (host-tested)
 │   ├── Cargo.toml
 │   ├── fuzz/viewd-apps/seeds/ # The fuzz target's seeds, replayed by a host test
+│   ├── tests/index_memory.rs # An index the heap cannot hold is refused, whichever allocation fails
 │   └── src/
 │       ├── lib.rs         # The re-exports, the seeds' replay
 │       ├── admit.rs       # wait_admitted: a request to procmgr waits out its BUSY
+│       ├── cache.rs       # FileCache: the store's files held open for every client's reads
 │       ├── check.rs       # FileCheck, Walk, Checked: a block by its path to a line's root
 │       ├── index.rs       # Index, FileLine: an app's tree from its seal's lines
 │       ├── node.rs        # AppNode: an app and a node of its tree in a node id
@@ -100,8 +102,13 @@ viewd/
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs         # Composer, View, the notices, the qualified names, the storage paths
+│       ├── forwards/      # The admission of the calls a job's requests make to other servers
+│       ├── jobs/          # Table: the jobs and launch views, each job's share of them, their ends
 │       ├── launch/        # Holdings: a job's ceiling, a launch's grant, a server's view
+│       ├── named/         # The session's named capabilities, which of them a launch grants
 │       ├── referral/      # The tickets of the launches referred to the leader, their ends
+│       ├── resolve.rs     # What a resolve answers from: the view, an executable's entry
+│       ├── rules/         # The session's rules over a launched entry's asks
 │       ├── spaces/        # The roots SPACES hands over, each under its space's name
 │       └── tests.rs       # The composition rules and the storage mapping
 ├── docs/
@@ -143,7 +150,8 @@ viewd/
         ├── generations.rs # What an id's ended trees leave its next one: each slot's generation
         ├── node.rs        # The node records and their slots
         ├── test_source.rs # The host tests' page source
-        └── tree.rs        # Tree: the directory, file and rendezvous operations
+        ├── tree.rs        # Tree: the directory, file and rendezvous operations
+        └── window.rs      # The sizes of the windows the sessions of an endpoint map in
 ```
 
 ---

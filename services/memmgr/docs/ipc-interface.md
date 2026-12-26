@@ -113,10 +113,9 @@ process's main thread, binding the process's own badged memmgr cap
 own address space starts with its creator's bindings (`SYS_CAP_CREATE_THREAD`),
 so the badge is the process's memmgr badge. Its row admits a client badge, the
 kernel's four data words, or five for a forward or a redirect, and no
-capability. The fault endpoint is memmgr's client endpoint, so any holder of a
-badged SEND cap can also send a message labelled `FAULT_LABEL`; memmgr does not
-distinguish it from a kernel delivery, and either way the message carries the
-badge of a cap the sender holds, so it is attributed to the sender. A client may
+capability. No client can send the message: the kernel refuses a call labelled
+`FAULT_LABEL`, so memmgr's reply to one always answers a fault-blocked thread,
+and the endpoint a `FAULT_REPLY_REDIRECT` names reaches no client. A client may
 bind its own threads to this endpoint, but the binder cannot choose the badge
 (see [docs/fault-handling.md](../../../docs/fault-handling.md) §"Security"), so
 a client holding only its own memmgr cap cannot make memmgr back a fault in
@@ -2326,9 +2325,9 @@ Sixteen labels carry caps in their contract: `DONATE_MEMORY_CAPS`, `CAPTURE_CHUN
 `REGISTER_PRESSURE`, `REGISTER_PROCESS`, `SWAP_TAKE`, `SWAP_RESTORE`, `ATTACH_OBJECT`,
 `REGISTER_DONATION_END` and `FILL_REGION` (`cap[0]`), and `NODE_REGISTER_LIMIT`,
 `SWAP_REGISTER` and `MARK_CHECKPOINT` (`cap[0]` and `cap[1]`). The gate refuses a message with
-more or fewer than its label's row admits and deletes every cap of a message it refuses, a
-`FAULT_LABEL` message with a cap included (§ Badge Discipline), so a handler receives its label's
-contract caps and no other, and deletes them in the error cases the labels' sections state.
+more or fewer than its label's row admits and deletes every cap of a message it refuses, so a
+handler receives its label's contract caps and no other, and deletes them in the error cases the
+labels' sections state.
 `SEAL_OBJECT` deletes the caps handed back to it before it looks at the grants, and
 `CAPTURE_CHUNKS` and `OBJECT_READ` delete their caps once they have served the request, whatever the
 reply. `SWAP_REGISTER` keeps its `cap[0]` as the swap service's endpoint, and its `cap[1]`, when

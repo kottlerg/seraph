@@ -8,34 +8,38 @@
 //! Authority): svctest's recipe sets `debug_authority = yes`, and the
 //! `crash-endpoint` set's boot stages no crashd, so the endpoint is free to take.
 //!
-//! The phase registers with a helper thread's cap, is refused a second
-//! registration, and receives faults on the endpoint until the forwarded page
-//! fault of a `crashme vm` child: it attaches to each fault's process and knows
-//! the child's when the attached main thread's register file equals the child's
-//! own, both held at the fault. It declines every fault, that of `crashme vm`
-//! with the child held for a dump (`HOLD_FAULTED`), which ends the child all
-//! the same. Two more children check the registry procmgr keeps of the threads
-//! the runtime spawns (`REGISTER_THREAD`): `crashme registry-main`, whose
-//! main-thread fault's attach lists its two parked threads and not the one that
-//! exited, and on which the phase then acts as a crash service that holds it
-//! for a dump ([`dump_session`]) and as a debugger ([`debugger_session`]:
-//! `LIST_PROCESSES` names it, and `DETACH_PROCESS`, then the death of an
-//! attach's watch thread, restore a parked thread's crash binding), and
-//! `crashme registry-worker`, whose spawned thread faults under a crash badge
-//! of its own, which names its process and the thread, its joined sibling no
-//! longer listed. `crashme debugger-tag` then checks, with svctest as its
-//! debugger ([`debugger_tag_check`]), that a thread that registers with a gone
+//! The phase registers a `crash-registrant` child as the crash service, by a
+//! copy of that child's own procmgr cap, and holds the endpoint for it. It is
+//! refused a second registration, and one that names no live process
+//! ([`registers_live_processes_alone`]), and receives faults on the endpoint
+//! until the forwarded page fault of a `crashme vm` child: it attaches to each
+//! fault's process and knows the child's when the attached main thread's
+//! register file equals the child's own, both held at the fault. It declines
+//! every fault, that of `crashme vm` with the child held for a dump
+//! (`HOLD_FAULTED`), which ends the child all the same. Two more children check
+//! the registry procmgr keeps of the threads the runtime spawns
+//! (`REGISTER_THREAD`): `crashme registry-main`, whose main-thread fault's
+//! attach lists its two parked threads and not the one that exited, and on
+//! which the phase then acts as a crash service that holds it for a dump
+//! ([`dump_session`]) and as a debugger ([`debugger_session`]: `LIST_PROCESSES`
+//! names it, and `DETACH_PROCESS`, then the death of an attach's watch thread,
+//! restore a parked thread's crash binding), and `crashme registry-worker`,
+//! whose spawned thread faults under a crash badge of its own, which names its
+//! process and the thread, its joined sibling no longer listed. `crashme
+//! debugger-tag` then checks, with svctest as its debugger
+//! ([`debugger_tag_check`]), that a thread that registers with a gone
 //! debugger's binding is bound back to the crash endpoint, and that a
 //! declaration unbinds an attached debugger and leaves no watch to bind the
 //! process back. procmgr then refuses a registration from svctest, which
-//! declared itself undebuggable. It then ends the helper, after which procmgr
-//! takes the endpoint back: a `crashme exception` child it spawns dies of its
-//! fault though svctest receives nothing. A second registration then succeeds,
-//! and is given back the same way, with a thread of svctest still waiting in a
-//! receive on it: a third registration succeeds all the same, since the
-//! handover sends that thread nothing, and the second's cap receives nothing
-//! more. With crashd staged (a manual boot of any other set) the endpoint is
-//! taken and the phase checks only the refusal.
+//! declared itself undebuggable. It then ends the registrant, after which
+//! procmgr takes the endpoint back: a `crashme exception` child it spawns dies
+//! of its fault though svctest receives nothing. A second registration then
+//! succeeds, and is given back the same way, with a thread of svctest still
+//! waiting in a receive on it: the take-back ends that receive with
+//! `Interrupted`, a third registration succeeds without waiting for the
+//! thread, and the second's cap receives nothing more. With crashd staged (a
+//! manual boot of any other set) the endpoint is taken and the phase checks
+//! only the refusal.
 
 use std::os::seraph::process::ChildExt;
 use std::process::{Command, Stdio};
@@ -51,6 +55,7 @@ use syscall_abi::{
 
 use crate::arch::current::REGS_SIZE;
 use crate::bootstrap::Caps;
+use crate::phases::budget;
 use crate::suspend::{Regs, Suspended};
 
 /// Faults the phase receives, at most, while it waits for its child's:
@@ -61,9 +66,151 @@ const MAX_FAULTS: usize = 32;
 /// How long the phase waits for a released helper to exit.
 const HELPER_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A helper thread whose cap registers svctest as the crash service, and
-/// whose exit gives the endpoint back.
+/// argv[1] of the child whose process a registration names
+/// ([`registrant_main`]).
+const REGISTRANT_ROLE: &str = "crash-registrant";
+
+/// The badge of a registrant child's creator endpoint.
+const REGISTRANT_BADGE: u64 = 0x43_5253;
+
+/// How long the phase waits for a call of a registrant child. A test wait
+/// bound.
+const REGISTRANT_CALL_MS: u64 = 60_000;
+
+/// Exit code of a registrant child that has no creator endpoint, cannot copy
+/// its procmgr cap, or whose call failed.
+const REGISTRANT_FAILED: i32 = 2;
+
+/// Child-mode dispatch for the argv token this module owns. A match
+/// diverges; on a miss control returns to the caller.
+pub fn reentry_main(role: &str)
+{
+    if role == REGISTRANT_ROLE
+    {
+        registrant_main();
+    }
+}
+
+/// The `crash-registrant` role: hand the phase a copy of this process's own
+/// procmgr cap over the creator endpoint, call it once more, and exit when
+/// that call is answered.
+fn registrant_main() -> !
+{
+    let info = std::os::seraph::startup_info();
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let Ok(own) = syscall::cap_derive(info.procmgr_endpoint, syscall::RIGHTS_EP_SEND)
+    else
+    {
+        std::process::exit(REGISTRANT_FAILED);
+    };
+    let hand_over = IpcMessage::builder(1).cap(own).build();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    let handed = unsafe { ipc::ipc_call(info.creator_endpoint, &hand_over, ipc_buf) };
+    // SAFETY: as above.
+    let ended = unsafe { ipc::ipc_call(info.creator_endpoint, &IpcMessage::new(2), ipc_buf) };
+    std::process::exit(
+        if handed.is_ok() && ended.is_ok()
+        {
+            0
+        }
+        else
+        {
+            REGISTRANT_FAILED
+        },
+    )
+}
+
+/// A child process svctest registers as the crash service, and whose exit
+/// gives the endpoint back.
 struct Registrant
+{
+    process: u64,
+    /// The endpoint the child calls.
+    calls: u64,
+    /// The copy of the child's own procmgr cap it handed over.
+    own: u64,
+}
+
+impl Registrant
+{
+    fn spawn() -> Self
+    {
+        const WHAT: &str = "the crash-registrant child";
+        let calls = std::os::seraph::create_endpoint()
+            .expect("crash_endpoint: creating the registrant's endpoint");
+        let send =
+            syscall::cap_derive_badge(calls, syscall::RIGHTS_EP_SEND_GRANT, REGISTRANT_BADGE)
+                .expect("crash_endpoint: deriving the registrant's endpoint");
+        let reply = budget::try_create_role(REGISTRANT_ROLE, 0, None, None, Some(send), WHAT);
+        let &[process, thread] = reply.caps()
+        else
+        {
+            panic!(
+                "crash_endpoint: creating {WHAT} replied {:#x} with {} caps",
+                reply.label,
+                reply.caps().len()
+            )
+        };
+        let _ = syscall::cap_delete(thread);
+        budget::start(process, WHAT);
+        let handed = Self::take_call(calls);
+        let &[own] = handed.caps()
+        else
+        {
+            panic!(
+                "crash_endpoint: {WHAT} handed over {} caps",
+                handed.caps().len()
+            )
+        };
+        Self {
+            process,
+            calls,
+            own,
+        }
+    }
+
+    /// Receive one call of the child on `calls` and answer it.
+    fn take_call(calls: u64) -> IpcMessage
+    {
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        let msg = unsafe { ipc::ipc_recv_timeout(calls, ipc_buf, REGISTRANT_CALL_MS) }
+            .expect("crash_endpoint: a call of the registrant child");
+        // SAFETY: as above.
+        unsafe { ipc::ipc_reply(&IpcMessage::new(0), ipc_buf) }
+            .expect("crash_endpoint: answering the registrant child");
+        msg
+    }
+
+    /// `REGISTER_CRASH_SERVICE` with the child as the service; the reply.
+    fn register(&self, authority: u64) -> IpcMessage
+    {
+        let copy = syscall::cap_derive(self.own, syscall::RIGHTS_EP_SEND)
+            .expect("crash_endpoint: copying the registrant's procmgr cap");
+        register(authority, copy)
+    }
+
+    /// End the child and wait until procmgr reports it exited, so procmgr's
+    /// check before it serves any following request finds it gone and takes
+    /// the endpoint back; then destroy it. Returns its procmgr cap, which
+    /// names no process any more.
+    fn end(self) -> u64
+    {
+        Self::take_call(self.calls);
+        assert_eq!(
+            budget::finish(self.process, "the crash-registrant child"),
+            0,
+            "crash_endpoint: the registrant child's exit"
+        );
+        let _ = syscall::cap_delete(self.process);
+        let _ = syscall::cap_delete(self.calls);
+        self.own
+    }
+}
+
+/// A helper thread whose cap names it as a dump's or an attach's watch, and
+/// whose exit ends that.
+struct WatchThread
 {
     thread: u64,
     /// A second observe cap on the helper, kept to see it exit.
@@ -72,7 +219,7 @@ struct Registrant
     handle: std::thread::JoinHandle<()>,
 }
 
-impl Registrant
+impl WatchThread
 {
     fn spawn() -> Self
     {
@@ -99,10 +246,10 @@ impl Registrant
 
     /// End the helper and wait until its watch cap shows it gone, exited or
     /// the cap revoked, so procmgr's check before it serves any following
-    /// request finds it gone and takes the endpoint back. The join's reclaim
-    /// revokes every cap derived from the helper's, the watch cap and the
-    /// one procmgr keeps among them (runtime/ruststd/README.md § Thread
-    /// capability).
+    /// request finds it gone, and ends the dump or restores the attached
+    /// process's crash bindings. The join's reclaim revokes every cap derived
+    /// from the helper's, the watch cap and the one procmgr keeps among them
+    /// (runtime/ruststd/README.md § Thread capability).
     fn end(self)
     {
         let _ = self.release.send(());
@@ -128,9 +275,9 @@ impl Registrant
     }
 }
 
-/// How long [`StaleReceiver`]'s receive waits: past the registration made
-/// while it waits, which takes procmgr's decliner `PARK_CHECK_MS` (100 ms) on
-/// an idle machine.
+/// How long [`StaleReceiver`]'s receive waits when nothing ends it: past the
+/// take-back of its cap and the registration after that, which waits for
+/// procmgr's decliner, `PARK_CHECK_MS` (100 ms) at most on an idle machine.
 const STALE_RECEIVE_MS: u64 = 5_000;
 
 /// A thread of a crash service that is gone, waiting in a receive its cap was
@@ -178,13 +325,43 @@ fn call(cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
         .unwrap_or_else(|e| panic!("crash_endpoint: {what}: ipc_call failed ({e})"))
 }
 
-/// `REGISTER_CRASH_SERVICE` with `thread`; the reply.
-fn register(authority: u64, thread: u64) -> IpcMessage
+/// A capability that names no live process registers nothing: a Thread cap,
+/// which procmgr cannot tell whose it is, a cap on another endpoint, and
+/// `ended` (moved), the procmgr cap of a process that is gone.
+fn registers_live_processes_alone(authority: u64, ended: u64)
+{
+    let watch = WatchThread::spawn();
+    assert_eq!(
+        register(authority, watch.thread).label,
+        procmgr_errors::INVALID_ARGUMENT,
+        "crash_endpoint: a registration with a Thread cap"
+    );
+    watch.end();
+    let endpoint =
+        std::os::seraph::create_endpoint().expect("crash_endpoint: creating another endpoint");
+    let send = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND)
+        .expect("crash_endpoint: deriving another endpoint's cap");
+    assert_eq!(
+        register(authority, send).label,
+        procmgr_errors::INVALID_ARGUMENT,
+        "crash_endpoint: a registration with a cap on another endpoint"
+    );
+    let _ = syscall::cap_delete(endpoint);
+    assert_eq!(
+        register(authority, ended).label,
+        procmgr_errors::INVALID_BADGE,
+        "crash_endpoint: a registration of a process that is gone"
+    );
+}
+
+/// `REGISTER_CRASH_SERVICE` with `service` (moved), for a registration to
+/// succeed a copy of the service's own procmgr cap; the reply.
+fn register(authority: u64, service: u64) -> IpcMessage
 {
     call(
         authority,
         &IpcMessage::builder(procmgr_labels::REGISTER_CRASH_SERVICE)
-            .cap(thread)
+            .cap(service)
             .build(),
         "REGISTER_CRASH_SERVICE",
     )
@@ -344,7 +521,7 @@ fn take_child_fault(
     authority: u64,
     child: &std::process::Child,
     fault: ChildFault,
-) -> Option<Registrant>
+) -> Option<WatchThread>
 {
     let mut dumper = None;
     let child_thread = child.main_thread_cap();
@@ -512,9 +689,9 @@ fn hold_faulted(authority: u64, named: u64, watch: u64) -> u64
 
 /// Hold `process`, whose main thread's fault svctest received, for a dump of a
 /// new dumper's; the dumper.
-fn held_for_dump(authority: u64, process: u64) -> Registrant
+fn held_for_dump(authority: u64, process: u64) -> WatchThread
 {
-    let dumper = Registrant::spawn();
+    let dumper = WatchThread::spawn();
     assert_eq!(
         hold_faulted(authority, process, dumper.thread),
         procmgr_errors::SUCCESS,
@@ -538,7 +715,7 @@ fn dump_session(authority: u64, process: u64, threads: &[u64])
     let crash_badge = exception_badge(parked, "a parked thread")
         .expect("crash_endpoint: a registered thread bound to the crash endpoint");
     let refused = |named: u64, code: u64, what: &str| {
-        let other = Registrant::spawn();
+        let other = WatchThread::spawn();
         assert_eq!(
             hold_faulted(authority, named, other.thread),
             code,
@@ -560,7 +737,7 @@ fn dump_session(authority: u64, process: u64, threads: &[u64])
             .unwrap_or_else(|e| panic!("crash_endpoint: reading a thread of a dump ({e})"));
     }
     refused(process, procmgr_errors::SPACE_HELD, "a second dump");
-    let debugger = Registrant::spawn();
+    let debugger = WatchThread::spawn();
     assert_eq!(
         attach_watched(authority, process, &debugger).label,
         procmgr_errors::SPACE_HELD,
@@ -571,7 +748,7 @@ fn dump_session(authority: u64, process: u64, threads: &[u64])
 }
 
 /// `ATTACH_PROCESS` to `process` with `debugger` as the watch; the reply.
-fn attach_watched(authority: u64, process: u64, debugger: &Registrant) -> IpcMessage
+fn attach_watched(authority: u64, process: u64, debugger: &WatchThread) -> IpcMessage
 {
     call(
         authority,
@@ -645,7 +822,7 @@ fn debugger_session(authority: u64, process: u64, threads: &[u64])
     );
     upcall_unbound("DETACH_PROCESS");
 
-    let debugger = Registrant::spawn();
+    let debugger = WatchThread::spawn();
     let reply = attach_watched(authority, process, &debugger);
     assert_eq!(
         reply.label,
@@ -656,7 +833,7 @@ fn debugger_session(authority: u64, process: u64, threads: &[u64])
     {
         let _ = syscall::cap_delete(cap);
     }
-    let dumper = Registrant::spawn();
+    let dumper = WatchThread::spawn();
     assert_eq!(
         hold_faulted(authority, process, dumper.thread),
         procmgr_errors::INVALID_ARGUMENT,
@@ -733,7 +910,7 @@ fn debugger_tag_check(authority: u64)
 
     let process = badge_named(authority, b"/system/tests/fixtures/programs/crashme")
         .expect("crash_endpoint: LIST_PROCESSES lists crashme debugger-tag");
-    let debugger = Registrant::spawn();
+    let debugger = WatchThread::spawn();
     let reply = call(
         authority,
         &IpcMessage::builder(procmgr_labels::ATTACH_PROCESS)
@@ -851,10 +1028,10 @@ pub fn crash_endpoint_phase(caps: &Caps)
     assert_ne!(authority, 0, "crash_endpoint: no debug authority delivered");
 
     let first = Registrant::spawn();
-    let reply = register(authority, first.thread);
+    let reply = first.register(authority);
     if reply.label == procmgr_errors::CRASH_SERVICE_PRESENT
     {
-        first.end();
+        let _ = syscall::cap_delete(first.end());
         std::os::seraph::log!("crash_endpoint: refusal checked with a crash service registered");
         return;
     }
@@ -870,11 +1047,11 @@ pub fn crash_endpoint_phase(caps: &Caps)
 
     let second = Registrant::spawn();
     assert_eq!(
-        register(authority, second.thread).label,
+        second.register(authority).label,
         procmgr_errors::CRASH_SERVICE_PRESENT,
         "crash_endpoint: a second registration while the first lives"
     );
-    second.end();
+    registers_live_processes_alone(authority, second.end());
 
     let child = crashme("vm");
     let dumper = take_child_fault(endpoint, authority, &child, ChildFault::MainVm);
@@ -891,13 +1068,13 @@ pub fn crash_endpoint_phase(caps: &Caps)
     debugger_tag_check(authority);
     expect_registration_refused();
 
-    // The helper's exit gives the endpoint back: the next procmgr request,
-    // this spawn, finds it gone, and procmgr's decliner declines the fault.
-    first.end();
+    // The registrant's exit gives the endpoint back: the next procmgr
+    // request finds it gone, and procmgr's decliner declines the fault.
+    let _ = syscall::cap_delete(first.end());
     expect_fault_death(crashme("exception"), "after the take-back");
 
     let again = Registrant::spawn();
-    let reply = register(authority, again.thread);
+    let reply = again.register(authority);
     assert_eq!(
         reply.label,
         procmgr_errors::SUCCESS,
@@ -908,14 +1085,14 @@ pub fn crash_endpoint_phase(caps: &Caps)
         .first()
         .expect("crash_endpoint: the second registration returned no RECV cap");
     let receiver = StaleReceiver::wait_on(stale);
-    again.end();
+    let _ = syscall::cap_delete(again.end());
     let third = Registrant::spawn();
     let start = Instant::now();
-    let reply = register(authority, third.thread);
+    let reply = third.register(authority);
     assert_eq!(
         reply.label,
         procmgr_errors::SUCCESS,
-        "crash_endpoint: registration beside a stale receiver"
+        "crash_endpoint: registration over a waiting receiver"
     );
     assert!(
         start.elapsed() < Duration::from_millis(STALE_RECEIVE_MS),
@@ -929,14 +1106,14 @@ pub fn crash_endpoint_phase(caps: &Caps)
     );
     assert_eq!(
         receiver.end(),
-        Err(SyscallError::WouldBlock as i64),
-        "crash_endpoint: the handover sent the stale receiver a message"
+        Err(SyscallError::Interrupted as i64),
+        "crash_endpoint: the take-back did not end the receive waiting under the cap"
     );
     for &cap in reply.caps()
     {
         let _ = syscall::cap_delete(cap);
     }
-    third.end();
+    let _ = syscall::cap_delete(third.end());
     // A request, before which procmgr's check takes the endpoint back.
     let reply = call(
         authority,

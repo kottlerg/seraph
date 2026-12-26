@@ -194,7 +194,8 @@ under its sender's name, the first after the restart included
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Death-notification
   cascade). The EQ has a fixed
   tuning capacity. A death posted to a full EQ is dropped, so a drain that
-  took a full queue's worth starts a resync: a helper thread walks procmgr's
+  took a full queue's worth starts a resync, as does each 128th slot made since
+  the last one asked for so: a helper thread walks procmgr's
   live badges (`QUERY_LIVE_PROCESSES`) and logd evicts the slots it snapshotted
   before the walk that the walk did not list. The walk runs on its own thread:
   neither the owner thread nor the main thread calls procmgr after startup, since
@@ -267,8 +268,9 @@ logd/
 │   └── sinks.md                # sink contract, record, formats, settings
 ├── slot-table/                 # logd-slot-table: SlotTable, the sender
 │                               # slots, their history under
-│                               # the history's byte bound, and the retired slots
-│                               # (host-tested)
+│                               # the history's byte bound, the retired slots,
+│                               # each sink's cursor and drop count, and the
+│                               # subscriptions (host-tested)
 └── src/
     ├── main.rs                 # entry, bootstrap, owner thread and
     │                           # its handler, control loop, serial and
@@ -276,6 +278,9 @@ logd/
     │                           # self_log
     ├── internal.rs             # calls of logd's other threads to the
     │                           # owner thread
+    ├── sessions.rs             # sessions' log endpoints: the session
+    │                           # minter's requests, the session thread
+    │                           # and its wait set
     ├── handover.rs             # HANDOVER_PULL / HANDOVER_RELEASE caller
     └── pstore.rs               # persistent-store sink: the region, the
                                 # ring's writes, the previous boot's

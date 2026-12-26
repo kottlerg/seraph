@@ -23,9 +23,9 @@
 //! The request-gate phase checks the other refusals of the serial, input,
 //! entropy, and RTC drivers' gates, on SENDs with their rights, taken through
 //! the `devmgr.class.serial`, `devmgr.class.input`, `devmgr.class.hwrng`, and
-//! `devmgr.class.rtc` class SENDs: a label the driver does not serve, a forged
-//! fault message, and a data word or a capability more or fewer than the label
-//! admits. The framebuffer driver's gate decides those of its own labels after
+//! `devmgr.class.rtc` class SENDs: a label the driver does not serve, a
+//! fault delivered to it, and a data word or a capability more or fewer than
+//! the label admits. The framebuffer driver's gate decides those of its own labels after
 //! the right, so `devmgr.class.framebuffer-deny`'s SEND shows its unknown label
 //! and fault refusals alone. The phase also checks that the serial driver
 //! refuses a write whose data words do not carry its length.

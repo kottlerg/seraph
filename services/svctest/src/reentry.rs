@@ -24,8 +24,9 @@
 //! set, its commitment of a heap's growth, memmgr's eviction of a child's cold
 //! pages and their restore, a child's attachment of a memory object, its call
 //! of an executable one, procmgr's snapshot of a live child, its refusal of a
-//! child's thread registrations past its bound, and what a mapped
-//! lent page reads across a forced unmount.
+//! child's thread registrations past its bound, its registration of a child as
+//! the crash service, and what a mapped lent page reads across a forced
+//! unmount.
 //!
 //! Three roles are launched by svcmgr from a test recipe, not spawned by a
 //! phase, so each argv token must match its recipe's `argv`: `reboot`, from
@@ -89,6 +90,7 @@ pub fn dispatch(role: &str)
     phases::no_receiver::reentry_main(role);
     phases::random::reentry_main(role);
     phases::memmgr::reentry_main(role);
+    phases::pager_declines::reentry_main(role);
     phases::budget::reentry_main(role);
     phases::node_handle::reentry_main(role);
     phases::charge_node::reentry_main(role);
@@ -114,4 +116,5 @@ pub fn dispatch(role: &str)
     phases::pipestress::reentry_main(role);
     phases::std_runtime::reentry_main(role);
     phases::thread_bound::reentry_main(role);
+    phases::crash::reentry_main(role);
 }

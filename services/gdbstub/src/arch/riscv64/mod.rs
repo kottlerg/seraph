@@ -92,18 +92,21 @@ pub fn prepare_step(
 
 /// Undo the text part of [`prepare_step`]: write the bytes it saved back
 /// over its `c.ebreak`, through `thread`, any thread of the target, the
-/// stepped one or another, since the text is the whole space's.
-pub fn finish_step_text(thread: u64, undo: StepUndo)
+/// stepped one or another, since the text is the whole space's. `false` when
+/// the kernel refuses the write, as through an exited thread.
+#[must_use]
+pub fn finish_step_text(thread: u64, undo: StepUndo) -> bool
 {
     // SAFETY: the write lands in the target's address space, not the stub's
     // own (the crate's main module doc, § The target is never the stub),
     // through the kernel's text route, with the target's threads held as far
     // as the stub could hold them (docs/fault-handling.md § Debugging). The
     // page is the target's own: prepare_step's plant made it so.
-    let _ = unsafe {
+    unsafe {
         syscall::thread_write_mem(thread, undo.addr, &undo.saved, syscall_abi::THREAD_MEM_TEXT)
-    };
+    }
+    .is_ok()
 }
 
 /// Undo the register part of [`prepare_step`]: none on riscv64.
-pub fn finish_step_regs(_undo: StepUndo, _regs: &mut [u8]) {}
+pub fn finish_step_regs(_regs: &mut [u8]) {}

@@ -15,7 +15,8 @@
 //! socket's or a FIFO's object (`viewd_tmpfs::Object`) holds the grants of
 //! its pages and the caps of its kernel objects ([`super::rendezvous`]):
 //! the page its objects are retyped from, never mapped, and a FIFO's ring
-//! page, mapped here and in each end that maps it. Every grant holds a
+//! page, mapped here and in each end that maps it, which memmgr keeps out of
+//! its pool while an end maps it past its FIFO. Every grant holds a
 //! capability slot of viewd's `CSpace` while it is held, so a page is taken
 //! only once the `CSpace` holds its headroom ([`CSPACE_LOW_WATER`]), topped
 //! up from viewd's own node.
@@ -34,7 +35,7 @@ use super::rendezvous::{FifoObject, RING_CAPACITY, SocketObject};
 /// it takes a page: a request's pages (a write of a page's worth takes a data
 /// page and up to three index pages, and a create a record page), a session's
 /// or an open's slots, the namespace threads' forwards, and the apps
-/// thread's leaf page or read page and the caps it hands over.
+/// thread's read page and the caps it hands over.
 const CSPACE_LOW_WATER: u64 = 64;
 
 /// Headroom a top-up funds: four times the mark, so a top-up comes about
@@ -130,10 +131,6 @@ pub(crate) struct Pages
     /// The `fs_errors` code of the last take refused since
     /// [`Self::take_refusal`] last read it.
     refusal: Option<u64>,
-    /// The ring pages of removed or renewed FIFOs that an end still mapped
-    /// when they were given back: held, and charged, until no address space
-    /// maps them, so an end cannot keep a page charged to no node.
-    draining: Vec<Grant>,
     /// What the ended trees of a job tree's id left the next tree kept in
     /// these pages; that of no tree for every other tree.
     generations: Generations,
@@ -152,7 +149,6 @@ impl Pages
             full,
             anchor: None,
             refusal: None,
-            draining: Vec::new(),
             generations: Generations::new(),
         }
     }
@@ -297,7 +293,6 @@ impl Pages
     /// header written.
     fn make_fifo(&mut self) -> Option<Object>
     {
-        self.sweep_rings();
         let anchor = self.anchor()?;
         let page = self.grant_unmapped()?;
         let made = syscall::cap_create_notification_anchored(page.cap, anchor).and_then(|data| {
@@ -379,8 +374,11 @@ impl Pages
     }
 
     /// Give back the objects of a socket or a FIFO: every cap handed out on
-    /// them revoked, the objects deleted, their page given back, and a FIFO's
-    /// ring page unmapped and given back once no end maps it.
+    /// them revoked, the objects deleted, and their pages given back. A FIFO's
+    /// ring page goes back though an end may still map it: with its caps
+    /// revoked no end maps it anew, and memmgr keeps it out of its pool,
+    /// charged to the node, until no address space maps it
+    /// (services/memmgr/docs/memory-pool.md § Reclamation).
     fn end_rendezvous(&mut self, kind: Kind, object: Object)
     {
         match kind
@@ -401,58 +399,11 @@ impl Pages
                     std::os::seraph::log!(warn: "tmpfs: a ring page's caps were not revoked");
                 }
                 release_page(fifo.page);
-                if self.window.unmap(fifo.ring_no)
-                {
-                    self.drain(fifo.ring);
-                }
-                else
-                {
-                    std::os::seraph::log!(warn: "tmpfs: a page could not be unmapped; it stays held");
-                }
+                self.release(fifo.ring_no, fifo.ring);
             }
             Kind::Dir | Kind::File =>
             {}
         }
-        self.sweep_rings();
-    }
-
-    /// Give `ring`, unmapped here, back once no address space maps it; held
-    /// on [`Self::draining`] until then.
-    fn drain(&mut self, ring: Grant)
-    {
-        if !Self::still_mapped(ring)
-        {
-            release_page(ring);
-            return;
-        }
-        if self.draining.try_reserve(1).is_ok()
-        {
-            self.draining.push(ring);
-        }
-        else
-        {
-            std::os::seraph::log!(warn: "tmpfs: a mapped ring page stays held");
-        }
-    }
-
-    /// Whether an address space maps the page of `grant`; a query the kernel
-    /// refuses reads as mapped.
-    fn still_mapped(grant: Grant) -> bool
-    {
-        !syscall::cap_info_memory_mappings(grant.cap, 0, 1).is_ok_and(|n| n == 0)
-    }
-
-    /// Give back each draining ring page no address space maps any more.
-    fn sweep_rings(&mut self)
-    {
-        self.draining.retain(|&ring| {
-            if Self::still_mapped(ring)
-            {
-                return true;
-            }
-            release_page(ring);
-            false
-        });
     }
 
     /// Unmap page `no` and give `grant` back; a page that will not unmap
@@ -765,7 +716,6 @@ impl Trees
                 Pages::new(window, handle, ipc::fs_errors::NO_SPACE).anchored(anchor)
             });
             pages.handle = handle;
-            pages.sweep_rings();
             let mut tree = Tree::new(id, bounds(id));
             match tree.init(pages)
             {

@@ -939,6 +939,10 @@ pub fn run_all(ctx: &TestContext)
         ipc::call_duplicate_cap_slot_rejected(ctx)
     );
     run_test!(
+        "ipc::call_fault_label_refused",
+        ipc::call_fault_label_refused(ctx)
+    );
+    run_test!(
         "ipc::reply_duplicate_cap_slot_rejected",
         ipc::reply_duplicate_cap_slot_rejected(ctx)
     );

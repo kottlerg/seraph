@@ -76,6 +76,7 @@ use syscall_abi::PAGE_SIZE;
 
 use crate::bootstrap::Caps;
 use crate::phases::heap_commit::commit_fitting;
+use crate::phases::session_servers::ServersUp;
 use crate::runner::Phase;
 
 /// The phase's name, which its failure messages carry.
@@ -176,7 +177,8 @@ fn swap_commit_phase(caps: &Caps)
         );
         return;
     };
-    let w = write_past_draw_room(caps.logd_query, PHASE, STEP_PAGES);
+    let up = ServersUp::await_all(caps, PHASE);
+    let w = write_past_draw_room(up, caps.logd_query, PHASE, STEP_PAGES);
     std::os::seraph::log!(
         "{PHASE}: writes past the draw room read back, within={within} past={past} written={} \
          pages first_step={STEP_PAGES} pages room={} pages held={} resumed={} lent={} pages \
@@ -199,7 +201,8 @@ fn commit_lend_phase(caps: &Caps)
         std::os::seraph::log!("{LEND_PHASE}: crashd not holding, skipped");
         return;
     };
-    let w = write_past_draw_room(caps.logd_query, LEND_PHASE, 0);
+    let up = ServersUp::await_all(caps, LEND_PHASE);
+    let w = write_past_draw_room(up, caps.logd_query, LEND_PHASE, 0);
     std::os::seraph::log!(
         "{LEND_PHASE}: writes from a cold commitment at the floor read back, written={} pages \
          room={} pages held={} resumed={} lent={} pages stall={stall_ms} ms",
@@ -517,7 +520,7 @@ fn write_pages(phase: &str) -> u64
 /// back once svctest's grants are returned. It requires no hold, since
 /// direct reclaim may serve every draw at once, and so does not test the hold
 /// and its resume.
-fn write_past_draw_room(query: u64, phase: &'static str, first: u64) -> Written
+fn write_past_draw_room(up: ServersUp, query: u64, phase: &'static str, first: u64) -> Written
 {
     let mut lines = Lines::after(newest_seq(query));
     let pages = write_pages(phase);
@@ -528,7 +531,7 @@ fn write_past_draw_room(query: u64, phase: &'static str, first: u64) -> Written
         "{phase}: an allowance of {allowance} pages below the {promised} pages promised with the \
          writer's {pages} committed: the grants would leave free frames above the growth floor"
     );
-    let mut hog = super::swap::Hog::new();
+    let mut hog = super::swap::Hog::new(up);
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
     // From here until the grants are returned the pool stands at the floor:
     // svctest allocates nothing new.

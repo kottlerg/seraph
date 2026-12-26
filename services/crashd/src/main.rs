@@ -381,24 +381,25 @@ fn serve_fault(
 /// endpoint, or `None`, logged, when procmgr refuses.
 fn register(authority: u64, ipc_buf: *mut u64) -> Option<u64>
 {
-    let Ok(thread) = syscall::cap_derive(
-        std::os::seraph::thread::current_thread_cap(),
-        syscall_abi::RIGHTS_THREAD_OBSERVE,
+    // A copy of crashd's own procmgr cap, whose badge names its process.
+    let Ok(own) = syscall::cap_derive(
+        std::os::seraph::startup_info().procmgr_endpoint,
+        syscall::RIGHTS_EP_SEND,
     )
     else
     {
-        std::os::seraph::log!(error: "thread cap not derived");
+        std::os::seraph::log!(error: "procmgr cap not derived");
         return None;
     };
     let msg = IpcMessage::builder(procmgr_labels::REGISTER_CRASH_SERVICE)
-        .cap(thread)
+        .cap(own)
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(authority, &msg, ipc_buf) };
     // The copy is gone whatever the outcome: one the call moved has a stale
     // handle, whose delete fails, and one a failed call or a refused
     // transfer left here is freed (docs/ipc-design.md § Message Format).
-    let _ = syscall::cap_delete(thread);
+    let _ = syscall::cap_delete(own);
     match reply
     {
         Ok(r)

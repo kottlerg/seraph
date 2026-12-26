@@ -556,6 +556,7 @@ fn keyed(top: &[u8], pin: &Pin, names: &[&[u8]]) -> Vec<u8>
 }
 
 pub mod forwards;
+pub mod jobs;
 pub mod launch;
 pub mod named;
 pub mod referral;

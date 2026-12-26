@@ -26,7 +26,8 @@ use crate::badge::{Kind, Rights};
 /// set, the checkpoint's `object` handle iff [`CREATE_RESTORE`] is set,
 /// and `death_relay` iff [`CREATE_DEATH_RELAY`] is set, placed as for
 /// [`CREATE_FROM_FILE`]. Data word
-/// 0 is the object's exact length in bytes, which the cap, a whole number
+/// 0 is the object's exact length in bytes, 1 to
+/// [`READ_VERIFIED_IMAGE_MAX`], which the cap, a whole number
 /// of pages, must hold; the words after it are laid out as for
 /// [`CREATE_FROM_FILE`], the name block ([`create_name_word`]) last.
 /// procmgr copies the object, verifies it under the name the block
@@ -108,7 +109,8 @@ pub fn start_numbers(data: &[u64]) -> Result<Option<(u32, u32)>, u64>
 /// * bits `[43..64]` — reserved (zero; see [`CREATE_RESERVED_MASK`])
 ///
 /// IPC data words:
-/// * `word 0` — `file_size` (u64), as reported by the caller's `NS_LOOKUP` size hint
+/// * `word 0` — `file_size` (u64), as reported by the caller's `NS_LOOKUP` size
+///   hint, 1 to [`READ_VERIFIED_IMAGE_MAX`]
 /// * `words 1..5` — the [`ArgvEnvHeader`] (only when [`CREATE_ARGV_ENV`] is set)
 /// * the next word — the child's memory max in pages (only when
 ///   [`CREATE_MEMORY_MAX`] is set): word 1, or word 5 after the header
@@ -209,10 +211,12 @@ pub const CREATE_SCHED_FIELD_MASK: u64 = 0x1F;
 /// child's frames on its record, out of the free pool. Set it for a driver
 /// whose device may DMA into its frames: the creator releases the hold
 /// once it has confirmed the device's DMA stopped, and never when it
-/// cannot. A child destroyed before [`START_PROCESS`] never ran and is
-/// reclaimed at once. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`
-/// (**DMA hold flag**). Occupies bit 28 of the `[16..31]` label window.
+/// cannot. Honoured only from a fatal service or the un-badged creator, whose
+/// end is the system's, so no other creator strands memory past its own end;
+/// procmgr refuses it from any other (`INVALID_ARGUMENT`). A child destroyed
+/// before [`START_PROCESS`] never ran and is reclaimed at once. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS` (**DMA
+/// hold flag**). Occupies bit 28 of the `[16..31]` label window.
 pub const CREATE_DMA_HOLD: u64 = 1 << 28;
 /// Label flag (bit 29) for [`CREATE_PROCESS`] / [`CREATE_FROM_FILE`]: the
 /// request carries the child's argv and env in a Memory cap the caller
@@ -730,13 +734,15 @@ pub const LIVE_PROCESSES_PAGE: usize = super::MSG_DATA_WORDS_MAX - 1;
 /// crash endpoint, which procmgr binds the exception class of every
 /// process it creates to, badged with its process badge, until the
 /// process sends [`DECLARE_NO_DEBUG`]. Served only on a badge carrying
-/// [`DEBUG_AUTHORITY`]. Caps: `[thread]`, a Thread cap of the service's main
-/// thread, which procmgr keeps to tell when the service is gone and take the
-/// receive side back. Replies `SUCCESS` with one cap, `RECV` on the crash
-/// endpoint; `CRASH_SERVICE_PRESENT` while a registered service lives;
-/// `INVALID_ARGUMENT` for a null thread cap or with no crash endpoint;
-/// `OUT_OF_MEMORY` when the `RECV` cap cannot be derived. Specified in `services/procmgr/docs/ipc-interface.md` §
-/// `REGISTER_CRASH_SERVICE`.
+/// [`DEBUG_AUTHORITY`]. Caps: `[service]`, a copy of the service's own cap on
+/// procmgr's endpoint, whose badge names its process; procmgr takes the
+/// receive side back when that process ends. Replies `SUCCESS` with one cap,
+/// `RECV` on the crash endpoint; `INVALID_ARGUMENT` for a cap that is not on
+/// procmgr's endpoint, or with no crash endpoint; `INVALID_BADGE` when it
+/// names no live process; `CRASH_SERVICE_PRESENT` while a registered service
+/// lives or another registration is being made; `OUT_OF_MEMORY` when a cap
+/// cannot be derived. Specified in `services/procmgr/docs/ipc-interface.md`
+/// § `REGISTER_CRASH_SERVICE`.
 pub const REGISTER_CRASH_SERVICE: u64 = 19;
 
 /// Attach to a process: the Thread caps procmgr holds for it, each with
@@ -852,8 +858,9 @@ pub const DECLARE_NO_CORE: u64 = 26;
 /// under a badge of this kind. procmgr tells a debugger's binding by its
 /// kind alone: it binds such a thread back to the crash endpoint when it
 /// registers ([`REGISTER_THREAD`]) while no debugger is watched, when its
-/// registration is refused at [`REGISTERED_THREADS_MAX`] or for
-/// procmgr's heap (under the process badge), and on [`DETACH_PROCESS`];
+/// registration is refused at [`REGISTERED_THREADS_MAX`], for procmgr's
+/// heap, or for a page of its process's account (under the process badge), and
+/// on [`DETACH_PROCESS`];
 /// it unbinds it on [`DECLARE_NO_DEBUG`], and when its registration is
 /// refused because its process sent that declaration. Specified
 /// in `services/procmgr/docs/ipc-interface.md` § `ATTACH_PROCESS`.
@@ -883,9 +890,13 @@ pub const THREAD_CRASH_BINDING: Kind = Kind::new::<1>();
 /// `INVALID_ARGUMENT` for a `caps[0]` that is no Thread cap carrying those
 /// rights;
 /// `THREAD_LIMIT` at [`REGISTERED_THREADS_MAX`]; `OUT_OF_MEMORY` when the
-/// heap cannot hold the entry. At those two refusals a debugger's binding on
-/// the thread is bound back to the crash endpoint under the process badge,
-/// whether or not a debugger is watched. A refused request's cap is deleted.
+/// heap cannot hold the entry; `LIMIT` when the entry needs a page of the
+/// process's account ([`REGISTERED_THREADS_FREE`],
+/// [`REGISTERED_THREADS_PER_PAGE`]) that the max of its budget node or of an
+/// ancestor refuses, and `OUT_OF_MEMORY` when memmgr refuses it otherwise. At
+/// those refusals a debugger's binding on the thread is bound back to the crash
+/// endpoint under the process badge, whether or not a debugger is watched. A
+/// refused request's cap is deleted.
 /// Specified in `services/procmgr/docs/ipc-interface.md` § `REGISTER_THREAD`.
 pub const REGISTER_THREAD: u64 = 22;
 
@@ -895,6 +906,19 @@ pub const REGISTER_THREAD: u64 = 22;
 /// so no spawn fails for it; it bounds the `CSpace` slots and heap one
 /// process can make procmgr hold.
 pub const REGISTERED_THREADS_MAX: usize = 16384;
+
+/// Registered threads procmgr holds for a process at no charge
+/// ([`REGISTER_THREAD`]), about 1.5 KiB of procmgr's own memory: more than any
+/// program of the system runs but one that sizes its threads to its load. It
+/// bounds no thread: past it the process pays.
+pub const REGISTERED_THREADS_FREE: usize = 16;
+
+/// Registered threads past [`REGISTERED_THREADS_FREE`] that each page procmgr
+/// takes on the process's account covers ([`REGISTER_THREAD`]): 128 bytes a
+/// thread, no less than what procmgr holds for one, its `CSpace` slot
+/// (72 bytes), its entry with the vector's growth (at most 48), and its share
+/// of the page capability's own slot and entry (3).
+pub const REGISTERED_THREADS_PER_PAGE: usize = 32;
 
 /// The caller declares itself undebuggable, on its own procmgr cap (its
 /// process badge names it): procmgr first has memmgr mark it no-lend
@@ -1495,12 +1519,14 @@ pub const QUERY_RESIDENCY: u64 = 36;
 /// driver image has a bound of its own, [`READ_VERIFIED_IMAGE_MAX`].
 pub const READ_VERIFIED_MAX: u64 = 64 * 1024;
 
-/// The most bytes a [`READ_VERIFIED`] driver image
-/// ([`READ_VERIFIED_DRIVER`]) may hold, its trailer included: 16 MiB, room
-/// for a driver image many times the largest the tree builds (about 160 KiB
-/// in a debug build). procmgr reserves and maps the copy in its own address
-/// space while it reads and verifies it, so the bound caps what one request
-/// holds of it; procmgr refuses a longer request before it reads anything.
+/// The most bytes an image procmgr reads may hold, its trailer included: the
+/// object of a [`CREATE_PROCESS`] or a [`CREATE_FROM_FILE`], an app's
+/// program, an agent's, and a [`READ_VERIFIED`] driver image
+/// ([`READ_VERIFIED_DRIVER`]). 16 MiB, room for an image several times the
+/// largest the tree builds (svctest's, about 3.7 MiB in a debug build).
+/// procmgr reserves and maps the copy in its own address space while it reads
+/// and verifies it, so the bound caps what one request holds of it; procmgr
+/// refuses a longer request before it reads anything.
 pub const READ_VERIFIED_IMAGE_MAX: u64 = 16 * 1024 * 1024;
 
 /// The data word of a [`READ_VERIFIED`] request holding the role the file
@@ -3601,12 +3627,13 @@ pub const CLOSE_INDEX: u64 = 56;
 /// Refusals: `INVALID_ARGUMENT` for a `data[0]` [`trust_dirs`] does not
 /// take, or a cap that is no handle on procmgr's endpoint;
 /// `INVALID_BADGE` for a closed handle or one of another kind; `LIMIT` for
-/// a directory past its count or a set past `objsig::SET_MAX` roots, or when
-/// memmgr refuses the grant at a max; `TRUST_REFUSED` for a trust file that
-/// is no root of the app role, or whose root shares a boot-store root's key
-/// id under another key; `procmgr_errors::BUSY` as for [`READ_VERIFIED`]; a
-/// member read's codes. Specified in `services/procmgr/docs/ipc-interface.md`
-/// § Label 57: `TRUST_EXTEND`.
+/// a directory past its count or a set past `objsig::SET_MAX` roots, when the
+/// session creator's holder holds [`TREE_CREATORS_PER_PROCESS`] tree creators,
+/// or when memmgr refuses the grant at a max; `TRUST_REFUSED` for a trust file
+/// that is no root of the app role, or whose root shares a boot-store root's
+/// key id under another key; `procmgr_errors::BUSY` as for [`READ_VERIFIED`];
+/// a member read's codes. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 57: `TRUST_EXTEND`.
 pub const TRUST_EXTEND: u64 = 57;
 
 /// End a tree creator: sent on it ([`TREE_CREATOR`]), no word, no cap. The
@@ -3767,6 +3794,11 @@ pub const TRUST_COUNT_MAX: u64 = 16;
 
 /// The most verified-index handles one process holds at once.
 pub const INDEX_HANDLES_PER_PROCESS: usize = 2;
+
+/// The most tree creators one process holds at once, each with its anchor
+/// set: as many as vfsd holds sessions, since the holder of a session creator
+/// mints one for each session it starts.
+pub const TREE_CREATORS_PER_PROCESS: usize = crate::vfsd_labels::MAX_SESSIONS;
 
 /// The longest statement index procmgr reads, in bytes: its signed object,
 /// trailer included.

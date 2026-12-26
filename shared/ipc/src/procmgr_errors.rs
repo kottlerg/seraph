@@ -60,7 +60,7 @@ pub const ARGV_ENV_STILL_MAPPED: u64 = 14;
 /// (`procmgr_labels::DECLARE_NO_DEBUG`).
 pub const NOT_ATTACHABLE: u64 = 15;
 /// `procmgr_labels::REGISTER_CRASH_SERVICE` refused: a registered crash
-/// service still lives.
+/// service still lives, or another registration is being made.
 pub const CRASH_SERVICE_PRESENT: u64 = 16;
 /// `procmgr_labels::REGISTER_THREAD` refused: the sender's process
 /// already holds `procmgr_labels::REGISTERED_THREADS_MAX` registered
@@ -98,7 +98,8 @@ pub const SPACE_HELD: u64 = 20;
 /// installer root and the granted entries of a view
 /// (`process_table::view::INSTALLS_OPEN_MAX`, `GRANTED_MAX`), the
 /// verified-index handles of a process
-/// (`procmgr_labels::INDEX_HANDLES_PER_PROCESS`), the trust files of a
+/// (`procmgr_labels::INDEX_HANDLES_PER_PROCESS`), its tree creators
+/// (`procmgr_labels::TREE_CREATORS_PER_PROCESS`), the trust files of a
 /// directory and the roots of an anchor set (the handle's count,
 /// `objsig::SET_MAX`), and the regions and runs of a snapshot's layout
 /// (`procmgr_snapshot::ENTRIES_MAX`). Nothing the request took is kept.

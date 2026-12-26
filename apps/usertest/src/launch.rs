@@ -20,6 +20,7 @@ use ipc::{
     IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels,
     procmgr_process_state, viewd_errors,
 };
+use std::io::Read as _;
 use std::os::seraph::process::{ArgvEnvCap, CommandExt};
 use std::os::seraph::{current_ipc_buf, startup_info};
 use std::process::{Command, Stdio};
@@ -383,8 +384,8 @@ pub fn check() -> usize
         .saturating_add(check_referrals(resolver))
         .saturating_add(check_volumes(resolver))
         .saturating_add(report(
-            "apps: the opens of a client that ended make room",
-            opens_of_ended_clients(resolver),
+            "apps: one client's opens refuse no other's",
+            opens_beside_a_holder(resolver),
         ))
         .saturating_add(crate::inherit::check(resolver))
         .saturating_add(crate::spawn::check(resolver))
@@ -489,6 +490,35 @@ fn jobs_node() -> Result<u64, String>
             Err(format!("CREATE_SUB_NODE replied {label:#x}"))
         }
     }
+}
+
+/// The pages charged to [`jobs_node`] but for its metadata: those of the
+/// jobs' `/scratch`es. memmgr rechecks the pages it holds back while an
+/// address space maps them first (`RELEASE_MEMORY_CAPS` of no grant).
+pub(crate) fn scratch_pages() -> Result<u64, String>
+{
+    let recheck = IpcMessage::builder(memmgr_labels::RELEASE_MEMORY_CAPS)
+        .word(0, 0)
+        .build();
+    let reply = ipc_call(
+        startup_info().memmgr_endpoint,
+        &recheck,
+        "RELEASE_MEMORY_CAPS",
+    )?;
+    if reply.label != memmgr_errors::SUCCESS
+    {
+        return Err(format!("RELEASE_MEMORY_CAPS replied {:#x}", reply.label));
+    }
+    let usage = ipc_call(
+        jobs_node()?,
+        &IpcMessage::new(memmgr_labels::NODE_QUERY_USAGE),
+        "NODE_QUERY_USAGE",
+    )?;
+    if usage.label != memmgr_errors::SUCCESS
+    {
+        return Err(format!("NODE_QUERY_USAGE replied {:#x}", usage.label));
+    }
+    Ok(usage.word(0).saturating_sub(usage.word(6)))
 }
 
 /// A charge-only handle of [`jobs_node`] (`NODE_CHARGE_HANDLE`), for a
@@ -1176,32 +1206,63 @@ fn revoke_during(job: u64, handle: u64, after: Option<Duration>)
     }
 }
 
-/// The launch whose child opens its own program 200 times, out of the 256
-/// opens the view service holds over every session, and ends without closing
-/// one.
-const OPENS_LEFT: Launch = Launch {
+/// The program of [`OPENS_BESIDE`]'s child, in the app tree the opens are of.
+const OPENED: &str = "/apps/test.seraph.asks.none/bin/none";
+
+/// The opens usertest holds while the child of [`OPENS_BESIDE`] makes its own.
+const OPENS_HELD: usize = 300;
+
+/// The launch whose child reads its own program whole, then opens it 200
+/// times and ends without closing one.
+const OPENS_BESIDE: Launch = Launch {
     identifier: "test.seraph.asks.none",
     ceiling: &[],
     paths: &[],
     cwd: None,
-    checks: &["opens:200"],
+    checks: &["reads:/apps/test.seraph.asks.none/bin/none", "opens:200"],
     again: false,
 };
 
-/// Run [`OPENS_LEFT`] twice: the second child's opens fit only once the view
-/// service has ended those of the first.
-fn opens_of_ended_clients(resolver: u64) -> Result<(), String>
+/// Hold [`OPENS_HELD`] opens of a file of an app tree while a child in
+/// another job reads that tree and opens a file of it as often as
+/// [`OPENS_BESIDE`] says; the first and the last open then read the whole
+/// file.
+fn opens_beside_a_holder(resolver: u64) -> Result<(), String>
 {
-    let mut failed = 0usize;
-    for turn in ["first", "second"]
+    // Each open is a node cap in this process's CSpace, and takes a second
+    // slot while it is made.
+    let slots = u64::try_from(OPENS_HELD).map_err(|e| e.to_string())?;
+    if !std::os::seraph::fund_cspace_slot_budget(
+        startup_info().self_cspace,
+        slots.saturating_add(8),
+    )
     {
-        succeeds(resolver, &OPENS_LEFT, &mut failed)
-            .map_err(|reason| format!("the {turn} child: {reason}"))?;
+        return Err(format!("no slots for {OPENS_HELD} opens"));
+    }
+    let mut held = Vec::new();
+    while held.len() < OPENS_HELD
+    {
+        let file = std::fs::File::open(OPENED)
+            .map_err(|e| format!("open {} of {OPENED}: {e}", held.len().saturating_add(1)))?;
+        held.push(file);
+    }
+    let mut failed = 0usize;
+    succeeds(resolver, &OPENS_BESIDE, &mut failed)?;
+    let program = std::fs::read(OPENED).map_err(|e| format!("{OPENED} not read: {e}"))?;
+    for mut file in [held.first(), held.last()].into_iter().flatten()
+    {
+        let mut read = Vec::new();
+        file.read_to_end(&mut read)
+            .map_err(|e| format!("a held open of {OPENED} does not read: {e}"))?;
+        if read != program
+        {
+            return Err(format!("a held open of {OPENED} reads other bytes"));
+        }
     }
     match failed
     {
         0 => Ok(()),
-        failed => Err(format!("{failed} further cases of its launches failed")),
+        failed => Err(format!("{failed} further cases of its launch failed")),
     }
 }
 

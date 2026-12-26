@@ -1373,8 +1373,9 @@ reach the page, and devmgr must have taken an IOMMU fault for the device at that
 probe's reply carries, from devmgr's `DMA_FAULTS`, the confinement flag, the count of faults devmgr
 took for the device, which must be above the reply's count from before that last copy, itself no
 lower than the count of the probe before, and the latest faulting address, which must be the page of
-the unmapped address. Without an IOMMU it checks the mapped copies only and requires no fault. The DMA gate phase (`devmgr_dma_gate`) asks the
-fixture for a copy of its SEND on devmgr's DMA endpoint (`DMA_SEND_COPY`), and requires devmgr to
+the unmapped address. Without an IOMMU it checks the mapped copies only and requires no fault. The
+DMA gate phase (`devmgr_dma_gate`) asks the fixture for a copy of its SEND on devmgr's DMA endpoint
+(`DMA_SEND_COPY`), and requires devmgr to
 refuse through it an unknown label and requests with a word or a cap too few or too many, their caps
 deleted; it requires the same of the fixture's own gate, through its SEND. The registry gate phase
 (`devmgr_registry_gate`) requires the same of devmgr's registry endpoint, through `caps[3]` and

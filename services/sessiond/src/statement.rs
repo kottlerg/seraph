@@ -114,7 +114,8 @@ pub enum Refusal
     Policy,
     /// procmgr refused the index with this code, or none is there.
     Index(u64),
-    /// The index's `sequence`, this one, is below the floor.
+    /// The index's `sequence`, this one, is below the floor or the mark, or
+    /// the floor is damaged (`crate::trust`).
     Sequence(u64),
     /// The reader ended other than by an exit of 0 (a fault, an interrupt or
     /// a destroy, a stop by oomd included): the

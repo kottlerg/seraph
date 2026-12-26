@@ -25,13 +25,12 @@
 //! session's sets, its view flags, the charge-only handles of the
 //! session-scratch node and the jobs node, its owner root, and, when the
 //! session's tree holds the machine's statement, a verified-index handle on
-//! it and the machine-set mark; viewd makes the in-memory trees, reads the
-//! sets through procmgr's verified read and the machine set through the
-//! handle (`machine`), composes them (`viewd_compose`), logs every row and
-//! name the composition refuses, and answers with the leader's root, a node
-//! cap on the root of the view (`tree`), and the machine set's sequence it
-//! accepted. A view whose flags keep the owner storage in
-//! memory (`VIEW_OWNER_IN_MEMORY`) has its owner root on the owner tree.
+//! it; viewd makes the in-memory trees, reads the sets through procmgr's
+//! verified read and the machine set through the handle (`machine`), composes
+//! them (`viewd_compose`), logs every row and name the composition refuses,
+//! and answers with the leader's root, a node cap on the root of the view
+//! (`tree`). A view whose flags keep the owner storage in memory
+//! (`VIEW_OWNER_IN_MEMORY`) has its owner root on the owner tree.
 //!
 //! Every request passes the request gate on `viewd_labels::TABLE` before a
 //! handler sees it; one admitted on the endpoint its operation is not served
@@ -107,6 +106,9 @@ const LEADER_RIGHTS: NamespaceRights = NamespaceRights::from_raw(
 
 // A command name the request carries is one name of `/commands`.
 const _: () = assert!(vl::COMMAND_NAME_MAX == namespace_protocol::MAX_NAME_LEN);
+
+// A launch or a job ceiling names `/` and every root entry within the bound.
+const _: () = assert!(viewd_compose::launch::ENTRIES < vl::PATHS_MAX);
 
 fn main() -> !
 {
@@ -381,7 +383,7 @@ fn init_into(
                 ..
             }) = decoded
             {
-                let _ = syscall::cap_delete(machine.handle);
+                let _ = syscall::cap_delete(machine);
             }
             *viewd = Some(started);
             reply.set_or_delete_caps(answer);
@@ -559,7 +561,6 @@ fn init_view(
             .iter()
             .filter(|n| sets::is_refused_row(n))
             .count() as u64,
-        sequence: composed.sequence,
     };
     let owner_storage = if init.flags & vl::VIEW_OWNER_IN_MEMORY == 0
     {
@@ -617,7 +618,7 @@ fn init_view(
             .grants
             .as_ref()
             .zip(init.machine)
-            .and_then(|(grants, machine)| machine::read_grants(grants, machine.handle)),
+            .and_then(|(grants, machine)| machine::read_grants(grants, machine)),
         roots: composed.roots,
     };
     let viewd = Viewd::new(

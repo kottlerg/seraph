@@ -562,6 +562,10 @@ outcome). The server bounds the call's time and holds no lock across it
 `dispatch_request` answers a walk that reaches a forwarded entry
 `NotSupported` at the entry's component.
 
+`request_reply` is `dispatch_request` for a server that may not send the
+reply it gets: vfsd serves a session's lookup again once it has made what
+the lookup needed, and sets the turn's one reply from the last answer.
+
 ---
 
 ## Source Layout
@@ -576,7 +580,7 @@ namespace-protocol/
 └── src/
     ├── lib.rs         # NodeKind, NodeStat, EntryName, EntryTarget, EntryView, MemoryReply,
     │                  #   NamespaceBackend, NodeOp, NodeRequest, dispatch_request,
-    │                  #   dispatch_request_or_forward, the
+    │                  #   request_reply, dispatch_request_or_forward, the
     │                  #   NS_LOOKUP and NS_FORWARD walk and its path scan, MAX_LOOKUP_PATH_LEN;
     │                  #   the proofs of the path decode
     ├── badge.rs       # NodeId and badge packing (pack)

@@ -289,10 +289,11 @@ fn take_death(
 }
 
 /// devmgr withdrew the held disk at `disk`: mark it removed
-/// ([`partition::Disk::remove`]) and tear down each mount on it as a forced
-/// unmount. A disk already removed is left as it is. The root mount on it
-/// ends vfsd. A mount restarting is not claimed here: its restart checks the
-/// disk before it starts the new driver and after it ends
+/// ([`partition::Disk::remove`]), tear down each mount on it as a forced
+/// unmount, and drop what is left of the grants of its partitions
+/// ([`crate::grants::forget_disk`]). A disk already removed is left as it is.
+/// The root mount on it ends vfsd. A mount restarting is not claimed here: its
+/// restart checks the disk before it starts the new driver and after it ends
 /// ([`crate::restart`]).
 fn disk_lost(rt: &VfsdRuntime, disk: usize, ipc_buf: *mut u64)
 {
@@ -310,6 +311,7 @@ fn disk_lost(rt: &VfsdRuntime, disk: usize, ipc_buf: *mut u64)
     {
         crate::force_unmount(rt, idx, &mount, ipc_buf);
     }
+    crate::grants::forget_disk(rt, disk);
 }
 
 /// Tear down, as a forced unmount, the mount on the disk at `disk` whose

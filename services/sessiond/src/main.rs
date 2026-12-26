@@ -259,7 +259,9 @@ struct Sessiond
     /// The view services' named rounds, which the view round thread serves.
     view_rounds: view::ViewRounds,
     /// The machine's statement as image policy admits it, the permits of
-    /// its open handles, the machine-set mark and the floor.
+    /// its open handles, and the two bounds its `sequence` is judged by: the
+    /// floor, the highest sessiond applied, and the mark, the highest a
+    /// session of this boot was started on.
     trust: trust::Trust,
     /// The configuration reader (`statement`).
     reader: statement::Reader,

@@ -12,7 +12,7 @@
 //! and procmgr refuses a launch of them in any case.
 
 use ipc::viewd_errors;
-use ipc::viewd_labels::{Grants, MachineSet};
+use ipc::viewd_labels::Grants;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use objsig::app::listing::{Contents, Listing};
 use objsig::app::set::{Row, Set};
@@ -23,16 +23,16 @@ use std::os::seraph::{
 use viewd_compose::rules::{self, SessionGrants};
 use viewd_compose::{Composer, Notice, RootScope, Roots, View};
 
+use crate::apps::{Unread, read_bounded};
+
 /// The composition of a session's sets, with each set's install path and
-/// store directory, by the set's index, the machine set's sequence the
-/// view accepted (`crate::machine::read`; 0 with no machine set), and the
-/// roots it asked about, with their scopes.
+/// store directory, by the set's index, and the roots it asked about, with
+/// their scopes.
 pub(crate) struct Composed
 {
     pub(crate) view: View,
     pub(crate) paths: Vec<Vec<u8>>,
     pub(crate) stores: Vec<Vec<u8>>,
-    pub(crate) sequence: u64,
     pub(crate) roots: Roots,
 }
 
@@ -153,10 +153,23 @@ fn read_set(composer: &mut Composer, roots: &mut Roots, set: usize, path: &str) 
         }
         Contents::Listings(references) =>
         {
-            for (index, _) in references.iter().enumerate()
+            let (directory, name) = path
+                .rsplit_once('/')
+                .ok_or_else(|| refused(&"its path names no directory"))?;
+            for (index, reference) in references.iter().enumerate()
             {
                 let listing_path = format!("{path}.{index}");
-                let bytes = std::fs::read(&listing_path).map_err(|e| refused(&e))?;
+                // Never past the length the signed set gives the listing, so
+                // the file's server does not choose what is read.
+                let len = usize::try_from(reference.len).unwrap_or(usize::MAX);
+                let bytes = read_bounded(directory.as_bytes(), &format!("{name}.{index}"), len)
+                    .map_err(|why| match why
+                    {
+                        Unread::Failed => refused(&format_args!("{listing_path} does not read")),
+                        Unread::TooLong => refused(&format_args!(
+                            "{listing_path} is longer than the set states"
+                        )),
+                    })?;
                 let listing = Listing::open(&bytes, &parsed.contents, index)
                     .map_err(|e| refused(&format_args!("{listing_path}: {e:?}")))?;
                 for row in &listing.items()
@@ -170,9 +183,10 @@ fn read_set(composer: &mut Composer, roots: &mut Roots, set: usize, path: &str) 
 }
 
 /// Read and compose the sets at `paths`, in the profile's order, then the
-/// machine set `machine` names, when it names one: an app the image's sets
-/// hold already keeps their root (`Notice::SecondRoot`). A row of a root the
-/// session's tree does not trust is refused (`Notice::Untrusted`).
+/// machine set of the statement `machine` is a verified-index handle on, when
+/// there is one: an app the image's sets hold already keeps their root
+/// (`Notice::SecondRoot`). A row of a root the session's tree does not trust
+/// is refused (`Notice::Untrusted`).
 ///
 /// # Errors
 ///
@@ -181,7 +195,7 @@ fn read_set(composer: &mut Composer, roots: &mut Roots, set: usize, path: &str) 
 /// A machine set refused fails nothing (`crate::machine::read`).
 pub(crate) fn compose<'p>(
     paths: impl Iterator<Item = &'p [u8]>,
-    machine: Option<MachineSet>,
+    machine: Option<u64>,
 ) -> Result<Composed, u64>
 {
     let mut composer = Composer::new();
@@ -196,22 +210,16 @@ pub(crate) fn compose<'p>(
         held.push(path.to_vec());
         stores.push(store.to_vec());
     }
-    let sequence = machine.map_or(0, |machine| {
-        let accepted = crate::machine::read(
-            (&mut composer, &mut roots),
-            held.len(),
-            machine.handle,
-            machine.mark,
-        );
+    if let Some(handle) = machine
+    {
+        crate::machine::read((&mut composer, &mut roots), held.len(), handle);
         held.push(crate::machine::SET_PATH.to_vec());
         stores.push(crate::machine::STORE.to_vec());
-        accepted
-    });
+    }
     Ok(Composed {
         view: composer.finish(),
         paths: held,
         stores,
-        sequence,
         roots,
     })
 }

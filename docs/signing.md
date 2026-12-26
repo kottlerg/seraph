@@ -174,7 +174,7 @@ holds to code it runs (§ Code with no signer).
 | **Tampering.** Change the bytes of a signed object. | The signed attributes carry the SHA-512 of the body and the body's length; the verifier hashes the bytes it will load. | None within the chain. |
 | **Signature substitution.** Copy a valid record onto another body. | The record signs the body's hash, so it verifies only over the body it was made for. | None. |
 | **Object swap.** Put one legitimately signed object where another is expected (a signed program in place of a service, `fatfs` in place of `procmgr`). | The signed attributes carry the object's roles and name; the verifier requires a role its caller accepts and the name it is loading. | An image packed with a test harness in its `init` slot carries the harness signed `init` (§ Signing); a system whose store trusts the key that signed that image boots the harness if it is copied into its own `init` slot. |
-| **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. The floor binds the release-line roles alone (§ Rollback Floor). An app's freshness is its set's `sequence`, which the view service holds against the highest this boot has seen (an owner's set by design intent, #2172), and a machine statement's is its index's `sequence`, which sessiond holds against the floor it records in machine state (§ Seals and Sets, § Scopes). | An older signed set or provisioning statement restored while the system is off is accepted: a set's `sequence` is held within one boot, and a statement's floor, kept in machine state, is restored with it by the same writer; until the local signer's counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. On riscv64 and on x86_64's OVMF built without SMM the running system can lower or delete the machine's floor, with the same result (§ Rollback Floor). |
+| **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. The floor binds the release-line roles alone (§ Rollback Floor). A machine statement's freshness is its index's `sequence`, which sessiond holds against the floor it records in machine state and the highest a session of this boot was started on, and it is that of the machine set the statement holds; an owner's set is held by its own `sequence`, by design intent (#2172) (§ Seals and Sets, § Scopes). | An older signed provisioning statement restored while the system is off, its machine set with it, is accepted: the statement's floor, kept in machine state, is restored with it by the same writer; until the local signer's counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. On riscv64 and on x86_64's OVMF built without SMM the running system can lower or delete the machine's floor, with the same result (§ Rollback Floor). |
 | **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions every link of its chain allows; the chain is at most three keys deep, a root, at most one intermediate and the signing key; each certificate's identifier prefix lies under its issuer's; a revoked key id at any link refuses the record; a certificate with a prefix holds the app role alone (§ Certificate Format). An app key's prefix keeps it to its party's identifiers in the seals it signs: a record whose chain's prefixes exclude the seal's identifier or a group is passed over (§ Verification); procmgr verifies seals so at a reader's request (`READ_APP_FILE`) and at create (`CREATE_FROM_APP`). | An intermediate's compromise is that of every key it certifies, which revoking its key id retires. Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
 | **Verifier bypass.** Reach a path that loads without verifying, or that continues after a failed check. | Every check has one exit on failure and no fallback; the verifier returns the body only on success, and loaders read only what it returns. | None. |
 | **Carrier confusion.** Duplicate, nested, truncated or malformed trailers, or bytes after the trailer. | The footer and every record parse strictly; any parse error rejects the whole object; a body that itself ends in a trailer is rejected. | None. |
@@ -476,23 +476,24 @@ passes.
 
 **A set** maps each identifier to one (root pin, seal hash) with the app's listing: the command
 names of its unhidden `terminal` and `none` entries, and whether it has an unhidden `display` entry.
-No identifier holds two rows. The `sequence` is the rollback floor of the set's apps within one
-boot: the view service refuses a machine set below the highest this boot has seen (§ Scopes, The
-machine set), and by design intent an owner's set below the highest this boot has seen for that
-owner (application-model.md § Stores and sets; #2172).
-The image set and the test sets under `/system/tests/apps/` carry the `sequence` 1
-(`APP_SET_SEQUENCE` in `xtask/src/apps/mod.rs`): they change only with the image, so a boot
-holds one of each and their `sequence` orders nothing, their rollback being the image's (§ Rollback
-Floor). The machine sets the build signs for svctest, which a boot does accept in place of one
-another, carry the test statement's `sequence`, 2, and the older statement's, 1 (`SEQUENCE` and
-`OLDER_SEQUENCE` in `services/svctest/fixtures/src/statements.rs`).
-A change that has the build sign another set a boot can accept in place of an earlier one of
-its scope gives such a set a `sequence` that each later
-release of it raises, in place of the constant.
-A set's role and name follow its scope: the image set, `/system/config/apps.set`, is signed in the
-configuration role under its install path; the machine set is a file of the provisioning
-statement, in the machine-configuration role (§ Scopes); an owner's set is in the owner-trust role
-under its install path (#2172).
+No identifier holds two rows. The `sequence` orders the releases of one set. What refuses an older
+set depends on its scope. A machine set is a file of the provisioning statement, whose index's
+`sequence` is the rollback floor of all its files (§ Scopes, The statement's `sequence`): nothing on
+the machine compares the machine set's own, which its signer raises with each release and the view
+service logs. An owner's set is in no statement, so by design intent its own `sequence` is its
+floor: a set below the highest this boot has seen for that owner is refused (application-model.md §
+Stores and sets; #2172). The image set and the test sets under `/system/tests/apps/` carry the
+`sequence` 1 (`APP_SET_SEQUENCE` in `xtask/src/apps/mod.rs`): they change only with the image, so a
+boot holds one of each and their `sequence` orders nothing, their rollback being the image's (§
+Rollback Floor). The machine sets the build signs for svctest, which svctest puts in place of one
+another in one boot, carry the test statement's `sequence`, 2, and the older statement's, 1
+(`SEQUENCE` and `OLDER_SEQUENCE` in `services/svctest/fixtures/src/statements.rs`). A change that
+has the build sign another set a boot can accept in place of an earlier one of its scope gives such
+a set a `sequence` that each later release of it raises, in place of the constant. A set's role and
+name follow its scope: the image set, `/system/config/apps.set`, is signed in the configuration role
+under its install path; the machine set is a file of the provisioning statement, in the
+machine-configuration role (§ Scopes); an owner's set is in the owner-trust role under its install
+path (#2172).
 
 ---
 
@@ -946,16 +947,16 @@ store to the running system, on riscv64 and on x86_64's OVMF built without SMM, 
 system writes the store's flash directly and can lower or delete the floor for the boots after it
 (§ Trust Store, The effective lock).
 
-**Release-line roles.** The floor binds a record whose `roles` holds a role of the project's
-release line (kernel, init, boot module, service, driver, program, data, configuration, enrolment;
+**Release-line roles.** The floor binds a record whose `roles` holds a role of the project's release
+line (kernel, init, boot module, service, driver, program, data, configuration, enrolment;
 `objsig::RoleSet::RELEASE_LINE`), whatever else it holds, and no other record: app,
 machine-configuration, owner-trust and boot-configuration are bound by the freshness of their own
-kind: an app's by its set's `sequence` (§ Seals and Sets; an owner's set by design intent, #2172), a
-provisioning
-statement's by its index's `sequence`, against the floor sessiond records in machine state (§
-Scopes), and a boot configuration the local signer signs by its counter, design intent
-([#1416](https://github.com/kottlerg/seraph/issues/1416)). The certificate
-ranges of a key's chain still bound every record it signs.
+kind: a provisioning statement's by its index's `sequence`, against the bounds sessiond keeps (§
+Scopes, The statement's `sequence`), an app of the machine set's by the statement that holds the
+set, an app of an owner's set by that set's `sequence`, design intent (§ Seals and Sets; #2172), and
+a boot configuration the local signer signs by its counter, design intent
+([#1416](https://github.com/kottlerg/seraph/issues/1416)). The certificate ranges of a key's chain
+still bound every record it signs.
 
 The floor rises only when a release raises its store's floor (§ Signing), a deliberate revocation,
 and not on every release; the release that brings the enrolled store's version 2 is one, at
@@ -1276,15 +1277,29 @@ only for a reader whose boot store or set gives the seal's root the usage it ver
 
 **The machine set**, the statement's `apps.set`, is read by the session's view service through the
 same handle (`READ_MEMBER`), which sessiond passes it in `INIT`, and composed with the image's sets.
-Its `sequence` holds within a boot: sessiond passes in `INIT` the highest machine-set `sequence` a
-view service has reported this boot, the view service refuses and logs a set below it and composes
-none of its apps, and reports the `sequence` of the set it accepted; sessiond stores and compares a
-number and parses no trust material. sessiond checks the index's `sequence` against the floor it
-records in machine state, `/data/machine/state/sessiond/statement`, at every `OPEN_INDEX`, and
-refuses an index below it as no machine configuration
-([session-supervision.md](session-supervision.md) § The configuration reader). A restore made while
-the system is off brings an older record back with an older statement, which only the local signer's
-counter would catch (design intent, [#1416](https://github.com/kottlerg/seraph/issues/1416)).
+Its freshness is the statement's.
+
+**The statement's `sequence`.** At every `OPEN_INDEX` sessiond compares the index's `sequence`,
+which procmgr verified, with two bounds, and refuses an index below either whole, as no machine
+configuration: no trust root, set, profile or grant of it reaches a session. sessiond compares a
+number and parses no trust material, and no session's process has a part in it.
+
+- The floor is the highest `sequence` sessiond has applied, which it records in machine state,
+  `/data/machine/state/sessiond/statement` ([session-supervision.md](session-supervision.md) § The
+  configuration reader).
+- The mark is the highest `sequence` a session of this boot was started on, in sessiond's memory
+  alone. A session runs on the statement it finds, which sessiond need not have applied: one put in
+  place while the system runs is applied at the next boot, and the image's boot profiles start
+  before the boot's read. A session's start raises the mark once it has opened the statement,
+  whether or not the rest of the start succeeds.
+
+A machine set whose own `sequence` is below an earlier one's is composed when its index is not
+older: the signer that raised the index's vouches for every file it names. A newer statement that
+proves bad once a session has started on it cannot be backed out to the older one before a reboot,
+nor after one that applied it; the way out is a statement signed with a `sequence` above it. A
+restore made while the system is off brings an older record back with an older statement, which only
+the local signer's counter would catch (design intent,
+[#1416](https://github.com/kottlerg/seraph/issues/1416)).
 
 **Recovery of the floor.** sessiond never repairs the record. One that is damaged refuses every
 statement, and one above a statement's `sequence` refuses that statement. The statement's writer,

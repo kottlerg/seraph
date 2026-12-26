@@ -171,9 +171,10 @@ statement, as the writer that restores machine state restores both together
 
 Every open of the statement's verified index that sessiond makes, the configuration reader's and
 each session's machine scope, compares the `sequence` procmgr verified with the floor, and refuses
-an index below it as no machine configuration, logged. After sessiond applies a statement it writes
-the statement's `sequence` when it is above the floor. A write that fails is logged, and the floor
-stays where it was.
+an index below it as no machine configuration, logged, as one below the mark is, which no file
+records ([docs/signing.md](../../../docs/signing.md#scopes) § Scopes). After sessiond applies a
+statement it writes the statement's `sequence` when it is above the floor. A write that fails is
+logged, and the floor stays where it was.
 
 ## Writing the machine state
 

@@ -585,22 +585,22 @@ impl IommuClient
     /// domain ID for a restart.
     ///
     /// # Errors
-    /// The driver's error label, or `OUT_OF_RESOURCES` when the record
-    /// cannot grow, the function then blocked again, or every handle is
-    /// spent.
+    /// The driver's error label; `OUT_OF_RESOURCES` when the record cannot
+    /// grow, the function then blocked again, or every handle is spent;
+    /// `HARDWARE_TIMEOUT` when none serves, the call fails, or the reply gives
+    /// another handle than the one named or a domain ID the unit's other
+    /// domains leave no room for ([`Domains::attached`]), whose sender is
+    /// destroyed and nothing recorded.
     pub fn attach(&self, unit: usize, rid: u64) -> Result<u64, u64>
     {
         let handle = self
             .next_handle
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |h| h.checked_add(1))
             .map_err(|_| iommu_errors::OUT_OF_RESOURCES)?;
-        let [handle, did] = self.call(&attach_msg(unit, rid, handle, 0))?;
-        let domain = Domain {
-            handle,
-            unit,
-            rid,
-            did,
-        };
+        let to = self.serving().ok_or(iommu_errors::HARDWARE_TIMEOUT)?;
+        let reply = self.call_on(to, &attach_msg(unit, rid, handle, 0), Until::answer())?;
+        let attached = self.domains().attached(unit, rid, handle, reply);
+        let domain = self.judged(to, attached)?;
         if self.domains().record(domain).is_err()
         {
             self.block(domain.handle);
@@ -2963,8 +2963,8 @@ impl Iommu
     ///
     /// # Errors
     /// The widths differ, the table cannot be read, a device's domain is
-    /// neither rebuilt nor blocked, or the remapping table or an entry is
-    /// refused; logged.
+    /// neither rebuilt nor blocked or is answered under another name, or the
+    /// remapping table or an entry is refused; logged.
     fn replay(
         &self,
         to: Called,
@@ -3008,8 +3008,8 @@ impl Iommu
             if outcome.add(device.badge, device.handle, replay).is_err()
             {
                 std::os::seraph::log!(
-                    warn: "IOMMU restart: domain of device {} neither rebuilt nor blocked, or not \
-                           recorded",
+                    warn: "IOMMU restart: domain of device {} neither rebuilt nor blocked, not \
+                           the one named, or not recorded",
                     device.badge
                 );
                 return Err(());

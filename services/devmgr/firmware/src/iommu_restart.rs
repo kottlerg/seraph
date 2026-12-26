@@ -18,16 +18,18 @@
 //! it. A dead instance's DMA hold is released only once a new instance has
 //! committed its tables ([`Holds`]): until then the units may walk the dead
 //! instance's pages. How one device's replay ends ([`replay_device`]): its
-//! domain rebuilt, absent from the new tables, or attached and not blocked
-//! again, which ends the attempt, is decided here over the calls devmgr's
-//! control thread makes on the new instance ([`ReplayCalls`]), and an absent
-//! domain is forgotten only once the attempt commits ([`Outcome`]).
+//! domain rebuilt, absent from the new tables, or neither (attached and not
+//! blocked again, or answered under another name), which ends the attempt, is
+//! decided here over the calls devmgr's control thread makes on the new
+//! instance ([`ReplayCalls`]), and an absent domain is forgotten only once the
+//! attempt commits ([`Outcome`]).
 
 extern crate alloc;
 
 use alloc::vec::Vec;
 use core::fmt;
 
+use ipc::reply::Fault;
 use syscall_abi::EXIT_FAULT_BASE;
 
 use crate::restart::Death;
@@ -146,6 +148,39 @@ impl Domains
         Ok(())
     }
 
+    /// The domain an `ATTACH` of the function `rid` of unit `unit`, naming the
+    /// handle `named` and leaving the domain ID to the driver, gave it, from
+    /// the `reply`'s handle and domain ID. Not recorded yet ([`Self::record`]).
+    ///
+    /// # Errors
+    /// [`Fault::Malformed`] for a reply the protocol does not allow: another
+    /// handle than `named`, domain ID 0, which a unit in caching mode
+    /// reserves, or a domain ID another recorded domain of the unit holds.
+    /// Recorded, the first would replace another function's domain, and the
+    /// others would have a restart replay two functions under one tag of the
+    /// unit's caches.
+    pub fn attached(
+        &self,
+        unit: usize,
+        rid: u64,
+        named: u64,
+        reply: [u64; 2],
+    ) -> Result<Domain, Fault>
+    {
+        let [handle, did] = reply;
+        let held = self.domains.iter().any(|d| d.unit == unit && d.did == did);
+        if handle != named || did == 0 || held
+        {
+            return Err(Fault::Malformed);
+        }
+        Ok(Domain {
+            handle,
+            unit,
+            rid,
+            did,
+        })
+    }
+
     /// Forget the domain `handle`, blocked or never attached.
     pub fn forget(&mut self, handle: u64)
     {
@@ -200,14 +235,19 @@ pub enum Replay
     /// would undo it: the staged tables hold the domain with part of its
     /// mappings, so the attempt must not commit.
     Unblocked,
+    /// The instance answered the `ATTACH` with another handle or domain ID
+    /// than it named, which the protocol does not allow: what its staged
+    /// tables hold is unknown, so the attempt must not commit. Nothing is
+    /// blocked, since the handle replied can be another device's domain.
+    Misnamed,
 }
 
 /// Replay one confined device, whose recorded domain is `domain` (`None`
 /// when devmgr holds no record of it), through `calls`: `ATTACH` it under
 /// its recorded handle and domain ID, then install what it may reach. A
-/// refusal after the `ATTACH`, or a reply naming another handle or domain
-/// ID, blocks the domain the instance attached, so the device is absent from
-/// the staged tables whichever step was refused.
+/// refusal after the `ATTACH` blocks the domain again, so the device is absent
+/// from the staged tables whichever step was refused; a reply naming another
+/// handle or domain ID ends the attempt ([`Replay::Misnamed`]).
 pub fn replay_device(domain: Option<Domain>, calls: &mut impl ReplayCalls) -> Replay
 {
     use ipc::iommu_errors::INVALID_REQUEST;
@@ -221,19 +261,16 @@ pub fn replay_device(domain: Option<Domain>, calls: &mut impl ReplayCalls) -> Re
         Ok(reply) => reply,
         Err(code) => return Replay::Absent(code),
     };
-    let refused = if handle == domain.handle && did == domain.did
+    if (handle, did) != (domain.handle, domain.did)
     {
-        match calls.fill(&domain)
-        {
-            Ok(mappings) => return Replay::Rebuilt(mappings),
-            Err(code) => code,
-        }
+        return Replay::Misnamed;
     }
-    else
+    let refused = match calls.fill(&domain)
     {
-        INVALID_REQUEST
+        Ok(mappings) => return Replay::Rebuilt(mappings),
+        Err(code) => code,
     };
-    if calls.block(handle)
+    if calls.block(domain.handle)
     {
         Replay::Absent(refused)
     }
@@ -268,7 +305,8 @@ impl Outcome
     ///
     /// # Errors
     /// [`EndsAttempt`]: the domain is attached and not blocked again
-    /// ([`Replay::Unblocked`]), or the record cannot grow.
+    /// ([`Replay::Unblocked`]), the instance named another
+    /// ([`Replay::Misnamed`]), or the record cannot grow.
     pub fn add(&mut self, badge: u64, handle: u64, replay: Replay) -> Result<(), EndsAttempt>
     {
         match replay
@@ -285,7 +323,7 @@ impl Outcome
                 self.absent.push((badge, handle));
                 Ok(())
             }
-            Replay::Unblocked => Err(EndsAttempt),
+            Replay::Unblocked | Replay::Misnamed => Err(EndsAttempt),
         }
     }
 
@@ -586,17 +624,64 @@ mod tests
     }
 
     #[test]
-    fn an_attach_naming_another_domain_is_blocked_again()
+    fn an_attach_naming_another_domain_ends_the_attempt_and_blocks_no_domain()
     {
-        let mut fake = Fake::serving(REPLAYED);
-        fake.attach = Ok((REPLAYED.handle + 1, REPLAYED.did));
-        let replay = replay_device(Some(REPLAYED), &mut fake);
-        assert_eq!(replay, Replay::Absent(ipc::iommu_errors::INVALID_REQUEST));
-        assert!(
-            !fake.filled,
-            "nothing is installed in a domain the replay did not ask for"
+        for reply in [
+            (REPLAYED.handle + 1, REPLAYED.did),
+            (REPLAYED.handle, REPLAYED.did + 1),
+        ]
+        {
+            let mut fake = Fake::serving(REPLAYED);
+            fake.attach = Ok(reply);
+            let replay = replay_device(Some(REPLAYED), &mut fake);
+            assert_eq!(replay, Replay::Misnamed);
+            assert!(
+                !fake.filled,
+                "nothing is installed in a domain the replay did not ask for"
+            );
+            assert_eq!(
+                fake.blocked,
+                [],
+                "the handle replied can be another device's, already rebuilt"
+            );
+            let mut outcome = Outcome::default();
+            assert_eq!(outcome.add(9, REPLAYED.handle, replay), Err(EndsAttempt));
+        }
+    }
+
+    // Defect caught: a reply that names another function's handle or domain ID
+    // is recorded, so the ledger loses that function's domain, or a restart
+    // replays two functions under one domain ID.
+    #[test]
+    fn an_attach_reply_is_taken_only_for_the_handle_named_and_a_free_domain_id()
+    {
+        let domains = ledger();
+        let (named, unit) = (REPLAYED.handle + 1, REPLAYED.unit);
+        let attached = |unit, reply| domains.attached(unit, 0x20, named, reply);
+        let given = |unit, did| {
+            Ok(Domain {
+                handle: named,
+                unit,
+                rid: 0x20,
+                did,
+            })
+        };
+        assert_eq!(attached(unit, [named, 4]), given(unit, 4));
+        assert_eq!(
+            attached(unit + 1, [named, REPLAYED.did]),
+            given(unit + 1, REPLAYED.did),
+            "domain IDs are each unit's own"
         );
-        assert_eq!(fake.blocked, [REPLAYED.handle + 1]);
+        for reply in [
+            [REPLAYED.handle, 4],
+            [named + 1, 4],
+            [0, 4],
+            [named, 0],
+            [named, REPLAYED.did],
+        ]
+        {
+            assert_eq!(attached(unit, reply), Err(Fault::Malformed), "{reply:?}");
+        }
     }
 
     #[test]

@@ -741,10 +741,11 @@ service executes as built, since procmgr verified it.
   [#2649](https://github.com/kottlerg/seraph/issues/2649)), and requests of procmgr
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)) and vfsd
   ([#2671](https://github.com/kottlerg/seraph/issues/2671)).
-- A fatal service's receive after its wait set reports a call has no bound, against rule (2), so a
-  caller whose call has since timed out leaves the thread waiting until another call comes: svcmgr's
-  ([#2645](https://github.com/kottlerg/seraph/issues/2645)), and devmgr's of a batch being settled
-  ([#2647](https://github.com/kottlerg/seraph/issues/2647)).
+- devmgr's receive of a batch being settled, after its wait set reports a call, has no bound. That
+  readiness can lapse before the receive ([IPC Design § Waiting on Multiple
+  Sources](ipc-design.md#waiting-on-multiple-sources)), so a caller whose call has since timed out
+  leaves the thread waiting until another call comes, and devmgr unavailable to its other clients
+  meanwhile ([#2647](https://github.com/kottlerg/seraph/issues/2647)).
 - A session's compromised view service can name another verified app than the one sessiond asked it
   for, and that app then runs as the session's leader
   ([#2662](https://github.com/kottlerg/seraph/issues/2662)).

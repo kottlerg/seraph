@@ -125,7 +125,7 @@ services/drivers/
 │       ├── Cargo.toml
 │       ├── README.md               # hwrng binding, READ, requestq and DMA discipline
 │       └── src/
-│           ├── lib.rs              # READ right gate, read length arithmetic (host-tested)
+│           ├── lib.rs              # Read length arithmetic, a read's turns (host-tested)
 │           └── main.rs
 └── docs/
     ├── driver-model.md             # Driver lifecycle and capability delegation

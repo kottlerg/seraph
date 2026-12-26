@@ -1,23 +1,23 @@
 # bench baseline, written by `cargo xtask bench-baseline`
 # Format: xtask/README.md (`cargo xtask bench-check`).
-size=1024 path=frame cpus=1 unit=cycles p50=44925
-size=1024 path=frame cpus=4 unit=cycles p50=47491
-size=1024 path=inline cpus=1 unit=cycles p50=32816
-size=1024 path=inline cpus=4 unit=cycles p50=37940
-size=16 path=frame cpus=1 unit=cycles p50=44925
-size=16 path=frame cpus=4 unit=cycles p50=47491
-size=16 path=inline cpus=1 unit=cycles p50=6383
-size=16 path=inline cpus=4 unit=cycles p50=7664
-size=16 path=inline affinity=any cpus=4 unit=cycles p50=101205
-size=16384 path=frame cpus=1 unit=cycles p50=180315
-size=16384 path=frame cpus=4 unit=cycles p50=191104
-size=16384 path=inline cpus=1 unit=cycles p50=535483
-size=16384 path=inline cpus=4 unit=cycles p50=618144
-size=4096 path=frame cpus=1 unit=cycles p50=44925
-size=4096 path=frame cpus=4 unit=cycles p50=47491
-size=4096 path=inline cpus=1 unit=cycles p50=131138
-size=4096 path=inline cpus=4 unit=cycles p50=152078
-size=65536 path=frame cpus=1 unit=cycles p50=722491
-size=65536 path=frame cpus=4 unit=cycles p50=764485
-size=65536 path=inline cpus=1 unit=cycles p50=2300876
-size=65536 path=inline cpus=4 unit=cycles p50=2633200
+size=1024 path=frame cpus=1 unit=cycles p50=44402
+size=1024 path=frame cpus=4 unit=cycles p50=47219
+size=1024 path=inline cpus=1 unit=cycles p50=32800
+size=1024 path=inline cpus=4 unit=cycles p50=38292
+size=16 path=frame cpus=1 unit=cycles p50=44402
+size=16 path=frame cpus=4 unit=cycles p50=47219
+size=16 path=inline cpus=1 unit=cycles p50=6379
+size=16 path=inline cpus=4 unit=cycles p50=7719
+size=16 path=inline affinity=any cpus=4 unit=cycles p50=101096
+size=16384 path=frame cpus=1 unit=cycles p50=178223
+size=16384 path=frame cpus=4 unit=cycles p50=190014
+size=16384 path=inline cpus=1 unit=cycles p50=535209
+size=16384 path=inline cpus=4 unit=cycles p50=621608
+size=4096 path=frame cpus=1 unit=cycles p50=44402
+size=4096 path=frame cpus=4 unit=cycles p50=47219
+size=4096 path=inline cpus=1 unit=cycles p50=131074
+size=4096 path=inline cpus=4 unit=cycles p50=153525
+size=65536 path=frame cpus=1 unit=cycles p50=714115
+size=65536 path=frame cpus=4 unit=cycles p50=760276
+size=65536 path=inline cpus=1 unit=cycles p50=2299817
+size=65536 path=inline cpus=4 unit=cycles p50=2647185

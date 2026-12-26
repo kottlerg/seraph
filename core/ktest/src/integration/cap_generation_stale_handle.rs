@@ -10,8 +10,8 @@
 //! This is the same-`CSpace` counterpart to `cross_cspace_revoke_no_alias`: a
 //! handle reused within one `CSpace` after its slot is freed and recycled.
 //! Create a notification, delete it (freeing and generation-bumping the slot),
-//! create another notification that reclaims the same slot index (LIFO free
-//! list), then replay the original handle. The original must fail with
+//! create another notification that reclaims the same slot index (the slot
+//! freed last is handed out next), then replay the original handle. The original must fail with
 //! `InvalidCapability` (its generation no longer matches the slot) rather than
 //! aliasing the new occupant, while the new handle works.
 

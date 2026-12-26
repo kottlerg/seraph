@@ -518,16 +518,11 @@ unsafe fn insert_root(
 ) -> Result<u64, SyscallError>
 {
     // SAFETY: cspace is the running thread's bound CSpace (contract), live for
-    // the call; its fields are shared through its lock.
-    let cs = unsafe { &*cspace };
-    // SAFETY: lock_raw pairs with the unlock_raw below.
-    let saved = unsafe { cs.lock.lock_raw() };
-    let inserted = cs
-        .insert_cap(new.tag, new.rights, new.badge, new.object)
-        .map(|index| cs.cap_handle(index));
-    // SAFETY: paired with the lock_raw above.
-    unsafe { cs.lock.unlock_raw(saved) };
-    inserted.map_err(SyscallError::from)
+    // the call.
+    let permit = unsafe { &*cspace }.general_permit()?;
+    Ok(permit
+        .fill(new.tag, new.rights, new.badge, new.object)
+        .handle())
 }
 
 /// An endpoint: the wrapper, the state after it, then the zeroed slot hints to

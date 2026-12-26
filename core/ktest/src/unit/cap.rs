@@ -526,7 +526,7 @@ pub fn delete_intermediate_keeps_grandchildren_revocable(ctx: &TestContext) -> T
 /// derive chain, and a bushy 4×100 two-level tree whose second level
 /// straddles the batch boundary. Probes cover head, middle, and tail
 /// positions of the child lists. Three consecutive cycles on one root
-/// verify the tree and freelist stay healthy across batched revokes.
+/// verify the tree and the free slots stay healthy across batched revokes.
 pub fn revoke_large_subtree(ctx: &TestContext) -> TestResult
 {
     const WIDE_CHILDREN: usize = 600;

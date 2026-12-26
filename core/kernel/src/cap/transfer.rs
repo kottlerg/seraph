@@ -16,17 +16,16 @@
 //! Design: [capability-internals.md](../../docs/capability-internals.md)
 //! § Move.
 
-use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
 use syscall::SyscallError;
 
-use super::cspace::CSpace;
+use super::cspace::{CSpace, SlotPermit};
 use super::derivation::{
     MAX_REPARENT_EDITS, link_child, reparent_children, resolve_slot, unlink_node,
 };
 use super::object::KernelObjectHeader;
-use super::slot::{CapTag, SlotId};
+use super::slot::SlotId;
 
 /// A move whose child migration has not finished: both slots are live and
 /// pinned, the destination hangs under the source as its derivation child
@@ -89,29 +88,6 @@ pub enum MoveStep
     },
 }
 
-/// Where [`move_cap_begin`] places the destination slot.
-#[derive(Clone, Copy, Debug)]
-pub enum Placement
-{
-    /// Any free slot, leaving the destination's IPC receive reserve free
-    /// (`SYS_CAP_MOVE`).
-    Any,
-    /// Any free slot, the IPC receive reserve included (IPC capability
-    /// transfer; core/kernel/docs/capability-internals.md § IPC Receive
-    /// Reserve).
-    IpcTransfer,
-}
-
-/// Who holds the source `CSpace` lock when a batch frees the source slot.
-#[derive(Clone, Copy)]
-enum SourceLock
-{
-    /// The caller holds it (`move_cap_begin`, under the lock pair).
-    Held,
-    /// Nobody; the batch takes it for the free (`move_cap_drive`).
-    Take,
-}
-
 /// How a move's destination takes its object reference.
 #[derive(Clone, Copy)]
 pub enum DestRef
@@ -130,8 +106,8 @@ pub enum DestRef
 /// [`REF_COUNT_LIMIT`](super::object::REF_COUNT_LIMIT), so a message's moves
 /// can take their destinations' references unchecked
 /// ([`DestRef::Prechecked`]) and none refuses one cap after earlier ones
-/// moved. A handle whose slot is empty or out of range passes: the slot
-/// validation that accompanies this check refuses it.
+/// moved. A handle that names no capability passes: the slot validation that
+/// accompanies this check refuses it.
 ///
 /// # Errors
 ///
@@ -139,17 +115,17 @@ pub enum DestRef
 ///
 /// # Safety
 ///
-/// The caller holds `cs`'s lock, so every occupied slot's object is live for
-/// the call.
+/// The caller holds `DERIVATION_LOCK`, under which no slot is freed, so every
+/// occupied slot's object is live for the call.
 pub unsafe fn check_transfer_ref_limits(cs: &CSpace, handles: &[u64]) -> Result<(), SyscallError>
 {
     for &handle in handles
     {
         let at_limit = cs
-            .slot(syscall::cap_handle_index(handle))
-            .and_then(super::slot::CapabilitySlot::object)
-            // SAFETY: caller contract: an occupied slot's object is live
-            // while the CSpace lock is held.
+            .live_slot(handle)
+            .and_then(|(_, slot)| slot.object())
+            // SAFETY: caller contract: an occupied slot stays occupied, and
+            // its object live, while DERIVATION_LOCK is held.
             .is_some_and(|o| unsafe { o.as_ref() }.at_ref_limit());
         if at_limit
         {
@@ -165,41 +141,39 @@ pub unsafe fn check_transfer_ref_limits(cs: &CSpace, handles: &[u64]) -> Result<
 /// [`MAX_REPARENT_EDITS`] children.
 ///
 /// `src_handle` carries the caller's generation and is validated here,
-/// under the locks, against the slot it names (#349). `placement` picks the
-/// destination slot ([`Placement`]).
+/// under the lock, against the slot it names (#349). `permit` is the
+/// destination's slot, taken before the hold where taking it may grow the
+/// `CSpace`: a general one for `SYS_CAP_MOVE`, one of the message's for an
+/// IPC transfer (core/kernel/docs/capability-internals.md § IPC Receive
+/// Reserve).
 ///
-/// On error both slots and the object's reference count are as they were;
-/// a failed insert may have materialised a leaf in the destination, which
-/// stays as free capacity.
+/// On error both slots and the object's reference count are as they were, and
+/// the permit is given back.
 ///
 /// # Contract
 ///
 /// - **Caller must hold `DERIVATION_LOCK`** for writing.
-/// - **Caller must hold both `CSpace` locks** (or the single lock when the
-///   pointers are equal), acquired via `lock_cspace_pair`.
 ///
 /// # Safety
 ///
-/// `src_cspace` and `dst_cspace` must be valid, live `CSpace` pointers.
+/// `src_cspace` must be a valid, live `CSpace` pointer.
 pub unsafe fn move_cap_begin(
     src_cspace: *mut CSpace,
     src_handle: u64,
-    dst_cspace: *mut CSpace,
-    placement: Placement,
+    permit: SlotPermit<'_>,
     dst_ref: DestRef,
 ) -> Result<MoveStep, SyscallError>
 {
     // SAFETY: caller contract.
-    let mv = unsafe { stage_move(src_cspace, src_handle, dst_cspace, placement, dst_ref)? };
+    let mv = unsafe { stage_move(src_cspace, src_handle, permit, dst_ref)? };
     // SAFETY: DERIVATION_LOCK held (caller contract); both slots live and
-    // pinned; the source lock is held by the caller.
-    Ok(unsafe { move_cap_step(&mv, SourceLock::Held) })
+    // pinned.
+    Ok(unsafe { move_cap_step(&mv) })
 }
 
 /// Validate the source, take the destination's object reference (refusing
 /// `QuotaExceeded` at the ceiling when `dst_ref` is [`DestRef::Checked`]),
-/// insert the destination (releasing that reference if the insert fails), and
-/// pin both slots.
+/// fill the destination, and pin both slots.
 ///
 /// # Safety
 ///
@@ -207,38 +181,24 @@ pub unsafe fn move_cap_begin(
 unsafe fn stage_move(
     src_cspace: *mut CSpace,
     src_handle: u64,
-    dst_cspace: *mut CSpace,
-    placement: Placement,
+    permit: SlotPermit<'_>,
     dst_ref: DestRef,
 ) -> Result<CapMove, SyscallError>
 {
-    let src_idx = syscall::cap_handle_index(src_handle);
-    let src_idx_nz = NonZeroU32::new(src_idx).ok_or(SyscallError::InvalidCapability)?;
-
-    let (tag, rights, object, badge, src_gen) = {
-        // SAFETY: caller contract.
-        let cs = unsafe { &*src_cspace };
-        let slot = cs.slot(src_idx).ok_or(SyscallError::InvalidCapability)?;
-        if slot.tag() == CapTag::Null || slot.generation() != syscall::cap_handle_gen(src_handle)
-        {
-            return Err(SyscallError::InvalidCapability);
-        }
-        // A multi-batch revoke, move, or IPC capability transfer already in
-        // flight on this slot (see `CapabilitySlot::pinned`). Transient —
-        // retry once it ends.
-        if slot.pinned()
-        {
-            return Err(SyscallError::InvalidState);
-        }
-        let word = slot.word();
-        (
-            word.tag(),
-            word.rights(),
-            slot.object().ok_or(SyscallError::InvalidCapability)?,
-            slot.badge(),
-            word.generation(),
-        )
-    };
+    // SAFETY: caller contract.
+    let src_cs = unsafe { &*src_cspace };
+    let (src_idx, src) = src_cs
+        .live_slot(src_handle)
+        .ok_or(SyscallError::InvalidCapability)?;
+    let word = src.word();
+    // A multi-batch revoke, move, or IPC capability transfer already in
+    // flight on this slot (see `CapabilitySlot::pinned`). Transient —
+    // retry once it ends.
+    if word.pinned()
+    {
+        return Err(SyscallError::InvalidState);
+    }
+    let object = src.object().ok_or(SyscallError::InvalidCapability)?;
 
     // The destination takes its own object reference while both slots name
     // the object (capability-internals.md § Move). It is checked like any new
@@ -260,62 +220,20 @@ unsafe fn stage_move(
         }
     }
 
-    let inserted = match placement
+    let dst_cs = permit.cspace();
+    let dst = permit.fill(word.tag(), word.rights(), src.badge(), object);
+    if let Some(slot) = dst_cs.slot(dst.index.get())
     {
-        Placement::Any =>
-        {
-            // SAFETY: caller contract; the destination lock is held.
-            unsafe { (*dst_cspace).insert_cap(tag, rights, badge, object) }
-        }
-        Placement::IpcTransfer =>
-        {
-            // SAFETY: caller contract; the destination lock is held.
-            unsafe { (*dst_cspace).insert_cap_transfer(tag, rights, badge, object) }
-        }
-    };
-    let dst_idx_nz = match inserted
-    {
-        Ok(idx) => idx,
-        Err(e) =>
-        {
-            // SAFETY: undoes the increment above; the source slot's own
-            // reference keeps the count above zero.
-            unsafe { object.as_ref().dec_ref() };
-            return Err(SyscallError::from(e));
-        }
-    };
-
-    // SAFETY: caller contract; the destination lock is held.
-    let (dst_gen, handle) = unsafe {
-        let cs = &*dst_cspace;
-        if let Some(slot) = cs.slot(dst_idx_nz.get())
-        {
-            slot.pin();
-        }
-        (
-            cs.slot(dst_idx_nz.get())
-                .map_or(0, super::slot::CapabilitySlot::generation),
-            cs.cap_handle(dst_idx_nz),
-        )
-    };
-    // SAFETY: caller contract; the source lock is held.
-    unsafe {
-        if let Some(slot) = (*src_cspace).slot(src_idx)
-        {
-            slot.pin();
-        }
+        slot.pin();
     }
+    src.pin();
 
-    // SAFETY: caller contract.
-    let src_id = unsafe { (*src_cspace).id() };
-    // SAFETY: caller contract.
-    let dst_id = unsafe { (*dst_cspace).id() };
     Ok(CapMove {
-        src: SlotId::current(src_id, src_idx_nz),
-        src_gen,
-        dst: SlotId::current(dst_id, dst_idx_nz),
-        dst_gen,
-        handle,
+        src: SlotId::current(src_cs.id(), src_idx),
+        src_gen: word.generation(),
+        dst: SlotId::current(dst_cs.id(), dst.index),
+        dst_gen: dst.generation(),
+        handle: dst.handle(),
         object,
     })
 }
@@ -327,11 +245,10 @@ unsafe fn stage_move(
 /// released here.
 ///
 /// Must be called from syscall context with interrupts disabled and no lock
-/// held (`DERIVATION_LOCK`, a `CSpace` lock, an IPC source lock, a per-TCB
-/// `sched_lock`, a per-CPU scheduler lock, or the sleep-list lock): it takes
-/// `DERIVATION_LOCK` per batch and the source `CSpace` lock for the final
-/// free, and drops the freed source's reference through
-/// [`release_moved_object`], whose contract excludes the rest.
+/// held (`DERIVATION_LOCK`, an IPC source lock, a per-TCB `sched_lock`, a
+/// per-CPU scheduler lock, or the sleep-list lock): it takes
+/// `DERIVATION_LOCK` per batch, and drops the freed source's reference
+/// through [`release_moved_object`], whose contract excludes the rest.
 pub fn move_cap_drive(mv: CapMove) -> MoveStep
 {
     use super::derivation::{DERIVATION_LOCK, MAX_REPARENT_BATCHES};
@@ -389,14 +306,14 @@ pub fn move_cap_drive(mv: CapMove) -> MoveStep
 /// Caller must hold `DERIVATION_LOCK` for writing.
 unsafe fn drive_batch(mv: &CapMove, batches: &mut u32, backstop: u32) -> MoveStep
 {
-    // SAFETY: caller contract; `live` resolves through the registry.
+    // SAFETY: caller contract.
     let src_live = unsafe { live(mv.src, mv.src_gen, mv.object) };
-    // SAFETY: caller contract; `live` resolves through the registry.
+    // SAFETY: caller contract.
     let dst_live = unsafe { live(mv.dst, mv.dst_gen, mv.object) };
     match (src_live, dst_live)
     {
-        (false, false) => MoveStep::Lost(SyscallError::InvalidCapability),
-        (false, true) =>
+        (None, None) => MoveStep::Lost(SyscallError::InvalidCapability),
+        (None, Some(dst)) =>
         {
             // Whoever took the source — an ancestor's revoke (after hoisting the
             // destination out from under it), or the teardown of the source's
@@ -404,34 +321,33 @@ unsafe fn drive_batch(mv: &CapMove, batches: &mut u32, backstop: u32) -> MoveSte
             // remaining children under the source's parent) — releases the
             // reference it holds; the destination is the capability now.
             // SAFETY: caller contract; dst resolved live.
-            unsafe { unpin(mv.dst) };
+            unsafe { unpin(dst) };
             MoveStep::Done {
                 handle: mv.handle,
                 release: None,
             }
         }
-        (true, false) =>
+        (Some(src), None) =>
         {
             // SAFETY: caller contract; src resolved live.
-            unsafe { unpin(mv.src) };
+            unsafe { unpin(src) };
             MoveStep::Lost(SyscallError::InvalidState)
         }
-        (true, true) =>
+        (Some(src), Some(dst)) =>
         {
             // The backstop below ends the move once the count reaches it.
             *batches = batches.saturating_add(1);
-            // SAFETY: caller contract; both slots live and pinned; no
-            // CSpace lock is held.
-            let step = unsafe { move_cap_step(mv, SourceLock::Take) };
+            // SAFETY: caller contract; both slots live and pinned.
+            let step = unsafe { move_cap_step(&CapMove { src, dst, ..*mv }) };
             if let MoveStep::Pending(_) = step
                 && *batches >= backstop
             {
                 // Liveness backstop: leave the destination where the step
                 // re-linked it, as a derived child of the source.
                 // SAFETY: caller contract; source slot live.
-                unsafe { unpin(mv.src) };
+                unsafe { unpin(src) };
                 // SAFETY: caller contract; destination slot live.
-                unsafe { unpin(mv.dst) };
+                unsafe { unpin(dst) };
                 return MoveStep::Abandoned { handle: mv.handle };
             }
             step
@@ -490,7 +406,7 @@ pub unsafe fn release_moved_object(obj: NonNull<KernelObjectHeader>)
 ///
 /// Caller must hold `DERIVATION_LOCK` for writing; both slots must have
 /// been resolved live under this hold.
-unsafe fn move_cap_step(mv: &CapMove, src_lock: SourceLock) -> MoveStep
+unsafe fn move_cap_step(mv: &CapMove) -> MoveStep
 {
     // SAFETY: caller contract.
     unsafe { unlink_node(mv.dst) };
@@ -511,7 +427,7 @@ unsafe fn move_cap_step(mv: &CapMove, src_lock: SourceLock) -> MoveStep
     // SAFETY: caller contract.
     unsafe { take_source_position(mv) };
     // SAFETY: caller contract.
-    let freed = unsafe { free_source(mv, src_lock) };
+    let freed = unsafe { free_source(mv) };
     // Guard: a source whose `CSpace` no longer resolves in the registry
     // keeps its slot for that teardown's cascade to release, and `Done` then
     // reports no reference. IPC transfer and the later batches (`live`)
@@ -575,72 +491,51 @@ unsafe fn take_source_position(mv: &CapMove)
 }
 
 /// Free the source slot; the free path resets its links, pin, and
-/// generation. Takes the source `CSpace` lock under `DERIVATION_LOCK`
-/// (scheduling-internals.md § Lock Hierarchy) unless the caller holds it.
-/// Returns whether the slot was freed — `false` when its `CSpace` no longer
-/// resolves, in which case the slot and the reference it holds belong to
-/// that `CSpace`'s teardown.
+/// generation. Returns whether the slot was freed — `false` when its `CSpace`
+/// no longer resolves, in which case the slot and the reference it holds
+/// belong to that `CSpace`'s teardown.
 ///
 /// # Safety
 ///
-/// Caller must hold `DERIVATION_LOCK` for writing, and the source `CSpace`
-/// lock when `src_lock` is [`SourceLock::Held`].
-unsafe fn free_source(mv: &CapMove, src_lock: SourceLock) -> bool
+/// Caller must hold `DERIVATION_LOCK` for writing.
+unsafe fn free_source(mv: &CapMove) -> bool
 {
     let Some(cs) = super::lookup_cspace(mv.src.cspace_id, mv.src.epoch)
     else
     {
         return false;
     };
-    match src_lock
-    {
-        SourceLock::Held =>
-        {
-            // SAFETY: registry-resolved live CSpace; the caller holds its lock.
-            unsafe { (*cs).free_slot(mv.src.index.get()) };
-        }
-        SourceLock::Take =>
-        {
-            // SAFETY: registry-resolved live CSpace.
-            let lock = unsafe { &(*cs).lock };
-            // SAFETY: `saved` is passed verbatim to the `unlock_raw` below.
-            let saved = unsafe { lock.lock_raw() };
-            // SAFETY: registry-resolved live CSpace; its lock, taken above, is
-            // held.
-            unsafe { (*cs).free_slot(mv.src.index.get()) };
-            // SAFETY: registry-resolved live CSpace; the lock is borrowed again
-            // after `free_slot`'s exclusive borrow of the whole `CSpace`.
-            let lock = unsafe { &(*cs).lock };
-            // SAFETY: `saved` is the value the `lock_raw` above returned.
-            unsafe { lock.unlock_raw(saved) };
-        }
-    }
+    // SAFETY: a registry-resolved CSpace stays allocated while
+    // DERIVATION_LOCK is held.
+    unsafe { (*cs).free_slot(mv.src.index.get()) };
     true
 }
 
-/// Whether `id` still holds the capability the move is relocating: occupied,
-/// same generation, same object, and its `CSpace` not draining. A slot of a
-/// `CSpace` whose teardown drain has begun counts as gone, so the move takes
-/// no capability into or out of it (core/kernel/docs/capability-internals.md
-/// § Move).
+/// The slot `id`, while it still holds the capability the move is relocating:
+/// occupied, same generation, same object, and its `CSpace` not draining. A
+/// slot of a `CSpace` whose teardown drain has begun counts as gone, so the
+/// move takes no capability into or out of it
+/// (core/kernel/docs/capability-internals.md § Move).
+///
+/// A hold works on the slot by the name this returns, whose index is masked by
+/// the checks ([`CSpace::live_slot`]), and not by the name an earlier hold
+/// saved: the slot can have been freed and filled again since.
 ///
 /// # Safety
 ///
 /// Caller must hold `DERIVATION_LOCK`.
-unsafe fn live(id: SlotId, generation: u32, object: NonNull<KernelObjectHeader>) -> bool
+unsafe fn live(id: SlotId, generation: u32, object: NonNull<KernelObjectHeader>) -> Option<SlotId>
 {
+    let cs = super::lookup_cspace(id.cspace_id, id.epoch)?;
     // SAFETY: a registry-resolved `CSpace` stays allocated while
-    // DERIVATION_LOCK is held (caller contract); the flag is atomic.
-    let draining = super::lookup_cspace(id.cspace_id, id.epoch)
-        .is_none_or(|cs| unsafe { (*cs).is_draining() });
-    if draining
+    // DERIVATION_LOCK is held (caller contract).
+    let cs = unsafe { &*cs };
+    if cs.is_draining()
     {
-        return false;
+        return None;
     }
-    // SAFETY: caller contract.
-    unsafe { resolve_slot(id) }.is_some_and(|s| {
-        s.tag() != CapTag::Null && s.generation() == generation && s.object() == Some(object)
-    })
+    let (index, slot) = cs.live_slot(syscall::cap_handle_encode(id.index.get(), generation))?;
+    (slot.object() == Some(object)).then_some(SlotId { index, ..id })
 }
 
 /// Clear the in-flight pin on `id` if it resolves.
@@ -662,6 +557,8 @@ unsafe fn unpin(id: SlotId)
 #[cfg(test)]
 mod tests
 {
+    use core::num::NonZeroU32;
+
     use super::*;
     use crate::cap::derivation::harness::*;
     use crate::cap::derivation::{DERIVATION_LOCK, MAX_REPARENT_EDITS};
@@ -769,18 +666,42 @@ mod tests
         )
     }
 
-    /// Run `move_cap_begin` under the lock (the harness holds no `CSpace`
-    /// locks; the test `CSpaces` are single-threaded).
+    /// Take the destination's permit as `SYS_CAP_MOVE` does and run
+    /// `move_cap_begin` under the lock.
     fn begin(
         src_cs: *mut CSpace,
         src_handle: u64,
         dst_cs: *mut CSpace,
-        placement: Placement,
+    ) -> Result<MoveStep, SyscallError>
+    {
+        // SAFETY: test CSpaces are live and unshared.
+        let permit = unsafe { (*dst_cs).general_permit() }?;
+        begin_with(src_cs, src_handle, permit, DestRef::Checked)
+    }
+
+    /// As [`begin`], with a permit an IPC transfer takes.
+    fn begin_transfer(
+        src_cs: *mut CSpace,
+        src_handle: u64,
+        dst_cs: *mut CSpace,
+    ) -> Result<MoveStep, SyscallError>
+    {
+        // SAFETY: test CSpaces are live and unshared.
+        let permit = unsafe { (*dst_cs).transfer_permits(1) }?.next().unwrap();
+        begin_with(src_cs, src_handle, permit, DestRef::Checked)
+    }
+
+    /// Run `move_cap_begin` under the lock.
+    fn begin_with(
+        src_cs: *mut CSpace,
+        src_handle: u64,
+        permit: SlotPermit<'_>,
+        dst_ref: DestRef,
     ) -> Result<MoveStep, SyscallError>
     {
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; test CSpaces are live and unshared.
-        let r = unsafe { move_cap_begin(src_cs, src_handle, dst_cs, placement, DestRef::Checked) };
+        let r = unsafe { move_cap_begin(src_cs, src_handle, permit, dst_ref) };
         DERIVATION_LOCK.write_unlock();
         r
     }
@@ -822,7 +743,7 @@ mod tests
         let obj = mk_object();
         let (root, src, sib, kids, handle) = mk_tree(a, ID_A, 3, obj);
 
-        let step = begin(a, handle, b, Placement::Any).expect("begin");
+        let step = begin(a, handle, b).expect("begin");
         let MoveStep::Done { handle, release } = step
         else
         {
@@ -861,7 +782,7 @@ mod tests
         let kids_n = MAX_REPARENT_EDITS + 44;
         let (root, src, sib, kids, handle) = mk_tree(a, ID_A, kids_n, obj);
 
-        let step = begin(a, handle, b, Placement::Any).expect("begin");
+        let step = begin(a, handle, b).expect("begin");
         let MoveStep::Pending(mv) = step
         else
         {
@@ -920,7 +841,7 @@ mod tests
             syscall::cap_handle_gen(handle).wrapping_add(1),
         );
         assert!(matches!(
-            begin(a, stale, b, Placement::Any),
+            begin(a, stale, b),
             Err(SyscallError::InvalidCapability)
         ));
 
@@ -929,7 +850,7 @@ mod tests
         unsafe { resolve_slot(src) }.expect("src").pin();
         DERIVATION_LOCK.write_unlock();
         assert!(matches!(
-            begin(a, handle, b, Placement::Any),
+            begin(a, handle, b),
             Err(SyscallError::InvalidState)
         ));
 
@@ -979,7 +900,7 @@ mod tests
         // Three batches' worth, so the second batch is still pending when
         // a backstop of two trips.
         let (root, src, sib, kids, handle) = mk_tree(a, ID_A, 2 * MAX_REPARENT_EDITS + 8, obj);
-        let MoveStep::Pending(mv) = begin(a, handle, b, Placement::Any).expect("begin")
+        let MoveStep::Pending(mv) = begin(a, handle, b).expect("begin")
         else
         {
             panic!("expected a pending move");
@@ -1024,7 +945,7 @@ mod tests
         let b = mk_registered_cspace(ID_B);
         let obj = mk_object();
         let (root, src, _sib, _kids, handle) = mk_tree(a, ID_A, MAX_REPARENT_EDITS + 1, obj);
-        let MoveStep::Pending(mv) = begin(a, handle, b, Placement::Any).expect("begin")
+        let MoveStep::Pending(mv) = begin(a, handle, b).expect("begin")
         else
         {
             panic!("expected a pending move");
@@ -1032,6 +953,15 @@ mod tests
         let dst = dst_of(ID_B, mv.handle());
         revoke_takes_source(a, root, src, dst);
         assert_eq!(refcount(obj), 1, "only the destination's reference remains");
+        // Another capability to the object fills the freed slot.
+        let refill = occupy(a, ID_A);
+        assert_eq!(refill, src, "the freed slot is handed out next");
+        // SAFETY: single-threaded test ownership of the leaked CSpace.
+        unsafe {
+            (*a).slot(refill.index.get())
+                .expect("refilled slot")
+                .set_object(obj);
+        };
 
         let step = move_cap_drive(mv);
         assert!(
@@ -1042,6 +972,9 @@ mod tests
         let d = snap(dst).expect("destination live");
         assert!(!d.pinned);
         assert_eq!(d.parent, Some(root), "left where the revoke hoisted it");
+        let r = snap(refill).expect("the refilled slot is not the source, and stays");
+        assert_eq!(r.object, Some(obj));
+        assert!(!r.pinned);
         crate::cap::unregister_cspace(ID_A);
         crate::cap::unregister_cspace(ID_B);
     }
@@ -1055,7 +988,7 @@ mod tests
         let b = mk_registered_cspace(ID_B);
         let obj = mk_object();
         let (root, src, _sib, _kids, handle) = mk_tree(a, ID_A, MAX_REPARENT_EDITS + 1, obj);
-        let MoveStep::Pending(mv) = begin(a, handle, b, Placement::Any).expect("begin")
+        let MoveStep::Pending(mv) = begin(a, handle, b).expect("begin")
         else
         {
             panic!("expected a pending move");
@@ -1090,7 +1023,7 @@ mod tests
         let b = mk_registered_cspace(ID_B);
         let obj = mk_object();
         let (root, src, _sib, kids, handle) = mk_tree(a, ID_A, MAX_REPARENT_EDITS + 1, obj);
-        let MoveStep::Pending(mv) = begin(a, handle, b, Placement::Any).expect("begin")
+        let MoveStep::Pending(mv) = begin(a, handle, b).expect("begin")
         else
         {
             panic!("expected a pending move");
@@ -1181,7 +1114,7 @@ mod tests
         }
         DERIVATION_LOCK.write_unlock();
         assert!(linked, "setup links must land");
-        let MoveStep::Pending(mv) = begin(a, handle, b, Placement::IpcTransfer).expect("begin")
+        let MoveStep::Pending(mv) = begin_transfer(a, handle, b).expect("begin")
         else
         {
             panic!("expected a pending move");
@@ -1228,7 +1161,7 @@ mod tests
         let b = mk_registered_cspace(ID_B);
         let obj = mk_object();
         let (root, src, sib, kids, handle) = mk_tree(a, ID_A, MAX_REPARENT_EDITS + 9, obj);
-        let MoveStep::Pending(mv) = begin(a, handle, b, Placement::IpcTransfer).expect("begin")
+        let MoveStep::Pending(mv) = begin_transfer(a, handle, b).expect("begin")
         else
         {
             panic!("expected a pending move");
@@ -1273,17 +1206,20 @@ mod tests
         // SAFETY: single-threaded test ownership of the leaked CSpace.
         unsafe { (*b).set_test_page_budget(1) };
         // SAFETY: single-threaded test ownership of the leaked CSpace.
-        while unsafe { (*b).allocate_slot() }.is_ok()
-        {}
+        let cs = unsafe { &*b };
+        while cs.general_permit().is_ok()
+        {
+            let _filler = occupy(b, ID_B);
+        }
         let obj = mk_object();
         let (_root, _src, _sib, _kids, handle) = mk_tree(a, ID_A, 1, obj);
 
         assert_eq!(
-            begin(a, handle, b, Placement::Any).err(),
+            begin(a, handle, b).err(),
             Some(SyscallError::OutOfMemory),
             "a general move must not take the IPC receive reserve"
         );
-        let step = begin(a, handle, b, Placement::IpcTransfer).expect("transfer begin");
+        let step = begin_transfer(a, handle, b).expect("transfer begin");
         let MoveStep::Done { handle, release } = step
         else
         {
@@ -1321,7 +1257,7 @@ mod tests
         let before = snap(src);
 
         assert!(matches!(
-            begin(a, handle, b, Placement::Any),
+            begin(a, handle, b),
             Err(SyscallError::QuotaExceeded)
         ));
         assert_eq!(refcount(obj), REF_COUNT_LIMIT);
@@ -1363,19 +1299,9 @@ mod tests
 
         // A move the caller prechecked takes its reference unchecked, even
         // when the count reached the ceiling after the check.
-        DERIVATION_LOCK.write_lock();
-        // SAFETY: DERIVATION_LOCK held; test CSpaces are live and unshared.
-        let step = unsafe {
-            move_cap_begin(
-                a,
-                full_handle,
-                b,
-                Placement::IpcTransfer,
-                DestRef::Prechecked,
-            )
-        }
-        .expect("begin");
-        DERIVATION_LOCK.write_unlock();
+        // SAFETY: single-threaded test CSpace.
+        let permit = unsafe { (*b).transfer_permits(1) }.unwrap().next().unwrap();
+        let step = begin_with(a, full_handle, permit, DestRef::Prechecked).expect("begin");
         let MoveStep::Done { release, .. } = step
         else
         {
@@ -1390,10 +1316,10 @@ mod tests
         crate::cap::unregister_cspace(ID_B);
     }
 
-    // Defect guarded: a move whose destination insert fails keeps the
-    // reference it took for the destination, inflating the count for good.
+    // Defect guarded: a refused move that keeps the slot permit it was handed,
+    // which would shrink the destination for good, or a reference it took.
     #[test]
-    fn a_failed_destination_insert_returns_the_reference_it_took()
+    fn a_refused_move_gives_its_permit_back()
     {
         const ID_A: CSpaceId = 3219;
         const ID_B: CSpaceId = 3220;
@@ -1401,12 +1327,51 @@ mod tests
         let b = mk_registered_cspace(ID_B);
         let obj = mk_object();
         let (_root, _src, _sib, _kids, handle) = mk_tree(a, ID_A, 1, obj);
-        // SAFETY: the registered CSpace is live and this test is its only user.
-        unsafe { (*b).set_test_page_budget(0) };
         let before = refcount(obj);
-
-        begin(a, handle, b, Placement::Any).unwrap_err();
+        let stale = syscall::cap_handle_encode(
+            syscall::cap_handle_index(handle),
+            syscall::cap_handle_gen(handle) + 1,
+        );
+        begin(a, stale, b).unwrap_err();
+        begin_transfer(a, 0, b).unwrap_err();
         assert_eq!(refcount(obj), before);
+        assert_eq!(count_populated(b), 0, "a permit was lost");
+        crate::cap::unregister_cspace(ID_A);
+        crate::cap::unregister_cspace(ID_B);
+    }
+
+    // Defect guarded: a move, or the free of its source, that waits for a
+    // CSpace lock inside its DERIVATION_LOCK hold (#2633).
+    #[test]
+    fn a_move_with_its_permit_takes_no_cspace_lock()
+    {
+        const ID_A: CSpaceId = 3230;
+        const ID_B: CSpaceId = 3231;
+        let a = mk_registered_cspace(ID_A);
+        let b = mk_registered_cspace(ID_B);
+        let obj = mk_object();
+        let (_root, src, _sib, _kids, handle) = mk_tree(a, ID_A, MAX_REPARENT_EDITS + 1, obj);
+        // SAFETY: test CSpaces are live and unshared.
+        let cs_a = unsafe { &*a };
+        // SAFETY: as above.
+        let cs_b = unsafe { &*b };
+        let permit = cs_b.general_permit().unwrap();
+        // SAFETY: the flags are passed to the unlock_raw below.
+        let saved_a = unsafe { cs_a.lock.lock_raw() };
+        // SAFETY: as above.
+        let saved_b = unsafe { cs_b.lock.lock_raw() };
+        let MoveStep::Pending(mv) = begin_with(a, handle, permit, DestRef::Checked).expect("begin")
+        else
+        {
+            panic!("expected a pending move");
+        };
+        let step = move_cap_drive(mv);
+        // SAFETY: paired with the lock_raw above.
+        unsafe { cs_b.lock.unlock_raw(saved_b) };
+        // SAFETY: paired with the lock_raw above.
+        unsafe { cs_a.lock.unlock_raw(saved_a) };
+        assert!(matches!(step, MoveStep::Done { .. }), "{step:?}");
+        assert!(snap(src).is_none(), "source slot freed");
         crate::cap::unregister_cspace(ID_A);
         crate::cap::unregister_cspace(ID_B);
     }

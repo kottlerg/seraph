@@ -1122,9 +1122,9 @@ pub fn reply_oom_wakes_caller_with_transfer_failed(ctx: &TestContext) -> TestRes
     }
 
     // Receive the child's first call. The server's own `CSpace` has
-    // headroom, so `sys_ipc_recv`'s worst-case
-    // `pre_allocate(MSG_CAP_SLOTS_MAX)` succeeds; only the child's general
-    // slots are exhausted. Reply with four caps: they take the child's
+    // headroom, so the check for `MSG_CAP_SLOTS_MAX` free slots that
+    // `sys_ipc_recv` makes succeeds; only the child's general slots are
+    // exhausted. Reply with four caps: they take the child's
     // reserve.
     // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
@@ -1147,9 +1147,9 @@ pub fn reply_oom_wakes_caller_with_transfer_failed(ctx: &TestContext) -> TestRes
     }
 
     // Cap-bearing reply: the child's reserve is spent and its pool
-    // exhausted, so the kernel's pre_allocate on the caller side fails. The kernel returns
-    // OutOfMemory to the server *and* wakes the caller with the
-    // synthetic IPC_REPLY_TRANSFER_FAILED label.
+    // exhausted, so the kernel finds no slot for the cap on the caller's
+    // side. It returns OutOfMemory to the server *and* wakes the caller
+    // with the synthetic IPC_REPLY_TRANSFER_FAILED label.
     let cap_reply = IpcMessage::builder(0xBEEF).cap(xfer).build();
     // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let attempt = unsafe { ipc::ipc_reply(&cap_reply, ctx.ipc_buf) };
@@ -1519,8 +1519,8 @@ pub fn reply_stale_cap_handle_rejected(ctx: &TestContext) -> TestResult
     let victim = cap_create_notification(ctx.memory_base)
         .map_err(|_| "cap_create_notification(victim) for reply_stale test failed")?;
     cap_delete(victim).map_err(|_| "cap_delete(victim) for reply_stale test failed")?;
-    // Recycle the freed slot 256 times (the LIFO free list hands the same
-    // index back each time) so `victim` is a stale handle to the occupant's
+    // Recycle the freed slot 256 times (the slot freed last is the next one
+    // handed out) so `victim` is a stale handle to the occupant's
     // slot whose generation matches the occupant's in its low byte.
     for _ in 0..255
     {

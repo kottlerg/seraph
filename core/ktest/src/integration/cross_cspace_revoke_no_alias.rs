@@ -163,8 +163,8 @@ pub fn run(ctx: &TestContext) -> TestResult
     // into the child and frees the slot holding `c1` (bumping its generation).
     cap_revoke(target).map_err(|_| "cross_cspace_revoke_no_alias: cap_revoke (target) failed")?;
 
-    // Recycle the just-freed child slot: `cap_copy` into `child.cs` pops the LIFO
-    // free list, reclaiming `c1`'s old index for an unrelated live notification.
+    // Recycle the just-freed child slot: `cap_copy` into `child.cs` pops the
+    // slot freed last, reclaiming `c1`'s old index for an unrelated live notification.
     // The returned handle carries the bumped generation; hand it to the child so
     // it can confirm the recycle aliased `c1`'s slot.
     let recycled = cap_copy(decoy, child.cs, RIGHTS_NOTIFY)

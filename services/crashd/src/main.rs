@@ -682,13 +682,17 @@ pub(crate) fn crash_reporter(badge: u64, authority: u64, ipc_buf: *mut u64) -> O
 }
 
 /// The owner a core is filed under: the origin logd keeps the crash report
-/// on `reporter` under (`CRASH_ORIGIN`), [`Owner::None`] with no reporter or
-/// no answer within the calling thread's call deadline.
+/// on `reporter` under (`CRASH_ORIGIN`), [`Owner::None`] with no reporter, no
+/// answer within the calling thread's call deadline, or a reply that carries a
+/// capability, which is deleted.
 pub(crate) fn report_owner(reporter: Option<u64>, ipc_buf: *mut u64) -> Owner
 {
     let origin = reporter
         .and_then(|cap| call_within(cap, &crash_origin_request(), ipc_buf))
-        .and_then(|reply| crash_origin(&reply));
+        .and_then(|reply| {
+            delete_caps(reply.caps());
+            crash_origin(&reply)
+        });
     Owner::of(origin)
 }
 

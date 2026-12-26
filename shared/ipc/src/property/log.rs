@@ -805,13 +805,17 @@ pub(crate) fn origin_wire_holds(msg: &IpcMessage)
 }
 
 /// A `CRASH_ORIGIN` reply [`log_query::crash_origin`] reads is read again the
-/// same from what [`log_query::crash_origin_reply`] builds of it, and names
-/// the system's origin only with no owner.
+/// same from what [`log_query::crash_origin_reply`] builds of it, carries no
+/// capability, and names the system's origin only with no owner.
 pub(crate) fn crash_origin_wire_holds(msg: &IpcMessage)
 {
     use crate::log_query::{CrashOrigin, crash_origin, crash_origin_reply};
     if let Some(origin) = crash_origin(msg)
     {
+        assert!(
+            msg.caps().is_empty(),
+            "a crash origin was read of a reply with a capability"
+        );
         assert!(
             origin != CrashOrigin::System || (msg.word(1) == 0 && msg.word(2) == 0),
             "the system's origin was read with an owner"

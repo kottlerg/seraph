@@ -784,12 +784,15 @@ pub fn crash_origin_reply(origin: &CrashOrigin) -> IpcMessage
 }
 
 /// The origin a [`CRASH_ORIGIN`] reply carries. `None` for a refusal, a
-/// reply of another count, a `data[0]` past a session class's, or the
-/// system's origin with an owner word set.
+/// reply of another count, one that carries a capability, which the caller
+/// deletes as it does any reply's it does not keep, a `data[0]` past a session
+/// class's, or the system's origin with an owner word set.
 #[must_use]
 pub fn crash_origin(reply: &IpcMessage) -> Option<CrashOrigin>
 {
-    if reply_status(reply.label) != QUERY_OK || reply_count(reply.label) != 1
+    if reply_status(reply.label) != QUERY_OK
+        || reply_count(reply.label) != 1
+        || !reply.caps().is_empty()
     {
         return None;
     }
@@ -1827,7 +1830,8 @@ mod tests
     }
 
     // Defect caught: a crash origin read as another (a session's class off by
-    // one, the system's taken with an owner, an unknown class taken).
+    // one, the system's taken with an owner, an unknown class taken), or read
+    // of a reply that carries a capability, which no such reply does.
     #[test]
     fn a_crash_origin_reads_back_as_built()
     {
@@ -1862,6 +1866,15 @@ mod tests
         assert_eq!(crash_origin(&reply(&[0, 0, 1])), None);
         assert_eq!(crash_origin(&reply(&[3, 0, 0])), None);
         assert_eq!(crash_origin(&refusal(QUERY_DENIED)), None);
+        assert_eq!(
+            crash_origin(
+                &IpcMessage::builder(reply_label(QUERY_OK, 1, false))
+                    .words(0, &[0, 0, 0])
+                    .cap(7)
+                    .build()
+            ),
+            None
+        );
         assert_eq!(
             crash_origin(
                 &IpcMessage::builder(reply_label(QUERY_OK, 2, false))

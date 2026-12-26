@@ -296,12 +296,13 @@ pub mod blk_errors;
 
 // ── Protocol constants ─────────────────────────────────────────────────────
 
-/// The one path limit of svcmgr's recipes, in bytes: a `.svc` `binary`
-/// path and a `namespace = subtree:<path>` path. It bounds no pool: no
-/// message carries a whole path, since svcmgr walks each one a component at
-/// a time and stores each at its own length, so the value (the POSIX
-/// `PATH_MAX`) only refuses a recipe whose path is longer than any recipe
-/// written for this tree, whose paths are tens of bytes.
+/// The longest `namespace = subtree:<path>` path of a `.svc` recipe, in
+/// bytes. A recipe's `binary` path has the lower limit
+/// [`procmgr_labels::CREATE_NAME_MAX`]. This one bounds no pool: no message
+/// carries a whole subtree path, since svcmgr walks it a component at a time
+/// and stores it at its own length, so the value (the POSIX `PATH_MAX`) only
+/// refuses a recipe whose path is longer than any recipe written for this
+/// tree, whose paths are tens of bytes.
 pub const MAX_PATH_LEN: usize = 4096;
 
 // ── IpcMessage ──────────────────────────────────────────────────────────────

@@ -217,19 +217,39 @@ impl Client
 
     /// `OPEN_SESSION` of [`PROFILE`] with the relay `relay`: sessiond's
     /// reply, or `None` when the call failed. The relay derivation is gone
-    /// whatever the outcome: one the call moved has a stale handle, whose
-    /// delete fails, and one a failed call or a refused transfer left here is
-    /// freed (docs/ipc-design.md § Message Format).
+    /// whatever the outcome ([`Self::ask`]).
     fn request_open(&self, relay: u64) -> Option<IpcMessage>
     {
-        let reply = sl::pack_open(self.nonce, PROFILE).and_then(|(words, count)| {
-            let req = IpcMessage::builder(sl::OPEN_SESSION)
-                .words(0, words.get(..count).unwrap_or_default())
-                .cap(relay)
-                .build();
-            call(self.operator, &req)
-        });
-        let _ = syscall::cap_delete(relay);
+        let Some((words, count)) = sl::pack_open(self.nonce, PROFILE)
+        else
+        {
+            let _ = syscall::cap_delete(relay);
+            return None;
+        };
+        let mut req = IpcMessage::builder(sl::OPEN_SESSION)
+            .words(0, words.get(..count).unwrap_or_default())
+            .cap(relay)
+            .build();
+        self.ask(&mut req)
+    }
+
+    /// Send `req` to sessiond until it is answered otherwise than `BUSY`,
+    /// which sessiond answers, the request's capabilities carried back, while
+    /// the operator's place among its requests in flight is taken
+    /// (`sessiond_labels::BUSY`, which has procmgr's code): the answer, or
+    /// `None` when a call failed. The capabilities of `req` are gone whatever
+    /// the outcome: one a call moved has a stale handle, whose delete fails,
+    /// and one a failed call or a refused transfer left here is freed
+    /// (docs/ipc-design.md § Message Format).
+    fn ask(&self, req: &mut IpcMessage) -> Option<IpcMessage>
+    {
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        let reply = unsafe { ipc::procmgr_busy::call(self.operator, req, ipc_buf, || None) }.ok();
+        for &cap in req.caps()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
         reply
     }
 
@@ -243,40 +263,46 @@ impl Client
             procmgr_labels::PIPE_DIR_STDERR,
         ]
         {
-            let Some([memory, data, space]) = stdio.handoff(direction)
-            else
-            {
-                return Err(Unstarted::Lost);
-            };
-            let req = IpcMessage::builder(sl::SESSION_STDIO)
-                .word(0, self.nonce)
-                .word(1, key)
-                .word(2, direction)
-                .word(3, stdio.ring_capacity())
-                .cap(memory)
-                .cap(data)
-                .cap(space)
-                .build();
-            let answered = self.expect_success(&req, "SESSION_STDIO");
-            // The ring caps are gone whatever the outcome, as the relay above.
-            for cap in [memory, data, space]
-            {
-                let _ = syscall::cap_delete(cap);
-            }
-            answered?;
+            self.hand_stream(stdio, key, direction)?;
         }
-        let req = IpcMessage::builder(sl::START_SESSION)
+        let mut req = IpcMessage::builder(sl::START_SESSION)
             .word(0, self.nonce)
             .word(1, key)
             .build();
-        self.expect_success(&req, "START_SESSION")
+        self.expect_success(&mut req, "START_SESSION")
     }
 
-    /// Call `req` (`what`, for the log) and map its reply: any refusal
-    /// ends the session.
-    fn expect_success(&mut self, req: &IpcMessage, what: &str) -> Result<(), Unstarted>
+    /// Hand sessiond the leader's stream `direction` of the session `key`
+    /// names.
+    fn hand_stream(
+        &mut self,
+        stdio: &mut SessionStdio,
+        key: u64,
+        direction: u64,
+    ) -> Result<(), Unstarted>
     {
-        let Some(reply) = call(self.operator, req)
+        let Some([memory, data, space]) = stdio.handoff(direction)
+        else
+        {
+            return Err(Unstarted::Lost);
+        };
+        let mut req = IpcMessage::builder(sl::SESSION_STDIO)
+            .word(0, self.nonce)
+            .word(1, key)
+            .word(2, direction)
+            .word(3, stdio.ring_capacity())
+            .cap(memory)
+            .cap(data)
+            .cap(space)
+            .build();
+        self.expect_success(&mut req, "SESSION_STDIO")
+    }
+
+    /// Ask `req` ([`Self::ask`]; `what`, for the log) and map its reply: any
+    /// refusal ends the session.
+    fn expect_success(&mut self, req: &mut IpcMessage, what: &str) -> Result<(), Unstarted>
+    {
+        let Some(reply) = self.ask(req)
         else
         {
             std::os::seraph::log!(warn: "{what} call failed");

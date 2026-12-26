@@ -89,7 +89,8 @@ terminal/
   When the relay gives the leader's end, the terminal opens a new session. It
   registers again when a new sessiond instance answers `UNKNOWN_INTERFACE`,
   waits for the pressure level to change while sessiond answers
-  `MEMORY_CRITICAL`, logs
+  `MEMORY_CRITICAL`, sends a request sessiond refuses `BUSY` again with its capabilities
+  (`ipc::procmgr_busy::call`), logs
   `OPEN_SESSION refused, shutting down` once on a `SHUTTING_DOWN` refusal and asks again after its
   retry wait, logs `OPEN_SESSION of the console profile refused` once on a `PROFILE_REFUSED`,
   `NOT_READY` or `OWNERS_ABSENT` refusal (image policy binds no `console` profile to the console,

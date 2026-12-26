@@ -77,10 +77,12 @@ pub fn report(loaded: &Loaded) -> Registry
 }
 
 /// The registry its file at [`PATH`] holds; `None` when the file is
-/// absent, the registry of no owner.
+/// absent, the registry of no owner. The read is bounded
+/// ([`crate::trust::bounded`]), so a filesystem that never answers leaves
+/// the registry unread and holds sessiond's start no longer.
 fn read() -> io::Result<Option<Registry>>
 {
-    let Some(bytes) = crate::state::read(PATH, READ_MAX)?
+    let Some(bytes) = crate::trust::bounded(|| crate::state::read(PATH, READ_MAX))?
     else
     {
         return Ok(None);

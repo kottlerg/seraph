@@ -1150,6 +1150,7 @@ dependencies = [
  "namespace-protocol",
  "objsig",
  "process-abi",
+ "recv-pool",
  "sessiond-config",
  "sessiond-owners",
  "sessiond-table",

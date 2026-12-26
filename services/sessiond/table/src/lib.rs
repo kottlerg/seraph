@@ -9,9 +9,10 @@
 //! [`Slots`] is a table that grows on demand, whose entries are named by a key
 //! of their slot and a generation and whose slots are pinned while a thread
 //! uses what an entry holds; [`Tables`] holds sessiond's sessions and
-//! interfaces in two of them, with the quota, the console reserve and the
-//! closing an open meets. sessiond keeps its `Tables` behind one lock, and no
-//! operation of this crate allocates under it. [`Key`] tells the two kinds of
+//! interfaces in two of them, with each badge's share, the console's room and
+//! the closing an open meets, and the places of the requests in flight.
+//! sessiond keeps its `Tables` behind one lock, and no operation of this crate
+//! allocates under it. [`Key`] tells the two kinds of
 //! candidate key sessiond lists apart: a session's carries
 //! [`SESSION_KEY_BIT`], and a job's is the key procmgr's `LIST_JOBS` gave
 //! the job, drawn below bit 47, which never carries it. [`Page`] places the
@@ -30,8 +31,8 @@ pub mod tables;
 
 pub use slots::{Slots, Storage};
 pub use tables::{
-    HangUp, Interface, Limits, OwnerStorage, OwnersChange, OwnersMount, Refused, Reserve, Restarts,
-    Session, Tables, ViewCaps,
+    Flight, HangUp, Hung, IN_FLIGHT, Interface, Limits, OwnerStorage, OwnersChange, OwnersMount,
+    Refused, Reserve, Restarts, Session, Settled, Tables, Unregistered, ViewCaps,
 };
 
 /// The bit every session key carries. procmgr draws a job's listing key
@@ -121,48 +122,132 @@ pub fn slot_of_key(key: u64) -> usize
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place
 {
-    /// Before the cursor: on an earlier page.
+    /// At or before the cursor: on an earlier page.
     Skip,
     /// At this index of the page.
     Take(usize),
-    /// After the page: the walk stops.
+    /// After the page, or past what a cursor can name: the walk stops.
     Full,
 }
 
-/// One page of a `LIST_CANDIDATES` walk: the cursor is the ordinal of the
-/// first entry the page holds, counted over the walk's entries in their
-/// order, and the page holds at most `room` of them. The walk is made again
-/// for every page, so an entry that appears or goes between two pages moves
-/// the later entries by one place: a later page may then repeat an entry or
-/// miss one, which oomd's next act lists again.
+/// An entry of a `LIST_CANDIDATES` walk, in the walk's order: the
+/// configuration reader, then each session in slot order, its jobs after it in
+/// key order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry
+{
+    /// The configuration reader.
+    Reader,
+    /// The session in this slot.
+    Session(usize),
+    /// A job of the session in this slot, by its `LIST_JOBS` key.
+    Job(usize, u64),
+}
+
+/// The bits of a cursor that hold a job's key, which procmgr draws below bit
+/// 47 (`procmgr_labels::LIST_JOBS`); the 17 above hold the slot, one up.
+const CURSOR_JOB_BITS: u32 = 47;
+
+/// The cursor bits of a job's key.
+const CURSOR_JOB_MASK: u64 = (1u64 << CURSOR_JOB_BITS) - 1;
+
+/// The session slots a cursor can name. A session in a later one is not
+/// listed.
+pub const LISTED_SLOTS: usize = (1 << (u64::BITS - CURSOR_JOB_BITS)) - 1;
+
+impl Entry
+{
+    /// The cursor that resumes the walk after this entry, greater than that
+    /// of every entry before it and never 0, the walk's start; `None` for a
+    /// slot past [`LISTED_SLOTS`].
+    fn cursor(self) -> Option<u64>
+    {
+        let (slot, job) = match self
+        {
+            Self::Reader => return Some(1),
+            Self::Session(slot) => (slot, 0),
+            Self::Job(slot, key) => (slot, key & CURSOR_JOB_MASK),
+        };
+        if slot >= LISTED_SLOTS
+        {
+            return None;
+        }
+        let above = u64::try_from(slot).ok()?.checked_add(1)?;
+        Some((above << CURSOR_JOB_BITS) | job)
+    }
+}
+
+/// One page of a `LIST_CANDIDATES` walk: the cursor names the last entry the
+/// walk placed (0 for none), as the session's slot and the job's key, and the
+/// page holds at most `room` of the entries after it. So a later page starts
+/// at the session the last one ended in and resumes that session's
+/// `LIST_JOBS` listing after the last job placed ([`Self::first_slot`],
+/// [`Self::jobs_after`]), and a whole listing asks for each job once. A
+/// session that takes a slot the walk has passed is on the next listing.
 pub struct Page
 {
     cursor: u64,
-    skip: u64,
+    last: u64,
     room: usize,
     taken: usize,
 }
 
 impl Page
 {
-    /// The page that starts at `cursor` and holds at most `room` entries.
+    /// The page that starts after `cursor` and holds at most `room` entries.
     #[must_use]
     pub const fn new(cursor: u64, room: usize) -> Self
     {
         Self {
             cursor,
-            skip: cursor,
+            last: cursor,
             room,
             taken: 0,
         }
     }
 
-    /// Place the walk's next entry.
-    pub fn place(&mut self) -> Place
+    /// The first slot whose session the page walks: the one the cursor names,
+    /// or 0.
+    #[must_use]
+    pub fn first_slot(&self) -> usize
     {
-        if self.skip > 0
+        usize::try_from((self.cursor >> CURSOR_JOB_BITS).saturating_sub(1)).unwrap_or(usize::MAX)
+    }
+
+    /// Where the `LIST_JOBS` listing of the session in `slot` starts:
+    /// `None`, its first page, which draws the keys, on the walk's first page;
+    /// otherwise after the last job placed when the cursor names the session,
+    /// and before its first job (`Some(0)`) when it does not.
+    #[must_use]
+    pub fn jobs_after(&self, slot: usize) -> Option<u64>
+    {
+        if self.cursor == 0
         {
-            self.skip = self.skip.saturating_sub(1);
+            return None;
+        }
+        let named = self.cursor >> CURSOR_JOB_BITS != 0 && self.first_slot() == slot;
+        Some(
+            if named
+            {
+                self.cursor & CURSOR_JOB_MASK
+            }
+            else
+            {
+                0
+            },
+        )
+    }
+
+    /// Place `entry`, the walk's next.
+    pub fn place(&mut self, entry: Entry) -> Place
+    {
+        let Some(cursor) = entry.cursor()
+        else
+        {
+            return Place::Full;
+        };
+        if cursor <= self.cursor
+        {
             return Place::Skip;
         }
         if self.taken >= self.room
@@ -171,14 +256,8 @@ impl Page
         }
         let index = self.taken;
         self.taken = self.taken.saturating_add(1);
+        self.last = cursor;
         Place::Take(index)
-    }
-
-    /// Whether the page holds `room` entries, so a further entry would not fit.
-    #[must_use]
-    pub const fn is_full(&self) -> bool
-    {
-        self.taken >= self.room
     }
 
     /// The entries the page holds.
@@ -188,13 +267,12 @@ impl Page
         self.taken
     }
 
-    /// The cursor that resumes the walk after this page: past every entry it
-    /// holds, so greater than its own whenever the page is not empty.
+    /// The cursor that resumes the walk after this page's last entry: greater
+    /// than its own, also when the page is empty.
     #[must_use]
     pub fn next_cursor(&self) -> u64
     {
-        self.cursor
-            .saturating_add(u64::try_from(self.taken).unwrap_or(u64::MAX))
+        self.last.max(self.cursor.saturating_add(1))
     }
 }
 
@@ -246,48 +324,120 @@ mod tests
         assert_eq!(Key::of(u64::MAX), Key::Session(u64::MAX));
     }
 
-    #[test]
-    fn pages_cover_the_walk_once_and_their_cursor_advances()
+    /// One page of the walk stop.rs makes, over `sessions` (each the slot and
+    /// its jobs' keys, ascending) and the entry of the `reader`, when one runs:
+    /// the entries taken, the next cursor, and the jobs the page read of the
+    /// sessions' listings.
+    fn walk(
+        cursor: u64,
+        reader: Option<Entry>,
+        sessions: &[(usize, Vec<u64>)],
+    ) -> (Vec<Entry>, u64, usize)
     {
-        // A walk of seven entries, in pages of three.
-        let mut seen = Vec::new();
-        let mut cursor = 0;
-        loop
+        let mut page = Page::new(cursor, 3);
+        let mut taken = Vec::new();
+        let mut read = 0;
+        if let Some(entry) = reader
+            && matches!(page.place(entry), Place::Take(_))
         {
-            let mut page = Page::new(cursor, 3);
-            for entry in 0..7
+            taken.push(entry);
+        }
+        'walk: for (slot, jobs) in sessions
+        {
+            if *slot < page.first_slot()
             {
-                match page.place()
+                continue;
+            }
+            let after = page.jobs_after(*slot).unwrap_or(0);
+            let session = core::iter::once(Entry::Session(*slot));
+            let resumed = jobs.iter().filter(|&&key| key > after);
+            let listed = resumed.map(|&key| Entry::Job(*slot, key));
+            for entry in session.chain(listed)
+            {
+                read += usize::from(matches!(entry, Entry::Job(..)));
+                match page.place(entry)
                 {
-                    Place::Skip => assert!(entry < cursor),
-                    Place::Take(index) => seen.push((cursor, index, entry)),
-                    Place::Full => break,
+                    Place::Skip =>
+                    {}
+                    Place::Take(index) =>
+                    {
+                        assert_eq!(index + 1, page.count());
+                        taken.push(entry);
+                    }
+                    Place::Full => break 'walk,
                 }
             }
-            let count = page.count();
-            if count < 3
-            {
-                assert!(!page.is_full());
-                break;
-            }
-            assert!(page.next_cursor() > cursor);
-            cursor = page.next_cursor();
         }
-        let entries: Vec<u64> = seen.iter().map(|&(_, _, e)| e).collect();
-        assert_eq!(entries, [0, 1, 2, 3, 4, 5, 6]);
-        assert_eq!(seen.get(3), Some(&(3, 0, 3)));
+        (taken, page.next_cursor(), read)
     }
 
+    // Defect caught: a listing that repeats or misses an entry at a page's
+    // edge, or whose later pages read again each job the earlier ones placed,
+    // so its cost is quadratic in the jobs.
     #[test]
-    fn a_cursor_past_the_walk_gives_an_empty_page()
+    fn pages_cover_the_walk_once_and_read_each_job_about_once()
     {
-        let mut page = Page::new(4, 3);
-        for _ in 0..2
+        let most = CURSOR_JOB_MASK;
+        let many: Vec<u64> = (1..=100).map(|n| n * 5).collect();
+        let sessions = [
+            (0, vec![1, 2, most]),
+            (1, vec![]),
+            (3, many),
+            (9, vec![most]),
+        ];
+        for reader in [None, Some(Entry::Reader)]
         {
-            assert_eq!(page.place(), Place::Skip);
+            let mut expected = Vec::new();
+            expected.extend(reader);
+            for (slot, jobs) in &sessions
+            {
+                expected.push(Entry::Session(*slot));
+                expected.extend(jobs.iter().map(|&key| Entry::Job(*slot, key)));
+            }
+            let (mut seen, mut cursor, mut read, mut pages) = (Vec::new(), 0, 0, 0);
+            loop
+            {
+                let (taken, next, jobs) = walk(cursor, reader, &sessions);
+                assert!(next > cursor);
+                read += jobs;
+                pages += 1;
+                cursor = next;
+                let last = taken.len() < 3;
+                seen.extend(taken);
+                if last
+                {
+                    break;
+                }
+            }
+            assert_eq!(seen, expected);
+            // A page reads one job past its room at most.
+            assert!(read <= 104 + pages, "{read} jobs read in {pages} pages");
         }
-        assert_eq!(page.count(), 0);
-        assert_eq!(page.next_cursor(), 4);
+    }
+
+    // Defect caught: a later page that reads a session's listing from a key
+    // of another session's, or draws its keys anew.
+    #[test]
+    fn a_page_resumes_the_listing_of_the_session_its_cursor_names()
+    {
+        let first = Page::new(0, 3);
+        assert_eq!((first.first_slot(), first.jobs_after(0)), (0, None));
+        let after = |entry: Entry| Page::new(entry.cursor().unwrap(), 3);
+        let reader = after(Entry::Reader);
+        assert_eq!((reader.first_slot(), reader.jobs_after(0)), (0, Some(0)));
+        let session = after(Entry::Session(4));
+        assert_eq!((session.first_slot(), session.jobs_after(4)), (4, Some(0)));
+        let job = after(Entry::Job(4, 77));
+        assert_eq!((job.first_slot(), job.jobs_after(4)), (4, Some(77)));
+        assert_eq!(job.jobs_after(5), Some(0));
+        // No cursor names a slot past the last, and no cursor a caller can
+        // send makes a page's next one equal it, but the last of all.
+        let last = LISTED_SLOTS - 1;
+        assert_eq!(Entry::Job(last, CURSOR_JOB_MASK).cursor(), Some(u64::MAX));
+        assert_eq!(Entry::Session(LISTED_SLOTS).cursor(), None);
+        let mut page = Page::new(0, 3);
+        assert_eq!(page.place(Entry::Session(LISTED_SLOTS)), Place::Full);
+        assert_eq!((page.count(), page.next_cursor()), (0, 1));
     }
 
     // Defect caught: a session in slot 0 whose generation has zero low bits

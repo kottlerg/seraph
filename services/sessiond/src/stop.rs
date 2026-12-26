@@ -11,7 +11,7 @@
 //! run takes to clear them before it deletes them.
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, stop_labels as stop};
-use sessiond_table::{Key, Page, Place, SESSION_NAME_MAX, is_reader_key, session_name};
+use sessiond_table::{Entry, Key, Page, Place, SESSION_NAME_MAX, is_reader_key, session_name};
 
 use crate::{Sessiond, calls};
 
@@ -54,29 +54,26 @@ impl Sessiond
     /// A listing's first page (`cursor` 0) starts a `LIST_JOBS` listing of
     /// every started session's jobs, which draws each job's key afresh, also
     /// of the sessions after a full page, so every job a later page reaches
-    /// carries a key of this listing; a later page resumes each session's
-    /// listing from its start, drawing nothing, so the keys of its earlier
-    /// pages still name their jobs. A job started after the listing's first
-    /// page carries no key of it and is listed from the next listing on.
+    /// carries a key of this listing; a later page starts at the session the
+    /// last one ended in and resumes its listing after the last job placed
+    /// (`sessiond_table::Page`), drawing nothing, so the keys of its earlier
+    /// pages still name their jobs and a page costs a bounded number of calls.
+    /// A job started after the listing's first page carries no key of it and
+    /// is listed from the next listing on.
     #[inline(never)]
     pub(crate) fn list(&self, cursor: u64) -> IpcMessage
     {
         let mut words = [0u64; syscall_abi::MSG_DATA_WORDS_MAX];
         let mut page = Page::new(cursor, stop::LIST_CANDIDATES_PAGE);
-        // `None`: a first `LIST_JOBS` page, which draws the keys; `Some(0)`:
-        // the listing resumed before its first key.
-        let start = (cursor != 0).then_some(0);
-        let mut from = 0;
+        // The first page draws each session's keys, also past its last entry.
+        let draws = cursor == 0;
+        let mut from = page.first_slot();
         let mut full = match self.list_reader(&mut page, &mut words)
         {
             Walk::More => false,
             Walk::Full => true,
             Walk::Unavailable => return IpcMessage::new(stop::UNAVAILABLE),
         };
-        if full && start.is_some()
-        {
-            from = usize::MAX;
-        }
         while let Some(session) = self.next_started(from)
         {
             from = session.slot.saturating_add(1);
@@ -89,20 +86,20 @@ impl Sessiond
             }
             else
             {
-                list_session(&session, start, &mut page, &mut words)
+                list_session(&session, &mut page, &mut words)
             };
             self.release_session(session.slot);
             match walked
             {
                 Walk::More =>
                 {}
-                Walk::Full if start.is_none() => full = true,
+                Walk::Full if draws => full = true,
                 Walk::Full => break,
                 Walk::Unavailable => return IpcMessage::new(stop::UNAVAILABLE),
             }
         }
         let count = page.count();
-        let next = page.next_cursor().max(cursor.saturating_add(1));
+        let next = page.next_cursor();
         let [count_word, next_word, ..] = &mut words;
         *count_word = u64::try_from(count).unwrap_or(0);
         *next_word = next;
@@ -193,7 +190,7 @@ impl Sessiond
         {
             return Walk::More;
         }
-        let walk = match page.place()
+        let walk = match page.place(Entry::Reader)
         {
             Place::Skip => Walk::More,
             Place::Take(index) => match calls::node_pages(running.node)
@@ -249,11 +246,12 @@ enum Walk
 }
 
 /// Place the session and each job its leader started on `page`, packing each
-/// entry taken into `words`; the leader's `LIST_JOBS` listing starts at
-/// `start` (`None`: its first page, drawing the keys).
-fn list_session(session: &Started, start: Option<u64>, page: &mut Page, words: &mut [u64]) -> Walk
+/// entry taken into `words`; the leader's `LIST_JOBS` listing starts where
+/// the page's cursor left it (`Page::jobs_after`).
+fn list_session(session: &Started, page: &mut Page, words: &mut [u64]) -> Walk
 {
-    match page.place()
+    let mut after = page.jobs_after(session.slot);
+    match page.place(Entry::Session(session.slot))
     {
         Place::Skip =>
         {}
@@ -274,14 +272,13 @@ fn list_session(session: &Started, start: Option<u64>, page: &mut Page, words: &
         {
             // A first page draws the keys of this session too, as of every
             // session after a full page.
-            if start.is_none()
+            if after.is_none()
             {
                 let _ = calls::jobs(session.jobs, None);
             }
             return Walk::Full;
         }
     }
-    let mut after = start;
     loop
     {
         let Some(reply) = calls::jobs(session.jobs, after)
@@ -300,7 +297,7 @@ fn list_session(session: &Started, start: Option<u64>, page: &mut Page, words: &
                 break;
             };
             after = Some(key);
-            match page.place()
+            match page.place(Entry::Job(session.slot, key))
             {
                 Place::Skip =>
                 {}

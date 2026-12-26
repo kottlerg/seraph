@@ -15,10 +15,11 @@ error-code modules, the shared policy tables (`sched_policy`, `published_names`,
 requests' argv/env header codec (`procmgr_labels::ArgvEnvHeader`), the crate-level limits and masks
 (`MAX_PATH_LEN`), the svcmgr name limit and codec (`svcmgr_labels::NAME_MAX`,
 `pack_name`, `unpack_name`), reply-shape decoders (today `memmgr_grant_layout`), the driver-side
-`DMA_MAP` and `DMA_UNMAP` calls (`dma_map`, `dma_unmap`), the retry of a request procmgr refuses
-`BUSY` (`procmgr_busy::call`; [procmgr IPC
+`DMA_MAP` and `DMA_UNMAP` calls (`dma_map`, `dma_unmap`), the retry of a request procmgr or
+sessiond refuses `BUSY` (`procmgr_busy::call`; [procmgr IPC
 interface](../../services/procmgr/docs/ipc-interface.md) § Requests that wait on a sender's
-server), and the log record codec (`log_record`:
+server, [sessiond IPC interface](../../services/sessiond/docs/ipc-interface.md) § Requests in
+flight), and the log record codec (`log_record`:
 the `STREAM_RECORD` payload's encoder `RecordWriter`, decoder `Record`, limits, and key alphabet;
 [logd IPC interface](../../services/logd/docs/ipc-interface.md) § `stream_labels::STREAM_RECORD`).
 

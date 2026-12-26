@@ -196,11 +196,18 @@ profile to the authority its processes receive, stay in sessiond and out of ever
   key has svcmgr give sessiond's procmgr SEND the session-creator capability (§ procmgr Mechanism).
 - **Requirements.** sessiond carries every session on the machine and is not a fatal service, so
   its availability is every session's:
-  - its tables grow on demand, with a quota per interface in place of a global cap, and slots
-    reserved for local-console logins and server restarts, so no interface fills it and the
-    console and the servers always start; a console is an interface whose badge carries the
-    console right, the terminal's `sessiond.console` seed;
-  - several threads receive on a wait set, and the view services' rounds are answered at once by a
+  - its session table grows on demand, with a quota per operator badge in place of a global cap, and
+    slots reserved for local-console logins and server restarts, so no interface fills it, however
+    many nonces its holder registers, and the console and the servers always start; the interface
+    table is shared the same way; a console is an interface whose badge carries the console right,
+    the terminal's `sessiond.console` seed. Every holder of one published name carries one badge, so
+    two interfaces seeded one name share one quota;
+  - several threads receive on a wait set, and an interface's requests that wait on another process
+    are served one at a time a badge and two in all, one of them kept for the console, the others
+    refused `BUSY` and sent again, so a thread is always free for `END_SESSIONS`, for deaths and
+    for interfaces' ends
+    ([services/sessiond/README.md](../services/sessiond/README.md) § Service threads); the view
+    services' rounds are answered at once by a
     thread of their own, never by one that blocks on the view service it serves; a client's
     resolve of a server's endpoint is answered by a thread of its own too, so it delays no open
     and no stop;
@@ -464,7 +471,7 @@ endpoints, held for the profile, excepted: § sessiond, **Restart**), drops its 
 the session's nodes. The leader's death relay reports the leader's end to the interface once
 (§ procmgr Mechanism). sessiond ends the session once it takes the leader's death from its own
 death queue, which procmgr posts with no order against the relay, so the session can still count
-toward the interface's session quota after the relay is read. The interface opens a new session if
+toward its badge's session quota after the relay is read. The interface opens a new session if
 it wants one; the terminal does.
 
 - **Hangup.** The loss of the interface a session was opened through is a hangup of that session:

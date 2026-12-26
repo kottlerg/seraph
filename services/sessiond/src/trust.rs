@@ -62,8 +62,8 @@ use crate::calls;
 pub const STATEMENT_DIR: &str = "/data/machine/config";
 
 /// How long the walk to [`STATEMENT_DIR`], and a read or a write of the
-/// sequence record, wait for the filesystem's answers, in milliseconds
-/// (docs/limits.md).
+/// sequence record or the owner registry, wait for the filesystem's answers,
+/// in milliseconds (docs/limits.md).
 const STATE_TIMEOUT_MS: u64 = 10_000;
 
 /// The rights the statement's directory is looked up with: procmgr looks its
@@ -108,7 +108,7 @@ impl Admission
 }
 
 /// `op`, its calls bounded together by [`STATE_TIMEOUT_MS`].
-fn bounded<R>(op: impl FnOnce() -> R) -> R
+pub fn bounded<R>(op: impl FnOnce() -> R) -> R
 {
     let now = Instant::now();
     let until = now.checked_add(Duration::from_millis(STATE_TIMEOUT_MS));
@@ -420,7 +420,7 @@ fn open_index(admission: &Admission) -> Result<(u64, OpenIndexReply), u64>
         .words(0, words.get(..len).unwrap_or_default())
         .cap(dir)
         .build();
-    let reply = busy_call(std::os::seraph::startup_info().procmgr_endpoint, msg)?;
+    let reply = calls::admitted_call(std::os::seraph::startup_info().procmgr_endpoint, msg)?;
     match (reply.label, reply.caps(), OpenIndexReply::decode(&reply))
     {
         (procmgr_errors::SUCCESS, &[handle], Some(words)) => Ok((handle, words)),
@@ -453,7 +453,7 @@ fn trust_extend(creator: u64, handle: u64, node: u64) -> Result<u64, u64>
         .cap(handle)
         .cap(charge)
         .build();
-    let reply = busy_call(creator, msg)?;
+    let reply = calls::admitted_call(creator, msg)?;
     match (reply.label, reply.caps())
     {
         (procmgr_errors::SUCCESS, &[tree]) => Ok(tree),
@@ -475,26 +475,6 @@ fn trust_extend(creator: u64, handle: u64, node: u64) -> Result<u64, u64>
             )
         }
     }
-}
-
-/// Call procmgr's `ep` with `msg`, asked again while procmgr refuses it
-/// `BUSY` (`ipc::procmgr_busy`): the reply, or 0 when the call failed.
-/// Every cap `msg` carries is moved to procmgr or deleted.
-fn busy_call(ep: u64, mut msg: IpcMessage) -> Result<IpcMessage, u64>
-{
-    // SAFETY: current_ipc_buf is the calling thread's registered IPC buffer
-    // page (`calls::call`).
-    let reply = unsafe {
-        ipc::procmgr_busy::call(ep, &mut msg, std::os::seraph::current_ipc_buf(), || None)
-    };
-    // The caps of the last attempt: those procmgr received have stale
-    // handles, whose delete the kernel refuses; a call that failed before
-    // delivery left them here.
-    for &cap in msg.caps()
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-    reply.map_err(|_| 0)
 }
 
 /// End the tree creator `tree` of an ended session (0 for none)

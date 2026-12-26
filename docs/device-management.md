@@ -552,13 +552,15 @@ whose unit stalls answers `HARDWARE_TIMEOUT` first) is destroyed by the thread t
 as is one whose reply is none the protocol allows: what the call did to the tables is not known, and
 a restart rebuilds them from devmgr's records. A destroy posts no death, so that thread marks the
 client restarting, posts the end to the instance's death watch, and hands it to the control thread,
-which restarts the driver as after a kill. No device but one
-whose replay is refused loses a mapping by it, since the units go on translating through the
-destroyed instance's tables until the commit. An instance that dies after its commit but before
-devmgr serves it is marked so by its watch, and devmgr then marks the client restarting rather than
-serving it. A death by a fault or a kill (the process's exit reason, as procmgr gives it on devmgr's
-process handle for the driver, `EXIT_FAULT_BASE` and above) is restarted; an exit of its own is the
-driver's decision to stop serving, and devmgr fails closed (below).
+which restarts the driver as after a kill. No device but one whose replay is refused loses a mapping
+by it, since the units go on translating through the destroyed instance's tables until the commit.
+An instance that dies after its commit but before devmgr serves it is marked so by its watch, and
+devmgr then marks the client restarting rather than serving it. A boot instance that dies after its
+ready report, before or after its settle ends, is a serving instance that died: devmgr restarts the
+driver before it sets up interrupt remapping or binds a device. A death by a fault or a kill (the
+process's exit reason, as procmgr gives it on devmgr's process handle for the driver,
+`EXIT_FAULT_BASE` and above) is restarted; an exit of its own is the driver's decision to stop
+serving, and devmgr fails closed (below).
 
 **Attempt.** The control thread restarts the driver in a settle batch of its own. Each attempt is
 charged to the driver's restart budget (`RESTART_BURST` in `RESTART_WINDOW_NS`,

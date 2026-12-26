@@ -2837,9 +2837,7 @@ impl ServedDrivers
     }
 }
 
-/// Settle `batch` against `watch` and serve its drivers: withdraw, in the
-/// served classes, every driver whose death the settle takes outside the
-/// batch, then revoke the batch's private endpoint and serve the batch
+/// Settle `batch` against `watch` ([`settle_roster`]) and serve its drivers
 /// ([`Registry::serve`]). A withdrawal gives its device's BAR caps back to
 /// the held BAR pages `held`.
 #[expect(
@@ -2858,15 +2856,42 @@ fn settle_batch(
     ipc_buf: *mut u64,
 )
 {
-    let mut on_other_death = |post| registry.withdraw_dead(post, held, ipc_buf);
-    let end = batch.settle(
-        watch,
+    settle_roster(
+        batch,
         &mut roster,
+        watch,
         catalog,
-        ipc_buf,
-        &mut on_other_death,
+        registry,
+        held,
         bound,
+        ipc_buf,
     );
+    registry.serve(roster, held, ipc_buf);
+}
+
+/// Settle `batch`, whose drivers `roster` records, against `watch`:
+/// withdraw, in the served classes, every driver whose death the settle takes
+/// outside the batch, then revoke the batch's private endpoint. The caller
+/// serves the roster ([`Registry::serve`]). A withdrawal gives its device's
+/// BAR caps back to the held BAR pages `held`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the settle takes the batch, its roster, the death watch, the catalog, the registry, \
+              the held BAR pages its withdrawals give back to, and its bound"
+)]
+fn settle_roster(
+    batch: settle::SettleBatch,
+    roster: &mut Roster<SpawnedDriver>,
+    watch: &mut settle::DriverWatch,
+    catalog: &DeviceCatalog,
+    registry: &Registry,
+    held: &mut SpanTable<u64>,
+    bound: core::time::Duration,
+    ipc_buf: *mut u64,
+)
+{
+    let mut on_other_death = |post| registry.withdraw_dead(post, held, ipc_buf);
+    let end = batch.settle(watch, roster, catalog, ipc_buf, &mut on_other_death, bound);
     if end == firmware::roster::SettleEnd::TimedOut
     {
         std::os::seraph::log!(
@@ -2875,7 +2900,6 @@ fn settle_batch(
         );
     }
     drop(batch);
-    registry.serve(roster, held, ipc_buf);
 }
 
 /// Spawn and settle the boot batch: the boot pass over every record

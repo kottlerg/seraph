@@ -2111,7 +2111,7 @@ struct Launch
               spawn and settle, and each outcome's release of what devmgr allocated for it"
 )]
 fn launch(
-    found: Launch,
+    mut found: Launch,
     caps: &mut caps::DevmgrCaps,
     watch: &mut settle::DriverWatch,
     catalog: &mut DeviceCatalog,
@@ -2121,15 +2121,6 @@ fn launch(
 {
     let requirement = caps.dma_confinement;
     let unconfined = |why: &str| no_confinement(requirement, why);
-    let Launch {
-        decl,
-        grants,
-        module,
-        module_guard,
-        mut handed,
-        topology,
-        pooled,
-    } = found;
     let started = crate::create_service_endpoint().and_then(|ep| {
         let client = Arc::new(IommuClient::new(watch.job_note()));
         let watched = watch_instance(&client, ep);
@@ -2142,40 +2133,40 @@ fn launch(
     let Some((client, ep, death_eq, dead)) = started
     else
     {
-        handed.release();
+        found.handed.release();
         unconfined("no IOMMU driver endpoint or death watch");
         return None;
     };
-    let Some(source) = module.source_copy()
+    let Some(source) = found.module.source_copy()
     else
     {
         // Wake the death watch, whose observer was never bound, so it exits.
         let _ = syscall::event_post(death_eq, 0);
-        handed.release();
+        found.handed.release();
         unconfined("IOMMU driver module cap not derived");
         return None;
     };
-    let image = copy_image(caps, &module);
-    drop(module_guard);
+    let image = copy_image(caps, &found.module);
+    drop(found.module_guard);
     let settled = spawn_and_settle(
         caps,
-        &decl,
-        &grants,
+        &found.decl,
+        &found.grants,
         source,
-        &handed,
+        &found.handed,
         (ep, death_eq),
         watch,
         catalog,
         registry,
         ipc_buf,
     );
-    let (serving, badge) = match settled
+    let (serving, badge, died) = match settled
     {
-        Settled::Ready { held, badge } => (held, badge),
+        Settled::Ready { held, badge, died } => (held, badge, died),
         Settled::NotStarted =>
         {
             let _ = syscall::event_post(death_eq, 0);
-            handed.release();
+            found.handed.release();
             if let Some(image) = image
             {
                 image.release();
@@ -2193,7 +2184,7 @@ fn launch(
             {
                 spawn::destroy_held(held, ipc_buf);
             }
-            handed.release_registers();
+            found.handed.release_registers();
             if let Some(image) = image
             {
                 image.release();
@@ -2202,7 +2193,7 @@ fn launch(
             return None;
         }
     };
-    let units = handed.units.len();
+    let units = found.handed.units.len();
     let to = Called {
         ep,
         process: serving.process_handle,
@@ -2210,6 +2201,12 @@ fn launch(
     };
     take_ready(&client, to, badge, &dead, units);
     registry.set_iommu(Arc::clone(&client));
+    if let Some(post) = died
+    {
+        // Its units translate, so its death is the serving instance's: a
+        // restart is posted, or, for an exit of its own, the client failed.
+        registry.withdraw_dead(post, &mut caps.slot_bars, ipc_buf);
+    }
     let faults = Arc::new(Mutex::new(firmware::dma::FaultCounts::new()));
     start_fault_log(&client, &faults);
     std::os::seraph::log!(
@@ -2217,17 +2214,17 @@ fn launch(
         units as u64,
         arch::current::IOMMU_FAMILY.units()
     );
-    handed.adopt();
+    found.handed.adopt();
     Some(Iommu {
         client,
-        topology,
+        topology: found.topology,
         faults,
-        pooled,
+        pooled: found.pooled,
         kit: Mutex::new(Kit {
-            decl,
-            grants,
+            decl: found.decl,
+            grants: found.grants,
             image,
-            handed,
+            handed: found.handed,
             budget: RestartBudget::new(),
             serving: Some(Instance {
                 hold: Some(serving),
@@ -2511,10 +2508,14 @@ fn watch_instance(client: &Arc<IommuClient>, ep: u64) -> Option<(u64, Arc<Atomic
 enum Settled
 {
     /// It reported ready: its process handle and release token, and its
-    /// device badge.
+    /// device badge. When it died after the report and before the settle
+    /// ended, `died` is that death's post, which the settle took and no
+    /// queue holds any more.
     Ready
     {
-        held: HeldChild, badge: u64
+        held: HeldChild,
+        badge: u64,
+        died: Option<firmware::roster::DeathPost>,
     },
     /// It was never started, so it turned no translation on and touched no
     /// unit.
@@ -2636,9 +2637,9 @@ fn spawn_and_settle(
         },
     };
     crate::record_spawned(&mut roster, spawned, &mut caps.slot_bars, ipc_buf);
-    crate::settle_batch(
+    crate::settle_roster(
         batch,
-        roster,
+        &mut roster,
         watch,
         catalog,
         registry,
@@ -2646,17 +2647,33 @@ fn spawn_and_settle(
         settle::SETTLE_TIMEOUT,
         ipc_buf,
     );
+    let died = roster.take_early_death(device_badge);
+    registry.serve(roster, &mut caps.slot_bars, ipc_buf);
     if registry.iommu_serves(device_badge)
     {
         Settled::Ready {
             held: kept,
             badge: device_badge,
+            died,
         }
     }
     else
     {
         Settled::NotReady(Some(kept))
     }
+}
+
+/// An instance a restart attempt started, which reported ready and is not
+/// served yet ([`Iommu::start_candidate`]).
+struct Candidate
+{
+    held: HeldChild,
+    badge: u64,
+    ep: u64,
+    /// The event queue of its death watch and that watch's flag
+    /// ([`watch_instance`]).
+    eq: u64,
+    dead: Arc<AtomicBool>,
 }
 
 impl Iommu
@@ -2707,9 +2724,10 @@ impl Iommu
         }
     }
 
-    /// One restart attempt ([`Self::restart`]): what the replay rebuilt, or
-    /// `None`, logged, when the attempt failed.
-    fn attempt(
+    /// Start a restart attempt's instance ([`Self::attempt`]) from devmgr's
+    /// image copy over the kit's units; `None`, logged, the instance retired,
+    /// when it does not report ready or dies before its settle ends.
+    fn start_candidate(
         &self,
         kit: &mut Kit,
         caps: &mut caps::DevmgrCaps,
@@ -2717,7 +2735,7 @@ impl Iommu
         catalog: &mut DeviceCatalog,
         registry: &Registry,
         ipc_buf: *mut u64,
-    ) -> Option<Replayed>
+    ) -> Option<Candidate>
     {
         let started = crate::create_service_endpoint().and_then(|ep| {
             let watch = watch_instance(&self.client, ep);
@@ -2753,24 +2771,61 @@ impl Iommu
             registry,
             ipc_buf,
         );
-        let (held, badge) = match settled
+        let (hold, why) = match settled
         {
-            Settled::Ready { held, badge } => (held, badge),
-            Settled::NotStarted =>
+            Settled::Ready {
+                held,
+                badge,
+                died: None,
+            } =>
             {
-                let _ = syscall::event_post(eq, 0);
-                kit.retire(Instance { hold: None, ep, eq }, ipc_buf);
-                std::os::seraph::log!(warn: "IOMMU restart: instance not started");
-                return None;
+                return Some(Candidate {
+                    held,
+                    badge,
+                    ep,
+                    eq,
+                    dead,
+                });
             }
-            Settled::NotReady(hold) =>
+            Settled::Ready {
+                held,
+                badge,
+                died: Some(_),
+            } =>
             {
-                let _ = syscall::event_post(eq, 0);
-                kit.retire(Instance { hold, ep, eq }, ipc_buf);
-                std::os::seraph::log!(warn: "IOMMU restart: instance not ready");
-                return None;
+                registry.forget_iommu_instance(badge);
+                (Some(held), "died once ready")
             }
+            Settled::NotStarted => (None, "not started"),
+            Settled::NotReady(hold) => (hold, "not ready"),
         };
+        // Wake the death watch, whose observer may never have been bound, so
+        // it exits.
+        let _ = syscall::event_post(eq, 0);
+        kit.retire(Instance { hold, ep, eq }, ipc_buf);
+        std::os::seraph::log!(warn: "IOMMU restart: instance {}", why);
+        None
+    }
+
+    /// One restart attempt ([`Self::restart`]): what the replay rebuilt, or
+    /// `None`, logged, when the attempt failed.
+    fn attempt(
+        &self,
+        kit: &mut Kit,
+        caps: &mut caps::DevmgrCaps,
+        watch: &mut settle::DriverWatch,
+        catalog: &mut DeviceCatalog,
+        registry: &Registry,
+        ipc_buf: *mut u64,
+    ) -> Option<Replayed>
+    {
+        let Candidate {
+            held,
+            badge,
+            ep,
+            eq,
+            dead,
+        } = self.start_candidate(kit, caps, watch, catalog, registry, ipc_buf)?;
         let to = Called {
             ep,
             process: held.process_handle,

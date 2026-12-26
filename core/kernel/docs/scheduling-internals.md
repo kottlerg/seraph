@@ -2388,9 +2388,10 @@ The kernel does not auto-cascade IPC unblock on process exit. The contract:
      under both locks, clearing the back-pointer, then wakes every thread blocked on the wait set
      itself, stamped INTERRUPTED.
      See [ipc-internals.md](ipc-internals.md) § Wait Set Add/Remove.
-   - `dealloc_object` Endpoint arm (`core/kernel/src/cap/object.rs`): under `ep.lock`, a batch at
-     a time (rule 5), drains the send and receive queues and wakes every queued thread. Senders are
-     stamped INTERRUPTED (a queued fault sender is stamped KILL); receivers are stamped INTERRUPTED.
+   - `endpoint_drop` (`core/kernel/src/ipc/endpoint.rs`, called by the `dealloc_object` Endpoint
+     arm): under `ep.lock`, a batch at a time (rule 5), releases every queued sender and every
+     parked receiver as `release_waiters` does. Callers and receivers are stamped NO_RECEIVER, a
+     queued fault sender `FAULT_OUTCOME_NO_RECEIVER`.
    - `dealloc_object` Notification arm (`core/kernel/src/cap/object.rs`): under the notification
      lock, a batch at a time (rule 5), claims and wakes every queued waiter, stamped INTERRUPTED.
    - `dealloc_object` Thread arm, dying server (`core/kernel/src/cap/object.rs`): claims the bound
@@ -2960,14 +2961,15 @@ are all already `Exited` and off-CPU, except one left `current` on a CPU that
 `fatal` halted: the re-entry then spins forever on the CPU that drains it.
 
 *AddressSpace root free.* `current` changing hands is not enough for an
-`AddressSpace`: the CPU switching away loads the kernel root and only then
-clears its `active_cpus` bit, after the hand-off and outside the locks
-(`schedule()`'s address-space switch). The `AddressSpace` arm therefore also spins in
-`wait_until_aspace_inactive` (breadcrumb `dealloc:as-active`) until
-`active_cpus` is empty before freeing the root page table; nothing can set a
-bit anew, because every bound thread is `Exited` and off every run queue and
-the dispatch flip aborts on an `Exited` candidate before the switch. This spin
-bails the same way as phase 2 if the running thread is stopped meanwhile.
+`AddressSpace`: the CPU switching away loads another root (the incoming
+space's or the kernel's) and only then clears its `active_cpus` bit, after the
+hand-off and outside the locks (`schedule()`'s address-space switch). The
+`AddressSpace` arm therefore also spins in `wait_until_aspace_inactive`
+(breadcrumb `dealloc:as-active`) until `active_cpus` is empty before freeing
+the root page table; nothing can set a bit anew, because every bound thread is
+`Exited` and off every run queue and the dispatch flip aborts on an `Exited`
+candidate before the switch. This spin bails the same way as phase 2 if the
+running thread is stopped meanwhile.
 
 Stopped threads are dead but not freed — each Thread object lives until its own last capability
 goes, and `dealloc_object(Thread)` then runs its full drain protocol on an already-`Exited` thread

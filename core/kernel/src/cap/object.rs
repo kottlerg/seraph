@@ -5094,19 +5094,10 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
             if !state.is_null()
             {
-                // A wait-set member holds no reference on its source: detach
-                // it, if the set has not, before the free below
+                // A wait-set member holds no reference on its source: the drop
+                // detaches it, if the set has not, before the free below
                 // (ipc::wait_set::detach_dying_source).
-                // SAFETY: state validated non-null and live until its drop
-                // below; no lock held (dealloc_object's preconditions).
-                unsafe {
-                    crate::ipc::wait_set::detach_dying_source(
-                        state.cast::<u8>(),
-                        crate::ipc::wait_set::WaitSetSourceTag::Endpoint,
-                    );
-                }
-
-                // Release the threads still queued on it: no slot names it, so
+                // It releases the threads still queued: no slot names it, so
                 // none with the Receive right does, and each queued call and
                 // parked receive fails with NoReceiver (a queued fault
                 // delivery is unhandled), as when the last such slot went
@@ -5114,9 +5105,10 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // (`ipc::endpoint::release_if_unreceivable`). This also covers
                 // the unbind that drops the last reference
                 // (fault-handling.md § Liveness rule 3).
-                // SAFETY: state validated non-null; EndpointState live; no
-                // lock held (dealloc_object's preconditions).
-                unsafe { crate::ipc::endpoint::release_waiters(state) };
+                // SAFETY: state validated non-null; EndpointState live, its last
+                // reference gone; no lock held (dealloc_object's
+                // preconditions).
+                unsafe { crate::ipc::endpoint::endpoint_drop(state) };
             }
 
             debug_assert!(
@@ -5224,18 +5216,6 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // the binding's lock only when the binding names this state.
                 crate::klog::forget_notification(state);
 
-                // A wait-set member holds no reference on its source: detach
-                // it, if the set has not, before the free below
-                // (ipc::wait_set::detach_dying_source).
-                // SAFETY: state validated non-null and live until its drop
-                // below; no lock held (dealloc_object's preconditions).
-                unsafe {
-                    crate::ipc::wait_set::detach_dying_source(
-                        state.cast::<u8>(),
-                        crate::ipc::wait_set::WaitSetSourceTag::Notification,
-                    );
-                }
-
                 // Wake every blocked waiter with its park stamped Interrupted.
                 // Each is claimed under sig.lock, as notification_send claims
                 // (#160), and, as a multi-waiter drain, also woken under it, a
@@ -5251,6 +5231,17 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                     // SAFETY: the returned flags are passed, through the drain,
                     // to the `unlock_raw` below.
                     let mut saved = unsafe { lock.lock_raw() };
+                    // A wait-set member holds no reference on its source:
+                    // detach it, if the set has not, before the free below
+                    // (ipc::wait_set::detach_dying_source).
+                    // SAFETY: state validated non-null and live until its drop
+                    // below; sig.lock is held, and no other lock.
+                    unsafe {
+                        crate::ipc::wait_set::detach_dying_source(
+                            state.cast::<u8>(),
+                            crate::ipc::wait_set::WaitSetSourceTag::Notification,
+                        );
+                    }
                     // SAFETY: state is live (validated above).
                     let waiters = unsafe { &raw mut (*state).waiters };
                     // SAFETY: sig.lock held with flags `saved`, and no other
@@ -5361,19 +5352,10 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
             if !state.is_null()
             {
-                // A wait-set member holds no reference on its source: detach
-                // it, if the set has not, before the free below
+                // A wait-set member holds no reference on its source: the drop
+                // detaches it, if the set has not, before the free below
                 // (ipc::wait_set::detach_dying_source).
-                // SAFETY: state non-null and live until its drop below; no
-                // lock held (dealloc_object's preconditions).
-                unsafe {
-                    crate::ipc::wait_set::detach_dying_source(
-                        state.cast::<u8>(),
-                        crate::ipc::wait_set::WaitSetSourceTag::EventQueue,
-                    );
-                }
-
-                // Wake every blocked waiter with its park stamped Interrupted.
+                // It wakes every blocked waiter with its park stamped Interrupted.
                 // The inline ring is part of this slot and gets reclaimed
                 // below alongside the wrapper + state via `retype_free`.
                 // SAFETY: state non-null and live.

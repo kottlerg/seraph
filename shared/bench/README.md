@@ -20,6 +20,7 @@ bench/
     ├── rate.rs             # CycleRate: the window rate check and cycles to time
     ├── line.rs             # Report, Unit, Value, parse_line, Parsed, LineError, ParseError
     ├── window.rs           # WindowShape, WindowEnd, WindowTally
+    ├── threshold.rs        # ThresholdCalibration, ThresholdLoop, Observed, THRESHOLD_FACTOR
     ├── spans.rs            # Span, SpanError, SpanTally
     ├── settle.rs           # settle, Unsettled, SETTLE_SLEEPS, SETTLE_SLEEP_MS
     └── arch/
@@ -230,10 +231,21 @@ measures what its row names. fsbench's `affinity=any` rows are such rows
 
 A benchmark that times an event it cannot start, such as a tick of the timer, cannot place each
 window around one event. It times windows back to back instead and keeps only those that the
-event lengthened, the ones whose count exceeds a threshold that the benchmark sets above the
-loop's own windows. The rest of the loop's windows are untimed. Its line is a threshold row: it
-carries the extra `threshold=` (`THRESHOLD_KEY`), and its samples are the last `n` windows of
-its loop whose count exceeds that value, so the benchmark stops at its `n`-th such window. Every
+event lengthened. The rest of the loop's windows are untimed. Its line is a threshold row: it
+carries the extra `threshold=` (`THRESHOLD_KEY`), twice the shortest window of a calibration
+pass (`ThresholdCalibration`), and stops at its `n`-th sample.
+
+A window past the threshold is not yet a sample. On hardware something other than the event
+lengthens windows too, such as a host that holds the vCPU, and far more often than a rare event
+does. The benchmark therefore also reads a count of the events that the system keeps, outside every
+window, after each window or untimed gap that ran long (`ThresholdLoop::observe`), and keeps the
+window only when the count went up by one since the last read and the gap before the window was
+short, so that the event fell in the window. An event that falls between two windows makes that
+gap long and is not timed. An event in the few instructions around a read of the count is the one
+the check cannot place: a later window that something else lengthens is then taken for it.
+
+Under icount nothing but the event lengthens a window, so the row's samples there are the last
+`n` windows of its loop whose count exceeds the threshold. Every
 window of the loop is read at the same two addresses, so that
 [xtask/README.md § `cargo xtask path-account`](../../xtask/README.md#cargo-xtask-path-account)
 can find which windows are the row's samples. ktest's `timer_tick` is such a row

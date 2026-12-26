@@ -788,18 +788,29 @@ load-bearing barrier (paired with fences in the unmap and eviction paths) that c
 switch-away races. Where tagging is unavailable — no hardware tags, or a tag field too
 narrow to provide more usable tags than CPUs — `activate` uses the full-flush path
 `arch::current::paging::activate(root_phys)` (CR3 write with `CR4.PCIDE` clear / `satp`
-ASID 0 + `sfence.vma`) on every switch. When tagging is enabled a claim always succeeds: a
-full pool evicts the least-recently-claimed tag not active on any CPU, and because the
-allocator keeps more usable tags than CPUs and at most one space per CPU is active, such a
-tag always exists, so no user space ever runs untagged. A switch away from a user space loads
-the kernel root first and only then clears this CPU's bit in the outgoing space's
-`active_cpus`, before setting the incoming space's bit and activating it: a CPU's bit is set
-whenever its satp/CR3 can hold the space's root, which keeps one active space per CPU and lets an
-`AddressSpace` teardown free the root page table once the set is empty
-([scheduling-internals.md](scheduling-internals.md) § Thread Registry). Threads sharing an
-address space require no TLB operation on switch
-([docs/memory-model.md](../../../docs/memory-model.md) § TLB Management). The per-CPU
-elided/performed flush counts are summed by the `CAP_INFO_TLB_*` `cap_info` selectors.
+ASID 0 + `sfence.vma`) on every switch.
+
+A CPU's bit in a space's `active_cpus` is set whenever its satp/CR3 can hold the space's root,
+which lets an `AddressSpace` teardown free the root page table once the set is empty
+([scheduling-internals.md](scheduling-internals.md) § Thread Registry). A switch between two user
+spaces therefore sets the incoming space's bit, loads its root under its tag
+(`AddressSpace::activate_if_tagged`), and only then clears the outgoing space's bit. No root is
+loaded between the two user roots, since each root load costs a round trip between spaces on every
+IPC. A switch to a thread with no address space loads the kernel root before the clear, and so does
+a switch to a space whose tag reads 0, which clears the outgoing bit before `activate` claims a
+tag.
+
+When tagging is enabled a claim always succeeds, so no user space ever runs untagged: a full pool
+evicts the least-recently-claimed tag not active on any CPU, and retries until it finds one. The
+allocator keeps more usable tags than CPUs, which suffices because a CPU that waits, for the pool
+or inside a claim, is active on the incoming space alone. It must be: that space's tag can read 0
+although it has one, while an eviction that revoked it finds the space active and restores it, so a
+CPU that kept the outgoing space through the wait could keep two tags from the eviction it waits
+for. A CPU active on two spaces has read a tag for the incoming one, and clears the outgoing bit
+without waiting. So once those switches have cleared their bits, each CPU keeps at most one tag
+active, and one usable tag is active nowhere. Threads sharing an address space require no TLB
+operation on switch ([docs/memory-model.md](../../../docs/memory-model.md) § TLB Management). The
+per-CPU elided/performed flush counts are summed by the `CAP_INFO_TLB_*` `cap_info` selectors.
 
 ### SMP TLB Shootdown
 

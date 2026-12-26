@@ -712,14 +712,20 @@ context_switch(current_tcb, next_tcb):
     // 2. Switch address space if different. A CPU's bit in a space's
     //    active_cpus (TLB shootdown targets, and the teardown's wait before it
     //    frees the root) is set whenever the space's root can be in its
-    //    CR3/satp: leaving a space loads the kernel root before clearing the
-    //    bit, entering one sets the bit before activating it.
+    //    CR3/satp: entering a space sets the bit before activating it, and
+    //    leaving one clears the bit once the next root is loaded.
     if current_tcb.address_space != next_tcb.address_space:
-        if current_tcb.address_space != null:
-            arch::current::paging::write_satp_no_fence(kernel_root)
-            current_tcb.address_space.mark_inactive_on_cpu(cpu)
+        entered = false
         if next_tcb.address_space != null:
             next_tcb.address_space.mark_active_on_cpu(cpu)
+            # false when it must claim a tag, which can wait: the CPU leaves the
+            # outgoing space first (memory-internals.md § Context Switch TLB Handling)
+            entered = next_tcb.address_space.activate_if_tagged()
+        if current_tcb.address_space != null:
+            if not entered:
+                arch::current::paging::write_satp_no_fence(kernel_root)
+            current_tcb.address_space.mark_inactive_on_cpu(cpu)
+        if next_tcb.address_space != null and not entered:
             next_tcb.address_space.activate()
 
     // 2b. Extended state (§ What Gets Saved and Restored): save current_tcb's

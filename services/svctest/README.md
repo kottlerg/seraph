@@ -378,11 +378,12 @@ services/svctest/
         ├── session_minters.rs # The session-minter SENDs `vfsd.sessions.test` and
         │                      #   `logd.sessions.test`: vfsd refuses every client label on its
         │                      #   minter kind, and logd serves no query label on its own
-        ├── logd_sessions.rs   # logd's session-minter labels on `logd.sessions.test`: a session's
-        │                      #   open and end, its lines' origin in `QUERY_SLOTS` and
-        │                      #   `QUERY_ORIGIN`, the refusals of its endpoint's table, the drain
-        │                      #   of its endpoint at its end while a process sends, reset, and
-        │                      #   the end of a session whose receive side is revoked
+        ├── logd_sessions.rs   # logd's session-minter labels on `logd.sessions.test`: the resync
+        │                      #   that evicts dead senders' slots, a session's open and end, its
+        │                      #   lines' origin in `QUERY_SLOTS` and `QUERY_ORIGIN`, the refusals
+        │                      #   of its endpoint's table, the drain of its endpoint at its end
+        │                      #   while a process sends, reset, and the end of a session whose
+        │                      #   receive side is revoked
         ├── logd_readers.rs    # A session's readers on logd's session endpoint: the slots, lines,
         │                      #   origins and wakes its read scope shows, the quota of its
         │                      #   subscriptions, the gate's refusals, and a reader dead at its end
@@ -539,7 +540,7 @@ zero.
 | `caps[24]` | `logd.control` (`SEND`) | `logd_control` phase: `SINK_LIST` and `SINK_SET`, which sets the framebuffer sink's level and back and turns it off and on again; `logd_gate` phase: the refusals of logd's request gate on it; `logd_flood` phase: `SINK_LIST`, to read whether the `hold` sinks are served; `logd_sinks` and `logd_flush` phases: `SINK_LIST`, to log the burst before each flush of their running case only while the `hold` sinks are served; svcmgr seed-only check |
 | `caps[25]` | `devmgr.class.block` | `blk_regions` phase: the `block` class SEND, on which `QUERY_DEVICE` answers with the first live device's `MOUNT_AUTHORITY`-badged whole-disk cap, to register a scratch partition in the GPT gap |
 | `caps[26]` | `vfsd.sessions.test` | `vfsd_gate` phase: a request with a capability too many refused, the capability deleted; `vfsd_session_minter` phase: every client label of vfsd's service endpoint through it refused for its kind; `vfsd_session_open_end`, `vfsd_session_roots`, `vfsd_session_receive_revoked`, `vfsd_session_silent_driver`, `vfsd_session_bounds`, `vfsd_session_reset` and `vfsd_owners_watch` phases: the session-minter labels; svcmgr seed-only check |
-| `caps[27]` | `logd.sessions.test` (identity 1) | `logd_session_minter` phase: logd's request gate refuses every label through it but the minter's own; `logd_sessions` phase: its session-minter labels open, end and reset a test session; `logd_session_receive_revoked` phase: it opens three sessions, one of whose receive sides svctest revokes; `logd_readers` phase: it opens the sessions whose readers it checks; `crash_report_badges` phase: it opens the two sessions on whose endpoint it derives a crash report's SEND; svcmgr seed-only check |
+| `caps[27]` | `logd.sessions.test` (identity 1) | `logd_session_minter` phase: logd's request gate refuses every label through it but the minter's own; `logd_dead_senders` phase: it opens the session whose senders' slots a resync evicts; `logd_sessions` phase: its session-minter labels open, end and reset a test session; `logd_session_receive_revoked` phase: it opens three sessions, one of whose receive sides svctest revokes; `logd_readers` phase: it opens the sessions whose readers it checks; `crash_report_badges` phase: it opens the two sessions on whose endpoint it derives a crash report's SEND; svcmgr seed-only check |
 | `caps[28]` | `acpid.power.test` (`SEND\|GRANT`) | `acpid_gate` phase: acpid's gate refuses requests of a wrong shape through it, caps deleted; svcmgr seed-only check |
 | `caps[29]` | `swapd.restore` (`SEND\|GRANT`) | `swapd` phase: the refusals of swapd's request gate, which admits nothing on its badge; svcmgr seed-only check |
 | `caps[30]` | `pwrmgr.shutdown.test` (`SEND\|GRANT`) | `pwrmgr_gate` phase: pwrmgr's gate refuses requests of a wrong shape through it, caps deleted; svcmgr seed-only check |
@@ -716,18 +717,20 @@ lacks. The second requires logd's request gate to refuse every label of the mast
 the minter's own, the stream labels among them, through `logd.sessions.test` for the badge's kind,
 and `QUERY_SLOTS` through `logd.query` to list no slot under its badge. The `vfsd_session_bounds`
 phase opens one session with a root at each of `MAX_ANCHORS` anchors and requires one more refused,
-then opens sessions until vfsd refuses one `TABLE_FULL`, and ends them all. The `logd_sessions`
-phase opens a session through `logd.sessions.test` and requires logd to show the lines of a process
-and a service of the session under its origin, `QUERY_ORIGIN` to read its class, owner and profile,
-ended once the session ends, and the endpoint's table to refuse its labels outside their badge's
-kind. It then ends a session in sessiond's order while a thread sends lines on the SEND of one of
-the session's processes: once logd has answered seventeen lines, one past its hold window, or
-refused one `WINDOW_FULL`, which the thread sends again after its retry hint, it revokes every SEND
-derived from the session's parent SEND, then sends `END_SESSION`; past 24 answered lines, fewer than
-logd keeps of one sender, the thread waits for the revoke before its next line. The sending thread's
-last call must fail within the unserved bound, every line logd answered must be in the history of
-the process's badge, and a SEND derived from the session's endpoint after the end must go
-unanswered: the endpoint is drained and dead. The `logd_session_receive_revoked` phase revokes the
+then opens sessions until vfsd refuses one `TABLE_FULL`, and ends them all. The `logd_dead_senders`
+phase sends a line on each of up to 256 process badges no process has, through a session's endpoint,
+and requires logd to evict one of their slots by a resync. The `logd_sessions` phase opens a session
+through `logd.sessions.test` and requires logd to show the lines of a process and a service of the
+session under its origin, `QUERY_ORIGIN` to read its class, owner and profile, ended once the
+session ends, and the endpoint's table to refuse its labels outside their badge's kind. It then ends
+a session in sessiond's order while a thread sends lines on the SEND of one of the session's
+processes: once logd has answered seventeen lines, one past its hold window, or refused one
+`WINDOW_FULL`, which the thread sends again after its retry hint, it revokes every SEND derived from
+the session's parent SEND, then sends `END_SESSION`; past 24 answered lines, fewer than logd keeps
+of one sender, the thread waits for the revoke before its next line. The sending thread's last call
+must fail within the unserved bound, every line logd answered must be in the history of the
+process's badge, and a SEND derived from the session's endpoint after the end must go unanswered:
+the endpoint is drained and dead. The `logd_session_receive_revoked` phase revokes the
 receive side logd holds for one of two sessions while a call is queued on its endpoint, and requires
 logd to end that session, serve the other, and serve one opened after. The `logd_readers` phase
 ([`logd_readers.rs`](src/phases/logd_readers.rs)) opens three sessions whose read scopes are their

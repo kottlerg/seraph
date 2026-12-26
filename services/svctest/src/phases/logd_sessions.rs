@@ -16,6 +16,12 @@
 //! from which it derives the badged senders of the session's processes and
 //! services.
 //!
+//! - `logd_dead_senders`: a session's senders, each of a process badge no
+//!   process has, as a dead process's is, send a line each, which makes each
+//!   a slot no death evicts. Within twice `RESYNC_SLOTS` of them logd asks
+//!   for a resync that evicts them, with no death queue full. It runs before
+//!   the phases below, whose senders have such badges too, so that the next
+//!   resync for slots made is about `RESYNC_SLOTS` slots away from them.
 //! - `logd_sessions`: `RESET_SESSIONS` through the test minter replies
 //!   `SESSION_OK` with no cap, since the end-queue copy goes to sessiond's
 //!   minter only. `OPEN_SESSION` replies `SESSION_OK` and a session id, and
@@ -69,8 +75,8 @@ use ipc::log_labels::{
     SESSION_INVALID, SESSION_OK, SESSION_SERVICE, Scope, SessionId, minter_message,
 };
 use ipc::log_query::{
-    OriginEntry, QUERY_OK, SLOT_LIVE, SlotEntry, origin_entry, origin_request, reply_more,
-    reply_status, slot_entry, slots_request,
+    OriginEntry, QUERY_OK, SLOT_EVICTED_RESYNC, SLOT_LIVE, SlotEntry, origin_entry, origin_request,
+    reply_more, reply_status, slot_entry, slots_request,
 };
 use ipc::stream_labels::{
     LEVEL_INFO, NAME_REFUSED, STREAM_BYTES, STREAM_REGISTER_NAME, WINDOW_FULL, length_bits,
@@ -83,6 +89,10 @@ use crate::runner::Phase;
 pub fn phases() -> &'static [Phase]
 {
     &[
+        Phase {
+            name: "logd_dead_senders",
+            run: dead_senders_phase,
+        },
         Phase {
             name: "logd_sessions",
             run: logd_sessions_phase,
@@ -140,7 +150,20 @@ const REVOKED: u64 = 0x5e55_0010;
 const BESIDE: u64 = 0x5e55_0011;
 const AFTER: u64 = 0x5e55_0012;
 
-/// How long svctest waits between two looks at a session's origin.
+/// The identity of the first sender badge of the `logd_dead_senders` phase.
+const DEAD_FIRST: u64 = 0x5e56_0000;
+
+/// The end of the identities of the `logd_dead_senders` phase's senders: 256
+/// of them, twice the slots logd makes from one resync it asks for to the next
+/// (`RESYNC_SLOTS`, docs/limits.md), so one falls among them.
+const DEAD_END: u64 = DEAD_FIRST + 256;
+
+/// The senders of the `logd_dead_senders` phase between two looks at the
+/// slots.
+const DEAD_SENDERS_LOOK: usize = 16;
+
+/// How long svctest waits between two looks at a session's origin, or at
+/// logd's slots.
 const LOOK_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The text each line the ending session's sender sends starts with.
@@ -953,6 +976,64 @@ fn send_as(fresh: &Fresh, identity: u64, phase: &str) -> u64
         phase,
     );
     send
+}
+
+/// See the module documentation.
+fn dead_senders_phase(caps: &Caps)
+{
+    let phase = "logd_dead_senders";
+    let minter = caps.logd_sessions_test;
+    let query = caps.logd_query;
+    assert_ne!(minter, 0, "{phase}: no logd.sessions.test seed in slot 27");
+    assert_ne!(query, 0, "{phase}: no logd.query seed");
+
+    let fresh = Fresh::new(phase);
+    open(minter, &fresh, phase);
+    let senders: Vec<u64> = (DEAD_FIRST..DEAD_END).collect();
+    let badges: Vec<u64> = senders
+        .iter()
+        .map(|&identity| badge_of(Kind::CLIENT, identity))
+        .collect();
+    let evicted = || {
+        slots(query, phase)
+            .iter()
+            .any(|slot| slot.state == SLOT_EVICTED_RESYNC && badges.contains(&slot.badge))
+    };
+    let mut sent = 0usize;
+    let mut seen = false;
+    for some in senders.chunks(DEAD_SENDERS_LOOK)
+    {
+        for &identity in some
+        {
+            let _ = syscall::cap_delete(send_as(&fresh, identity, phase));
+        }
+        sent = sent.saturating_add(some.len());
+        std::thread::sleep(LOOK_INTERVAL);
+        seen = evicted();
+        if seen
+        {
+            break;
+        }
+    }
+    let start = Instant::now();
+    while !seen
+    {
+        assert!(
+            start.elapsed() < Duration::from_millis(u64::from(CALL_BOUND_MS)),
+            "{phase}: no resync evicted a slot of {sent} dead senders"
+        );
+        std::thread::sleep(LOOK_INTERVAL);
+        seen = evicted();
+    }
+    let reply = minter_call(
+        minter,
+        &minter_message(&MinterRequest::Reset),
+        SESSION_OK,
+        "RESET_SESSIONS after the resync",
+    );
+    drop_caps(&reply);
+    fresh.delete();
+    std::os::seraph::log!("{phase}: a resync evicted the slots of {sent} dead senders");
 }
 
 /// See the module documentation.

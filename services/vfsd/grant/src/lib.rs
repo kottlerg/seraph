@@ -7,15 +7,15 @@
 //! from the syscalls and IPC that carry it out
 //! (`services/vfsd/docs/namespace-composition.md` § Revocation).
 //!
-//! vfsd registers a partition with its disk's block driver (`blk_labels::REGISTER_PARTITION`),
-//! keeps the partition cap the driver mints, and hands one holder a derivation of it. The
-//! driver's badge on that cap is one grant (`services/drivers/virtio/blk/README.md` § Grants
-//! and regions). [`cut_off`] ends it in the order the driver's model needs: revoke the
-//! derivations, retire the badge (`blk_labels::BLK_RETIRE_PARTITION`), which ends every block
-//! region registered through it and refuses every later request carrying it, then delete the
-//! kept cap. A partition granted again is registered again, under a new badge. The block
-//! driver's death at any step ends the grant with it: devmgr revokes a dead driver's service
-//! endpoint, from which the kept cap and every region cap derive.
+//! vfsd registers a partition with its disk's block driver (`blk_labels::REGISTER_PARTITION`).
+//! The driver answers with two caps of one grant (`services/drivers/virtio/blk/README.md`
+//! § Grants and regions): the partition cap, which vfsd hands one holder, and the grant cap,
+//! which vfsd keeps and alone can end the grant with. [`cut_off`] ends it: retire the grant
+//! (`blk_labels::BLK_RETIRE_PARTITION`), which ends the holder's cap, every cap derived from it
+//! and every block region registered through it, then delete the kept cap. A partition granted
+//! again is registered again, as a new grant. The block driver's death at either step ends the
+//! grant with it: devmgr revokes a dead driver's service endpoint, from which every cap of the
+//! grant derives.
 //!
 //! [`Grants`] is the ledger of the partitions mounts are given: it allows one grant of a
 //! partition at a time, and keeps the cap of a grant whose cut-off failed, so the partition
@@ -33,11 +33,11 @@ use alloc::vec::Vec;
 
 use ipc::reply;
 
-/// How one step on a partition cap ended.
+/// How the retire of a kept grant cap ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step
 {
-    /// The step was carried out.
+    /// The grant is retired.
     Done,
     /// The block driver is gone: devmgr's withdrawal revoked its service endpoint, the kept cap
     /// and every cap the grant reached with it, its regions ended.
@@ -48,54 +48,48 @@ pub enum Step
 
 impl Step
 {
-    /// Classify a call on the kept cap: `Ok(true)` for its success, `Ok(false)` for any other
-    /// reply, `Err` the syscall's or the IPC call's error code. `NoReceiver` (the driver's
+    /// Classify the reply to `BLK_RETIRE_PARTITION` on a grant cap vfsd kept: `Ok` what the
+    /// reply gate made of it, `Err` the IPC call's error code. `NoReceiver` (the driver's
     /// receive right died with it) and `InvalidCapability` (devmgr's withdrawal revoked the cap
-    /// the call was made on) are the driver's death.
+    /// the call was made on) are the driver's death. A call that timed out is
+    /// [`Step::Failed`]: the driver may still hold the grant.
+    ///
+    /// `OUT_OF_BOUNDS` is [`Step::Done`]: the kept cap names a grant the driver made, so the
+    /// driver refuses it only once that grant is retired, by an earlier retire whose reply was
+    /// lost (`services/drivers/virtio/blk/README.md` § Label 10).
     #[must_use]
-    pub fn of(outcome: Result<bool, i64>) -> Self
+    pub fn of_retire(reply: Result<Result<(), reply::Fault>, i64>) -> Self
     {
         use syscall_abi::SyscallError;
-        match outcome
+        match reply
         {
-            Ok(true) => Self::Done,
+            Ok(Ok(()) | Err(reply::Fault::Refused(ipc::blk_errors::OUT_OF_BOUNDS))) => Self::Done,
             Err(code)
                 if code == SyscallError::NoReceiver as i64
                     || code == SyscallError::InvalidCapability as i64 =>
             {
                 Self::DriverGone
             }
-            Ok(false) | Err(_) => Self::Failed,
-        }
-    }
-
-    /// Classify the reply to `BLK_RETIRE_PARTITION` on a partition cap vfsd kept: `Ok` what the
-    /// reply gate made of it, `Err` the IPC call's error code, as [`Step::of`] reads it. A call
-    /// that timed out is [`Step::Failed`]: the driver may still hold the grant.
-    ///
-    /// `OUT_OF_BOUNDS` is [`Step::Done`]: the kept cap carries a partition badge the driver
-    /// minted, so the driver refuses it only once the badge is retired, by its holder or by an
-    /// earlier retire whose reply was lost (`services/drivers/virtio/blk/README.md` § Label 10).
-    #[must_use]
-    pub fn of_retire(reply: Result<Result<(), reply::Fault>, i64>) -> Self
-    {
-        match reply
-        {
-            Ok(Ok(()) | Err(reply::Fault::Refused(ipc::blk_errors::OUT_OF_BOUNDS))) => Self::Done,
-            Ok(Err(_)) => Self::Failed,
-            Err(code) => Self::of(Err(code)),
+            Ok(Err(_)) | Err(_) => Self::Failed,
         }
     }
 }
 
-/// The operations a cut-off runs on a kept partition cap, which vfsd carries out with
-/// capability syscalls and IPC to the block driver.
+/// The two caps of one grant, as the block driver's `REGISTER_PARTITION` reply carries them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Registration
+{
+    /// The partition cap, for the holder.
+    pub partition: u64,
+    /// The grant cap, which vfsd keeps and ends the grant with ([`cut_off`]).
+    pub grant: u64,
+}
+
+/// The operations a cut-off runs on a kept grant cap, which vfsd carries out with capability
+/// syscalls and IPC to the block driver.
 pub trait GrantOps
 {
-    /// Revoke every cap derived from `cap`, keeping `cap` (`cap_revoke_all`).
-    fn revoke_descendants(&mut self, cap: u64) -> Step;
-
-    /// Retire the grant `cap` carries (`BLK_RETIRE_PARTITION` on `cap`), its reply classified
+    /// Retire the grant `cap` names (`BLK_RETIRE_PARTITION` on `cap`), its reply classified
     /// by [`Step::of_retire`].
     fn retire(&mut self, cap: u64) -> Step;
 
@@ -103,25 +97,21 @@ pub trait GrantOps
     fn delete(&mut self, cap: u64);
 }
 
-/// A cut-off whose retire failed for a reason other than the block driver's death: the grant
-/// may still reach the partition, through a derivation the revoke missed or a block region.
+/// A cut-off whose retire failed for a reason other than the block driver's death: the holder
+/// may still reach the partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CutOffFailed;
 
-/// End the grant `cap` carries: revoke its derivations, retire its badge, delete `cap`.
-///
-/// The retire is what ends the grant: once the driver has retired the badge it serves no
-/// request carrying it, so a derivation a failed revoke left reaches nothing, and the retire
-/// runs whatever the revoke's outcome. The block driver's death at either step ends the grant
-/// too, and the retire is not sent to a driver the revoke found gone.
+/// End the grant `cap` names: retire it, then delete `cap`. The block driver's death ends the
+/// grant too.
 ///
 /// # Errors
 /// [`CutOffFailed`] when the retire failed for another reason; `cap` is kept, so the cut-off
-/// can be tried again. A retry finds the badge retired when the failed call was served
+/// can be tried again. A retry finds the grant retired when the failed call was served
 /// ([`Step::of_retire`]).
 pub fn cut_off(ops: &mut impl GrantOps, cap: u64) -> Result<(), CutOffFailed>
 {
-    if ops.revoke_descendants(cap) != Step::DriverGone && ops.retire(cap) == Step::Failed
+    if ops.retire(cap) == Step::Failed
     {
         return Err(CutOffFailed);
     }
@@ -257,16 +247,15 @@ mod tests
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Fault
     {
-        /// Every revoke fails.
-        Revoke,
         /// Every retire is refused.
         Retire,
         /// The next retire is served and its reply lost: the call fails as interrupted.
         LoseRetireReply,
     }
 
-    /// A model of one block driver and vfsd's caps on it: the grants the driver holds, the
-    /// derivations of each kept cap, and the regions each grant's holder registered.
+    /// A model of one block driver and vfsd's caps on it: the grants the driver holds, and the
+    /// regions each grant's holder registered. A grant's holder has a cap on the partition for
+    /// as long as the grant lives.
     #[derive(Default)]
     struct Driver
     {
@@ -274,22 +263,21 @@ mod tests
         dead: bool,
         /// Live grants, by kept cap.
         grants: Vec<u64>,
-        /// `(kept, child)` of each live derivation.
-        derived: Vec<(u64, u64)>,
-        /// `(kept, region)` of each live region.
-        regions: Vec<(u64, u64)>,
+        /// The kept cap of the grant of each live region.
+        regions: Vec<u64>,
         /// Kept caps vfsd still holds.
         held: Vec<u64>,
         /// The step that fails, if any.
         fault: Option<Fault>,
-        /// Die right before the step this many steps on (`Some(0)`: the next one).
-        die_before: Option<usize>,
+        /// Die right before the next step.
+        dying: bool,
         calls: Vec<&'static str>,
         next: u64,
     }
 
     impl Driver
     {
+        /// Register the partition for a holder, which registers a region through its cap.
         fn register(&mut self) -> Option<u64>
         {
             self.step("register");
@@ -300,51 +288,27 @@ mod tests
             self.next += 1;
             let cap = self.next;
             self.grants.push(cap);
+            self.regions.push(cap);
             self.held.push(cap);
             Some(cap)
-        }
-
-        /// Hand a holder a derivation of `kept`, which registers a region through it.
-        fn derive(&mut self, kept: u64) -> Option<u64>
-        {
-            self.step("derive");
-            if self.dead || !self.grants.contains(&kept)
-            {
-                return None;
-            }
-            self.next += 1;
-            let child = self.next;
-            self.derived.push((kept, child));
-            self.regions.push((kept, child));
-            Some(child)
         }
 
         /// Whether any holder still reaches the partition through `kept`'s grant.
         fn reached(&self, kept: u64) -> bool
         {
-            !self.dead
-                && ((self.grants.contains(&kept) && self.derived.iter().any(|&(k, _)| k == kept))
-                    || self.regions.iter().any(|&(k, _)| k == kept))
+            !self.dead && (self.grants.contains(&kept) || self.regions.contains(&kept))
         }
 
         fn step(&mut self, name: &'static str)
         {
             self.calls.push(name);
-            match self.die_before
+            if core::mem::take(&mut self.dying)
             {
-                Some(0) =>
-                {
-                    self.die_before = None;
-                    self.die();
-                }
-                Some(n) => self.die_before = Some(n - 1),
-                None =>
-                {}
+                self.die();
             }
         }
 
-        /// The driver's side of `BLK_RETIRE_PARTITION` on `cap`, sent by vfsd or by the holder
-        /// of a derivation, which carries the same badge.
+        /// The driver's side of `BLK_RETIRE_PARTITION` on `cap`.
         fn serve_retire(&mut self, cap: u64) -> Result<Result<(), reply::Fault>, i64>
         {
             if !self.grants.contains(&cap)
@@ -352,7 +316,7 @@ mod tests
                 return Ok(Err(reply::Fault::Refused(ipc::blk_errors::OUT_OF_BOUNDS)));
             }
             self.grants.retain(|&g| g != cap);
-            self.regions.retain(|&(k, _)| k != cap);
+            self.regions.retain(|&g| g != cap);
             if self.fault == Some(Fault::LoseRetireReply)
             {
                 self.fault = None;
@@ -365,30 +329,12 @@ mod tests
         {
             self.dead = true;
             self.grants.clear();
-            self.derived.clear();
             self.regions.clear();
         }
     }
 
     impl GrantOps for Driver
     {
-        fn revoke_descendants(&mut self, cap: u64) -> Step
-        {
-            self.step("revoke");
-            if self.dead
-            {
-                return Step::DriverGone;
-            }
-            if self.fault == Some(Fault::Revoke)
-            {
-                return Step::Failed;
-            }
-            // The revoke reaches the derivations, not the regions minted from the driver's
-            // endpoint.
-            self.derived.retain(|&(k, _)| k != cap);
-            Step::Done
-        }
-
         fn retire(&mut self, cap: u64) -> Step
         {
             self.step("retire");
@@ -410,52 +356,30 @@ mod tests
         }
     }
 
-    // Defect caught: a cut-off holder keeping a region, or a derivation, of the grant vfsd ended.
+    // Defect caught: a cut-off holder keeping a region, or its cap, of the grant vfsd ended, or
+    // the cap that ends the grant deleted before it is used.
     #[test]
-    fn a_cut_off_revokes_retires_and_deletes_in_that_order()
+    fn a_cut_off_retires_and_deletes_in_that_order()
     {
         let mut d = Driver::default();
         let kept = d.register().unwrap();
-        d.derive(kept).unwrap();
         assert!(d.reached(kept));
         assert_eq!(cut_off(&mut d, kept), Ok(()));
         assert!(!d.reached(kept));
         assert_eq!(d.grants, Vec::<u64>::new());
         assert_eq!(d.held, Vec::<u64>::new());
-        assert_eq!(
-            d.calls,
-            ["register", "derive", "revoke", "retire", "delete"]
-        );
+        assert_eq!(d.calls, ["register", "retire", "delete"]);
     }
 
-    // Defect caught: a driver death mid-sequence reported as a failure (a restart or a swap
-    // hand-out refused for good), or a step after it treated as live.
+    // Defect caught: a driver's death reported as a failure (a restart or a swap hand-out
+    // refused for good).
     #[test]
-    fn a_driver_death_before_any_step_ends_the_grant()
-    {
-        for die_at in 0..3
-        {
-            let mut d = Driver::default();
-            let kept = d.register().unwrap();
-            d.derive(kept).unwrap();
-            d.die_before = Some(die_at);
-            assert_eq!(cut_off(&mut d, kept), Ok(()), "death before step {die_at}");
-            assert!(!d.reached(kept));
-            assert_eq!(d.held, Vec::<u64>::new());
-        }
-    }
-
-    // Defect caught: a holder a failed revoke missed still reaching the partition, the retire
-    // having been skipped.
-    #[test]
-    fn a_failed_revoke_still_retires_and_the_missed_derivation_reaches_nothing()
+    fn a_driver_death_before_the_retire_ends_the_grant()
     {
         let mut d = Driver::default();
         let kept = d.register().unwrap();
-        d.derive(kept).unwrap();
-        d.fault = Some(Fault::Revoke);
+        d.dying = true;
         assert_eq!(cut_off(&mut d, kept), Ok(()));
-        assert_eq!(d.derived.len(), 1, "the revoke missed the derivation");
         assert!(!d.reached(kept));
         assert_eq!(d.held, Vec::<u64>::new());
     }
@@ -467,10 +391,9 @@ mod tests
     {
         let mut d = Driver::default();
         let kept = d.register().unwrap();
-        d.derive(kept).unwrap();
         d.fault = Some(Fault::Retire);
         assert_eq!(cut_off(&mut d, kept), Err(CutOffFailed));
-        assert!(d.reached(kept), "the region is live until the retire");
+        assert!(d.reached(kept), "the grant is live until the retire");
         assert_eq!(d.held, [kept]);
         d.fault = None;
         assert_eq!(cut_off(&mut d, kept), Ok(()));
@@ -478,28 +401,13 @@ mod tests
         assert_eq!(d.held, Vec::<u64>::new());
     }
 
-    // Defect caught: a grant its holder retired treated as a failed cut-off, so the granter
-    // never grants the partition again.
-    #[test]
-    fn a_grant_its_holder_retired_cuts_off()
-    {
-        let mut d = Driver::default();
-        let kept = d.register().unwrap();
-        d.derive(kept).unwrap();
-        assert_eq!(d.serve_retire(kept), Ok(Ok(())));
-        assert_eq!(cut_off(&mut d, kept), Ok(()));
-        assert!(!d.reached(kept));
-        assert_eq!(d.held, Vec::<u64>::new());
-    }
-
-    // Defect caught: a retire served but its reply lost failing every retry, the badge being
+    // Defect caught: a retire served but its reply lost failing every retry, the grant being
     // retired already.
     #[test]
     fn a_retry_after_a_served_retire_whose_reply_was_lost_completes()
     {
         let mut d = Driver::default();
         let kept = d.register().unwrap();
-        d.derive(kept).unwrap();
         d.fault = Some(Fault::LoseRetireReply);
         assert_eq!(cut_off(&mut d, kept), Err(CutOffFailed));
         assert!(!d.reached(kept));
@@ -541,7 +449,6 @@ mod tests
     {
         let (mut grants, mut d) = (Grants::new(), Driver::default());
         let first = grant_place(&mut grants, &mut d, PLACE).unwrap();
-        d.derive(first).unwrap();
         d.fault = Some(Fault::Retire);
         let cut = cut_off(&mut d, first);
         grants.settle(PLACE, first, cut);
@@ -613,44 +520,22 @@ mod tests
         assert_eq!(grants.take(elsewhere), Ok(Some(9)));
     }
 
-    // Defect caught: a second grant of the range sharing the first's badge, so the first
+    // Defect caught: a second grant of the range sharing the first's identity, so the first
     // holder's late requests reach the second grant.
     #[test]
     fn a_grant_again_is_a_new_registration_the_old_holder_does_not_reach()
     {
         let mut d = Driver::default();
         let first = d.register().unwrap();
-        d.derive(first).unwrap();
         cut_off(&mut d, first).unwrap();
         let second = d.register().unwrap();
         assert_ne!(first, second);
-        d.derive(second).unwrap();
         assert!(!d.reached(first));
         assert!(d.reached(second));
     }
 
     #[test]
-    fn a_step_reply_classifies_the_drivers_death_apart_from_other_failures()
-    {
-        use syscall_abi::SyscallError;
-        assert_eq!(Step::of(Ok(true)), Step::Done);
-        assert_eq!(Step::of(Ok(false)), Step::Failed);
-        assert_eq!(
-            Step::of(Err(SyscallError::NoReceiver as i64)),
-            Step::DriverGone
-        );
-        assert_eq!(
-            Step::of(Err(SyscallError::InvalidCapability as i64)),
-            Step::DriverGone
-        );
-        assert_eq!(
-            Step::of(Err(SyscallError::Interrupted as i64)),
-            Step::Failed
-        );
-    }
-
-    #[test]
-    fn a_retire_reply_counts_an_already_retired_badge_as_done()
+    fn a_retire_reply_tells_a_retired_grant_and_a_dead_driver_from_a_failure()
     {
         use ipc::blk_errors::{DEVICE_FAULT, OUT_OF_BOUNDS};
         use syscall_abi::SyscallError;
@@ -668,6 +553,10 @@ mod tests
         );
         assert_eq!(
             Step::of_retire(Err(SyscallError::NoReceiver as i64)),
+            Step::DriverGone
+        );
+        assert_eq!(
+            Step::of_retire(Err(SyscallError::InvalidCapability as i64)),
             Step::DriverGone
         );
         assert_eq!(

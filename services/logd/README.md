@@ -267,8 +267,9 @@ logd/
 │   └── sinks.md                # sink contract, record, formats, settings
 ├── slot-table/                 # logd-slot-table: SlotTable, the sender
 │                               # slots, their history under
-│                               # the history's byte bound, and the retired slots
-│                               # (host-tested)
+│                               # the history's byte bound, the retired slots,
+│                               # each sink's cursor and drop count, and the
+│                               # subscriptions (host-tested)
 └── src/
     ├── main.rs                 # entry, bootstrap, owner thread and
     │                           # its handler, control loop, serial and

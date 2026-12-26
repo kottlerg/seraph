@@ -13,8 +13,8 @@
 //! § Hold window), the owner each entry is retained under, by which the byte
 //! bound chooses what it drops (`services/logd/docs/ipc-interface.md`
 //! § History), and the retired slots eviction leaves (§ Retired slots), which
-//! logd's queries read (§ Queries), and its subscriptions
-//! ([`subscriptions`]; § Subscriptions).
+//! logd's queries read (§ Queries), each device sink's place in the journal
+//! ([`cursor`]), and its subscriptions ([`subscriptions`]; § Subscriptions).
 //! Nothing here makes a syscall: logd's owner thread alone drives
 //! it, with no lock.
 //!
@@ -24,6 +24,7 @@
 //! eviction is driven by the death events logd drains
 //! (`services/logd/docs/ipc-interface.md` § Wait-set).
 
+pub mod cursor;
 pub mod subscriptions;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};

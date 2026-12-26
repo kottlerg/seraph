@@ -18,8 +18,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use ipc::IpcMessage;
-use ipc::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
+use ipc::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 use ipc::log_labels::SessionOp;
+use logd_slot_table::cursor::{Outcome, Written};
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
 /// Retain a line of logd's (word 0: its level, word 1: its length, then its
@@ -38,9 +39,9 @@ pub const END_SUBSCRIPTIONS: u64 = 3;
 pub const RESYNC_SNAPSHOT: u64 = 4;
 /// Evict every slot of the snapshot that the live list in [`LIVE`] lacks.
 pub const RESYNC_EVICT: u64 = 5;
-/// A sink's driver came up (word 0: the sink's index). When word 1 is 1 it
-/// first settles the entry the writer wrote last, as [`WRITER_DONE`] does
-/// (word 2: its `seq`, word 3: 1 when the driver did not take it whole).
+/// A sink's driver came up (its words [`settle_words`]'s). It first settles
+/// what the writer wrote last, when the words name it, as [`WRITER_DONE`]
+/// does.
 pub const WRITER_ATTACH: u64 = 6;
 /// A writer's next step (word 0: the sink's index), answered
 /// [`NEXT_IDLE`], [`NEXT_DROPS`] or [`NEXT_ENTRY`].
@@ -49,12 +50,11 @@ pub const WRITER_NEXT: u64 = 7;
 /// (word 0: the sink's index, word 1: the `seq`); answered 1 when the journal
 /// still holds it, 0 otherwise.
 pub const WRITER_ENTRY: u64 = 8;
-/// The writer settled the entry it took (word 0: the sink's index, word 1:
-/// its `seq`, word 2: 1 when the driver did not take it whole), and asks for
-/// its next step, answered as [`WRITER_NEXT`].
+/// The writer settles what it wrote (its words [`settle_words`]'s), and asks
+/// for its next step, answered as [`WRITER_NEXT`].
 pub const WRITER_DONE: u64 = 9;
-/// The writer gives up the entry it took, which a driver lost with its
-/// endpoint (word 0: the sink's index).
+/// The writer gives up the entry it took, or its line naming the sink's
+/// drops, which a driver lost with its endpoint (word 0: the sink's index).
 pub const WRITER_RELEASE: u64 = 10;
 /// Read the kernel log and retain its records, answered with a
 /// [`PULLED_EMPTY`], [`PULLED_STALE`], [`PULLED_KEPT`] or [`PULLED_FAILED`]
@@ -172,7 +172,7 @@ const ROWS: [Row<InternalOp>; 17] = {
         writer(WriterOp::Attach, WRITER_ATTACH, 4),
         writer(WriterOp::Next, WRITER_NEXT, 1),
         writer(WriterOp::Entry, WRITER_ENTRY, 2),
-        writer(WriterOp::Done, WRITER_DONE, 3),
+        writer(WriterOp::Done, WRITER_DONE, 4),
         writer(WriterOp::Release, WRITER_RELEASE, 1),
         row(Op::KernelPull, KERNEL_PULL, NONE),
         row(Op::KernelPassed, KERNEL_PASSED, ONE),
@@ -288,6 +288,45 @@ pub fn call(msg: &IpcMessage) -> Option<IpcMessage>
 pub fn call_words(label: u64, words: &[u64]) -> Option<IpcMessage>
 {
     call(&IpcMessage::builder(label).words(0, words).build())
+}
+
+/// The words of a [`WRITER_ATTACH`] or [`WRITER_DONE`] call of sink `index`'s
+/// writer, which settles `settle`, what it wrote and what became of it: the
+/// index, what it is (0 nothing, 1 an entry, 2 the line naming the sink's
+/// drops), an entry's `seq`, and 1 when the driver did not take it whole.
+pub fn settle_words(index: u64, settle: Option<(Written, Outcome)>) -> [u64; 4]
+{
+    let Some((written, outcome)) = settle
+    else
+    {
+        return [index, 0, 0, 0];
+    };
+    let lost = u64::from(outcome == Outcome::Lost);
+    match written
+    {
+        Written::Entry(seq) => [index, 1, seq, lost],
+        Written::Drops => [index, 2, 0, lost],
+    }
+}
+
+/// What the call `admitted` settles, by the words [`settle_words`] made.
+pub fn settled(admitted: &Admitted<'_, InternalOp>) -> Option<(Written, Outcome)>
+{
+    let written = match admitted.word(1)
+    {
+        1 => Written::Entry(admitted.word(2)),
+        2 => Written::Drops,
+        _ => return None,
+    };
+    let outcome = if admitted.word(3) == 0
+    {
+        Outcome::Whole
+    }
+    else
+    {
+        Outcome::Lost
+    };
+    Some((written, outcome))
 }
 
 /// The [`OWN_LINE`] call of `text` at `level`, cut at what one message holds.

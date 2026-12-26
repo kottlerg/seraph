@@ -2871,7 +2871,7 @@ address space ([docs/limits.md](../../../docs/limits.md) § memmgr), maps each t
 chunk's disk node and threads the free slots on a list, so a slot is taken and freed in constant
 time and the swap service keeps no table. The map's pages leave the pool for good and stay in its
 total as memmgr's metadata, as the process index's pages do. A registration replaces
-the one before it and ends every write in flight, since a new swap service knows nothing of its
+the one before it and ends the write in flight, since a new swap service knows nothing of its
 predecessor's; the chunks on disk stay, so a restarted swap service restores every one of them.
 
 **Write-out.** `SWAP_TAKE` takes the next compressed or raw chunk: a hand over every process's
@@ -2891,6 +2891,9 @@ on disk and those runs return to the free pool, a raw chunk's pages then countin
 unwritten one is compressed, or raw, again on them. A fault on a writing chunk restores it from its
 store runs, or maps a raw chunk's runs back, and cancels the write; its slot is freed only at
 `SWAP_DONE`, so a late write never lands on a slot taken since.
+One write is in flight at most, and a `SWAP_TAKE` beside it is refused, so a registration ends it in
+one step, whatever the slot map holds; the swap service writes one slot at a time as its block
+driver serves it.
 
 **Encryption.** A slot holds the chunk's stream encrypted and authenticated with ChaCha20-Poly1305
 (`shared/crypto`) under a 256-bit key memmgr draws from `SYS_GETRANDOM` at start, followed by the

@@ -320,7 +320,7 @@ fn is_memory_of(cap: u64, bytes: u64) -> bool
 /// included): a registration is never withdrawn
 /// ([`free_pool::Ledger::overcommits`]). A
 /// registration replaces the one before it, whose cap is deleted, and ends
-/// every write in flight ([`free_pool::Ledger::end_writes`]): a new swap
+/// the write in flight ([`free_pool::Ledger::end_write`]): a new swap
 /// service knows nothing of its predecessor's. The reply's `data[0]` is the
 /// slots memmgr uses, the count clamped to [`MAX_SLOTS`].
 pub(crate) fn handle_register(
@@ -368,7 +368,7 @@ pub(crate) fn handle_register(
     {
         let _ = syscall::notification_send(want, want_bits);
     }
-    let _ = l.end_writes();
+    l.end_write();
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .word(0, total)
         .build();
@@ -423,7 +423,8 @@ fn grow_slots(l: &mut MemLedger) -> bool
 /// or maps them back. Reply: `SUCCESS` with `data[0]` the
 /// slot, `data[1]` its byte count and `data[2]` its slot word
 /// ([`disk::slot_word`]); `INVALID_ARGUMENT` for a small cap, one the kernel
-/// does not write, or with no swap service registered; `SWAP_FULL` when every
+/// does not write, with no swap service registered, or while the write of an
+/// earlier take is in flight; `SWAP_FULL` when every
 /// registered slot is taken; `NOTHING_TO_TAKE` when the walk finds no
 /// compressed or raw chunk within [`TAKE_STEPS`]; `QUOTA` when the arena or
 /// the slot map cannot grow.
@@ -451,7 +452,7 @@ fn take(l: &mut MemLedger, cap: u64, window: &mut Window<'_>) -> (u64, [u64; 3])
     {
         return (memmgr_errors::INVALID_ARGUMENT, [0; 3]);
     };
-    if !is_memory_of(cap, CHUNK_BYTES)
+    if !is_memory_of(cap, CHUNK_BYTES) || l.writing().is_some()
     {
         return (memmgr_errors::INVALID_ARGUMENT, [0; 3]);
     }

@@ -229,23 +229,6 @@ impl<W: WordStore> SwapSlots<W>
         self.used = self.used.saturating_sub(1);
         true
     }
-
-    /// The first taken slot at or past `from`, with its disk node.
-    #[must_use]
-    pub fn next_taken(&self, from: u32) -> Option<(u32, NodeIdx)>
-    {
-        (u64::from(from)..self.high).find_map(|slot| {
-            let w = self.word(slot);
-            if w & FREE == 0
-            {
-                u32::try_from(slot).ok().map(|s| (s, w))
-            }
-            else
-            {
-                None
-            }
-        })
-    }
 }
 
 /// The nonce of the seal numbered `counter`: the counter's eight bytes, little
@@ -834,8 +817,7 @@ mod tests
         assert_eq!(fresh.total(), 0);
         assert!(s.set_total(2));
         assert!(!s.set_total(u64::from(u32::MAX) + 1));
-        assert_eq!(s.next_taken(0), Some((0, 1)));
-        assert_eq!(s.next_taken(1), None);
+        assert_eq!((s.node(0), s.node(1)), (Some(1), None));
     }
 
     #[test]

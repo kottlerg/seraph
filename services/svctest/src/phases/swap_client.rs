@@ -572,6 +572,20 @@ fn swap_client_phase(caps: &Caps)
         (2 * CHUNK_PAGES, free0.saturating_sub(3)),
         "{PHASE}: two chunks on disk and one in flight"
     );
+    // One write is in flight at most: the next take waits for x's end.
+    let second = IpcMessage::builder(memmgr_labels::SWAP_TAKE)
+        .cap(buf.cap)
+        .build();
+    let reply = swap_call(swap, &second, "take beside x");
+    buf.cap = *reply
+        .caps()
+        .first()
+        .unwrap_or_else(|| panic!("{PHASE}: take beside x: SWAP_TAKE moved no buffer back"));
+    assert_eq!(
+        reply.label,
+        memmgr_errors::INVALID_ARGUMENT,
+        "{PHASE}: SWAP_TAKE beside a write in flight"
+    );
     let sealed: Vec<u8> = slots
         .values()
         .flat_map(|bytes| bytes.iter().take(bytes.len().saturating_sub(16)).copied())

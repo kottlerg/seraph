@@ -1386,11 +1386,10 @@ holds one chunk (`DEMAND_CHUNK_BYTES`).
 
 Without `caps[1]`, `MAKE_RESIDENT` passes the chunks on disk over, as a lost
 chunk, and `CAPTURE_CHUNKS` reports them absent. A registration replaces the one
-before it, whose caps memmgr deletes, and ends every write in flight: each writing
-chunk is compressed again on its store runs, or raw again on its runs, and each
-slot whose write a restore or a teardown cancelled is freed. The chunks on disk
-stay, and so do the slot words posted for the swap service: memmgr sends on the
-new Notification at once when any are posted, so a restarted swap service restores
+before it, whose caps memmgr deletes, and ends the write in flight: its chunk is compressed again on
+its store runs, or raw again on its runs, or, when a restore or a teardown cancelled the write, its
+slot is freed. The chunks on disk stay, and so do the slot words posted for the swap service: memmgr
+sends on the new Notification at once when any are posted, so a restarted swap service restores
 them. The reply's `data[0]` is the slots memmgr uses: the count, clamped to the
 slot map's window ([docs/limits.md](../../../docs/limits.md) § memmgr).
 
@@ -1419,13 +1418,14 @@ nonce, takes a slot and a disk node, and has the kernel write the slot's bytes
 into the buffer from offset 0 (`SYS_MEMORY_WRITE`), the rest of their last
 page zeroed: the sealed stream and its 16-byte tag, or a raw chunk's sealed
 pages alone, whose tag memmgr keeps.
-The chunk is writing until `SWAP_DONE`.
+The chunk is writing until `SWAP_DONE`, and one write is in flight at most: memmgr takes no other
+chunk until then.
 
 | Code | Name | Meaning |
 |---|---|---|
 | 0 | `SUCCESS` | `data[0]` the slot, `data[1]` its byte count, `data[2]` its slot word, the word a fault on the chunk is redirected with (§ Kernel-origin fault message) |
 | 3 | `QUOTA` | The arena or the slot map could not grow, or the chunk's store runs, or a raw chunk's runs, could not be mapped |
-| 4 | `INVALID_ARGUMENT` | No swap service is registered, or `caps[0]` no Memory cap, smaller than a chunk, or one the kernel does not write (`SYS_MEMORY_WRITE`) |
+| 4 | `INVALID_ARGUMENT` | No swap service is registered, the write of an earlier `SWAP_TAKE` is in flight, or `caps[0]` no Memory cap, smaller than a chunk, or one the kernel does not write (`SYS_MEMORY_WRITE`) |
 | 9 | `NOTHING_TO_TAKE` | The walk found no compressed or raw chunk within its bound; the next request goes on from where it stopped |
 | 10 | `SWAP_FULL` | Every registered slot is taken |
 

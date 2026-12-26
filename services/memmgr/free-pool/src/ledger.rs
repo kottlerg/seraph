@@ -390,6 +390,8 @@ pub enum SwapError
     NoSwapSlot,
     /// The swap slot named holds no write in the state the step needs.
     NotWriting,
+    /// Another write is in flight ([`Ledger::writing`]).
+    WriteInFlight,
 }
 
 /// Regions and chunks with an entry one [`Ledger::mark_no_lend`] step visits at
@@ -688,6 +690,9 @@ pub struct Ledger<S, W>
     raw_chunks: u64,
     /// The swap slots and the disk node each taken one holds.
     pub slots: SwapSlots<W>,
+    /// The swap slot of the one write in flight, a cancelled one included:
+    /// the one taken slot whose disk node is not [`DiskState::OnDisk`].
+    writing: Option<u32>,
     /// Pages of every on-disk chunk, which only its swap slot holds.
     disk_pages: u64,
     /// The subset of `swapped_pages` in the chunks of committed regions,
@@ -761,6 +766,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             swapped_pages: 0,
             raw_chunks: 0,
             slots: SwapSlots::new(swap_words),
+            writing: None,
             disk_pages: 0,
             committed_swapped: 0,
             lent_pages: 0,
@@ -7759,11 +7765,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// chunk's seal, which its slot has no room for, and `None` for a
     /// compressed chunk's: a disk node and a swap slot are taken for it, and
     /// the chunk is writing, its store runs or its runs kept on its entry until
-    /// the write ends. A raw chunk leaves `raw_chunks`. Returns the slot.
+    /// the write ends. A raw chunk leaves `raw_chunks`. One write is in flight
+    /// at most, so [`Ledger::end_write`] ends all of them in one step whatever
+    /// the slot map holds. Returns the slot.
     ///
     /// # Errors
-    /// [`SwapError::NoRegion`], [`SwapError::Chunk`] for a chunk that is
-    /// neither compressed nor raw, or a tag that does not match it,
+    /// [`SwapError::WriteInFlight`] while a write is, [`SwapError::NoRegion`],
+    /// [`SwapError::Chunk`] for a chunk that is neither compressed nor raw, or
+    /// a tag that does not match it,
     /// [`SwapError::NoSlot`] when the arena has no free slot outside its
     /// reserve for the node, and [`SwapError::NoSwapSlot`] when no swap slot can
     /// be taken. Nothing changes then.
@@ -7777,6 +7786,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         tag: Option<SealTag>,
     ) -> Result<u32, SwapError>
     {
+        if self.writing.is_some()
+        {
+            return Err(SwapError::WriteInFlight);
+        }
         let (node, height, index, entry) = self.swap_chunk(rec, reg, page_base)?;
         // Checked before a slot is taken; the transition below is then never
         // refused.
@@ -7818,6 +7831,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             self.raw_chunks = self.raw_chunks.saturating_sub(1);
         }
+        self.writing = Some(slot);
         Ok(slot)
     }
 
@@ -7851,6 +7865,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             {
                 self.slots.release(slot);
                 self.arena.free(idx);
+                self.writing = None;
                 return Ok(0);
             }
             DiskState::OnDisk => return Err(SwapError::NotWriting),
@@ -7910,6 +7925,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             }),
         );
         self.put_chunk(n.rec, n.reg, node, height, index, on_disk);
+        self.writing = None;
         self.disk_pages = self.disk_pages.saturating_add(pages);
         Ok(freed)
     }
@@ -7949,6 +7965,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
         self.slots.release(slot);
         self.arena.free(idx);
+        self.writing = None;
         Ok(())
     }
 
@@ -7983,31 +8000,25 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         Ok(())
     }
 
-    /// End every write in flight, for a swap service that registered anew and
-    /// knows nothing of its predecessor's writes: each writing chunk is
-    /// compressed or raw again ([`Ledger::abandon_write`]) and each cancelled write's
-    /// slot freed. On-disk chunks stay. Returns the writes ended.
-    pub fn end_writes(&mut self) -> u64
+    /// The swap slot of the write in flight, a cancelled one included, which
+    /// keeps its slot until the swap service ends it.
+    #[must_use]
+    pub const fn writing(&self) -> Option<u32>
     {
-        let mut ended: u64 = 0;
-        let mut from: u32 = 0;
-        while let Some((slot, idx)) = self.slots.next_taken(from)
+        self.writing
+    }
+
+    /// End the write in flight, if one is, for a swap service that registered
+    /// anew and knows nothing of its predecessor's: its chunk is compressed or
+    /// raw again, or the slot of a cancelled write freed
+    /// ([`Ledger::abandon_write`]). On-disk chunks stay.
+    pub fn end_write(&mut self)
+    {
+        if let Some(slot) = self.writing.take()
         {
-            let in_flight = self
-                .disk_node(idx)
-                .is_some_and(|n| n.state != DiskState::OnDisk);
-            if in_flight && self.abandon_write(slot).is_ok()
-            {
-                ended = ended.saturating_add(1);
-            }
-            let Some(next) = slot.checked_add(1)
-            else
-            {
-                break;
-            };
-            from = next;
+            // The slot holds a write, so the abandon is not refused.
+            let _ = self.abandon_write(slot);
         }
-        ended
     }
 
     /// Account what a teardown of chunks of the record `rec` released
@@ -19912,12 +19923,13 @@ mod tests
         assert_eq!(l.chunk_at(reg, BASE), compressed);
         assert_eq!((l.slots.used(), l.store_pages()), (0, 6));
         assert_eq!(l.abandon_write(slot), Err(SwapError::NotWriting));
-        // A new registration ends both writes in flight, and keeps the chunk
+        // A new registration ends the write in flight, and keeps the chunk
         // already on disk.
         let a = l.begin_write(rec, reg, BASE, 2, 100, None).unwrap();
         l.finish_write(a, |_| true).unwrap();
         let b = l.begin_write(rec, reg, BASE + CHUNK, 3, 100, None).unwrap();
-        assert_eq!(l.end_writes(), 1);
+        l.end_write();
+        assert_eq!(l.writing(), None);
         assert_eq!(l.chunk_at(reg, BASE).state(), ChunkState::OnDisk);
         assert_eq!(
             l.chunk_at(reg, BASE + CHUNK).state(),
@@ -19928,7 +19940,33 @@ mod tests
     }
 
     #[test]
-    fn a_write_is_refused_unchanged_for_a_chunk_not_compressed_or_with_no_slot_free()
+    fn a_registration_ends_the_one_write_in_flight_and_reads_no_other_slot()
+    {
+        let (mut l, rec, reg) = disk_ledger();
+        let slot = l.begin_write(rec, reg, BASE, 1, 100, None).unwrap();
+        l.finish_write(slot, |_| true).unwrap();
+        assert_eq!(l.writing(), None);
+        // A cancelled write is the one in flight until its slot is freed.
+        let slot = l.begin_write(rec, reg, BASE + CHUNK, 2, 100, None).unwrap();
+        let (cap, pages, phys) = take(&mut l, 16, crate::Fit::Contiguous);
+        l.restore_chunk(
+            rec,
+            reg,
+            BASE + CHUNK,
+            &[frame(cap, pages, phys, BASE + CHUNK)],
+        )
+        .unwrap();
+        assert_eq!(l.writing(), Some(slot));
+        l.end_write();
+        assert_eq!((l.writing(), l.slots.used()), (None, 1));
+        // Ended with none in flight, nothing changes.
+        l.end_write();
+        assert_eq!(l.slots.used(), 1);
+        assert_eq!(l.chunk_at(reg, BASE).state(), ChunkState::OnDisk);
+    }
+
+    #[test]
+    fn a_write_is_refused_unchanged_beside_another_or_with_no_chunk_or_slot_for_it()
     {
         let (mut l, rec, reg) = disk_ledger();
         let resident = l.chunk_at(reg, BASE + 2 * CHUNK);
@@ -19939,7 +19977,12 @@ mod tests
         assert_eq!(l.chunk_at(reg, BASE + 2 * CHUNK), resident);
         assert!(l.slots.set_total(1));
         let free = l.arena.free_count();
-        l.begin_write(rec, reg, BASE, 1, 1, None).unwrap();
+        let slot = l.begin_write(rec, reg, BASE, 1, 1, None).unwrap();
+        assert_eq!(
+            l.begin_write(rec, reg, BASE + CHUNK, 2, 1, None),
+            Err(SwapError::WriteInFlight)
+        );
+        l.finish_write(slot, |_| true).unwrap();
         assert_eq!(
             l.begin_write(rec, reg, BASE + CHUNK, 2, 1, None),
             Err(SwapError::NoSwapSlot)
@@ -20157,10 +20200,9 @@ mod tests
         assert_eq!((l.chunk_at(reg, BASE), l.raw_chunks()), (raw, 2));
         l.begin_write(rec, reg, BASE, 2, RAW_LEN, Some(TAG))
             .unwrap();
-        l.begin_write(rec, reg, BASE + CHUNK, 3, RAW_LEN, Some(TAG))
-            .unwrap();
-        assert_eq!(l.raw_chunks(), 0);
-        assert_eq!(l.end_writes(), 2);
+        assert_eq!(l.raw_chunks(), 1);
+        l.end_write();
+        assert_eq!(l.writing(), None);
         assert_eq!((l.chunk_at(reg, BASE), l.raw_chunks()), (raw, 2));
         assert_eq!(l.slots.used(), 0);
         assert_eq!(pool_pages(&l), total);
@@ -20175,13 +20217,13 @@ mod tests
         raw_out(&mut l, rec, reg, 0, 1);
         raw_out(&mut l, rec, reg, 1, 1);
         raw_out(&mut l, rec, reg, 2, 1);
-        let writing = l
-            .begin_write(rec, reg, BASE + CHUNK, 1, RAW_LEN, Some(TAG))
-            .unwrap();
         let on_disk = l
-            .begin_write(rec, reg, BASE + 2 * CHUNK, 2, RAW_LEN, Some(TAG))
+            .begin_write(rec, reg, BASE + 2 * CHUNK, 1, RAW_LEN, Some(TAG))
             .unwrap();
         l.finish_write(on_disk, pool_all).unwrap();
+        let writing = l
+            .begin_write(rec, reg, BASE + CHUNK, 2, RAW_LEN, Some(TAG))
+            .unwrap();
         assert_eq!(usage(&l, rec).0, 48);
         // A discard of the raw chunk takes its runs back and its charge.
         assert_eq!(
@@ -20409,7 +20451,8 @@ mod tests
             Some(BASE)
         );
         // A chunk taken is passed over; with none left the walk finds none.
-        l.begin_write(rec, reg, BASE, 1, 1, None).unwrap();
+        let slot = l.begin_write(rec, reg, BASE, 1, 1, None).unwrap();
+        l.finish_write(slot, |_| true).unwrap();
         l.begin_write(rec, reg, BASE + CHUNK, 2, 1, None).unwrap();
         assert_eq!(l.next_to_write(&mut hand, 64), None);
         // A raw chunk waiting for a slot is found as a compressed one is.
@@ -21549,11 +21592,11 @@ mod tests
         // Lent and compressed (0), compressed and writing (1), on disk (2),
         // and compressed in a committed region (8).
         assert!(evict_for_draw(&mut l, rec, open, 0, 1, 3, size));
-        swap_out(&mut l, rec, open, 1, 2, 3);
-        let writing = l.begin_write(rec, open, va(1), 1, 100, None).unwrap();
-        swap_out(&mut l, rec, open, 2, 3, 3);
-        let disk = l.begin_write(rec, open, va(2), 2, 100, None).unwrap();
+        swap_out(&mut l, rec, open, 2, 2, 3);
+        let disk = l.begin_write(rec, open, va(2), 1, 100, None).unwrap();
         l.finish_write(disk, pool_all).unwrap();
+        swap_out(&mut l, rec, open, 1, 3, 3);
+        let writing = l.begin_write(rec, open, va(1), 2, 100, None).unwrap();
         swap_out(&mut l, rec, com, 8, 4, 3);
         let accounts = |l: &Ledger<VecStore, VecWords>| {
             (

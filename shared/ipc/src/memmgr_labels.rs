@@ -741,7 +741,7 @@ pub const RESIDENT_PENDING: u64 = 1;
 /// Notify right memmgr sends `data[1]` on when [`MAKE_RESIDENT`] posts a slot
 /// word for the swap service to take with [`SWAP_WANTED`]; `data[1]` is always
 /// sent, nonzero with `caps[1]` and ignored without it. A registration
-/// replaces the one before it and ends every write in flight, each writing
+/// replaces the one before it and ends the write in flight, its
 /// chunk staying in memmgr, compressed on its store runs or raw on its runs.
 /// Reply: `SUCCESS` with `data[0]` the slots memmgr uses; `INVALID_ARGUMENT`
 /// when `caps[0]` is no endpoint cap, the count is 0 or below a slot ever
@@ -758,8 +758,9 @@ pub const SWAP_REGISTER: u64 = 22;
 /// tag). Reply: `SUCCESS` with `data[0]` the
 /// slot, `data[1]` its byte count and `data[2]` its slot word, the word a
 /// fault on the chunk is redirected with, or an error code; `caps[0]` moved
-/// back on every reply. Specified in `services/memmgr/docs/ipc-interface.md`
-/// § Label 23: `SWAP_TAKE`.
+/// back on every reply. One write is in flight at most: a take before the
+/// [`SWAP_DONE`] of the last is `INVALID_ARGUMENT`. Specified in
+/// `services/memmgr/docs/ipc-interface.md` § Label 23: `SWAP_TAKE`.
 pub const SWAP_TAKE: u64 = 23;
 /// Swap authority only: end the write of a slot [`SWAP_TAKE`] named.
 /// `data[0]` the slot, `data[1]` 0 when the slot is written, else nonzero.

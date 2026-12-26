@@ -25,7 +25,7 @@ supervises it, and its bounds. The swap labels are specified in
    with memmgr; any other refusal ends it with a fault.
 5. It registers with memmgr (`SWAP_REGISTER`): the slot count, a SEND on its endpoint badged with
    the redirect badge (`swapd_labels::REDIRECT_BADGE`, of a kind of its own), and a Notify
-   derivation of its Notification. A registration ends the writes in flight of an earlier instance
+   derivation of its Notification. A registration ends the write in flight of an earlier instance
    and keeps every chunk on disk, which this instance restores. It logs
    `swap partition: <n> slots of 64 KiB, memmgr uses <m>`, `m` the slot count memmgr replies,
    clamped to its slot map's window.

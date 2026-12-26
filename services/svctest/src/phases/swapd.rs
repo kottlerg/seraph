@@ -226,17 +226,17 @@ fn part_a(
         "{PHASE}: {disk0} pages on disk before any take: swapd wrote at NORMAL or LOW"
     );
 
-    // x's write in flight. It is taken first: the walk below that finds y's
-    // chunk restores every chunk before it, x's among them when it lies
-    // there, which cancels the write but leaves its `SWAP_DONE` owed.
+    // y on disk, its slot holding no seal of y's.
     let mut slots = Slots::new();
     let mut buf = Buffer::new();
-    let (slot_x, _) = take(swap, &mut buf, &mut slots, "take x");
-
-    // y on disk, its slot holding no seal of y's.
     let (slot_y, word_y) = take(swap, &mut buf, &mut slots, "take y");
     assert_eq!(done(swap, slot_y, 0, "done y"), memmgr_errors::SUCCESS);
     let bytes_y = stored(&slots, slot_y);
+
+    // x's write in flight, the one memmgr admits at a time. The walk below
+    // that finds y's chunk restores every chunk before it, x's among them when
+    // it lies there, which cancels the write but leaves its `SWAP_DONE` owed.
+    let (slot_x, _) = take(swap, &mut buf, &mut slots, "take x");
 
     // y's chunk: the first MAKE_RESIDENT replying pending. swapd's want thread
     // is stopped, so the word it posted is not served.

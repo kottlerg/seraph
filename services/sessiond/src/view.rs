@@ -847,6 +847,32 @@ fn hand_named(
     Ok(())
 }
 
+/// The flags of an `INIT` that `record` alone decides.
+fn record_flags(record: &Record) -> u64
+{
+    let mut flags = if record.owner_storage == OwnerStorage::Unused
+    {
+        vl::VIEW_OWNER_IN_MEMORY
+    }
+    else
+    {
+        0
+    };
+    // The view reads the profile's image grants and takes them only at the
+    // digest sessiond accepted under the directory's signed index.
+    if record.grants.is_some()
+    {
+        flags |= vl::VIEW_GRANTS;
+    }
+    // A server session's view holds no more than its leader's entry is
+    // composed to, before the leader runs.
+    if record.preset == Preset::Server
+    {
+        flags |= vl::VIEW_SERVER;
+    }
+    flags
+}
+
 /// [`init`]'s `INIT` on sessiond's SEND `send`, its call bounded by what
 /// remains to `until`.
 #[inline(never)]
@@ -894,35 +920,16 @@ fn init_on(
             let _ = syscall::cap_delete(cap);
         }
     };
-    let mut flags = if record.owner_storage == OwnerStorage::Unused
-    {
-        vl::VIEW_OWNER_IN_MEMORY
-    }
-    else
-    {
-        0
-    };
+    let mut flags = record_flags(record);
     if machine.is_some()
     {
         flags |= vl::VIEW_MACHINE_SET;
     }
-    // The view reads the profile's image grants and takes them only at the
-    // digest sessiond accepted under the directory's signed index, and the
-    // statement's grants of the profile under the ceiling, which it takes
-    // only at the digest sessiond accepted.
-    if record.grants.is_some()
-    {
-        flags |= vl::VIEW_GRANTS;
-    }
+    // The view reads the statement's grants of the profile under the
+    // ceiling, and takes them only at the digest sessiond accepted.
     if ceiling.is_some()
     {
         flags |= vl::VIEW_MACHINE_GRANTS;
-    }
-    // A server session's view holds no more than its leader's entry is
-    // composed to, before the leader runs.
-    if record.preset == Preset::Server
-    {
-        flags |= vl::VIEW_SERVER;
     }
     let grants = (record.grants.is_some() || ceiling.is_some()).then_some(vl::Grants {
         profile: record.name.as_bytes(),

@@ -39,8 +39,10 @@
 //! (`sequence::Floor::Damaged`).
 //!
 //! The statement's directory and the record lie on a filesystem whose driver
-//! may never answer, so each of sessiond's own calls on it runs within
-//! [`STATE_TIMEOUT_MS`], and no lock is held across one.
+//! may never answer, so the walk to the directory, and each read or write of
+//! the record, runs within [`STATE_TIMEOUT_MS`]. The lock on the bounds is
+//! held across neither; the configuration reader holds its own lock across
+//! the walk and the record's write (`crate::statement`).
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};

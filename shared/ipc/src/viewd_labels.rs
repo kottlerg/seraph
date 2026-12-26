@@ -2435,22 +2435,22 @@ mod proofs
         );
     }
 
-    /// Any `INIT` of up to twelve words on sessiond's badge that sets
+    /// Any `INIT` of up to thirteen words on sessiond's badge that sets
     /// [`super::VIEW_GRANTS`] or [`super::VIEW_MACHINE_GRANTS`] and names no
     /// set, with any other flags and caps, is read in place or refused with
-    /// `INVALID_ARGUMENT` (`property::viewd::viewd_requests_hold_on`): twelve
+    /// `INVALID_ARGUMENT` (`property::viewd::viewd_requests_hold_on`): thirteen
     /// words reach the profile's name block of up to
-    /// one word and either digest's eight words, a block or a digest past the
-    /// words, and a word after the digest, which the eight-word harness above
-    /// cannot. The second digest of a request that sets both flags lies past
-    /// the words, which reaches its refusal; its read is the first's, at the
-    /// next word. The longest loop is the harness's fill of the 12 words, so
-    /// an unwind bound of 13 covers it.
+    /// two words and either digest's eight words, a block or a digest past the
+    /// words, and a word after the digest of a one-word name, which the
+    /// eight-word harness above cannot. The second digest of a request that
+    /// sets both flags lies past the words, which reaches its refusal; its
+    /// read is the first's, at the next word. The longest loop is the
+    /// harness's fill of the 13 words, so an unwind bound of 14 covers it.
     #[kani::proof]
-    #[kani::unwind(13)]
+    #[kani::unwind(14)]
     fn every_grants_init_is_read_in_place()
     {
-        let mut words: [u64; 12] = kani::any();
+        let mut words: [u64; 13] = kani::any();
         words[0] |= if kani::any()
         {
             super::VIEW_GRANTS
@@ -2461,7 +2461,7 @@ mod proofs
         };
         words[1] = 0;
         let len: usize = kani::any();
-        kani::assume((2..=12).contains(&len));
+        kani::assume((2..=13).contains(&len));
         let caps: [u64; crate::MSG_CAP_SLOTS_MAX] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= crate::MSG_CAP_SLOTS_MAX);

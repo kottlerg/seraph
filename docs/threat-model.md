@@ -748,9 +748,9 @@ service executes as built, since procmgr verified it.
   meanwhile ([#2647](https://github.com/kottlerg/seraph/issues/2647)).
 - A session's compromised view service chooses which verified seal of the profile's leader runs.
   sessiond checks that its answer names the app and the entry asked for, and procmgr that the seal
-  states that identifier and entry; the root pin and the seal hash are the view service's word, so
-  an older release of the app still in the session's stores, or one signed under another root its
-  process tree trusts, can run as the leader.
+  states that identifier and entry; the app's directory, the root pin and the seal hash are the view
+  service's word, so any release of the app that verifies under a root the process tree trusts, an
+  older one included, can run as the leader, wherever its bytes come from.
 - fatfs can leave a reader's mapping on a cluster a later file is given
   ([#2649](https://github.com/kottlerg/seraph/issues/2649)).
 - A client of a server it does not trust does not everywhere delete the capabilities of a reply it

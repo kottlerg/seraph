@@ -53,6 +53,16 @@ use syscall_abi::{
 /// writes, which can wait on a driver logd writes through.
 const FAULT_BOUND: Duration = Duration::from_millis(2000);
 
+/// How long crashd goes on, in all, sending the lines of a report the log did
+/// not take before the decline ([`send_owed`]): as long as the log library
+/// waits for one call to be answered (`LOG_CALL_TIMEOUT_MS`), which covers
+/// logd's restart after a fault of its own.
+const OWED_BOUND: Duration = Duration::from_millis(5000);
+
+/// How long [`send_owed`] waits before it sends a line the log did not take
+/// again.
+const OWED_POLL: Duration = Duration::from_millis(20);
+
 /// How long crashd waits, after it declines a fault, for procmgr to tear the
 /// process down ([`await_teardown`]): reaping a declined process takes procmgr
 /// a few milliseconds, so the bound only ends a wait on a procmgr that is not
@@ -519,13 +529,12 @@ enum Dump
 /// window with less of the deadline left than the wait for room or because
 /// another thread's exit had ended the process. That line and
 /// the ones after it follow the teardown wait, when nothing can wait on the
-/// faulting thread any more, on crashd's own log cap, so the block reaches the
-/// log whole, short of a line the log does not take within that log call's own
-/// bound
-/// (services/crashd/docs/block-format.md § Delivery). A report that passes its
-/// deadline ends there: the thread is declined at once,
-/// with no dump. The decline goes through `slot` and is sent at once, before
-/// the teardown wait.
+/// faulting thread any more, on crashd's own log cap ([`send_owed`]), so the
+/// block reaches the log whole, short of the lines the log does not take
+/// within the bound they share (services/crashd/docs/block-format.md
+/// § Delivery). A report that passes its deadline ends there: the thread is
+/// declined at once, with no dump. The decline goes through `slot` and is
+/// sent at once, before the teardown wait.
 fn handle_fault(
     msg: &IpcMessage,
     policy: &Policy,
@@ -539,7 +548,7 @@ fn handle_fault(
     let ip = msg.word(3);
     let (fault, cause) = decode(msg);
     let deadline = deadline_in(FAULT_BOUND);
-    let (gathered, lines, cancelled, reporter, owner) =
+    let (gathered, mut lines, cancelled, reporter, owner) =
         std::os::seraph::with_call_deadline(deadline, || {
             let gathered = gather(msg.badge, ip, authority, ipc_buf);
             let reporter = crash_reporter(gathered.badge, authority, ipc_buf);
@@ -619,16 +628,34 @@ fn handle_fault(
         await_teardown(gathered.badge, authority, ipc_buf);
     }
 
-    // The lines the log did not take within the bound, from the first on,
-    // on crashd's own log cap: the process has died, and logd retires the
-    // crash report's slot at the death, after which it refuses every line on
-    // the SEND. A reader counts once a line whose failed
-    // call had landed.
-    for line in lines.owed()
-    {
-        std::os::seraph::log!(notice: "{line}");
-    }
+    send_owed(id, &mut lines);
     delete_caps(&[reporter.unwrap_or(0)]);
+}
+
+/// Log the lines of the block `id` the log did not take within the report's
+/// bound, from the first on, on crashd's own log cap: the process has died,
+/// and logd retires the crash report's slot at the death, after which it
+/// refuses every line on the `SEND`. All of them have one deadline,
+/// [`OWED_BOUND`], so a log that answers no line holds crashd from the next
+/// fault no longer than that; a line it does not take is sent again until
+/// then, and what is left at the end is counted on a line of its own. A reader
+/// counts once a line whose failed call had landed.
+fn send_owed(id: u64, lines: &mut BlockLines)
+{
+    std::os::seraph::with_call_deadline(deadline_in(OWED_BOUND), || {
+        while !lines.send_until_refused(|line| report_line(None, line)) && !expired()
+        {
+            std::thread::sleep(OWED_POLL);
+        }
+    });
+    let left = lines.owed().len();
+    if left > 0
+    {
+        bounded(|| {
+            // log-lint: allow(hex-prefix) the id in its crash block's form (block-format.md)
+            std::os::seraph::log!(warn: "report id={id:016x} cut: {left} lines not logged");
+        });
+    }
 }
 
 /// The `SEND` a crash report about the process `badge` names is written on

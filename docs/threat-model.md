@@ -746,9 +746,9 @@ service executes as built, since procmgr verified it.
 - Some requests hold a service's threads or fill its records past any bound, in the fatal services
   against rule (3): acpid's registry requests in devmgr
   ([#2647](https://github.com/kottlerg/seraph/issues/2647)), session opens and interfaces in
-  sessiond ([#2662](https://github.com/kottlerg/seraph/issues/2662)), live-core and hold requests in
-  crashd ([#2651](https://github.com/kottlerg/seraph/issues/2651)), one partition's regions in the
-  block driver ([#2652](https://github.com/kottlerg/seraph/issues/2652)), the cached pages a client
+  sessiond ([#2662](https://github.com/kottlerg/seraph/issues/2662)), hold requests in crashd
+  ([#2651](https://github.com/kottlerg/seraph/issues/2651)), one partition's regions in the block
+  driver ([#2652](https://github.com/kottlerg/seraph/issues/2652)), the cached pages a client
   releases and keeps mapped in fatfs ([#52](https://github.com/kottlerg/seraph/issues/52),
   [#2649](https://github.com/kottlerg/seraph/issues/2649)), and requests of procmgr
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)) and vfsd

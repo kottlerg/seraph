@@ -44,6 +44,7 @@ use firmware::restart::{Decline, Teardown};
 use firmware::roster::{DeathPost, DriverState, Roster};
 use firmware::served::{Lookup, Served};
 use firmware::waits::{REGISTRY_WORKERS, Waits};
+use firmware::worker_request;
 use ipc::IpcMessage;
 use ipc::badge::Badge;
 use ipc::devmgr_labels::class_badge::{self, ClassBadge};
@@ -1378,15 +1379,15 @@ impl Registry
             {
                 arch::current::reply_shutdown_device(&self.firmware, reply);
             }
-            RegistryOp::AcpiResources if !acpi::on_control(req.word(0)) =>
+            RegistryOp::AcpiResources => match worker_request::fixed_block(req.words())
             {
-                acpi::query_resources(&self.firmware, req.word(0), reply);
-            }
-            // The `QUERY_ACPI_RESOURCES` of the SCI, of `RESET_REG` and of
-            // the sleep registers goes to the control thread, which owns the
-            // interrupt lines and the kept memory grants.
-            RegistryOp::AcpiResources
-            | RegistryOp::RegionGrant
+                Some(block) => acpi::query_block(&self.firmware, block, reply),
+                // The SCI, `RESET_REG` and the sleep registers go to the
+                // control thread, which owns the interrupt lines and the kept
+                // memory grants, and any other word is refused there.
+                None => self.acpi_request(req, reply),
+            },
+            RegistryOp::RegionGrant
             | RegistryOp::PciConfig
             | RegistryOp::OscResult
             | RegistryOp::BridgeWindows
@@ -1424,7 +1425,7 @@ impl Registry
             Ok(class) => class,
             Err(code) => return reply.set_status(code),
         };
-        let ordinal = instance_ordinal(req);
+        let ordinal = worker_request::instance_ordinal(req.words());
         let absent =
             |s: &RegistryState| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent);
         let state = match self.lock_settled(badge_of(req), absent)
@@ -1603,7 +1604,7 @@ impl Registry
             Ok(class) => class,
             Err(code) => return reply.set_status(code),
         };
-        let ordinal = instance_ordinal(req);
+        let ordinal = worker_request::instance_ordinal(req.words());
         let outcome = {
             let mut state = self.lock();
             let sealed = state.drivers_dir().is_some();
@@ -1637,7 +1638,7 @@ impl Registry
             Ok(class) => class,
             Err(code) => return reply.set_status(code),
         };
-        let ordinal = instance_ordinal(req);
+        let ordinal = worker_request::instance_ordinal(req.words());
         let absent =
             |s: &RegistryState| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent);
         let located = {
@@ -1781,13 +1782,6 @@ fn reply_served(
     );
 }
 
-/// The instance ordinal a class request selects, its first word; `None` for
-/// one no `usize` holds, which no instance has.
-fn instance_ordinal(req: &Admitted<'_, RegistryOp>) -> Option<usize>
-{
-    usize::try_from(req.word(0)).ok()
-}
-
 /// `QUERY_DEVICE_INFO` handler, on a settle batch's driver endpoint: set in
 /// `reply` the catalog entry the caller's device badge names
 /// (`ipc::devmgr_labels::device_badge`), or `INVALID_REQUEST` when it names
@@ -1844,8 +1838,8 @@ fn reply_device_info(catalog: &DeviceCatalog, req: &Admitted<'_, DriverOp>, repl
 /// owner; consumers hold no ACPI memory caps of their own.
 fn query_acpi_table(firmware: &caps::Firmware, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
 {
-    let Some((region, table_phys)) =
-        tables::locate_acpi_table(firmware, req.word(0), req.word(1), req.word(2))
+    let Some((region, table_phys)) = worker_request::table_query(req.words())
+        .and_then(|query| tables::locate_acpi_table(firmware, query))
     else
     {
         reply.set_status(ipc::devmgr_errors::NO_DEVICE);

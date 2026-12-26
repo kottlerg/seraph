@@ -5,18 +5,21 @@
 
 //! acpid's requests (services/acpid/README.md § Region grants and § Checks).
 //!
-//! `QUERY_ACPI_RESOURCES` of a fixed register block is answered on the
-//! registry worker that receives it, from the FADT alone. Every other
-//! request, the `QUERY_ACPI_RESOURCES` of the SCI, of `RESET_REG` and of
-//! the sleep registers among them ([`on_control`]), runs on the control thread,
-//! which owns the device records, the apertures, the interrupt lines and
-//! the configuration space: the worker posts it as a [`Job`], signals the control thread, and
-//! replies with what it hands back, so a region grant, a configuration
-//! access or a push is decided against records no bind changes meanwhile,
-//! with no lock beyond the ones devmgr already has. A request waits while the
-//! control thread runs a pass and its settle, and holds its worker, so the
-//! registry admits a bounded number of them ([`firmware::waits`]), and the
-//! control thread takes a bounded number in one turn ([`firmware::turn`]).
+//! `QUERY_ACPI_RESOURCES` of a fixed register block is answered on the registry
+//! worker that receives it, from the FADT alone ([`query_block`]). Every other
+//! request here runs on the control thread, which owns the device records, the
+//! apertures, the interrupt lines and the configuration space. The
+//! `QUERY_ACPI_RESOURCES` of the SCI, whose line it holds, is among them, and
+//! those of `RESET_REG` and the sleep registers, whose memory page it keeps
+//! beside the region grants (`AcpiService::memory_cap`), since one page can
+//! hold them and an operation region. The worker posts the request as a
+//! [`Job`], signals the control thread, and replies with what it hands back, so
+//! a region grant, a configuration access or a push is decided against records
+//! no bind changes meanwhile, with no lock beyond the ones devmgr already has.
+//! A request waits while the control thread runs a pass and its settle, and
+//! holds its worker, so the registry admits a bounded number of them
+//! ([`firmware::waits`]), and the control thread takes a bounded number in one
+//! turn ([`firmware::turn`]).
 //!
 //! A job runs to its end whatever happens to acpid: a reply that fails
 //! deletes only the copy it carried, and a memory grant stays kept for a
@@ -28,7 +31,7 @@
 
 use std::sync::mpsc;
 
-use firmware::acpi::{FixedRegister, ResetRegister, SleepRegister};
+use firmware::acpi::{FadtBlock, FixedRegister, ResetRegister, SleepRegister};
 use firmware::acpid::{
     Address, ConfigAccess, ConfigError, ConfigOp, Disagreement, Grants, HostBus, Osc, PageUse,
     PrtMode, Push, Range, Space,
@@ -143,42 +146,12 @@ pub fn run_on_control(
     reply.set_or_delete_caps(message.build());
 }
 
-/// Whether `QUERY_ACPI_RESOURCES` of `block` runs on the control thread: the
-/// SCI, whose line the control thread holds, and `RESET_REG` and the sleep
-/// registers, whose memory page it keeps beside the region grants
-/// (`AcpiService::memory_cap`), since one page can hold them and an
-/// operation region. The worker answers every other block
-/// ([`query_resources`]).
-pub const fn on_control(block: u64) -> bool
-{
-    matches!(
-        block,
-        labels::ACPI_SCI
-            | labels::ACPI_RESET
-            | labels::ACPI_SLEEP_CONTROL
-            | labels::ACPI_SLEEP_STATUS
-    )
-}
-
-/// `QUERY_ACPI_RESOURCES`, admitted by its gate: reply with a narrow
-/// `IoPort` over the FADT's fixed register block `block` names, its
+/// `QUERY_ACPI_RESOURCES` of a fixed register block, which the registry
+/// worker answers: reply with a narrow `IoPort` over the FADT's `block`, its
 /// first port, its port count, the value the FADT gives with it and its
 /// space, the I/O space.
-pub fn query_resources(firmware: &Firmware, block: u64, reply: &mut ipc::serve::Reply)
+pub fn query_block(firmware: &Firmware, block: FadtBlock, reply: &mut ipc::serve::Reply)
 {
-    use firmware::acpi::FadtBlock;
-    let block = match block
-    {
-        labels::ACPI_PM1A_EVT => FadtBlock::Pm1aEvt,
-        labels::ACPI_PM1A_CNT => FadtBlock::Pm1aCnt,
-        labels::ACPI_GPE0 => FadtBlock::Gpe0,
-        labels::ACPI_SMI_CMD => FadtBlock::SmiCmd,
-        _ =>
-        {
-            reply.set_status(errors::INVALID_REQUEST);
-            return;
-        }
-    };
     let Some((cap, io)) = arch::current::acpi_io_block(firmware, block)
     else
     {

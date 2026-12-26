@@ -38,9 +38,10 @@
 //! root bus with (`pci_records`), and holds devmgr's side of acpid: the
 //! operation-region policy, the configuration-access rules and the per-bridge
 //! results it keeps (`acpid`), and the decode of the requests acpid sends
-//! (`acpid_request`), and finds the PCI Express hotplug slots, decides their
-//! native-control grant and their poller's actions, and places, programs and
-//! admits a hot-added function's BARs and record (`hotplug`), and names the
+//! (`acpid_request`) and of those a registry worker or the DMA thread answers
+//! itself (`worker_request`), and finds the PCI Express hotplug slots, decides
+//! their native-control grant and their poller's actions, and places, programs
+//! and admits a hot-added function's BARs and record (`hotplug`), and names the
 //! requests refused while devmgr's `CSpace` is short of its headroom
 //! (`headroom`), and finds the capability registers acpid may not write
 //! (`config_guard`), and bounds the registry requests that hold a worker while
@@ -48,12 +49,13 @@
 //! (`turn`). The contract of the interpretations, the FADT and the MADT, the
 //! DMAR's device scopes, the AML walk with its resource templates and the
 //! device tree's ECAM windows, is one property, that of the configuration-space
-//! walk another and that of the acpid requests a third (`property`, built for
-//! host tests, proofs and fuzzing only). The functions read caller-mapped byte
-//! slices or values, or reach the platform only through a caller-supplied
-//! accessor or split operation, and touch no syscall, IPC, or `std::os::seraph`
-//! surface, so the crate is host-reachable and host-tested; devmgr maps the
-//! tables and config space and drives them. See
+//! walk another, that of the acpid requests a third and that of the requests a
+//! worker answers a fourth (`property`, built for host tests, proofs and
+//! fuzzing only). The functions read caller-mapped byte slices or values, or
+//! reach the platform only through a caller-supplied accessor or split
+//! operation, and touch no syscall, IPC, or `std::os::seraph` surface, so the
+//! crate is host-reachable and host-tested; devmgr maps the tables and config
+//! space and drives them. See
 //! [coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants).
 
 #![cfg_attr(not(test), no_std)]
@@ -89,6 +91,7 @@ pub mod served;
 pub mod turn;
 pub mod waits;
 pub mod watchers;
+pub mod worker_request;
 
 #[cfg(test)]
 mod tests

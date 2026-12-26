@@ -277,7 +277,7 @@ fn host_bridge_request(words: &[u64]) -> Option<Request>
 }
 
 /// The `QUERY_ACPI_RESOURCES` the control thread serves; `None` for one a
-/// registry worker answers or none.
+/// registry worker answers ([`crate::worker_request::fixed_block`]) or none.
 fn resources_request(words: &[u64]) -> Option<Request>
 {
     let &[which] = words

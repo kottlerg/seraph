@@ -239,7 +239,8 @@ service executes as built, since procmgr verified it.
   registry SEND no driver, and a driver no label of another's. The variable-length registry requests
   are decoded by `devmgr_labels::decode_dir_path` and `decode_mint` and by `devmgr-firmware`'s
   `acpid_request` (`services/devmgr/firmware/src/acpid_request.rs`), each held to its layout under
-  the parser rule.
+  the parser rule, and the words of the other requests devmgr answers without its control thread by
+  `worker_request` (`services/devmgr/firmware/src/worker_request.rs`), held to theirs the same way.
 - logd checks every request on the master log endpoint against `log_labels::TABLE`
   (`services/logd/src/main.rs`) and every request on a session's log endpoint against
   `log_labels::SESSION_TABLE` (`services/logd/src/sessions.rs`), through the same gate before any
@@ -552,7 +553,9 @@ service executes as built, since procmgr verified it.
   `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
   `services/procmgr/process-table/src/lib.rs`), vfsd's partition-table decoder (`services/vfsd/gpt`,
   § Disk Images), devmgr's decoder of acpid's requests
-  (`services/devmgr/firmware/src/acpid_request.rs`), and its PCI scan (§ Devices). (2) Each wait on
+  (`services/devmgr/firmware/src/acpid_request.rs`), its decoders of a class request's ordinal, of
+  the words of a `QUERY_ACPI_TABLE`, a `QUERY_ACPI_RESOURCES`, a `DMA_MAP` and a `DMA_UNMAP`
+  (`services/devmgr/firmware/src/worker_request.rs`), and its PCI scan (§ Devices). (2) Each wait on
   a less-trusted server is bounded, by a time derived from the server's own bounds or from an honest
   server's slowest answer: a request of devmgr's, vfsd's or procmgr's to a filesystem driver
   (`FS_ANSWER_TIMEOUT_MS` in `shared/ipc/src/fs_labels.rs`), devmgr's listing of a directory
@@ -729,6 +732,15 @@ service executes as built, since procmgr verified it.
   `master`. The `proofs` modules of `services/devmgr/firmware/src/acpid_request.rs` and
   `services/devmgr/firmware/src/acpid.rs` prove the same decoder ([testing.md](testing.md) §
   Bounded verification); CI's `kani` jobs run them.
+- `devmgr-worker` (`xtask/fuzz/targets/src/bin/devmgr-worker.rs`) drives
+  `devmgr_firmware::property::worker_holds` over the rights of a capability and the data words of a
+  message, read as each request devmgr's registry workers and its DMA thread answer themselves, from
+  the seeds in `services/devmgr/firmware/fuzz/devmgr-worker/seeds/`; a pull request whose change can
+  affect it runs it locally (`cargo xtask fuzz devmgr-worker`), and `kani-fuzz.yml`'s `fuzz` job
+  runs it on each push to `master`. The `proofs` module of
+  `services/devmgr/firmware/src/worker_request.rs` proves the same decoders on every request of at
+  most 4 words beside a capability of any rights ([testing.md](testing.md) § Bounded verification);
+  CI's `kani` jobs run it.
 
 **Gaps.**
 
@@ -765,15 +777,12 @@ service executes as built, since procmgr verified it.
   [#2649](https://github.com/kottlerg/seraph/issues/2649),
   [#2658](https://github.com/kottlerg/seraph/issues/2658)).
 - Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
-  (1). Many handlers of memmgr, procmgr, devmgr and svcmgr read words of their requests themselves,
-  outside the decoders rule (1) names: in memmgr, `REGISTER_REGION`'s range, protection and flags
-  and, through `PressureBits::from_words`, `REGISTER_PRESSURE`'s
+  (1). Many handlers of memmgr, procmgr and svcmgr read words of their requests themselves, outside
+  the decoders rule (1) names: in memmgr, `REGISTER_REGION`'s range, protection and flags and,
+  through `PressureBits::from_words`, `REGISTER_PRESSURE`'s
   ([#2644](https://github.com/kottlerg/seraph/issues/2644)); in procmgr, the cursors of
   `LIST_PROCESSES`, `LIST_CHILDREN` and `QUERY_LIVE_PROCESSES`
-  ([#2648](https://github.com/kottlerg/seraph/issues/2648)); in devmgr, the access word of a
-  `DMA_MAP` (`check_access`), the ordinal of a class request (`instance_ordinal`) and the words of a
-  `QUERY_ACPI_TABLE` and a `QUERY_ACPI_RESOURCES` (`locate_acpi_table`, `query_resources`,
-  [#2647](https://github.com/kottlerg/seraph/issues/2647)); and in svcmgr, the key of a
+  ([#2648](https://github.com/kottlerg/seraph/issues/2648)); and in svcmgr, the key of a
   `STOP_CANDIDATE` (`DeathTag::from_correlator`) and the cursors of `LIST_CANDIDATES` and
   `LIST_STOP_SOURCES` ([#2645](https://github.com/kottlerg/seraph/issues/2645)). These are examples,
   not the whole list. procmgr's split of a create's capabilities into their roles has none either

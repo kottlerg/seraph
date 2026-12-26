@@ -53,9 +53,9 @@ use std::collections::TryReserveError;
 
 use firmware::dma::{
     Confinement, DeviceReplay, DmaTable, IommuBlock, MapError, Mapping, ReservedRange, UnmapError,
-    check_access,
 };
 use firmware::pci::FileUnreached;
+use firmware::worker_request::{map_access, unmap_address};
 use ipc::devmgr_dma_labels::Op;
 use ipc::gate::{Admitted, gate};
 use ipc::recv_guard::RecvGuard;
@@ -704,7 +704,11 @@ fn serve(ep: u64, shared: &Shared)
         match req.op()
         {
             Op::Map => handle_map(&req, shared, ep, ipc_buf, &mut slot),
-            Op::Unmap => slot.set_status(unmap(shared, badge_of(&req), req.word(0))),
+            Op::Unmap => slot.set_status(
+                unmap_address(req.words()).map_or(devmgr_dma_errors::INVALID_REQUEST, |address| {
+                    unmap(shared, badge_of(&req), address)
+                }),
+            ),
             Op::Faults => slot.set(faults(shared, badge_of(&req))),
         }
     }
@@ -726,7 +730,7 @@ fn handle_map(req: &Admitted<'_, Op>, shared: &Shared, ep: u64, ipc_buf: *mut u6
         return;
     };
     let badge = badge_of(req);
-    let device_addr = match map(badge, req.word(0), cap, shared)
+    let device_addr = match map(badge, req.words(), cap, shared)
     {
         Ok(device_addr) => device_addr,
         Err(code) =>
@@ -749,11 +753,11 @@ fn handle_map(req: &Admitted<'_, Op>, shared: &Shared, ep: u64, ipc_buf: *mut u6
     }
 }
 
-/// Check a `DMA_MAP` of `cap` for the device `badge` with the access word
-/// `access`, reserve its device address, have the IOMMU driver install it for
-/// a confined device, and commit it; the device address of its first byte, or
-/// the `devmgr_dma_errors` code to reply.
-fn map(badge: u64, access: u64, cap: u64, shared: &Shared) -> Result<u64, u64>
+/// Check a `DMA_MAP` of `cap` for the device `badge` that carries `words`,
+/// reserve its device address, have the IOMMU driver install it for a confined
+/// device, and commit it; the device address of its first byte, or the
+/// `devmgr_dma_errors` code to reply.
+fn map(badge: u64, words: &[u64], cap: u64, shared: &Shared) -> Result<u64, u64>
 {
     let invalid = devmgr_dma_errors::INVALID_REQUEST;
     let tag_rights = syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).map_err(|_| invalid)?;
@@ -762,7 +766,7 @@ fn map(badge: u64, access: u64, cap: u64, shared: &Shared) -> Result<u64, u64>
     {
         return Err(invalid);
     }
-    check_access(access, tag_rights & 0xFFFF_FFFF).map_err(map_error_code)?;
+    let access = map_access(words, tag_rights & 0xFFFF_FFFF).map_err(map_error_code)?;
     let len = syscall::cap_info(cap, syscall::CAP_INFO_MEMORY_SIZE).map_err(|_| invalid)?;
     let confinement = lock(&shared.table)
         .confinement(badge)

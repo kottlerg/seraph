@@ -255,9 +255,10 @@ a policy decision, not a kernel change.
 The fault message is delivered to the handler endpoint by the kernel on the faulting
 thread's behalf. Its format is a stable cross-boundary contract.
 
-- **Label** — the reserved `FAULT_LABEL`. It proves kernel origin only on an endpoint whose
-  handler hands out no `SEND`. A handler that multiplexes client traffic on the same endpoint
-  (memmgr) attributes the message by its badge, not by the label; see [Security](#security).
+- **Label** — the reserved `FAULT_LABEL`, which only the kernel sends: it proves on any endpoint
+  that the message is a fault or an upcall the kernel delivers. It does not say whose: a handler
+  that serves clients on the same endpoint (memmgr) attributes the message by its badge; see
+  [Security](#security).
 - **Badge** — the derivation badge of the bound Endpoint cap, or, for a redirected delivery
   ([`FAULT_REPLY_REDIRECT`](#reply)), of the Endpoint cap the redirecting reply named.
 - **Data word 0** — the fault **kind**:
@@ -980,14 +981,18 @@ debugger to rebind is design intent; not yet implemented.
 ## Security
 
 The kernel synthesizes the fault delivery on the faulting thread's behalf using the bound
-endpoint; it needs no send capability to the fault endpoint to deliver a fault. A handler
-that hands out no `SEND` to its fault endpoint receives `FAULT_LABEL` only from the kernel.
-The default pager's endpoint is not such an endpoint: it is memmgr's badged client endpoint,
-and [`ProcessInfo`](process-lifecycle.md#processinfo--initinfo-handover-discipline)
-distributes it as `SEND` to every demand-paged process (`pager_endpoint_cap`). A handler that
-also serves ordinary clients on the same endpoint therefore cannot rely on the label alone: a
-client holding `SEND` can send a message bearing `FAULT_LABEL`, carrying the badge of that
-client's cap.
+endpoint; it needs no send capability to the fault endpoint to deliver a fault. No thread can
+send a fault message itself: `SYS_IPC_CALL` refuses `FAULT_LABEL` with `InvalidArgument` before
+any effect ([syscalls.md § `SYS_IPC_CALL`](../core/kernel/docs/syscalls.md#sys_ipc_call-0)), and
+a reply, which may carry any label, reaches only the caller it answers. So the reply to a message
+that carries `FAULT_LABEL` answers a thread blocked in a delivery, on any endpoint, and the
+capability of a `FAULT_REPLY_REDIRECT` is resolved and never moved to a client
+([Reply](#reply)).
+
+The label does not say whose fault it is. The default pager's endpoint is memmgr's badged client
+endpoint, and [`ProcessInfo`](process-lifecycle.md#processinfo--initinfo-handover-discipline)
+distributes it as `SEND` to every demand-paged process (`pager_endpoint_cap`), which can bind its
+own threads to it, for any class.
 
 The badge is what attributes a fault there. The fault message badge is the derivation badge of the
 Endpoint cap the binder bound, exactly the badge an ordinary send through that cap carries, so it
@@ -1007,7 +1012,7 @@ capability to its endpoint. Whether a badge value is guessable plays no part.
 A redirected delivery ([`FAULT_REPLY_REDIRECT`](#reply)) carries the derivation badge of the
 Endpoint cap the redirecting handler named, a cap that handler holds: the redirector, like a
 binder, chooses which of its caps to name, never the badge value. A redirect needs any Endpoint cap,
-as a binding does, and adds no way of sending `FAULT_LABEL` on an endpoint: the message is the
+as a binding does, and lets no thread choose what a fault message says: the message is the
 kernel's, for a fault the redirector held the reply to, and a holder of any cap to an endpoint can
 already make its own thread's faults reach it by binding. A redirector learns nothing of the
 endpoint it names and grants the target no capability; the target, like any handler, holds the

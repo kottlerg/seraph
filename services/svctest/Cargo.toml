@@ -105,13 +105,11 @@ syscall = { path = "../../shared/syscall" }
 # retyped-grant phase the code `mem_map` refuses a retyped page with, and the
 # fs_faults block server tells an exhausted page-table pool from a bad cap.
 # `MSG_CAP_SLOTS_MAX`: the memmgr stray-cap flood attaches a full cap-slot
-# set to each message. `FAULT_LABEL`, `FAULT_KIND_EXCEPTION`, and
-# `FAULT_REPLY_KILL`: its forged-fault case sends a fault-shaped request
-# and expects the KILL reply. `SYS_THREAD_SET_FAULT_HANDLER` and
-# `FAULT_CLASS_ALL`: the pager forged-badge phase issues the raw bind.
-# `FAULT_KIND_VM`, `FAULT_ACCESS_*`, `FAULT_REPLY_RESUME`, and
-# `FAULT_REPLY_FORWARD`: the pager refused-access phase forges VM faults and
-# expects RESUME or FORWARD.
+# set to each message. `SYS_THREAD_SET_FAULT_HANDLER` and `FAULT_CLASS_VM`:
+# the pager forged-badge phase issues the raw bind.
+# `FAULT_KIND_VM`, `FAULT_ACCESS_*`, `FAULT_LABEL` and `FAULT_REPLY_RESUME`:
+# the refused-access phase's child handles its own forwarded page faults, and
+# the swap fixture calls memmgr with a fault message, which the kernel refuses.
 # `PAGE_SIZE`: the argv/env refusal cell declares a header one byte past its
 # one-page cap, and the verified-read phase counts the copy's pages.
 # `SyscallError` also: the pmu_authority phase matches the codes the open of

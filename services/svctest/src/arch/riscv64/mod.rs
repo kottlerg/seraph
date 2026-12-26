@@ -4,8 +4,8 @@
 // services/svctest/src/arch/riscv64/mod.rs
 
 //! riscv64 register-file layout, as `SYS_THREAD_READ_REGS` fills it, with the
-//! registers a syscall reads, the exit reason of a store page fault, and the
-//! process name of the machine's RTC driver.
+//! registers a syscall reads, the exit reason of a store page fault, an illegal
+//! instruction, and the process name of the machine's RTC driver.
 
 /// Bytes of the register file.
 pub const REGS_SIZE: usize = syscall_abi::REGS_RISCV64_SIZE;
@@ -39,3 +39,17 @@ pub const STORE_PAGE_FAULT: u64 = 15;
 /// The RTC driver's process name: its install path, which devmgr creates it
 /// with as its `argv[0]`.
 pub const RTC_DRIVER_NAME: &[u8] = b"/system/services/drivers/goldfish-rtc";
+
+/// Execute `unimp`, which raises an illegal-instruction exception; the thread never returns from it.
+pub fn illegal_instruction() -> !
+{
+    loop
+    {
+        // SAFETY: `unimp` raises the exception and does nothing else: it has no
+        // operands and touches no memory or stack. The trap is the intended
+        // effect.
+        unsafe {
+            core::arch::asm!("unimp", options(nomem, nostack));
+        }
+    }
+}

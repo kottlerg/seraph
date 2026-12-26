@@ -192,6 +192,7 @@ pub mod numa_refill;
 pub mod object_io;
 pub mod oom;
 pub mod pager;
+pub mod pager_declines;
 pub mod pipes;
 pub mod pipestress;
 pub mod pmu;
@@ -307,6 +308,14 @@ fn ipc_phases(out: &mut Vec<Phase>)
     out.extend_from_slice(ns_replies::phases());
 }
 
+/// The phases of demand paging: the faults memmgr backs, then those it
+/// declines, in order.
+fn pager_phases(out: &mut Vec<Phase>)
+{
+    out.extend_from_slice(pager::phases());
+    out.extend_from_slice(pager_declines::phases());
+}
+
 /// The phases of a child's pipes and of std's use of them, in order.
 fn stdio_phases(out: &mut Vec<Phase>)
 {
@@ -351,7 +360,7 @@ fn ordered() -> Vec<Phase>
     ipc_phases(&mut out);
     out.extend_from_slice(devmgr::phases());
     out.extend_from_slice(iommu_gate::phases());
-    out.extend_from_slice(pager::phases());
+    pager_phases(&mut out);
     out.extend_from_slice(budget::phases());
     out.extend_from_slice(node_handle::phases());
     out.extend_from_slice(charge_node::phases());

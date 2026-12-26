@@ -89,6 +89,7 @@ pub fn dispatch(role: &str)
     phases::no_receiver::reentry_main(role);
     phases::random::reentry_main(role);
     phases::memmgr::reentry_main(role);
+    phases::pager_declines::reentry_main(role);
     phases::budget::reentry_main(role);
     phases::node_handle::reentry_main(role);
     phases::charge_node::reentry_main(role);

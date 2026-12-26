@@ -82,7 +82,7 @@
 //! The DMA gate phase asserts that the fixture refuses the requests its own
 //! table (`ipc::test_dma_labels::TABLE`) does not admit, as the on-demand bind
 //! phase asserts of the `test-fault` fixture at ordinal 1: an unknown label, a
-//! forged fault message, and a word or a cap on a label, none of which takes
+//! fault delivered to it, and a word or a cap on a label, none of which takes
 //! one. It then takes a copy of the fixture's SEND on devmgr's DMA
 //! endpoint (`DMA_SEND_COPY`) and asserts that devmgr refuses through it the
 //! requests its table (`ipc::devmgr_dma_labels::TABLE`) does not admit, each
@@ -590,7 +590,7 @@ fn call_fixture(cap: u64, label: u64) -> Result<ipc::IpcMessage, i64>
 }
 
 /// The test-only driver `server` refuses, on `send`, each request its `table`
-/// does not admit: a label it does not serve, a forged fault message, and a data
+/// does not admit: a label it does not serve, a fault delivered to it, and a data
 /// word or a capability on any of `labels`, every one it serves, none of which
 /// takes one. devmgr's SENDs carry `GRANT`.
 fn assert_fixture_gate<Op: Copy>(

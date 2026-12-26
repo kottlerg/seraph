@@ -2007,8 +2007,8 @@ mod tests
         assert_eq!(served(unused), [0u64; 0]);
     }
 
-    // Defect caught: a forged fault carrying capabilities reaching the fault
-    // handler, or a fault on a handle's badge.
+    // Defect caught: a fault carrying capabilities, which no kernel delivery
+    // does, reaching the fault handler, or a fault on a handle's badge.
     #[test]
     fn a_fault_is_served_on_a_client_badge_with_no_capability()
     {

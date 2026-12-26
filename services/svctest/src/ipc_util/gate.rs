@@ -19,21 +19,70 @@
 //! none; the gate checks the capability count last, so only the refusal of too
 //! many capabilities needs `GRANT`.
 //!
-//! A refused fault message is answered with the kernel's kill reply, which
-//! carries no reason, since the kernel reads any other reply to a fault as an
-//! answer to it.
+//! The gate answers a fault message it refuses with the kernel's kill reply,
+//! which carries no reason, since the kernel reads any other reply to a fault as
+//! an answer to it. No call can carry the fault label (core/kernel/docs/syscalls.md
+//! § `SYS_IPC_CALL`), so that check has a thread of svctest's fault on the cap.
+
+use std::os::seraph::startup_info;
+use std::os::seraph::thread::BuilderExt;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use ipc::IpcMessage;
-use ipc::gate::{FAULT_WORDS, Layout, REQUEST_REFUSED, Refusal, Row, Table, refusal_of};
+use ipc::gate::{Layout, REQUEST_REFUSED, Refusal, Row, Table, refusal_of};
 use namespace_protocol::driver::{self, DriverLayout, DriverOp};
-use syscall_abi::{
-    FAULT_LABEL, FAULT_REPLY_KILL, MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, SyscallError,
-};
+use syscall_abi::{FAULT_CLASS_VM, MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, SyscallError};
 
 /// Bound on the call that checks an endpoint has no Receive right left: a
 /// bound for a hang, not a timing. The call fails at once with `NoReceiver`,
 /// and waits the bound out only when the server kept the Receive right.
 const PROBE_BOUND_MS: u32 = 30_000;
+
+/// Bound on the refusal of a fault: a bound for a hang, not a timing. The
+/// thread that faults is answered once, and waits the bound out only when the
+/// server's reply had it fault again.
+const FAULT_BOUND: Duration = Duration::from_secs(30);
+
+/// Stack the thread that faults has backed before it starts, so that it takes no
+/// fault but the one it makes while its faults go to the server: past the two
+/// syscalls it makes then.
+const FAULT_STACK_TOUCH: usize = 16 * 1024;
+
+/// Bytes the faulting syscall asks for.
+const FAULT_LEN: usize = 8;
+
+/// What [`fault_through`] saw.
+struct FaultThrough
+{
+    /// The bind of the thread's virtual-memory class to the server's endpoint.
+    bound: Result<(), i64>,
+    /// The syscall whose copy faulted.
+    copied: Result<u64, i64>,
+    /// The bind back to memmgr.
+    back: Result<(), i64>,
+}
+
+/// Bind this thread's virtual-memory class to `send`, have the kernel write to
+/// the page at `va`, and bind the class back to memmgr. The thread's stack is
+/// backed, and nothing here allocates, so no other fault of its reaches the
+/// server.
+fn fault_through(send: u64, va: u64) -> FaultThrough
+{
+    let own = std::os::seraph::thread::current_thread_cap();
+    let pager = startup_info().pager_endpoint_cap;
+    let bound = syscall::thread_set_fault_handler(own, send, FAULT_CLASS_VM);
+    // SAFETY: `va` is a page this process reserved and backs with nothing, so
+    // no reference covers it, and the kernel refuses the copy unless the
+    // handler bound above resolves its fault.
+    let copied = unsafe { syscall::getrandom_raw(va as *mut u8, FAULT_LEN) };
+    let back = syscall::thread_set_fault_handler(own, pager, FAULT_CLASS_VM);
+    FaultThrough {
+        bound,
+        copied,
+        back,
+    }
+}
 
 /// The gate of one endpoint, as a phase checks its refusals.
 pub struct GateCheck<'a, Op: 'static, L>
@@ -173,20 +222,53 @@ impl<Op: Copy, L: Layout> GateCheck<'_, Op, L>
         self.refuses_probed(label, words, caps, Refusal::MissingRight);
     }
 
-    /// A forged fault message, on a badge the table serves no fault on, is
-    /// refused.
+    /// A fault delivered on the cap, whose badge the table serves no fault on,
+    /// is refused with `FAULT_REPLY_KILL`: a thread of svctest's binds its
+    /// virtual-memory class to the endpoint, as any holder of a cap on it may,
+    /// and has the kernel write to a page nothing backs. A refusal fails that
+    /// syscall with `InvalidAddress` and leaves the thread running
+    /// (docs/fault-handling.md § Kernel Copies). Any reply the kernel reads as
+    /// a resume makes the thread fault again without end, which
+    /// [`FAULT_BOUND`] turns into a failure.
     pub fn refuses_fault(&self)
     {
-        let words = usize::from(FAULT_WORDS.most());
-        self.refused_probed(FAULT_LABEL, words, MSG_CAP_SLOTS_MAX, None);
+        let (send, phase, server) = (self.send, self.phase, self.server);
+        let page = std::os::seraph::reserve_pages(1)
+            .unwrap_or_else(|e| panic!("{phase}: reserving a page to fault on failed: {e:?}"));
+        let va = page.va_start();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .spawn_backed::<FAULT_STACK_TOUCH, _, _>(move || {
+                let _ = tx.send(fault_through(send, va));
+            })
+            .unwrap_or_else(|e| panic!("{phase}: spawning the faulting thread failed: {e}"));
+        let seen = rx.recv_timeout(FAULT_BOUND).unwrap_or_else(|e| {
+            panic!("{phase}: {server} did not refuse a fault within {FAULT_BOUND:?} ({e})")
+        });
+        let _ = thread.join();
+        std::os::seraph::unreserve_pages(page);
+        assert_eq!(
+            seen.bound,
+            Ok(()),
+            "{phase}: binding a thread's faults to {server}"
+        );
+        assert_eq!(
+            seen.copied,
+            Err(SyscallError::InvalidAddress as i64),
+            "{phase}: {server} did not refuse a fault"
+        );
+        assert_eq!(
+            seen.back,
+            Ok(()),
+            "{phase}: binding a thread's faults back to memmgr"
+        );
     }
 
     /// The request of `label` with the data words `words` and the
-    /// capabilities `caps` is refused for `reason`, `None` for the refusal of a
-    /// fault message, by a reply that carries no cap. The gate deletes `caps`.
-    /// Its own frame holds the message.
+    /// capabilities `caps` is refused for `reason`, by a reply that carries no
+    /// cap. The gate deletes `caps`. Its own frame holds the message.
     #[inline(never)]
-    fn refuses(&self, label: u64, words: &[u64], caps: &[u64], reason: Option<Refusal>)
+    fn refuses(&self, label: u64, words: &[u64], caps: &[u64], reason: Refusal)
     {
         let mut builder = IpcMessage::builder(label).words(0, words);
         for &held in caps
@@ -200,7 +282,7 @@ impl<Op: Copy, L: Layout> GateCheck<'_, Op, L>
             .unwrap_or_else(|e| panic!("{phase}: call of {server}'s label {label:#x} failed: {e}"));
         assert_eq!(
             (reply.label, refusal_of(&reply)),
-            (reason.map_or(FAULT_REPLY_KILL, |_| REQUEST_REFUSED), reason),
+            (REQUEST_REFUSED, Some(reason)),
             "{phase}: {server}'s label {label:#x} with {} data words and {} caps replied {:#x} \
              with data[0] {}",
             words.len(),
@@ -260,13 +342,6 @@ impl<Op: Copy, L: Layout> GateCheck<'_, Op, L>
     /// of `caps` fresh endpoints, none on a cap without `GRANT`, is refused for
     /// `reason`, and each Receive right is gone once it is.
     fn refuses_probed(&self, label: u64, words: usize, caps: usize, reason: Refusal)
-    {
-        self.refused_probed(label, words, caps, Some(reason));
-    }
-
-    /// [`Self::refuses_probed`], `reason` `None` for the refusal of a fault
-    /// message.
-    fn refused_probed(&self, label: u64, words: usize, caps: usize, reason: Option<Refusal>)
     {
         let (phase, server) = (self.phase, self.server);
         let caps = if self.grants() { caps } else { 0 };

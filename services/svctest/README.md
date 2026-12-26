@@ -46,8 +46,8 @@ services/svctest/
     ├── suspend.rs             # Threads suspended, redirected and killed through an upcall
     ├── arch/
     │   ├── mod.rs             # Arch dispatch: the one file with `cfg(target_arch)`
-    │   ├── x86_64/mod.rs      # Register-file size and instruction-pointer offset
-    │   └── riscv64/mod.rs     # Register-file size and instruction-pointer offset
+    │   ├── x86_64/mod.rs      # Register-file layout, an illegal instruction, RTC driver name
+    │   └── riscv64/mod.rs     # Register-file layout, an illegal instruction, RTC driver name
     ├── ipc_util/
     │   ├── mod.rs             # Raw-IPC helpers shared across phase modules
     │   ├── fs.rs              # `FS_*` wire transactions
@@ -147,12 +147,13 @@ services/svctest/
         │                      #   those drivers and the RTC's; serial registrations; hwrng
         │                      #   read; hwrng killed and restarted
         ├── pager.rs           # Demand paging: backed, declined, pinned; forged-badge bind;
-        │                      #   refused access; page-table drain; teardown;
+        │                      #   page-table drain; teardown;
         │                      #   faults and a CSpace top-up on a fragmented pool; the
         │                      #   fault window of ascending, descending, sparse and
         │                      #   interleaved touches; a
         │                      #   sparse large region; concurrent faults of one
         │                      #   process per CPU
+        ├── pager_declines.rs  # Refused access and exceptions, declined by memmgr
         ├── budget.rs          # Create-time memory max: clamp, grants to it, LIMIT, decline 10,
         │                      #   pages back after the destroy; reserve and max refusals
         ├── node_handle.rs     # memmgr node handles: gate refusals, sub-node clamp, a max set
@@ -565,7 +566,7 @@ on `caps[7]` to answer `NO_LOCATION` at ordinal 0, the serial driver's UART bein
 The drivers request-gate phase takes granted SENDs on the serial, input, virtio-rng and RTC drivers'
 endpoints through `caps[7]`, `caps[8]`, `caps[16]` and `caps[19]` (`QUERY_DEVICE`), and requires
 each driver's gate to refuse, as `GateCheck` (`ipc_util/gate.rs`) checks it, a label the driver does
-not serve, a forged fault message, and a word or a cap more or fewer than each of its labels admits,
+not serve, a real fault message, and a word or a cap more or fewer than each of its labels admits,
 the caps deleted. A `SERIAL_WRITE_BYTES` admits every word a message carries, so for it the phase
 checks that the driver answers `BAD_LENGTH` to one whose words do not carry its length. The
 framebuffer driver is reached through a SEND from `caps[13]`, which has no right, so its gate shows
@@ -1295,6 +1296,8 @@ unmatched token falls through to the normal run.
 | `random-diverge-child`      | `random`       | `random` (per-process hash seed)            |
 | `aslr-layout-diverge-child` | `random`       | `aslr-layout` (per-process layout tuple)    |
 | `stale-map-child`           | `unmount`      | `vfsd_unmount_stale_mapping` (mapped page)  |
+| `pager-refused-access`      | `pager_declines` | `pager_refused_access_declined` (fetches from a read-write page) |
+| `pager-exception`           | `pager_declines` | `pager_exception_declined` (its illegal instruction sent to memmgr) |
 | `budget-child`              | `budget`       | `procmgr_memory_max` (4096-page max)        |
 | `node-handle-child`         | `node_handle`  | `memmgr_node_handles` (max set by handle)   |
 | `node-reclaim-child`        | `node_reclaim` | `memmgr_node_reclaim` (fills a region, parks) |

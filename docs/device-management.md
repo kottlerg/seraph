@@ -552,13 +552,15 @@ whose unit stalls answers `HARDWARE_TIMEOUT` first) is destroyed by the thread t
 as is one whose reply is none the protocol allows: what the call did to the tables is not known, and
 a restart rebuilds them from devmgr's records. A destroy posts no death, so that thread marks the
 client restarting, posts the end to the instance's death watch, and hands it to the control thread,
-which restarts the driver as after a kill. No device but one
-whose replay is refused loses a mapping by it, since the units go on translating through the
-destroyed instance's tables until the commit. An instance that dies after its commit but before
-devmgr serves it is marked so by its watch, and devmgr then marks the client restarting rather than
-serving it. A death by a fault or a kill (the process's exit reason, as procmgr gives it on devmgr's
-process handle for the driver, `EXIT_FAULT_BASE` and above) is restarted; an exit of its own is the
-driver's decision to stop serving, and devmgr fails closed (below).
+which restarts the driver as after a kill. No device but one whose replay is refused loses a mapping
+by it, since the units go on translating through the destroyed instance's tables until the commit.
+An instance that dies after its commit but before devmgr serves it is marked so by its watch, and
+devmgr then marks the client restarting rather than serving it. A boot instance that dies after its
+ready report, before or after its settle ends, is a serving instance that died: devmgr restarts the
+driver before it sets up interrupt remapping or binds a device. A death by a fault or a kill (the
+process's exit reason, as procmgr gives it on devmgr's process handle for the driver,
+`EXIT_FAULT_BASE` and above) is restarted; an exit of its own is the driver's decision to stop
+serving, and devmgr fails closed (below).
 
 **Attempt.** The control thread restarts the driver in a settle batch of its own. Each attempt is
 charged to the driver's restart budget (`RESTART_BURST` in `RESTART_WINDOW_NS`,
@@ -568,10 +570,13 @@ copy over the same units, with a new service endpoint and each unit flagged to b
 each unit translating from its anchor, or it reports no ready; it leaves translation and, on VT-d,
 interrupt remapping on, replaces only the unit's command queue (VT-d's invalidation queue) and, on
 RISC-V, its fault queue, and builds into staging root pages of its own. Once it reports ready with
-the unit widths the boot instance reported (`QUERY_UNIT`), devmgr replays its records into it: for
-each confined device of the `DmaTable`, `ATTACH` with the recorded handle and domain ID,
-`MAP_RESERVED` for each reserved range, `MAP_MSI` for each interrupt file it reaches (riscv64), and
-`MAP` for each mapping it may reach, standing or with its unmap in flight; on VT-d, `REMAP_SETUP` on
+every unit width devmgr knows, those the boot instance reported (`QUERY_UNIT`), devmgr replays its
+records into it: for each confined device of the `DmaTable`, `ATTACH` with the recorded handle and
+domain ID, `MAP_RESERVED` for each reserved range, `MAP_MSI` for each interrupt file it reaches
+(riscv64), and `MAP_HELD` for each mapping it may reach, standing or with its unmap in flight, which
+names the mapping by the physical base and length devmgr recorded when it held the frames, with no
+cap, since the driver that lent the frames may have revoked its cap, which withdraws no mapping; the
+instance takes it only between its adoption of the units and its commit. On VT-d, `REMAP_SETUP` on
 the kept table, then `REMAP_SET` for each entry set. `COMMIT` then copies each staged root entry
 into the anchor, one aligned 64-bit store per entry wherever the old entry matches devmgr's records,
 so a function sees either its old or its new context, both of which translate as devmgr's records
@@ -579,21 +584,23 @@ say, and runs a global invalidation with drain; on VT-d it then clears each rema
 since the restart. With no table in devmgr's records, it turns interrupt remapping off instead: a
 `REMAP_SETUP` the dead instance did not answer can have turned it on, which blocks every interrupt
 message in the format the kernel then still uses, and devmgr holds that table's pages for the boot,
-since a unit may read them. The replay's calls and the commit share one answer bound. From the
-commit the instance serves: every call waiting for the restart is made on it, as is a `MAP` or
-`UNMAP` the dead instance answered or left unanswered, and devmgr destroys every dead instance and
-releases its hold, now that no unit walks its pages, and logs the restart with the domains and
-mappings rebuilt and the holds released.
+since a unit may read them. A driver that died before devmgr set remapping up is restarted so, and
+devmgr's `REMAP_SETUP` to the instance that serves then sets a new table up. The replay's calls and
+the commit share one answer bound. From the commit the instance serves: every call waiting for the
+restart is made on it, as is a `MAP` or `UNMAP` the dead instance answered or left unanswered, and
+devmgr destroys every dead instance and releases its hold, now that no unit walks its pages, and
+logs the restart with the domains and mappings rebuilt and the holds released.
 
 **Failure.** A device whose replay fails has its driver withdrawn without a restart: devmgr blocks
 the domain again when a step after its `ATTACH` is refused, so the domain is absent from the new
 tables and the device is blocked once the commit is made. An attempt fails when its instance does
-not report ready, reports other widths, refuses that block, is refused the remapping table or an
-entry, or fails `COMMIT`: the units stay on the tables they translate through, the instance is
-destroyed and its hold kept, since its queues may have been walked, and the next attempt follows.
-When the restart budget is spent, devmgr no longer holds what a restart needs, or the death was an
-exit of the driver's own, devmgr fails closed: it logs once, refuses every later `DMA_MAP` of every
-confined device, and withdraws the driver of every confined device.
+not report ready, reports other widths, answers an `ATTACH` with another handle or domain ID than it
+named, refuses that block, is refused the remapping table or an entry, or fails `COMMIT`: the units
+stay on the tables they translate through, the instance is destroyed and its hold kept, since its
+queues may have been walked, and the next attempt follows. When the restart budget is spent, devmgr
+no longer holds what a restart needs, or the death was an exit of the driver's own, devmgr fails
+closed: it logs once, refuses every later `DMA_MAP` of every confined device, and withdraws the
+driver of every confined device.
 
 devmgr deletes a dead instance's endpoint and event queue once a later instance has committed,
 which ends the thread that answered the endpoint; a thread still holding the endpoint fails its
@@ -607,8 +614,10 @@ No DMA-capable driver reads a physical address, and none can: every address it p
 device address `DMA_MAP` returns for an unconfined device, which is the frames' physical address by
 necessity. Two processes read physical addresses, devmgr and the IOMMU driver, the phys-class
 processes: devmgr turns a driver's cap into a device mapping, reading the frames' physical base for
-an unconfined device, and the IOMMU driver programs its units with the physical addresses of its own
-table pages and of every frame `MAP` installs. init creates devmgr, and devmgr the IOMMU driver,
+an unconfined device's address, and for a confined device to record it with the mapping once its
+hold maps the frames, for a restarted IOMMU driver (§ IOMMU Driver Restart); and the IOMMU driver
+programs its units with the physical addresses of its own table pages, of every frame `MAP` installs
+and of every one `MAP_HELD` names. init creates devmgr, and devmgr the IOMMU driver,
 with `procmgr_labels::CREATE_PHYS_ACCESS`, so memmgr's grants to them keep the Memory `Phys` right
 ([capability-model.md](capability-model.md#memory) § Memory); every other process's grants, every
 device driver's included, lack it, and memmgr's grant reply names its runs by opaque region ids,

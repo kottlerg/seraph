@@ -67,6 +67,24 @@ pub enum Start
     Adopt,
 }
 
+impl Start
+{
+    /// Whether an interrupt remapping table given now is the one the units
+    /// remap from already, to be adopted with its entries
+    /// ([`Backend::remap_enable`]): for an adopting driver until its commit
+    /// (`committed`). A commit with no table set up turns remapping off, so
+    /// one given later is a new table, as on a driver that did not adopt.
+    #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "`committed` is data: whether the backend has committed its tables"
+    )]
+    pub const fn adopts_table(self, committed: bool) -> bool
+    {
+        matches!(self, Self::Adopt) && !committed
+    }
+}
+
 /// How a mapping lets the device reach its frames ([`Backend::map`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access
@@ -232,14 +250,15 @@ pub trait Backend
     /// return on, an interrupt message reaches a CPU only through an entry
     /// [`Self::remap_set`] made. `extended` asks for 32-bit destinations;
     /// the return says whether every unit gave them. A backend that
-    /// adopted its units instead requires every unit to be remapping from
-    /// `table` already, in the destination width this call would give, and
-    /// adopts the table with its entries as they stand.
+    /// adopted its units instead requires, until [`Self::commit`], every unit
+    /// to be remapping from `table` already, in the destination width this
+    /// call would give, and adopts the table with its entries as they stand
+    /// ([`Start::adopts_table`]).
     ///
     /// # Errors
     /// [`BackendError::Invalid`] from a family that does not remap
-    /// interrupts, when a unit offers no interrupt remapping, or, adopting,
-    /// when a unit does not remap from `table`;
+    /// interrupts, when a unit offers no interrupt remapping, or, adopting
+    /// the table, when a unit does not remap from it;
     /// [`BackendError::OutOfMemory`] when the table cannot be mapped;
     /// [`BackendError::Timeout`] when a unit does not complete a command,
     /// after which any unit may be remapping. Any other error leaves every
@@ -280,4 +299,21 @@ pub trait Backend
     /// # Errors
     /// As [`Self::remap_set`].
     fn remap_clear(&mut self, handle: u16) -> Result<(), BackendError>;
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::Start;
+
+    // Defect caught: a driver restarted before remapping was ever set up
+    // refused, after its commit, every table, so remapping stayed off.
+    #[test]
+    fn a_table_is_adopted_only_before_an_adopting_drivers_commit()
+    {
+        assert!(Start::Adopt.adopts_table(false));
+        assert!(!Start::Adopt.adopts_table(true));
+        assert!(!Start::Reset.adopts_table(false));
+        assert!(!Start::Reset.adopts_table(true));
+    }
 }

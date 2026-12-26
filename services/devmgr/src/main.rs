@@ -196,6 +196,17 @@ fn main() -> !
     {
         d.set_iommu(Arc::clone(i));
     }
+    recover_boot_iommu(
+        &registry,
+        &mut bind::Carve {
+            caps: &mut caps,
+            irq_range: &mut irq_range,
+            catalog: &mut catalog,
+            bridges: acpi.bridges(),
+        },
+        &mut watch,
+        ipc_buf,
+    );
 
     // The PCI Express hotplug slots the scan found, taken while the IOMMU
     // pass's records are the only ones bound, none managed until its grant
@@ -565,6 +576,45 @@ fn restart_iommu_if_due(
     }
 }
 
+/// Restart the boot instance of the IOMMU driver when it died, or devmgr
+/// destroyed it, once it had reported ready, before interrupt remapping is
+/// set up on it and the boot batch attaches its devices: each of those calls
+/// is made once, on the instance then serving. The instance's own death
+/// watch can report the death before devmgr's death queue holds its post, on
+/// which the restart runs, so the post is waited for, up to
+/// [`iommu::DEATH_REPORT_WAIT`].
+fn recover_boot_iommu(
+    registry: &Registry,
+    tables: &mut bind::Carve,
+    watch: &mut settle::DriverWatch,
+    ipc_buf: *mut u64,
+)
+{
+    let Some(iommu) = tables.caps.iommu.clone()
+    else
+    {
+        return;
+    };
+    let deadline = std::time::Instant::now().checked_add(iommu::DEATH_REPORT_WAIT);
+    loop
+    {
+        registry.withdraw_deaths(watch, &mut tables.caps.slot_bars, ipc_buf);
+        let left = deadline.map_or(core::time::Duration::ZERO, |end| {
+            end.saturating_duration_since(std::time::Instant::now())
+        });
+        if registry.lock().jobs.iommu || !iommu.client().restarting() || left.is_zero()
+        {
+            break;
+        }
+        let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+        if watch.wait(Some(left_ms)).is_err()
+        {
+            break;
+        }
+    }
+    restart_iommu_if_due(registry, tables, watch, ipc_buf);
+}
+
 /// Restart the IOMMU driver ([`iommu::Iommu::restart`]), and withdraw,
 /// without a restart, the driver of each device whose domain the restarted
 /// instance did not rebuild, which it now blocks. A refused or failed restart
@@ -585,7 +635,7 @@ fn restart_iommu(
     {
         Ok(replayed) =>
         {
-            for badge in replayed.failed
+            for (badge, _) in replayed.failed
             {
                 registry.withdraw_unconfined(badge, &mut tables.caps.slot_bars, ipc_buf);
             }
@@ -2787,9 +2837,7 @@ impl ServedDrivers
     }
 }
 
-/// Settle `batch` against `watch` and serve its drivers: withdraw, in the
-/// served classes, every driver whose death the settle takes outside the
-/// batch, then revoke the batch's private endpoint and serve the batch
+/// Settle `batch` against `watch` ([`settle_roster`]) and serve its drivers
 /// ([`Registry::serve`]). A withdrawal gives its device's BAR caps back to
 /// the held BAR pages `held`.
 #[expect(
@@ -2808,15 +2856,42 @@ fn settle_batch(
     ipc_buf: *mut u64,
 )
 {
-    let mut on_other_death = |post| registry.withdraw_dead(post, held, ipc_buf);
-    let end = batch.settle(
-        watch,
+    settle_roster(
+        batch,
         &mut roster,
+        watch,
         catalog,
-        ipc_buf,
-        &mut on_other_death,
+        registry,
+        held,
         bound,
+        ipc_buf,
     );
+    registry.serve(roster, held, ipc_buf);
+}
+
+/// Settle `batch`, whose drivers `roster` records, against `watch`:
+/// withdraw, in the served classes, every driver whose death the settle takes
+/// outside the batch, then revoke the batch's private endpoint. The caller
+/// serves the roster ([`Registry::serve`]). A withdrawal gives its device's
+/// BAR caps back to the held BAR pages `held`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the settle takes the batch, its roster, the death watch, the catalog, the registry, \
+              the held BAR pages its withdrawals give back to, and its bound"
+)]
+fn settle_roster(
+    batch: settle::SettleBatch,
+    roster: &mut Roster<SpawnedDriver>,
+    watch: &mut settle::DriverWatch,
+    catalog: &DeviceCatalog,
+    registry: &Registry,
+    held: &mut SpanTable<u64>,
+    bound: core::time::Duration,
+    ipc_buf: *mut u64,
+)
+{
+    let mut on_other_death = |post| registry.withdraw_dead(post, held, ipc_buf);
+    let end = batch.settle(watch, roster, catalog, ipc_buf, &mut on_other_death, bound);
     if end == firmware::roster::SettleEnd::TimedOut
     {
         std::os::seraph::log!(
@@ -2825,7 +2900,6 @@ fn settle_batch(
         );
     }
     drop(batch);
-    registry.serve(roster, held, ipc_buf);
 }
 
 /// Spawn and settle the boot batch: the boot pass over every record

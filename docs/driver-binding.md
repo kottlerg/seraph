@@ -175,17 +175,18 @@ is the bootstrap closure ([boot-media.md](boot-media.md) § The Bootstrap Closur
 does, so no bundle list names one. Every other table is read by devmgr from the root filesystem.
 svcmgr hands devmgr the tables' directory with `SET_DRIVERS_DIR`, beside the drivers directory
 (`LOOKUP | READ | READDIR`; absent when the directory is, as on x86-64), and devmgr's
-drivers-directory job, before its pass, lists it and reads each table through procmgr's verified
-read (`procmgr_labels::READ_VERIFIED`): procmgr copies the file into frames charged to devmgr,
-verifies the copy in the data role under the table's install path, and returns the body read-only.
-The directory is read up to three times (`TABLE_READINGS`) when a reading found no table of the
-machine and the listing, or the read of a table, failed with an error a later one can outlive.
-devmgr parses only that body (`firmware::platform::parse_body`), since a table grants a driver
-register ranges, I/O ports and interrupt lines, and can grant native hotplug control
-([signing.md](signing.md) § Which Stage Verifies What, § Verifier Discipline). A table procmgr
-refuses, or whose body is not a table, is logged and passed over. devmgr appends the matching
-table's device records after the records it enumerated at boot, and deletes the directory cap; the
-pass that follows binds them, `qemu-virt.platform`'s RTC among them.
+drivers-directory job, before its pass, lists it, passes over an entry whose name is not one path
+component (`namespace_protocol::validate_name`), logged, since the file server chose it, and reads
+each table through procmgr's verified read (`procmgr_labels::READ_VERIFIED`): procmgr copies the
+file into frames charged to devmgr, verifies the copy in the data role under the table's install
+path, and returns the body read-only. The directory is read up to three times (`TABLE_READINGS`)
+when a reading found no table of the machine and the listing, or the read of a table, failed with an
+error a later one can outlive. devmgr parses only that body (`firmware::platform::parse_body`),
+since a table grants a driver register ranges, I/O ports and interrupt lines, and can grant native
+hotplug control ([signing.md](signing.md) § Which Stage Verifies What, § Verifier Discipline). A
+table procmgr refuses, or whose body is not a table, is logged and passed over. devmgr appends the
+matching table's device records after the records it enumerated at boot, and deletes the directory
+cap; the pass that follows binds them, `qemu-virt.platform`'s RTC among them.
 
 A table that does describe a device the root mount needs is a boot module of the bundle, by its
 install path, which the bootloader verified in the boot-module role; init forwards it to devmgr with

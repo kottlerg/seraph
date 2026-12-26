@@ -31,7 +31,10 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   its access needs, that a range is page-aligned, nonempty, within the unit's width, and clear of
   the domain's other ranges, and the bounds on domains and ranges
   ([docs/limits.md](../../../../docs/limits.md)). It keeps a mapped cap while its range is installed
-  and deletes it at `UNMAP`, at `BLOCK`, or at once on a refusal. A `MAP_RESERVED` range, a
+  and deletes it at `UNMAP`, at `BLOCK`, or at once on a refusal. A `MAP_HELD` range, one devmgr
+  recorded and holds the frames of, comes with its physical address and no cap, is taken only
+  between an adoption and its `COMMIT` with the checks of a `MAP`, and is withdrawn like one by
+  `UNMAP` and `BLOCK`. A `MAP_RESERVED` range, a
   firmware-reserved range devmgr names by its physical address, is installed at that address,
   read-write, with no cap; `UNMAP` refuses it and `BLOCK` withdraws it. A `MAP_MSI` page, an
   interrupt file devmgr names by its physical address, is installed the same way by the family's
@@ -62,7 +65,7 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
 - **Physical bases.** A `MAP` request carries a driver's frames, whose caps lack the Memory `Phys`
   right, so `KernelCaps` reads their physical bases presenting a credential: a page the driver
   takes from memmgr at startup (`KernelCaps::new`), which keeps the right because devmgr spawns
-  the driver phys-class
+  the driver phys-class. A `MAP_HELD` names the base devmgr read the same way
   ([docs/device-management.md](../../../../docs/device-management.md#physical-addresses)
   § Physical Addresses).
 - **Slots.** The driver keeps the cap of each mapped range, so its `CSpace` grows with the ranges
@@ -75,22 +78,23 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   blocked. A driver that dies after a unit's translation is on leaves the unit translating through
   its tables, which devmgr's restarted instance adopts (Restart below).
 - **Restart.** A driver devmgr restarts starts with `FLAG_ADOPT` on its units (`Start::Adopt`,
-  `Units::adopting`), and each unit must be translating from its anchor, or the backend refuses
-  it and the driver does not report ready. The backend leaves translation, and on VT-d interrupt
+  `Units::adopting`), and each unit must be translating from its anchor, or the backend refuses it
+  and the driver does not report ready. The backend leaves translation, and on VT-d interrupt
   remapping, on, replaces only the unit's queues, and builds every attach under a staging root of
   its own, so the unit keeps translating through the dead instance's tables. devmgr replays its
-  records in: each `ATTACH` names the handle and domain ID the function held, each `REMAP_SETUP`
-  gives the table the units already remap from, which the backend adopts as it stands, and a
-  `REMAP_SET` is recorded. `COMMIT` (`Backend::commit`), accepted once from a driver that
-  adopted its units, copies each staged root entry into the unit's anchor by the write rule of
-  `anchor.rs`, then invalidates each unit's translation caches, draining the device accesses in
-  flight; on VT-d it then makes not present each remapping entry not set since the adoption, or
-  turns interrupt remapping off when no `REMAP_SETUP` was made since. The
-  rule orders each entry's stores so a unit reads the old or the new entry, both holding the same
-  ranges under the same domain ID: a differing word alone is one aligned 64-bit store, a valid
-  entry made not valid stores its valid word first, a new one its valid word last, and an entry
-  that differs in several words is made not valid and invalidated first. From the reply on no unit
-  reaches a page of the dead instance's. A boot instance builds directly beneath the anchor.
+  records in: each `ATTACH` names the handle and domain ID the function held, a `REMAP_SETUP` gives
+  the table the units already remap from, which the backend adopts as it stands, and a `REMAP_SET`
+  is recorded. A `REMAP_SETUP` after the commit gives a new table (`Start::adopts_table`). `COMMIT`
+  (`Backend::commit`), accepted once from a driver that adopted its units, copies each staged root
+  entry into the unit's anchor by the write rule of `anchor.rs`, then invalidates each unit's
+  translation caches, draining the device accesses in flight; on VT-d it then makes not present each
+  remapping entry not set since the adoption, or turns interrupt remapping off when no `REMAP_SETUP`
+  was made since. The rule orders each entry's stores so a unit reads the old or the new entry, both
+  holding the same ranges under the same domain ID: a differing word alone is one aligned 64-bit
+  store, a valid entry made not valid stores its valid word first, a new one its valid word last,
+  and an entry that differs in several words is made not valid and invalidated first. From the reply
+  on no unit reaches a page of the dead instance's. A boot instance builds directly beneath the
+  anchor.
 
 The receive loop and the poll loop reach the one service through a lock the driver supplies, held
 for one request or one poll. Under it a request that needs table pages the store lacks takes them

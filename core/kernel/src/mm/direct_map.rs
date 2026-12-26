@@ -66,12 +66,14 @@ pub trait EntryFormat
     fn ram(phys: u64) -> u64;
     /// Whether the 4 KiB leaf `word` is present.
     fn is_present(word: u64) -> bool;
+    /// The address the table frame at `phys` is reached at.
+    fn table_virt(phys: u64) -> u64;
 }
 
 /// The leaf tables that splits of large direct-map leaves consume, and the
 /// lock those splits are made under. A leaf lock: nothing is acquired while it
 /// is held (`core/kernel/docs/scheduling-internals.md` § Lock Hierarchy).
-pub struct TableReserve
+pub struct TableReserve<F>
 {
     lock: Spinlock,
     /// Head of the free list, or 0 when empty. Each free frame's first
@@ -80,24 +82,24 @@ pub struct TableReserve
     head: UnsafeCell<u64>,
     /// Frames on the list. Diagnostic only.
     remaining: AtomicUsize,
-    /// The address a frame's physical address is reached at.
-    to_virt: fn(u64) -> u64,
+    /// The encoding, whose translation reaches the frames.
+    format: PhantomData<F>,
 }
 
 // SAFETY: `head` is reached only through `TableReserve::with`, which holds
-// `lock` for the access; the other fields are atomic or never written.
-unsafe impl Sync for TableReserve {}
+// `lock` for the access; the other fields are atomic or hold no data.
+unsafe impl<F> Sync for TableReserve<F> {}
 
-impl TableReserve
+impl<F: EntryFormat> TableReserve<F>
 {
-    /// An empty reserve whose frames are reached through `to_virt`.
-    pub const fn new(to_virt: fn(u64) -> u64) -> Self
+    /// An empty reserve.
+    pub const fn new() -> Self
     {
         Self {
             lock: Spinlock::new(),
             head: UnsafeCell::new(0),
             remaining: AtomicUsize::new(0),
-            to_virt,
+            format: PhantomData,
         }
     }
 
@@ -118,12 +120,12 @@ impl TableReserve
     ///
     /// # Safety
     /// `frame` is a page-aligned RAM frame the caller hands over for good,
-    /// reached through the reserve's translation, and in no reserve.
+    /// reached through `F`'s translation, and in no reserve.
     pub unsafe fn push(&self, frame: u64)
     {
         self.with(|head| {
             // SAFETY: caller contract; the frame's first word is its link.
-            unsafe { ((self.to_virt)(frame) as *mut u64).write(*head) };
+            unsafe { (F::table_virt(frame) as *mut u64).write(*head) };
             *head = frame;
         });
         self.remaining.fetch_add(1, Ordering::Relaxed);
@@ -139,7 +141,7 @@ impl TableReserve
         }
         // SAFETY: every frame on the list was pushed by `push`, which wrote
         // its link through the same translation.
-        *head = unsafe { ((self.to_virt)(frame) as *const u64).read() };
+        *head = unsafe { (F::table_virt(frame) as *const u64).read() };
         self.remaining.fetch_sub(1, Ordering::Relaxed);
         Some(frame)
     }
@@ -167,40 +169,32 @@ pub struct DirectMap<'a, F>
 {
     root: u64,
     top: usize,
-    reserve: &'a TableReserve,
-    format: PhantomData<F>,
+    reserve: &'a TableReserve<F>,
 }
 
 impl<'a, F: EntryFormat> DirectMap<'a, F>
 {
     /// The tables under the root table at the physical address `root`, whose
-    /// level is `top`. Tables are reached through `reserve`'s translation,
-    /// and a split takes its leaf table from it.
+    /// level is `top`. A split takes its leaf table from `reserve`.
     ///
     /// # Safety
     /// `root` and every table under it are live table frames for `'a`, and
     /// the entries of the pages this view edits are written only through views
     /// of the same tables.
-    pub const unsafe fn new(root: u64, top: usize, reserve: &'a TableReserve) -> Self
+    pub const unsafe fn new(root: u64, top: usize, reserve: &'a TableReserve<F>) -> Self
     {
-        Self {
-            root,
-            top,
-            reserve,
-            format: PhantomData,
-        }
+        Self { root, top, reserve }
     }
 
     /// The entry `virt` selects in the table at the physical address `table`.
     ///
     /// # Safety
     /// `table` is a live table frame at `level`.
-    unsafe fn slot(&self, table: u64, level: usize, virt: u64) -> &'a AtomicU64
+    unsafe fn slot(table: u64, level: usize, virt: u64) -> &'a AtomicU64
     {
         let index = F::index(level, virt) % TABLE_ENTRIES;
         // The table's 4 KiB lie in the address space, so the sum does not wrap.
-        let entry =
-            (self.reserve.to_virt)(table).wrapping_add((index as u64).wrapping_mul(ENTRY_BYTES));
+        let entry = F::table_virt(table).wrapping_add((index as u64).wrapping_mul(ENTRY_BYTES));
         // SAFETY: the entry lies in a live, aligned table frame (contract),
         // whose words are reached only as atomics while others edit them.
         unsafe { AtomicU64::from_ptr(entry as *mut u64) }
@@ -214,7 +208,7 @@ impl<'a, F: EntryFormat> DirectMap<'a, F>
         {
             // SAFETY: `table` is the root, or a table a present entry names,
             // live by `new`'s contract.
-            let slot = unsafe { self.slot(table, level, virt) };
+            let slot = unsafe { Self::slot(table, level, virt) };
             // Acquire: pairs with the split's store of the entry, so the
             // table is found filled.
             match F::directory(slot.load(Ordering::Acquire), level)
@@ -225,7 +219,7 @@ impl<'a, F: EntryFormat> DirectMap<'a, F>
             }
         }
         // SAFETY: as above, at the lowest level.
-        Walk::Page(unsafe { self.slot(table, 0, virt) })
+        Walk::Page(unsafe { Self::slot(table, 0, virt) })
     }
 
     /// Replace the 2 MiB leaf in `slot`, which maps the chunk at `chunk`, by a
@@ -242,7 +236,7 @@ impl<'a, F: EntryFormat> DirectMap<'a, F>
             // SAFETY: the frame is a page-aligned table's worth of memory, off
             // the reserve and so this CPU's alone until the store below names
             // it, by which time the reference is gone.
-            let entries = unsafe { &mut *((self.reserve.to_virt)(table) as *mut [u64; 512]) };
+            let entries = unsafe { &mut *(F::table_virt(table) as *mut [u64; 512]) };
             fill_split_table(entries, chunk, F::ram);
             // Release: the entries are written before the directory names the
             // table, so a walk through the new entry, a CPU's included, finds
@@ -337,6 +331,42 @@ mod tests
     const CHUNK: u64 = 0x4020_0000;
     const PAGE: u64 = PAGE_SIZE as u64;
 
+    /// The kernel's encoding, with the tables at their own addresses.
+    struct HostEntries;
+
+    impl EntryFormat for HostEntries
+    {
+        fn index(level: usize, virt: u64) -> usize
+        {
+            KernelEntries::index(level, virt)
+        }
+
+        fn directory(word: u64, level: usize) -> Directory
+        {
+            KernelEntries::directory(word, level)
+        }
+
+        fn table(phys: u64) -> u64
+        {
+            KernelEntries::table(phys)
+        }
+
+        fn ram(phys: u64) -> u64
+        {
+            KernelEntries::ram(phys)
+        }
+
+        fn is_present(word: u64) -> bool
+        {
+            KernelEntries::is_present(word)
+        }
+
+        fn table_virt(phys: u64) -> u64
+        {
+            phys
+        }
+    }
+
     #[repr(C, align(4096))]
     struct Frame([AtomicU64; TABLE_ENTRIES]);
 
@@ -367,13 +397,13 @@ mod tests
     struct Tree
     {
         frames: Frames,
-        reserve: TableReserve,
+        reserve: TableReserve<HostEntries>,
     }
 
     fn tree(spare: usize) -> Tree
     {
         let frames = frames(TOP + spare);
-        let reserve = TableReserve::new(|pa| pa);
+        let reserve = TableReserve::new();
         for level in (2..=TOP).rev()
         {
             store(
@@ -406,7 +436,7 @@ mod tests
 
     impl Tree
     {
-        fn map(&self) -> DirectMap<'_, KernelEntries>
+        fn map(&self) -> DirectMap<'_, HostEntries>
         {
             // SAFETY: the frames live as long as `self`, and only this view
             // edits their entries.

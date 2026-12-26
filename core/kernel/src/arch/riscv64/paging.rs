@@ -2533,6 +2533,11 @@ impl EntryFormat for KernelEntries
     {
         PageTableEntry(word).is_present()
     }
+
+    fn table_virt(phys: u64) -> u64
+    {
+        crate::mm::paging::phys_to_virt(phys)
+    }
 }
 
 #[cfg(test)]

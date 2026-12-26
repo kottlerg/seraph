@@ -459,8 +459,9 @@ pub unsafe fn unmap_identity_page(pa: u64);
 /// the kernel stacks and the shadow-stack pages of the direct map
 /// (memory-internals.md § Kernel Stack Guards). The trait gives the index an
 /// address selects at a level, what an entry above the lowest level is
-/// (absent, a large leaf, or a table), the entry that names a table, and the
-/// 4 KiB leaf the direct map maps a RAM page with.
+/// (absent, a large leaf, or a table), the entry that names a table, the
+/// 4 KiB leaf the direct map maps a RAM page with, and the address a table
+/// frame is reached at.
 pub struct KernelEntries;
 impl EntryFormat for KernelEntries { /* ... */ }
 

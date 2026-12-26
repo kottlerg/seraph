@@ -105,7 +105,7 @@ mod live
     use crate::mm::paging::{PagingError, kernel_root_table_pa, phys_to_virt};
 
     /// The guard-table reserve.
-    static RESERVE: TableReserve = TableReserve::new(phys_to_virt);
+    static RESERVE: TableReserve<KernelEntries> = TableReserve::new();
 
     /// The kernel's tables, for the edits of single direct-map pages.
     fn direct_map() -> DirectMap<'static, KernelEntries>

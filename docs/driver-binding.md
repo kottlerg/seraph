@@ -178,6 +178,8 @@ svcmgr hands devmgr the tables' directory with `SET_DRIVERS_DIR`, beside the dri
 drivers-directory job, before its pass, lists it and reads each table through procmgr's verified
 read (`procmgr_labels::READ_VERIFIED`): procmgr copies the file into frames charged to devmgr,
 verifies the copy in the data role under the table's install path, and returns the body read-only.
+The directory is read up to three times (`TABLE_READINGS`) when a reading found no table of the
+machine and the listing, or the read of a table, failed with an error a later one can outlive.
 devmgr parses only that body (`firmware::platform::parse_body`), since a table grants a driver
 register ranges, I/O ports and interrupt lines, and can grant native hotplug control
 ([signing.md](signing.md) § Which Stage Verifies What, § Verifier Discipline). A table procmgr

@@ -391,7 +391,11 @@ fn create_from_file(
         let _ = syscall::cap_delete(badged_creator);
         return Err(failed(CreateStep::Prepare));
     }
-    let (file_cap, file_size) = match std::os::seraph::namespace_lookup_file(root_cap, path)
+    // Made once: a walk the bound ends is a binary not read, whose create the
+    // launch retry makes again (`svcmgr_defs::launch_retry`).
+    let walked =
+        crate::bounded_file::once(|| std::os::seraph::namespace_lookup_file(root_cap, path));
+    let (file_cap, file_size) = match walked
     {
         Ok(p) => p,
         Err(e) =>
@@ -2149,11 +2153,10 @@ pub(crate) fn apply_namespace_policy(
         ipc::svcmgr_labels::NS_POLICY_SUBTREE =>
         {
             let path_str = svc.ns_subtree_path.as_str();
-            match std::os::seraph::namespace_lookup_dir(
-                root_cap,
-                path_str,
-                u64::from(svc.ns_subtree_rights),
-            )
+            let rights = u64::from(svc.ns_subtree_rights);
+            match crate::bounded_file::persisted(|| {
+                std::os::seraph::namespace_lookup_dir(root_cap, path_str, rights)
+            })
             {
                 Ok(c) => c,
                 Err(e) =>
@@ -2215,7 +2218,8 @@ pub(crate) fn ensure_state_dir(name: &str, lines: FailureLine) -> bool
     // Looked up before it is made: the filesystem takes a cluster for a new
     // directory before it finds the name taken, so on a full volume a create
     // alone fails for a directory that is there.
-    let made = match std::fs::metadata(&dir)
+    // A create the bound ended may have made it, which the next try finds.
+    let made = crate::bounded_file::persisted(|| match std::fs::metadata(&dir)
     {
         Ok(found) if found.is_dir() => Ok(()),
         Ok(_) => Err(std::io::Error::from(std::io::ErrorKind::NotADirectory)),
@@ -2225,7 +2229,7 @@ pub(crate) fn ensure_state_dir(name: &str, lines: FailureLine) -> bool
             outcome => outcome,
         },
         Err(e) => Err(e),
-    };
+    });
     match made
     {
         Ok(()) => true,
@@ -2267,7 +2271,9 @@ pub(crate) fn configure_namespace_caps(
     // within the subtree's rights (service-definitions.md § cwd).
     let cwd_cap = if let Some(cwd_path) = cwd
     {
-        match std::os::seraph::namespace_lookup_dir(root_cap, cwd_path, u64::from(cwd_rights))
+        match crate::bounded_file::persisted(|| {
+            std::os::seraph::namespace_lookup_dir(root_cap, cwd_path, u64::from(cwd_rights))
+        })
         {
             Ok(c) => c,
             Err(e) =>

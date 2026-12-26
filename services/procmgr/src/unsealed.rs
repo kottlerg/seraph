@@ -109,7 +109,7 @@ pub fn handle_create_unsealed(
             len: req.word(0),
             path: checked.path,
             identity: checked.identity,
-            deadline: wait.file_deadline(),
+            deadline: wait.file_deadline(req.word(0)),
         }),
         creator_ep: caps.creator,
         argv_env: checked.argv_env,

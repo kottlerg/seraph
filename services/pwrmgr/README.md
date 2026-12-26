@@ -119,6 +119,11 @@ failure that follows is kept for the next boot. A `SHUTDOWN` with `SHUTDOWN_AFTE
 its flush is a plain one, without `ORDERLY`, so logd keeps its persistent store and the next boot
 shows the failure that led to it, and its `SLEEP` carries `acpid_labels::END_ABRUPT`.
 
+A `SHUTDOWN` that fails is answered `INVALID_REQUEST` or not at all when the platform stops. Its
+steps before that answer are each bounded, 45 s together on x86-64 and 15 s on RISC-V, and a
+compile-time check in `src/main.rs` holds the sum to half of
+`pwrmgr_labels::SHUTDOWN_ANSWER_TIMEOUT_MS` (90 s), which svcmgr waits for the answer.
+
 pwrmgr takes every request through the request gate against `pwrmgr_labels::TABLE`
 ([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract): both labels need
 `pwrmgr_labels::SHUTDOWN_AUTHORITY` (right 0 of the client kind), `SHUTDOWN` carries one word and

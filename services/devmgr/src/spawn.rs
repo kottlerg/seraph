@@ -12,10 +12,12 @@
 //! part of this protocol.
 
 use std::os::seraph::process::ArgvEnvCap;
+use std::time::{Duration, Instant};
 
 use driver_binding::resources::{
     END_SLOTS, Endpoints, IommuUnit, MAX_IOMMU_UNITS, Resource, Round,
 };
+use ipc::bootstrap::{ROUNDS_BOUND_MS, RoundEnd, ServeFailure};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 
 /// The image a driver is created from (`procmgr_labels::CREATE_PROCESS`): a
@@ -444,18 +446,20 @@ fn resource_round(resource: &Resource, copy: u64) -> Option<Round>
 /// Serve `round` of a resource list on `bootstrap_ep` to the child whose
 /// bootstrap badge is `child_badge` and whose main thread `thread_cap`
 /// names; false, logged, when it could not be encoded (`None`) or served, or
-/// the child died before the round reached it.
+/// the child died or `deadline` passed before the round reached it.
 ///
 /// The wait for the child's request is watched
-/// (`ipc::bootstrap::serve_round_watched`): every
+/// (`ipc::bootstrap::serve_round_until`): every
 /// `ipc::bootstrap::WATCH_POLL_MS` devmgr reads the child's main thread
-/// through `thread_cap`, so a driver that dies after its start and before a
-/// request ends the serve instead of holding the devmgr thread that binds it
-/// for good. A live driver that sends no request is still waited for.
+/// through `thread_cap`, then the clock, so neither a driver that dies after
+/// its start and before a request nor a live one that sends none holds the
+/// devmgr thread that binds it for good. A `deadline` of `None`, a time the
+/// clock cannot name, reads as passed.
 fn serve_list_round(
     bootstrap_ep: u64,
     child_badge: u64,
     thread_cap: u64,
+    deadline: Option<Instant>,
     ipc_buf: *mut u64,
     round: Option<Round>,
 ) -> bool
@@ -468,7 +472,7 @@ fn serve_list_round(
     };
     // SAFETY: every caller passes devmgr's registered IPC buffer.
     let served = unsafe {
-        ipc::bootstrap::serve_round_watched(
+        ipc::bootstrap::serve_round_until(
             bootstrap_ep,
             child_badge,
             ipc_buf,
@@ -477,19 +481,28 @@ fn serve_list_round(
             round.data(),
             ipc::bootstrap::WATCH_POLL_MS,
             || ipc::bootstrap::thread_cap_death(thread_cap),
+            || deadline.is_none_or(|at| Instant::now() >= at).then_some(()),
         )
     };
     match served
     {
         Ok(()) => true,
-        Err(ipc::bootstrap::ServeFailure::ChildDied(reason)) =>
+        Err(RoundEnd::Stopped(())) =>
+        {
+            std::os::seraph::log!(
+                warn: "driver hung in bootstrap, after={} ms",
+                ROUNDS_BOUND_MS
+            );
+            false
+        }
+        Err(RoundEnd::Failed(ServeFailure::ChildDied(reason))) =>
         {
             std::os::seraph::log!(
                 warn: "driver died in bootstrap, exit reason {reason:#x}"
             );
             false
         }
-        Err(ipc::bootstrap::ServeFailure::Refused(_)) =>
+        Err(RoundEnd::Failed(ServeFailure::Refused(_))) =>
         {
             std::os::seraph::log!(warn: "driver bootstrap round failed");
             false
@@ -530,7 +543,9 @@ fn serve_list_round(
 /// caller keeps to withdraw the driver through;
 /// [`DriverSpawn::Unbootstrapped`] with them when a round or the death
 /// observer's bind failed after the start, the driver's death before one of
-/// its requests among the round failures ([`serve_list_round`]);
+/// its requests and a list not served whole within
+/// `ipc::bootstrap::ROUNDS_BOUND_MS` of the start among the round failures
+/// ([`serve_list_round`]);
 /// [`DriverSpawn::Refused`] with procmgr's reply label when it refused the
 /// create; and [`DriverSpawn::Failed`], the child torn down, on any other
 /// failure before the start.
@@ -787,8 +802,19 @@ pub fn spawn_bound_driver(config: &BoundSpawnConfig, ipc_buf: *mut u64) -> Drive
 
     // The resource rounds, each unit's round before the first resource of
     // its group, then the end round, each built just before it is served.
-    let serve =
-        |round| serve_list_round(config.bootstrap_ep, child_badge, thread_cap, ipc_buf, round);
+    // One deadline ends them all, so a driver that asks for each late gains no
+    // more time than one that asks for none.
+    let deadline = Instant::now().checked_add(Duration::from_millis(ROUNDS_BOUND_MS));
+    let serve = |round| {
+        serve_list_round(
+            config.bootstrap_ep,
+            child_badge,
+            thread_cap,
+            deadline,
+            ipc_buf,
+            round,
+        )
+    };
     let served = 'rounds: {
         for at in 0..=count
         {

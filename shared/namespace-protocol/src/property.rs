@@ -16,7 +16,7 @@
 //! through [`forward_start`], the rights word of a request it relays through
 //! [`relay_rights_word`], and its path through `lookup_path`, which checks
 //! each component with [`validate_name`]. A client decodes a server's
-//! `NS_LOOKUP` reply through [`PathWalk::advance`], and a server that
+//! `NS_LOOKUP` reply through [`PathWalk::take_reply`], and a server that
 //! forwarded a walk the reply to its `NS_FORWARD` through the forwarded
 //! walk's composition. Each check states the contract from `README.md`
 //! (§ Badge shape, § `NS_LOOKUP`, § `NS_FORWARD`, § Forwarded entries, § Names,
@@ -31,7 +31,10 @@ use syscall_abi::MSG_DATA_WORDS_MAX;
 use crate::badge::{
     NodeId, OpenRef, is_kind_flagged, pack, pack_open, pack_session, session_id, unpack,
 };
-use crate::client::{PathWalk, StepError, consumed_in_range};
+use crate::client::{
+    DirEntry, LookupReply, PathWalk, Reached, StepError, consumed_in_range, decode_reply,
+    readdir_reply, remint_reply, stat_reply,
+};
 use crate::driver::{
     self, DriverLayout, Holder, NAMELESS, NODE, OPEN, SERVICE, SESSION_CAP, holder,
 };
@@ -39,8 +42,8 @@ use crate::forward::{ForwardStart, ForwardedWalk, forward_start, relay_rights_wo
 use crate::name::{NameError, NameScan, name_char, validate_name};
 use crate::rights::{self, NamespaceRights};
 use crate::{
-    MAX_LOOKUP_PATH_LEN, NodeKind, NsError, PathScan, WalkError, lookup_path, path_components,
-    request_path,
+    MAX_LOOKUP_PATH_LEN, NodeKind, NodeStat, NsError, PathScan, WalkError, lookup_path,
+    path_components, request_path,
 };
 
 /// The most words an input is read as: a label, a badge, and the data words
@@ -116,6 +119,18 @@ pub fn namespace_protocol_holds(input: &[u8])
     lookup_path_holds(label, data);
     name_holds(input);
     walk_holds(input, words);
+    // As a client's reply: the badge's low bits pick how many of four caps it
+    // carries and how many components its request did.
+    let caps = [first, badge, label, 1];
+    let caps = caps
+        .get(..usize::from(badge.to_le_bytes()[0] % 5))
+        .unwrap_or_default();
+    let carried = u64::from(badge.to_le_bytes()[1]);
+    lookup_reply_holds(label, data, caps, carried);
+    lookup_reply_holds(0, data, caps, carried);
+    readdir_reply_holds(label, input.get(16..).unwrap_or_default(), caps);
+    stat_reply_holds(label, data, caps);
+    remint_reply_holds(label, data, caps);
     driver_holds(label, badge, data);
 }
 
@@ -1128,6 +1143,141 @@ pub(crate) fn walk_holds(path: &[u8], replies: &[u64])
         assert_eq!(result, expected, "a reply's kind was misjudged");
         stop_holds(&walk, kind);
     }
+}
+
+/// [`decode_reply`] on a reply of `label`, `words` and `caps` to a request of
+/// `carried` components (README § `NS_LOOKUP`): a success is its kind, size
+/// hint, consumed count and cap exactly when it carries those three words and
+/// one cap, the kind is one of the four and the count is 1 to `carried`; a
+/// refusal without a cap is its label's error; anything else is `IoError`.
+pub(crate) fn lookup_reply_holds(label: u64, words: &[u64], caps: &[u64], carried: u64)
+{
+    let expected = match (label, words, caps)
+    {
+        (0, &[kind @ 0..=3, size, consumed], &[cap]) if consumed >= 1 && consumed <= carried =>
+        {
+            let kind = match kind
+            {
+                0 => NodeKind::File,
+                1 => NodeKind::Dir,
+                2 => NodeKind::Socket,
+                _ => NodeKind::Fifo,
+            };
+            Ok(LookupReply {
+                reached: Reached { cap, kind, size },
+                consumed,
+            })
+        }
+        (1.., _, []) => Err(NsError::from_label(label).unwrap_or(NsError::IoError)),
+        _ => Err(NsError::IoError),
+    };
+    assert_eq!(
+        decode_reply(label, words, caps, carried),
+        expected,
+        "a lookup's reply was misjudged"
+    );
+}
+
+/// The kind whose wire value README § `NS_LOOKUP` gives as `word`.
+fn kind_of(word: u64) -> Option<NodeKind>
+{
+    match word
+    {
+        0 => Some(NodeKind::File),
+        1 => Some(NodeKind::Dir),
+        2 => Some(NodeKind::Socket),
+        3 => Some(NodeKind::Fifo),
+        _ => None,
+    }
+}
+
+/// [`readdir_reply`] on a reply of `label`, the data bytes `data` and `caps`
+/// (README § `NS_READDIR`): without a cap, a success is the entry its two
+/// words and its name give, when the kind is one of the four, the name is 1 to
+/// 255 bytes, and the data is the words the name fills and no more;
+/// `END_OF_DIR` is the end; another label is its error. Anything else is
+/// `IoError`.
+pub(crate) fn readdir_reply_holds(label: u64, data: &[u8], caps: &[u64])
+{
+    let word = |at: usize| {
+        data.iter()
+            .skip(at)
+            .take(8)
+            .rev()
+            .fold(0u64, |word, &byte| (word << 8) | u64::from(byte))
+    };
+    // The name's bytes, and the words' bytes after the two leading words; a
+    // name of another length than the protocol allows takes none of either.
+    let filled = data.get(16..).unwrap_or_default();
+    let name = usize::try_from(word(8))
+        .ok()
+        .filter(|len| (1..=NAME_MAX).contains(len))
+        .and_then(|len| filled.get(..len))
+        .filter(|name| {
+            let (words, cut) = filled.as_chunks::<8>();
+            cut.is_empty() && name.chunks(8).count() == words.len()
+        });
+    let expected = match (label, caps)
+    {
+        (_, [_, ..]) => Err(NsError::IoError),
+        (0, []) => match (kind_of(word(0)), name)
+        {
+            (Some(kind), Some(name)) => Ok(Some(DirEntry { kind, name })),
+            _ => Err(NsError::IoError),
+        },
+        (6, []) => Ok(None),
+        (_, []) => Err(NsError::from_label(label).unwrap_or(NsError::IoError)),
+    };
+    assert_eq!(
+        readdir_reply(label, data, caps),
+        expected,
+        "a listing's reply was misjudged"
+    );
+}
+
+/// [`remint_reply`] on a reply of `label`, `words` and `caps` (README
+/// § `NS_FORWARD`, step 2): a success is its cap exactly when it carries that
+/// one and three zero words; a refusal without a cap is its label's error;
+/// anything else is `IoError`.
+pub(crate) fn remint_reply_holds(label: u64, words: &[u64], caps: &[u64])
+{
+    let minted = label == 0 && words.len() == 3 && words.iter().all(|&word| word == 0);
+    let expected = match caps
+    {
+        &[cap] if minted => Ok(cap),
+        [] if label != 0 => Err(NsError::from_label(label).unwrap_or(NsError::IoError)),
+        _ => Err(NsError::IoError),
+    };
+    assert_eq!(
+        remint_reply(label, words, caps),
+        expected,
+        "a re-mint's reply was misjudged"
+    );
+}
+
+/// [`stat_reply`] on a reply of `label`, `words` and `caps` (README
+/// § `NS_STAT`): without a cap, a success is the three words it carries when
+/// the kind is one of the four; another label is its error. Anything else is
+/// `IoError`.
+pub(crate) fn stat_reply_holds(label: u64, words: &[u64], caps: &[u64])
+{
+    let expected = match (label, words, caps)
+    {
+        (0, &[size, mtime_us, kind], []) => kind_of(kind)
+            .map(|kind| NodeStat {
+                size,
+                mtime_us,
+                kind,
+            })
+            .ok_or(NsError::IoError),
+        (1.., _, []) => Err(NsError::from_label(label).unwrap_or(NsError::IoError)),
+        _ => Err(NsError::IoError),
+    };
+    assert_eq!(
+        stat_reply(label, words, caps),
+        expected,
+        "a stat's reply was misjudged"
+    );
 }
 
 /// [`consumed_in_range`] takes a reply's count `consumed` exactly when it

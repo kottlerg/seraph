@@ -12,9 +12,7 @@
 
 use alloc::collections::VecDeque;
 
-/// Faults the queue holds. Past it a newly polled fault is counted as
-/// dropped and not kept; `docs/limits.md` classifies the bound.
-pub const FAULT_QUEUE_CAPACITY: usize = 64;
+use ipc::iommu_labels::FAULT_QUEUE_CAPACITY;
 
 /// One translation fault a unit recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

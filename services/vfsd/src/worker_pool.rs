@@ -25,7 +25,7 @@
 use std::collections::VecDeque;
 use std::os::seraph::process::ArgvEnvCap;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::worker;
 
@@ -34,9 +34,12 @@ use crate::worker;
 pub const ACTIVE_WORKER_COUNT: usize = 2;
 
 /// How often a wait for a child's bootstrap round looks at the child's death
-/// queue ([`WorkHandle::wait_while_alive`]): how long the wait outlives a
-/// child that died before its round, at most.
+/// queue and the clock ([`WorkHandle::wait_for_round`]): how long the wait
+/// outlives a child that died before its round, or its bound, at most.
 const DEATH_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How long a started child has for its bootstrap round.
+const ROUND_BOUND: Duration = Duration::from_millis(ipc::bootstrap::ROUNDS_BOUND_MS);
 
 /// Caps to deliver to one fatfs child during its bootstrap round, via
 /// `bootstrap::reply_round` when its REQUEST arrives on the worker-owned
@@ -140,17 +143,31 @@ impl<T: Default> WorkHandle<T>
         }
         st.take().unwrap_or_default()
     }
+}
 
-    /// Block until the worker reports completion, as [`Self::wait`], or
-    /// until the child whose death queue is `death_queue` dies, whichever
-    /// comes first. A child that died before its bootstrap round sends no
-    /// `REQUEST`, so its round would never complete. Returns the result,
-    /// or `None` when the death came first: the death's entry is then taken
-    /// from the queue, and the caller withdraws the order with
-    /// [`abandon_bootstrap`], which waits for a round the bootstrap worker
-    /// already took.
-    pub fn wait_while_alive(&self, death_queue: u64) -> Option<T>
+/// How the wait for a started child's bootstrap round ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoundEnd
+{
+    /// The bootstrap worker answered the child's `REQUEST`; whether the round
+    /// reached it.
+    Answered(bool),
+    /// The child died before its `REQUEST`, which it therefore never sends.
+    Died,
+    /// The child lives and has sent no `REQUEST` within [`ROUND_BOUND`].
+    Hung,
+}
+
+impl WorkHandle<bool>
+{
+    /// Block until the bootstrap worker reports the round done, the child
+    /// whose death queue is `death_queue` dies, or [`ROUND_BOUND`] passes,
+    /// whichever comes first. A death's entry is taken from the queue. Unless
+    /// the round was answered, the caller withdraws the order with
+    /// [`abandon_bootstrap`], which waits for a round the worker already took.
+    fn wait_for_round(&self, death_queue: u64) -> RoundEnd
     {
+        let deadline = Instant::now().checked_add(ROUND_BOUND);
         let mut st = self
             .channel
             .0
@@ -158,13 +175,18 @@ impl<T: Default> WorkHandle<T>
             .unwrap_or_else(PoisonError::into_inner);
         loop
         {
-            if let Some(result) = st.take()
+            if let Some(served) = st.take()
             {
-                return Some(result);
+                return RoundEnd::Answered(served);
             }
             if syscall::event_try_recv(death_queue).is_ok()
             {
-                return None;
+                return RoundEnd::Died;
+            }
+            // `None`, a time the clock cannot name, reads as passed.
+            if deadline.is_none_or(|at| Instant::now() >= at)
+            {
+                return RoundEnd::Hung;
             }
             st = self
                 .channel
@@ -319,6 +341,27 @@ impl WorkerPool
         Some(WorkHandle { channel })
     }
 
+    /// Wait for the bootstrap round of a child whose order
+    /// [`Self::submit_bootstrap`] registered; see [`await_bootstrap`].
+    pub fn await_bootstrap(
+        &self,
+        badge: u64,
+        handle: WorkHandle<bool>,
+        death_queue: u64,
+        process: u64,
+        ipc_buf: *mut u64,
+    ) -> Option<u64>
+    {
+        await_bootstrap(
+            &self.bootstrap_state,
+            badge,
+            handle,
+            death_queue,
+            process,
+            ipc_buf,
+        )
+    }
+
     /// Withdraw a bootstrap order registered by [`Self::submit_bootstrap`];
     /// see [`abandon_bootstrap`].
     pub fn abandon_bootstrap(&self, badge: u64, handle: WorkHandle<bool>)
@@ -358,6 +401,45 @@ pub fn submit_bootstrap(
     });
     drop(st);
     Some(WorkHandle { channel })
+}
+
+/// Wait for the bootstrap round of the started child `process`, whose order is
+/// registered under `badge`, within [`ROUND_BOUND`], or for its death on
+/// `death_queue`. Returns `process` once the child holds its bootstrap caps;
+/// on `None` the order is withdrawn, the child destroyed, since one that hangs
+/// or whose round failed may still run, and its handle deleted.
+pub fn await_bootstrap(
+    state: &Mutex<BootstrapState>,
+    badge: u64,
+    handle: WorkHandle<bool>,
+    death_queue: u64,
+    process: u64,
+    ipc_buf: *mut u64,
+) -> Option<u64>
+{
+    match handle.wait_for_round(death_queue)
+    {
+        RoundEnd::Answered(true) => return Some(process),
+        RoundEnd::Answered(false) =>
+        {
+            std::os::seraph::log!(warn: "fatfs bootstrap delivery failed");
+        }
+        RoundEnd::Died =>
+        {
+            std::os::seraph::log!(warn: "fatfs died before its bootstrap round");
+            abandon_bootstrap(state, badge, handle);
+        }
+        RoundEnd::Hung =>
+        {
+            std::os::seraph::log!(
+                warn: "fatfs hung in bootstrap, after={} ms",
+                ipc::bootstrap::ROUNDS_BOUND_MS
+            );
+            abandon_bootstrap(state, badge, handle);
+        }
+    }
+    crate::driver::end_child(process, ipc_buf);
+    None
 }
 
 /// Withdraw the bootstrap order registered under `badge`, whose child will

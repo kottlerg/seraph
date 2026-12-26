@@ -28,9 +28,9 @@ pub(super) fn holds(input: &Input<'_>)
     {
         mount_request_decodes(input.message(), badge);
     }
-    // Four session-minter requests carry no data word, so no input whose
-    // `data[0]` is a minter's badge reaches their decode: each request is
-    // also checked on both minters' badges.
+    // Four session-minter requests carry no data word, so their badge is the
+    // last word before it, which the search seldom makes a minter's: each
+    // request is also checked on both minters' badges.
     for minter in [
         input.badge(),
         vfsd_labels::SESSION_MINTER_BADGE,

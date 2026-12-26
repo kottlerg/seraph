@@ -734,8 +734,7 @@ pub const LIVE_PROCESSES_PAGE: usize = super::MSG_DATA_WORDS_MAX - 1;
 /// receive side back. Replies `SUCCESS` with one cap, `RECV` on the crash
 /// endpoint; `CRASH_SERVICE_PRESENT` while a registered service lives;
 /// `INVALID_ARGUMENT` for a null thread cap or with no crash endpoint;
-/// `OUT_OF_MEMORY` when the `RECV` cap cannot be derived or the decliner
-/// cannot be parked. Specified in `services/procmgr/docs/ipc-interface.md` §
+/// `OUT_OF_MEMORY` when the `RECV` cap cannot be derived. Specified in `services/procmgr/docs/ipc-interface.md` §
 /// `REGISTER_CRASH_SERVICE`.
 pub const REGISTER_CRASH_SERVICE: u64 = 19;
 
@@ -5202,14 +5201,6 @@ const _: () = core::assert!(
         && crate::MSG_CAP_SLOTS_MAX == 4
 );
 
-/// The handover message a request worker of procmgr sends its decliner on the
-/// crash endpoint, un-badged, with no data word and no capability: the
-/// decliner answers it and receives no more until procmgr takes the endpoint
-/// back from the crash service (`services/procmgr/docs/ipc-interface.md`
-/// § `REGISTER_CRASH_SERVICE`). procmgr alone holds a `SEND` on the
-/// endpoint, so nothing else sends it.
-pub const CRASH_PARK: u64 = 0;
-
 /// The operations of the crash endpoint while procmgr's decliner receives on
 /// it, as its request gate admits them ([`CRASH_TABLE`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5217,38 +5208,24 @@ pub enum CrashOp
 {
     /// A fault the kernel or a pager's forward delivers.
     Fault,
-    /// [`CRASH_PARK`].
-    Park,
 }
 
 /// The gate rows of the crash endpoint: a fault on each kind of badge procmgr
 /// binds an exception class under, the process badge (kind 0) and a
-/// registered thread's crash badge ([`THREAD_CRASH_BINDING`]), and
-/// [`CRASH_PARK`].
-const CRASH_ROWS: [crate::gate::Row<CrashOp>; 3] = [
+/// registered thread's crash badge ([`THREAD_CRASH_BINDING`]).
+const CRASH_ROWS: [crate::gate::Row<CrashOp>; 2] = [
     crate::gate::fault_row(CrashOp::Fault, Kind::CLIENT, crate::gate::Need::Nothing),
     crate::gate::fault_row(
         CrashOp::Fault,
         THREAD_CRASH_BINDING,
         crate::gate::Need::Nothing,
     ),
-    crate::gate::Row {
-        op: CrashOp::Park,
-        opcode: CRASH_PARK,
-        mask: crate::gate::WHOLE_LABEL,
-        kind: Kind::CLIENT,
-        rights: crate::gate::Need::Nothing,
-        words: crate::gate::Count::exactly(0),
-        caps: crate::gate::Count::exactly(0),
-    },
 ];
 
 /// The table procmgr's decliner checks every message on the crash endpoint
 /// against (docs/ipc-design.md § Fault endpoints).
 pub const CRASH_TABLE: crate::gate::Table<CrashOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&CRASH_ROWS);
-
-const _: () = core::assert!(CRASH_TABLE.serves_labels(&[CRASH_PARK]));
 
 /// The operations of the endpoint a debugger binds the threads of its target
 /// to, as its request gate admits them ([`DEBUGGER_TABLE`]).
@@ -6267,18 +6244,15 @@ mod tests
         assert_eq!(packed, 4);
     }
 
-    // Defect caught: a fault on one of the badges procmgr binds refused, which
-    // would kill a process whose crash service is parked away; a fault of a
-    // badge it never binds admitted; or the handover refused, which would
-    // leave the decliner receiving beside a crash service.
+    // Defect caught: a fault on one of the badges procmgr binds refused as no
+    // fault; a fault of a badge it never binds admitted; or a message that is
+    // no fault admitted.
     #[test]
-    fn the_crash_table_admits_each_binding_and_the_handover()
+    fn the_crash_table_admits_a_fault_of_each_binding_alone()
     {
         use crate::badge::{Badge, Kind, Rights};
         use crate::gate::{Refusal, gate_with};
-        use procmgr_labels::{
-            CRASH_PARK, CRASH_TABLE, CrashOp, DEBUGGER_BINDING, THREAD_CRASH_BINDING,
-        };
+        use procmgr_labels::{CRASH_TABLE, CrashOp, DEBUGGER_BINDING, THREAD_CRASH_BINDING};
         use syscall_abi::{FAULT_LABEL, FAULT_REPLY_KILL};
         let badge = |kind: Kind| Badge::new(kind, Rights::NONE, 0x50).unwrap().raw();
         let decide = |msg: &IpcMessage| {
@@ -6304,10 +6278,9 @@ mod tests
             decide(&request(FAULT_LABEL, badge(DEBUGGER_BINDING), 4, 0)),
             Err((Refusal::WrongKind, FAULT_REPLY_KILL))
         );
-        assert_eq!(decide(&request(CRASH_PARK, 0, 0, 0)), Ok(CrashOp::Park));
         assert_eq!(
-            decide(&request(CRASH_PARK, 0, 1, 0)),
-            Err((Refusal::WordCount, crate::gate::REQUEST_REFUSED))
+            decide(&request(0, 0, 0, 0)),
+            Err((Refusal::UnknownLabel, crate::gate::REQUEST_REFUSED))
         );
     }
 

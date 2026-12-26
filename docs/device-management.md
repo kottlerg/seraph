@@ -541,15 +541,23 @@ interrupt files and mappings.
 independent of the control thread, which may be blocked in a call to the dead instance. It marks the
 IOMMU client restarting and answers every call queued on the dead instance's endpoint with an error
 for the rest of the boot. While the driver restarts, the DMA thread's `DMA_MAP` and `DMA_UNMAP` wait
-for it, up to three settle bounds (a settle the control thread may be in, the new instance's, and
-the replay), and the fault-log thread's take fails. A DMA-thread call that fails with
-`HARDWARE_TIMEOUT` while its instance still reads as serving waits up to `DEATH_REPORT_WAIT` (1 s)
-for the watch to report that instance's death, since the call can end before the watch receives the
-death post, and only then decides whether the failure is the call's outcome or the call is made
-again on the restarted instance. An instance that dies after its commit but before devmgr serves it
-is marked so by its watch, and devmgr then marks the client restarting rather than serving it. A
-death by a fault or a kill (the process's exit reason, as procmgr gives it on devmgr's process
-handle for the driver, `EXIT_FAULT_BASE` and above) is restarted; an exit of its own is the
+for it, up to two settle bounds and one answer bound (a settle the control thread may be in, the new
+instance's, and the replay), and the fault-log thread's take fails. A DMA-thread call that fails
+with `HARDWARE_TIMEOUT` while its instance still reads as serving waits up to `DEATH_REPORT_WAIT` (1
+s) for the watch to report that instance's death, since the call can end before the watch receives
+the death post, and only then decides whether the failure is the call's outcome or the call is made
+again on the restarted instance. An instance that does not answer a call within the answer bound
+(`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s, above every command wait of a request, so a driver
+whose unit stalls answers `HARDWARE_TIMEOUT` first) is destroyed by the thread that made the call,
+as is one whose reply is none the protocol allows: what the call did to the tables is not known, and
+a restart rebuilds them from devmgr's records. A destroy posts no death, so that thread marks the
+client restarting, posts the end to the instance's death watch, and hands it to the control thread,
+which restarts the driver as after a kill. No device but one
+whose replay is refused loses a mapping by it, since the units go on translating through the
+destroyed instance's tables until the commit. An instance that dies after its commit but before
+devmgr serves it is marked so by its watch, and devmgr then marks the client restarting rather than
+serving it. A death by a fault or a kill (the process's exit reason, as procmgr gives it on devmgr's
+process handle for the driver, `EXIT_FAULT_BASE` and above) is restarted; an exit of its own is the
 driver's decision to stop serving, and devmgr fails closed (below).
 
 **Attempt.** The control thread restarts the driver in a settle batch of its own. Each attempt is
@@ -568,10 +576,14 @@ the kept table, then `REMAP_SET` for each entry set. `COMMIT` then copies each s
 into the anchor, one aligned 64-bit store per entry wherever the old entry matches devmgr's records,
 so a function sees either its old or its new context, both of which translate as devmgr's records
 say, and runs a global invalidation with drain; on VT-d it then clears each remapping entry not set
-since the restart. From the commit the instance serves: every call waiting for the restart is made
-on it, as is a `MAP` or `UNMAP` the dead instance answered or left unanswered, and devmgr destroys
-every dead instance and releases its hold, now that no unit walks its pages, and logs the restart
-with the domains and mappings rebuilt and the holds released.
+since the restart. With no table in devmgr's records, it turns interrupt remapping off instead: a
+`REMAP_SETUP` the dead instance did not answer can have turned it on, which blocks every interrupt
+message in the format the kernel then still uses, and devmgr holds that table's pages for the boot,
+since a unit may read them. The replay's calls and the commit share one answer bound. From the
+commit the instance serves: every call waiting for the restart is made on it, as is a `MAP` or
+`UNMAP` the dead instance answered or left unanswered, and devmgr destroys every dead instance and
+releases its hold, now that no unit walks its pages, and logs the restart with the domains and
+mappings rebuilt and the holds released.
 
 **Failure.** A device whose replay fails has its driver withdrawn without a restart: devmgr blocks
 the domain again when a step after its `ATTACH` is refused, so the domain is absent from the new
@@ -796,6 +808,11 @@ setup, each logged by devmgr), a device whose DMA engine writes to the interrupt
 any vector on any CPU whose APIC id is below `0xFF`, the exception vectors 16 to 31 included, behind
 an IOMMU or not; its driver cannot do so through the MSI-X table, which only devmgr writes. On
 riscv64 behind the RISC-V IOMMU a device's writes reach only the interrupt files its domain maps.
+
+A VT-d unit that does not complete a command of the setup, or of turning remapping off after the
+kernel refused it, can go on remapping while the kernel hands out the compatibility format, which
+that unit then blocks. devmgr logs this at ERROR and goes on: a blocked interrupt is lost and
+reaches no CPU, so the devices behind the unit may stop working, and none gains a vector by it.
 
 ---
 

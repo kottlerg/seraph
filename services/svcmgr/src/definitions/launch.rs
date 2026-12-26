@@ -979,7 +979,9 @@ fn configure_namespace(def: &Definition, created: &CreatedProcess, ctx: &Restart
         }
         Some((path, rights)) =>
         {
-            match std::os::seraph::namespace_lookup_dir(root_cap, path, u64::from(rights))
+            match crate::bounded_file::persisted(|| {
+                std::os::seraph::namespace_lookup_dir(root_cap, path, u64::from(rights))
+            })
             {
                 Ok(c) => c,
                 Err(e) =>

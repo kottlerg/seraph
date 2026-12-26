@@ -21,10 +21,14 @@ const NS_PER_MS: u64 = 1_000_000;
 /// The longest, in milliseconds, from a child's `START_PROCESS` to the end of
 /// its last bootstrap round before svcmgr ends the rounds and routes the
 /// child as hung, for every service but the log sink, whose rounds end at its
-/// kill deadline ([`SinkStart::kill_deadline_ns`]). The same step, a runtime's
-/// start to its bootstrap request, that [`SINK_STEP_BOUND_MS`] bounds for the
-/// log sink's first step, so one measured value sets both (docs/limits.md).
-pub const BOOTSTRAP_ROUND_BOUND_MS: u64 = SINK_STEP_BOUND_MS;
+/// kill deadline ([`SinkStart::kill_deadline_ns`]): the bound every fatal
+/// service keeps for a child it creates.
+pub const BOOTSTRAP_ROUND_BOUND_MS: u64 = ipc::bootstrap::ROUNDS_BOUND_MS;
+
+// The same step, a runtime's start to its bootstrap request, that
+// `SINK_STEP_BOUND_MS` bounds for the log sink's first step, so one measured
+// value sets both (docs/limits.md).
+const _: () = assert!(BOOTSTRAP_ROUND_BOUND_MS == SINK_STEP_BOUND_MS);
 
 /// [`BOOTSTRAP_ROUND_BOUND_MS`] in nanoseconds.
 const BOOTSTRAP_ROUND_BOUND_NS: u64 = BOOTSTRAP_ROUND_BOUND_MS * NS_PER_MS;

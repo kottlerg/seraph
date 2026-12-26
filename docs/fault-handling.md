@@ -469,12 +469,24 @@ fault:
   the A or D bit the access needs, which the kernel sets) is retried in the kernel, as a
   user-mode fault is, and reaches neither the handler nor the caller.
 
-`SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM`, `SYS_THREAD_LIST_PAGES` and `SYS_KERNEL_LOG_READ`
-copy through the kernel's map of RAM, after a check of the buffer's pages in the caller's page
-tables under the address space's page-table lock, so a copy of up to a page or more never reads or
-writes device memory: a page no leaf maps with the access takes the fault path above, and a page
-whose leaf maps device memory or a frame above the top of RAM fails the syscall with
-`InvalidAddress` at once, which no handler's reply changes.
+`SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM`, `SYS_THREAD_LIST_PAGES`, `SYS_THREAD_READ_REGS` and
+`SYS_KERNEL_LOG_READ` copy through the kernel's map of RAM, after a check of the buffer's pages in
+the caller's page tables under the address space's page-table lock, so a copy of up to a page or
+more never reads or writes device memory: a page no leaf maps with the access takes the fault path
+above, and a page whose leaf maps device memory or a frame above the top of RAM fails the syscall
+with `InvalidAddress` at once, which no handler's reply changes. `SYS_MEMORY_WRITE` reads no device
+memory either, as
+[syscalls.md § `SYS_MEMORY_WRITE`](../core/kernel/docs/syscalls.md#sys_memory_write-83) states.
+
+`SYS_GETRANDOM`, `SYS_ENTROPY_CONTRIBUTE`, `SYS_THREAD_WRITE_REGS` and `SYS_ASPACE_HARVEST` copy
+through the caller's own mapping, so a buffer on a device page the caller maps is read or written
+there. When the device answers no access at an address, what the copy does follows the architecture:
+on riscv64 the access raises a load or store access fault, and the syscall fails with
+`InvalidAddress` at once, with no delivery, since the page is mapped with the access and no handler
+can change the outcome; on x86-64 the access completes, a read as all ones and a write without
+effect, and the copy goes on. The copies of the IPC buffer page go through the thread's mapping too,
+and a refused one there has the outcome of a fault on that page
+([syscalls.md § IPC Buffer](../core/kernel/docs/syscalls.md#ipc-buffer)).
 
 A buffer that does not lie wholly in the user range `[USER_VA_FLOOR, user_va_top())`
 ([memory-model.md](memory-model.md) § Userspace Layout) fails the syscall with `InvalidAddress`
@@ -910,8 +922,9 @@ format, the contract the host-side symbolizer reads, in
 - **Receiver.** While no crash service is registered, a procmgr thread receives on the endpoint and
   declines every fault, so an image that stages no crash service kills a faulting thread as with no
   handler bound. A crash service registers with procmgr's debug authority and receives on the
-  endpoint until it dies, when procmgr's thread receives again
-  ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md)).
+  endpoint until it dies, when procmgr's thread receives again; each thread of the service still
+  waiting in a receive then can take one fault more, which stays unanswered until that thread
+  answers or ends ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md)).
 - **Uncovered processes.** A process whose stop would hold the crash service, since the service
   waits on it, declares itself undebuggable, which unbinds its exception class: the debug port's
   virtio-console driver, which the GDB stub waits on, and the crash service itself; in a boot that

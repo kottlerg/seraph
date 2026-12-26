@@ -13,7 +13,6 @@
 
 use alloc::vec::Vec;
 use namespace_protocol::NsError;
-use namespace_protocol::client::StepError;
 use objsig::app::MAX_LISTINGS;
 use objsig::app::store::LISTING_PREFIX;
 use objsig::app::{Digest, ROOT_MAX, ident};
@@ -46,28 +45,27 @@ const _: () = assert!(SEAL_OBJECT_MAX < 256 * 1024);
 /// `8 * ROOT_MAX`, 256 KiB, of procmgr's heap.
 pub const SEAL_CACHE_LEN: usize = 8;
 
-/// The deadline of one app request: when its calls on servers its sender
-/// chose must stop.
+/// The deadline of one request: when its calls on servers its sender chose
+/// must stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Deadline
 {
-    /// The time, on procmgr's clock in nanoseconds, the request must end by;
-    /// `None` for a read with no deadline of its own, each of whose calls is
-    /// bounded alone.
-    end_ns: Option<u64>,
+    /// The time, on procmgr's clock in nanoseconds, the request must end by.
+    end_ns: u64,
 }
 
 impl Deadline
 {
-    /// No deadline: each call is given `per_call_ms`.
-    pub const NONE: Self = Self { end_ns: None };
+    /// A deadline that has passed, so no call is made under it: what the
+    /// read of a boot module, which calls no server, is given.
+    pub const PASSED: Self = Self { end_ns: 0 };
 
     /// The deadline `ms` milliseconds after `now_ns`.
     #[must_use]
     pub const fn after(now_ns: u64, ms: u64) -> Self
     {
         Self {
-            end_ns: Some(now_ns.saturating_add(ms.saturating_mul(1_000_000))),
+            end_ns: now_ns.saturating_add(ms.saturating_mul(1_000_000)),
         }
     }
 
@@ -77,17 +75,61 @@ impl Deadline
     #[must_use]
     pub fn call_timeout(&self, now_ns: u64, per_call_ms: u32) -> Option<u32>
     {
-        let Some(end) = self.end_ns
-        else
-        {
-            return Some(per_call_ms);
-        };
-        let remaining_ms = end.checked_sub(now_ns)?.checked_div(1_000_000)?;
-        if remaining_ms == 0
-        {
-            return None;
+        call_timeout_within(self.end_ns.saturating_sub(now_ns), per_call_ms)
+    }
+}
+
+/// The timeout, in milliseconds, of a call given at most `per_call_ms` and
+/// `left_ns` nanoseconds: the lesser, or `None`, so the call is not made,
+/// when `left_ns` is less than a millisecond. A timeout of 0 would leave the
+/// call unbounded, so none is ever returned.
+fn call_timeout_within(left_ns: u64, per_call_ms: u32) -> Option<u32>
+{
+    let whole_ms = left_ns.checked_div(1_000_000)?;
+    if whole_ms == 0
+    {
+        return None;
+    }
+    Some(u32::try_from(whole_ms).map_or(per_call_ms, |ms| ms.min(per_call_ms)))
+}
+
+/// What is left of the time one request may wait, in all, on a server its
+/// sender chose. A [`Deadline`] bounds a request that does little else; this
+/// bounds one whose own work between its calls, such as a capture's, has a
+/// length of its own and is not the server's to answer for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitBudget
+{
+    left_ns: u64,
+}
+
+impl WaitBudget
+{
+    /// A budget of `ms` milliseconds.
+    #[must_use]
+    pub const fn new(ms: u64) -> Self
+    {
+        Self {
+            left_ns: ms.saturating_mul(1_000_000),
         }
-        Some(u32::try_from(remaining_ms).map_or(per_call_ms, |ms| ms.min(per_call_ms)))
+    }
+
+    /// The timeout of the next call, in milliseconds: `per_call_ms`, or what
+    /// is left when that is less. `None` when less than a millisecond is
+    /// left, so the call is not made.
+    #[must_use]
+    pub fn call_timeout(&self, per_call_ms: u32) -> Option<u32>
+    {
+        call_timeout_within(self.left_ns, per_call_ms)
+    }
+
+    /// The budget once a call has taken `waited_ns`.
+    #[must_use]
+    pub const fn after_call(self, waited_ns: u64) -> Self
+    {
+        Self {
+            left_ns: self.left_ns.saturating_sub(waited_ns),
+        }
     }
 }
 
@@ -191,36 +233,22 @@ pub const fn line_is_readable(length: u64, max: u64) -> bool
     length != 0 && length <= max
 }
 
-/// The code a refused `NS_LOOKUP` of an app's file, the seal or a
-/// sub-listing is answered with: `FILE_MISMATCH` when the server answers
-/// that the name is absent, or that a component the path passes through is not
-/// a directory, either of which is an object the seal names and the directory
-/// does not hold there; `IO_ERROR` for every other refusal.
+/// The code a walk to an app's file, the seal or a sub-listing that ended
+/// with `error` is answered with: `FILE_MISMATCH` when the name is absent, or
+/// a component the path passes through is not a directory, either of which is
+/// an object the seal names and the directory does not hold there;
+/// `IO_ERROR` for every other refusal and for a reply the protocol does not
+/// allow.
 #[must_use]
-pub fn lookup_refusal(label: u64) -> u64
+pub fn lookup_refusal(error: NsError) -> u64
 {
-    if label == NsError::NotFound as u64 || label == NsError::NotADirectory as u64
+    if matches!(error, NsError::NotFound | NsError::NotADirectory)
     {
         ipc::procmgr_errors::FILE_MISMATCH
     }
     else
     {
         ipc::procmgr_errors::IO_ERROR
-    }
-}
-
-/// The code a reply that cannot advance a walk of an app's path is answered
-/// with: `IO_ERROR` for a malformed reply, whose consumed count is out of
-/// range; `FILE_MISMATCH` for a path that reaches an entry that is not a
-/// directory with components left, which names no object the directory
-/// holds where the seal says it is.
-#[must_use]
-pub const fn walk_step_refusal(error: StepError) -> u64
-{
-    match error
-    {
-        StepError::ConsumedOutOfRange => ipc::procmgr_errors::IO_ERROR,
-        StepError::NotADirectory => ipc::procmgr_errors::FILE_MISMATCH,
     }
 }
 
@@ -422,7 +450,23 @@ mod tests
         assert_eq!(deadline.call_timeout(26_000_000_000, 10_000), Some(5_000));
         assert_eq!(deadline.call_timeout(30_999_999_999, 10_000), None);
         assert_eq!(deadline.call_timeout(40_000_000_000, 10_000), None);
-        assert_eq!(Deadline::NONE.call_timeout(u64::MAX, 10_000), Some(10_000));
+        assert_eq!(Deadline::PASSED.call_timeout(0, 10_000), None);
+    }
+
+    // Defect caught: a server that answers each call just within its own
+    // bound holding a request for as many of them as its answers cause, or a
+    // call given no time, which would wait without a bound.
+    #[test]
+    fn a_wait_budget_is_what_its_calls_leave_of_it()
+    {
+        let mut budget = WaitBudget::new(25_000);
+        assert_eq!(budget.call_timeout(10_000), Some(10_000));
+        budget = budget.after_call(9_000_000_000).after_call(9_000_000_000);
+        assert_eq!(budget.call_timeout(10_000), Some(7_000));
+        budget = budget.after_call(6_999_500_000);
+        assert_eq!(budget.call_timeout(10_000), None);
+        budget = budget.after_call(u64::MAX);
+        assert_eq!(budget.call_timeout(10_000), None);
     }
 
     // Defect caught: a sub-listing read under another name than the store
@@ -463,12 +507,10 @@ mod tests
     fn only_an_object_the_store_lacks_is_a_file_mismatch()
     {
         use ipc::procmgr_errors::{FILE_MISMATCH, IO_ERROR};
-        assert_eq!(lookup_refusal(NsError::NotFound as u64), FILE_MISMATCH);
-        assert_eq!(lookup_refusal(NsError::NotADirectory as u64), FILE_MISMATCH);
-        assert_eq!(lookup_refusal(NsError::PermissionDenied as u64), IO_ERROR);
-        assert_eq!(lookup_refusal(u64::MAX), IO_ERROR);
-        assert_eq!(walk_step_refusal(StepError::ConsumedOutOfRange), IO_ERROR);
-        assert_eq!(walk_step_refusal(StepError::NotADirectory), FILE_MISMATCH);
+        assert_eq!(lookup_refusal(NsError::NotFound), FILE_MISMATCH);
+        assert_eq!(lookup_refusal(NsError::NotADirectory), FILE_MISMATCH);
+        assert_eq!(lookup_refusal(NsError::PermissionDenied), IO_ERROR);
+        assert_eq!(lookup_refusal(NsError::IoError), IO_ERROR);
     }
 
     fn attrs<'a>(name: &'a [u8], roles: &[Role], body_hash: [u8; 64]) -> Attributes<'a>

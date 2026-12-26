@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use iommu_core::Start;
 use iommu_core::delivery::{Delivery, Registers};
 use iommu_core::service::{self, KernelCaps, Lock, Service};
-use iommu_store::{Flush, Store};
+use iommu_store::{Flush, Store, headroom};
 use std::os::seraph::{reserve_pages, startup_info};
 
 use backend::{Riscv, Unit};
@@ -183,7 +183,7 @@ fn main() -> !
     let count = units.len() as u64;
     let start = boot.units.start();
     // SAFETY: ipc_buf is this thread's registered IPC buffer.
-    let Some(caps) = (unsafe { KernelCaps::new(info.memmgr_endpoint, ipc_buf) })
+    let Some(caps) = (unsafe { KernelCaps::new(info.memmgr_endpoint, ipc_buf, headroom::hold) })
     else
     {
         std::os::seraph::log!(error: "no physical-address credential");

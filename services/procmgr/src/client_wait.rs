@@ -81,12 +81,13 @@ impl<'c> ClientWait<'c>
 
 impl ClientWait<'_>
 {
-    /// The deadline of the request's file read, started now: none for a
-    /// fatal service's, `FILE_REQUEST_DEADLINE_MS` from now for any other
-    /// sender's (`process_table::client_waits::file_deadline`).
-    pub fn file_deadline(&self) -> Deadline
+    /// The deadline of the request's read of a file of `len` bytes, started
+    /// now: `FILE_REQUEST_DEADLINE_MS` from now, and more for a fatal service's,
+    /// by the file's length up to a cap
+    /// (`process_table::client_waits::file_deadline`).
+    pub fn file_deadline(&self, len: u64) -> Deadline
     {
-        file_deadline(self.standing, crate::now_ns())
+        file_deadline(self.standing, crate::now_ns(), len)
     }
 }
 

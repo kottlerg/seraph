@@ -23,8 +23,9 @@
 //! - Other U-mode exceptions → spurious-TLB retry, the bound fault handler, or thread
 //!   termination
 //! - Other S-mode exceptions → the kernel spurious-TLB retry (load/store), the
-//!   `copy_user` fixup, the Zkr `seed` probe's fixup and the firmware-granted CSR
-//!   accesses' fixup (illegal instruction), else diagnostics + `fatal()`
+//!   `copy_user` fixups (a page fault, or an access the bus refused), the Zkr `seed`
+//!   probe's fixup and the firmware-granted CSR accesses' fixup (illegal instruction),
+//!   else diagnostics + `fatal()`
 //!
 //! # Device interrupts
 //! The controller is AIA, whose mechanism [`super::aia`] holds: each routed APLIC
@@ -917,11 +918,11 @@ unsafe fn terminate_faulted_thread(
 }
 
 /// An S-mode exception: retry a stale TLB entry (a page fault's, or a store
-/// access fault's on a former shadow-stack page), redirect a faulting user
-/// copy, a trapped `seed` CSR read or a trapped firmware-granted CSR access
-/// (`sstateen0`, `senvcfg`, the AIA CSRs) to its fixup, and otherwise report
-/// the exception and halt the hart. Returns the fixup to resume at, or 0 for
-/// the trapped instruction.
+/// access fault's on a former shadow-stack page), redirect a user copy that
+/// faulted or whose access the bus refused, a trapped `seed` CSR read or a
+/// trapped firmware-granted CSR access (`sstateen0`, `senvcfg`, the AIA CSRs)
+/// to its fixup, and otherwise report the exception and halt the hart. Returns
+/// the fixup to resume at, or 0 for the trapped instruction.
 /// `sstatus_val` and `satp_val` are the CSRs read at the trap.
 ///
 /// # Safety
@@ -1018,6 +1019,19 @@ unsafe fn kernel_exception(
         return fixup;
     }
 
+    // A user copy whose access the bus refused: an S-mode access fault at a
+    // user address, whose sepc lies in the same region. The caller maps a
+    // device page there and the device answers no access at that address. The
+    // live tables permit the access, so there is no stale entry to retry and
+    // no page for a fault handler to supply: resume at the fixup that has the
+    // syscall fail with `InvalidAddress`. At a kernel address the operand is
+    // the copy's kernel-side buffer, whose refusal is reported below.
+    if user_access_refused(cause_code, live.stval)
+        && let Some(fixup) = super::cpu::user_copy_refused_fixup(live.sepc)
+    {
+        return fixup;
+    }
+
     // Zkr entropy-source probe: an illegal-instruction trap (cause 2) at the
     // `seed` CSR access is a hart without Zkr, or one whose firmware left
     // `mseccfg.SSEED` clear. Resume at the access's fixup, which reports the
@@ -1097,6 +1111,13 @@ fn page_fault_access(cause_code: u64) -> Option<UserAccess>
         15 => Some(UserAccess::Store),
         _ => None,
     }
+}
+
+/// Whether an exception with `cause_code` and `stval` is a data access at a
+/// user address that the bus refused: a load (5) or store/AMO (7) access fault.
+fn user_access_refused(cause_code: u64, stval: u64) -> bool
+{
+    matches!(cause_code, 5 | 7) && crate::mm::in_user_range(stval)
 }
 
 /// Map a RISC-V exception cause code to the architecture-neutral
@@ -1982,4 +2003,28 @@ fn dump_riscv_regs(
         f.t5,
         f.t6
     );
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::user_access_refused;
+
+    // Defect guarded: a kernel address taken for the caller's device page turns
+    // a refusal of the kernel's own memory into a failed syscall, and a page
+    // fault taken for a refusal never reaches the thread's fault handler.
+    #[test]
+    fn only_a_data_access_fault_at_a_user_address_is_a_refused_user_access()
+    {
+        let user = syscall::USER_VA_FLOOR;
+        let top = crate::mm::user_va_top();
+        for cause in 0..=18
+        {
+            let data_access_fault = cause == 5 || cause == 7;
+            assert_eq!(user_access_refused(cause, user), data_access_fault);
+            assert_eq!(user_access_refused(cause, top - 1), data_access_fault);
+            assert!(!user_access_refused(cause, top));
+            assert!(!user_access_refused(cause, 0xFFFF_FFFF_8000_0000));
+        }
+    }
 }

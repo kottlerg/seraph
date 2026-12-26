@@ -50,7 +50,8 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   name an entry below the table's size, and a set's destination, vector (16 and above), trigger,
   and source ID are checked within their widths before the backend runs. The RISC-V IOMMU's
   backend refuses the setup, its MSIs being reached through `MAP_MSI`. A remapping command that
-  times out fails the remapping, and every later remapping request is refused.
+  times out, one that turns remapping off included, answers `HARDWARE_TIMEOUT` and fails the
+  remapping: every later remapping request but one to turn it off is refused.
 - **Faults.** A thread of the driver's own polls the units' fault records every `FAULT_POLL_MS`
   into a bounded queue, and `TAKE_FAULTS` polls once more and hands devmgr the oldest, each with
   the unit's reason code in 16 bits (VT-d's 8-bit fault reason, the RISC-V IOMMU's 12-bit
@@ -64,6 +65,10 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   the driver phys-class
   ([docs/device-management.md](../../../../docs/device-management.md#physical-addresses)
   § Physical Addresses).
+- **Slots.** The driver keeps the cap of each mapped range, so its `CSpace` grows with the ranges
+  every device holds. A `MAP` first asks its `CapOps` for room (`CapOps::room`; the driver's is
+  `iommu_store::headroom`), and is refused with `OUT_OF_RESOURCES`, its cap deleted, when there is
+  none, so the driver keeps the slots its next receive needs.
 - **Setup.** The driver programs every unit empty and turns translation on before it reports
   ready; a unit that fails turns every unit's translation off again (VT-d's translation enable
   cleared, a RISC-V IOMMU returned to Bare), so a driver whose setup fails leaves no device
@@ -79,7 +84,8 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   `REMAP_SET` is recorded. `COMMIT` (`Backend::commit`), accepted once from a driver that
   adopted its units, copies each staged root entry into the unit's anchor by the write rule of
   `anchor.rs`, then invalidates each unit's translation caches, draining the device accesses in
-  flight; on VT-d it then makes not present each remapping entry not set since the adoption. The
+  flight; on VT-d it then makes not present each remapping entry not set since the adoption, or
+  turns interrupt remapping off when no `REMAP_SETUP` was made since. The
   rule orders each entry's stores so a unit reads the old or the new entry, both holding the same
   ranges under the same domain ID: a differing word alone is one aligned 64-bit store, a valid
   entry made not valid stores its valid word first, a new one its valid word last, and an entry

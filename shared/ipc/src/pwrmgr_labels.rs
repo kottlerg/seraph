@@ -42,6 +42,14 @@ use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 /// actuator, or when the platform call fails (see
 /// [`pwrmgr_errors::INVALID_REQUEST`]).
 pub const SHUTDOWN: u64 = 1;
+/// How long a caller of [`SHUTDOWN`] that must not wait for good (svcmgr) waits
+/// for the reply that says the machine still runs: 90 s, at least twice what
+/// pwrmgr's own bounds on the steps before that reply add up to (45 s on
+/// x86-64, less on RISC-V), which pwrmgr checks at compile time. The rest is
+/// for the lines pwrmgr logs between them and for a loaded machine. A caller
+/// that gives up leaves the request with pwrmgr, which may still power the
+/// machine off.
+pub const SHUTDOWN_ANSWER_TIMEOUT_MS: u32 = 90_000;
 /// [`SHUTDOWN`]'s `data[0]` flag: the power-off follows a failure (svcmgr's
 /// graceful shutdown after a `system_critical` service died unrecoverably),
 /// not a request to end the system in order. pwrmgr's log flush is then a

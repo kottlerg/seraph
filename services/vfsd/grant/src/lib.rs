@@ -23,6 +23,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+use ipc::reply;
+
 /// How one step on a partition cap ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step
@@ -59,19 +61,20 @@ impl Step
         }
     }
 
-    /// Classify the reply to `BLK_RETIRE_PARTITION` on a partition cap vfsd kept: `Ok` the
-    /// reply's status, `Err` the IPC call's error code, as [`Step::of`] reads it.
+    /// Classify the reply to `BLK_RETIRE_PARTITION` on a partition cap vfsd kept: `Ok` what the
+    /// reply gate made of it, `Err` the IPC call's error code, as [`Step::of`] reads it. A call
+    /// that timed out is [`Step::Failed`]: the driver may still hold the grant.
     ///
     /// `OUT_OF_BOUNDS` is [`Step::Done`]: the kept cap carries a partition badge the driver
     /// minted, so the driver refuses it only once the badge is retired, by its holder or by an
     /// earlier retire whose reply was lost (`services/drivers/virtio/blk/README.md` § Label 10).
     #[must_use]
-    pub fn of_retire(reply: Result<u64, i64>) -> Self
+    pub fn of_retire(reply: Result<Result<(), reply::Fault>, i64>) -> Self
     {
         match reply
         {
-            Ok(ipc::blk_errors::SUCCESS | ipc::blk_errors::OUT_OF_BOUNDS) => Self::Done,
-            Ok(_) => Self::Failed,
+            Ok(Ok(()) | Err(reply::Fault::Refused(ipc::blk_errors::OUT_OF_BOUNDS))) => Self::Done,
+            Ok(Err(_)) => Self::Failed,
             Err(code) => Self::of(Err(code)),
         }
     }
@@ -230,11 +233,11 @@ mod tests
 
         /// The driver's side of `BLK_RETIRE_PARTITION` on `cap`, sent by vfsd or by the holder
         /// of a derivation, which carries the same badge.
-        fn serve_retire(&mut self, cap: u64) -> Result<u64, i64>
+        fn serve_retire(&mut self, cap: u64) -> Result<Result<(), reply::Fault>, i64>
         {
             if !self.grants.contains(&cap)
             {
-                return Ok(ipc::blk_errors::OUT_OF_BOUNDS);
+                return Ok(Err(reply::Fault::Refused(ipc::blk_errors::OUT_OF_BOUNDS)));
             }
             self.grants.retain(|&g| g != cap);
             self.regions.retain(|&(k, _)| k != cap);
@@ -243,7 +246,7 @@ mod tests
                 self.fault = None;
                 return Err(syscall_abi::SyscallError::Interrupted as i64);
             }
-            Ok(ipc::blk_errors::SUCCESS)
+            Ok(Ok(()))
         }
 
         fn die(&mut self)
@@ -283,7 +286,7 @@ mod tests
             }
             if self.fault == Some(Fault::Retire)
             {
-                return Step::of_retire(Ok(ipc::gate::REQUEST_REFUSED));
+                return Step::of_retire(Ok(Err(reply::Fault::Malformed)));
             }
             Step::of_retire(self.serve_retire(cap))
         }
@@ -371,7 +374,7 @@ mod tests
         let mut d = Driver::default();
         let kept = d.register().unwrap();
         d.derive(kept).unwrap();
-        assert_eq!(d.serve_retire(kept), Ok(ipc::blk_errors::SUCCESS));
+        assert_eq!(d.serve_retire(kept), Ok(Ok(())));
         assert_eq!(cut_off(&mut d, kept), Ok(()));
         assert!(!d.reached(kept));
         assert_eq!(d.held, Vec::<u64>::new());
@@ -447,12 +450,20 @@ mod tests
     #[test]
     fn a_retire_reply_counts_an_already_retired_badge_as_done()
     {
-        use ipc::blk_errors::{OUT_OF_BOUNDS, SUCCESS};
-        use ipc::gate::REQUEST_REFUSED;
+        use ipc::blk_errors::{DEVICE_FAULT, OUT_OF_BOUNDS};
         use syscall_abi::SyscallError;
-        assert_eq!(Step::of_retire(Ok(SUCCESS)), Step::Done);
-        assert_eq!(Step::of_retire(Ok(OUT_OF_BOUNDS)), Step::Done);
-        assert_eq!(Step::of_retire(Ok(REQUEST_REFUSED)), Step::Failed);
+        let refused = |code| Step::of_retire(Ok(Err(reply::Fault::Refused(code))));
+        assert_eq!(Step::of_retire(Ok(Ok(()))), Step::Done);
+        assert_eq!(refused(OUT_OF_BOUNDS), Step::Done);
+        assert_eq!(refused(DEVICE_FAULT), Step::Failed);
+        assert_eq!(
+            Step::of_retire(Ok(Err(reply::Fault::Malformed))),
+            Step::Failed
+        );
+        assert_eq!(
+            Step::of_retire(Err(SyscallError::WouldBlock as i64)),
+            Step::Failed
+        );
         assert_eq!(
             Step::of_retire(Err(SyscallError::NoReceiver as i64)),
             Step::DriverGone

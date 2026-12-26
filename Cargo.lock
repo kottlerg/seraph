@@ -1321,6 +1321,7 @@ dependencies = [
  "mem-fill",
  "memmgr-free-pool",
  "namespace-protocol",
+ "ns-client",
  "objsig",
  "oomd-policy",
  "pmu",

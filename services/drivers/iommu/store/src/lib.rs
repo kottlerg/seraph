@@ -25,6 +25,8 @@
 //! restarted instance has committed tables of its own and no unit walks the
 //! dead one's pages (`docs/device-management.md` § IOMMU Driver Restart).
 
+pub mod headroom;
+
 use iommu_core::table::{TABLE_WORDS, TableStore};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use std::os::seraph::reserve_pages;

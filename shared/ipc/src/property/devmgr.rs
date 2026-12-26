@@ -288,8 +288,7 @@ pub(crate) fn dma_replies_hold(reply: &IpcMessage)
 #[cfg(test)]
 mod tests
 {
-    use super::super::seeds::{input_message, named_seeds, seed_messages};
-    use super::super::word_of;
+    use super::super::seeds::{input_message, named_seeds, reach, seed_messages};
     use crate::IpcMessage;
     use crate::devmgr_client::{class_call_cap, class_call_location};
     use crate::devmgr_dma_client::faults_reply;
@@ -314,30 +313,12 @@ mod tests
     }
 
     // Defect caught: no seed that reaches a row of the registry's or the DMA
-    // endpoint's table, so the search starts from no input its gate admits. A
-    // row of the drivers' endpoint takes no word, so none carries its badge.
+    // endpoint's table, so the search starts from no input its gate admits.
     #[test]
-    fn a_seed_reaches_a_row_of_each_table()
+    fn a_seed_reaches_a_row_of_the_registry_and_dma_tables()
     {
-        let admitted = |decide: fn(&IpcMessage) -> bool| {
-            named_seeds().iter().any(|(_, bytes)| {
-                let msg = input_message(bytes);
-                // `ipc_holds` reads an absent `data[0]` as badge 0.
-                decide(&IpcMessage {
-                    badge: word_of(&msg, 0),
-                    ..msg
-                })
-            })
-        };
-        assert!(admitted(
-            |msg| gate_with(&REGISTRY_TABLE, msg, |_| {}).is_ok()
-        ));
-        assert!(admitted(|msg| gate_with(
-            &crate::devmgr_dma_labels::TABLE,
-            msg,
-            |_| {}
-        )
-        .is_ok()));
+        assert!(reach(&REGISTRY_TABLE));
+        assert!(reach(&crate::devmgr_dma_labels::TABLE));
     }
 
     // Defect caught: seeds that no longer reach a decoder of the registry's

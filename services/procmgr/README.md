@@ -557,17 +557,19 @@ serves no request, and calls only memmgr and, when it ends, logd. A create that 
 server, on memmgr, or on the kernel holds one worker; the others go on serving, and the reaper goes
 on reaping. A file server is the creator's to choose, so each call on a caller-supplied file cap is
 bounded at `FILE_CAP_CALL_TIMEOUT_MS` (10 s), past which the create, or the verified read
-(`READ_VERIFIED`), fails with `IO_ERROR`, as it does for a sender other than the fatal services when
-the whole read passes `FILE_REQUEST_DEADLINE_MS` (30 s)
-([docs/ipc-interface.md](docs/ipc-interface.md) § Label 13: `CREATE_FROM_FILE`). An agent's create
-(`CREATE_UNSEALED`) reads its file as `CREATE_FROM_FILE` does, under the same bounds. An app read
+(`READ_VERIFIED`), fails with `IO_ERROR`, as it does when the whole read passes its deadline:
+`FILE_REQUEST_DEADLINE_MS` (30 s), and for a fatal service 40 ms more for each page of the file, 194
+s at most, the longest one worker is held ([docs/ipc-interface.md](docs/ipc-interface.md) § Label
+13: `CREATE_FROM_FILE`). An agent's create (`CREATE_UNSEALED`) reads its file as `CREATE_FROM_FILE`
+does, under the same bounds. An app read
 (`READ_APP_FILE`) and a create from an app (`CREATE_FROM_APP`) wait on the directory servers their
 sender chose in the same way, each call bounded by what remains of the request's 30 s deadline
 (`APP_REQUEST_DEADLINE_MS`) as well, and so do an index's open (`OPEN_INDEX`), a member's read
 (`READ_MEMBER`) and a trust extension (`TRUST_EXTEND`) on the directory of a signed statement, under
 the same deadline. A `SNAPSHOT` or a `CHECKPOINT` holds one worker, and the target's address space,
 for its capture, and waits on the account the sender presents, each call on it bounded at
-`ACCOUNT_CALL_TIMEOUT_MS` (10 s). A sender has one of these ten requests in flight at most (a
+`ACCOUNT_CALL_TIMEOUT_MS` (10 s) and all of them at `ACCOUNT_WAIT_MS` (30 s). A sender has one of
+these ten requests in flight at most (a
 `CHECKPOINT` counted under the process its handle names), and three wait on servers their senders
 chose in all, so they never take the last worker, two at most from senders other than the fatal
 services, so they never take the place kept for the fatal services (recorded at their create,
@@ -589,8 +591,8 @@ The shared state is behind these locks:
   makes syscalls that do not block on another process, the create reply among them (sent alone
   from the worker's `Reply::pooled` slot by its `flush`, under the lock so a destroy marks the
   child either before the reply or after it), and no IPC call but the two below; every other call,
-  to memmgr for a child or for a verified read's sender, to a file server, or to the crash
-  decliner, is made after it is released. A
+  to memmgr for a child or for a verified read's sender, or to a file server, is made after it is
+  released. A
   verified read derives its copy of the sender's memmgr SEND under it, a syscall, and makes its
   calls with that copy after.
 - The death-set lock guards the death queues and their wait set. A bind that grows the set funds
@@ -600,8 +602,9 @@ The shared state is behind these locks:
   death observers on the death set while it holds it.
 - The crash-registration lock is held by `REGISTER_CRASH_SERVICE`, by the undoing of a refused
   registration, and by the check that takes the crash endpoint back from a crash service that is
-  gone, so two registrations cannot both find no registrant. A registration holds it across its
-  park call to the crash decliner, which answers without taking any lock.
+  gone, so two registrations cannot both find no registrant. A registration holds it while it waits
+  for the crash decliner to park, at most about `PARK_CHECK_MS`: the decliner is procmgr's own
+  thread and parks without taking any lock.
 - The table lock also guards each process's space holds (`process_table::holds`), a stop's, a
   capture's and a dump's share of the one kernel hold of its address space. A `STOP`, `CONTINUE`,
   capture or dump marks the change in flight under the lock, releases it, makes its

@@ -27,7 +27,14 @@ use firmware_tables::spcr::{SpcrBase, spcr};
 use ipc::devmgr_labels::PLATFORM_TABLES_PATH;
 use syscall_abi::PAGE_SIZE;
 
+use crate::decls::IndexUnread;
 use crate::{bind, caps, decls, tables};
+
+/// How often devmgr reads the tables' directory when a reading found no table
+/// of this machine and an error a later one can outlive ended the listing or
+/// kept a table from being read: a device only a table describes has no driver
+/// for the boot when the table is never read.
+const TABLE_READINGS: u32 = 3;
 
 /// The ACPI identifiers of the CMOS-compatible RTC, whose century register's
 /// CMOS RAM index the FADT's `CENTURY` field names (ACPI 6.x section 5.2.9).
@@ -223,7 +230,9 @@ fn attach_century(caps: &caps::DevmgrCaps, records: &mut PlatformRecords)
 /// Each table is read through procmgr's verified read
 /// (`std::os::seraph::read_verified`) under its install path,
 /// `PLATFORM_TABLES_PATH/<entry>`, and only the body procmgr returns is
-/// parsed (docs/signing.md § Verifier Discipline). A table procmgr refuses,
+/// parsed (docs/signing.md § Verifier Discipline). The directory is read again,
+/// at most [`TABLE_READINGS`] times in all, when it may hold a table a later
+/// reading finds. A table procmgr refuses,
 /// or whose body is not a table, is logged and passed over. With no matching
 /// table no device is added, logged once, and nothing is granted. `dir_cap`
 /// is deleted.
@@ -238,12 +247,31 @@ pub fn read_tables(
     let mut found: Option<PlatformTable> = None;
     if let (Some(id), true) = (oem_table_id, dir_cap != 0)
     {
-        decls::list_dir(dir_cap, ipc_buf, |entry| {
-            if found.is_none()
+        for _ in 0..TABLE_READINGS
+        {
+            let mut unread = false;
+            let listed = decls::list_dir(dir_cap, ipc_buf, |entry| {
+                if found.is_none()
+                {
+                    match read_table(dir_cap, entry, &id, ipc_buf)
+                    {
+                        Ok(table) => found = table,
+                        Err(IndexUnread::Transient) => unread = true,
+                        Err(IndexUnread::Final) =>
+                        {}
+                    }
+                }
+            });
+            if let Err(e) = listed
             {
-                found = read_table(dir_cap, entry, &id, ipc_buf);
+                std::os::seraph::log!(warn: "{PLATFORM_TABLES_PATH}: listing ended, err={e:?}");
+                unread |= decls::walk_unread(e) == IndexUnread::Transient;
             }
-        });
+            if found.is_some() || !unread
+            {
+                break;
+            }
+        }
     }
     if dir_cap != 0
     {
@@ -274,37 +302,47 @@ pub fn read_tables(
 
 /// The platform description table at `entry` of the tables' directory
 /// `dir_cap`, read through procmgr's verified read under its install path,
-/// when it parses and its OEM table ID is `oem_table_id`; `None` otherwise,
-/// logged unless it is a valid table of another machine or the entry is the
-/// directory's own `.` or its parent's `..`, which are no tables.
+/// when it parses and its OEM table ID is `oem_table_id`; `None` when it is
+/// another machine's, or the entry is the directory's own `.` or its parent's
+/// `..`, which are no tables.
+///
+/// # Errors
+/// Logged: [`IndexUnread::Transient`] when the entry was not opened or read
+/// with an error a later read can outlive, [`IndexUnread::Final`] when it was
+/// refused otherwise or is no table.
 fn read_table(
     dir_cap: u64,
     entry: &[u8],
     oem_table_id: &[u8; 8],
     ipc_buf: *mut u64,
-) -> Option<PlatformTable>
+) -> Result<Option<PlatformTable>, IndexUnread>
 {
     if entry == b"." || entry == b".."
     {
-        return None;
+        return Ok(None);
     }
     let Ok(entry) = core::str::from_utf8(entry)
     else
     {
         std::os::seraph::log!(warn: "platform table: entry name not UTF-8");
-        return None;
+        return Err(IndexUnread::Final);
     };
     let path = format!("{PLATFORM_TABLES_PATH}/{entry}");
     let requested_rights = u64::from(namespace_protocol::rights::READ);
     // SAFETY: `ipc_buf` is devmgr's registered IPC buffer.
-    let walked =
-        unsafe { ns_client::walk_to_file(dir_cap, entry.as_bytes(), requested_rights, ipc_buf) };
-    let Some(walked) = walked
-    else
-    {
-        std::os::seraph::log!(warn: "platform table {}: not opened", path);
-        return None;
+    let walked = unsafe {
+        ns_client::walk_to_file(
+            dir_cap,
+            entry.as_bytes(),
+            requested_rights,
+            ipc::fs_labels::FS_ANSWER_TIMEOUT_MS,
+            ipc_buf,
+        )
     };
+    let walked = walked.map_err(|e| {
+        std::os::seraph::log!(warn: "platform table {}: not opened, err={e:?}", path);
+        decls::walk_unread(e)
+    })?;
     let data = match std::os::seraph::read_verified(
         walked.file_cap,
         walked.size,
@@ -320,7 +358,16 @@ fn read_table(
                 path,
                 e.kind()
             );
-            return None;
+            return Err(
+                if decls::read_retryable(e.kind())
+                {
+                    IndexUnread::Transient
+                }
+                else
+                {
+                    IndexUnread::Final
+                },
+            );
         }
     };
     match firmware::platform::parse_body(data.bytes())
@@ -328,13 +375,13 @@ fn read_table(
         Ok(table) if table.is_for(oem_table_id) =>
         {
             std::os::seraph::log!("platform table {}: read for this machine", path);
-            Some(table)
+            Ok(Some(table))
         }
-        Ok(_) => None,
+        Ok(_) => Ok(None),
         Err(e) =>
         {
             std::os::seraph::log!(warn: "platform table {}: rejected, err={:?}", path, e);
-            None
+            Err(IndexUnread::Final)
         }
     }
 }

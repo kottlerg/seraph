@@ -26,11 +26,13 @@
 //! domain IDs and the same ranges. The context-cache and then the IOTLB
 //! global invalidations, draining reads and writes, follow, as § 6.6 states
 //! for a root change under translation, and every remapping entry not set
-//! since the adoption is made not present.
+//! since the adoption is made not present, or interrupt remapping turned off
+//! when devmgr set no table up again.
 
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
+use driver_binding::resources::MAX_IOMMU_UNITS;
 use iommu_core::anchor::{self, Step};
 use iommu_core::table::TABLE_WORDS;
 use iommu_core::{Access, Backend, BackendError, Fault, RemapEntry, Start, UnitInfo};
@@ -52,6 +54,14 @@ use iommu_store::Store;
 /// bound is a hang guard, not a tuning value. `docs/limits.md` classifies
 /// it.
 pub const INVALIDATION_TIMEOUT: Duration = Duration::from_secs(1);
+
+// The driver answers a request before devmgr stops waiting for it: a request
+// ends at its first command a unit does not complete, and a `REMAP_SETUP`
+// then waits once more for each unit to turn interrupt remapping off.
+const _: () = assert!(
+    INVALIDATION_TIMEOUT.as_millis() * (MAX_IOMMU_UNITS as u128 + 1)
+        < ipc::iommu_labels::IOMMU_ANSWER_TIMEOUT_MS as u128
+);
 
 /// One remapping unit: its mapped registers, decoded capabilities,
 /// invalidation queue, root table, and the context table of each bus that
@@ -205,6 +215,16 @@ impl Unit
         let gsts = self.read32(regs::GSTS);
         self.write32(regs::GCMD, regs::gcmd_clear(gsts, bit));
         self.wait(|u| u.read32(regs::GSTS) & bit == 0)
+    }
+
+    /// Turn interrupt remapping off, when it is on.
+    fn remap_off(&self) -> Result<(), BackendError>
+    {
+        if self.read32(regs::GSTS) & regs::G_IRE == 0
+        {
+            return Ok(());
+        }
+        self.disable(regs::G_IRE)
     }
 
     /// Set the root table pointer from `RTADDR`.
@@ -672,14 +692,17 @@ impl Vtd
         Ok(())
     }
 
-    /// Make every present remapping entry not set or cleared since the
-    /// adoption not present, invalidating each unit's cached copy.
-    fn clear_untouched(&mut self) -> Result<(), BackendError>
+    /// Leave the units the interrupt remapping set up again since the
+    /// adoption alone: make every present entry not set or cleared since not
+    /// present, invalidating each unit's cached copy; or, with no table set
+    /// up, turn remapping off, which the dead instance can have turned on in
+    /// a `REMAP_SETUP` devmgr got no answer to.
+    fn settle_remapping(&mut self) -> Result<(), BackendError>
     {
         let Some(table) = self.remap
         else
         {
-            return Ok(());
+            return self.units.iter().try_for_each(Unit::remap_off);
         };
         for handle in (0..table.entries).filter_map(|h| u16::try_from(h).ok())
         {
@@ -745,7 +768,9 @@ impl Backend for Vtd
         {
             return;
         }
-        self.remap_disable();
+        // The driver reports its failure already, and has set no table up
+        // yet: remapping still on is an earlier owner's.
+        let _ = self.remap_disable();
         for u in &mut self.units
         {
             if u.enabled && u.disable(regs::G_TE).is_ok()
@@ -798,7 +823,7 @@ impl Backend for Vtd
         {
             self.commit_unit(unit)?;
         }
-        self.clear_untouched()?;
+        self.settle_remapping()?;
         self.touched = Vec::new();
         self.committed = true;
         Ok(())
@@ -955,8 +980,8 @@ impl Backend for Vtd
                 {
                     if let Err(e) = self.remap_unit(unit, table, entries)
                     {
-                        self.remap_disable();
-                        return Err(e);
+                        // A unit left remapping is the error to report.
+                        return Err(self.remap_disable().err().unwrap_or(e));
                     }
                 }
             }
@@ -986,19 +1011,14 @@ impl Backend for Vtd
         Ok(table.extended)
     }
 
-    fn remap_disable(&mut self)
+    fn remap_disable(&mut self) -> Result<(), BackendError>
     {
-        if self.start == Start::Reset
-        {
-            for u in &self.units
-            {
-                if u.read32(regs::GSTS) & regs::G_IRE != 0
-                {
-                    let _ = u.disable(regs::G_IRE);
-                }
-            }
-        }
         self.remap = None;
+        // Every unit is asked, whatever an earlier one answered.
+        self.units
+            .iter()
+            .map(Unit::remap_off)
+            .fold(Ok(()), Result::and)
     }
 
     /// An entry that already holds `entry` is left as it is, so a repeated

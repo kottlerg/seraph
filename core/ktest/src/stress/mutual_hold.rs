@@ -29,6 +29,14 @@
 //! `InvalidState` (the space was not left held); and across the rounds some hold
 //! was interrupted, so the two calls met.
 //!
+//! A program is short: on a host where one thread reaches its CPU later than
+//! the other by more than the other's whole program, no holds meet, and that
+//! lag is much the same in every round. So after the fixed rounds, while no
+//! hold has been interrupted, more rounds run, up to
+//! [`super::MAX_EXTRA_ROUNDS`], with a delay between the two starts that sweeps
+//! over such lags, either thread started first ([`stagger`]). The log counts
+//! them.
+//!
 //! Needs **≥ 2 CPUs**.
 
 use syscall::{system_info, thread_set_affinity};
@@ -41,7 +49,7 @@ use crate::{TestContext, TestResult};
 /// This cell's log name.
 const CELL: &str = "stress::mutual_hold";
 
-/// Rounds, each on two fresh address spaces.
+/// Fixed rounds, each on two fresh address spaces.
 const ROUNDS: u32 = 16;
 
 /// Holds, each with its release, that each thread makes in a round.
@@ -71,10 +79,18 @@ pub fn run(ctx: &TestContext) -> TestResult
     let mut seen = Seen::default();
     for _ in 0..ROUNDS
     {
-        round(ctx, &mut seen)?;
+        round(ctx, &mut seen, 0, 0)?;
+    }
+    let mut extra_rounds = 0u32;
+    while seen.interrupted == 0 && extra_rounds < super::MAX_EXTRA_ROUNDS
+    {
+        extra_rounds = extra_rounds.saturating_add(1);
+        let (first, delay) = stagger(extra_rounds);
+        round(ctx, &mut seen, first, delay)?;
     }
     log_cell_u64(CELL, " held=", seen.held);
     log_cell_u64(CELL, " interrupted=", seen.interrupted);
+    log_cell_u64(CELL, " extra_rounds=", u64::from(extra_rounds));
     if seen.interrupted == 0
     {
         return Err("stress::mutual_hold: no hold met the other's (never armed)");
@@ -82,16 +98,40 @@ pub fn run(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-/// Run both programs to their end and check their results.
-fn round(ctx: &TestContext, seen: &mut Seen) -> TestResult
+/// The thread extra round `seq` starts first, and the spins before it starts the
+/// other: 0 to 8191, a multiplicative hash of the round, the thread alternating
+/// by round. ktest's own thread can share a CPU with one of the two, which then
+/// runs only once it sleeps; the delay moves the two apart only in the rounds
+/// that start that thread second.
+fn stagger(seq: u32) -> (usize, u32)
+{
+    let first = usize::from((seq & 1) == 0);
+    (first, seq.wrapping_mul(2_654_435_761) >> 19)
+}
+
+/// Run both programs to their end, the one of thread `first` started `delay`
+/// spins before the other's, and check their results.
+fn round(ctx: &TestContext, seen: &mut Seen, first: usize, delay: u32) -> TestResult
 {
     let code = crate::arch::code_stub::syscall_program();
     let mut left = ProgramSpace::new(ctx, HOST_DATA_VAS[0], &code)?;
     let mut right = ProgramSpace::new(ctx, HOST_DATA_VAS[1], &code)?;
     prepare(ctx, &mut left, right.aspace(), 0)?;
     prepare(ctx, &mut right, left.aspace(), 1)?;
-    left.start(0)?;
-    right.start(0)?;
+    let (leads, follows) = if first == 0
+    {
+        (&left, &right)
+    }
+    else
+    {
+        (&right, &left)
+    };
+    leads.start(0)?;
+    for _ in 0..delay
+    {
+        core::hint::spin_loop();
+    }
+    follows.start(0)?;
     for sp in [&left, &right]
     {
         sp.wait_past(

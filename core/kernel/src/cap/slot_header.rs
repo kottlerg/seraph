@@ -28,6 +28,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::slot::{CapTag, Rights};
+use crate::arch::nospec;
 
 /// Bits of the tag.
 const TAG_MASK: u64 = 0xFF;
@@ -180,6 +181,19 @@ impl HeaderWord
         (self.0 & TAG_MASK != 0) & (self.generation() == generation)
     }
 
+    /// [`Self::live`] of a word a lookup entered on. Its held bit is clear
+    /// ([`SlotHeader::try_enter`], [`SlotHeader::try_enter_held`]), so the
+    /// generation is compared with the word's whole upper half, one operation
+    /// less on the path of every lookup.
+    #[expect(
+        clippy::needless_bitwise_bool,
+        reason = "the condition of a speculation mask (`syscall::pin_checked`), a value with no branch"
+    )]
+    pub const fn live_entered(self, generation: u32) -> bool
+    {
+        (self.0 & TAG_MASK != 0) & (self.0 >> GEN_SHIFT == generation as u64)
+    }
+
     /// Whether a lookup of the locked fallback is entering the slot.
     pub const fn held(self) -> bool
     {
@@ -212,6 +226,18 @@ impl HeaderWord
             && self.0 & TAG_MASK != 0
             && self.0 & (CLOSING | HELD) == 0
             && self.readers() < READERS_MAX
+    }
+
+    /// The word as an opaque copy: a branch on `self` tells the compiler
+    /// nothing about it.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`usize` is 64 bits wide on every kernel target (asserted in `arch::nospec`), so \
+                  `u64 as usize` and back are exact"
+    )]
+    fn hidden(self) -> Self
+    {
+        Self(nospec::hide(self.0 as usize) as u64)
     }
 
     /// The word with the read section's state and the pin cleared: the
@@ -270,15 +296,21 @@ impl SlotHeader
     /// read section: the word entered on, or `None` when the word does not
     /// admit the lookup or changed under it, for [`Self::enter`] to decide.
     /// Inlined, since it is all an uncontended lookup of a live handle runs.
+    ///
+    /// The word returned is a copy taken through [`nospec::hide`] ahead of the
+    /// tests. The caller masks the object it selects by the same tests, and
+    /// inlined here it would have them folded to constants in the arm this
+    /// branch admits (`syscall::pin_checked`).
     #[inline]
     pub fn enter_first(&self, generation: u32) -> Option<HeaderWord>
     {
         let word = self.load();
+        let entered = word.hidden();
         if !word.admits(generation)
         {
             return None;
         }
-        self.try_enter(word).ok()
+        self.try_enter(word).ok().map(|_| entered)
     }
 
     /// Enter the slot's read section for a lookup of a `generation` handle
@@ -611,6 +643,14 @@ mod tests
         assert_eq!(h.enter(4), Entry::Entered(w));
         h.exit();
         assert_eq!((h.enter_first(3), h.enter_first(4)), (None, Some(w)));
+        assert!(
+            w.live_entered(4) && !w.live_entered(3),
+            "the word entered on is live for the handle's generation alone"
+        );
+        assert!(
+            !HeaderWord::null(4).live_entered(4),
+            "an empty slot's word is live for none"
+        );
         h.exit();
         assert_eq!(h.load(), w);
         h.hold();
@@ -744,6 +784,15 @@ mod proofs
             w.admits(generation),
             w.resolves(generation) && w.enterable()
         );
+    }
+
+    #[kani::proof]
+    fn a_word_entered_on_is_live_by_its_whole_upper_half()
+    {
+        let w = any_word();
+        kani::assume(!w.held());
+        let generation: u32 = kani::any();
+        assert_eq!(w.live_entered(generation), w.live(generation));
     }
 
     #[kani::proof]

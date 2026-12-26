@@ -1709,9 +1709,9 @@ struct Snapshot
 #[cfg(not(test))]
 impl Snapshot
 {
-    /// Check `word`, the slot's header word as entered, against the handle's `generation`, `tag` and `required`, and
-    /// read the slot's badge and object. The object is masked out unless
-    /// every check passes.
+    /// Check `word`, the slot's header word as entered, against the handle's
+    /// `generation`, `tag` and `required`, and read the slot's badge and
+    /// object. The object is masked out unless every check passes.
     fn read(
         slot: &crate::cap::slot::CapabilitySlot,
         word: crate::cap::slot_header::HeaderWord,
@@ -1722,7 +1722,7 @@ impl Snapshot
     {
         use crate::arch::nospec;
 
-        let live = word.live(generation);
+        let live = word.live_entered(generation);
         let typed = tag.is_none() | (tag == Some(word.tag()));
         let held = word.rights().contains(required);
         let usable = nospec::mask_if(live & typed & held);

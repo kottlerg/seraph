@@ -273,10 +273,12 @@ a mask).
 A mask's output is opaque but its input is not. A condition that a dominating branch has already
 tested is a constant inside that branch's arm, so a condition mask (`mask_if`) taken there on the
 same condition is all-ones whatever the data. Every condition mask is therefore computed either
-ahead of the branch it backs, or from a value `pin_checked` passed through `hide` at resolution,
-which no later branch on it lets the compiler fold: inside an arm of a dispatch on a slot's tag,
-from the hidden tag (`PinnedCap::tag_mask`), and for a right tested after resolution, from the
-hidden rights (`PinnedCap::rights_mask`). An index mask (`index_mask`, or a `mask_index*` or
+ahead of the branch it backs, or from a value passed through `hide` ahead of that branch, which the
+branch does not let the compiler fold: in `pin_checked`, whose inlined read-section entry branches
+on the slot's occupancy and generation, from the hidden copy of the header word the entry returns
+(`SlotHeader::enter_first`); inside an arm of a dispatch on a slot's tag, from the tag `pin_checked`
+hid at resolution (`PinnedCap::tag_mask`); and for a right tested after resolution, from the rights
+it hid there (`PinnedCap::rights_mask`). An index mask (`index_mask`, or a `mask_index*` or
 `mask_span_u64` form) taken inside the arm of the bounds branch it backs stays data, since its
 input is the index or span, whose value the branch does not fix.
 
@@ -285,7 +287,7 @@ input is the index or span, whose value the branch does not fix.
 | `CSpace::leaf_ptr`, direct arm | handle index | `direct[leaf]` past the inline root | the leaf index is masked against `L1_DIRECT`; a failed bound selects `SENTINEL_LEAF` |
 | `CSpace::leaf_ptr`, indirect, double-indirect, and triple-indirect arms | handle index | the region's root array past the inline root, then each directory entry | the region-relative index is masked against the region's span (`L1_INDIRECT × DIR_FANOUT`, `L1_DOUBLE × DIR_FANOUT²`, or, in the triple region, the leaves below `MAX_LEAVES`) before any load, and each directory index is reduced below `DIR_FANOUT`; a failed bound selects `SENTINEL_LEAF` |
 | Leaf and directory pointers | handle index | a null leaf or directory dereferenced at an offset below one page | no pointer is null: unallocated entries name `SENTINEL_LEAF`, `SENTINEL_DIR`, `SENTINEL_DIR2`, or `SENTINEL_DIR3`, so the path has no null test |
-| `syscall::pin_checked` (`pin_slot`, `lookup_cap`) | handle | the handler's typed accesses of a slot's object | occupancy, generation, type, and the rights the lookup requires are computed as values from the header word the lookup entered on and folded into the object through `mask_if`, ahead of the branches that refuse them, the read-section entry's own among them: on a path past a failed check, the object is null |
+| `syscall::pin_checked` (`pin_slot`, `lookup_cap`) | handle | the handler's typed accesses of a slot's object | occupancy, generation, type, and the rights the lookup requires are computed as values from a copy of the header word the lookup entered on, hidden ahead of the read-section entry's own branch, and folded into the object through `mask_if` ahead of the branches that refuse them: on a path past a failed check, the object is null |
 | `sys_cap_info`, `wait_set_source`, the `sys_wait_set_add` and `sys_wait_set_remove` source dispatch, `object_for_new_slot` | the slot's tag | a cast to the wrong object or state type | each tag arm casts the pointer selected by its own tag against the hidden tag (`PinnedCap::object_of`, `PinnedCap::tag_mask`, or `object_for_new_slot`'s `hidden_tag`) |
 | `sys_wait_set_add` member right | the source's rights | the source's state, locked and written | the member right's mask (`PinnedCap::rights_mask`) selects the source pointer; past a failed test it is null |
 | `sys_mem_map` and `sys_mem_protect` Write and Execute | the protection requested against the Memory cap's rights | the page-table walk of the map or protect loop | the requested rights' mask (`PinnedCap::rights_mask`) selects the address-space object the loop walks; past a failed test it is null |

@@ -1212,7 +1212,8 @@ impl CSpace
 
     /// [`Self::enter_slot`] after its first try failed: the other tries, then
     /// the entry under the `CSpace` lock. Out of line and cold, so the first
-    /// try stays small enough to inline.
+    /// try stays small enough to inline, and so the caller's masks on the word
+    /// returned see none of the tests made here.
     #[cold]
     #[inline(never)]
     fn enter_slot_again(&self, slot: &CapabilitySlot, generation: u32) -> Option<HeaderWord>

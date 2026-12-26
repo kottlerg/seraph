@@ -2080,6 +2080,30 @@ pub enum BudgetRefusal
     /// `CREATE_SESSION_CREATOR` from a creator that is neither a fatal
     /// service nor the un-badged one, or with `CREATE_DMA_HOLD`.
     SessionCreator,
+    /// `CREATE_DMA_HOLD` from a creator that is neither a fatal service nor
+    /// the un-badged one.
+    DmaHold,
+}
+
+/// Whether a create request labelled `label` for `creator` holds back its
+/// child's memory reclaim (`procmgr_labels::CREATE_DMA_HOLD`): only a fatal
+/// service or the un-badged creator ([`Creator::fatal`]; devmgr, for a driver
+/// whose device does DMA) may ask. A held child's memory stays out of the pool
+/// and its record in procmgr until the creator releases it, past the creator's
+/// own end, and only the end of a fatal service ends the system with it
+/// (docs/supervision.md § Fatal Services). `CREATE_FROM_APP` refuses the bit
+/// before this.
+///
+/// # Errors
+/// [`BudgetRefusal::DmaHold`] when another creator asks for it.
+pub fn child_dma_hold(label: u64, creator: &Creator) -> Result<bool, BudgetRefusal>
+{
+    let asked = label & ipc::procmgr_labels::CREATE_DMA_HOLD != 0;
+    if asked && !creator.fatal
+    {
+        return Err(BudgetRefusal::DmaHold);
+    }
+    Ok(asked)
 }
 
 /// Whether the child of a create request labelled `label` for `creator` is
@@ -4662,9 +4686,10 @@ mod tests
     // is not a fatal service, so any process could hand itself the kind's
     // rights; refused to svcmgr, a fatal service whose creates are badged, so
     // no recipe's service gets one; or minted beside a release token, a reply
-    // of more caps than a message holds.
+    // of more caps than a message holds; or a DMA hold honoured from any
+    // creator.
     #[test]
-    fn only_a_fatal_creator_asks_for_a_session_creator_and_not_with_a_hold()
+    fn only_a_fatal_creator_asks_for_a_session_creator_or_a_hold_and_never_for_both()
     {
         use ipc::procmgr_labels::{CREATE_DMA_HOLD, CREATE_SESSION_CREATOR};
         // svcmgr: a live entry init created with `CREATE_FATAL`, its creates
@@ -4686,6 +4711,8 @@ mod tests
             );
             assert_eq!(child_session_creator(0, &fatal), Ok(false));
             assert_eq!(child_session_creator(CREATE_DMA_HOLD, &fatal), Ok(false));
+            assert_eq!(child_dma_hold(CREATE_DMA_HOLD, &fatal), Ok(true));
+            assert_eq!(child_dma_hold(0, &fatal), Ok(false));
             assert_eq!(
                 child_session_creator(CREATE_SESSION_CREATOR | CREATE_DMA_HOLD, &fatal),
                 Err(BudgetRefusal::SessionCreator)
@@ -4697,6 +4724,13 @@ mod tests
             Err(BudgetRefusal::SessionCreator)
         );
         assert_eq!(child_session_creator(0, &ordinary), Ok(false));
+        // An ordinary creator could strand its children's memory past its own
+        // end with holds it never releases.
+        assert_eq!(
+            child_dma_hold(CREATE_DMA_HOLD, &ordinary),
+            Err(BudgetRefusal::DmaHold)
+        );
+        assert_eq!(child_dma_hold(0, &ordinary), Ok(false));
     }
 
     // Defect caught: the fatal services' kept place reachable by a process

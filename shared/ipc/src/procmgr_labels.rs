@@ -211,10 +211,12 @@ pub const CREATE_SCHED_FIELD_MASK: u64 = 0x1F;
 /// child's frames on its record, out of the free pool. Set it for a driver
 /// whose device may DMA into its frames: the creator releases the hold
 /// once it has confirmed the device's DMA stopped, and never when it
-/// cannot. A child destroyed before [`START_PROCESS`] never ran and is
-/// reclaimed at once. Specified in
-/// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`
-/// (**DMA hold flag**). Occupies bit 28 of the `[16..31]` label window.
+/// cannot. Honoured only from a fatal service or the un-badged creator, whose
+/// end is the system's, so no other creator strands memory past its own end;
+/// procmgr refuses it from any other (`INVALID_ARGUMENT`). A child destroyed
+/// before [`START_PROCESS`] never ran and is reclaimed at once. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS` (**DMA
+/// hold flag**). Occupies bit 28 of the `[16..31]` label window.
 pub const CREATE_DMA_HOLD: u64 = 1 << 28;
 /// Label flag (bit 29) for [`CREATE_PROCESS`] / [`CREATE_FROM_FILE`]: the
 /// request carries the child's argv and env in a Memory cap the caller

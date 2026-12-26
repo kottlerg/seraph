@@ -540,10 +540,12 @@ memmgr badge and procmgr's badged memmgr SEND) in a held list (`DmaHolds`) inste
 `PROCESS_DIED`; the creator's `RELEASE_HOLD` on the release token takes the record and sends it. The
 token is the create reply's third cap, badged with a badge of kind `RELEASE_TOKEN` over the child's
 badge; the request gate's row for `RELEASE_HOLD` (`procmgr_labels::TABLE`) admits it on no other.
-The room each record takes is reserved when the create arms the hold, so a create the heap cannot
-reserve it for fails with `OUT_OF_MEMORY`, and a teardown never has to free a held child's frames
-for want of a record. A held record keeps its badge in use, so badge minting never hands it to a new
-child, whose release token would otherwise release it.
+procmgr honours the flag only from a fatal service or the un-badged creator
+(`process_table::child_dma_hold`), since a held record and its frames outlive the creator. The room
+each record takes is reserved when the create arms the hold, so a create the heap cannot reserve it
+for fails with `OUT_OF_MEMORY`, and a teardown never has to free a held child's frames for want of a
+record. A held record keeps its badge in use, so badge minting never hands it to a new child, whose
+release token would otherwise release it.
 
 ---
 

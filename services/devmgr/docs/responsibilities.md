@@ -398,10 +398,11 @@ responsibilities are:
   Command register arithmetic, the Interrupt Disable read-back, and the
   Function Level Reset's capability walk and completion check are host-tested
   in the devmgr firmware crate, and
-  svctest's `procmgr_dma_hold` phase checks the held reclaim the order rests
-  on: a started held child's pages stay out of memmgr's pool after its
-  teardown until the release on its token, which its process handle cannot
-  send. The order in which devmgr deletes its mapping caps at a withdrawal has
+  the held reclaim the order rests on in procmgr's process table
+  (`process_table::dma_holds`): a started held child's reclaim is parked at
+  its teardown until the release on its token. No boot measures the held
+  pages against memmgr's pool, since only a fatal service may hold a child
+  and svctest is none. The order in which devmgr deletes its mapping caps at a withdrawal has
   no boot, for the same reasons. Nor has the deletion of a lent cap in a
   virtio-blk reply that fails: it needs the driver's client to die, or run out
   of slots, mid-request, and no test process can call the driver, since only

@@ -791,7 +791,7 @@ pub fn init_cspace_released_phase(_: &Caps)
 }
 
 /// `command_*`, `stdio_file_unsupported`, `procmgr_refusals`, `crash_endpoint`,
-/// `procmgr_dma_hold`, `create_process_verifies_module`, and `death_queue_growth` run after the
+/// `create_process_verifies_module`, and `death_queue_growth` run after the
 /// namespace cluster has established attenuation invariants.
 pub fn command_phases() -> &'static [Phase]
 {
@@ -835,10 +835,6 @@ pub fn command_phases() -> &'static [Phase]
         Phase {
             name: "crash_endpoint",
             run: super::crash::crash_endpoint_phase,
-        },
-        Phase {
-            name: "procmgr_dma_hold",
-            run: procmgr_dma_hold_phase,
         },
         Phase {
             name: "create_process_verifies_module",
@@ -2298,6 +2294,27 @@ fn phys_access_refused(procmgr: u64)
     );
 }
 
+/// procmgr refuses a `CREATE_FROM_FILE` asking `CREATE_DMA_HOLD` from
+/// svctest, which is no fatal service, with `INVALID_ARGUMENT`
+/// (`services/procmgr/docs/ipc-interface.md` § Label 1, **DMA hold flag**):
+/// a hold it never released would keep the child's memory out of the pool past
+/// svctest's own end.
+fn dma_hold_refused(procmgr: u64)
+{
+    use ipc::{procmgr_errors, procmgr_labels};
+
+    let (file, size) = spawn_target_file();
+    expect_create(
+        procmgr,
+        procmgr_labels::CREATE_FROM_FILE | procmgr_labels::CREATE_DMA_HOLD,
+        &[size],
+        SPAWN_TARGET_PATH,
+        &[file],
+        procmgr_errors::INVALID_ARGUMENT,
+        "CREATE_FROM_FILE with CREATE_DMA_HOLD from a creator that is no fatal service",
+    );
+}
+
 /// procmgr's request gate, as `send`'s badge meets it.
 fn procmgr_gate(
     send: u64,
@@ -2556,6 +2573,7 @@ pub fn procmgr_refusals_phase(_: &Caps)
             "CREATE_FROM_FILE with the relay flag and only the file cap",
         );
         phys_access_refused(procmgr);
+        dma_hold_refused(procmgr);
     }
 
     configure_pipe_refusals();
@@ -2745,227 +2763,6 @@ fn create_process_argv_env_refusals()
         &[spare_cap()],
         procmgr_errors::INVALID_ARGUMENT,
         "CREATE_PROCESS with CREATE_ARGV_ENV and only the module cap",
-    );
-}
-
-/// Sample windows [`procmgr_dma_hold_phase`] retries: memmgr's free-pool size
-/// is system-wide, and other processes (crasher shares the boot) can move it
-/// inside one.
-const DMA_HOLD_WINDOWS: u32 = 8;
-/// Pool queries per window: while the held child's pages must stay out of
-/// the pool, and after the release until they are back. A test wait bound: it
-/// limits only how long a window polls.
-const DMA_HOLD_POLLS: u32 = 256;
-/// `QUERY_PROCESS` polls for the held child's exit. A test wait bound.
-const DMA_HOLD_EXIT_POLLS: u32 = 100_000;
-
-/// The caps the create reply of a `CREATE_DMA_HOLD` child carries.
-struct HeldSpawnTarget
-{
-    handle: u64,
-    thread: u64,
-    /// The release token, the only cap `RELEASE_HOLD` releases on.
-    token: u64,
-}
-
-impl HeldSpawnTarget
-{
-    /// Delete the three caps.
-    fn delete(&self)
-    {
-        for cap in [self.thread, self.handle, self.token]
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-    }
-}
-
-/// Create `/system/tests/fixtures/programs/spawn-target` through raw `CREATE_FROM_FILE` with
-/// `CREATE_DMA_HOLD` and return its reply caps, the release token among them.
-fn create_held_spawn_target() -> HeldSpawnTarget
-{
-    use ipc::{procmgr_errors, procmgr_labels};
-
-    let (file, size) = spawn_target_file();
-    let reply = create_call(
-        startup_info().procmgr_endpoint,
-        procmgr_labels::CREATE_FROM_FILE | procmgr_labels::CREATE_DMA_HOLD,
-        &[size],
-        SPAWN_TARGET_PATH,
-        &[file],
-    )
-    .expect("CREATE_FROM_FILE with CREATE_DMA_HOLD call failed");
-    assert_eq!(
-        reply.label,
-        procmgr_errors::SUCCESS,
-        "CREATE_FROM_FILE with CREATE_DMA_HOLD refused"
-    );
-    match reply.caps()
-    {
-        &[handle, thread, token] => HeldSpawnTarget {
-            handle,
-            thread,
-            token,
-        },
-        other => panic!(
-            "CREATE_FROM_FILE with CREATE_DMA_HOLD replied {} caps",
-            other.len()
-        ),
-    }
-}
-
-/// memmgr's free-pool size, asserting the query succeeds.
-fn pool_free() -> u64
-{
-    std::os::seraph::memmgr_pool_free_bytes().expect("memmgr QUERY_POOL_STATUS failed")
-}
-
-/// Whether memmgr's free pool reads `level` within [`DMA_HOLD_POLLS`] polls.
-fn pool_returns_to(level: u64) -> bool
-{
-    for _ in 0..DMA_HOLD_POLLS
-    {
-        if pool_free() == level
-        {
-            return true;
-        }
-        std::thread::yield_now();
-    }
-    false
-}
-
-/// Start the held child behind `handle`, wait for it to exit, and destroy it,
-/// so procmgr has torn it down before the call returns.
-fn run_held_child_to_teardown(handle: u64)
-{
-    use ipc::{IpcMessage, procmgr_errors, procmgr_labels, procmgr_process_state};
-
-    expect_reply(
-        handle,
-        &IpcMessage::new(procmgr_labels::START_PROCESS),
-        procmgr_errors::SUCCESS,
-        "START_PROCESS of the held child",
-    );
-    let exited = (0..DMA_HOLD_EXIT_POLLS).any(|_| {
-        let exited = process_state_and_reason(handle).0 == procmgr_process_state::EXITED;
-        if !exited
-        {
-            std::thread::yield_now();
-        }
-        exited
-    });
-    assert!(exited, "the held child did not exit");
-    expect_reply(
-        handle,
-        &IpcMessage::new(procmgr_labels::DESTROY_PROCESS),
-        procmgr_errors::SUCCESS,
-        "DESTROY_PROCESS of the exited held child",
-    );
-}
-
-/// procmgr's held reclaim (`CREATE_DMA_HOLD`, `RELEASE_HOLD`;
-/// `services/procmgr/docs/ipc-interface.md` § Label 1 and § Label 3): a held
-/// child that was started keeps its pages out of memmgr's free pool after its
-/// teardown, until its creator's `RELEASE_HOLD` on the release token, which
-/// returns them, and a second release finds nothing; `RELEASE_HOLD` on the
-/// process handle, whose badge is of another kind than the release token's
-/// (`RELEASE_TOKEN`) as every copy of the child's own procmgr cap's is, is
-/// refused and the hold stays; `RELEASE_HOLD` on a live child, or on one
-/// never started, finds nothing to release; `DESTROY_PROCESS` on the token,
-/// a badge of another kind than the label's, is refused and leaves the child; and a held child destroyed before
-/// its start is reclaimed at once. This is the procmgr
-/// side of devmgr's order for a DMA-capable driver (docs/process-lifecycle.md
-/// § Process Death); no boot can kill a `VirtIO` driver with a request in
-/// flight and observe its frames reused
-/// (services/devmgr/docs/responsibilities.md § Responsibilities).
-pub fn procmgr_dma_hold_phase(_: &Caps)
-{
-    use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
-
-    let release = IpcMessage::new(procmgr_labels::RELEASE_HOLD);
-
-    // Never started: no hold, reclaimed at its destroy.
-    let unstarted = (0..DMA_HOLD_WINDOWS).any(|_| {
-        let before = pool_free();
-        let child = create_held_spawn_target();
-        expect_reply(
-            child.token,
-            &release,
-            procmgr_errors::INVALID_BADGE,
-            "RELEASE_HOLD on a live held child",
-        );
-        // The token is a badge of its own kind, served `RELEASE_HOLD` alone:
-        // a destroy sent on it is refused, and the child is untouched.
-        expect_reply(
-            child.token,
-            &IpcMessage::new(procmgr_labels::DESTROY_PROCESS),
-            ipc::gate::REQUEST_REFUSED,
-            "DESTROY_PROCESS on a held child's release token",
-        );
-        assert_eq!(
-            process_state_and_reason(child.handle).0,
-            ipc::procmgr_process_state::CREATED,
-            "a DESTROY_PROCESS sent on a held child's release token ended the child"
-        );
-        expect_reply(
-            child.handle,
-            &IpcMessage::new(procmgr_labels::DESTROY_PROCESS),
-            procmgr_errors::SUCCESS,
-            "DESTROY_PROCESS of the never-started held child",
-        );
-        expect_reply(
-            child.token,
-            &release,
-            procmgr_errors::INVALID_BADGE,
-            "RELEASE_HOLD on a never-started held child",
-        );
-        child.delete();
-        pool_returns_to(before)
-    });
-    assert!(
-        unstarted,
-        "a held child destroyed before its start was not reclaimed in {DMA_HOLD_WINDOWS} windows"
-    );
-
-    // Started: held across the teardown until the release on the token.
-    let mut held_seen = false;
-    let started = (0..DMA_HOLD_WINDOWS).any(|_| {
-        let before = pool_free();
-        let child = create_held_spawn_target();
-        run_held_child_to_teardown(child.handle);
-        let held = !pool_returns_to(before);
-        expect_reply(
-            child.handle,
-            &release,
-            ipc::gate::REQUEST_REFUSED,
-            "RELEASE_HOLD on the held child's process handle",
-        );
-        let still_held = !pool_returns_to(before);
-        expect_reply(
-            child.token,
-            &release,
-            procmgr_errors::SUCCESS,
-            "RELEASE_HOLD on the torn-down held child's token",
-        );
-        expect_reply(
-            child.token,
-            &release,
-            procmgr_errors::INVALID_BADGE,
-            "second RELEASE_HOLD on the released child's token",
-        );
-        child.delete();
-        held_seen |= held && still_held;
-        held && still_held && pool_returns_to(before)
-    });
-    assert!(
-        held_seen,
-        "a started held child's pages returned to the pool before the release on its token in \
-         every window"
-    );
-    assert!(
-        started,
-        "a held child's pages were not back in the pool after RELEASE_HOLD in any of \
-         {DMA_HOLD_WINDOWS} windows"
     );
 }
 

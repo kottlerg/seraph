@@ -100,7 +100,7 @@ services/svctest/
         │                      #   then its main thread, each by an exit syscall it is pointed at
         ├── threading.rs       # Threads, per-thread stdio/alloc, TLS, identity, sync primitives;
         │                      # spawn priority; heap lock under cross-class contention
-        ├── procmgr.rs         # `Command` spawn, cwd, errors; refusals; DMA hold;
+        ├── procmgr.rs         # `Command` spawn, cwd, errors; refusals;
         │                      # large-module create; death queues; logd death
         │                      # forward; init reap; the release fixtures refused
         │                      # by both creates (`procmgr_release_refusals`);

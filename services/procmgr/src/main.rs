@@ -2347,7 +2347,9 @@ fn check_create_request<'a>(
 /// (`process_table::child_budget`), or `CREATE_FATAL` comes from a creator
 /// other than the un-badged one (`process_table::child_fatal`), or
 /// `CREATE_SESSION_CREATOR` comes from a creator that is not a fatal service
-/// or with `CREATE_DMA_HOLD` (`process_table::child_session_creator`).
+/// or with `CREATE_DMA_HOLD` (`process_table::child_session_creator`), or
+/// `CREATE_DMA_HOLD` comes from a creator that is not a fatal service
+/// (`process_table::child_dma_hold`).
 ///
 /// Creator: badge `0` is init (the unbadged service-endpoint holder), or
 /// svcmgr's un-badged mint source, with the full baseline ceiling, and its
@@ -2394,6 +2396,7 @@ fn resolve_create_sched(
     let budget = budget.and_then(|budget| {
         let fatal = process_table::child_fatal(label, &creator)?;
         process_table::child_session_creator(label, &creator)?;
+        process_table::child_dma_hold(label, &creator)?;
         Ok((budget, fatal))
     });
     let (budget, fatal) = match budget

@@ -2194,7 +2194,8 @@ A is 0, and every committed page has a free page held for it, short only of what
 metadata, which takes free pages without admission, took. While a swap service has registered swap
 slots (`Ledger::overcommits`; a registration is never withdrawn) a committed region's chunks, other
 than an attachment's ([Memory objects](#memory-objects)), are evictable, and A can be spent to 0
-(every slot taken, writes of partly backed chunks) with the pool still short of `promised`
+(every slot taken, writes of partly backed chunks, the swap partition lost) with the pool still
+short of `promised`
 ([Eviction](#eviction), Committed pages): evicting one returns its runs to the pool and adds its
 pages to `promised` again, since its restore draws from `promised` as its first touch did. A
 committed draw, a fault in a committed region or a restore of a committed chunk, takes any free
@@ -2873,6 +2874,8 @@ time and the swap service keeps no table. The map's pages leave the pool for goo
 total as memmgr's metadata, as the process index's pages do. A registration replaces
 the one before it and ends the write in flight, since a new swap service knows nothing of its
 predecessor's; the chunks on disk stay, so a restarted swap service restores every one of them.
+`SWAP_LOST` says that the partition is lost: no slot is free until the next registration, so A falls
+by their pages and nothing is written, while the registered count and the taken slots stay.
 
 **Write-out.** `SWAP_TAKE` takes the next compressed or raw chunk: a hand over every process's
 regions, walking only the chunks that have an entry, a bounded number of steps a request. memmgr

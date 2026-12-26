@@ -55,11 +55,11 @@ The label classes:
   `NODE_CHARGE_HANDLE`) are callable only over a node handle, and act on the
   budget node it names (§ Node Handles); a charge-only handle is served
   `NODE_QUERY_USAGE` and `NODE_CHARGE_HANDLE` alone.
-- **Swap** labels (`SWAP_REGISTER`, `SWAP_TAKE`, `SWAP_DONE`, `SWAP_RESTORE`, `SWAP_WANTED`) are
-  callable only over the swap authority, a `SEND|GRANT` badged with a client badge carrying
-  `SWAP_AUTHORITY` (right 1) over identity 0, which init mints on memmgr's endpoint and svcmgr
-  publishes seed-only as `memmgr.swap`: the swap service's interface to the disk tier (§ Labels 22
-  to 26).
+- **Swap** labels (`SWAP_REGISTER`, `SWAP_TAKE`, `SWAP_DONE`, `SWAP_RESTORE`, `SWAP_WANTED`,
+  `SWAP_LOST`) are callable only over the swap authority, a `SEND|GRANT` badged with a client badge
+  carrying `SWAP_AUTHORITY` (right 1) over identity 0, which init mints on memmgr's endpoint and
+  svcmgr publishes seed-only as `memmgr.swap`: the swap service's interface to the disk tier
+  (§ Labels 22 to 26, § Label 42).
 - The **hold** label (`HOLD_REGISTER`) is callable only over the hold authority, a `SEND|GRANT`
   badged with a client badge carrying `HOLD_AUTHORITY` (right 4) over identity 0, which init mints
   on memmgr's endpoint and svcmgr publishes seed-only as `memmgr.hold`: crashd's registration of the
@@ -654,7 +654,7 @@ state change. A process without the right reads the level and the draw room's st
 | data[10] | `swapped_bytes` — the pages of every evicted chunk, in either tier (compressed in the store, being written, on disk, or lost; a chunk held raw on its own frames for a swap slot counts once written), which their processes' budget nodes stay charged for |
 | data[11] | `growth_floor_bytes` — the free pages outside `promised` a charge to a budget node outside the reserve may not take: the system reserve and, while chunks of uncommitted regions are swapped, the restore headroom, `data[6]` plus the lesser of their swapped pages (`data[10]` less those of committed regions) and `data[6]` ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Restore headroom) |
 | data[12] | `disk_bytes` — the pages of every chunk on disk, the subset of `data[10]` only the swap service's slots hold ([`memory-pool.md`](memory-pool.md#disk-tier) § Disk tier) |
-| data[13] | `swap_slots_free` — the swap slots registered and not taken; `0` while no swap service is registered (§ Labels 22 to 26) |
+| data[13] | `swap_slots_free` — the swap slots registered and not taken; `0` while no swap service is registered (§ Labels 22 to 26), and from a `SWAP_LOST` to the next registration (§ Label 42) |
 | data[14] | `evictions` — the evictions memmgr has begun, background or direct, a count (not bytes) that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#eviction) § Eviction) |
 | data[15] | `allowance_bytes` — the overcommit allowance, what `promised` may exceed `data[3]` by: a chunk's pages for every free swap slot (`data[13]`), less the pages compression already freed from the chunks evicted and not on disk, plus the pages of the evicted chunks of committed regions; `0` while no swap service is registered ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
 | data[16] | `draw_room_bytes` — the free pages a fault on a committed page of a process outside the system reserve may take now: all of `data[3]` while no swap slot is registered, else those above the committed draws' floor, `data[6]` plus the lesser of `data[6]` and the swapped pages of uncommitted regions not lent (`data[10]` less `data[18]` and `data[30]`), at most the growth floor `data[11]` ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks); open at `DEMAND_CHUNK_BYTES` or more, room for any one committed draw ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit); it reads `data[3]` less the run of a cache refill in flight, a part of `data[23]` no selection reaches until the refill ends ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
@@ -1384,14 +1384,14 @@ holds one chunk (`DEMAND_CHUNK_BYTES`).
 | caps[0] | a SEND on the endpoint memmgr redirects each fault on a chunk on disk to, with any rights; memmgr keeps it |
 | caps[1] | optional: a Notification with the Notify right memmgr sends `data[1]` on when `MAKE_RESIDENT` or `CAPTURE_CHUNKS` posts a slot word for the swap service (§ Label 21, § Label 26, § Label 31); memmgr keeps it |
 
-Without `caps[1]`, `MAKE_RESIDENT` passes the chunks on disk over, as a lost
-chunk, and `CAPTURE_CHUNKS` reports them absent. A registration replaces the one
-before it, whose caps memmgr deletes, and ends the write in flight: its chunk is compressed again on
-its store runs, or raw again on its runs, or, when a restore or a teardown cancelled the write, its
-slot is freed. The chunks on disk stay, and so do the slot words posted for the swap service: memmgr
-sends on the new Notification at once when any are posted, so a restarted swap service restores
-them. The reply's `data[0]` is the slots memmgr uses: the count, clamped to the
-slot map's window ([docs/limits.md](../../../docs/limits.md) § memmgr).
+Without `caps[1]`, `MAKE_RESIDENT` passes the chunks on disk over, as a lost chunk, and
+`CAPTURE_CHUNKS` reports them absent. A registration replaces the one before it, whose caps memmgr
+deletes, and ends the write in flight: its chunk is compressed again on its store runs, or raw again
+on its runs, or, when a restore or a teardown cancelled the write, its slot is freed. The chunks on
+disk stay, and so do the slot words posted for the swap service: memmgr sends on the new
+Notification at once when any are posted, so a restarted swap service restores them. The free slots
+are free again after a `SWAP_LOST` (§ Label 42). The reply's `data[0]` is the slots memmgr uses: the
+count, clamped to the slot map's window ([docs/limits.md](../../../docs/limits.md) § memmgr).
 
 | Code | Name | Meaning |
 |---|---|---|
@@ -1427,7 +1427,7 @@ chunk until then.
 | 3 | `QUOTA` | The arena or the slot map could not grow, or the chunk's store runs, or a raw chunk's runs, could not be mapped |
 | 4 | `INVALID_ARGUMENT` | No swap service is registered, the write of an earlier `SWAP_TAKE` is in flight, or `caps[0]` no Memory cap, smaller than a chunk, or one the kernel does not write (`SYS_MEMORY_WRITE`) |
 | 9 | `NOTHING_TO_TAKE` | The walk found no compressed or raw chunk within its bound; the next request goes on from where it stopped |
-| 10 | `SWAP_FULL` | Every registered slot is taken |
+| 10 | `SWAP_FULL` | No slot is free: every registered one is taken, or the partition is lost (§ Label 42) |
 
 #### Label 24: `SWAP_DONE`
 
@@ -2184,6 +2184,25 @@ there (`property::memmgr::hold_word_holds`).
 |---|---|---|
 | 0 | `SUCCESS` | Registered |
 | 4 | `INVALID_ARGUMENT` | `caps[0]` no Endpoint cap, or a cap on memmgr's own endpoint; or `caps[1]` a cap on no badge of a live process record. memmgr deletes both caps, and any earlier registration stays |
+
+### Label 42: `SWAP_LOST`
+
+The swap service's partition is lost: nothing can be written to a slot of it any more. Privilege:
+the swap authority only (§ Badge Discipline). From then until the next `SWAP_REGISTER` no slot is
+free: `SWAP_TAKE` replies `SWAP_FULL`, and the overcommit allowance counts no slot, so memmgr
+admits no commitment against slots no eviction can free a page through
+([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit). The commitments admitted before
+stay, and so do the chunks on disk, each fault on one still redirected to the swap service, which
+decides what the thread gets, and the write in flight, which `SWAP_DONE` ends. A repeat changes
+nothing.
+
+| Field | Value |
+|---|---|
+| label | 42 |
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | `SUCCESS` | No slot is free until the next registration |
 
 ### Kernel-origin fault message (`FAULT_LABEL`)
 

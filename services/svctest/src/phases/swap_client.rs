@@ -261,6 +261,13 @@ pub(super) fn stored(slots: &Slots, slot: u32) -> Vec<u8>
     slots.get(&slot).cloned().unwrap_or_default()
 }
 
+/// `SWAP_LOST`: memmgr's reply label. Only the next `SWAP_REGISTER`, swapd's
+/// at its start, makes the slots free again.
+pub(super) fn lost(swap: u64, what: &str) -> u64
+{
+    swap_call(swap, &IpcMessage::new(memmgr_labels::SWAP_LOST), what).label
+}
+
 /// `SWAP_DONE` of `slot` with status `status`: memmgr's reply label.
 pub(super) fn done(swap: u64, slot: u32, status: u64, what: &str) -> u64
 {

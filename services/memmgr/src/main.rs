@@ -8119,6 +8119,7 @@ fn dispatch(held: &mut Held, req: &Request<'_>, answer: &mut Answer, boot: &Init
         MemmgrOp::SwapDone => disk::handle_done(held, req, answer),
         MemmgrOp::SwapRestore => disk::handle_restore(held, req, answer),
         MemmgrOp::SwapWanted => disk::handle_wanted(answer),
+        MemmgrOp::SwapLost => disk::handle_lost(held, answer),
         MemmgrOp::HoldRegister => hold::handle_register(held, req, answer, ep),
         MemmgrOp::NodeSetMax => handle_node_set_max(held, req, answer),
         MemmgrOp::NodeQueryUsage => handle_node_query_usage(held, req, answer),

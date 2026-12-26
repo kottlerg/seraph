@@ -146,7 +146,7 @@ pub const fn register_rights(flags: u64) -> Option<Rights>
 pub const PHYS_CLASS: Rights = Rights::bit::<0>();
 /// Right of a client badge on memmgr's endpoint, right 1 of kind 0: the
 /// authority to serve the swap labels ([`SWAP_REGISTER`] to
-/// [`SWAP_WANTED`]), the swap service's interface to memmgr's disk tier.
+/// [`SWAP_WANTED`], and [`SWAP_LOST`]), the swap service's interface to memmgr's disk tier.
 /// init mints it over identity 0, and no process badge carries it. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Badge Discipline.
 pub const SWAP_AUTHORITY: Rights = Rights::bit::<1>();
@@ -1245,6 +1245,15 @@ pub const PRESSURE_WORDS: usize = 3;
 /// `services/memmgr/docs/ipc-interface.md` § Label 41: `HOLD_REGISTER`.
 pub const HOLD_REGISTER: u64 = 41;
 
+/// Swap authority only: the swap service's partition is lost, so nothing can
+/// be written to a slot any more. No words. No slot is free from then until
+/// the next [`SWAP_REGISTER`]: [`SWAP_TAKE`] replies `SWAP_FULL`, and
+/// memmgr admits no commitment against the slots. The chunks on disk and the
+/// write in flight stay, the write ended with [`SWAP_DONE`] as any other.
+/// Reply: `SUCCESS`. Specified in `services/memmgr/docs/ipc-interface.md`
+/// § Label 42: `SWAP_LOST`.
+pub const SWAP_LOST: u64 = 42;
+
 /// Bits of a hold word the decline code takes, below the process's identity.
 const HOLD_CODE_BITS: u32 = 16;
 const _: () = core::assert!(HOLD_CODE_BITS + crate::badge::IDENTITY_BITS == u64::BITS);
@@ -1428,6 +1437,8 @@ pub enum MemmgrOp
     SwapRestore,
     /// [`SWAP_WANTED`].
     SwapWanted,
+    /// [`SWAP_LOST`].
+    SwapLost,
     /// [`HOLD_REGISTER`].
     HoldRegister,
     /// [`NODE_SET_MAX`].
@@ -1501,7 +1512,7 @@ const fn row(
 /// each destination cap, and [`FILL_REGION`] two words for each chunk. A
 /// phys-class caller of [`SEAL_OBJECT`] is refused by the handler, since no
 /// row requires a right to be absent.
-const ROWS: [Row<MemmgrOp>; 42] = [
+const ROWS: [Row<MemmgrOp>; 43] = [
     fault_row(MemmgrOp::Fault, Kind::CLIENT, Need::Nothing),
     row(
         MemmgrOp::Request,
@@ -1760,6 +1771,14 @@ const ROWS: [Row<MemmgrOp>; 42] = [
         Count::exactly(0),
     ),
     row(
+        MemmgrOp::SwapLost,
+        SWAP_LOST,
+        Kind::CLIENT,
+        Need::Every(SWAP_AUTHORITY),
+        Count::exactly(0),
+        Count::exactly(0),
+    ),
+    row(
         MemmgrOp::HoldRegister,
         HOLD_REGISTER,
         Kind::CLIENT,
@@ -1837,7 +1856,7 @@ const ROWS: [Row<MemmgrOp>; 42] = [
 pub const TABLE: Table<MemmgrOp, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label memmgr serves.
-pub const LABELS: [u64; 41] = [
+pub const LABELS: [u64; 42] = [
     REQUEST_MEMORY_CAPS,
     RELEASE_MEMORY_CAPS,
     REGISTER_PROCESS,
@@ -1879,6 +1898,7 @@ pub const LABELS: [u64; 41] = [
     QUERY_RESIDENCY,
     QUERY_PRESSURE,
     HOLD_REGISTER,
+    SWAP_LOST,
 ];
 
 const _: () = core::assert!(
@@ -1907,7 +1927,7 @@ mod proofs
     /// decided by the first check of memmgr's table that fails
     /// (`property::request_gate_holds`). The longest loop is the byte compare
     /// of the admitted request's 6 data words with the message's, 48 bytes, so
-    /// an unwind bound of 50 covers it, the search of the table's 41 rows and
+    /// an unwind bound of 50 covers it, the search of the table's 43 rows and
     /// the walks of the 4 capabilities.
     #[kani::proof]
     #[kani::unwind(50)]
@@ -2006,12 +2026,13 @@ mod tests
             MARK_NO_LEND,
             QUERY_RESIDENCY,
         ];
-        const SWAP: [u64; 5] = [
+        const SWAP: [u64; 6] = [
             SWAP_REGISTER,
             SWAP_TAKE,
             SWAP_DONE,
             SWAP_RESTORE,
             SWAP_WANTED,
+            SWAP_LOST,
         ];
         for (right, labels) in [
             (PROCESS_AUTHORITY, &PROCESS[..]),

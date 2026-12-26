@@ -20325,6 +20325,31 @@ mod tests
         assert_eq!(l.pool.free_pages() + l.allowance(), both);
     }
 
+    // Defect guarded: commitments admitted on the slots of a partition that is
+    // lost, which no eviction can ever turn into frames; or the committed draws
+    // of those admitted before let into the growth floor.
+    #[test]
+    fn a_lost_partition_leaves_no_allowance_for_its_free_slots()
+    {
+        let (mut l, rec, reg) = swap_ledger(4);
+        register_slots(&mut l, 4);
+        swap_out(&mut l, rec, reg, 0, 1, 3);
+        let slot = l.begin_write(rec, reg, BASE, 1, 100, None).unwrap();
+        l.finish_write(slot, pool_all).unwrap();
+        assert_eq!(l.allowance(), 48);
+        l.slots.lose();
+        assert_eq!(l.allowance(), 0);
+        assert!(l.overcommits());
+        // The chunk on disk keeps its slot, and its restore gives none back.
+        assert_eq!(l.chunk_at(reg, BASE).state(), ChunkState::OnDisk);
+        let (cap, pages, phys) = take(&mut l, 16, crate::Fit::Contiguous);
+        l.restore_chunk(rec, reg, BASE, &[frame(cap, pages, phys, BASE)])
+            .unwrap();
+        assert_eq!((l.slots.used(), l.allowance()), (0, 0));
+        assert!(l.slots.set_total(4));
+        assert_eq!(l.allowance(), 64);
+    }
+
     #[test]
     fn a_committed_chunk_moves_between_tiers_without_spending_the_allowance()
     {

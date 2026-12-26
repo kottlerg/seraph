@@ -5,10 +5,10 @@
 
 //! The disk tier's interface to the swap service
 //! (services/memmgr/docs/memory-pool.md § Disk tier;
-//! services/memmgr/docs/ipc-interface.md § Labels 22 to 26): its registration,
-//! the chunks it takes for its swap slots and their bytes, the end of each
-//! write, the restore of a slot's bytes, and the redirect of a fault on a chunk
-//! on disk to it.
+//! services/memmgr/docs/ipc-interface.md § Labels 22 to 26, § Label 42): its
+//! registration, the chunks it takes for its swap slots and their bytes, the
+//! end of each write, the restore of a slot's bytes, the loss of its
+//! partition, and the redirect of a fault on a chunk on disk to it.
 //!
 //! memmgr performs no device I/O and waits on no peer: every label here is a
 //! request the swap service makes, and the redirect is a fault reply. The
@@ -210,8 +210,8 @@ pub(crate) fn takes_raw(l: &MemLedger) -> bool
     s.key.is_some() && s.endpoint != 0 && l.slots.free() > l.raw_chunks()
 }
 
-/// The swap slots free, `0` while no swap service is registered
-/// (`QUERY_POOL_STATUS` `data[13]`).
+/// The swap slots free, `0` while no swap service is registered, and once it
+/// said that its partition is lost (`QUERY_POOL_STATUS` `data[13]`).
 pub(crate) fn free_slots(l: &MemLedger) -> u64
 {
     match registered()
@@ -586,6 +586,17 @@ pub(crate) fn handle_done(l: &mut MemLedger, req: &Request<'_>, answer: &mut Ans
             memmgr_errors::INVALID_ARGUMENT
         },
     );
+}
+
+/// `SWAP_LOST` (services/memmgr/docs/ipc-interface.md § Label 42): the swap
+/// service's partition is lost, so no slot is free until the next
+/// `SWAP_REGISTER` ([`free_pool::disk::SwapSlots::lose`]), and the overcommit
+/// allowance falls by their pages. The chunks on disk and the write in flight
+/// stay. Reply: `SUCCESS`.
+pub(crate) fn handle_lost(l: &mut MemLedger, answer: &mut Answer)
+{
+    l.slots.lose();
+    answer.set_status(memmgr_errors::SUCCESS);
 }
 
 /// `SWAP_WANTED` (services/memmgr/docs/ipc-interface.md § Label 26): reply the

@@ -245,8 +245,9 @@ services/svctest/
         ├── swapd.rs           # swapd's disk tier end to end: memmgr serving with a write and a
         │                      #   restore in flight and swapd's threads stopped, write-out at
         │                      #   `CRITICAL`, the storage path's stacks never evicted, the want
-        │                      #   path, its request gate, swapd killed and restarted, the fault
-        │                      #   path through the next instance; all-RAM-accounted identity
+        │                      #   path, its request gate, no slot free after `SWAP_LOST` until
+        │                      #   swapd, killed and restarted, registers again, the fault path
+        │                      #   through the next instance; all-RAM-accounted identity
         ├── swap_commit.rs     # Commitment backed by swap slots: admitted past the free pages by
         │                      #   the overcommit allowance and refused past it; with crashd's
         │                      #   hold, a child writes a commitment past the draw room and reads

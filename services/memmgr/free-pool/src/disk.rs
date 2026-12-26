@@ -65,6 +65,8 @@ pub struct SwapSlots<W>
     free_head: u64,
     /// Slots taken.
     used: u64,
+    /// Whether the partition the slots lie on is lost ([`SwapSlots::lose`]).
+    lost: bool,
 }
 
 impl<W: WordStore> SwapSlots<W>
@@ -79,6 +81,7 @@ impl<W: WordStore> SwapSlots<W>
             high: 0,
             free_head: END,
             used: 0,
+            lost: false,
         }
     }
 
@@ -96,14 +99,28 @@ impl<W: WordStore> SwapSlots<W>
         self.used
     }
 
-    /// Slots free: registered and not taken.
+    /// Slots free: registered and not taken; 0 while the partition is lost.
     #[must_use]
     pub const fn free(&self) -> u64
     {
+        if self.lost
+        {
+            return 0;
+        }
         self.total.saturating_sub(self.used)
     }
 
-    /// Set the registered slot count to `total`. Returns `false`, changing
+    /// Take the free slots away: nothing can be written to the partition any
+    /// more. The registered count and the taken slots stay, each freed as its
+    /// chunk leaves it, and the next [`SwapSlots::set_total`] makes the free
+    /// ones usable again.
+    pub const fn lose(&mut self)
+    {
+        self.lost = true;
+    }
+
+    /// Set the registered slot count to `total`, on a partition that is not
+    /// lost. Returns `false`, changing
     /// nothing, when `total` is 0, or below a slot ever taken: a slot on the
     /// free list or in use would then lie past the swap service's partition.
     /// A count once registered is never withdrawn, so the commitments promised
@@ -116,6 +133,7 @@ impl<W: WordStore> SwapSlots<W>
             return false;
         }
         self.total = total;
+        self.lost = false;
         true
     }
 
@@ -128,12 +146,12 @@ impl<W: WordStore> SwapSlots<W>
     }
 
     /// Whether the next [`SwapSlots::take`] needs another page of storage:
-    /// no free slot is listed, a registered slot was never taken, and the
-    /// storage ends at it.
+    /// a slot is free, none is listed, and the storage ends at the first never
+    /// taken.
     #[must_use]
     pub const fn wants_page(&self) -> bool
     {
-        self.free_head == END && self.high < self.total && self.high >= self.capacity
+        !self.lost && self.free_head == END && self.high < self.total && self.high >= self.capacity
     }
 
     /// Give the map the next page of storage (words `[capacity, capacity +
@@ -169,12 +187,12 @@ impl<W: WordStore> SwapSlots<W>
     }
 
     /// Take a free slot for the disk node `node`: the most recently freed
-    /// one, else the lowest never taken. `None` when every registered slot is
-    /// taken, when the storage has no word for the next one
+    /// one, else the lowest never taken. `None` when no slot is free
+    /// ([`SwapSlots::free`]), when the storage has no word for the next one
     /// ([`SwapSlots::wants_page`]), or for a node index with the free tag.
     pub fn take(&mut self, node: NodeIdx) -> Option<u32>
     {
-        if node & FREE != 0
+        if self.lost || node & FREE != 0
         {
             return None;
         }
@@ -839,6 +857,29 @@ mod tests
         // SAFETY: VecWords grows on write.
         unsafe { s.add_page() };
         assert_eq!((s.take(100), s.pages()), (Some(512), 2));
+    }
+
+    // Defect guarded: a lost partition's slots still counted free, so memmgr
+    // promises pages to back on slots nothing can be written to; or the slots
+    // of the chunks on it forgotten, or a restarted swap service left with none.
+    #[test]
+    fn a_lost_partition_has_no_free_slot_until_the_next_registration()
+    {
+        let mut s = slots(3);
+        // SAFETY: VecWords grows on write.
+        unsafe { s.add_page() };
+        assert_eq!((s.take(10), s.take(11), s.free()), (Some(0), Some(1), 1));
+        s.lose();
+        assert_eq!((s.free(), s.take(12), s.wants_page()), (0, None, false));
+        // The taken slots stay, and one freed is not free to take.
+        assert_eq!((s.total(), s.used(), s.node(1)), (3, 2, Some(11)));
+        assert!(s.release(0));
+        assert_eq!((s.used(), s.free(), s.take(12)), (1, 0, None));
+        // A refused registration changes nothing; the next one frees them.
+        assert!(!s.set_total(1));
+        assert_eq!(s.free(), 0);
+        assert!(s.set_total(3));
+        assert_eq!((s.free(), s.take(12), s.node(1)), (2, Some(0), Some(11)));
     }
 
     #[test]

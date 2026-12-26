@@ -79,12 +79,21 @@ impl Swap
         self.lost.load(Ordering::Acquire)
     }
 
-    /// Mark the partition lost, logging it once.
+    /// Mark the partition lost, once: log it, and tell memmgr (`SWAP_LOST`),
+    /// which counts none of its slots free any more, so promises no page
+    /// against them.
     fn lose(&self)
     {
-        if !self.lost.swap(true, Ordering::AcqRel)
+        if self.lost.swap(true, Ordering::AcqRel)
         {
-            std::os::seraph::log!(critical: "swap partition lost");
+            return;
+        }
+        std::os::seraph::log!(critical: "swap partition lost");
+        let msg = IpcMessage::new(memmgr_labels::SWAP_LOST);
+        let reply = call(self.memmgr, &msg, "SWAP_LOST");
+        if reply.label != memmgr_errors::SUCCESS
+        {
+            std::os::seraph::log!(warn: "SWAP_LOST refused, label={:#x}", reply.label);
         }
     }
 }

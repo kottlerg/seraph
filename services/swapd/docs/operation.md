@@ -1,8 +1,8 @@
 # swapd Operation
 
 How swapd starts, the work of each of its threads, what it does when the disk fails, how svcmgr
-supervises it, and its bounds. The swap labels are specified in
-[memmgr IPC Interface](../../memmgr/docs/ipc-interface.md) § Labels 22 to 26, the disk tier in
+supervises it, and its bounds. The swap labels are specified in [memmgr IPC
+Interface](../../memmgr/docs/ipc-interface.md) § Labels 22 to 26 and § Label 42, the disk tier in
 [memmgr Memory Pool](../../memmgr/docs/memory-pool.md#disk-tier) § Disk tier.
 
 ---
@@ -94,15 +94,20 @@ block driver serves one request at a time, so a restore can wait behind one writ
 ## Disk Failure
 
 The block driver fails every request once a device lost one (`DEVICE_FAULT`). swapd then marks the
-partition lost and logs it once: every fault on a chunk on disk is forwarded with code 12 and detail
-2, killing its process, and nothing more is written. It does not exit: a new instance would hold the
-same failed driver.
+partition lost, logs it once, and tells memmgr (`SWAP_LOST`), at once after its registration when it
+registered with the partition lost already: every fault on a chunk on disk is forwarded with code 12
+and detail 2, killing its process, nothing more is written, and memmgr counts no slot free, so it
+promises no page against the partition ([memmgr Memory
+Pool](../../memmgr/docs/memory-pool.md#commit) § Commit, Overcommit). What memmgr promised against
+the free slots before the loss stays promised: a commitment made then can find no page later and end
+as a commit overrun does. swapd does not exit: a new instance would hold the same failed driver.
 
 When a transfer's call fails, swapd asks the kernel about the buffer's region cap and the partition
 cap (`SYS_CAP_INFO`). If either is revoked (devmgr revoked the dead driver's endpoint, and with it
 the partition cap vfsd keeps and derives each hand-out from, so no instance can take the partition
-again), swapd marks the partition lost, as for `DEVICE_FAULT`. An interrupted call (a stop of the
-calling thread) is made again. Any other error is logged and fails that transfer only.
+again), swapd marks the partition lost and tells memmgr, as for `DEVICE_FAULT`. An interrupted call
+(a stop of the calling thread) is made again. Any other error is logged and fails that transfer
+only.
 
 ---
 

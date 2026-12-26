@@ -29,7 +29,8 @@ build breaks. Items with no neutral caller are not checked this way: `interrupts
 Of these, `timer::delay_us` and `paging::user_fault_is_spurious` are called only by
 arch-internal code; the rest have no caller. The recovery of a fault inside `cpu::copy_user` is
 arch-internal and not on the surface: x86-64 ends the copy in place (`cpu::in_user_copy`), and
-riscv64 resumes at a fixup (`cpu::user_copy_fixup`).
+riscv64 resumes at a fixup (`cpu::user_copy_fixup`, or `cpu::user_copy_refused_fixup` for an
+access the bus refused).
 
 ---
 
@@ -1056,7 +1057,12 @@ pub unsafe fn wait_on_word(word: &AtomicU32, polling: u32);
 /// wrappers take the user side as a checked `mm::UserSpan`: `copy_to_user` /
 /// `copy_from_user` turn a fault into `SyscallError::InvalidAddress`,
 /// and the restartable ones into the faulting address (`len - returned` bytes
-/// in).
+/// in). A user access the bus refuses with an exception (a device page the
+/// caller maps, at an address the device does not answer) ends the copy with
+/// `uaccess::COPY_REFUSED`, which every wrapper turns into `InvalidAddress`:
+/// riscv64 takes a load or store access fault and resumes at the address
+/// `cpu::user_copy_refused_fixup` gives; on x86-64 such an access completes and
+/// the copy never returns it.
 pub unsafe fn copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize;
 
 /// Copy `len` bytes from `src` to `dst`, loading each byte of `src` once, by

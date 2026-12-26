@@ -1509,7 +1509,6 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
     let parent_slot = unsafe { super::lookup_cap(caller_cspace, memory_handle, MemRights::MAP) }?;
     let parent_obj_nn = parent_slot.object.ok_or(SyscallError::InvalidCapability)?;
     let parent_rights = parent_slot.rights;
-    let parent_retypable = parent_rights.contains(MemRights::RETYPE.erase());
     // SAFETY: caller_cspace validated non-null; id() reads discriminator.
     let cspace_id = unsafe { (*caller_cspace).id() };
 
@@ -1577,7 +1576,9 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
         return Err(SyscallError::InvalidArgument);
     }
 
-    let tail_avail = if parent_retypable { tail_size } else { 0 };
+    // The bytes of the parent's ledger that go to the tail. The tail lies
+    // wholly above the cursor, so they are all available in the parent.
+    let tail_avail = retype::virgin_tail_available(parent_ref, tail_size);
 
     // ── Mint tail MemoryObject ─────────────────────────────────────────────────
     //
@@ -1678,8 +1679,8 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
 
     // ── Mutate parent in place ────────────────────────────────────────────────
     //
-    // Shrink size; debit the carved bytes from `available_bytes` (only when
-    // the cap is retypable — non-RETYPE caps already have available = 0).
+    // Shrink size; debit from `available_bytes` what the tail was given, 0
+    // for an object minted without `Retype`.
     // The parent's allocator state and slot identity stay intact, and no
     // other slot names it (refused above). Live retypes against the
     // parent (`ancestor` pointers) continue to refer to the same
@@ -1692,12 +1693,9 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
         let parent_mut = parent_obj_nn.as_ptr().cast::<MemoryObject>();
         (*parent_mut).size = split_offset;
     }
-    if parent_retypable
-    {
-        parent_ref
-            .available_bytes
-            .fetch_sub(tail_size, core::sync::atomic::Ordering::AcqRel);
-    }
+    parent_ref
+        .available_bytes
+        .fetch_sub(tail_avail, core::sync::atomic::Ordering::AcqRel);
 
     parent_ref.write_unlock();
     DERIVATION_LOCK.write_unlock();
@@ -1772,8 +1770,6 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
     {
         return Err(SyscallError::InvalidArgument);
     }
-    let merged_rights = parent_slot.rights;
-    let merged_retypable = merged_rights.contains(MemRights::RETYPE.erase());
 
     // ── Acquire locks (order: `core/kernel/docs/scheduling-internals.md`
     // § Lock Hierarchy; DERIVATION_LOCK already excludes a concurrent merge,
@@ -1855,15 +1851,15 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
         release_locks();
         return Err(SyscallError::InvalidArgument);
     }
-    // Tail must be virgin: no retype allocations performed, and
-    // available_bytes matches the rights state.
+    // Tail must be virgin: no retype allocations performed, and the
+    // available_bytes a split of the parent would give it, which also
+    // refuses a retypable object merged with one minted without `Retype`.
     if tail_bump != 0
     {
         release_locks();
         return Err(SyscallError::InvalidArgument);
     }
-    let expected_tail_avail = if merged_retypable { tail_size } else { 0 };
-    if tail_avail != expected_tail_avail
+    if tail_avail != crate::cap::retype::virgin_tail_available(parent_ref, tail_size)
     {
         release_locks();
         return Err(SyscallError::InvalidArgument);
@@ -1930,18 +1926,14 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: DERIVATION_LOCK held; tail_id is a valid live slot.
     unsafe { unlink_node(tail_id) };
 
-    // ── Mutate parent in place: grow size, credit available ──────────────────
+    // ── Mutate parent in place: grow size, take the tail's ledger. A retype
+    //    that pinned the tail before this call then finds nothing to carve. ──
     // SAFETY: parent's write_lock held; this is the only mutator of size.
     unsafe {
         let parent_mut = parent_obj_nn.as_ptr().cast::<MemoryObject>();
         (*parent_mut).size = merged_size;
     }
-    if merged_retypable
-    {
-        parent_ref
-            .available_bytes
-            .fetch_add(tail_size, core::sync::atomic::Ordering::AcqRel);
-    }
+    crate::cap::retype::absorb_tail_ledger(parent_ref, tail_ref);
 
     // ── Consume tail: clear owns_memory (parent now owns the merged range)
     //    and release the tail's slot. ──────────────────────────────────────────

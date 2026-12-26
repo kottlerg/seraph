@@ -180,13 +180,14 @@ the syscall instruction, and on `FAULT_REPLY_RESUME` the syscall re-executes fro
 (x86-64 rewinds `rip` by the two bytes of `SYSCALL`; RISC-V leaves `sepc` at the `ecall`). An
 unhandled fault, and every fault with no handler bound, fails the syscall with `InvalidAddress`, as
 does, before any copy and with no fault delivered, a buffer not wholly in the user range (§ Memory
-Syscalls). A restartable syscall changes nothing visible outside the call before its copy and writes
-no register of the caller's frame, so the re-execution sees its argument registers as the first call
-did (on x86-64, the `rcx` and `r11` that `SYSCALL` overwrites carry no argument); a syscall made
-restartable MUST meet the same rule. A copy fault the live tables already satisfy (a stale TLB
-entry, or on riscv64 a leaf that lacks the A or D bit the access needs, which the kernel sets) is
-retried in the kernel and reaches neither the handler nor the caller. The IPC buffer copies are not
-restartable: their faults fail or lose the transfer as § IPC Buffer states.
+Syscalls), and, with no fault delivered, a buffer on a device page whose access the bus refuses with
+an exception. A restartable syscall changes nothing visible outside the call before its copy and
+writes no register of the caller's frame, so the re-execution sees its argument registers as the
+first call did (on x86-64, the `rcx` and `r11` that `SYSCALL` overwrites carry no argument); a
+syscall made restartable MUST meet the same rule. A copy fault the live tables already satisfy (a
+stale TLB entry, or on riscv64 a leaf that lacks the A or D bit the access needs, which the kernel
+sets) is retried in the kernel and reaches neither the handler nor the caller. The IPC buffer copies
+are not restartable: their faults fail or lose the transfer as § IPC Buffer states.
 
 ### Continued Syscalls
 
@@ -1821,12 +1822,14 @@ inserted in the caller's CSpace.
 **Return:** `rax`/`a0`: capability descriptor for the tail
 (`[base + split_offset, base + size)`) on success; `SyscallError` on failure.
 
-The parent's `size` shrinks to `split_offset`; when it carries `RETYPE`, its
-`available_bytes` debits by the carved length. The tail inherits the parent's
-rights and ownership flag and is linked as a derivation sibling of the parent
-(a child of the parent's derivation parent; a root when the parent is one).
-Live retypes against the parent always sit below its bump offset, so the tail
-is virgin.
+The parent's `size` shrinks to `split_offset`. The carved length moves from the parent's
+`available_bytes` to the tail's, unless the region was minted without `RETYPE` (a firmware table),
+where both stay zero. The object decides, not the rights of `memory_cap`: a capability narrowed
+without `RETYPE` can name an object that others retyped, whose ledger the split must still keep
+equal to its size less its live retypes. The tail inherits the parent's rights and ownership flag
+and is linked as a derivation sibling of the parent (a child of the parent's derivation parent; a
+root when the parent is one). Live retypes against the parent always sit below its bump offset, so
+the tail is virgin.
 
 A Memory object is split only through the one capability slot that names it. A derivation or
 copy of a Memory cap names the source's object, so shrinking that object in place would shrink
@@ -1923,12 +1926,17 @@ capability is consumed and its slot freed.
 
 The two capabilities must be derivation siblings with identical rights, be physically
 contiguous (`parent.base + parent.size == tail.base`), and the tail must be virgin
-(no live retypes: its retype bump cursor is at its base and its `available_bytes` equals
-its size when it carries `RETYPE`, zero otherwise; a tail whose retyped objects have all
-been freed qualifies). Both must carry the same memory-ownership flag, and each object must be
-named by its own slot alone, under the rule of § `SYS_MEMORY_SPLIT`: growing the parent would
-grow what another slot naming it reaches, and consuming the tail would leave another slot
-naming it over a range the parent then owns.
+(no live retypes: its retype bump cursor is at its base and its `available_bytes` is what a
+split of the parent would give it, its size, or zero when the parent was minted without
+`RETYPE`; a tail whose retyped objects have all been freed qualifies). Both must carry the same
+memory-ownership flag, and each object must be named by its own slot alone, under the rule of
+§ `SYS_MEMORY_SPLIT`: growing the parent would grow what another slot naming it reaches, and
+consuming the tail would leave another slot naming it over a range the parent then owns.
+
+The tail's `available_bytes` move to the parent while both objects are locked against a retype.
+A call that resolved `tail_cap` before the merge consumed it and retypes from it afterwards finds
+nothing available and fails with `OutOfMemory`, so no object is carved in the tail's range behind
+the parent's cursor.
 
 **Capability requirements:** `parent_cap` (Map), `tail_cap` (Map); rights must match.
 

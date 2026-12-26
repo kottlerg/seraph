@@ -179,16 +179,16 @@ word is its **header word** (`cap::slot_header::SlotHeader`, one `AtomicU64`):
 | 32-62 | the per-slot generation ([§ Per-Slot Generation](#per-slot-generation)) |
 | 63 | held: a lookup under the `CSpace` lock is entering, and no other enters |
 
-**The read section.** `pin_checked` (behind `pin_slot`, `lookup_cap` and `lookup_receiver`) loads the word. A word
-that is `Null` or of another generation than the handle's answers `InvalidCapability` at once,
-decided on that word. Otherwise the lookup enters the slot's **read section** with a
-compare-and-swap that adds one reader to the word it read (Acquire), reads the badge and the
-object, takes its reference on the object, and leaves with a `fetch_sub` of its reader (Release).
-The type and rights checks are computed from the word it entered on. A lost compare-and-swap
-decides again on the word it found, at most `ENTER_TRIES` (4) times. A closing word answers as the
-free it announces will: `InvalidCapability`. The first try is inline and tests the word in one step
-(`HeaderWord::admits`); when it fails, an out-of-line path loads the word again, decides what
-refused it, and makes the other tries (`CSpace::enter_slot`).
+**The read section.** `pin_checked` (behind `pin_slot`, `lookup_cap` and `lookup_receiver`) loads
+the word. A word that is `Null` or of another generation than the handle's answers
+`InvalidCapability` at once, decided on that word. Otherwise the lookup enters the slot's **read
+section** with a compare-and-swap that adds one reader to the word it read (Acquire), reads the
+badge and the object, takes its reference on the object, and leaves with a `fetch_sub` of its reader
+(Release). The type and rights checks are computed from the word it entered on. A lost
+compare-and-swap decides again on the word it found, at most `ENTER_TRIES` (4) times. A closing word
+answers as the free it announces will: `InvalidCapability`. The first try is inline and tests the
+word in one step (`HeaderWord::admits`); when it fails, an out-of-line path loads the word again,
+decides what refused it, and makes the other tries (`CSpace::enter_slot`).
 
 A receive also reads the word without entering (`NamedCap::held`, a `SeqCst` load): it asks whether
 the capability it resolved is still in its slot, after it has published itself as a receiver or

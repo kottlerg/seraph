@@ -26,7 +26,7 @@ use super::UserFrame;
 use syscall::SyscallError;
 
 #[cfg(not(test))]
-use super::{current_tcb, lookup_cap};
+use super::{current_tcb, lookup_cap, lookup_receiver};
 #[cfg(not(test))]
 use crate::arch::nospec;
 #[cfg(not(test))]
@@ -1282,8 +1282,10 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
     }
     // SAFETY: tcb validated non-null above.
     let cspace_ptr = unsafe { (*tcb).cspace };
-    // SAFETY: cspace_ptr validated above.
-    let slot = unsafe { lookup_cap(cspace_ptr, ep_idx, EpRights::RECEIVE) }?;
+    // The pin, and the capability itself, for the receive to ask later whether
+    // it is still there.
+    // SAFETY: cspace_ptr validated above; `cap` is used in this syscall alone.
+    let (slot, cap) = unsafe { lookup_receiver(cspace_ptr, ep_idx) }?;
 
     // SAFETY: slot validated; object pointer is valid Endpoint.
     let ep_state = unsafe {
@@ -1291,10 +1293,6 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
         let ep_obj = obj_ptr.cast::<crate::cap::object::EndpointObject>();
         (*ep_obj).state
     };
-    // The capability itself, for the receive to ask later whether it is still
-    // there.
-    // SAFETY: this thread resolved `slot` from ep_idx above, in this syscall.
-    let cap = unsafe { slot.named(ep_idx) };
 
     // SAFETY: cspace_ptr validated above: the running thread's own CSpace,
     // live while it runs; tcb is the running thread; no lock is held.
@@ -1579,18 +1577,16 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
     }
     // SAFETY: tcb validated non-null above.
     let cspace_ptr = unsafe { (*tcb).cspace };
-    // SAFETY: cspace_ptr validated above.
-    let slot = unsafe { lookup_cap(cspace_ptr, ep_idx, EpRights::RECEIVE) }?;
+    // The pin, and the capability itself, for the receive to ask later whether
+    // it is still there.
+    // SAFETY: cspace_ptr validated above; `cap` is used in this syscall alone.
+    let (slot, cap) = unsafe { lookup_receiver(cspace_ptr, ep_idx) }?;
     // SAFETY: slot validated; object pointer is valid Endpoint.
     let ep_state = unsafe {
         let obj_ptr = slot.object.ok_or(SyscallError::InvalidCapability)?.as_ptr();
         let ep_obj = obj_ptr.cast::<crate::cap::object::EndpointObject>();
         (*ep_obj).state
     };
-    // The capability itself, for the receive to ask later whether it is still
-    // there.
-    // SAFETY: this thread resolved `slot` from ep_idx above, in this syscall.
-    let cap = unsafe { slot.named(ep_idx) };
     // SAFETY: cspace_ptr is the running thread's own CSpace, live while it
     // runs; tcb is the running thread; no lock is held.
     unsafe { preallocate_receive(tcb, cspace_ptr) }?;

@@ -1380,26 +1380,11 @@ pub(crate) struct PinnedCap
     /// ahead of every handler branch on `rights`: the value
     /// [`Self::rights_mask`] compares.
     hidden_rights: usize,
-    /// The header of the slot resolved, for [`Self::named`].
-    header: core::ptr::NonNull<crate::cap::slot_header::SlotHeader>,
 }
 
 #[cfg(not(test))]
 impl PinnedCap
 {
-    /// The capability itself, resolved from `handle`, to ask later whether it is
-    /// still in its slot. The pin does not keep it there.
-    ///
-    /// # Safety
-    /// The caller is the thread that resolved `self`, in the same syscall: its
-    /// `CSpace`, whose slots never move, outlives the value returned.
-    pub unsafe fn named(&self, handle: u64) -> crate::cap::cspace::NamedCap<'_>
-    {
-        // SAFETY: the header is a slot's of the running thread's CSpace, live
-        // for the syscall (contract).
-        crate::cap::cspace::NamedCap::new(unsafe { self.header.as_ref() }, handle)
-    }
-
     /// The pinned object when the slot's tag is `tag`, else null, selected as
     /// data (`nospec::mask_if`).
     ///
@@ -1586,7 +1571,15 @@ pub(crate) unsafe fn pin_slot(
 ) -> Result<PinnedCap, SyscallError>
 {
     // SAFETY: forwarded caller contract.
-    unsafe { pin_checked(cspace, handle, None, crate::cap::slot::Rights::NONE) }
+    unsafe {
+        pin_checked(
+            cspace,
+            handle,
+            None,
+            crate::cap::slot::Rights::NONE,
+            pin_alone,
+        )
+    }
 }
 
 /// Resolve `handle` to a capability of the type `required_rights` names,
@@ -1626,13 +1619,60 @@ pub(crate) unsafe fn lookup_cap<K: crate::cap::slot::CapKind>(
 ) -> Result<PinnedCap, SyscallError>
 {
     // SAFETY: forwarded caller contract.
-    unsafe { pin_checked(cspace, handle, Some(K::TAG), required_rights.erase()) }
+    unsafe {
+        pin_checked(
+            cspace,
+            handle,
+            Some(K::TAG),
+            required_rights.erase(),
+            pin_alone,
+        )
+    }
 }
 
-/// The resolution [`pin_slot`] and [`lookup_cap`] share: read the slot of
-/// `handle`, check that it is occupied, of the handle's generation, of tag
-/// `tag` when one is given, and holding `required`, and pin its object when
-/// every check passes.
+/// Resolve `handle` to an endpoint capability with the Receive right, as
+/// [`lookup_cap`] does, and return with the pin the capability itself, for the
+/// receive to ask later whether it is still in its slot. The pin does not keep
+/// it there.
+///
+/// # Errors
+/// As for [`lookup_cap`].
+///
+/// # Safety
+/// As for [`lookup_cap`], and the capability returned must not outlive the
+/// syscall, for which alone the `CSpace` its slot is in is known to live.
+#[cfg(not(test))]
+pub(crate) unsafe fn lookup_receiver<'a>(
+    cspace: *mut crate::cap::cspace::CSpace,
+    handle: u64,
+) -> Result<(PinnedCap, crate::cap::cspace::NamedCap<'a>), SyscallError>
+{
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        pin_checked(
+            cspace,
+            handle,
+            Some(crate::cap::slot::CapTag::Endpoint),
+            crate::cap::slot::EpRights::RECEIVE.erase(),
+            |pinned, named| (pinned, named),
+        )
+    }
+}
+
+/// What [`pin_checked`] returns to a lookup that needs the pin alone. One
+/// function, not a closure per caller, so every such lookup runs one instance.
+#[cfg(not(test))]
+fn pin_alone(pinned: PinnedCap, _named: crate::cap::cspace::NamedCap<'_>) -> PinnedCap
+{
+    pinned
+}
+
+/// The resolution [`pin_slot`], [`lookup_cap`] and [`lookup_receiver`] share:
+/// read the slot of `handle`, check that it is occupied, of the handle's
+/// generation, of tag `tag` when one is given, and holding `required`, and pin
+/// its object when every check passes. `keep` makes the answer of the pin and
+/// of the capability by its slot, so a lookup that needs the pin alone carries
+/// nothing of the slot.
 ///
 /// The read is lockless: the lookup enters the slot's read section on its
 /// header word, reads the badge and the object, pins the object and leaves
@@ -1660,12 +1700,13 @@ pub(crate) unsafe fn lookup_cap<K: crate::cap::slot::CapKind>(
 /// interrupts: a lookup inside it is never preempted, so a free waits at
 /// most one section of each lookup inside it.
 #[cfg(not(test))]
-unsafe fn pin_checked(
+unsafe fn pin_checked<'a, T>(
     cspace: *mut crate::cap::cspace::CSpace,
     handle: u64,
     tag: Option<crate::cap::slot::CapTag>,
     required: crate::cap::slot::Rights,
-) -> Result<PinnedCap, SyscallError>
+    keep: impl FnOnce(PinnedCap, crate::cap::cspace::NamedCap<'a>) -> T,
+) -> Result<T, SyscallError>
 {
     if cspace.is_null()
     {
@@ -1690,7 +1731,7 @@ unsafe fn pin_checked(
     let generation = syscall::cap_handle_gen(handle);
     // SAFETY: cspace is the running thread's bound CSpace (contract), live for
     // the call.
-    let cs = unsafe { &*cspace };
+    let cs: &'a crate::cap::cspace::CSpace = unsafe { &*cspace };
     let Some(slot) = cs.slot(index)
     else
     {
@@ -1704,7 +1745,9 @@ unsafe fn pin_checked(
     let found = Snapshot::read(slot, word, generation, tag, required);
     found.pin();
     slot.header().exit();
-    found.into_pinned(slot.header())
+    let pinned = found.into_pinned()?;
+    let named = crate::cap::cspace::NamedCap::new(slot.header(), handle);
+    Ok(keep(pinned, named))
 }
 
 /// One read of a slot for [`pin_checked`]: its checks against the handle,
@@ -1777,12 +1820,9 @@ impl Snapshot
         }
     }
 
-    /// The lookup's answer: the pinned capability, resolved from the slot of
-    /// `header`, or the error its checks give.
-    fn into_pinned(
-        self,
-        header: &crate::cap::slot_header::SlotHeader,
-    ) -> Result<PinnedCap, SyscallError>
+    /// The lookup's answer: the pinned capability, or the error its checks
+    /// give.
+    fn into_pinned(self) -> Result<PinnedCap, SyscallError>
     {
         if !self.live || !self.typed
         {
@@ -1799,7 +1839,6 @@ impl Snapshot
             object: self.object,
             hidden_tag: self.hidden_tag,
             hidden_rights: self.hidden_rights,
-            header: core::ptr::NonNull::from(header),
         })
     }
 }

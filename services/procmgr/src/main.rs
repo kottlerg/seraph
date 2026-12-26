@@ -2214,10 +2214,12 @@ struct CheckedCreate<'a>
 /// (`process_table::sign_policy::requested_name`), and, when the label sets
 /// `CREATE_ARGV_ENV`, the header of its argv and env against the
 /// `argv_env_cap` that holds them (`process::check_argv_env`). Its data
-/// word 0, the object's length, must be nonzero, and a `CREATE_RESTORE`
-/// label sets none of `CREATE_PINNED`, `CREATE_PHYS_ACCESS` and
-/// `CREATE_DMA_HOLD`. `None` means the request
-/// must be rejected with `INVALID_ARGUMENT`.
+/// word 0, the object's length, must be 1 to
+/// `procmgr_labels::READ_VERIFIED_IMAGE_MAX` bytes, the bound of every image
+/// procmgr reads (`process_table::app_read::line_is_readable`), and a
+/// `CREATE_RESTORE` label sets none of `CREATE_PINNED`, `CREATE_PHYS_ACCESS`
+/// and `CREATE_DMA_HOLD`. `None` means the request must be rejected with
+/// `INVALID_ARGUMENT`.
 fn check_create_request<'a>(
     req: &Request<'a>,
     argv_env_cap: u64,
@@ -2236,9 +2238,12 @@ fn check_create_request<'a>(
         std::os::seraph::log!(warn: "create without a name in the canonical form refused");
         return None;
     };
-    if req.word(0) == 0
+    if !process_table::app_read::line_is_readable(
+        req.word(0),
+        procmgr_labels::READ_VERIFIED_IMAGE_MAX,
+    )
     {
-        std::os::seraph::log!(warn: "create of a zero-length object refused");
+        std::os::seraph::log!(warn: "create of an object of {} bytes refused", req.word(0));
         return None;
     }
     // A restored process is demand-paged and holds no device memory: its

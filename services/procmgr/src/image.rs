@@ -16,6 +16,9 @@
 //! frames are granted on the child's memmgr account, so a large object is
 //! bounded by the child's budget, never procmgr's, and they go back to
 //! memmgr when the buffer drops, once the load has copied the segments out.
+//! procmgr keeps a capability of one run alone, however many the pool gave,
+//! and refuses an object longer than `READ_VERIFIED_IMAGE_MAX` before it
+//! reads it, so what the buffer takes of procmgr itself is bounded too.
 //! [`verify`] checks the copy against the trust store; the loader then
 //! sees only the verified body.
 //!
@@ -29,7 +32,7 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use process_table::app_read::Deadline;
 use shmem::PeerMemory;
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
-use syscall_abi::{MSG_DATA_WORDS_MAX, PAGE_SIZE};
+use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, PAGE_SIZE};
 
 /// How long procmgr waits, at most, on each call it makes on a
 /// caller-supplied file cap (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`,
@@ -95,10 +98,13 @@ pub struct KeptRun
 /// mapped writable in procmgr alone, at one contiguous range of procmgr's
 /// address space.
 ///
-/// Invariant: the first `mapped` pages of the reservation are mapped; every
-/// cap of a grant taken for the buffer is in `caps`, and its region id in
-/// `regions`, from the moment the grant is received, so [`Drop`] returns
-/// each grant whatever step failed.
+/// Invariant: the first `mapped` pages of the reservation are mapped; the
+/// region id of every grant taken for the buffer is in `regions`, and each
+/// cap of the grant being mapped in `caps`, from the moment the grant is
+/// received, so [`Drop`] returns each grant whatever step failed. Between
+/// grants `caps` holds the first run's cap alone: a run's mapping outlives
+/// its cap, so the runs a fragmented pool gives take no slot each of
+/// procmgr's `CSpace`.
 pub struct ImageBuffer
 {
     range: Option<ReservedRange>,
@@ -166,9 +172,16 @@ impl ImageBuffer
     /// Request up to `want` pages on the child's account and map each cap
     /// of the grant at the next unmapped pages; a best-effort grant may cover
     /// fewer, and the caller asks again for the rest. A contiguous grant is
-    /// one cap of every page, or fails.
+    /// one cap of every page, or fails. Once they are mapped, every cap past
+    /// the buffer's first is deleted. The room for what one reply names is
+    /// reserved before the request, so a heap that cannot grow refuses the
+    /// buffer with `OUT_OF_MEMORY` before anything is granted.
     fn grant(&mut self, want: u64, ipc_buf: *mut u64) -> Result<(), u64>
     {
+        self.caps
+            .try_reserve(MSG_CAP_SLOTS_MAX)
+            .and_then(|()| self.regions.try_reserve(MSG_CAP_SLOTS_MAX))
+            .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
         let want = want.min(u64::from(u32::MAX));
         let flags = match self.shape
         {
@@ -232,6 +245,8 @@ impl ImageBuffer
             }
             self.mapped = self.mapped.saturating_add(count);
         }
+        crate::release_caps(self.caps.get(1..).unwrap_or_default());
+        self.caps.truncate(1);
         Ok(())
     }
 
@@ -437,9 +452,9 @@ impl ImageBuffer
     /// several runs.
     pub fn run_cap(&self) -> Option<u64>
     {
-        match *self.caps.as_slice()
+        match (self.caps.as_slice(), self.regions.as_slice())
         {
-            [cap] => Some(cap),
+            (&[cap], [_]) => Some(cap),
             _ => None,
         }
     }
@@ -549,9 +564,8 @@ impl RetainedBody
 /// caller's.
 ///
 /// # Errors
-/// `INVALID_ARGUMENT` when `len` is zero or past the cap's pages;
-/// [`map_module`]'s code when the cap cannot be mapped; [`ImageBuffer`]'s
-/// when the buffer cannot be had.
+/// [`map_module`]'s, `INVALID_ARGUMENT` among them for a `len` of zero or
+/// past the cap's pages; [`ImageBuffer`]'s when the buffer cannot be had.
 pub fn read_module(
     self_aspace: u64,
     module_cap: u64,
@@ -560,16 +574,12 @@ pub fn read_module(
     ipc_buf: *mut u64,
 ) -> Result<ImageBuffer, u64>
 {
-    let (module, module_pages) = map_module(module_cap, self_aspace)?;
-    if len == 0 || len > module_pages.saturating_mul(PAGE_SIZE)
-    {
-        return Err(procmgr_errors::INVALID_ARGUMENT);
-    }
+    let module = map_module(module_cap, self_aspace, len)?;
     let mut buffer = ImageBuffer::new(self_aspace, memmgr, len, ipc_buf, Shape::BestEffort)?;
     let dst = buffer.bytes_mut();
-    // SAFETY: `module` maps the cap's `module_pages` pages read-only from
-    // `va()` until it drops, after the read, and `dst.len()` (`len`) is within
-    // them. The cap's holder may write the pages meanwhile; procmgr reaches
+    // SAFETY: `module` maps the pages of the cap's first `len` bytes
+    // read-only from `va()` until it drops, after the read, and `dst.len()` is
+    // `len`. The cap's holder may write the pages meanwhile; procmgr reaches
     // them through this value alone.
     let source = unsafe { PeerMemory::new(module.va() as *const u8, dst.len()) };
     // The span is as long as `dst`, so the read is never refused.

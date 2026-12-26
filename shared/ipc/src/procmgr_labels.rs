@@ -26,7 +26,8 @@ use crate::badge::{Kind, Rights};
 /// set, the checkpoint's `object` handle iff [`CREATE_RESTORE`] is set,
 /// and `death_relay` iff [`CREATE_DEATH_RELAY`] is set, placed as for
 /// [`CREATE_FROM_FILE`]. Data word
-/// 0 is the object's exact length in bytes, which the cap, a whole number
+/// 0 is the object's exact length in bytes, 1 to
+/// [`READ_VERIFIED_IMAGE_MAX`], which the cap, a whole number
 /// of pages, must hold; the words after it are laid out as for
 /// [`CREATE_FROM_FILE`], the name block ([`create_name_word`]) last.
 /// procmgr copies the object, verifies it under the name the block
@@ -108,7 +109,8 @@ pub fn start_numbers(data: &[u64]) -> Result<Option<(u32, u32)>, u64>
 /// * bits `[43..64]` — reserved (zero; see [`CREATE_RESERVED_MASK`])
 ///
 /// IPC data words:
-/// * `word 0` — `file_size` (u64), as reported by the caller's `NS_LOOKUP` size hint
+/// * `word 0` — `file_size` (u64), as reported by the caller's `NS_LOOKUP` size
+///   hint, 1 to [`READ_VERIFIED_IMAGE_MAX`]
 /// * `words 1..5` — the [`ArgvEnvHeader`] (only when [`CREATE_ARGV_ENV`] is set)
 /// * the next word — the child's memory max in pages (only when
 ///   [`CREATE_MEMORY_MAX`] is set): word 1, or word 5 after the header
@@ -1495,12 +1497,14 @@ pub const QUERY_RESIDENCY: u64 = 36;
 /// driver image has a bound of its own, [`READ_VERIFIED_IMAGE_MAX`].
 pub const READ_VERIFIED_MAX: u64 = 64 * 1024;
 
-/// The most bytes a [`READ_VERIFIED`] driver image
-/// ([`READ_VERIFIED_DRIVER`]) may hold, its trailer included: 16 MiB, room
-/// for a driver image many times the largest the tree builds (about 160 KiB
-/// in a debug build). procmgr reserves and maps the copy in its own address
-/// space while it reads and verifies it, so the bound caps what one request
-/// holds of it; procmgr refuses a longer request before it reads anything.
+/// The most bytes an image procmgr reads may hold, its trailer included: the
+/// object of a [`CREATE_PROCESS`] or a [`CREATE_FROM_FILE`], an app's
+/// program, an agent's, and a [`READ_VERIFIED`] driver image
+/// ([`READ_VERIFIED_DRIVER`]). 16 MiB, room for an image several times the
+/// largest the tree builds (svctest's, about 3.7 MiB in a debug build).
+/// procmgr reserves and maps the copy in its own address space while it reads
+/// and verifies it, so the bound caps what one request holds of it; procmgr
+/// refuses a longer request before it reads anything.
 pub const READ_VERIFIED_IMAGE_MAX: u64 = 16 * 1024 * 1024;
 
 /// The data word of a [`READ_VERIFIED`] request holding the role the file

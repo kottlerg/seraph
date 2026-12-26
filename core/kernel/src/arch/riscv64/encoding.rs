@@ -309,6 +309,11 @@ pub enum KernelAccess
 /// retry: the decision of `paging::kernel_fault_is_spurious` once its walk
 /// found the leaf. A shadow-stack page, writable and not readable, grants a
 /// store no more than a read-only one: only shadow-stack instructions write it.
+/// The hart lets an ordinary load read one, but the kernel makes no such load: it
+/// lays a page out while the page is ordinary memory (`shadow_stack::init_stack`),
+/// and from then until `stack_guard::close` only shadow-stack instructions reach
+/// it. So a load fault on one is a kernel defect, and the leaf is taken to permit
+/// no load, which reports the fault instead of retrying it.
 pub(super) fn kernel_leaf_permits(pte: u64, access: KernelAccess) -> bool
 {
     let permits = match access
@@ -615,12 +620,14 @@ mod tests
     }
 
     // Defect caught: an ordinary store to a shadow-stack page, writable and not
-    // readable, taken for a stale entry and retried forever.
+    // readable, taken for a stale entry and retried forever, or an ordinary
+    // load of one, which the kernel never makes, retried instead of reported.
     #[test]
-    fn a_shadow_stack_leaf_permits_no_ordinary_store()
+    fn a_shadow_stack_leaf_permits_no_ordinary_access()
     {
         let shadow = PTE_VALID | PTE_WRITE;
         assert!(!kernel_leaf_permits(shadow, KernelAccess::Store));
+        assert!(!kernel_leaf_permits(shadow, KernelAccess::Load));
     }
 
     // Defect caught: a retry of a fault on an invalid leaf loops forever.
@@ -964,8 +971,10 @@ mod proofs
     /// The first-use trap needs the F/D unit Off and a nonzero instruction,
     /// and a `seed` value decodes by its `OPST` field alone, `ES16`
     /// carrying the low 16 bits; the leaf decodes read their bits: a kernel
-    /// leaf permits an access only when valid and granting it, and a user
-    /// leaf decodes only when valid and user-accessible.
+    /// leaf permits a load exactly when valid and readable, and a store exactly
+    /// when valid, readable and writable, so a shadow-stack leaf (W without R)
+    /// permits neither; and a user leaf decodes only when valid and
+    /// user-accessible.
     #[kani::proof]
     fn every_trap_seed_and_leaf_decode_reads_its_own_bits()
     {
@@ -994,7 +1003,7 @@ mod proofs
         );
         assert_eq!(
             kernel_leaf_permits(pte, KernelAccess::Store),
-            pte & PTE_VALID != 0 && pte & PTE_WRITE != 0
+            pte & PTE_VALID != 0 && pte & PTE_READ != 0 && pte & PTE_WRITE != 0
         );
         match user_leaf_flags(pte)
         {

@@ -3432,12 +3432,12 @@ space stays held until a holder of a Hold capability to it releases it. Only the
 the copies it keeps carry Hold ([capability-model.md](../../../docs/capability-model.md) § Address
 Space), so no copy a process holds of its own space, or passes on, holds or releases it.
 
-**Cost.** The walk holds the thread registry's lock, with interrupts disabled on the calling CPU,
-for one batch of threads at a time (`REGISTRY_BATCH_COST`, 64: a thread passed costs 1, one acted
-on 8) and opens an interrupt window between batches. For each `Ready` thread of the space it takes
-the scheduler lock of the one CPU the thread resides on, and each pass of
-the wait is one more walk, which takes that lock for each thread of the space: O(threads) per walk,
-whatever the CPU count.
+**Cost.** The walk goes through the thread registry's lists, one per CPU, and holds one list's lock,
+with interrupts disabled on the calling CPU, for one batch of threads at a time
+(`REGISTRY_BATCH_COST`, 64: a list taken or a thread passed costs 1, a thread acted on 8) and opens
+an interrupt window between batches. For each `Ready` thread of the space it takes the scheduler
+lock of the one CPU the thread resides on, and each pass of the wait is one more walk, which takes
+that lock for each thread of the space: O(threads) per walk, whatever the CPU count.
 
 **Latency.** A thread running on another CPU stops at that CPU's first timer tick with preemption
 enabled, which deschedules it whatever its slice or turn ([scheduler.md § Timer-Driven

@@ -1814,6 +1814,7 @@ unsafe fn kernel_entry_post_rebase(
                         expiry_pins: core::sync::atomic::AtomicU32::new(0),
                         expiry_carry: crate::sched::thread::ExpiryCarry::new(),
                         extended: sched::thread::ExtendedState::from_raw(init_extended_area),
+                        registry_cpu: 0,
                         registry: crate::sched::registry_list::RegistryLinks::new(),
                         idle_halts_mark_cpu: core::sync::atomic::AtomicU32::new(
                             sched::thread::NO_IDLE_HALTS_MARK,

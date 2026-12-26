@@ -31,6 +31,7 @@ pub mod residence;
 pub mod run_limit;
 pub mod run_queue;
 pub mod sleep_home;
+pub mod split_registry;
 pub mod stages;
 pub mod thread;
 #[cfg(not(test))]
@@ -3870,6 +3871,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         // thread it would loop back to a phase 1 that cannot
         // mark it. They are never deallocated or `Blocked`, and
         // the watchdog's per-CPU `current` dump already shows them.
+        registry_cpu: 0,
         registry: crate::sched::registry_list::RegistryLinks::new(),
         idle_halts_mark_cpu: core::sync::atomic::AtomicU32::new(thread::NO_IDLE_HALTS_MARK),
         idle_halts_mark: core::sync::atomic::AtomicU64::new(0),
@@ -4214,6 +4216,11 @@ fn init_per_cpu_storage(cpu_count: u32, allocator: &mut BuddyAllocator)
         unsafe { core::ptr::write(slot, SleepList::new()) };
     }
     SLEEP_LISTS_PTR.store(lists_ptr, core::sync::atomic::Ordering::Release);
+
+    // The live-thread registry's list per CPU.
+    // SAFETY: Phase 4 on the boot thread, once, with n equal to CPU_COUNT; no
+    // thread is registered before Phase 8.
+    unsafe { thread_registry::init_storage(n, allocator) };
 
     // Per-CPU arch data (PerCpuData) and APIC-ID slabs.
     crate::percpu::init_storage(n, sched_ptr, diag_ptr, allocator);
@@ -4641,7 +4648,7 @@ pub unsafe fn exit_current(tcb: *mut ThreadControlBlock, exit_reason: u64) -> Ex
 /// Commit `Exited`, with `exit_reason` when given, over whatever park the
 /// thread holds, cancelling that park first — the commit
 /// `dealloc_object(Thread)` uses; the object-teardown walk, which holds
-/// `THREAD_REGISTRY_LOCK`, makes single passes ([`commit_cancelling_park_once`]).
+/// a registry list lock, makes single passes ([`commit_cancelling_park_once`]).
 ///
 /// Each pass snapshots `(state, park_seq)` under the TCB's `sched_lock`,
 /// runs `cancel_ipc_block` if the snapshot is `Blocked`, then commits under
@@ -4699,13 +4706,13 @@ pub unsafe fn commit_cancelling_park(
 /// refused because the thread parked again after the pass's snapshot, which
 /// leaves that park for another pass. The object-teardown walk
 /// ([`mark_bound_threads`]) makes its passes this way, under
-/// `THREAD_REGISTRY_LOCK`, where no interrupt window may open, and passes a
+/// a registry list lock, where no interrupt window may open, and passes a
 /// thread so refused again on a later walk, once the lock is released.
 ///
 /// # Safety
 /// `tcb` must be a valid TCB pointer. The caller MUST NOT hold the target's
 /// `sched_lock`, any per-CPU scheduler lock, or any IPC source lock
-/// (`cancel_ipc_block`'s contract); it MAY hold `THREAD_REGISTRY_LOCK`.
+/// (`cancel_ipc_block`'s contract); it MAY hold a registry list lock.
 #[cfg(not(test))]
 pub unsafe fn commit_cancelling_park_once(
     tcb: *mut ThreadControlBlock,
@@ -5717,7 +5724,7 @@ unsafe fn mark_bound_threads(
         // because the thread parked again inside it is left for the next
         // walk, which stop_threads_bound_to makes once this one has released
         // the lock; the thread is not `Exited`, so that walk passes it again.
-        // SAFETY: tcb is a valid registered TCB; only THREAD_REGISTRY_LOCK
+        // SAFETY: tcb is a valid registered TCB; only its list's registry lock
         // is held (the caller holds no scheduler, IPC-source or sched_lock),
         // which commit_cancelling_park_once allows.
         let committed = unsafe { commit_cancelling_park_once(tcb, Some(syscall::EXIT_KILLED)) };

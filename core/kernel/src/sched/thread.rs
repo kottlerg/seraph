@@ -1641,17 +1641,20 @@ pub struct ThreadControlBlock
     /// [`ExtendedState`] describes.
     pub extended: ExtendedState,
 
-    // === Diagnostic thread registry ===
-    /// Intrusive links in the global live-thread registry
-    /// (`sched::thread_registry`); both null when this TCB is not on the
+    // === Live-thread registry ===
+    /// The CPU whose list of the live-thread registry holds this thread
+    /// (`sched::thread_registry`): the one that created it. Immutable after
+    /// construction. 0 in an idle thread, which is never registered.
+    pub registry_cpu: u32,
+    /// Intrusive links in that list; both null when this TCB is not on the
     /// registry. Spliced in at construction and removed at dealloc, both under
-    /// `THREAD_REGISTRY_LOCK`. Read by the softlockup watchdog, to enumerate
+    /// the list's lock. Read by the softlockup watchdog, to enumerate
     /// `Blocked` waiters the per-CPU `current` dump cannot reach (#351), by
     /// object teardown (`stop_threads_bound_to`), to find every thread bound to a
     /// dying `CSpace` or `AddressSpace`, by the `IoPort` binding walks, and by
     /// the address-space hold and release, to find every thread of the held
     /// space. Never read on any scheduling hot path.
-    /// Owned by `THREAD_REGISTRY_LOCK` (the Registry row).
+    /// Owned by the lock of `registry_cpu`'s list (the Registry row).
     pub registry: crate::sched::registry_list::RegistryLinks<ThreadControlBlock>,
 
     // === Idle-halt mark ===

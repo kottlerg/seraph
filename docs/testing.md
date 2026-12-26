@@ -2495,6 +2495,7 @@ or body):
   CPU-scaled kernel reserve); and the element types of the per-CPU arrays and slabs, today
   `PerCpuData`, `PerCpuScheduler`, `ThreadControlBlock` (through `MaybeUninit`), `TssWithIopb`,
   `TagState`, `CpuRng`, `Acc`, `Sample`, `CpuDiag`, `SseHart`, `HardlockupWatch`, `IdleWake`,
+  `SleepList`, `CpuList` (the thread registry's list per CPU),
   `TlbShootdownRequest`, `VectorRow`, `SlotEntry` (the riscv64 IMSIC identity rows, and each
   `VectorRow`'s entries), `DeliveryGate`,
   `CoreSlot` (the per-CPU core key and index of the SMT topology), and `SyscallScratch` (the
@@ -2589,7 +2590,7 @@ S="$S|kernel_reserve_pages|boot_cpu_count|PerCpuData|PerCpuScheduler|ThreadContr
 S="$S|TssWithIopb|TagState|CpuRng|Acc|Sample|CpuDiag|SseHart|HardlockupWatch"
 S="$S|TlbShootdownRequest|VectorRow"
 S="$S|CpuTopology"
-S="$S|SlotEntry|DeliveryGate|SyscallScratch|CoreSlot|IdleWake"
+S="$S|SlotEntry|DeliveryGate|SyscallScratch|CoreSlot|IdleWake|SleepList|CpuList"
 S="$S|madt_cpu_ids|for_each_cpu|cpu_count|record_cpu_id|place_cpu_ids|place_hart_ids"
 S="$S|cpu_id_capacity|madt_cpu_id|CpuWalk|CpuState|record_cpu_prop"
 S="$S|madt_type::(LAPIC|LOCAL_X2APIC|RINTC)|madt_len::(LAPIC|LOCAL_X2APIC|RINTC_ID)"

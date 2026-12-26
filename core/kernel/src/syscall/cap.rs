@@ -614,6 +614,7 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
                 expiry_pins: core::sync::atomic::AtomicU32::new(0),
                 expiry_carry: crate::sched::thread::ExpiryCarry::new(),
                 extended: crate::sched::thread::ExtendedState::from_raw(extended_area),
+                registry_cpu: crate::arch::current::cpu::current_cpu(),
                 registry: crate::sched::registry_list::RegistryLinks::new(),
                 idle_halts_mark_cpu: core::sync::atomic::AtomicU32::new(
                     crate::sched::thread::NO_IDLE_HALTS_MARK,

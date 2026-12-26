@@ -144,6 +144,7 @@ core/kernel/
 │   │   ├── fair_model/         # The fair class as one model, and its host tests
 │   │   ├── turn.rs             # Lent turns: the turn a call moves to its server
 │   │   ├── thread.rs           # Thread control block (TCB) definition
+│   │   ├── split_registry.rs   # A registry's list and lock per CPU, and its walks
 │   │   ├── thread_registry.rs  # Live-thread registry: teardown stops, watchdog walks
 │   │   ├── thread_slot.rs      # Thread retype slot size, from the boot CPU's save area
 │   │   ├── stages.rs           # Stage breakdown of schedule(), the sched-stages feature

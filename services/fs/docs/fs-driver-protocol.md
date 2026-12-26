@@ -757,45 +757,42 @@ single-page granularity matches the on-disk page-cache layout, whereas
 an inline reply spanning two pages would force the server to assemble
 contiguous bytes across the boundary.
 
-### Measured per-call cost (`fsbench`, debug builds)
+### Measured per-call cost (`fsbench`, release builds)
 
-Source: [services/fixtures/fsbench/README.md](../../fixtures/fsbench/README.md), which owns the
-method. The full benchmark (`fsbench` with no iteration argument) loops 256 timed
-iterations of "seek to 0; read N bytes via the chosen path" against a 64 KiB fixture
-(`/system/tests/data/bench.bin`); the per-path buffer sizes and cycle sources are in that
-README's [§ Method](../../fixtures/fsbench/README.md#method). Numbers below are the mean
-cycles of the timed iterations of one size and path; `fsbench` reports their percentiles
-([§ Output](../../fixtures/fsbench/README.md#output)).
+[services/fixtures/fsbench/README.md](../../fixtures/fsbench/README.md) owns the method: 256 timed
+iterations of "seek to 0; read N bytes via the chosen path" against a 64 KiB file the driver has
+cached, reported as percentiles
+([§ Output](../../fixtures/fsbench/README.md#output)). A memory-cap read includes the driver's copy
+into the page it lends. Each cost below is of the whole read, all its calls together.
 
-**x86_64 (KVM-accelerated, TSC = hardware cycles)**
-
-| Size (B) | Inline calls | Inline cycles | Memory-cap calls | Memory-cap cycles |
-|---------:|-------------:|--------------:|------------:|-------------:|
-| 16       | 1            | 61 426        | 1           | 123 139      |
-| 1 024    | 3            | 236 906       | 1           | 130 553      |
-| 4 096    | 9            | 938 019       | 1           | 244 221      |
-| 16 384   | 36           | 3 780 641     | 4           | 1 000 699    |
-| 65 536   | 144          | 15 347 991    | 16          | 3 987 730    |
-
-**riscv64 (TCG-emulated, `cycle` CSR via `scounteren.CY`)**
+**Time, x86_64** (hardware cycles under KVM at 4 CPUs, the client pinned to a CPU its driver does
+not run on; the median over five boots of each boot's p50)
 
 | Size (B) | Inline calls | Inline cycles | Memory-cap calls | Memory-cap cycles |
 |---------:|-------------:|--------------:|------------:|-------------:|
-| 16       | 1            | 548 333       | 1           | 1 232 195    |
-| 1 024    | 3            | 2 131 616     | 1           | 1 383 683    |
-| 4 096    | 9            | 8 205 397     | 1           | 2 389 154    |
-| 16 384   | 36           | 33 249 701    | 4           | 9 735 094    |
-| 65 536   | 144          | 134 748 016   | 16          | 39 159 872   |
+| 16       | 1            | 45 289        | 1           | 110 643      |
+| 1 024    | 3            | 194 876       | 1           | 107 635      |
+| 4 096    | 9            | 796 138       | 1           | 111 431      |
+| 16 384   | 36           | 3 133 802     | 4           | 434 827      |
+| 65 536   | 144          | 12 569 398    | 16          | 1 755 345    |
 
-**Reading the table:** the single-call inline cost is consistently
-≈ 0.5× the single-call memory-cap cost on both architectures. Once the
-request exceeds 504 bytes the inline path must issue ≥ 2 calls and
-loses to the single memory-cap call. Below 504 bytes inline always wins.
-The threshold is therefore set to the IPC payload ceiling: not by
-coincidence, but by measurement.
+**Instructions** (QEMU icount at one CPU; the baselines CI holds each build to,
+`xtask/baselines/bench/icount/<arch>/fsbench.read`)
 
-Absolute riscv64 cycles run ≈ 10× x86_64 because riscv64 boots under
-TCG (no KVM); the *ratio* between paths is what informs the policy.
+| Size (B) | x86_64 inline | x86_64 memory-cap | riscv64 inline | riscv64 memory-cap |
+|---------:|--------------:|------------------:|---------------:|-------------------:|
+| 16       | 6 384         | 45 040            | 11 390         | 68 790             |
+| 1 024    | 32 820        | 45 040            | 57 792         | 68 790             |
+| 4 096    | 131 154       | 45 040            | 231 018        | 68 790             |
+| 16 384   | 535 529       | 180 775           | 937 408        | 275 821            |
+| 65 536   | 2 301 103     | 724 323           | 3 945 302      | 1 104 543          |
+
+A read that fits one inline call costs less inline by both measures: 0.4× the memory-cap read's
+time, and 0.14× (x86_64) and 0.17× (riscv64) its instructions. From 4 KiB on, the memory-cap path
+costs less by both. In between the measures disagree: three inline calls for 1 KiB take fewer
+instructions than one memory-cap read and 1.8× its time, since each call wakes the driver's CPU.
+The threshold is the IPC payload ceiling, so a `read` never needs a second inline call where one
+memory-cap read would serve it.
 
 ---
 

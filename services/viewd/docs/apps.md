@@ -149,8 +149,9 @@ client that opens a file pays for its nodes and its pages, as it pays for its se
 page past the client's node's max answers `LIMIT`, and one memmgr refuses for want of memory
 `OUT_OF_MEMORY`. The index of the sessions is charged to the session-scratch node, as the tmpfs
 sessions' index is ([tmpfs.md](tmpfs.md) § Charging). Only the view service maps the node pages,
-and a read's page while it fills it, in a window of its address space, `NODE_WINDOW_PAGES` (2^12
-pages), which holds every open's pages at once.
+in a window of its address space, `NODE_WINDOW_PAGES` (2^12 pages), which holds every open's node
+pages at once. A lent page stays mapped in the sessions' window (`SESSION_WINDOW_PAGES`, 2^18 pages)
+for as long as the session holds it.
 
 An open of a seal file keeps no node and takes no page at `FS_OPEN`; its `FS_READ_MEMORY` lends
 a page as any read does. The whole file a read of it checks is in a buffer on the view service's

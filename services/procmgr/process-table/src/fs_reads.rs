@@ -22,15 +22,15 @@ use core::ops::Range;
 use ipc::reply::Fault;
 
 /// The max of the sub-node a file read's session is charged to, in pages:
-/// 11, what one read costs on a file server that checks what it serves. A
-/// driver records the session, the read's one open and the one page procmgr
-/// holds at a time in the session's first page
-/// (services/fs/docs/fs-driver-protocol.md § Label 23). The view service,
-/// which checks each block of an app's file against its seal before it hands
-/// it over, also charges the open a page for each level of the file's hash
-/// tree, at most `objsig::app::tree::MAX_NODE_LEVELS`, and the page each
-/// `FS_READ_MEMORY` copies its checked block into, of which procmgr holds
-/// one at a time (services/viewd/docs/apps.md § Charging). The max also bounds
+/// 11, what one read costs on a file server that checks what it serves. Every
+/// file server records the session, the read's one open and the lent page
+/// procmgr holds in the session's first page
+/// (services/fs/docs/fs-driver-protocol.md § Label 23), and charges the page
+/// each `FS_READ_MEMORY` lends, of which procmgr holds one at a time (§ Label
+/// 7). The view service, which checks each block of an app's file against its
+/// seal before it hands it over, also charges the open a page for each level
+/// of the file's hash tree, at most `objsig::app::tree::MAX_NODE_LEVELS`
+/// (services/viewd/docs/apps.md § Charging). The max also bounds
 /// what a file server, which procmgr does not trust, can charge the account
 /// per read, until the read's session ends. The node is not procmgr's own but
 /// the creator's or the sender's, so procmgr sets the bound rather than

@@ -20,11 +20,11 @@
 //! binding as well as the main thread's, and exits 0 when it does.
 //! `crashme debugger-tag` does not fault either: svctest, a debugger, sets
 //! each of its steps up and lets it go on with a line on stdin, and it checks
-//! what procmgr does with a debugger's binding. `crashme oom-fill` and
-//! `crashme oom-touch` drive the crash service's hold of a fault memmgr
-//! declined for want of memory, under the log name `crashme-oom` (the `oom`
-//! module), and `crashme oom-hold` holds memory as a job of an operator
-//! session for oomd to stop. `crashme live` does not fault: it runs with
+//! what procmgr does with a debugger's binding. `crashme oom-fill`, `oom-touch`,
+//! `oom-crowd`, `oom-handle`, `oom-copy` and `oom-forge` drive the crash
+//! service's hold of a fault memmgr declined for want of memory, under the log
+//! name `crashme-oom` (the `oom` module), and `crashme oom-hold` holds memory as
+//! a job of an operator session for oomd to stop. `crashme live` does not fault: it runs with
 //! threads registered and known bytes in memory while the crash service writes
 //! a live core of it, and checks that it ran on unchanged; `crashme
 //! live-no-core` declares itself on the core path first, so the crash service
@@ -99,13 +99,21 @@ fn main()
         "forge" => forge(std::env::args().nth(2).as_deref()),
         "oom-fill" => oom::fill(std::env::args().nth(2).as_deref()),
         "oom-touch" => oom::touch(std::env::args().nth(2).as_deref()),
+        "oom-crowd" => oom::crowd(
+            std::env::args().nth(2).as_deref(),
+            std::env::args().nth(3).as_deref(),
+        ),
+        "oom-handle" => oom::handle(std::env::args().nth(2).as_deref()),
+        "oom-copy" => oom::copy(std::env::args().nth(2).as_deref()),
+        "oom-forge" => oom::forge(std::env::args().nth(2).as_deref()),
         "oom-hold" => oom::hold(std::env::args().nth(2).as_deref()),
         _ =>
         {
             println!(
                 "usage: crashme vm|exception|worker|registry-main|registry-worker|registry-declare\
                  |debugger-tag|live|live-no-core|live-declare|declare|forge <id>|oom-fill <ms>\
-                 |oom-touch <pages>|oom-hold <pages>"
+                 |oom-touch <pages>|oom-crowd <threads> <pages>|oom-handle <pages>\
+                 |oom-copy <pages>|oom-forge <code>|oom-hold <pages>"
             );
             std::process::exit(2);
         }
@@ -457,22 +465,28 @@ fn live()
     std::process::exit(i32::from(!pass));
 }
 
-/// Run while a crash service is asked for a live core of this process after
-/// it declared itself on the core path: send `DECLARE_NO_CORE`, print
-/// `ready` when procmgr took it, and wait for a line on stdin, then exit 0.
-/// Exits 1 when procmgr refused the declaration.
-fn live_no_core()
+/// Declare this process on the core path (`DECLARE_NO_CORE`): whether procmgr
+/// took it.
+fn declare_no_core() -> bool
 {
-    // SAFETY: the main thread's registered IPC buffer page.
-    let declared = unsafe {
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    unsafe {
         ipc::ipc_call(
             std::os::seraph::startup_info().procmgr_endpoint,
             &IpcMessage::new(procmgr_labels::DECLARE_NO_CORE),
             std::os::seraph::current_ipc_buf(),
         )
     }
-    .is_ok_and(|r| r.label == procmgr_errors::SUCCESS);
-    if !declared
+    .is_ok_and(|r| r.label == procmgr_errors::SUCCESS)
+}
+
+/// Run while a crash service is asked for a live core of this process after
+/// it declared itself on the core path: send `DECLARE_NO_CORE`, print
+/// `ready` when procmgr took it, and wait for a line on stdin, then exit 0.
+/// Exits 1 when procmgr refused the declaration.
+fn live_no_core()
+{
+    if !declare_no_core()
     {
         println!("live-no-core: FAIL (DECLARE_NO_CORE was refused)");
         std::process::exit(1);
@@ -493,16 +507,7 @@ fn live_declare()
     println!("ready");
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line);
-    // SAFETY: the main thread's registered IPC buffer page.
-    let declared = unsafe {
-        ipc::ipc_call(
-            std::os::seraph::startup_info().procmgr_endpoint,
-            &IpcMessage::new(procmgr_labels::DECLARE_NO_CORE),
-            std::os::seraph::current_ipc_buf(),
-        )
-    }
-    .is_ok_and(|r| r.label == procmgr_errors::SUCCESS);
-    if !declared
+    if !declare_no_core()
     {
         println!("live-declare: FAIL (DECLARE_NO_CORE was refused)");
         std::process::exit(1);

@@ -607,7 +607,7 @@ view service and leader would too. The `ci`, `burn-in` and `none` sets stage cra
 recipe, `tests/crashd.svc`, over the default one: the same service with `CORE_DUMP=crashme`, so
 crashd writes a core of each `crashme` death, `CORE_DIR_BYTES=4194304`, a core directory svctest's
 `crash_origin` phase fills past one owner's share, and `CRASHD_OOM_STALL_MS=5000`, which svctest's
-`crashd_oom_hold` phase reads as the least time a fault memmgr declined for want of memory is held
+`crashd_oom_hold` phase reads as the least time a fault memmgr has no memory for is held
 before the hold times out, still longer than oomd's grace and cooldown together (3000 ms); svctest's
 `crashd_*` phases check them ([Crash reports](#crash-reports)), and its `crashd.core` seed is the
 authority for the live cores. The `crash-endpoint` set stages no crashd, so procmgr's crash endpoint
@@ -1227,13 +1227,17 @@ phase also checks that a spawn returns with its death bridge's pages charged. A 
 the boot, not in the log; `gdb` reading one is checked by hand
 ([services/crashd/docs/core-format.md](../services/crashd/docs/core-format.md) § Reading a Core).
 
-The svctest boot's crashd also holds a page fault memmgr declined for want of memory, for up to
-5000 ms ([crashd Operation § Hold](../services/crashd/docs/operation.md#hold)). The
-`crashd_oom_hold` phase, which runs after `swap_commit`, fills memory down to memmgr's growth floor
-and has the fixture write a page it has not touched, reading the stall from the staged crashd
-recipe: once the filler gives the memory back within the stall, and the write completes after the
-hold; once the filler keeps it until the fixture has died, and the fixture dies of the fault at
-least the stall after its write, with no core written.
+The svctest boot's crashd also holds a page fault memmgr has no memory for, for up to 5000 ms
+([crashd Operation § Hold](../services/crashd/docs/operation.md#hold)). The `crashd_oom_hold` phase,
+which runs after `swap_commit`, fills memory down to memmgr's growth floor and has the fixture write
+a page it has not touched, reading the stall from the staged crashd recipe: once the filler gives
+the memory back within the stall, and the write completes after the hold; once the filler keeps it
+until three fixtures have ended, at least the stall after each reached its page: one dies of the
+fault, reported, with no core written, one receives the fault on a handler of its own with memmgr's
+code, and one has its syscall fail with `InvalidAddress` and lives. The `crashd_hold_share` phase
+has one process hold a fault in every slot and checks that another's is held and resumed all the
+same. The `crashd_hold_forged` phase has a process forward a fault of its own to the crash endpoint
+with each of memmgr's codes for want of memory, and checks that it is reported and not held.
 
 The `crash_origin` phase checks blocks and cores by their process's origin: a line on a log `SEND`
 past the call deadline is not sent (`std::os::seraph::log::emit_line_on`, the call crashd writes a

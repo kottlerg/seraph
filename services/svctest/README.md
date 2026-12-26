@@ -113,7 +113,10 @@ services/svctest/
         │                      #   destroy, end post, end queue
         ├── crash.rs           # procmgr's crash endpoint: registration, handover, take-back
         ├── crashd.rs          # crashd over `crashme`: fault deaths with a fault-class exit, the
-        │                      #   core each leaves, a live core and its refusal, a held fault
+        │                      #   core each leaves, a live core and its refusal
+        ├── crashd_hold.rs     # crashd's hold: a fault resumed, timed out in three ways, held
+        │                      #   beside a process that fills the slots, and not begun by a
+        │                      #   forged reason
         ├── deadline.rs        # The `deadline` fixture: worker cancelled, call deadlines
         ├── debugger.rs        # The `debugger` fixture: breakpoints, memory, single-step, upcall
         ├── threadchurn.rs     # The `threadchurn` fixture: bounded CSpace-slot growth
@@ -1031,21 +1034,21 @@ every job and session and before every service and fails to stop while it is set
 nothing past it and logs a failed stop of `stopsrc-gate` at each act. Once sessiond lists no
 candidate and memmgr can promise a process outside the reserve nothing more, with the level
 `CRITICAL` (`mem_fill::available`), the phase sends the child its `go`, then waits, allocating
-nothing, for crashd's `held` line for the child's badge, failing at once if the child exits first,
-and withdraws the gate: oomd's next act stops memhog, and crashd resumes the write. The pages a stop
-frees lie above the reserve until memhog's next top-up takes them back, and a session's stop frees
-more than the child writes, so the `go` waits for that top-up; the child's writes then spend only
-what another process frees before the next one, and one write is always declined. The phase first
-checks that crashd's stall outlasts what oomd takes from the gate's withdrawal to memhog's stop: the
-longer of its grace and its cooldown, the grace when the level fell below `CRITICAL` after the last
-stop. With crashd staged but `stopsrc` not, the phase skips the held write and logs
-`phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`, it checks that
-memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and 2000 ms, that
-oomd logged at least one `would stop ` line, which names the operator session while one is open, and
-no stop, and then stops memhog itself through `caps[34]`, by the key svcmgr listed it under before
-the fill. In every case memhog's next instance answers `PROBE` with a new nonce and 0 pages
-([oomd](../oomd/README.md)). The phase also shows procmgr's release of the app bodies it retains:
-before the fill it has procmgr retain the identity app's body, so a create of
+nothing, for crashd's `held` line for an address of the child's region, failing at once if the child
+exits first, and withdraws the gate: oomd's next act stops memhog, and crashd resumes the write. The
+pages a stop frees lie above the reserve until memhog's next top-up takes them back, and a session's
+stop frees more than the child writes, so the `go` waits for that top-up; the child's writes then
+spend only what another process frees before the next one, and one write is always declined. The
+phase first checks that crashd's stall outlasts what oomd takes from the gate's withdrawal to
+memhog's stop: the longer of its grace and its cooldown, the grace when the level fell below
+`CRITICAL` after the last stop. With crashd staged but `stopsrc` not, the phase skips the held write
+and logs `phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`, it checks
+that memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and 2000 ms,
+that oomd logged at least one `would stop ` line, which names the operator session while one is
+open, and no stop, and then stops memhog itself through `caps[34]`, by the key svcmgr listed it
+under before the fill. In every case memhog's next instance answers `PROBE` with a new nonce and 0
+pages ([oomd](../oomd/README.md)). The phase also shows procmgr's release of the app bodies it
+retains: before the fill it has procmgr retain the identity app's body, so a create of
 `test.seraph.refuse.changed-shared` succeeds; after the level has fallen that create is refused
 `FILE_MISMATCH`, since it reads the file, until a create of the identity app has the body retained
 again.

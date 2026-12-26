@@ -392,15 +392,6 @@ impl Lines
     }
 }
 
-/// The newest sequence number logd's history holds; 0 when it holds none.
-fn newest_seq(query: u64) -> u64
-{
-    super::procmgr::logd_history_with(query, None, |e| e.seq)
-        .into_iter()
-        .max()
-        .unwrap_or(0)
-}
-
 /// The child and its pipes, and the phase that runs it.
 struct Writer
 {
@@ -519,7 +510,7 @@ fn write_pages(phase: &str) -> u64
 /// and its resume.
 fn write_past_draw_room(query: u64, phase: &'static str, first: u64) -> Written
 {
-    let mut lines = Lines::after(newest_seq(query));
+    let mut lines = Lines::after(super::procmgr::logd_newest_seq(query));
     let pages = write_pages(phase);
     let mut writer = Writer::start(phase, pages, first);
     let (_, promised, _, allowance) = status_pages();

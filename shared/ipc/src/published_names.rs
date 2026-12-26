@@ -22,6 +22,7 @@
 //! five `devmgr.*` names, [`published_names::VFSD_MOUNT`](crate::published_names::VFSD_MOUNT),
 //! [`published_names::VFSD_SWAP`](crate::published_names::VFSD_SWAP),
 //! [`published_names::MEMMGR_SWAP`](crate::published_names::MEMMGR_SWAP),
+//! [`published_names::MEMMGR_HOLD`](crate::published_names::MEMMGR_HOLD),
 //! [`published_names::LOGD_QUERY`](crate::published_names::LOGD_QUERY),
 //! [`published_names::LOGD_FOLLOW`](crate::published_names::LOGD_FOLLOW),
 //! [`published_names::LOGD_CONTROL`](crate::published_names::LOGD_CONTROL),
@@ -45,7 +46,9 @@
 //! [`published_names::DEVMGR_BIND`](crate::published_names::DEVMGR_BIND),
 //! which its seeds receive with `GRANT`, since `devmgr_labels::BIND_DRIVERS`
 //! moves a cap to devmgr,
-//! [`published_names::MEMMGR_SWAP`](crate::published_names::MEMMGR_SWAP),
+//! [`published_names::MEMMGR_SWAP`](crate::published_names::MEMMGR_SWAP)
+//! and
+//! [`published_names::MEMMGR_HOLD`](crate::published_names::MEMMGR_HOLD),
 //! whose seeds move caps to memmgr,
 //! [`published_names::VFSD_SESSIONS`](crate::published_names::VFSD_SESSIONS)
 //! and
@@ -204,6 +207,14 @@ pub const VFSD_SWAP: &[u8] = b"vfsd.swap";
 /// recipe seeds it, and svctest's recipe seeds it too, as a second swap
 /// client that registers nothing.
 pub const MEMMGR_SWAP: &[u8] = b"memmgr.swap";
+
+/// `SEND|GRANT` on memmgr's endpoint badged
+/// `memmgr_labels::HOLD_AUTHORITY` alone: the registration of the endpoint
+/// memmgr redirects the faults it has no memory for to
+/// (`memmgr_labels::HOLD_REGISTER`), whose receiver may keep any process's
+/// faulting thread waiting. Seed-only, its seeds keeping `GRANT`, since the
+/// registration moves two caps to memmgr; crashd's recipe alone seeds it.
+pub const MEMMGR_HOLD: &[u8] = b"memmgr.hold";
 
 /// `SEND|GRANT` on the master log endpoint badged
 /// `log_labels::LOG_QUERY_AUTHORITY`: logd's `QUERY_SLOTS` and

@@ -218,8 +218,8 @@ service executes as built, since procmgr verified it.
   labels on a badge of the stop kind alone, so no process's registry SEND reaches one. A name a
   request carries is decoded by `svcmgr_labels::unpack_named_request` and `unpack_name_block`, which
   refuse it unless the message holds exactly the words the name needs and zero past it, under the
-  parser rule. crashd takes a fault, on procmgr's forwards and on the endpoint of a hold, only as
-  `crashd_labels::FAULT_TABLE` admits it (`services/crashd/src/main.rs`,
+  parser rule. crashd takes a fault, on procmgr's crash endpoint and on the endpoints of its hold,
+  only as `crashd_labels::FAULT_TABLE` admits it (`services/crashd/src/main.rs`,
   `services/crashd/src/hold.rs`), and gdbstub a stop only as `procmgr_labels::DEBUGGER_TABLE` does
   (`services/gdbstub/src/main.rs`); a fault neither admits is answered `FAULT_REPLY_KILL`.
 - memmgr checks every message on its one endpoint, the kernel's fault messages included, against
@@ -227,9 +227,23 @@ service executes as built, since procmgr verified it.
   (`services/memmgr/src/main.rs`): the rows name each label's badge kind (a client, a node handle,
   an object handle), its rights, and its word and capability counts. The labels that name another
   process carry the right `memmgr_labels::PROCESS_AUTHORITY`, which init mints into procmgr's badge
-  and memmgr mints into none
+  and memmgr mints into none. The right `memmgr_labels::HOLD_AUTHORITY`, which init mints into one
+  seed-only capability and crashd's recipe alone seeds, registers the endpoint memmgr redirects each
+  fault it has no memory for to: its holder receives such faults of every process but memmgr and its
+  own, and can keep any of their threads waiting, resume it, or end the fault, so it is trusted with
+  the availability of every service that takes a page fault, as the holder of the crash endpoint is
   ([services/memmgr/docs/ipc-interface.md](../services/memmgr/docs/ipc-interface.md) § Badge
-  Discipline).
+  Discipline, § Label 41).
+- crashd decides whether to hold a fault, whose fault it is and what it waits for by nothing the
+  faulting process chooses. A fault on the crash endpoint, whose reason word the process's own
+  page-fault handler can write, is reported and declined whatever that word says; a hold begins only
+  on the hold endpoint, to which memmgr alone holds a capability, and is counted against the process
+  by memmgr's identity of it. A fault past the slots ends the newest hold of the process that holds
+  the most, so a process that fills them loses a hold of its own to the next one
+  ([services/crashd/docs/operation.md](../services/crashd/docs/operation.md) § Hold;
+  `services/crashd/src/hold.rs`, `services/crashd/oom-hold/src/lib.rs`). The share is per process,
+  so an attacker that runs 16 processes can take every slot, and the faults past them are then
+  forwarded at once, as with no hold.
 - devmgr, acpid and the IOMMU drivers check every request through the same gate before any handler
   runs: devmgr's registry endpoint against `devmgr_labels::REGISTRY_TABLE`, the endpoint its drivers
   query it on against `DRIVER_TABLE`, and its DMA endpoint against `devmgr_dma_labels::TABLE`
@@ -800,9 +814,8 @@ service executes as built, since procmgr verified it.
   mitigation above holds only as far as those items leave it. The gaps below name those that leave
   this attacker the most.
 - Some requests hold a service's threads or fill its records past any bound, in the fatal services
-  against rule (3): hold requests in crashd
-  ([#2651](https://github.com/kottlerg/seraph/issues/2651)), one partition's regions in the block
-  driver ([#2652](https://github.com/kottlerg/seraph/issues/2652)), and requests of procmgr
+  against rule (3): one partition's regions in the block driver
+  ([#2652](https://github.com/kottlerg/seraph/issues/2652)), and requests of procmgr
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)) and vfsd
   ([#2671](https://github.com/kottlerg/seraph/issues/2671)).
 - A session's compromised view service chooses which verified seal of the profile's leader runs.

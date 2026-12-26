@@ -52,6 +52,7 @@ mod capture;
 mod chunk_space;
 mod disk;
 mod evict;
+mod hold;
 mod object;
 
 // memmgr's handlers grow the arena and fund its page tables from inside a
@@ -2827,9 +2828,14 @@ fn handle_process_died(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
     // step that frees the state's holder links ([`retire_step`]): their
     // charge stays on the nodes until each holder releases its grants.
     //
+    // The registration of the hold's endpoint, when the process made it, goes
+    // first: its cap keeps the endpoint alive, and with it the frame the
+    // endpoint was retyped from, and no thread receives on it any more.
+    //
     // A grant the process took through a charge-only node handle, on the
     // node owner's behalf, has the derivations of its cap revoked before the
     // batch takes it back ([`revoke_owed`]), with no lock held.
+    hold::drop_of(dead_badge);
     let l: &mut MemLedger = held;
     if let Some(rec) = l.find(dead_badge)
     {
@@ -4116,18 +4122,37 @@ enum FaultDecline
 /// handler already received if one is bound, is declined with
 /// `FAULT_REPLY_KILL`. memmgr depends on no handler it forwards to: the
 /// reply never blocks.
+///
+/// A decline of a fault in a region of a tracked process that can be for want
+/// of memory goes through [`hold::decline`] instead, which redirects it to the
+/// hold crashd registered, if any.
 pub(crate) fn decline_fault(answer: &mut Answer, reason: FaultDecline, detail: u64)
 {
-    let word = (detail << 32) | u64::from(reason as u32);
-    let label = if matches!(reason, FaultDecline::NotVm)
+    let word = decline_word(reason, detail);
+    if matches!(reason, FaultDecline::NotVm)
     {
-        syscall_abi::FAULT_REPLY_KILL
+        let reply = IpcMessage::builder(syscall_abi::FAULT_REPLY_KILL)
+            .word(0, word)
+            .build();
+        answer.set(reply);
+        return;
     }
-    else
-    {
-        syscall_abi::FAULT_REPLY_FORWARD
-    };
-    let reply = IpcMessage::builder(label).word(0, word).build();
+    forward_fault(answer, word);
+}
+
+/// The reason word of a decline for `reason` with `detail`.
+pub(crate) const fn decline_word(reason: FaultDecline, detail: u64) -> u64
+{
+    (detail << 32) | reason as u64
+}
+
+/// Decline a virtual-memory fault with the reason word `word`
+/// ([`decline_word`]): a `FAULT_REPLY_FORWARD`.
+pub(crate) fn forward_fault(answer: &mut Answer, word: u64)
+{
+    let reply = IpcMessage::builder(syscall_abi::FAULT_REPLY_FORWARD)
+        .word(0, word)
+        .build();
     answer.set(reply);
 }
 
@@ -4416,7 +4441,8 @@ fn window_class(l: &MemLedger, home: Option<u16>) -> u8
 /// preserving default segfault semantics once the exception handler, if
 /// any, has seen the fault, and a non-VM fault replies
 /// [`syscall_abi::FAULT_REPLY_KILL`]; each with the [`FaultDecline`] that
-/// refused it in data word 0 ([`decline_fault`]).
+/// refused it in data word 0 ([`decline_fault`]); one refused for want of
+/// memory goes to the registered hold instead ([`hold::decline`]).
 ///
 /// The run is recorded on its chunk's entry in the region's chunk table
 /// ([`free_pool::Ledger::back_chunk`]; reclaimed on `PROCESS_DIED` /
@@ -4444,7 +4470,8 @@ fn handle_fault(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
     let va = req.word(1);
     let page_base = va & !(PAGE_SIZE - 1);
 
-    let Some((rec, reg, region)) = fault_region(l, badge_of(req), va, answer)
+    let badge = badge_of(req);
+    let Some((rec, reg, region)) = fault_region(l, badge, va, answer)
     else
     {
         return;
@@ -4472,7 +4499,7 @@ fn handle_fault(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
     // lost chunk (§ Disk tier): memmgr reads no slot itself.
     let current = l.chunk_at(reg, page_base);
     let path = free_pool::fault_path(&current, disk::registered());
-    if disk::reply_fault(l, path, current.disk(), answer)
+    if disk::reply_fault(l, badge, path, current.disk(), answer)
     {
         return;
     }
@@ -4496,7 +4523,7 @@ fn handle_fault(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
         clock.count();
         if let Err((reason, detail)) = made
         {
-            decline_fault(answer, reason, detail);
+            hold::decline(answer, badge, reason, detail);
             return;
         }
     }
@@ -4519,7 +4546,7 @@ fn handle_fault(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
         }
         Err((reason, detail)) =>
         {
-            decline_fault(answer, reason, detail);
+            hold::decline(answer, badge, reason, detail);
             return;
         }
     };
@@ -4541,7 +4568,7 @@ fn handle_fault(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
             held.set_kind(HoldKind::FaultEnd);
             answer.set_status(syscall_abi::FAULT_REPLY_RESUME);
         }
-        Err((reason, detail)) => decline_fault(answer, reason, detail),
+        Err((reason, detail)) => hold::decline(answer, badge, reason, detail),
     }
 }
 
@@ -8107,6 +8134,7 @@ fn dispatch(held: &mut Held, req: &Request<'_>, answer: &mut Answer, boot: &Init
         MemmgrOp::SwapDone => disk::handle_done(held, req, answer),
         MemmgrOp::SwapRestore => disk::handle_restore(held, req, answer),
         MemmgrOp::SwapWanted => disk::handle_wanted(answer),
+        MemmgrOp::HoldRegister => hold::handle_register(held, req, answer, ep),
         MemmgrOp::NodeSetMax => handle_node_set_max(held, req, answer),
         MemmgrOp::NodeQueryUsage => handle_node_query_usage(held, req, answer),
         MemmgrOp::NodeRegisterLimit => handle_node_register_limit(held, req, answer, ep),

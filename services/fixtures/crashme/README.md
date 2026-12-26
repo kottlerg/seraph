@@ -7,14 +7,15 @@ log.
 
 ## Role
 
-svctest drives the fixture through the `crashd_faults`, `crashd_cores`, `crashd_live_core`, and
-`crashd_oom_hold` phases (§ Driven By), through its `crash_endpoint` phase, in the `vm`,
-`exception`, `registry-main`, `registry-worker`, and `debugger-tag` modes, through its `oom_policy`
-phase, in the `oom-touch` mode with 1024 pages, and, through the [`leader`](../leader/README.md)
-fixture of an operator session it opens, in the `oom-hold` mode, and through its `crash_origin`
-phase in the `vm` mode as a program it creates from the install path, as many times as the core
-budget takes, in the `vm` and `forge` modes in an operator session, and in the `oom-hold` mode as an
-app it creates, and through its `crash_report_badges` phase in the `live` mode, as a child it kills
+svctest drives the fixture through the `crashd_faults`, `crashd_cores`, `crashd_live_core`,
+`crashd_oom_hold`, `crashd_hold_share` and `crashd_hold_forged` phases (§ Driven By), through its
+`crash_endpoint` phase, in the `vm`, `exception`, `registry-main`, `registry-worker`, and
+`debugger-tag` modes, through its `oom_policy` phase, in the `oom-touch` mode with 1024 pages, and,
+through the [`leader`](../leader/README.md) fixture of an operator session it opens, in the
+`oom-hold` mode, and through its `crash_origin` phase in the `vm` mode as a program it creates from
+the install path, as many times as the core budget takes, in the `vm` and `forge` modes in an
+operator session, and in the `oom-hold` mode as an app it creates, and through its
+`crash_report_badges` phase in the `live` mode, as a child it kills
 ([services/svctest/README.md § Fixtures](../../svctest/README.md#fixtures)). The fixture installs at
 `/system/tests/fixtures/programs/crashme`. In sessions it runs as the fixtures set's app
 `test.seraph.crashme` (entry `crashme`, executable `bin/crashme`, job path
@@ -29,7 +30,11 @@ install path.
 | `registry-main` | The illegal instruction on the main thread, with two parked threads registered and a detached one exited |
 | `registry-worker` | The illegal instruction on a spawned thread, after its registered sibling was joined |
 | `debugger-tag` | None: in steps svctest sets up as its debugger, each let go by a line on stdin, it checks that a thread it spawns while its main thread carries a debugger's binding, with no debugger watched, is bound back to the crash endpoint under a crash badge and its upcall class unbound at its registration, then that its `DECLARE_NO_DEBUG`, with a debugger attached and watched, unbinds the debugger's exception and upcall bindings of its main thread; it prints one line per step and exits 0 when both hold |
-| `oom-touch <pages>` | A write to each page of a demand region of `<pages>` pages it registered before, in turn, made on its second line of stdin while the `oom-fill` mode or the `memhog` fixture keeps memory critical: the writes spend whatever free pages lie above the growth floor (the system reserve and, while pages are swapped, the restore headroom), and memmgr declines the first past them for want of memory, which the crash service holds. It prints `ready` after the first line, and `touched held_ms=<ms>`, its longest write, and exits 0 when the writes complete; it dies of the fault when the hold times out |
+| `oom-touch <pages>` | A write to each page of a demand region of `<pages>` pages it registered before, in turn, made on its second line of stdin while the `oom-fill` mode or the `memhog` fixture keeps memory critical: the writes spend whatever free pages lie above the growth floor (the system reserve and, while pages are swapped, the restore headroom), and memmgr declines the first past them for want of memory, which the crash service holds. It prints `ready region=<address>` after the first line, the region's first address, and `touched held_ms=<ms>`, its longest write, and exits 0 when the writes complete; it dies of the fault when the hold times out |
+| `oom-crowd <threads> <pages>` | As `oom-touch`, with `<threads>` threads that each write an equal part of the region at once, so the crash service holds a fault of each; it prints `crowd done` and exits 0 when every write completes, and dies of the first fault whose hold ends with it declined |
+| `oom-handle <pages>` | As `oom-touch`, with the main thread's exception class bound to an endpoint of the process's own, as a debugger's is; its handler thread prints `handled reason=<code> held_ms=<ms>`, memmgr's decline code and how long the write took to reach it, and exits 0 when the fault is a page fault in the region |
+| `oom-copy <pages>` | None: as `oom-touch`, with the kernel writing each page (`SYS_GETRANDOM`), so the fault is a kernel copy's; it prints `copy refused err=<error> held_ms=<ms>` at the first call refused and exits 0 when the error is `InvalidAddress` |
+| `oom-forge <code>` | A write to an address nothing backs, its page-fault class bound to a handler of the process's own that forwards the fault with `<code>`, one of memmgr's decline codes for want of memory, though memmgr never saw it; it declares itself on the core path first (`DECLARE_NO_CORE`) and prints `ready region=<address>` |
 | `oom-fill <ms>` | None: through [`mem-fill`](../../../shared/mem-fill/README.md), shared with the `memhog` fixture, it commits what memmgr can still promise a process outside the system reserve, through its heap and then by one-page grants, until nothing is left and the pressure level has read `CRITICAL` for 500 ms, prints `full`, keeps taking what other processes free for `<ms>` milliseconds, and exits 0, which gives it all back |
 | `oom-hold <pages>` | None: it touches `<pages>` pages of heap, prints `holding <pages>`, and waits to be destroyed: a job of an operator session, which oomd stops before any service ([docs/session-supervision.md](../../../docs/session-supervision.md)) |
 | `registry-declare` | None: with a registered thread parked, it sends `DECLARE_NO_DEBUG` and checks that the thread's crash binding, under a badge other than the main thread's, is unbound with the main thread's; it prints `registry-declare: PASS` and exits 0 when so |
@@ -45,23 +50,24 @@ fault two calls deep, so the report's stack walk has frames to find. The threads
 register with procmgr ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Thread
 registration), so the crash service reads a spawned thread's fault as it reads the main thread's.
 The `oom-` modes register the log name `crashme-oom` instead, so the crash-report check, which
-reads the `crashme` blocks, does not take the timed-out fault's block for one of them. Neither
-`oom-fill` nor `oom-touch` allocates nor touches a new stack page between the filler's `full` and
-its exit, since a fault of its own would be held too.
+reads the `crashme` blocks, does not take the block of a fault that timed out, was cut or was forged
+for one of them. None of `oom-fill`, `oom-touch`, `oom-crowd`, `oom-handle` and `oom-copy` allocates
+or touches a new stack page between the filler's `full` and its exit, but the pages it is told to
+reach, since a fault of its own would be held too.
 
 ---
 
 ## Driven By
 
-The phases live in `services/svctest/src/phases/crashd.rs` and
-`services/svctest/src/phases/crash_origin.rs`. The staged crash service's recipe,
-`rootfs/system/config/svcmgr/tests/crashd.svc`, sets `CORE_DUMP` to `crashme`
-([docs/testing.md](../../../docs/testing.md) § Gating), so each faulting death leaves an ELF core
-([services/crashd/docs/core-format.md](../../crashd/docs/core-format.md)), and `CORE_DIR_BYTES` to
-4 MiB, which the `crash_origin` phase's faults fill past one owner's share. The report blocks
-themselves are checked host-side, in the boot's serial log, by `cargo xtask run --crash-reports`
-([docs/testing.md](../../../docs/testing.md) § Crash reports), which ties each block to `crashme`
-through the badge logd's `reclaim:` line names.
+The phases live in `services/svctest/src/phases/crashd.rs`,
+`services/svctest/src/phases/crashd_hold.rs` and `services/svctest/src/phases/crash_origin.rs`. The
+staged crash service's recipe, `rootfs/system/config/svcmgr/tests/crashd.svc`, sets `CORE_DUMP` to
+`crashme` ([docs/testing.md](../../../docs/testing.md) § Gating), so each faulting death leaves an
+ELF core ([services/crashd/docs/core-format.md](../../crashd/docs/core-format.md)), and
+`CORE_DIR_BYTES` to 4 MiB, which the `crash_origin` phase's faults fill past one owner's share. The
+report blocks themselves are checked host-side, in the boot's serial log, by `cargo xtask run
+--crash-reports` ([docs/testing.md](../../../docs/testing.md) § Crash reports), which ties each
+block to `crashme` through the badge logd's `reclaim:` line names.
 
 ### `crashd_faults`
 
@@ -140,23 +146,43 @@ success; and no core is new in `/data/machine/crash`.
 
 ### `crashd_oom_hold`
 
-It runs after the swap phases and checks the crash service's hold of a fault declined for want of
-memory ([services/crashd/docs/operation.md](../../crashd/docs/operation.md) § Hold). The stall it
-uses is the one the staged crash service's recipe sets, read from the recipe. In each of two cases
-it starts `oom-touch 4096`, waits for its `ready`, touches 16 KiB of its own stack so its window
-faults no new stack page, starts `oom-fill <ms>` and waits for `full`, and tells the fixture to
-write. Either fixture still running 30 s after it was waited on (30 s and the stall for the timeout
-case's `oom-touch`) is killed and the phase panics.
+It runs after the swap phases and checks the crash service's hold of a fault memmgr has no memory
+for ([services/crashd/docs/operation.md](../../crashd/docs/operation.md) § Hold). The stall it uses
+is the one the staged crash service's recipe sets, read from the recipe. In each of two cases it
+starts the fixtures that reach memory, each with 4096 pages, waits for their `ready`, touches 16 KiB
+of its own stack so its window faults no new stack page, starts `oom-fill <ms>` and waits for
+`full`, and tells the fixtures to go. A fixture still running 30 s after it was waited on, and the
+stall more in the second case, is killed and the phase panics.
 
 - Resume: the filler keeps memory critical for 1000 ms after `full`. It asserts that the filler
-  exits with a success, that the fixture exits with a success, and that its line is `touched
+  exits with a success, that `oom-touch` exits with a success, and that its line is `touched
   held_ms=<ms>` with at least 500 ms.
-- Timeout: the filler keeps memory critical until the fixture has died, and the phase then kills it,
-  since an oomd stop that frees memory ends the hold it finds and the fixture's next write is held
-  anew. It asserts that the filler was still running when the fixture died; that the fixture does
-  not exit with a success, its exit reason is in the fault range, and it died at least the stall
-  after it was told to write; and that no core is new in `/data/machine/crash`, since memory was
+- Timeout: the filler keeps memory critical until `oom-touch`, `oom-handle` and `oom-copy` have
+  ended, and the phase then kills it, since an oomd stop that frees memory ends the hold it finds
+  and the fixture's next access is held anew. It asserts that the filler was still running then;
+  that `oom-touch` died of a fault, its exit reason in the fault range, at least the stall after it
+  was told to write, and that a crash report names an address of its region; that `oom-handle` exits
+  with a success, having received the fault at least the stall after its write with one of memmgr's
+  codes for want of memory; that `oom-copy` exits with a success, its call having failed with
+  `InvalidAddress` no sooner; and that no core is new in `/data/machine/crash`, since memory was
   still critical.
+
+### `crashd_hold_share`
+
+It checks that one process does not take the slots of the hold another needs. It starts `oom-crowd`
+with a thread for each of the 16 slots (`oom_hold::SLOTS`) and `oom-touch`, 4096 pages each, then
+`oom-fill 3000`, and tells the crowd to go. Once logd's history holds a `fault held: ` line of the
+crash service for an address of each thread's part of the region, it tells `oom-touch` to go. It
+asserts that `oom-touch` exits with a success; that a `fault held: ` line names an address of its
+region; and that a `fault hold cut: slot needed` line names one of the crowd's, whose process died
+of a fault. A stop oomd makes can free memory before every slot is held at once, or resume the crowd
+as `oom-touch` faults: such an attempt is made again, at most five in all.
+
+### `crashd_hold_forged`
+
+For each of the codes 6, 7, 8 and 11 it runs `oom-forge <code>`, with memory to spare, and asserts
+that the fixture died of a fault, that a crash report names the address it wrote, and that no `fault
+held: ` line does.
 
 ---
 
@@ -168,7 +194,7 @@ crashme/
 ├── README.md
 ├── src/
 │   ├── main.rs            # The modes
-│   ├── oom.rs             # The `oom-fill`, `oom-touch` and `oom-hold` modes
+│   ├── oom.rs             # The `oom-` modes
 │   └── arch/
 │       ├── mod.rs         # Architecture-dispatch surface
 │       ├── x86_64/

@@ -60,6 +60,12 @@ The label classes:
   `SWAP_AUTHORITY` (right 1) over identity 0, which init mints on memmgr's endpoint and svcmgr
   publishes seed-only as `memmgr.swap`: the swap service's interface to the disk tier (§ Labels 22
   to 26).
+- The **hold** label (`HOLD_REGISTER`) is callable only over the hold authority, a `SEND|GRANT`
+  badged with a client badge carrying `HOLD_AUTHORITY` (right 4) over identity 0, which init mints
+  on memmgr's endpoint and svcmgr publishes seed-only as `memmgr.hold`: crashd's registration of the
+  endpoint memmgr redirects the faults it has no memory for to (§ Label 41). Its holder receives
+  those faults of every process but its own and memmgr, so it can keep any such faulting thread
+  waiting, resume it, or forward it.
 - The **object** label (`OBJECT_RELEASE`) is callable only over an object
   handle, and acts on the memory object it names (§ Object Handles).
 - The **pool-status** label (`QUERY_POOL_STATUS`), the machine's memory shape, is callable only over
@@ -77,21 +83,21 @@ refuses any other message with `ipc::gate::REQUEST_REFUSED`, `data[0]` the reaso
 every cap it carries; a `FAULT_LABEL` message it refuses is answered `FAULT_REPLY_KILL`. No
 request carries a version word.
 
-A client badge (kind 0) carries four rights, `memmgr_labels::PHYS_CLASS` (right 0),
-`memmgr_labels::SWAP_AUTHORITY` (right 1), `memmgr_labels::POOL_STATUS` (right 2) and
-`memmgr_labels::PROCESS_AUTHORITY` (right 3). A node handle is a badge of kind
-`memmgr_labels::NODE_HANDLE` (kind 1) with one right per node label (`NODE_RIGHT_*`) and
-`memmgr_labels::NODE_REGISTER`, and an object handle a badge of kind
+A client badge (kind 0) carries five rights, `memmgr_labels::PHYS_CLASS` (right 0),
+`memmgr_labels::SWAP_AUTHORITY` (right 1), `memmgr_labels::POOL_STATUS` (right 2),
+`memmgr_labels::PROCESS_AUTHORITY` (right 3) and `memmgr_labels::HOLD_AUTHORITY` (right 4). A node
+handle is a badge of kind `memmgr_labels::NODE_HANDLE` (kind 1) with one right per node label
+(`NODE_RIGHT_*`) and `memmgr_labels::NODE_REGISTER`, and an object handle a badge of kind
 `memmgr_labels::OBJECT_HANDLE` (kind 2) with no rights. No row is for another kind, and none
 requires a right to be absent: the one label a right excludes a caller from, `SEAL_OBJECT` for a
 phys-class process, refuses it in its handler with `UNAUTHORIZED` (§ Label 27).
 
-The swap authority's badge is a client badge, so the gate also admits the universal labels on it,
-and memmgr serves them as from a badge that names no process (its identity is 0): a label that looks
-up the sender's record refuses it `INVALID_ARGUMENT`, and `QUERY_PRESSURE` and `OBJECT_READ`, which
-read no record, serve it as they serve any client. memmgr draws a process badge as a client badge
-over 48 random bits of nonzero identity, carrying `PHYS_CLASS` for a phys-class process and
-`POOL_STATUS` for a process registered with `REGISTER_POOL_STATUS`, and no other right
+The swap and the hold authorities' badges are client badges, so the gate also admits the universal
+labels on them, and memmgr serves them as from a badge that names no process (their identity is 0):
+a label that looks up the sender's record refuses it `INVALID_ARGUMENT`, and `QUERY_PRESSURE` and
+`OBJECT_READ`, which read no record, serve it as they serve any client. memmgr draws a process badge
+as a client badge over 48 random bits of nonzero identity, carrying `PHYS_CLASS` for a phys-class
+process and `POOL_STATUS` for a process registered with `REGISTER_POOL_STATUS`, and no other right
 (`memmgr_labels::register_rights`), and a node handle's key and an object handle's key over 48
 random bits. init mints procmgr's badge on memmgr's endpoint as a client badge carrying
 `PROCESS_AUTHORITY` alone over 48 random bits of nonzero identity.
@@ -484,7 +490,8 @@ to record alongside the cap and forward in the eventual `PROCESS_DIED`.
 ### Label 4: `PROCESS_DIED`
 
 Procmgr signals process death. memmgr looks up the per-process tracking entry
-by badge, deletes the process's `REGISTER_PRESSURE` cap, takes back every
+by badge, drops the registration of the hold's endpoint when the process made it (§ Label 41),
+deletes the process's `REGISTER_PRESSURE` cap, takes back every
 Memory cap memmgr has issued to that process, each run merging with its free
 neighbours as it joins the pool, and frees the entry, one bounded batch per
 call: the reply says whether the entry is left, and procmgr calls again until
@@ -1472,8 +1479,8 @@ lost and frees its slot.
 |---|---|---|
 | 0 | `SUCCESS` | The chunk is resident |
 | 4 | `INVALID_ARGUMENT` | `caps[0]` no Memory cap, smaller than the slot's bytes, or not mappable: a request the swap service corrects; the fault it holds stays held |
-| 11 | `RESTORE_DECLINED` | `data[0]` the fault decline word the swap service forwards the held fault with (`FAULT_REPLY_FORWARD`): code 12 with detail 1 when the tag failed and the chunk is lost, else the code of the restore memmgr could not make, the chunk staying on disk |
-| 12 | `RESTORE_STALE` | The word names no chunk on disk; nothing changed. The swap service resumes the held fault (`FAULT_REPLY_RESUME`): the thread faults again and memmgr serves the fault as the chunk now stands, mapped when another restore made it resident |
+| 11 | `RESTORE_DECLINED` | `data[0]` the fault decline word the swap service forwards the held fault with (`FAULT_REPLY_FORWARD`): code 12 with detail 1 when the tag failed and the chunk is lost, else the code of the restore memmgr could not make, the chunk staying on disk. A restore declined for want of memory (code 6, 7, 8 or 11) of a chunk whose process a registered hold covers is `RESTORE_STALE` instead |
+| 12 | `RESTORE_STALE` | The word names no chunk on disk, and nothing changed; or the restore found no memory with a hold registered, the chunk staying on disk. The swap service resumes the held fault (`FAULT_REPLY_RESUME`): the thread faults again and memmgr serves the fault as the chunk now stands, mapped when another restore made it resident, or as declined for want of memory by this restore, with a hold registered (§ Label 41), the decline left for that fault |
 
 #### Label 26: `SWAP_WANTED`
 
@@ -2134,6 +2141,49 @@ The three words are read at one instant, under the ledger lock. `memmgr_labels::
 reads a reply, refusing one whose words are not of that form. A `REGISTER_PRESSURE` registrant
 woken by a bit reads here the level or the opening the bit announced, or a later state (§ Label 11).
 
+### Label 41: `HOLD_REGISTER`
+
+Register the endpoint memmgr redirects each page fault to that it would decline for want of memory,
+codes 6, 7, 8 and 11 (§ Kernel-origin fault message), in place of the forward to the thread's
+exception handler. Privilege: the hold authority only (§ Badge Discipline). memmgr sets no bound on
+the wait: the receiver decides how long the thread waits, and resumes the fault, which faults into
+memmgr again, or forwards it with the code ([crashd Operation §
+Hold](../../crashd/docs/operation.md#hold)).
+
+**Request:**
+
+| Field | Value |
+|---|---|
+| label | 41 |
+| caps[0] | a SEND on the endpoint, with any rights; memmgr keeps it |
+| caps[1] | the registering process's own SEND on memmgr's endpoint, whose badge names its process record; memmgr deletes it |
+
+A registration replaces the one before it, whose cap memmgr deletes. memmgr redirects no fault of
+the registering process, which would wait on its own reply, and drops the registration, deleting its
+cap, at the first `PROCESS_DIED` of that process (§ Label 4). With none registered each such fault
+is forwarded. A redirect made between the process's death and that `PROCESS_DIED` names an endpoint
+with no receiver, which ends the fault unhandled: the thread is killed, or its kernel copy's syscall
+fails, and no exception handler sees it ([docs/fault-handling.md](../../../docs/fault-handling.md) §
+Liveness, rule 3). memmgr cannot tell that an endpoint has no receiver.
+
+**The redirected fault.** The receiver gets the kernel's four words of the fault, with the badge of
+`caps[0]`, and as data word `FAULT_REDIRECT_WORD` (4) the hold word (`memmgr_labels::HoldFault`):
+the decline code in bits 0 to 15, and memmgr's identity of the faulting process, the 48 identity
+bits of the badge memmgr minted at `REGISTER_PROCESS`, in bits 16 to 63. The faulting process
+chooses neither. The label is the kernel's alone
+([docs/fault-handling.md](../../../docs/fault-handling.md) § Fault Message), and the word is
+memmgr's as far as no one but memmgr can redirect a fault to the endpoint, which its receiver sees
+to by giving a SEND on it to memmgr alone. The identity tells one process's faults from another's
+and names the process to nothing but memmgr. The packing is a property of the `ipc` crate, proven
+there (`property::memmgr::hold_word_holds`).
+
+**Reply:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | `SUCCESS` | Registered |
+| 4 | `INVALID_ARGUMENT` | `caps[0]` no Endpoint cap, or a cap on memmgr's own endpoint; or `caps[1]` a cap on no badge of a live process record. memmgr deletes both caps, and any earlier registration stays |
+
 ### Kernel-origin fault message (`FAULT_LABEL`)
 
 Not a callable label. When a demand-paged process's thread takes a page fault the kernel cannot
@@ -2182,6 +2232,15 @@ bound, or for the fault of a kernel copy (a restartable syscall's user copy, whi
 of a user-mode access ([docs/fault-handling.md § Reply](../../../docs/fault-handling.md#reply)).
 Either way the fault takes the decline's outcome unless that handler resumes it, and memmgr waits on
 no handler it forwards to.
+
+A decline for want of memory, code 6, 7, 8 or 11, is a `FAULT_REPLY_REDIRECT` to the hold's endpoint
+instead while one is registered (§ Label 41), for every process but the one that registered it: the
+thread stays fault-blocked until the receiver resumes the fault or forwards it with the code. When
+memmgr's own `CSpace` has no slot for the copy of the endpoint the redirect names
+([`memory-pool.md`](memory-pool.md#receive-loop) § Receive loop), the fault is forwarded. A restore
+the swap service asks for that finds no memory (§ Label 25) is answered `RESTORE_STALE` with a hold
+registered, and the chunk's next fault, which the swap service's resume brings, is redirected to the
+hold with that restore's code in place of another redirect to the swap service.
 
 A fault on a chunk memmgr is evicting, or holds raw on its own runs, maps the chunk's runs back and
 resumes, a raw chunk's write cancelled, declined with code 10 or 9 when a page-table donation the
@@ -2234,7 +2293,7 @@ not executable, is declined with code 4.
 | 8 | The run cannot be recorded on its chunk in the region's chunk table |
 | 9 | The kernel's zero of the run failed ([`memory-pool.md`](memory-pool.md#frame-contents) § Frame contents), or the kernel's write of its content (an attachment's object page, a restored chunk's pages), or a map of the run into the process failed, after the page-table funding above when the pool was exhausted; memmgr unmaps whatever part of the run the failed map left mapped |
 | 10 | In an uncommitted region, the faulting page, or the faulting page and the least page-table funding its map needs, would take the subtree of the process's budget node, or of an ancestor, over its max; in a committed region, the least page-table funding would, once the region's page-table reservation no longer holds it (§ Committed fault declines); for a fault on a chunk memmgr is evicting, holds raw or evicted, in either kind of region, the page-table funding the map of the chunk's runs needs would, past what a committed region's page-table reservation still holds; a longer run is shortened before the fault is declined ([`memory-pool.md`](memory-pool.md) § Client page-table funding) |
-| 11 | A commit overrun: the faulting page lies in a committed region, or its chunk is an evicted chunk of one or a lent chunk ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks), and the free pool has no page for it (above the committed draws' floor, for a process outside the system reserve, while a swap service has registered swap slots) even after memmgr evicted victims in its turn; no chunk of a process marked no-lend (§ Label 38) is lent; only registered swap slots, or memmgr's own metadata taking free pages without admission, make it reachable ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit). crashd holds it until the draw room opens (`QUERY_PRESSURE` `data[1]`), and re-asks it while the room reads short and `data[2]` 0 |
+| 11 | A commit overrun: the faulting page lies in a committed region, or its chunk is an evicted chunk of one or a lent chunk ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks), and the free pool has no page for it (above the committed draws' floor, for a process outside the system reserve, while a swap service has registered swap slots) even after memmgr evicted victims in its turn; no chunk of a process marked no-lend (§ Label 38) is lent; only registered swap slots, or memmgr's own metadata taking free pages without admission, make it reachable ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit). crashd holds it until the draw room opens (`QUERY_PRESSURE` `data[1]`), and re-asks it while the room reads short and `data[2]` 0 (§ Label 41) |
 | 12 | The faulting page's chunk is on disk: detail 0 when no swap service is registered to restore it, detail 1 when its slot's bytes failed authentication and the chunk is lost, detail 2 when the swap service could not read the chunk's slot (swapd forwards a held fault with it) and the chunk stays on disk, detail 3 when memmgr's own `CSpace` had no slot for the copy of the swap service's endpoint a redirect names ([`memory-pool.md`](memory-pool.md#receive-loop) § Receive loop) and the chunk stays on disk; memmgr itself produces details 0, 1 and 3 |
 
 Each demand run is recorded on its chunk in the region's chunk table, so
@@ -2320,21 +2379,21 @@ reclaims. `RELEASE_MEMORY_CAPS` names each region by its region id, and
 retained intermediary to the free pool; memmgr does not derive from the
 caller's cap.
 
-Sixteen labels carry caps in their contract: `DONATE_MEMORY_CAPS`, `CAPTURE_CHUNKS`,
-`OBJECT_READ` and `SEAL_OBJECT` (up to four), `REQUEST_MEMORY_CAPS`, `DELEGATE_ASPACE`,
-`REGISTER_PRESSURE`, `REGISTER_PROCESS`, `SWAP_TAKE`, `SWAP_RESTORE`, `ATTACH_OBJECT`,
-`REGISTER_DONATION_END` and `FILL_REGION` (`cap[0]`), and `NODE_REGISTER_LIMIT`,
-`SWAP_REGISTER` and `MARK_CHECKPOINT` (`cap[0]` and `cap[1]`). The gate refuses a message with
-more or fewer than its label's row admits and deletes every cap of a message it refuses, so a
-handler receives its label's contract caps and no other, and deletes them in the error cases the
-labels' sections state.
-`SEAL_OBJECT` deletes the caps handed back to it before it looks at the grants, and
-`CAPTURE_CHUNKS` and `OBJECT_READ` delete their caps once they have served the request, whatever the
-reply. `SWAP_REGISTER` keeps its `cap[0]` as the swap service's endpoint, and its `cap[1]`, when
-present, as the swap service's want Notification; `SWAP_TAKE` and `SWAP_RESTORE` move their `cap[0]`
-back on every reply, and delete it only when that reply cannot reach the caller.
-`REQUEST_MEMORY_CAPS`, `REGISTER_PROCESS`, `ATTACH_OBJECT` and `FILL_REGION` read the badge of their
-`cap[0]` and delete it on every path, `NODE_REGISTER_LIMIT` its `cap[1]`, and `MARK_CHECKPOINT` both
+Seventeen labels carry caps in their contract: `DONATE_MEMORY_CAPS`, `CAPTURE_CHUNKS`, `OBJECT_READ`
+and `SEAL_OBJECT` (up to four), `REQUEST_MEMORY_CAPS`, `DELEGATE_ASPACE`, `REGISTER_PRESSURE`,
+`REGISTER_PROCESS`, `SWAP_TAKE`, `SWAP_RESTORE`, `ATTACH_OBJECT`, `REGISTER_DONATION_END` and
+`FILL_REGION` (`cap[0]`), and `NODE_REGISTER_LIMIT`, `SWAP_REGISTER`, `HOLD_REGISTER` and
+`MARK_CHECKPOINT` (`cap[0]` and `cap[1]`). The gate refuses a message with more or fewer than its
+label's row admits and deletes every cap of a message it refuses, so a handler receives its label's
+contract caps and no other, and deletes them in the error cases the labels' sections state.
+`SEAL_OBJECT` deletes the caps handed back to it before it looks at the grants, and `CAPTURE_CHUNKS`
+and `OBJECT_READ` delete their caps once they have served the request, whatever the reply.
+`SWAP_REGISTER` keeps its `cap[0]` as the swap service's endpoint, and its `cap[1]`, when present,
+as the swap service's want Notification, and `HOLD_REGISTER` its `cap[0]` as the hold's endpoint;
+`SWAP_TAKE` and `SWAP_RESTORE` move their `cap[0]` back on every reply, and delete it only when that
+reply cannot reach the caller. `REQUEST_MEMORY_CAPS`, `REGISTER_PROCESS`, `ATTACH_OBJECT` and
+`FILL_REGION` read the badge of their `cap[0]` and delete it on every path, `NODE_REGISTER_LIMIT`
+and `HOLD_REGISTER` their `cap[1]`, and `MARK_CHECKPOINT` both
 of its caps. An attached cap therefore never outlives the call that carried it unless memmgr takes
 ownership of it, so no client can grow memmgr's `CSpace` by attaching caps. memmgr funds that growth
 from its own pool after every turn that can take a slot

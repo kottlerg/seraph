@@ -15,14 +15,14 @@
 //! (services/crashd/docs/core-format.md), and declines the fault with the
 //! report's id as the reason.
 //!
-//! When its `CRASHD_OOM_STALL_MS` setting gives a stall, crashd holds a page
-//! fault memmgr declined for want of memory instead (the `hold` module): it
-//! redirects the fault to one of its hold endpoints, where it waits with its
-//! thread fault-blocked, resumes it when memmgr's memory is there (the level
-//! below `CRITICAL`, for a commit overrun the draw room open, for a fault no
-//! free page could back either), and reports
-//! and declines it when the stall passes first. The mechanism and its limits
-//! are in services/crashd/docs/operation.md.
+//! When its `CRASHD_OOM_STALL_MS` setting gives a stall, crashd registers an
+//! endpoint with memmgr, which redirects to it each page fault it would decline
+//! for want of memory (the `hold` module). crashd holds such a fault, its thread
+//! fault-blocked, resumes it when memmgr's memory is there (the level below
+//! `CRITICAL`, for a commit overrun the draw room open, for a fault no free page
+//! could back either), and forwards it to its thread's exception handler when the
+//! stall passes first. The mechanism and its limits are in
+//! services/crashd/docs/operation.md.
 
 mod arch;
 mod dump;
@@ -51,7 +51,7 @@ use syscall_abi::{
 /// (`std::os::seraph::with_call_deadline`), the attach, which can wait on a
 /// procmgr that is itself waiting on the faulting process, and the log
 /// writes, which can wait on a driver logd writes through.
-const FAULT_BOUND: Duration = Duration::from_millis(2000);
+pub(crate) const FAULT_BOUND: Duration = Duration::from_millis(2000);
 
 /// How long crashd goes on, in all, sending the lines of a report the log did
 /// not take before the decline ([`send_owed`]): as long as the log library
@@ -186,16 +186,16 @@ fn main() -> !
     };
 
     // The recipe's `provides` delivers the live-core endpoint's RECV in slot
-    // 0, its one seed, `logd.flush`, in slot 1, and its
+    // 0, its seeds, `logd.flush` and `memmgr.hold`, in slots 1 and 2, and its
     // `debug_authority = yes` the authority cap in the slot after the seeds.
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let (live, authority) =
-        match unsafe { ipc::bootstrap::request_slots::<3>(info.creator_endpoint, ipc_buf) }
+    let (live, hold, authority) =
+        match unsafe { ipc::bootstrap::request_slots::<4>(info.creator_endpoint, ipc_buf) }
         {
-            Ok([live, flush, authority]) if authority != 0 =>
+            Ok([live, flush, hold, authority]) if authority != 0 =>
             {
                 LOG_FLUSH.store(flush, Ordering::Relaxed);
-                (live, authority)
+                (live, hold, authority)
             }
             _ =>
             {
@@ -217,7 +217,7 @@ fn main() -> !
     };
     if stall_ms != 0
     {
-        hold::serve(stall_ms, endpoint, live, &policy, authority, ipc_buf);
+        hold::serve(stall_ms, hold, endpoint, live, &policy, authority, ipc_buf);
     }
     std::os::seraph::log!("reporting crashes");
     if let Some(wait_set) = wait_set_of(endpoint, live)
@@ -618,7 +618,7 @@ fn handle_fault(
     // precedes the decline and the kernel's diagnostic.
     if let Some(outcome) = core
     {
-        log_core(id, &outcome);
+        bounded(|| log_core(id, &outcome));
     }
     await_log_written(deadline, ipc_buf);
 

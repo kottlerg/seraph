@@ -16,8 +16,8 @@ use super::Input;
 use crate::badge::{Badge, Kind, Rights};
 use crate::memmgr_capture::{Chunk, DESCRIPTOR_WORDS, Descriptor, Region, RegionClass, dest_spans};
 use crate::memmgr_labels::{
-    CAPTURE_COUNT, CAPTURE_IMAGE, FILL_CHUNKS, PHYS_CLASS, POOL_STATUS, PRESSURE_CRITICAL,
-    PRESSURE_WORDS, Pressure, QUERY_POOL_STATUS, QUERY_PRESSURE, REGISTER_FLAGS,
+    CAPTURE_COUNT, CAPTURE_IMAGE, FILL_CHUNKS, HoldFault, PHYS_CLASS, POOL_STATUS,
+    PRESSURE_CRITICAL, PRESSURE_WORDS, Pressure, QUERY_POOL_STATUS, QUERY_PRESSURE, REGISTER_FLAGS,
     REGISTER_PHYS_CLASS, REGISTER_POOL_STATUS, decode_pressure, pressure_reply, register_rights,
 };
 use crate::memmgr_requests::{
@@ -46,6 +46,7 @@ pub(super) fn holds(input: &Input<'_>)
     grant_layout_holds(input.message());
     memmgr_register_holds(input.datum(0));
     memmgr_pressure_holds(input.data());
+    hold_word_holds(input.datum(0), input.datum(1));
     region_ids_hold(input.data());
     capture_request_holds(input.data(), input.cap_count());
     object_read_holds(input.data(), input.cap_count());
@@ -456,6 +457,27 @@ pub(crate) fn memmgr_pressure_holds(words: &[u64])
             "a coarse reply was read from words of another form"
         );
     }
+}
+
+/// [`HoldFault::word`] is the code of a declined fault in bits 0 to 15 and the
+/// identity of the faulting process's badge in bits 16 to 63, nothing of the
+/// badge's kind or rights, and [`HoldFault::from_word`] reads every word back
+/// (`services/memmgr/docs/ipc-interface.md` § Label 41).
+pub(crate) fn hold_word_holds(badge: u64, word: u64)
+{
+    let read = HoldFault::from_word(word);
+    assert_eq!(read.word(), word, "a hold word did not read back");
+    assert_eq!(u64::from(read.code), word & 0xffff);
+    assert_eq!(read.process, word >> 16);
+    let badge = Badge::from_raw(badge);
+    assert_eq!(
+        HoldFault::from_word(HoldFault::of(badge, read.code).word()),
+        HoldFault {
+            process: badge.identity(),
+            code: read.code,
+        },
+        "a hold word names another process or code"
+    );
 }
 
 #[cfg(test)]

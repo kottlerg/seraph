@@ -38,8 +38,8 @@ use syscall_abi::PAGE_SIZE;
 
 use crate::chunk_space::{ChunkSpace, Window};
 use crate::{
-    Answer, FaultDecline, Held, MemLedger, Request, RestoreClock, cap_of, ensure_slots, evict,
-    map_self, return_taken, select, write_pages,
+    Answer, FaultDecline, Held, MemLedger, Request, RestoreClock, cap_of, decline_word,
+    ensure_slots, evict, hold, map_self, return_taken, select, write_pages,
 };
 
 /// Base of the swap slot map's words ([`free_pool::SwapSlots`]), grown one
@@ -218,19 +218,16 @@ pub(crate) fn free_slots(l: &MemLedger) -> u64
     }
 }
 
-/// The fault reason word of a decline, as [`crate::decline_fault`] sends it.
-const fn decline_word(reason: FaultDecline, detail: u64) -> u64
-{
-    (detail << 32) | reason as u64
-}
-
 /// Reply to a fault on the chunk whose entry names the disk node `disk`
 /// by its path ([`free_pool::fault_path`]): redirect it to the swap
-/// service's endpoint with the slot word ([`disk::slot_word`]), or
-/// decline it with code 12. Returns `false` for a path that is not the disk
-/// tier's, replying nothing.
+/// service's endpoint with the slot word ([`disk::slot_word`]), or, once for
+/// each restore of the chunk that found no memory, decline it as that restore
+/// was ([`hold::take_left`]), or decline it with code 12. `badge` is the
+/// faulting process's. Returns `false` for a path that is not the disk tier's,
+/// replying nothing.
 pub(crate) fn reply_fault(
-    l: &MemLedger,
+    l: &mut MemLedger,
+    badge: u64,
     path: FaultPath,
     disk: Option<NodeIdx>,
     answer: &mut Answer,
@@ -240,6 +237,10 @@ pub(crate) fn reply_fault(
     {
         FaultPath::Redirect =>
         {
+            if disk.is_some_and(|s| hold::take_left(l, badge, s, answer))
+            {
+                return true;
+            }
             let Some(n) = disk.and_then(|s| l.disk_node(s))
             else
             {
@@ -294,7 +295,7 @@ fn reply_with_cap(answer: &mut Answer, label: u64, words: &[u64], cap: u64)
 }
 
 /// Whether `cap` is an Endpoint cap.
-fn is_endpoint_cap(cap: u64) -> bool
+pub(crate) fn is_endpoint_cap(cap: u64) -> bool
 {
     syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS)
         .is_ok_and(|packed| packed >> 32 == u64::from(syscall::CAP_TAG_ENDPOINT))
@@ -620,17 +621,23 @@ pub(crate) fn handle_wanted(answer: &mut Answer)
 /// (`evict::restore`): admitted, its pages filled and mapped with G
 /// released, its slot freed. A restore memmgr cannot make replies
 /// `RESTORE_DECLINED` with that restore's decline word, the chunk staying on
-/// disk. Reply: `SUCCESS`; `RESTORE_DECLINED`; `RESTORE_STALE`; or
-/// `INVALID_ARGUMENT` for a small cap, or one memmgr cannot map.
+/// disk, or, for want of memory with a hold registered, `RESTORE_STALE`, the
+/// decline left for the chunk's next fault ([`hold::leave`]). Reply:
+/// `SUCCESS`; `RESTORE_DECLINED`; `RESTORE_STALE`; or `INVALID_ARGUMENT` for a
+/// small cap, or one memmgr cannot map.
 pub(crate) fn handle_restore(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
 {
     let cap = cap_of(req, 0);
     let mut clock = RestoreClock::start();
-    let (label, word) = restore(held, req.word(0), cap, answer, &mut clock);
+    let (mut label, mut word) = restore(held, req.word(0), cap, answer, &mut clock);
     // A restore that reached the chunk is counted (`crate::RESTORES`).
     if label == memmgr_errors::SUCCESS || label == memmgr_errors::RESTORE_DECLINED
     {
         clock.count();
+    }
+    if label == memmgr_errors::RESTORE_DECLINED && hold::leave(held, req.word(0), word)
+    {
+        (label, word) = (memmgr_errors::RESTORE_STALE, 0);
     }
     reply_with_cap(answer, label, &[word], cap);
 }

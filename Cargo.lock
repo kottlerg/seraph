@@ -1310,6 +1310,7 @@ dependencies = [
  "bench",
  "byte-size",
  "crashd-core-file",
+ "crashd-oom-hold",
  "driver-binding",
  "elf",
  "fatfs-parse",

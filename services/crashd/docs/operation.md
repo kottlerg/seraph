@@ -10,18 +10,18 @@ request, bounds that handling, and what it cannot report.
 
 1. crashd declares itself undebuggable to procmgr (`DECLARE_NO_DEBUG`), so no debug-authority
    holder stops it and its own threads are not bound to the endpoint it receives on.
-2. Its bootstrap round delivers three caps: the `RECV` on its live-core endpoint, which its
-   recipe's `provides = crashd.core:client+live-core:grant` has svcmgr create
-   ([Live Core](#live-core)); the
-   `logd.flush` seed of its recipe's `seed = logd.flush`, a `LOG_FLUSH_AUTHORITY`-badged `SEND`
-   on logd's master log endpoint that carries logd's flush barrier and no other authority
-   ([logd IPC interface](../../logd/docs/ipc-interface.md#flush-barrier) § Flush barrier), which
-   step 6 of [Per Fault](#per-fault) waits on; and a `DEBUG_AUTHORITY`-badged `SEND|GRANT` on
-   procmgr, which its recipe's `debug_authority = yes` has svcmgr mint
-   ([`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md) § `provides`, § `seed`,
-   § `debug_authority`). Without the authority it reports nothing and exits; without the endpoint
-   it logs a warning and writes no live core; without the seed it declines each fault without
-   waiting for the log.
+2. Its bootstrap round delivers four caps: the `RECV` on its live-core endpoint, which its recipe's
+   `provides = crashd.core:client+live-core:grant` has svcmgr create ([Live Core](#live-core)); the
+   two seeds of its recipe's `seed = logd.flush memmgr.hold`, a `LOG_FLUSH_AUTHORITY`-badged `SEND`
+   on logd's master log endpoint that carries logd's flush barrier and no other authority ([logd IPC
+   interface](../../logd/docs/ipc-interface.md#flush-barrier) § Flush barrier), which step 6 of [Per
+   Fault](#per-fault) waits on, and a `HOLD_AUTHORITY`-badged `SEND` on memmgr's endpoint that
+   carries the registration of the [Hold](#hold) and nothing else past what every process may ask;
+   and a `DEBUG_AUTHORITY`-badged `SEND|GRANT` on procmgr, which its recipe's `debug_authority =
+   yes` has svcmgr mint ([`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md) §
+   `provides`, § `seed`, § `debug_authority`). Without the authority it reports nothing and exits;
+   without the endpoint it logs a warning and writes no live core; without the first seed it
+   declines each fault without waiting for the log, and without the second it holds none.
 3. It reads its core-dump policy from the `CORE_DUMP` entry of its environment and logs it
    ([Core Dump](#core-dump)), the core directory's budget from `CORE_DIR_BYTES`, a number of bytes
    at most `CORE_DIR_BYTES_MAX`, logging a warning when it cuts one to that or one does not parse,
@@ -31,12 +31,13 @@ request, bounds that handling, and what it cannot report.
    on procmgr's crash endpoint, which every process procmgr creates has its exception class bound
    to ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Crash Endpoint and Debug
    Authority).
-5. With a stall set, it makes its hold endpoints and wait set and touches its stack and heap
-   ([Hold](#hold)), and logs `fault hold on, deadline_ms=<stall>`. It
-   logs `reporting crashes` and receives faults, and live-core requests, one at a time from a wait
-   set of both endpoints.
+5. With a stall set, it makes its hold endpoints and wait set, registers with memmgr and touches its
+   stack and heap ([Hold](#hold)), and logs `fault hold on, deadline_ms=<stall>`. It logs `reporting
+   crashes` and receives faults, and live-core requests, one at a time from a wait set of its
+   endpoints.
 
 When crashd dies, procmgr declines the faults on the endpoint until a respawned crashd registers.
+What becomes of the faults it held is in [Hold](#hold).
 
 ---
 
@@ -112,130 +113,169 @@ A fault of a restartable syscall's user copy never reaches crashd: its pager's f
 ([docs/fault-handling.md](../../../docs/fault-handling.md) § Reply), so the syscall fails and the
 process, which lives on, leaves no report.
 
-A page fault memmgr declined for want of memory is first held, when crashd's stall is set
-([Hold](#hold)).
+A page fault memmgr declines for want of memory is held first, when crashd's stall is set, and
+reaches these steps when its hold ends with the fault forwarded ([Hold](#hold)).
 
 ---
 
 ## Hold
 
-`CRASHD_OOM_STALL_MS` in crashd's environment, a decimal number of milliseconds, sets the stall:
-how long crashd holds a page fault memmgr declined for want of memory before it reports and
-declines it. No entry, or `0`, holds none, and crashd handles every fault as
-[Per Fault](#per-fault) says. A value that is not decimal digits is logged as a warning and holds
-none; one past 600 000 ms (`STALL_MAX_MS`, ten minutes) is clamped to it, logged. The shipped
-recipe sets 10 000 ms, and svctest's test recipe sets 5000 ms
-([docs/testing.md](../../../docs/testing.md) § Crash reports).
+`CRASHD_OOM_STALL_MS` in crashd's environment, a decimal number of milliseconds, sets the stall: how
+long crashd holds a page fault memmgr would decline for want of memory before the fault goes on as
+memmgr's decline would have sent it. No entry, or `0`, holds none, and crashd registers nothing with
+memmgr. A value that is not decimal digits is logged as a warning and holds none; one past 600 000
+ms (`STALL_MAX_MS`, ten minutes) is clamped to it, logged. The shipped recipe sets 10 000 ms, and
+svctest's test recipe sets 5000 ms ([docs/testing.md](../../../docs/testing.md) § Crash reports).
 
-**The stall and oomd's ladder.** oomd stops one candidate once the level has read `CRITICAL` for
-its grace (2000 ms), and another each cooldown (5000 ms) while it still reads `CRITICAL`
+**The stall and oomd's ladder.** oomd stops one candidate once the level has read `CRITICAL` for its
+grace (2000 ms), and another each cooldown (5000 ms) while it still reads `CRITICAL`
 ([services/oomd/docs/operation.md](../../oomd/docs/operation.md) § Ladder). The shipped stall is
 longer than the grace and the cooldown together, so a fault held from the level's rise outlasts
-oomd's first two acts, at 2000 ms and 7000 ms, and the 3000 ms after the second in which its
-stopped candidate's memory comes back; a fault held later in the episode outlasts the act that
-falls due next. When the stops within the stall give back too little to lift the level, the act
-that does falls after the stall: the hold times out, and crashd reports and declines the fault. The
-stall is not sized to the ladder, whose length is the number of candidates oomd stops before the
-one whose memory lifts the level, and which no fixed bound covers; it bounds how long a thread
-waits on the policy, and a stop that frees memory within it resumes the thread rather than ending
-it.
+oomd's first two acts, at 2000 ms and 7000 ms, and the 3000 ms after the second in which its stopped
+candidate's memory comes back; a fault held later in the episode outlasts the act that falls due
+next. When the stops within the stall give back too little to lift the level, the act that does
+falls after the stall: the hold times out, and the fault goes on. The stall is not sized to the
+ladder, whose length is the number of candidates oomd stops before the one whose memory lifts the
+level, and which no fixed bound covers; it bounds how long a thread waits on the policy, and a stop
+that frees memory within it resumes the thread rather than ending it.
 
-With a stall set, crashd makes 16 hold endpoints at start (`SLOTS`), each the queue of one held
-fault, and a wait set of procmgr's crash endpoint and the Notification on which the runtime receives
-memmgr's pressure-level changes and draw-room openings. It waits on the wait set with a timeout of
-the earliest hold's deadline, and receives from the crash endpoint without blocking when the wait
-set names it. When the endpoints or the wait set cannot be made, or the process has no pressure
-registration, it logs a warning and runs with no hold. It reads memmgr's level and draw room when
-the Notification has signalled since its last read, and the draw room again for each fault of code
-7 or 11 that reaches it and each held commit overrun that reaches its slot, since memmgr signals
-the draw room's opening and not its closing. The draw room's read carries, in the same reply,
-whether memmgr evicts for a committed draw found short since the room last opened
-(`QUERY_PRESSURE` `data[2]`), which it takes as so while memmgr does not answer. It takes
-the level as `CRITICAL`, and the draw room as short, while memmgr does not answer. Every receive it
-makes, from the crash endpoint, the live-core endpoint and the slots' endpoints, goes through one
-receive guard ([docs/ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure Policy): a
-receive that fails leaves its message queued and the wait set names the source again at once, so a
-failure that keeps repeating ends crashd with `EXIT_RECV_WEDGE` for svcmgr's restart, and one on a
-slot's endpoint leaves that hold as it was.
+With a stall set, crashd makes an endpoint, the hold endpoint, and registers it with memmgr
+(`HOLD_REGISTER`, [memmgr IPC Interface](../../memmgr/docs/ipc-interface.md) § Label 41) through its
+`memmgr.hold` seed. memmgr then redirects to it (`FAULT_REPLY_REDIRECT`,
+[docs/fault-handling.md](../../../docs/fault-handling.md) § Reply) each page fault it would decline
+for want of memory, in place of the forward to the thread's exception handler: decline code 7 (no
+free page can back it), 11 (a commit overrun: no free frame for a committed page), 6 (the metadata
+arena cannot grow) or 8 (the region's chunk table cannot record the run) ([memmgr IPC
+Interface](../../memmgr/docs/ipc-interface.md) § Kernel-origin fault message). Code 10, a budget
+node's max, is the process's own limit, and memmgr forwards it as every other decline. Data word 4
+of a redirected fault is memmgr's: the code, and memmgr's identity of the process
+(`ipc::memmgr_labels::HoldFault`). memmgr alone holds a `SEND` on the hold endpoint, given in the
+registration and kept nowhere else by crashd, and the kernel alone sends the fault label, so nothing
+a process does puts a fault or a word of its own there. A fault on procmgr's crash endpoint is
+reported and declined whatever its reason word says, since the word is as well one the process's own
+page-fault handler forwarded it with.
 
-A fault is holdable when it is a VM fault memmgr forwarded with decline code 7 (no free page can
-back it), 11 (a commit overrun: no free frame for a committed page), 6 (the metadata arena cannot
-grow) or 8 (the region's chunk table cannot record the run)
-([memmgr IPC Interface](../../memmgr/docs/ipc-interface.md) § Kernel-origin fault message). Code
-10, a budget node's max, is the process's own limit, and a holdable fault is never one of an
-exception class; crashd handles each such fault at once. A fault of code 6 or 8 waits on the
-level: its memory is short while the level reads `CRITICAL`. A commit overrun waits on memmgr's
-draw room, the free frames a fault on a committed page may take
-([memmgr Memory Pool](../../memmgr/docs/memory-pool.md#commit) § Commit, Overcommit): its memory
-is short while the draw room is closed (`QUERY_PRESSURE` `data[1]` 0), and the room opens, the
-flag 1, once it holds a demand chunk's 64 KiB, the most one committed draw takes, which memmgr
-signals. Write-out to swap brings the draw room back
-while the level stays `CRITICAL`, so a commit overrun waits on the draw room and not on the level.
-A fault of code 7 waits on either, its memory short while both are: the code is a demand page no
-free page outside `promised` and the growth floor can back, which the level tracks, or the restore
-of an evicted chunk the free frames do not cover while swap slots are registered, which the
-evictions that free frames admit while the level stays `CRITICAL`
-([memmgr Memory Pool](../../memmgr/docs/memory-pool.md#eviction) § Eviction, Restore headroom),
-and an open draw room has room for a chunk's restore. The decline word does not tell the two apart.
-A holdable fault that arrives:
+The faults held are therefore of every process memmgr serves but crashd, whose own faults memmgr
+redirects none of: those of a process with no exception handler and of a debugged one, and those of
+a kernel copy too. memmgr's own faults never reach memmgr. With no registration (the seed was not
+delivered, memmgr refused it, the endpoints or the wait set could not be made, or the runtime has no
+pressure registration), crashd logs `fault hold off: <why>` as a warning and runs with no hold.
 
-- while its memory is short, with a slot free, is redirected (`FAULT_REPLY_REDIRECT`,
-  [docs/fault-handling.md](../../../docs/fault-handling.md) § Reply) to that slot's endpoint, with
-  the slot as its reason word. crashd keeps the fault's message as it arrived and logs
-  `fault held: <short>, badge=<badge> addr=<addr> reason=<code> deadline_ms=<stall>`, `<short>`
-  being `memory critical` for the level, `no commit draw room` for the draw room, and
-  `memory critical and no commit draw room` for either. The
-  thread stays fault-blocked, and its fault reaches that endpoint when the thread next runs, to
-  wait there queued; no thread of crashd waits on it, so crashd goes on receiving and reporting
-  other faults. The endpoint is in crashd's wait set from the redirect until the fault arrives;
-- while its memory is short, with every slot taken, is logged `fault not held: no free hold slot` as
-  a warning, then reported and declined;
-- with its memory there, the level having fallen below `CRITICAL`, or the draw room having
-  opened, between memmgr's decline and crashd's receive, is resumed at once (`FAULT_REPLY_RESUME`),
-  logged `fault resumed at once: <back>`, `<back>` being `memory no longer critical` for the level,
-  `commit draw room open` for the draw room, and `memory no longer critical or commit draw room
-  open` for either.
-When the memory a held fault waits for is there, the level below `CRITICAL` or the draw room open,
-crashd receives each such held fault that has arrived from its endpoint without blocking and resumes
-it, logging `fault resumed: <back>`, with the time it was held as `held_ms`; the thread retries its
-access, which faults into memmgr again. A fault that has not arrived yet stays held, and is resumed
-when it arrives. memmgr evicts for a commit overrun until the draw room next opens, and another draw
-can close the room again before crashd reads it, which would leave the held fault waiting on a room
-nothing opens. So after each read, every held commit overrun that has arrived while the room reads
-short and memmgr not evicting is re-asked: crashd resumes it, logging
-`fault re-asked: no commit draw room without eviction`, and its thread faults into memmgr again,
-which backs it or declines it again and evicts. Each is re-asked at once, since one memmgr backs
-leaves nothing to read the room again for the others. A fault of code 7 is not re-asked: memmgr's
-decline of it starts no such eviction. The repeat is held again, with no line of its own, to the
-re-asked hold's deadline. crashd keeps the re-asked fault's slot for it until then, but lends the
-slot to a new fault that finds no other free, and stops keeping it when the thread faults at another
-page: a re-asked fault memmgr backed sends no repeat, and crashd cannot tell it from one on its way.
-When a hold's deadline passes first, crashd receives that fault, logs `fault hold timed out` as a
-warning, and reports and declines it as [Per Fault](#per-fault) does, from the message it kept. A
-receive that finds nothing after the fault arrived frees the slot with no answer, logged
-`fault withdrawn`: the fault left the endpoint while held, when the process was destroyed, or the
-thread's exception class was rebound, as a debugger's attach does, which delivers the fault again
-under the new binding
+crashd also makes 17 slot endpoints at start (`SLOTS_MADE`), each the queue of one held fault, to
+hold 16 faults (`SLOTS`), and a wait set of procmgr's crash endpoint, the live-core endpoint, the
+hold endpoint and the Notification on which the runtime receives memmgr's pressure-level changes and
+draw-room openings. It waits on the wait set with a timeout of the time the next hold ends, and
+receives without blocking from the endpoint the wait set names. It reads memmgr's level and draw
+room when the Notification has signalled since its last read, and again for each fault that reaches
+the hold endpoint and each held commit overrun that reaches its slot, since memmgr signals the draw
+room's opening and not its closing. The draw room's read carries, in the same reply, whether memmgr
+evicts for a committed draw found short since the room last opened (`QUERY_PRESSURE` `data[2]`),
+which crashd takes as so while memmgr does not answer. It takes the level as `CRITICAL`, and the
+draw room as short, while memmgr does not answer. Every receive it makes, from the crash endpoint,
+the live-core endpoint, the hold endpoint and the slots' endpoints, goes through one receive guard
+([docs/ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure Policy): a receive that fails
+leaves its message queued and the wait set names the source again at once, so a failure that keeps
+repeating ends crashd with `EXIT_RECV_WEDGE` for svcmgr's restart, and one on a slot's endpoint
+leaves that hold as it was.
+
+**What a fault waits for.** A fault of code 6 or 8 waits on the level: its memory is short while the
+level reads `CRITICAL`. A commit overrun waits on memmgr's draw room, the free frames a fault on a
+committed page may take ([memmgr Memory Pool](../../memmgr/docs/memory-pool.md#commit) § Commit,
+Overcommit): its memory is short while the draw room is closed (`QUERY_PRESSURE` `data[1]` 0), and
+the room opens once it holds a demand chunk's 64 KiB, the most one committed draw takes, which
+memmgr signals. Write-out to swap brings the draw room back while the level stays `CRITICAL`, so a
+commit overrun waits on the draw room and not on the level. A fault of code 7 waits on either, its
+memory short while both are: the code is a demand page no free page outside `promised` and the
+growth floor can back, which the level tracks, or the restore of an evicted chunk the free frames do
+not cover while swap slots are registered, which the evictions that free frames admit while the
+level stays `CRITICAL` ([memmgr Memory Pool](../../memmgr/docs/memory-pool.md#eviction) § Eviction,
+Restore headroom), and an open draw room has room for a chunk's restore. The decline code does not
+tell the two apart.
+
+**A fault's arrival.** A fault that reaches the hold endpoint:
+
+- while its memory is short, with a slot for it, is redirected to that slot's endpoint, with the
+  slot as its reason word. crashd logs `fault held: <short>, process=<identity> addr=<addr>
+  reason=<code> deadline_ms=<time to the deadline>`, `<short>` being `memory critical` for the
+  level, `no commit draw room` for the draw room, and `memory critical and no commit draw room` for
+  either, and `<identity>` memmgr's identity of the process, which is not the badge a report names
+  it by. The thread stays fault-blocked, and its fault reaches that endpoint when the thread next
+  runs, to wait there queued; no thread of crashd waits on it, so crashd goes on receiving and
+  reporting other faults. The endpoint is in crashd's wait set from the redirect until the fault
+  arrives;
+- while its memory is short, with no slot for it ([below](#hold)), is forwarded at once, logged
+  `fault not held: no free hold slot` as a warning;
+- with its memory there, the level having fallen below `CRITICAL`, or the draw room having opened,
+  between memmgr's decline and crashd's receive, is resumed at once (`FAULT_REPLY_RESUME`), logged
+  `fault resumed at once: <back>`, `<back>` being `memory no longer critical` for the level, `commit
+  draw room open` for the draw room, and `memory no longer critical or commit draw room open` for
+  either;
+- while crashd remembers a resume of its page, is a repeat, as [below](#hold).
+
+**The slots' share.** The slots are shared by process, by memmgr's identity, which no process
+chooses. While two or more slots are free, a fault takes one. A fault that takes the last of the 17
+ends another hold in the same turn, the newest of the process that holds the most, so the next fault
+again finds a slot: crashd forwards that hold's fault as at its deadline, logged `fault hold cut:
+slot needed` as a warning. A process that fills the slots therefore loses a hold of its own to the
+fault of any other, and one fault of each of 16 processes is held whatever another process does.
+Only while each held fault is of a process of its own, and the arriving one of yet another, is there
+no slot for it. The share is among processes and not among their owners: 16 processes of one owner,
+each with a fault held, take every slot.
+
+**Resume.** When the memory a held fault waits for is there, crashd receives each such held fault
+that has arrived from its endpoint without blocking and resumes it, logging `fault resumed: <back>`,
+with the time it was held as `held_ms`; the thread retries its access, which faults into memmgr
+again. A fault that has not arrived yet stays held, and is resumed when it arrives. memmgr evicts
+for a commit overrun until the draw room next opens, and another draw can close the room again
+before crashd reads it, which would leave the held fault waiting on a room nothing opens. So after
+each read, every held commit overrun that has arrived while the room reads short and memmgr not
+evicting is re-asked: crashd resumes it, logging `fault re-asked: no commit draw room without
+eviction`, and its thread faults into memmgr again, which backs it or declines it again and evicts.
+Each is re-asked at once, since one memmgr backs leaves nothing to read the room again for the
+others. A fault of code 7 is not re-asked: memmgr's decline of it starts no such eviction.
+
+**Repeats.** crashd remembers each fault it resumed, by its process and faulting page, until that
+fault's hold deadline, in 16 entries; with none free, the process with the most entries loses the
+one that expires first. A fault of the same process and page before then repeats it, and is held to
+that deadline at most, so the holds of one page total at most the stall. A repeat of a fault of code
+7 waits on the level alone: the open draw room that resumed it did not back it, so it is a demand
+page the level governs. Only the first hold of a page for want of memory is logged. With its memory
+there when it arrives, it is resumed after 20 ms (`RETRY_MS`): a fault memmgr goes
+on declining while its memory reads as there costs crashd at most 50 resumes a second, until the
+deadline.
+
+**The end of the stall.** When a hold's deadline passes first, crashd receives that fault, forwards
+it (`FAULT_REPLY_FORWARD`) with memmgr's code, and logs `fault hold timed out` as a warning. The
+kernel then does what it does for memmgr's own decline
+([docs/fault-handling.md](../../../docs/fault-handling.md) § Reply):
+
+- a thread whose exception class is bound to the crash endpoint, as procmgr binds every process's,
+  has its fault arrive there, with the code as its reason word, and crashd reports and declines it
+  as [Per Fault](#per-fault) does;
+- a thread whose exception class a debugger or the process bound has it arrive at that handler,
+  which decides;
+- a kernel copy's fault goes to no exception handler: the syscall fails with `InvalidAddress`, and
+  the thread lives.
+
+A receive that finds nothing after the fault arrived frees the slot with no answer, logged `fault
+withdrawn`: the fault left the endpoint while held, when the process was destroyed, or the thread's
+page-fault class was rebound, which delivers the fault again under the new binding
 ([docs/fault-handling.md](../../../docs/fault-handling.md) § Delivery, Resume, and Kill). A fault
-that has not arrived when its deadline passes (its thread was destroyed before it ran) is
-logged `fault not delivered to its hold` as a warning, and crashd replaces the slot's endpoint with
-a new one, so a slot's endpoint only ever queues the fault crashd holds there. Should that fault
-reach the old endpoint later, its delivery holds the endpoint's last reference, and the fault is
-released unhandled, its thread killed with no report
+that has not arrived when its deadline passes (its thread was destroyed before it ran) is logged
+`fault not delivered to its hold` as a warning, and crashd replaces the slot's endpoint with a new
+one, so a slot's endpoint only ever queues the fault crashd holds there. Should that fault reach the
+old endpoint later, its delivery holds the endpoint's last reference, and the fault is released
+unhandled, its thread killed with no report
 ([docs/fault-handling.md](../../../docs/fault-handling.md) § Liveness, rule 1). A slot whose new
 endpoint cannot be made is retired, logged, and holds no fault again until crashd restarts.
 
-crashd remembers each fault it resumed, by its badge and faulting page, until that fault's hold
-deadline, in 16 entries, the one that expires first replaced when they are full. A fault of the same
-badge and page before then repeats it: while its memory is short it is held only until that
-deadline. With its memory there, a repeat of a fault that waits on the level is logged
-`fault not held: repeats a resumed fault` as a warning, then reported and declined, so an access
-memmgr cannot back once memory is freed is not resumed into a loop. A repeat of a commit overrun
-with the draw room open is resumed again, logged `fault resumed at once: commit draw room open`, and
-remembered until the same deadline: one opening of the draw room backs one committed draw, and
-another may have taken it between the resume and the retry. A repeat of a fault of code 7 waits on
-the level alone, so a demand page that the draw room's opening resumed and memmgr declines again is
-resumed into that decline at most once per hold. The holds of one fault total at most the stall.
+**crashd's own death.** memmgr's registration ends when procmgr reports crashd's death to it
+(`PROCESS_DIED`), and memmgr then forwards each such decline, as with no hold, until a respawned
+crashd registers. The faults crashd held, and those memmgr redirects between the death and the
+report of it, reach endpoints no one receives on: they are released unhandled with the endpoints,
+their threads killed with no report, and a kernel copy's syscall fails with `InvalidAddress`
+([docs/fault-handling.md](../../../docs/fault-handling.md) § Liveness, rule 3). memmgr has no way to
+learn of the missing receiver in that window.
 
 **While memory is critical.** crashd runs inside memmgr's system reserve: its recipe's
 `reserve = yes` has svcmgr create it with a reserve budget node
@@ -438,16 +478,36 @@ When the deadline passes, crashd declines the fault at once, with no dump, marki
 `status=timeout` when an attach was the call it ended. Either way the lines of the block from the
 first logd did not take on follow the decline and the wait for the teardown (step 9), when nothing
 waits on the faulting thread any more; a report whose logging stopped before the deadline passed
-still writes its core, and the dump's line goes before them. The deadline ends with the step,
-so nothing of one fault's bound reaches the next fault's handling. The teardown wait (step 8 of
-[Per Fault](#per-fault)) runs under a call deadline of its own, 1 s (`TEARDOWN_BOUND`), so a
-procmgr that does not reap holds crashd for at most that; its calls carry the time left as the
-report's do. The stack scan reads at most 8 KiB (`STACK_SCAN_BYTES`); a
-stack page it asks procmgr to make resident waits on the swap service for at most
-`ipc::PENDING_TRIES` pauses, about a second, over the whole scan, and none is asked for once the
-deadline has passed. The log lines crashd writes about its holds ([Hold](#hold)) each run under a
-deadline of the same 2 s, so a write that waits on a stuck driver does not stop crashd serving
-faults and ending holds.
+still writes its core, and the dump's line goes before them. The deadline ends with the step, so
+nothing of one fault's bound reaches the next fault's handling. The teardown wait (step 8 of [Per
+Fault](#per-fault)) runs under a call deadline of its own, 1 s (`TEARDOWN_BOUND`), so a procmgr that
+does not reap holds crashd for at most that; its calls carry the time left as the report's do. The
+stack scan reads at most 8 KiB (`STACK_SCAN_BYTES`); a stack page it asks procmgr to make resident
+waits on the swap service for at most `ipc::PENDING_TRIES` pauses, about a second, over the whole
+scan, and none is asked for once the deadline has passed. The log lines crashd writes about the
+holds of one turn of its loop ([Hold](#hold)) run under one deadline of the same 2 s, after the
+replies of that turn, so a write that waits on a stuck driver, or on a service whose own fault
+crashd holds, does not stop crashd serving faults and ending holds.
+
+**While a fault is held.** The held fault can be a thread's of a service crashd calls itself,
+procmgr or logd, whose answer then waits for that hold's end, which crashd makes. So every call
+crashd makes to one of them while it holds a fault has a bound, and a hold ends at most the calls of
+one turn of the loop past its deadline, memmgr alone being asked without one, since crashd never
+holds a fault of memmgr's and memmgr waits on no thread it serves. The calls of one turn are:
+
+- the lines about its holds, to logd: 2 s for the turn's;
+- one fault's report, to procmgr and logd: 2 s for the report, with the wait for the log, 1
+  s for the teardown wait, 5 s for the lines that follow, and 2 s for the count of those left, as
+  below;
+- the dump's part of that report, when `CORE_DUMP` names processes: 2 s to read the process's name
+  from procmgr (`FAULT_BOUND`; no core is written while a fault is held, [Hold](#hold), so none of a
+  dump's other calls is made), and 2 s for the dump's line;
+- one live-core request, refused with no call made ([Live Core](#live-core)).
+
+A hold's deadline is therefore passed by at most 16 s. A fault that memmgr redirects while crashd
+writes a core or a live core waits on the hold endpoint until that ends, at most the dump's bound,
+60 s, and for a live core the release's 10 s, before its hold begins, since the choice to write was
+made with nothing held.
 
 The lines that follow the decline have one call deadline for all of them, 5 s (`OWED_BOUND`), as
 long as the log library waits for one call to be answered (`LOG_CALL_TIMEOUT_MS`,

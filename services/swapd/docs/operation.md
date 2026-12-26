@@ -44,7 +44,9 @@ other message and answers it `REQUEST_REFUSED`, or `FAULT_REPLY_KILL` when it is
 published SEND on the endpoint carries the client kind, which no row names, so its holder reaches
 nothing. For a fault, swapd reads the bytes the word names (`BLK_READ_REGION` into its restore
 buffer, the slot's byte count in whole blocks) and hands them to memmgr with the word
-(`SWAP_RESTORE`). It resumes the fault (`FAULT_REPLY_RESUME`) on `SUCCESS` or `RESTORE_STALE`, and
+(`SWAP_RESTORE`). It resumes the fault (`FAULT_REPLY_RESUME`) on `SUCCESS` or `RESTORE_STALE`, which
+is memmgr's answer too when the restore found no memory and crashd holds such faults ([memmgr IPC
+Interface](../../memmgr/docs/ipc-interface.md) § Label 41), and
 forwards it (`FAULT_REPLY_FORWARD`) with memmgr's decline word on `RESTORE_DECLINED`. A read the
 device fails is made again, three reads in all (`READ_TRIES`); a slot swapd cannot read, a word that
 names no slot of the partition, and swapd's own malformed request (`INVALID_ARGUMENT`) forward the

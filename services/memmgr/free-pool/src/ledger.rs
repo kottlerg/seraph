@@ -64,6 +64,7 @@
 //! weights).
 
 use core::cell::Cell;
+use core::num::NonZeroU16;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::aa;
@@ -7428,6 +7429,43 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             .then_some(n)
     }
 
+    /// Leave `code`, which a restore of the on-disk chunk the slot word `word`
+    /// names was declined with for want of memory, for the chunk's next fault
+    /// ([`Ledger::take_decline`]), over one left before. `false`, with nothing
+    /// changed, when the word names no such chunk ([`Ledger::on_disk_named`]).
+    pub fn leave_decline(&mut self, word: u64, code: NonZeroU16) -> bool
+    {
+        let Some((idx, n)) = self.on_disk_named(word).and_then(|n| self.disk_at(n.slot))
+        else
+        {
+            return false;
+        };
+        self.arena.set_node(
+            idx,
+            Node::Disk(DiskNode {
+                declined: Some(code),
+                ..n
+            }),
+        );
+        true
+    }
+
+    /// Take the code [`Ledger::leave_decline`] left on the disk node `idx`, so
+    /// one fault alone is answered with it.
+    pub fn take_decline(&mut self, idx: NodeIdx) -> Option<NonZeroU16>
+    {
+        let n = self.disk_node(idx)?;
+        let code = n.declined?;
+        self.arena.set_node(
+            idx,
+            Node::Disk(DiskNode {
+                declined: None,
+                ..n
+            }),
+        );
+        Some(code)
+    }
+
     /// Begin the restore of the compressed, writing or on-disk chunk holding
     /// `page_base` in region `reg` of `rec` onto `runs`, a raw chunk's on
     /// disk included (one raw or writing raw keeps its runs and is mapped back
@@ -7754,6 +7792,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             slot: 0,
             len,
             state: DiskState::Writing,
+            declined: None,
         };
         let idx = self
             .arena
@@ -19795,6 +19834,44 @@ mod tests
         let later = crate::disk::slot_word(slot, 1000, 42);
         assert_eq!(l.on_disk_named(later).map(|n| n.page_base), Some(other));
         assert_eq!(l.chunk_at(reg, other).state(), ChunkState::OnDisk);
+    }
+
+    // Defect guarded: a restore's decline that answers more than one fault, so
+    // the chunk is never read again once its memory is back, or that reaches
+    // another chunk, the next to take the slot.
+    #[test]
+    fn a_restores_decline_answers_the_next_fault_of_its_chunk_alone()
+    {
+        const DRAW: NonZeroU16 = NonZeroU16::new(11).unwrap();
+        const PAGE: NonZeroU16 = NonZeroU16::new(7).unwrap();
+        let (mut l, rec, reg) = disk_ledger();
+        let slot = l.begin_write(rec, reg, BASE, 41, 1000, None).unwrap();
+        let word = crate::disk::slot_word(slot, 1000, 41);
+        // In flight, the chunk is not on disk.
+        assert!(!l.leave_decline(word, DRAW));
+        assert_eq!(l.finish_write(slot, |_| true), Ok(3));
+        let (disk, n) = l.disk_at(slot).unwrap();
+        assert_eq!(l.take_decline(disk), None);
+        // The later decline stands, for one fault, and the chunk's seal and
+        // slot are untouched.
+        assert!(l.leave_decline(word, DRAW));
+        assert!(l.leave_decline(word, PAGE));
+        assert_eq!(l.take_decline(disk), Some(PAGE));
+        assert_eq!(l.take_decline(disk), None);
+        assert_eq!(l.on_disk_named(word), Some(n));
+        // One left when the chunk is restored goes with its node.
+        assert!(l.leave_decline(word, DRAW));
+        let (cap, pages, phys) = take(&mut l, 16, crate::Fit::Contiguous);
+        assert_eq!(
+            l.restore_chunk(rec, reg, BASE, &[frame(cap, pages, phys, BASE)]),
+            Ok(0)
+        );
+        assert!(!l.leave_decline(word, DRAW));
+        let other = BASE + crate::CHUNK_BYTES;
+        assert_eq!(l.begin_write(rec, reg, other, 42, 1000, None), Ok(slot));
+        assert_eq!(l.finish_write(slot, |_| true), Ok(3));
+        let (disk, _) = l.disk_at(slot).unwrap();
+        assert_eq!(l.take_decline(disk), None);
     }
 
     #[test]

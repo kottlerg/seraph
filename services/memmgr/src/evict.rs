@@ -364,8 +364,9 @@ fn compress_job(slot: usize)
     // SAFETY: the loop mapped each backed page of the chunk at its offset in
     // the slot's input window before it posted the job, and unmaps it only
     // once the job is done. No code of memmgr writes a process's backed page,
-    // and the one other read of a chunk's runs, a capture's (`read_raw`), which
-    // can run meanwhile, loads atomically.
+    // and every other read of a chunk's runs, which can run meanwhile
+    // (`read_raw`, and a synchronous eviction's `compress`), loads
+    // atomically.
     let len = unsafe { compress(backed, input_va(slot), out, scratch) };
     if let Some(r) = RESULT.get(slot)
     {
@@ -999,8 +1000,9 @@ fn evict_now(l: &mut MemLedger, v: &Victim, need: Need)
     let mut scratch = SYNC_SCRATCH.claim();
     // SAFETY: `begin` mapped each backed page of the chunk at its offset in
     // the slot's input window, which is unmapped below. No code of memmgr
-    // writes a process's backed page, and this thread holds G, so no other
-    // read of the chunk's runs runs meanwhile.
+    // writes a process's backed page. The worker may still be reading these
+    // frames, for a stale job of the same chunk that a fault mapped back, and
+    // loads them atomically; G keeps `read_raw` out.
     let len = unsafe { compress(backed, input_va(SYNC_SLOT), out, &mut scratch) };
     // SAFETY: the window is memmgr's own zone, mapped for this eviction alone.
     let _ = unsafe { syscall::mem_unmap(self_aspace(), input_va(SYNC_SLOT), CHUNK_PAGES) };
@@ -1940,8 +1942,8 @@ pub(crate) fn read_raw(
             // SAFETY: each backed page of the chunk lies in one of its runs,
             // mapped above at its offset in the window until the unmap below.
             // A process or a device that maps the page may write it meanwhile;
-            // no code of memmgr writes it, and the one other read of it, the
-            // compression worker's (`compress`), loads atomically.
+            // no code of memmgr writes it, and every other read of it
+            // (`compress`) loads atomically.
             let source = unsafe { PeerMemory::new(from as *const u8, PAGE_BYTES) };
             source.read(0, to).ok()?;
         }

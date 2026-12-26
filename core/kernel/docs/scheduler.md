@@ -881,11 +881,12 @@ switches straight to the passed thread, with no link into the front segment and 
 the thread linked there would be the next one dispatched: no RT thread is queued on the CPU, no
 earlier pass waits there nor a thread that gave way and is due, and no thread at the tail is due (§
 Run Queue Structure, "The due point"). Otherwise the thread is linked as the pass links it, and the
-selection runs as for any other wake. An affinity change, a hold or an exit that reaches the thread
-between the wake and its dispatch makes it be linked as a wake made at that moment would link it,
-and the CPU runs its idle thread, which selects at once. The order in which the CPU runs its threads
-is the one the link and the selection give ([scheduling-internals.md](scheduling-internals.md) §
-Wake Protocol Invariants, "The direct switch").
+selection runs as for any other wake. A priority or affinity change, a hold or an exit that reaches
+the thread between the wake and its dispatch makes it be linked as a wake made at that moment would
+link it, and the CPU runs its idle thread, which selects at once. The order in which the CPU runs
+its threads is the one the link and the selection give
+([scheduling-internals.md](scheduling-internals.md) § Wake Protocol Invariants, "The direct
+switch").
 
 A reply to a fair caller whose hard affinity names a CPU other than the server's passes the caller
 home, while its turn lasts (a hint other than `WakeHint::None`): the caller is linked into the front

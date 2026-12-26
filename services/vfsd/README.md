@@ -79,19 +79,19 @@ vfsd/
   request waits on another's IPC only through a lock: a `GET_SWAP_PARTITION`
   on the discovery lock and the swap lock, held across a discovery of new
   disks and two calls to the block driver (`BLK_RETIRE_PARTITION`,
-  `REGISTER_PARTITION`), and a `PATH_ROOT` or `OWNER_ROOT` on the lock under
-  which a session's driver endpoint is made, held across one request to memmgr
-  and one bounded call to a filesystem driver. None of those servers calls the
-  service endpoint, so the thread count is a concurrency knob, not a
-  correctness bound. `MOUNT` mounts the root or the data role at a path,
-  resolved as the self-mount resolves it, gated on the `MOUNT_AUTHORITY` badge
-  right, as the request table gates every label of the endpoint; root, `/esp`,
-  and the data paths are self-mounted, and svctest and the hotplug-check
-  fixture (disk mode) are its only in-tree callers. `UNMOUNT`, on the same
-  badge right, removes a mount below `/`: it asks the driver to unmount
-  (refused `BUSY` while a file is open, unless forced), tears the driver down,
-  and leaves the path falling through to the root filesystem, apart from
-  `/data/owners`, which stays sealed and empty
+  `REGISTER_PARTITION`). A `PATH_ROOT` or `OWNER_ROOT` waits, bounded, for
+  another request that is making the same session's endpoint to a driver, and
+  for no other session's. None of those servers calls the service endpoint, so
+  the thread count is a concurrency knob, not a correctness bound. `MOUNT`
+  mounts the root or the data role at a path, resolved as the self-mount
+  resolves it, gated on the `MOUNT_AUTHORITY` badge right, as the request
+  table gates every label of the endpoint; root, `/esp`, and the data paths
+  are self-mounted, and svctest and the hotplug-check fixture (disk mode) are
+  its only in-tree callers. `UNMOUNT`, on the same badge right, removes a
+  mount below `/`: it asks the driver to unmount (refused `BUSY` while a file
+  is open, unless forced), tears the driver down, and leaves the path falling
+  through to the root filesystem, apart from `/data/owners`, which stays
+  sealed and empty
   ([`docs/namespace-composition.md`](docs/namespace-composition.md#sealed-nodes)
   § Sealed nodes). See
   [`docs/vfs-ipc-interface.md`](docs/vfs-ipc-interface.md) and

@@ -45,6 +45,12 @@
 //!   set vfsd serves the session from still reports. vfsd's receive threads
 //!   all come to wait again with the call still queued, rather than taking the
 //!   report over and over, and a second session of the set is served.
+//! - `vfsd_session_silent_driver`: with every thread of the `/esp` driver
+//!   suspended, a `PATH_ROOT` at `/esp` holds one session's first reach of
+//!   that driver under way. Meanwhile a walk of a second session, which holds
+//!   its endpoint to the root filesystem, and the first reach of the root
+//!   filesystem by a third are answered within [`UNSTALLED`]. The `PATH_ROOT`
+//!   succeeds once the driver runs again.
 //! - `vfsd_session_driver_sets`: [`SET_AND_ONE`] sessions, more than one
 //!   receive set of fatfs's per-session endpoints holds, each reach the
 //!   `/data/owners` driver on an endpoint of their own and are served; the
@@ -140,6 +146,10 @@ pub fn phases() -> &'static [Phase]
             run: receive_revoked_phase,
         },
         Phase {
+            name: "vfsd_session_silent_driver",
+            run: silent_driver_phase,
+        },
+        Phase {
             name: "vfsd_session_driver_sets",
             run: driver_sets_phase,
         },
@@ -219,6 +229,15 @@ const SET_AND_ONE: usize = 65;
 /// How long [`driver_restart_phase`] waits, at most, for vfsd's restart of
 /// the `/data/owners` driver. A test wait bound, long against a restart.
 const RESTART_WAIT: Duration = Duration::from_secs(30);
+
+/// The name vfsd gives the driver of its `/esp` mount (`LIST_PROCESSES`).
+const ESP_DRIVER_NAME: &[u8] = b"fatfs:/esp";
+
+/// How long a session's walk may take, at most, while another session waits on
+/// a silent driver: half the bound vfsd ends that wait by
+/// (docs/limits.md § vfsd and namespace, `FALLTHROUGH_TIMEOUT_MS`), so a walk
+/// that waited for it fails.
+const UNSTALLED: Duration = Duration::from_secs(5);
 
 /// How many looks in a row, [`LOOK_INTERVAL`] apart, must find the same number
 /// of vfsd's threads waiting on a wait set for the number to be settled.
@@ -1067,6 +1086,79 @@ fn receive_revoked_phase(caps: &Caps)
     std::os::seraph::log!(
         "{phase}: vfsd's {before} threads on a wait set waited again with a call queued on an \
          endpoint whose receive side was revoked"
+    );
+}
+
+/// See the module documentation.
+fn silent_driver_phase(caps: &Caps)
+{
+    let phase = "vfsd_session_silent_driver";
+    let minter = minter_of(caps, phase);
+    let authority = caps.debug_authority;
+    assert_ne!(authority, 0, "{phase}: no debug authority");
+    let first = open(minter, phase);
+    let [second, third] = [open(minter, phase), open(minter, phase)];
+    let [reached, unreached] = [&second, &third]
+        .map(|session| path_root(minter, session, "/", ALL, vfsd_errors::SUCCESS).unwrap_or(0));
+    // `/` is synthetic, and `system` in it is the root filesystem's.
+    assert_dir(reached, "system", "the second session's first walk");
+    let first_node = first.node;
+    let record = node_usage(first_node, phase).2;
+
+    let driver = super::crash::badge_named(authority, ESP_DRIVER_NAME)
+        .unwrap_or_else(|| panic!("{phase}: no driver of /esp is listed"));
+    let threads = threads_of(authority, driver, phase);
+    let silent = Suspended::new(&threads, phase);
+    let begun = Instant::now();
+    let waiting = std::thread::spawn(move || {
+        let root = path_root(minter, &first, "/esp", ALL, vfsd_errors::SUCCESS).unwrap_or(0);
+        (first, root)
+    });
+    // The first reach charges the session's node before it asks the driver.
+    let started = Instant::now();
+    while node_usage(first_node, phase).2 == record
+    {
+        assert!(
+            started.elapsed() < SETTLE_WAIT,
+            "{phase}: the first session's reach of the /esp driver never began"
+        );
+        std::thread::yield_now();
+    }
+    for (root, shown) in [
+        (reached, "a session that reaches the root driver"),
+        (unreached, "a session's first reach of the root driver"),
+    ]
+    {
+        let asked = Instant::now();
+        assert_dir(root, "system", shown);
+        let took = asked.elapsed();
+        assert!(
+            took < UNSTALLED,
+            "{phase}: {shown} was answered after {took:?}, another session waiting on a silent \
+             driver"
+        );
+    }
+    assert!(
+        !waiting.is_finished(),
+        "{phase}: PATH_ROOT /esp was answered with its driver suspended"
+    );
+    let held = begun.elapsed();
+    drop(silent);
+    let (first, esp) = waiting
+        .join()
+        .unwrap_or_else(|_| panic!("{phase}: PATH_ROOT /esp failed once its driver ran again"));
+    assert_live_dir(esp, "the /esp root once its driver runs again");
+    for cap in threads.into_iter().chain([esp, reached, unreached])
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    for session in [&first, &second, &third]
+    {
+        end(minter, session, phase);
+    }
+    std::os::seraph::log!(
+        "{phase}: two sessions walked the root filesystem while a third waited on a silent driver \
+         for {held:?}"
     );
 }
 

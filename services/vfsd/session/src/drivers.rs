@@ -30,6 +30,13 @@
 //! Each row also holds the session's run (`R`): the pages, charged to the
 //! session, that its endpoints are retyped from, taken at its first reach of
 //! a driver and given back at its end.
+//!
+//! Makings are independent of each other: one caller makes a session's
+//! endpoint to one instance, and one its run, while others make other
+//! sessions' and other instances', and a reach that finds what it needs being
+//! made by another caller is told so ([`Reach::Busy`]) and waits for that one
+//! making alone. Each making carries a ticket never given again, so one freed
+//! under its maker finishes or abandons no later making of the same endpoint.
 
 use alloc::vec::Vec;
 
@@ -55,8 +62,12 @@ pub const fn run_pages(class: u64) -> u64
 /// One entry of a session's row.
 enum Entry<C>
 {
-    /// Being made for the driver instance, by the holder of its [`Making`].
-    Making(u64),
+    /// Being made for the driver instance, by the holder of the [`Making`]
+    /// of this ticket.
+    Making
+    {
+        instance: u64, ticket: u64
+    },
     /// Made for the driver instance: its caps.
     Live(u64, C),
 }
@@ -67,9 +78,19 @@ impl<C> Entry<C>
     {
         match *self
         {
-            Self::Making(instance) | Self::Live(instance, _) => instance,
+            Self::Making { instance, .. } | Self::Live(instance, _) => instance,
         }
     }
+}
+
+/// A session's run in its row.
+enum RunSlot<R>
+{
+    /// None yet.
+    Absent,
+    /// Being taken by the holder of the [`TakingRun`] of this ticket.
+    Taking(u64),
+    Held(R),
 }
 
 /// One session's endpoints to drivers, and its run.
@@ -78,7 +99,7 @@ struct Row<C, R>
     /// The open session the row is held for; `None` while none is.
     session: Option<SessionId>,
     entries: Vec<Entry<C>>,
-    run: Option<R>,
+    run: RunSlot<R>,
 }
 
 /// An endpoint [`Drivers::reach`] took a making entry for, which
@@ -90,27 +111,33 @@ pub struct Making
 {
     session: SessionId,
     instance: u64,
+    ticket: u64,
 }
 
-impl Making
+/// A session's run [`Drivers::reach`] left the caller to take, which
+/// [`Drivers::set_run`] stores or [`Drivers::abandon_run`] leaves for the
+/// next reach to take. Neither copied nor cloned, as [`Making`].
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct TakingRun
 {
-    /// The driver instance the endpoint is made for.
-    #[must_use]
-    pub const fn instance(&self) -> u64
-    {
-        self.instance
-    }
+    session: SessionId,
+    ticket: u64,
 }
 
 /// What [`Drivers::reach`] found.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Reach<'a, C>
+pub enum Reach
 {
-    /// The session's live endpoint to the instance.
-    Found(&'a C),
+    /// The session holds a live endpoint to the instance ([`Drivers::live`]).
+    Found,
+    /// None, and no run to make it from: the caller takes the run with the
+    /// token, then reaches again.
+    TakeRun(TakingRun),
     /// None: the caller makes it and finishes it with the token.
     Make(Making),
-    /// Another caller is making it.
+    /// Another caller is making it, or taking the session's run: the caller
+    /// reaches again once that making ended.
     Busy,
     /// The session holds [`MAX_SESSION_DRIVERS`] endpoints, live or making.
     Full,
@@ -123,6 +150,9 @@ pub enum Reach<'a, C>
 pub struct Drivers<C, R>
 {
     rows: Vec<Row<C, R>>,
+    /// The ticket the last making took. A `u64` counted up once a making
+    /// does not come round.
+    tickets: u64,
 }
 
 impl<C, R> Drivers<C, R>
@@ -136,9 +166,9 @@ impl<C, R> Drivers<C, R>
         rows.extend((0..MAX_SESSIONS).map(|_| Row {
             session: None,
             entries: Vec::new(),
-            run: None,
+            run: RunSlot::Absent,
         }));
-        Some(Self { rows })
+        Some(Self { rows, tickets: 0 })
     }
 
     /// Session `session` opened: take its slot's row for it. What the row
@@ -174,54 +204,101 @@ impl<C, R> Drivers<C, R>
     }
 
     /// Session `session`'s endpoint to driver instance `instance`: found
-    /// live, or a making entry taken for the caller, within the bound.
-    pub fn reach(&mut self, session: SessionId, instance: u64) -> Reach<'_, C>
+    /// live, or a making entry taken for the caller, within the bound, once
+    /// the session holds its run.
+    pub fn reach(&mut self, session: SessionId, instance: u64) -> Reach
     {
+        let ticket = self.tickets.wrapping_add(1);
         let Some(row) = self.row_of_mut(session)
         else
         {
             return Reach::Closed;
         };
-        let Some(index) = row.entries.iter().position(|e| e.instance() == instance)
-        else
+        match row.entries.iter().find(|e| e.instance() == instance)
         {
-            if row.entries.len() >= MAX_SESSION_DRIVERS || row.entries.try_reserve(1).is_err()
-            {
-                return Reach::Full;
-            }
-            row.entries.push(Entry::Making(instance));
-            return Reach::Make(Making { session, instance });
-        };
-        match row.entries.get(index)
-        {
-            Some(Entry::Live(_, caps)) => Reach::Found(caps),
-            Some(Entry::Making(_)) | None => Reach::Busy,
+            Some(Entry::Live(..)) => return Reach::Found,
+            Some(Entry::Making { .. }) => return Reach::Busy,
+            None =>
+            {}
         }
+        let taken = match row.run
+        {
+            RunSlot::Taking(_) => return Reach::Busy,
+            RunSlot::Absent =>
+            {
+                row.run = RunSlot::Taking(ticket);
+                Reach::TakeRun(TakingRun { session, ticket })
+            }
+            RunSlot::Held(_) =>
+            {
+                if row.entries.len() >= MAX_SESSION_DRIVERS || row.entries.try_reserve(1).is_err()
+                {
+                    return Reach::Full;
+                }
+                row.entries.push(Entry::Making { instance, ticket });
+                Reach::Make(Making {
+                    session,
+                    instance,
+                    ticket,
+                })
+            }
+        };
+        self.tickets = ticket;
+        taken
     }
 
     /// The run of session `session`, if it holds one.
     #[must_use]
     pub fn run(&self, session: SessionId) -> Option<&R>
     {
-        self.row_of(session)?.run.as_ref()
+        match &self.row_of(session)?.run
+        {
+            RunSlot::Held(run) => Some(run),
+            RunSlot::Absent | RunSlot::Taking(_) => None,
+        }
     }
 
-    /// Give open session `session` the run `run`.
+    /// The run slot `taking` was given for, while it still waits for that
+    /// taking.
+    fn taken_run(&mut self, taking: &TakingRun) -> Option<&mut RunSlot<R>>
+    {
+        self.row_of_mut(taking.session)
+            .map(|row| &mut row.run)
+            .filter(|run| matches!(run, RunSlot::Taking(ticket) if *ticket == taking.ticket))
+    }
+
+    /// Give the session of `taking` the run `run`.
     ///
     /// # Errors
     ///
-    /// `run` back, for the caller to give back, when the session is not
-    /// open (it ended) or holds a run already.
-    pub fn set_run(&mut self, session: SessionId, run: R) -> Result<(), R>
+    /// `run` back, for the caller to give back, when the session ended
+    /// meanwhile.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the token is taken, so the taking it names has one handle until this call"
+    )]
+    pub fn set_run(&mut self, taking: TakingRun, run: R) -> Result<(), R>
     {
-        match self.row_of_mut(session)
+        let Some(slot) = self.taken_run(&taking)
+        else
         {
-            Some(row) if row.run.is_none() =>
-            {
-                row.run = Some(run);
-                Ok(())
-            }
-            Some(_) | None => Err(run),
+            return Err(run);
+        };
+        *slot = RunSlot::Held(run);
+        Ok(())
+    }
+
+    /// Leave the run of the session of `taking` for the next reach to take:
+    /// none was given.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the token is taken, so the taking it names has one handle until this call"
+    )]
+    pub fn abandon_run(&mut self, taking: TakingRun)
+    {
+        if let Some(slot) = self.taken_run(&taking)
+        {
+            *slot = RunSlot::Absent;
         }
     }
 
@@ -237,8 +314,7 @@ impl<C, R> Drivers<C, R>
     )]
     pub fn finish(&mut self, making: Making, caps: C) -> Result<(), C>
     {
-        let Making { session, instance } = making;
-        let Some(row) = self.row_of_mut(session)
+        let Some(row) = self.row_of_mut(making.session)
         else
         {
             return Err(caps);
@@ -246,12 +322,12 @@ impl<C, R> Drivers<C, R>
         let Some(entry) = row
             .entries
             .iter_mut()
-            .find(|e| matches!(e, Entry::Making(i) if *i == instance))
+            .find(|e| matches!(e, Entry::Making { ticket, .. } if *ticket == making.ticket))
         else
         {
             return Err(caps);
         };
-        *entry = Entry::Live(instance, caps);
+        *entry = Entry::Live(making.instance, caps);
         Ok(())
     }
 
@@ -262,7 +338,7 @@ impl<C, R> Drivers<C, R>
         self.row_of(session)?.entries.iter().find_map(|e| match e
         {
             Entry::Live(i, caps) if *i == instance => Some(caps),
-            Entry::Live(..) | Entry::Making(_) => None,
+            Entry::Live(..) | Entry::Making { .. } => None,
         })
     }
 
@@ -276,7 +352,7 @@ impl<C, R> Drivers<C, R>
         if let Some(row) = self.row_of_mut(making.session)
         {
             row.entries
-                .retain(|e| !matches!(e, Entry::Making(i) if *i == making.instance));
+                .retain(|e| !matches!(e, Entry::Making { ticket, .. } if *ticket == making.ticket));
         }
     }
 
@@ -320,7 +396,11 @@ impl<C, R> Drivers<C, R>
                 each(caps);
             }
         }
-        row.run.take()
+        match core::mem::replace(&mut row.run, RunSlot::Absent)
+        {
+            RunSlot::Held(run) => Some(run),
+            RunSlot::Absent | RunSlot::Taking(_) => None,
+        }
     }
 
     /// How many entries, live or making, session `session` holds.
@@ -356,6 +436,19 @@ mod tests
         session
     }
 
+    /// A started session that holds the run `run`.
+    fn running(t: &mut Drivers<u64, u64>, slot: u16, generation: u32, run: u64) -> SessionId
+    {
+        let session = started(t, slot, generation);
+        let Reach::TakeRun(taking) = t.reach(session, 0)
+        else
+        {
+            panic!("a fresh session holds no run");
+        };
+        assert_eq!(t.set_run(taking, run), Ok(()));
+        session
+    }
+
     fn made(t: &mut Drivers<u64, u64>, session: SessionId, instance: u64, caps: u64)
     {
         let Reach::Make(making) = t.reach(session, instance)
@@ -384,19 +477,124 @@ mod tests
     fn an_endpoint_is_made_once_and_found_after()
     {
         let mut t = table();
-        let s = started(&mut t, 3, 1);
+        let s = running(&mut t, 3, 1, 300);
         let Reach::Make(making) = t.reach(s, 10)
         else
         {
             panic!("first reach makes");
         };
-        assert_eq!(making.instance(), 10);
         assert_eq!(t.reach(s, 10), Reach::Busy);
         assert_eq!(t.live(s, 10), None, "a making entry is not served");
         assert_eq!(t.finish(making, 100), Ok(()));
-        assert_eq!(t.reach(s, 10), Reach::Found(&100));
+        assert_eq!(t.reach(s, 10), Reach::Found);
         assert_eq!(t.live(s, 10), Some(&100));
         assert_eq!(t.count(s), 1);
+    }
+
+    // Defect caught: an endpoint being made for one driver, which may not
+    // answer, holding up a session that needs another driver's, or none.
+    #[test]
+    fn a_making_holds_up_only_who_needs_it()
+    {
+        let mut t = table();
+        let (a, b) = (running(&mut t, 1, 1, 300), running(&mut t, 2, 1, 301));
+        made(&mut t, a, 7, 70);
+        let Reach::Make(silent) = t.reach(b, 8)
+        else
+        {
+            panic!("b has none");
+        };
+        assert_eq!(t.reach(a, 7), Reach::Found);
+        assert!(matches!(t.reach(a, 8), Reach::Make(_)), "a's own endpoint");
+        assert!(matches!(t.reach(b, 7), Reach::Make(_)), "b's to another");
+        assert_eq!(t.reach(b, 8), Reach::Busy);
+        assert_eq!(t.finish(silent, 80), Ok(()));
+        assert_eq!(t.reach(b, 8), Reach::Found);
+    }
+
+    // Defect caught: a maker whose entry was freed under it, still waiting for
+    // its driver, finishing or freeing the entry another maker took since.
+    #[test]
+    fn a_freed_making_touches_no_later_one_of_the_same_endpoint()
+    {
+        let mut t = table();
+        let s = running(&mut t, 1, 1, 300);
+        for finishes in [true, false]
+        {
+            let Reach::Make(freed) = t.reach(s, 7)
+            else
+            {
+                panic!("none yet");
+            };
+            t.instance_gone(7, |_| panic!("none is live"));
+            let Reach::Make(later) = t.reach(s, 7)
+            else
+            {
+                panic!("the freed entry is free");
+            };
+            if finishes
+            {
+                assert_eq!(t.finish(freed, 70), Err(70));
+            }
+            else
+            {
+                t.abandon(freed);
+            }
+            assert_eq!(t.reach(s, 7), Reach::Busy, "the later making stands");
+            assert_eq!(t.finish(later, 71), Ok(()));
+            assert_eq!(t.live(s, 7), Some(&71));
+            t.instance_gone(7, |_| ());
+        }
+    }
+
+    // Defect caught: two runs taken for one session, the second leaking or
+    // replacing pages its endpoints live in.
+    #[test]
+    fn a_run_is_taken_once_and_again_only_when_it_was_abandoned()
+    {
+        let mut t = table();
+        let s = started(&mut t, 1, 1);
+        let Reach::TakeRun(first) = t.reach(s, 7)
+        else
+        {
+            panic!("no run yet");
+        };
+        assert_eq!(t.reach(s, 7), Reach::Busy);
+        assert_eq!(t.reach(s, 8), Reach::Busy);
+        assert_eq!(t.run(s), None);
+        t.abandon_run(first);
+        let Reach::TakeRun(second) = t.reach(s, 7)
+        else
+        {
+            panic!("the abandoned run is to take");
+        };
+        assert_eq!(t.set_run(second, 300), Ok(()));
+        assert_eq!(t.run(s), Some(&300));
+        assert!(matches!(t.reach(s, 7), Reach::Make(_)));
+    }
+
+    // Defect caught: the run of a session that ended while it was taken kept
+    // with no owner, or given to the session that opened in its slot.
+    #[test]
+    fn a_run_taken_across_the_sessions_end_goes_back()
+    {
+        let mut t = table();
+        let old = started(&mut t, 1, 1);
+        let Reach::TakeRun(taking) = t.reach(old, 7)
+        else
+        {
+            panic!("no run yet");
+        };
+        assert_eq!(t.end(old, |_| panic!("no endpoint")), None);
+        let new = started(&mut t, 1, 2);
+        let Reach::TakeRun(theirs) = t.reach(new, 7)
+        else
+        {
+            panic!("the new session's own");
+        };
+        assert_eq!(t.set_run(taking, 300), Err(300));
+        assert_eq!(t.set_run(theirs, 301), Ok(()));
+        assert_eq!(t.run(new), Some(&301));
     }
 
     // Defect caught: a session reaching more drivers than the bound, making
@@ -405,7 +603,7 @@ mod tests
     fn the_bound_counts_making_entries_and_refuses_the_next()
     {
         let mut t = table();
-        let s = started(&mut t, 0, 1);
+        let s = running(&mut t, 0, 1, 300);
         for instance in 0..MAX_SESSION_DRIVERS as u64 - 1
         {
             made(&mut t, s, instance, instance);
@@ -426,7 +624,7 @@ mod tests
     fn an_instance_gone_takes_its_endpoints_and_fails_its_makes()
     {
         let mut t = table();
-        let (a, b) = (started(&mut t, 1, 1), started(&mut t, 2, 1));
+        let (a, b) = (running(&mut t, 1, 1, 300), running(&mut t, 2, 1, 301));
         made(&mut t, a, 7, 70);
         made(&mut t, a, 8, 80);
         let Reach::Make(making) = t.reach(b, 7)
@@ -452,10 +650,8 @@ mod tests
     fn an_end_takes_every_endpoint_and_the_run_and_fails_its_makes()
     {
         let mut t = table();
-        let old = started(&mut t, 5, 1);
+        let old = running(&mut t, 5, 1, 500);
         made(&mut t, old, 1, 10);
-        assert_eq!(t.set_run(old, 500), Ok(()));
-        assert_eq!(t.set_run(old, 501), Err(501), "one run per session");
         assert_eq!(t.run(old), Some(&500));
         let Reach::Make(making) = t.reach(old, 2)
         else
@@ -468,18 +664,16 @@ mod tests
         assert_eq!(t.finish(making, 20), Err(20));
         assert_eq!(t.run(old), None);
         assert_eq!(
-            t.set_run(old, 502),
-            Err(502),
-            "an ended session takes no run"
-        );
-        assert_eq!(
             t.reach(old, 1),
             Reach::Closed,
             "an ended session reaches nothing"
         );
         let new = started(&mut t, 5, 2);
         assert_eq!(t.live(new, 1), None);
-        assert!(matches!(t.reach(new, 1), Reach::Make(_)));
+        assert!(
+            matches!(t.reach(new, 1), Reach::TakeRun(_)),
+            "the new session takes a run of its own"
+        );
         assert_eq!(
             t.reach(old, 1),
             Reach::Closed,
@@ -497,9 +691,8 @@ mod tests
         let mut t = table();
         let never = id(4, 1);
         assert_eq!(t.reach(never, 1), Reach::Closed);
-        assert_eq!(t.set_run(never, 9), Err(9));
         let next = started(&mut t, 4, 2);
-        assert!(matches!(t.reach(next, 1), Reach::Make(_)));
+        assert!(matches!(t.reach(next, 1), Reach::TakeRun(_)));
     }
 
     // Defect caught: a row an earlier session left (its end missed) leaking
@@ -508,9 +701,8 @@ mod tests
     fn a_start_ends_what_an_earlier_session_left()
     {
         let mut t = table();
-        let old = started(&mut t, 6, 1);
+        let old = running(&mut t, 6, 1, 600);
         made(&mut t, old, 3, 30);
-        assert_eq!(t.set_run(old, 600), Ok(()));
         let mut ended = Vec::new();
         assert_eq!(t.start(id(6, 2), |caps| ended.push(caps)), Some(600));
         assert_eq!(ended, [30]);

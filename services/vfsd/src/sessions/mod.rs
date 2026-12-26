@@ -32,10 +32,10 @@
 //! Every cap a session reaches a filesystem driver through is minted on an
 //! endpoint vfsd made for that session and driver ([`drivers`]): a walk's
 //! crossing of a mount, a lookup relayed to the root filesystem, and an
-//! anchor's walk ([`enter`]). One such endpoint is made at a time, under
-//! [`Sessions::making`], which is taken inside neither lock.
+//! anchor's walk ([`enter`]). No lock is held while one is made.
 //!
-//! The calls to drivers one request makes end together by the request's one
+//! The calls to drivers one request makes, and its wait for an endpoint
+//! another request is making, end together by the request's one
 //! [`Deadline`], taken as the request is received; an `OWNER_ROOT` alone, which
 //! writes, has one for each directory it walks to or makes
 //! ([`owner_directory`]).
@@ -82,7 +82,7 @@ use crate::{OWNERS_PATH, VfsdRuntime, delete_caps};
 mod drivers;
 
 pub(crate) use drivers::instance_gone;
-use drivers::{Driver, Endpoint, Run, Unreached};
+use drivers::{Driver, Endpoint, Run, Settled, Unreached};
 
 /// How long a set's receive thread waits before it serves on from a stray set
 /// it could not replace, so the member it cannot take out does not spin it. A
@@ -131,10 +131,9 @@ pub struct Sessions
     /// [`renew_set`]), so one is at a time; taken inside neither `state` nor
     /// `VfsdRuntime::root_backend`.
     set_making: Locked<()>,
-    /// Held while a session's endpoint to a driver is made
-    /// (`drivers::reach`), so one is made at a time; taken inside neither
-    /// `state` nor `VfsdRuntime::root_backend`.
-    making: Locked<()>,
+    /// The makings of endpoints to drivers that have ended
+    /// (`drivers::reach`).
+    settled: Settled,
     /// First VA of the window that maps the record pages: slot `s`'s page
     /// lies at `window + s * PAGE_SIZE`. Reserved for the process's life.
     window: u64,
@@ -167,7 +166,7 @@ impl Sessions
                 sets,
             }),
             set_making: Locked::new(()),
-            making: Locked::new(()),
+            settled: Settled::new(),
             window,
             aspace,
             owners_node,
@@ -633,6 +632,8 @@ fn close(rt: &VfsdRuntime, minter: Minter, id: SessionId) -> Option<(Closed, End
     });
     let held = state.serving.close(id, (record, caps));
     drop(state);
+    // A making the end freed ended there, whatever its maker still does.
+    sessions.settled.note();
     if stray
     {
         std::os::seraph::log!(warn: "session: a receive side could not leave its wait set");

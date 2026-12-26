@@ -28,20 +28,24 @@
 //!
 //! The records are `session::drivers::Drivers`, under `Sessions::state`
 //! with the table, taken for a session when it opens and freed when it ends.
-//! One endpoint is made at a time, under `Sessions::making`, which is held
-//! across the run's request, the retype and the driver's call, and taken
-//! inside neither lock. A parent is used only under `Sessions::state`, so
-//! no end deletes it under a use; a cap derived from it and used after the
-//! lock is let go is ended by the parent's revoke, and its handle then fails
-//! closed.
+//! No lock is held across the run's request to memmgr or a call to a driver:
+//! the entry a request takes to make an endpoint, or the run, marks it as under
+//! way, and another request of the same session that needs it waits for that
+//! alone ([`Settled`]), within its own deadline. A driver that does not answer
+//! so delays only the requests that need an endpoint to it. A parent is used
+//! only under `Sessions::state`, so no end deletes it under a use; a cap
+//! derived from it and used after the lock is let go is ended by the parent's
+//! revoke, and its handle then fails closed.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use ipc::fs_errors;
 use ipc::fs_labels::{self, EndpointReply, EndpointRequest};
 use ipc::vfsd_labels::SessionId;
 use root_backend::Mount;
-use session::drivers::{Reach, run_pages};
+use session::drivers::{Making, Reach, TakingRun, run_pages};
 use syscall_abi::SyscallError;
 
 use super::{release_page, request_pages};
@@ -147,6 +151,66 @@ pub(super) enum Unreached
 /// The key of the next endpoint; never zero, which a driver refuses.
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 
+/// How many makings of endpoints and takings of runs have ended, and where a
+/// request that found one under way ([`Reach::Busy`]) waits for the next end.
+///
+/// The count is read before the record: a making found under way has not ended
+/// yet, so its end, counted after it leaves the record, is past the count read.
+pub(super) struct Settled
+{
+    ended: Mutex<u64>,
+    moved: Condvar,
+}
+
+impl Settled
+{
+    pub(super) const fn new() -> Self
+    {
+        Self {
+            ended: Mutex::new(0),
+            moved: Condvar::new(),
+        }
+    }
+
+    /// The ends counted so far.
+    fn seen(&self) -> u64
+    {
+        *self.ended.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Count an end, already in the record, and wake every waiter.
+    pub(super) fn note(&self)
+    {
+        let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        *ended = ended.wrapping_add(1);
+        drop(ended);
+        self.moved.notify_all();
+    }
+
+    /// Wait until an end past `seen` is counted, for `left` at most. `false`
+    /// when none was in that time.
+    fn wait_past(&self, seen: u64, left: Duration) -> bool
+    {
+        let began = Instant::now();
+        let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        while *ended == seen
+        {
+            let left = left.saturating_sub(began.elapsed());
+            if left.is_zero()
+            {
+                return false;
+            }
+            ended = self
+                .moved
+                .wait_timeout(ended, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(ended);
+        true
+    }
+}
+
 /// Make sure session `id` holds an endpoint to `driver`, made now, by
 /// `deadline`, when it holds none. `driver`'s SEND is kept with a made
 /// endpoint and deleted otherwise.
@@ -163,71 +227,116 @@ pub(super) fn reach(
 ) -> Result<(), Unreached>
 {
     let sessions = &rt.sessions;
-    let _making = sessions.making.lock();
-    let (making, charge) = {
-        let mut state = sessions.lock();
-        let charge = state
-            .table
-            .at(id.slot)
-            .filter(|&(now, _)| now == id)
-            .map(|(_, open)| open.charge);
-        let needs_run = state.drivers.run(id).is_none();
-        match state.drivers.reach(id, driver.instance)
+    let unmade = loop
+    {
+        let seen = sessions.settled.seen();
+        let step = sessions.lock().drivers.reach(id, driver.instance);
+        match step
         {
-            Reach::Found(_) =>
+            Reach::Found => break Ok(()),
+            Reach::Full => break Err(Unreached::Limit),
+            Reach::Closed => break Err(Unreached::Failed),
+            Reach::Busy =>
             {
-                drop(state);
-                driver.drop_unreached();
-                return Ok(());
+                if !sessions.settled.wait_past(seen, deadline.left())
+                {
+                    std::os::seraph::log!(
+                        warn: "session: an endpoint being made was not there within \
+                         {FALLTHROUGH_TIMEOUT_MS} ms, instance={}",
+                        driver.instance
+                    );
+                    break Err(Unreached::Failed);
+                }
             }
-            Reach::Full =>
+            Reach::TakeRun(taking) =>
             {
-                drop(state);
-                driver.drop_unreached();
-                return Err(Unreached::Limit);
+                let taken = take_run(rt, id, taking, ipc_buf);
+                sessions.settled.note();
+                if let Err(unreached) = taken
+                {
+                    break Err(unreached);
+                }
             }
-            // `making` is held, so no other make is under way.
-            Reach::Busy | Reach::Closed =>
+            Reach::Make(making) =>
             {
-                drop(state);
-                driver.drop_unreached();
-                return Err(Unreached::Failed);
+                let made = make_for(rt, id, making, driver, deadline, ipc_buf);
+                sessions.settled.note();
+                return made;
             }
-            Reach::Make(making) => (making, charge.filter(|_| needs_run)),
         }
     };
+    driver.drop_unreached();
+    unmade
+}
+
+/// Take session `id`'s run, as `taking` left this caller to: pages for every
+/// endpoint the session may hold, charged to its node.
+///
+/// # Errors
+///
+/// [`Unreached`], the run left for the next reach to take.
+fn take_run(
+    rt: &VfsdRuntime,
+    id: SessionId,
+    taking: TakingRun,
+    ipc_buf: *mut u64,
+) -> Result<(), Unreached>
+{
+    let sessions = &rt.sessions;
+    // The run's cap is kept until the session ends.
+    if !crate::headroom::hold()
+    {
+        sessions.lock().drivers.abandon_run(taking);
+        return Err(Unreached::Limit);
+    }
+    // The charge handle is read under the lock and used after it: an end
+    // meanwhile deletes it, and its stale handle then fails closed.
+    let charge = sessions
+        .lock()
+        .table
+        .at(id.slot)
+        .filter(|&(now, _)| now == id)
+        .map(|(_, open)| open.charge);
+    let run = charge
+        .zip(run_size())
+        .and_then(|(charge, pages)| request_pages(charge, pages, ipc_buf).ok());
+    let Some((cap, region)) = run
+    else
+    {
+        sessions.lock().drivers.abandon_run(taking);
+        return Err(Unreached::Failed);
+    };
+    let stored = sessions.lock().drivers.set_run(taking, Run { cap, region });
+    stored.map_err(|run| {
+        // The session ended meanwhile.
+        give_back(&run, ipc_buf);
+        Unreached::Failed
+    })
+}
+
+/// Make session `id`'s endpoint to `driver`, as `making` left this caller to,
+/// and hand it to the driver by `deadline`.
+///
+/// # Errors
+///
+/// [`Unreached`], every cap made for the endpoint, and `driver`'s SEND,
+/// deleted.
+fn make_for(
+    rt: &VfsdRuntime,
+    id: SessionId,
+    making: Making,
+    driver: Driver,
+    deadline: Deadline,
+    ipc_buf: *mut u64,
+) -> Result<(), Unreached>
+{
+    let sessions = &rt.sessions;
     // The endpoint's caps are kept until the session ends.
     if !crate::headroom::hold()
     {
         sessions.lock().drivers.abandon(making);
         driver.drop_unreached();
         return Err(Unreached::Limit);
-    }
-    // The charge handle is read under the lock and used after it: an end
-    // meanwhile deletes it, and its stale handle then fails closed.
-    if let Some(charge) = charge
-    {
-        let run = run_size().and_then(|pages| request_pages(charge, pages, ipc_buf).ok());
-        let stored =
-            run.map(|(cap, region)| sessions.lock().drivers.set_run(id, Run { cap, region }));
-        match stored
-        {
-            Some(Ok(())) =>
-            {}
-            Some(Err(run)) =>
-            {
-                give_back(&run, ipc_buf);
-                sessions.lock().drivers.abandon(making);
-                driver.drop_unreached();
-                return Err(Unreached::Failed);
-            }
-            None =>
-            {
-                sessions.lock().drivers.abandon(making);
-                driver.drop_unreached();
-                return Err(Unreached::Failed);
-            }
-        }
     }
     let Some(made) = make(rt, id)
     else
@@ -259,13 +368,13 @@ pub(super) fn reach(
         return Err(unreached);
     }
     let finished = sessions.lock().drivers.finish(making, endpoint);
-    if let Err(endpoint) = finished
-    {
+    finished.map_err(|endpoint| {
         // The session ended, or the driver went, meanwhile.
-        end_endpoints(&[endpoint], &mut Vec::new(), ipc_buf);
-        return Err(Unreached::Failed);
-    }
-    Ok(())
+        let _ = syscall::cap_revoke_all(endpoint.parent);
+        let _ = tell_end(&endpoint, deadline, ipc_buf);
+        forget(&endpoint);
+        Unreached::Failed
+    })
 }
 
 /// The pages of a run at this boot's endpoint debit.
@@ -401,16 +510,8 @@ fn end_endpoints(endpoints: &[Endpoint], failed: &mut Vec<u64>, ipc_buf: *mut u6
         {
             continue;
         }
-        let msg = fs_labels::endpoint_message(&EndpointRequest::End { key: endpoint.key });
-        let reply = Deadline::start().call(endpoint.service, &msg, ipc_buf);
-        let ended = reply.is_ok_and(|reply| {
-            // The reply carries no cap; any it does is deleted unread.
-            super::delete_caps(reply.caps());
-            fs_labels::endpoint_reply(&reply) == Some(EndpointReply::Done)
-        });
-        if !ended
+        if !tell_end(endpoint, Deadline::start(), ipc_buf)
         {
-            std::os::seraph::log!(warn: "session: a driver did not end an endpoint");
             failed.push(endpoint.instance);
         }
     }
@@ -418,6 +519,25 @@ fn end_endpoints(endpoints: &[Endpoint], failed: &mut Vec<u64>, ipc_buf: *mut u6
     {
         forget(endpoint);
     }
+}
+
+/// Tell the driver of `endpoint`, by `deadline`, that vfsd ends it. `false`,
+/// logged, when it did not say it is done.
+fn tell_end(endpoint: &Endpoint, deadline: Deadline, ipc_buf: *mut u64) -> bool
+{
+    let msg = fs_labels::endpoint_message(&EndpointRequest::End { key: endpoint.key });
+    let ended = deadline
+        .call(endpoint.service, &msg, ipc_buf)
+        .is_ok_and(|reply| {
+            // The reply carries no cap; any it does is deleted unread.
+            super::delete_caps(reply.caps());
+            fs_labels::endpoint_reply(&reply) == Some(EndpointReply::Done)
+        });
+    if !ended
+    {
+        std::os::seraph::log!(warn: "session: a driver did not end an endpoint");
+    }
+    ended
 }
 
 /// Revoke and delete `endpoint`'s original, which ends every cap derived
@@ -453,6 +573,8 @@ pub(crate) fn instance_gone(rt: &VfsdRuntime, instance: u64)
         .lock()
         .drivers
         .instance_gone(instance, |endpoint| gone.push(endpoint));
+    // A making it freed ended there, whatever its maker still does.
+    rt.sessions.settled.note();
     for endpoint in &gone
     {
         forget(endpoint);

@@ -576,14 +576,17 @@ request served for an ended session reaches no row.
 
 - **Reach.** At the session's first reach of a driver instance (a walk that crosses a mount, a
   lookup relayed to the root filesystem, an anchor's walk), vfsd makes the endpoint. The session's
-  first reach of any driver requests its run through the charge-only handle of its
-  `OPEN_SESSION` (`REQUEST_MEMORY_CAPS` with `REQUEST_CHARGE_NODE`), charged to the session's
-  node: `ceil(8 × the kernel's endpoint debit class / 4096)` contiguous pages, one page while the
-  class is 512 bytes or less, from which each of the session's endpoints is retyped. vfsd keeps the
-  original and a `SEND|GRANT|IDENTIFY` parent derived from it, and hands the driver a receive-only
-  copy and a SEND derived from the parent (`FS_ADD_SESSION_ENDPOINT`), within
-  `FALLTHROUGH_TIMEOUT_MS`. One endpoint is made at a time, under `Sessions::making`, which is
-  taken inside neither `root_backend`'s lock nor `Sessions::state`.
+  first reach of any driver requests its run through the charge-only handle of its `OPEN_SESSION`
+  (`REQUEST_MEMORY_CAPS` with `REQUEST_CHARGE_NODE`), charged to the session's node: `ceil(8 × the
+  kernel's endpoint debit class / 4096)` contiguous pages, one page while the class is 512 bytes or
+  less, from which each of the session's endpoints is retyped. vfsd keeps the original and a
+  `SEND|GRANT|IDENTIFY` parent derived from it, and hands the driver a receive-only copy and a SEND
+  derived from the parent (`FS_ADD_SESSION_ENDPOINT`), within the request's deadline (§ Session
+  endpoints). No lock is held meanwhile: the record holds the session's entry for the instance as
+  *being made*, and the run as *being taken*. Another request of the session that needs that
+  endpoint, or the run, waits for the making to end, within its own deadline, and looks at the
+  record again; every other request goes on. So a driver that does not answer delays the requests
+  that need an endpoint to it, of whichever session, and no request that needs none.
 - **Mint.** vfsd mints every capability of the session on the driver's side on the parent, under
   `Sessions::state`: a mount crossing (`SessionTree`'s external target is the parent), a
   fall-through (the fall-through cap's badge, read with `SYS_ENDPOINT_BADGE` through the root
@@ -607,9 +610,9 @@ request served for an ended session reaches no row.
   to its instance after the driver's service endpoint is revoked: vfsd revokes and deletes each
   original, which ends the driver's receive side and every capability minted on the endpoint, and
   frees its record, telling no one. An endpoint being made for the instance meanwhile fails its
-  hand-over, or its record, and is not kept. A session's next reach makes a fresh endpoint with the
-  driver that replaced it, retyped from the same run, since an endpoint's debit is credited back
-  when it dies.
+  hand-over, or finds its record freed, and is not kept. A session's next reach makes a fresh
+  endpoint with the driver that replaced it, retyped from the same run, since an endpoint's debit is
+  credited back when it dies.
 
 ## `CSpace` headroom
 
@@ -651,23 +654,22 @@ vfsd holds two un-badged endpoints:
   held across another request's, calls the service endpoint, since what a `MOUNT` handler blocks on
   (the worker pool, procmgr's `CREATE_FROM_FILE`, whose `FS_READ_MEMORY`s go to the fs driver that
   minted the file cap, the `/system/services/fs/fatfs` walk the namespace dispatcher serves, the new
-  driver's bootstrap round and the `FS_MOUNT` probe, each within a bound) and what
-  an `UNMOUNT` handler blocks on (the driver's `FS_UNMOUNT` and its death, each within a bound,
-  procmgr's `DESTROY_PROCESS`, and the root-mount walk for a fall-through cap) never calls the
-  service endpoint, and neither does the discovery of new disks a `MOUNT` and each
-  `GET_SWAP_PARTITION` run before their role lookup: devmgr's `QUERY_DEVICE` and
-  `QUERY_DEVICE_LOCATION`, the GPT reads of each new disk on its block driver (through the scratch
-  page registered as a region for the disk), and the forced unmount of a mount on a new disk found
-  withdrawn, which blocks as an `UNMOUNT` does. A `GET_SWAP_PARTITION` also waits for the discovery
-  lock, held across one discovery, and for the swap lock, which its holder keeps across a hand-out:
-  one `BLK_RETIRE_PARTITION` and one `REGISTER_PARTITION` call to the block driver and one
-  discovery, each call, and each disk's GPT read, within `BLK_ANSWER_TIMEOUT_MS`. A `PATH_ROOT` or
-  `OWNER_ROOT` that reaches a driver waits for `Sessions::making` (§ Per-session driver endpoints),
-  held across one request to memmgr and one `FS_ADD_SESSION_ENDPOINT` call, so a driver that does
-  not answer delays each such request, those to other drivers included, by up to
-  `FALLTHROUGH_TIMEOUT_MS` for each making ahead of it. None of devmgr, memmgr, the block drivers
-  and the filesystem drivers calls vfsd's service endpoint. A request past the last free handler
-  waits in the endpoint queue.
+  driver's bootstrap round and the `FS_MOUNT` probe, each within a bound) and what an `UNMOUNT`
+  handler blocks on (the driver's `FS_UNMOUNT` and its death, each within a bound, procmgr's
+  `DESTROY_PROCESS`, and the root-mount walk for a fall-through cap) never calls the service
+  endpoint, and neither does the discovery of new disks a `MOUNT` and each `GET_SWAP_PARTITION` run
+  before their role lookup: devmgr's `QUERY_DEVICE` and `QUERY_DEVICE_LOCATION`, the GPT reads of
+  each new disk on its block driver (through a scratch page registered as a region for the disk),
+  and the forced unmount of a mount on a new disk found withdrawn, which blocks as an `UNMOUNT`
+  does. A `GET_SWAP_PARTITION` also waits for the discovery lock, held across one discovery, and for
+  the swap lock, which its holder keeps across a hand-out: one `BLK_RETIRE_PARTITION` and one
+  `REGISTER_PARTITION` call to the block driver and one discovery, each call, and each disk's GPT
+  read, within `BLK_ANSWER_TIMEOUT_MS`. A `PATH_ROOT` waits for filesystem drivers for
+  `FALLTHROUGH_TIMEOUT_MS` in all, the wait for another request that is making the same session's
+  endpoint included (§ Per-session driver endpoints); an `OWNER_ROOT`, which makes directories, for
+  that long at each directory of the owner's path; and a session's end for that long at each driver
+  the session reached. None of devmgr, memmgr, the block drivers and the filesystem drivers calls
+  vfsd's service endpoint. A request past the last free handler waits in the endpoint queue.
 - **Namespace endpoint** — `NS_LOOKUP`, `NS_FORWARD`, `NS_STAT`,
   `NS_READDIR`. Single dispatcher thread; the `NamespaceBackend` methods are
   in-memory walks of one node's children or ancestors, and the only blocking

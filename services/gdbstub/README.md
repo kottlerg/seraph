@@ -295,7 +295,7 @@ stub's endpoint.
 | Packet | Answer |
 |---|---|
 | `qSupported` | `PacketSize`, `QStartNoAckMode+`, `qXfer:features:read+`, `vContSupported+`; attaches first when detached, and notes whether GDB offered `no-resumed+` |
-| `QStartNoAckMode` | `OK`, then no acknowledgements |
+| `QStartNoAckMode` | `OK`, then no acknowledgements until the next `qSupported`, which a new GDB connection sends first and which is acknowledged |
 | `?` | `T05` for the current thread; `W00` when detached |
 | `qAttached` | `1`: GDB detaches on quit rather than killing the target |
 | `qOffsets` | the image's load bias, so GDB relocates the host binary's symbols |

@@ -13,6 +13,7 @@
 //! covers the escaped bytes. Outside a packet `+` acknowledges a packet, `-`
 //! asks for it again, and `0x03` interrupts the target.
 
+use crate::command::Command;
 use crate::hex::{digit, nibble};
 use crate::{Error, PACKET_SIZE};
 
@@ -177,7 +178,9 @@ impl<const N: usize> PacketReader<N>
 }
 
 /// The acknowledgement mode of a connection: acknowledged until the stub
-/// accepts `QStartNoAckMode`, then unacknowledged for the rest of it.
+/// accepts `QStartNoAckMode`, then unacknowledged for the rest of it. The
+/// transport does not tell the stub that a connection ended, so a
+/// `qSupported`, the first packet GDB sends on each, starts the next one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AckMode
 {
@@ -188,10 +191,16 @@ impl AckMode
 {
     /// The byte the stub sends on `event`: `+` for a received packet (an
     /// overflowing one included, which the stub then refuses), `-` for a bad
-    /// checksum, and nothing for the other events or in no-ack mode.
+    /// checksum, and nothing for the other events or in no-ack mode, which a
+    /// `qSupported` ends first: its sender waits for the `+`.
     #[must_use]
-    pub fn response(self, event: &Event<'_>) -> Option<u8>
+    pub fn response(&mut self, event: &Event<'_>) -> Option<u8>
     {
+        if let Event::Packet(body) = event
+            && matches!(Command::parse(body), Ok(Command::Supported(_)))
+        {
+            self.no_ack = false;
+        }
         if self.no_ack
         {
             return None;
@@ -668,6 +677,22 @@ mod tests
         assert!(mode.no_ack());
         assert_eq!(mode.response(&Event::Packet(b"g")), None);
         assert_eq!(mode.response(&Event::BadChecksum), None);
+    }
+
+    // Defect caught: no-ack mode kept past its connection, so the next GDB
+    // waited for a `+` to its first packet that never came.
+    #[test]
+    fn a_new_connection_is_acknowledged_again()
+    {
+        for first in [&b"qSupported"[..], b"qSupported:multiprocess+;swbreak+"]
+        {
+            let mut mode = AckMode::default();
+            mode.enter_no_ack();
+            assert_eq!(mode.response(&Event::Packet(b"qSupportedX")), None);
+            assert_eq!(mode.response(&Event::Packet(first)), Some(b'+'));
+            assert!(!mode.no_ack());
+            assert_eq!(mode.response(&Event::Packet(b"?")), Some(b'+'));
+        }
     }
 
     #[test]

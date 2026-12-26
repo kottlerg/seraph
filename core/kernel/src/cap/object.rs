@@ -531,7 +531,7 @@ pub struct MemoryObject
 /// object's [`MemoryObject::slot_count`], and an Endpoint's
 /// [`EndpointState::receivers`](crate::ipc::endpoint::EndpointState::receivers)
 /// when the slot carries the Receive right. Called by every fill
-/// (`CSpace::fill_slot`).
+/// (`SlotPermit::fill`).
 ///
 /// # Safety
 /// `object` must be the header of the live object of the type `tag` names,

@@ -31,19 +31,20 @@
 //! A storm of seconds on a wide boot whose image also takes well under one may
 //! be a queue. When a boot has more vCPUs than the host runs at once, a FIFO
 //! lock that every CPU takes keeps passing to a vCPU the host is not running,
-//! and everyone behind it waits for that vCPU's next turn. The cell's
-//! controllers share such a lock, that of ktest's `CSpace`: every create,
-//! delete and receive takes it. A delete takes it while it holds
-//! `DERIVATION_LOCK`, which every delete in the kernel takes. That lock is not
-//! FIFO, but its holder's wait for the `CSpace` lock is a wait for every other
-//! delete too, with interrupts disabled, and one long enough makes the
-//! watchdog report a stalled CPU. So a slow storm whose create, delete or
-//! suspend step grew (the suspend step times the receive of its upcall too) can
-//! be a queue at the `CSpace` lock, and one whose delete step grew also a queue
-//! at `DERIVATION_LOCK`; growth in the other steps alone points at another
-//! lock. The cell does not measure the time the host keeps a vCPU off, and a
-//! storm slowed by the host alone shows only in the step times too: rule that
-//! out before looking for a lock.
+//! and everyone behind it waits for that vCPU's next turn. A lock of the whole
+//! machine whose holder queues behind such a lock makes every CPU wait for that
+//! turn too, with interrupts disabled, and one wait long enough makes the
+//! watchdog report a stalled CPU. The cell's controllers share one lock of the
+//! whole machine, `DERIVATION_LOCK`, which every delete takes. It is not FIFO,
+//! and its holder waits for no other lock
+//! (core/kernel/docs/capability-internals.md § Global Derivation Lock); the
+//! slots of ktest's `CSpace`, which every create and delete shares, are taken and
+//! given back without a lock. So a storm whose delete step grew can be a crowd
+//! at `DERIVATION_LOCK`, and one whose create or delete step grew a queue at the
+//! locks of the Memory object that funds the workers; growth in the other steps
+//! alone points at another lock. The cell does not measure the time the host
+//! keeps a vCPU off, and a storm slowed by the host alone shows only in the
+//! step times too: rule that out before looking for a lock.
 //!
 //! The kernel design it exercises is core/kernel/docs/scheduling-internals.md
 //! § Lock Hierarchy and § `ThreadState` Transitions.

@@ -1513,10 +1513,10 @@ which holds every capability slot naming the object in every `CSpace` and every 
 reference to it (a retype lease, a page-pool donation, a fault-handler or death-observer binding, a
 syscall in flight; see [capability-internals.md § Kernel Object Reference
 Counting](capability-internals.md#kernel-object-reference-counting)), and answers `1` when the count
-is the queried slot's reference plus the inquiry's own pin. The count is read under the caller's
-`CSpace` lock with the slot re-checked, so a delete or revoke of the queried slot racing the inquiry
-answers `InvalidCapability`, never a false `1`. The derivations of a Memory capability name one
-object, so a Memory cap is sole only when no derivation of it, no object retyped from it, and no
+is the queried slot's reference plus the inquiry's own pin. The count is read inside the slot's read
+section, entered on the handle's generation, so a delete or revoke of the queried slot racing the
+inquiry answers `InvalidCapability`, never a false `1`. The derivations of a Memory capability name
+one object, so a Memory cap is sole only when no derivation of it, no object retyped from it, and no
 donation of it remains; a split child or a derivation of a range capability is an object of its own.
 Once `1`, the answer stays `1` until the caller itself takes a further reference through the slot (a
 derivation, retype, donation, binding, or a syscall of its own in flight), since no other process

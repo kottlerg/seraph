@@ -531,7 +531,7 @@ pub fn derive_band_after_slot_reuse(ctx: &TestContext) -> TestResult
     let used_before = used()?;
 
     // Occupy a slot, free it (generation bump), and take it again: the
-    // free list is LIFO, so the second derive lands on the same index with
+    // slot freed last is handed out next, so the second derive lands on the same index with
     // a fresh generation.
     let first = cap_derive(ctx.sched_control_cap, RIGHTS_ALL)
         .map_err(|_| "thread::derive_band_after_slot_reuse: first cap_derive failed")?;

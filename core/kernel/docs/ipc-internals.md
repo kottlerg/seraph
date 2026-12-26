@@ -64,7 +64,7 @@ hint is at byte 72 or later, outside that line. `SYS_CAP_CREATE` zeroes the hint
 `receivers` is raised when a slot with the Receive right on the endpoint is filled and lowered
 when one is freed or its dying CSpace releases it (`note_receiver_filled` and
 `note_receiver_released`, called from the generic slot hooks `note_slot_filled` and
-`note_slot_released` that `fill_slot` and `free_slot` call; see
+`note_slot_released` that a slot's fill and free call; see
 [capability-internals.md](capability-internals.md)). Increments and decrements are `AcqRel`, the
 read (`has_receiver`) `Acquire`. Zero is final: a slot with the Receive right is filled only from
 another one (a derive or move) or at creation, so once none is left no thread can receive on

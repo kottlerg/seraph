@@ -1337,13 +1337,12 @@ pub(crate) unsafe fn current_tcb() -> *mut crate::sched::thread::ThreadControlBl
 /// [`pin_slot`] reads the slot's tag, generation, rights, badge, and object
 /// inside the slot's read section, entered with a compare-and-swap on an
 /// occupied, unclosed header word of the handle's generation, and takes a
-/// reference on the object before it leaves; when it cannot enter, it does
-/// the same under the slot's `CSpace` lock. Every path that frees an occupied
+/// reference on the object before it leaves; a slot too busy for that is
+/// entered under the `CSpace` lock. Every path that frees an occupied
 /// slot closes it, waits for the readers inside to leave, and clears it
 /// before it releases the reference the slot held (the pin invariant of
 /// core/kernel/docs/capability-internals.md § Kernel Object Reference
-/// Counting and § Lockless Lookup), so a slot entered occupied, or found
-/// occupied under the lock, names an object whose count is not zero, and the
+/// Counting and § Lockless Lookup), so a slot entered occupied names an object whose count is not zero, and the
 /// increment cannot revive a freed object. The
 /// reference is a kernel-internal owner: neither a concurrent delete of the
 /// last capability nor a revoke of an ancestor by another holder can free the
@@ -1560,7 +1559,7 @@ pub(crate) fn running_cspace() -> Result<*mut crate::cap::cspace::CSpace, Syscal
 /// `cspace` must be null or the `CSpace` bound to the calling (running)
 /// thread, and the caller must be in syscall context with interrupts disabled
 /// and hold no lock: the slot's read section is entered here, and the
-/// `CSpace` lock is taken when the section cannot be. A bound `CSpace`
+/// `CSpace` lock is taken when the slot is too busy to enter without it. A bound `CSpace`
 /// outlives the call, because its refcount-0 teardown first stops every bound
 /// thread and waits until it is off every CPU (`sched::stop_threads_bound_to`).
 #[cfg(not(test))]

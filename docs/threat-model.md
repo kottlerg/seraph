@@ -548,8 +548,10 @@ service executes as built, since procmgr verified it.
   Services, against this attacker as client and as server. (1) These decoders of less-trusted input
   carry a property, a fuzz target and proofs, and others do not (the gaps below): the request
   decoders of `shared/ipc` and `shared/namespace-protocol` listed below, procmgr's decoders of a
-  create request's argv, env and memory max (`decode_header`, `checked_total` and `ArgvEnvTally` in
-  `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
+  create request's caps, argv, env and memory max (`CreateTailCaps::of_create` and
+  `split_create_caps` in `services/procmgr/process-table/src/request_caps.rs`, `split_app_caps` in
+  `services/procmgr/process-table/src/app_create.rs`, `decode_header`, `checked_total` and
+  `ArgvEnvTally` in `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
   `services/procmgr/process-table/src/lib.rs`), vfsd's partition-table decoder (`services/vfsd/gpt`,
   § Disk Images), devmgr's decoder of acpid's requests
   (`services/devmgr/firmware/src/acpid_request.rs`), and its PCI scan (§ Devices). (2) Each wait on
@@ -707,17 +709,18 @@ service executes as built, since procmgr verified it.
   `procmgr_process_table::property::create_request_holds`
   (`services/procmgr/process-table/src/property.rs`) over a create request's label and words, the
   sizes of its argv/env cap and region, and the blobs the cap carries, from the seeds in
-  `services/procmgr/process-table/fuzz/procmgr-create/seeds/`: the argv/env header, the bound on its
-  lengths, the memory max, and the tally of the blobs' strings with the process name it reads, fed
-  in chunks of any length; a pull request whose change can affect it runs it locally (`cargo xtask
-  fuzz procmgr-create`), as it runs `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on
-  each push to `master`.
-- The `proofs` modules of `services/procmgr/process-table/src/create_blobs.rs`,
+  `services/procmgr/process-table/fuzz/procmgr-create/seeds/`: the split of its caps into their
+  roles, the argv/env header, the bound on its lengths, the memory max, and the tally of the blobs'
+  strings with the process name it reads, fed in chunks of any length; a pull request whose change
+  can affect it runs it locally (`cargo xtask fuzz procmgr-create`), as it runs `hwrng-protocol`,
+  and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
+- The `proofs` modules of `services/procmgr/process-table/src/request_caps.rs`,
+  `services/procmgr/process-table/src/create_blobs.rs`,
   `services/procmgr/process-table/src/names.rs` and `services/procmgr/process-table/src/lib.rs`
-  prove the header and the memory max on every message, the lengths' sum and its refusals on every
-  header, cap and region, and the tally and the name by their steps (a chunk from any state) and
-  whole to a short bound ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run
-  them.
+  prove the split of the caps on every label and every count of them, the header and the memory max
+  on every message, the lengths' sum and its refusals on every header, cap and region, and the tally
+  and the name by their steps (a chunk from any state) and whole to a short bound
+  ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 - `devmgr-acpid` (`xtask/fuzz/targets/src/bin/devmgr-acpid.rs`) drives
   `devmgr_firmware::property::acpid_holds` over a label and the data words of a message, from the
   seeds in `services/devmgr/firmware/fuzz/devmgr-acpid/seeds/`, one or more of each request acpid
@@ -772,11 +775,9 @@ service executes as built, since procmgr verified it.
   [#2647](https://github.com/kottlerg/seraph/issues/2647)); and in svcmgr, the key of a
   `STOP_CANDIDATE` (`DeathTag::from_correlator`) and the cursors of `LIST_CANDIDATES` and
   `LIST_STOP_SOURCES` ([#2645](https://github.com/kottlerg/seraph/issues/2645)). These are examples,
-  not the whole list. procmgr's split of a create's capabilities into their roles has none either
-  (`split_create_caps`, `CreateTailCaps::of_create` and `split_app_caps`,
-  [#2648](https://github.com/kottlerg/seraph/issues/2648)). The fuzz target drives logd's
-  `QUERY_ORIGIN` and slot identity decoders (`decode_origin_request`, `origin_entry` and
-  `SlotIdentity::decode` in `shared/ipc/src/log_query.rs`), and no proof covers them
+  not the whole list. The fuzz target drives logd's `QUERY_ORIGIN` and slot identity decoders
+  (`decode_origin_request`, `origin_entry` and `SlotIdentity::decode` in
+  `shared/ipc/src/log_query.rs`), and no proof covers them
   ([#2646](https://github.com/kottlerg/seraph/issues/2646)).
 - Revoking a receive capability does not end a receive already waiting on its endpoint
   ([#2612](https://github.com/kottlerg/seraph/issues/2612)), so each thread left in one can take one

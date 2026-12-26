@@ -155,6 +155,30 @@ fn tail_cap(caps: &[u64]) -> Option<(&[u64], u64)>
     }
 }
 
+/// Proves the split of a create's caps, and of an app create's, for every
+/// label and every number of caps a message carries
+/// (`property::create_caps_hold`).
+#[cfg(kani)]
+mod proofs
+{
+    use crate::property::create_caps_hold;
+    use syscall_abi::MSG_CAP_SLOTS_MAX;
+
+    /// Every label, with every count of caps from none to a message's most and
+    /// any value in each. The longest loops walk the caps, so an unwind bound
+    /// of one past their number covers them.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_creates_caps_take_the_roles_its_label_gives()
+    {
+        const _: () = assert!(MSG_CAP_SLOTS_MAX + 1 == 5);
+        let caps: [u64; MSG_CAP_SLOTS_MAX] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= caps.len());
+        create_caps_hold(&caps[..count], kani::any());
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

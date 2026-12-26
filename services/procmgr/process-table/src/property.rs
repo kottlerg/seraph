@@ -3,27 +3,32 @@
 
 // services/procmgr/process-table/src/property.rs
 
-//! The contract of the decoders procmgr runs on a create request's argv, env
-//! and memory max as one property over any input, [`create_request_holds`],
-//! which the fuzz target `procmgr-create` (`xtask/fuzz/targets`) drives, the
-//! replay test of the checked-in inputs under `fuzz/procmgr-create/` runs on
-//! every `cargo xtask test`, and the proofs of `create_blobs.rs` and
-//! `names.rs` check on every input up to their bounds (docs/testing.md
-//! § Fuzzing, § Bounded verification). A creator chooses every word of the
-//! request, the size of the cap that carries the blobs, and every blob byte.
+//! The contract of the decoders procmgr runs on a create request's caps, argv,
+//! env and memory max as one property over any input,
+//! [`create_request_holds`], which the fuzz target `procmgr-create`
+//! (`xtask/fuzz/targets`) drives, the replay test of the checked-in inputs
+//! under `fuzz/procmgr-create/` runs on every `cargo xtask test`, and the
+//! proofs of `request_caps.rs`, `create_blobs.rs` and `names.rs` check on
+//! every input up to their bounds (docs/testing.md § Fuzzing, § Bounded
+//! verification). A creator chooses every word of the request, how many caps
+//! it carries and what each names, the size of the cap that carries the
+//! blobs, and every blob byte.
 //! Each check reads the words and the bytes itself, with sums a `u128` holds,
 //! and names the one answer the decoder may give: the value, or the refusal
 //! of the check that failed.
 
 use ipc::IpcMessage;
 use ipc::procmgr_labels::{
-    ARGV_ENV_HEADER_WORDS, ArgvEnvHeader, CREATE_ARGV_ENV, CREATE_MEMORY_MAX,
+    ARGV_ENV_HEADER_WORDS, ArgvEnvHeader, CREATE_APP_INTERPRETER, CREATE_ARGV_ENV,
+    CREATE_CHARGE_NODE, CREATE_DEATH_RELAY, CREATE_MEMORY_MAX, CREATE_RESTORE,
 };
 use ipc::svcmgr_labels::NAME_MAX;
-use syscall_abi::MSG_DATA_WORDS_MAX;
+use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
 
+use crate::app_create::split_app_caps;
 use crate::{
-    ArgvEnvRefusal, ArgvEnvTally, BudgetRefusal, checked_total, decode_header, decode_memory_max,
+    ArgvEnvRefusal, ArgvEnvTally, BudgetRefusal, CreateCaps, CreateTailCaps, checked_total,
+    decode_header, decode_memory_max, split_create_caps,
 };
 
 /// The bytes of an input before its request's data words: the first word, the
@@ -95,13 +100,25 @@ impl<'a> Request<'a>
             split: usize::from(byte(3)),
         }
     }
+
+    /// The first data words, at most [`MSG_CAP_SLOTS_MAX`], as the request's
+    /// caps.
+    fn caps(&self) -> &[u64]
+    {
+        let words = self.msg.words();
+        words
+            .get(..words.len().min(MSG_CAP_SLOTS_MAX))
+            .unwrap_or_default()
+    }
 }
 
 /// Check the decoders' contract on `input`, read as [`Request::read`] does:
-/// the header and the memory max of the request, the bound on the header's
-/// lengths, and the tally of the blobs under two headers, the request's own
-/// and one that counts the blobs' strings as they are ([`counted`]), so any
-/// input whose blobs end in NULs reaches a tally that accepts.
+/// the split of its caps, which are its data words, as many as a message
+/// carries caps; the header and the memory max of the request, the bound on
+/// the header's lengths, and the tally of the blobs under two headers, the
+/// request's own and one that counts the blobs' strings as they are
+/// ([`counted`]), so any input whose blobs end in NULs reaches a tally that
+/// accepts.
 ///
 /// # Panics
 ///
@@ -109,6 +126,7 @@ impl<'a> Request<'a>
 pub fn create_request_holds(input: &[u8])
 {
     let request = Request::read(input);
+    create_caps_hold(request.caps(), request.msg.label);
     header_holds(&request.msg, request.first_word);
     memory_max_holds(&request.msg, request.first_word);
     if let Ok(header) = decode_header(&request.msg, request.first_word)
@@ -120,6 +138,108 @@ pub fn create_request_holds(input: &[u8])
         counted(request.blobs, request.split),
         request.blobs,
         request.chunk,
+    );
+}
+
+/// [`split_create_caps`] and [`split_app_caps`] of the caps `caps` under
+/// `label` give each cap the one role `services/procmgr/docs/ipc-interface.md`
+/// § Label 1: `CREATE_PROCESS` and § Label 39: `CREATE_FROM_APP` give its
+/// place, and refuse a request without a source cap or an interpreter's
+/// directory it flags, one that flags argv and env with a restore, and one a
+/// tail cap of which is missing or zero.
+///
+/// The model counts places from the front: the source cap at 0, the
+/// interpreter's directory after it when flagged, the creator endpoint, the
+/// caps the layout does not name, then the charge node, the argv/env cap or the
+/// snapshot handle, and the relay, each when flagged.
+pub(crate) fn create_caps_hold(caps: &[u64], label: u64)
+{
+    let tail = CreateTailCaps::of_create(label);
+    let flagged = |flag: u64| label & flag != 0;
+    assert_eq!(
+        (
+            tail.argv_env,
+            tail.death_relay,
+            tail.charge_node,
+            tail.restore
+        ),
+        (
+            flagged(CREATE_ARGV_ENV),
+            flagged(CREATE_DEATH_RELAY),
+            flagged(CREATE_CHARGE_NODE),
+            flagged(CREATE_RESTORE)
+        ),
+        "a tail cap was read from another flag"
+    );
+    let split = split_create_caps(caps, tail);
+    roles_hold(caps, tail, 1, split.map(|split| (0, split)));
+    let head = if flagged(CREATE_APP_INTERPRETER)
+    {
+        2
+    }
+    else
+    {
+        1
+    };
+    roles_hold(caps, tail, head, split_app_caps(caps, label));
+}
+
+/// Check `got`, an interpreter's directory and a split of `caps`, against the
+/// places [`create_caps_hold`] states, the first `head` caps, 1 or 2, being the
+/// source cap and an interpreter's directory.
+fn roles_hold(caps: &[u64], tail: CreateTailCaps, head: usize, got: Option<(u64, CreateCaps<'_>)>)
+{
+    let at = |place: usize| caps.get(place).copied().unwrap_or(0);
+    let blob = tail.argv_env || tail.restore;
+    let [charge_n, blob_n, relay_n] = [tail.charge_node, blob, tail.death_relay].map(usize::from);
+    let tails = charge_n.saturating_add(blob_n).saturating_add(relay_n);
+    // Where the tail caps start, when the request carries them all.
+    let start = caps
+        .len()
+        .checked_sub(tails)
+        .filter(|start| *start >= head)
+        .filter(|_| !(tail.argv_env && tail.restore));
+    let expected = start.filter(|start| {
+        (0..head)
+            .chain(*start..caps.len())
+            .all(|place| at(place) != 0)
+    });
+    assert_eq!(
+        got.is_some(),
+        expected.is_some(),
+        "a create's caps were taken, or refused, against its label"
+    );
+    let (Some((interpreter, split)), Some(start)) = (got, expected)
+    else
+    {
+        return;
+    };
+    let named = |present: bool, place: usize| if present { at(place) } else { 0 };
+    let blob_at = start.saturating_add(charge_n);
+    let relay_at = blob_at.saturating_add(blob_n);
+    assert_eq!(
+        (interpreter, split.source, split.creator),
+        (named(head == 2, 1), at(0), named(start > head, head)),
+        "a cap before the tail took another's role"
+    );
+    assert_eq!(
+        (split.charge, split.argv_env, split.snapshot, split.relay),
+        (
+            named(tail.charge_node, start),
+            named(tail.argv_env, blob_at),
+            named(tail.restore, blob_at),
+            named(tail.death_relay, relay_at)
+        ),
+        "a tail cap took another's role"
+    );
+    // Compared cap by cap: a slice comparison of `u64`s is a `memcmp` over
+    // their bytes, whose loop the proof's unwind bound does not cover.
+    let extra = caps
+        .get(head.saturating_add(1).min(start)..start)
+        .unwrap_or_default();
+    assert!(
+        split.extra.len() == extra.len() && split.extra.iter().zip(extra).all(|(a, b)| a == b),
+        "a cap the layout does not name was not given back as extra"
     );
 }
 
@@ -375,5 +495,41 @@ mod tests
         {
             assert!(maxes.contains(&max), "no seed reaches {max:?}");
         }
+    }
+
+    // Defect caught: seeds that reach no split with each cap the layout names,
+    // no interpreter's directory, or no refusal of a null tail cap, so the
+    // fuzz target starts without the paths behind them.
+    #[test]
+    fn the_seeds_reach_every_role_of_a_creates_caps()
+    {
+        let inputs = fuzz_inputs(&["seeds"]);
+        let requests: Vec<Request<'_>> = inputs.iter().map(|bytes| Request::read(bytes)).collect();
+        let split = |request: &Request<'_>, f: fn(CreateCaps<'_>) -> bool| {
+            let tail = CreateTailCaps::of_create(request.msg.label);
+            split_create_caps(request.caps(), tail).is_some_and(f)
+        };
+        assert!(
+            requests
+                .iter()
+                .any(|r| split(r, |s| s.charge != 0 && s.snapshot != 0 && s.relay != 0)),
+            "no seed carries every tail cap of a restore"
+        );
+        assert!(
+            requests.iter().any(|r| {
+                split_app_caps(r.caps(), r.msg.label).is_some_and(|(interpreter, s)| {
+                    interpreter != 0 && s.argv_env != 0 && s.relay != 0
+                })
+            }),
+            "no seed carries an interpreter's directory before its tail caps"
+        );
+        assert!(
+            requests.iter().any(|r| {
+                r.msg.label & CREATE_DEATH_RELAY != 0
+                    && r.caps().last() == Some(&0)
+                    && !split(r, |_| true)
+            }),
+            "no seed carries a null relay"
+        );
     }
 }

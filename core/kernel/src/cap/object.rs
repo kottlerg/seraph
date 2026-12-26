@@ -2702,14 +2702,15 @@ impl CSpaceKernelObject
         self.port_tables.fetch_add(1, Ordering::Acquire);
     }
 
-    /// Stop counting a port-binding table whose last page is back in the pool.
-    /// The caller touches this `CSpace` no more on the table's account: a
-    /// teardown that reads the lowered count reclaims the pool without waiting
-    /// for the caller's `sched_lock`.
-    fn port_table_returned(&self)
+    /// Lower `tables`, a wrapper's `port_tables`, by a table whose last page is
+    /// back in the pool. The caller touches that wrapper no more on the table's
+    /// account: a teardown that reads the lowered count goes on without waiting
+    /// for the caller's `sched_lock`, writes the wrapper's plain fields and
+    /// frees it. So this borrows the count alone, never the whole wrapper.
+    fn port_table_returned(tables: &AtomicU32)
     {
         // Release: the pages' return is visible to a teardown that reads this.
-        self.port_tables.fetch_sub(1, Ordering::Release);
+        tables.fetch_sub(1, Ordering::Release);
     }
 
     /// Whether the table of a thread bound to this `CSpace` still has pages
@@ -3089,7 +3090,11 @@ pub unsafe fn free_port_binding_table(table: *mut crate::cap::ioport_bindings::I
     // SAFETY: the table's own page, taken with the parts, with its cell;
     // nothing reads it after this.
     unsafe { funder.free_pool_page(virt_to_phys(table as u64), cells[0] as HolesCell) };
-    funder.port_table_returned();
+    // SAFETY: the funder is live until the count falls, by this table's count.
+    // Only the atomic is borrowed: the teardown may write the rest of the
+    // wrapper from then on.
+    let tables = unsafe { &(*(funder_addr as *const CSpaceKernelObject)).port_tables };
+    CSpaceKernelObject::port_table_returned(tables);
 }
 
 /// The wrapper of the `CSpace` at `cspace`: the arena that funds the bodies a
@@ -6278,9 +6283,9 @@ mod tests
         obj.port_table_taken();
         obj.port_table_taken();
         assert!(obj.holds_port_tables());
-        obj.port_table_returned();
+        super::CSpaceKernelObject::port_table_returned(&obj.port_tables);
         assert!(obj.holds_port_tables());
-        obj.port_table_returned();
+        super::CSpaceKernelObject::port_table_returned(&obj.port_tables);
         assert!(!obj.holds_port_tables());
         assert!(!obj.holds_port_tables(), "reading the count changes it");
     }

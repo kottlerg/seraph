@@ -116,14 +116,16 @@ not a scan of every entry.
    lock.** The parker records the CPU it runs on in its TCB's `sleep_cpu` before it stores its
    deadline (`arm_sleep_deadline`, both Relaxed), so every edge that carries the deadline to a
    claimer (the source lock, the park commit's `sched_lock`, the Release publish of `reply_tcb` or
-   of a slot-parked receiver's record, invariant 8) carries the CPU with it: `sleep_list_add`,
-   every `sleep_list_remove`, the reply rebind (invariant 6) and the pop all lock that one list
-   (`home_list`). The parker is not preemptible between its stores and its add, so the add locks
-   its own CPU's list; were it moved in between, the add would lock the list its `sleep_cpu` names,
+   of a slot-parked receiver's record, invariant 8) carries the CPU with it: `sleep_list_add`, every
+   `sleep_list_remove`, the reply rebind (invariant 6) and the pop all lock that one list
+   (`home_list`). The parker is not preemptible between its stores and its add, so the add locks its
+   own CPU's list; were it moved in between, the add would lock the list its `sleep_cpu` names,
    still the one every remover locks. A thread's `sleep_cpu` changes only at its next park, after
-   its previous entry left its list. The `sleep_home` Kani model checks, over every interleaving of
-   park, migration, add, remove, rebind and pop on two CPUs, that a linked node is on its
-   `sleep_cpu`'s list with a non-zero deadline.
+   its previous entry left its list. Until its first park it is `NO_SLEEP_CPU`, and the
+   `sleep_list_remove` that every thread's free makes then returns with no lock taken: such a thread
+   has no entry, no deadline and no expiry that could hold a pin. The `sleep_home` Kani model
+   checks, over every interleaving of park, migration, add, remove, rebind and pop on two CPUs, that
+   a linked node is on its `sleep_cpu`'s list with a non-zero deadline.
 
    **A sleep-list lock is leaf-only.** Per
    [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) rule 3: at

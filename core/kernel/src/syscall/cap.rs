@@ -608,7 +608,7 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
                 wake_in_flight: core::sync::atomic::AtomicU32::new(0),
                 death_observers: crate::sched::thread::DeathObserverChain::new(),
                 exit_reason: 0,
-                sleep_cpu: core::sync::atomic::AtomicU32::new(0),
+                sleep_cpu: core::sync::atomic::AtomicU32::new(crate::sched::thread::NO_SLEEP_CPU),
                 sleep_deadline: core::sync::atomic::AtomicU64::new(0),
                 sleep_node: crate::sched::deadline_heap::DeadlineNode::new(),
                 expiry_pins: core::sync::atomic::AtomicU32::new(0),

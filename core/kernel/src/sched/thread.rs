@@ -1591,8 +1591,9 @@ pub struct ThreadControlBlock
     /// (`sched::arm_sleep_deadline`), stored before `sleep_deadline`, so every
     /// edge that carries the deadline to a claimer carries it too. Every
     /// operation on the entry (the add, a removal, a reply rebind, the pop)
-    /// locks that CPU's list. Meaningful only while `sleep_deadline` is
-    /// non-zero or the entry is linked. See
+    /// locks that CPU's list. [`NO_SLEEP_CPU`] until the thread's first park,
+    /// and meaningful only while `sleep_deadline` is non-zero or the entry is
+    /// linked. See
     /// core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
     pub sleep_cpu: core::sync::atomic::AtomicU32,
     /// Tick deadline of this thread's pending sleep-list entry (a plain
@@ -1729,6 +1730,11 @@ pub const NO_IDLE_HALTS_MARK: u32 = u32::MAX;
 /// `SYS_SYSTEM_INFO(FairTicks)` call, as [`NO_IDLE_HALTS_MARK`] is for
 /// `IdleHalts`: no CPU index, and every TCB is constructed with it.
 pub const NO_FAIR_TICKS_MARK: u32 = u32::MAX;
+
+/// `ThreadControlBlock::sleep_cpu` of a thread that has never parked: no CPU
+/// index, and every TCB is constructed with it. The removal of such a thread's
+/// sleep-list entry, which every delete makes, takes no list's lock.
+pub const NO_SLEEP_CPU: u32 = u32::MAX;
 
 #[expect(
     clippy::non_send_fields_in_send_ty,

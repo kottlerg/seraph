@@ -2860,16 +2860,20 @@ unsafe fn sleep_list_for(cpu: usize) -> &'static SleepList
 /// list.
 ///
 /// # Safety
-/// `tcb` is live, and its current park's `sleep_cpu` store is visible to the
-/// caller (the parker itself, or a caller ordered after the park's commit or
-/// publish, as every claimer of the park is).
+/// `tcb` is live, has armed a park, and its current park's `sleep_cpu` store is
+/// visible to the caller (the parker itself, or a caller ordered after the
+/// park's commit or publish, as every claimer of the park is).
 #[cfg(not(test))]
 unsafe fn home_list(tcb: *mut ThreadControlBlock) -> &'static SleepList
 {
     // SAFETY: tcb is live (contract); sleep_cpu is atomic.
     let cpu = unsafe { (*tcb).sleep_cpu.load(core::sync::atomic::Ordering::Relaxed) };
+    debug_assert!(
+        cpu != thread::NO_SLEEP_CPU,
+        "home_list: the thread has armed no park"
+    );
     // SAFETY: sleep_cpu is a CPU of this boot: the parker stored its own
-    // current_cpu, and a new TCB's 0 is the BSP.
+    // current_cpu (contract).
     unsafe { sleep_list_for(cpu as usize) }
 }
 
@@ -3094,7 +3098,8 @@ pub unsafe fn sleep_list_add(tcb: *mut ThreadControlBlock) -> Result<(), SleepAd
 /// a pending sleep — listed, or committed but not yet added (a later
 /// [`sleep_list_add`] then refuses with [`SleepAddError::Cancelled`]). The
 /// timer pop clears the deadline under the same lock, so exactly one of the
-/// pop and this call observes it non-zero.
+/// pop and this call observes it non-zero. A thread that has armed no park
+/// (`sleep_cpu` is [`thread::NO_SLEEP_CPU`]) has no list and takes no lock.
 /// See core/kernel/docs/thread-lifecycle-and-sleep.md § Sleep List Invariants.
 ///
 /// # Safety
@@ -3103,9 +3108,19 @@ pub unsafe fn sleep_list_add(tcb: *mut ThreadControlBlock) -> Result<(), SleepAd
 #[cfg(not(test))]
 pub unsafe fn sleep_list_remove(tcb: *mut ThreadControlBlock) -> bool
 {
-    // SAFETY: tcb is live, and the caller is ordered after its park's
-    // sleep_cpu store (contract).
-    let home = unsafe { home_list(tcb) };
+    // The caller is ordered after the thread's last arm, so this read finds
+    // the sentinel only when no arm ever ran: no entry, no deadline, and no
+    // timer pop that could hold a pin.
+    // SAFETY: tcb is live (contract); sleep_cpu is atomic.
+    let cpu = unsafe { (*tcb).sleep_cpu.load(core::sync::atomic::Ordering::Relaxed) };
+    let Some(cpu) = sleep_home::removal_home(cpu)
+    else
+    {
+        return false;
+    };
+    // SAFETY: the thread has armed a park, and sleep_cpu is then a CPU of this
+    // boot: the parker stored its own current_cpu.
+    let home = unsafe { sleep_list_for(cpu) };
     // SAFETY: the list lock is a leaf; paired with the unlock_raw below.
     let saved = unsafe { home.lock.lock_raw() };
     // SAFETY: tcb valid per caller contract.
@@ -3841,7 +3856,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         wake_in_flight: core::sync::atomic::AtomicU32::new(0),
         death_observers: thread::DeathObserverChain::new(),
         exit_reason: 0,
-        sleep_cpu: core::sync::atomic::AtomicU32::new(0),
+        sleep_cpu: core::sync::atomic::AtomicU32::new(thread::NO_SLEEP_CPU),
         sleep_deadline: core::sync::atomic::AtomicU64::new(0),
         sleep_node: crate::sched::deadline_heap::DeadlineNode::new(),
         expiry_pins: core::sync::atomic::AtomicU32::new(0),
@@ -6371,7 +6386,8 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
             let sleep_saved = if listed
             {
                 // SAFETY: tcb is live, and its arm's sleep_cpu store is
-                // ordered before this dequeue (ep.lock).
+                // ordered before this dequeue (ep.lock): only an arm makes
+                // the deadline non-zero.
                 let home = unsafe { home_list(tcb) };
                 // SAFETY: a list lock nests under the held sched_lock as a
                 // leaf; paired with the unlock_raw below.

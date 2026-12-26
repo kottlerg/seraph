@@ -761,7 +761,9 @@ impl ProcessTable
     /// did not create it on its session creator (its parent is not the
     /// holder, or it was not created on the kind); `ALREADY_STARTED` after
     /// its start; `COMMITTED` after its commit; `INVALID_ARGUMENT` for a
-    /// mark staged twice; `mint`'s code.
+    /// mark or a log source staged twice, or a session's source whose endpoint
+    /// is `0`, which would record a session's source and name none; `mint`'s
+    /// code.
     pub fn configure_tree(
         &mut self,
         holder: u64,
@@ -816,6 +818,10 @@ impl ProcessTable
                 Ok(false)
             }
             TreeRound::LogSource(_) if entry.tree.config.log != LogConfig::Unset =>
+            {
+                Err(procmgr_errors::INVALID_ARGUMENT)
+            }
+            TreeRound::LogSource(LogSource::Session { endpoint: 0, .. }) =>
             {
                 Err(procmgr_errors::INVALID_ARGUMENT)
             }
@@ -1127,6 +1133,28 @@ mod tests
             "unmarked tree"
         );
         assert_eq!(table.agent_identity(0x99).map(|_| ()), refused, "no entry");
+    }
+
+    // Defect caught: a session's source whose endpoint is 0 recorded, so the
+    // process starts with no log capability and its children take one on the
+    // system's log.
+    #[test]
+    fn a_session_source_without_an_endpoint_is_refused()
+    {
+        let mut table = ProcessTable::new();
+        assert_eq!(table.insert(entry_with_badge(HOLDER)), Ok(()));
+        create(&mut table, LEADER, HOLDER, CreateOn::SessionCreator);
+        for service in [false, true]
+        {
+            let source = |endpoint| TreeRound::LogSource(LogSource::Session { endpoint, service });
+            assert_eq!(
+                table.configure_tree(HOLDER, LEADER, source(0), || Ok(())),
+                Err(procmgr_errors::INVALID_ARGUMENT)
+            );
+        }
+        let entry = table.find_by_badge(LEADER).expect("live entry");
+        assert_eq!(entry.tree.config.log, LogConfig::Unset);
+        assert_eq!(entry.log_source, 0);
     }
 
     // Defect caught: a session root started with no log source stated, so

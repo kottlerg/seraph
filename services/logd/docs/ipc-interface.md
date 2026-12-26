@@ -844,12 +844,13 @@ again ([`handover-protocol.md`](handover-protocol.md) § Answers before the rele
   is, and the entries of the owners whose count, at most `LOG_SCOPE_OWNERS_MAX` (8), bits 24-31
   hold. logd joins the receive side to its session wait set and serves the endpoint from then on
   (§ Session endpoints), and replies `data[0]` the session's id (`SessionId`: slot in bits 0-15,
-  generation in bits 16-47). Refused `SESSION_INVALID` (1) for no cap, a malformed word, a bit of
-  `data[0]` it does not define, or more owners than eight or than the request's words carry,
-  `SESSION_FULL` (2) while logd serves `LOG_SESSIONS_MAX` (1024) sessions, the most its session wait
-  set holds, and `SESSION_NO_MEMORY` (3) when the receive side does not join it; a refused request's
-  caps are deleted. logd mints nothing on the endpoint, so it is handed no SEND, and its memory for
-  the session is its own, charged to no node of the session: `LOG_SESSIONS_MAX` bounds the records
+  generation in bits 16-47). Refused `SESSION_INVALID` (1) for no cap, a cap that is not an
+  endpoint's receive side, a malformed word, a bit of `data[0]` it does not define, or more owners
+  than eight or than the request's words carry, `SESSION_FULL` (2) while logd serves
+  `LOG_SESSIONS_MAX` (1024) sessions, the most its session wait set holds, and `SESSION_NO_MEMORY`
+  (3) when the receive side does not join it; a refused request's caps are deleted. logd mints
+  nothing on the endpoint, so it is handed no SEND, and its memory for the session is its own,
+  charged to no node of the session: `LOG_SESSIONS_MAX` bounds the records
   and `LOG_SCOPE_OWNERS_MAX` the scope each holds ([docs/limits.md](../../../docs/limits.md) § init
   and logd).
 - **`RESET_SESSIONS` (25).** No word and no cap. Ends every session of the calling minter, as
@@ -871,8 +872,9 @@ process's capability on the endpoint and leaves logd's.
 ## Session endpoints
 
 logd serves the sessions' endpoints on one session thread, which waits on a `WaitSet` of up to
-`LOG_SESSIONS_MAX` members, one per session's receive side, made at logd's start. The thread checks
-each message against the request gate's `log_labels::SESSION_TABLE`:
+`LOG_SESSIONS_MAX` members, one per session's receive side, made at logd's start and again when the
+owner ended it (below). The thread checks each message against the request gate's
+`log_labels::SESSION_TABLE`:
 
 | Label | Served on |
 |---|---|
@@ -898,6 +900,18 @@ remains (`QUERY_ORIGIN`). A cap whose receive side the session thread may still 
 deleted only once the thread has left it: the thread names the slot it serves, and the owner, which
 clears the slot's receive side first, defers the delete of the one the thread is at to its next
 call.
+
+A session whose receive side is gone, which its minter revoked, deleted or moved while the session
+was open, is ended without that drain: the thread's receive on it fails with `InvalidCapability`,
+and the thread has the owner end the session. Neither can take such a receive side out of the wait
+set, which would report the endpoint for as long as a call is queued on it. So when a removal fails
+the owner deletes the set, which takes every member out and wakes the thread, and the thread makes
+the next set and lends it to the owner (`internal::SESSION_RENEW`), which adds each open session's
+receive side to it and ends a session whose receive side cannot join. Meanwhile an `OPEN_SESSION`
+is served, its receive side joining the next set, and the calls queued on the other sessions'
+endpoints wait: the next set reports them. A set the thread cannot make for want of memory it tries
+again after `RENEW_BACKOFF_MS` (100 ms). The wait's other failures follow
+[docs/ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure Policy.
 
 The revoke withdraws the session's SENDs, not the calls made on them before it. The kernel takes a
 caller off an endpoint's send queue only when the endpoint's last receive side goes
@@ -1072,11 +1086,11 @@ label has no row in. The owner receives on its own IPC buffer page and keeps
   and none can deadlock. logd's other threads take the heap lock only to start, in a death-queue
   resync (its helper thread, the helper's list of live processes and the channel that returns it, §
   Death-queue resync), and on the session thread while it makes a chunk of the session readers'
-  subscription pool or deletes one it could not complete, when it takes the object slab's lock too
-  (§ Session readers), so outside those the owner is its only taker. A resync's holder, or the
-  session thread, that waits for a CPU while it holds the lock is the one wait of the request path
-  on another thread. A debug build asserts that the owner makes none of the calls of logd's own
-  threads.
+  subscription pool or deletes one it could not complete (§ Session readers), or makes the session
+  wait set again (§ Session endpoints), when it takes the object slab's lock too, so outside those
+  the owner is its only taker. A resync's holder, or the session thread, that waits for a CPU while
+  it holds the lock is the one wait of the request path on another thread. A debug build asserts
+  that the owner makes none of the calls of logd's own threads.
 - **Start.** logd spawns the owner and the sinks' writers before the handover pull, while
   init-logd still serves the endpoint. The main thread owns the state until
   the release is acknowledged, then hands it to the owner, which receives from then on (the gate,
@@ -1089,10 +1103,10 @@ label has no row in. The owner receives on its own IPC buffer page and keeps
   reader's registration completes once the owner serves procmgr's log calls. The writers and the
   reader wait on their notifications until the gate, and the calls to the owner start only then.
 - **The session thread** calls the owner for each stream message and each `END_SESSION` a
-  session's endpoint carries (§ Session endpoints), on a lent buffer of its own, and waits on
-  nothing else of logd's. It makes each chunk of the session readers' subscription pool, on the
-  reader request that finds the pool full (§ Session readers), with the runtime's object slab,
-  whose growth calls memmgr.
+  session's endpoint carries, and for a wait set it made again (§ Session endpoints), on a lent
+  buffer of its own, and waits on nothing else of logd's. It makes that set, and each chunk of the
+  session readers' subscription pool on the reader request that finds the pool full (§ Session
+  readers), with the runtime's object slab, whose growth calls memmgr.
 - **The asker thread** asks procmgr each sender slot's app identity ([sinks.md](sinks.md)
   § Sender identity). The owner queues an ask as it makes a slot, at most `IDENTITY_ASKS` (64),
   and signals the asker's notification, a non-blocking syscall. On the signal the asker calls the

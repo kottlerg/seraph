@@ -10,8 +10,8 @@
 //! A session minter's requests arrive on the master log endpoint, and once its
 //! request gate has admitted them are read by `log_labels::decode_minter` and
 //! served by the owner ([`serve_minter`]). An opened session's
-//! receive side joins the session wait set, made at logd's start, whose one
-//! thread, the session thread, serves every session endpoint ([`spawn`]): it
+//! receive side joins the session wait set ([`SET`]), whose one thread, the
+//! session thread, serves every session endpoint ([`spawn`]): it
 //! checks each message against `log_labels::SESSION_TABLE`, and hands it to
 //! the owner through the lent buffer `internal::SESSION_MESSAGE` and an
 //! `internal::SESSION_LINE` call, so the owner stays the one holder of
@@ -22,7 +22,16 @@
 //! `internal::SESSION_END` call. The thread calls nothing but the owner, and
 //! the runtime's object slab to make a chunk of the session readers'
 //! subscription pool when a reader's `LOG_SUBSCRIBE` finds it full
-//! ([`read_through_owner`]), since the owner makes no object.
+//! ([`read_through_owner`]) and the wait set, since the owner makes no
+//! object.
+//!
+//! A minter can revoke, delete or move the receive side it handed over, and
+//! the wait set then still reports the endpoint, whose capability neither the
+//! thread can receive on nor the owner take out of the set. The session of a
+//! receive side that is gone is ended as by an `END_SESSION`, and a removal
+//! that fails ends the whole set, which takes every member out of it; the
+//! session thread makes the next one, which the open sessions join
+//! ([`renew`]).
 //!
 //! The session thread reads a session's receive side from [`RECEIVES`], by
 //! the slot its wait-set token names, outside the owner's state. The owner
@@ -41,13 +50,16 @@ use ipc::IpcMessage;
 use ipc::badge::Badge;
 use ipc::gate::{Admitted, gate};
 use ipc::log_labels::{
-    LOG_SESSIONS_MAX, LogOp, Minter, MinterOp, MinterRequest, Open, SESSION_FULL,
+    LOG_SESSIONS_MAX, LogOp, Minter, MinterOp, MinterRequest, Open, SESSION_FULL, SESSION_INVALID,
     SESSION_NO_MEMORY, SESSION_OK, SESSION_SERVICE, SESSION_TABLE, Scope, SessionId, SessionOp,
     decode_minter,
 };
 use ipc::log_query::{OriginEntry, OriginSession, QUERY_DENIED, QUERY_FULL, refusal};
+use ipc::recv_guard::RecvGuard;
 use ipc::serve::Reply;
 use logd_slot_table::{SlotOrigin, SlotTable};
+use std::os::seraph::ObjectGrant;
+use syscall_abi::SyscallError;
 
 use crate::{delete_caps, internal};
 
@@ -64,6 +76,15 @@ static RECEIVES: [AtomicU64; LOG_SESSIONS_MAX] = [const { AtomicU64::new(0) }; L
 /// whose message it serves; [`NOT_SERVING`] while it waits.
 static SERVING: AtomicU64 = AtomicU64::new(NOT_SERVING);
 
+/// The session wait set; 0 while there is none. The owner stores and ends it,
+/// the session thread makes it.
+static SET: AtomicU64 = AtomicU64::new(0);
+
+/// How long the session thread waits before it tries again to make the wait
+/// set, in milliseconds. A tuning value: it only spaces retries and bounds no
+/// capacity.
+const RENEW_BACKOFF_MS: u64 = 100;
+
 /// The session table at logd's start, on end queue `end_queue`: the session
 /// wait set made and the session thread spawned. The thread calls the owner
 /// only for a session the owner opened, after the gate. Without either the
@@ -72,18 +93,24 @@ static SERVING: AtomicU64 = AtomicU64::new(NOT_SERVING);
 /// state is held across this call.
 pub fn start(end_queue: u64) -> Sessions
 {
-    let set = create_set();
-    if set != 0 && spawn(set)
+    if let Some((set, grant)) = create_set()
     {
-        return Sessions::new(set, end_queue);
+        SET.store(set, Ordering::SeqCst);
+        if spawn(grant)
+        {
+            return Sessions::new(LOG_SESSIONS_MAX, end_queue);
+        }
+        SET.store(0, Ordering::SeqCst);
+        delete_caps(&[set]);
     }
     crate::self_log("sessions: wait set or session thread start failed; serving none");
     Sessions::new(0, end_queue)
 }
 
-/// Make the session wait set, of `LOG_SESSIONS_MAX` members; 0 when it
-/// cannot be made.
-fn create_set() -> u64
+/// Make a session wait set, of `LOG_SESSIONS_MAX` members, with the grant
+/// that gives its memory back once it is deleted, when it has one of its own;
+/// `None` when it cannot be made.
+fn create_set() -> Option<(u64, Option<ObjectGrant>)>
 {
     #[expect(
         clippy::cast_possible_truncation,
@@ -91,15 +118,15 @@ fn create_set() -> u64
     )]
     const MEMBERS: u32 = LOG_SESSIONS_MAX as u32;
     const _: () = assert!(MEMBERS <= syscall_abi::WAIT_SET_MAX_MEMBERS);
-    std::os::seraph::object_slab_retype(
+    std::os::seraph::object_slab_retype_reclaimable(
         std::os::seraph::wait_set_retype_bytes(u64::from(MEMBERS)),
         |slab| syscall::wait_set_create(slab, MEMBERS).ok(),
     )
-    .unwrap_or(0)
 }
 
-/// Spawn the session thread on `set`; `false` when it cannot be spawned.
-fn spawn(set: u64) -> bool
+/// Spawn the session thread, on the set in [`SET`] with its `grant`; `false`
+/// when it cannot be spawned.
+fn spawn(grant: Option<ObjectGrant>) -> bool
 {
     std::thread::Builder::new()
         .name("logd-sessions".into())
@@ -107,27 +134,48 @@ fn spawn(set: u64) -> bool
             let ipc_buf = std::os::seraph::current_ipc_buf();
             if !ipc_buf.is_null()
             {
-                serve(set, ipc_buf);
+                serve(grant, ipc_buf);
             }
         })
         .is_ok()
 }
 
 /// The session thread's loop: wait for a session's receive side, receive its
-/// message, serve it, and send the reply alone before the next wait.
-fn serve(set: u64, ipc_buf: *mut u64) -> !
+/// message, serve it, and send the reply alone before the next wait, on the
+/// set whose memory `grant` gives back.
+///
+/// The wait blocks, so its failures are a [`RecvGuard`]'s (docs/ipc-design.md
+/// § Receive-Failure Policy), but for the one that ends with the set, which
+/// the thread then makes again. The receive does not block: one that finds no
+/// message is no failure, and one whose capability is gone ends the session.
+fn serve(mut grant: Option<ObjectGrant>, ipc_buf: *mut u64) -> !
 {
     let mut reply = Reply::in_wait_set();
+    let mut guard = RecvGuard::new(crate::recv_diag);
     loop
     {
         // SAFETY: ipc_buf is this thread's registered IPC buffer page; the
         // slot sends alone, so the endpoint is not read.
         unsafe { reply.flush(0, ipc_buf) };
         SERVING.store(NOT_SERVING, Ordering::SeqCst);
-        let Ok(token) = syscall::wait_set_wait(set)
-        else
+        let set = SET.load(Ordering::SeqCst);
+        if set == 0
         {
+            renew(&mut grant);
             continue;
+        }
+        let token = match syscall::wait_set_wait(set)
+        {
+            Ok(token) => token,
+            Err(e) =>
+            {
+                // The owner stores 0 before it deletes the set.
+                if SET.load(Ordering::SeqCst) == set
+                {
+                    guard.on_failure(e);
+                }
+                continue;
+            }
         };
         let Some((slot, receive)) = u16::try_from(token).ok().and_then(|slot| {
             SERVING.store(u64::from(slot), Ordering::SeqCst);
@@ -139,13 +187,55 @@ fn serve(set: u64, ipc_buf: *mut u64) -> !
             continue;
         };
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        let Ok(msg) = (unsafe { ipc::ipc_try_recv(receive, ipc_buf) })
-        else
+        match unsafe { ipc::ipc_try_recv(receive, ipc_buf) }
         {
-            continue;
-        };
-        serve_message(slot, &msg, &mut reply);
+            Ok(msg) =>
+            {
+                guard.on_success();
+                serve_message(slot, &msg, &mut reply);
+            }
+            Err(e) if e == SyscallError::WouldBlock as i64 =>
+            {}
+            Err(e) if e == SyscallError::InvalidCapability as i64 =>
+            {
+                crate::self_log("sessions: a session's receive side is gone; session ended");
+                if internal::call_words(internal::SESSION_END, &[u64::from(slot)]).is_none()
+                {
+                    guard.on_failure(e);
+                }
+            }
+            Err(e) => guard.on_failure(e),
+        }
     }
+}
+
+/// Make the session wait set again after the owner ended it, and have the
+/// owner add the open sessions to it ([`internal::SESSION_RENEW`]). `grant`,
+/// the ended set's, gives its memory back first, and becomes the new one's. A
+/// call queued on a session's endpoint meanwhile is reported by the set its
+/// receive side joins. A set that cannot be made is left for the next turn,
+/// after [`RENEW_BACKOFF_MS`].
+fn renew(grant: &mut Option<ObjectGrant>)
+{
+    if let Some(ended) = grant.take()
+    {
+        std::os::seraph::object_slab_release(ended);
+    }
+    if let Some((set, made)) = create_set()
+    {
+        let _ = internal::call_words(internal::SESSION_RENEW, &[set]);
+        if SET.load(Ordering::SeqCst) == set
+        {
+            *grant = made;
+            return;
+        }
+        delete_caps(&[set]);
+        if let Some(made) = made
+        {
+            std::os::seraph::object_slab_release(made);
+        }
+    }
+    let _ = syscall::thread_sleep(RENEW_BACKOFF_MS);
 }
 
 /// Serve `msg`, received on slot `slot`'s endpoint, leaving its reply in
@@ -271,13 +361,11 @@ struct Slot
     state: State,
 }
 
-/// The owner's session table: a slot per session logd can serve, the
-/// session wait set, and logd's end queue.
+/// The owner's session table: a slot per session logd can serve, and logd's
+/// end queue. The session wait set is [`SET`].
 pub struct Sessions
 {
     slots: Vec<Slot>,
-    /// The session wait set; 0 when it could not be made.
-    set: u64,
     /// RECV on logd's end queue, which procmgr posts logd's end to
     /// (`procmgr_labels::REGISTER_END_QUEUE`); 0 when it is not registered.
     end_queue: u64,
@@ -287,11 +375,10 @@ pub struct Sessions
 
 impl Sessions
 {
-    /// An empty table on wait set `set` and end queue `end_queue`; with no
-    /// slot when `set` is 0, and no session opens.
-    pub fn new(set: u64, end_queue: u64) -> Self
+    /// An empty table of `slots` slots on end queue `end_queue`; with none, no
+    /// session opens.
+    pub fn new(slots: usize, end_queue: u64) -> Self
     {
-        let slots = if set == 0 { 0 } else { LOG_SESSIONS_MAX };
         Self {
             slots: (0..slots)
                 .map(|_| Slot {
@@ -299,7 +386,6 @@ impl Sessions
                     state: State::Free,
                 })
                 .collect(),
-            set,
             end_queue,
             dropping: 0,
         }
@@ -307,12 +393,20 @@ impl Sessions
 
     /// Open a session of `minter` from `open`, its origin kept in `table`:
     /// its id, or the refusal code, the receive side then left to the caller.
+    /// A cap that is not an endpoint's receive side is refused
+    /// `SESSION_INVALID`: the wait set would take another object's, and
+    /// report what no receive takes. While there is no wait set, the receive
+    /// side joins the next one ([`Self::renew`]).
     fn open(&mut self, table: &mut SlotTable, minter: Minter, open: &Open)
     -> Result<SessionId, u64>
     {
-        if self.set == 0
+        if self.slots.is_empty()
         {
             return Err(SESSION_NO_MEMORY);
+        }
+        if !is_receive_side(open.receive)
+        {
+            return Err(SESSION_INVALID);
         }
         let (index, slot) = self
             .slots
@@ -337,7 +431,8 @@ impl Sessions
             .ok_or(SESSION_FULL)?;
         let receive = RECEIVES.get(index).ok_or(SESSION_FULL)?;
         receive.store(open.receive, Ordering::SeqCst);
-        if syscall::wait_set_add(self.set, open.receive, u64::from(id.slot)).is_err()
+        let set = SET.load(Ordering::SeqCst);
+        if set != 0 && syscall::wait_set_add(set, open.receive, u64::from(id.slot)).is_err()
         {
             receive.store(0, Ordering::SeqCst);
             table.end_session(origin);
@@ -387,7 +482,10 @@ impl Sessions
 
     /// Take slot `index`'s session out of the wait set and clear its receive
     /// side, its origin ended in `table`; that receive side, or `None` for a
-    /// slot with no open session.
+    /// slot with no open session. A receive side that is gone cannot be taken
+    /// out, and would be reported for the set's life, so the set is ended,
+    /// which takes every member out, and the session thread, woken by its
+    /// end, makes the next one ([`Self::renew`]).
     fn leave(&mut self, table: &mut SlotTable, index: usize) -> Option<u64>
     {
         let slot = self.slots.get_mut(index)?;
@@ -399,7 +497,12 @@ impl Sessions
             return None;
         };
         slot.state = State::Free;
-        let _ = syscall::wait_set_remove(self.set, receive);
+        let set = SET.load(Ordering::SeqCst);
+        if set != 0 && syscall::wait_set_remove(set, receive).is_err()
+        {
+            SET.store(0, Ordering::SeqCst);
+            delete_caps(&[set]);
+        }
         if let Some(held) = RECEIVES.get(index)
         {
             held.store(0, Ordering::SeqCst);
@@ -420,6 +523,31 @@ impl Sessions
         {
             delete_caps(&[receive]);
         }
+    }
+
+    /// Take `set`, which the session thread made after the last was ended, as
+    /// the wait set, inside its `SESSION_RENEW` call: every open session's
+    /// receive side joins it, and a session whose receive side cannot is
+    /// ended, its origin in `table`, and its receive side deleted.
+    pub fn renew(&mut self, table: &mut SlotTable, set: u64)
+    {
+        if SET.load(Ordering::SeqCst) != 0
+        {
+            return;
+        }
+        for index in 0..self.slots.len()
+        {
+            if let Some(&Slot {
+                state: State::Open { receive, .. },
+                ..
+            }) = self.slots.get(index)
+                && syscall::wait_set_add(set, receive, index as u64).is_err()
+                && let Some(receive) = self.leave(table, index)
+            {
+                delete_caps(&[receive]);
+            }
+        }
+        SET.store(set, Ordering::SeqCst);
     }
 
     /// End every session of `minter` (its `RESET_SESSIONS`): each leaves the
@@ -491,6 +619,15 @@ impl Sessions
             }
         }
     }
+}
+
+/// Whether `cap` is an endpoint's receive side.
+fn is_receive_side(cap: u64) -> bool
+{
+    syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_ok_and(|info| {
+        info >> 32 == u64::from(syscall::CAP_TAG_ENDPOINT)
+            && info & syscall::RIGHTS_EP_RECEIVE == syscall::RIGHTS_EP_RECEIVE
+    })
 }
 
 /// The origin of a message slot `slot`'s endpoint delivered under `badge`,

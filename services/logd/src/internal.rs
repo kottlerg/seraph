@@ -70,6 +70,10 @@ pub const SESSION_LINE: u64 = 13;
 /// End the session of slot word 0 on its `END_SESSION`
 /// (`crate::sessions::Sessions::end`).
 pub const SESSION_END: u64 = 14;
+/// Take the session wait set word 0 names, which the session thread made
+/// after the owner ended the last (`crate::sessions::Sessions::renew`); the
+/// owner keeps it when it stores it as `crate::sessions`' set.
+pub const SESSION_RENEW: u64 = 18;
 /// Answer the session reader's request the session thread lends in
 /// [`SESSION_MESSAGE`], with the slot of the session endpoint it arrived on,
 /// through that session's scope: the owner first installs a chunk of the
@@ -124,6 +128,8 @@ pub enum InternalOp
     SessionLine,
     /// [`SESSION_END`].
     SessionEnd,
+    /// [`SESSION_RENEW`].
+    SessionRenew,
     /// [`SESSION_READ`].
     SessionRead,
     /// [`IDENTITY_TAKE`].
@@ -149,7 +155,7 @@ const fn row(op: InternalOp, opcode: u64, words: Count) -> Row<InternalOp>
 }
 
 /// The rows of the calls.
-const ROWS: [Row<InternalOp>; 17] = {
+const ROWS: [Row<InternalOp>; 18] = {
     use InternalOp as Op;
     const fn writer(op: WriterOp, opcode: u64, words: u8) -> Row<InternalOp>
     {
@@ -178,6 +184,7 @@ const ROWS: [Row<InternalOp>; 17] = {
         row(Op::KernelPassed, KERNEL_PASSED, ONE),
         row(Op::SessionLine, SESSION_LINE, NONE),
         row(Op::SessionEnd, SESSION_END, ONE),
+        row(Op::SessionRenew, SESSION_RENEW, ONE),
         row(Op::SessionRead, SESSION_READ, NONE),
         row(Op::IdentityTake, IDENTITY_TAKE, NONE),
         row(Op::IdentityAnswer, IDENTITY_ANSWER, NONE),
@@ -203,6 +210,7 @@ const _: () = assert!(TABLE.serves_labels(&[
     KERNEL_PASSED,
     SESSION_LINE,
     SESSION_END,
+    SESSION_RENEW,
     SESSION_READ,
     IDENTITY_TAKE,
     IDENTITY_ANSWER,

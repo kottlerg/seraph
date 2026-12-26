@@ -278,6 +278,9 @@ logd/
     │                           # self_log
     ├── internal.rs             # calls of logd's other threads to the
     │                           # owner thread
+    ├── sessions.rs             # sessions' log endpoints: the session
+    │                           # minter's requests, the session thread
+    │                           # and its wait set
     ├── handover.rs             # HANDOVER_PULL / HANDOVER_RELEASE caller
     └── pstore.rs               # persistent-store sink: the region, the
                                 # ring's writes, the previous boot's

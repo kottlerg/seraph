@@ -345,13 +345,16 @@ pub const fn authority_badge(rights: Rights) -> u64
 /// and the parent of every SEND on it, whose revoke ends each of them and
 /// leaves logd's receive side (docs/capability-model.md § Per-session endpoint pattern).
 /// Replies [`SESSION_OK`] with `data[0]` the session's id ([`SessionId`]);
-/// [`SESSION_INVALID`] when the request carries no cap, a class but 0 or 1, a profile name that is not of the name form or longer
-/// than its words, a bit of `data[0]` the request does not define, or more
-/// owners than [`LOG_SCOPE_OWNERS_MAX`] or than its words hold;
+/// [`SESSION_INVALID`] when the request carries no cap, a cap that is not an
+/// endpoint's receive side, a class but 0 or 1, a profile name that is not of
+/// the name form or longer than its words, a bit of `data[0]` the request does
+/// not define, or more owners than [`LOG_SCOPE_OWNERS_MAX`] or than its words
+/// hold;
 /// [`SESSION_FULL`] when logd holds
 /// [`LOG_SESSIONS_MAX`] sessions; [`SESSION_NO_MEMORY`] when the receive
 /// side does not join logd's session wait set. A refused request's caps are
-/// deleted.
+/// deleted. A minter that revokes, deletes or moves the receive side while the
+/// session is open ends the session, without the drain of [`END_SESSION`].
 pub const OPEN_SESSION: u64 = 24;
 
 /// Drop every session of the calling minter, as [`END_SESSION`] drops one,
@@ -375,7 +378,8 @@ pub const END_SESSION: u64 = 26;
 
 /// [`OPEN_SESSION`] and [`RESET_SESSIONS`] done; [`END_SESSION`] served.
 pub const SESSION_OK: u64 = 0;
-/// [`OPEN_SESSION`]: the receive side is missing, or a word is malformed.
+/// [`OPEN_SESSION`]: the receive side is missing or is none, or a word is
+/// malformed.
 pub const SESSION_INVALID: u64 = 1;
 /// [`OPEN_SESSION`]: logd holds [`LOG_SESSIONS_MAX`] sessions.
 pub const SESSION_FULL: u64 = 2;

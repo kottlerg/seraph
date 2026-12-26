@@ -2069,6 +2069,13 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
             revoke_ended_readers(st);
             0
         }
+        InternalOp::SessionRenew =>
+        {
+            st.sessions.reap_in_call();
+            st.sessions.renew(&mut st.table, admitted.word(0));
+            revoke_ended_readers(st);
+            0
+        }
         InternalOp::Writer(op) =>
         {
             serve_writer(st, op, &admitted, reply);

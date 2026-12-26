@@ -3518,7 +3518,7 @@ fn create_child(
     // may make neither declaration (`procmgr_labels::TREE_NO_OPT_OUT`).
     if source
         .as_ref()
-        .is_some_and(|s| s.layout().checkpoint.declarations != 0)
+        .is_some_and(|s| s.layout().checkpoint.opted_out())
         && let Err(code) = ctx.tables.lock().table.restores_declared(sched.creator)
     {
         return Err(code);

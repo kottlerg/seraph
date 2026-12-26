@@ -430,6 +430,16 @@ impl Header
 
 impl Checkpoint
 {
+    /// Whether the process made either declaration a process of a tree marked
+    /// no-opt-out may not make: that it is undebuggable, or on the core path.
+    /// [`CHECKPOINT_PRIVATE_IMAGE`] states how its image was loaded, and is
+    /// neither.
+    #[must_use]
+    pub const fn opted_out(&self) -> bool
+    {
+        self.declarations & (CHECKPOINT_NO_DEBUG | CHECKPOINT_NO_CORE) != 0
+    }
+
     /// Write the section at byte `at` of `bytes`; `None` when it does not
     /// fit.
     pub fn encode(&self, bytes: &mut [u8], at: usize) -> Option<()>
@@ -969,6 +979,22 @@ mod tests
         assert_eq!(Checkpoint::decode(&bytes, at), Some(CHECKPOINT));
         // The section's last byte is the hash's.
         assert_eq!(bytes[at + CHECKPOINT_BYTES - 1], 0xa5);
+    }
+
+    // Defect guarded: a checkpoint whose image was loaded private, of a
+    // process that declared nothing, refused below a creator marked
+    // no-opt-out.
+    #[test]
+    fn a_private_image_is_no_opt_out()
+    {
+        let of = |declarations: u64| Checkpoint {
+            declarations,
+            ..CHECKPOINT
+        };
+        assert!(!of(0).opted_out());
+        assert!(!of(CHECKPOINT_PRIVATE_IMAGE).opted_out());
+        assert!(of(CHECKPOINT_NO_DEBUG).opted_out());
+        assert!(of(CHECKPOINT_NO_CORE | CHECKPOINT_PRIVATE_IMAGE).opted_out());
     }
 
     #[test]

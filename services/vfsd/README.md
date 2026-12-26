@@ -27,7 +27,8 @@ vfsd/
 ├── root-backend/            # `vfsd-root-backend` crate: VfsdRootBackend (NamespaceBackend impl)
 ├── session/                 # `vfsd-session` crate: pure host-tested records of the session
 │                            # minters' sessions: the session table, anchors, owners watches,
-│                            # each session's endpoints to the fs drivers it reaches
+│                            # each session's endpoints to the fs drivers it reaches, and the
+│                            # wait sets of the sessions' receive sides
 ├── swap/                    # `vfsd-swap` crate: pure host-tested swap-partition hand-out
 ├── src/
 │   ├── main.rs              # Entry, root self-mount, service + namespace loops, MOUNT,

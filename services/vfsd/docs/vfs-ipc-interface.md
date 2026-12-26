@@ -463,7 +463,8 @@ Open a session on the endpoint whose receive side the request carries (§ Sessio
 | `caps[2]` | Charge-only handle to the node the session's page is charged to |
 
 **Reply**: `SUCCESS` with `data[0]` the session's id; `INVALID_ARGUMENT` for fewer than three caps,
-or a `caps[1]` that is not a `SEND|GRANT` on an endpoint; `TABLE_FULL` at 1024 sessions;
+a `caps[0]` that is not a `RECEIVE` on an endpoint, or a `caps[1]` that is not a `SEND|GRANT` on
+one; `TABLE_FULL` at 1024 sessions;
 `OUT_OF_MEMORY` when the page cannot be charged to the node or mapped, the wait set or its thread
 cannot be made, or vfsd's `CSpace` cannot be topped up
 ([namespace-composition.md](namespace-composition.md) § `CSpace` headroom); `IO_ERROR` when the

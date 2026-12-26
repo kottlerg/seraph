@@ -15,19 +15,19 @@
 //! vfsd a receive-only copy and a `SEND|GRANT` derived from a `SEND|GRANT`
 //! parent it keeps, and a charge-only handle to a node of its own.
 //!
-//! - `vfsd_session_open_end`: a session whose minting SEND lacks `GRANT` is
-//!   refused `INVALID_ARGUMENT`. The session's record page is charged to that
-//!   node; a root vfsd mints on the session endpoint carries `GRANT` and is
-//!   served; revoking the
-//!   parent kills the minting SEND and every root and anchor root minted from
-//!   it while vfsd still receives on the endpoint, which a SEND svctest
-//!   derives from the original shows; `END_SESSION` then takes the receive
-//!   side out of vfsd's wait set, which the same SEND shows unanswered, and
-//!   the page leaves the node. A second end of the id, and an id never
-//!   opened, reply `NO_SESSION`. The dead-cap check covers the caps vfsd
-//!   mints on the session endpoint: roots, anchor roots and the synthetic
-//!   nodes reached from them, and the caps a fs driver mints on the
-//!   session's own endpoint to it, which the next phase covers.
+//! - `vfsd_session_open_end`: a session whose minting SEND lacks `GRANT`, and
+//!   one whose receive side is a Notification or an endpoint cap without
+//!   `RECEIVE`, are refused `INVALID_ARGUMENT`. The session's record page is
+//!   charged to that node; a root vfsd mints on the session endpoint carries
+//!   `GRANT` and is served; revoking the parent kills the minting SEND and
+//!   every root and anchor root minted from it while vfsd still receives on the
+//!   endpoint, which a SEND svctest derives from the original shows;
+//!   `END_SESSION` then takes the receive side out of vfsd's wait set, which
+//!   the same SEND shows unanswered, and the page leaves the node. A second end
+//!   of the id, and an id never opened, reply `NO_SESSION`. The dead-cap check
+//!   covers the caps vfsd mints on the session endpoint: roots, anchor roots
+//!   and the synthetic nodes reached from them, and the caps a fs driver mints
+//!   on the session's own endpoint to it, which the next phase covers.
 //! - `vfsd_session_driver_caps`: an anchor root in the root filesystem and
 //!   an owner root on the `/data/owners` mount are vfsd's, minted on the
 //!   session's endpoint, and every cap reached through them is the driver's
@@ -40,6 +40,11 @@
 //!   the roots; `END_SESSION` kills the driver's caps, ends the filesystem
 //!   session, whose page leaves the node it was charged to, and gives the run
 //!   back.
+//! - `vfsd_session_receive_revoked`: svctest revokes the receive side it
+//!   handed vfsd and queues a call on the session's endpoint, which the wait
+//!   set vfsd serves the session from still reports. vfsd's receive threads
+//!   all come to wait again with the call still queued, rather than taking the
+//!   report over and over, and a second session of the set is served.
 //! - `vfsd_session_driver_sets`: [`SET_AND_ONE`] sessions, more than one
 //!   receive set of fatfs's per-session endpoints holds, each reach the
 //!   `/data/owners` driver on an endpoint of their own and are served; the
@@ -131,6 +136,10 @@ pub fn phases() -> &'static [Phase]
             run: driver_caps_phase,
         },
         Phase {
+            name: "vfsd_session_receive_revoked",
+            run: receive_revoked_phase,
+        },
+        Phase {
             name: "vfsd_session_driver_sets",
             run: driver_sets_phase,
         },
@@ -210,6 +219,13 @@ const SET_AND_ONE: usize = 65;
 /// How long [`driver_restart_phase`] waits, at most, for vfsd's restart of
 /// the `/data/owners` driver. A test wait bound, long against a restart.
 const RESTART_WAIT: Duration = Duration::from_secs(30);
+
+/// How many looks in a row, [`LOOK_INTERVAL`] apart, must find the same number
+/// of vfsd's threads waiting on a wait set for the number to be settled.
+const SETTLED_LOOKS: u32 = 5;
+
+/// The time between two looks at vfsd's threads.
+const LOOK_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The name vfsd is listed under (`LIST_PROCESSES`).
 const VFSD_NAME: &[u8] = b"vfsd";
@@ -306,10 +322,36 @@ fn open_with(minter: u64, rights: u64, want: u64, what: &str) -> Option<Session>
 /// request's caps deleted.
 fn try_open(minter: u64, rights: u64, what: &str) -> Result<Session, u64>
 {
-    let original = std::os::seraph::create_endpoint()
-        .unwrap_or_else(|| panic!("{what}: endpoint creation failed"));
-    let receive = syscall::cap_derive(original, syscall::RIGHTS_EP_RECEIVE)
-        .unwrap_or_else(|e| panic!("{what}: deriving the receive side failed ({e})"));
+    let original = endpoint(what);
+    let receive = derive(original, syscall::RIGHTS_EP_RECEIVE, what);
+    open_on(minter, original, receive, rights, what)
+}
+
+/// A new endpoint's original cap.
+fn endpoint(what: &str) -> u64
+{
+    std::os::seraph::create_endpoint().unwrap_or_else(|| panic!("{what}: endpoint creation failed"))
+}
+
+/// A child of `cap` at `rights`.
+fn derive(cap: u64, rights: u64, what: &str) -> u64
+{
+    syscall::cap_derive(cap, rights)
+        .unwrap_or_else(|e| panic!("{what}: deriving a cap at {rights:#x} failed ({e})"))
+}
+
+/// Open a session on the endpoint `original` through `minter`, handing vfsd
+/// `receive` as its receive side and a SEND whose parent, and itself, are
+/// derived at `rights`; `OPEN_SESSION`'s refusal, the request's caps and
+/// `original` deleted.
+fn open_on(
+    minter: u64,
+    original: u64,
+    receive: u64,
+    rights: u64,
+    what: &str,
+) -> Result<Session, u64>
+{
     let parent = syscall::cap_derive(original, rights)
         .unwrap_or_else(|e| panic!("{what}: deriving the SEND parent failed ({e})"));
     let mint = syscall::cap_derive(parent, rights)
@@ -497,6 +539,7 @@ fn open_end_phase(caps: &Caps)
         "OPEN_SESSION with a minting SEND without GRANT",
     );
     assert!(refused.is_none());
+    refused_receive_sides(minter, phase);
     let session = open(minter, phase);
     assert_eq!(
         node_usage(session.node, phase).2,
@@ -574,6 +617,42 @@ fn open_end_phase(caps: &Caps)
         "{phase}: the parent's revoke killed the roots minted on the session endpoint, and \
          END_SESSION took the receive side out and the page off the node"
     );
+}
+
+/// Require vfsd to refuse `OPEN_SESSION` a receive side that is a Notification,
+/// or an endpoint cap that cannot receive.
+fn refused_receive_sides(minter: u64, phase: &str)
+{
+    let (signalled, notify) = notification();
+    syscall::notification_send(notify, 1)
+        .unwrap_or_else(|e| panic!("{phase}: signalling the Notification failed ({e})"));
+    let of_notification = derive(signalled, syscall::RIGHTS_NTF_WAIT, phase);
+    let original = endpoint(phase);
+    let send_only = derive(original, syscall::RIGHTS_EP_SEND, phase);
+    for (receive, original, shown) in [
+        (of_notification, endpoint(phase), "a Notification"),
+        (send_only, original, "an endpoint cap without RECEIVE"),
+    ]
+    {
+        let what = format!("OPEN_SESSION with {shown} as its receive side");
+        let refused = open_on(
+            minter,
+            original,
+            receive,
+            syscall::RIGHTS_EP_SEND_GRANT,
+            &what,
+        )
+        .err();
+        assert_eq!(
+            refused,
+            Some(vfsd_errors::INVALID_ARGUMENT),
+            "{phase}: {what}"
+        );
+    }
+    for cap in [notify, signalled]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
 }
 
 /// See the module documentation.
@@ -869,6 +948,125 @@ fn driver_caps_phase(caps: &Caps)
     }
     std::os::seraph::log!(
         "{phase}: the parent's revoke killed the session's roots and END_SESSION every driver cap, run={run} pages"
+    );
+}
+
+/// How many of `threads` wait on a wait set, once [`SETTLED_LOOKS`] looks in a
+/// row find the same number and `enough` accepts it, within [`SETTLE_WAIT`].
+/// A thread whose set always has a member to report never waits, so it is not
+/// counted.
+fn settled_waits(threads: &[u64], enough: impl Fn(usize) -> bool, phase: &str) -> usize
+{
+    let start = Instant::now();
+    let mut last = 0;
+    let mut looks = 0u32;
+    loop
+    {
+        let waiting = threads
+            .iter()
+            .filter(|&&thread| {
+                crate::thread_util::parked_syscall(thread)
+                    .is_some_and(|(nr, _)| nr == syscall_abi::SYS_WAIT_SET_WAIT)
+            })
+            .count();
+        looks = if waiting == last
+        {
+            looks.saturating_add(1)
+        }
+        else
+        {
+            1
+        };
+        last = waiting;
+        if looks >= SETTLED_LOOKS && enough(waiting)
+        {
+            return waiting;
+        }
+        assert!(
+            start.elapsed() < SETTLE_WAIT,
+            "{phase}: {waiting} of vfsd's {} threads wait on a wait set after {SETTLE_WAIT:?}",
+            threads.len()
+        );
+        std::thread::sleep(LOOK_INTERVAL);
+    }
+}
+
+/// See the module documentation.
+fn receive_revoked_phase(caps: &Caps)
+{
+    let phase = "vfsd_session_receive_revoked";
+    let minter = minter_of(caps, phase);
+    let authority = caps.debug_authority;
+    assert_ne!(authority, 0, "{phase}: no debug authority");
+    // The receive side vfsd is handed is the child of one svctest keeps, whose
+    // revoke reaches vfsd's alone.
+    let original = endpoint(phase);
+    let kept = derive(original, syscall::RIGHTS_EP_RECEIVE, phase);
+    let receive = derive(kept, syscall::RIGHTS_EP_RECEIVE, phase);
+    let session = open_on(
+        minter,
+        original,
+        receive,
+        syscall::RIGHTS_EP_SEND_GRANT,
+        phase,
+    )
+    .unwrap_or_else(|e| panic!("{phase}: OPEN_SESSION replied {e:#x}"));
+    let other = open(minter, phase);
+    let beside = path_root(minter, &other, "/data", ALL, vfsd_errors::SUCCESS).unwrap_or(0);
+    let probe = derive(original, syscall::RIGHTS_EP_SEND, phase);
+    assert!(
+        answered(probe, CALL_BOUND_MS),
+        "{phase}: the session is not served before the revoke"
+    );
+
+    let vfsd = super::crash::badge_named(authority, VFSD_NAME)
+        .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no vfsd"));
+    let threads = threads_of(authority, vfsd, phase);
+    // The thread that watches the drivers, and one for each set of sessions.
+    let before = settled_waits(&threads, |waiting| waiting >= 2, phase);
+
+    syscall::cap_revoke(kept)
+        .unwrap_or_else(|e| panic!("{phase}: revoking the receive side failed ({e})"));
+    let (publish, published) = std::sync::mpsc::channel();
+    let caller = std::thread::spawn(move || {
+        publish
+            .send(std::os::seraph::thread::current_thread_cap())
+            .unwrap_or_else(|e| panic!("publishing the caller's thread cap: {e}"));
+        answered(probe, CALL_BOUND_MS)
+    });
+    let calling = published
+        .recv()
+        .unwrap_or_else(|e| panic!("{phase}: the caller's thread cap: {e}"));
+    let start = Instant::now();
+    while !crate::thread_util::parked_in_syscall(calling, syscall_abi::SYS_IPC_CALL, probe)
+    {
+        assert!(
+            start.elapsed() < SETTLE_WAIT,
+            "{phase}: the call on the endpoint was never queued"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    settled_waits(&threads, |waiting| waiting >= before, phase);
+    assert_live_dir(beside, "a root of another session of the set");
+
+    // The end of the original, the last cap that receives, ends the call.
+    end(minter, &session, phase);
+    let _ = syscall::cap_delete(kept);
+    let served = caller
+        .join()
+        .unwrap_or_else(|_| panic!("{phase}: the queued call's thread panicked"));
+    assert!(
+        !served,
+        "{phase}: vfsd answered on a receive side that was revoked"
+    );
+    for cap in threads.into_iter().chain([probe, beside])
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    end(minter, &other, phase);
+    std::os::seraph::log!(
+        "{phase}: vfsd's {before} threads on a wait set waited again with a call queued on an \
+         endpoint whose receive side was revoked"
     );
 }
 

@@ -1789,7 +1789,8 @@ fn restart_process(
             // A round MOVES its caps on success; on failure they may or
             // may not have been consumed. Best-effort delete is safe
             // (delete of an already-transferred slot is a no-op). The
-            // started child is blocked in its bootstrap request; destroy it.
+            // started child was answered an error, or is still blocked in its
+            // request when the receive itself failed; destroy it.
             delete_caps(&boot_caps);
             return fail(svc);
         }
@@ -1804,8 +1805,8 @@ fn restart_process(
 }
 
 /// The outcome of a restart whose bootstrap rounds reached their deadline
-/// before the new instance of `svc`, created at `created_ns`, asked for
-/// them. A service other than the log sink dies in its bootstrap as killed,
+/// before a request of the new instance of `svc`, created at `created_ns`,
+/// was received. A service other than the log sink dies in its bootstrap as killed,
 /// and the entry keeps the instance, which the next release destroys; the log
 /// sink (`sink`, its start) is killed as [`kill_hung_round`] says.
 fn hung_in_bootstrap(

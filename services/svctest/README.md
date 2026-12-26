@@ -133,8 +133,9 @@ services/svctest/
         │                      #   the pool's request gate; concurrent logging through logd
         ├── no_receiver.rs     # A call queued on an endpoint whose last Receive right dies,
         │                      #   and the call after it, fail with `NoReceiver`
-        ├── bootstrap_rounds.rs # The bootstrap rounds' request gate, svctest the creator:
-        │                      #   refusals, each ending its round, then the round served
+        ├── bootstrap_rounds.rs # The bootstrap rounds' request gate, svctest the creator
+        │                      #   of two children served in turn: a refused message of the
+        │                      #   awaited child ends its round, another sender's does not
         ├── devmgr.rs          # Block, shutdown, bind, class-kind deny; the registry's gate;
         │                      #   input ordinal; on-demand driver bind; DMA confinement and
         │                      #   the DMA endpoint's gate; MSI delivery, forge, churn, and

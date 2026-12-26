@@ -664,7 +664,8 @@ pub enum RoundEnd<X>
     /// The round failed or the child died, as for [`serve_round_watched`].
     Failed(ServeFailure),
     /// The caller's `stop` ended the wait for the child's request, with its
-    /// reason: the child lives and has sent none.
+    /// reason: the child lives and none was received from it. Its request can
+    /// be queued, unanswered, behind other senders'.
     Stopped(X),
 }
 
@@ -745,15 +746,17 @@ pub unsafe fn serve_round_watched(
 /// read first, then `stop`, and a `stop` that gives a reason ends the wait
 /// with it ([`RoundEnd::Stopped`]). A creator bounds the round so: `stop`
 /// gives a reason once its deadline has passed. The deadline is so kept to
-/// within one `poll_ms`, whatever the other senders queue. A child that dies by then is a death, not a stop.
+/// within one `poll_ms`, whatever the other senders queue. A child that dies
+/// by then is a death, not a stop.
 ///
 /// # Safety
 /// `ipc_buf` must point to the caller thread's registered IPC buffer page.
 ///
 /// # Errors
 /// * `Err(RoundEnd::Failed(_))` — as [`serve_round_watched`]'s errors.
-/// * `Err(RoundEnd::Stopped(x))` — `stop` gave `x` before the child's
-///   request came; the child lives, and its request may still come.
+/// * `Err(RoundEnd::Stopped(x))` — `stop` gave `x` before a request of the
+///   child's was received; the child lives, and its request can be queued
+///   already, behind other senders', or still come.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "`done` is the round's terminal flag, sent in the reply label"

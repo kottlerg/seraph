@@ -541,9 +541,9 @@ identical across both code paths:
   `START_PROCESS` (`svcmgr_defs::boot_round::round_deadline_ns`): the log sink's kill deadline
   (§ Hung log sink), and for every other service `BOOTSTRAP_ROUND_BOUND_MS` (12000 ms), the
   same measured value as `SINK_STEP_BOUND_MS` (docs/limits.md). A child that dies before its
-  request ends them at once (§ Death detection). A live child that has not asked by the deadline
-  is logged at warn, `<name> hung in bootstrap, after=<ms> ms`, and routed as a death during its
-  bootstrap with `EXIT_KILLED` (§ Decision tree): the routing's release
+  request ends them at once (§ Death detection). A live child whose request was not received by the
+  deadline is logged at warn, `<name> hung in bootstrap, after=<ms> ms`, and routed as a death
+  during its bootstrap with `EXIT_KILLED` (§ Decision tree): the routing's release
   (`release_instance`) destroys it, and its restart is charged to the budget as any death's. A
   service that keeps hanging so holds svcmgr's thread for one bound per round until its budget
   ends it down, at most `2 x RESTART_BURST - 1` (5) rounds by the arithmetic of § Hung log sink,

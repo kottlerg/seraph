@@ -41,6 +41,7 @@ use crate::procmgr_labels::{
     CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX, IDENTITY_FLAGS, IDENTITY_RECORDED,
     ROOT_SCOPE_WORDS, RootScope,
 };
+use crate::reply::{self, Fault};
 
 /// Reply status: the page follows.
 pub const QUERY_OK: u64 = 0;
@@ -1057,24 +1058,38 @@ impl Subscribed
             .build()
     }
 
-    /// Read a reply.
+    /// Take a reply: a [`QUERY_OK`] label with no count and nothing more, the
+    /// four words, and the token, which the caller then owns.
     ///
     /// # Errors
-    /// The reply's status, when it is not [`QUERY_OK`]; [`QUERY_INVALID`] for
-    /// a [`QUERY_OK`] reply without exactly one capability.
-    pub fn decode(reply: &IpcMessage) -> Result<Self, u64>
+    /// [`Fault::Refused`] with the reply's status when that is not
+    /// [`QUERY_OK`] and the reply carries no capability, [`Fault::Malformed`]
+    /// for any other reply; every capability the reply delivered is deleted
+    /// first.
+    pub fn take(reply: &IpcMessage) -> Result<Self, Fault>
     {
-        match (reply_status(reply.label), reply.caps())
+        Self::take_with(reply, reply::delete)
+    }
+
+    /// [`Subscribed::take`], deleting each capability of a reply it does not
+    /// take with `delete`.
+    pub(crate) fn take_with(reply: &IpcMessage, delete: impl FnMut(u64)) -> Result<Self, Fault>
+    {
+        if reply.label == reply_label(QUERY_OK, 0, false)
+            && let (&[index, epoch, oldest, next], &[token]) = (reply.words(), reply.caps())
         {
-            (QUERY_OK, &[token]) => Ok(Self {
+            return Ok(Self {
                 token,
-                index: reply.word(0),
-                epoch: reply.word(1),
-                oldest: reply.word(2),
-                next: reply.word(3),
-            }),
-            (QUERY_OK, _) => Err(QUERY_INVALID),
-            (status, _) => Err(status),
+                index,
+                epoch,
+                oldest,
+                next,
+            });
+        }
+        match reply_status(reply::capless_with(reply, delete)?.label)
+        {
+            QUERY_OK => Err(Fault::Malformed),
+            status => Err(Fault::Refused(status)),
         }
     }
 }
@@ -1321,7 +1336,10 @@ mod tests
             .unwrap_err()
             .reply();
         assert_eq!(reply_status(reply.label), QUERY_NOT_ADMITTED);
-        assert_eq!(Subscribed::decode(&reply), Err(QUERY_NOT_ADMITTED));
+        assert_eq!(
+            Subscribed::take_with(&reply, |_| {}),
+            Err(Fault::Refused(QUERY_NOT_ADMITTED))
+        );
         assert_eq!(crash_origin(&reply), None);
         assert!(
             ![
@@ -1791,12 +1809,49 @@ mod tests
             oldest: 10,
             next: u64::MAX,
         };
-        assert_eq!(Subscribed::decode(&s.reply()), Ok(s));
-        assert_eq!(Subscribed::decode(&refusal(QUERY_FULL)), Err(QUERY_FULL));
-        let tokenless = IpcMessage::builder(reply_label(QUERY_OK, 0, false))
-            .word(0, 3)
-            .build();
-        assert_eq!(Subscribed::decode(&tokenless), Err(QUERY_INVALID));
+        assert_eq!(
+            Subscribed::take_with(&s.reply(), |_| panic!("deleted")),
+            Ok(s)
+        );
+        assert_eq!(
+            Subscribed::take_with(&refusal(QUERY_FULL), |_| {}),
+            Err(Fault::Refused(QUERY_FULL))
+        );
+    }
+
+    // Defect caught: the capabilities of a subscribe reply that is none left in
+    // the follower's CSpace, one more for each time it subscribes; or such a
+    // reply, with a word or a capability too few or too many, taken.
+    #[test]
+    fn a_subscribe_reply_of_another_shape_leaves_no_capability()
+    {
+        let ok = reply_label(QUERY_OK, 0, false);
+        let shapes: [(u64, usize, &[u64]); 6] = [
+            (ok, 4, &[]),
+            (ok, 4, &[77, 78]),
+            (ok, 3, &[77]),
+            (ok, 5, &[77]),
+            (reply_label(QUERY_OK, 1, false), 4, &[77]),
+            (reply_label(QUERY_FULL, 0, false), 0, &[77, 78, 79]),
+        ];
+        for (label, words, caps) in shapes
+        {
+            let reply = caps
+                .iter()
+                .fold(
+                    IpcMessage::builder(label).words(0, &[1; 5][..words]),
+                    |b, &cap| b.cap(cap),
+                )
+                .build();
+            let mut deleted = [0u64; 4];
+            let mut count = 0;
+            let taken = Subscribed::take_with(&reply, |cap| {
+                deleted[count] = cap;
+                count += 1;
+            });
+            assert_eq!(taken, Err(Fault::Malformed), "label {label} words {words}");
+            assert_eq!(deleted[..count], *caps, "label {label} words {words}");
+        }
     }
 
     // Defect caught: the origin or the name generation of an entry lost, or
@@ -2110,9 +2165,9 @@ mod proofs
         property::log::crash_origin_wire_holds(&any_message::<REQUEST_WORDS>());
     }
 
-    /// Every `QUERY_SUBSCRIBE` reply is read exactly and round-trips; it
-    /// reads its first four data words. Unwind bound as for the slots
-    /// request.
+    /// Every `LOG_SUBSCRIBE` reply is taken exactly and round-trips, or its
+    /// capabilities are deleted; one it takes has four data words. Unwind
+    /// bound as for the slots request.
     #[kani::proof]
     #[kani::unwind(6)]
     fn every_subscribe_reply_is_read_exactly()

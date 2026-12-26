@@ -706,6 +706,7 @@ mod tests
             QUERY_NOT_ADMITTED, QUERY_STALE, Subscribed, reply_status, slots_request,
             subscribe_request,
         };
+        use ipc::reply::Fault;
 
         for badge in [
             authority_badge(LOG_FOLLOW_AUTHORITY),
@@ -713,7 +714,7 @@ mod tests
         ]
         {
             let reply = answer(false, &badged(subscribe_request(5), badge));
-            assert_eq!(Subscribed::decode(&reply).err(), Some(QUERY_STALE));
+            assert_eq!(Subscribed::take(&reply), Err(Fault::Refused(QUERY_STALE)));
             let reply = answer(false, &badged(slots_request(None), badge));
             assert_eq!(reply_status(reply.label), QUERY_STALE);
             let history = ipc::IpcMessage::builder(QUERY_HISTORY)
@@ -726,7 +727,10 @@ mod tests
             false,
             &badged(subscribe_request(5), ipc::log_badges::LOG_BADGE_FIRST_CHILD),
         );
-        assert_eq!(Subscribed::decode(&reply).err(), Some(QUERY_NOT_ADMITTED));
+        assert_eq!(
+            Subscribed::take(&reply),
+            Err(Fault::Refused(QUERY_NOT_ADMITTED))
+        );
     }
 
     /// Defect caught: a request logd's gate refuses, answered before the

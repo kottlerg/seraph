@@ -347,6 +347,7 @@ impl From<log_follow::Error> for Error
         {
             log_follow::Error::Call(code) => Self::Call(code),
             log_follow::Error::Refused(status) => Self::Refused(status),
+            log_follow::Error::Malformed => Self::Malformed,
         }
     }
 }
@@ -708,7 +709,7 @@ pub fn list_sinks(call: &mut Call<'_>) -> Result<Vec<String>, Error>
     let mut index = 0u64;
     loop
     {
-        let reply = call(&list_request(index)).map_err(Error::Call)?;
+        let reply = ask(call, &list_request(index))?;
         match decode_list_reply(&reply).map_err(|status| match status
         {
             QUERY_INVALID => Error::Malformed,

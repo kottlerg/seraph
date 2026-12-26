@@ -20,6 +20,7 @@ use ipc::log_query::{
     HistoryEntries, HistoryEntryView, QUERY_OK, QUERY_STALE, SlotCursor, Walk, origin_entry,
     origin_request, reply_more, reply_status, slot_entry, slots_request,
 };
+use ipc::reply::{self, Fault};
 use logd_codec::origin::OwnerKey;
 use syscall_abi::SyscallError;
 
@@ -44,6 +45,22 @@ pub enum Error
     Call(i64),
     /// logd refused the request with this `ipc::log_query` status.
     Refused(u64),
+    /// logd's reply is none the request has: a capability on the reply to a
+    /// query, which carries none, or a subscription's without its token or its
+    /// words. Every capability it delivered has been deleted.
+    Malformed,
+}
+
+impl From<Fault> for Error
+{
+    fn from(fault: Fault) -> Self
+    {
+        match fault
+        {
+            Fault::Refused(status) => Self::Refused(status),
+            Fault::Malformed => Self::Malformed,
+        }
+    }
 }
 
 impl Error
@@ -61,18 +78,28 @@ impl Error
     }
 }
 
-/// Make `request` through `call`; the reply when its status is
-/// [`QUERY_OK`].
+/// Make `request`, a request whose reply carries no capability, through
+/// `call`; the reply when its status is [`QUERY_OK`].
 ///
 /// # Errors
-/// [`Error::Call`] for a failed call, [`Error::Refused`] with the reply's
-/// status for any other.
+/// [`Error::Call`] for a failed call, [`Error::Malformed`] for a reply that
+/// carries a capability, each one deleted ([`reply::capless`]), and
+/// [`Error::Refused`] with the reply's status for any other.
 pub fn ask(call: &mut Call<'_>, request: &IpcMessage) -> Result<IpcMessage, Error>
 {
     let reply = call(request).map_err(Error::Call)?;
-    match reply_status(reply.label)
+    judge(reply::capless(&reply))?;
+    Ok(reply)
+}
+
+/// Whether `gated`, a reply the reply gate passed or refused for a
+/// capability, answers its request: one whose status is [`QUERY_OK`]
+/// ([`ask`]).
+fn judge(gated: Result<&IpcMessage, Fault>) -> Result<(), Error>
+{
+    match reply_status(gated?.label)
     {
-        QUERY_OK => Ok(reply),
+        QUERY_OK => Ok(()),
         status => Err(Error::Refused(status)),
     }
 }
@@ -662,6 +689,28 @@ mod tests
         assert_eq!(
             slots.iter().map(|s| s.badge).collect::<Vec<_>>(),
             vec![5, 7, 8]
+        );
+    }
+
+    // Defect caught: a capability on logd's reply to a query left in the
+    // reader's CSpace, one more for each page it reads.
+    #[test]
+    fn a_reply_to_a_query_leaves_no_capability()
+    {
+        let page = IpcMessage::builder(ipc::log_query::reply_label(QUERY_OK, 0, false));
+        let stale = IpcMessage::builder(QUERY_STALE);
+        for (reply, caps) in [(page.cap(8), &[8][..]), (stale.cap(8).cap(9), &[8, 9])]
+        {
+            let mut deleted = Vec::new();
+            let got = judge(reply::capless_with(&reply.build(), |cap| deleted.push(cap)));
+            assert_eq!(got, Err(Error::Malformed));
+            assert_eq!(deleted, caps);
+        }
+        assert!(!Error::Malformed.ends_instance());
+        let refused = IpcMessage::new(QUERY_STALE);
+        assert_eq!(
+            judge(reply::capless(&refused)),
+            Err(Error::Refused(QUERY_STALE))
         );
     }
 

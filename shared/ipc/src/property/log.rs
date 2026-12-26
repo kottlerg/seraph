@@ -9,14 +9,14 @@
 //! [`decode_subscribe_request`]), the sink control requests
 //! ([`list_index`], [`SetRequest::decode`]) and a flush request
 //! ([`flush::decode_request`]); a client reads logd's replies ([`slot_entry`],
-//! [`HistoryEntries`], [`Subscribed::decode`], [`decode_list_reply`],
-//! [`FlushAnswer::decode`]). logd gates every request on its master log
+//! [`HistoryEntries`], [`Subscribed::take`], [`decode_list_reply`],
+//! [`FlushAnswer::decode`], [`StreamAnswer::take`]). logd gates every request on its master log
 //! endpoint ([`log_labels::TABLE`]) and on a session's
 //! ([`log_labels::SESSION_TABLE`]).
 
 use super::{
-    BADGE_IDENTITY, Input, WORD, block_at, byte, padded, procmgr, request_gate_holds, same,
-    same_bytes, word_of,
+    BADGE_IDENTITY, Deleted, Input, WORD, block_at, byte, padded, procmgr, request_gate_holds,
+    same, same_bytes, word_of,
 };
 use crate::gate::{self, BadgeLayout, Table};
 use crate::log_control::{
@@ -41,9 +41,10 @@ use crate::log_record::{
 use crate::procmgr_labels::{
     CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX, IDENTITY_FLAGS, IDENTITY_RECORDED,
 };
+use crate::reply::Fault;
 use crate::stream_labels::{
-    LEVEL_INFO, age_bits, age_of, length_bits, length_of, level_bits, level_of, sender_named,
-    with_age, with_length,
+    LEVEL_INFO, StreamAnswer, age_bits, age_of, length_bits, length_of, level_bits, level_of,
+    sender_named, with_age, with_length,
 };
 use crate::{IpcMessage, log_labels};
 
@@ -55,6 +56,12 @@ pub(super) fn holds(input: &Input<'_>)
     sinks_hold(input);
     gates_hold(input);
     stream_label_holds(input.label());
+    // A text message, a record and a registration, by their ids, the first two
+    // also with the named bit.
+    for sent in [10, 15, 11, 0x4000_000A, 0x4000_000F, input.label()]
+    {
+        stream_answer_holds(sent, input.message());
+    }
 }
 
 /// The record codec, over the whole input and over the bytes of its data
@@ -506,7 +513,7 @@ pub(crate) fn writer_holds(input: &[u8])
 
 // ── log_query: logd's query requests and replies ────────────────────────────
 
-/// Bits of a `QUERY_HISTORY` request's `data[1]`
+/// Bits of a `QUERY_HISTORY` request's `data[0]`
 /// (`services/logd/docs/ipc-interface.md` § Queries): one badge, resume
 /// before a `seq`, ascending from one, at a least level.
 const ONE_BADGE: u64 = 1;
@@ -658,33 +665,37 @@ pub(crate) fn subscribe_request_holds(msg: &IpcMessage)
     }
 }
 
-/// [`Subscribed::decode`] returns a reply's status when it is not
-/// [`QUERY_OK`], refuses a [`QUERY_OK`] reply without exactly one capability,
-/// and else reads the token and the four words; the reply
-/// [`Subscribed::reply`] builds of it reads the same.
+/// [`Subscribed::take`] takes a reply of label 0 with four words and one
+/// capability, reading the token and the words, and deletes nothing; it reads
+/// any other that carries no capability as refused with its status, or, that
+/// status [`QUERY_OK`], as malformed; and it reads one that carries any as
+/// malformed, deleting each. The reply [`Subscribed::reply`] builds of what
+/// it takes reads the same.
 pub(crate) fn subscribed_holds(msg: &IpcMessage)
 {
-    let expected = match (msg.label & 0xFFFF, msg.caps())
+    let mut deleted = Deleted::default();
+    let got = Subscribed::take_with(msg, |cap| deleted.note(cap));
+    let expected = match (msg.label, msg.word_count(), msg.caps())
     {
-        (QUERY_OK, &[token]) => Ok(Subscribed {
+        (0, 4, &[token]) => Ok(Subscribed {
             token,
             index: word_of(msg, 0),
             epoch: word_of(msg, 1),
             oldest: word_of(msg, 2),
             next: word_of(msg, 3),
         }),
-        (QUERY_OK, _) => Err(QUERY_INVALID),
-        (status, _) => Err(status),
+        (label, _, []) if label & 0xFFFF != QUERY_OK => Err(Fault::Refused(label & 0xFFFF)),
+        _ => Err(Fault::Malformed),
     };
-    assert_eq!(
-        Subscribed::decode(msg),
-        expected,
-        "a subscribe reply was misread"
+    assert_eq!(got, expected, "a subscribe reply was misread");
+    assert!(
+        deleted.are(if expected.is_ok() { &[] } else { msg.caps() }),
+        "a subscribe reply that was not taken kept a capability"
     );
     if let Ok(subscribed) = expected
     {
         assert_eq!(
-            Subscribed::decode(&subscribed.reply()),
+            Subscribed::take_with(&subscribed.reply(), |_| {}),
             Ok(subscribed),
             "a subscribe reply does not round-trip"
         );
@@ -1730,7 +1741,46 @@ pub(crate) fn log_session_endpoint_holds(msg: &IpcMessage, badge: u64)
     assert!(holds, "a session's log endpoint admitted another message");
 }
 
-// ── stream_labels: a STREAM_BYTES or STREAM_RECORD label ────────────────────
+// ── stream_labels: a stream message's label and its answer ──────────────────
+
+/// [`StreamAnswer::take`] reads a reply without a capability to a message
+/// sent with the label `sent` by its label and words: 0 and no word as
+/// taken; to a text message (id 10) or a record (15), 2 and no word as a name
+/// unknown when `sent` has bit 30, 3 and one word as a full window with that
+/// hint, from 1 to `u32::MAX` ms, and 5 and no word as an ended report; 1 and
+/// no word as rejected, to a record alone; 4 and no word as a name refused, to
+/// a registration (11) alone; and the request gate's refusal with one of its
+/// codes, 1 to 5, as refused. Any other reply is malformed, and each capability
+/// it carries is deleted.
+pub(crate) fn stream_answer_holds(sent: u64, reply: &IpcMessage)
+{
+    let mut deleted = Deleted::default();
+    let got = StreamAnswer::take_with(sent, reply, |cap| deleted.note(cap));
+    let id = sent & 0xFFFF;
+    let line = id == 10 || id == 15;
+    let word = word_of(reply, 0);
+    let answer = match (reply.label, reply.word_count())
+    {
+        (0, 0) => Some(StreamAnswer::Taken),
+        (1, 0) if id == 15 => Some(StreamAnswer::Rejected),
+        (2, 0) if line && (sent >> 30) & 1 == 1 => Some(StreamAnswer::NameUnknown),
+        (3, 1) if line => Some(StreamAnswer::WindowFull {
+            retry_ms: u32::try_from(word.max(1)).unwrap_or(u32::MAX),
+        }),
+        (4, 0) if id == 11 => Some(StreamAnswer::NameRefused),
+        (5, 0) if line => Some(StreamAnswer::CrashReportEnded),
+        (gate::REQUEST_REFUSED, 1) if (1..=5).contains(&word) => Some(StreamAnswer::Refused),
+        _ => None,
+    };
+    let expected = answer
+        .filter(|_| reply.caps().is_empty())
+        .ok_or(Fault::Malformed);
+    assert_eq!(got, expected, "a stream answer was misread");
+    assert!(
+        deleted.are(reply.caps()),
+        "a stream answer kept a capability"
+    );
+}
 
 /// [`level_of`] reads a label's level field (bits 26..30) of 1 to 8 as that
 /// field less one and any other as [`LEVEL_INFO`]; the field [`level_bits`]
@@ -1815,8 +1865,11 @@ mod tests
     use crate::gate::{BadgeLayout, Table};
     use crate::log_control::{SetRequest, decode_list_reply};
     use crate::log_flush::{self as flush, FlushAnswer};
-    use crate::log_query::{HistoryRequest, decode_slots_request, decode_subscribe_request};
+    use crate::log_query::{
+        HistoryRequest, Subscribed, decode_slots_request, decode_subscribe_request,
+    };
     use crate::log_record::Record;
+    use crate::stream_labels::{SENDER_NAMED, STREAM_BYTES, StreamAnswer, WINDOW_FULL};
 
     // Defect caught: seeds that no longer reach logd's decoders of a record
     // with a field, a query, a sink control or a flush request, or a client's
@@ -1863,6 +1916,18 @@ mod tests
             FlushAnswer::decode(m),
             Ok(FlushAnswer::Pending { .. })
         )));
+        let answers = |sent: u64, answer: StreamAnswer| {
+            reaches(&|m, _| StreamAnswer::take_with(sent, m, |_| {}) == Ok(answer))
+        };
+        let named = STREAM_BYTES | SENDER_NAMED;
+        assert!(answers(named, StreamAnswer::WindowFull { retry_ms: 40 }));
+        assert!(answers(named, StreamAnswer::NameUnknown));
+        assert!(answers(named, StreamAnswer::Refused));
+        assert!(reaches(&|m, _| Subscribed::take_with(m, |_| {}).is_ok()));
+        // An answer, but for the capability it carries.
+        assert!(reaches(&|m, _| m.label == WINDOW_FULL
+            && m.word_count() == 1
+            && !m.caps().is_empty()));
     }
 
     // Defect caught: seeds that no longer reach logd's session-minter decoder

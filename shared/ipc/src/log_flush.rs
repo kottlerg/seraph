@@ -27,6 +27,7 @@ use core::prelude::rust_2024::*;
 
 use crate::IpcMessage;
 use crate::log_labels::LOG_FLUSH;
+use crate::reply;
 
 /// Reply status: every line before the token is written, or no sink holds
 /// the log for it. `0`, so an empty reply reads as flushed.
@@ -249,7 +250,8 @@ pub fn next(reply: Option<&IpcMessage>, elapsed_ms: u64, bound_ms: u32) -> Next
 /// of `kind`: ask for a new flush, and while logd answers [`FLUSH_PENDING`]
 /// sleep its retry hint and ask again with its token (with a new flush for
 /// token 0), until it answers [`FLUSHED`], refuses, or does not answer, or
-/// the bound passes. `elapsed_ms` reads the milliseconds since the wait
+/// the bound passes. No answer carries a capability: a reply that does has
+/// each one deleted ([`reply::capless`]) and ends the wait. `elapsed_ms` reads the milliseconds since the wait
 /// began, `call` makes one `LOG_FLUSH` call with the given timeout in
 /// milliseconds (its reply, or `None` for a call that failed or timed out),
 /// and `sleep_ms` sleeps. Each call's timeout is the time left, so the wait
@@ -257,9 +259,22 @@ pub fn next(reply: Option<&IpcMessage>, elapsed_ms: u64, bound_ms: u32) -> Next
 pub fn wait(
     bound_ms: u32,
     kind: Flush,
+    elapsed_ms: impl FnMut() -> u64,
+    call: impl FnMut(&IpcMessage, u32) -> Option<IpcMessage>,
+    sleep_ms: impl FnMut(u64),
+)
+{
+    wait_with(bound_ms, kind, elapsed_ms, call, sleep_ms, reply::delete);
+}
+
+/// [`wait`], deleting each capability of a reply with `delete`.
+fn wait_with(
+    bound_ms: u32,
+    kind: Flush,
     mut elapsed_ms: impl FnMut() -> u64,
     mut call: impl FnMut(&IpcMessage, u32) -> Option<IpcMessage>,
     mut sleep_ms: impl FnMut(u64),
+    mut delete: impl FnMut(u64),
 )
 {
     let mut token = None;
@@ -271,7 +286,10 @@ pub fn wait(
             return;
         };
         let reply = call(&request(token, kind), timeout);
-        match next(reply.as_ref(), elapsed_ms(), bound_ms)
+        let answer = reply
+            .as_ref()
+            .and_then(|reply| reply::capless_with(reply, &mut delete).ok());
+        match next(answer, elapsed_ms(), bound_ms)
         {
             Next::Done => return,
             Next::Again {
@@ -614,6 +632,40 @@ mod tests
         );
         assert_eq!(timeouts[..calls], [1000, 600, 200]);
         assert_eq!(clock.get(), 1000);
+    }
+
+    // Defect caught: a capability on logd's answer left in the CSpace of the
+    // service that waits, one more for each answer that keeps it waiting.
+    #[test]
+    fn the_wait_ends_on_an_answer_with_a_capability_and_deletes_it()
+    {
+        let mut calls = 0usize;
+        let mut slept = false;
+        let mut deleted = [0u64; 4];
+        let mut count = 0usize;
+        wait_with(
+            1000,
+            Flush::Barrier,
+            || 0,
+            |_, _| {
+                calls += 1;
+                Some(
+                    IpcMessage::builder(FLUSH_PENDING)
+                        .words(0, &[7, 3])
+                        .cap(21)
+                        .cap(22)
+                        .build(),
+                )
+            },
+            |_| slept = true,
+            |cap| {
+                deleted[count] = cap;
+                count += 1;
+            },
+        );
+        assert_eq!(calls, 1);
+        assert!(!slept);
+        assert_eq!(deleted[..count], [21, 22]);
     }
 
     // Defect caught: a wait that went on, or slept, after a call that logd

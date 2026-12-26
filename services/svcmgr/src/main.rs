@@ -73,6 +73,7 @@ use svcmgr_defs::serial_clients::{Release, SINK_OPEN_BOUND_MS, Step, shorter_tim
 use svcmgr_defs::sink_watch::{
     Due, HungLine, Kill, KillLines, Killed, NotOpenLine, OpenLine, Watch, kill_lines,
 };
+use svcmgr_defs::stop::ListCursor;
 use syscall_abi::SyscallError;
 
 /// Monotonic time since the first call, in nanoseconds, for the windowed
@@ -850,7 +851,7 @@ fn event_loop(
     {
         // SAFETY: ipc_buf is the registered IPC buffer.
         unsafe { reply.flush(caps.service_ep, ipc_buf) };
-        headroom::hold_and_report();
+        headroom::hold_and_report(memory_waiters(state));
         // The main loop's timers; one that was due was handled, and the loop
         // goes round again before it waits.
         let Some(timeout_ms) = wait_timeout(state, &restart_ctx)
@@ -1275,7 +1276,7 @@ fn retry_launches(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
 }
 
 /// Which services wait for memory to restart: none, some, or the log sink
-/// among them (`MemoryWaits::poll_timer`).
+/// among them (`MemoryWaits::poll_timer`, `Waiters::takes_line`).
 fn memory_waiters(state: &SvcmgrState) -> Waiters
 {
     state
@@ -1592,9 +1593,20 @@ fn dispatch_ipc(
             reply.set_status(handle_publish_endpoint(&request, &mut state.registry));
         }
         Op::QueryEndpoint => handle_query_endpoint(&request, &mut state.registry, reply),
-        Op::StopCandidate => stop::handle_stop_candidate(request.word(0), state, ctx, reply),
-        Op::ListCandidates => stop::handle_list_candidates(request.word(0), state, ctx, reply),
-        Op::ListStopSources => stop::handle_list_stop_sources(request.word(0), state, reply),
+        Op::StopCandidate =>
+        {
+            let tag = DeathTag::from_correlator(request.word(0));
+            stop::handle_stop_candidate(tag, state, ctx, reply);
+        }
+        Op::ListCandidates =>
+        {
+            let cursor = ListCursor::new(request.word(0));
+            stop::handle_list_candidates(cursor, state, ctx, reply);
+        }
+        Op::ListStopSources =>
+        {
+            stop::handle_list_stop_sources(ListCursor::new(request.word(0)), state, reply);
+        }
     }
 }
 

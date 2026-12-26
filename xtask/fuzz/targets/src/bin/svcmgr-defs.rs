@@ -3,9 +3,10 @@
 
 // xtask/fuzz/targets/src/bin/svcmgr-defs.rs
 
-//! The fuzz target of svcmgr's recipe and class-file parsers
-//! (`services/svcmgr/svc-defs`): its property `svcmgr_defs_holds` over inputs
-//! read as a recipe, a class file, `provides` entries and `grants` values.
+//! The fuzz target of svcmgr's recipe and class-file parsers and of its
+//! decoders of a stop request's words (`services/svcmgr/svc-defs`): its
+//! property `svcmgr_defs_holds` over inputs read as a recipe, a class file,
+//! `provides` entries, `grants` values, and stop keys and list cursors.
 
 #[cfg(fuzzing)]
 fn main()

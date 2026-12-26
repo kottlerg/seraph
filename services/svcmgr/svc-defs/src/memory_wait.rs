@@ -324,6 +324,14 @@ impl WalkError
         !matches!(self, Self::OutOfMemory)
     }
 
+    /// Whether the walk says only that a file server was slow or failed a read,
+    /// not that the file is absent or refused: another try may find it.
+    #[must_use]
+    pub const fn unread(self) -> bool
+    {
+        matches!(self, Self::TimedOut | Self::Io)
+    }
+
     /// The error a walk that failed with `kind` is.
     #[must_use]
     pub fn of(kind: std::io::ErrorKind) -> Self
@@ -406,10 +414,10 @@ impl CreateCause
             CreateStep::Refused(ipc::procmgr_errors::OUT_OF_MEMORY)
             | CreateStep::Walk(WalkError::OutOfMemory)
             | CreateStep::Headroom => CreateFailure::OutOfMemory,
-            CreateStep::Walk(WalkError::TimedOut | WalkError::Io)
-            | CreateStep::Refused(ipc::procmgr_errors::IO_ERROR) => CreateFailure::NotRead,
+            CreateStep::Walk(error) if error.unread() => CreateFailure::NotRead,
+            CreateStep::Refused(ipc::procmgr_errors::IO_ERROR) => CreateFailure::NotRead,
             CreateStep::Prepare
-            | CreateStep::Walk(WalkError::Failed)
+            | CreateStep::Walk(_)
             | CreateStep::Call(_)
             | CreateStep::Refused(_)
             | CreateStep::Start => CreateFailure::Other,
@@ -614,7 +622,8 @@ pub enum WaitPath
 }
 
 /// Which restarts wait, as the retry timer reads them
-/// ([`MemoryWaits::poll_timer`]).
+/// ([`MemoryWaits::poll_timer`]), and the main loop before a line of its own
+/// ([`Waiters::takes_line`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Waiters
 {
@@ -624,6 +633,19 @@ pub enum Waiters
     Some,
     /// The log sink's restart waits, and perhaps others.
     LogSink,
+}
+
+impl Waiters
+{
+    /// Whether the main loop writes a line of svcmgr's own that `pending`,
+    /// which takes the report it answers `true` for, has for it. While the log
+    /// sink waits no log sink receives and the line would be lost, so `pending`
+    /// is not asked and keeps its report for the first call after the wait.
+    #[must_use]
+    pub fn takes_line(self, pending: impl FnOnce() -> bool) -> bool
+    {
+        self != Self::LogSink && pending()
+    }
 }
 
 /// The restart whose create procmgr refused.
@@ -1490,6 +1512,22 @@ mod tests
         }
         let mut unregistered = MemoryWaits::new(false);
         assert_eq!(unregistered.poll_timer(Waiters::LogSink, 0), full);
+    }
+
+    // Defect caught: a report taken while the log sink waits, whose line no log
+    // sink receives and which is not made again once one does.
+    #[test]
+    fn a_line_pending_while_the_log_sink_waits_is_written_once_after()
+    {
+        for after in [Waiters::None, Waiters::Some]
+        {
+            let mut report = true;
+            let mut take = || core::mem::take(&mut report);
+            assert!(!Waiters::LogSink.takes_line(&mut take));
+            assert!(!Waiters::LogSink.takes_line(&mut take));
+            assert!(after.takes_line(&mut take), "{after:?}");
+            assert!(!after.takes_line(&mut take), "{after:?}");
+        }
     }
 
     // Waiting: the entry is inactive with no instance, so a late death post

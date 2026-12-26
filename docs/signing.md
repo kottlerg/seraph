@@ -1465,13 +1465,13 @@ addition or mixing).
 svcmgr reads the index through procmgr's verified read, then each file the index names, refuses a
 body whose SHA-512 is not the one its line holds, and parses only the bodies it accepts. It
 reports, and passes over, a named file that is missing, that procmgr refuses, or whose body does
-not match its line, as it does a file that does not parse; it reports a file of the directory the
-index does not name, and does not read it. When the index is missing or refused, svcmgr reads no
-file of the directory: for `services/` it launches no service from a recipe, and reports each
-service init registered as one without a definition, which it does not supervise; for `classes/`
-it configures no device class. procmgr's refusal and svcmgr's report of each are logged lines on
-the console ([svcmgr Service Definitions](../services/svcmgr/docs/service-definitions.md)
-§ Reconciliation).
+not match its line, as it does a file that does not parse; it reports the files of the directory the
+index does not name, the first of them by name and the others by their count, and does not read
+them. When the index is missing or refused, svcmgr reads no file of the directory: for `services/`
+it launches no service from a recipe, and reports each service init registered as one without a
+definition, which it does not supervise; for `classes/` it configures no device class. procmgr's
+refusal and svcmgr's report of each are logged lines on the console ([svcmgr Service
+Definitions](../services/svcmgr/docs/service-definitions.md) § Reconciliation).
 
 devmgr reads a drivers directory's index the same way, then each driver image the index names, in
 its order, through procmgr's verified read in the driver role under the image's install path, and

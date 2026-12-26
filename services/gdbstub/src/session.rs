@@ -72,6 +72,11 @@ pub const MAX_RECEIVERS: usize = 2 * MAX_THREADS;
 /// milliseconds.
 pub const STOP_WAIT: u64 = 2000;
 
+/// The longest an all-stop waits, in milliseconds, however many threads
+/// start during it: a thread started within the first [`STOP_WAIT`] has a
+/// whole one from its post.
+pub const STOP_LIMIT: u64 = 2 * STOP_WAIT;
+
 /// How often, in milliseconds, an all-stop reads again a thread it waits
 /// for: one its creator has not started, which takes no upcall until it is,
 /// and one posted, which a call it enters holds until the call returns.
@@ -557,7 +562,9 @@ impl Session
     /// Stop every running thread with an upcall and wait, bounded by
     /// [`STOP_WAIT`], for each stop. A thread its creator has not started
     /// yet is read again every [`START_POLL`] and posted once started, with
-    /// a whole [`STOP_WAIT`] from that post. A posted thread is read as often,
+    /// a whole [`STOP_WAIT`] from that post, up to [`STOP_LIMIT`] for the
+    /// all-stop. The clock is read after each stop taken, so a target that
+    /// keeps stopping cannot make the all-stop outlast its wait. A posted thread is read as often,
     /// and one held in a call is not waited for, since it runs no
     /// instruction before its upcall arrives ([`Self::read_calls`]). A breakpoint another thread
     /// hits meanwhile is held unreported and set back ([`Self::cancel_hit`]).
@@ -570,17 +577,22 @@ impl Session
     /// its thread is held.
     pub fn stop_all(&mut self, k: &mut impl Kernel)
     {
-        let mut deadline = k.now().saturating_add(STOP_WAIT);
+        let start = k.now();
+        let mut deadline = start.saturating_add(STOP_WAIT);
+        let limit = start.saturating_add(STOP_LIMIT);
         let mut refreshed = false;
+        // A stop was taken since the clock was last compared with the
+        // deadline.
+        let mut taken = false;
         loop
         {
             let Posted { unstarted, started } = self.post_upcalls(k);
             // A thread its creator started since an earlier read was posted
             // just now: its upcall gets a whole wait from the post, not what
-            // is left of the all-stop's.
+            // is left of the all-stop's, up to the limit.
             if started
             {
-                deadline = deadline.max(k.now().saturating_add(STOP_WAIT));
+                deadline = deadline.max(k.now().saturating_add(STOP_WAIT)).min(limit);
             }
             self.unstarted = unstarted;
             let waiting = self.read_calls(k);
@@ -594,6 +606,13 @@ impl Session
                 self.restart_unreported(k, None);
                 continue;
             }
+            // Read here too: a target that keeps a stop queued never lets a
+            // wait below run out.
+            if taken && k.now() >= deadline
+            {
+                break;
+            }
+            taken = false;
             // A thread not started yet, or posted and not yet held in a
             // call, is read again once this wait ends.
             let until = k.now().saturating_add(START_POLL).min(deadline);
@@ -606,6 +625,7 @@ impl Session
                 }
                 break;
             };
+            taken = true;
             if let Some(index) = self.hold(k, stop)
             {
                 self.cancel_hit(k, index);
@@ -615,7 +635,7 @@ impl Session
         {
             // A thread held in a call stays marked so: its upcall arrives
             // at the call's return, while the target is stopped or once it
-            // runs ([`Self::take_late`], [`Self::poll`]).
+            // runs ([`Self::take_arrived`], [`Self::poll`]).
             if t.upcall != Upcall::InCall || t.held.is_some()
             {
                 t.upcall = Upcall::Unposted;
@@ -646,30 +666,24 @@ impl Session
         self.running = true;
     }
 
-    /// Take the stops that arrive while the target is stopped, until
-    /// `until`: the upcall of a thread the all-stop counted held in a call,
-    /// which arrives at the call's return, and any stop taken with it. Each
-    /// is held as the all-stop holds one, a breakpoint hit set back, and is
-    /// one GDB has been told of, since the all-stop reported its thread
-    /// stopped.
-    fn take_late(&mut self, k: &mut impl Kernel, until: u64)
+    /// Take the stops that have arrived while the target is stopped: the
+    /// upcall of a thread the all-stop counted held in a call, which arrives
+    /// at the call's return, and any stop taken with it. Each is held as the
+    /// all-stop holds one, a breakpoint hit set back, and is one GDB has
+    /// been told of, since the all-stop reported its thread stopped. At most
+    /// [`MAX_RECEIVERS`] are taken, which reaches every stop passed on before
+    /// the call: a receiver passes one on and waits for its answer.
+    fn take_arrived(&mut self, k: &mut impl Kernel)
     {
-        if self.running
+        for _ in 0..MAX_RECEIVERS
         {
-            return;
-        }
-        while let Some(stop) = self.next_stop(k, until)
-        {
-            if self.hold_known(k, stop).is_none()
+            let now = k.now();
+            let Some(stop) = self.next_stop(k, now)
+            else
             {
-                continue;
-            }
-            if until <= k.now()
-            {
-                continue;
-            }
-            // A wait ends once its thread is held.
-            return;
+                return;
+            };
+            let _ = self.hold_known(k, stop);
         }
     }
 
@@ -708,9 +722,12 @@ impl Session
     /// registers read as a thread's blocked in a syscall.
     pub fn await_call(&mut self, k: &mut impl Kernel, index: usize)
     {
-        let now = k.now();
-        self.take_late(k, now);
-        let deadline = now.saturating_add(STOP_WAIT);
+        if self.running
+        {
+            return;
+        }
+        let deadline = k.now().saturating_add(STOP_WAIT);
+        self.take_arrived(k);
         while self
             .threads
             .get(index)
@@ -718,7 +735,10 @@ impl Session
             && !self.threads.get(index).is_some_and(|t| k.in_call(t.cap))
             && k.now() < deadline
         {
-            self.take_late(k, deadline);
+            if let Some(stop) = self.next_stop(k, deadline)
+            {
+                let _ = self.hold_known(k, stop);
+            }
         }
     }
 
@@ -1048,8 +1068,7 @@ impl Session
     {
         if !self.running
         {
-            let now = k.now();
-            self.take_late(k, now);
+            self.take_arrived(k);
             return None;
         }
         let now = k.now();
@@ -1420,12 +1439,19 @@ impl Session
     /// Answer the stops that arrive within [`DRAIN_WAIT`], until none has
     /// come for [`DRAIN_QUIET`]: each resumed, a hit of one of the `taken`
     /// breakpoints set back to it first, since its bytes are written back.
+    /// The clock is read before each stop: a thread resumed at a fault stops
+    /// again at once.
     fn drain(&mut self, k: &mut impl Kernel, taken: &[Breakpoint])
     {
         let deadline = k.now().saturating_add(DRAIN_WAIT);
         loop
         {
-            let until = deadline.min(k.now().saturating_add(DRAIN_QUIET));
+            let now = k.now();
+            if now >= deadline
+            {
+                return;
+            }
+            let until = deadline.min(now.saturating_add(DRAIN_QUIET));
             let Some(stop) = self.next_stop(k, until)
             else
             {
@@ -2126,6 +2152,7 @@ mod tests
                 if self.successors
                 {
                     let next = self.spawn(Some(t), false);
+                    self.threads[next].pc = self.threads[t].pc;
                     self.fault(next);
                 }
                 return;
@@ -3627,6 +3654,85 @@ mod tests
             assert_eq!(s.read_registers(&mut sim, a, &mut file, access), Err(1));
         }
         assert!(s.detach(&mut sim));
+        sim.assert_sound();
+    }
+
+    // Defect caught: an all-stop waiting for one thread's upcall never read
+    // its deadline while the target kept a stop queued, so GDB's interrupt
+    // was never answered.
+    #[test]
+    fn an_all_stop_ends_at_its_bound_while_stops_keep_arriving()
+    {
+        let mut sim = Sim::new();
+        let a = sim.spawn(Some(0), true);
+        let page = sim.page();
+        let mut s = Session::attach(&mut sim, ADVANCE, page);
+        resume(&mut sim, &mut s);
+        sim.deaf.push(a);
+        let stray = sim.spawn(Some(0), false);
+        sim.threads[stray].pc = 0x999;
+        sim.successors = true;
+        sim.stop_cost = 1;
+        let start = sim.time;
+        sim.fault(stray);
+        assert!(s.interrupt(&mut sim));
+        assert!(s.is_held(0) && !s.is_held(a));
+        assert_eq!(sim.time - start, STOP_WAIT);
+        sim.assert_sound();
+    }
+
+    // Defect caught: threads started one after another each gave the
+    // all-stop a whole wait more, without end.
+    #[test]
+    fn threads_started_in_turn_extend_an_all_stop_to_its_limit_at_most()
+    {
+        let mut sim = Sim::new();
+        for at in [STOP_WAIT / 2, STOP_WAIT, 2 * STOP_WAIT - 1]
+        {
+            let t = sim.spawn(Some(0), true);
+            sim.unstarted.push((t, at));
+            sim.deaf.push(t);
+        }
+        let page = sim.page();
+        let s = Session::attach(&mut sim, ADVANCE, page);
+        assert_eq!(sim.time, STOP_LIMIT);
+        assert!(s.is_held(0));
+        assert!(s.detach(&mut sim));
+        sim.assert_sound();
+    }
+
+    // Defect caught: a stopped target that kept a stop queued held the serve
+    // loop in its look at the late stops without end.
+    #[test]
+    fn a_look_at_a_stopped_target_ends_while_stops_keep_arriving()
+    {
+        let (mut sim, mut s) = attached();
+        let stray = sim.spawn(Some(0), false);
+        sim.threads[stray].pc = 0x999;
+        sim.successors = true;
+        sim.fault(stray);
+        assert_eq!(s.poll(&mut sim), None);
+        let killed = sim.threads.iter().filter(|t| t.killed).count();
+        assert_eq!(killed, MAX_RECEIVERS);
+        assert!(s.is_held(0));
+        sim.assert_sound();
+    }
+
+    // Defect caught: a detach from a thread stopped on a fault never ended:
+    // the thread, resumed, took its fault again before each read of the
+    // drain's queue.
+    #[test]
+    fn a_detach_from_a_faulting_thread_ends_and_leaves_its_fault_to_procmgr()
+    {
+        let (mut sim, mut s) = attached();
+        resume(&mut sim, &mut s);
+        sim.fault(0);
+        assert!(s.poll(&mut sim).is_some());
+        sim.stop_cost = 1;
+        let start = sim.time;
+        assert!(s.detach(&mut sim));
+        assert_eq!(sim.time - start, DRAIN_WAIT);
+        assert_eq!(sim.crash_endpoint, [0]);
         sim.assert_sound();
     }
 

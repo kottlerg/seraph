@@ -2361,16 +2361,18 @@ rights.
 | `data[1]` | Its rights, in that kind's bits (§ Messages) |
 | caps | None |
 
-The request gate (§ Messages) admits it on a launcher handle carrying
-`LAUNCHER_RIGHT_NARROW`, with exactly two data words and no cap, and refuses any other, on a badge
-of any kind, with `ipc::gate::REQUEST_REFUSED`. `procmgr_labels::NarrowRequest::decode` reads the
-words, and `process_table::narrowed_badge` decides the request under the table lock: the kind must
-be one procmgr narrows to (`procmgr_labels::narrowed_rights`) and the rights within the ones that
-kind defines, else `INVALID_ARGUMENT`; the launcher rights the asked handle stands for
+The request gate (§ Messages) admits it on a launcher handle carrying `LAUNCHER_RIGHT_NARROW`, with
+exactly two data words and no cap, and refuses any other, on a badge of any kind, with
+`ipc::gate::REQUEST_REFUSED`. `procmgr_labels::NarrowRequest::decode` reads the words, and
+`process_table::narrowed_badge` decides the request under the table lock: the kind must be one
+procmgr narrows to (`procmgr_labels::narrowed_rights`) and the rights within the ones that kind
+defines, else `INVALID_ARGUMENT`; the launcher rights the asked handle stands for
 (`procmgr_labels::launcher_rights_for`: a launcher's own, a job-control handle's of their names)
 must be within the sender's, else `UNAUTHORIZED`, so no handle is wider than the one it is made
 from, equal rights and no right being within them; and the sender must name a live process no
-destroy has marked, else `INVALID_BADGE`.
+destroy has marked, or a live job (§ Jobs), else `INVALID_BADGE`. A handle that names a job is
+narrowed also once the job's first process has ended or is marked, so a success is no proof that the
+process lives.
 
 **Reply (success):** cap[0] a SEND on procmgr's endpoint, with the grant right, badged with the kind
 and the rights asked for over the sender's identity: a handle of the same process. procmgr keeps
@@ -2382,7 +2384,7 @@ it then answered as for a process that has gone.
 | Code | Name | Meaning |
 |---|---|---|
 | 2 | `OUT_OF_MEMORY` | The handle could not be derived |
-| 4 | `INVALID_BADGE` | The sender names no live process, or one a destroy has marked |
+| 4 | `INVALID_BADGE` | The sender names no live process, or one a destroy has marked, and no live job |
 | 7 | `INVALID_ARGUMENT` | A kind procmgr does not narrow to, or a right that kind does not define |
 | 13 | `UNAUTHORIZED` | A right the asked handle stands for that the sender lacks |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
@@ -2879,6 +2881,8 @@ right it needs on that handle; every other label names the first process, and is
   and code 0, after the end of its last process, and each stop and continue of the job before it
   when it asked for them.
 - `DESTROY_PROCESS` (§ Label 8) destroys the job as `DESTROY_JOB` does (§ Label 53).
+- `NARROW` (§ Label 45) makes a narrower handle that names the job too, also once the first process
+  has ended.
 
 A member that ends while a verb on its job acts, or that a destroy marks meanwhile, is passed over
 and makes no refusal. Each verb on a job holds procmgr's

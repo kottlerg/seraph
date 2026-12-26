@@ -2578,8 +2578,11 @@ pub(crate) fn digest_at(req: &crate::IpcMessage, first: usize) -> [u8; 64]
 /// nothing for it. Refusals: `INVALID_ARGUMENT` for a kind procmgr does not
 /// narrow to, or a rights bit that kind does not define; `UNAUTHORIZED` for
 /// a right the sender's handle lacks, so no handle is wider than the one it
-/// was narrowed from; `INVALID_BADGE` when the handle names no live process;
-/// `OUT_OF_MEMORY` when the handle cannot be derived. Specified in
+/// was narrowed from; `INVALID_BADGE` when the handle names neither a live
+/// process nor a live job, so a success is no proof that the process lives:
+/// the job a process was the first of is still named by its handle once the
+/// process has ended; `OUT_OF_MEMORY` when the handle cannot be derived.
+/// Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 45: `NARROW`.
 pub const NARROW: u64 = 45;
 

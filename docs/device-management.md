@@ -729,10 +729,10 @@ in [core/kernel/docs/arch-interface.md](../core/kernel/docs/arch-interface.md) Â
 
 A PCI function signals a message-signaled interrupt by writing its message, an address and a data
 value, to memory as a bus master, and devmgr sets a function's Bus Master Enable only for a
-declaration that asks for DMA, after it has cleared the MSI Enable and MSI-X Enable the firmware
-left, so a function sends no message but those devmgr writes
-([services/devmgr/docs/pci-enumeration.md](../services/devmgr/docs/pci-enumeration.md) step 3).
-devmgr therefore gives a driver's function its interrupt by this rule
+declaration that asks for DMA and for a RISC-V IOMMU that is a PCI function, after it has cleared
+the MSI Enable and MSI-X Enable the firmware left, so a function sends no message but those devmgr
+writes ([services/devmgr/docs/pci-enumeration.md](../services/devmgr/docs/pci-enumeration.md) step
+3). devmgr therefore gives a driver's function its interrupt by this rule
 (`firmware::pci::interrupt_plan`):
 
 - A declaration that asks for message-signaled vectors (an interrupt need with a nonzero vector

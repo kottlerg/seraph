@@ -3708,10 +3708,17 @@ impl FunctionConfig
 
     /// Turn on the function's Memory Space Enable and Bus Master Enable, so
     /// it decodes its MMIO BARs and may issue DMA: for the RISC-V IOMMU,
-    /// which reads its tables by DMA (`iommu::riscv_round`). Returns whether
-    /// the configuration page could be mapped.
+    /// which reads its tables by DMA (`iommu::riscv_round`). The messages
+    /// the firmware left enabled are turned off first
+    /// ([`FunctionConfig::disable_messages`]), since a bus master sends
+    /// them. Returns whether the configuration page could be mapped for both;
+    /// without the first the function is not made a bus master.
     pub fn enable_memory_and_bus_master(&self) -> bool
     {
+        if !self.disable_messages()
+        {
+            return false;
+        }
         self.mapped("bus master", |va| {
             let command = va.wrapping_add(u64::from(firmware::pci::COMMAND)) as *mut u16;
             // SAFETY: the Command register lies in the configuration page

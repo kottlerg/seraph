@@ -21,7 +21,7 @@
 //! last cap and the binding's cap, and after each binds a spare copy to a new
 //! notification and probes through it), `ipc::test_dma_labels::FIXTURE_EXIT`
 //! (it leaves the interrupt raised and exits, so devmgr frees its target),
-//! and `ipc::test_dma_labels::DMA_PROBE`: it maps one page of its memory for the
+//! and `ipc::test_dma_labels::DMA_PROBE`: it maps the driver's one probe page for the
 //! device, copies a pattern from the page into the device's buffer and back
 //! to the page's second half, unmaps the page, and copies the buffer to the
 //! same device address once more, reporting whether the mapped copies arrived
@@ -35,7 +35,7 @@
 //! which devmgr counts for the device; on `x86_64` interrupt remapping finds no
 //! entry for the forged handle, and the probe can observe only that the write
 //! is not delivered, since QEMU records no requester for the fault.
-//! `ipc::test_dma_labels::DMA_STREAM_START` maps one page for the device,
+//! `ipc::test_dma_labels::DMA_STREAM_START` maps that page for the device,
 //! which stays mapped, and starts a thread that copies through it in a loop
 //! (each round a fresh pattern to the page's first half, through the device's
 //! buffer, back to the second half, and a check); `DMA_STREAM_COUNT` reports
@@ -162,8 +162,12 @@ struct Driver
 {
     regs: u64,
     dma_ep: u64,
-    memmgr_ep: u64,
-    aspace: u64,
+    /// The one page the DMA probe, the forged-message probe and the DMA stream
+    /// map for the device, its cap and its address, taken at the start, so no
+    /// request takes memory of its own. Its uses never overlap: the driver
+    /// serves one request at a time and refuses the probes while a stream runs
+    /// ([`Driver::refuses`]), and each writes the bytes it reads back first.
+    page: (u64, u64),
     /// The binding the probes use; the churn replaces it.
     irq: Cell<Option<Irq>>,
     /// The running DMA stream, if any.
@@ -233,36 +237,6 @@ impl Driver
     fn transfer_bytes(&self, src: u64, dst: u64, len: u64, to_memory: bool) -> bool
     {
         dma_transfer(self.regs, src, dst, len, to_memory)
-    }
-
-    /// One page of memory from memmgr, mapped writable: its cap and address.
-    fn page(&self, ipc_buf: *mut u64) -> Option<(u64, u64)>
-    {
-        let arg = 1 | (u64::from(memmgr_labels::REQUIRE_CONTIGUOUS) << 32);
-        let request = IpcMessage::builder(memmgr_labels::REQUEST_MEMORY_CAPS)
-            .word(0, arg)
-            .build();
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        let reply = unsafe { ipc::ipc_call(self.memmgr_ep, &request, ipc_buf) }.ok()?;
-        let (memmgr_errors::SUCCESS, &[cap]) = (reply.label, reply.caps())
-        else
-        {
-            for &c in reply.caps()
-            {
-                let _ = syscall::cap_delete(c);
-            }
-            return None;
-        };
-        let range = reserve_pages(1).ok()?;
-        let va = range.va_start();
-        // SAFETY: `range` is a fresh one-page reservation, kept for the
-        // driver's life, mapped or not: VA no Rust object or IPC page
-        // occupies.
-        unsafe {
-            std::os::seraph::mem_map_funded(cap, self.aspace, va, 0, 1, syscall::MAP_WRITABLE)
-        }
-        .ok()?;
-        Some((cap, va))
     }
 
     /// Run the interrupt probe through the fixture's binding
@@ -410,7 +384,7 @@ impl Driver
     /// reached the page, and the device address the page was mapped at.
     fn probe(&self, ipc_buf: *mut u64) -> Option<(u64, u64, u64)>
     {
-        let (cap, va) = self.page(ipc_buf)?;
+        let (cap, va) = self.page;
         // Every `i` passed lies inside the page, so the sum never saturates.
         let byte = |i: usize| va.saturating_add(i as u64) as *mut u8;
         for i in 0..PAGE_BYTES
@@ -583,7 +557,7 @@ impl Driver
         {
             return None;
         }
-        let (cap, va) = self.page(ipc_buf)?;
+        let (cap, va) = self.page;
         // SAFETY: ipc_buf is the registered IPC buffer page.
         let iova = unsafe {
             virtio_core::dma::map(
@@ -776,11 +750,11 @@ impl Driver
     }
 
     /// Put `data`, little-endian, at the start of the device's buffer, copied
-    /// from a page of the driver's memory mapped for the device. `None` when
-    /// the page, its mapping or the copy fails.
+    /// from the driver's page ([`Driver::page`]) mapped for the device. `None`
+    /// when the mapping or the copy fails.
     fn stage_message(&self, data: u32, ipc_buf: *mut u64) -> Option<()>
     {
-        let (cap, va) = self.page(ipc_buf)?;
+        let (cap, va) = self.page;
         // SAFETY: `va` maps one writable page, 4-byte aligned.
         unsafe { core::ptr::write_volatile(va as *mut u32, data.to_le()) };
         // SAFETY: ipc_buf is the registered IPC buffer page.
@@ -917,11 +891,16 @@ fn main() -> !
         std::os::seraph::log!("BAR 0 mmio_map failed, err={e}");
         syscall::thread_exit();
     }
+    let Some(page) = probe_page(info.memmgr_endpoint, info.self_aspace, ipc_buf)
+    else
+    {
+        std::os::seraph::log!("no probe page");
+        syscall::thread_exit();
+    };
     let driver = Driver {
         regs,
         dma_ep: eps.dma,
-        memmgr_ep: info.memmgr_endpoint,
-        aspace: info.self_aspace,
+        page,
         irq: Cell::new(irq.and_then(bind_interrupt)),
         stream: RefCell::new(None),
     };
@@ -937,6 +916,35 @@ fn main() -> !
         syscall::thread_exit();
     }
     serve(&driver, eps.service, ipc_buf);
+}
+
+/// One page of memory from the memmgr at `memmgr_ep`, mapped writable in
+/// `aspace`, the driver's own: its cap and address. `None` when memmgr gives
+/// none or it cannot be mapped, on which the driver exits.
+fn probe_page(memmgr_ep: u64, aspace: u64, ipc_buf: *mut u64) -> Option<(u64, u64)>
+{
+    let arg = 1 | (u64::from(memmgr_labels::REQUIRE_CONTIGUOUS) << 32);
+    let request = IpcMessage::builder(memmgr_labels::REQUEST_MEMORY_CAPS)
+        .word(0, arg)
+        .build();
+    // SAFETY: ipc_buf is the registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(memmgr_ep, &request, ipc_buf) }.ok()?;
+    let (memmgr_errors::SUCCESS, &[cap]) = (reply.label, reply.caps())
+    else
+    {
+        for &c in reply.caps()
+        {
+            let _ = syscall::cap_delete(c);
+        }
+        return None;
+    };
+    let range = reserve_pages(1).ok()?;
+    let va = range.va_start();
+    // SAFETY: `range` is a fresh one-page reservation, kept for the
+    // driver's life, mapped or not: VA no Rust object or IPC page occupies.
+    unsafe { std::os::seraph::mem_map_funded(cap, aspace, va, 0, 1, syscall::MAP_WRITABLE) }
+        .ok()?;
+    Some((cap, va))
 }
 
 /// Bind the interrupt `(cap, kind, mode)` to a notification created for it

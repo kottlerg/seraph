@@ -32,8 +32,10 @@
 //! be a queue. When a boot has more vCPUs than the host runs at once, a FIFO
 //! lock that every CPU takes keeps passing to a vCPU the host is not running,
 //! and everyone behind it waits for that vCPU's next turn. No lifecycle call
-//! waits on a lock of that kind that the whole machine shares, so such a storm
-//! can point at a new one, taken by a call whose step time grew. The cell does
+//! waits on a lock of that kind that the whole kernel shares, but the cell's
+//! controllers share one: the lock of ktest's `CSpace`, which every create and
+//! delete takes. So such a storm can be a queue there, when its create or
+//! delete step grew, or point at a new lock of a call that grew. The cell does
 //! not measure the time the host keeps a vCPU off, and a storm slowed by the
 //! host alone shows only in the step times too: rule that out before looking
 //! for a lock.

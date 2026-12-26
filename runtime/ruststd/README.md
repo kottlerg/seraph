@@ -429,9 +429,11 @@ host-tested there. procmgr ([services/procmgr/README.md](../../services/procmgr/
 § CSpace headroom), svcmgr ([services/svcmgr/README.md](../../services/svcmgr/README.md)
 § CSpace headroom), devmgr
 ([services/devmgr/docs/responsibilities.md](../../services/devmgr/docs/responsibilities.md)
-§ CSpace headroom) and vfsd
+§ CSpace headroom), vfsd
 ([services/vfsd/docs/namespace-composition.md](../../services/vfsd/docs/namespace-composition.md)
-§ `CSpace` headroom) hold their `CSpace`s this way, each with its own marks. memmgr holds its own
+§ `CSpace` headroom) and virtio-blk
+([services/drivers/virtio/blk/README.md](../../services/drivers/virtio/blk/README.md)
+§ CSpace headroom) hold their `CSpace`s this way, each with its own marks. memmgr holds its own
 with the same test but funds it from its own pool, since a top-up through
 `fund_cspace_slot_budget` would ask memmgr itself
 ([services/memmgr/docs/memory-pool.md](../../services/memmgr/docs/memory-pool.md) § CSpace

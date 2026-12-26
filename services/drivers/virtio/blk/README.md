@@ -492,7 +492,9 @@ memmgr for `CSPACE_TOPUP_SLOTS` ([`headroom.rs`](src/headroom.rs); values:
 [docs/limits.md](../../../../docs/limits.md)). When memmgr refuses the top-up and the free slots do
 not cover the registration, it is refused with nothing taken, a region's with `REGION_LIMIT` and a
 partition's with `REGISTER_REJECTED`, and every transfer goes on being served, since none takes a
-slot. No other thread of the driver takes one after setup.
+slot. The driver's other threads register nothing; the slot or two their runtime can take, for the
+heap or for logd's endpoint after its restart, are within the mark, which counts a whole message's
+capabilities for each of the runtime's three grants.
 
 ---
 

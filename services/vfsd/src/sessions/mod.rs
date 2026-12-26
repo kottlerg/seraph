@@ -65,7 +65,7 @@ use namespace_protocol::{
     NamespaceBackend, NamespaceRights, NodeId, NodeKind, NodeOp, NodeRequest, NsError,
     forward_rights_word,
 };
-use root_backend::{SessionRoot, SessionTree, VfsdRootBackend, WalkStart};
+use root_backend::{Mount, SessionRoot, SessionTree, VfsdRootBackend, WalkStart};
 use session::drivers::Drivers;
 use session::refusal::refusal_label;
 use session::sets::WaitSet;
@@ -1482,10 +1482,11 @@ fn serve_session(
 }
 
 /// Serve a request on a synthetic node of session `id`'s endpoint from the
-/// tree as a session endpoint serves it ([`SessionTree`]). A lookup that
-/// crosses a mount mints on the session's endpoint to the mount's driver,
-/// read under `Sessions::state`, taken inside `root_backend`; when the
-/// session holds none, it is made and the request served once more.
+/// tree ([`tree_answer`]). When a lookup crosses a mount the session holds no
+/// endpoint to the driver of, the endpoint is made by `deadline` and the
+/// request served once more; the reply is set once, from the last answer. A
+/// driver whose SEND cannot be derived (torn down meanwhile), and one that
+/// changed since the endpoint was made, leave the crossing's `IoError`.
 fn serve_tree(
     rt: &'static VfsdRuntime,
     id: SessionId,
@@ -1496,40 +1497,44 @@ fn serve_tree(
     reply: &mut Reply,
 )
 {
-    for pass in 0..2
+    let (first, crossed) = tree_answer(rt, id, mint, request);
+    let Some(driver) = crossed.and_then(|mount| Driver::of(&mount))
+    else
     {
-        let wanted = {
-            let mut backend = rt.root_backend.lock();
-            let state = rt.sessions.lock();
-            let endpoint_to = |instance| state.drivers.live(id, instance).map(Endpoint::parent);
-            let mut tree = SessionTree::new(&mut backend, &endpoint_to);
-            namespace_protocol::dispatch_request(&mut tree, request, mint, reply);
-            let wanted = tree.wanted();
-            drop(state);
-            let mount = wanted.and_then(|idx| backend.mounted(idx));
-            drop(backend);
-            mount
-        };
-        // No crossing without an endpoint: the reply stands. A driver whose
-        // SEND cannot be derived (torn down meanwhile) leaves it too.
-        let Some(driver) = wanted.and_then(|mount| Driver::of(&mount))
-        else
-        {
-            return;
-        };
-        // The second pass crossed a mount whose driver changed meanwhile: its
-        // `IoError` stands.
-        if pass == 1
-        {
-            driver.drop_unreached();
-            return;
-        }
-        if let Err(unreached) = drivers::reach(rt, id, driver, deadline, ipc_buf)
-        {
-            reply.set(IpcMessage::new(ns_error(unreached).as_label()));
-            return;
-        }
+        reply.set_or_delete_caps(first);
+        return;
+    };
+    // The answer is the crossing's error, which carries no cap.
+    delete_caps(first.caps());
+    match drivers::reach(rt, id, driver, deadline, ipc_buf)
+    {
+        Ok(()) => reply.set_or_delete_caps(tree_answer(rt, id, mint, request).0),
+        Err(unreached) => reply.set(IpcMessage::new(ns_error(unreached).as_label())),
     }
+}
+
+/// The answer to `request` of the tree as session `id`'s endpoint serves it
+/// ([`SessionTree`]), and the mount a lookup crossed for which the session
+/// holds no endpoint, the answer then `IoError`. A lookup that crosses a
+/// mount mints on the session's endpoint to the mount's driver, read under
+/// `Sessions::state`, taken inside `root_backend`.
+fn tree_answer(
+    rt: &VfsdRuntime,
+    id: SessionId,
+    mint: u64,
+    request: &NodeRequest<'_>,
+) -> (IpcMessage, Option<Mount>)
+{
+    let mut backend = rt.root_backend.lock();
+    let state = rt.sessions.lock();
+    let endpoint_to = |instance| state.drivers.live(id, instance).map(Endpoint::parent);
+    let mut tree = SessionTree::new(&mut backend, &endpoint_to);
+    let answer = namespace_protocol::request_reply(&mut tree, request, mint);
+    let wanted = tree.wanted();
+    drop(state);
+    let crossed = wanted.and_then(|idx| backend.mounted(idx));
+    drop(backend);
+    (answer, crossed)
 }
 
 /// The backend of a node vfsd serves no entry of: an anchor's own

@@ -65,7 +65,9 @@
 //!   the dead driver stays dead, and the session's next walk from the root and
 //!   its next `OWNER_ROOT` succeed on a fresh endpoint to the new driver.
 //!   svctest's cwd is set to `/data/owners` again.
-//! - `vfsd_session_roots`: `PATH_ROOT` of a synthetic directory is served
+//! - `vfsd_session_roots`: a walk from a session's root at `/` crosses the
+//!   `/esp` mount, whose driver the session does not reach yet, and again once
+//!   it does. `PATH_ROOT` of a synthetic directory is served
 //!   by vfsd, `/data/owners` within it an empty directory; a root inside a
 //!   filesystem is an anchor whose requests vfsd relays to the driver, and
 //!   vfsd refuses there an `NS_LOOKUP` of no name `InvalidName`, and an
@@ -680,6 +682,15 @@ fn roots_phase(caps: &Caps)
     let phase = "vfsd_session_roots";
     let minter = minter_of(caps, phase);
     let session = open(minter, phase);
+
+    let top = path_root(minter, &session, "/", ALL, vfsd_errors::SUCCESS).unwrap_or(0);
+    assert_dir(top, "esp", "the / root, whose walk crosses the /esp mount");
+    assert_dir(
+        top,
+        "esp",
+        "the / root, once the session reaches the driver",
+    );
+    let _ = syscall::cap_delete(top);
 
     let data = path_root(minter, &session, "/data", ALL, vfsd_errors::SUCCESS).unwrap_or(0);
     assert_dir(data, "owners", "the /data root");

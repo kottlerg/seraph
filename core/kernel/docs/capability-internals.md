@@ -187,8 +187,8 @@ object, takes its reference on the object, and leaves with a `fetch_sub` of its 
 The type and rights checks are computed from the word it entered on. A lost compare-and-swap
 decides again on the word it found, at most `ENTER_TRIES` (4) times. A closing word answers as the
 free it announces will: `InvalidCapability`. The first try is inline and tests the word in one step
-(`HeaderWord::admits`); when it fails, an out-of-line path loads the word again, decides what refused
-it, and makes the other tries (`CSpace::enter_slot`).
+(`HeaderWord::admits`); when it fails, an out-of-line path loads the word again, decides what
+refused it, and makes the other tries (`CSpace::enter_slot`).
 
 **The locked fallback.** A held word, a full reader count, or a fourth lost compare-and-swap sends
 the lookup to the `CSpace` lock (`CSpace::enter_slot`), under which it enters the same read section:

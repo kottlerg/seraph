@@ -1052,20 +1052,23 @@ before the fill it has procmgr retain the identity app's body, so a create of
 `FILE_MISMATCH`, since it reads the file, until a create of the identity app has the body retained
 again.
 
-Each phase that fills memmgr's pool waits before each fill for the boot servers `revoke-server` and
+Each phase that fills memmgr's pool first waits for the boot servers `revoke-server` and
 `owner-server`: `oom_policy`, `rtc_create_retry`, `logd_reserve`, `memmgr_swap`,
 `memmgr_node_reclaim`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`, `swapd`,
-`memmgr_swap_commit` and `memmgr_commit_lend` when crashd holds faults, and `crashd_oom_hold`. oomd
-stops both in a phase that holds memory critical for its grace, and sessiond starts each again 10 s
-later once the level is below critical; a leader whose start met the next phase's fill would find no
+`memmgr_swap_commit` and `memmgr_commit_lend` when crashd holds faults, and `crashd_oom_hold`.
+`swapd` waits again before each of its two write-outs, and `crashd_oom_hold` before its second fill.
+oomd stops both in a phase that holds memory critical for its grace, and sessiond starts each again
+10 s later once the level is below critical; a leader whose start met the next fill would find no
 page for its heap and log a `FATAL:` line, which fails the boot. The wait lasts, for at most 60 s,
 until sessiond lists a session of each through its stop SEND (`caps[34]`) and no leader is still
 making its heap: each process listed without a name, as the leaders and a few services are, refuses
 the attach through `caps[33]`, or has its main thread in a wait other than an IPC call. It logs
 `<phase>: boot servers up again after <n> ms` when it had to wait. The other boot profiles have no
 restart, or one, which `sessiond_operator` spends. What fills the pool takes the wait's result
-(`session_servers::ServersUp`) and spends it, so a phase that fills it through them again, or a new
-one, cannot leave the wait out.
+(`session_servers::ServersUp`) and spends it: the critical window and crashd's filler at each fill,
+the hog (`swap::Hog`) once, when it is made. So a new phase cannot leave the first wait out, but no
+type checks a hog's later fills: a phase that fills to the floor again after it held memory critical
+must wait again first, as `swapd` does.
 
 The `sessiond_profiles` phase (`phases/sessiond.rs`, the first after the startup and fixture-check
 phases) reads sessiond's log through `caps[6]` twice. It reads sessiond's start as soon as sessiond

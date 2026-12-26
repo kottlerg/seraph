@@ -527,7 +527,8 @@ pub(super) struct Hog
 impl Hog
 {
     /// An empty hog whose list has room for [`HOG_MAX_GRANTS`] grants, made
-    /// with the boot servers up.
+    /// with the boot servers up. Its later fills check no wait
+    /// ([`ServersUp`]).
     pub(super) fn new(up: ServersUp) -> Self
     {
         up.spend();

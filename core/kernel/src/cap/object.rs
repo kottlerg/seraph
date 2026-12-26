@@ -287,10 +287,12 @@ impl KernelObjectHeader
     }
 
     /// Increment the reference count unless it is zero, for a syscall pin on
-    /// an object reached through a pointer no reference backs: a thread's
-    /// address space, read under the thread's `sched_lock` while the thread
-    /// is not `Exited`, which keeps the object's storage from being freed
-    /// (`sched::pin_thread_aspace`). A count of zero means the object's last
+    /// an object reached through a pointer no reference backs, but whose
+    /// storage something else keeps from being freed: a thread's address
+    /// space, read under the thread's `sched_lock` while the thread is not
+    /// `Exited` (`sched::pin_thread_aspace`), or a `CSpace`'s wrapper, the
+    /// `CSpace` resolved through the registry under `DERIVATION_LOCK` (an IPC
+    /// transfer that grows its receiver). A count of zero means the object's last
     /// reference is gone and its teardown has begun or is about to, so the pin
     /// is refused rather than revive it; a dealloc cascade keeps the link of an
     /// address space it queues outside the count, so the count reads zero
@@ -3312,7 +3314,7 @@ unsafe fn deferred_link(ptr: NonNull<KernelObjectHeader>) -> *mut *mut KernelObj
 /// delivery holds until before its park (`ipc::fault::fault_dispatch`), and of the address-space pin a
 /// thread-memory syscall takes on the space a thread executes in
 /// (`sched::pin_thread_aspace`, released when the syscall's `AspacePin`
-/// drops). Pins, moves, and mapping records may name an object bound to the
+/// drops), and of the pin an IPC transfer takes on the `CSpace` it grows. Pins, moves, and mapping records may name an object bound to the
 /// running thread, so a `Thread`, `CSpace`, or `AddressSpace` whose last
 /// reference goes here is queued for this CPU's deferred reclaim (drained at
 /// the next syscall epilogue or idle loop) rather than torn down in place.
@@ -5076,9 +5078,8 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                     // An endpoint this slot's release leaves with no receiver
                     // has its waiters released before the reference goes.
                     // SAFETY: the slot's reference is still held; DERIVATION_LOCK
-                    // and the CSpace lock were released above, and no IPC,
-                    // scheduler, or sleep-list lock is held (dealloc_object's
-                    // preconditions).
+                    // was released above, and no IPC, scheduler, or sleep-list
+                    // lock is held (dealloc_object's preconditions).
                     unsafe { crate::ipc::endpoint::release_if_unreceivable(obj_ptr) };
                     // SAFETY: the object is live until this reference is released.
                     if unsafe { obj_ptr.as_ref() }.dec_ref() == 0

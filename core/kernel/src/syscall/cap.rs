@@ -117,8 +117,8 @@ pub(super) struct NewCap
 /// and return its handle in `dest`.
 ///
 /// The parent is revalidated, and the slot inserted and linked, in one
-/// `DERIVATION_LOCK` hold (`dest`'s lock nested per the documented order). The
-/// parent was resolved unlocked: a delete, move, or revoke batch may have
+/// `DERIVATION_LOCK` hold; the slot's permit is taken before it, since that may
+/// grow `dest`. The parent was resolved unlocked: a delete, move, or revoke batch may have
 /// freed its slot meanwhile, and a link under a freed parent is dropped, which
 /// would leave the new capability a derivation root outside every ancestor's
 /// revoke reach. A capability reachable through `dest` but not yet linked could
@@ -152,37 +152,26 @@ pub(super) unsafe fn insert_beneath(
         .ok_or(SyscallError::InvalidCapability)?;
     // SAFETY: live for the call (contract).
     let parent_cspace_id = unsafe { (*parent.cspace).id() };
-    // SAFETY: live for the call (contract); its slots are shared through its
-    // lock.
+    // SAFETY: live for the call (contract).
     let dest = unsafe { &*dest };
+    let permit = dest.general_permit()?;
 
     crate::cap::DERIVATION_LOCK.write_lock();
     // SAFETY: parent.cspace is live (contract); DERIVATION_LOCK is held.
     let parent_holds =
         unsafe { revalidate_src_under_lock(parent.cspace, parent.handle, parent.object) };
-    let inserted = parent_holds.and_then(|()| {
-        // SAFETY: lock_raw pairs with the unlock_raw below.
-        let saved = unsafe { dest.lock.lock_raw() };
-        // The handle is read in the insert's hold: a later read could carry the
-        // generation of a sibling's refill of the slot.
-        let inserted = dest
-            .insert_cap(new.tag, new.rights, new.badge, new.object)
-            .map(|index| (index, dest.cap_handle(index)));
-        // SAFETY: paired with the lock_raw above.
-        unsafe { dest.lock.unlock_raw(saved) };
-        inserted.map_err(SyscallError::from)
-    });
-    if let Ok((index, _)) = inserted
+    let inserted = parent_holds.map(|()| permit.fill(new.tag, new.rights, new.badge, new.object));
+    if let Ok(filled) = inserted
     {
         let above = SlotId::current(parent_cspace_id, parent_index);
-        let below = SlotId::current(dest.id(), index);
+        let below = SlotId::current(dest.id(), filled.index);
         // SAFETY: DERIVATION_LOCK held; the parent revalidated and the child
         // was inserted under this hold, so both ends resolve.
         let linked = unsafe { crate::cap::derivation::link_child(above, below) };
         debug_assert!(linked, "derivation link dropped under DERIVATION_LOCK");
     }
     crate::cap::DERIVATION_LOCK.write_unlock();
-    inserted.map(|(_, handle)| handle)
+    inserted.map(crate::cap::cspace::FilledSlot::handle)
 }
 
 /// The `CSpace` a capability names as the receiver of another, and the pin
@@ -343,8 +332,8 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
     let as_slot = unsafe { super::lookup_cap(caller_cspace, as_idx, AsRights::MAP) }?;
     // The pinned object pointer: what the TCB binds below and what the
     // post-registration revalidation compares against (`as_slot` is the
-    // snapshot `lookup_cap` read in the slot's read section, or under the
-    // CSpace lock on its fallback; the slot itself may change).
+    // snapshot `lookup_cap` read in the slot's read section; the slot itself
+    // may change).
     let as_object = as_slot.object;
     let as_ptr = {
         use crate::cap::object::AddressSpaceObject;
@@ -680,22 +669,13 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
     {
         // SAFETY: caller_cspace is the running thread's bound CSpace,
         // validated non-null above.
-        let lock = unsafe { &(*caller_cspace).lock };
-        // SAFETY: lock_raw pairs with the unlock_raw below.
-        let saved = unsafe { lock.lock_raw() };
-        // SAFETY: caller_cspace is live (as above), and its held lock
-        // serialises the insert.
-        let r = unsafe {
-            (*caller_cspace).insert_cap_handle_typed(
-                ThreadRights::CONTROL | ThreadRights::OBSERVE | ThreadRights::UPCALL,
-                nonnull,
-            )
-        };
-        // SAFETY: caller_cspace is live (as above).
-        let lock = unsafe { &(*caller_cspace).lock };
-        // SAFETY: paired with the lock_raw above.
-        unsafe { lock.unlock_raw(saved) };
-        r.map_err(SyscallError::from)
+        unsafe { &*caller_cspace }
+            .general_permit()
+            .map(|permit| {
+                let rights = ThreadRights::CONTROL | ThreadRights::OBSERVE | ThreadRights::UPCALL;
+                permit.fill_typed(rights, nonnull).handle()
+            })
+            .map_err(SyscallError::from)
     }
     else
     {
@@ -1059,22 +1039,10 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
         // SAFETY: DERIVATION_LOCK held; node is a valid SlotId.
         unsafe { crate::cap::derivation::unlink_node(node) };
 
-        // Take the cspace lock strictly inside DERIVATION_LOCK so the freelist
-        // mutation cannot tear against a concurrent SYS_CAP_CREATE_* on the
-        // same cspace. Lock order per
-        // `core/kernel/docs/scheduling-internals.md` § Lock Hierarchy.
         // SAFETY: caller_cspace is the running thread's bound CSpace, validated
-        // non-null above.
-        let lock = unsafe { &(*caller_cspace).lock };
-        // SAFETY: lock_raw pairs with the unlock_raw below.
-        let saved = unsafe { lock.lock_raw() };
-        // SAFETY: caller_cspace is live (as above); its held lock serialises
-        // the freelist mutation, and the slot was confirmed live above.
+        // non-null above; DERIVATION_LOCK is held, and the slot was confirmed
+        // live above under this hold.
         unsafe { (*caller_cspace).free_slot(slot_idx) };
-        // SAFETY: caller_cspace is live (as above).
-        let lock = unsafe { &(*caller_cspace).lock };
-        // SAFETY: paired with the lock_raw above.
-        unsafe { lock.unlock_raw(saved) };
 
         crate::cap::DERIVATION_LOCK.write_unlock();
         break obj_ptr;
@@ -1180,8 +1148,8 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
         let root_live = {
             // SAFETY: caller_cspace validated non-null above. Free paths
             // (delete/revoke) run under DERIVATION_LOCK, so a freed root is
-            // observed stably here; re-population of a recycled index runs
-            // under cspace.lock only and can race this read, but the
+            // observed stably here; re-population of a recycled index takes
+            // no lock and can race this read, but the
             // generation bump on free makes a raced read fail closed (the
             // handle's generation no longer matches).
             let cs = unsafe { &*caller_cspace };
@@ -1376,7 +1344,7 @@ fn dealloc_revoked(snapshot: &[Option<core::ptr::NonNull<crate::cap::object::Ker
 pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
 {
     use crate::cap::transfer::{
-        DestRef, MoveStep, Placement, move_cap_begin, move_cap_drive, release_moved_object,
+        DestRef, MoveStep, move_cap_begin, move_cap_drive, release_moved_object,
     };
 
     let src_handle = tf.arg(0);
@@ -1389,7 +1357,7 @@ pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
     let dest_cs_ptr = receiver.cspace;
 
     // Unlocked fast reject of the source handle (stale handles to recycled
-    // slots, #349); the authoritative check runs under the locks in
+    // slots, #349); the authoritative check runs under the lock in
     // `move_cap_begin`.
     {
         // SAFETY: caller_cspace validated non-null above.
@@ -1402,28 +1370,13 @@ pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
         }
     }
 
-    // Lock order per `core/kernel/docs/scheduling-internals.md` § Lock Hierarchy
-    // (the CSpace pair via `lock_cspace_pair`). Both CSpace locks are held so
-    // the freelist mutations of the insert and the single-batch free cannot
-    // tear against a concurrent create or derive.
+    // The destination's slot is taken before the hold: taking it may grow the
+    // CSpace.
+    // SAFETY: `receiver` pins the destination CSpace.
+    let permit = unsafe { &*dest_cs_ptr }.general_permit()?;
     crate::cap::DERIVATION_LOCK.write_lock();
-    // SAFETY: both CSpace pointers validated above; released via
-    // unlock_cspace_pair with the same argument order.
-    let (saved1, saved2) = unsafe { crate::cap::lock_cspace_pair(caller_cspace, dest_cs_ptr) };
-    // SAFETY: both CSpace pointers valid; DERIVATION_LOCK and both cspace locks held.
-    let begun = unsafe {
-        move_cap_begin(
-            caller_cspace,
-            src_handle,
-            dest_cs_ptr,
-            Placement::Any,
-            DestRef::Checked,
-        )
-    };
-    // SAFETY: saved1 and saved2 came from the lock_cspace_pair call above.
-    unsafe {
-        crate::cap::unlock_cspace_pair(caller_cspace, dest_cs_ptr, saved1, saved2);
-    }
+    // SAFETY: caller_cspace is live (as above); DERIVATION_LOCK is held.
+    let begun = unsafe { move_cap_begin(caller_cspace, src_handle, permit, DestRef::Checked) };
     crate::cap::DERIVATION_LOCK.write_unlock();
 
     // Every lock is released here, as `move_cap_drive` requires.
@@ -1439,8 +1392,7 @@ pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
             if let Some(obj) = release
             {
                 // SAFETY: the freed source slot's reference; syscall context
-                // with no lock held (`DERIVATION_LOCK` and both `CSpace` locks
-                // were released above).
+                // with no lock held (`DERIVATION_LOCK` was released above).
                 unsafe { release_moved_object(obj) };
             }
             Ok(handle)
@@ -1574,36 +1526,27 @@ pub fn sys_cap_info(tf: UserFrame) -> Result<u64, SyscallError>
             // one for this inquiry's pin (`pin_slot` above); any further
             // reference is another slot or a kernel-internal owner
             // (core/kernel/docs/capability-internals.md § Kernel Object
-            // Reference Counting). The count is read under the `CSpace` lock
-            // with the slot re-checked: every path that frees an occupied slot
-            // clears it under that lock before releasing its reference, so a
-            // slot still holding the object here still holds its reference,
-            // and a concurrent delete or revoke cannot leave the pin and
-            // another holder's reference counted as "slot plus pin".
+            // Reference Counting). The count is read inside the slot's read
+            // section with the slot re-checked: a free waits for the section
+            // before it clears the slot and releases its reference, so a slot
+            // still holding the object here still holds its reference, and a
+            // concurrent delete or revoke cannot leave the pin and another
+            // holder's reference counted as "slot plus pin".
             let header = slot.object.ok_or(SyscallError::InvalidCapability)?;
-            let index = syscall::cap_handle_index(slot_handle);
             let generation = syscall::cap_handle_gen(slot_handle);
             // SAFETY: caller_cspace is the running thread's bound CSpace, live
             // for the call.
-            let lock = unsafe { &(*caller_cspace).lock };
-            // SAFETY: lock_raw pairs with the unlock_raw below, and nothing
-            // between them takes another lock.
-            let saved = unsafe { lock.lock_raw() };
-            // SAFETY: caller_cspace is live (as above), and its held lock
-            // serialises the slot read.
-            let held = unsafe { (*caller_cspace).slot(index) }.is_some_and(|s| {
-                s.tag() != CapTag::Null
-                    && s.generation() == generation
-                    && s.object() == Some(header)
-            });
-            let count = held.then(|| {
+            let cs = unsafe { &*caller_cspace };
+            let queried = cs
+                .slot(syscall::cap_handle_index(slot_handle))
+                .ok_or(SyscallError::InvalidCapability)?;
+            cs.enter_slot(queried, generation)
+                .ok_or(SyscallError::InvalidCapability)?;
+            let count = (queried.object() == Some(header)).then(|| {
                 // SAFETY: `header` is the object the pin holds live.
                 unsafe { header.as_ref() }.ref_count.load(Ordering::Acquire)
             });
-            // SAFETY: caller_cspace is live (as above).
-            let lock = unsafe { &(*caller_cspace).lock };
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
+            queried.header().exit();
             let count = count.ok_or(SyscallError::InvalidCapability)?;
             // The count without a sole-reference observer's flag.
             Ok(u64::from(crate::cap::object::references_in(count) == 2))
@@ -1926,30 +1869,20 @@ pub fn sys_cap_info(tf: UserFrame) -> Result<u64, SyscallError>
             {
                 return Err(SyscallError::InvalidCapability);
             }
-            // Currently-backed capacity: slots already threaded onto pages
+            // Currently-backed capacity: the slots of the pages it has
             // plus what the remaining growth-budget pages would add, clamped
             // to the highest reachable count (the structural ceiling minus
             // the permanently-reserved slot 0). A mild over-estimate: page 0
             // is counted before it exists (reserved slot 0), and past the
             // direct region roughly one budget page per DIR_FANOUT leaves
             // is spent on a directory page that backs no slots. Headroom
-            // triggers tolerate both. The budget read is outside the CSpace
-            // lock, so grows landing between the two reads skew the sum;
+            // triggers tolerate both. Neither read takes the CSpace lock, so
+            // a grow landing between the two skews the sum;
             // the value is advisory and the same triggers tolerate the
             // skew.
             // SAFETY: cs_obj.cspace validated non-null; the pinned wrapper
             // keeps the CSpace live.
-            let lock = unsafe { &(*target).lock };
-            // SAFETY: lock_raw pairs with the unlock_raw below.
-            let saved = unsafe { lock.lock_raw() };
-            // SAFETY: target is live (as above); allocated_slots is mutated
-            // only under the CSpace lock, held here.
-            let allocated = unsafe { (*target).allocated_slots() };
-            // SAFETY: target is live (as above).
-            let lock = unsafe { &(*target).lock };
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
-            let allocated = allocated as u64;
+            let allocated = unsafe { (*target).allocated_slots() } as u64;
             let budget = cs_obj.cspace_growth_budget_bytes.load(Ordering::Acquire);
             // Saturating, as the clamp to REACHABLE below makes exact.
             let backed = (budget / PAGE)
@@ -1972,17 +1905,7 @@ pub fn sys_cap_info(tf: UserFrame) -> Result<u64, SyscallError>
             }
             // SAFETY: cs_obj.cspace validated non-null; the pinned wrapper
             // keeps the CSpace live.
-            let lock = unsafe { &(*target).lock };
-            // SAFETY: lock_raw pairs with the unlock_raw below.
-            let saved = unsafe { lock.lock_raw() };
-            // SAFETY: target is live (as above); the two usize fields
-            // populated_count derives from are mutated only under the CSpace
-            // lock, held here.
             let used = unsafe { (*target).populated_count() };
-            // SAFETY: target is live (as above).
-            let lock = unsafe { &(*target).lock };
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
             Ok(used as u64)
         }
         CAP_INFO_CSPACE_BUDGET =>

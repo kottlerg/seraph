@@ -51,6 +51,7 @@ pub mod derivation;
 pub mod drain;
 #[cfg(test)]
 mod forest_property;
+pub mod free_slots;
 pub mod ioport_bindings;
 #[cfg(test)]
 mod lookup_model;
@@ -420,7 +421,7 @@ const ROOT_CSPACE_BOOT_EXTRA_SLOTS: u64 = 4;
 /// [`ROOT_CSPACE_BOOT_EXTRA_SLOTS`], and [`ROOT_CSPACE_INIT_HEADROOM_SLOTS`]
 /// for init.
 ///
-/// A pool below the peak slot count means `pre_allocate`'s grow loop hits
+/// A pool below the peak slot count means that growing the `CSpace` finds
 /// an exhausted pool, the syscall errors out, and the userspace caller
 /// either retries indefinitely (e.g. `request_round` in a child) or
 /// surfaces an unexpected `OutOfMemory`.
@@ -3282,109 +3283,6 @@ fn nonnull_from_box<T>(b: Box<T>) -> NonNull<KernelObjectHeader>
     unsafe { NonNull::new_unchecked(raw) }
 }
 
-/// Acquire a pair of `CSpace` locks in pointer-address order (lower address
-/// first, preventing ABBA deadlock between concurrent pairs; a same-pointer
-/// pair is locked once). Returns the saved interrupt states to hand back to
-/// [`unlock_cspace_pair`] with the same `(a, b)` argument order.
-///
-/// # Safety
-///
-/// `a` and `b` must be valid `CSpace` pointers; the acquisition must be
-/// released exactly once via [`unlock_cspace_pair`].
-#[cfg(not(test))]
-pub(crate) unsafe fn lock_cspace_pair(a: *mut CSpace, b: *mut CSpace) -> (u64, u64)
-{
-    use core::cmp::Ordering;
-    match a.cmp(&b)
-    {
-        Ordering::Less =>
-        {
-            // SAFETY: caller contract: `a` is a valid `CSpace` pointer.
-            let lock_a = unsafe { &(*a).lock };
-            // SAFETY: the saved flags go back to the caller, whose contract
-            // passes them to `unlock_cspace_pair` exactly once.
-            let sa = unsafe { lock_a.lock_raw() };
-            // SAFETY: caller contract: `b` is a valid `CSpace` pointer.
-            let lock_b = unsafe { &(*b).lock };
-            // SAFETY: as for `sa`.
-            let sb = unsafe { lock_b.lock_raw() };
-            (sa, sb)
-        }
-        Ordering::Greater =>
-        {
-            // SAFETY: caller contract: `b` is a valid `CSpace` pointer.
-            let lock_b = unsafe { &(*b).lock };
-            // SAFETY: the saved flags go back to the caller, whose contract
-            // passes them to `unlock_cspace_pair` exactly once.
-            let sb = unsafe { lock_b.lock_raw() };
-            // SAFETY: caller contract: `a` is a valid `CSpace` pointer.
-            let lock_a = unsafe { &(*a).lock };
-            // SAFETY: as for `sb`.
-            let sa = unsafe { lock_a.lock_raw() };
-            (sa, sb)
-        }
-        Ordering::Equal =>
-        {
-            // SAFETY: caller contract: `a` is a valid `CSpace` pointer.
-            let lock_a = unsafe { &(*a).lock };
-            // SAFETY: the saved flags go back to the caller, whose contract
-            // passes them to `unlock_cspace_pair` exactly once.
-            let sa = unsafe { lock_a.lock_raw() };
-            (sa, 0)
-        }
-    }
-}
-
-/// Release a pair of `CSpace` locks taken in pointer-address order, in
-/// reverse order of acquisition (same-pointer pairs were locked once).
-///
-/// # Safety
-///
-/// `saved_a`/`saved_b` must come from the matching `lock_raw` acquisition
-/// over the same `(a, b)` pointer pair (lower address locked first, or a
-/// single acquisition when `a == b`); each pair must be released exactly
-/// once.
-#[cfg(not(test))]
-pub(crate) unsafe fn unlock_cspace_pair(a: *mut CSpace, b: *mut CSpace, saved_a: u64, saved_b: u64)
-{
-    use core::cmp::Ordering;
-    match a.cmp(&b)
-    {
-        Ordering::Equal =>
-        {
-            // SAFETY: caller contract: `a` is a valid `CSpace` pointer.
-            let lock_a = unsafe { &(*a).lock };
-            // SAFETY: caller contract: `saved_a` came from the single
-            // acquisition of the same-pointer pair.
-            unsafe { lock_a.unlock_raw(saved_a) };
-        }
-        Ordering::Less =>
-        {
-            // SAFETY: caller contract: `b` is a valid `CSpace` pointer.
-            let lock_b = unsafe { &(*b).lock };
-            // SAFETY: caller contract: `saved_b` came from `b`'s acquisition,
-            // the later one, released first.
-            unsafe { lock_b.unlock_raw(saved_b) };
-            // SAFETY: caller contract: `a` is a valid `CSpace` pointer.
-            let lock_a = unsafe { &(*a).lock };
-            // SAFETY: caller contract: `saved_a` came from `a`'s acquisition.
-            unsafe { lock_a.unlock_raw(saved_a) };
-        }
-        Ordering::Greater =>
-        {
-            // SAFETY: caller contract: `a` is a valid `CSpace` pointer.
-            let lock_a = unsafe { &(*a).lock };
-            // SAFETY: caller contract: `saved_a` came from `a`'s acquisition,
-            // the later one, released first.
-            unsafe { lock_a.unlock_raw(saved_a) };
-            // SAFETY: caller contract: `b` is a valid `CSpace` pointer.
-            let lock_b = unsafe { &(*b).lock };
-            // SAFETY: caller contract: `saved_b` came from `b`'s acquisition.
-            unsafe { lock_b.unlock_raw(saved_b) };
-        }
-    }
-}
-
 /// Whether `slot` may join the published slot run `[base, base + count)`: any
 /// slot starts an empty run, and a later one must be `base + count`.
 fn extends_slot_run(base: u32, count: u32, slot: u32) -> bool
@@ -3396,8 +3294,9 @@ fn extends_slot_run(base: u32, count: u32, slot: u32) -> bool
 /// `base` for the first), calling [`crate::fatal`] (a panic in host tests)
 /// when it breaks the run. `InitInfo` hands these runs to init as
 /// `[base, base + count)` ranges, so a gap would name a slot outside the run;
-/// the free list's ascending order keeps boot inserts consecutive
-/// (core/kernel/docs/capability-internals.md § Free Slot Tracking).
+/// unused slots are taken in ascending order, which keeps boot inserts
+/// consecutive (core/kernel/docs/capability-internals.md § Free Slot
+/// Tracking).
 #[cfg_attr(
     test,
     expect(

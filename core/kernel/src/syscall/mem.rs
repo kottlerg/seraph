@@ -1512,6 +1512,11 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: caller_cspace validated non-null; id() reads discriminator.
     let cspace_id = unsafe { (*caller_cspace).id() };
 
+    // The tail's slot is taken before the hold: taking it may grow the CSpace.
+    // SAFETY: caller_cspace is the running thread's own CSpace, live while the
+    // thread runs.
+    let permit = unsafe { &*caller_cspace }.general_permit()?;
+
     // ── Acquire locks (DERIVATION outer, frame-write inner) ──────────────────
     DERIVATION_LOCK.write_lock();
     // Pin the unlocked-resolved parent under the lock
@@ -1584,11 +1589,7 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
     //
     // The caller's CSpace, which receives the tail's slot, funds its body from
     // its arena (core/kernel/docs/capability-internals.md § Body Arena); the
-    // dealloc returns the chunk there. The tail inherits `owns_memory` once it
-    // is inserted; the insert-failure path below clears the flag before
-    // destroying it, since the parent still covers the range and, after
-    // handoff, the buddy is sealed (`core/kernel/src/mm/buddy.rs` § Post-handoff
-    // sealing).
+    // dealloc returns the chunk there.
     // SAFETY: caller_cspace is the running thread's own CSpace, live while the
     // thread runs.
     let funder = unsafe { crate::cap::object::arena_of(caller_cspace) }.inspect_err(|_| {
@@ -1614,49 +1615,8 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
             DERIVATION_LOCK.write_unlock();
         })?;
 
-    // Insert under cspace.lock to keep the freelist/tag invariant against a
-    // concurrent SYS_CAP_CREATE_* on the same cspace (lock order:
-    // `core/kernel/docs/scheduling-internals.md` § Lock Hierarchy).
-    // `insert_cap_slot_and_handle` mints the returned handle in the same hold.
-    // SAFETY: caller_cspace validated non-null; it is the running thread's own
-    // CSpace, live while the thread runs.
-    let lock = unsafe { &(*caller_cspace).lock };
-    // SAFETY: lock_raw pairs with the unlock_raw below.
-    let saved = unsafe { lock.lock_raw() };
-    // SAFETY: caller_cspace is live (as above), and its held lock serialises
-    // the slot freelist and tags.
-    let insert_res = unsafe {
-        (*caller_cspace).insert_cap_slot_and_handle(CapTag::Memory, parent_rights, tail_ptr)
-    };
-    // SAFETY: caller_cspace is live (as above).
-    let lock = unsafe { &(*caller_cspace).lock };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { lock.unlock_raw(saved) };
-    let (tail_slot_nz, tail_handle) = match insert_res
-    {
-        Ok(inserted) => inserted,
-        Err(e) =>
-        {
-            // The parent still covers the tail's range, so the tail owns none of
-            // it: clear the inherited flag so the dealloc returns only the
-            // body's chunk to the arena and frees nothing into the buddy.
-            // SAFETY: tail_ptr is the MemoryObject minted above (header at offset
-            // 0), uninserted and reachable from no other thread.
-            unsafe {
-                (*tail_ptr.as_ptr().cast::<MemoryObject>())
-                    .owns_memory
-                    .store(false, core::sync::atomic::Ordering::Release);
-            }
-            parent_ref.write_unlock();
-            DERIVATION_LOCK.write_unlock();
-            // Freed after both locks go, as `dealloc_object` requires.
-            // SAFETY: tail_ptr just allocated; refcount is 1 with no other
-            // holders, and no lock is held.
-            unsafe { crate::cap::object::dealloc_object(tail_ptr) };
-            return Err(e.into());
-        }
-    };
-    let tail_id = SlotId::current(cspace_id, tail_slot_nz);
+    let tail = permit.fill(CapTag::Memory, parent_rights, 0, tail_ptr);
+    let tail_id = SlotId::current(cspace_id, tail.index);
 
     // ── Wire derivation: tail becomes a sibling of parent under parent's parent ──
 
@@ -1700,7 +1660,7 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
     parent_ref.write_unlock();
     DERIVATION_LOCK.write_unlock();
 
-    Ok(tail_handle)
+    Ok(tail.handle())
 }
 
 // Test stub.
@@ -1942,21 +1902,9 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
         .owns_memory
         .store(false, core::sync::atomic::Ordering::Release);
 
-    // Free the tail slot under cspace.lock so the freelist mutation cannot
-    // tear against a concurrent SYS_CAP_CREATE_* on the same cspace (lock
-    // order: `core/kernel/docs/scheduling-internals.md` § Lock Hierarchy).
-    // SAFETY: caller_cspace validated non-null; it is the running thread's own
-    // CSpace, live while the thread runs.
-    let lock = unsafe { &(*caller_cspace).lock };
-    // SAFETY: lock_raw pairs with the unlock_raw below.
-    let saved = unsafe { lock.lock_raw() };
-    // SAFETY: caller_cspace is live (as above), and its held lock serialises
-    // the freelist; tail_idx is within CSpace bounds.
+    // SAFETY: caller_cspace is the running thread's own CSpace, live while the
+    // thread runs; DERIVATION_LOCK is held.
     unsafe { (*caller_cspace).free_slot(tail_idx) };
-    // SAFETY: caller_cspace is live (as above).
-    let lock = unsafe { &(*caller_cspace).lock };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { lock.unlock_raw(saved) };
 
     // Drop both write locks before releasing the tail's reference (the
     // release can free the tail, which takes other locks).

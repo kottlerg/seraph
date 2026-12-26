@@ -17,7 +17,7 @@
 //! 10-15   readers: lookups inside the read section, 0 to READERS_MAX
 //! 16-31   rights
 //! 32-62   generation (`CAP_GEN_BITS`, 31)
-//!    63   zero
+//!    63   held: a lookup of the locked fallback is entering; no other enters
 //! ```
 //!
 //! The byte offsets of the tag, the rights and the generation are those of the
@@ -56,6 +56,10 @@ const RIGHTS_SHIFT: u32 = 16;
 /// The low bit of the generation.
 const GEN_SHIFT: u32 = 32;
 
+/// A lookup of the locked fallback is entering ([`SlotHeader::enter_held`]): no
+/// other lookup enters the slot.
+const HELD: u64 = 1 << 63;
+
 /// The entries a lookup tries before it takes the `CSpace` lock instead
 /// ([`SlotHeader::enter`]). Each failed entry lost its compare to a change of
 /// the word: another lookup's entry or exit, the in-flight pin, or a close.
@@ -68,11 +72,14 @@ pub enum Entry
     /// Inside the slot's read section, entered on this word; the caller
     /// leaves with [`SlotHeader::exit`].
     Entered(HeaderWord),
-    /// The word read empty, or of another generation than the handle's: the
-    /// handle names no capability, decided on this word without entering.
+    /// The word read empty, closing for a free, or of another generation than
+    /// the handle's: the handle names no capability, decided on this word
+    /// without entering. A close always leads to the free it began, so an
+    /// answer on a closing word is the answer after that free.
     Stale(HeaderWord),
-    /// The slot is closing for a free, its reader count is full, or
-    /// [`ENTER_TRIES`] entries failed: resolve under the `CSpace` lock.
+    /// The reader count is full, a lookup of the fallback is entering, or
+    /// [`ENTER_TRIES`] entries failed: enter under the `CSpace` lock
+    /// ([`SlotHeader::enter_held`]).
     Locked,
 }
 
@@ -173,18 +180,32 @@ impl HeaderWord
         (self.0 & TAG_MASK != 0) & (self.generation() == generation)
     }
 
+    /// Whether a lookup of the locked fallback is entering the slot.
+    pub const fn held(self) -> bool
+    {
+        self.0 & HELD != 0
+    }
+
+    /// Whether a lookup of a `generation` handle resolves on this word: it
+    /// holds that capability, and no free has begun.
+    pub const fn resolves(self, generation: u32) -> bool
+    {
+        self.live(generation) & !self.closing()
+    }
+
     /// Whether a lookup may enter on this word: the slot is occupied, not
-    /// closing, and its reader count has room.
+    /// closing, not held for a lookup of the fallback, and its reader count
+    /// has room.
     pub const fn enterable(self) -> bool
     {
-        (self.0 & TAG_MASK != 0) & !self.closing() & (self.readers() < READERS_MAX)
+        (self.0 & TAG_MASK != 0) & !(self.closing() | self.held()) & (self.readers() < READERS_MAX)
     }
 
     /// The word with the read section's state and the pin cleared: the
     /// capability's identity, as two snapshots of one capability compare.
     pub const fn identity(self) -> Self
     {
-        Self(self.0 & !(PIN | CLOSING | READERS_MASK))
+        Self(self.0 & !(PIN | CLOSING | READERS_MASK | HELD))
     }
 }
 
@@ -243,7 +264,7 @@ impl SlotHeader
         let mut word = self.load();
         for _ in 0..ENTER_TRIES
         {
-            if !word.live(generation)
+            if !word.resolves(generation)
             {
                 return Entry::Stale(word);
             }
@@ -260,7 +281,81 @@ impl SlotHeader
         Entry::Locked
     }
 
-    /// Leave the read section a successful [`Self::try_enter`] entered.
+    /// Enter the slot's read section for a lookup of a `generation` handle that
+    /// [`Self::enter`] answered [`Entry::Locked`], under the slot's `CSpace`
+    /// lock; `None` when the handle names no capability. The caller leaves with
+    /// [`Self::exit`], the lock released or not.
+    ///
+    /// The lock admits one lookup of the fallback at a time, in the order they
+    /// asked. The held bit it sets bars every other entry, so from then on the
+    /// word changes only when a lookup inside leaves, the in-flight pin
+    /// changes, or a free closes the slot. The wait is therefore at most one
+    /// read section of each lookup inside, and the compares lost are at most
+    /// one for each of them and for each change of the pin, whatever the rate
+    /// of new lookups. No free takes the lock, so one may run beside this; its
+    /// close, or its published word, ends the entry.
+    pub fn enter_held(&self, generation: u32) -> Option<HeaderWord>
+    {
+        let mut word = self.hold();
+        loop
+        {
+            if !word.resolves(generation)
+            {
+                self.unhold();
+                return None;
+            }
+            if word.readers() == READERS_MAX
+            {
+                core::hint::spin_loop();
+                word = self.load();
+                continue;
+            }
+            match self.try_enter_held(word)
+            {
+                Ok(entered) => return Some(entered),
+                Err(found) => word = found,
+            }
+        }
+    }
+
+    /// Set the held bit; returns the word it leaves.
+    pub fn hold(&self) -> HeaderWord
+    {
+        HeaderWord(self.0.fetch_or(HELD, Ordering::Acquire) | HELD)
+    }
+
+    /// Clear the held bit of an entry that ends without entering. A free may
+    /// have published over the bit since, and a fill over that; the lock keeps
+    /// every other holder out, so the bit is this entry's or clear.
+    pub fn unhold(&self)
+    {
+        self.0.fetch_and(!HELD, Ordering::Relaxed);
+    }
+
+    /// Enter on `seen`, a word this entry's hold keeps: add one reader and
+    /// clear the held bit if the word is still `seen`. As [`Self::try_enter`]
+    /// otherwise.
+    pub fn try_enter_held(&self, seen: HeaderWord) -> Result<HeaderWord, HeaderWord>
+    {
+        debug_assert!(
+            seen.held() && !seen.closing() && seen.readers() < READERS_MAX,
+            "slot header: held entry on a word that refuses it"
+        );
+        let entered = HeaderWord(seen.0 & !HELD);
+        self.0
+            .compare_exchange(
+                seen.0,
+                // The count is below `READERS_MAX`, so the add stays inside
+                // its bits.
+                entered.0.wrapping_add(READER),
+                Ordering::Acquire,
+                Ordering::Acquire,
+            )
+            .map(|_| entered)
+            .map_err(HeaderWord)
+    }
+
+    /// Leave the read section a successful entry entered.
     /// Release: every read and the pin the section took happen before a free's
     /// [`Self::wait_drained`] reads the count that excludes it.
     pub fn exit(&self)
@@ -295,17 +390,6 @@ impl SlotHeader
             }
             core::hint::spin_loop();
         }
-    }
-
-    /// Open a slot a close guard closed and then did not free: the refusal
-    /// path of a hold that closes, drains and checks an object's count
-    /// before it frees (core/kernel/docs/capability-internals.md § Lockless
-    /// Lookup). No kernel path makes such a hold yet; the schedule model of
-    /// `cap/lookup_model.rs` runs it.
-    #[cfg(test)]
-    pub fn reopen(&self)
-    {
-        self.0.fetch_and(!CLOSING, Ordering::Release);
     }
 
     /// Store `word`, the word of a fill or of a free's clear, over a word no
@@ -357,12 +441,12 @@ mod tests
         assert_eq!(w.tag(), CapTag::PmuControl);
         assert_eq!(w.rights(), Rights(0xA5C3));
         assert_eq!(w.generation(), syscall::CAP_GEN_MASK);
-        assert!(!w.pinned() && !w.closing());
+        assert!(!w.pinned() && !w.closing() && !w.held());
         assert_eq!(w.readers(), 0);
         // Tag byte 0, rights at bytes 2-3, generation at bytes 4-7.
         assert_eq!(w.0 & 0xFF, CapTag::PmuControl as u64);
         assert_eq!((w.0 >> 16) & 0xFFFF, 0xA5C3);
-        assert_eq!(w.0 >> 63, 0, "bit 63 stays clear");
+        assert_eq!(w.0 >> 63, 0, "no writer publishes the held bit");
         assert_eq!(HeaderWord::null(7).tag(), CapTag::Null);
         assert_eq!(HeaderWord::null(syscall::CAP_GEN_MASK + 1).generation(), 0);
     }
@@ -433,7 +517,7 @@ mod tests
     }
 
     #[test]
-    fn a_close_changes_only_its_bit_and_a_reopen_undoes_it()
+    fn a_close_changes_only_its_bit()
     {
         let w = HeaderWord::occupied(CapTag::Thread, Rights(0x0F0F), 77);
         let h = SlotHeader::new(w);
@@ -446,9 +530,6 @@ mod tests
         assert_eq!(closed.identity(), w);
         h.exit();
         assert_eq!(h.wait_drained().readers(), 0);
-        h.reopen();
-        let open = h.load();
-        assert!(!open.closing() && open.pinned() && open.enterable());
     }
 
     // Defect guarded: a free that clears a slot while a lookup on another CPU
@@ -500,11 +581,75 @@ mod tests
         );
         assert_eq!(h.enter(4), Entry::Entered(w));
         h.exit();
-        h.close();
+        h.hold();
         assert_eq!(
             h.enter(4),
             Entry::Locked,
-            "a closing slot sends the lookup to the lock"
+            "a held slot sends the lookup to the lock"
+        );
+        h.unhold();
+        h.close();
+        assert!(
+            matches!(h.enter(4), Entry::Stale(_)),
+            "a closing slot holds no capability"
+        );
+    }
+
+    // Defect guarded: a fallback that enters a slot being freed, leaves the
+    // held bit behind, or changes a slot that was freed and filled again.
+    #[test]
+    fn a_held_entry_adds_its_reader_or_leaves_the_slot_as_it_found_it()
+    {
+        let w = HeaderWord::occupied(CapTag::Endpoint, ALL_RIGHTS, 4);
+        let h = SlotHeader::new(w);
+        h.pin();
+        let pinned = h.load();
+        assert_eq!(h.enter_held(4), Some(pinned));
+        assert_eq!((h.load().readers(), h.load().held()), (1, false));
+        h.exit();
+        assert_eq!(h.load(), pinned);
+        assert_eq!(h.enter_held(3), None);
+        assert_eq!(h.load(), pinned, "a stale handle leaves the word");
+        h.close();
+        let closed = h.load();
+        assert_eq!(h.enter_held(4), None);
+        assert_eq!(h.load(), closed, "a closing slot keeps its close alone");
+        h.publish(HeaderWord::null(5));
+        assert_eq!(h.enter_held(4), None);
+        assert_eq!(h.load(), HeaderWord::null(5));
+    }
+
+    // Defect guarded: a lookup that finds the reader count full and never
+    // enters while new lookups take every place that opens.
+    #[test]
+    fn a_held_entry_waits_for_one_reader_and_bars_the_new_ones()
+    {
+        use std::sync::Arc;
+
+        let h = Arc::new(SlotHeader::new(HeaderWord::occupied(
+            CapTag::Notification,
+            ALL_RIGHTS,
+            1,
+        )));
+        for _ in 0..READERS_MAX
+        {
+            assert!(matches!(h.enter(1), Entry::Entered(_)));
+        }
+        let waiter = {
+            let h = Arc::clone(&h);
+            std::thread::spawn(move || h.enter_held(1).is_some())
+        };
+        while !h.load().held()
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(h.enter(1), Entry::Locked);
+        h.exit();
+        assert!(waiter.join().unwrap());
+        assert_eq!(
+            (h.load().readers(), h.load().held()),
+            (READERS_MAX, false),
+            "the place that opened is the waiter's"
         );
     }
 }
@@ -518,7 +663,7 @@ mod proofs
 {
     use super::*;
 
-    /// Any word a writer stores, with any pin, close and reader count.
+    /// Any word a writer stores, with any pin, close, hold and reader count.
     fn any_word() -> HeaderWord
     {
         let tag: u8 = kani::any();
@@ -527,7 +672,7 @@ mod proofs
         kani::assume(generation <= syscall::CAP_GEN_MASK);
         let rights: u16 = kani::any();
         let state: u64 = kani::any();
-        kani::assume(state & !(PIN | CLOSING | READERS_MASK) == 0);
+        kani::assume(state & !(PIN | CLOSING | READERS_MASK | HELD) == 0);
         HeaderWord(
             u64::from(tag)
                 | (u64::from(rights) << RIGHTS_SHIFT)
@@ -589,6 +734,27 @@ mod proofs
             (closed.identity(), closed.readers()),
             (w.identity(), w.readers())
         );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn a_held_entry_adds_one_reader_or_changes_only_its_bit()
+    {
+        let w = any_word();
+        // The `CSpace` lock keeps a second holder out, and a full count waits
+        // for another CPU.
+        kani::assume(!w.held() && w.readers() < READERS_MAX);
+        let generation: u32 = kani::any();
+        let h = SlotHeader::new(w);
+        let entered = h.enter_held(generation);
+        assert_eq!(entered.is_some(), w.resolves(generation));
+        if entered.is_some()
+        {
+            assert_eq!(entered, Some(w));
+            assert_eq!(h.load().readers(), w.readers() + 1);
+            h.exit();
+        }
+        assert_eq!(h.load(), w);
     }
 
     #[kani::proof]

@@ -186,7 +186,8 @@ from the label and the kind of cap alone, which handler serves it:
   `namespace_protocol::dispatch_request`; `FS_SESSION`, `FS_OPEN` and `FS_READ`. A file's cap
   carries at most `STAT`, `READ` and `EXEC`, a directory's `LOOKUP`, `READDIR`, `STAT`, `READ`
   and `EXEC`.
-- **Open caps.** `FS_READ`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY` and `FS_CLOSE`.
+- **Open caps.** `NS_STAT` of the open's file, `FS_READ`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY` and
+  `FS_CLOSE`.
 - **Changes.** `FS_CREATE`, `FS_MKDIR`, `FS_REMOVE`, `FS_RENAME`, `FS_WRITE`, `FS_WRITE_MEMORY`
   and `FS_TRUNCATE`; the labels of the un-badged kind below, since the apps endpoint is no vfsd
   mount; and the socket and FIFO operations, `FS_BIND`, `FS_CONNECT`, `FS_MKFIFO`,

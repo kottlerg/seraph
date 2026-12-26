@@ -119,8 +119,8 @@ fs-driver protocol's
   `FS_TRUNCATE`; `FS_BIND`, `FS_CONNECT`, `FS_MKFIFO`, `FS_OPEN_FIFO_READ` and
   `FS_OPEN_FIFO_WRITE` (§ Sockets and FIFOs). A file's cap carries at most `STAT`, `READ`,
   `WRITE` and `EXEC`, a socket's `STAT` and `WRITE`, and a FIFO's `STAT`, `READ` and `WRITE`.
-- **Open caps.** `FS_READ`, `FS_WRITE`, `FS_WRITE_MEMORY`, `FS_TRUNCATE`, `FS_READ_MEMORY`,
-  `FS_RELEASE_MEMORY` and `FS_CLOSE`.
+- **Open caps.** `NS_STAT` of the open's file, `FS_READ`, `FS_WRITE`, `FS_WRITE_MEMORY`,
+  `FS_TRUNCATE`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY` and `FS_CLOSE`.
 - **The un-badged kind.** `FS_MOUNT`, `FS_UNMOUNT`, `FS_ADD_SESSION_ENDPOINT` and
   `FS_END_SESSION_ENDPOINT` answer `UNKNOWN_OPCODE`: the tmpfs endpoint is no vfsd mount, and no
   copy of it is un-badged.
@@ -131,6 +131,8 @@ removed socket or FIFO takes its kernel objects with it (§ Sockets and FIFOs).
 - **`FS_WRITE_MEMORY`.** The client's page is mapped read-only through a map-only copy of its
   cap, its bytes read once into the view service's heap (docs/coding-standards.md § Peer-Writable
   Memory), and unmapped before the tree is written; the page's cap goes back in every reply.
+- **An append.** The trees' lock is held from the read of the file's size to the write, so the
+  payload lands at the file's end whatever other requests are served.
 - **`FS_READ_MEMORY`.** The reply lends a page of its own holding a copy of the file's page, as
   every driver of the protocol does ([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md)
   § Label 7; `fs_session::request::lend_page`). It is charged to the client's node, through

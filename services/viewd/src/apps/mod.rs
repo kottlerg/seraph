@@ -292,7 +292,7 @@ impl Apps
                 let Some(node) = self.sessions().node(open)
                 else
                 {
-                    reply_keeping_none(&admitted, ipc::fs_errors::INVALID_BADGE, reply);
+                    reply_keeping_none(&admitted, driver::dead_open(admitted.label()), reply);
                     return None;
                 };
                 (node, rights, Some(open))
@@ -314,7 +314,7 @@ impl Apps
             {
                 namespace_protocol::dispatch_request(
                     &mut backend::Backend { apps: self },
-                    &NodeRequest::new(op, &admitted),
+                    &NodeRequest::resolved(op, request.node, &admitted),
                     self.endpoint,
                     reply,
                 );

@@ -187,10 +187,20 @@ impl DerivationLock
             );
             loop
             {
-                if self
-                    .state
-                    .compare_exchange_weak(0, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
+                // Read before the compare: a failed one still takes the
+                // word's cache line for writing, so waiters that only
+                // compare pass it among themselves, and the holder's stamps
+                // and its release, on the same line, wait for it.
+                if self.state.load(Ordering::Relaxed) == 0
+                    && self
+                        .state
+                        .compare_exchange_weak(
+                            0,
+                            WRITE_LOCKED,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
                 {
                     break;
                 }

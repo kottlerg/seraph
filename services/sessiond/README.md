@@ -294,21 +294,22 @@ session while memmgr's pressure level reads `CRITICAL`: a session opened then wo
 candidate oomd stops before any service, so an interface that reopened its stopped session would
 undo the stop.
 
-Three service threads wait on one wait set over the service endpoint, the death queues, the owners
-Notification and each interface's end queue, each bounded by the earliest armed hangup deadline, and
-each sends its reply before it waits again. The end thread receives on the queue of sessions whose
-vfsd end is owed, which holds one entry for each session vfsd holds open at most
-(`vfsd_labels::MAX_SESSIONS`); the log end thread on the queue of sessions whose logd end is owed,
-of `log_labels::LOG_SESSIONS_MAX` entries, and the log restart thread on logd's end queue (§ Session
-log endpoints). The view round thread is the view round endpoint's one receiver, and answers each
-view service's round at once from the rounds the opening threads owe. The resolve thread is the
+Five service threads (§ Service threads) wait on one wait set over the service endpoint, the death
+queues, the owners Notification and each interface's end queue, each bounded by the earliest armed
+hangup deadline, and each sends its reply before it waits again. The end thread receives on the
+queue of sessions whose vfsd end is owed, which holds one entry for each session vfsd holds open at
+most (`vfsd_labels::MAX_SESSIONS`); the log end thread on the queue of sessions whose logd end is
+owed, of `log_labels::LOG_SESSIONS_MAX` entries, and the log restart thread on logd's end queue (§
+Session log endpoints). The view round thread is the view round endpoint's one receiver, and answers
+each view service's round at once from the rounds the opening threads owe. The resolve thread is the
 resolve endpoint's one receiver, and answers each client's `RESOLVE_ENDPOINT` (§ Server endpoints).
 The main thread is the stop thread, the stop endpoint's one receiver. A boot thread starts the boot
 profiles and then their restarts as each falls due, and each start that waits for a profile it
 requires once that profile's session has started. The session table grows on demand, by storage made
-outside its lock, with at most `SESSIONS_PER_INTERFACE` sessions an interface, `CONSOLE_RESERVE`
+outside its lock, with at most `SESSIONS_PER_BADGE` sessions an operator badge, `CONSOLE_RESERVE`
 slots kept for the local console and one slot kept for each restarting profile without a live
-session; the interface table holds `INTERFACE_MAX` (docs/limits.md). No thread holds the tables'
+session; the interface table holds `INTERFACE_MAX`, at most `INTERFACES_PER_BADGE` of a badge's,
+with `CONSOLE_INTERFACES` kept for the local console (docs/limits.md). No thread holds the tables'
 lock across a call, and the stop thread takes no other lock but the configuration reader's, which
 the read holds only to set or clear the running reader, and calls only procmgr and memmgr, so a
 request on the service endpoint, however slow, delays a stop by at most one section under either
@@ -329,6 +330,44 @@ an absent registry is one with no owner. When it applies a provisioning statemen
 the owner of each machine profile and each space in the registry (`src/machine.rs`,
 `src/spaces.rs`). The registry's format and rules are
 [docs/owner-registry.md](docs/owner-registry.md)'s.
+
+---
+
+## Service threads
+
+Any holder of an operator SEND may send as many requests as it has threads, and a request may wait
+on another process for as long as that process takes. So sessiond counts what such a holder takes
+against the badge its requests carry, whatever nonces it registered: its interfaces, their sessions,
+and the requests of its own sessiond serves at once. svcmgr publishes a name over one badge, so
+every holder of one name shares one count, and the holders of two names never do.
+
+- **Counted requests.** `OPEN_SESSION`, `SESSION_STDIO`, `START_SESSION` and
+  `READ_STATEMENT` each may wait on procmgr, memmgr, vfsd, logd, a filesystem driver or a view
+  service. Each holds one of `IN_FLIGHT` (2) places while it is served, one place a badge, and one
+  of the two is kept for a badge with the console right. A request that finds no place is answered
+  `BUSY` at once, with its capabilities, and its interface sends it again
+  (`ipc::procmgr_busy::call`).
+- **The rest.** `REGISTER_INTERFACE` and `HOLD_ROOTS` call no other process, so they are not
+  counted. Under `HOLD_ARG` a registration under `HOLD_NONCE` holds its thread, a hook no other
+  image has. `END_SESSIONS` and `RESUME_SESSIONS` are pwrmgr's.
+- **What is left.** Counted requests hold two of the five service threads at most, however many are
+  sent. Of the other three, one may serve `END_SESSIONS`, one may sit in the power-off call of a
+  profile whose `on_exit` is `shutdown`, and one takes the deaths and ends both wait for. A
+  request queued ahead of `END_SESSIONS` on the service endpoint is either refused at once or calls
+  no one, so `END_SESSIONS` waits only for such answers.
+- **A revoked end queue.** An interface can revoke the end queue it registered, which the kernel
+  then leaves in the wait set, ready while the interface posts to it. A service thread it wakes
+  finds no interface for it, or a later interface of the slot whose queue is empty, and replaces the
+  wait set by one without it (`DeathSet::drop_strays`), trying again after `STRAY_RETRY_MS` when
+  memory is short; a replacement that finds a registered queue revoked ends that interface, as the
+  queue's post would.
+- **Logging.** sessiond starts its log sender first, so none of its threads waits on logd to log a
+  line; `END_SESSIONS` gives the sender `SHUTDOWN_LOG_MS` to send what it holds before it
+  answers.
+- **Receive failures.** Every thread that receives, on the wait set or on an endpoint, takes a
+  failed receive through `ipc::recv_guard::RecvGuard`, which logs it, backs off, and ends sessiond
+  when the failures persist
+  ([docs/ipc-design.md](../../docs/ipc-design.md) § Receive-Failure Policy).
 
 ---
 
@@ -556,66 +595,68 @@ memmgr's endpoint, procmgr's, the log endpoint and the namespace root come in th
 ## Testing
 
 `table/`'s host tests cover the slot tables, their generations and growth, the pins that hold a
-retired entry until its last user is done (from many threads at once), the quota, the console
-reserve and the restart reserve, the keys of sessions and jobs, the paging of the candidate list,
-the session names, and a session's held capabilities on server-session endpoints, the served ones
-first, and the hangup deadlines armed, found and expired; the restarts a server's close waits for;
-the identities of clients' badges, nonzero, never repeated and none past 48 bits; and owner storage:
-vfsd's reports read as a loss or a return, the starts held while it is absent, and the hangup's
-grace. `config/`'s host tests cover each key of a profile and of image policy, its default and its
-refusals, the rules that span keys (a server's `clients` and `endpoint_restart` among them), the
-boot profile an interface lists or a recovery line names, the recovery console that uses owner
-storage, the clamp of the shutdown grace, each refusal of image grants and the grant of an entry,
-the rules over the set of profiles (a `uses` entry served by no admitting server among them) and the
-start order, the budget split and the leader's create options; the crate is `no_std` with no
-allocation, its property is fuzzed by the `sessiond-config` target and proved by the Kani harnesses
-of each module's `proofs`; the records codec of machine profiles (`record.rs`) meets the parser rule
-with the property `sessiond_records_holds` (`src/property/records.rs`), which reads each byte of a
-header and a record by the layout of [docs/configuration.md](docs/configuration.md) § Machine
-profiles apart from the decoder, the replay of the seeds under `config/fuzz/sessiond-records/seeds/`
-on every `cargo xtask test`, the `sessiond-records` fuzz target (`xtask/fuzz/targets`) and the Kani
-harnesses of `record.rs`'s `proofs` ([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, §
-Bounded verification). xtask's host tests decode every profile and image policy the repository ships
-as sessiond does. svctest's `sessiond_profiles` phase reads from sessiond's log that it refused the
-services layer's four profiles validation refuses and started `required` at boot before `dependent`,
-which requires it, that it found the owner registry the image holds (the build's, of four records
-and one damaged record, in an image with the test statement, and none in any other), and that it
-found the owner of `operator`, which svctest derives itself. svctest's `sessiond_operator` phase
-drives sessiond as an interface, through its `sessiond.operator` seed, and as a stop-authority
-holder: the opens image policy refuses, a boot server's session stopped, restarted after its backoff
-and, its one restart spent, stopped for good, `dependent`'s restart waiting for the session of
-`required`, stopped before it, to start again, the opt-out refused to a job of a `debug_opt_out =
-no` session, a text write that succeeds on the leader and a job of a `private_image` session and is
-refused on an operator session's, which also shows the private profile's rank in the stop list, each
-endpoint's gate refusals, an open under an unregistered nonce, the stop endpoint answering while a
-registration is held, 20 sessions at once, a session that runs the
-[`leader`](../fixtures/leader/README.md) fixture as its leader, lists its job and has it stopped,
-then exits, a session stopped whole, a leader that finds sessiond's two test capabilities and its
-resolver by name in its granted table, a session's vfsd root that serves vfsd's tree, its owner root
-that serves its owner's directory, and its view, whose root lists what the profile gives it and
-answers an entry it does not hold not found, and whose two endpoints each refuse the other's
-requests, all dead, with a node reached through the first, once the session has ended, a session of
-three sets whose view lists a shared command name only under its qualified names and logs the clash
-and a second root, a session whose root lists no `programs` and whose resolver answers
-`RESOLVE_APP`, a job that reaches its session's jobs-node max and dies while the view service serves
-on, and a boot server's declared endpoint serving two clients under badges of distinct identities,
-none to an operator session, revoked at a client's end and closed at the server's last (§ Server
-endpoints). Its `sessiond_operator` phase also shows an app-led server's endpoint kept across a stop
-of its session, its client's call answered with the same identity, a client admitted by the server's
-own `clients`, and sessiond's refusals of a client nothing admits, at load, and of a leader that
-names an entry its app does not hold. Its `oom_policy` phase opens a session whose leader runs a job
-larger than the `stopsrc` fixture's, and checks that oomd stops that job first, then `stopsrc`'s,
-then the session, then `memhog` ([services/svctest/README.md](../svctest/README.md)). Its unmount
-phases show sessiond, once `/data/owners` is unmounted or torn down, hanging up a session opened
-before the unmount and answering an open of the operator profile with the recovery console, its
-reply saying so, and opening the operator profile again once the partition is mounted. They also
-show a boot server that keeps owner storage restarted once the partition is mounted again, the
-restart lost with the mount not charged to its limit. Its `sessiond_restart` phase kills sessiond
-and shows the next instance holding none of the older sessions, starting the boot servers again, and
-answering a new client of a server under a new identity. The `storage-roles` case's boot without the
-data partition shows the terminal's session opened as the recovery console. `cargo xtask test
-terminal` drives the terminal's session end to end, and the `shutdown` case's reboot and
-power-button boots show the shutdown step ([xtask/README.md](../../xtask/README.md)).
+retired entry until its last user is done (from many threads at once), the quotas of a badge over
+its nonces, a nonce on another badge, the places of the requests in flight, the console's part of
+each, the claim of a session hung up before its start and the restart reserve, the keys of sessions
+and jobs, the paging of the candidate list, the session names, and a session's held capabilities on
+server-session endpoints, the served ones first, and the hangup deadlines armed, found and expired;
+the restarts a server's close waits for; the identities of clients' badges, nonzero, never repeated
+and none past 48 bits; and owner storage: vfsd's reports read as a loss or a return, the starts held
+while it is absent, and the hangup's grace. `config/`'s host tests cover each key of a profile and
+of image policy, its default and its refusals, the rules that span keys (a server's `clients` and
+`endpoint_restart` among them), the boot profile an interface lists or a recovery line names, the
+recovery console that uses owner storage, the clamp of the shutdown grace, each refusal of image
+grants and the grant of an entry, the rules over the set of profiles (a `uses` entry served by no
+admitting server among them) and the start order, the budget split and the leader's create options;
+the crate is `no_std` with no allocation, its property is fuzzed by the `sessiond-config` target and
+proved by the Kani harnesses of each module's `proofs`; the records codec of machine profiles
+(`record.rs`) meets the parser rule with the property `sessiond_records_holds`
+(`src/property/records.rs`), which reads each byte of a header and a record by the layout of
+[docs/configuration.md](docs/configuration.md) § Machine profiles apart from the decoder, the replay
+of the seeds under `config/fuzz/sessiond-records/seeds/` on every `cargo xtask test`, the
+`sessiond-records` fuzz target (`xtask/fuzz/targets`) and the Kani harnesses of `record.rs`'s
+`proofs` ([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, § Bounded verification).
+xtask's host tests decode every profile and image policy the repository ships as sessiond does.
+svctest's `sessiond_profiles` phase reads from sessiond's log that it refused the services layer's
+four profiles validation refuses and started `required` at boot before `dependent`, which requires
+it, that it found the owner registry the image holds (the build's, of four records and one damaged
+record, in an image with the test statement, and none in any other), and that it found the owner of
+`operator`, which svctest derives itself. svctest's `sessiond_operator` phase drives sessiond as an
+interface, through its `sessiond.operator` seed, and as a stop-authority holder: the opens image
+policy refuses, a boot server's session stopped, restarted after its backoff and, its one restart
+spent, stopped for good, `dependent`'s restart waiting for the session of `required`, stopped before
+it, to start again, the opt-out refused to a job of a `debug_opt_out = no` session, a text write
+that succeeds on the leader and a job of a `private_image` session and is refused on an operator
+session's, which also shows the private profile's rank in the stop list, each endpoint's gate
+refusals, an open under an unregistered nonce, the stop endpoint answering while a registration is
+held, 20 sessions at once, a session that runs the [`leader`](../fixtures/leader/README.md) fixture
+as its leader, lists its job and has it stopped, then exits, a session stopped whole, a leader that
+finds sessiond's two test capabilities and its resolver by name in its granted table, a session's
+vfsd root that serves vfsd's tree, its owner root that serves its owner's directory, and its view,
+whose root lists what the profile gives it and answers an entry it does not hold not found, and
+whose two endpoints each refuse the other's requests, all dead, with a node reached through the
+first, once the session has ended, a session of three sets whose view lists a shared command name
+only under its qualified names and logs the clash and a second root, a session whose root lists no
+`programs` and whose resolver answers `RESOLVE_APP`, a job that reaches its session's jobs-node max
+and dies while the view service serves on, and a boot server's declared endpoint serving two clients
+under badges of distinct identities, none to an operator session, revoked at a client's end and
+closed at the server's last (§ Server endpoints). Its `sessiond_operator` phase also shows an
+app-led server's endpoint kept across a stop of its session, its client's call answered with the
+same identity, a client admitted by the server's own `clients`, and sessiond's refusals of a client
+nothing admits, at load, and of a leader that names an entry its app does not hold. Its `oom_policy`
+phase opens a session whose leader runs a job larger than the `stopsrc` fixture's, and checks that
+oomd stops that job first, then `stopsrc`'s, then the session, then `memhog`
+([services/svctest/README.md](../svctest/README.md)). Its unmount phases show sessiond, once
+`/data/owners` is unmounted or torn down, hanging up a session opened before the unmount and
+answering an open of the operator profile with the recovery console, its reply saying so, and
+opening the operator profile again once the partition is mounted. They also show a boot server that
+keeps owner storage restarted once the partition is mounted again, the restart lost with the mount
+not charged to its limit. Its `sessiond_restart` phase kills sessiond and shows the next instance
+holding none of the older sessions, starting the boot servers again, and answering a new client of a
+server under a new identity. The `storage-roles` case's boot without the data partition shows the
+terminal's session opened as the recovery console. `cargo xtask test terminal` drives the terminal's
+session end to end, and the `shutdown` case's reboot and power-button boots show the shutdown step
+([xtask/README.md](../../xtask/README.md)).
 
 `owners/`'s host tests, the replay of its checked-in fuzz inputs, the fuzz target `sessiond-owners`
 and its Kani proofs cover the owner registry's and the sequence record's formats and rules

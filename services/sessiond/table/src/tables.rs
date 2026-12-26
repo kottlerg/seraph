@@ -12,9 +12,10 @@
 //! before any leader is made, so the quota and the reserve are decided once,
 //! when the slot is taken:
 //!
-//! - **Quota.** An interface holds at most [`Limits::per_interface`]
-//!   sessions, so no interface fills the table.
-//! - **Console reserve.** [`Limits::console_reserve`] slots are kept for the
+//! - **Quota.** A badge holds at most [`Limits::sessions_per_badge`]
+//!   sessions, over all its interfaces, so no holder of an operator SEND
+//!   fills the table by registering under more nonces.
+//! - **Console reserve.** [`Limits::console_sessions`] slots are kept for the
 //!   sessions of interfaces that registered with the console right: an open
 //!   from any other interface is admitted only when the free slots after it
 //!   still cover the part of the reserve the console does not use, so a
@@ -27,6 +28,19 @@
 //!   table cannot grow, and a server whose restarts are spent keeps none.
 //! - **Closing.** Once the shutdown step has begun ([`Tables::close`]), no
 //!   open is admitted, and no session is restarted.
+//!
+//! An interface is its badge's, named by the badge and the nonce it chose, so
+//! a nonce means nothing on another badge ([`Tables::interface_of`]). The
+//! interface table, whose room is fixed, is shared the same way: a badge holds
+//! at most [`Limits::interfaces_per_badge`] interfaces, and
+//! [`Limits::console_interfaces`] slots are kept for interfaces with the
+//! console right ([`Tables::register`]).
+//!
+//! A request that waits on another process holds one of [`IN_FLIGHT`] places
+//! while it is served ([`Tables::admit`]), one place a badge, and one of them
+//! is kept for a badge with the console right: so requests on operator SENDs
+//! hold that many of sessiond's service threads at most, however many are
+//! sent.
 //!
 //! A session sessiond starts at boot ([`Tables::open_boot`]) has no
 //! interface: it counts against no quota and takes no slot of the console's
@@ -53,6 +67,13 @@
 
 use crate::held::{Held, SERVED_MAX, USED_MAX};
 use crate::slots::Slots;
+
+/// The requests that wait on another process served at once
+/// ([`Tables::admit`]).
+pub const IN_FLIGHT: usize = 2;
+
+/// The places of [`IN_FLIGHT`] kept for a badge with the console right.
+const CONSOLE_IN_FLIGHT: usize = 1;
 
 /// The reserve whose class a session's slot is of.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,6 +106,10 @@ pub struct Session
     /// The key of its interface in the interface table; 0, which no key is,
     /// for a session started at boot.
     pub interface: u64,
+    /// The badge of its interface, which its session is counted against
+    /// ([`Limits::sessions_per_badge`]); 0, which no operator SEND carries,
+    /// for a session started at boot.
+    pub badge: u64,
     /// The index of its profile among the profiles sessiond loaded.
     pub profile: usize,
     /// Its profile's rank `r` in image policy, which ranks the session and
@@ -240,6 +265,7 @@ impl Session
     {
         let Self {
             interface: _,
+            badge: _,
             profile: _,
             rank: _,
             node,
@@ -289,7 +315,10 @@ impl Session
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Interface
 {
-    /// The nonce it named itself by.
+    /// The badge of the SEND it registered on, which it is counted against
+    /// ([`Limits::interfaces_per_badge`]).
+    pub badge: u64,
+    /// The nonce it named itself by, its own among its badge's interfaces.
     pub nonce: u64,
     /// A RECV cap on the queue procmgr posts its end to.
     pub end_queue: u64,
@@ -299,18 +328,64 @@ pub struct Interface
     /// (`sessiond_labels::interface_id`); `None` for an interface whose
     /// rights give none, which opens no profile.
     pub id: Option<&'static str>,
-    /// The sessions it holds, counted against [`Limits::per_interface`].
-    pub sessions: usize,
 }
 
-/// The bounds an open meets.
+/// The bounds a registration and an open meet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits
 {
-    /// The sessions one interface holds at most.
-    pub per_interface: usize,
+    /// The interfaces one badge holds at most.
+    pub interfaces_per_badge: usize,
+    /// The interface slots kept for interfaces with the console right.
+    pub console_interfaces: usize,
+    /// The sessions one badge holds at most, over all its interfaces.
+    pub sessions_per_badge: usize,
     /// The session slots kept for interfaces with the console right.
-    pub console_reserve: usize,
+    pub console_sessions: usize,
+}
+
+/// Why a registration took no slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unregistered
+{
+    /// The nonce is 0, or a live interface of the badge has it.
+    Nonce,
+    /// The badge holds its quota of interfaces.
+    Quota,
+    /// No slot is free to this interface: the table is full, or the free
+    /// slots are the ones kept for the console.
+    Full,
+}
+
+/// A request that holds a place while it is served ([`Tables::admit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flight
+{
+    /// The badge the request came on.
+    pub badge: u64,
+    /// Whether that badge carries the console right.
+    pub console: bool,
+}
+
+/// How a request's work on a session ended ([`Tables::settle`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled
+{
+    /// The leader is made, or its stdio installed: not started yet.
+    Pending,
+    /// The leader was started.
+    Started,
+}
+
+/// A session [`Tables::hang_up`] hung up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hung
+{
+    /// Its leader has started: the caller posts it the hangup code.
+    Started,
+    /// Its leader has not, or a request is starting it: that request posts the
+    /// code once the leader has started ([`Tables::settle`]).
+    Unstarted,
 }
 
 /// Why an open took no slot.
@@ -321,7 +396,7 @@ pub enum Refused
     Closing,
     /// No live interface has the key.
     UnknownInterface,
-    /// The interface holds its quota of sessions.
+    /// The interface's badge holds its quota of sessions.
     Quota,
     /// No slot is free to this interface: the table is full, or the free
     /// slots are the console's reserve.
@@ -436,6 +511,8 @@ pub struct Tables
     reserved_live: usize,
     /// The armed hangup deadlines of live sessions.
     armed: usize,
+    /// The places of the requests being served ([`Self::admit`]).
+    flights: [Option<Flight>; IN_FLIGHT],
     closing: bool,
     /// Whether a mount was at `/data/owners` at vfsd's last report.
     owners_present: bool,
@@ -458,28 +535,134 @@ impl Tables
             console_live: 0,
             reserved_live: 0,
             armed: 0,
+            flights: [None; IN_FLIGHT],
             closing: false,
             owners_present: false,
             owners_losses: 0,
         }
     }
 
-    /// The key of the live interface registered under `nonce`.
+    /// The key of the live interface `badge` registered under `nonce`;
+    /// `None` for a nonce registered on another badge alone.
     #[must_use]
-    pub fn interface_of(&self, nonce: u64) -> Option<u64>
+    pub fn interface_of(&self, badge: u64, nonce: u64) -> Option<u64>
     {
         if nonce == 0
         {
             return None;
         }
-        self.interfaces.find(|i| i.nonce == nonce)
+        self.interfaces
+            .find(|i| i.badge == badge && i.nonce == nonce)
+    }
+
+    /// Take an interface slot for `interface`, counted against its badge's
+    /// quota and, for one without the console right, admitted only when the
+    /// free slots after it still cover the slots kept for the console that no
+    /// live console interface holds; its key.
+    ///
+    /// # Errors
+    /// The [`Unregistered`] that holds, checked in its order.
+    pub fn register(&mut self, interface: Interface) -> Result<u64, Unregistered>
+    {
+        if interface.nonce == 0
+            || self
+                .interface_of(interface.badge, interface.nonce)
+                .is_some()
+        {
+            return Err(Unregistered::Nonce);
+        }
+        let mut theirs = 0usize;
+        let mut consoles = 0usize;
+        for (_, live) in self.interfaces.iter()
+        {
+            theirs = theirs.saturating_add(usize::from(live.badge == interface.badge));
+            consoles = consoles.saturating_add(usize::from(live.console));
+        }
+        if theirs >= self.limits.interfaces_per_badge
+        {
+            return Err(Unregistered::Quota);
+        }
+        let kept = if interface.console
+        {
+            0
+        }
+        else
+        {
+            self.limits.console_interfaces.saturating_sub(consoles)
+        };
+        if self.interfaces.free() <= kept
+        {
+            return Err(Unregistered::Full);
+        }
+        self.interfaces
+            .insert(interface)
+            .map_err(|_| Unregistered::Full)
+    }
+
+    /// Take a place for `flight`, a request that waits on another process:
+    /// `false`, nothing taken, while a request on its badge holds one, while
+    /// every place is held, or while the free places are the ones kept for the
+    /// console. The caller gives the place up with [`Self::land`].
+    #[must_use]
+    pub fn admit(&mut self, flight: Flight) -> bool
+    {
+        if self
+            .flights
+            .iter()
+            .flatten()
+            .any(|f| f.badge == flight.badge)
+        {
+            return false;
+        }
+        let consoles = self.flights.iter().flatten().filter(|f| f.console).count();
+        let free = self.flights.iter().filter(|f| f.is_none()).count();
+        let kept = if flight.console
+        {
+            0
+        }
+        else
+        {
+            CONSOLE_IN_FLIGHT.saturating_sub(consoles)
+        };
+        if free <= kept
+        {
+            return false;
+        }
+        let Some(place) = self.flights.iter_mut().find(|f| f.is_none())
+        else
+        {
+            return false;
+        };
+        *place = Some(flight);
+        true
+    }
+
+    /// Give up the place [`Self::admit`] took for a request on `badge`.
+    pub fn land(&mut self, badge: u64)
+    {
+        for place in &mut self.flights
+        {
+            if place.is_some_and(|f| f.badge == badge)
+            {
+                *place = None;
+            }
+        }
+    }
+
+    /// The live sessions of `badge`'s interfaces.
+    fn sessions_of(&self, badge: u64) -> usize
+    {
+        self.sessions
+            .iter()
+            .filter(|(_, s)| s.interface != 0 && s.badge == badge)
+            .count()
     }
 
     /// The reserve slots the console does not use.
     fn unused_reserve(&self) -> usize
     {
         self.limits
-            .console_reserve
+            .console_sessions
             .saturating_sub(self.console_live)
     }
 
@@ -612,8 +795,8 @@ impl Tables
 
     /// Take a session slot for a session of the profile `profile`, of rank
     /// `rank`, for the interface `interface` names, its entry busy and
-    /// holding no cap yet, and count it against the interface's quota and
-    /// the reserve; its key.
+    /// holding no cap yet, counted against the quota of the interface's badge
+    /// and the reserve; its key.
     ///
     /// # Errors
     /// The [`Refused`] that holds, checked in its order.
@@ -627,7 +810,7 @@ impl Tables
             .interfaces
             .get(interface)
             .ok_or(Refused::UnknownInterface)?;
-        if entry.sessions >= self.limits.per_interface
+        if self.sessions_of(entry.badge) >= self.limits.sessions_per_badge
         {
             return Err(Refused::Quota);
         }
@@ -639,6 +822,7 @@ impl Tables
             .sessions
             .insert(Session {
                 interface,
+                badge: entry.badge,
                 profile,
                 rank,
                 reserve: if entry.console
@@ -653,10 +837,6 @@ impl Tables
                 ..Session::default()
             })
             .map_err(|_| Refused::Full)?;
-        if let Some(owner) = self.interfaces.get_mut(interface)
-        {
-            owner.sessions = owner.sessions.saturating_add(1);
-        }
         if entry.console
         {
             self.console_live = self.console_live.saturating_add(1);
@@ -665,16 +845,12 @@ impl Tables
     }
 
     /// Retire the session `key` names, as [`Slots::retire`] does, and stop
-    /// counting it against its interface's quota and the reserve; its slot,
+    /// counting it against its badge's quota and the reserve; its slot,
     /// pinned for the caller, who ends what its entry holds and unpins it.
     pub fn retire_session(&mut self, key: u64) -> Option<usize>
     {
         let slot = self.sessions.retire(key)?;
         let session = *self.sessions.at(slot)?;
-        if let Some(owner) = self.interfaces.get_mut(session.interface)
-        {
-            owner.sessions = owner.sessions.saturating_sub(1);
-        }
         match session.reserve
         {
             Reserve::Console => self.console_live = self.console_live.saturating_sub(1),
@@ -809,22 +985,67 @@ impl Tables
 
     /// Hang up the session `key` names: its end armed at `deadline_ms`
     /// (nonzero), when it is live and not hung up already, marked
-    /// [`Session::hung_up`] with `why`; `false` when it is not armed.
-    pub fn hang_up(&mut self, key: u64, deadline_ms: u64, why: HangUp) -> bool
+    /// [`Session::hung_up`] with `why`; `None` when it is not armed, and
+    /// otherwise who posts its leader the hangup code. Whether the leader has
+    /// started is read under the lock that arms the deadline, and a leader
+    /// started later finds it armed ([`Self::settle`]), so each started
+    /// leader is posted the code exactly once.
+    pub fn hang_up(&mut self, key: u64, deadline_ms: u64, why: HangUp) -> Option<Hung>
+    {
+        let session = self.sessions.get_mut(key)?;
+        if deadline_ms == 0 || session.hangup_ms != 0
+        {
+            return None;
+        }
+        session.hangup_ms = deadline_ms;
+        session.hung_up = why;
+        self.armed = self.armed.saturating_add(1);
+        Some(
+            if session.started
+            {
+                Hung::Started
+            }
+            else
+            {
+                Hung::Unstarted
+            },
+        )
+    }
+
+    /// Take the session `key` names for a request's work: its slot, pinned,
+    /// its entry busy, when it is of the interface `interface` (0: it was
+    /// started at boot), has not started, is not hung up, and no other
+    /// request works on it. The caller gives it back with [`Self::settle`] and
+    /// an unpin.
+    pub fn claim(&mut self, key: u64, interface: u64) -> Option<usize>
+    {
+        self.sessions
+            .get(key)
+            .filter(|s| s.interface == interface && !s.started && !s.busy && s.hangup_ms == 0)?;
+        let slot = self.sessions.pin(key)?;
+        self.sessions.get_mut(key)?.busy = true;
+        Some(slot)
+    }
+
+    /// End a request's work on the session `key` names: no longer busy, and
+    /// started when `settled` says so. Whether the caller now posts the leader
+    /// the hangup code: the session was hung up while the request started it,
+    /// and the hangup found no started leader ([`Self::hang_up`]).
+    #[must_use]
+    pub fn settle(&mut self, key: u64, settled: Settled) -> bool
     {
         let Some(session) = self.sessions.get_mut(key)
         else
         {
             return false;
         };
-        if deadline_ms == 0 || session.hangup_ms != 0
+        session.busy = false;
+        if settled == Settled::Pending || session.started
         {
             return false;
         }
-        session.hangup_ms = deadline_ms;
-        session.hung_up = why;
-        self.armed = self.armed.saturating_add(1);
-        true
+        session.started = true;
+        session.hangup_ms != 0
     }
 
     /// Whether a live session of the profile `profile` has started: a
@@ -1028,9 +1249,46 @@ mod tests
     use crate::slots::Storage;
 
     const LIMITS: Limits = Limits {
-        per_interface: 3,
-        console_reserve: 2,
+        interfaces_per_badge: 2,
+        console_interfaces: 1,
+        sessions_per_badge: 3,
+        console_sessions: 2,
     };
+
+    /// The badge of the interface without the console right.
+    const OTHER: u64 = 0x10;
+    /// The badge of the console's.
+    const CONSOLE: u64 = 0x20;
+
+    /// An interface of `badge` under `nonce`, with the console right when
+    /// `badge` is the console's.
+    fn interface(badge: u64, nonce: u64) -> Interface
+    {
+        Interface {
+            badge,
+            nonce,
+            console: badge == CONSOLE,
+            ..Interface::default()
+        }
+    }
+
+    /// A request on `badge`, which has no console right.
+    fn remote(badge: u64) -> Flight
+    {
+        Flight {
+            badge,
+            console: false,
+        }
+    }
+
+    /// A request on `badge`, which has the console right.
+    fn local(badge: u64) -> Flight
+    {
+        Flight {
+            badge,
+            console: true,
+        }
+    }
 
     /// Tables with room for `sessions` sessions and four interfaces, and an
     /// interface of each class.
@@ -1039,21 +1297,8 @@ mod tests
         let mut t = Tables::new(7, LIMITS);
         let _ = t.sessions.adopt(Storage::with_capacity(sessions).unwrap());
         let _ = t.interfaces.adopt(Storage::with_capacity(4).unwrap());
-        let other = t
-            .interfaces
-            .insert(Interface {
-                nonce: 1,
-                ..Interface::default()
-            })
-            .unwrap();
-        let console = t
-            .interfaces
-            .insert(Interface {
-                nonce: 2,
-                console: true,
-                ..Interface::default()
-            })
-            .unwrap();
+        let other = t.register(interface(OTHER, 1)).unwrap();
+        let console = t.register(interface(CONSOLE, 2)).unwrap();
         (t, other, console)
     }
 
@@ -1064,18 +1309,133 @@ mod tests
         assert!(t.sessions.unpin(slot).is_some());
     }
 
-    // Defect caught: one interface taking every session slot, so the next
-    // interface's open is refused (the global cap the quota replaces).
+    // Defect caught: one holder of an operator SEND taking more than its share
+    // of the session slots, under one nonce or under two.
     #[test]
-    fn an_interface_holds_its_quota_and_no_more_until_one_ends()
+    fn a_badge_holds_its_quota_of_sessions_over_all_its_nonces()
     {
-        let (mut t, other, _) = tables(16);
-        let keys: Vec<u64> = (0..3).map(|_| t.open(other, 0, 0).unwrap()).collect();
+        let (mut t, other, console) = tables(16);
+        let second = t.register(interface(OTHER, 7)).unwrap();
+        let keys = [
+            t.open(other, 0, 0).unwrap(),
+            t.open(second, 0, 0).unwrap(),
+            t.open(second, 0, 0).unwrap(),
+        ];
         assert_eq!(t.open(other, 0, 0), Err(Refused::Quota));
-        assert_eq!(t.interfaces.get(other).unwrap().sessions, 3);
+        assert_eq!(t.open(second, 0, 0), Err(Refused::Quota));
+        // Another badge has a share of its own.
+        t.open(console, 0, 0).unwrap();
         end(&mut t, keys[1]);
-        assert_eq!(t.interfaces.get(other).unwrap().sessions, 2);
         t.open(other, 0, 0).unwrap();
+        assert_eq!(t.open(second, 0, 0), Err(Refused::Quota));
+        // The sessions of an interface that ended count until they end too.
+        let slot = t.interfaces.retire(second).unwrap();
+        assert!(t.interfaces.unpin(slot).is_some());
+        assert_eq!(t.open(other, 0, 0), Err(Refused::Quota));
+        end(&mut t, keys[2]);
+        t.open(other, 0, 0).unwrap();
+    }
+
+    // Defect caught: one holder of an operator SEND taking every interface
+    // slot under nonces it invents, so the local console finds none.
+    #[test]
+    fn a_badge_holds_its_quota_of_interfaces_and_leaves_the_consoles_room()
+    {
+        let mut t = Tables::new(7, LIMITS);
+        let _ = t.interfaces.adopt(Storage::with_capacity(4).unwrap());
+        let first = t.register(interface(OTHER, 1)).unwrap();
+        t.register(interface(OTHER, 2)).unwrap();
+        assert_eq!(t.register(interface(OTHER, 3)), Err(Unregistered::Quota));
+        // A second badge takes the slot left beside the console's, and is
+        // refused the console's.
+        t.register(interface(0x11, 1)).unwrap();
+        assert_eq!(t.register(interface(0x11, 2)), Err(Unregistered::Full));
+        t.register(interface(CONSOLE, 1)).unwrap();
+        assert_eq!(t.register(interface(CONSOLE, 2)), Err(Unregistered::Full));
+        // The console holds its slot, so a slot freed is anyone's.
+        let slot = t.interfaces.retire(first).unwrap();
+        assert_eq!(
+            t.register(interface(0x11, 2)),
+            Err(Unregistered::Full),
+            "the slot is still pinned"
+        );
+        assert!(t.interfaces.unpin(slot).is_some());
+        t.register(interface(0x11, 2)).unwrap();
+    }
+
+    // Defect caught: a remote badge that holds all the sessions and
+    // interfaces it can leaving the console no slot in one of the tables.
+    #[test]
+    fn the_console_opens_beside_a_badge_that_took_all_it_can()
+    {
+        let limits = Limits {
+            interfaces_per_badge: 8,
+            sessions_per_badge: 64,
+            ..LIMITS
+        };
+        let mut t = Tables::new(7, limits);
+        let _ = t.sessions.adopt(Storage::with_capacity(4).unwrap());
+        let _ = t.interfaces.adopt(Storage::with_capacity(4).unwrap());
+        let mut keys = Vec::new();
+        for nonce in 1..9
+        {
+            keys.extend(t.register(interface(OTHER, nonce)));
+        }
+        assert_eq!(keys.len(), 3);
+        let opened = keys
+            .iter()
+            .filter(|&&key| t.open(key, 0, 0).is_ok())
+            .count();
+        assert_eq!(opened, 2);
+        let console = t.register(interface(CONSOLE, 1)).unwrap();
+        t.open(console, 0, 0).unwrap();
+        t.open(console, 0, 0).unwrap();
+    }
+
+    // Defect caught: a holder of one operator SEND naming, and so using or
+    // blocking, the interface another badge registered.
+    #[test]
+    fn a_nonce_is_its_badges_alone()
+    {
+        let (mut t, other, console) = tables(4);
+        assert_eq!(t.interface_of(OTHER, 1), Some(other));
+        assert_eq!(t.interface_of(CONSOLE, 2), Some(console));
+        assert_eq!(t.interface_of(CONSOLE, 1), None);
+        assert_eq!(t.interface_of(OTHER, 2), None);
+        assert_eq!(t.interface_of(OTHER, 0), None);
+        assert_eq!(t.register(interface(OTHER, 1)), Err(Unregistered::Nonce));
+        assert_eq!(t.register(interface(OTHER, 0)), Err(Unregistered::Nonce));
+        let theirs = t.register(interface(OTHER, 2)).unwrap();
+        assert_ne!(theirs, console);
+        assert_eq!(t.interface_of(CONSOLE, 2), Some(console));
+    }
+
+    // Defect caught: a holder of operator SENDs holding every thread that
+    // serves requests, or the place kept for the console.
+    #[test]
+    fn a_badge_has_one_request_in_flight_and_the_console_a_place()
+    {
+        let mut t = Tables::new(7, LIMITS);
+        assert!(t.admit(remote(OTHER)));
+        assert!(!t.admit(remote(OTHER)), "a second request of the badge");
+        assert!(!t.admit(remote(0x11)), "the console's place");
+        assert!(t.admit(local(CONSOLE)));
+        assert!(!t.admit(local(CONSOLE)));
+        assert!(!t.admit(local(0x21)), "every place is held");
+        t.land(OTHER);
+        // The console holds the place kept for it, so this one is anyone's.
+        assert!(t.admit(remote(0x11)));
+        t.land(CONSOLE);
+        assert!(!t.admit(remote(OTHER)), "the console's place again");
+        t.land(OTHER);
+        assert!(
+            !t.admit(remote(0x11)),
+            "a landing of a badge that held none"
+        );
+        t.land(0x11);
+        assert!(t.admit(local(0x20)));
+        assert!(t.admit(local(0x21)));
+        assert!(!t.admit(remote(OTHER)));
     }
 
     // Defect caught: an interface without the console right taking the last
@@ -1154,7 +1514,6 @@ mod tests
             (session.interface, session.profile, session.rank),
             (0, 4, 9)
         );
-        assert_eq!(t.interfaces.get(other).unwrap().sessions, 0);
         // One slot is left, the console's reserve wants two.
         assert_eq!(t.open_boot(4, 9), Err(Refused::Full));
         assert_eq!(t.room_wanted_boot(4), Some(6));
@@ -1416,16 +1775,6 @@ mod tests
         assert!(!t.restarts[2].waiting, "nothing waits once closing");
     }
 
-    #[test]
-    fn interfaces_are_found_by_a_nonzero_nonce()
-    {
-        let (t, other, console) = tables(1);
-        assert_eq!(t.interface_of(1), Some(other));
-        assert_eq!(t.interface_of(2), Some(console));
-        assert_eq!(t.interface_of(0), None);
-        assert_eq!(t.interface_of(3), None);
-    }
-
     /// Tables with one open session of `other`; its key.
     fn with_session() -> (Tables, u64)
     {
@@ -1598,11 +1947,15 @@ mod tests
     {
         let (mut t, key) = with_session();
         assert_eq!(t.next_deadline(), None);
-        assert!(t.hang_up(key, 100, HangUp::OwnersLost));
+        assert_eq!(
+            t.hang_up(key, 100, HangUp::OwnersLost),
+            Some(Hung::Unstarted)
+        );
         assert_eq!(t.sessions.get(key).unwrap().hung_up, HangUp::OwnersLost);
-        assert!(!t.hang_up(key, 50, HangUp::Other), "hung up twice");
-        assert!(
-            !t.hang_up(key ^ 1, 50, HangUp::Other),
+        assert_eq!(t.hang_up(key, 50, HangUp::Other), None, "hung up twice");
+        assert_eq!(
+            t.hang_up(key ^ 1, 50, HangUp::Other),
+            None,
             "no session has the key"
         );
         assert_eq!(t.next_deadline(), Some(100));
@@ -1613,11 +1966,52 @@ mod tests
         let _ = t.sessions.unpin(slot);
         // A session ended otherwise disarms too.
         let (mut t, key) = with_session();
-        assert!(t.hang_up(key, 900, HangUp::Other));
+        assert!(t.hang_up(key, 900, HangUp::Other).is_some());
         assert_eq!(t.next_deadline(), Some(900));
         end(&mut t, key);
         assert_eq!(t.next_deadline(), None);
         assert_eq!(t.retire_expired(u64::MAX), None);
+    }
+
+    // Defect caught: a session hung up before its leader starts, or while it
+    // starts, running without the hangup code until its deadline destroys it.
+    #[test]
+    fn a_started_leader_is_owed_the_hangup_code_exactly_once()
+    {
+        let started = |t: &Tables, key| t.sessions.get(key).unwrap().started;
+        let claimed = || {
+            let (mut t, key) = with_session();
+            let interface = t.sessions.get(key).unwrap().interface;
+            assert_eq!(t.claim(key, interface), None, "its open works on it");
+            assert!(!t.settle(key, Settled::Pending));
+            assert_eq!(t.claim(key, interface ^ 1), None, "another's");
+            let slot = t.claim(key, interface).unwrap();
+            assert_eq!(t.claim(key, interface), None, "a request works on it");
+            (t, key, interface, slot)
+        };
+        // Hung up after its start: the hangup posts.
+        let (mut t, key, interface, slot) = claimed();
+        assert!(!t.settle(key, Settled::Started));
+        assert!(t.sessions.unpin(slot).is_none());
+        assert_eq!(t.claim(key, interface), None, "it has started");
+        assert_eq!(t.hang_up(key, 9, HangUp::Other), Some(Hung::Started));
+        // Hung up while it starts: the start posts, once.
+        let (mut t, key, _, _) = claimed();
+        assert_eq!(t.hang_up(key, 9, HangUp::Other), Some(Hung::Unstarted));
+        assert!(t.settle(key, Settled::Started));
+        assert!(started(&t, key));
+        assert!(!t.settle(key, Settled::Started));
+        // Hung up before its start: no request starts it.
+        let (mut t, key, interface, slot) = claimed();
+        assert!(!t.settle(key, Settled::Pending));
+        assert!(t.sessions.unpin(slot).is_none());
+        assert_eq!(t.hang_up(key, 9, HangUp::Other), Some(Hung::Unstarted));
+        assert_eq!(t.claim(key, interface), None);
+        assert!(!started(&t, key));
+        // Its start failed, or its session ended meanwhile: nothing is owed.
+        assert!(!t.settle(key, Settled::Pending));
+        end(&mut t, key);
+        assert!(!t.settle(key, Settled::Started));
     }
 
     // Defect caught: a capability field of the entry left out of the count
@@ -1644,6 +2038,7 @@ mod tests
         };
         let session = Session {
             interface: 1,
+            badge: 6,
             profile: 2,
             rank: 3,
             node: 11,

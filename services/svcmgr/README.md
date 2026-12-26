@@ -95,9 +95,11 @@ svcmgr/
 │                                  # decisions, the device class file
 │                                  # parser, the death correlator and
 │                                  # cap decoding (`death_tag`, `death_caps`),
-│                                  # the stop eligibility rule
-│                                  # (`stop::stop_refusal`), the resolution of
-│                                  # a published name (`resolve`), the order
+│                                  # the stop eligibility rule and the lists'
+│                                  # cursor (`stop`), the report of files an
+│                                  # index does not name (`unnamed`), the
+│                                  # resolution of a published name
+│                                  # (`resolve`), the order
 │                                  # of the SET_DRIVERS_DIR step and its
 │                                  # liveness reads (`drivers_dir::run`),
 │                                  # the serial clients' deferral and
@@ -237,7 +239,8 @@ launch takes apart from its recipe's names, 42.
 svcmgr holds it before each turn of its main loop and before it stores a `PUBLISH_ENDPOINT`'s
 capability, and, with a slot more for each name the recipe seeds or provides, before each launch,
 each restart, and each endpoint it creates ahead of a seed cycle. A failed top-up is retried at the
-next hold, and the main loop logs a run of them once. While a top-up is refused, a publish is
+next hold, and the main loop logs a run of them once, after the log sink's wait when the run
+outlasts one, since no log sink receives a line meanwhile. While a top-up is refused, a publish is
 answered `REGISTER_REJECTED`, and a launch or restart the free slots do not cover fails as refused
 for want of memory before it creates anything, so a restart waits for memory
 ([docs/restart-protocol.md](docs/restart-protocol.md) § Decision tree). Any other request keeps no
@@ -300,7 +303,7 @@ column). The handover endowment and
 | `devmgr.shutdown` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| SHUTDOWN_DEVICE_AUTHORITY`-badged SEND on devmgr's registry endpoint (seeded by pwrmgr only) | no |
 | `devmgr.bind` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| BIND_AUTHORITY`-badged `SEND\|GRANT` on devmgr's registry endpoint, gating `BIND_DRIVERS`, which moves a directory cap (seeded by svctest only) | no |
 | `devmgr.acpi` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| ACPI_AUTHORITY`-badged SEND on devmgr's registry endpoint, gating the labels acpid calls (seeded by acpid only) | no |
-| `devmgr.class.<stem>` | svcmgr (a `MINT_CLASS_SEND` reply, one per class file) | class SEND on devmgr's registry endpoint: the badge names the class's slot and the class file's rights ([Device class files](docs/service-definitions.md#device-class-files)) | no |
+| `devmgr.class.<stem>` | svcmgr (from the endowed devmgr-registry source, with the badge of a `MINT_CLASS_SEND` reply, one per class file) | class SEND on devmgr's registry endpoint: the badge names the class's slot, the class file's rights and a holder number of the seed's own ([Device class files](docs/service-definitions.md#device-class-files)) | no |
 | `vfsd.mount` | svcmgr (endowed `MOUNT_AUTHORITY` SEND) | `MOUNT_AUTHORITY`-badged SEND on vfsd's service endpoint (seeded by svctest and the hotplug-check disk mode) | no |
 | `vfsd.deny` | svcmgr (endowed `DENY_BADGE` SEND) | no-authority (`DENY_BADGE`) SEND on vfsd's service endpoint, the negative-test twin (seeded by svctest only) | no |
 | `vfsd.swap` | svcmgr (endowed `SWAP_AUTHORITY` SEND) | `SWAP_AUTHORITY`-badged SEND on vfsd's service endpoint, the `GET_SWAP_PARTITION` surface (seeded by swapd's recipe; by svctest's too, to drive only the request gate's refusal of `GET_SWAP_PARTITION`) | no |

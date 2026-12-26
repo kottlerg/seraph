@@ -368,8 +368,9 @@ const _: () = core::assert!(
 /// of the stop kind.
 ///
 /// `data[0]` is the cursor: 0 starts the walk, and each reply's `data[1]`
-/// is the cursor that resumes it. The reply carries the page's count in
-/// `data[0]`, the next cursor in `data[1]`, then per entry
+/// is the cursor that resumes it, greater than the one asked, as
+/// [`crate::stop_labels::LIST_CANDIDATES`]' is. The reply carries the page's
+/// count in `data[0]`, the next cursor in `data[1]`, then per entry
 /// [`STOP_SOURCE_WORDS`] words: the class
 /// ([`crate::stop_labels::CLASS_PROGRAM`]), the service name's length,
 /// and the name's bytes ([`pack_stop_source`]); `caps[i]` is entry

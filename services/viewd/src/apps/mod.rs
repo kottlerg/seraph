@@ -32,19 +32,17 @@
 //! over the trees ([`backend`]); the `FS_*` labels to the handlers of
 //! [`files`]. The sessions, opens and held pages are `fs_session`'s: their
 //! records in pages each session's client pays for, and the nodes an open
-//! keeps and the pages a read hands over charged through the same session's
+//! keeps and the pages a read lends charged through the same session's
 //! charge-only handle.
 //!
 //! # Threads and locks
 //!
 //! One thread serves the endpoint; the namespace threads only mint the
-//! roots ([`Apps::root`]), which reads no lock. The sessions, the trees and
-//! opens ([`State`]) and the handed-over pages ([`Handed`]) each sit under
-//! a lock. A released handed-over page gives its page back with the sessions
-//! locked (`fs_session::Driver::release_backing`), and the ended opens are
-//! dropped with the sessions locked, so the order is sessions, then the
-//! trees and opens or the handed-over pages; no handler takes the sessions
-//! with another lock held.
+//! roots ([`Apps::root`]), which reads no lock. The sessions, with the
+//! pages they lend, and the trees and opens ([`State`]) each sit under a
+//! lock. The ended opens are dropped with the sessions locked, so the order
+//! is sessions, then the trees and opens; no handler takes the sessions with
+//! another lock held.
 
 mod backend;
 mod files;
@@ -66,21 +64,15 @@ use viewd_apps::{Action, AppNode, Held};
 
 use self::files::OpenFile;
 use self::trees::Trees;
-use crate::handed::Handed;
 use crate::tmpfs::pages::Pages;
+use crate::tmpfs::{INDEX_WINDOW_PAGES, SESSION_WINDOW_PAGES};
 
-/// Pages the window of the session pages and the window of the session index
-/// each reserve, a session or an open past either refused `TOO_MANY_OPEN`
-/// (docs/limits.md).
-const SESSION_WINDOW_PAGES: u64 = 1 << 12;
-
-/// Pages the window of the opens' nodes reserves, with a page a read maps
-/// while it fills it: room for every open's page of each level of a tree of
-/// the longest file, and the read's.
+/// Pages the window of the opens' nodes reserves: room for every open's page
+/// of each level of a tree of the longest file.
 const NODE_WINDOW_PAGES: u64 = 1 << 12;
 
 const _: () =
-    assert!(NODE_WINDOW_PAGES > (files::OPENS_MAX * objsig::app::tree::MAX_NODE_LEVELS) as u64);
+    assert!(NODE_WINDOW_PAGES >= (files::OPENS_MAX * objsig::app::tree::MAX_NODE_LEVELS) as u64);
 
 /// What a success reply left in the reply slot hands the client, undone when
 /// that reply is not delivered, since the client then holds no cap through
@@ -117,8 +109,7 @@ struct State
     trees: Trees,
     /// The live opens, at most [`files::OPENS_MAX`].
     opens: Vec<OpenFile>,
-    /// The window the opens' node pages, and a read's page while it is
-    /// filled, are mapped in.
+    /// The window the opens' node pages are mapped in.
     window: PageWindow,
 }
 
@@ -132,8 +123,6 @@ pub(crate) struct Apps
     places: Vec<Place>,
     sessions: Mutex<Sessions<Pages>>,
     state: Mutex<State>,
-    /// The pages `FS_READ_MEMORY` replies have handed over.
-    handed: Handed,
 }
 
 impl Apps
@@ -156,7 +145,7 @@ impl Apps
             sessions: Mutex::new(Sessions::new(
                 window(SESSION_WINDOW_PAGES),
                 Pages::new(
-                    window(SESSION_WINDOW_PAGES),
+                    window(INDEX_WINDOW_PAGES),
                     scratch,
                     ipc::fs_errors::TOO_MANY_OPEN,
                 ),
@@ -166,7 +155,6 @@ impl Apps
                 opens: Vec::new(),
                 window: window(NODE_WINDOW_PAGES),
             }),
-            handed: Handed::new(),
         }));
         std::thread::Builder::new()
             .spawn(move || apps.serve())
@@ -261,16 +249,16 @@ impl Apps
         {
             Undo::Page { open, cookie } =>
             {
-                self.sessions().release_held(open, cookie, self);
+                self.sessions().release_held(open, cookie);
             }
             Undo::Open(open) =>
             {
-                self.sessions().close(open, self);
+                self.sessions().close(open);
                 self.drop_ended_opens();
             }
             Undo::Session(id) =>
             {
-                self.sessions().end_session_by_id(id, self);
+                self.sessions().end_session_by_id(id);
                 self.drop_ended_opens();
             }
         }
@@ -342,7 +330,7 @@ impl Apps
             (Action::ReadMemory, Some(open)) => self.read_memory(&request, open, reply),
             (Action::ReleaseMemory, Some(open)) =>
             {
-                let released = self.sessions().release_held(open, admitted.word(0), self);
+                let released = self.sessions().release_held(open, admitted.word(0));
                 reply.set_status(
                     if released
                     {
@@ -357,7 +345,7 @@ impl Apps
             }
             (Action::Close, Some(open)) =>
             {
-                let closed = self.sessions().close(open, self);
+                let closed = self.sessions().close(open);
                 self.drop_ended_opens();
                 reply.set_status(
                     if closed
@@ -436,11 +424,6 @@ struct Request<'a, 'm>
 
 impl fs_session::Driver for Apps
 {
-    fn release_backing(&self, backing: u64)
-    {
-        self.handed.release(backing);
-    }
-
     fn fund_headroom(&self) -> bool
     {
         crate::tmpfs::pages::hold_headroom()

@@ -54,11 +54,14 @@ use crate::{
 /// whose answer would name no driver, waits until that pass and the
 /// settle of its drivers are done and is then answered from the settled
 /// drivers; so does one received once devmgr has taken the death of a
-/// driver it restarts, until the restart's settle is done. A query that
+/// driver it restarts, until the restart's settle is done. devmgr bounds the
+/// queries and acpid requests that wait, per badge ([`ACPI_CALLERS`]) and in
+/// all, and replies [`super::devmgr_errors::BUSY`] to one past the bound, which
+/// its caller sends again ([`super::devmgr_busy::call`]). A query that
 /// names a served driver is answered at once.
 ///
 /// The handler logs nothing: logd is a caller, blocked in this call
-/// outside its log loop, so a log line here would deadlock.
+/// outside its log loop, so a log call that waited on it here would deadlock.
 pub const QUERY_DEVICE: u64 = 20;
 /// Watch a device class: register a Notification devmgr signals,
 /// without blocking, each time the class gains a served driver (a new
@@ -74,20 +77,26 @@ pub const QUERY_DEVICE: u64 = 20;
 /// then probes [`QUERY_DEVICE`] misses none; the bits accumulate until the
 /// caller waits, so several changes can wake it once.
 ///
-/// A class holds at most [`MAX_CLASS_WATCHERS`] watches; a registration
-/// past it gets [`super::devmgr_errors::WATCHERS_FULL`]. A watch lasts
-/// while the caller holds a copy of its Notification: once devmgr's own
-/// copy is the only reference left (the caller deleted its copies, or
-/// exited), devmgr drops the watch the next time it signals the class or
-/// finds the class full. [`super::devmgr_errors::OUT_OF_RESOURCES`] when
-/// devmgr cannot create the Notification, or its `CSpace` is short of its
-/// slot headroom and a top-up was refused, since each watch keeps a slot.
-/// The handler logs nothing, as [`QUERY_DEVICE`]'s does not.
+/// The holder of a class SEND ([`class_badge`]) has at most
+/// [`MAX_HOLDER_WATCHES`] watches of the class, and a class holds at most
+/// [`MAX_CLASS_WATCHERS`]; a registration past either gets
+/// [`super::devmgr_errors::WATCHERS_FULL`]. A watch lasts while the caller
+/// holds a copy of its Notification: once devmgr's own copy is the only
+/// reference left (the caller deleted its copies, or exited), devmgr drops the
+/// watch the next time it signals the class or refuses a registration for one
+/// of the two bounds. [`super::devmgr_errors::OUT_OF_RESOURCES`] when devmgr
+/// cannot create the Notification, or its `CSpace` is short of its slot
+/// headroom and a top-up was refused, since each watch keeps a slot. The
+/// handler logs nothing, as [`QUERY_DEVICE`]'s does not.
 pub const WATCH_CLASS: u64 = 23;
 /// The bit devmgr signals on a [`WATCH_CLASS`] Notification.
 pub const WATCH_CLASS_CHANGED: u64 = 1;
 /// The most [`WATCH_CLASS`] watches one class holds.
 pub const MAX_CLASS_WATCHERS: usize = 8;
+/// The most [`WATCH_CLASS`] watches of one class that one holder of a class
+/// SEND has, so a holder leaves places to the others.
+pub const MAX_HOLDER_WATCHES: usize = 2;
+const _: () = assert!(MAX_HOLDER_WATCHES < MAX_CLASS_WATCHERS);
 /// Query a device's startup-info payload from devmgr's catalog.
 ///
 /// Served only while a driver's spawn batch settles, on that batch's
@@ -283,8 +292,9 @@ pub const QUERY_SHUTDOWN_DEVICE: u64 = 8;
 /// cannot be read, or the carve or the derivation fails, and
 /// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown block.
 /// The SCI, `RESET_REG` and the sleep registers are answered on devmgr's
-/// control thread, the other blocks on the registry worker that receives the
-/// request.
+/// control thread, [`super::devmgr_errors::BUSY`] past the requests it admits
+/// to wait there ([`ACPI_CALLERS`]), the other blocks on the registry worker
+/// that receives the request.
 pub const QUERY_ACPI_RESOURCES: u64 = 24;
 /// [`QUERY_ACPI_RESOURCES`] block: `PM1a_EVT_BLK`, `PM1_EVT_LEN` ports.
 pub const ACPI_PM1A_EVT: u64 = 1;
@@ -321,13 +331,18 @@ pub const ACPI_SLEEP_STATUS: u64 = 8;
 /// or the FACS, and memory that no `Mmio` aperture devmgr still holds
 /// covers (RAM, ACPI NVS, and the ranges devmgr has carved for itself or a
 /// driver). A memory page granted is kept by devmgr, so it is granted
-/// again to a restarted acpid. The policy is services/acpid/README.md
-/// § Region grants.
+/// again to a restarted acpid; devmgr keeps a bounded number of them
+/// (docs/limits.md), and refuses a page it does not yet keep past that bound,
+/// and while its `CSpace` headroom is short. The policy is
+/// services/acpid/README.md § Region grants.
 ///
 /// Reply ([`super::devmgr_errors::SUCCESS`]): `caps[0]` = an `IoPort` over
 /// exactly the range, or an `Mmio` over the page; `data[0]` = the grant's base
 /// (the page's address for memory); `data[1]` = its length. Replies
-/// [`super::devmgr_errors::REFUSED`] for a refused range, and
+/// [`super::devmgr_errors::REFUSED`] for a refused range,
+/// [`super::devmgr_errors::OUT_OF_RESOURCES`], logged, for a page devmgr
+/// cannot keep, [`super::devmgr_errors::BUSY`] past the requests devmgr admits
+/// to wait for its control thread ([`ACPI_CALLERS`]), and
 /// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown space, an empty or
 /// overflowing range, memory that crosses a page boundary, a port range past
 /// 0xFFFF, or a failed carve or derivation.
@@ -345,17 +360,24 @@ pub const ACPI_SPACE_IO: u64 = 1;
 /// offset; `data[3]` = the width in bytes, 1, 2 or 4; `data[4]` = the value
 /// written. The badge must carry [`ACPI_AUTHORITY`].
 ///
-/// A read of any function is allowed; one of a function no device record
-/// holds reads all-ones, as an absent function does, without an access. A
-/// write is allowed only at offset 0x40 and above of a function whose
-/// record is unbound: no driver has been started for it, and devmgr has
-/// not taken it as a RISC-V IOMMU unit or as a managed hotplug slot's
-/// port. Any other write is refused,
-/// logged. The access runs on devmgr's control thread, so no bind of the
-/// function interleaves with it.
+/// A read of any function is allowed; one of a function no device record holds
+/// reads all-ones, as an absent function does, without an access. A write is
+/// allowed only at offset 0x40 and above of a function whose record is unbound:
+/// no driver has been started for it, and devmgr has not taken it as a RISC-V
+/// IOMMU unit or as a managed hotplug slot's port. A write that reaches a
+/// register of a capability devmgr reserves is refused there too: those that
+/// give the function a message to signal (MSI, MSI-X), that choose where its
+/// requests go (Access Control Services), that place or forward its memory
+/// (SR-IOV, Resizable BAR, Enhanced Allocation, Multicast, Flattening Portal
+/// Bridge), or that reach its BARs (the `VirtIO` configuration access
+/// capability); services/acpid/docs/devmgr.md § Configuration access. Any other
+/// write is refused, logged. The access runs on devmgr's control thread, so no
+/// bind of the function interleaves with it.
 ///
 /// Reply ([`super::devmgr_errors::SUCCESS`]): `data[0]` = the value read (0 for
-/// a write). Replies [`super::devmgr_errors::REFUSED`] for a refused write, and
+/// a write). Replies [`super::devmgr_errors::REFUSED`] for a refused write,
+/// [`super::devmgr_errors::BUSY`] past the requests devmgr admits to wait for
+/// its control thread ([`ACPI_CALLERS`]), and
 /// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown operation, a width
 /// other than 1, 2 or 4, an offset not aligned to the width or past the
 /// 4096-byte configuration space, or a configuration page devmgr cannot map.
@@ -434,9 +456,14 @@ impl PciLocation
 ///
 /// devmgr keeps the first result of each bridge for the boot and logs a later
 /// one that differs from it, so an acpid restart cannot change a grant devmgr
-/// acts on. Reply: [`super::devmgr_errors::SUCCESS`];
-/// [`super::devmgr_errors::INVALID_REQUEST`] for a dword wider than 32 bits or
-/// a bridge devmgr cannot record.
+/// acts on. It records a bridge only on a bus an ECAM window it scanned
+/// decodes, and at most a bounded number of them (docs/limits.md). Reply:
+/// [`super::devmgr_errors::SUCCESS`]; [`super::devmgr_errors::REFUSED`],
+/// logged, for a bus no window decodes;
+/// [`super::devmgr_errors::OUT_OF_RESOURCES`], logged, for a bridge devmgr
+/// cannot record; [`super::devmgr_errors::BUSY`] past the requests devmgr
+/// admits to wait for its control thread ([`ACPI_CALLERS`]);
+/// [`super::devmgr_errors::INVALID_REQUEST`] for a dword wider than 32 bits.
 pub const OSC_RESULT: u64 = 27;
 
 /// Push the `_CRS` windows of one PCI host bridge from acpid: the buses,
@@ -457,8 +484,9 @@ pub const OSC_RESULT: u64 = 27;
 /// logged, for windows that fail the check, which is fail-closed: the bridge
 /// has no windows from acpid until a push passes;
 /// [`super::devmgr_errors::INVALID_REQUEST`] for a count past
-/// [`MAX_BRIDGE_WINDOWS`] or other than the triples sent, an unknown kind, or a
-/// bridge devmgr cannot record.
+/// [`MAX_BRIDGE_WINDOWS`] or other than the triples sent, or an unknown kind;
+/// and for the bus, a bridge devmgr cannot record and a busy control thread as
+/// [`OSC_RESULT`].
 pub const BRIDGE_WINDOWS: u64 = 28;
 /// The most windows one [`BRIDGE_WINDOWS`] push carries.
 pub const MAX_BRIDGE_WINDOWS: usize = 16;
@@ -509,8 +537,9 @@ pub const WINDOW_BUS: u64 = 2;
 /// windows, one that comes before the table it waits for, or one of a
 /// PCI-to-PCI bridge in another segment or where devmgr records no configured
 /// bridge; [`super::devmgr_errors::INVALID_REQUEST`] for an unknown mode, a
-/// mode the architecture does not serve, a `data[3]` with a bit above the
-/// segment set, or a bridge devmgr cannot record.
+/// mode the architecture does not serve, or a `data[3]` with a bit above the
+/// segment set; and for the bus, a bridge devmgr cannot record and a busy
+/// control thread as [`OSC_RESULT`].
 pub const PRT_TABLE: u64 = 29;
 /// [`PRT_TABLE`] mode: the routes of the interrupt model acpid selected
 /// (`_PIC(1)`, the APIC model, on x86-64; the only model on RISC-V),
@@ -550,7 +579,8 @@ pub const PRT_TABLE_WORDS: usize = 4 + 32;
 /// routes check covered; `data[7]` = 1 when devmgr holds its
 /// [`BRIDGE_WINDOWS`]; `data[8]` = the boot functions the windows check
 /// covered. Replies [`super::devmgr_errors::NO_DEVICE`] past the last
-/// bridge.
+/// bridge, and [`super::devmgr_errors::BUSY`] past the requests devmgr admits
+/// to wait for its control thread ([`ACPI_CALLERS`]).
 pub const QUERY_HOST_BRIDGE: u64 = 30;
 
 /// A hotplug event of a slot whose firmware drives hotplug, from acpid:
@@ -571,7 +601,10 @@ pub const QUERY_HOST_BRIDGE: u64 = 30;
 /// [`super::devmgr_errors::REFUSED`], logged, when the slot's hotplug is not
 /// the firmware's (devmgr manages it natively, has no grant for it yet, or
 /// could not hold it); [`super::devmgr_errors::OUT_OF_RESOURCES`], logged, for
-/// an add while devmgr's `CSpace` headroom is short, which records nothing;
+/// an add while devmgr's `CSpace` headroom is short, or once the slot's budget
+/// of adds is spent for its window (services/devmgr/docs/hotplug.md), either
+/// of which records nothing; [`super::devmgr_errors::BUSY`] past the requests
+/// devmgr admits to wait for its control thread ([`ACPI_CALLERS`]);
 /// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown event or a
 /// malformed address.
 pub const ACPI_HOTPLUG: u64 = 31;
@@ -596,7 +629,10 @@ pub const HOTPLUG_REMOVED: u64 = 1;
 ///
 /// devmgr interns the name in its class table, which only grows, and
 /// marks the class configured.
-/// Reply ([`super::devmgr_errors::SUCCESS`]): `caps[0]` = the class SEND.
+/// Reply ([`super::devmgr_errors::SUCCESS`]): `caps[0]` = the class SEND,
+/// of holder 0; `data[0]` = its badge, from which a caller that keeps the
+/// badge-0 registry source gives each client it serves a class SEND of a
+/// holder of its own ([`class_badge::for_holder`]).
 /// `INVALID_REQUEST` for rights outside [`CLASS_RIGHTS`], a bad name,
 /// a full class table, or a failed derivation. The handler logs nothing, as [`QUERY_DEVICE`]'s does not.
 pub const MINT_CLASS_SEND: u64 = 21;
@@ -663,7 +699,8 @@ pub const DECLINE_RESTART: u64 = 32;
 /// function (the serial, framebuffer and RTC drivers' devices);
 /// [`super::devmgr_errors::WITHDRAWN`] at a withdrawn driver's ordinal; and
 /// [`super::devmgr_errors::NO_DEVICE`] past the last served driver. A query
-/// whose answer would name no driver waits as [`QUERY_DEVICE`]'s does. The
+/// whose answer would name no driver waits, or is refused
+/// [`super::devmgr_errors::BUSY`], as [`QUERY_DEVICE`]'s does. The
 /// handler logs nothing, as [`QUERY_DEVICE`]'s does not.
 pub const QUERY_DEVICE_LOCATION: u64 = 33;
 /// The bound of a bind pass's settle, in milliseconds: how long devmgr
@@ -726,6 +763,13 @@ pub const CLASS_AUTHORITY: Rights = Rights::bit::<4>();
 /// the SEND it publishes seed-only as
 /// [`crate::published_names::DEVMGR_ACPI`], which acpid alone seeds.
 pub const ACPI_AUTHORITY: Rights = Rights::bit::<5>();
+/// The threads of acpid that call devmgr, each with one request at a time: its
+/// evaluation thread and its hotplug thread. acpid makes exactly this many
+/// handles on its SEND, one per thread, and devmgr admits as many requests of
+/// one badge at a time to wait for its control thread or for a job, so an
+/// acpid that runs as built is refused [`super::devmgr_errors::BUSY`] only
+/// while other clients' requests wait.
+pub const ACPI_CALLERS: usize = 2;
 
 /// Every right a client badge on the registry endpoint may carry.
 pub const CLIENT_RIGHTS: Rights = REGISTRY_QUERY_AUTHORITY
@@ -737,7 +781,7 @@ pub const CLIENT_RIGHTS: Rights = REGISTRY_QUERY_AUTHORITY
 
 /// The class kind of the registry endpoint: a class SEND
 /// ([`MINT_CLASS_SEND`]), whose identity is the class's slot in devmgr's
-/// class table and whose rights are those its [`QUERY_DEVICE`] replies
+/// class table and a holder number, and whose rights are those its [`QUERY_DEVICE`] replies
 /// carry on the driver endpoint ([`class_badge`]).
 pub const CLASS: Kind = Kind::new::<1>();
 
@@ -1127,43 +1171,70 @@ pub fn mint_message(name: &[u8], rights: Rights) -> Option<IpcMessage>
     .map(crate::IpcMessageBuilder::build)
 }
 
-/// The badge of a class SEND ([`MINT_CLASS_SEND`]): a badge of the
-/// [`CLASS`] kind whose identity is the class's slot in devmgr's class
-/// table and whose rights, within [`CLASS_RIGHTS`], are those its
-/// [`QUERY_DEVICE`] replies carry on the driver endpoint ([`driver_badge`]). Its kind is
-/// not the client kind, so a class badge reaches `QUERY_DEVICE`,
-/// `WATCH_CLASS`, `DECLINE_RESTART` and `QUERY_DEVICE_LOCATION` alone, and
-/// no registry SEND of the client kind reads as a class badge.
+/// The badge of a class SEND ([`MINT_CLASS_SEND`]): a badge of the [`CLASS`]
+/// kind whose identity is the class's slot in devmgr's class table and the
+/// number of the client it was made for, its holder, and whose rights, within
+/// [`CLASS_RIGHTS`], are those its [`QUERY_DEVICE`] replies carry on the driver
+/// endpoint ([`driver_badge`]). Its kind is not the client kind, so a class
+/// badge reaches `QUERY_DEVICE`, `WATCH_CLASS`, `DECLINE_RESTART` and
+/// `QUERY_DEVICE_LOCATION` alone, and no registry SEND of the client kind reads
+/// as a class badge.
+///
+/// devmgr bounds what it keeps for a client of a class by its badge, and
+/// clients that hold copies of one class SEND share one bound, so whoever hands
+/// class SENDs out gives each client one of its own holder number.
 pub mod class_badge
 {
     #[cfg(feature = "rustc-dep-of-std")]
     use core::prelude::rust_2024::*;
 
     use super::{CLASS, CLASS_RIGHTS};
-    use crate::badge::{Badge, Rights};
+    use crate::badge::{Badge, IDENTITY_BITS, Rights};
 
     /// Slots the badge encoding can name. devmgr's class table is bounded
     /// lower, by `MAX_CLASSES` (64) of
     /// `services/devmgr/firmware/src/classes.rs`.
     pub const MAX_SLOTS: usize = 0xFFFF;
+    /// The slot's part of the identity, its low 16 bits; the holder number
+    /// has the 32 above.
+    const SLOT_MASK: u64 = 0xFFFF;
+    const HOLDER_SHIFT: u32 = 16;
+    const _: () = assert!(HOLDER_SHIFT + u32::BITS == IDENTITY_BITS);
 
-    /// The badge naming class slot `slot` with driver-endpoint rights
-    /// `rights`; `None` when `slot` is past [`MAX_SLOTS`] or `rights` is
-    /// not within [`CLASS_RIGHTS`].
-    #[must_use]
-    pub fn encode(slot: usize, rights: Rights) -> Option<u64>
+    /// What a class badge names.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ClassBadge
     {
+        /// The class's slot in devmgr's class table.
+        pub slot: usize,
+        /// The rights its [`super::QUERY_DEVICE`] replies carry.
+        pub rights: Rights,
+        /// The client the SEND was made for: 0 on the SEND a
+        /// [`super::MINT_CLASS_SEND`] reply carries.
+        pub holder: u32,
+    }
+
+    /// The badge `class` describes; `None` when its slot is past
+    /// [`MAX_SLOTS`] or its rights are not within [`CLASS_RIGHTS`].
+    #[must_use]
+    pub fn encode(class: ClassBadge) -> Option<u64>
+    {
+        let ClassBadge {
+            slot,
+            rights,
+            holder,
+        } = class;
         if slot >= MAX_SLOTS || !CLASS_RIGHTS.contains(rights)
         {
             return None;
         }
-        Badge::new(CLASS, rights, u64::try_from(slot).ok()?).map(Badge::raw)
+        let identity = u64::try_from(slot).ok()? | (u64::from(holder) << HOLDER_SHIFT);
+        Badge::new(CLASS, rights, identity).map(Badge::raw)
     }
 
-    /// The class slot and driver-endpoint rights `badge` names; `None` for
-    /// a badge [`encode`] does not produce.
+    /// What `badge` names; `None` for a badge [`encode`] does not produce.
     #[must_use]
-    pub fn decode(badge: u64) -> Option<(usize, Rights)>
+    pub fn decode(badge: u64) -> Option<ClassBadge>
     {
         let badge = Badge::from_raw(badge);
         let rights = badge.rights();
@@ -1171,10 +1242,24 @@ pub mod class_badge
         {
             return None;
         }
-        usize::try_from(badge.identity())
-            .ok()
-            .filter(|&slot| slot < MAX_SLOTS)
-            .map(|slot| (slot, rights))
+        let slot = usize::try_from(badge.identity() & SLOT_MASK).ok()?;
+        let holder = u32::try_from(badge.identity() >> HOLDER_SHIFT).ok()?;
+        (slot < MAX_SLOTS).then_some(ClassBadge {
+            slot,
+            rights,
+            holder,
+        })
+    }
+
+    /// The class badge `badge` with the holder number `holder` in place of
+    /// its own; `None` when `badge` is no class badge.
+    #[must_use]
+    pub fn for_holder(badge: u64, holder: u32) -> Option<u64>
+    {
+        encode(ClassBadge {
+            holder,
+            ..decode(badge)?
+        })
     }
 }
 
@@ -1298,6 +1383,19 @@ mod tests
     use crate::gate::{Refusal, gate_with};
     use crate::{IpcMessage, blk_labels, devmgr_errors, devmgr_labels, serial_labels};
 
+    /// The badge of a class SEND of slot `slot` carrying `rights`, as devmgr
+    /// mints it: of holder 0.
+    fn class_send_badge(slot: usize, rights: Rights) -> u64
+    {
+        use devmgr_labels::class_badge::{ClassBadge, encode};
+        encode(ClassBadge {
+            slot,
+            rights,
+            holder: 0,
+        })
+        .unwrap()
+    }
+
     #[test]
     fn a_pci_location_round_trips_through_its_word()
     {
@@ -1328,17 +1426,28 @@ mod tests
     #[test]
     fn a_class_badge_round_trips_and_is_no_client_badge()
     {
-        use devmgr_labels::class_badge::{MAX_SLOTS, decode, encode};
+        use devmgr_labels::class_badge::{ClassBadge, MAX_SLOTS, decode, encode};
         let rights = serial_labels::CLIENT_RIGHTS;
-        for slot in [0, 1, 63, MAX_SLOTS - 1]
+        for (slot, holder) in [
+            (0, 0),
+            (1, u32::MAX),
+            (63, 1),
+            (MAX_SLOTS - 1, 0),
+            (MAX_SLOTS - 1, u32::MAX),
+        ]
         {
-            let badge = encode(slot, rights).unwrap();
+            let class = ClassBadge {
+                slot,
+                rights,
+                holder,
+            };
+            let badge = encode(class).unwrap();
             assert_eq!(
                 Badge::from_raw(badge).kind(),
                 devmgr_labels::CLASS,
                 "slot {slot}"
             );
-            assert_eq!(decode(badge), Some((slot, rights)));
+            assert_eq!(decode(badge), Some(class));
             assert_eq!(
                 devmgr_labels::REGISTRY_TABLE
                     .admit(devmgr_labels::QUERY_ACPI_TABLE, badge, 3, 0)
@@ -1346,10 +1455,42 @@ mod tests
                 Some(Refusal::WrongKind)
             );
         }
+        let every = ClassBadge {
+            slot: 5,
+            rights: devmgr_labels::CLASS_RIGHTS,
+            holder: 0,
+        };
+        assert_eq!(decode(encode(every).unwrap()), Some(every));
+    }
+
+    // Defect caught: two clients of a class with one badge, so one client's
+    // use of what devmgr bounds by badge leaves the other nothing; or a
+    // holder number that changes the class or the rights.
+    #[test]
+    fn a_class_badge_names_the_holder_it_is_made_for()
+    {
+        use devmgr_labels::class_badge::{ClassBadge, decode, encode, for_holder};
+        let minted = ClassBadge {
+            slot: 3,
+            rights: serial_labels::CLIENT_RIGHTS,
+            holder: 0,
+        };
+        let badge = encode(minted).unwrap();
+        let one = for_holder(badge, 1).unwrap();
+        let two = for_holder(one, 2).unwrap();
+        assert_ne!(badge, one);
+        assert_ne!(one, two);
         assert_eq!(
-            decode(encode(5, devmgr_labels::CLASS_RIGHTS).unwrap()),
-            Some((5, devmgr_labels::CLASS_RIGHTS))
+            decode(two),
+            Some(ClassBadge {
+                holder: 2,
+                ..minted
+            })
         );
+        assert_eq!(for_holder(badge, 0), Some(badge));
+        let query = devmgr_labels::authority_badge(devmgr_labels::REGISTRY_QUERY_AUTHORITY);
+        assert_eq!(for_holder(query, 1), None);
+        assert_eq!(for_holder(0, 1), None);
     }
 
     // Defect caught: a class badge minted past the table or with a right no
@@ -1358,12 +1499,17 @@ mod tests
     #[test]
     fn a_class_badge_refuses_what_it_cannot_name()
     {
-        use devmgr_labels::class_badge::{MAX_SLOTS, decode, encode};
-        assert_eq!(encode(MAX_SLOTS, blk_labels::MOUNT_AUTHORITY), None);
-        assert_eq!(encode(0, Rights::bit::<11>()), None);
+        use devmgr_labels::class_badge::{ClassBadge, MAX_SLOTS, decode, encode};
+        let class = |slot, rights| ClassBadge {
+            slot,
+            rights,
+            holder: 0,
+        };
+        assert_eq!(encode(class(MAX_SLOTS, blk_labels::MOUNT_AUTHORITY)), None);
+        assert_eq!(encode(class(0, Rights::bit::<11>())), None);
         // A class granting no right is a class badge still.
-        let none = encode(4, Rights::NONE).unwrap();
-        assert_eq!(decode(none), Some((4, Rights::NONE)));
+        let none = class(4, Rights::NONE);
+        assert_eq!(decode(encode(none).unwrap()), Some(none));
         for badge in [
             0,
             devmgr_labels::authority_badge(devmgr_labels::REGISTRY_QUERY_AUTHORITY),
@@ -1409,7 +1555,7 @@ mod tests
         assert_eq!(decode(0), None);
         assert_eq!(decode(1), None);
         assert_eq!(
-            decode(devmgr_labels::class_badge::encode(0, blk_labels::MOUNT_AUTHORITY).unwrap()),
+            decode(class_send_badge(0, blk_labels::MOUNT_AUTHORITY)),
             None
         );
         let with_right = Badge::new(devmgr_labels::DEVICE, Rights::bit::<0>(), 0)
@@ -1475,7 +1621,7 @@ mod tests
     fn each_registry_label_is_admitted_on_its_kind_and_right_alone()
     {
         use devmgr_labels::*;
-        let class = class_badge::encode(1, Rights::NONE).unwrap();
+        let class = class_send_badge(1, Rights::NONE);
         let device = device_badge::encode(1).unwrap();
         for (label, right, [words, _], [caps, _]) in registry_labels()
         {
@@ -1518,10 +1664,7 @@ mod tests
         use devmgr_labels::*;
         for (label, right, words, caps) in registry_labels()
         {
-            let badge = right.map_or_else(
-                || class_badge::encode(1, CLASS_RIGHTS).unwrap(),
-                authority_badge,
-            );
+            let badge = right.map_or_else(|| class_send_badge(1, CLASS_RIGHTS), authority_badge);
             for sent in 0..=64
             {
                 let refusal = (sent < words[0] || sent > words[1]).then_some(Refusal::WordCount);
@@ -1551,7 +1694,7 @@ mod tests
     {
         use devmgr_labels::*;
         let device = device_badge::encode(1).unwrap();
-        let class = class_badge::encode(1, Rights::NONE).unwrap();
+        let class = class_send_badge(1, Rights::NONE);
         for label in [QUERY_DEVICE_INFO, DRIVER_READY]
         {
             let decide = |badge, words, caps| DRIVER_TABLE.admit(label, badge, words, caps).err();

@@ -8,15 +8,17 @@
 //! directory's `index` and each file the index names through procmgr's
 //! verified read in the configuration role (`std::os::seraph::read_verified`),
 //! refuses a body whose SHA-512 is not the one its index line holds, parses
-//! only the bodies it accepts, and reports, without reading it, a file of the
-//! directory the index does not name. A file the index names but the
-//! directory lacks, that procmgr refuses, or whose body does not match its
-//! line, is reported by the caller, which passes it over.
+//! only the bodies it accepts, and reports, without reading them, the files of
+//! the directory the index does not name, within the bounds of
+//! `svcmgr_defs::unnamed`. A file the index names but the directory lacks,
+//! that procmgr refuses, or whose body does not match its line, is reported by
+//! the caller, which passes it over.
 //!
 //! Every report of a file or an index of a configuration directory that
 //! svcmgr does not apply, here and in the callers (`definitions::reconcile`,
 //! `classes`), is a line at warn naming its install path, a pass that applies
-//! no file of the directory is reported naming the directory, and no other line
+//! no file of the directory, and the files a report counts without naming
+//! them, are reported naming the directory, and no other line
 //! at warn or a more severe level names a path of such a directory:
 //! `cargo xtask run --runs` fails a boot on such a line
 //! (`xtask/src/commands/run/classified.rs` `config_refusal`), so the level and
@@ -28,6 +30,8 @@ use std::os::seraph::fs::DirEntryExt;
 use std::os::seraph::{VerifiedData, VerifiedRole, namespace_lookup_file, read_verified};
 
 use objsig::{INDEX_NAME, Index};
+use svcmgr_defs::file_ops::retried;
+use svcmgr_defs::unnamed::{MAX_DIR_ENTRIES, scan};
 
 use crate::bounded_file;
 
@@ -104,46 +108,65 @@ impl IndexedDir
         Ok(data)
     }
 
-    /// Log each file of the directory that is neither the index nor named by
-    /// it: it is not read. A directory that cannot be listed is logged once.
+    /// Log the files of the directory that are neither the index nor named by
+    /// it, which are not read: a line for each of the first
+    /// `svcmgr_defs::unnamed::UNNAMED_KEPT`, and one with the count of the
+    /// others. A listing cut at [`MAX_DIR_ENTRIES`], and a directory that
+    /// cannot be listed, are logged once.
     pub fn report_unnamed(&self)
     {
-        // Collected under one bound, so a driver that names entries slowly or
-        // without end holds svcmgr no longer than that.
-        let listed =
-            bounded_file::persisted(|| fs::read_dir(self.dir)?.collect::<io::Result<Vec<_>>>());
-        let entries = match listed
+        let Ok(index) = Index::parse(self.index.bytes())
+        else
         {
-            Ok(entries) => entries,
+            return;
+        };
+        // The scan runs under the listing's bound, so a driver that names
+        // entries slowly holds svcmgr no longer than that.
+        let scanned = bounded_file::persisted(|| {
+            scan(fs::read_dir(self.dir)?, |entry| {
+                let name = entry.file_name_ref().as_encoded_bytes();
+                name == INDEX_NAME || index.contains(name)
+            })
+        });
+        let unnamed = match scanned
+        {
+            Ok(unnamed) => unnamed,
             Err(e) =>
             {
                 crate::log!(warn: "cannot list {}: {:?}", self.dir, e.kind());
                 return;
             }
         };
-        let Ok(index) = Index::parse(self.index.bytes())
-        else
+        for entry in &unnamed.kept
         {
-            return;
-        };
-        for entry in entries
-        {
-            let name = entry.file_name_ref().as_encoded_bytes();
-            if name == INDEX_NAME || name == b"." || name == b".." || index.contains(name)
-            {
-                continue;
-            }
             crate::log!(
                 warn: "{}/{}: not named by the index",
                 self.dir,
-                String::from_utf8_lossy(name)
+                String::from_utf8_lossy(entry.file_name_ref().as_encoded_bytes())
+            );
+        }
+        if unnamed.more != 0
+        {
+            crate::log!(
+                warn: "{}: {} more entries not named by the index",
+                self.dir,
+                unnamed.more
+            );
+        }
+        if unnamed.cut
+        {
+            crate::log!(
+                warn: "{}: only its first {MAX_DIR_ENTRIES} entries listed",
+                self.dir
             );
         }
     }
 }
 
 /// `<dir>/<name>`, read through procmgr's verified read in the
-/// configuration role under that install path.
+/// configuration role under that install path, and read again while a file
+/// server is slow or fails the read, a bounded number of times
+/// (`svcmgr_defs::file_ops::retried`): nothing reads it later.
 fn read(dir: &str, name: &str) -> io::Result<VerifiedData>
 {
     let mut path = String::new();
@@ -152,7 +175,11 @@ fn read(dir: &str, name: &str) -> io::Result<VerifiedData>
     path.push_str(dir);
     path.push('/');
     path.push_str(name);
-    let (cap, size) =
-        bounded_file::persisted(|| namespace_lookup_file(std::os::seraph::root_dir_cap(), &path))?;
-    read_verified(cap, size, &path, VerifiedRole::Configuration)
+    // The walk and the read are tried together, since a read spends the walk's
+    // capability. procmgr bounds the read itself, on its own deadline.
+    retried(|| {
+        let (cap, size) =
+            bounded_file::once(|| namespace_lookup_file(std::os::seraph::root_dir_cap(), &path))?;
+        read_verified(cap, size, &path, VerifiedRole::Configuration)
+    })
 }

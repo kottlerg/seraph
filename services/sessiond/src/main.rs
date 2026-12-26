@@ -133,10 +133,11 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use death_set::DeathSet;
-use ipc::gate::gate;
+use ipc::gate::{Admitted, gate};
+use ipc::recv_guard::RecvGuard;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, sessiond_labels as sl};
-use sessiond_table::{HangUp, Limits, Session, Storage, Tables};
+use sessiond_table::{Flight, HangUp, IN_FLIGHT, Limits, Session, Storage, Tables};
 use syscall_abi::SyscallError;
 
 /// Interfaces sessiond holds at once (docs/limits.md): the room of the
@@ -145,22 +146,36 @@ use syscall_abi::SyscallError;
 /// SEND, so the count is the image's.
 const INTERFACE_MAX: usize = 16;
 
-/// Sessions one interface holds at once (docs/limits.md); the session table
-/// grows to hold every interface's.
-const SESSIONS_PER_INTERFACE: usize = 64;
+/// Interfaces registered on one badge at once (docs/limits.md): half the
+/// table, so the holder of one name leaves the others room.
+const INTERFACES_PER_BADGE: usize = 8;
+
+/// Interface slots kept for interfaces registered with the console right
+/// (docs/limits.md).
+const CONSOLE_INTERFACES: usize = 2;
+
+/// Sessions one badge holds at once, over all its interfaces
+/// (docs/limits.md); the session table grows to hold every badge's.
+const SESSIONS_PER_BADGE: usize = 64;
 
 /// Session slots kept for interfaces registered with the console right
 /// (docs/limits.md).
 const CONSOLE_RESERVE: usize = 2;
 
 /// The threads that serve the service endpoint, the death queues and the
-/// interfaces' end queues: one may sit in a slow procmgr create or in
-/// `END_SESSIONS`, and one drains deaths and ends, while one more serves
-/// (docs/limits.md). A power-off call for a profile whose `on_exit` is
-/// `shutdown` holds one, while a second serves the `END_SESSIONS` pwrmgr
-/// sends and the third drains the deaths it waits for. A fixed count, not
-/// one per CPU.
-const SERVICE_THREADS: usize = 3;
+/// interfaces' end queues (docs/limits.md). At most [`IN_FLIGHT`] of them sit
+/// in requests a holder of the operator SEND makes that call another server
+/// ([`Sessiond::dispatch`]). Three more are left whatever those wait for: one
+/// in `END_SESSIONS`, one in the power-off call of a profile whose `on_exit`
+/// is `shutdown`, whose `END_SESSIONS` pwrmgr sends while that call waits, and
+/// one that drains the deaths and ends both wait for. A fixed count, not one
+/// per CPU.
+const SERVICE_THREADS: usize = 5;
+
+const _: () = assert!(
+    SERVICE_THREADS >= IN_FLIGHT + 3,
+    "requests in flight could hold a thread the shutdown needs"
+);
 
 /// The bootstrap slots sessiond asks svcmgr for: its service endpoint, its
 /// two session minters, `timed`'s endpoint, the usertest image's test seeds
@@ -195,8 +210,8 @@ const WAKE_INTERFACE: u64 = 3;
 /// critical.
 const STACK_TOUCH_BYTES: usize = 16 * 1024;
 
-/// How long a loop waits after a failed wait or receive before it tries
-/// again.
+/// How long the threads that wait on vfsd's and logd's end queues wait after
+/// a failed wait or a refused call before they try again.
 const WAIT_RETRY_MS: u64 = 100;
 
 /// How many times an open grows the session table before it refuses: a
@@ -368,8 +383,7 @@ impl Slots
 }
 
 /// Spawn the threads that tell vfsd and logd of the sessions' ends and the
-/// logd restart thread; end sessiond's main thread, so sessiond serves no
-/// stop, when one does not start.
+/// logd restart thread; end sessiond when one does not start.
 fn spawn_end_threads(sessiond: &'static Sessiond)
 {
     // Without the end thread no session's end reaches vfsd, which then holds
@@ -377,14 +391,14 @@ fn spawn_end_threads(sessiond: &'static Sessiond)
     if let Err(e) = headroom::spawn(headroom::Thread::End, move || sessiond.vfsd.serve_ends())
     {
         std::os::seraph::log!(error: "end thread not started: {e}");
-        syscall::thread_exit();
+        setup_failed();
     }
     // Without the log end thread no session's end reaches logd, which then
     // serves every ended session until sessiond's next instance resets them.
     if let Err(e) = headroom::spawn(headroom::Thread::LogEnd, move || sessiond.logd.serve_ends())
     {
         std::os::seraph::log!(error: "log end thread not started: {e}");
-        syscall::thread_exit();
+        setup_failed();
     }
     // Without the restart thread the sessions' log endpoints go unserved
     // once logd restarts, and their processes' lines are kept nowhere.
@@ -393,7 +407,7 @@ fn spawn_end_threads(sessiond: &'static Sessiond)
     })
     {
         std::os::seraph::log!(error: "logd restart thread not started: {e}");
-        syscall::thread_exit();
+        setup_failed();
     }
 }
 
@@ -412,9 +426,53 @@ fn spawn_resolve(sessiond: &'static Sessiond)
     }
 }
 
+/// A badge's place among the requests in flight
+/// (`sessiond_table::Tables::admit`), given back when dropped.
+struct InFlight<'a>
+{
+    sessiond: &'a Sessiond,
+    badge: u64,
+}
+
+impl<'a> InFlight<'a>
+{
+    /// Take a place for the badge of `request`; `None` when there is none
+    /// for it.
+    fn take(sessiond: &'a Sessiond, request: &Admitted<'_, sl::ServiceOp>) -> Option<Self>
+    {
+        let badge = request.badge();
+        let console = request.rights().contains(sl::CONSOLE_AUTHORITY);
+        // Made only once admitted: its drop gives a place back.
+        sessiond
+            .tables()
+            .admit(Flight { badge, console })
+            .then(|| Self { sessiond, badge })
+    }
+}
+
+impl Drop for InFlight<'_>
+{
+    fn drop(&mut self)
+    {
+        self.sessiond.tables().land(self.badge);
+    }
+}
+
+/// End sessiond for a setup failure its caller has logged, with
+/// `EXIT_SETUP_FAILED` (docs/supervision.md § Setup Failure): through
+/// `std::process::exit`, since the log sender still holds the line, which an
+/// exit by system call would lose.
+pub(crate) fn setup_failed() -> !
+{
+    std::process::exit(ipc::setup_failure::EXIT_SETUP_FAILED.cast_signed())
+}
+
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"sessiond");
+    // logd takes a line in its own time; no thread that serves a request, a
+    // stop or a session's end waits for it.
+    std::os::seraph::log::send_from_thread();
     let info = std::os::seraph::startup_info();
     #[expect(
         clippy::cast_ptr_alignment,
@@ -437,7 +495,7 @@ fn main() -> !
     let slots = Slots::read(&slots, if test_seeds { sl::TEST_SEEDS.len() } else { 0 });
     if !slots.complete()
     {
-        syscall::thread_exit();
+        setup_failed();
     }
     let Slots {
         service,
@@ -469,12 +527,12 @@ fn main() -> !
     let Some(vfsd) = vfsd::Vfsd::start(vfsd_sessions)
     else
     {
-        syscall::thread_exit();
+        setup_failed();
     };
     let Some(logd) = logd::Logd::start(logd_sessions)
     else
     {
-        syscall::thread_exit();
+        setup_failed();
     };
     let Some(sessiond) = named.and_then(|named| {
         Sessiond::start(
@@ -486,7 +544,7 @@ fn main() -> !
     })
     else
     {
-        syscall::thread_exit();
+        setup_failed();
     };
     let spawned = (0..SERVICE_THREADS)
         .filter(|_| {
@@ -498,7 +556,7 @@ fn main() -> !
     if spawned == 0
     {
         std::os::seraph::log!(error: "no service thread started");
-        syscall::thread_exit();
+        setup_failed();
     }
     spawn_end_threads(sessiond);
     // Without the view round thread no view service starts, so no session.
@@ -507,7 +565,7 @@ fn main() -> !
     })
     {
         std::os::seraph::log!(error: "view round thread not started: {e}");
-        syscall::thread_exit();
+        setup_failed();
     }
     spawn_resolve(sessiond);
     // After the view round thread, which each session's view service takes its
@@ -579,8 +637,10 @@ impl Sessiond
         let mut tables = Tables::new(
             seed,
             Limits {
-                per_interface: SESSIONS_PER_INTERFACE,
-                console_reserve: CONSOLE_RESERVE,
+                interfaces_per_badge: INTERFACES_PER_BADGE,
+                console_interfaces: CONSOLE_INTERFACES,
+                sessions_per_badge: SESSIONS_PER_BADGE,
+                console_sessions: CONSOLE_RESERVE,
             },
         );
         // The interface table's room is fixed, as the wait set's room for
@@ -649,9 +709,9 @@ impl Sessiond
 
     /// The death set, locked; taken by a service thread and by any thread that
     /// opens a session, never by the stop thread and never with the tables'
-    /// lock held. The tables' lock may be taken under it, so that an
-    /// interface's slot and its wait-set member are given back together
-    /// ([`Self::release_interface`]).
+    /// lock held. The tables' lock may be taken under it, so that a lost
+    /// member's badge names the interface it was added for
+    /// ([`Self::wait_set`]).
     fn deaths(&self) -> MutexGuard<'_, DeathSet>
     {
         self.deaths.lock().unwrap_or_else(PoisonError::into_inner)
@@ -666,28 +726,42 @@ impl Sessiond
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
         let mut reply = Reply::pooled();
+        let mut waits = RecvGuard::new(recv_pool::log_recv_failure);
+        let mut receives = RecvGuard::new(recv_pool::log_recv_failure);
         loop
         {
             // SAFETY: ipc_buf is this thread's registered IPC buffer page.
             unsafe { reply.flush(self.service, ipc_buf) };
-            // The set changes when the death queues outgrow it, and the old
-            // one is deleted, which ends the waits on it.
-            let wait_set = self.deaths().ws_cap();
+            // The set changes when the death queues outgrow it or a revoked
+            // end queue is dropped from it, and the old one is deleted, which
+            // ends the waits on it.
+            let wait_set = self.wait_set();
             let woke = syscall::wait_set_wait_timeout(wait_set, self.wait_bound_ms());
             self.end_expired();
+            if woke.is_ok() || woke == Err(SyscallError::WouldBlock as i64)
+            {
+                waits.on_success();
+            }
             match woke
             {
                 Ok(WAKE_ENDPOINT) =>
                 {
-                    // Another thread may have taken the request the wake
-                    // reported.
                     // SAFETY: ipc_buf is this thread's registered IPC buffer
                     // page.
-                    if let Ok(msg) = unsafe { ipc::ipc_try_recv(self.service, ipc_buf) }
+                    match unsafe { ipc::ipc_try_recv(self.service, ipc_buf) }
                     {
-                        // A reply not delivered takes no cap of sessiond's
-                        // with it (`HOLD_ROOTS`'s copies).
-                        reply.set_or_delete_caps(self.dispatch(&msg));
+                        Ok(msg) =>
+                        {
+                            receives.on_success();
+                            // A reply not delivered takes no cap of sessiond's
+                            // with it (`HOLD_ROOTS`'s copies).
+                            reply.set_or_delete_caps(self.dispatch(&msg));
+                        }
+                        // Another thread took the request the wake reported,
+                        // or its caller gave up.
+                        Err(e) if e == SyscallError::WouldBlock as i64 =>
+                        {}
+                        Err(e) => receives.on_failure(e),
                     }
                 }
                 Ok(WAKE_DEATH) => self.drain_deaths(),
@@ -698,31 +772,57 @@ impl Sessiond
                         usize::try_from(badge.saturating_sub(WAKE_INTERFACE)).unwrap_or(usize::MAX);
                     self.interface_woke(slot);
                 }
-                Err(e)
-                    if e == SyscallError::Interrupted as i64
-                        || e == SyscallError::WouldBlock as i64 =>
+                Err(e) if e == SyscallError::WouldBlock as i64 =>
                 {}
                 Err(_) if self.deaths().ws_cap() != wait_set =>
                 {}
-                Err(e) =>
-                {
-                    std::os::seraph::log!(warn: "wait failed, err={e}");
-                    let _ = syscall::thread_sleep(WAIT_RETRY_MS);
-                }
+                Err(e) => waits.on_failure(e),
             }
         }
     }
 
     /// Answer one request on the service endpoint: the gate refuses what
-    /// `SERVICE_TABLE` does not admit, its caps deleted. An admitted
-    /// request's caps are deleted after its handler, but those it keeps or
-    /// moves, which it clears from `caps`.
+    /// `SERVICE_TABLE` does not admit, its caps deleted. An admitted request
+    /// that calls another server holds one of the places in flight while its
+    /// handler runs, given back before the reply is sent, so a caller's next
+    /// request finds it free; one that finds none is answered `BUSY` at once,
+    /// its caps moved back. The others answer from sessiond's own state, or
+    /// are pwrmgr's. An admitted request's caps are deleted after its
+    /// handler, but those it keeps or moves, which it clears from `caps`.
     fn dispatch(&self, msg: &IpcMessage) -> IpcMessage
     {
         let request = match gate(&sl::SERVICE_TABLE, msg)
         {
             Ok(request) => request,
             Err(refused) => return refused.reply(),
+        };
+        let counted = match request.op()
+        {
+            sl::ServiceOp::Open
+            | sl::ServiceOp::Stdio
+            | sl::ServiceOp::Start
+            | sl::ServiceOp::ReadStatement => true,
+            sl::ServiceOp::Register
+            | sl::ServiceOp::EndSessions
+            | sl::ServiceOp::ResumeSessions
+            | sl::ServiceOp::HoldRoots => false,
+        };
+        let _place = if counted
+        {
+            let Some(place) = InFlight::take(self, &request)
+            else
+            {
+                return request
+                    .caps()
+                    .iter()
+                    .fold(IpcMessage::builder(sl::BUSY), |reply, &cap| reply.cap(cap))
+                    .build();
+            };
+            Some(place)
+        }
+        else
+        {
+            None
         };
         let mut caps = [0u64; syscall_abi::MSG_CAP_SLOTS_MAX];
         for (slot, &cap) in caps.iter_mut().zip(request.caps())
@@ -731,13 +831,13 @@ impl Sessiond
         }
         let reply = match request.op()
         {
-            sl::ServiceOp::Register => self.register(request.word(0), request.rights(), &mut caps),
-            sl::ServiceOp::Open => self.open(request.words(), &mut caps),
+            sl::ServiceOp::Register => self.register(&request, &mut caps),
+            sl::ServiceOp::Open => self.open(&request, &mut caps),
             sl::ServiceOp::Stdio => self.stdio(&request, &mut caps),
-            sl::ServiceOp::Start => self.start_session(request.word(0), request.word(1)),
+            sl::ServiceOp::Start => self.start_session(&request),
             sl::ServiceOp::EndSessions => self.end_sessions(),
             sl::ServiceOp::ResumeSessions => self.resume_sessions(),
-            sl::ServiceOp::HoldRoots => self.hold_roots(request.word(0), request.word(1)),
+            sl::ServiceOp::HoldRoots => self.hold_roots(&request),
             sl::ServiceOp::ReadStatement => self.read_statement_hook(request.word(0)),
         };
         for cap in caps.into_iter().filter(|&cap| cap != 0)
@@ -753,19 +853,18 @@ impl Sessiond
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
         let mut reply = Reply::new();
+        let mut receives = RecvGuard::new(recv_pool::log_recv_failure);
         loop
         {
             // SAFETY: ipc_buf is this thread's registered IPC buffer page.
             match unsafe { next_request(self.stop, &mut reply, ipc_buf) }
             {
-                Ok(msg) => reply.set(self.dispatch_stop(&msg)),
-                Err(e) if e == SyscallError::Interrupted as i64 =>
-                {}
-                Err(e) =>
+                Ok(msg) =>
                 {
-                    std::os::seraph::log!(warn: "stop receive failed, err={e}");
-                    let _ = syscall::thread_sleep(WAIT_RETRY_MS);
+                    receives.on_success();
+                    reply.set(self.dispatch_stop(&msg));
                 }
+                Err(e) => receives.on_failure(e),
             }
         }
     }

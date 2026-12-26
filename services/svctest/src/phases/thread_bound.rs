@@ -4,20 +4,25 @@
 // services/svctest/src/phases/thread_bound.rs
 
 //! The bound on the threads one process registers with procmgr
-//! (`procmgr_labels::REGISTERED_THREADS_MAX`).
+//! (`procmgr_labels::REGISTERED_THREADS_MAX`), and who pays for them.
 //!
 //! svctest declares itself undebuggable, so procmgr registers none of its
 //! threads; the `thread-bound-child` role registers its main thread, which
 //! procmgr does not compare with the ones it holds, until procmgr refuses it
 //! `THREAD_LIMIT`, and once more. Each registration makes procmgr hold a
 //! Thread capability and an entry on the process's behalf, and all of them
-//! end with the child.
+//! end with the child. Past `procmgr_labels::REGISTERED_THREADS_FREE` procmgr
+//! takes a page on the child's account for every
+//! `procmgr_labels::REGISTERED_THREADS_PER_PAGE` of them, which the child
+//! reads in its own memory usage.
 
 use std::process::Command;
 
 use ipc::IpcMessage;
 use ipc::procmgr_errors;
-use ipc::procmgr_labels::{REGISTER_THREAD, REGISTERED_THREADS_MAX};
+use ipc::procmgr_labels::{
+    REGISTER_THREAD, REGISTERED_THREADS_FREE, REGISTERED_THREADS_MAX, REGISTERED_THREADS_PER_PAGE,
+};
 use syscall_abi::RIGHTS_THREAD;
 
 use crate::bootstrap::Caps;
@@ -32,11 +37,12 @@ const ROLE: &str = "thread-bound-child";
 /// a test allowance.
 const RUNTIME_THREADS: usize = 8;
 
-/// The child's exit codes: refused at the bound, refused another way, and
-/// refused before the bound.
+/// The child's exit codes: refused at the bound, refused another way,
+/// refused before the bound, and the threads not paid for by the child.
 const AT_THE_BOUND: i32 = 0;
 const OTHER_REFUSAL: i32 = 1;
 const BELOW_THE_BOUND: i32 = 2;
+const NOT_PAID: i32 = 3;
 
 pub fn phases() -> &'static [Phase]
 {
@@ -71,6 +77,12 @@ fn register() -> u64
 /// The child: register until procmgr refuses, and give the exit code.
 fn register_to_the_bound() -> i32
 {
+    let usage = || {
+        super::budget::memory_usage()
+            .expect("thread-bound-child: QUERY_MEMORY_USAGE failed")
+            .0
+    };
+    let before = usage();
     let mut held = 0usize;
     let refusal = loop
     {
@@ -84,8 +96,10 @@ fn register_to_the_bound() -> i32
         }
     };
     let again = register();
+    let paid = usage().saturating_sub(before);
     std::os::seraph::log!(
-        "thread-bound-child: {held} registrations taken, then refused {refusal:#x} and {again:#x}"
+        "thread-bound-child: {held} registrations taken for {paid} pages, then refused \
+         {refusal:#x} and {again:#x}"
     );
     if (refusal, again) != (procmgr_errors::THREAD_LIMIT, procmgr_errors::THREAD_LIMIT)
     {
@@ -94,6 +108,13 @@ fn register_to_the_bound() -> i32
     if held.saturating_add(RUNTIME_THREADS) < REGISTERED_THREADS_MAX
     {
         return BELOW_THE_BOUND;
+    }
+    // The threads registered before the first reading only bring the first
+    // page forward, by less than one page's worth.
+    let least = held.saturating_sub(REGISTERED_THREADS_FREE) / REGISTERED_THREADS_PER_PAGE;
+    if paid < least as u64
+    {
+        return NOT_PAID;
     }
     AT_THE_BOUND
 }
@@ -110,7 +131,8 @@ fn thread_bound_phase(_caps: &Caps)
         status.code(),
         Some(AT_THE_BOUND),
         "{PHASE}: the child exited {status} ({OTHER_REFUSAL}=not refused THREAD_LIMIT, \
-         {BELOW_THE_BOUND}=refused below {REGISTERED_THREADS_MAX})"
+         {BELOW_THE_BOUND}=refused below {REGISTERED_THREADS_MAX}, {NOT_PAID}=no page of the \
+         child's account for them)"
     );
     std::os::seraph::log!("{PHASE}: refused at the bound after {:?}", begun.elapsed());
 }

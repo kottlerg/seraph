@@ -35,16 +35,16 @@ use ipc::procmgr_errors;
 use syscall_abi::EXIT_FAULT_BASE;
 
 use crate::binding::{RecordKeys, Source, decl_rank};
-use crate::pci_records::{PciRecords, RecordState};
+use crate::pci_records::{PciRecordId, PciRecords, RecordState};
 use crate::served::{Lookup, Served};
 
-/// A device record: a PCI record or a platform record, by its index in its
-/// list.
+/// A device record: a PCI record, by its function's hold of it
+/// ([`PciRecordId`]), or a platform record, by its index in its list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordId
 {
-    /// The PCI record at this index.
-    Pci(usize),
+    /// The PCI record this function holds.
+    Pci(PciRecordId),
     /// The platform record at this index.
     Platform(usize),
 }
@@ -222,18 +222,18 @@ pub fn same_driver(
         && decl_rank(decl, Source::DriversDir, record).is_some()
 }
 
-/// Whether a start of a driver again on `record`, a restart's or a retry's,
-/// is made: the record is still bound, by `pci` for a PCI record and by
+/// Whether a start of a driver again on `record`, a restart's or a retry's, is
+/// made: the record is still bound, by `pci` for a PCI record and by
 /// `platform`, the platform records' states in record order, for a platform
-/// record. A record removed while its start was pending (a hotplug removal)
-/// is not, so no step of the start, the read of the drivers directory's index
-/// first, is made for it.
+/// record. A record removed while its start was pending (a hotplug removal) is
+/// not, nor one another function has taken over since, so no step of the start,
+/// the read of the drivers directory's index first, is made for it.
 #[must_use]
 pub fn record_still_bound(record: RecordId, pci: &PciRecords, platform: &[RecordState]) -> bool
 {
     let state = match record
     {
-        RecordId::Pci(index) => pci.state(index),
+        RecordId::Pci(id) => pci.state_of(id),
         RecordId::Platform(index) => platform.get(index).copied(),
     };
     state == Some(RecordState::Bound)
@@ -851,16 +851,23 @@ mod tests
         assert!(pci.mark_bound(0));
         assert!(pci.mark_bound(1));
         assert!(pci.remove(1));
-        assert!(record_still_bound(RecordId::Pci(0), &pci, &[]));
+        let id = |pci: &PciRecords, at| RecordId::Pci(pci.id(at).expect("a record"));
+        let removed = id(&pci, 1);
+        assert!(record_still_bound(id(&pci, 0), &pci, &[]));
         assert!(
-            !record_still_bound(RecordId::Pci(1), &pci, &[]),
+            !record_still_bound(removed, &pci, &[]),
             "removed while its restart was pending"
         );
-        assert!(!record_still_bound(RecordId::Pci(2), &pci, &[]), "unbound");
+        assert!(!record_still_bound(id(&pci, 2), &pci, &[]), "unbound");
+        // Defect caught: the restart of a removed card's driver made on the
+        // card that took its record over.
+        assert_eq!(pci.append(function((0, 0, 2, 0), 1, None)), Ok(1));
+        assert!(pci.mark_bound(1));
         assert!(
-            !record_still_bound(RecordId::Pci(3), &pci, &[]),
-            "past the last record"
+            !record_still_bound(removed, &pci, &[]),
+            "another function's record since"
         );
+        assert!(record_still_bound(id(&pci, 1), &pci, &[]));
         let platform = [RecordState::Bound, RecordState::Removed];
         assert!(record_still_bound(RecordId::Platform(0), &pci, &platform));
         assert!(!record_still_bound(RecordId::Platform(1), &pci, &platform));

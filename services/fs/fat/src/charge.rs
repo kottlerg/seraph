@@ -12,7 +12,7 @@
 //! reserve whatever fatfs's own node is ([`make_charge_node`]). Every page
 //! of a store that grows with what clients do is a one-page grant charged to
 //! it with `REQUEST_CHARGE_NODE` (`fs_session::charged::request_page`): the cache's slot
-//! and quarantine pages, the node table's pages and the session index's
+//! pages, the node table's pages and the session index's
 //! ([`ChargedPages`]). memmgr admits such a grant against the sub-node alone,
 //! so at `CRITICAL` it refuses it as it refuses any node outside the reserve,
 //! and the root filesystem's driver, a reserve node, takes of the reserve only

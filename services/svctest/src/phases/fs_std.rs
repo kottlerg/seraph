@@ -31,6 +31,10 @@ pub fn phases() -> &'static [Phase]
             run: std_append_phase,
         },
         Phase {
+            name: "std_write_past_end",
+            run: std_write_past_end_phase,
+        },
+        Phase {
             name: "std_mkdir_remove",
             run: std_mkdir_remove_phase,
         },
@@ -162,6 +166,53 @@ pub fn std_append_phase(_: &Caps)
     }
     let got = std::fs::read(path).expect("readback");
     assert_eq!(&got[..], b"head tail");
+    std::fs::remove_file(path).expect("cleanup");
+}
+
+/// `write` past a file's end, farther than the fs driver fills in one request,
+/// writes the payload: std sends the request again while the driver answers
+/// `EXTENDED` (services/fs/docs/fs-driver-protocol.md § Label 4:
+/// `FS_WRITE`). The gap reads zeros, and `SeekFrom::End` is the file's end
+/// after each write. One write goes inline and one through the write frame.
+pub fn std_write_past_end_phase(_: &Caps)
+{
+    use std::io::{Seek, SeekFrom, Write};
+    /// Bytes from the file's end to each write, past two requests' worth.
+    const GAP: usize = 150 * 1024;
+    let path = "/data/owners/svctest/std_far.bin";
+    let _ = std::fs::remove_file(path);
+    std::fs::write(path, b"head").expect("seed");
+    let mut want = b"head".to_vec();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open for writing");
+        for payload in [vec![0x5Au8; 100], vec![0xA5u8; 6000]]
+        {
+            let start = want
+                .len()
+                .checked_add(GAP)
+                .expect("std_write_past_end: offset overflowed");
+            want.resize(start, 0);
+            want.extend_from_slice(&payload);
+            f.seek(SeekFrom::Start(start as u64))
+                .expect("seek past the end");
+            f.write_all(&payload).expect("write past the end");
+            assert_eq!(
+                f.seek(SeekFrom::End(0)).expect("seek to the end"),
+                want.len() as u64,
+                "the file's end after a write past it"
+            );
+        }
+    }
+    let got = std::fs::read(path).expect("readback");
+    assert_eq!(got.len(), want.len(), "the file's length");
+    assert_eq!(
+        got.iter().zip(&want).position(|(g, w)| g != w),
+        None,
+        "the first wrong byte of the file"
+    );
     std::fs::remove_file(path).expect("cleanup");
 }
 
@@ -641,6 +692,28 @@ pub fn std_open_options_invalid_phase(_: &Caps)
 /// Badge of the spawner's stop SEND on the fake fs endpoint.
 const FAKE_FS_STOP_BADGE: u64 = 0x5709;
 
+/// What the fake fs answers `/a`'s `FS_READ_MEMORY`s with, in turn: the
+/// refusals to lend a page that an inline read does not meet.
+const FAKE_FS_REFUSALS: [u64; 3] = [
+    ipc::fs_errors::OUT_OF_MEMORY,
+    ipc::fs_errors::LIMIT,
+    ipc::fs_errors::TOO_MANY_OPEN,
+];
+
+/// Bytes one `FS_READ` reply carries at most (fs-driver-protocol.md
+/// § Label 2).
+const INLINE_READ_MAX: u64 = 504;
+
+/// The offset of each of the child's reads of `/a`, one a refusal.
+const FAKE_FS_INLINE_READS: [u64; 3] = [0, INLINE_READ_MAX, 2 * INLINE_READ_MAX];
+
+/// The byte the fake fs serves at offset `at` of `/a`.
+fn fake_fs_byte(at: u64) -> u8
+{
+    // The remainder is below 251.
+    (at % 251) as u8
+}
+
 /// Size the fake fs reports for `/a` and `/b`: two pages, so a one-page
 /// read at offset 0 takes the frame path.
 const FAKE_FS_FILE_SIZE: u64 = 8192;
@@ -674,6 +747,11 @@ struct FakeFsReport
     open_sessions: [Option<bool>; 2],
     /// Caps `/b`'s `FS_READ_MEMORY` carried.
     read_caps: Option<usize>,
+    /// `/a`'s `FS_READ_MEMORY`s refused, each with the next of
+    /// [`FAKE_FS_REFUSALS`].
+    refused: usize,
+    /// The offset and length of each `FS_READ` on `/a`.
+    inline_reads: Vec<(u64, u64)>,
     /// A release of `/b`'s mid-read cookie on `/a`'s release SEND.
     cross: Option<ReleaseReply>,
     /// Two releases of it on `/b`'s own release SEND.
@@ -692,6 +770,9 @@ struct FakeFsReport
 /// driver's release window, waits once per cookie, and discards a read whose
 /// copy that wait outlasted. The phase serves a fake fs root to a
 /// `release-child`, which opens `/a` and `/b` and reads a page of `/b`.
+/// The child first reads `/a`, each of whose `FS_READ_MEMORY`s the fake
+/// refuses, for want of memory or at a bound; std then reads the bytes with
+/// `FS_READ`.
 /// While that `FS_READ_MEMORY` is still unanswered, so its cookie is
 /// mid-read, the fake sends a release of the cookie on `/a`'s SEND, which
 /// names a `File` that holds no such page and is acked at once, and then
@@ -733,7 +814,18 @@ pub fn std_release_matched_by_open_phase(_: &Caps)
     assert!(
         status.success(),
         "std_release_matched_by_open: release-child exited {status}; 2 = an open failed, \
-         3 = /b's stalled read did not return Interrupted, 4 = /b's position moved"
+         3 = /b's stalled read did not return Interrupted, 4 = /b's position moved, \
+         5 = a read of /a the fake lent no page for did not return its bytes"
+    );
+    assert_eq!(
+        report.refused,
+        FAKE_FS_REFUSALS.len(),
+        "each read of /a must ask for a page once"
+    );
+    assert_eq!(
+        report.inline_reads,
+        FAKE_FS_INLINE_READS.map(|at| (at, INLINE_READ_MAX)),
+        "each read of /a refused a page must go on as one FS_READ"
     );
     assert_eq!(
         report.sessions, 1,
@@ -804,15 +896,25 @@ pub fn std_release_matched_by_open_phase(_: &Caps)
 /// `Interrupted` and the position stays at 0. Exits through
 /// `std::process::exit` before the `File`s drop, so the exit hook closes them.
 /// Exit codes: 0 as expected, 2 an open failed, 3 `/b`'s read did not return
-/// `Interrupted`, 4 `/b`'s position moved.
+/// `Interrupted`, 4 `/b`'s position moved, 5 a read of `/a`, which the fake
+/// lends no page for, did not return its bytes.
 fn release_child_main() -> !
 {
     use std::io::{ErrorKind, Read, Seek};
 
     let open = |path| std::fs::File::open(path).unwrap_or_else(|_| std::process::exit(2));
-    let _a = open("/a");
+    let mut a = open("/a");
     let mut b = open("/b");
     let mut buf = vec![0u8; 4096];
+    for at in FAKE_FS_INLINE_READS
+    {
+        let n = a.read(&mut buf).unwrap_or(0);
+        let want: Vec<u8> = (at..).take(n).map(fake_fs_byte).collect();
+        if n as u64 != INLINE_READ_MAX || buf.get(..n) != Some(want.as_slice())
+        {
+            std::process::exit(5);
+        }
+    }
     if !matches!(b.read(&mut buf), Err(e) if e.kind() == ErrorKind::Interrupted)
     {
         std::process::exit(3);
@@ -847,6 +949,21 @@ fn fake_fs_session(ep: u64, msg: &ipc::IpcMessage, report: &mut FakeFsReport) ->
     ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS)
         .cap(session)
         .cap(liveness)
+        .build()
+}
+
+/// The fake fs's `FS_READ` on `/a`: record it and serve its bytes.
+fn fake_fs_inline_read(msg: &ipc::IpcMessage, report: &mut FakeFsReport) -> ipc::IpcMessage
+{
+    let (offset, len) = (msg.word(0), msg.word(1));
+    report.inline_reads.push((offset, len));
+    let bytes: Vec<u8> = (offset..)
+        .map(fake_fs_byte)
+        .take(len.min(INLINE_READ_MAX) as usize)
+        .collect();
+    ipc::IpcMessage::builder(ipc::fs_errors::SUCCESS)
+        .word(0, bytes.len() as u64)
+        .bytes(1, &bytes)
         .build()
 }
 
@@ -908,7 +1025,7 @@ fn fake_fs_open(
 /// refused.
 #[expect(
     clippy::large_stack_frames,
-    reason = "the `reply` and the builder temporaries of its seven reply arms (`IpcMessage`s, 568 B \
+    reason = "the `reply` and the builder temporaries of its nine reply arms (`IpcMessage`s, 568 B \
               each); on the stack of the `fake_fs` thread, 64 KiB at the least"
 )]
 fn fake_fs_serve(ep: u64) -> FakeFsReport
@@ -960,6 +1077,16 @@ fn fake_fs_serve(ep: u64) -> FakeFsReport
                 .checked_add(1)
                 .expect("fake fs: close counter overflow");
             ipc::IpcMessage::new(ipc::fs_errors::SUCCESS)
+        }
+        else if opcode == ipc::fs_labels::FS_READ_MEMORY && msg.badge == FAKE_FS_OPEN_BASE + 1
+        {
+            let refusal = FAKE_FS_REFUSALS.get(report.refused).copied();
+            report.refused = report.refused.checked_add(1).expect("fake fs: refusals");
+            ipc::IpcMessage::new(refusal.unwrap_or(ipc::fs_errors::IO_ERROR))
+        }
+        else if opcode == ipc::fs_labels::FS_READ && msg.badge == FAKE_FS_OPEN_BASE + 1
+        {
+            fake_fs_inline_read(&msg, &mut report)
         }
         else if opcode == ipc::fs_labels::FS_READ_MEMORY && msg.badge == FAKE_FS_OPEN_BASE + 2
         {
@@ -1082,6 +1209,17 @@ fn release_gate_refuses(release: u64)
 /// leaves unanswered.
 const STALLED_WRITE: usize = 2;
 
+/// Offset of the `write-child`'s inline write, past every length the fake fs
+/// answers it.
+const FAR_WRITE_AT: u64 = 1 << 20;
+
+/// Its payload, below the frame path's threshold.
+const FAR_WRITE: &[u8] = b"far away";
+
+/// The `FS_WRITE`s of that write the fake fs answers `EXTENDED` before it
+/// takes the payload.
+const EXTENDED_REPLIES: usize = 3;
+
 /// What the fake fs of [`std_frame_write_interrupted_phase`] saw of the
 /// `write-child`'s writes.
 #[derive(Default)]
@@ -1097,6 +1235,8 @@ struct FakeWriteReport
     /// Whether each `FS_WRITE_MEMORY`'s page held that write's bytes
     /// ([`write_fill`]) and zeros after them, in order.
     contents: Vec<bool>,
+    /// The offset and payload length of each `FS_WRITE`.
+    inline_writes: Vec<(u64, u64)>,
 }
 
 /// The byte the `write-child`'s `index`-th write (from 0) fills its chunk
@@ -1154,6 +1294,10 @@ fn lent_page_holds(cap: u64, fill: u8) -> bool
 /// child checks its write-frame memmgr calls after each step
 /// ([`write_child_main`]). The fake also maps each write's page and checks
 /// that it holds that write's bytes, the reused frame's and the fresh one's.
+/// The child then makes one inline write, which the fake answers `EXTENDED`
+/// [`EXTENDED_REPLIES`] times and then takes, each reply with a capability no
+/// `FS_WRITE` reply may carry (services/fs/docs/fs-driver-protocol.md § Label
+/// 4): std sends the same request each time and keeps none of them.
 pub fn std_frame_write_interrupted_phase(_: &Caps)
 {
     use std::os::seraph::process::CommandExt;
@@ -1190,7 +1334,8 @@ pub fn std_frame_write_interrupted_phase(_: &Caps)
         "std_frame_write_interrupted: write-child exited {status}; 2 = the open failed, \
          3/5/9 = a write the fake answered failed, 7 = the unanswered write succeeded, \
          4/6/8/10/11 = its write-frame memmgr calls after the 1st, 2nd, 3rd and 4th write and \
-         the drop were not 1, 1, 1, 2, 3"
+         the drop were not 1, 1, 1, 2, 3, 12 = the inline write failed, 13 = it left the child \
+         more capabilities"
     );
     assert_eq!(
         report.write_caps,
@@ -1207,6 +1352,11 @@ pub fn std_frame_write_interrupted_phase(_: &Caps)
         [true, true, true, true],
         "each FS_WRITE_MEMORY's page must hold that write's bytes and zeros after them"
     );
+    assert_eq!(
+        report.inline_writes,
+        [(FAR_WRITE_AT, FAR_WRITE.len() as u64); EXTENDED_REPLIES + 1],
+        "each EXTENDED answer to FS_WRITE must be met with the same request"
+    );
     assert_eq!(report.closes, 1, "the File's drop must send one FS_CLOSE");
 }
 
@@ -1215,13 +1365,16 @@ pub fn std_frame_write_interrupted_phase(_: &Caps)
 /// memmgr calls (`std::os::seraph::fs::write_frame_memmgr_calls`) after each:
 /// the first takes a frame (1), the second reuses it (1), the third, which the
 /// fake leaves unanswered, fails and abandons it (1), the fourth takes a fresh
-/// one (2), and the drop returns only that one (3). Exit codes: 0 as expected,
-/// 2 the open failed, 3, 5 and 9 an answered write failed, 7 the unanswered
-/// write succeeded, 4, 6, 8, 10 and 11 a count after the 1st, 2nd, 3rd and
-/// 4th write and the drop was wrong.
+/// one (2), and the drop returns only that one (3). Before the drop it writes
+/// [`FAR_WRITE`] inline at [`FAR_WRITE_AT`] and counts its capabilities around
+/// it. Exit codes: 0 as expected, 2 the open failed, 3, 5 and 9 an answered
+/// write failed, 7 the unanswered write succeeded, 4, 6, 8, 10 and 11 a count
+/// after the 1st, 2nd, 3rd and 4th write and the drop was wrong, 12 the inline
+/// write failed, 13 it left more capabilities than before it, or their count
+/// could not be read.
 fn write_child_main() -> !
 {
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
 
     let calls = std::os::seraph::fs::write_frame_memmgr_calls;
     let mut f = std::fs::OpenOptions::new()
@@ -1253,6 +1406,21 @@ fn write_child_main() -> !
         {
             std::process::exit(count_code);
         }
+    }
+    let slots = || {
+        let cspace = std::os::seraph::startup_info().self_cspace;
+        syscall::cap_info(cspace, syscall_abi::CAP_INFO_CSPACE_USED)
+            .unwrap_or_else(|_| std::process::exit(13))
+    };
+    let held = slots();
+    if f.seek(SeekFrom::Start(FAR_WRITE_AT)).is_err()
+        || !matches!(f.write(FAR_WRITE), Ok(n) if n == FAR_WRITE.len())
+    {
+        std::process::exit(12);
+    }
+    if slots() > held
+    {
+        std::process::exit(13);
     }
     drop(f);
     if made() != 3
@@ -1304,11 +1472,44 @@ fn fake_write_memory(
     })
 }
 
+/// The fake fs's `FS_WRITE` on `/a`'s open: record it and answer the first
+/// [`EXTENDED_REPLIES`] `EXTENDED`, each with a longer length, and a later one
+/// as taken whole. Every reply carries a capability, a zero-rights copy of
+/// `ep`, that the protocol does not allow.
+fn fake_inline_write(
+    ep: u64,
+    msg: &ipc::IpcMessage,
+    report: &mut FakeWriteReport,
+) -> ipc::IpcMessage
+{
+    let earlier = report.inline_writes.len();
+    let len = msg.label >> 16;
+    report.inline_writes.push((msg.word(0), len));
+    let (label, word) = if earlier < EXTENDED_REPLIES
+    {
+        // Fewer than three earlier ones, so the OR adds 512 bytes for each.
+        (
+            ipc::fs_errors::EXTENDED,
+            FAKE_FS_FILE_SIZE | ((earlier as u64) << 9),
+        )
+    }
+    else
+    {
+        (ipc::fs_errors::SUCCESS, len)
+    };
+    let extra = syscall::cap_derive(ep, 0).expect("fake fs: extra cap derive failed");
+    ipc::IpcMessage::builder(label)
+        .word(0, word)
+        .cap(extra)
+        .build()
+}
+
 /// Serve the fake fs of [`std_frame_write_interrupted_phase`] on `ep` until
 /// the spawner's stop message: `/a`'s lookup, session and open as
 /// [`fake_fs_serve`] answers them, each `FS_WRITE_MEMORY` on its open as
-/// [`fake_write_memory`] says, and its `FS_CLOSE`, counted. An unanswered
-/// write's caller is released by the next receive. Anything else is refused.
+/// [`fake_write_memory`] says, each `FS_WRITE` as [`fake_inline_write`] says,
+/// and its `FS_CLOSE`, counted. An unanswered write's caller is released by
+/// the next receive. Anything else is refused.
 fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -1360,6 +1561,10 @@ fn fake_write_fs_serve(ep: u64) -> FakeWriteReport
                 Some(reply) => reply,
                 None => continue,
             }
+        }
+        else if opcode == ipc::fs_labels::FS_WRITE && msg.badge == FAKE_FS_OPEN_BASE + 1
+        {
+            fake_inline_write(ep, &msg, &mut report)
         }
         else
         {

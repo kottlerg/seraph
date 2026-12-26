@@ -26,7 +26,7 @@ use ipc::serve::Reply;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 use ipc::{stop_labels, svcmgr_errors, svcmgr_labels};
 use svcmgr_defs::DeathTag;
-use svcmgr_defs::stop::{StopFacts, core_role, stop_refusal};
+use svcmgr_defs::stop::{ListCursor, StopFacts, core_role, stop_refusal};
 
 use crate::restart::RestartCtx;
 use crate::service::POLICY_NEVER;
@@ -70,10 +70,10 @@ fn stoppable(state: &SvcmgrState, idx: usize) -> bool
         && state.table.services.get(idx).is_some_and(service_running)
 }
 
-/// Handle `stop_labels::STOP_CANDIDATE`: stop the service whose key,
-/// `key`, names its table slot and instance (a `DeathTag` correlator),
-/// reply, then route its death through its restart policy. Each reply goes
-/// through `reply`, empty here, and one that work follows is sent at once.
+/// Handle `stop_labels::STOP_CANDIDATE`: stop the service whose table slot and
+/// instance `tag`, read from the request's key, names, reply, then route its
+/// death through its restart policy. Each reply goes through `reply`, empty
+/// here, and one that work follows is sent at once.
 ///
 /// In order: a key whose slot holds no service, or a service the rule
 /// refuses, or whose instance is not the one running, or that has no running
@@ -89,19 +89,21 @@ fn stoppable(state: &SvcmgrState, idx: usize) -> bool
 /// service restarts. A death post of the destroyed instance that arrives
 /// later carries its instance and is dropped.
 pub(crate) fn handle_stop_candidate(
-    key: u64,
+    tag: DeathTag,
     state: &mut SvcmgrState,
     ctx: &RestartCtx,
     reply: &mut Reply,
 )
 {
     let ipc_buf = ctx.ipc_buf;
-    let tag = DeathTag::from_correlator(key);
     let idx = tag.index();
     let Some(svc) = state.table.services.get(idx)
     else
     {
-        crate::log!(warn: "stop of key {key:#x} refused: no service in slot {idx}");
+        crate::log!(
+            warn: "stop of key {:#x} refused: no service in slot {idx}",
+            tag.correlator()
+        );
         reply.set_status(stop_labels::NO_CANDIDATE);
         return;
     };
@@ -180,12 +182,6 @@ fn node_usage(node_handle: u64, ipc_buf: *mut u64) -> Option<u64>
     (reply.label == memmgr_errors::SUCCESS).then(|| reply.word(2))
 }
 
-/// The table slot a list request's cursor names.
-fn slot_of(cursor: u64) -> usize
-{
-    usize::try_from(cursor).unwrap_or(usize::MAX)
-}
-
 /// The `SUCCESS` (`code`) reply of a page: the page's `count`, the `next`
 /// cursor, the entries in `words` past the header, `per_entry` words each,
 /// and `caps`.
@@ -193,7 +189,7 @@ fn page(
     code: u64,
     words: &mut [u64],
     count: usize,
-    next: usize,
+    next: u64,
     per_entry: usize,
     caps: &[u64],
 ) -> IpcMessage
@@ -202,7 +198,7 @@ fn page(
     if let [count_word, next_word, ..] = words
     {
         *count_word = count as u64;
-        *next_word = next as u64;
+        *next_word = next;
     }
     let mut builder = IpcMessage::builder(code).words(0, words.get(..used).unwrap_or_default());
     for &cap in caps
@@ -220,11 +216,12 @@ fn page(
 /// is `UNAVAILABLE`. Slots are examined in table order from the cursor; a
 /// service is listed when [`stoppable`] and its usage is read, and one whose
 /// usage memmgr does not give is logged and left out. The page ends at
-/// `stop_labels::LIST_CANDIDATES_PAGE` entries, the reply's `data[1]`
-/// naming the slot the next call starts at, or at the table's end. Slots are
-/// never reused, so a cursor names the same place for svcmgr's lifetime.
+/// `stop_labels::LIST_CANDIDATES_PAGE` entries, or at the table's end, and
+/// the reply's `data[1]` is the next call's cursor ([`ListCursor::next`]).
+/// Slots are never reused, so a cursor names the same place for svcmgr's
+/// lifetime.
 pub(crate) fn handle_list_candidates(
-    cursor: u64,
+    cursor: ListCursor,
     state: &SvcmgrState,
     ctx: &RestartCtx,
     reply: &mut Reply,
@@ -236,16 +233,15 @@ pub(crate) fn handle_list_candidates(
         reply.set_status(stop_labels::UNAVAILABLE);
         return;
     }
-    let cursor = slot_of(cursor);
     let len = state.table.services.len();
     let mut words = [0u64; syscall_abi::MSG_DATA_WORDS_MAX];
     let mut count = 0usize;
-    let mut next = cursor.max(len);
-    for idx in cursor..len
+    let mut next = cursor.next(len);
+    for idx in cursor.slots(len)
     {
         if count >= stop_labels::LIST_CANDIDATES_PAGE
         {
-            next = idx;
+            next = cursor.next(idx);
             break;
         }
         let Some(svc) = state.table.services.get(idx)
@@ -303,22 +299,21 @@ pub(crate) fn handle_list_candidates(
 /// Slots are examined in table order from the cursor; a source whose SEND svcmgr cannot derive
 /// is logged and left out. The page ends at
 /// `svcmgr_labels::LIST_STOP_SOURCES_PAGE` entries, one per cap a message
-/// carries, the reply's `data[1]` naming the slot the next call starts at,
-/// or at the table's end. The reply moves each SEND out of svcmgr's
-/// `CSpace`; a reply that does not deliver deletes them.
-pub(crate) fn handle_list_stop_sources(cursor: u64, state: &SvcmgrState, reply: &mut Reply)
+/// carries, or at the table's end, and the reply's `data[1]` is the next
+/// call's cursor ([`ListCursor::next`]). The reply moves each SEND out of
+/// svcmgr's `CSpace`; a reply that does not deliver deletes them.
+pub(crate) fn handle_list_stop_sources(cursor: ListCursor, state: &SvcmgrState, reply: &mut Reply)
 {
-    let cursor = slot_of(cursor);
     let len = state.table.services.len();
     let mut words = [0u64; syscall_abi::MSG_DATA_WORDS_MAX];
     let mut caps = [0u64; svcmgr_labels::LIST_STOP_SOURCES_PAGE];
     let mut count = 0usize;
-    let mut next = cursor.max(len);
-    for idx in cursor..len
+    let mut next = cursor.next(len);
+    for idx in cursor.slots(len)
     {
         if count >= svcmgr_labels::LIST_STOP_SOURCES_PAGE
         {
-            next = idx;
+            next = cursor.next(idx);
             break;
         }
         let Some(svc) = state.table.services.get(idx)

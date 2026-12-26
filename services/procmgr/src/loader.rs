@@ -115,15 +115,13 @@ impl Drop for ScratchMapping
     }
 }
 
-/// Map a module memory cap read-only, whole, and return the mapping with its
-/// page count.
+/// Map the pages that hold the `len` bytes of the object in a module memory
+/// cap, read-only, and return the mapping.
 ///
-/// The mapping spans every page of the cap, its `CAP_INFO_MEMORY_SIZE` in whole
-/// pages, so the loader reads every byte of the image the cap holds, however
-/// large. A boot module's cap covers the module's pages, the last one's tail
-/// past the image included (`mint_module_memory_caps` in
-/// `core/kernel/src/cap/mod.rs`), and the ELF parsers bound every read by the
-/// image's own headers, so those tail bytes are never read as the image. The
+/// The mapping spans the pages the object's `len` bytes touch, not the whole
+/// cap, whose size is its holder's to choose, so what the mapping costs
+/// procmgr is bounded by the object's length. The last page's tail past the
+/// object is mapped with it, and the caller reads `len` bytes alone. The
 /// returned [`ScratchMapping`] owns the reservation; dropping it unmaps and
 /// releases the VA.
 ///
@@ -136,27 +134,39 @@ impl Drop for ScratchMapping
 /// # Errors
 /// `procmgr_errors::INSUFFICIENT_RIGHTS` when the read-only derivation fails;
 /// `procmgr_errors::MAP_FAILED` when the cap is not a Memory cap or holds no
-/// whole page; and [`ScratchMapping::map`]'s code when the reservation or the
-/// map of the whole cap fails.
-pub fn map_module(module_memory_cap: u64, self_aspace: u64) -> Result<(ScratchMapping, u64), u64>
+/// whole page; `procmgr_errors::INVALID_ARGUMENT` when `len` is zero or past
+/// the cap's pages; and [`ScratchMapping::map`]'s code when the reservation
+/// or the map fails.
+pub fn map_module(module_memory_cap: u64, self_aspace: u64, len: u64)
+-> Result<ScratchMapping, u64>
 {
     let module_ro = syscall::cap_derive(module_memory_cap, syscall::RIGHTS_MEM_MAP)
         .map_err(|_| procmgr_errors::INSUFFICIENT_RIGHTS)?;
     // A Memory cap's size is a whole number of pages; the division drops
     // nothing a map could reach.
-    let pages = syscall::cap_info(module_ro, syscall::CAP_INFO_MEMORY_SIZE)
+    let held = syscall::cap_info(module_ro, syscall::CAP_INFO_MEMORY_SIZE)
         .map_or(0, |size| size / PAGE_SIZE);
-    if pages == 0
+    let pages = len.div_ceil(PAGE_SIZE);
+    if held == 0 || pages == 0 || pages > held
     {
         let _ = syscall::cap_delete(module_ro);
-        return Err(procmgr_errors::MAP_FAILED);
+        return Err(
+            if held == 0
+            {
+                procmgr_errors::MAP_FAILED
+            }
+            else
+            {
+                procmgr_errors::INVALID_ARGUMENT
+            },
+        );
     }
     match ScratchMapping::map(self_aspace, module_ro, pages, syscall::MAP_FROM_CAP)
     {
         Ok(mut scratch) =>
         {
             scratch.set_owns_cap(module_ro);
-            Ok((scratch, pages))
+            Ok(scratch)
         }
         Err(code) =>
         {

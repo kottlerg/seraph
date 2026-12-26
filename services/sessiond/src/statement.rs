@@ -704,13 +704,17 @@ impl Sessiond
         let buffer = self.reader.run(self.session_creator, &opened, mode)?;
         let (sequence, pin) = (opened.sequence(), *opened.pin());
         drop(opened);
-        let judged = machine::judge(
-            &self.loaded,
-            &buffer,
-            (sequence, &pin),
-            self.named.test_seeds_held(),
-            &mut self.registry(),
-        )
+        // One bound on the new owners' writes together: this thread holds
+        // the reader's lock and the registry's until the last is made.
+        let judged = trust::bounded(|| {
+            machine::judge(
+                &self.loaded,
+                &buffer,
+                (sequence, &pin),
+                self.named.test_seeds_held(),
+                &mut self.registry(),
+            )
+        })
         .map_err(|unjudged| {
             std::os::seraph::log!(warn: "the configuration reader's records refused: {unjudged:?}");
             Refusal::Records

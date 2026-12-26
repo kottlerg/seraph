@@ -98,7 +98,8 @@ pub const SPACE_HELD: u64 = 20;
 /// installer root and the granted entries of a view
 /// (`process_table::view::INSTALLS_OPEN_MAX`, `GRANTED_MAX`), the
 /// verified-index handles of a process
-/// (`procmgr_labels::INDEX_HANDLES_PER_PROCESS`), the trust files of a
+/// (`procmgr_labels::INDEX_HANDLES_PER_PROCESS`), its tree creators
+/// (`procmgr_labels::TREE_CREATORS_PER_PROCESS`), the trust files of a
 /// directory and the roots of an anchor set (the handle's count,
 /// `objsig::SET_MAX`), and the regions and runs of a snapshot's layout
 /// (`procmgr_snapshot::ENTRIES_MAX`). Nothing the request took is kept.

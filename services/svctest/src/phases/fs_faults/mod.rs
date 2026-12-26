@@ -20,7 +20,8 @@
 //! the device drops leaves every cached sector of the run as it was
 //! (`run_write`). A write past a
 //! file's end over a removed file's clusters reads zeros in its gap (§ Label
-//! 4: `FS_WRITE`). Each case lives in its own directory, and its faults are
+//! 4: `FS_WRITE`), and a file write that fails gives back the clusters it
+//! took (`file_write`). Each case lives in its own directory, and its faults are
 //! armed on that directory's single sector, on its file's data sector, or on
 //! the cluster the directory grows into or `FS_MKDIR` takes.
 //!
@@ -44,6 +45,7 @@
 //! end, are read and written (`last_page`). Every case that ends a driver
 //! ends its own.
 
+mod file_write;
 mod last_page;
 mod own_memory;
 mod pressure;
@@ -126,6 +128,7 @@ pub fn fs_block_faults_phase(_: &Caps)
     mkdir_done_when_failed_entry_write_landed(&fs, &disk);
     mkdir_unsettled_keeps_its_cluster(&fs, &disk);
     mkdir_dropped_entry_write_frees_its_cluster(&fs, &disk);
+    file_write::failed_and_far_writes(&fs, &disk);
     error_replies_keep_driver_serving(&fs, &disk);
     revoked_block_cap_ends_driver(&mut fs, &disk);
     fs.stop();

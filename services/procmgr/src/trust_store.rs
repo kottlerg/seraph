@@ -8,7 +8,6 @@
 //! `trust-store` boot module (docs/signing.md § Trust Store).
 
 use crate::loader::map_module;
-use syscall_abi::PAGE_SIZE;
 
 /// Copy the store `len` bytes long that the Memory cap `cap` holds into
 /// procmgr's own memory, delete the cap, and parse the copy once. Returns the
@@ -45,19 +44,14 @@ pub fn receive(self_aspace: u64, cap: u64, len: u64) -> Option<objsig::TrustStor
 /// past the cap's pages, or the cap cannot be mapped.
 fn copy_out(self_aspace: u64, cap: u64, len: u64) -> Option<Vec<u8>>
 {
-    let (scratch, pages) = map_module(cap, self_aspace)
+    let scratch = map_module(cap, self_aspace, len)
         .inspect_err(|code| {
-            std::os::seraph::log!(error: "trust store cap not mapped: code={code}");
+            std::os::seraph::log!(
+                error: "trust store of {} not mapped: code={code}",
+                byte_size::ByteSize(len)
+            );
         })
         .ok()?;
-    if len == 0 || len > pages.saturating_mul(PAGE_SIZE)
-    {
-        std::os::seraph::log!(
-            error: "trust store length {} is not within its cap",
-            byte_size::ByteSize(len)
-        );
-        return None;
-    }
     let len = usize::try_from(len).ok()?;
     let mut copy = Vec::new();
     if copy.try_reserve_exact(len).is_err()
@@ -66,8 +60,8 @@ fn copy_out(self_aspace: u64, cap: u64, len: u64) -> Option<Vec<u8>>
         return None;
     }
     copy.resize(len, 0);
-    // SAFETY: `scratch` maps the cap's `pages` pages read-only at `va()` until
-    // it drops, after the read, and `len` is within them. Another holder of the
+    // SAFETY: `scratch` maps the pages of the cap's first `len` bytes read-only
+    // at `va()` until it drops, after the read. Another holder of the
     // cap may write them meanwhile; procmgr reaches them through this value
     // alone.
     let store = unsafe { shmem::PeerMemory::new(scratch.va() as *const u8, len) };

@@ -81,7 +81,7 @@ disjoint surfaces:
 | Surface | Granularity | Owner | Used for |
 |---|---|---|---|
 | Byte heap | Bytes | `std::sys::seraph::alloc` (the platform allocator behind `System` and the default global allocator) | `Box`, `Vec`, `String`, all `alloc`/`std` collections |
-| Page reservations | 4 KiB pages | `std::sys::seraph` | Foreign Memory mappings: MMIO, DMA, shmem, zero-copy file pages, ELF-load scratch, spawned-thread stacks, demand-paged or mapped at spawn, and spawned-thread IPC buffers, mapped at spawn |
+| Page reservations | 4 KiB pages | `std::sys::seraph` | Foreign Memory mappings: MMIO, DMA, shmem, lent file pages, ELF-load scratch, spawned-thread stacks, demand-paged or mapped at spawn, and spawned-thread IPC buffers, mapped at spawn |
 | Bootstrap cross-boundary VAs | 4 KiB pages | Process creator (kernel for init, init for memmgr/procmgr, procmgr for everyone else) | `ProcessInfo` page and `InitInfo` region, main-thread stack (with the demand-growth range `std::os::seraph::_start` registers inside its reservation), main-thread IPC buffer, main-thread TLS block |
 
 Each surface is independent of the others; their VA ranges do not
@@ -176,7 +176,7 @@ with no override the full `alloc` / `std` collections surface (`Box`, `Vec`, `St
 ### Page Reservations
 
 Foreign Memory caps (from devmgr for MMIO, from drivers for shmem
-buffers, from fs drivers for zero-copy file pages, from memmgr for
+buffers, from fs drivers for the file pages they lend, from memmgr for
 heap-disjoint allocations like long-lived DMA regions) are mapped into
 the process via the page-reservation allocator inside `std::sys::seraph`.
 
@@ -568,9 +568,10 @@ The userspace process abstraction itself is owned by
 [`architecture.md`](architecture.md) §"Kernel Primitives vs.
 Userspace Abstractions".
 
-File-backed access via `mmap()` does not exist. Zero-copy file access
-is via fs-driver IPC returning Memory caps for file pages, mapped by
-the client through the page-reservation allocator.
+File-backed access via `mmap()` does not exist. A filesystem driver
+lends a read's bytes in a page of their own, a copy charged to the client
+([fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md)
+§ Label 7), which the client maps through the page-reservation allocator.
 
 Lazy or demand backing of a reservation — mapping frames only on first
 access rather than up front — is a userspace-pager policy built on the

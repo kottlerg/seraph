@@ -1150,6 +1150,7 @@ dependencies = [
  "namespace-protocol",
  "objsig",
  "process-abi",
+ "recv-pool",
  "sessiond-config",
  "sessiond-owners",
  "sessiond-table",
@@ -1312,6 +1313,7 @@ dependencies = [
  "driver-binding",
  "elf",
  "fatfs-parse",
+ "fs-session",
  "hwrng-protocol",
  "iommu-core",
  "ipc",
@@ -1426,6 +1428,7 @@ dependencies = [
  "driver-binding",
  "ipc",
  "syscall",
+ "syscall-abi",
 ]
 
 [[package]]

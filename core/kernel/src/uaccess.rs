@@ -9,7 +9,9 @@
 //! forward to the arch `copy_user` primitive, which owns the SMAP (x86-64) / SUM
 //! (RISC-V) access window and is covered by the page-fault handlers' user-copy
 //! fixup: a fault on an unmapped or read-only user span returns
-//! [`SyscallError::InvalidAddress`] instead of panicking the kernel.
+//! [`SyscallError::InvalidAddress`] instead of panicking the kernel. So does an
+//! access to the caller's own device mapping that the bus refuses with an
+//! exception, which riscv64 raises and x86-64 does not (`COPY_REFUSED`).
 //!
 //! Every helper takes the user side as a [`UserSpan`], which only a check that
 //! the range lies in the user range makes (`crate::mm::user_span`), so no copy
@@ -34,12 +36,20 @@
 //! touch a page of device registers.
 
 use crate::mm::UserSpan;
+use crate::mm::paging::UserAccess;
 use crate::mm::user_span::Caller;
-#[cfg(not(test))]
 use syscall::SyscallError;
 
+/// What the arch `copy_user` returns, in place of the bytes not copied, for a
+/// copy whose user access the bus refused with an exception: an access to a
+/// device page the caller maps, at an address the device does not answer. The
+/// span is mapped and the access permitted, so no fault handler can resolve it
+/// and the syscall fails with `InvalidAddress`. No span is this long
+/// (`UserSpan`). riscv64 alone returns it: on x86-64 such an access completes,
+/// a read as all ones and a write without effect.
+pub const COPY_REFUSED: usize = usize::MAX;
+
 /// A recovered fault of a restartable user copy.
-#[cfg(not(test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UserCopyFault
 {
@@ -51,7 +61,6 @@ pub struct UserCopyFault
 }
 
 /// How a syscall handler whose user copy is restartable fails.
-#[cfg(not(test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestartableError
 {
@@ -82,6 +91,29 @@ fn fault_va(span: UserSpan<Caller>, left: usize) -> u64
         .wrapping_add(span.size().saturating_sub(left) as u64)
 }
 
+/// The outcome of a restartable copy of the whole of `span`, an `access` of
+/// user memory, for which the arch primitive returned `left`.
+///
+/// # Errors
+/// [`RestartableError::Faulted`] at the first byte not copied, or `Failed` with
+/// `InvalidAddress` for an access the bus refused ([`COPY_REFUSED`]).
+fn restartable_outcome(
+    span: UserSpan<Caller>,
+    left: usize,
+    access: UserAccess,
+) -> Result<(), RestartableError>
+{
+    match left
+    {
+        0 => Ok(()),
+        COPY_REFUSED => Err(RestartableError::Failed(SyscallError::InvalidAddress)),
+        left => Err(RestartableError::Faulted(UserCopyFault {
+            va: fault_va(span, left),
+            write: access == UserAccess::Store,
+        })),
+    }
+}
+
 /// The bytes of `words`, for a copy to user memory.
 #[cfg(not(test))]
 pub fn words_as_bytes(words: &[u64]) -> &[u8]
@@ -108,7 +140,7 @@ pub fn words_as_bytes_mut(words: &mut [u64]) -> &mut [u8]
 }
 
 /// The arch primitive's copy of `src` to `dst`: the bytes a fault left not
-/// copied, 0 when the copy completed.
+/// copied, 0 when the copy completed, [`COPY_REFUSED`] when the bus refused it.
 #[cfg(not(test))]
 fn copy_out(dst: UserSpan<Caller>, src: &[u8]) -> usize
 {
@@ -132,7 +164,8 @@ fn copy_in(dst: &mut [u8], src: UserSpan<Caller>) -> usize
 /// Copy `src` into the calling thread's memory at `dst`, of `src`'s size.
 ///
 /// # Errors
-/// `InvalidAddress`: the user span faulted during the copy.
+/// `InvalidAddress`: the user span faulted during the copy, or the bus refused
+/// an access to it.
 #[cfg(not(test))]
 pub fn copy_to_user(dst: UserSpan<Caller>, src: &[u8]) -> Result<(), SyscallError>
 {
@@ -146,8 +179,8 @@ pub fn copy_to_user(dst: UserSpan<Caller>, src: &[u8]) -> Result<(), SyscallErro
 /// Copy the calling thread's memory at `src` into `dst`, of `src`'s size.
 ///
 /// # Errors
-/// `InvalidAddress`: the user span faulted during the copy, after which an
-/// unspecified prefix of `dst` is written.
+/// `InvalidAddress`: the user span faulted during the copy, or the bus refused
+/// an access to it, after which an unspecified prefix of `dst` is written.
 #[cfg(not(test))]
 pub fn copy_from_user(dst: &mut [u8], src: UserSpan<Caller>) -> Result<(), SyscallError>
 {
@@ -159,7 +192,8 @@ pub fn copy_from_user(dst: &mut [u8], src: UserSpan<Caller>) -> Result<(), Sysca
 }
 
 /// [`copy_to_user`], reporting a fault on the user destination as
-/// [`RestartableError::Faulted`] with its address.
+/// [`RestartableError::Faulted`] with its address, and a refused access as
+/// [`RestartableError::Failed`].
 ///
 /// The caller's syscall MUST have made no change visible outside the call
 /// before the copy, since the dispatcher re-executes it from the start when
@@ -167,33 +201,20 @@ pub fn copy_from_user(dst: &mut [u8], src: UserSpan<Caller>) -> Result<(), Sysca
 #[cfg(not(test))]
 pub fn copy_to_user_restartable(dst: UserSpan<Caller>, src: &[u8]) -> Result<(), RestartableError>
 {
-    match copy_out(dst, src)
-    {
-        0 => Ok(()),
-        left => Err(RestartableError::Faulted(UserCopyFault {
-            va: fault_va(dst, left),
-            write: true,
-        })),
-    }
+    restartable_outcome(dst, copy_out(dst, src), UserAccess::Store)
 }
 
 /// [`copy_from_user`], reporting a fault on the user source as
-/// [`RestartableError::Faulted`] with its address. The caller's syscall is
-/// bound as for [`copy_to_user_restartable`].
+/// [`RestartableError::Faulted`] with its address, and a refused access as
+/// [`RestartableError::Failed`]. The caller's syscall is bound as for
+/// [`copy_to_user_restartable`].
 #[cfg(not(test))]
 pub fn copy_from_user_restartable(
     dst: &mut [u8],
     src: UserSpan<Caller>,
 ) -> Result<(), RestartableError>
 {
-    match copy_in(dst, src)
-    {
-        0 => Ok(()),
-        left => Err(RestartableError::Faulted(UserCopyFault {
-            va: fault_va(src, left),
-            write: false,
-        })),
-    }
+    restartable_outcome(src, copy_in(dst, src), UserAccess::Load)
 }
 
 /// The calling thread's address space, for a copy through
@@ -279,5 +300,29 @@ mod tests
         assert_eq!(at(0x1_4000, 0x20), 0x1_4000);
         assert_eq!(at(0x1_4ff0, 0x10), 0x1_5000);
         assert_eq!(at(0x1_4000, 1), 0x1_401f);
+    }
+
+    // Defect guarded: a refused device access reported as a fault is delivered
+    // to the thread's pager, which finds the page mapped and resumes the
+    // syscall to be refused again, without end.
+    #[test]
+    fn a_refused_access_fails_the_call_and_a_fault_names_its_address()
+    {
+        let span = UserSpan::new(0x1_4000, 0x20).unwrap();
+        for access in [UserAccess::Load, UserAccess::Store]
+        {
+            assert_eq!(restartable_outcome(span, 0, access), Ok(()));
+            assert_eq!(
+                restartable_outcome(span, COPY_REFUSED, access),
+                Err(RestartableError::Failed(SyscallError::InvalidAddress))
+            );
+            assert_eq!(
+                restartable_outcome(span, 0x20, access),
+                Err(RestartableError::Faulted(UserCopyFault {
+                    va: 0x1_4000,
+                    write: access == UserAccess::Store,
+                }))
+            );
+        }
     }
 }

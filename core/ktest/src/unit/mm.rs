@@ -35,11 +35,13 @@
 //! maps segment caps read-only through `mem_map`.
 
 use syscall::{
-    MAP_READ, MAP_WRITABLE, RIGHTS_ALL, cap_copy, cap_create_aspace, cap_create_cspace, cap_delete,
-    cap_derive, cap_info, cap_info_memory_mappings, mem_map, mem_unmap,
+    MAP_READ, MAP_WRITABLE, RIGHTS_ALL, RIGHTS_MEM_MAP_RW, cap_copy, cap_create_aspace,
+    cap_create_cspace, cap_delete, cap_derive, cap_info, cap_info_memory_mappings, mem_map,
+    mem_unmap,
 };
 use syscall_abi::{
-    CAP_INFO_MEMORY_PHYS_BASE, CAP_INFO_MEMORY_SIZE, PAGE_SIZE, SyscallError, USER_VA_FLOOR,
+    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_PHYS_BASE, CAP_INFO_MEMORY_SIZE, PAGE_SIZE,
+    SyscallError, USER_VA_FLOOR,
 };
 
 use crate::page_view::{SpaceView, frame_tag, is_mapped, tag_frame};
@@ -319,6 +321,89 @@ pub fn memory_merge_shared_object_refused(ctx: &TestContext) -> TestResult
     if sizes_parent_case != halves || sizes_tail_case != halves
     {
         return Err("mm::memory_merge_shared_object_refused: a refused merge changed a size");
+    }
+    Ok(())
+}
+
+/// 1 ms polls, about 2 s, that wait for a deleted `CSpace` to return its pages
+/// to the ledger; stretched past [`crate::UNSCALED_CPUS`] CPUs through
+/// [`crate::scaled_polls`].
+const LEDGER_POLLS: u32 = 2000;
+
+/// The `available_bytes` of the Memory object `cap` names.
+fn memory_available(cap: u64, case: &'static str) -> Result<u64, &'static str>
+{
+    cap_info(cap, CAP_INFO_MEMORY_AVAILABLE).map_err(|_| case)
+}
+
+/// A split through a capability without Retype keeps the ledger of the object
+/// it names, so `mem_map` never reaches a kernel object still live in it
+/// (core/kernel/docs/syscalls.md § `SYS_MEMORY_SPLIT`).
+///
+/// Two one-page `CSpace`s are retyped from a three-page piece, whose
+/// capability is then deleted, which leaves the object to a derivation with Map
+/// and Write alone. The derivation is split above the two, and the lower
+/// `CSpace` is deleted. The upper one still lies on page 1, so a map of that
+/// page is refused. A ledger that kept the tail's page would take the free for
+/// the last one, set the retype cursor back, and let the map reach the live
+/// `CSpace`. Once the second `CSpace` is deleted too, the halves merge back
+/// with their whole ledger.
+///
+/// The three pages stay with the derivation, whose object no capability can
+/// retype again: it does not merge with `memory_base`, whose rights differ, and
+/// it is not deleted, since its object owns its frames and no allocator takes
+/// them back after boot.
+pub fn memory_split_without_retype_keeps_ledger(ctx: &TestContext) -> TestResult
+{
+    const CASE: &str = "mm::memory_split_without_retype_keeps_ledger: setup failed";
+    const PAGES: u64 = 3;
+    let size = cap_info(ctx.memory_base, CAP_INFO_MEMORY_SIZE).map_err(|_| CASE)?;
+    let keep = size.checked_sub(PAGES * PAGE_SIZE).ok_or(CASE)?;
+    let piece = syscall::memory_split(ctx.memory_base, keep).map_err(|_| CASE)?;
+    let low = cap_create_cspace(piece, 1).map_err(|_| CASE)?;
+    let high = cap_create_cspace(piece, 1).map_err(|_| CASE)?;
+    let narrow = cap_derive(piece, RIGHTS_MEM_MAP_RW).map_err(|_| CASE)?;
+    cap_delete(piece).map_err(|_| CASE)?;
+
+    let tail = syscall::memory_split(narrow, 2 * PAGE_SIZE)
+        .map_err(|_| "mm::memory_split_without_retype_keeps_ledger: the split was refused")?;
+    let after_split = memory_available(narrow, CASE)?;
+    let tail_after_split = memory_available(tail, CASE)?;
+    cap_delete(low).map_err(|_| CASE)?;
+    let page = after_split.saturating_add(PAGE_SIZE);
+    crate::spawn::wait_memory_baseline(narrow, page, crate::scaled_polls(LEDGER_POLLS))?;
+    // Page 1 holds the live `high`.
+    // SAFETY: `TEST_VA` is a scratch VA (crate docs § Scratch VAs), off every
+    // Rust object and IPC page of ktest; a kernel that took the map would leave
+    // a read-only view of the page there, which nothing reads.
+    let mapped = unsafe { mem_map(narrow, ctx.aspace_cap, TEST_VA, 1, 1, MAP_READ) };
+    if mapped.is_ok()
+    {
+        // SAFETY: TEST_VA is the scratch page just mapped, which no reference
+        // reaches.
+        unsafe { mem_unmap(ctx.aspace_cap, TEST_VA, 1) }.map_err(|_| CASE)?;
+        return Err(
+            "mm::memory_split_without_retype_keeps_ledger: a live kernel object was mapped",
+        );
+    }
+    if mapped != Err(SyscallError::InvalidArgument as i64)
+    {
+        return Err("mm::memory_split_without_retype_keeps_ledger: wrong refusal of the map");
+    }
+    if (after_split, tail_after_split) != (0, PAGE_SIZE)
+    {
+        return Err(
+            "mm::memory_split_without_retype_keeps_ledger: the split kept the tail's bytes",
+        );
+    }
+
+    cap_delete(high).map_err(|_| CASE)?;
+    crate::spawn::wait_memory_baseline(narrow, 2 * PAGE_SIZE, crate::scaled_polls(LEDGER_POLLS))?;
+    syscall::memory_merge(narrow, tail)
+        .map_err(|_| "mm::memory_split_without_retype_keeps_ledger: the halves did not merge")?;
+    if memory_available(narrow, CASE)? != PAGES * PAGE_SIZE
+    {
+        return Err("mm::memory_split_without_retype_keeps_ledger: the merge lost the ledger");
     }
     Ok(())
 }

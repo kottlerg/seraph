@@ -476,6 +476,13 @@ writes device memory: a page no leaf maps with the access takes the fault path a
 whose leaf maps device memory or a frame above the top of RAM fails the syscall with
 `InvalidAddress` at once, which no handler's reply changes.
 
+The other user copies are accesses through the caller's own mapping, so a buffer on a device page
+the caller maps is read or written there. When the device answers no access at an address, what the
+copy does follows the architecture: on riscv64 the access raises a load or store access fault, and
+the syscall fails with `InvalidAddress` at once, with no delivery, since the page is mapped with the
+access and no handler can change the outcome; on x86-64 the access completes, a read as all ones and
+a write without effect, and the copy goes on.
+
 A buffer that does not lie wholly in the user range `[USER_VA_FLOOR, user_va_top())`
 ([memory-model.md](memory-model.md) § Userspace Layout) fails the syscall with `InvalidAddress`
 before any copy, and no fault reaches the handler: no page outside that range can be mapped. Within

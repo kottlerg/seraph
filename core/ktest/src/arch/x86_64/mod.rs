@@ -170,6 +170,11 @@ pub fn msi_message_plausible(address: u64, data: u64) -> bool
 /// [`MMIO_PROBE_OFFSET`], reads back the selector.
 pub const MMIO_PROBE_PHYS: u64 = 0xFEC0_0000;
 
+/// Whether an access to an address of a device page that no device answers
+/// raises an exception: not on x86-64, where a read returns all ones and a
+/// write has no effect.
+pub const UNASSIGNED_ACCESS_FAULTS: bool = false;
+
 /// Byte offset of the side-effect-free register in the [`MMIO_PROBE_PHYS`] page.
 pub const MMIO_PROBE_OFFSET: usize = 0;
 

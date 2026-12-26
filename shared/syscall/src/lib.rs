@@ -1101,8 +1101,9 @@ pub unsafe fn mem_protect(
 /// so any in-range page-aligned offset is acceptable).
 ///
 /// The parent (`memory_cap`) stays in its slot; its `size` shrinks to
-/// `split_offset` and, when it carries `RETYPE`, its `available_bytes`
-/// debits by the carved length. A new
+/// `split_offset`, and the carved length moves from its `available_bytes` to
+/// the tail's whatever rights `memory_cap` has, unless the region was minted
+/// without `RETYPE`, where both stay 0. A new
 /// child cap covering `[base + split_offset, base + orig_size)` is
 /// inserted in the caller's `CSpace` as a derivation sibling of the
 /// parent. Returns the tail's capability handle (slot index plus generation).
@@ -1147,7 +1148,8 @@ pub fn memory_split(memory_cap: u64, split_offset: u64) -> Result<u64, i64>
 /// `parent_cap`'s slot stays valid; its `size` and `available_bytes`
 /// grow to cover the absorbed tail. `tail_cap`'s slot is freed; the tail
 /// `MemoryObject` is dec-ref'd without buddy-freeing the underlying
-/// physical region (parent now covers it).
+/// physical region (parent now covers it), and a create call that resolved
+/// `tail_cap` before the merge fails with `OutOfMemory`.
 ///
 /// Used by memmgr to merge a run joining its free pool with each adjacent
 /// pooled run.

@@ -1064,10 +1064,60 @@ pub fn retype_allocate(memory: &MemoryObject, bytes: u64) -> Result<u64, Syscall
 ///
 /// Caller must hold either `memory.read_lock()` or `memory.write_lock()` so
 /// the cap's `size` cannot change under the reader.
-#[cfg(not(test))]
 pub fn current_bump(memory: &MemoryObject) -> u64
 {
     memory.allocator.bump_offset.load(Ordering::Acquire)
+}
+
+/// The `available_bytes` of a virgin tail of `tail_size` bytes of `memory`'s
+/// region: `tail_size` when `memory` is retypable, 0 when it was minted
+/// without `Retype` (§ `MemoryObject::available_bytes`).
+///
+/// The object decides, never the rights of the capability a split or a merge
+/// came through: a derived capability can lack `Retype` while it names an
+/// object that other capabilities retyped, and a tail left counted in that
+/// object's ledger would let a free drain it with an object still live
+/// ([`credit_freed`]). The bytes available and the bytes under live retypes of
+/// a retypable object sum to its size, and every live retype lies below the
+/// bump cursor, so one of the two is non-zero for it; both stay 0 for the
+/// other kind, whose retypes all fail.
+///
+/// Both sides of a split and a merge read it: `sys_memory_split` moves this
+/// many bytes from `memory` to the tail, and `sys_memory_merge` accepts only a
+/// tail that has them.
+///
+/// # Locking
+///
+/// Caller holds `memory.write_lock()`, which excludes every change of the two.
+pub fn virgin_tail_available(memory: &MemoryObject, tail_size: u64) -> u64
+{
+    if memory.available_bytes.load(Ordering::Acquire) != 0 || current_bump(memory) != 0
+    {
+        tail_size
+    }
+    else
+    {
+        0
+    }
+}
+
+/// Move the whole ledger of `tail`, a virgin object that a merge consumes, to
+/// `parent`, which covers `tail`'s region from then on.
+///
+/// A retype that pinned `tail` through its capability before the merge freed
+/// the slot runs [`retype_allocate`] on it afterwards. It finds no byte
+/// available and fails with `OutOfMemory`, so nothing is carved in the region
+/// behind `parent`'s cursor.
+///
+/// # Locking
+///
+/// Caller holds the `write_lock()` of both objects.
+pub fn absorb_tail_ledger(parent: &MemoryObject, tail: &MemoryObject)
+{
+    let moved = tail.available_bytes.swap(0, Ordering::AcqRel);
+    // The parent's bytes and the tail's lie in one region, whose size bounds
+    // the sum.
+    parent.available_bytes.fetch_add(moved, Ordering::AcqRel);
 }
 
 /// Return `bytes` to `memory`'s region. Zeroes the slot (§ Freed bytes in
@@ -1895,6 +1945,79 @@ mod tests
             slot_count: core::sync::atomic::AtomicU32::new(0),
         };
         (buf, memory)
+    }
+
+    /// Split `tail_size` bytes off `memory`'s ledger and size, as
+    /// `sys_memory_split` does under the write lock, and return the bytes
+    /// available the tail gets.
+    fn split_ledger(memory: &mut MemoryObject, tail_size: u64) -> u64
+    {
+        let moved = virgin_tail_available(memory, tail_size);
+        memory.size -= tail_size;
+        memory.available_bytes.fetch_sub(moved, Ordering::AcqRel);
+        moved
+    }
+
+    // Defect caught: a split that left the tail's bytes counted in the parent
+    // (its capability lacked Retype) made a later free look like the last one.
+    // The cursor reset to 0 under a live object, whose page a map then reached.
+    #[test]
+    fn a_free_after_a_split_keeps_the_cursor_over_the_object_still_live()
+    {
+        let p = PAGE_SIZE as u64;
+        let (_buf, mut memory) = host_region(3);
+        let low = retype_allocate(&memory, p).unwrap();
+        let high = retype_allocate(&memory, p).unwrap();
+        assert_eq!((low, high), (0, p));
+        assert_eq!(split_ledger(&mut memory, p), p);
+        assert_eq!(memory.available_bytes.load(Ordering::Acquire), 0);
+
+        free(&memory, low, p);
+        assert_eq!(current_bump(&memory), 2 * p);
+        free(&memory, high, p);
+        assert_eq!(current_bump(&memory), 0);
+        assert_eq!(memory.available_bytes.load(Ordering::Acquire), 2 * p);
+    }
+
+    // Defect caught: a tail given bytes its region was never minted with (a
+    // firmware table becomes retypable), or a wrapped ledger in the parent; and
+    // a retypable parent with nothing left available taken for such a region.
+    #[test]
+    fn a_tail_is_as_retypable_as_the_object_it_is_split_from()
+    {
+        let p = PAGE_SIZE as u64;
+        let (_buf, mut firmware) = host_region(2);
+        firmware.available_bytes.store(0, Ordering::Release);
+        assert_eq!(split_ledger(&mut firmware, p), 0);
+        assert_eq!(firmware.available_bytes.load(Ordering::Acquire), 0);
+
+        // Every byte below the split point is retyped, and none is available
+        // once the tail is gone: a second tail merged back is still a full one.
+        let (_buf, mut memory) = host_region(2);
+        retype_allocate(&memory, p).unwrap();
+        assert_eq!(split_ledger(&mut memory, p), p);
+        assert_eq!(memory.available_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(virgin_tail_available(&memory, p), p);
+    }
+
+    // Defect caught: a create call that pinned the tail before the merge
+    // consumed it still carved an object there, behind the parent's cursor.
+    #[test]
+    fn a_retype_of_a_merged_tail_finds_nothing_to_carve()
+    {
+        let p = PAGE_SIZE as u64;
+        let (_buf, parent) = host_region(2);
+        let (_tail_buf, tail) = host_region(1);
+        absorb_tail_ledger(&parent, &tail);
+        assert_eq!(parent.available_bytes.load(Ordering::Acquire), 3 * p);
+        for bytes in [96, p]
+        {
+            assert_eq!(
+                retype_allocate(&tail, bytes),
+                Err(SyscallError::OutOfMemory)
+            );
+        }
+        assert_eq!(current_bump(&tail), 0);
     }
 
     #[test]

@@ -469,7 +469,14 @@ pub struct MemoryObject
     /// mint without `Retype` (docs/capability-model.md § Memory) and never take
     /// part in retype or auto-reclaim.
     /// `retype_allocate` debits this; `dealloc_object` auto-reclaim credits
-    /// it back.
+    /// it back. `sys_memory_split` moves a tail's bytes from the parent's to the
+    /// tail's, and `sys_memory_merge` moves them back, by the object's own state
+    /// and never by the rights of the slot it came through
+    /// (`retype::virgin_tail_available`).
+    ///
+    /// This and the bytes under live retypes sum to `size` for a retypable
+    /// object; `credit_freed` takes the two being equal as proof that no retype
+    /// is live.
     pub available_bytes: AtomicU64,
     /// `true` if this Memory cap is responsible for returning `[base, base + size)`
     /// to the buddy allocator on final destruction. Buddy-backed RAM caps and the

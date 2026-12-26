@@ -206,13 +206,13 @@ the mount at a path in this order:
    request ends the unmount: `restore_mount` puts the record back, and its death queue back in
    the watch set, and vfsd replies `BUSY`. When the mount's disk was lost meanwhile, vfsd then
    unmounts the mount as the loss does (§ Driver death and device loss) and replies `NO_MOUNT`.
-3. Otherwise, whether the driver answered `SUCCESS` (it has released every open and exits),
-   anything else, or nothing in time, tear the driver down without relying on it: retire
-   the grant that the record's `grant` cap names, its block regions with it (§ Revocation), so
-   the driver reaches the disk no more; revoke and delete its `endpoint`, which invalidates every cap derived from it (§ Revocation) and stops a driver
-   still receiving; wait, bounded, for the death on the record's `death_queue`; then send
-   `DESTROY_PROCESS` on the record's `process`, which a driver that exited takes as a no-op, and
-   delete the process handle and the death queue.
+3. Otherwise, whether the driver answered `SUCCESS` (it has released every open and exits), anything
+   else, or nothing in time, tear the driver down without relying on it: retire the grant that the
+   record's `grant` cap names, its block regions with it (§ Revocation), so the driver reaches the
+   disk no more; revoke and delete its `endpoint`, which invalidates every cap derived from it (§
+   Revocation) and stops a driver still receiving; wait, bounded, for the death on the record's
+   `death_queue`; then send `DESTROY_PROCESS` on the record's `process`, which a driver that exited
+   takes as a no-op, and delete the process handle and the death queue.
 4. `remove_mount` the record. When the node stays visible because a mount below it remains, it
    is now a synthetic intermediate with no fall-through cap (`needs_fallthrough`); vfsd walks the
    root mount for it as an install walks for the intermediates it makes visible, each lookup
@@ -297,16 +297,16 @@ restarted: its driver's death ends vfsd (§ Driver death and device loss).
 - **Begin.** In the hold that takes the death, the watch thread charges the budget and holds the
   mount *restarting* (`VfsdRootBackend::begin_restart`), and takes its death queue out of the set.
   While restarting, the mount is crossed by no lookup and its name stays visible: a lookup that
-  would cross it is answered `IoError`, never resolved through the root filesystem, an `UNMOUNT`
-  of it is answered `NO_MOUNT` and a `MOUNT` at its path `TABLE_FULL`, as during a removal, and
-  a disk's loss passes it. The watch thread then tears the dead instance down: it retires the
-  grant that the record's `grant` cap names, the block regions registered through it with it
-  (§ Revocation); revokes and deletes the driver's service endpoint, which invalidates every cap derived from it, every cap a
-  client holds through the mount among them, so each fails closed; and destroys what is left of the
-  process and deletes its handle and death queue, and ends every session's endpoint to the dead
-  instance (§ Per-session driver endpoints). It starts the new driver on a thread of its own,
-  since that start reads the root filesystem and can block, while the watch thread must stay free
-  to see the root's death and a disk's loss.
+  would cross it is answered `IoError`, never resolved through the root filesystem, an `UNMOUNT` of
+  it is answered `NO_MOUNT` and a `MOUNT` at its path `TABLE_FULL`, as during a removal, and a
+  disk's loss passes it. The watch thread then tears the dead instance down: it retires the grant
+  that the record's `grant` cap names, the block regions registered through it with it (§
+  Revocation); revokes and deletes the driver's service endpoint, which invalidates every cap
+  derived from it, every cap a client holds through the mount among them, so each fails closed; and
+  destroys what is left of the process and deletes its handle and death queue, and ends every
+  session's endpoint to the dead instance (§ Per-session driver endpoints). It starts the new driver
+  on a thread of its own, since that start reads the root filesystem and can block, while the watch
+  thread must stay free to see the root's death and a disk's loss.
 - **Start.** The restart thread checks that the disk is not removed, cuts off the dead driver's
   grant when the watch thread's cut-off of it failed (§ Revocation), registers the partition's range
   (`first_lba`, `length_lba`) again through the disk's whole-disk cap, a new grant, and starts a

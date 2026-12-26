@@ -421,18 +421,18 @@ The supported failure-handling primitives are:
   § Loss of the block device). The driver's exit is then an fs-driver
   crash, as above, unless the request was an `FS_UNMOUNT`, which
   replies success and ends as an unmount (§ Driver exit there).
-- **Unmount.** `UNMOUNT`, on a badge carrying `MOUNT_AUTHORITY`, removes a
-  mount below `/`. vfsd stops resolving lookups across it and sends the
-  driver `FS_UNMOUNT`; the driver refuses an unforced unmount `BUSY`
+- **Unmount.** `UNMOUNT`, on a badge carrying `MOUNT_AUTHORITY`, removes
+  a mount below `/`. vfsd stops resolving lookups across it and sends
+  the driver `FS_UNMOUNT`; the driver refuses an unforced unmount `BUSY`
   while a file is open, and the mount is kept. Otherwise vfsd tears the
-  driver down without relying on its answer: it retires the
-  partition grant, revokes the driver's namespace endpoint, waits a bounded
-  time for the driver's death and destroys its process. The endpoint's revocation
-  cascades through the kernel derivation graph and invalidates every cap
-  derived from it: vfsd's caps for the mount, the `MOUNT` caller's copy,
-  and every node cap, open file and working directory a client holds
-  through the mount. This is the supported primitive for "tear down a
-  mount"; the sequence is owned by
+  driver down without relying on its answer: it retires the partition
+  grant, revokes the driver's namespace endpoint, waits a bounded time
+  for the driver's death and destroys its process. The endpoint's
+  revocation cascades through the kernel derivation graph and
+  invalidates every cap derived from it: vfsd's caps for the mount, the
+  `MOUNT` caller's copy, and every node cap, open file and working
+  directory a client holds through the mount. This is the supported
+  primitive for "tear down a mount"; the sequence is owned by
   [`services/vfsd/docs/namespace-composition.md`](../services/vfsd/docs/namespace-composition.md)
   § Unmount.
 - **Fall-through after an unmount.** The unmounted path resolves

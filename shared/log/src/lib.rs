@@ -117,22 +117,32 @@ pub const LOG_CALL_TIMEOUT_MS: u32 = 5000;
 pub const LOG_CALL_UNANSWERED_TIMEOUT_MS: u32 = 10;
 
 /// The latest answer, in milliseconds after its call, that a process whose
-/// progress goes before its log lines ([`set_no_wait`]) takes as prompt: a
-/// later one costs its [`Patience`] the time waited, as no answer does.
+/// progress goes before its log lines ([`set_no_wait`]) takes as prompt, and
+/// what a prompt answer gives its [`Patience`] back. Every call takes the
+/// time it waited off that patience, so a later answer costs what no answer
+/// does.
 pub const LOG_CALL_PROMPT_MS: u32 = 1000;
 
 /// How long the process still waits for a log receiver that does not answer:
 /// [`LOG_CALL_TIMEOUT_MS`] at first, less the time each call without a valid
 /// answer waited, whatever ended it, but at least
 /// [`LOG_CALL_UNANSWERED_TIMEOUT_MS`]. No call waits longer. A valid answer
-/// restores it whole, however late it came, but for a late one in a process
-/// that does not wait on the log ([`LOG_CALL_PROMPT_MS`]), and so does the
-/// start of a new receiver ([`receiver_restarted`]).
+/// restores it whole, however late it came, and so does the start of a new
+/// receiver ([`receiver_restarted`]).
 ///
 /// So a receiver that answers nothing costs a process
 /// [`LOG_CALL_TIMEOUT_MS`] in all, however its waits are split among calls
 /// and threads, and then the short bound a call; one that answers late loses
-/// no line. Process-wide because every thread of a process logs on the same
+/// no line.
+///
+/// In a process that does not wait on the log ([`set_no_wait`]) an answer
+/// restores nothing whole: every call takes its wait off, and a prompt answer
+/// gives [`LOG_CALL_PROMPT_MS`] back. Calls made one after another then wait
+/// [`LOG_CALL_TIMEOUT_MS`] in all, [`LOG_CALL_PROMPT_MS`] more for each
+/// prompt answer, and the short bound a call, in whatever order and to
+/// whichever thread the receiver answers.
+///
+/// Process-wide because every thread of a process logs on the same
 /// badged endpoint, so a receiver silent to one thread is answering none.
 ///
 /// One word, so each change is one atomic step: the milliseconds left in bits
@@ -153,7 +163,7 @@ impl Patience
         Self(AtomicU64::new(LOG_CALL_TIMEOUT_MS as u64))
     }
 
-    /// The word a call begins with, which [`Patience::charge`] takes back.
+    /// The word a call begins with, which [`Patience::settle`] takes back.
     fn begin(&self) -> u64
     {
         self.0.load(Ordering::Relaxed)
@@ -179,15 +189,20 @@ impl Patience
     }
 
     /// Take the `waited_ms` of a call that began with the word `began` off
-    /// what is left, unless the patience was restored since the call began.
-    fn charge(&self, began: u64, waited_ms: u64)
+    /// what is left and give `back_ms` back, unless the patience was restored
+    /// since the call began.
+    fn settle(&self, began: u64, waited_ms: u64, back_ms: u32)
     {
         let _ = self
             .0
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
                 let left = (word & PATIENCE_MS)
                     .saturating_sub(waited_ms)
-                    .max(u64::from(LOG_CALL_UNANSWERED_TIMEOUT_MS));
+                    .saturating_add(u64::from(back_ms))
+                    .clamp(
+                        u64::from(LOG_CALL_UNANSWERED_TIMEOUT_MS),
+                        u64::from(LOG_CALL_TIMEOUT_MS),
+                    );
                 (word & !PATIENCE_MS == began & !PATIENCE_MS)
                     .then_some((word & !PATIENCE_MS) | left)
             });
@@ -301,9 +316,9 @@ struct Limits<'a>
 {
     /// The process's patience, which the call's outcome changes.
     patience: &'a Patience,
-    /// Whether an answer later than [`LOG_CALL_PROMPT_MS`] costs the patience
-    /// its wait ([`set_no_wait`]).
-    late_costs: bool,
+    /// Whether the process does not wait on the log ([`set_no_wait`]), so an
+    /// answer does not restore its patience whole.
+    no_wait: bool,
     /// The span of the message the call is made for.
     span: Span,
     /// The time left of the calling thread's call deadline, `None` for none.
@@ -313,9 +328,11 @@ struct Limits<'a>
 /// One call made by `call`, given its bound in milliseconds: the least of the
 /// patience, the rest of the message's span and the thread's call deadline.
 /// `None`, with no call made, once the span or the deadline has passed. The
-/// valid answer `call` returns restores the patience and clears
-/// [`DRAIN_RAN_OUT`]; a call without one, or answered late where that costs,
-/// takes the time it waited off the patience. `now_us` is the clock.
+/// valid answer `call` returns clears [`DRAIN_RAN_OUT`] and restores the
+/// patience; a call without one, and every call of a process that does not
+/// wait on the log, takes the time it waited off the patience, to which a
+/// prompt answer there gives [`LOG_CALL_PROMPT_MS`] back. `now_us` is the
+/// clock.
 fn bounded<T>(
     limits: &Limits<'_>,
     now_us: impl Fn() -> u64,
@@ -331,18 +348,19 @@ fn bounded<T>(
     }
     let answer = call(bound);
     let waited_ms = now_us().saturating_sub(begun_us) / 1000;
-    let late = limits.late_costs && waited_ms > u64::from(LOG_CALL_PROMPT_MS);
     if answer.is_some()
     {
         DRAIN_RAN_OUT.store(false, Ordering::Relaxed);
     }
-    if answer.is_some() && !late
+    if answer.is_some() && !limits.no_wait
     {
         limits.patience.restore();
     }
     else
     {
-        limits.patience.charge(began, waited_ms);
+        let prompt = answer.is_some() && waited_ms <= u64::from(LOG_CALL_PROMPT_MS);
+        let back_ms = if prompt { LOG_CALL_PROMPT_MS } else { 0 };
+        limits.patience.settle(began, waited_ms, back_ms);
     }
     answer
 }
@@ -365,7 +383,7 @@ unsafe fn bounded_call(
 {
     let limits = Limits {
         patience: &PATIENCE,
-        late_costs: NO_WAIT.load(Ordering::Relaxed),
+        no_wait: NO_WAIT.load(Ordering::Relaxed),
         span,
         left: time_left(),
     };
@@ -457,11 +475,12 @@ fn now_us() -> u64
 static NO_WAIT: AtomicBool = AtomicBool::new(false);
 
 /// Make every log call of the process send its message once: a message logd
-/// refuses `WINDOW_FULL` is dropped and counted, never waited on, and an
-/// answer later than [`LOG_CALL_PROMPT_MS`] costs the process's patience the
-/// time it took ([`Patience`]), so a logd that answers every call late costs
-/// it [`LOG_CALL_TIMEOUT_MS`] in all, and then
-/// [`LOG_CALL_UNANSWERED_TIMEOUT_MS`] a call. For a
+/// refuses `WINDOW_FULL` is dropped and counted, never waited on, and every
+/// call costs the process's patience the time it waited, of which an answer
+/// within [`LOG_CALL_PROMPT_MS`] gives that much back ([`Patience`]). So
+/// whatever logd answers, the process's calls, one after another, wait
+/// [`LOG_CALL_TIMEOUT_MS`] in all, [`LOG_CALL_PROMPT_MS`] more for each
+/// prompt answer, and [`LOG_CALL_UNANSWERED_TIMEOUT_MS`] a call. For a
 /// service logd's own progress waits on (procmgr, which logd calls), whose
 /// progress goes before its log lines.
 /// Called once at start; there is no way back.
@@ -2805,7 +2824,7 @@ mod tests
         {
             let limits = Limits {
                 patience,
-                late_costs: self.no_wait,
+                no_wait: self.no_wait,
                 span: self.span(),
                 left: None,
             };
@@ -2832,7 +2851,7 @@ mod tests
         // the time it waited.
         let limits = Limits {
             patience: &patience,
-            late_costs: false,
+            no_wait: false,
             span: receiver.span(),
             left: Some(Duration::from_secs(1)),
         };
@@ -2888,11 +2907,76 @@ mod tests
             receiver.message(&patience, 1500, Some(()));
         }
         assert_eq!(receiver.bounds(), [LOG_CALL_UNANSWERED_TIMEOUT_MS; 3]);
-        // A prompt answer gives the whole patience back.
-        assert!(receiver.message(&patience, 1, Some(())));
+        // A prompt answer gives a second back, and an idle logd's answers the
+        // whole patience.
+        for _ in 0..7
+        {
+            assert!(receiver.message(&patience, 0, Some(())));
+        }
+        assert_eq!(receiver.bounds(), [10, 1010, 2010, 3010, 4010, 5000, 5000]);
+        // One at the end of its second gives back what it took.
         assert!(receiver.message(&patience, LOG_CALL_PROMPT_MS, Some(())));
-        assert!(receiver.message(&patience, 1, Some(())));
-        assert_eq!(receiver.bounds(), [10, 5000, 5000]);
+        assert!(receiver.message(&patience, 0, Some(())));
+        assert_eq!(receiver.bounds(), [5000, 5000]);
+    }
+
+    // Defect caught: a logd that answers a no-wait process at once now and
+    // then getting its whole bound back each time, and so 5 s of it again and
+    // again.
+    #[test]
+    fn prompt_answers_between_late_ones_cost_a_no_wait_process_a_second_each()
+    {
+        const NEVER: u32 = u32::MAX;
+        for prompt in 1..=8u32
+        {
+            for late_ms in [LOG_CALL_PROMPT_MS + 1, 4990, NEVER]
+            {
+                let receiver = Receiver {
+                    no_wait: true,
+                    ..Receiver::new()
+                };
+                let patience = Patience::new();
+                let begun_us = receiver.now_us.get();
+                let (mut calls, mut answered) = (0u64, 0u64);
+                for _ in 0..20
+                {
+                    receiver.message(&patience, late_ms, Some(()));
+                    for _ in 0..prompt
+                    {
+                        answered += u64::from(receiver.message(&patience, 0, Some(())));
+                    }
+                    calls += 1 + u64::from(prompt);
+                }
+                let waited_ms = (receiver.now_us.get() - begun_us) / 1000;
+                let most_ms = u64::from(LOG_CALL_TIMEOUT_MS)
+                    + answered * u64::from(LOG_CALL_PROMPT_MS)
+                    + calls * u64::from(LOG_CALL_UNANSWERED_TIMEOUT_MS);
+                assert!(
+                    waited_ms <= most_ms,
+                    "{prompt} prompt answers after each of {late_ms} ms cost {waited_ms} ms"
+                );
+            }
+        }
+    }
+
+    // Defect caught: a logd that keeps one thread of a no-wait process waiting
+    // while it answers another at once, the answer cancelling what the wait
+    // cost.
+    #[test]
+    fn an_answer_to_one_thread_does_not_pay_for_another_s_wait()
+    {
+        let receiver = Receiver {
+            no_wait: true,
+            ..Receiver::new()
+        };
+        let patience = Patience::new();
+        let waiting = patience.begin();
+        assert!(receiver.message(&patience, 0, Some(())));
+        patience.settle(waiting, u64::from(LOG_CALL_TIMEOUT_MS), 0);
+        assert_eq!(
+            Patience::left_ms(patience.begin()),
+            LOG_CALL_UNANSWERED_TIMEOUT_MS
+        );
     }
 
     // Defect caught: a call that timed out on a receiver since replaced, or
@@ -2904,15 +2988,15 @@ mod tests
     {
         let patience = Patience::new();
         let (first, second) = (patience.begin(), patience.begin());
-        patience.charge(first, 1200);
-        patience.charge(second, 1300);
+        patience.settle(first, 1200, 0);
+        patience.settle(second, 1300, 0);
         assert_eq!(Patience::left_ms(patience.begin()), 2500);
         let old = patience.begin();
         patience.restore();
-        patience.charge(old, 5000);
+        patience.settle(old, 5000, 0);
         assert_eq!(Patience::left_ms(patience.begin()), LOG_CALL_TIMEOUT_MS);
         let new = patience.begin();
-        patience.charge(new, u64::MAX);
+        patience.settle(new, u64::MAX, 0);
         assert_eq!(
             Patience::left_ms(patience.begin()),
             LOG_CALL_UNANSWERED_TIMEOUT_MS
@@ -2942,7 +3026,7 @@ mod tests
         {
             let limits = Limits {
                 patience: &patience,
-                late_costs: false,
+                no_wait: false,
                 span: receiver.span(),
                 left,
             };
@@ -2966,7 +3050,7 @@ mod tests
             let (receiver, patience) = (Receiver::new(), Patience::new());
             let limits = Limits {
                 patience: &patience,
-                late_costs: false,
+                no_wait: false,
                 span: receiver.span(),
                 left: None,
             };

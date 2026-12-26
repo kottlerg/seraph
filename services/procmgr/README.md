@@ -636,18 +636,17 @@ Under any of these locks, two IPC calls can still happen, each a departure from 
 across a call ([docs/ipc-design.md](../../docs/ipc-design.md) § Multi-threaded servers), stated
 where each lock is defined. A growth of procmgr's heap calls memmgr. A log line calls logd, bounded
 at `LOG_CALL_TIMEOUT_MS` (5 s), and at `LOG_CALL_UNANSWERED_TIMEOUT_MS` (10 ms) a call once
-procmgr's log calls have waited those 5 s in all without a prompt answer
-([shared/log](../../shared/log/README.md) § Bounds). memmgr calls no procmgr
-label. logd calls procmgr from its main thread and its resync helper, but the owner thread that
-answers a log call calls no thread of logd's and no service but memmgr
-([services/logd/docs/ipc-interface.md](../logd/docs/ipc-interface.md) § Owner thread), and
-procmgr's log lines never wait on logd's hold window (`set_no_wait`), so neither call can wait on
-a lock procmgr holds. A logd that answers nothing, or every call late, can still stall the holders
-of a lock, and every worker that waits on it, for 5 s in all, and one that answers each call just
-inside `LOG_CALL_PROMPT_MS` (1 s) for that long a call. So the log lines
-of the checks every worker makes before each request (a crash service gone, a debugger gone) are
-written after their locks are released, and the locks are held across a log line only on paths
-that are not taken on every request.
+procmgr's log calls have used up their patience with logd ([shared/log](../../shared/log/README.md)
+§ Bounds). memmgr calls no procmgr label. logd calls procmgr from its main thread and its resync
+helper, but the owner thread that answers a log call calls no thread of logd's and no service but
+memmgr ([services/logd/docs/ipc-interface.md](../logd/docs/ipc-interface.md) § Owner thread), and
+procmgr's log lines never wait on logd's hold window (`set_no_wait`), so neither call can wait on a
+lock procmgr holds. A logd that answers nothing, or every call late, can still stall the holders of
+a lock, and every worker that waits on it, for 5 s in all. Each line it answers within
+`LOG_CALL_PROMPT_MS` (1 s) lets it stall them a second more, saved up to 5 s for one line. So the
+log lines of the checks every worker makes before each request (a crash service gone, a debugger
+gone) are written after their locks are released, and the locks are held across a log line only on
+paths that are not taken on every request.
 
 The init-reap lock, then the death-set lock, is the only order in which two of them are held. The
 table lock is never held with the death-set lock: the reaper copies each pass's death events out

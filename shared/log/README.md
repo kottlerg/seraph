@@ -116,12 +116,15 @@ restores the patience, however late it came, so a receiver slowed by load loses 
 `receiver_restarted`. A call that began before a restore takes nothing off what it restored.
 
 A process whose progress goes before its log lines calls `set_no_wait` (procmgr does). It never
-sleeps on the window, and an answer later than `LOG_CALL_PROMPT_MS` (1 s) costs its patience too, so
-a receiver that answers every call late costs it 5 s in all.
+sleeps on the window, and every call takes its wait off the patience, answered or not. An answer
+within `LOG_CALL_PROMPT_MS` (1 s) gives that second back; a later one gives nothing back. So
+whatever the receiver answers, and to whichever thread, the process's calls, one after another, wait
+5 s in all, a second more for each prompt answer, and 10 ms a call.
 
 **What a receiver can still cost.** A receiver that answers every call just inside the bound, or
 refuses every message `WINDOW_FULL` for ever, cannot be told from an honest one under load. It costs
-a process up to 5 s a message, and one that called `set_no_wait` up to 1 s a call. A caller that
+a process up to 5 s a message. A process that called `set_no_wait` can still wait up to 5 s in one
+call, but on average, past the first 5 s, about 1 s a call. A caller that
 holds a lock while it logs holds it as long, once for each message, which is why a server whose
 requests need the lock holds its lines or has its log sender send them. svcmgr does neither: it
 logs from its one thread, so such a receiver delays every event svcmgr serves by as much for each

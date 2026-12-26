@@ -3110,10 +3110,11 @@ pub mod log {
 
     /// Make every log call of this process send its line once, dropping and
     /// counting a line logd refuses past the process's window rather than
-    /// waiting to send it again, and charge an answer later than
-    /// `::log::LOG_CALL_PROMPT_MS` to the process's patience with logd, as no
-    /// answer is (`::log::set_no_wait`): for a service logd's
-    /// own progress waits on, which calls it once at start.
+    /// waiting to send it again, and charge every call's wait to the process's
+    /// patience with logd, to which an answer within
+    /// `::log::LOG_CALL_PROMPT_MS` gives that much back
+    /// (`::log::set_no_wait`): for a service logd's own progress waits on,
+    /// which calls it once at start.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub fn set_no_wait() {
         ::log::set_no_wait();

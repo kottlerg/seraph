@@ -737,7 +737,8 @@ pub const SYS_THREAD_SLEEP: u64 = 46;
 /// Capability: bind an `EventQueue` to the end of a thread or of an address
 /// space. See `core/kernel/docs/syscalls.md` § `SYS_CAP_BIND_DEATH` (47).
 pub const SYS_CAP_BIND_DEATH: u64 = 47;
-/// Merge two adjacent sibling Memory caps into one covering both ranges.
+/// Merge two Memory caps of adjacent ranges, with the same rights, into one
+/// covering both.
 pub const SYS_MEMORY_MERGE: u64 = 50;
 /// End the caller's address space with a caller-chosen exit code: the calling
 /// thread exits, and the code becomes the space's terminal end

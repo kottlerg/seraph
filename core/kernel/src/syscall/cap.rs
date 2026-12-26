@@ -1189,9 +1189,9 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
 }
 
 /// Liveness backstop for `sys_cap_revoke`: the maximum number of batches one
-/// syscall runs before returning `Interrupted`. At `MAX_REVOKE_EDITS` edits
-/// per batch this covers about 10^6 edits (at least half as many revoked nodes),
-/// about 0.2 s at an assumed 200 ns an edit, so a caller under a run limit
+/// syscall runs before returning `Interrupted`. At `MAX_REVOKE_EDITS` revoked
+/// nodes per batch this covers about 10^6 nodes, about 0.2 s at an assumed
+/// 200 ns a node, so a caller under a run limit
 /// (core/kernel/docs/scheduler.md § Run Limit), whose count this syscall does
 /// not reset, gets back to user space to yield long before a limit of seconds.
 /// A subtree can exceed the bound, which loses no work: every node a batch

@@ -936,8 +936,7 @@ rights are the creation rights above, not narrowed by the anchor's. The anchor i
 anything is carved, so a stale, null, or non-Endpoint anchor fails with `InvalidCapability` and
 debits nothing. It is revalidated under the derivation lock before the new slot is linked beneath
 it, as `SYS_CAP_DERIVE` revalidates its source: an anchor freed meanwhile fails with
-`InvalidCapability`, and one with a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, or an IPC capability
-transfer in flight with `InvalidState`.
+`InvalidCapability`, and one with a `SYS_CAP_REVOKE` in flight with `InvalidState`.
 
 Only an endpoint or a notification is created beneath an anchor. The revoke that frees the object
 may be another process's, which pays for its teardown, and these two are the types whose teardown
@@ -951,8 +950,8 @@ Endpoint capability, of any rights.
 **Errors:** `InvalidArgument` (`object_type` is none of the table's, an argument the type does not
 use is non-zero, `size`, the full register, is outside the type's range, or `observers` exceeds
 `EVENT_QUEUE_MAX_CAPACITY`), `InvalidCapability` (`memory_cap` invalid, or a non-zero `anchor`
-stale, null, not an Endpoint, or freed meanwhile), `InvalidState` (a `SYS_CAP_REVOKE`, a
-`SYS_CAP_MOVE`, or an IPC capability transfer is in flight on the anchor), `InsufficientRights`
+stale, null, not an Endpoint, or freed meanwhile), `InvalidState` (a `SYS_CAP_REVOKE` is in
+flight on the anchor), `InsufficientRights`
 (`memory_cap` lacks Retype), `OutOfMemory` (Memory cap region or slot-page pool exhausted, or, for a
 CSpace, every id of the kernel's `CSpace` registry live, which the registry's one id per DRAM page
 puts past the memory that pays for the `CSpace`s; see
@@ -4076,21 +4075,20 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
 
 ## Atomicity and Preemption Guarantees
 
-- **Capability transfer is all-or-nothing at commit.** Either every capability's
-  move begins with the message or none does. A refusal that arises after the sender
-  blocked delivers the message with zero capabilities, and the sender keeps them (see
-  [ipc-design.md](../../../docs/ipc-design.md) § Message Format). The per-capability
-  outcomes of a move batched after commit are specified in
-  [capability-internals.md](capability-internals.md) § Move.
+- **Capability transfer is all-or-nothing at commit.** Either every capability
+  moves with the message, in one step under the derivation lock, or none does (see
+  [capability-internals.md](capability-internals.md) § Move). A refusal that arises after the
+  sender blocked delivers the message with zero capabilities, and the sender keeps them (see
+  [ipc-design.md](../../../docs/ipc-design.md) § Message Format).
 
 - **Capability operations complete before a successful return.** Derivation, deletion, and
-  revocation each complete fully before the syscall returns success; the `Interrupted` and
-  `InvalidState` returns of `SYS_CAP_DELETE` and `SYS_CAP_REVOKE` leave the work partially
-  done (see those sections). A revocation that affects capabilities in other processes
-  completes before `SYS_CAP_REVOKE` returns success; a large revocation proceeds in bounded
-  batches, so other CPUs can observe not-yet-revoked descendants (still usable) mid-syscall —
-  the fully revoked state is guaranteed only at a successful return (see
-  [capability-internals.md](capability-internals.md) § Revocation Algorithm).
+  revocation each complete fully before the syscall returns success. A refused derivation, move or
+  deletion changes nothing; the `Interrupted` return of `SYS_CAP_REVOKE`, and its `InvalidState`
+  return for a corrupted derivation link, leave the work partially done (see § `SYS_CAP_REVOKE`). A
+  revocation that affects capabilities in other processes completes before `SYS_CAP_REVOKE` returns
+  success; a large revocation proceeds in bounded batches, so other CPUs can observe not-yet-revoked
+  descendants (still usable) mid-syscall — the fully revoked state is guaranteed only at a
+  successful return (see [capability-internals.md](capability-internals.md) § Revocation Algorithm).
 
 - **Memory mapping operations are atomic with respect to the address space.** After
   `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, or `SYS_MEM_PROTECT` returns, every CPU observes the

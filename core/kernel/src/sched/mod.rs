@@ -3640,7 +3640,7 @@ fn idle_thread_entry(_cpu_id: u64) -> !
             // self-teardown queued (the thread itself, marked Exited, or the
             // `CSpace` or `AddressSpace` it tore down under itself; see
             // `cap::object::push_deferred_reclaim`), the last references a
-            // syscall pin or a batched capability move dropped, and the
+            // syscall pin or a capability move dropped, and the
             // `AddressSpace` an Mmio object's mapping record held, released
             // by that object's teardown (`MmioObject::withdraw_mappings`; all
             // but the self-teardown through `cap::object::release_ref`),

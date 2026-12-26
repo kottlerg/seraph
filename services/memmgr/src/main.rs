@@ -1284,7 +1284,8 @@ fn quiescent(run: &FreeRun) -> bool
 /// The reads of [`quiescent`] before the mappings: memmgr's cap in `run` is
 /// the only reference to its Memory object, covers the run's pages, and has
 /// no byte retyped. A run that passes is one the kernel merges with an
-/// adjacent sibling run of the same rights; a query that fails answers no.
+/// adjacent run of the same rights and ownership flag that passes too; a query
+/// that fails answers no.
 fn held_alone(run: &FreeRun) -> bool
 {
     let Some(bytes) = run.page_count.checked_mul(PAGE_SIZE)

@@ -116,7 +116,7 @@ core/kernel/
 │   │   ├── retype.rs           # Memory-cap retype allocator (object carving)
 │   │   ├── sole_reference.rs   # Sole-reference observers: the flagged count's table and drain
 │   │   ├── sub_range.rs        # The part of a range capability a derive gives the child
-│   │   └── transfer.rs         # Batched capability move (SYS_CAP_MOVE, IPC transfer)
+│   │   └── transfer.rs         # Capability move in one hold (SYS_CAP_MOVE, IPC transfer)
 │   ├── entropy/                # Entropy subsystem and per-CPU CSPRNG
 │   │   ├── mod.rs              # Storage alloc, seeding, draw API (fill_bytes)
 │   │   ├── sponge.rs           # Forward-secure duplex PRNG

@@ -1505,8 +1505,8 @@ pub fn raw_cap_derive(
 /// `QuotaExceeded` also means the object's reference count is at its 2^30
 /// ceiling. `InvalidCapability`
 /// also covers a source a concurrent delete, move, or revoke freed before the
-/// copy was linked; `InvalidState` means a `cap_revoke`, `cap_move`, or IPC
-/// capability transfer is in flight on the source. A `dest_cspace_cap` of 0 is
+/// copy was linked; `InvalidState` means a `cap_revoke` is in flight on
+/// the source. A `dest_cspace_cap` of 0 is
 /// refused here with `InvalidCapability`: the kernel reads it as the caller's
 /// own `CSpace`.
 #[inline]
@@ -1746,7 +1746,7 @@ pub fn cap_delete(slot: u64) -> Result<(), i64>
 /// - `InvalidState` (-15) — another revoke is already in flight on this slot, or the
 ///   kernel found a corrupted derivation link (the revoke is incomplete).
 /// - `Interrupted` (-16) — the kernel's liveness backstop tripped: the
-///   subtree was larger than one call covers (about 5 × 10^5 nodes), or
+///   subtree was larger than one call covers (about 10^6 nodes), or
 ///   concurrent derivation kept extending it; everything revoked so far stays
 ///   revoked, and a retry continues (see [`cap_revoke_all`]).
 pub fn cap_revoke(slot: u64) -> Result<(), i64>
@@ -1765,10 +1765,10 @@ pub fn cap_revoke(slot: u64) -> Result<(), i64>
 /// derivation stops. The call sites that must fully clear a subtree before
 /// releasing its root (teardown/reclaim paths) use this form.
 ///
-/// Retries are bounded: each `Interrupted` round already represents about
-/// 10^6 kernel-side edits, so 2^20 rounds cover a fixed subtree of about
-/// 5 × 10^11 nodes (some 36 TB of 72-byte slots), and exhausting the bound means an
-/// adversarial deriver is outpacing revocation — the caller gets the
+/// Retries are bounded: each `Interrupted` round has already revoked
+/// about 10^6 nodes, so 2^20 rounds cover a fixed subtree of about 10^12 nodes
+/// (some 79 TB of 72-byte slots), and exhausting the bound means an adversarial
+/// deriver is outpacing revocation — the caller gets the
 /// final `Interrupted` back rather than this wrapper spinning forever.
 ///
 /// # Errors

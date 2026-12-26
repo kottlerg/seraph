@@ -1498,7 +1498,7 @@ pub fn cspace_teardown_keeps_children_revocable(ctx: &TestContext) -> TestResult
 }
 
 /// Length of the [`cspace_teardown_reverse_chain_stays_revocable`] chain:
-/// with one child each, more steps than one drain batch (`MAX_DRAIN_EDITS`).
+/// more slots than one drain batch clears (`MAX_DRAIN_EDITS`).
 const REVERSE_CHAIN_LEN: usize = 300;
 
 /// Slot pages for each of the test's two `CSpace`s: the five leaves 300

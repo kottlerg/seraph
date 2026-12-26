@@ -1065,10 +1065,10 @@ making its heap: each process listed without a name, as the leaders and a few se
 the attach through `caps[33]`, or has its main thread in a wait other than an IPC call. It logs
 `<phase>: boot servers up again after <n> ms` when it had to wait. The other boot profiles have no
 restart, or one, which `sessiond_operator` spends. What fills the pool takes the wait's result
-(`session_servers::ServersUp`) and spends it: the critical window and crashd's filler at each fill,
-the hog (`swap::Hog`) once, when it is made. So a new phase cannot leave the first wait out, but no
-type checks a hog's later fills: a phase that fills to the floor again after it held memory critical
-must wait again first, as `swapd` does.
+(`session_servers::ServersUp`) and spends it: the `memhog` fixture's fill and crashd's filler at
+each fill, the hog (`swap::Hog`) once, when it is made. So a new phase cannot leave the first wait
+out, but no type checks a hog's later fills: a phase that fills to the floor again after it held
+memory critical must wait again first, as `swapd` does.
 
 The `sessiond_profiles` phase (`phases/sessiond.rs`, the first after the startup and fixture-check
 phases) reads sessiond's log through `caps[6]` twice. It reads sessiond's start as soon as sessiond

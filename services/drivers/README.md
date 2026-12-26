@@ -111,7 +111,7 @@ services/drivers/
 │   │   ├── Cargo.toml
 │   │   ├── README.md               # Input-driver IPC interface (INPUT_READ_EVENTS)
 │   │   └── src/
-│   │       ├── lib.rs              # READ_AUTHORITY right gate (host-tested)
+│   │       ├── lib.rs              # Event length, undelivered batches (host-tested)
 │   │       ├── main.rs
 │   │       ├── input.rs            # Event virtqueue receive-buffer ring
 │   │       └── decode.rs           # Keycode → keysym tables + modifier state

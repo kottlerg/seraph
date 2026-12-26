@@ -524,11 +524,30 @@ struct InputRuntime
     mods: ModifierState,
 }
 
-/// Handle `INPUT_READ_EVENTS`: drain and decode pending events, blocking until
-/// at least one keysym is produced, then reply with the batch.
-fn handle_read_events(rt: &mut InputRuntime, out: &mut Reply)
+/// The batch of the last read's reply ([`virtio_input::LastBatch`]).
+type LastBatch = virtio_input::LastBatch<{ keysym::INPUT_MAX_EVENTS_PER_READ }>;
+
+/// Handle `INPUT_READ_EVENTS`: reply with the batch `last` keeps when the
+/// reply that carried it reached no reader, else with the next events
+/// ([`read_events`]).
+fn handle_read_events(rt: &mut InputRuntime, last: &mut LastBatch, out: &mut Reply)
 {
-    let mut events = [0u64; keysym::INPUT_MAX_EVENTS_PER_READ];
+    let events = last.answer(|events| read_events(rt, events));
+    out.set(
+        IpcMessage::builder(input_errors::SUCCESS)
+            .word(0, events.len() as u64)
+            .words(1, events)
+            .build(),
+    );
+}
+
+/// Drain and decode pending events into `events`, blocking until at least one
+/// keysym is produced. Returns the count of them.
+fn read_events(
+    rt: &mut InputRuntime,
+    events: &mut [u64; keysym::INPUT_MAX_EVENTS_PER_READ],
+) -> usize
+{
     let mut count = 0usize;
 
     loop
@@ -559,7 +578,7 @@ fn handle_read_events(rt: &mut InputRuntime, out: &mut Reply)
         }
         if count > 0
         {
-            break;
+            return count;
         }
         // Wait for input. When an interrupt is bound the interrupt-service
         // thread signals `wake` on each interrupt, having read the ISR and
@@ -568,14 +587,6 @@ fn handle_read_events(rt: &mut InputRuntime, out: &mut Reply)
         // cannot wedge the read.
         let _ = syscall::notification_wait_timeout(rt.wake, POLL_INTERVAL_MS);
     }
-
-    let mut builder = IpcMessage::builder(input_errors::SUCCESS).word(0, count as u64);
-    // The events follow the count word.
-    for (i, &ev) in (1..).zip(events.iter().take(count))
-    {
-        builder = builder.word(i, ev);
-    }
-    out.set(builder.build());
 }
 
 /// Bind `interrupt` to a fresh notification and start the interrupt-service
@@ -683,10 +694,14 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, rt: &mut InputRuntime) -> !
     std::os::seraph::log!("ready");
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::new();
+    let mut last = LastBatch::new();
     loop
     {
         // SAFETY: ipc_buf is the registered IPC buffer page.
-        let msg = match unsafe { next_request(service_ep, &mut reply, ipc_buf) }
+        let received = unsafe { next_request(service_ep, &mut reply, ipc_buf) };
+        // The last reply is sent by now, whether or not a request came.
+        last.settle(reply.undelivered());
+        let msg = match received
         {
             Ok(msg) => msg,
             Err(e) =>
@@ -701,7 +716,7 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, rt: &mut InputRuntime) -> !
         {
             Ok(admitted) => match admitted.op()
             {
-                input_labels::Op::ReadEvents => handle_read_events(rt, &mut reply),
+                input_labels::Op::ReadEvents => handle_read_events(rt, &mut last, &mut reply),
             },
             Err(refused) => reply.set(refused.reply()),
         }

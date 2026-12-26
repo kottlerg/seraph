@@ -657,18 +657,16 @@ pub const PIPE_DIR_STDERR: u64 = 2;
 /// * `caps[1]` — cwd cap to deliver to the child (optional). When
 ///   absent the child's `current_dir_cap` slot stays zero.
 ///
-/// Spawners obtain these caps by `cap_copy` of their own
-/// `root_dir_cap()` / `current_dir_cap()` (parent-inherit default)
-/// or by walk-and-attenuate against a sub-tree. procmgr does not
-/// validate cap shape — any badged SEND on a namespace endpoint
-/// is accepted.
+/// The call moves the caps out of the caller's `CSpace`, and procmgr
+/// consumes them on success and on failure, so a caller that keeps its
+/// own `root_dir_cap()` or `current_dir_cap()` derives a copy and sends
+/// that (the parent-inherit default); one that gives its child less walks
+/// to a sub-tree and sends the cap the walk returned. procmgr does not
+/// validate cap shape: any badged SEND on a namespace endpoint is
+/// accepted.
 ///
-/// procmgr stores the IPC-delivered copies in per-process state
-/// and `cap_copy`s each into the child's `CSpace` at
-/// `START_PROCESS` time. The caller's source slots are independent
-/// of this transfer (kernel `cap_derive` semantics); callers that
-/// wanted to relinquish authority over a cap MUST `cap_delete` the
-/// source slot themselves after the call.
+/// procmgr keeps the caps in per-process state and copies each into the
+/// child's `CSpace` at `START_PROCESS`.
 ///
 /// Ordering: valid only between create and `START_PROCESS`.
 /// Replies `ALREADY_STARTED` if the target is running.

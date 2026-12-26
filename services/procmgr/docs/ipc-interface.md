@@ -978,16 +978,15 @@ its committed view at the start (§ Label 2, § Label 50).
 | cap[0] | Root namespace cap for the child (mandatory) |
 | cap[1] | Current-directory cap for the child (optional; absent leaves `current_dir_cap` zero) |
 
-procmgr stores the caps, deletes any previously installed pair, and copies
-them into the child's CSpace at `START_PROCESS`, each with the `SEND` and
-`GRANT` rights it carries. The grant right is what a create in the anchor
-directory needs: the create carries the process's filesystem session cap,
-which the kernel moves only through a cap with `GRANT`
-([services/fs/docs/fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md#label-13-fs_create)
-§ Label 13). A `SEND`-only copy would withhold nothing a lookup does not
-hand back, since every cap a lookup through the anchor returns carries
-`SEND_GRANT`. It does not validate cap shape.
-procmgr consumes the transferred caps on success and failure alike.
+procmgr stores the caps, deletes any previously installed pair, and copies them into the child's
+CSpace at `START_PROCESS`, each with the `SEND` and `GRANT` rights it carries. The grant right is
+what a create in the anchor directory needs: the create carries the process's filesystem session
+cap, which the kernel moves only through a cap with `GRANT`
+([services/fs/docs/fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md#label-13-fs_create) §
+Label 13). A `SEND`-only copy would withhold nothing a lookup does not hand back, since every cap a
+lookup through the anchor returns carries `SEND_GRANT`. It does not validate cap shape. The call
+moves the caps out of the caller's CSpace, and procmgr consumes them on success and failure alike,
+so a caller that keeps its own root or current-directory cap derives a copy and sends that.
 
 **Error codes:** 4 `INVALID_BADGE`, 5 `ALREADY_STARTED`, 7 `INVALID_ARGUMENT` (a null cap[0]).
 

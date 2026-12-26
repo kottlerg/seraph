@@ -635,7 +635,7 @@ fn restart_iommu(
     {
         Ok(replayed) =>
         {
-            for badge in replayed.failed
+            for (badge, _) in replayed.failed
             {
                 registry.withdraw_unconfined(badge, &mut tables.caps.slot_bars, ipc_buf);
             }

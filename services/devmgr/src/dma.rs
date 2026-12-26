@@ -53,6 +53,7 @@ use std::collections::TryReserveError;
 
 use firmware::dma::{
     Confinement, DeviceReplay, DmaTable, IommuBlock, MapError, Mapping, ReservedRange, UnmapError,
+    Withdrawn,
 };
 use firmware::pci::FileUnreached;
 use firmware::worker_request::{map_access, unmap_address};
@@ -559,7 +560,7 @@ impl DmaGrant
             return Withdrawal {
                 device_badge: self.device_badge,
                 blocked: false,
-                mappings: Vec::new(),
+                withdrawn: None,
                 shared: Arc::clone(&self.shared),
             };
         };
@@ -582,7 +583,7 @@ impl DmaGrant
         Withdrawal {
             device_badge: self.device_badge,
             blocked,
-            mappings: withdrawn.mappings,
+            withdrawn: Some(withdrawn),
             shared: Arc::clone(&self.shared),
         }
     }
@@ -612,7 +613,8 @@ pub struct Withdrawal
 {
     device_badge: u64,
     blocked: bool,
-    mappings: Vec<Mapping>,
+    /// The device's place in the table; `None` when it held none.
+    withdrawn: Option<Withdrawn>,
     shared: Arc<Shared>,
 }
 
@@ -636,7 +638,11 @@ impl Withdrawal
     /// stopped.
     pub fn release(self)
     {
-        release_mappings(&self.shared, self.mappings);
+        for m in self.withdrawn.iter().flat_map(Withdrawn::mappings)
+        {
+            release_hold(&self.shared, &m);
+            let _ = syscall::cap_delete(m.cap);
+        }
     }
 
     /// Keep the holds and the Memory caps for the rest of the boot: the
@@ -644,12 +650,13 @@ impl Withdrawal
     /// they stay out of memmgr's pool beside the driver's quarantined memory.
     pub fn quarantine(self)
     {
-        if !self.mappings.is_empty()
+        let kept = self.withdrawn.map_or(0, |w| w.mappings().len());
+        if kept != 0
         {
             std::os::seraph::log!(
                 warn: "device {}: {} DMA mappings' frames kept for the boot",
                 self.device_badge,
-                self.mappings.len()
+                kept
             );
         }
     }
@@ -1085,17 +1092,6 @@ fn restore(table: &mut DmaTable, badge: u64, device_addr: u64) -> Removal
     else
     {
         Removal::Withdrawn
-    }
-}
-
-/// Let go of the hold of each removed mapping and delete the Memory cap
-/// devmgr kept for it. Called with the table unlocked.
-fn release_mappings(shared: &Shared, mappings: impl IntoIterator<Item = Mapping>)
-{
-    for m in mappings
-    {
-        release_hold(shared, &m);
-        let _ = syscall::cap_delete(m.cap);
     }
 }
 

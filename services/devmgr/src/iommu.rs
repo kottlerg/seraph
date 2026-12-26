@@ -1168,10 +1168,10 @@ pub struct Replayed
     pub domains: usize,
     /// The mappings installed again.
     pub mappings: usize,
-    /// The device badges of the confined devices whose replay failed: their
-    /// domains are absent from the restarted instance's tables, so the units
-    /// block them, and the caller withdraws their drivers.
-    pub failed: Vec<u64>,
+    /// The device badge and domain handle of each confined device whose
+    /// replay failed: its domain is absent from the restarted instance's
+    /// tables, so the units block it, and the caller withdraws its driver.
+    pub failed: Vec<(u64, u64)>,
 }
 
 /// Why a device is not given DMA.
@@ -2857,8 +2857,9 @@ impl Iommu
     /// forgets its domain once the attempt commits.
     ///
     /// # Errors
-    /// The table cannot be read, a device's domain is neither rebuilt nor blocked or is answered under another name, or the
-    /// remapping table or an entry is refused; logged.
+    /// The table cannot be read, a device's domain is neither rebuilt nor
+    /// blocked or is answered under another name, or the remapping table or
+    /// an entry is refused; logged.
     fn replay(
         &self,
         to: Called,
@@ -2903,11 +2904,7 @@ impl Iommu
                 return Err(());
             }
         }
-        let (table, entries) = {
-            let remaps = self.client.remaps();
-            let entries: Vec<RemapEntry> = remaps.entries().to_vec();
-            (remaps.table(), entries)
-        };
+        let table = self.client.remaps().table();
         if let Some(table) = table
         {
             let msg = remap_setup_msg(table.entries, table.extended, table.cap);
@@ -2920,9 +2917,16 @@ impl Iommu
                 std::os::seraph::log!(warn: "IOMMU restart: interrupt remapping table not taken");
                 return Err(());
             }
-            for entry in &entries
+            // Read one at a time, so the replay copies no record; this
+            // control thread is the one that writes them.
+            for index in 0usize..
             {
-                if let Err(code) = self.client.send(to, &remap_set_msg(entry), until)
+                let Some(entry) = self.client.remaps().entry(index)
+                else
+                {
+                    break;
+                };
+                if let Err(code) = self.client.send(to, &remap_set_msg(&entry), until)
                 {
                     std::os::seraph::log!(
                         warn: "IOMMU restart: remapping entry {} not written, err={}",

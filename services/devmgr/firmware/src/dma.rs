@@ -413,7 +413,7 @@ enum State
     Unmapping,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Entry
 {
     mapping: Mapping,
@@ -523,7 +523,16 @@ pub struct Withdrawn
     /// How the device reached its frames.
     pub confinement: Confinement,
     /// Every standing mapping it held.
-    pub mappings: Vec<Mapping>,
+    standing: Vec<Entry>,
+}
+
+impl Withdrawn
+{
+    /// Every standing mapping the device held.
+    pub fn mappings(&self) -> impl ExactSizeIterator<Item = Mapping>
+    {
+        self.standing.iter().map(|e| e.mapping)
+    }
 }
 
 /// What becomes of the Memory caps a withdrawal took from a device's
@@ -1000,20 +1009,17 @@ impl DmaTable
     /// IOMMU call is in flight, which finds the device gone. Every mapping
     /// keeps its hold-space range until [`Self::release_hold`], since its
     /// frames stay mapped there until the device can no longer reach them.
-    /// `None` for an unregistered badge.
+    /// `None` for an unregistered badge. A withdrawal cannot be refused, so
+    /// it allocates nothing: it hands on the device's own record.
     pub fn withdraw(&mut self, badge: u64) -> Option<Withdrawn>
     {
         let idx = self.devices.iter().position(|d| d.badge == badge)?;
         let device = self.devices.swap_remove(idx);
-        let mappings = device
-            .entries
-            .into_iter()
-            .filter(|e| e.state == State::Standing)
-            .map(|e| e.mapping)
-            .collect();
+        let mut standing = device.entries;
+        standing.retain(|e| e.state == State::Standing);
         Some(Withdrawn {
             confinement: device.confinement,
-            mappings,
+            standing,
         })
     }
 }
@@ -1423,7 +1429,7 @@ mod tests
         let w = t.withdraw(7).unwrap();
         assert_eq!(w.confinement, DOMAIN);
         assert_eq!(
-            w.mappings.iter().map(|m| m.device_addr).collect::<Vec<_>>(),
+            w.mappings().map(|m| m.device_addr).collect::<Vec<_>>(),
             [standing]
         );
         assert!(!t.commit(7, pending.device_addr));
@@ -1626,7 +1632,7 @@ mod tests
         // A withdrawal hands back the mappings alone: the reserved ranges
         // carry no cap.
         let w = t.withdraw(7).unwrap();
-        assert_eq!(w.mappings.len(), 2);
+        assert_eq!(w.mappings().len(), 2);
     }
 
     #[test]
@@ -1750,7 +1756,7 @@ mod tests
         let first = map_at(&mut t, 7, 0x10_0000, PAGE_SIZE).unwrap();
         let second = map_at(&mut t, 7, 0x20_0000, PAGE_SIZE).unwrap();
         let withdrawn = t.withdraw(7).unwrap();
-        assert_eq!(withdrawn.mappings.len(), 2);
+        assert_eq!(withdrawn.mappings().len(), 2);
         t.register(8, Confinement::Unconfined, &[]).unwrap();
         let other = map_at(&mut t, 8, 0x30_0000, PAGE_SIZE).unwrap();
         assert_eq!(other.hold_va, second.hold_va + PAGE_SIZE);

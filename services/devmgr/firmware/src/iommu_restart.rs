@@ -388,19 +388,17 @@ impl Outcome
     /// The attempt committed, so its tables are the ones the units walk:
     /// forget from `domains` each domain absent from them, whose function the
     /// units now block, so a withdrawal finds it blocked and a later restart
-    /// does not replay it. The badges of those devices, whose drivers devmgr
-    /// withdraws. An attempt that does not commit leaves the units on the
-    /// tables before it, where those domains stand, and leaves the ledger
-    /// as it was.
-    pub fn committed(self, domains: &mut Domains) -> Vec<u64>
+    /// does not replay it. The badge and domain handle of each of those
+    /// devices, whose drivers devmgr withdraws. An attempt that does not
+    /// commit leaves the units on the tables before it, where those domains
+    /// stand, and leaves the ledger as it was.
+    pub fn committed(self, domains: &mut Domains) -> Vec<(u64, u64)>
     {
+        for &(_, handle) in &self.absent
+        {
+            domains.forget(handle);
+        }
         self.absent
-            .into_iter()
-            .map(|(badge, handle)| {
-                domains.forget(handle);
-                badge
-            })
-            .collect()
     }
 }
 
@@ -499,11 +497,13 @@ impl Remaps
         self.entries.retain(|e| e.handle != handle);
     }
 
-    /// Every entry written and not cleared.
+    /// The entry at `index` among those written and not cleared; `None` past
+    /// the last. A restart writes them one at a time from here, so it copies
+    /// none.
     #[must_use]
-    pub fn entries(&self) -> &[RemapEntry]
+    pub fn entry(&self, index: usize) -> Option<RemapEntry>
     {
-        &self.entries
+        self.entries.get(index).copied()
     }
 }
 
@@ -640,13 +640,13 @@ mod tests
         let mut outcome = Outcome::default();
         outcome.add(1, REPLAYED.handle, replay).unwrap();
         assert_eq!((outcome.domains, outcome.mappings), (1, 3));
-        assert_eq!(outcome.committed(&mut domains), []);
+        assert_eq!(outcome.committed(&mut domains), Vec::new());
         assert_eq!(domains.get(REPLAYED.handle), Some(REPLAYED));
     }
 
-    /// Commit an attempt whose one replay ended in `replay`: the badges
+    /// Commit an attempt whose one replay ended in `replay`: the devices
     /// withdrawn, and whether the ledger still holds the domain.
-    fn commit_one(replay: Replay) -> (Vec<u64>, bool)
+    fn commit_one(replay: Replay) -> (Vec<(u64, u64)>, bool)
     {
         let mut domains = ledger();
         let mut outcome = Outcome::default();
@@ -667,7 +667,7 @@ mod tests
             "nothing is installed in a domain not attached"
         );
         assert_eq!(fake.blocked, [], "a domain not attached needs no block");
-        assert_eq!(commit_one(replay), (vec![9], false));
+        assert_eq!(commit_one(replay), (vec![(9, REPLAYED.handle)], false));
     }
 
     #[test]
@@ -678,7 +678,7 @@ mod tests
         let replay = replay_device(Some(REPLAYED), &mut fake);
         assert_eq!(replay, Replay::Absent(OUT_OF_RESOURCES));
         assert_eq!(fake.blocked, [REPLAYED.handle]);
-        assert_eq!(commit_one(replay), (vec![9], false));
+        assert_eq!(commit_one(replay), (vec![(9, REPLAYED.handle)], false));
     }
 
     #[test]
@@ -931,12 +931,13 @@ mod tests
             })
             .unwrap();
         remaps.set(RemapEntry { handle: 4, ..entry }).unwrap();
-        assert_eq!(remaps.entries().len(), 2);
-        assert_eq!(remaps.entries()[0].vector, 0x41);
+        assert_eq!(remaps.entry(2), None);
+        assert_eq!(remaps.entry(0).map(|e| e.vector), Some(0x41));
         remaps.clear(4);
-        assert_eq!(remaps.entries().len(), 1);
+        assert!(remaps.entry(0).is_some());
+        assert_eq!(remaps.entry(1), None);
         assert_eq!(remaps.take_table(), Some(9));
-        assert_eq!(remaps.entries(), []);
+        assert_eq!(remaps.entry(0), None);
         assert_eq!(remaps.table(), None);
     }
 

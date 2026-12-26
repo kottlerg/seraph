@@ -647,14 +647,14 @@ thread's exception handler
 message).
 
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
-entry (800 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer
-nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot
-and 24 bytes each), for a child created from an app, its identity record (at most 894 bytes) and,
-for the first process of a job, the job's record (144 bytes) and up to 8 observers of the job
-(§ Jobs), about 1.2 to 4.5 KiB with the growth of their containers, and
-96 bytes for each thread it registers (Label 22). Every page of the child itself, at least 55, is
-charged to the child's node, so that state is at most 2.0% of what the child's node already pays,
-and it goes with the child
+entry (824 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer
+nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot and
+24 bytes each), for a child created from an app, its identity record (at most 894 bytes) and, for
+the first process of a job, the job's record (144 bytes) and up to 8 observers of the job (§ Jobs),
+about 1.2 to 4.5 KiB with the growth of their containers, and 96 bytes for each of the first
+`REGISTERED_THREADS_FREE` (16) threads it registers, the rest being paid for by its node (Label 22).
+Every page of the child itself, at least 55, is charged to the child's node, so that state is at
+most 2.8% of what the child's node already pays, and it goes with the child
 ([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md) § Distribution policy,
 Server-side charges).
 
@@ -1600,24 +1600,24 @@ earlier attach left; a watch that is not a Thread cap, or that a refused attach 
 procmgr holds the watch before it sends the reply, so a debugger that binds the target's threads and
 dies as soon as it has its reply is found gone by the next check below. An attach whose reply cannot
 deliver its caps (the caller's `CSpace` cannot take them, or the caller is gone) has not succeeded:
-procmgr deletes the caps derived for it and the watch, and keeps the earlier one.
-procmgr reads the watched thread's state on every pass of its reaper, which a process's death
-wakes, before it serves any request, and after every `DESTROY_PROCESS`: once the thread has exited,
-or its cap went with its process's teardown, procmgr logs `debugger gone; crash bindings restored`
-and restores the target's crash bindings as `DETACH_PROCESS` does
-(Label 24). So a debugger that dies attached leaves no thread of its target bound to an endpoint no
-one receives on: a fault the target takes meanwhile waits there, and the restore delivers it again
-to the crash endpoint ([docs/fault-handling.md](../../../docs/fault-handling.md) § Delivery, Resume,
-and Kill, Rebind), and an upcall the debugger posted is dropped and its thread resumes. A thread the
-target spawned while the debugger's binding was on its spawner copies that binding: when it
-registers after the restore, procmgr binds it back then, and when its registration is refused at the
-registry's bound or for procmgr's heap, at the refusal, under the process badge (§ Label 22). A
-thread whose registration never reached procmgr, its cap derivation or its IPC buffer having
-failed, the kernel having cancelled its call before procmgr received it, or its runtime having
-stopped registering after a `NOT_ATTACHABLE` refusal, keeps the binding it copied, which procmgr
-cannot reach. The target's `DECLARE_NO_DEBUG` deletes the watch (§ Label 21). The restore cannot
-undo the dead debugger's own changes to the target, a breakpoint it planted among them. procmgr
-only reads the watched thread's state, which takes no right.
+procmgr deletes the caps derived for it and the watch, and keeps the earlier one. procmgr reads the
+watched thread's state on every pass of its reaper, which a process's death wakes, before it serves
+any request, and after every `DESTROY_PROCESS`: once the thread has exited, or its cap went with its
+process's teardown, procmgr logs `debugger gone; crash bindings restored` and restores the target's
+crash bindings as `DETACH_PROCESS` does (Label 24). So a debugger that dies attached leaves no
+thread of its target bound to an endpoint no one receives on: a fault the target takes meanwhile
+waits there, and the restore delivers it again to the crash endpoint
+([docs/fault-handling.md](../../../docs/fault-handling.md) § Delivery, Resume, and Kill, Rebind),
+and an upcall the debugger posted is dropped and its thread resumes. A thread the target spawned
+while the debugger's binding was on its spawner copies that binding: when it registers after the
+restore, procmgr binds it back then, and when its registration is refused at the registry's bound,
+for procmgr's heap or for a page of its process's account, at the refusal, under the process badge
+(§ Label 22). A thread whose registration never reached procmgr, its cap derivation or its IPC
+buffer having failed, the kernel having cancelled its call before procmgr received it, or its
+runtime having stopped registering after a `NOT_ATTACHABLE` refusal, keeps the binding it copied,
+which procmgr cannot reach. The target's `DECLARE_NO_DEBUG` deletes the watch (§ Label 21). The
+restore cannot undo the dead debugger's own changes to the target, a breakpoint it planted among
+them. procmgr only reads the watched thread's state, which takes no right.
 
 `data[5]` to `data[7]`, the crash-badge form of `data[0]`, and the watch extend the reply and the
 target's domain without changing what an earlier request means: a request that carries no cap is
@@ -1661,20 +1661,21 @@ process sends it before it spawns a thread: a thread spawned before that copies 
 binding, and the declaration reaches it only once it is registered. One whose registration reaches
 procmgr after the declaration is unbound then (Label 22). One procmgr does not hold at the
 declaration, its runtime having sent no registration, or its registration having been refused at the
-registry's bound or for procmgr's heap, keeps a binding: the one it copied, or procmgr's under the
-process badge when that was a debugger's (Label 22). The senders are the processes a stop of which
-would hold a debug-authority holder, which waits on them for its own progress: the debug port's
-virtio-console driver, through which the GDB stub reaches its host for every packet, and every
-debug-authority holder, so none attaches to itself. logd does not declare: every log call to it is
-bounded, so a holder that stops it waits on its own log output for at most that bound. Nor do the
-serial and framebuffer drivers: no thread of logd's but a sink's own writer waits on either for
-longer than `SINK_STALL_MS` ([logd IPC interface](../../logd/docs/ipc-interface.md#output-sinks) §
-Output sinks). Replies `SUCCESS`; `UNAUTHORIZED` from a process of a tree marked no-opt-out (§ Label
-51), checked before anything is marked; `INVALID_BADGE` when the badge names no live process, or
-when memmgr holds no record of the sender, as for a process being torn down; or `OUT_OF_MEMORY` when
-the call to memmgr failed. Either failure makes no declaration: the sender stays debuggable. crashd
-ignores the reply, which leaves it bound after a failure, never lendable: its budget node is in the
-system reserve, whose chunks memmgr never evicts.
+registry's bound, for procmgr's heap or for a page of its process's account, keeps a binding: the
+one it copied, or procmgr's under the process badge when that was a debugger's (Label 22). The
+senders are the processes a stop of which would hold a debug-authority holder, which waits on them
+for its own progress: the debug port's virtio-console driver, through which the GDB stub reaches its
+host for every packet, and every debug-authority holder, so none attaches to itself. logd does not
+declare: every log call to it is bounded, so a holder that stops it waits on its own log output for
+at most that bound. Nor do the serial and framebuffer drivers: no thread of logd's but a sink's own
+writer waits on either for longer than `SINK_STALL_MS` ([logd IPC
+interface](../../logd/docs/ipc-interface.md#output-sinks) § Output sinks). Replies `SUCCESS`;
+`UNAUTHORIZED` from a process of a tree marked no-opt-out (§ Label 51), checked before anything is
+marked; `INVALID_BADGE` when the badge names no live process, or when memmgr holds no record of the
+sender, as for a process being torn down; or `OUT_OF_MEMORY` when the call to memmgr failed. Either
+failure makes no declaration: the sender stays debuggable. crashd ignores the reply, which leaves it
+bound after a failure, never lendable: its budget node is in the system reserve, whose chunks memmgr
+never evicts.
 
 Any process may declare itself, on its own cap alone: the badge names the sender, and the process
 handle its creator holds is of kind `procmgr_labels::PROCESS_HANDLE`, on which procmgr refuses the
@@ -1728,15 +1729,22 @@ half a registry's worth of requests.
 
 The registry holds at most `procmgr_labels::REGISTERED_THREADS_MAX` (16384) threads per process
 ([docs/limits.md](../../../docs/limits.md) § Shared IPC and protocol crates); past it a thread runs
-unregistered, so no spawn fails for the bound. A thread refused there, for procmgr's heap, or while
-procmgr's own `CSpace` is short of its headroom, that carries a debugger's binding, a
-watched debugger's included, is bound back to the crash endpoint under the process badge at the
-refusal, with a debugger's upcall binding unbound, since no attach lists an unregistered thread and
-no restore reaches it. procmgr does not compare a
-registration against the threads it holds: a thread registered twice takes two entries, both
-counting toward the bound, and the runtime registers each thread once: it does not repeat a call
-that failed, since the kernel can cancel a call with `Interrupted` after procmgr received it and
-carried it out, so the runtime cannot tell such a thread registered or not
+unregistered, so no spawn fails for the bound. The process pays for what procmgr holds for its
+threads: procmgr holds the first `procmgr_labels::REGISTERED_THREADS_FREE` (16) at its own expense,
+and past them takes one page on the process's account for every
+`procmgr_labels::REGISTERED_THREADS_PER_PAGE` (32), whose 128 bytes a thread cover the capability
+slot and the entry a thread takes. A registration that needs a page asks memmgr for it, and is
+refused with `LIMIT` when the max of the process's budget node or of an ancestor refuses it. procmgr
+keeps each page unmapped, whatever threads end meanwhile, until the process is torn down, so a
+process pays for the most threads its registry has held at once. A thread refused at the bound, for
+such a page, for procmgr's heap, or while procmgr's own `CSpace` is short of its headroom, that
+carries a debugger's binding, a watched debugger's included, is bound back to the crash endpoint
+under the process badge at the refusal, with a debugger's upcall binding unbound, since no attach
+lists an unregistered thread and no restore reaches it. procmgr does not compare a registration
+against the threads it holds: a thread registered twice takes two entries, both counting toward the
+bound, and the runtime registers each thread once: it does not repeat a call that failed, since the
+kernel can cancel a call with `Interrupted` after procmgr received it and carried it out, so the
+runtime cannot tell such a thread registered or not
 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Thread registration).
 
 procmgr does not check that the thread runs in the sender's address space, which no kernel query
@@ -1782,9 +1790,11 @@ Replies `SUCCESS`; refusals, in order: `INVALID_BADGE` when the badge names no l
 `NOT_ATTACHABLE` when the process declared itself undebuggable (Label 21), after procmgr unbinds the
 thread as the declaration unbinds the declarer's threads, and on which the runtime sends no further
 registration; `INVALID_ARGUMENT` for a cap[0] that is no Thread cap carrying `RIGHTS_THREAD`;
-`THREAD_LIMIT` at the bound, after any sweep due; `OUT_OF_MEMORY` when procmgr's heap cannot hold
-the entry, or when procmgr's own `CSpace` is short of its headroom and its top-up was refused
-([README.md](../README.md) § CSpace headroom). A refused request's caps are deleted.
+`THREAD_LIMIT` at the bound, after any sweep due; `OUT_OF_MEMORY` when procmgr's own `CSpace` is
+short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), or
+when procmgr's heap cannot hold the entry or memmgr refuses the page it needs; `LIMIT` when memmgr
+refuses that page at the max of the process's budget node or of an ancestor. A refused request's
+caps are deleted.
 
 ### Label 23: `LIST_PROCESSES`
 

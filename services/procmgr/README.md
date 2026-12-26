@@ -257,12 +257,12 @@ procmgr/
   memory object charged to the holder; and `DECLARE_NO_DEBUG`, by which a process opts out of the
   crash endpoint and the attach. See [docs/ipc-interface.md](docs/ipc-interface.md) § Crash Endpoint
   and Debug Authority.
-- **Thread registry** — keep a cap of each thread a process's runtime
-  spawns, which the thread hands over itself (`REGISTER_THREAD`), bounded
-  per process, so `ATTACH_PROCESS` lists every live thread; bind each such
-  thread's exception class under a crash badge of its own, so a fault names
-  its thread. See [docs/ipc-interface.md](docs/ipc-interface.md) § Label 22:
-  `REGISTER_THREAD`.
+- **Thread registry** — keep a cap of each thread a process's runtime spawns,
+  which the thread hands over itself (`REGISTER_THREAD`), bounded per process
+  and past the first few paid for by it, so `ATTACH_PROCESS` lists every live
+  thread; bind each such thread's exception class under a crash badge of its
+  own, so a fault names its thread. See
+  [docs/ipc-interface.md](docs/ipc-interface.md) § Label 22: `REGISTER_THREAD`.
 - **Death observer binding** — serve `BIND_DEATH_OBSERVER` on a process
   handle: bind the caller's `EventQueue` on that process's address space,
   so the first terminal end of any of its threads, a fault or an exit, posts the caller's
@@ -705,14 +705,16 @@ once. While the headroom is short of the mark and its top-up was refused, procmg
 `OBSERVE`, an event queue for each of up to `OBSERVERS_MAX` observers of every process and every
 job, `INSTALL_VIEW`, the caps of the view it stages for each process an app's entry made,
 `OPEN_INDEX`, the caps of each of up to `INDEX_HANDLES_PER_PROCESS` open indexes of every process,
-and `TRUST_EXTEND`, those of each anchor set a tree creator binds, before they are served
-(`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread,
-at its reservation, after the label's own checks, so a debugger's binding on the refused thread is
-taken back as for any refusal there (`ThreadRegistry::reserve_within`). Every other request keeps no
-capability, or a fixed few per process or for the boot, so the slots left and the IPC receive
-reserve the next top-up's reply needs stay free. A segment load holds a capability of each of the
-segment's pages until the segment is mapped, up to `IMAGE_PAGES_MAX` of them, so it holds the
-headroom again before every 16 pages (`loader`).
+and `TRUST_EXTEND`, those of each anchor set a tree creator binds, up to `TREE_CREATORS_PER_PROCESS`
+of every process that holds a session creator, before they are served
+(`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread and for each page
+the process pays for its threads, at its reservation, after the label's own checks, so a debugger's
+binding on the refused thread is taken back as for any refusal there
+(`ThreadRegistry::reserve_within`). Every other request keeps no capability, or a fixed few per
+process or for the boot, so the slots left and the IPC receive reserve the next top-up's reply needs
+stay free. A segment load holds a capability of each of the segment's pages until the segment is
+mapped, up to `IMAGE_PAGES_MAX` of them, so it holds the headroom again before every 16 pages
+(`loader`).
 
 ---
 

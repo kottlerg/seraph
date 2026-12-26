@@ -15,6 +15,9 @@
 //! ([`CrashBadges`]), so the badge of a fault message names the faulting
 //! thread. Each thread keeps the [`Origin`] its binding showed at the
 //! registration, which decides what a restore may bind it back to.
+//! Past [`REGISTERED_THREADS_FREE`] the process pays for what procmgr holds for its
+//! threads, a page on its account for every [`REGISTERED_THREADS_PER_PAGE`], so no process
+//! draws more than a fixed amount of procmgr's own memory for them.
 //! The registry holds slot indices only; procmgr reads each slot's liveness
 //! and passes the answer in, so this module is host-tested
 //! (`services/procmgr/docs/ipc-interface.md` § `REGISTER_THREAD`).
@@ -24,7 +27,11 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use ipc::badge::{Badge, IDENTITY_MASK, Rights};
-use ipc::procmgr_labels::{DEBUGGER_BINDING, REGISTERED_THREADS_MAX, THREAD_CRASH_BINDING};
+use ipc::procmgr_errors;
+use ipc::procmgr_labels::{
+    DEBUGGER_BINDING, REGISTERED_THREADS_FREE, REGISTERED_THREADS_MAX, REGISTERED_THREADS_PER_PAGE,
+    THREAD_CRASH_BINDING,
+};
 
 use crate::Headroom;
 
@@ -125,6 +132,45 @@ pub enum RegisterRefusal
     Limit,
     /// The heap cannot grow the registry (`OUT_OF_MEMORY`).
     OutOfMemory,
+    /// The registry holds all its pages cover, and none was asked for yet:
+    /// procmgr asks the process's account for one and repeats the
+    /// registration with the answer. Nothing changed.
+    Unpaid,
+    /// The registry holds all its pages cover, and the process's account
+    /// refused one more, with this procmgr code (`crate::memmgr_refusal`).
+    Account(u64),
+}
+
+impl RegisterRefusal
+{
+    /// The reply code of the refusal; `None` for [`Self::Unpaid`], which is
+    /// answered with a page instead.
+    #[must_use]
+    pub const fn code(self) -> Option<u64>
+    {
+        match self
+        {
+            Self::Limit => Some(procmgr_errors::THREAD_LIMIT),
+            Self::OutOfMemory => Some(procmgr_errors::OUT_OF_MEMORY),
+            Self::Unpaid => None,
+            Self::Account(code) => Some(code),
+        }
+    }
+}
+
+/// What the registering process's account answered for a page that covers more
+/// of its threads ([`REGISTERED_THREADS_PER_PAGE`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageOffer
+{
+    /// None was asked for.
+    Unasked,
+    /// The account granted a page, whose cap this slot holds. A registration
+    /// that uses it leaves [`Self::Unasked`]; one still here after the
+    /// registration goes back to the account.
+    Page(u64),
+    /// The account refused, with this procmgr code.
+    Refused(u64),
 }
 
 /// The threads one process registered, in registration order: the order
@@ -133,6 +179,12 @@ pub enum RegisterRefusal
 pub struct ThreadRegistry
 {
     threads: Vec<RegisteredThread>,
+    /// Slots in procmgr's `CSpace` of the pages the process paid for, each
+    /// covering [`REGISTERED_THREADS_PER_PAGE`] threads past [`REGISTERED_THREADS_FREE`]. procmgr
+    /// keeps the cap of each until the process ends, and maps none: memmgr
+    /// charges a page to the process while a cap names it, even one the
+    /// process releases by its region id.
+    pages: Vec<u64>,
     /// The count at which the next registration sweeps out the threads that
     /// are gone.
     sweep_at: usize,
@@ -157,6 +209,7 @@ impl ThreadRegistry
     {
         Self {
             threads: Vec::new(),
+            pages: Vec::new(),
             sweep_at: FIRST_SWEEP_AT,
             requests: 0,
         }
@@ -220,39 +273,88 @@ impl ThreadRegistry
         self.requests = 0;
     }
 
+    /// Threads the registry may hold with the pages the process paid for.
+    fn paid_for(&self) -> usize
+    {
+        self.pages
+            .len()
+            .saturating_mul(REGISTERED_THREADS_PER_PAGE)
+            .saturating_add(REGISTERED_THREADS_FREE)
+    }
+
+    /// Make room for one more thread, with no page asked for and procmgr's own
+    /// `CSpace` above its headroom: [`Self::reserve_within`].
+    ///
+    /// # Errors
+    /// As [`Self::reserve_within`].
+    pub fn reserve(&mut self) -> Result<(), RegisterRefusal>
+    {
+        self.reserve_within(Headroom::Held, &mut PageOffer::Unasked)
+    }
+
     /// Make room for one more thread, counting the request toward the next
-    /// sweep ([`Self::needs_sweep`]) whether or not it is refused.
+    /// sweep ([`Self::needs_sweep`]) whether or not it is refused, apart from
+    /// one answered [`RegisterRefusal::Unpaid`], which is repeated with
+    /// `offer`.
+    ///
+    /// A registration served while procmgr's own `CSpace` is short
+    /// ([`Headroom::Short`]) is refused as for the heap after the bound's
+    /// check, since the registry would keep its Thread cap. A page in `offer`
+    /// is taken only when the registry holds all its pages cover: another of
+    /// the process's threads can have paid for one meanwhile.
     ///
     /// # Errors
     /// [`RegisterRefusal::Limit`] at [`REGISTERED_THREADS_MAX`];
-    /// [`RegisterRefusal::OutOfMemory`] when the heap cannot grow the registry.
-    pub fn reserve(&mut self) -> Result<(), RegisterRefusal>
+    /// [`RegisterRefusal::OutOfMemory`] below it under [`Headroom::Short`], or
+    /// when the heap cannot grow the registry; [`RegisterRefusal::Unpaid`]
+    /// when it holds all its pages cover and `offer` is
+    /// [`PageOffer::Unasked`], and [`RegisterRefusal::Account`] when it is
+    /// [`PageOffer::Refused`].
+    pub fn reserve_within(
+        &mut self,
+        headroom: Headroom,
+        offer: &mut PageOffer,
+    ) -> Result<(), RegisterRefusal>
     {
-        self.reserve_within(Headroom::Held)
-    }
-
-    /// [`Self::reserve`] for a registration served under `headroom`: one
-    /// served while procmgr's own `CSpace` is short ([`Headroom::Short`]) is
-    /// refused as for the heap after the bound's check, since the registry
-    /// would keep its Thread cap.
-    ///
-    /// # Errors
-    /// As [`Self::reserve`], and [`RegisterRefusal::OutOfMemory`] below the
-    /// bound under [`Headroom::Short`].
-    pub fn reserve_within(&mut self, headroom: Headroom) -> Result<(), RegisterRefusal>
-    {
-        self.requests = self.requests.saturating_add(1);
-        if self.threads.len() >= REGISTERED_THREADS_MAX
+        let unpaid = self.threads.len() >= self.paid_for();
+        let refusal = if self.threads.len() >= REGISTERED_THREADS_MAX
         {
-            return Err(RegisterRefusal::Limit);
+            Some(RegisterRefusal::Limit)
         }
-        if headroom == Headroom::Short
+        else if headroom == Headroom::Short
         {
-            return Err(RegisterRefusal::OutOfMemory);
+            Some(RegisterRefusal::OutOfMemory)
+        }
+        else if unpaid
+        {
+            match *offer
+            {
+                PageOffer::Unasked => return Err(RegisterRefusal::Unpaid),
+                PageOffer::Refused(code) => Some(RegisterRefusal::Account(code)),
+                PageOffer::Page(_) => None,
+            }
+        }
+        else
+        {
+            None
+        };
+        self.requests = self.requests.saturating_add(1);
+        if let Some(refusal) = refusal
+        {
+            return Err(refusal);
         }
         self.threads
             .try_reserve(1)
-            .map_err(|_| RegisterRefusal::OutOfMemory)
+            .map_err(|_| RegisterRefusal::OutOfMemory)?;
+        if unpaid && let PageOffer::Page(page) = *offer
+        {
+            self.pages
+                .try_reserve(1)
+                .map_err(|_| RegisterRefusal::OutOfMemory)?;
+            self.pages.push(page);
+            *offer = PageOffer::Unasked;
+        }
+        Ok(())
     }
 
     /// Append `thread`, after a successful [`Self::reserve`].
@@ -292,12 +394,20 @@ impl ThreadRegistry
     }
 
     /// Remove and return every registered thread, for the teardown or the
-    /// `DECLARE_NO_DEBUG` that releases them.
+    /// `DECLARE_NO_DEBUG` that releases them. The pages the process paid for
+    /// stay until its teardown ([`Self::take_pages`]).
     pub fn take_all(&mut self) -> Vec<RegisteredThread>
     {
         self.sweep_at = FIRST_SWEEP_AT;
         self.requests = 0;
         core::mem::take(&mut self.threads)
+    }
+
+    /// Remove and return the caps of the pages the process paid for, for its
+    /// teardown, which deletes them.
+    pub fn take_pages(&mut self) -> Vec<u64>
+    {
+        core::mem::take(&mut self.pages)
     }
 }
 
@@ -363,6 +473,109 @@ mod tests
         RegisteredThread::new(cap, crash_badge, Origin::Own)
     }
 
+    /// A registration of a process whose account grants every page asked for.
+    fn reserve_paid(reg: &mut ThreadRegistry) -> Result<(), RegisterRefusal>
+    {
+        reg.reserve_within(Headroom::Held, &mut PageOffer::Page(1))
+    }
+
+    // Defect caught: a process makes procmgr hold threads past the free ones
+    // at procmgr's own expense, or pays for a page it does not need.
+    #[test]
+    fn a_process_pays_a_page_for_every_batch_past_the_free_threads()
+    {
+        let mut reg = ThreadRegistry::new();
+        for i in 0..REGISTERED_THREADS_MAX
+        {
+            let mut asked = PageOffer::Unasked;
+            let due = i >= REGISTERED_THREADS_FREE
+                && (i - REGISTERED_THREADS_FREE).is_multiple_of(REGISTERED_THREADS_PER_PAGE);
+            if due
+            {
+                assert_eq!(
+                    reg.reserve_within(Headroom::Held, &mut asked),
+                    Err(RegisterRefusal::Unpaid)
+                );
+                asked = PageOffer::Page(1000 + i as u64);
+            }
+            assert_eq!(reg.reserve_within(Headroom::Held, &mut asked), Ok(()));
+            assert_eq!(asked, PageOffer::Unasked);
+            reg.push(thread(i as u64 + 1, 0));
+        }
+        let pages = (REGISTERED_THREADS_MAX - REGISTERED_THREADS_FREE)
+            .div_ceil(REGISTERED_THREADS_PER_PAGE);
+        // The pages outlive the threads of a declaration, and go at the end.
+        assert_eq!(reg.take_all().len(), REGISTERED_THREADS_MAX);
+        assert_eq!(reg.take_pages().len(), pages);
+        assert_eq!(reg.take_pages(), [0u64; 0]);
+    }
+
+    // Defect caught: a refused page admits the thread, or a page the registry
+    // did not use is lost to the process.
+    #[test]
+    fn a_registration_no_page_covers_is_refused_with_the_accounts_code()
+    {
+        let mut reg = ThreadRegistry::new();
+        for i in 0..REGISTERED_THREADS_FREE as u64
+        {
+            // A page offered to a registry that needs none stays offered.
+            let mut offer = PageOffer::Page(9);
+            assert_eq!(reg.reserve_within(Headroom::Held, &mut offer), Ok(()));
+            assert_eq!(offer, PageOffer::Page(9));
+            reg.push(thread(i + 1, 0));
+        }
+        let mut refused = PageOffer::Refused(procmgr_errors::LIMIT);
+        assert_eq!(
+            reg.reserve_within(Headroom::Held, &mut refused),
+            Err(RegisterRefusal::Account(procmgr_errors::LIMIT))
+        );
+        // Short of headroom no page is asked for, and an offered one stays.
+        let mut offer = PageOffer::Page(9);
+        assert_eq!(
+            reg.reserve_within(Headroom::Short, &mut offer),
+            Err(RegisterRefusal::OutOfMemory)
+        );
+        assert_eq!(offer, PageOffer::Page(9));
+        // A sweep that drops a thread makes room without a page.
+        reg.sweep(|t| t.cap != 1, |_| {});
+        assert_eq!(reg.reserve_within(Headroom::Held, &mut refused), Ok(()));
+    }
+
+    // Defect caught: a refusal sent under the wrong code, or an unpaid
+    // registration answered to its sender instead of repeated.
+    #[test]
+    fn each_refusal_has_its_code_and_an_unpaid_one_none()
+    {
+        assert_eq!(
+            RegisterRefusal::Limit.code(),
+            Some(procmgr_errors::THREAD_LIMIT)
+        );
+        assert_eq!(
+            RegisterRefusal::OutOfMemory.code(),
+            Some(procmgr_errors::OUT_OF_MEMORY)
+        );
+        assert_eq!(RegisterRefusal::Account(7).code(), Some(7));
+        assert_eq!(RegisterRefusal::Unpaid.code(), None);
+    }
+
+    // Defect caught: a sweep due is put off by each registration that has to
+    // ask for a page, which counts once for its two passes.
+    #[test]
+    fn a_registration_asked_for_a_page_counts_once_toward_the_next_sweep()
+    {
+        let mut reg = ThreadRegistry::new();
+        for i in 0..REGISTERED_THREADS_FREE as u64
+        {
+            reg.reserve().unwrap();
+            reg.push(thread(i + 1, 0));
+        }
+        let before = reg.requests;
+        assert_eq!(reg.reserve(), Err(RegisterRefusal::Unpaid));
+        assert_eq!(reg.requests, before);
+        assert_eq!(reserve_paid(&mut reg), Ok(()));
+        assert_eq!(reg.requests, before + 1);
+    }
+
     #[test]
     fn an_origin_survives_its_packing()
     {
@@ -377,18 +590,18 @@ mod tests
     {
         let mut reg = ThreadRegistry::new();
         assert_eq!(
-            reg.reserve_within(Headroom::Short),
+            reg.reserve_within(Headroom::Short, &mut PageOffer::Unasked),
             Err(RegisterRefusal::OutOfMemory)
         );
         assert_eq!(reg.len(), 0);
         for i in 0..REGISTERED_THREADS_MAX as u64
         {
-            assert_eq!(reg.reserve_within(Headroom::Held), Ok(()));
+            assert_eq!(reserve_paid(&mut reg), Ok(()));
             reg.push(thread(i + 1, 0));
         }
         // At the bound the bound's refusal comes first.
         assert_eq!(
-            reg.reserve_within(Headroom::Short),
+            reg.reserve_within(Headroom::Short, &mut PageOffer::Unasked),
             Err(RegisterRefusal::Limit)
         );
     }
@@ -399,14 +612,14 @@ mod tests
         let mut reg = ThreadRegistry::new();
         for i in 0..REGISTERED_THREADS_MAX as u64
         {
-            assert_eq!(reg.reserve(), Ok(()));
+            assert_eq!(reserve_paid(&mut reg), Ok(()));
             reg.push(thread(i + 1, 0));
         }
-        assert_eq!(reg.reserve(), Err(RegisterRefusal::Limit));
+        assert_eq!(reserve_paid(&mut reg), Err(RegisterRefusal::Limit));
         assert_eq!(reg.len(), REGISTERED_THREADS_MAX);
         // A sweep that finds a thread gone makes room again.
         reg.sweep(|t| t.cap != 1, |_| {});
-        assert_eq!(reg.reserve(), Ok(()));
+        assert_eq!(reserve_paid(&mut reg), Ok(()));
     }
 
     #[test]
@@ -419,7 +632,7 @@ mod tests
             {
                 reg.sweep(|_| true, |_| {});
             }
-            reg.reserve().unwrap();
+            reserve_paid(&mut reg).unwrap();
             reg.push(thread(i + 1, 0));
         }
         // Every thread live: the sweep at the bound keeps them all, and the
@@ -429,7 +642,7 @@ mod tests
         for _ in 0..REGISTERED_THREADS_MAX / 2
         {
             assert!(!reg.needs_sweep());
-            assert_eq!(reg.reserve(), Err(RegisterRefusal::Limit));
+            assert_eq!(reserve_paid(&mut reg), Err(RegisterRefusal::Limit));
         }
         assert!(reg.needs_sweep());
     }
@@ -444,6 +657,7 @@ mod tests
         let mut reg = ThreadRegistry::new();
         for i in 0..kept as u64
         {
+            reserve_paid(&mut reg).unwrap();
             reg.push(thread(i + 1, 0));
         }
         reg.sweep(|_| true, |_| {});
@@ -456,7 +670,7 @@ mod tests
             {
                 reg.sweep(|t| t.cap >= NEW, |_| swept_dead = true);
             }
-            match reg.reserve()
+            match reserve_paid(&mut reg)
             {
                 Ok(()) => reg.push(thread(NEW + i, 0)),
                 Err(_) => refusals += 1,
@@ -469,7 +683,7 @@ mod tests
         assert!(swept_dead, "the dead threads were never swept out");
         assert!(refusals <= REGISTERED_THREADS_MAX / 2);
         assert!(reg.len() < REGISTERED_THREADS_MAX);
-        assert_eq!(reg.reserve(), Ok(()));
+        assert_eq!(reserve_paid(&mut reg), Ok(()));
     }
 
     #[test]
@@ -479,7 +693,7 @@ mod tests
         for i in 0..FIRST_SWEEP_AT as u64
         {
             assert!(!reg.needs_sweep());
-            reg.reserve().unwrap();
+            reserve_paid(&mut reg).unwrap();
             reg.push(thread(i + 1, 0));
         }
         assert!(reg.needs_sweep());
@@ -491,14 +705,14 @@ mod tests
         let mut reg = ThreadRegistry::new();
         for i in 0..FIRST_SWEEP_AT as u64
         {
-            reg.reserve().unwrap();
+            reserve_paid(&mut reg).unwrap();
             reg.push(thread(i + 1, 0));
         }
         reg.sweep(|_| true, |_| {});
         for i in 0..FIRST_SWEEP_AT as u64
         {
             assert!(!reg.needs_sweep());
-            reg.reserve().unwrap();
+            reserve_paid(&mut reg).unwrap();
             reg.push(thread(100 + i, 0));
         }
         assert!(reg.needs_sweep());
@@ -510,7 +724,7 @@ mod tests
         let mut reg = ThreadRegistry::new();
         for cap in [5, 6, 7, 8]
         {
-            reg.reserve().unwrap();
+            reserve_paid(&mut reg).unwrap();
             reg.push(thread(cap, 0));
         }
         let mut gone = Vec::new();
@@ -533,7 +747,7 @@ mod tests
         let mut reg = ThreadRegistry::new();
         for (cap, badge) in [(5, 0), (6, crash(9)), (7, crash(4))]
         {
-            reg.reserve().unwrap();
+            reserve_paid(&mut reg).unwrap();
             reg.push(thread(cap, badge));
         }
         assert_eq!(reg.position_of_crash_badge(crash(4)), Some(2));
@@ -550,7 +764,7 @@ mod tests
         let mut reg = ThreadRegistry::new();
         for i in 0..FIRST_SWEEP_AT as u64
         {
-            reg.reserve().unwrap();
+            reserve_paid(&mut reg).unwrap();
             reg.push(thread(i + 1, 0));
         }
         assert_eq!(reg.take_all().len(), FIRST_SWEEP_AT);

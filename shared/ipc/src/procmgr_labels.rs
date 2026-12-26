@@ -854,8 +854,9 @@ pub const DECLARE_NO_CORE: u64 = 26;
 /// under a badge of this kind. procmgr tells a debugger's binding by its
 /// kind alone: it binds such a thread back to the crash endpoint when it
 /// registers ([`REGISTER_THREAD`]) while no debugger is watched, when its
-/// registration is refused at [`REGISTERED_THREADS_MAX`] or for
-/// procmgr's heap (under the process badge), and on [`DETACH_PROCESS`];
+/// registration is refused at [`REGISTERED_THREADS_MAX`], for procmgr's
+/// heap, or for a page of its process's account (under the process badge), and
+/// on [`DETACH_PROCESS`];
 /// it unbinds it on [`DECLARE_NO_DEBUG`], and when its registration is
 /// refused because its process sent that declaration. Specified
 /// in `services/procmgr/docs/ipc-interface.md` § `ATTACH_PROCESS`.
@@ -885,9 +886,13 @@ pub const THREAD_CRASH_BINDING: Kind = Kind::new::<1>();
 /// `INVALID_ARGUMENT` for a `caps[0]` that is no Thread cap carrying those
 /// rights;
 /// `THREAD_LIMIT` at [`REGISTERED_THREADS_MAX`]; `OUT_OF_MEMORY` when the
-/// heap cannot hold the entry. At those two refusals a debugger's binding on
-/// the thread is bound back to the crash endpoint under the process badge,
-/// whether or not a debugger is watched. A refused request's cap is deleted.
+/// heap cannot hold the entry; `LIMIT` when the entry needs a page of the
+/// process's account ([`REGISTERED_THREADS_FREE`],
+/// [`REGISTERED_THREADS_PER_PAGE`]) that the max of its budget node or of an
+/// ancestor refuses, and `OUT_OF_MEMORY` when memmgr refuses it otherwise. At
+/// those refusals a debugger's binding on the thread is bound back to the crash
+/// endpoint under the process badge, whether or not a debugger is watched. A
+/// refused request's cap is deleted.
 /// Specified in `services/procmgr/docs/ipc-interface.md` § `REGISTER_THREAD`.
 pub const REGISTER_THREAD: u64 = 22;
 
@@ -897,6 +902,19 @@ pub const REGISTER_THREAD: u64 = 22;
 /// so no spawn fails for it; it bounds the `CSpace` slots and heap one
 /// process can make procmgr hold.
 pub const REGISTERED_THREADS_MAX: usize = 16384;
+
+/// Registered threads procmgr holds for a process at no charge
+/// ([`REGISTER_THREAD`]), about 1.5 KiB of procmgr's own memory: more than any
+/// program of the system runs but one that sizes its threads to its load. It
+/// bounds no thread: past it the process pays.
+pub const REGISTERED_THREADS_FREE: usize = 16;
+
+/// Registered threads past [`REGISTERED_THREADS_FREE`] that each page procmgr
+/// takes on the process's account covers ([`REGISTER_THREAD`]): 128 bytes a
+/// thread, no less than what procmgr holds for one, its `CSpace` slot
+/// (72 bytes), its entry with the vector's growth (at most 48), and its share
+/// of the page capability's own slot and entry (3).
+pub const REGISTERED_THREADS_PER_PAGE: usize = 32;
 
 /// The caller declares itself undebuggable, on its own procmgr cap (its
 /// process badge names it): procmgr first has memmgr mark it no-lend

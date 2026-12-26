@@ -909,16 +909,16 @@ format, the contract the host-side symbolizer reads, in
   ([Inheritance at thread creation](#inheritance-at-thread-creation)). The virtual-memory class
   stays memmgr's, and memmgr forwards each fault it cannot back ([`FAULT_REPLY_FORWARD`](#reply)),
   so a page fault reaches the crash service too.
-- **Threads.** Each thread the runtime spawns registers itself with procmgr before it runs its
-  code, handing procmgr a cap of itself, and procmgr binds its exception class again under a crash
-  badge of the thread's own. The badge of a fault message therefore names the faulting thread, and
-  procmgr's attach request, given that badge, returns the thread's process, every live thread of
-  it, and the named thread's place among them, so the crash service reads the registers and stack
-  of the thread that faulted ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md)
-  § Label 22: `REGISTER_THREAD`, § Label 20: `ATTACH_PROCESS`). A thread that never registered keeps
-  its spawner's badge, or the process badge when its registration was refused at the registry's
-  bound or for procmgr's heap while it carried a debugger's binding, and is reported without
-  registers.
+- **Threads.** Each thread the runtime spawns registers itself with procmgr before it runs its code,
+  handing procmgr a cap of itself, and procmgr binds its exception class again under a crash badge
+  of the thread's own. The badge of a fault message therefore names the faulting thread, and
+  procmgr's attach request, given that badge, returns the thread's process, every live thread of it,
+  and the named thread's place among them, so the crash service reads the registers and stack of the
+  thread that faulted ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label
+  22: `REGISTER_THREAD`, § Label 20: `ATTACH_PROCESS`). A thread that never registered keeps its
+  spawner's badge, or the process badge when its registration was refused at the registry's bound,
+  for procmgr's heap or for a page of its process's account while it carried a debugger's binding,
+  and is reported without registers.
 - **Receiver.** While no crash service is registered, a procmgr thread receives on the endpoint and
   declines every fault, so an image that stages no crash service kills a faulting thread as with no
   handler bound. A crash service registers with procmgr's debug authority and receives on the

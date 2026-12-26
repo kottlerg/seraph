@@ -650,6 +650,19 @@ pub fn release_grant(memmgr_send: u64, reply: &IpcMessage, ipc_buf: *mut u64)
     let _ = unsafe { ipc::ipc_call(memmgr_send, &msg.build(), ipc_buf) };
 }
 
+/// Delete procmgr's cap `cap` of the run `region`, granted on the account
+/// `memmgr`, and return the run to it (`RELEASE_MEMORY_CAPS`).
+fn release_region(memmgr: u64, cap: u64, region: u64, ipc_buf: *mut u64)
+{
+    let _ = syscall::cap_delete(cap);
+    let msg = IpcMessage::builder(memmgr_labels::RELEASE_MEMORY_CAPS)
+        .word(0, 1)
+        .word(1, region)
+        .build();
+    // SAFETY: ipc_buf is the registered IPC buffer page.
+    let _ = unsafe { ipc::ipc_call(memmgr, &msg, ipc_buf) };
+}
+
 /// General-allocation headroom of procmgr's `CSpace` below which it tops the
 /// pool up. procmgr holds several caps per live child, so a burst of spawns
 /// draws slots quickly; the mark leaves room for a full spawn even if the
@@ -992,7 +1005,7 @@ fn dispatch_ipc(
         ProcmgrOp::DetachProcess => handle_detach_process(req, &mut ctx.tables.lock().table, reply),
         ProcmgrOp::RegisterThread =>
         {
-            handle_register_thread(req, &mut ctx.tables.lock().table, headroom, reply);
+            handle_register_thread(req, ctx, headroom, ipc_buf, reply);
         }
         ProcmgrOp::DeclareNoCore =>
         {
@@ -1065,23 +1078,56 @@ fn handle_register_death_eq(req: &Request<'_>, reply: &mut Reply)
 /// a refused request is deleted. Under
 /// [`process_table::Headroom::Short`] the registration is refused
 /// `OUT_OF_MEMORY` at its reservation.
+///
+/// Served under the table lock, apart from the page a registry that holds all
+/// its pages cover asks the sender's account for: the memmgr call runs off the
+/// lock, and the registration is then made again with its answer. A page
+/// another thread of the process made needless meanwhile goes back.
 fn handle_register_thread(
     req: &Request<'_>,
-    table: &mut process::ProcessTable,
+    ctx: &ProcmgrCtx,
     headroom: process_table::Headroom,
+    ipc_buf: *mut u64,
     reply: &mut Reply,
 )
 {
+    use process::Unregistered;
+    use process_table::PageOffer;
+
     let thread = req.cap(0);
-    let code = match process::register_thread(req.badge(), thread, table, headroom)
+    let register = |offer: &mut PageOffer| {
+        let table = &mut ctx.tables.lock().table;
+        process::register_thread(req.badge(), thread, table, headroom, offer)
+    };
+    let mut made = register(&mut PageOffer::Unasked);
+    if matches!(made, Err(Unregistered::Unpaid))
+    {
+        let page = sender_account(req.badge(), ctx, |_| true).and_then(|(account, _)| {
+            let (cap, region) = memmgr_alloc_contig_grant(account.cap(), 1, ipc_buf)?;
+            Ok((account, cap, region))
+        });
+        let mut offer = match &page
+        {
+            Ok((_, cap, _)) => PageOffer::Page(*cap),
+            Err(code) => PageOffer::Refused(*code),
+        };
+        made = register(&mut offer);
+        if let (Ok((account, _, region)), PageOffer::Page(cap)) = (&page, offer)
+        {
+            release_region(account.cap(), cap, *region, ipc_buf);
+        }
+    }
+    let code = match made
     {
         Ok(()) => procmgr_errors::SUCCESS,
-        Err(code) =>
-        {
-            release_caps(&[thread]);
-            code
-        }
+        // An answered registration is never unpaid.
+        Err(Unregistered::Unpaid) => procmgr_errors::OUT_OF_MEMORY,
+        Err(Unregistered::Refused(code)) => code,
     };
+    if code != procmgr_errors::SUCCESS
+    {
+        release_caps(&[thread]);
+    }
     reply.set_status(code);
 }
 
@@ -2935,13 +2981,7 @@ fn reply_verified_run(
     {
         // The cap stayed in procmgr's CSpace: the sender is gone or could not
         // take it, so the run goes back to its account.
-        let _ = syscall::cap_delete(run.cap);
-        let msg = IpcMessage::builder(memmgr_labels::RELEASE_MEMORY_CAPS)
-            .word(0, 1)
-            .word(1, run.region)
-            .build();
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        let _ = unsafe { ipc::ipc_call(memmgr, &msg, ipc_buf) };
+        release_region(memmgr, run.cap, run.region, ipc_buf);
     }
 }
 

@@ -91,7 +91,8 @@ pub use init_reap::{CapDisposition, DeathOutcome, InitReap, Refusal, poll_within
 pub use names::ProcessName;
 pub use request_caps::{CreateCaps, CreateTailCaps, split_create_caps};
 pub use threads::{
-    CrashBadges, Origin, RegisterRefusal, RegisteredThread, ThreadRegistry, is_debugger_badge,
+    CrashBadges, Origin, PageOffer, RegisterRefusal, RegisteredThread, ThreadRegistry,
+    is_debugger_badge,
 };
 
 extern crate alloc;
@@ -4577,7 +4578,7 @@ mod tests
     #[test]
     fn the_per_process_state_has_the_documented_size()
     {
-        assert_eq!(core::mem::size_of::<ProcessEntry>(), 800);
+        assert_eq!(core::mem::size_of::<ProcessEntry>(), 824);
         assert_eq!(core::mem::size_of::<threads::RegisteredThread>(), 24);
     }
 

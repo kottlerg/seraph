@@ -1128,26 +1128,27 @@ thread is reclaimed, and the Thread object and its slab run are freed then, as w
 
 ## Thread registration
 
-Each thread `std::thread::spawn` creates registers itself with procmgr before it runs its code:
-its trampoline, once its IPC buffer is set, derives a copy of its own cap with `RIGHTS_THREAD` and
-sends it with `REGISTER_THREAD` on the process's procmgr cap
-([procmgr IPC Interface](../../services/procmgr/docs/ipc-interface.md) § Label 22:
-`REGISTER_THREAD`). procmgr keeps it, so `ATTACH_PROCESS` lists the thread to a debugger and to the
-crash service, and binds the thread's exception class under a crash badge of its own, so a fault of
-the thread names it (`register_with_procmgr` in `src/sys/thread/seraph.rs`). The registration costs
-one IPC per spawn and nothing on any path that does not spawn. A process procmgr did not create,
-whose `ProcessInfo` names no procmgr endpoint (procmgr and memmgr), sends none. A refusal or a
-failed call leaves the thread unregistered, its faults reported without registers, apart from a
+Each thread `std::thread::spawn` creates registers itself with procmgr before it runs its code: its
+trampoline, once its IPC buffer is set, derives a copy of its own cap with `RIGHTS_THREAD` and sends
+it with `REGISTER_THREAD` on the process's procmgr cap ([procmgr IPC
+Interface](../../services/procmgr/docs/ipc-interface.md) § Label 22: `REGISTER_THREAD`). procmgr
+keeps it, so `ATTACH_PROCESS` lists the thread to a debugger and to the crash service, and binds the
+thread's exception class under a crash badge of its own, so a fault of the thread names it
+(`register_with_procmgr` in `src/sys/thread/seraph.rs`). The registration costs one IPC per spawn
+and nothing on any path that does not spawn, and past the process's first 16 threads a page of its
+memory for every 32 more, which procmgr holds until the process ends. A process procmgr did not
+create, whose `ProcessInfo` names no procmgr endpoint (procmgr and memmgr), sends none. A refusal or
+a failed call leaves the thread unregistered, its faults reported without registers, apart from a
 call that failed after procmgr received it: one the kernel cancels with `Interrupted`, or a runtime
-thread's that times out at its spawner's call deadline (§ Runtime threads). procmgr has carried
-such a call out, so the thread is registered, or refused, though the runtime cannot tell which.
-The runtime does not repeat a failed call, since a repeat of one procmgr carried out registers the
-thread twice: two entries, each with its crash badge. At a refusal
-for the bound or the heap procmgr binds back a debugger's binding the thread copied, and at a
-`NOT_ATTACHABLE` refusal it unbinds the thread as the declaration unbinds the process's threads, so
-its faults go unreported. A `NOT_ATTACHABLE` refusal, from a process declared undebuggable
-(`DECLARE_NO_DEBUG`), stops every later registration of the process, since the declaration is
-one-way, so a declared process registers nothing.
+thread's that times out at its spawner's call deadline (§ Runtime threads). procmgr has carried such
+a call out, so the thread is registered, or refused, though the runtime cannot tell which. The
+runtime does not repeat a failed call, since a repeat of one procmgr carried out registers the
+thread twice: two entries, each with its crash badge. At a refusal for the bound, the heap or such a
+page procmgr binds back a debugger's binding the thread copied, and at a `NOT_ATTACHABLE` refusal it
+unbinds the thread as the declaration unbinds the process's threads, so its faults go unreported. A
+`NOT_ATTACHABLE` refusal, from a process declared undebuggable (`DECLARE_NO_DEBUG`), stops every
+later registration of the process, since the declaration is one-way, so a declared process registers
+nothing.
 
 The new thread makes the call, not its spawner, so a spawner never waits on procmgr, apart from
 the spawner of one of the runtime's own threads, which waits for the thread to reach its wait,

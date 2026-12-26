@@ -8,11 +8,10 @@
 //! which an `INIT` of `viewd_labels::VIEW_MACHINE_SET` carries a
 //! verified-index handle on. Its set file and each sub-listing are read
 //! through the handle (procmgr's `READ_MEMBER`), so each verifies under a
-//! root image policy admits and is the file the statement's index names. A
-//! set whose `sequence` is below the request's mark, the highest sessiond has
-//! seen this boot, is refused and logged, and none of its apps is composed:
-//! a statement put back to an older one does not take back an app. The
-//! set's store is [`STORE`].
+//! root image policy admits and is the file the statement's index names.
+//! sessiond refuses a statement older than one a session of this boot ran
+//! on, so an older set comes with no handle, and the set's own `sequence` is
+//! logged and not compared. The set's store is [`STORE`].
 //!
 //! With `viewd_labels::VIEW_MACHINE_GRANTS` the session's profile's grants
 //! in the statement are read through the same handle, beside image policy's
@@ -40,31 +39,15 @@ pub(crate) const STORE: &[u8] = b"/data/machine/apps";
 
 /// Read the machine set through the verified-index handle `handle` and take
 /// its rows, those of its sub-listings included, into the composer of
-/// `composing` as set `set`, each as `sets::take` does with its roots,
-/// unless its `sequence` is below `mark`: the sequence the view
-/// accepted, the set's own when it took the rows and `mark` when it refused
-/// the set. A set that cannot be read, does not verify or does not parse is
-/// refused, logged, as one below the mark is, and composes no row: the
-/// session runs on the image's sets.
-pub(crate) fn read(
-    composing: (&mut Composer, &mut Roots),
-    set: usize,
-    handle: u64,
-    mark: u64,
-) -> u64
+/// `composing` as set `set`, each as `sets::take` does with its roots. A
+/// set that cannot be read, does not verify or does not parse is refused,
+/// logged, and composes no row: the session runs on the image's sets.
+pub(crate) fn read(composing: (&mut Composer, &mut Roots), set: usize, handle: u64)
 {
-    match take(composing, set, handle, mark)
+    match take(composing, set, handle)
     {
-        Ok(sequence) =>
-        {
-            std::os::seraph::log!("machine set of sequence {sequence} composed");
-            sequence
-        }
-        Err(why) =>
-        {
-            std::os::seraph::log!(warn: "machine set refused: {why}");
-            mark
-        }
+        Ok(sequence) => std::os::seraph::log!("machine set of sequence {sequence} composed"),
+        Err(why) => std::os::seraph::log!(warn: "machine set refused: {why}"),
     }
 }
 
@@ -127,23 +110,15 @@ pub(crate) fn read_grants(grants: &Grants<'_>, handle: u64) -> Option<MachineGra
     Some(taken)
 }
 
-/// [`read`]'s steps: the accepted sequence, or why the set was refused.
+/// [`read`]'s steps: the set's `sequence`, or why the set was refused.
 fn take(
     (composer, roots): (&mut Composer, &mut Roots),
     set: usize,
     handle: u64,
-    mark: u64,
 ) -> Result<u64, String>
 {
     let data = read_member(handle, SET_NAME).map_err(|e| format!("{SET_NAME}: {e}"))?;
     let parsed = Set::parse(data.bytes()).map_err(|e| format!("{SET_NAME}: {e:?}"))?;
-    if parsed.sequence < mark
-    {
-        return Err(format!(
-            "its sequence {} is below {mark}, which this boot has seen",
-            parsed.sequence
-        ));
-    }
     // The rows are taken only once every listing has read, so a refused
     // set composes none of them.
     let mut listings = Vec::new();

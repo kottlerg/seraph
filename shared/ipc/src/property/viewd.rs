@@ -62,12 +62,8 @@ fn round_trips_hold(msg: &IpcMessage, shape: u64)
             msg.caps().get(1).copied().unwrap_or(0),
         ],
         msg.caps().get(2).copied(),
-        (flags & crate::viewd_labels::VIEW_MACHINE_SET != 0).then(|| {
-            crate::viewd_labels::MachineSet {
-                handle: msg.caps().get(3).copied().unwrap_or(0),
-                mark: msg.word(1),
-            }
-        }),
+        (flags & crate::viewd_labels::VIEW_MACHINE_SET != 0)
+            .then(|| msg.caps().get(3).copied().unwrap_or(0)),
         (flags & (crate::viewd_labels::VIEW_GRANTS | crate::viewd_labels::VIEW_MACHINE_GRANTS)
             != 0)
             .then(|| crate::viewd_labels::Grants {
@@ -299,8 +295,8 @@ fn view_named_placed(sent: &IpcMessage, window: &crate::bootstrap::NamedWindow) 
 }
 
 /// Whether `request`, an `INIT` the gate admitted, is `sent` read in place:
-/// its flags and set count in words 0 and 1, with the machine set its mark
-/// in word 2 and its handle the last cap, the owner root, if any, the cap
+/// its flags and set count in words 0 and 1, with the machine set its
+/// handle the last cap, the owner root, if any, the cap
 /// before it, its set names the blocks after, and with the grants their
 /// profile name the block after the sets' and each digest they carry, the
 /// image grants' first, in the words after it.
@@ -310,8 +306,8 @@ fn view_init_placed(sent: &IpcMessage, request: &crate::viewd_labels::InitReques
         GRANTS_DIGEST_WORDS, PROFILE_NAME_MAX, SET_PATH_MAX, VIEW_FLAGS, VIEW_GRANTS,
         VIEW_MACHINE_GRANTS, VIEW_MACHINE_SET, VIEW_OWNER_IN_MEMORY,
     };
-    // With the machine set, its mark is word 2 and its handle the
-    // last cap; the owner root, if any, the cap before it.
+    // With the machine set, its handle is the last cap; the owner root, if
+    // any, the cap before it.
     let machine_set = request.flags & VIEW_MACHINE_SET != 0;
     let caps = sent.caps();
     let (owner, handle) = match (machine_set, caps.len())
@@ -320,9 +316,8 @@ fn view_init_placed(sent: &IpcMessage, request: &crate::viewd_labels::InitReques
         (true, _) => (None, caps.get(2).copied()),
         (false, _) => (caps.get(2).copied(), None),
     };
-    let machine_read =
-        request.machine.map(|m| (m.handle, m.mark)) == handle.map(|handle| (handle, sent.word(2)));
-    let mut at = if machine_set { 3 } else { 2 };
+    let machine_read = request.machine == handle;
+    let mut at = 2;
     let mut count = 0u64;
     let mut placed = true;
     for set in request.sets()
@@ -718,7 +713,7 @@ pub(crate) fn viewd_init_round_trip_holds(
     sets: &[&[u8]],
     charges: [u64; 2],
     owner_root: Option<u64>,
-    machine: Option<crate::viewd_labels::MachineSet>,
+    machine: Option<u64>,
     grants: Option<crate::viewd_labels::Grants<'_>>,
 )
 {

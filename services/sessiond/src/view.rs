@@ -24,11 +24,11 @@
 //! (`INIT`) with the profile's sets and view flags, charge-only handles to
 //! the session-scratch node and the jobs node, a copy of the owner root, and,
 //! when the session's tree holds the machine's statement, a copy of the
-//! statement's handle and the machine-set mark, which the reply's sequence
-//! raises (`trust::Trust::raise`). The view's root node the reply carries is the leader's root, which
-//! the leader's start installs (`Sessiond::start_claimed`), and a launcher's
-//! SEND on the request endpoint is the leader's `viewd.resolver`, which may
-//! start jobs (`viewd_labels::LEADER_RESOLVER_BADGE`). Once the leader is
+//! statement's handle. The view's root node the reply carries is the
+//! leader's root, which the leader's start installs
+//! (`Sessiond::start_claimed`), and a launcher's SEND on the request endpoint
+//! is the leader's `viewd.resolver`, which may start jobs
+//! (`viewd_labels::LEADER_RESOLVER_BADGE`). Once the leader is
 //! made, sessiond hands the view service a view installer over it
 //! ([`adopt_leader`]), with which the view service installs the views of
 //! the children the leader launches.
@@ -431,8 +431,7 @@ impl Sessiond
             .and_then(|()| calls::configure_and_start(handle, vfsd_root))
             .and_then(|()| scratch::charges(view.scratch, jobs))
             .and_then(|charges| {
-                let machine =
-                    machine.map(|opened| (opened, self.trust.mark(), self.loaded.ceiling.as_ref()));
+                let machine = machine.map(|opened| (opened, self.loaded.ceiling.as_ref()));
                 let mut seeds: Vec<_> = self
                     .named
                     .floor()
@@ -454,9 +453,7 @@ impl Sessiond
         // `hand_named` handed a copy; the view service holds the one it keeps.
         let _ = syscall::cap_delete(reader);
         self.view_rounds.settle(identity, send);
-        let (root, sequence) = initialised?;
-        self.trust.raise(sequence);
-        view.root = root;
+        view.root = initialised?;
         // Grant, since the leader hands the view service its signal on it
         // (`REFERRALS` `REFERRAL_WATCH`); the gate refuses, and deletes,
         // a cap on every other request it sends.
@@ -494,7 +491,9 @@ pub struct Resolved
 /// Resolve the entry `entry` of the app `identifier` on the view service's
 /// resolver `resolver` (`RESOLVE_APP`), bounded by [`RESOLVE_TIMEOUT_MS`]:
 /// what it answered, or the reply's label (0 when the call failed or ran
-/// out, or the answer did not read).
+/// out). An answer that does not read, or that names another app or entry
+/// than the one asked for (`ResolveAnswer::answers`), is refused with 0,
+/// logged: the leader is the entry the profile names.
 #[inline(never)]
 pub fn resolve_app(resolver: u64, identifier: &str, entry: &str) -> Result<Resolved, u64>
 {
@@ -523,10 +522,9 @@ pub fn resolve_app(resolver: u64, identifier: &str, entry: &str) -> Result<Resol
         }
     };
     // `from_reply` checks the caps against the flags.
-    match (
-        vl::ResolveAnswer::from_reply(&reply).is_some(),
-        reply.caps(),
-    )
+    let answered = vl::ResolveAnswer::from_reply(&reply)
+        .is_some_and(|answer| answer.answers(identifier.as_bytes(), entry.as_bytes()));
+    match (answered, reply.caps())
     {
         (true, &[directory]) => Ok(Resolved {
             reply,
@@ -544,10 +542,29 @@ pub fn resolve_app(resolver: u64, identifier: &str, entry: &str) -> Result<Resol
             {
                 let _ = syscall::cap_delete(cap);
             }
-            Err(reply.label)
+            if reply.label != ipc::viewd_errors::SUCCESS
+            {
+                return Err(reply.label);
+            }
+            std::os::seraph::log!(
+                warn: "a view service's RESOLVE_APP of {identifier} {entry} did not answer it"
+            );
+            Err(0)
         }
     }
 }
+
+/// The codes the view service refuses an `ADOPT_LEADER` with
+/// (services/viewd/docs/ipc-interface.md § Label 6: `ADOPT_LEADER`).
+const ADOPT_REFUSALS: [u64; 7] = [
+    ipc::viewd_errors::INVALID_ARGUMENT,
+    ipc::viewd_errors::NOT_INIT,
+    ipc::viewd_errors::ALREADY_ADOPTED,
+    ipc::viewd_errors::NOT_ADMITTED,
+    ipc::viewd_errors::MANIFEST_REFUSED,
+    ipc::viewd_errors::LIMIT,
+    ipc::viewd_errors::IO_ERROR,
+];
 
 /// Slots [`adopt_leader`] takes: the launcher handle it narrows, the
 /// installer and the handle's copy its mint moves, and the SEND it calls on.
@@ -562,8 +579,8 @@ pub const ADOPT_SLOTS: u64 = 4;
 /// `LAUNCHER_RIGHT_QUERY` alone, with which the view service finds the
 /// leader's app as procmgr recorded it. The view
 /// service's code when it refused, procmgr's when the mint or the narrowing
-/// was refused, or 0 for a step of sessiond's own or a call that failed or
-/// ran out.
+/// was refused, or 0 for a step of sessiond's own, a call that failed or
+/// ran out, or a reply that is not `ADOPT_LEADER`'s.
 #[inline(never)]
 pub fn adopt_leader(creator: u64, request: u64, handle: u64, instance: &str) -> Result<(), u64>
 {
@@ -607,15 +624,21 @@ pub fn adopt_leader(creator: u64, request: u64, handle: u64, instance: &str) -> 
     // stale handle, whose delete fails, and one a failed call left here is
     // freed (docs/ipc-design.md § Message Format).
     let _ = unmade(0, &[installer]);
-    match reply
+    let reply = match reply
     {
-        Ok(reply) if reply.label == ipc::viewd_errors::SUCCESS => Ok(()),
-        Ok(reply) => Err(reply.label),
+        Ok(reply) => reply,
         Err(e) =>
         {
             std::os::seraph::log!(warn: "a view service's ADOPT_LEADER not answered: {e:?}");
-            Err(0)
+            return Err(0);
         }
+    };
+    // A capability the reply carries is deleted.
+    match ipc::reply::take::<0, 0>(&reply, &ADOPT_REFUSALS)
+    {
+        Ok(_) => Ok(()),
+        Err(ipc::reply::Fault::Refused(code)) => Err(code),
+        Err(ipc::reply::Fault::Malformed) => Err(failed("its ADOPT_LEADER reply")),
     }
 }
 
@@ -642,11 +665,11 @@ pub fn app_tree(root: u64, identifier: &str) -> Result<u64, u64>
     })
 }
 
-/// The statement open for a session's tree and the machine-set mark, which an
-/// `INIT` carries as its machine set, and the digest of image policy's grants
+/// The statement open for a session's tree, whose handle an `INIT` carries
+/// for the machine set, and the digest of image policy's grants
 /// ceiling when the statement's grants reach the session
 /// (`profiles::Loaded::ceiling`).
-type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64, Option<&'a [u8; 64]>)>;
+type Machine<'a, 'b> = Option<(&'a Opened<'b>, Option<&'a [u8; 64]>)>;
 
 /// Send the view service, on a SEND of sessiond's kind on its request
 /// endpoint `request`, a copy of each of `seeds`, the floor's entries
@@ -655,12 +678,12 @@ type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64, Option<&'a [u8; 64]>)>;
 /// spaces by name, in `SPACES` requests ([`hand_named`]), then `INIT`: the sets
 /// and view flags of `record`, the charge-only handles `charges`, which the
 /// request moves, a copy of `owner_root` (0 for
-/// none), and of `machine`, a copy of the statement's handle and the mark
+/// none), and of `machine`, a copy of the statement's handle
 /// (`viewd_labels::VIEW_MACHINE_SET`), and with a ceiling the digest it is
 /// taken at (`viewd_labels::VIEW_MACHINE_GRANTS`). A profile whose sessions keep no owner
 /// storage has the view keep it in memory
-/// (`viewd_labels::VIEW_OWNER_IN_MEMORY`). The leader's root and the
-/// machine set's sequence the reply carries, or the reply's label (0 when the
+/// (`viewd_labels::VIEW_OWNER_IN_MEMORY`). The leader's root the reply
+/// carries, or the reply's label (0 when the
 /// call failed or ran out, or the reply was not `INIT`'s).
 fn init(
     request: u64,
@@ -668,7 +691,7 @@ fn init(
     (charges, seeds, spaces): ([u64; 2], NamedCaps<'_>, NamedCaps<'_>),
     owner_root: u64,
     machine: Machine<'_, '_>,
-) -> Result<(u64, u64), u64>
+) -> Result<u64, u64>
 {
     // GRANT: the request carries the charge handles and the owner root.
     let Ok(send) =
@@ -824,6 +847,32 @@ fn hand_named(
     Ok(())
 }
 
+/// The flags of an `INIT` that `record` alone decides.
+fn record_flags(record: &Record) -> u64
+{
+    let mut flags = if record.owner_storage == OwnerStorage::Unused
+    {
+        vl::VIEW_OWNER_IN_MEMORY
+    }
+    else
+    {
+        0
+    };
+    // The view reads the profile's image grants and takes them only at the
+    // digest sessiond accepted under the directory's signed index.
+    if record.grants.is_some()
+    {
+        flags |= vl::VIEW_GRANTS;
+    }
+    // A server session's view holds no more than its leader's entry is
+    // composed to, before the leader runs.
+    if record.preset == Preset::Server
+    {
+        flags |= vl::VIEW_SERVER;
+    }
+    flags
+}
+
 /// [`init`]'s `INIT` on sessiond's SEND `send`, its call bounded by what
 /// remains to `until`.
 #[inline(never)]
@@ -833,7 +882,7 @@ fn init_on(
     charges: [u64; 2],
     owner_root: u64,
     (machine, until): (Machine<'_, '_>, std::time::Instant),
-) -> Result<(u64, u64), u64>
+) -> Result<u64, u64>
 {
     // The profile's decoder holds the list within SETS_MAX.
     let mut sets: [&[u8]; vl::SETS_MAX] = [&[]; vl::SETS_MAX];
@@ -846,55 +895,41 @@ fn init_on(
     let owner = match owner_root
     {
         0 => None,
-        root => Some(
-            syscall::cap_derive(root, syscall::RIGHTS_ALL).map_err(|_| failed("its owner root"))?,
-        ),
+        root =>
+        {
+            let Ok(copy) = syscall::cap_derive(root, syscall::RIGHTS_ALL)
+            else
+            {
+                for handle in charges
+                {
+                    let _ = syscall::cap_delete(handle);
+                }
+                return Err(failed("its owner root"));
+            };
+            Some(copy)
+        }
     };
     // A handle that cannot be copied leaves the view on the image's sets
     // and grants.
     let (machine, ceiling) = machine
-        .and_then(|(opened, mark, ceiling)| {
-            opened
-                .handle_copy()
-                .map(|handle| (vl::MachineSet { handle, mark }, ceiling))
-        })
+        .and_then(|(opened, ceiling)| opened.handle_copy().map(|handle| (handle, ceiling)))
         .map_or((None, None), |(machine, ceiling)| (Some(machine), ceiling));
     let delete_given = || {
-        let handle = machine.map(|machine| machine.handle);
-        for cap in charges.into_iter().chain(owner).chain(handle)
+        for cap in charges.into_iter().chain(owner).chain(machine)
         {
             let _ = syscall::cap_delete(cap);
         }
     };
-    let mut flags = if record.owner_storage == OwnerStorage::Unused
-    {
-        vl::VIEW_OWNER_IN_MEMORY
-    }
-    else
-    {
-        0
-    };
+    let mut flags = record_flags(record);
     if machine.is_some()
     {
         flags |= vl::VIEW_MACHINE_SET;
     }
-    // The view reads the profile's image grants and takes them only at the
-    // digest sessiond accepted under the directory's signed index, and the
-    // statement's grants of the profile under the ceiling, which it takes
-    // only at the digest sessiond accepted.
-    if record.grants.is_some()
-    {
-        flags |= vl::VIEW_GRANTS;
-    }
+    // The view reads the statement's grants of the profile under the
+    // ceiling, and takes them only at the digest sessiond accepted.
     if ceiling.is_some()
     {
         flags |= vl::VIEW_MACHINE_GRANTS;
-    }
-    // A server session's view holds no more than its leader's entry is
-    // composed to, before the leader runs.
-    if record.preset == Preset::Server
-    {
-        flags |= vl::VIEW_SERVER;
     }
     let grants = (record.grants.is_some() || ceiling.is_some()).then_some(vl::Grants {
         profile: record.name.as_bytes(),
@@ -940,9 +975,9 @@ fn init_on(
         }
     };
     // The view service logs what it composed.
-    if let Some((answer, root)) = vl::InitAnswer::from_reply(&reply)
+    if let Some((_, root)) = vl::InitAnswer::from_reply(&reply)
     {
-        return Ok((root, answer.sequence));
+        return Ok(root);
     }
     for &cap in reply.caps()
     {

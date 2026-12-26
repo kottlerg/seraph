@@ -416,8 +416,9 @@ pub struct PerCpuData
     pub kernel_stack_floor: u64,
     /// The guard epoch at this CPU's last whole-TLB flush for the
     /// kernel-stack guards (`mm::stack_guard::flush_before_run`). Written
-    /// only by this CPU, at a switch-in or in `sched::enter`, and on riscv64 at
-    /// a timer tick or a store access fault too (`stack_guard::flush_if_behind`).
+    /// only by this CPU: at a switch-in, in `sched::enter`, and with shadow
+    /// stacks on at a timer tick and, on riscv64, at a store access fault
+    /// (`stack_guard::flush_if_behind`).
     pub guard_epoch_flushed: u64,
     /// This CPU's own entry of the scheduler slab, so a return to user mode
     /// reaches its run-queue mask, and the CPU's own code its scheduler, with

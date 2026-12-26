@@ -59,6 +59,7 @@ ktest.notification_roundtrip cpus=4 band=3.08
 ktest.null_syscall_roundtrip cpus=4 band=2.74
 ktest.thread_lifecycle cpus=4 band=69.65
 ktest.thread_read_mem_page cpus=4 band=6.70
+ktest.timer_tick cpus=4 band=6541.44
 ktest.tlb_reach pages=1024 cpus=4 band=58.28
 ktest.tlb_reach pages=16 cpus=4 band=0.28
 ktest.tlb_reach pages=256 cpus=4 band=69.68

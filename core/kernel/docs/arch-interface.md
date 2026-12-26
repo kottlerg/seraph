@@ -488,13 +488,9 @@ pub unsafe fn shadow_direct_map_page(
 /// kept a shadow stack's read-only translation takes the kernel spurious-write
 /// retry on its first store; a riscv64 hart's store raises an access fault,
 /// which is retried only on a hart behind the guard epoch, so the caller
-/// advances the epoch there (`SHADOW_STACKS_BY_EPOCH`; memory-internals.md
+/// advances the epoch after it ends a shadow stack (memory-internals.md
 /// § Shadow-Stack Pages).
 pub unsafe fn fill_direct_map_page(virt: u64, phys: u64);
-
-/// Whether the guard epoch, not a shootdown, ends the other CPUs' stale
-/// translations of a thread's shadow page: `false` on x86-64, `true` on RISC-V.
-pub const SHADOW_STACKS_BY_EPOCH: bool;
 
 /// Whether a CPU may cache a not-present entry, so that a page made present
 /// again can fault on a CPU that kept it until that CPU flushes: `false` on

@@ -3,26 +3,26 @@
 
 // core/ktest/src/arch/x86_64/ioport_syscalls.rs
 
-//! Tier 1 (x86-64): `SYS_IOPORT_BIND` and `SYS_IOPORT_SPLIT` on the `IoPort`
-//! caps of the initial capability set.
+//! Tier 1 (x86-64): `SYS_IOPORT_BIND`, and `SYS_CAP_DERIVE` over a range of
+//! ports, on the `IoPort` cap of the initial capability set.
 
-use syscall::{cap_create_cspace, cap_create_thread, cap_derive};
-use syscall_abi::{RIGHTS_ALL, SyscallError};
+use syscall::{cap_create_cspace, cap_create_thread, cap_derive, cap_derive_range, cap_info};
+use syscall_abi::{CAP_INFO_TAG_RIGHTS, RIGHTS_ALL, SyscallError};
 
 use crate::{TestContext, TestResult};
 
-/// `ioport_bind` binds an I/O port range to a thread: binds ktest's wide `IoPort`
+/// `ioport_bind` binds an I/O port range to a thread: binds ktest's root `IoPort`
 /// cap ([`super::io_port_cap`]) to a test thread. If ktest holds no `IoPort`
 /// cap, the test is skipped.
 pub fn bind(ctx: &TestContext) -> TestResult
 {
     // Create a thread to receive the port range and scan for a cap.
-    let cs = cap_create_cspace(ctx.memory_base, 0, 4)
+    let cs = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "create_cspace for ioport_bind test failed")?;
-    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0)
+    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0, 0)
         .map_err(|_| "cap_create_thread for ioport_bind test failed")?;
 
-    let result = match bind_wide(th)
+    let result = match bind_root(th)
     {
         Ok(Some(_)) => Ok(()),
         Ok(None) =>
@@ -37,11 +37,10 @@ pub fn bind(ctx: &TestContext) -> TestResult
     result
 }
 
-/// Bind ktest's wide `IoPort` cap ([`super::io_port_cap`]) to `th`; returns
-/// its handle, or `None` when ktest holds none. A bind leaves the cap in place,
-/// so it moves no later carve. `OutOfMemory`, the table's three pages missing
+/// Bind ktest's root `IoPort` cap ([`super::io_port_cap`]) to `th`; returns
+/// its handle, or `None` when ktest holds none. `OutOfMemory`, the table's three pages missing
 /// from `th`'s `CSpace` pool, and any other refusal fail the test.
-fn bind_wide(th: u64) -> Result<Option<u64>, &'static str>
+fn bind_root(th: u64) -> Result<Option<u64>, &'static str>
 {
     let Some(cap) = super::io_port_cap()
     else
@@ -55,7 +54,7 @@ fn bind_wide(th: u64) -> Result<Option<u64>, &'static str>
         {
             Err("hw::ioport_bind: the binding table could not be funded")
         }
-        Err(_) => Err("hw::ioport_bind: the bind of the wide IoPort cap was refused"),
+        Err(_) => Err("hw::ioport_bind: the bind of the root IoPort cap was refused"),
     }
 }
 
@@ -72,15 +71,15 @@ pub fn bind_table_outlives_no_pool(ctx: &TestContext) -> TestResult
         || syscall::cap_info(ctx.memory_base, syscall_abi::CAP_INFO_MEMORY_AVAILABLE).unwrap_or(0);
     let before = available();
     // Three pool pages, exactly the table's.
-    let cs = cap_create_cspace(ctx.memory_base, 0, 4)
+    let cs = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "hw::ioport_bind_teardown: cap_create_cspace failed")?;
-    let Ok(th) = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0)
+    let Ok(th) = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0, 0)
     else
     {
         syscall::cap_delete(cs).ok();
         return Err("hw::ioport_bind_teardown: cap_create_thread failed");
     };
-    let bound = bind_wide(th);
+    let bound = bind_root(th);
     // The CSpace goes first: its teardown stops the thread and frees its table.
     let deleted = syscall::cap_delete(cs);
     let rebind = match bound
@@ -116,54 +115,46 @@ pub fn bind_table_outlives_no_pool(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-/// `ioport_split` divides an `IoPort` cap into two non-overlapping children.
-///
-/// Splits a derived copy of ktest's wide `IoPort` cap ([`super::ioport::wide`])
-/// one port in. The copy has an object of its own, so the split consumes the
-/// copy alone and the wide cap, and every cap carved from it, stays whole.
-/// Validates: both child handles are non-zero and distinct; re-splitting the
-/// consumed copy fails; an out-of-range split of a child fails with
-/// `InvalidArgument`. If ktest holds no wide cap of at least two ports, the
-/// test is skipped.
-pub fn split(_ctx: &TestContext) -> TestResult
+/// A child of the root `IoPort` cap over one port, and one over a part of a
+/// child's own range, are made while the source stays whole; a range that does
+/// not lie in the source's is refused with `InvalidArgument`, one an offset
+/// counted from port 0 would reach included, and so is a child over ports for
+/// a Memory cap. If ktest holds no `IoPort` cap, the test is skipped.
+pub fn derive_range(ctx: &TestContext) -> TestResult
 {
-    let Some((wide, base, _)) =
-        super::ioport::wide().filter(|&(_, base, end)| end.saturating_sub(base) >= 2)
+    const REFUSED: Result<u64, i64> = Err(SyscallError::InvalidArgument as i64);
+    /// First port of the outer child, and its count.
+    const OUTER: (u16, u16) = (0x4E0, 4);
+    let Some(outer) = super::ioport::derive_ports(OUTER.0, OUTER.1)
     else
     {
-        crate::log("hw::ioport_split SKIP (no IoPort cap of two ports)");
+        crate::log("hw::ioport_derive_range SKIP (no IoPort cap over the test's ports)");
         return Ok(());
     };
-    // `base + 1 < end <= 0x10000`, so the split point fits a `u16`.
-    let at = u16::try_from(base.saturating_add(1))
-        .map_err(|_| "hw::ioport_split: split point out of range")?;
-    let copy = cap_derive(wide, RIGHTS_ALL).map_err(|_| "hw::ioport_split: cap_derive failed")?;
-    let Ok((lo, hi)) = syscall::ioport_split(copy, at)
-    else
+    let inner = cap_derive_range(outer, RIGHTS_ALL, 1, 2);
+    // Each would fit had the offset been a port number, or had the range been
+    // checked against the root's.
+    let refused = [(3, 2), (4, 1), (0x4E1, 1), (u64::MAX, 2), (1 << 16, 1)]
+        .iter()
+        .all(|&(offset, length)| cap_derive_range(outer, RIGHTS_ALL, offset, length) == REFUSED);
+    let whole = cap_derive(outer, RIGHTS_ALL);
+    let memory = cap_derive_range(ctx.memory_base, RIGHTS_ALL, 0, 1);
+    // The revoke reaches both children.
+    let revoked = syscall::cap_revoke(outer);
+    let reached = inner.is_ok_and(|cap| cap_info(cap, CAP_INFO_TAG_RIGHTS).is_err())
+        && whole.is_ok_and(|cap| cap_info(cap, CAP_INFO_TAG_RIGHTS).is_err());
+    syscall::cap_delete(outer).ok();
+    if !refused
     {
-        syscall::cap_delete(copy).ok();
-        return Err("hw::ioport_split: the split of the copy failed");
-    };
-    let result = (|| -> TestResult {
-        if lo == 0 || hi == 0 || lo == hi
-        {
-            return Err("ioport_split returned bad slot ids");
-        }
-        // The copy is consumed; re-split must fail.
-        if syscall::ioport_split(copy, at).is_ok()
-        {
-            return Err("re-split of consumed parent succeeded");
-        }
-        // Out-of-range split on a child must fail with InvalidArgument. 0 is
-        // always invalid (it would yield an empty lower half).
-        let oob = syscall::ioport_split(lo, 0);
-        if !matches!(oob, Err(e) if e == SyscallError::InvalidArgument as i64)
-        {
-            return Err("split with split_at=0 should fail with InvalidArgument");
-        }
-        Ok(())
-    })();
-    syscall::cap_delete(lo).ok();
-    syscall::cap_delete(hi).ok();
-    result
+        return Err("hw::ioport_derive_range: a range outside the source's was not refused");
+    }
+    if memory != REFUSED
+    {
+        return Err("hw::ioport_derive_range: a range of a Memory cap was not refused");
+    }
+    if inner.is_err() || whole.is_err() || revoked.is_err() || !reached
+    {
+        return Err("hw::ioport_derive_range: the children were not made, or outlived the revoke");
+    }
+    Ok(())
 }

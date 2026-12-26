@@ -46,6 +46,7 @@ mod phases;
 mod put_back;
 mod reentry;
 mod runner;
+mod suspend;
 mod thread_util;
 
 /// svctest's main-thread stack, declared in its `.note.seraph.stack` note

@@ -17,11 +17,11 @@
 //! tests cover the free list's reuse.
 //!
 //! Each `CSpace` costs one page of `memory_base` and one slot in ktest's own
-//! `CSpace`, which the test funds first through augment-mode
-//! `cap_create_cspace`. The test logs the bytes it needs and the bytes
+//! `CSpace`, which the test funds first through
+//! `pool_donate`. The test logs the bytes it needs and the bytes
 //! `memory_base` has before it starts, and skip-passes when they fall short.
 
-use syscall::{cap_create_cspace, cap_delete, cap_info};
+use syscall::{cap_create_cspace, cap_delete, cap_info, pool_donate};
 use syscall_abi::{CAP_INFO_MEMORY_AVAILABLE, CSPACE_SLOTS_PER_PAGE};
 
 use crate::{TestContext, TestResult};
@@ -56,7 +56,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         return Ok(());
     }
 
-    cap_create_cspace(ctx.memory_base, ctx.cspace_cap, FUND_PAGES)
+    pool_donate(ctx.memory_base, ctx.cspace_cap, FUND_PAGES)
         .map_err(|_| "cspace_registry_arena: augmenting ktest's CSpace failed")?;
     let funded = available(ctx)?;
 
@@ -67,7 +67,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     let mut outcome = Ok(());
     for slot in handles.iter_mut()
     {
-        let Ok(cs) = cap_create_cspace(ctx.memory_base, 0, 1)
+        let Ok(cs) = cap_create_cspace(ctx.memory_base, 1)
         else
         {
             crate::log_u64(

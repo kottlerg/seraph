@@ -114,7 +114,7 @@ pub unsafe fn child_args<T: Copy>(arg: u64) -> T
 /// names no cap), so a handle is deleted once, and the drop never deletes a
 /// stale handle a recycled slot's wrapped generation would alias to another
 /// cap. Every other refusal leaves the cap in place (`InvalidState` for a
-/// revoke, move, IPC transfer, or range split in flight on the slot, `Interrupted` for a
+/// revoke, move or IPC transfer in flight on the slot, `Interrupted` for a
 /// delete a concurrent derive cut short; `core/kernel/docs/syscalls.md`
 /// § `SYS_CAP_REVOKE` and § `SYS_CAP_DELETE`), so the field keeps it and the
 /// drop tries the delete again. A zero field holds nothing:
@@ -188,34 +188,55 @@ impl Drop for SpawnedChild
 }
 
 /// Mint a new (`CSpace`, Thread) pair both bound to the test's address
-/// space. The thread is created at the floor priority (`PRIORITY_MIN`) and
-/// is not configured or started yet — the caller performs any required
-/// `cap_copy` into `child.cs` first. Tests that need the child at a
-/// specific level use [`new_child_at`].
+/// space. The thread is created at the floor priority (`PRIORITY_MIN`) with no
+/// IPC buffer, and is not configured or started yet — the caller performs any
+/// required `cap_copy` into `child.cs` first. A child that sends or receives
+/// more than the register form of a message takes a buffer
+/// ([`new_child_with_buffer`]); one that runs at a specific level uses
+/// [`new_child_at`].
 pub fn new_child(ctx: &TestContext) -> Result<SpawnedChild, &'static str>
 {
-    new_child_at(ctx, 0, 0)
+    new_child_at(ctx, 0, 0, 0)
+}
+
+/// [`new_child`] for a thread whose IPC buffer page is at `ipc_buffer`, as
+/// [`crate::IpcPage::addr`] gives it.
+pub fn new_child_with_buffer(
+    ctx: &TestContext,
+    ipc_buffer: u64,
+) -> Result<SpawnedChild, &'static str>
+{
+    new_child_at(ctx, 0, 0, ipc_buffer)
 }
 
 /// Like [`new_child`] but creates the thread at `priority` under
-/// `sched_cap`'s band (the `sched_cap`/`priority` rules are in
-/// `core/kernel/docs/syscalls.md` § `SYS_CAP_CREATE_THREAD`).
+/// `sched_cap`'s band and with its IPC buffer page at `ipc_buffer`, 0 for none
+/// (the rules of the three are in `core/kernel/docs/syscalls.md`
+/// § `SYS_CAP_CREATE_THREAD`).
 pub fn new_child_at(
     ctx: &TestContext,
     sched_cap: u64,
     priority: u8,
+    ipc_buffer: u64,
 ) -> Result<SpawnedChild, &'static str>
 {
-    // cap_create_cspace(memory, augment_target=0, init_pages=4) — 3 pool
+    // cap_create_cspace(memory, pages=4) — 3 pool
     // pages back 3 × `CSPACE_SLOTS_PER_PAGE` − 1 usable slots (slot 0 is
     // reserved), ample for tests that copy a few caps into the child.
     // Tests needing a specific pool shape (e.g. the exhaustion fixtures in
     // unit/ipc.rs seed a single pool page) bypass this helper and call
     // cap_create_cspace directly.
-    let cs = cap_create_cspace(ctx.memory_base, 0, 4)
+    let cs = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "spawn::new_child: cap_create_cspace failed")?;
-    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, sched_cap, priority)
-        .map_err(|_| "spawn::new_child: cap_create_thread failed")?;
+    let th = cap_create_thread(
+        ctx.memory_base,
+        ctx.aspace_cap,
+        cs,
+        sched_cap,
+        priority,
+        ipc_buffer,
+    )
+    .map_err(|_| "spawn::new_child: cap_create_thread failed")?;
     Ok(SpawnedChild { th, cs })
 }
 
@@ -334,7 +355,7 @@ pub fn set_reg_word(regs: &mut [u8], at: usize, value: u64) -> Result<(), &'stat
     Ok(())
 }
 
-/// Point the register file `regs`, read from a stopped or fault-blocked
+/// Point the register file `regs`, read from a fault-blocked
 /// child, at the `extern "C"` entry at `entry`: the instruction pointer
 /// becomes `entry` and the stack pointer moves down, on the child's own stack,
 /// to the alignment the entry ABI expects (`arch::entry_stack_pointer`). A
@@ -442,6 +463,36 @@ pub fn wait_until_exited(thread: u64, max_polls: u32) -> Result<u64, &'static st
     }
 }
 
+/// Poll `thread`'s registers at 1 ms intervals until they read as those of a
+/// thread blocked in the syscall numbered `nr`.
+///
+/// # Errors
+///
+/// - The registers cannot be read for another reason than that `thread` is not
+///   blocked.
+/// - `thread` was not blocked in the syscall after `max_polls` polls.
+pub fn wait_until_in_syscall(thread: u64, nr: u64, max_polls: u32) -> crate::TestResult
+{
+    let mut word = [0u8; 8];
+    for _ in 0..max_polls
+    {
+        match syscall::thread_read_regs(thread, crate::arch::SYSCALL_NR_OFFSET as u64, &mut word)
+        {
+            Ok(read)
+                if read.held == syscall_abi::THREAD_REGS_SYSCALL
+                    && u64::from_le_bytes(word) == nr =>
+            {
+                return Ok(());
+            }
+            Ok(_) => (),
+            Err(e) if e == syscall_abi::SyscallError::InvalidState as i64 => (),
+            Err(_) => return Err("spawn::wait_until_in_syscall: the registers cannot be read"),
+        }
+        syscall::thread_sleep(1).ok();
+    }
+    Err("spawn::wait_until_in_syscall: thread never blocked in the syscall")
+}
+
 /// Poll `memory`'s `MEMORY_AVAILABLE` at 1 ms intervals until it returns to
 /// `baseline` — for objects whose free is deferred off-CPU (a thread that
 /// destroyed its own `CSpace` or `AddressSpace`). Fails after `max_polls`.
@@ -509,7 +560,7 @@ extern "C" fn peer_watch_entry(arg: u64) -> !
 /// arm and cancel a timer on every round trip it times) would wait for good
 /// on a child that dies before its last call. The watch's watcher, a thread of
 /// ktest's own `CSpace` and address space, blocks on an event queue the peer's
-/// death is bound to (`SYS_THREAD_BIND_NOTIFICATION`), and at the post deletes
+/// death is bound to (`SYS_CAP_BIND_DEATH`), and at the post deletes
 /// the cap: given the endpoint's only Receive-right cap, its delete ends the
 /// receive parked on it with `NoReceiver` (docs/ipc-design.md § Endpoints).
 /// The peer dies only after its last call has returned, so a peer that makes
@@ -568,9 +619,9 @@ impl PeerWatch
         // Two entries: the death's and the post that ends the watch.
         watch.queue = syscall::event_queue_create_observed(ctx.memory_base, 2, 1)
             .map_err(|_| "spawn::PeerWatch: create the queue failed")?;
-        syscall::thread_bind_notification(peer, watch.queue, 0)
+        syscall::cap_bind_death(peer, watch.queue, 0)
             .map_err(|_| "spawn::PeerWatch: bind the peer's death failed")?;
-        watch.thread = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+        watch.thread = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
             .map_err(|_| "spawn::PeerWatch: create the watcher failed")?;
         // SAFETY: this watch holds `PEER_WATCH_BUSY`, so no watcher reads the
         // entry, and this one has not started.

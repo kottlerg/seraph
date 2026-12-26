@@ -127,7 +127,7 @@ fn unmap_own(ctx: &TestContext) -> TestResult
 /// `OutOfMemory`, deleting the `CSpace` if it was not.
 fn expect_refused(memory: u64) -> TestResult
 {
-    match cap_create_cspace(memory, 0, 1)
+    match cap_create_cspace(memory, 1)
     {
         Err(e) if e == SyscallError::OutOfMemory as i64 => Ok(()),
         Ok(cs) =>
@@ -148,7 +148,7 @@ fn expect_retype(memory: u64) -> TestResult
 /// Assert a `pages`-page `CSpace` retype from `memory` succeeds, and delete it.
 fn expect_retype_pages(memory: u64, pages: u64) -> TestResult
 {
-    let cs = cap_create_cspace(memory, 0, pages)
+    let cs = cap_create_cspace(memory, pages)
         .map_err(|_| "integration::retype_over_mapped_refused: a retype of free pages failed")?;
     cap_delete(cs).map_err(|_| "integration::retype_over_mapped_refused: cap_delete failed")
 }
@@ -214,7 +214,7 @@ fn split_tail_refuses(grant: u64) -> TestResult
 /// address space is destroyed.
 fn teardown_releases_frames(ctx: &TestContext, grant: u64) -> TestResult
 {
-    let aspace = cap_create_aspace(ctx.memory_base, 0, 8)
+    let aspace = cap_create_aspace(ctx.memory_base, 8)
         .map_err(|_| "integration::retype_over_mapped_refused: cap_create_aspace failed")?;
     // SAFETY: `aspace` is an address space this test created, which runs
     // nothing of ktest's.

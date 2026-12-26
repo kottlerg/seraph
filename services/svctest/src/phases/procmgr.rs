@@ -2356,6 +2356,7 @@ fn gate_refusals(procmgr: u64)
         pl::MAKE_PRIVATE,
         pl::QUERY_RESIDENCY,
         pl::SNAPSHOT,
+        pl::HOLD_FAULTED,
     ]
     {
         client.refuses_missing_right(label);

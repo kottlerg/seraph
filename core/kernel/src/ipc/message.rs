@@ -23,8 +23,8 @@
 //!
 //! Its data words and the sender's cap handles (the cap block from
 //! `syscall::MSG_CAP_HANDLES_WORD`) are read from the sender's message
-//! registers or its per-thread IPC buffer page (registered via
-//! `SYS_IPC_BUFFER_SET`); the data words and the delivered handles are written
+//! registers or its per-thread IPC buffer page (named by
+//! `SYS_CAP_CREATE_THREAD`); the data words and the delivered handles are written
 //! to the receiver's; no memory is shared between the threads. Bulk data
 //! travels as a shared memory capability (`docs/ipc-design.md` § Message
 //! Format and § Large Data Transfers).

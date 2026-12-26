@@ -5,8 +5,7 @@
 
 //! Integration: the registers of a thread blocked in a syscall read, and a
 //! write of them is refused (core/kernel/docs/syscalls.md
-//! § `SYS_THREAD_READ_REGS`, § `SYS_THREAD_READ_EXT_REGS` and
-//! § `SYS_THREAD_WRITE_REGS`).
+//! § `SYS_THREAD_READ_REGS` and § `SYS_THREAD_WRITE_REGS`).
 //!
 //! Two children block: a client in an `ipc_call` that a server receives and
 //! never answers (`BlockedOnReply`), and a receiver in an `ipc_recv` no one
@@ -24,22 +23,23 @@
 //!   the frame; `tp` on riscv64) holds the base the child was configured
 //!   with, the receiver's own block and 0 for the client;
 //! - a second read returns the same file, the thread still blocked;
-//! - `SYS_THREAD_READ_EXT_REGS` reads the thread's extended state;
+//! - a read past the general registers returns the thread's extended state;
 //! - `SYS_THREAD_WRITE_REGS` of the file is refused `InvalidState`, since the
 //!   syscall's return still writes the frame, and a read after it returns the
 //!   file unchanged.
 //!
-//! The hold of a stopped thread is checked by `unit::thread`, that of a
-//! fault-blocked one by `integration::fault_debug`.
+//! The hold of a thread an address-space hold stopped is checked by
+//! `integration::aspace_hold`, that of a fault-blocked one by
+//! `integration::fault_debug`.
 //!
 //! Needs no SMP: the children are unpinned, and on a single CPU they run as
 //! timer-preempted peers.
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, ipc_buffer_set,
-    notification_send, notification_wait, thread_configure_with_tls, thread_exit,
-    thread_read_ext_regs, thread_read_regs, thread_sleep, thread_start, thread_write_regs,
+    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, notification_send,
+    notification_wait, thread_configure_with_tls, thread_exit, thread_read_regs, thread_sleep,
+    thread_start, thread_write_regs,
 };
 use syscall_abi::{
     RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND_GRANT, RIGHTS_NTF_NOTIFY, RIGHTS_NTF_WAIT, SYS_IPC_CALL,
@@ -63,7 +63,8 @@ const BIT_RETURNED: u64 = 1 << 2;
 /// through [`crate::scaled_polls`].
 const READ_POLLS: u32 = 2000;
 
-/// Register-file buffer size; holds the arch `TrapFrame`.
+/// Register-file buffer size; holds the arch `TrapFrame` and the start of the
+/// extended state.
 const BUF: usize = 512;
 const _: () = assert!(BUF as u64 >= TRAP_FRAME_BYTES);
 
@@ -171,6 +172,7 @@ fn scenario(ctx: &TestContext, caps: &mut Caps, children: &mut [SpawnedChild; 3]
         server_entry,
         stack,
         (caps.call_ep, RIGHTS_EP_RECEIVE),
+        core::ptr::addr_of_mut!(SERVER_IPC_BUF),
     )?;
     // SAFETY: `CLIENT_STACK` is a static stack, reached only through `addr_of!`.
     let client_stack = unsafe { ChildStack::top(core::ptr::addr_of!(CLIENT_STACK)) };
@@ -181,6 +183,7 @@ fn scenario(ctx: &TestContext, caps: &mut Caps, children: &mut [SpawnedChild; 3]
         client_entry,
         client_stack,
         (caps.call_ep, RIGHTS_EP_SEND_GRANT),
+        core::ptr::addr_of_mut!(CLIENT_IPC_BUF),
     )?;
     // SAFETY: `RECEIVER_STACK` is a static stack, reached only through `addr_of!`.
     let receiver_stack = unsafe { ChildStack::top(core::ptr::addr_of!(RECEIVER_STACK)) };
@@ -192,6 +195,7 @@ fn scenario(ctx: &TestContext, caps: &mut Caps, children: &mut [SpawnedChild; 3]
         receiver_entry,
         (receiver_stack, receiver_tls),
         (caps.recv_ep, RIGHTS_EP_RECEIVE),
+        core::ptr::addr_of_mut!(RECEIVER_IPC_BUF),
     )?;
 
     let mut acc = 0u64;
@@ -222,7 +226,8 @@ fn scenario(ctx: &TestContext, caps: &mut Caps, children: &mut [SpawnedChild; 3]
 
 /// Create a child, give it its endpoint (with `ep_rights`) and its report
 /// and park notifications, publish its arguments in slot `slot`, and start
-/// it at `entry` on the stack topped by `stack_top`.
+/// it at `entry` on the stack topped by `stack_top`, with `page` as its IPC
+/// buffer.
 fn start(
     ctx: &TestContext,
     caps: &Caps,
@@ -230,9 +235,10 @@ fn start(
     entry: extern "C" fn(u64) -> !,
     stack_top: u64,
     ep: (u64, u64),
+    page: *mut IpcBufPage,
 ) -> Result<SpawnedChild, &'static str>
 {
-    start_with_tls(ctx, caps, slot, entry, (stack_top, 0), ep)
+    start_with_tls(ctx, caps, slot, entry, (stack_top, 0), ep, page)
 }
 
 /// [`start`], the child's TLS base `tls` (0 for none).
@@ -243,9 +249,10 @@ fn start_with_tls(
     entry: extern "C" fn(u64) -> !,
     (stack_top, tls): (u64, u64),
     (ep, ep_rights): (u64, u64),
+    page: *mut IpcBufPage,
 ) -> Result<SpawnedChild, &'static str>
 {
-    let child = spawn::new_child(ctx)
+    let child = spawn::new_child_with_buffer(ctx, page as u64)
         .map_err(|_| "integration::read_regs_blocked_syscall: spawn::new_child failed")?;
     let copy = |cap, rights| {
         cap_copy(cap, child.cs, rights)
@@ -303,7 +310,8 @@ fn read_blocked(th: u64, nr: u64, (stack_top, tls): (u64, u64)) -> TestResult
             reg_word(&regs, TLS_OFFSET)?,
         );
         return Err(
-            "integration::read_regs_blocked_syscall: the frame's TLS-base word is not the              thread's TLS base",
+            "integration::read_regs_blocked_syscall: the frame's TLS-base word is not the \
+             thread's TLS base",
         );
     }
     unchanged(
@@ -312,9 +320,9 @@ fn read_blocked(th: u64, nr: u64, (stack_top, tls): (u64, u64)) -> TestResult
         "integration::read_regs_blocked_syscall: a second read changed the frame",
     )?;
     let mut word = [0u8; 8];
-    match thread_read_ext_regs(th, 0, &mut word)
+    match thread_read_regs(th, TRAP_FRAME_BYTES, &mut word)
     {
-        Ok((8, size)) if size >= 8 =>
+        Ok(read) if read.copied == 8 =>
         {}
         _ =>
         {
@@ -327,7 +335,7 @@ fn read_blocked(th: u64, nr: u64, (stack_top, tls): (u64, u64)) -> TestResult
     // SAFETY: the kernel refuses the write (the check below), so the thread's
     // frame is not changed; were it written, the file is the thread's own
     // frame, read back unchanged.
-    let wrote = unsafe { thread_write_regs(th, &regs[..BUF]) };
+    let wrote = unsafe { thread_write_regs(th, &regs[..]) };
     if wrote != Err(SyscallError::InvalidState as i64)
     {
         return Err(
@@ -380,7 +388,7 @@ fn read_once_blocked(th: u64) -> Result<[u8; BUF], &'static str>
 fn read_held(th: u64) -> Result<[u8; BUF], Option<&'static str>>
 {
     let mut regs = [0u8; BUF];
-    let (bytes, held) = match thread_read_regs(th, &mut regs[..BUF])
+    let read = match thread_read_regs(th, 0, &mut regs)
     {
         Ok(read) => read,
         Err(e) if e == SyscallError::InvalidState as i64 => return Err(None),
@@ -392,15 +400,15 @@ fn read_held(th: u64) -> Result<[u8; BUF], Option<&'static str>>
             ));
         }
     };
-    if bytes != TRAP_FRAME_BYTES
+    if read.copied != BUF as u64
     {
         return Err(Some(
             "integration::read_regs_blocked_syscall: the read did not cover the frame",
         ));
     }
-    if held != THREAD_REGS_SYSCALL
+    if read.held != THREAD_REGS_SYSCALL
     {
-        crate::log_u64("integration::read_regs_blocked_syscall hold=", held);
+        crate::log_u64("integration::read_regs_blocked_syscall hold=", read.held);
         return Err(Some(
             "integration::read_regs_blocked_syscall: the read did not report a thread blocked in \
              a syscall",
@@ -419,28 +427,13 @@ fn read_again(th: u64) -> Result<[u8; BUF], &'static str>
     })
 }
 
-/// This child's IPC buffer page, registered; exits the thread when the
-/// kernel refuses it.
-fn register(page: *mut IpcBufPage) -> *mut u64
-{
-    let buf = page.cast::<u64>();
-    // SAFETY: `buf` is this thread's own page-aligned IPC page (a static of
-    // this cell used by one child), registered by one thread; no Rust object
-    // lives in it, and the thread reaches it only through the raw `buf`.
-    if unsafe { ipc_buffer_set(buf as u64) }.is_err()
-    {
-        thread_exit()
-    }
-    buf
-}
-
 /// Client: call the endpoint, which the server receives and never answers.
 extern "C" fn client_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start` published for this child.
     let ChildArgs { ep, done, .. } = unsafe { spawn::child_args(arg) };
-    let buf = register(core::ptr::addr_of_mut!(CLIENT_IPC_BUF));
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    let buf = core::ptr::addr_of_mut!(CLIENT_IPC_BUF).cast::<u64>();
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     let _ = unsafe { ipc::ipc_call(ep, &IpcMessage::new(0), buf) };
     notification_send(done, BIT_RETURNED).ok();
     thread_exit()
@@ -452,8 +445,8 @@ extern "C" fn server_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start` published for this child.
     let ChildArgs { ep, done, block } = unsafe { spawn::child_args(arg) };
-    let buf = register(core::ptr::addr_of_mut!(SERVER_IPC_BUF));
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    let buf = core::ptr::addr_of_mut!(SERVER_IPC_BUF).cast::<u64>();
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     if unsafe { ipc::ipc_recv(ep, buf) }.is_ok()
     {
         notification_send(done, BIT_ARMED).ok();
@@ -469,9 +462,9 @@ extern "C" fn receiver_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start` published for this child.
     let ChildArgs { ep, done, .. } = unsafe { spawn::child_args(arg) };
-    let buf = register(core::ptr::addr_of_mut!(RECEIVER_IPC_BUF));
+    let buf = core::ptr::addr_of_mut!(RECEIVER_IPC_BUF).cast::<u64>();
     notification_send(done, BIT_RECEIVING).ok();
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     let _ = unsafe { ipc::ipc_recv(ep, buf) };
     notification_send(done, BIT_RETURNED).ok();
     thread_exit()

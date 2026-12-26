@@ -49,16 +49,8 @@ extern "C" fn caller_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(CALLER_IPC_PAGE));
-    // SAFETY: `CALLER_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        syscall::notification_send(done_slot, 1).ok();
-        syscall::thread_exit();
-    }
     let msg = IpcMessage::new(0xABC);
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     let _ = unsafe { ipc::ipc_call(ep_slot, &msg, buf_addr as *mut u64) };
     syscall::notification_send(done_slot, 1).ok();
     syscall::thread_exit();
@@ -75,7 +67,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 
     // Mint two caps to the same endpoint object: the parent keeps the original
     // (in its own cspace) and a derived copy (a child of it, per
-    // `SYS_CAP_COPY`) is the cap that will be moved into the child cspace.
+    // `SYS_CAP_DERIVE`) is the cap that will be moved into the child cspace.
     let ep_parent = cap_create_endpoint(ctx.memory_base)
         .map_err(|_| "cap_move_into_fresh_cspace_then_ipc: cap_create_endpoint (parent) failed")?;
     let ep_donor = cap_copy(ep_parent, ctx.cspace_cap, RIGHTS_EP_SEND_GRANT)
@@ -85,7 +77,8 @@ pub fn run(ctx: &TestContext) -> TestResult
         |_| "cap_move_into_fresh_cspace_then_ipc: cap_create_notification (done) failed",
     )?;
 
-    let mut child = crate::spawn::new_child(ctx)
+    let ipc_page = crate::IpcPage::addr(core::ptr::addr_of_mut!(CALLER_IPC_PAGE));
+    let mut child = crate::spawn::new_child_with_buffer(ctx, ipc_page)
         .map_err(|_| "cap_move_into_fresh_cspace_then_ipc: spawn::new_child failed")?;
 
     let child_done = cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -94,7 +87,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     // Move (not copy) the derived donor cap into the child's cspace. After
     // this, ep_donor in the parent's cspace becomes null; the cap lives
     // only in the child's cspace.
-    let child_ep = syscall::cap_move(ep_donor, child.cs, 0)
+    let child_ep = syscall::cap_move(ep_donor, child.cs)
         .map_err(|_| "cap_move_into_fresh_cspace_then_ipc: cap_move failed")?;
 
     // `cap_info` succeeds on any live cap and fails with `InvalidCapability` on
@@ -123,7 +116,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 
     // Server side: recv the call through the parent's original cap, reply,
     // then verify the call was actually the child's.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep_parent, ctx.ipc_buf) }
         .map_err(|_| "cap_move_into_fresh_cspace_then_ipc: ipc_recv failed")?;
     if msg.label != 0xABC
@@ -131,7 +124,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         return Err("cap_move_into_fresh_cspace_then_ipc: wrong label on received message");
     }
     let reply = IpcMessage::new(0);
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&reply, ctx.ipc_buf) }
         .map_err(|_| "cap_move_into_fresh_cspace_then_ipc: ipc_reply failed")?;
 

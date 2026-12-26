@@ -52,6 +52,7 @@ use init_protocol::{CapType, InitInfo};
 use syscall::{
     cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification, cap_create_thread,
     cap_delete, cap_derive, cap_info, cap_move, memory_merge, memory_split, notification_wait,
+    pool_donate,
 };
 use syscall_abi::{
     CAP_INFO_CSPACE_BUDGET, CAP_INFO_CSPACE_CAPACITY, CAP_INFO_CSPACE_USED,
@@ -97,7 +98,7 @@ extern "C" fn splitter_entry(_arg: u64) -> !
     let src = SPLIT_SRC.load(Ordering::Acquire);
     let dest = SPLIT_DEST.load(Ordering::Acquire);
     if let Ok(tail) = memory_split(src, PAGE)
-        && let (Ok(t), Ok(h)) = (cap_move(tail, dest, 0), cap_move(src, dest, 0))
+        && let (Ok(t), Ok(h)) = (cap_move(tail, dest), cap_move(src, dest))
     {
         SPLIT_TAIL.store(t, Ordering::Release);
         SPLIT_HEAD.store(h, Ordering::Release);
@@ -120,7 +121,7 @@ extern "C" fn copier_entry(_arg: u64) -> !
         {
             break;
         };
-        let Ok(moved) = cap_move(derived, dest, 0)
+        let Ok(moved) = cap_move(derived, dest)
         else
         {
             cap_delete(derived).ok();
@@ -137,7 +138,7 @@ extern "C" fn copier_entry(_arg: u64) -> !
 /// inputs.
 fn run_bound(ctx: &TestContext, cs: u64, done: u64, entry: extern "C" fn(u64) -> !) -> TestResult
 {
-    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0)
+    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0, 0)
         .map_err(|_| "integration::arena_reclaim: cap_create_thread failed")?;
     let mut guard = crate::spawn::SpawnedChild { th, cs: 0 };
     // SAFETY: `SPLITTER_STACK` is a static stack, reached only through `addr_of!`.
@@ -173,7 +174,7 @@ fn split_in(ctx: &TestContext, cs: u64) -> Result<Funded, &'static str>
     let piece = memory_split(ctx.memory_base, split_at)
         .map_err(|_| "integration::arena_reclaim: memory_split(memory_base) failed")?;
     let in_cs =
-        cap_move(piece, cs, 0).map_err(|_| "integration::arena_reclaim: cap_move(piece) failed")?;
+        cap_move(piece, cs).map_err(|_| "integration::arena_reclaim: cap_move(piece) failed")?;
     let dest = cap_copy(ctx.cspace_cap, cs, RIGHTS_ALL)
         .map_err(|_| "integration::arena_reclaim: cap_copy(cspace) failed")?;
     let done = cap_create_notification(ctx.memory_base)
@@ -252,7 +253,7 @@ fn budget_floor(ctx: &TestContext) -> TestResult
     };
     // One pool page, which the first slot takes: free slots remain on it, and
     // the budget is spent.
-    let cs = cap_create_cspace(ctx.memory_base, 0, 2)
+    let cs = cap_create_cspace(ctx.memory_base, 2)
         .map_err(|_| "integration::arena_reclaim: cap_create_cspace failed")?;
     let result = (|| {
         let ep = cap_create_endpoint(ctx.memory_base)
@@ -282,7 +283,7 @@ fn budget_floor(ctx: &TestContext) -> TestResult
         {
             return Err("integration::arena_reclaim: the top-up ignored the spent budget");
         }
-        cap_create_cspace(ctx.memory_base, cs, pages)
+        pool_donate(ctx.memory_base, cs, pages)
             .map_err(|_| "integration::arena_reclaim: the top-up's augment failed")?;
         cap_copy(probe, cs, RIGHTS_ALL)
             .map_err(|_| "integration::arena_reclaim: a body was refused after the top-up")?;
@@ -296,7 +297,7 @@ fn budget_floor(ctx: &TestContext) -> TestResult
 fn self_funded(ctx: &TestContext) -> TestResult
 {
     let base_before = available(ctx.memory_base);
-    let a = cap_create_cspace(ctx.memory_base, 0, 4)
+    let a = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "integration::arena_reclaim: cap_create_cspace(A) failed")?;
     let funded = match split_in(ctx, a)
     {
@@ -307,7 +308,7 @@ fn self_funded(ctx: &TestContext) -> TestResult
             return Err(e);
         }
     };
-    let donated = cap_create_cspace(funded.tail, a, 1).is_ok();
+    let donated = pool_donate(funded.tail, a, 1).is_ok();
     let held = available(funded.tail);
     cap_delete(a).map_err(|_| "integration::arena_reclaim: cap_delete(A) failed")?;
     let returned = available(funded.tail);
@@ -332,9 +333,9 @@ fn self_funded(ctx: &TestContext) -> TestResult
 fn mutually_funded(ctx: &TestContext) -> TestResult
 {
     let base_before = available(ctx.memory_base);
-    let a = cap_create_cspace(ctx.memory_base, 0, 4)
+    let a = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "integration::arena_reclaim: cap_create_cspace(A) failed")?;
-    let Ok(b) = cap_create_cspace(ctx.memory_base, 0, 4)
+    let Ok(b) = cap_create_cspace(ctx.memory_base, 4)
     else
     {
         cap_delete(a).ok();
@@ -348,8 +349,7 @@ fn mutually_funded(ctx: &TestContext) -> TestResult
         cap_delete(b).ok();
         return Err("integration::arena_reclaim: a split in a funding CSpace failed");
     };
-    let donated =
-        cap_create_cspace(fa.tail, b, 1).is_ok() && cap_create_cspace(fb.tail, a, 1).is_ok();
+    let donated = pool_donate(fa.tail, b, 1).is_ok() && pool_donate(fb.tail, a, 1).is_ok();
     cap_delete(a).map_err(|_| "integration::arena_reclaim: cap_delete(A) failed")?;
     cap_delete(b).map_err(|_| "integration::arena_reclaim: cap_delete(B) failed")?;
     let returned = (available(fa.tail), available(fb.tail));
@@ -382,7 +382,7 @@ fn kept_in_spilled_record(ctx: &TestContext) -> TestResult
     };
     let base_before = available(ctx.memory_base);
     let piece = split_piece(ctx, P_PAGES)?;
-    let Ok(a) = cap_create_cspace(ctx.memory_base, 0, 4)
+    let Ok(a) = cap_create_cspace(ctx.memory_base, 4)
     else
     {
         memory_merge(ctx.memory_base, piece).ok();
@@ -393,10 +393,10 @@ fn kept_in_spilled_record(ctx: &TestContext) -> TestResult
         // donation goes on a record page, taken from P itself.
         for _ in 0..15
         {
-            cap_create_cspace(ctx.memory_base, a, 1)
+            pool_donate(ctx.memory_base, a, 1)
                 .map_err(|_| "integration::arena_reclaim: an inline augment failed")?;
         }
-        cap_create_cspace(piece, a, P_PAGES)
+        pool_donate(piece, a, P_PAGES)
             .map_err(|_| "integration::arena_reclaim: the spilled augment failed")?;
         place_moved_bodies(ctx, a, probe)
     })();
@@ -427,7 +427,7 @@ fn kept_on_freed_table_pages(ctx: &TestContext) -> TestResult
     let base_before = available(ctx.memory_base);
     let piece = split_piece(ctx, T_PAGES)?;
     // Every page of A is the piece's: its create-time slab, its only donation.
-    let Ok(a) = cap_create_cspace(piece, 0, T_PAGES)
+    let Ok(a) = cap_create_cspace(piece, T_PAGES)
     else
     {
         memory_merge(ctx.memory_base, piece).ok();
@@ -438,7 +438,7 @@ fn kept_on_freed_table_pages(ctx: &TestContext) -> TestResult
         // pool; deleting the thread returns them to the top of the pool, each
         // with its record's cell, where the arena carves two of its pages
         // and a slot page takes the third.
-        let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, a, 0, 0)
+        let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, a, 0, 0, 0)
             .map_err(|_| "integration::arena_reclaim: cap_create_thread failed")?;
         let bound = syscall::ioport_bind(th, port);
         cap_delete(th).ok();

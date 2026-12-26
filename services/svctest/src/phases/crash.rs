@@ -9,32 +9,33 @@
 //! `crash-endpoint` set's boot stages no crashd, so the endpoint is free to take.
 //!
 //! The phase registers with a helper thread's cap, is refused a second
-//! registration, and receives faults on the endpoint until the forwarded
-//! page fault of a `crashme vm` child: it attaches to each fault's process
-//! and knows the child's when the attached main thread's register file
-//! equals the child's own, both stopped at the fault. It declines every
-//! fault. Two more children check the registry procmgr keeps of the threads
+//! registration, and receives faults on the endpoint until the forwarded page
+//! fault of a `crashme vm` child: it attaches to each fault's process and knows
+//! the child's when the attached main thread's register file equals the child's
+//! own, both held at the fault. It declines every fault, that of `crashme vm`
+//! with the child held for a dump (`HOLD_FAULTED`), which ends the child all
+//! the same. Two more children check the registry procmgr keeps of the threads
 //! the runtime spawns (`REGISTER_THREAD`): `crashme registry-main`, whose
-//! main-thread fault's attach lists its two parked threads and not the one
-//! that exited, and on which the phase then acts as a debugger
-//! ([`debugger_session`]: `LIST_PROCESSES` names it, and `DETACH_PROCESS`,
-//! then the death of an attach's watch thread, restore a parked thread's
-//! crash binding), and `crashme registry-worker`, whose spawned thread faults
-//! under a crash badge of its own, which names its process and the thread,
-//! its joined sibling no longer listed. `crashme debugger-tag` then checks,
-//! with svctest as its debugger ([`debugger_tag_check`]), that a thread that
-//! registers with a gone debugger's binding is bound back to the crash
-//! endpoint, and that a declaration unbinds an attached debugger and leaves
-//! no watch to bind the process back. procmgr then refuses a registration
-//! from svctest, which declared itself undebuggable. It then ends the
-//! helper, after which procmgr takes the endpoint back: a
-//! `crashme exception` child it spawns dies of its fault though
-//! svctest receives nothing. A second registration then succeeds, and is
-//! given back the same way, with a thread of svctest still waiting in a
+//! main-thread fault's attach lists its two parked threads and not the one that
+//! exited, and on which the phase then acts as a crash service that holds it
+//! for a dump ([`dump_session`]) and as a debugger ([`debugger_session`]:
+//! `LIST_PROCESSES` names it, and `DETACH_PROCESS`, then the death of an
+//! attach's watch thread, restore a parked thread's crash binding), and
+//! `crashme registry-worker`, whose spawned thread faults under a crash badge
+//! of its own, which names its process and the thread, its joined sibling no
+//! longer listed. `crashme debugger-tag` then checks, with svctest as its
+//! debugger ([`debugger_tag_check`]), that a thread that registers with a gone
+//! debugger's binding is bound back to the crash endpoint, and that a
+//! declaration unbinds an attached debugger and leaves no watch to bind the
+//! process back. procmgr then refuses a registration from svctest, which
+//! declared itself undebuggable. It then ends the helper, after which procmgr
+//! takes the endpoint back: a `crashme exception` child it spawns dies of its
+//! fault though svctest receives nothing. A second registration then succeeds,
+//! and is given back the same way, with a thread of svctest still waiting in a
 //! receive on it: a third registration succeeds all the same, since the
 //! handover sends that thread nothing, and the second's cap receives nothing
-//! more. With crashd staged (a manual boot of any other set)
-//! the endpoint is taken and the phase checks only the refusal.
+//! more. With crashd staged (a manual boot of any other set) the endpoint is
+//! taken and the phase checks only the refusal.
 
 use std::os::seraph::process::ChildExt;
 use std::process::{Command, Stdio};
@@ -44,11 +45,13 @@ use std::time::{Duration, Instant};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use syscall_abi::{
     CAP_INFO_THREAD_STATE, EXIT_FAULT_BASE, EXIT_KILLED, FAULT_CLASS_EXCEPTION, FAULT_CLASS_UPCALL,
-    FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_LABEL, FAULT_REPLY_KILL, REGS_RISCV64_SIZE,
-    REGS_X86_64_SIZE, RIGHTS_THREAD, RIGHTS_THREAD_OBSERVE, SyscallError, THREAD_STATE_EXITED,
+    FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_LABEL, FAULT_REPLY_KILL, RIGHTS_THREAD,
+    RIGHTS_THREAD_OBSERVE, SyscallError, THREAD_REGS_FAULT, THREAD_STATE_EXITED,
 };
 
+use crate::arch::current::REGS_SIZE;
 use crate::bootstrap::Caps;
+use crate::suspend::{Regs, Suspended};
 
 /// Faults the phase receives, at most, while it waits for its child's:
 /// crasher, co-staged, faults on every spawn, and its faults reach the
@@ -187,24 +190,14 @@ fn register(authority: u64, thread: u64) -> IpcMessage
     )
 }
 
-/// Bytes of a register file on either architecture.
-const REGS_BYTES: usize = if REGS_X86_64_SIZE > REGS_RISCV64_SIZE
+/// The registers of a thread held at a fault or in an upcall's delivery, or
+/// `None` for any other: one that runs does not read, and one blocked in a
+/// syscall reads as such.
+fn held_regs(thread: u64) -> Option<Regs>
 {
-    REGS_X86_64_SIZE
-}
-else
-{
-    REGS_RISCV64_SIZE
-};
-
-/// The register file of a stopped or fault-blocked thread, or `None` for
-/// any other: one that runs does not read, and one blocked in a syscall reads
-/// as such.
-fn stopped_regs(thread: u64) -> Option<[u8; REGS_BYTES]>
-{
-    let mut file = [0u8; REGS_BYTES];
-    let (_, held) = syscall::thread_read_regs(thread, &mut file).ok()?;
-    (held != syscall_abi::THREAD_REGS_SYSCALL).then_some(file)
+    let mut regs = [0u8; REGS_SIZE];
+    let read = syscall::thread_read_regs(thread, 0, &mut regs).ok()?;
+    (read.held == THREAD_REGS_FAULT).then_some(regs)
 }
 
 /// Spawn `/system/tests/fixtures/programs/crashme <mode>`.
@@ -253,34 +246,31 @@ impl ChildFault
 {
     /// Whether the fault `msg`, whose attach replied `reply`, is the
     /// child's: the attached main thread and the child's hold the same
-    /// registers, both stopped. A spawned thread faults while the child's
-    /// main thread runs, so for its fault the main thread is stopped first,
-    /// and started again when the fault is another process's, so the child
-    /// goes on to release its faulting thread.
+    /// registers. A spawned thread faults while the child's main thread runs,
+    /// so for its fault the main thread is suspended for the look, and runs
+    /// on after it: when the fault is another process's, the child goes on to
+    /// release its faulting thread.
     fn is_childs(self, msg: &IpcMessage, reply: &IpcMessage, child_thread: u64) -> bool
     {
         if reply.label != procmgr_errors::SUCCESS
         {
             return false;
         }
-        let mut stopped = false;
+        let mut suspended = None;
         if let ChildFault::RegistryWorker = self
         {
             if msg.badge == reply.word(procmgr_labels::ATTACH_WORD_PROCESS_BADGE)
             {
                 return false;
             }
-            stopped = syscall::thread_stop(child_thread).is_ok();
+            let what = "crash_endpoint: the child's main thread";
+            suspended = Some(Suspended::new(&[child_thread], what));
         }
         let same = reply.caps().first().is_some_and(|&thread| {
-            let regs = stopped_regs(thread);
-            regs.is_some() && regs == stopped_regs(child_thread)
+            let regs = held_regs(thread);
+            regs.is_some() && regs == held_regs(child_thread)
         });
-        if stopped && !same
-        {
-            syscall::thread_start(child_thread)
-                .expect("crash_endpoint: restarting the child's main thread");
-        }
+        drop(suspended);
         same
     }
 
@@ -334,15 +324,8 @@ impl ChildFault
                     named, 1,
                     "crash_endpoint: the crash badge names the spawned thread"
                 );
-                // svctest stopped only the main thread: the named thread's
-                // registers read because it is the one blocked on the fault.
                 assert!(
-                    reply
-                        .caps()
-                        .get(1)
-                        .copied()
-                        .and_then(stopped_regs)
-                        .is_some(),
+                    reply.caps().get(1).copied().and_then(held_regs).is_some(),
                     "crash_endpoint: the named thread is not fault-blocked"
                 );
             }
@@ -353,9 +336,17 @@ impl ChildFault
 /// Receive faults on `endpoint`, declining each, until `child`'s `fault`.
 /// Each fault's process is attached to (`ATTACH_PROCESS`, by the fault's
 /// badge), and [`ChildFault::is_childs`] tells the child's apart from those
-/// of other processes (crasher, co-staged, faults on every spawn).
-fn take_child_fault(endpoint: u64, authority: u64, child: &std::process::Child, fault: ChildFault)
+/// of other processes (crasher, co-staged, faults on every spawn). The fault
+/// of [`ChildFault::MainVm`] is declined with the child held for its dump:
+/// returns the dumper then, which the caller ends once the child is dead.
+fn take_child_fault(
+    endpoint: u64,
+    authority: u64,
+    child: &std::process::Child,
+    fault: ChildFault,
+) -> Option<Registrant>
 {
+    let mut dumper = None;
     let child_thread = child.main_thread_cap();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     for _ in 0..MAX_FAULTS
@@ -379,13 +370,20 @@ fn take_child_fault(endpoint: u64, authority: u64, child: &std::process::Child, 
         if ours
         {
             fault.check(&msg, &reply);
-            if let ChildFault::RegistryMain = fault
+            let process = reply.word(procmgr_labels::ATTACH_WORD_PROCESS_BADGE);
+            match fault
             {
-                debugger_session(
-                    authority,
-                    reply.word(procmgr_labels::ATTACH_WORD_PROCESS_BADGE),
-                    reply.caps(),
-                );
+                ChildFault::MainVm =>
+                {
+                    dumper = Some(held_for_dump(authority, process));
+                }
+                ChildFault::RegistryMain =>
+                {
+                    dump_session(authority, process, reply.caps());
+                    debugger_session(authority, process, reply.caps());
+                }
+                ChildFault::RegistryWorker =>
+                {}
             }
         }
         for &cap in reply.caps()
@@ -397,7 +395,7 @@ fn take_child_fault(endpoint: u64, authority: u64, child: &std::process::Child, 
             .expect("crash_endpoint: declining a fault");
         if ours
         {
-            return;
+            return dumper;
         }
     }
     panic!("crash_endpoint: the child's fault never arrived");
@@ -497,6 +495,95 @@ pub(crate) fn find_listed(
     }
 }
 
+/// `HOLD_FAULTED` naming the faulted thread `named`, with `watch` as the
+/// dumper's thread; the reply's label.
+fn hold_faulted(authority: u64, named: u64, watch: u64) -> u64
+{
+    call(
+        authority,
+        &IpcMessage::builder(procmgr_labels::HOLD_FAULTED)
+            .word(0, named)
+            .cap(watch)
+            .build(),
+        "HOLD_FAULTED",
+    )
+    .label
+}
+
+/// Hold `process`, whose main thread's fault svctest received, for a dump of a
+/// new dumper's; the dumper.
+fn held_for_dump(authority: u64, process: u64) -> Registrant
+{
+    let dumper = Registrant::spawn();
+    assert_eq!(
+        hold_faulted(authority, process, dumper.thread),
+        procmgr_errors::SUCCESS,
+        "crash_endpoint: the dump of a process at its fault"
+    );
+    dumper
+}
+
+/// What a crash service does to `crashme registry-main`, its main thread held
+/// at its fault and `threads` the caps its attach returned: it names a parked
+/// thread, at no fault, for a dump, and is refused; it holds the process
+/// for the dump of the main thread's fault, where every thread reads, and no
+/// second dump and no debugger is let in; and it dies, after which procmgr's
+/// check before its next request ends the dump, since svctest still holds
+/// the fault. [`debugger_session`]'s attach then finds no dump.
+fn dump_session(authority: u64, process: u64, threads: &[u64])
+{
+    let parked = *threads
+        .get(1)
+        .expect("crash_endpoint: a parked thread's cap");
+    let crash_badge = exception_badge(parked, "a parked thread")
+        .expect("crash_endpoint: a registered thread bound to the crash endpoint");
+    let refused = |named: u64, code: u64, what: &str| {
+        let other = Registrant::spawn();
+        assert_eq!(
+            hold_faulted(authority, named, other.thread),
+            code,
+            "crash_endpoint: {what}"
+        );
+        other.end();
+    };
+
+    refused(
+        crash_badge,
+        procmgr_errors::INVALID_ARGUMENT,
+        "a dump of a thread at no fault",
+    );
+    let dumper = held_for_dump(authority, process);
+    for &thread in threads
+    {
+        let mut word = [0u8; 8];
+        syscall::thread_read_regs(thread, 0, &mut word)
+            .unwrap_or_else(|e| panic!("crash_endpoint: reading a thread of a dump ({e})"));
+    }
+    refused(process, procmgr_errors::SPACE_HELD, "a second dump");
+    let debugger = Registrant::spawn();
+    assert_eq!(
+        attach_watched(authority, process, &debugger).label,
+        procmgr_errors::SPACE_HELD,
+        "crash_endpoint: a debugger's attach to a process held for its dump"
+    );
+    debugger.end();
+    dumper.end();
+}
+
+/// `ATTACH_PROCESS` to `process` with `debugger` as the watch; the reply.
+fn attach_watched(authority: u64, process: u64, debugger: &Registrant) -> IpcMessage
+{
+    call(
+        authority,
+        &IpcMessage::builder(procmgr_labels::ATTACH_PROCESS)
+            .word(0, process)
+            .word(1, 0)
+            .cap(debugger.thread)
+            .build(),
+        "ATTACH_PROCESS with a watch",
+    )
+}
+
 /// What a debugger does to `crashme registry-main`, its main thread held at
 /// its fault and `threads` the caps its attach returned: it finds the
 /// process by name (`LIST_PROCESSES`), binds a parked thread's exception and
@@ -559,15 +646,7 @@ fn debugger_session(authority: u64, process: u64, threads: &[u64])
     upcall_unbound("DETACH_PROCESS");
 
     let debugger = Registrant::spawn();
-    let reply = call(
-        authority,
-        &IpcMessage::builder(procmgr_labels::ATTACH_PROCESS)
-            .word(0, process)
-            .word(1, 0)
-            .cap(debugger.thread)
-            .build(),
-        "ATTACH_PROCESS with a watch",
-    );
+    let reply = attach_watched(authority, process, &debugger);
     assert_eq!(
         reply.label,
         procmgr_errors::SUCCESS,
@@ -577,6 +656,13 @@ fn debugger_session(authority: u64, process: u64, threads: &[u64])
     {
         let _ = syscall::cap_delete(cap);
     }
+    let dumper = Registrant::spawn();
+    assert_eq!(
+        hold_faulted(authority, process, dumper.thread),
+        procmgr_errors::INVALID_ARGUMENT,
+        "crash_endpoint: a dump of a process a debugger is attached to"
+    );
+    dumper.end();
     bind();
     debugger.end();
     // procmgr's check before it serves the request finds the watch gone.
@@ -791,8 +877,11 @@ pub fn crash_endpoint_phase(caps: &Caps)
     second.end();
 
     let child = crashme("vm");
-    take_child_fault(endpoint, authority, &child, ChildFault::MainVm);
+    let dumper = take_child_fault(endpoint, authority, &child, ChildFault::MainVm);
     expect_fault_death(child, "while registered");
+    dumper
+        .expect("crash_endpoint: the dumper of the child")
+        .end();
     let child = crashme("registry-main");
     take_child_fault(endpoint, authority, &child, ChildFault::RegistryMain);
     expect_fault_death(child, "registry-main");

@@ -20,7 +20,7 @@
 //! in-module `reaper`, which reclaims them once the child's kernel death
 //! notification lands (see the `reaper` module).
 //!
-//! Native ELF TLS is live: `SYS_THREAD_CONFIGURE` accepts `tls_base`, the
+//! Native ELF TLS is live: a thread's first register image carries its TLS base, the
 //! kernel context switch saves/restores `IA32_FS_BASE` (x86-64) / `tp`
 //! (RISC-V), procmgr pre-populates a main-thread TLS block from `PT_TLS`,
 //! and `Thread::new` allocates a per-child TLS block here. Target-JSON
@@ -36,7 +36,7 @@ use crate::num::NonZero;
 use crate::thread::ThreadInit;
 use crate::time::Duration;
 
-use syscall_abi::{FAULT_CLASS_ALL, PAGE_SIZE, SyscallError, SystemInfoType};
+use syscall_abi::{PAGE_SIZE, SyscallError, SystemInfoType};
 
 /// The kernel's debit for one Thread retype (`SystemInfoType::ThreadRetypeBytes`),
 /// fixed for the boot: the boot CPU's extended-state area sizes it. Queried
@@ -114,8 +114,8 @@ fn hold_cspace_headroom(self_cspace: u64) {
 /// it over on entry (the child drops it after extracting the pieces).
 struct SpawnArgs {
     ipc_buffer_vaddr: u64,
-    /// The child's own Thread cap, recorded on entry so a thread it spawns
-    /// inherits its fault-handler bindings.
+    /// The child's own Thread cap, recorded on entry
+    /// (`os::seraph::thread::current_thread_cap`).
     self_thread_cap: u64,
     init: *mut ThreadInit,
     done_notification: u64,
@@ -538,7 +538,11 @@ impl Thread {
         // `spawn_at_priority` on this thread asked for, under the process's
         // own baseline band; the kernel refuses a level outside the band. A
         // process with no scheduling authority passes (0, 0) and its workers
-        // land at the floor.
+        // land at the floor. The kernel gives the thread this thread's
+        // fault-handler bindings, every class, before it can run: the
+        // process's demand-paging pager (procmgr binds it on the initial
+        // thread at creation, and each spawn passes it on), and any other
+        // handler bound there.
         let (spawn_sched_cap, spawn_priority) = if info.sched_control_cap != 0 {
             let requested = crate::os::seraph::thread::requested_spawn_priority();
             let level = if requested != 0 { requested } else { info.initial_priority };
@@ -553,6 +557,7 @@ impl Thread {
                 info.self_cspace,
                 spawn_sched_cap,
                 spawn_priority,
+                ipc_buf.base(),
             ) {
                 Ok(cap) => cap,
                 Err(_) => {
@@ -583,7 +588,11 @@ impl Thread {
         // `thread_entry` is an `extern "C" fn(u64) -> !` taking `args`; `sp` is
         // the top of `stack`, allocated above for this thread alone and freed
         // only after it exits (the reaper); `tls_base` is 0 or the thread
-        // pointer of the TLS block `alloc_thread_tls` built above for it alone.
+        // pointer of the TLS block `alloc_thread_tls` built above for it alone;
+        // the IPC buffer the thread was created with is the page mapped above
+        // from a grant for it alone, which holds no Rust object and which std
+        // reaches only through the raw `current_ipc_buf` pointer, holding no
+        // reference across an IPC syscall.
         if let Err(_) = unsafe {
             syscall::thread_configure_with_tls(thread_cap, entry_addr, sp, args as u64, tls_base)
         } {
@@ -600,53 +609,19 @@ impl Thread {
             return Err(io::Error::other("seraph: thread_configure failed"));
         }
 
-        // Inherit the spawning thread's fault-handler bindings, every class,
-        // onto this thread before it starts: the process's demand-paging pager
-        // (procmgr binds it on the initial thread at creation, and each spawn
-        // passes it on), and any other handler bound there; a copy of no
-        // binding for a process with none. A failed copy fails the spawn: a
-        // thread started without its pager would die on its first touch of an
-        // unbacked demand page (its stack's, when the stack is demand-backed)
-        // with a bare unhandled page fault instead of returning this error.
         // SAFETY: `args` was leaked via `Box::into_raw` above and is consumed
         // only by the child, which has not started.
         unsafe { (*args).self_thread_cap = thread_cap };
-        if let Err(e) = syscall::thread_inherit_fault_handler(
-            thread_cap,
-            crate::os::seraph::current_thread_cap(),
-            FAULT_CLASS_ALL,
-        ) {
-            // Never started: deleting its cap reclaims the Thread object, and
-            // the slab's run goes back to memmgr's pool.
-            let _ = syscall::cap_delete(thread_cap);
-            crate::sys::alloc::seraph::slab_release_fresh(thread_slab_region_id);
-            // SAFETY: `args` came from `Box::into_raw` above and no thread started
-            // with it; the TLS block, IPC buffer, and stack are this spawn's own.
-            unsafe { unwind_unstarted_spawn(args, tls_block, tls_layout, ipc_buf, stack) };
-            return Err(io::Error::other(format!(
-                "seraph: thread_inherit_fault_handler failed (error {e})"
-            )));
-        }
 
         // Bind a kernel death observer so a detached (un-joined) handle's
         // resources can be reclaimed by `reaper::sweep` once this thread leaves
-        // user-mode. MUST be done before `thread_start` (binding a running
-        // thread races the kernel's lock-free death-post reader). Best-effort:
-        // if the reaper is unavailable, fall back to leak-on-detach (`None`).
+        // user-mode. Bound before `thread_start`, so that a failed start undoes
+        // it with the rest; a bind on a running thread, or on an ended one, is
+        // also posted once (`SYS_CAP_BIND_DEATH`). Best-effort: if the reaper
+        // is unavailable, fall back to leak-on-detach (`None`).
         let reaper = reaper::register(thread_cap).ok();
 
-        // `Interrupted` means this thread was stopped while the start waited
-        // for the child to settle; nothing was started, so the start is
-        // retried. Any other error leaves the child never started and is
-        // fatal to the spawn.
-        let started = loop {
-            match syscall::thread_start(thread_cap) {
-                Ok(()) => break true,
-                Err(e) if e == SyscallError::Interrupted as i64 => {}
-                Err(_) => break false,
-            }
-        };
-        if !started {
+        if syscall::thread_start(thread_cap).is_err() {
             if let Some((slot, generation)) = reaper {
                 reaper::release(slot, generation);
             }
@@ -789,7 +764,7 @@ impl Drop for Thread {
 /// parent can no longer synchronise with. Reclaiming the child's kernel object
 /// and heap/VA resources needs a surviving thread to act *after* the child
 /// leaves user-mode. The kernel already provides that signal —
-/// `SYS_THREAD_BIND_NOTIFICATION` posts a thread's death (exit or fault) to a
+/// `SYS_CAP_BIND_DEATH` posts a thread's death (exit or fault) to a
 /// bound `EventQueue` — so no new syscall is required.
 ///
 /// Every spawned thread binds a death observer (before `thread_start`) to one
@@ -945,7 +920,7 @@ mod reaper {
         let bound = QUEUES.with(|queues| {
             drain(queues, &mut drained);
             queues.bind(
-                |queue| syscall::thread_bind_notification(thread_cap, queue, tag),
+                |queue| syscall::cap_bind_death(thread_cap, queue, tag),
                 create_queue,
                 // Not reached: the set is created `WAIT_SET_MAX_MEMBERS`
                 // wide, and `grow` refuses past that without calling this.
@@ -1130,21 +1105,15 @@ extern "C" fn thread_entry(arg: u64) -> ! {
     // in Thread::new; this is the sole consumer.
     let mut args = unsafe { Box::from_raw(arg as *mut SpawnArgs) };
     crate::os::seraph::set_current_thread_cap(args.self_thread_cap);
-    // SAFETY: `ipc_buffer_vaddr` is the page Thread::new mapped from a grant
-    // for this thread alone; no Rust object lives in it, and std
-    // reaches it only through the raw `current_ipc_buf` pointer, holding no
-    // reference across an IPC syscall.
-    if unsafe { syscall::ipc_buffer_set(args.ipc_buffer_vaddr) }.is_ok() {
-        // SAFETY: the page was registered for this thread just above; a
-        // refused registration leaves the TLS pointer null.
-        unsafe { crate::os::seraph::set_current_ipc_buf(args.ipc_buffer_vaddr as *mut u64) };
-        let (cap, buf) = (args.self_thread_cap, args.ipc_buffer_vaddr as *mut u64);
-        match args.registration_deadline {
-            Some(deadline) => crate::os::seraph::with_call_deadline(deadline, || {
-                register_with_procmgr(cap, buf);
-            }),
-            None => register_with_procmgr(cap, buf),
-        }
+    let (cap, buf) = (args.self_thread_cap, args.ipc_buffer_vaddr as *mut u64);
+    // SAFETY: `buf` is the IPC buffer page `Thread::new` created this thread
+    // with.
+    unsafe { crate::os::seraph::set_current_ipc_buf(buf) };
+    match args.registration_deadline {
+        Some(deadline) => crate::os::seraph::with_call_deadline(deadline, || {
+            register_with_procmgr(cap, buf);
+        }),
+        None => register_with_procmgr(cap, buf),
     }
 
     // SAFETY: args.init was produced via `Box::into_raw(init)` in
@@ -1204,8 +1173,8 @@ pub fn set_name(_name: &CStr) {
 }
 
 pub fn sleep(dur: Duration) {
-    // `thread_sleep` can end before `dur` elapses: a stop and restart of this
-    // thread, or an upcall to it, returns `Interrupted`, and a park refused by
+    // `thread_sleep` can end before `dur` elapses: an upcall to this thread
+    // returns `Interrupted`, and a park refused by
     // a coalesced wake returns `Ok` without sleeping. `sleep` cannot report
     // either and must never sleep less than `dur`, so every return, `Ok`
     // included, retries for whatever remains; any other error yields first

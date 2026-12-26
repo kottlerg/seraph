@@ -1157,7 +1157,7 @@ mod tests
     #[test]
     fn a_full_image_stays_full_after_a_focused_build_without_a_repack()
     {
-        let (base, ctx) = ktest_image_then_build("image-full", None, Some("stress::stop_"));
+        let (base, ctx) = ktest_image_then_build("image-full", None, Some("stress::waiter_"));
         assert_eq!(recorded_image_ktest_selection(&ctx).unwrap(), None);
         assert_eq!(
             recorded_image_harnesses(&ctx).unwrap(),
@@ -1191,10 +1191,10 @@ mod tests
     #[test]
     fn a_focused_image_stays_focused_after_a_full_build_without_a_repack()
     {
-        let (base, ctx) = ktest_image_then_build("image-focused", Some("stress::stop_"), None);
+        let (base, ctx) = ktest_image_then_build("image-focused", Some("stress::waiter_"), None);
         assert_eq!(
             recorded_image_ktest_selection(&ctx).unwrap().as_deref(),
-            Some("stress::stop_")
+            Some("stress::waiter_")
         );
         assert_eq!(
             recorded_image_harnesses(&ctx).unwrap(),
@@ -1210,10 +1210,10 @@ mod tests
     fn a_focused_image_keeps_its_selection_after_another_focused_build()
     {
         let (base, ctx) =
-            ktest_image_then_build("image-other", Some("stress::stop_"), Some("cap::"));
+            ktest_image_then_build("image-other", Some("stress::waiter_"), Some("cap::"));
         assert_eq!(
             recorded_image_ktest_selection(&ctx).unwrap().as_deref(),
-            Some("stress::stop_")
+            Some("stress::waiter_")
         );
         fs::remove_dir_all(&base).unwrap();
     }
@@ -1275,14 +1275,14 @@ mod tests
     #[test]
     fn a_ktest_selection_is_nonempty_prefixes_of_test_name_characters()
     {
-        check_ktest_selection("stress::stop_").unwrap();
-        check_ktest_selection("stress::stop_,cap::,ipc").unwrap();
-        for bad in ["", ",", "stress::stop_,", ",cap::", "cap::,,ipc"]
+        check_ktest_selection("stress::waiter_").unwrap();
+        check_ktest_selection("stress::waiter_,cap::,ipc").unwrap();
+        for bad in ["", ",", "stress::waiter_,", ",cap::", "cap::,,ipc"]
         {
             let error = check_ktest_selection(bad).unwrap_err();
             assert!(error.contains("empty prefix"), "{bad:?}: {error}");
         }
-        for bad in ["stress::stop_ ", "cap::;ipc", "stress::*"]
+        for bad in ["stress::waiter_ ", "cap::;ipc", "stress::*"]
         {
             let error = check_ktest_selection(bad).unwrap_err();
             assert!(
@@ -1302,16 +1302,16 @@ mod tests
         let base = scratch("ktest-selection");
         fs::create_dir_all(&base).unwrap();
         assert_eq!(recorded_ktest_selection(&base).unwrap(), None);
-        record_ktest_selection(&base, Some("stress::stop_,cap::")).unwrap();
+        record_ktest_selection(&base, Some("stress::waiter_,cap::")).unwrap();
         assert_eq!(
             recorded_ktest_selection(&base).unwrap().as_deref(),
-            Some("stress::stop_,cap::")
+            Some("stress::waiter_,cap::")
         );
         record_ktest_selection(&base, None).unwrap();
         assert_eq!(recorded_ktest_selection(&base).unwrap(), None);
         // Clearing an absent record is no error.
         record_ktest_selection(&base, None).unwrap();
-        fs::write(base.join(KTEST_SELECTION_FILE), "stress::stop_,\n").unwrap();
+        fs::write(base.join(KTEST_SELECTION_FILE), "stress::waiter_,\n").unwrap();
         recorded_ktest_selection(&base).unwrap_err();
         fs::remove_dir_all(&base).unwrap();
     }

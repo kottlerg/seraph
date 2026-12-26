@@ -282,6 +282,15 @@ impl ThreadRegistry
             .position(|t| t.crash_badge == crash_badge)
     }
 
+    /// procmgr's cap of the thread bound under `crash_badge`.
+    #[must_use]
+    pub fn cap_of_crash_badge(&self, crash_badge: u64) -> Option<u64>
+    {
+        self.position_of_crash_badge(crash_badge)
+            .and_then(|i| self.threads.get(i))
+            .map(|t| t.cap)
+    }
+
     /// Remove and return every registered thread, for the teardown or the
     /// `DECLARE_NO_DEBUG` that releases them.
     pub fn take_all(&mut self) -> Vec<RegisteredThread>
@@ -531,6 +540,8 @@ mod tests
         assert_eq!(reg.position_of_crash_badge(crash(9)), Some(1));
         assert_eq!(reg.position_of_crash_badge(0), None);
         assert_eq!(reg.position_of_crash_badge(crash(5)), None);
+        assert_eq!(reg.cap_of_crash_badge(crash(4)), Some(7));
+        assert_eq!(reg.cap_of_crash_badge(0), None);
     }
 
     #[test]

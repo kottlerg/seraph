@@ -77,7 +77,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "fault_pager_roundtrip: configure_and_start failed")?;
 
     // Act as the pager: receive the fault, verify its shape, back the page.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "fault_pager_roundtrip: ipc_recv failed")?;
 
@@ -114,7 +114,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     // ignore a fault reply's payload and caps — not validate-then-kill the
     // faulter — so a stray cap here must NOT terminate the child. Regression
     // guard for the fault-reply fast path. Slot 0 is the permanent null slot.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe {
         ipc::ipc_reply(
             &IpcMessage::builder(FAULT_REPLY_RESUME).cap(0).build(),

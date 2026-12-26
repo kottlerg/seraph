@@ -38,7 +38,7 @@ impl Pmu
     /// The calling CPU's counters.
     ///
     /// # Errors
-    /// The `SYS_PMU_INFO` error code (`syscall::pmu_info`); `NotSupported`
+    /// The `CAP_INFO_PMU_COUNTERS` error code (`syscall::pmu_info`); `NotSupported`
     /// where the CPU has no PMU.
     pub fn info(&self) -> Result<Info, i64>
     {
@@ -51,7 +51,7 @@ impl Pmu
     ///
     /// # Errors
     /// `InvalidArgument` for more than [`PMU_CONFIGURE_MAX`] events or an
-    /// event named twice, before any syscall; otherwise the `SYS_PMU_INFO` or
+    /// event named twice, before any syscall; otherwise the `CAP_INFO_PMU_COUNTERS` or
     /// `SYS_PMU_CONFIGURE` error code (`syscall::pmu_configure`).
     pub fn configure(&self, events: &[PmuEvent], mode: PmuMode) -> Result<Counters, i64>
     {

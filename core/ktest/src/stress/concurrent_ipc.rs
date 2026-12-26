@@ -75,8 +75,9 @@ pub fn run(ctx: &TestContext) -> TestResult
         // Start all callers simultaneously (no yields between starts).
         for (i, slot) in children.iter_mut().enumerate()
         {
-            let child =
-                spawn::new_child(ctx).map_err(|_| "concurrent_ipc: spawn::new_child failed")?;
+            let page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(CALLER_IPC_PAGES), i)?;
+            let child = spawn::new_child_with_buffer(ctx, page)
+                .map_err(|_| "concurrent_ipc: spawn::new_child failed")?;
             let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
                 .map_err(|_| "concurrent_ipc: cap_copy ep failed")?;
             let child_done = cap_copy(done, child.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
@@ -113,7 +114,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         let reply = IpcMessage::new(0);
         for _ in 0..NUM_CALLERS
         {
-            // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+            // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
             let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
                 .map_err(|_| "concurrent_ipc: ipc_recv failed")?;
             let idx = msg.label;
@@ -136,7 +137,7 @@ pub fn run(ctx: &TestContext) -> TestResult
                 return Err("concurrent_ipc: duplicate label received");
             }
             received_bitmap |= bit;
-            // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+            // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
             unsafe { ipc::ipc_reply(&reply, ctx.ipc_buf) }
                 .map_err(|_| "concurrent_ipc: ipc_reply failed")?;
         }
@@ -205,16 +206,8 @@ extern "C" fn caller_entry(arg: u64) -> !
         notification_send(done_slot, done_bit).ok();
         thread_exit()
     };
-    // SAFETY: `CALLER_IPC_PAGES[page]` is this caller's own IPC page, used by one
-    // thread at a time (`IpcPage`'s rule); no Rust object lives in it, and the
-    // child reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        notification_send(done_slot, done_bit).ok();
-        thread_exit()
-    }
 
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     let _ = unsafe { ipc::ipc_call(ep_slot, &IpcMessage::new(label), buf_addr as *mut u64) };
     notification_send(done_slot, done_bit).ok();
     thread_exit()

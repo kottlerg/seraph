@@ -60,15 +60,19 @@ core::arch::global_asm!(
     ".global __seed_fault_start",
     ".global __seed_fault_end",
     ".global __seed_fault_fixup",
+    ".type __seed_read, @function",
+    ".type __seed_fault_fixup, @function",
     // fn __seed_read() -> a0 (the `seed` value, or u64::MAX if the access trapped)
     "__seed_read:",
     "__seed_fault_start:",
     "    csrrw a0, 0x015, zero",
     "__seed_fault_end:",
     "    ret",
+    ".size __seed_read, . - __seed_read",
     "__seed_fault_fixup:",
     "    li    a0, -1",
     "    ret",
+    ".size __seed_fault_fixup, . - __seed_fault_fixup",
 );
 
 unsafe extern "C" {

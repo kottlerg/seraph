@@ -177,15 +177,16 @@ Each feature is classified per architecture as one of:
 - **Performance counters** — the user performance counters of a `PmuControl` holder
   ([core/kernel/docs/perfmon.md](../core/kernel/docs/perfmon.md)): Intel architectural performance
   monitoring (CPUID leaf 0AH, version 1 or later) and AMD core counters (family 17h and later,
-  CPUID `80000001H` ECX[23]). Without them `SYS_PMU_INFO` answers `NotSupported` and the kernel
-  logs `pmu: no counters`. The hardlockup detector
-  ([core/kernel/docs/scheduling-internals.md](../core/kernel/docs/scheduling-internals.md)
-  § Softlockup Watchdog), which reports a CPU wedged in the kernel with interrupts masked when no
+  CPUID `80000001H` ECX[23]). Without them `SYS_CAP_INFO`'s
+  `CAP_INFO_PMU_COUNTERS` answers `NotSupported` and the kernel logs `pmu: no counters`. The
+  hardlockup detector
+  ([core/kernel/docs/scheduling-internals.md](../core/kernel/docs/scheduling-internals.md) §
+  Softlockup Watchdog), which reports a CPU wedged in the kernel with interrupts masked when no
   other CPU is left to observe it, needs them too: the kernel counter
   ([core/kernel/docs/perfmon.md](../core/kernel/docs/perfmon.md) § The kernel counter) with its
-  overflow delivered as an NMI. A CPU without them does not arm its detector, and the boot log
-  names why (`hardlockup: not armed reason=no-counter`); QEMU's TCG emulates no PMU, and a KVM
-  guest has one only when its host gives it a virtual PMU. Nothing else depends on them.
+  overflow delivered as an NMI. A CPU without them does not arm its detector, and the boot log names
+  why (`hardlockup: not armed reason=no-counter`); QEMU's TCG emulates no PMU, and a KVM guest has
+  one only when its host gives it a virtual PMU. Nothing else depends on them.
 - **EFI_RNG_PROTOCOL** — an additional boot entropy seed.
 - **TPM 2.0** — a hardware random number generator independent of RDSEED and RDRAND: when the
   firmware reports a TPM 2.0 in the ACPI `TPM2` table on the FIFO interface or on the CRB
@@ -280,6 +281,10 @@ Each feature is classified per architecture as one of:
   ([memory-internals.md](../core/kernel/docs/memory-internals.md#accessed-bits) § Accessed Bits).
   Under emulation the CPU model has Svade and not Svadu
   ([build-system.md](build-system.md) § QEMU and Firmware), so CI runs that fault path.
+- **Zimop and Zcmop** — the may-be-operations whose encodings the kernel's shadow-stack
+  instructions use: every riscv64 kernel image holds them, and a hart without the two extensions
+  takes an illegal-instruction exception at the first one, whether or not the kernel runs on shadow
+  stacks (Zicfiss, below). The RVA23 floor mandates both.
 - **Ssstateen — `sstateen0`, granted to S-mode** — the state-enable CSR through which the kernel
   keeps U-mode from every state it does not save and restore on a context switch: state a process
   could reach and the kernel does not switch would persist into the next process on the hart, a
@@ -336,12 +341,12 @@ Each feature is classified per architecture as one of:
   interrupt (`LCOFI`) delegated to S-mode, which each hart probes for itself by writing
   `sie.LCOFIE` and reading it back. Without Sscofpmf the SBI PMU extension cannot filter a
   counter by privilege mode, so a user reader's counts would include the kernel's execution. A
-  hart that lacks the extension, Sscofpmf or the delegation has no user counters: `SYS_PMU_INFO`
-  answers `NotSupported` on that CPU (each CPU reports its own description), and where it is
-  the boot CPU the kernel logs `pmu: no counters`; the hardlockup detector needs them too (SBI
-  SSE, below), and nothing else depends on them. Under emulation the CPU model must have Sscofpmf
-  ([build-system.md](build-system.md) § QEMU and Firmware), with which QEMU describes the events of
-  its programmable counters.
+  hart that lacks the extension, Sscofpmf or the delegation has no user counters:
+  `CAP_INFO_PMU_COUNTERS` answers `NotSupported` on that CPU (each CPU reports its own description),
+  and where it is the boot CPU the kernel logs `pmu: no counters`; the hardlockup detector needs
+  them too (SBI SSE, below), and nothing else depends on them. Under emulation the CPU model must
+  have Sscofpmf ([build-system.md](build-system.md) § QEMU and Firmware), with which QEMU describes
+  the events of its programmable counters.
 - **SBI Supervisor Software Events (SSE)** — the hardlockup detector
   ([core/kernel/docs/scheduling-internals.md](../core/kernel/docs/scheduling-internals.md)
   § Softlockup Watchdog), which reports a hart wedged in the kernel with interrupts masked when no
@@ -360,11 +365,12 @@ Each feature is classified per architecture as one of:
   distribution's RISC-V firmware is ([build-system.md](build-system.md) § QEMU and Firmware).
 - **Zicfiss** — supervisor shadow stacks, return-address integrity for the kernel, enabled
   through the SBI Firmware Features extension; an RVA23 option, not mandatory. Used only when
-  the firmware tables advertise it for every hart, so a machine on which only some harts have it
-  runs unprotected; a secondary hart whose firmware then refuses the enable, after the boot
-  hart's succeeded, halts the boot, since its description is wrong (design intent;
-  not yet enabled, and not buildable until the toolchain emits the shadow-stack instructions;
-  [core/kernel/docs/return-address-integrity.md](../core/kernel/docs/return-address-integrity.md)).
+  the firmware tables advertise it for every hart (`HART_CAP_ZICFISS`), so a machine on which only
+  some harts have it runs unprotected, and when the firmware grants it to the boot hart. A
+  secondary hart whose firmware then refuses the enable halts the boot, since its description is
+  wrong. Without it the kernel runs unprotected and otherwise unchanged
+  ([core/kernel/docs/return-address-integrity.md](../core/kernel/docs/return-address-integrity.md)
+  § riscv64 Mechanism).
 - **RAM kept across a warm reset, and a non-volatile UEFI variable** — the persistent-store
   region ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Persistent store): the
   bootloader records the region's base in a non-volatile variable and asks for the same pages on

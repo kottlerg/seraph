@@ -173,7 +173,7 @@ impl ThreadSet
     {
         for _ in 0..count
         {
-            let thread = cap_create_thread(ctx.memory_base, aspace, cspace, 0, 0)
+            let thread = cap_create_thread(ctx.memory_base, aspace, cspace, 0, 0, 0)
                 .map_err(|_| "locked_windows: create a thread failed")?;
             self.push(thread)?;
         }
@@ -266,7 +266,7 @@ impl Waiters
     /// ktest's own space.
     fn build_space(&mut self, ctx: &TestContext) -> TestResult
     {
-        self.space = cap_create_aspace(ctx.memory_base, 0, WAITER_SPACE_PAGES)
+        self.space = cap_create_aspace(ctx.memory_base, WAITER_SPACE_PAGES)
             .map_err(|_| "locked_windows: create the waiters' space failed")?;
         self.stub = crate::spawn::install_stub(
             ctx,
@@ -294,7 +294,7 @@ impl Waiters
     {
         for _ in 0..WAITERS
         {
-            let thread = cap_create_thread(ctx.memory_base, self.space, ctx.cspace_cap, 0, 0)
+            let thread = cap_create_thread(ctx.memory_base, self.space, ctx.cspace_cap, 0, 0, 0)
                 .map_err(|_| "locked_windows: create a waiter failed")?;
             self.threads.push(thread)?;
             // SAFETY: the thread is bound to the space this test created, not
@@ -320,7 +320,7 @@ impl Waiters
     fn await_parked(&self, ctx: &TestContext) -> TestResult
     {
         let sentinel = Owned(
-            cap_create_thread(ctx.memory_base, self.space, ctx.cspace_cap, 0, 0)
+            cap_create_thread(ctx.memory_base, self.space, ctx.cspace_cap, 0, 0, 0)
                 .map_err(|_| "locked_windows: create the sentinel failed")?,
         );
         let exit_record = DATA_VA.wrapping_add(RECORD_WORDS.wrapping_mul(8));
@@ -559,7 +559,7 @@ pub fn wait_set_drain_takes_interrupts(ctx: &TestContext) -> TestResult
 /// goes, takes interrupts between its batches: waiters parked in
 /// `SYS_IPC_RECV` on ktest's only cap of it.
 ///
-/// No IPC buffer is registered: parking reads none, and a wake with
+/// No child here has an IPC buffer: parking reads none, and a wake with
 /// `NoReceiver` delivers no message (core/kernel/src/syscall/ipc.rs
 /// `sys_ipc_recv` reads `ipc_buffer` only to deliver one).
 pub fn endpoint_receivers_drain_takes_interrupts(ctx: &TestContext) -> TestResult
@@ -588,7 +588,7 @@ pub fn endpoint_receivers_drain_takes_interrupts(ctx: &TestContext) -> TestResul
 /// in the send queue (the all-rights cap is a receiver slot, and nobody
 /// receives), woken with `NoReceiver` when the worker deletes that cap.
 ///
-/// No IPC buffer is registered: the calls carry no data word and no cap, which
+/// No child here has an IPC buffer: the calls carry no data word and no cap, which
 /// is all `sys_ipc_call` reads the buffer for (core/kernel/src/syscall/ipc.rs,
 /// the `data_count > 0` and `cap_count > 0` branches).
 pub fn endpoint_callers_drain_takes_interrupts(ctx: &TestContext) -> TestResult
@@ -640,7 +640,7 @@ pub fn bound_thread_stop_takes_interrupts(ctx: &TestContext) -> TestResult
     }
     run("locked_windows call=bound_thread_stop", || {
         let mut dying = Owned(
-            cap_create_cspace(ctx.memory_base, 0, DYING_CSPACE_PAGES)
+            cap_create_cspace(ctx.memory_base, DYING_CSPACE_PAGES)
                 .map_err(|_| "locked_windows::bound_thread_stop: create the dying CSpace failed")?,
         );
         let mut bound = ThreadSet::new();
@@ -677,7 +677,7 @@ pub fn aspace_hold_takes_interrupts(ctx: &TestContext) -> TestResult
     }
     run("locked_windows call=aspace_hold", || {
         let space = Owned(
-            cap_create_aspace(ctx.memory_base, 0, HELD_SPACE_PAGES)
+            cap_create_aspace(ctx.memory_base, HELD_SPACE_PAGES)
                 .map_err(|_| "locked_windows::aspace_hold: create the space failed")?,
         );
         let mut threads = ThreadSet::new();

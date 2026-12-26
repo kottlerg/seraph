@@ -101,7 +101,7 @@ fn run_round(ctx: &TestContext, round: usize, order: Order) -> TestResult
     let go_sig = cap_create_notification(ctx.memory_base)
         .map_err(|_| "integration::cap_transfer_large: create go_sig failed")?;
 
-    let cs = cap_create_cspace(ctx.memory_base, 0, CHILD_CSPACE_PAGES)
+    let cs = cap_create_cspace(ctx.memory_base, CHILD_CSPACE_PAGES)
         .map_err(|_| "integration::cap_transfer_large: cap_create_cspace failed")?;
     let child_ep = cap_copy(ep, cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "integration::cap_transfer_large: cap_copy ep failed")?;
@@ -125,7 +125,8 @@ fn run_round(ctx: &TestContext, round: usize, order: Order) -> TestResult
         )
     };
 
-    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0)
+    let ipc_page = crate::IpcPage::addr(core::ptr::addr_of_mut!(CHILD_IPC_PAGE));
+    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0, ipc_page)
         .map_err(|_| "integration::cap_transfer_large: cap_create_thread failed")?;
     let mut child = crate::spawn::SpawnedChild { th, cs };
     // SAFETY: `CHILD_STACKS` is a static array of stacks, reached only through `addr_of!`.
@@ -144,7 +145,7 @@ fn run_round(ctx: &TestContext, round: usize, order: Order) -> TestResult
         thread_sleep(50).map_err(|_| "integration::cap_transfer_large: thread_sleep failed")?;
     }
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "integration::cap_transfer_large: ipc_recv failed")?;
     let caps = msg.caps();
@@ -156,7 +157,7 @@ fn run_round(ctx: &TestContext, round: usize, order: Order) -> TestResult
     notification_send(recv_sig, 0x1)
         .map_err(|_| "integration::cap_transfer_large: transferred cap unusable")?;
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0), ctx.ipc_buf) }
         .map_err(|_| "integration::cap_transfer_large: ipc_reply failed")?;
 
@@ -209,13 +210,6 @@ extern "C" fn child_entry(arg: u64) -> !
     };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(CHILD_IPC_PAGE));
-    // SAFETY: `CHILD_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        fail();
-    }
 
     let mut head = 0;
     let mut mid = 0;
@@ -249,7 +243,7 @@ extern "C" fn child_entry(arg: u64) -> !
     }
 
     let msg = IpcMessage::builder(0).cap(test_sig).build();
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     if unsafe { ipc::ipc_call(ep, &msg, buf_addr as *mut u64) }.is_err()
     {
         fail();

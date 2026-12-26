@@ -19,7 +19,7 @@
 //!      reply. Caller B calls; the controller receives again and gets B's
 //!      message, and A must report `Interrupted`. The controller replies to B,
 //!      whose call must return the reply label. A then parks on a
-//!      notification, and a stop and a restart of A must both return.
+//!      notification, and a signal must wake it.
 //!   2. A faulter bound to the endpoint as its fault handler stores to an
 //!      unmapped VA; the controller receives the fault message and does not
 //!      reply. Caller C calls; the controller receives again and gets C's
@@ -29,9 +29,8 @@
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, ipc_buffer_set,
-    notification_send, notification_wait, notification_wait_timeout, thread_exit, thread_sleep,
-    thread_start, thread_stop,
+    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, notification_send,
+    notification_wait, notification_wait_timeout, thread_exit, thread_sleep,
 };
 use syscall_abi::{EXIT_FAULT_BASE, FAULT_LABEL, RIGHTS_EP_SEND_GRANT, SyscallError};
 
@@ -57,6 +56,8 @@ const BIT_B_BAD: u64 = 1 << 5;
 const BIT_C_READY: u64 = 1 << 6;
 const BIT_C_OK: u64 = 1 << 7;
 const BIT_C_BAD: u64 = 1 << 8;
+/// Caller A's `done` bit once the signal on `park` has woken it.
+const BIT_A_WOKEN: u64 = 1 << 9;
 
 /// Settle after a caller's READY so its call is, in practice, queued before
 /// the controller receives; the result does not depend on it, since the
@@ -235,7 +236,7 @@ fn phases(ctx: &TestContext, parts: &mut Parts) -> TestResult
 }
 
 /// Displaced call: receive A's call, receive B's call without replying to A, and
-/// check that A was released, B's reply arrives, and A stops and restarts.
+/// check that A was released, B's reply arrives, and A parks and wakes again.
 /// Returns the `done` bits collected.
 fn displace_call(
     ctx: &TestContext,
@@ -255,15 +256,9 @@ fn displace_call(
     }
     acc = reply_and_check(ctx, objects.done, acc, &CALLER_B)?;
 
-    let a = parts.callers[A]
-        .as_ref()
-        .ok_or("integration::reply_binding_displaced: no caller A")?;
-    thread_stop(a.th)
-        .map_err(|_| "integration::reply_binding_displaced: stop of the released caller failed")?;
-    thread_start(a.th).map_err(
-        |_| "integration::reply_binding_displaced: restart of the released caller failed",
-    )?;
-    Ok(acc)
+    notification_send(objects.park, 0x1)
+        .map_err(|_| "integration::reply_binding_displaced: signal of park failed")?;
+    wait_for(objects.done, acc, BIT_A_WOKEN)
 }
 
 /// Displaced fault: receive a fault without replying, receive C's call, and check
@@ -286,7 +281,7 @@ fn displace_fault(ctx: &TestContext, parts: &mut Parts, objects: &Objects, acc: 
         .map_err(|_| "integration::reply_binding_displaced: start faulter failed")?;
     let fault_th = faulter.th;
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let fault = unsafe { ipc::ipc_recv(objects.ep, ctx.ipc_buf) }
         .map_err(|_| "integration::reply_binding_displaced: fault ipc_recv failed")?;
     if fault.label != FAULT_LABEL || fault.badge != FAULT_BADGE
@@ -334,7 +329,7 @@ fn call_and_receive(
     let acc = wait_for(objects.done, acc, caller.ready)?;
     thread_sleep(SETTLE_SLEEP_MS)
         .map_err(|_| "integration::reply_binding_displaced: settle sleep failed")?;
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(objects.ep, ctx.ipc_buf) }
         .map_err(|_| "integration::reply_binding_displaced: ipc_recv failed")?;
     if msg.label != caller.label
@@ -353,7 +348,7 @@ fn reply_and_check(
     caller: &Caller,
 ) -> Result<u64, &'static str>
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(REPLY_LABEL), ctx.ipc_buf) }
         .map_err(|_| "integration::reply_binding_displaced: reply failed")?;
     let acc = wait_for(done, acc, caller.ok | caller.bad)?;
@@ -373,8 +368,10 @@ fn start_caller(
     objects: &Objects,
 ) -> TestResult
 {
+    let page = crate::elem_ptr_mut(core::ptr::addr_of_mut!(CALLER_IPC_BUFS), caller.index)
+        .ok_or("integration::reply_binding_displaced: caller index out of range")?;
     let child = slot.insert(
-        spawn::new_child(ctx)
+        spawn::new_child_with_buffer(ctx, page as u64)
             .map_err(|_| "integration::reply_binding_displaced: spawn caller failed")?,
     );
     let c_ep = cap_copy(objects.ep, child.cs, RIGHTS_EP_SEND_GRANT)
@@ -425,25 +422,21 @@ fn wait_for(done: u64, mut acc: u64, mask: u64) -> Result<u64, &'static str>
     Ok(acc)
 }
 
-/// Register the caller's IPC buffer, announce `ready`, and call the endpoint
-/// with its label; returns the call's result, or `None` if the buffer could
-/// not be registered.
+/// Announce `ready` and call the endpoint with the caller's label through its
+/// IPC buffer; returns the call's result, or `None` if `args.index` has no
+/// buffer.
 fn call(args: &CallerArgs) -> Option<Result<IpcMessage, i64>>
 {
     // Buffer `index` belongs to this caller alone.
     let buf =
         crate::elem_ptr_mut(core::ptr::addr_of_mut!(CALLER_IPC_BUFS), args.index)?.cast::<u64>();
-    // SAFETY: `buf` is this thread's own page-aligned IPC page (the static above),
-    // registered by one thread at a time; no Rust object lives in it, and the
-    // thread reaches it only through the raw `buf` pointer.
-    unsafe { ipc_buffer_set(buf as u64) }.ok()?;
     notification_send(args.done, args.ready).ok();
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     Some(unsafe { ipc::ipc_call(args.ep, &IpcMessage::new(args.label), buf) })
 }
 
 /// Caller A: call, report whether the call returned `Interrupted`, then park
-/// on `park` for the controller's stop and restart.
+/// on `park` until the controller's signal, and report that.
 extern "C" fn released_caller_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start_caller` published for this caller.
@@ -454,10 +447,11 @@ extern "C" fn released_caller_entry(arg: u64) -> !
         _ => args.bad,
     };
     notification_send(args.done, bit).ok();
-    loop
+    if notification_wait(args.park).is_ok()
     {
-        let _ = notification_wait(args.park);
+        notification_send(args.done, BIT_A_WOKEN).ok();
     }
+    thread_exit()
 }
 
 /// Callers B and C: call, and report whether the reply carries

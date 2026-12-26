@@ -21,10 +21,10 @@ In scope:
 - The faults a syscall's copy of a caller-supplied buffer takes, and the restart of
   that syscall.
 - Liveness, recursion, and security rules.
-- The run-limit fault, an exception the kernel raises asynchronously
-  ([Run-Limit Faults](#run-limit-faults)).
-- The asynchronous upcall: its post, delivery points, mask, interaction with blocking syscalls,
-  and nesting ([Asynchronous Upcalls](#asynchronous-upcalls)).
+- The run-limit fault, an exception the kernel raises asynchronously ([Run-Limit
+  Faults](#run-limit-faults)).
+- The asynchronous upcall: its post, delivery points, interaction with blocking syscalls, and
+  nesting ([Asynchronous Upcalls](#asynchronous-upcalls)).
 - How a userspace debugger uses both: breakpoints, single-step, register and memory access, and
   asynchronous break ([Debugging](#debugging)).
 - How the crash service uses the exception class to report a faulting process
@@ -47,54 +47,52 @@ checks) is owned by the [memory model](memory-model.md) and the
 
 ## Implementation Status
 
-The fault-redirection mechanism is implemented on both x86-64 and RISC-V for **both**
-fault kinds: `SYS_THREAD_SET_FAULT_HANDLER`, the per-thread, per-class fault-handler binding
-and its query and copy (`SYS_THREAD_GET_FAULT_HANDLER`, `SYS_THREAD_INHERIT_FAULT_HANDLER`), the
-[fault message](#fault-message) for `FAULT_KIND_VM` (page faults) and `FAULT_KIND_EXCEPTION`
-(every other kernel-unresolvable ring-3 exception — illegal instruction, breakpoint,
-alignment, divide, …), and the [resume and kill](#delivery-resume-and-kill) state machine —
-including register inspection and modification of a fault-blocked thread via
-[`SYS_THREAD_READ_REGS`/`SYS_THREAD_WRITE_REGS`](capability-model.md#thread) — and the
-restart of a syscall whose copy of a user buffer faults ([Kernel Copies](#kernel-copies)). A
-thread with no handler bound is still terminated on a fault of its own access, the behavior for
-all faults absent this mechanism (a kernel copy's fault fails its syscall instead). One x86-64
-kernel check is terminal even with a handler bound: a syscall return RIP that is not
-canonical, which no user action can produce (the top user page is unmappable) and which the
-exit path kills as a user `#GP` without delivery, since no handler edit could make that return
-valid (see
-[syscalls.md § Syscall Entry and Exit](../core/kernel/docs/syscalls.md#syscall-entry-and-exit)).
-The x86-64 abort vectors (`#DF`, `#MC`) and a hardware NMI that finds no watchdog backtrace request
-pending, no overflow of the hardlockup detector's counter and no credit owed by an earlier NMI that
-served both (a held credit spares one such NMI, which then resumes; see
-[scheduling-internals.md § `nmi_stub` / `nmi_handler`](../core/kernel/docs/scheduling-internals.md#nmi_stub--nmi_handler))
-are the exception: they are never delivered to a handler and never terminate a thread; they halt
-the CPU they arrive on, whatever ring they interrupt. The interrupted thread stays `current` on the
-halted CPU and no death event is posted for it; a teardown of it does not complete (see
-[thread-lifecycle-and-sleep.md § `dealloc_object(Thread)` Drain Protocol](../core/kernel/docs/thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol),
-invariant 3), a stop of it does not return through its drain until a teardown commits `Exited`
-over it (see
-[§ `sys_thread_stop` Cross-CPU Stop Protocol](../core/kernel/docs/thread-lifecycle-and-sleep.md#sys_thread_stop-cross-cpu-stop-protocol),
-invariant 3), and the other CPUs run on until one needs the halted CPU. A halt also ends the
-expiry of the halted CPU's own sleep list and carry queue, so no park still listed there or held in
-that queue times out, the queue holding parks other CPUs popped too. Every other CPU's timeouts
-still fire, unless that CPU's tick takes a lock the halted CPU held: its tick then spins on that
-lock, and every expiry and retry of its own list and queue stops with it (see
-[§ Sleep List Invariants](../core/kernel/docs/thread-lifecycle-and-sleep.md#sleep-list-invariants),
-invariants 5 and 6). A halt of the boot CPU also ends the BSP-hosted watchdog detectors, which run
-only there; on a multi-CPU system an AP's BSP-heartbeat check then reports the halted boot CPU once
-its grace window elapses, unless a TLB shootdown is pending, which the check defers to (a shootdown
-naming the halted boot CPU ends in the IPI watchdog's `fatal` instead; see [§ Softlockup
+The fault-redirection mechanism is implemented on both x86-64 and RISC-V for **both** fault kinds:
+`SYS_THREAD_SET_FAULT_HANDLER`, the per-thread, per-class fault-handler binding and its query
+(`SYS_THREAD_GET_FAULT_HANDLER`), the [fault message](#fault-message) for `FAULT_KIND_VM` (page
+faults) and `FAULT_KIND_EXCEPTION` (every other kernel-unresolvable ring-3 exception — illegal
+instruction, breakpoint, alignment, divide, …), and the [resume and kill](#delivery-resume-and-kill)
+state machine — including register inspection and modification of a fault-blocked thread via
+[`SYS_THREAD_READ_REGS`/`SYS_THREAD_WRITE_REGS`](capability-model.md#thread) — and the restart of a
+syscall whose copy of a user buffer faults ([Kernel Copies](#kernel-copies)). A thread with no
+handler bound is still terminated on a fault of its own access, the behavior for all faults absent
+this mechanism (a kernel copy's fault fails its syscall instead). One x86-64 kernel check is
+terminal even with a handler bound: a syscall return RIP that is not canonical, which no user action
+can produce (the top user page is unmappable) and which the exit path kills as a user `#GP` without
+delivery, since no handler edit could make that return valid (see [syscalls.md § Syscall Entry and
+Exit](../core/kernel/docs/syscalls.md#syscall-entry-and-exit)). The x86-64 abort vectors (`#DF`,
+`#MC`) and a hardware NMI that finds no watchdog backtrace request pending, no overflow of the
+hardlockup detector's counter and no credit owed by an earlier NMI that served both (a held credit
+spares one such NMI, which then resumes; see [scheduling-internals.md § `nmi_stub` /
+`nmi_handler`](../core/kernel/docs/scheduling-internals.md#nmi_stub--nmi_handler)) are the
+exception: they are never delivered to a handler and never terminate a thread; they halt the CPU
+they arrive on, whatever ring they interrupt. The interrupted thread stays `current` on the halted
+CPU and no death event is posted for it; a teardown of it does not complete (see
+[thread-lifecycle-and-sleep.md § `dealloc_object(Thread)` Drain
+Protocol](../core/kernel/docs/thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol),
+invariant 3), a hold of its address space never returns (see [§ Address-Space
+Hold](../core/kernel/docs/thread-lifecycle-and-sleep.md#address-space-hold)), and the other CPUs run
+on until one needs the halted CPU. A halt also ends the expiry of the halted CPU's own sleep list
+and carry queue, so no park still listed there or held in that queue times out, the queue holding
+parks other CPUs popped too. Every other CPU's timeouts still fire, unless that CPU's tick takes a
+lock the halted CPU held: its tick then spins on that lock, and every expiry and retry of its own
+list and queue stops with it (see [§ Sleep List
+Invariants](../core/kernel/docs/thread-lifecycle-and-sleep.md#sleep-list-invariants), invariants 5
+and 6). A halt of the boot CPU also ends the BSP-hosted watchdog detectors, which run only there; on
+a multi-CPU system an AP's BSP-heartbeat check then reports the halted boot CPU once its grace
+window elapses, unless a TLB shootdown is pending, which the check defers to (a shootdown naming the
+halted boot CPU ends in the IPI watchdog's `fatal` instead; see [§ Softlockup
 Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)).
 
-The demand-paging consumer is implemented: memmgr acts as the pager, procmgr binds it for
-every ordinary process it creates (demand paging is the default; a process opts out with the
-`CREATE_PINNED` flag) and delegates the child address space, the runtime copies the spawning
-thread's bindings onto each thread it spawns (`SYS_THREAD_INHERIT_FAULT_HANDLER`), and the
-`ProcessInfo` pager field (`pager_endpoint_cap` / `pager_badge`) tells the runtime that the
-process is demand-paged. See
-[services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md).
-Userspace reserves unbacked VA and registers it via `std::os::seraph::register_demand_paged`;
-first touch faults, memmgr maps a frame and resumes. See
+The demand-paging consumer is implemented: memmgr acts as the pager, procmgr binds it for every
+ordinary process it creates (demand paging is the default; a process opts out with the
+`CREATE_PINNED` flag) and delegates the child address space, each thread the runtime spawns starts
+with the spawning thread's bindings ([Inheritance at thread
+creation](#inheritance-at-thread-creation)), and the `ProcessInfo` pager field (`pager_endpoint_cap`
+/ `pager_badge`) tells the runtime that the process is demand-paged. See
+[services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md). Userspace
+reserves unbacked VA and registers it via `std::os::seraph::register_demand_paged`; first touch
+faults, memmgr maps a frame and resumes. See
 [services/memmgr/docs/ipc-interface.md](../services/memmgr/docs/ipc-interface.md)
 (`REGISTER_REGION`, `DELEGATE_ASPACE`, and the fault arm).
 
@@ -103,9 +101,9 @@ crash endpoint, the forward of a declined page fault (`FAULT_REPLY_FORWARD`), th
 procmgr's registry of the threads the runtime spawns, through which a fault of any registered thread
 is reported with its registers ([Crash Reports](#crash-reports)).
 
-A change of the binding of an in-flight fault's class, or a stop of the faulting thread before any
-reply, cancels that delivery and delivers the fault again under the binding current when the thread
-next runs ([Rebind and Stop](#delivery-resume-and-kill)), on both architectures.
+A change of the binding of an in-flight fault's class before any reply cancels that delivery and
+delivers the fault again under the binding current when the thread next runs
+([Rebind](#delivery-resume-and-kill)), on both architectures.
 
 A handler's redirect of a fault to an endpoint its reply names (`FAULT_REPLY_REDIRECT`,
 [Reply](#reply)) is implemented on both architectures, for a fault of a user-mode access and for a
@@ -119,15 +117,15 @@ ktest exercises.
 The asynchronous upcall ([Asynchronous Upcalls](#asynchronous-upcalls)) is implemented on both
 architectures: `SYS_THREAD_POST_UPCALL`, the third class `FAULT_CLASS_UPCALL`, delivery at a
 syscall's return and, for an `UPCALL_ANY_INSTRUCTION` post, at an interrupt's return to user mode,
-the cancel of a blocking syscall, and `SYS_THREAD_SET_UPCALL_MASK`. Its end-to-end consumer is the
-`deadline` fixture's supervisor, which cancels a spinning worker at a deadline
-([program-modes § deadline](../services/fixtures/program-modes/README.md#deadline)).
+and the cancel of a blocking syscall. Its end-to-end consumer is the `deadline` fixture's
+supervisor, which cancels a spinning worker at a deadline ([program-modes §
+deadline](../services/fixtures/program-modes/README.md#deadline)).
 
 A debugger's access to the memory of the address space a thread executes in (`SYS_THREAD_READ_MEM`,
 `SYS_THREAD_WRITE_MEM`, [Debugging](#debugging)) is implemented on both architectures, the
 instruction-fetch synchronisation of a text write included, and so are the listing of that space's
-pages (`SYS_THREAD_LIST_PAGES`) and the read of a thread's extended register state
-(`SYS_THREAD_READ_EXT_REGS`), which ktest exercises. Its end-to-end consumer is the `debugger`
+pages (`SYS_THREAD_LIST_PAGES`) and the read of a thread's register state, the extended state
+included (`SYS_THREAD_READ_REGS`), which ktest exercises. Its end-to-end consumer is the `debugger`
 fixture, which debugs a child process
 ([services/fixtures/debugger/README.md](../services/fixtures/debugger/README.md)). The GDB stub,
 which debugs a process of a running system from a host GDB over the debug port, is implemented on
@@ -194,10 +192,11 @@ names, and stays a delivery of its class, whose binding change still cancels it.
   class's binding takes its own reference on the endpoint object for the lifetime of that binding
   (see [Liveness](#liveness)); unbinding releases it. Both lookups pin their object for the call, so
   neither the thread nor the endpoint can be freed while the binding is written (see
-  [capability-internals.md § Storage: Hybrid Radix Directory](../core/kernel/docs/capability-internals.md#storage-hybrid-radix-directory)).
-  The binding's badge is the derivation badge of `endpoint_cap`
-  ([Capability Model § Badges](capability-model.md#badges)), `0` for an unbadged cap: the binder
-  chooses which of its caps to bind, never the badge value; see [Security](#security).
+  [capability-internals.md § Storage: Hybrid Radix
+  Directory](../core/kernel/docs/capability-internals.md#storage-hybrid-radix-directory)). The
+  binding's badge is the derivation badge of `endpoint_cap` ([Capability Model §
+  Badges](capability-model.md#badges)), `0` for an unbadged cap: the binder chooses which of its
+  caps to bind, never the badge value; see [Security](#security).
 - `reserved` MUST be `0`; any other value fails with `InvalidArgument`.
 - `fault_class_mask` selects the classes the call binds or unbinds: `FAULT_CLASS_ALL`, every class,
   or any nonzero combination of `FAULT_CLASS_VM`, `FAULT_CLASS_EXCEPTION`, and `FAULT_CLASS_UPCALL`.
@@ -207,15 +206,15 @@ names, and stays a delivery of its class, whose binding change still cancels it.
 A class's endpoint and badge are published as one unit: the binder writes both under the target
 thread's scheduler lock, and fault delivery reads both once under the same lock and pins the
 endpoint for the delivery (it takes its own reference there, while the binding's reference still
-holds the endpoint, and releases it before the faulting thread parks; see
-[capability-internals.md § Kernel Object Reference Counting](../core/kernel/docs/capability-internals.md#kernel-object-reference-counting)).
-A delivery therefore carries the badge bound with the endpoint it reaches, and a rebind or
-unbind concurrent with a fault never frees the endpoint mid-delivery. A fault whose delivery
-finds its class's binding already cleared is unhandled (see [Reply](#reply)). A change of a
-class's binding while a delivery of that class made under the old one is in flight cancels that
-delivery, and the fault is delivered again under the new binding (see
-[Delivery, Resume, and Kill](#delivery-resume-and-kill), Rebind); a change of another class's
-binding leaves it alone.
+holds the endpoint, and releases it before the faulting thread parks; see [capability-internals.md §
+Kernel Object Reference
+Counting](../core/kernel/docs/capability-internals.md#kernel-object-reference-counting)). A delivery
+therefore carries the badge bound with the endpoint it reaches, and a rebind or unbind concurrent
+with a fault never frees the endpoint mid-delivery. A fault whose delivery finds its class's binding
+already cleared is unhandled (see [Reply](#reply)). A change of a class's binding while a delivery
+of that class made under the old one is in flight cancels that delivery, and the fault is delivered
+again under the new binding (see [Delivery, Resume, and Kill](#delivery-resume-and-kill), Rebind); a
+change of another class's binding leaves it alone.
 
 A handler bound for several classes (`FAULT_CLASS_VM | FAULT_CLASS_EXCEPTION`) dispatches on the
 fault kind (see [Fault Message](#fault-message)) and replies [`FAULT_REPLY_KILL`](#reply) for kinds
@@ -229,29 +228,22 @@ carry `CONTROL`, and `class` MUST be exactly one class bit (`InvalidArgument` ot
 returns whether the class is bound and, when it is, the badge bound with it, read once under the
 same lock as one unit; it discloses no endpoint and creates no capability.
 
-`SYS_THREAD_INHERIT_FAULT_HANDLER(dst_thread_cap, src_thread_cap, fault_class_mask)` copies, for
-each class the mask selects, the source thread's binding onto the destination: both caps MUST
-carry `CONTROL`, and the mask follows `SYS_THREAD_SET_FAULT_HANDLER`'s rules. The destination's
-class is bound to the source's endpoint with the source's badge, its binding taking its own
-reference on the endpoint, or unbound where the source has none. The source's bindings are read
-once under its lock, and the destination's are published as `SYS_THREAD_SET_FAULT_HANDLER`
-publishes them, with the same cancellation of a delivery in flight under a changed binding. The
-binder needs no capability to the endpoint, and the badge is copied, never chosen.
 
-### Inheritance is userspace policy
 
-The kernel does not propagate a fault handler to new threads. Because binding requires
-only `CONTROL` on the target thread, propagation is expressed by whoever holds that
-authority:
+### Inheritance at thread creation
+
+A thread created in its creator's own address space starts with the creator's bindings, every class:
+each bound class takes the creator's endpoint and badge, its binding taking its own reference on the
+endpoint, read once under the creator's lock. A thread created in another address space starts with
+none. Beyond that, binding requires only `CONTROL` on the target thread, so who else binds what is
+userspace policy:
 
 - A process creator (procmgr) MAY bind a handler on each process's initial thread.
-- A process runtime MAY bind a handler onto each thread it spawns. The Seraph runtime copies
-  the spawning thread's bindings, every class, onto the new thread before starting it
-  (`SYS_THREAD_INHERIT_FAULT_HANDLER`), so the pager procmgr binds on the initial thread
-  reaches every thread of the process, and so does any other handler bound on a spawning
-  thread. The process's page-fault pager is also advertised to the runtime through
-  [`ProcessInfo`](process-lifecycle.md#processinfo--initinfo-handover-discipline), which tells
-  it that the process is demand-paged.
+- A thread a process spawns itself carries the spawning thread's bindings, so the pager procmgr
+  binds on the initial thread reaches every thread of the process, and so does any other handler
+  bound on a spawning thread. The process's page-fault pager is also advertised to the runtime
+  through [`ProcessInfo`](process-lifecycle.md#processinfo--initinfo-handover-discipline), which
+  tells it that the process is demand-paged.
 
 This makes a system-wide default pager (see [Default System Pager](#default-system-pager))
 a policy decision, not a kernel change.
@@ -318,75 +310,55 @@ syscall point, past the `ecall` its reported pointer names. A run-limit fault de
 syscall's return on RISC-V resumes the same way ([Run-Limit Faults](#run-limit-faults)).
 
 - **Resume (genuine reply).** The handler replies (default disposition
-  [`FAULT_REPLY_RESUME`](#reply)). The kernel resumes the faulting thread with its register
-  state preserved (or as modified by the handler; see below) at its reported instruction
-  pointer: it re-executes the faulting instruction, or, after a trap-type exception, continues
-  after the trapping one. For a page fault whose handler has installed a satisfying mapping, the
-  instruction now succeeds.
+  [`FAULT_REPLY_RESUME`](#reply)). The kernel resumes the faulting thread with its register state
+  preserved (or as modified by the handler; see below) at its reported instruction pointer: it
+  re-executes the faulting instruction, or, after a trap-type exception, continues after the
+  trapping one. For a page fault whose handler has installed a satisfying mapping, the instruction
+  now succeeds.
 - **Kill (cancellation).** If the binding is severed before a reply — the handler thread is
   destroyed (its last Thread capability deleted), the handler thread receives again while the fault
   reply is still pending, with a receive that passes its capability and headroom checks
   ([Liveness](#liveness) rule 2), or the handler endpoint is left with no capability holding the
-  Receive right (or is destroyed) while the fault is still queued on it
-  ([Liveness](#liveness) rule 3) — the fault is unhandled ([Reply](#reply)): the
-  faulting thread is killed, or, for a kernel copy's fault, its syscall fails
-  ([Kernel Copies](#kernel-copies)). A stop of the faulting thread before any reply claims the
-  fault does not kill it (Stop, below). A stop after the handler's reply claimed the fault leaves
-  that reply's disposition: when next started, the thread
-  resumes on a `FAULT_REPLY_RESUME` reply, the fault is unhandled on a `FAULT_REPLY_KILL` reply,
-  and a `FAULT_REPLY_FORWARD` reply is acted on as at any forward ([Reply](#reply)): the fault is
-  delivered through the exception class when the reply answered the `FAULT_CLASS_VM` delivery of
-  a fault other than a kernel copy's and an exception handler is bound, and is otherwise
-  unhandled. A `FAULT_REPLY_REDIRECT` reply that named an endpoint delivers the fault to that
-  endpoint, and one that named none leaves the fault unhandled. Destroying it while stopped ends
-  it as for any stopped thread, and releases the endpoint a redirect named. A cancelled
-  fault-blocked thread is never resumed at its faulting instruction: a thread whose own access
-  faulted is killed, and one whose kernel copy faulted has that syscall fail.
+  Receive right (or is destroyed) while the fault is still queued on it ([Liveness](#liveness) rule
+  3) — the fault is unhandled ([Reply](#reply)): the faulting thread is killed, or, for a kernel
+  copy's fault, its syscall fails ([Kernel Copies](#kernel-copies)). A cancelled fault-blocked
+  thread is never resumed at its faulting instruction: a thread whose own access faulted is killed,
+  and one whose kernel copy faulted has that syscall fail.
 - **Rebind (redelivery).** A change of the binding of the fault's class, by
-  `SYS_THREAD_SET_FAULT_HANDLER` or `SYS_THREAD_INHERIT_FAULT_HANDLER` (an unbind, or a bind to
-  another endpoint or with another badge), while a fault is in flight, before any reply or other
-  cancellation claims it, cancels that delivery; a change of another class's binding leaves it
-  alone. The cancellation: the queued fault message is withdrawn, or a handler that received it
-  finds no pending reply (its `SYS_IPC_REPLY` fails with `InvalidCapability`). The fault is then
-  delivered again, by the kernel, under the binding current when the faulting thread next runs, as a
-  new delivery: the handler bound then receives the fault message with the badge of the cap bound
-  then. With no handler bound then, the fault is unhandled, as a fault whose delivery finds the
-  binding cleared ([Reply](#reply)): clearing the binding mid-fault kills the thread, or fails its
-  kernel copy's syscall. A bind to the same endpoint with the same badge cancels nothing. A fault in
-  flight is one whose delivery read the binding before the change; one that reads the binding after
-  it is delivered under the new binding at once. A delivery made under the new binding can, in a
-  narrow race, be cancelled and made again under that same binding, which the handler sees as one
-  more fault message for the fault; the outcome is unchanged. A stop after the change claimed the
-  fault leaves the redelivery: when next started, the thread delivers the fault again. Redelivery
-  runs in the kernel, not by resuming the thread at its faulting instruction, so it holds for a
-  trap-type exception whose instruction pointer is already past the trapping instruction. A
-  redirected delivery ([`FAULT_REPLY_REDIRECT`](#reply)) is in flight under the class of the
-  delivery redirected: a change of that class's binding cancels it as it cancels a delivery
-  through the binding, and the fault is delivered again under that class's binding, not to the
-  endpoint the redirect named.
-- **Stop (redelivery).** A stop of the faulting thread (`SYS_THREAD_STOP`) before any reply claims
-  the fault cancels the delivery as a rebind does, and leaves the thread `Stopped`: the queued
-  fault message is withdrawn, or a handler that received it finds no pending reply (its
-  `SYS_IPC_REPLY` fails with `InvalidCapability`). When the thread is next started, the fault is
-  delivered again under the binding current then, in the class it was delivered in (a forwarded
-  fault stays in the exception class, a redirected one goes to that class's binding), and takes the
-  outcome its handler's reply gives it. A stopper that does not own the thread's handlers, such as
-  a debugger or a test, therefore never kills a thread by a stop and a start: a demand-paged
-  thread's page fault is served when it is started, and a kernel copy's fault restarts its
-  syscall on a resume. A handler may see one more fault message for a fault it already served,
-  when the stop landed between its receive and its reply; it serves that message from the state
-  the first service left, as it serves a rebind's redelivery. The redelivered message reports the
-  fault as the thread took it, whatever registers were written while the thread was stopped
-  ([Debugging](#debugging)).
+  `SYS_THREAD_SET_FAULT_HANDLER` (an unbind, or a bind to another endpoint or with another badge),
+  while a fault is in flight, before any reply or other cancellation claims it, cancels that
+  delivery; a change of another class's binding leaves it alone. The cancellation: the queued fault
+  message is withdrawn, or a handler that received it finds no pending reply (its `SYS_IPC_REPLY`
+  fails with `InvalidCapability`). The fault is then delivered again, by the kernel, under the
+  binding current when the faulting thread next runs, as a new delivery: the handler bound then
+  receives the fault message with the badge of the cap bound then. With no handler bound then, the
+  fault is unhandled, as a fault whose delivery finds the binding cleared ([Reply](#reply)):
+  clearing the binding mid-fault kills the thread, or fails its kernel copy's syscall. A bind to the
+  same endpoint with the same badge cancels nothing. A fault in flight is one whose delivery read
+  the binding before the change; one that reads the binding after it is delivered under the new
+  binding at once. A delivery made under the new binding can, in a narrow race, be cancelled and
+  made again under that same binding, which the handler sees as one more fault message for the
+  fault; the outcome is unchanged. Redelivery runs in the kernel, not by resuming the thread at its
+  faulting instruction, so it holds for a trap-type exception whose instruction pointer is already
+  past the trapping instruction. A redirected delivery ([`FAULT_REPLY_REDIRECT`](#reply)) is in
+  flight under the class of the delivery redirected: a change of that class's binding cancels it as
+  it cancels a delivery through the binding, and the fault is delivered again under that class's
+  binding, not to the endpoint the redirect named.
+- **Hold.** A hold of the faulting thread's address space (`SYS_ASPACE_HOLD`) cancels no delivery:
+  the handler's reply still answers the fault, and the thread acts on that reply after the release.
+  The exception is a `FAULT_CLASS_EXCEPTION` delivery that ends with the fault unhandled: that
+  thread exits at once, the hold notwithstanding ([thread-lifecycle-and-sleep.md § Address-Space
+  Hold](../core/kernel/docs/thread-lifecycle-and-sleep.md#address-space-hold), Containment under a
+  hold).
 
 ### Modifying the faulting thread
 
 A handler MAY alter the faulting thread's registers with
-[`SYS_THREAD_WRITE_REGS`](capability-model.md#thread) before replying — for example to
-advance the instruction pointer past an emulated instruction. The reply carries no register
-payload; register changes are applied through the explicit thread-register authority and
-take effect on resume. A handler that cannot make progress replies
-[`FAULT_REPLY_KILL`](#reply) (or stops/destroys the thread via the thread capability).
+[`SYS_THREAD_WRITE_REGS`](capability-model.md#thread) before replying — for example to advance the
+instruction pointer past an emulated instruction. The reply carries no register payload; register
+changes are applied through the explicit thread-register authority and take effect on resume. A
+handler that cannot make progress replies [`FAULT_REPLY_KILL`](#reply) (or destroys the thread via
+the thread capability).
 
 ---
 
@@ -427,18 +399,17 @@ Every other label is `FAULT_REPLY_RESUME`. The kernel ignores reply capabilities
 one, and every data word but one: data word 0 of a `FAULT_REPLY_KILL` or `FAULT_REPLY_FORWARD`
 reply, when the reply carries data words, is the handler's decline reason, and of a
 `FAULT_REPLY_REDIRECT` reply the word it passes to the endpoint it names. The kernel interprets
-neither. When a decline kills a thread whose user-mode access faulted, the kernel prints the
-decline reason on its serial console, on a `fault unhandled` line ahead of the `USERSPACE FAULT`
-diagnostic, which names the fault's kind, its address, and the instruction pointer, and dumps the
-registers. The `fault unhandled` line also names the kernel's own unhandled causes: the binding of
-the fault's class found cleared at delivery, the delivery cancelled before a reply, no handler bound
-for the fault's class at all, the handler endpoint with no capability holding its Receive right
-left (`handler endpoint has no receiver`), and a redirect reply that named no endpoint, so every
-killed user fault that the fault path considered has one. The kills the fault path never considers
-print none: an x86-64 user `#PF` with a reserved bit set, which no user action causes, and a
-syscall return whose instruction pointer is not canonical
-([Implementation Status](#implementation-status)). A decline with no data words prints no reason.
-memmgr's reasons are tabled in
+neither. When a decline kills a thread whose user-mode access faulted, the kernel prints the decline
+reason on its serial console, on a `fault unhandled` line ahead of the `USERSPACE FAULT` diagnostic,
+which names the fault's kind, its address, and the instruction pointer, and dumps the registers. The
+`fault unhandled` line also names the kernel's own unhandled causes: the binding of the fault's
+class found cleared at delivery, the delivery cancelled before a reply, no handler bound for the
+fault's class at all, the handler endpoint with no capability holding its Receive right left
+(`handler endpoint has no receiver`), and a redirect reply that named no endpoint, so every killed
+user fault that the fault path considered has one. The kills the fault path never considers print
+none: an x86-64 user `#PF` with a reserved bit set, which no user action causes, and a syscall
+return whose instruction pointer is not canonical ([Implementation Status](#implementation-status)).
+A decline with no data words prints no reason. memmgr's reasons are tabled in
 [services/memmgr/docs/ipc-interface.md](../services/memmgr/docs/ipc-interface.md#kernel-origin-fault-message-fault_label),
 and the crash service's reason is its report's id
 ([services/crashd/docs/operation.md](../services/crashd/docs/operation.md) § Per Fault).
@@ -450,10 +421,10 @@ outcome it has with no handler bound: a fault of a user-mode access kills the th
 a kernel copy fails its syscall with `InvalidAddress` ([Kernel Copies](#kernel-copies)). The reply
 has this one meaning whatever raised the fault. The message is the same for both, and the handler
 never chooses between the outcomes; binding a handler never changes the outcome of a fault it
-declines. A handler that wants a thread ended whose kernel-copy fault it declines stops or destroys
-it through its Thread capability. An upcall has no fault to leave unhandled: with no handler bound
-it is not delivered, so a declined upcall is dropped and the thread continues
-([Asynchronous Upcalls](#asynchronous-upcalls)).
+declines. A handler that wants a thread ended whose kernel-copy fault it declines destroys it
+through its Thread capability. An upcall has no fault to leave unhandled: with no handler bound it
+is not delivered, so a declined upcall is dropped and the thread continues ([Asynchronous
+Upcalls](#asynchronous-upcalls)).
 
 ---
 
@@ -464,11 +435,10 @@ kernel: the buffer lies on a page the pager has not backed (a demand region no a
 or a page the pager has since reclaimed), or on a page whose mapping forbids the access. The
 restartable syscalls, `SYS_GETRANDOM`, `SYS_ENTROPY_CONTRIBUTE`, `SYS_THREAD_READ_REGS`,
 `SYS_THREAD_WRITE_REGS`, `SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM`, `SYS_ASPACE_HARVEST`,
-`SYS_THREAD_LIST_PAGES`, `SYS_THREAD_READ_EXT_REGS`, `SYS_KERNEL_LOG_READ`, and `SYS_MEMORY_WRITE`
-(a source page no leaf maps readable, which the kernel's walk of the caller's page tables finds
-rather than a user access taking it: a fault on the first page of an entry; a later one ends the
-entry as a continuation at the faulting page, which the next entry meets as its first)
-([syscalls.md § Restartable
+`SYS_THREAD_LIST_PAGES`, `SYS_KERNEL_LOG_READ`, and `SYS_MEMORY_WRITE` (a source page no leaf maps
+readable, which the kernel's walk of the caller's page tables finds rather than a user access taking
+it: a fault on the first page of an entry; a later one ends the entry as a continuation at the
+faulting page, which the next entry meets as its first) ([syscalls.md § Restartable
 Syscalls](../core/kernel/docs/syscalls.md#restartable-syscalls)), take the fault path for such a
 fault:
 
@@ -499,20 +469,20 @@ fault:
   the A or D bit the access needs, which the kernel sets) is retried in the kernel, as a
   user-mode fault is, and reaches neither the handler nor the caller.
 
-`SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM`, `SYS_THREAD_LIST_PAGES`, `SYS_THREAD_READ_EXT_REGS`
-and `SYS_KERNEL_LOG_READ` copy through the kernel's map of RAM, after a check of the buffer's pages
-in the caller's page tables under the address space's page-table lock, so a copy of up to a page or
-more never reads or writes device memory: a page no leaf maps with the access takes the fault path
-above, and a page whose leaf maps device memory or a frame above the top of RAM fails the syscall
-with `InvalidAddress` at once, which no handler's reply changes.
+`SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM`, `SYS_THREAD_LIST_PAGES` and `SYS_KERNEL_LOG_READ`
+copy through the kernel's map of RAM, after a check of the buffer's pages in the caller's page
+tables under the address space's page-table lock, so a copy of up to a page or more never reads or
+writes device memory: a page no leaf maps with the access takes the fault path above, and a page
+whose leaf maps device memory or a frame above the top of RAM fails the syscall with
+`InvalidAddress` at once, which no handler's reply changes.
 
 A buffer that does not lie wholly in the user range `[USER_VA_FLOOR, user_va_top())`
 ([memory-model.md](memory-model.md) § Userspace Layout) fails the syscall with `InvalidAddress`
 before any copy, and no fault reaches the handler: no page outside that range can be mapped. Within
 it, the kernel cannot tell an address the pager registered from one it did not; the handler's reply
-decides, as for a user-mode access. The registered IPC buffer page
-([syscalls.md § `SYS_IPC_BUFFER_SET`](../core/kernel/docs/syscalls.md#sys_ipc_buffer_set-42)) is
-not a caller-supplied buffer here: the kernel reads and writes it during IPC, around effects the
+decides, as for a user-mode access. The thread's IPC buffer page, named at its creation
+([syscalls.md § `SYS_CAP_CREATE_THREAD`](../core/kernel/docs/syscalls.md#sys_cap_create_thread-10)),
+is not a caller-supplied buffer here: the kernel reads and writes it during IPC, around effects the
 operation has committed, so it MUST stay mapped while IPC uses it, and a fault on it never reaches
 the handler.
 
@@ -677,55 +647,36 @@ A `FAULT_REPLY_REDIRECT` reply ([Reply](#reply)) delivers the upcall, as it deli
 endpoint it names, whose reply then disposes of it as above; one that names no endpoint drops it.
 
 A change of the upcall class's binding during a delivery delivers the upcall again under the new
-binding, as for a fault, and so does a stop of the thread before a reply: the upcall is delivered
-again, with its cookie, when the thread is next started
-([Delivery, Resume, and Kill](#delivery-resume-and-kill), Stop). The [Liveness](#liveness) rules
-hold unchanged.
+binding, as for a fault, with its cookie. The [Liveness](#liveness) rules hold unchanged.
 
 ### Blocking syscalls
 
-A post to a thread blocked in a syscall that can block, other than `SYS_IPC_CALL`, cancels the
-block as a stop cancels it, and wakes the thread. Those syscalls are listed in
-[syscalls.md § Atomicity and Preemption Guarantees](../core/kernel/docs/syscalls.md#atomicity-and-preemption-guarantees)
-(Blocking syscalls are interruptible).
-The syscall returns `Interrupted`, unless a genuine wake or the elapsed deadline of a sleep or a
-timed wait claimed it first, and the upcall is delivered at that return. Such a syscall that the
-thread enters with an upcall pending returns `Interrupted` at once instead of blocking: the
-pending upcall refuses the park, so a try-once (`WAIT_TRY_ONCE`), which never parks, and a syscall
-whose result is already available return their own result. The kernel restarts nothing; whether
-to retry is the program's choice.
+A post to a thread blocked in a syscall that can block, other than `SYS_IPC_CALL`, cancels the block
+and wakes the thread. Those syscalls are listed in [syscalls.md § Atomicity and Preemption
+Guarantees](../core/kernel/docs/syscalls.md#atomicity-and-preemption-guarantees) (Blocking syscalls
+are interruptible). The syscall returns `Interrupted`, unless a genuine wake or the elapsed deadline
+of a sleep or a timed wait claimed it first, and the upcall is delivered at that return. Such a
+syscall that the thread enters with an upcall pending returns `Interrupted` at once instead of
+blocking: the pending upcall refuses the park, so a try-once (`WAIT_TRY_ONCE`), which never parks,
+and a syscall whose result is already available return their own result. The kernel restarts
+nothing; whether to retry is the program's choice.
 
 A call is atomic with respect to upcalls. A post to a thread in `SYS_IPC_CALL`, queued on the
 endpoint or awaiting its reply, cancels neither wait, and a call entered with an upcall pending
-blocks as any call does. The call runs to its own return (the reply, a failure, or its timeout),
-and the upcall is delivered there, with the call's result in the registers. A server that received
-the request therefore always finds its caller awaiting the reply, and no program masks upcalls or
-retries a call for an upcall's sake. A thread in a call runs no instruction before that return, so a
-debugger counts it stopped at once: `SYS_CAP_INFO`'s `CAP_INFO_THREAD_UPCALL` reads whether a
-thread is in a call with an upcall pending
-([syscalls.md § SYS_CAP_INFO](../core/kernel/docs/syscalls.md#sys_cap_info-36)). A server that
-answers late holds the upcall until its reply. `SYS_THREAD_STOP` cancels a call in either phase,
-which then returns `Interrupted`, as for any blocking syscall. An upcall therefore bounds no
-request: a program that bounds the time a call may take gives the call a deadline, its timeout,
-which ends it in either phase (`WouldBlock`); the request may then have been received.
+blocks as any call does. The call runs to its own return (the reply, a failure, or its timeout), and
+the upcall is delivered there, with the call's result in the registers. A server that received the
+request therefore always finds its caller awaiting the reply, and no program retries a call for an
+upcall's sake. A thread in a call runs no instruction before that return, so a debugger counts it
+stopped at once: `SYS_CAP_INFO`'s `CAP_INFO_THREAD_UPCALL` reads whether a thread is in a call with
+an upcall pending ([syscalls.md § SYS_CAP_INFO](../core/kernel/docs/syscalls.md#sys_cap_info-36)). A
+server that answers late holds the upcall until its reply. An upcall therefore bounds no request: a
+program that bounds the time a call may take gives the call a deadline, its timeout, which ends it
+in either phase (`WouldBlock`); the request may then have been received.
 
 A fault-blocked thread's fault, or an upcall delivery in progress, is never cancelled for an upcall:
 the upcall waits for it to resolve. The protocol that keeps a post from missing a thread that is
-about to block is
-[thread-lifecycle-and-sleep.md § Upcall Cancel-and-Wake Protocol](../core/kernel/docs/thread-lifecycle-and-sleep.md#upcall-cancel-and-wake-protocol).
-
-### Mask
-
-`SYS_THREAD_SET_UPCALL_MASK(masked)` sets (`1`) or clears (`0`) the calling thread's upcall mask and
-returns the previous one. A thread starts unmasked. While the mask is set:
-
-- a post is accepted, and its upcall stays pending;
-- no upcall is delivered;
-- no block of the thread is cancelled.
-
-Clearing the mask delivers a pending upcall at that syscall's own return. The mask is local to the
-thread and takes no lock beyond the thread's own scheduler lock, so it brackets a critical section
-without disturbing other threads.
+about to block is [thread-lifecycle-and-sleep.md § Upcall Cancel-and-Wake
+Protocol](../core/kernel/docs/thread-lifecycle-and-sleep.md#upcall-cancel-and-wake-protocol).
 
 ### Nesting
 
@@ -736,12 +687,11 @@ without disturbing other threads.
   point delivers it: a post without `UPCALL_ANY_INSTRUCTION` made during a delivery at the
   interrupt point waits for the thread's next syscall return.
 - **The handler's own upcalls.** These go to the handler thread's own upcall binding, and its faults
-  to its own fault handlers: per-thread chaining, as for faults
-  ([Recursion and Escalation](#recursion-and-escalation)). A thread MUST NOT bind its upcall class
-  to an endpoint that only it receives on.
-- **A stopped thread** keeps a pending upcall, which is delivered at a delivery point after the
-  thread is started. That includes one whose stop has committed while it still runs: it takes no
-  upcall at the delivery points it passes before it leaves its CPU.
+  to its own fault handlers: per-thread chaining, as for faults ([Recursion and
+  Escalation](#recursion-and-escalation)). A thread MUST NOT bind its upcall class to an endpoint
+  that only it receives on.
+- **A held thread**, one an address-space hold has stopped, keeps a pending upcall, which is
+  delivered at a delivery point it passes after the release.
 - **After a resume**, a fault the thread then takes (at an instruction pointer the handler wrote,
   for example) is an ordinary fault of its own class.
 
@@ -749,10 +699,11 @@ without disturbing other threads.
 
 A post needs `UPCALL` on the thread, a right a holder can keep while giving up `CONTROL` and
 `OBSERVE`. Such a poster chooses only when the upcall happens and what its cookie is. What the
-thread then does is decided by the handler that the holder of `CONTROL` bound, and only that
-handler can edit the thread's registers, which `SYS_THREAD_WRITE_REGS` gates on `CONTROL`. A post
-that may stop the thread at any instruction also needs `CONTROL`, which already lets its holder stop
-the thread anywhere (`SYS_THREAD_STOP`).
+thread then does is decided by the handler that the holder of `CONTROL` bound, and only that handler
+can edit the thread's registers, which `SYS_THREAD_WRITE_REGS` gates on `CONTROL`. A post that may
+interrupt the thread at any instruction also needs `CONTROL`: it can land inside a sequence the
+thread expects to complete, where one at a syscall's return cannot, and a holder of `CONTROL`
+already decides what the thread runs, since it binds the thread's handlers.
 
 The message's badge attributes the binding, not the poster. The cookie is the poster's own word, so
 a handler that serves several posters cannot attribute an upcall to one of them by the message
@@ -785,31 +736,30 @@ binding from its own crash binding and from a handler the target bound itself (�
     it: 2 bytes for `c.ebreak`, 4 for `ebreak`.
 
   The x86-64 `#BP` gate has DPL 3 so that a user `int3` raises `#BP` rather than `#GP`.
-- **Single-step (x86-64).** A handler sets the trap flag (`X86_64_RFLAGS_TF`) in the stopped
-  thread's `rflags` (`REGS_X86_64_FLAGS_OFFSET` of the register file) with
-  `SYS_THREAD_WRITE_REGS`, and resumes it. The thread then takes `#DB` after each instruction,
-  delivered as `FAULT_EXC_DEBUG` with the next instruction's pointer, until a handler clears the
-  flag. Syscall entry clears the flag for the kernel, and the thread's return to user mode
-  restores it. When the first `#DB` comes depends on that return's path:
+- **Single-step (x86-64).** A handler sets the trap flag (`X86_64_RFLAGS_TF`) in the fault-blocked
+  thread's `rflags` (`REGS_X86_64_FLAGS_OFFSET` of the register file) with `SYS_THREAD_WRITE_REGS`,
+  and resumes it. The thread then takes `#DB` after each instruction, delivered as `FAULT_EXC_DEBUG`
+  with the next instruction's pointer, until a handler clears the flag. Syscall entry clears the
+  flag for the kernel, and the thread's return to user mode restores it. When the first `#DB` comes
+  depends on that return's path:
   - **Through `sysretq`** (the return of a syscall), the restored flag traps at once, before any
     user instruction runs. So a stepped `syscall` steps past as one instruction, its `#DB` naming
     the instruction after it. Every other resume at a syscall return takes its first `#DB` at the
     pointer it stopped at, with no instruction run, and steps from there:
     - an upcall at the syscall point;
-    - a stop while the thread was blocked in a syscall;
     - a syscall restarted after a fault of its user copy ([Kernel Copies](#kernel-copies)), whose
       `#DB` names the `syscall` instruction itself.
-  - **Through `iretq`** (the return from a user-mode fault or exception, or from an interrupt,
-    and a thread's first entry to user mode), one instruction runs before the first `#DB`. That
-    covers a resume from a fault, a breakpoint or a step, from an upcall at the interrupt point,
-    and from a stop of a thread an interrupt preempted; and the first start of a thread created
-    stopped (`THREAD_START_SUSPENDED`) whose trap flag was set before that start, where the entry
-    instruction runs first.
+  - **Through `iretq`** (the return from a user-mode fault or exception, or from an interrupt, and a
+    thread's first entry to user mode), one instruction runs before the first `#DB`. That covers a
+    resume from a fault, a breakpoint or a step, or from an upcall at the interrupt point; and the
+    start of a thread whose written registers set the trap flag, where the entry instruction runs
+    first.
 - **Single-step (RISC-V).** RISC-V has no user-mode single-step without a debug trigger, and the
-  kernel programs none: an instruction-count trigger is not available through the SBI Debug
-  Triggers extension on the reference platform, so the extension is unused
+  kernel programs none: an instruction-count trigger is not available through the SBI Debug Triggers
+  extension on the reference platform, so the extension is unused
   ([platform-requirements.md](platform-requirements.md) § riscv64 Classification). A debugger steps
-  a stopped thread with breakpoints instead, with no kernel interface beyond the memory copies:
+  a fault-blocked thread with breakpoints instead, with no kernel interface beyond the memory
+  copies:
   - it reads the thread's registers and the instruction at its pointer, and computes the address
     the thread runs next from them (`shared/riscv-step`,
     [shared/riscv-step/README.md](../shared/riscv-step/README.md)): the fall-through, a
@@ -830,22 +780,18 @@ binding from its own crash binding and from a handler the target bound itself (�
     at it too, so the debugger stops the space's other threads while it steps;
   - a step between `lr` and `sc` loses the reservation, so the `sc` fails each time it is stepped
     to and a stepped retry loop never ends;
-  - an instruction whose successor lies within its own bytes (a jump to itself, or a 4-byte jump
-    or taken branch to its own second parcel) cannot be stepped, since the breakpoint planted there
+  - an instruction whose successor lies within its own bytes (a jump to itself, or a 4-byte jump or
+    taken branch to its own second parcel) cannot be stepped, since the breakpoint planted there
     overwrites it before it runs, and a breakpoint instruction cannot be stepped, since it traps at
     itself; the decoder refuses both.
-- **Registers.** A handler reads and writes a stopped thread's registers with
-  `SYS_THREAD_READ_REGS` and `SYS_THREAD_WRITE_REGS` ([Modifying the faulting
-  thread](#modifying-the-faulting-thread)). A thread stopped in a fault or upcall delivery delivers
-  it again at its start, its message reporting the fault as taken, and resumes at the written
-  registers only on that delivery's resume ([Delivery, Resume, and Kill](#delivery-resume-and-kill),
-  Stop); a debugger that moves such a thread off its fault, rather than leaving the fault to the
-  thread's handler, binds the fault's class to its own endpoint before the start, receives the
-  redelivered fault there, and replies `FAULT_REPLY_RESUME`. It reads its extended
-  (floating-point, SIMD and vector) state with `SYS_THREAD_READ_EXT_REGS`, under `OBSERVE`, in
-  parts of at most `MAX_THREAD_MEM_COPY` bytes: on x86-64 the XSAVE area, on riscv64 the layout
-  the `EXT_REGS_RISCV64_*` offsets of `abi/syscall` give
-  ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_THREAD_READ_EXT_REGS` (68)).
+- **Registers.** A handler reads a held or blocked thread's registers with `SYS_THREAD_READ_REGS`
+  and writes those of a thread in a delivery with `SYS_THREAD_WRITE_REGS` ([Modifying the faulting
+  thread](#modifying-the-faulting-thread)). A debugger that would move a thread off a fault another
+  handler holds binds the fault's class to its own endpoint, receives the redelivered fault there
+  ([Delivery, Resume, and Kill](#delivery-resume-and-kill), Rebind), writes the registers, and
+  replies `FAULT_REPLY_RESUME`. The same image holds the extended (floating-point, SIMD and vector)
+  state after the general registers, read under `OBSERVE` by offset, at most `MAX_THREAD_MEM_COPY`
+  bytes a call ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_THREAD_READ_REGS` (39)).
 - **Memory.** A debugger reads and writes the memory of the address space a thread executes in with
   `SYS_THREAD_READ_MEM` and `SYS_THREAD_WRITE_MEM`, at most `MAX_THREAD_MEM_COPY` bytes a call, all
   or nothing, under `CONTROL` on the thread's cap ([syscalls.md](../core/kernel/docs/syscalls.md) §
@@ -947,10 +893,10 @@ format, the contract the host-side symbolizer reads, in
 [services/crashd/docs/block-format.md](../services/crashd/docs/block-format.md).
 
 - **Binding.** procmgr creates one crash endpoint and binds each process's exception class to it at
-  creation, badged with the process's badge; the runtime copies the binding onto every thread it
-  spawns ([Inheritance is userspace policy](#inheritance-is-userspace-policy)). The virtual-memory
-  class stays memmgr's, and memmgr forwards each fault it cannot back
-  ([`FAULT_REPLY_FORWARD`](#reply)), so a page fault reaches the crash service too.
+  creation, badged with the process's badge; every thread the runtime spawns starts with it
+  ([Inheritance at thread creation](#inheritance-at-thread-creation)). The virtual-memory class
+  stays memmgr's, and memmgr forwards each fault it cannot back ([`FAULT_REPLY_FORWARD`](#reply)),
+  so a page fault reaches the crash service too.
 - **Threads.** Each thread the runtime spawns registers itself with procmgr before it runs its
   code, handing procmgr a cap of itself, and procmgr binds its exception class again under a crash
   badge of the thread's own. The badge of a fault message therefore names the faulting thread, and
@@ -1031,23 +977,20 @@ also serves ordinary clients on the same endpoint therefore cannot rely on the l
 client holding `SEND` can send a message bearing `FAULT_LABEL`, carrying the badge of that
 client's cap.
 
-The badge is what attributes a fault there. The fault message badge is the derivation badge
-of the Endpoint cap the binder bound, exactly the badge an ordinary send through that cap
-carries, so it has the guarantees of [Capability Model § Badges](capability-model.md#badges):
-set once by `SYS_CAP_DERIVE_BADGE`, inherited unchanged by every derived cap, and never chosen
-by a binder (`SYS_THREAD_SET_FAULT_HANDLER`'s third argument is reserved). Binding requires
-only `CONTROL` on the target thread and any `Endpoint` cap, a `SEND`-only one included, so a
-client can bind its own threads to a shared endpoint, but its faults carry the badge of a cap
-it holds, the same badge its own sends carry. memmgr mints one badged cap per process and
-hands each process only its own, so a process that faults through `pager_endpoint_cap`
-identifies itself, and its faults can back only its own registered regions; attributing a
-fault to another process would need a cap bearing that process's badge, which memmgr never
-gives it, or a copy of the binding of one of that process's threads
-(`SYS_THREAD_INHERIT_FAULT_HANDLER`), which needs `CONTROL` on that thread. `CONTROL` on a
-thread already lets its holder rewrite the thread's registers and so make it fault at any
-address under its own binding, so the copy adds no authority over the faults attributed to that
-process. `SYS_THREAD_GET_FAULT_HANDLER` discloses a binding's badge to a holder of `CONTROL`,
-not a capability to its endpoint. Whether a badge value is guessable plays no part.
+The badge is what attributes a fault there. The fault message badge is the derivation badge of the
+Endpoint cap the binder bound, exactly the badge an ordinary send through that cap carries, so it
+has the guarantees of [Capability Model § Badges](capability-model.md#badges): set once by
+`SYS_CAP_DERIVE`, inherited unchanged by every derived cap, and never chosen by a binder
+(`SYS_THREAD_SET_FAULT_HANDLER`'s third argument is reserved). Binding requires only `CONTROL` on
+the target thread and any `Endpoint` cap, a `SEND`-only one included, so a client can bind its own
+threads to a shared endpoint, but its faults carry the badge of a cap it holds, the same badge its
+own sends carry. memmgr mints one badged cap per process and hands each process only its own, so a
+process that faults through `pager_endpoint_cap` identifies itself, and its faults can back only its
+own registered regions; attributing a fault to another process would need a cap bearing that
+process's badge, which memmgr never gives it; a thread inherits bindings only when its creator makes
+it in the creator's own address space, so no process acquires another's binding that way.
+`SYS_THREAD_GET_FAULT_HANDLER` discloses a binding's badge to a holder of `CONTROL`, not a
+capability to its endpoint. Whether a badge value is guessable plays no part.
 
 A redirected delivery ([`FAULT_REPLY_REDIRECT`](#reply)) carries the derivation badge of the
 Endpoint cap the redirecting handler named, a cap that handler holds: the redirector, like a
@@ -1070,15 +1013,14 @@ holds the faulting [address-space](capability-model.md#address-space) capability
 to the mapping rights it needs) and a frame source, and reclaims frames through the existing
 process-death path of [Process Lifecycle](process-lifecycle.md#process-death).
 
-Stack growth is built on it: the runtime registers each spawned thread's stack, and, for an
-`ET_DYN` image, the part of the main thread's stack below the pages the loader commits, as demand
-regions above an unregistered guard, so a stack costs frames only as it grows and an overflow
-faults on an address the pager declines (see
-[Userspace Memory Model § Bootstrap Cross-Boundary VAs](userspace-memory-model.md#bootstrap-cross-boundary-vas)
-and [ruststd § Spawned-thread stacks](../runtime/ruststd/README.md#spawned-thread-stacks)). A
-process with no pager maps each spawned thread's stack at spawn instead, above a guard it leaves
-unmapped, and an overflow into that guard is a page fault no pager forwards, which kills the
-process ([Crash Reports](#crash-reports)).
+Stack growth is built on it: the runtime registers each spawned thread's stack, and, for an `ET_DYN`
+image, the part of the main thread's stack below the pages the loader commits, as demand regions
+above an unregistered guard, so a stack costs frames only as it grows and an overflow faults on an
+address the pager declines (see [Userspace Memory Model § Bootstrap Cross-Boundary
+VAs](userspace-memory-model.md#bootstrap-cross-boundary-vas) and [ruststd § Spawned-thread
+stacks](../runtime/ruststd/README.md#spawned-thread-stacks)). A process with no pager maps each
+spawned thread's stack at spawn instead, above a guard it leaves unmapped, and an overflow into that
+guard is a page fault no pager forwards, which kills the process ([Crash Reports](#crash-reports)).
 
 A kernel copy into or out of a caller-supplied buffer on a page of a demand region the pager has
 not yet backed takes the same path through the restartable syscalls: the pager backs the page and
@@ -1092,26 +1034,24 @@ attachment ([memmgr Memory Pool § Eviction](../services/memmgr/docs/memory-pool
 
 ### Default System Pager
 
-The broadly useful memory policies — lazy and guard-page stack growth, zero-fill-on-demand
-anonymous memory, copy-on-write sharing, swap and overcommit, working-set tracking,
-snapshotting — exist only if a manager sits on the fault path of most processes. Binding a
-default pager to all ordinary processes is a userspace policy decision (a creator default
-plus the runtime's copy of the spawning thread's bindings onto each thread it spawns), not a
-kernel one. Of swap, memmgr implements compressed eviction in RAM
-([Demand Paging](#demand-paging-and-the-default-system-pager) above), and the interface of its disk
-tier: a fault on a chunk on disk is redirected (`FAULT_REPLY_REDIRECT`, [Reply](#reply)) to the
-swap service, which holds it while it reads the slot and hands memmgr the bytes, so memmgr waits on
-no storage ([memmgr Memory Pool § Disk
+The broadly useful memory policies — lazy and guard-page stack growth, zero-fill-on-demand anonymous
+memory, copy-on-write sharing, swap and overcommit, working-set tracking, snapshotting — exist only
+if a manager sits on the fault path of most processes. Binding a default pager to all ordinary
+processes is a userspace policy decision (a creator default, which inheritance at thread creation
+carries to each thread the process spawns), not a kernel one. Of swap, memmgr implements compressed
+eviction in RAM ([Demand Paging](#demand-paging-and-the-default-system-pager) above), and the
+interface of its disk tier: a fault on a chunk on disk is redirected (`FAULT_REPLY_REDIRECT`,
+[Reply](#reply)) to the swap service, which holds it while it reads the slot and hands memmgr the
+bytes, so memmgr waits on no storage ([memmgr Memory Pool § Disk
 tier](../services/memmgr/docs/memory-pool.md#disk-tier)). The swap service is swapd
 ([services/swapd/README.md](../services/swapd/README.md)).
 
-Demand paging is the **system-wide default**: procmgr binds memmgr (the pager) as the
-fault handler on every process it creates and advertises it in
+Demand paging is the **system-wide default**: procmgr binds memmgr (the pager) as the fault handler
+on every process it creates and advertises it in
 [`ProcessInfo`](process-lifecycle.md#processinfo--initinfo-handover-discipline)
-(`pager_endpoint_cap` / `pager_badge`), and the runtime copies it onto spawned threads with the
-spawning thread's bindings.
-It is not a per-tier or per-service decision; a process is demand-paged simply because it is
-a process.
+(`pager_endpoint_cap` / `pager_badge`), and spawned threads start with it among the spawning
+thread's bindings. It is not a per-tier or per-service decision; a process is demand-paged simply
+because it is a process.
 
 The default MUST exempt only the narrow set that cannot depend on the fault path:
 

@@ -91,8 +91,8 @@ controls below as specified.
   (`core/kernel/src/mm/user_span.rs`), whose one checking constructor admits only a span that lies
   in the user range `[USER_VA_FLOOR, user_va_top())` and does not wrap, and clamps it as data
   against a mispredicted check. The type names the address space the span lies in, the caller's or a
-  target's. The IPC buffer is checked once, as a page of that range, when `SYS_IPC_BUFFER_SET`
-  registers it (`core/kernel/src/syscall/mod.rs`). `mm::user_page_range`
+  target's. The IPC buffer is checked once, as a page of that range, when
+  `SYS_CAP_CREATE_THREAD` records it (`core/kernel/src/syscall/cap.rs`). `mm::user_page_range`
   (`core/kernel/src/mm/mod.rs`) checks the page range a memory syscall maps, unmaps, protects,
   harvests or reads through the same constructor.
 - No page is writable and executable at once, kernel image included, apart from the AP trampoline
@@ -109,11 +109,13 @@ controls below as specified.
   selection leaves open is logged as vulnerable
   ([core/kernel/docs/transient-execution.md](../core/kernel/docs/transient-execution.md);
   `core/kernel/src/arch/x86_64/vulnerability.rs`, `core/kernel/src/arch/x86_64/mitigation.rs`).
-- Kernel stacks have guard pages, and on x86-64 a CET supervisor shadow stack checks every kernel
-  return where the CPU reports `CET_SS` and no transient-execution control the kernel selected
-  rewrites a return
+- Kernel stacks have guard pages, and a supervisor shadow stack checks every kernel return whose
+  address was in memory: on x86-64 a CET one, where the CPU reports `CET_SS` and no
+  transient-execution control the kernel selected rewrites a return, and on riscv64 a Zicfiss one,
+  where every hart has the extension and the firmware grants it
   ([core/kernel/docs/return-address-integrity.md](../core/kernel/docs/return-address-integrity.md);
-  `core/kernel/src/mm/stack_guard.rs`, `core/kernel/src/arch/x86_64/shadow_stack.rs`).
+  `core/kernel/src/mm/stack_guard.rs`, `core/kernel/src/arch/x86_64/shadow_stack.rs`,
+  `core/kernel/src/arch/riscv64/shadow_stack.rs`).
 - `SYS_GETRANDOM` is draw-only and forward secret across the boundary, and the one path that adds to
   the entropy pool needs an `EntropyControl` capability carrying `Contribute`
   ([core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md) § Scope and threat model;
@@ -136,8 +138,8 @@ other argument checks or a capability lookup.
 - The x86-64 transient-execution controls are not yet validated on affected hardware
   ([#1123](https://github.com/kottlerg/seraph/issues/1123)), and the CET shadow stack not on AMD
   parts or bare metal ([#1124](https://github.com/kottlerg/seraph/issues/1124),
-  [#1160](https://github.com/kottlerg/seraph/issues/1160)). riscv64 kernel shadow stacks are design
-  intent, not yet implemented ([#1154](https://github.com/kottlerg/seraph/issues/1154)).
+  [#1160](https://github.com/kottlerg/seraph/issues/1160)). The riscv64 shadow stack has run only
+  under QEMU's TCG, which does not enforce that a shadow-stack access stays in a shadow-stack page.
 - Cache-based side channels outside the transient-execution classes, frequency-scaling channels and
   Rowhammer are accepted and unmitigated ([capability-model.md](capability-model.md)
   § Microarchitectural Isolation).
@@ -368,18 +370,18 @@ service executes as built, since procmgr verified it.
   `services/sessiond`).
 - procmgr's stop, continue, interrupt and observation of a process add no authority class: they are
   served on a process handle, whose holder can already destroy the process, which ends what a stop
-  only pauses, on a launcher handle carrying their rights, and on a job-control handle narrowed
-  from one, which carries those rights alone. The interrupt right carries the stop and the destroy
-  its defaults make of a process whose main thread cannot take the upcall (none bound to the main
-  thread, or the thread not started or exited), so a launcher that gives a handle
-  it gives those with it, and they stay within the launcher's own; `STOP_SELF` stops only its
-  sender, and `EXIT_AS` ends only its sender. svcmgr, which holds its
-  services' process handles, stops none, its liveness reads (`QUERY_PROCESS`) see a stopped service
-  as live, and its calls into one wait out their bounds. A stop holds the process's address space
-  through the one hold a capture takes too, so a stop neither refuses a capture nor ends with
-  procmgr's own release of it ([process-lifecycle.md](process-lifecycle.md) § Stop and Capture
-  Holds; [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) §
-  Label 41: `STOP`; `services/procmgr/src/job_control.rs`).
+  only pauses, on a launcher handle carrying their rights, and on a job-control handle narrowed from
+  one, which carries those rights alone. The interrupt right carries the stop and the destroy its
+  defaults make of a process whose main thread cannot take the upcall (none bound to the main
+  thread, or the thread not started or exited), so a launcher that gives a handle it gives those
+  with it, and they stay within the launcher's own; `STOP_SELF` stops only its sender, and `EXIT_AS`
+  ends only its sender. svcmgr, which holds its services' process handles, stops none, its liveness
+  reads (`QUERY_PROCESS`) see a stopped service as live, and its calls into one wait out their
+  bounds. A stop holds the process's address space through the one hold a capture and a crash dump
+  take too, so a stop neither refuses a capture nor ends with procmgr's own release of it
+  ([process-lifecycle.md](process-lifecycle.md) § Stop, Capture and Dump Holds;
+  [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 41:
+  `STOP`; `services/procmgr/src/job_control.rs`).
 - procmgr's view installer adds no authority over a process its minter could not already end: it is
   minted only on a session creator carrying its right, over a root named by a process handle or a
   launcher carrying `LAUNCHER_RIGHT_DESTROY`, and it is served `INSTALL_VIEW` alone, for a process

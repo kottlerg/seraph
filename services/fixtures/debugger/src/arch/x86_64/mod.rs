@@ -82,7 +82,7 @@ pub fn single_step(ep: u64, ipc_buf: *mut u64, th: u64, reported: u64, _step: St
         if k == 3
         {
             let mut regs = [0u8; REGS_BYTES];
-            syscall::thread_read_regs(th, &mut regs).expect("read the stepped registers");
+            syscall::thread_read_regs(th, 0, &mut regs).expect("read the stepped registers");
             let flags = read_word(&regs, syscall_abi::REGS_X86_64_FLAGS_OFFSET);
             write_word(
                 &mut regs,

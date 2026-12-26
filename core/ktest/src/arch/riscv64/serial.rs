@@ -43,14 +43,14 @@ pub unsafe fn init(info: &InitInfo, aspace_cap: u64, _thread_cap: u64) -> bool
         return false; // no UART Mmio cap — serial stays uninitialised
     };
     // The whole region is mapped from SERIAL_VA, so it must end below the
-    // low scratch band (crate docs § Scratch VAs).
-    if size > crate::SCRATCH_LOW_BASE - SERIAL_VA
+    // main thread's IPC page (crate docs § Scratch VAs).
+    if size > init_protocol::INIT_IPC_BUFFER_VA - SERIAL_VA
     {
         return false;
     }
 
     // SAFETY: `aspace_cap` is ktest's own address space; the span from
-    // SERIAL_VA ends below the low scratch band (checked above), in a range
+    // SERIAL_VA ends below the main thread's IPC page (checked above), in a range
     // no other ktest mapping and no Rust object uses, and this once-only call
     // is its sole mapper.
     // The UART accessors below reach the mapping only through raw volatile

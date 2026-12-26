@@ -188,7 +188,7 @@ fn setup(ctx: &TestContext, parts: &mut Parts) -> TestResult
         // SAFETY: each entry is published once, before its child starts.
         let arg = unsafe { CHILD_ARGS.publish(i, ChildArgs { sig, slot: i }) };
         let th = *slot.insert(
-            cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+            cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
                 .map_err(|_| "stress::timed_expiry_contended: create thread failed")?,
         );
         // SAFETY: `STRESS_STACKS` is a static array of stacks, reached only through `addr_of!`.

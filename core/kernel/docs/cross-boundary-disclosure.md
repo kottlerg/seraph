@@ -45,8 +45,8 @@ Each surface is classified as one of:
 
 Every syscall returns `Result<u64, SyscallError>` marshalled into a single return
 register (`rax` on x86-64, `a0` on RISC-V) by `TrapFrame::set_return`; multi-value
-returns (IPC, the notification / event-queue / wait-set waits, the split handlers'
-second cap handle, and the badges `SYS_THREAD_GET_FAULT_HANDLER` and `SYS_ENDPOINT_BADGE`
+returns (IPC, the notification / event-queue / wait-set waits, the badges
+`SYS_THREAD_GET_FAULT_HANDLER` and `SYS_ENDPOINT_BADGE`
 read) use the `set_ipc_*` family. No handler returns a raw pointer: the
 return type is uniformly integer, and the only address-valued returns are physical
 (class **e**). The dispatch table is `syscall::dispatch`; the full numbered table
@@ -64,7 +64,7 @@ is in [core/kernel/docs/syscalls.md](syscalls.md).
 | `CAP_INFO_IRQ_MSG_DATA` → a message-signaled Interrupt cap's message data: a vector, the subhandle `0` with interrupt remapping on, or an interrupt identity; a wired Interrupt cap answers `InvalidArgument` | `cap::sys_cap_info` | d |
 | `CAP_INFO_IRQ_REMAP_ENTRY` → the remapping entry a routed line or a message-signaled target needs with interrupt remapping on: its handle (derived from the target CPU's index and vector), the vector, and the target CPU's APIC id, all firmware-originated or fixed by the handle formula; x86-64 only | `cap::sys_cap_info`, `irq::remap_entry` | d |
 | `CAP_INFO_IRQ_REMAP_HANDLES` → the count of remapping handles the boot's CPUs use (`min(cpu_count, 302) * 217`); x86-64 only | `cap::sys_cap_info`, `arch::x86_64::interrupts::remap_handles` | d |
-| `CAP_INFO_THREAD_UPCALL` → a thread's upcall flags (`THREAD_UPCALL_PENDING`, `THREAD_UPCALL_MASKED`, `THREAD_UPCALL_IN_CALL`: blocked in a call's park), to any holder of the Thread cap, as thread-state is | `cap::sys_cap_info`, `ipc::upcall::info` | d |
+| `CAP_INFO_THREAD_UPCALL` → a thread's upcall flags (`THREAD_UPCALL_PENDING`, `THREAD_UPCALL_IN_CALL`: blocked in a call's park), to any holder of the Thread cap, as thread-state is | `cap::sys_cap_info`, `ipc::upcall::info` | d |
 | `CAP_INFO_MEMORY_NODE` → the NUMA node every byte of a Memory region lies in, or `MEMORY_NODE_NONE` when no one node holds it, answered from the region's physical span, to any holder of the Memory cap | `cap::sys_cap_info`, `numa::range_node` | d |
 | `CAP_INFO_THREAD_PLACEMENT` → a thread's CPU index (`resident_cpu`) or one of six 32-bit counts of how it was placed (wakes onto another CPU than the waker's, of those the wakes of an idle CPU, wakes off its preferred CPU, load-balancer pulls and RT pushes, synchronous wakes that reached the synchronous wake rule, of those the ones it placed on the waker's CPU), to any holder of the Thread cap, as thread-state is | `cap::sys_cap_info`, `sched::placement_view` | d |
 | `SYS_SYSTEM_INFO` (kernel and boot-protocol versions, cpu count, page size, elapsed µs, current cpu, user-half top) | `sysinfo::sys_system_info` | c/d |
@@ -80,26 +80,23 @@ is in [core/kernel/docs/syscalls.md](syscalls.md).
 | `SYS_SYSTEM_INFO(LateTicks)` → one word of the late-tick record of the CPU the call runs on, read through the calling thread's cursor on that CPU: `LATE_TICKS_NEXT` the deadline of the next record, in µs on the `ElapsedUs` clock (0 when none follows); `LATE_TICKS_SPAN` that record's lateness and the host's part of it, in µs, each saturating at `i32::MAX`; `LATE_TICKS_LOST` a count of the records the ring of 32 overwrote before the cursor reached them. A record is a tick of that CPU's timer that entered 1 ms or more past its deadline, and holds those three values alone: no address, kernel or user, no object, capability, badge or identifier, and no random value; the PC the tick interrupted and the PC this CPU's last return to user mode resumed at are compared in the tick and reach the record only as which of three ways the host part was taken (all of the lateness, none, or the part after the idle loop halted) ([scheduler.md](scheduler.md) § Late Ticks). The caller's one argument, the word, is matched by value and indexes nothing; the slot comes from the kernel's own cursor masked to the ring. The first call of a thread on a CPU, and a call after its cursor was set on another CPU, return `InvalidState` and only set the cursor at that CPU's next record, so no record reaches back before the thread's first call there and no history since boot is readable; it answers for no other CPU, but a thread pinned to any online CPU learns, over the stretch after its first call there: (1) that a tick of that CPU came 1 ms or more late, when, and by how many µs, including ticks that fell while other threads held the CPU, which its own clock cannot see; (2) the host's share of that lateness, the host's scheduling of the vCPU or, on bare metal, firmware time, which is the platform's and no boundary's asset; (3) the guest's share, that kernel work on that CPU kept interrupts masked for 1 ms or more and for how long, a span the kernel's masked-span discipline excludes and whose length can depend on the size of work another process asked for, never on its content or on who asked; (4) for a tick the host held while another process ran, one bit about that process: whether it was in user mode having retired an instruction since its last return to user mode, or not, sampled at moments the host chooses and the caller does not, so a sparse, unaimed sample of another process's user or kernel mode, coarser than the co-resident microarchitectural channels the system accepts until cross-domain isolation (#1086) and beside `FairTicks`, which already tells at every tick whether a fair or a strict-priority thread held the CPU; (5) when the CPU went idle inside a late tick's window, to the µs, which `IdleHalts` gives at the halt's grain. Readable by any process with no capability. Its values have `ElapsedUs`'s resolution and time events of other threads on the CPU, so it is a timing source: the timer gating of cross-domain isolation (#1086) must gate or coarsen this kind together with `ElapsedUs` | `sysinfo::sys_system_info`, `sched::late_tick::query` | d |
 | `SYS_SYSTEM_INFO(EndpointRetypeBytes)` → the bytes one Endpoint retype debits: the wrapper, the endpoint state, and two bits of slot hints for each CPU of the boot, so a function of the CPU count `CpuCount` already answers; a count that names no kernel address, readable by any process with no capability | `sysinfo::sys_system_info`, `ipc::endpoint::retype_bytes` | d |
 | `SYS_SYSTEM_INFO(SchedStages)` → in a kernel built with the `sched-stages` feature alone, a word of the `schedule()` stage breakdown: a stage's cycles summed over the context switches the collecting CPU made since the last reset, every process's switches included, or the count of those switches; or the reset, which zeroes them and makes the calling CPU the collecting one. Cycle sums and counts that name no address or kernel value, readable by any process with no capability; a timing aid of a measurement build, which no other build answers ([scheduler.md](scheduler.md#stage-breakdown) § Stage Breakdown) | `sysinfo::sys_system_info`, `sched::stages::query` | d |
-| `SYS_ASPACE_QUERY` → leaf physical address of a user page, to a holder of `AsRights::READ`, which init's kernel-created address space and an address space retyped from a `PHYS` source alone carry | `sysinfo::sys_aspace_query`, `AddressSpace::query_page`, `cap::sys_cap_create_aspace` | **e** |
 | `SYS_ASPACE_HARVEST` → a bitmap of the user pages of a range whose leaf has its accessed bit set, and their count, to a holder of `AsRights::MAP`; one bit per page, no address, frame, or other page-table field | `mem::sys_aspace_harvest`, `AddressSpace::read_accessed` | d |
 | `SYS_MEMORY_ZERO` → 0 once the call has zeroed the whole range of the caller's Memory region, or an error from an entry that zeroed nothing; a result that names no address, to a holder of Map and Write on the region, which the call writes only with zeros and only at or above its retype cursor | `mem::sys_memory_zero` | d |
 | `SYS_MEMORY_WRITE` → 0 once the call has written the whole range of the caller's Memory region, or an error from an entry that wrote nothing, as at a source page that faulted or is not normal memory; a result that names no address, to a holder of Map and Write on the region, which the call writes only with bytes of pages its own address space maps readable and only at or above its retype cursor | `mem::sys_memory_write` | d |
 | `SYS_MEMORY_COPY` → 0 once the call has copied the whole range into the caller's destination Memory region, or an error from an entry that copied nothing; a result that names no address, to a holder of Map and Write on the destination and Map on the source. Per page, the call reads a subset of what a read-only mapping of the source capability shows at that instant: the pages at or above the source's retype cursor, none once a revoke or a split takes them from the capability, and none at or above the top of RAM; it writes only at or above the destination's retype cursor, as a writable mapping could | `mem::sys_memory_copy` | d |
-| `SYS_THREAD_READ_REGS` / `WRITE_REGS` → target thread's user `TrapFrame`, read from a stopped or blocked thread, and with the read the state the thread was held in (stopped, fault-blocked, or blocked in a syscall), to a holder of `OBSERVE` on the thread; a fact of the thread's own scheduling, no address or kernel value | `thread::sys_thread_read_regs`, `TrapFrame::sanitize_for_user_resume` | b/d |
+| `SYS_THREAD_READ_REGS` → bytes of one image of the target thread, its user `TrapFrame` and then its extended-state save area (the XSAVE standard-format area on x86-64, the F and V registers and their CSRs on riscv64), which thread creation sets to the initial state (constants: zeros, and on x86-64 the x87 control word and `MXCSR`) and only the thread's own switch-outs write, read from a stopped or blocked thread, and with the read the image's size and the state the thread was held in (stopped, fault-blocked, or blocked in a syscall); `SYS_THREAD_WRITE_REGS` → status only. The read is for a holder of `OBSERVE` on the thread; the held state is a fact of the thread's own scheduling, no address or kernel value | `thread::sys_thread_read_regs`, `thread::sys_thread_write_regs`, `sched::thread_slot::image_window`, `TrapFrame::sanitize_for_user_resume` | b/d |
 | `SYS_THREAD_READ_MEM` → bytes of the target thread's address space, read only through a 4 KiB user leaf of normal memory below `user_va_top`, so only memory a user mapping exposes (no kernel-half address, page table, or device register), to a holder of `CONTROL` on the thread; no kernel value enters the copy, and the count returned is the caller's `len`. `SYS_THREAD_WRITE_MEM` returns 0 | `thread::sys_thread_read_mem`, `AddressSpace::copy_user_bytes` | d |
 | `SYS_THREAD_LIST_PAGES` → runs of the target thread's address space's present 4 KiB user pages (on riscv64, NAPOT members as single pages) below `user_va_top`, each as its first address, page count, and the read, write and execute bits its leaf grants, with `PAGE_RUN_NO_COPY` for device memory or a frame at or above the top of RAM, and a resume address, to a holder of `CONTROL` on the thread; no frame address or other page-table field. A holder of `CONTROL` can already probe each page with `SYS_THREAD_READ_MEM` | `thread::sys_thread_list_pages`, `AddressSpace::list_pages`, `address_space::page_run_prot` | d |
-| `SYS_THREAD_READ_EXT_REGS` → bytes of the target thread's extended-state save area (the XSAVE standard-format area on x86-64, the F and V registers and their CSRs on riscv64), which thread creation sets to the initial state (constants: zeros, and on x86-64 the x87 control word and `MXCSR`) and only the thread's own switch-outs write, and the area's size, to a holder of `OBSERVE` on the thread | `thread::sys_thread_read_ext_regs`, `sched::thread_slot::extended_span` | b/d |
 | `SYS_GETRANDOM` → random bytes into a user buffer + byte count | `entropy::sys_getrandom` | d |
-| `SYS_THREAD_GET_FAULT_HANDLER` → whether a fault class of a thread the caller holds `CONTROL` on is bound (`0` or `1`), and the bound badge (a derivation badge of a cap a binder held, or its copy); no endpoint, capability, or kernel address | `thread::sys_thread_get_fault_handler` | c/d |
+| `SYS_THREAD_GET_FAULT_HANDLER` → whether a fault class of a thread the caller holds `CONTROL` on is bound (`0` or `1`), and the bound badge (a derivation badge of a cap a binder held, or of one derived from it); no endpoint, capability, or kernel address | `thread::sys_thread_get_fault_handler` | c/d |
 | `SYS_ENDPOINT_BADGE` → the badge of an Endpoint cap the caller holds, to a caller that holds `RECEIVE` on the same endpoint (a derivation badge the endpoint's server or a minter it trusts chose); no capability or kernel address | `cap::sys_endpoint_badge` | c |
 | `SYS_ENDPOINT_IDENTIFY` → whether a cap the caller holds names the endpoint of a cap it holds with `IDENTIFY` (`0` or `1`), a cap of another type answering as one on another endpoint does; no badge, rights word, capability, or kernel address | `cap::sys_endpoint_identify` | d |
 | `SYS_SBI_CALL` → a status (`SBI_CALL_DONE` or `SBI_CALL_FIRMWARE_ERROR`) and the firmware's `sbiret.value` on success or `sbiret.error` on a firmware error (RISC-V; args caller-supplied) | `sbi::sys_sbi_call` | d |
-| `SYS_IPC_BUFFER_SET` → status only (validates user-range, page-aligned VA) | `syscall::sys_ipc_buffer_set` | (no output) |
-| Cap split / merge / create / derive handlers → opaque cap handles | `mem::sys_memory_split`, `hw::sys_mmio_split`, `hw::sys_mmio_merge`, `cap::sys_cap_derive` | c |
+| Memory split and merge, create, and derive handlers → opaque cap handles | `mem::sys_memory_split`, `mem::sys_memory_merge`, `create::sys_cap_create`, `cap::sys_cap_create_thread`, `cap::sys_cap_derive` | c |
 | IPC `Message` label / badge / data[] / cap_slots[] | `ipc::message::Message`, `ipc::{read_ipc_buf, write_ipc_buf, read_data_words, deliver_data_words, write_cap_results}` | b/c |
 | Fault message `kind` / `d1` / `d2` / `ip` (user VA or hardware code) + label / badge, and, on a forwarded fault, data word 4 (the forwarding handler's reason word) | `ipc::fault::FaultInfo`, `ipc::fault::deliver_once`, `redirect_user_page_fault`, `redirect_user_exception`, `fault_info_for`, `syscall::deliver_copy_fault` | b/d |
 | Upcall message (`FAULT_KIND_UPCALL`) → the poster's cookie, the delivery point, and the thread's user instruction pointer, to the receiver of the thread's upcall binding; no kernel address, and nothing identifying the poster | `ipc::upcall::deliver`, `ipc::fault::FaultInfo` | b/d |
-| `SYS_PMU_INFO` → the calling CPU's user counter count, counter width and supported-event mask; `SYS_PMU_CONFIGURE` → read handles (counter indices or CSR offsets); facts of the CPU model and the kernel's fixed layout, which name no address or secret, to the holder of a `PmuControl` cap with `Configure` | `syscall::pmu`, `perfmon::{info, configure}` | d |
+| `SYS_CAP_INFO(CAP_INFO_PMU_COUNTERS)` → the calling CPU's user counter count, counter width and supported-event mask; `SYS_PMU_CONFIGURE` → read handles (counter indices or CSR offsets); facts of the CPU model and the kernel's fixed layout, which name no address or secret, to the holder of a `PmuControl` cap with `Configure` | `cap::sys_cap_info`, `syscall::pmu`, `perfmon::{info, configure}` | d |
 | `SYS_KERNEL_LOG_READ` → kernel log records: sequence numbers, times, levels and the text of the address-free (R) and userspace-fault (U) lines, to the holder of a `KernelLog` cap with `Read` | `klog::ring::Ring::copy_out`, `syscall::klog::sys_kernel_log_read` | b/d |
 | Exit / death reason encoding + death entry `(reason, correlator)` | `syscall::encode_exit_code`, `EXIT_*` constants, `sched::post_one_death_event` | c/d |
 | Thread ID (random CSPRNG correlator for every thread but init, whose ID is the fixed value 1; no `tid → TCB` table; never returned as data) | `sched::alloc_thread_id` | c/d |
@@ -208,7 +205,7 @@ Notes on the non-obvious entries:
   `ASPACE_ENDED` ORed with the reason of the first terminal end of the queried address space, the
   architectural fault vector or cause (`EXIT_FAULT_BASE` plus it) of a thread's terminal fault,
   `EXIT_RUN_LIMIT` for a run-limit fault, or the code of a thread's `SYS_ASPACE_EXIT`. It carries no
-  address, and it is the value a `SYS_ASPACE_BIND_NOTIFICATION` observer of that space already
+  address, and it is the value a `SYS_CAP_BIND_DEATH` observer of that space already
   receives, so it discloses nothing a holder of the address-space capability could not learn by
   binding one.
 - **`CAP_INFO_THREAD_PLACEMENT`** returns a CPU index or a count (**d**). It carries no address, and
@@ -232,8 +229,8 @@ Notes on the non-obvious entries:
 
 ## Physical-address surfaces
 
-Three kernel surfaces emit real addresses. All are **physical**, not kernel virtual, and
-the two a process can reach answer only a holder of the Memory `Phys` right
+Two kernel surfaces emit real addresses. Both are **physical**, not kernel virtual, and
+the one a process can reach answers only a holder of the Memory `Phys` right
 (`MemRights::PHYS`; [docs/capability-model.md](../../../docs/capability-model.md#memory)
 § Memory):
 
@@ -243,18 +240,6 @@ the two a process can reach answer only a holder of the Memory `Phys` right
   does ([syscalls.md](syscalls.md) § `SYS_CAP_INFO` (36)); any other caller gets
   `InsufficientRights`. A process that holds any `Phys` cap can therefore read the
   physical base of every Memory cap it holds, those other processes send it included.
-- `SYS_ASPACE_QUERY` (`sysinfo::sys_aspace_query`) returns the leaf physical address
-  backing a *user* page, gated on an `AddressSpace` capability with the `READ` right
-  ([syscalls.md](syscalls.md) § `SYS_ASPACE_QUERY` (41)). The intermediate page-table
-  addresses traversed during the walk are not returned. `SYS_CAP_CREATE_ASPACE` mints
-  `READ` only when its retype source carries `Phys` (init's kernel-created address space
-  carries it too), and `READ` gates nothing else, so the query answers only a process that
-  could read the frames' bases through the selector above. The `READ` caps are init's,
-  on its own address space and on the memmgr and procmgr address spaces it retypes from
-  its `Phys` arena, and memmgr's copy of its own: init hands procmgr its copy of
-  procmgr's address space without `READ`, and procmgr retypes every child's, devmgr's and
-  the IOMMU driver's included, through a derivation without `Phys`, so no child's address
-  space carries it.
 - The `InitInfo` handover publishes physical bases for the resources it hands init:
   `CapDescriptor::aux0` (Memory / Mmio physical base) and
   `InitFramebufferInfo::physical_base`. Each describes a resource init receives a
@@ -287,13 +272,12 @@ Who holds `Phys`, and why:
 - **procmgr, transiently.** procmgr allocates a child's memory against the child's memmgr
   account, so while it builds devmgr or an IOMMU driver it holds those children's `Phys`
   grants, and at init's reap it holds init's reclaimable boot caps until it donates them
-  to memmgr, and init's own `READ` address space until the reap tears it down. procmgr's
-  own grants lack `Phys`: init mints procmgr's memmgr badge with `PROCESS_AUTHORITY` as its
-  one right, and memmgr refuses a bootstrap whose procmgr badge carries any other.
+  to memmgr. procmgr's own grants lack `Phys`: init mints procmgr's memmgr badge with
+  `PROCESS_AUTHORITY` as its one right, and memmgr refuses a bootstrap whose procmgr badge
+  carries any other.
 
 Every other process, every device driver included, holds no `Phys` cap: its grants lack
-the right, its address spaces lack `READ`, and memmgr's grant reply names its runs by
-opaque region ids
+the right, and memmgr's grant reply names its runs by opaque region ids
 ([services/memmgr/docs/ipc-interface.md](../../../services/memmgr/docs/ipc-interface.md)
 § Label 1). The one address of its own memory such a process is told is the device
 address devmgr's `DMA_MAP` returns for an unconfined device
@@ -314,8 +298,8 @@ KASLR draws the direct-map base from the boot-entropy source at 1 GiB granularit
 independently of any physical address. A leaked physical address therefore does **not**
 reveal the phys→virt offset — recovering the direct-map base from a physical address
 would require also knowing that page's virtual address, which these surfaces do not
-disclose. So `SYS_ASPACE_QUERY` and `CAP_INFO_MEMORY_PHYS_BASE` remain fixed-by-contract
-disclosures, not KASLR leaks. (`kernel_physical_base` is likewise a physical value and
+disclose. So `CAP_INFO_MEMORY_PHYS_BASE` remains a fixed-by-contract
+disclosure, not a KASLR leak. (`kernel_physical_base` is likewise a physical value and
 unaffected; the kernel scrubs the *virtual* KASLR bases — `kernel_virtual_base`,
 `direct_map_base` — from the donated `BootInfo` page after consuming them; see
 [initialization.md](initialization.md) § Phase 5.)
@@ -343,7 +327,7 @@ user mappings of every frame of RAM and refuses a retype over a mapped page
 object state in donated memory sits behind a live user mapping, whichever order
 the map and the retype came in. A `CSpace`'s pool pages also hold its body
 arena ([capability-internals.md](capability-internals.md) § Body Arena): the
-bodies of split children and range-capability copies (Memory, Mmio, Interrupt,
+bodies of memory-split tails and derived range capabilities (Memory, Mmio, Interrupt,
 IoPort and SchedControl objects, with lineage and ancestor pointers), Mmio
 mapping-record spill chunks (address-space pointers), the arena page headers
 (their owner and list pointers, and the Memory object of a kept page), the

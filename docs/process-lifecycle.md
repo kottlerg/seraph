@@ -71,27 +71,24 @@ RAM into the fewest contiguous extents and places the largest at `memory_base`,
 so the first cap is the largest; consumers that take the whole range read each
 cap's size individually and do not depend on the order of the rest.
 
-Init moves the RAM it forwards into memmgr's CSpace, so from the handover memmgr is the sole
-holder of each free run, the authority
-[userspace-memory-model.md § Ownership Boundaries](userspace-memory-model.md#ownership-boundaries)
-assigns it; the bootstrap arenas it forwards as in-use runs are copies of a derived intermediary,
-since init's arena caps carry the arenas' retypes. devmgr's hardware caps are single derivations
-of init's roots moved over IPC, revocable only through the root; the per-service detail is in
+Init moves the RAM it forwards into memmgr's CSpace, so from the handover memmgr is the sole holder
+of each free run, the authority [userspace-memory-model.md § Ownership
+Boundaries](userspace-memory-model.md#ownership-boundaries) assigns it; the bootstrap arenas it
+forwards as in-use runs are copies of a derived intermediary, since init's arena caps carry the
+arenas' retypes. devmgr's hardware caps are single derivations of init's roots moved over IPC,
+revocable only through the root; the per-service detail is in
 [services/init/docs/bootstrap.md](../services/init/docs/bootstrap.md#per-stage-authority-transfers)
-§ Per-stage authority transfers. At the
-init-reap handoff init moves only its kernel-object caps and the reclaimable
-Memory caps it solely owns to procmgr (see "Init reap" below). The
-persistent-store cap is not init's by then: the terminal `LOGD_SOURCES` round of the svcmgr
-handover (below) moves it to svcmgr, which holds it for the system's life, and it is left to
-init's reap only when that round moved nothing (a failed endowment). The remaining
-root caps stay in init's CSpace: the firmware caps;
-the `Interrupt`, `IoPort`, `SbiControl`, `EntropyControl`, `KernelLog`, `PmuControl`, and `Mmio`
-roots; and both halves of the split `SchedControl` root (the baseline band init delegated and the
-elevated remainder it keeps). The kernel keeps no reference on that CSpace once init runs: it is an
-ordinary CSpace held by its capabilities (see
-[capability-internals.md § Initial CSpace Population](../core/kernel/docs/capability-internals.md#initial-cspace-population)),
-so procmgr's deletion of the last one at the reap frees it and releases those caps (see
-[Init reap](#init-reap)).
+§ Per-stage authority transfers. At the init-reap handoff init moves only its kernel-object caps and
+the reclaimable Memory caps it solely owns to procmgr (see "Init reap" below). The persistent-store
+cap is not init's by then: the terminal `LOGD_SOURCES` round of the svcmgr handover (below) moves it
+to svcmgr, which holds it for the system's life, and it is left to init's reap only when that round
+moved nothing (a failed endowment). The remaining root caps stay in init's CSpace: the firmware
+caps; the `Interrupt`, `IoPort`, `SbiControl`, `EntropyControl`, `KernelLog`, `PmuControl`, and
+`Mmio` roots; and the `SchedControl` root with the baseline band init derived from it and delegated.
+The kernel keeps no reference on that CSpace once init runs: it is an ordinary CSpace held by its
+capabilities (see [capability-internals.md § Initial CSpace
+Population](../core/kernel/docs/capability-internals.md#initial-cspace-population)), so procmgr's
+deletion of the last one at the reap frees it and releases those caps (see [Init reap](#init-reap)).
 
 ### Init → memmgr
 
@@ -365,10 +362,9 @@ at creation time. Examples:
 - `ProcessInfo.sched_control_cap` — baseline `SchedControl` cap covering the
   band the spawner assigned (`[1, band_max]`, from the create label's
   `CREATE_BAND_MAX` field; default is a copy of the creator's own band).
-  procmgr mints it from its baseline (delivered by init) by copy-then-`SYS_SCHED_SPLIT` at
-  `band_max + 1`: no child's band reaches the baseline's top, `MEMMGR_PRIORITY`. A
-  child with a zero slot holds no scheduling authority and cannot set any
-  priority.
+  procmgr derives it from its baseline (delivered by init) into the child's CSpace
+  (`SYS_CAP_DERIVE` with a range): no child's band reaches the baseline's top, `MEMMGR_PRIORITY`. A
+  child with a zero slot holds no scheduling authority and cannot create a thread above the floor.
 - `ProcessInfo.initial_priority` — the level the creator placed the child's
   initial thread at (the create label's `CREATE_PRIORITY` field, defaulted
   and validated by procmgr against the creator's band). Always within the
@@ -585,13 +581,14 @@ process as a concept below the language runtimes
   procmgr knows no signal name; a runtime maps its standard's names onto codes. The upcall of a
   stopped process is posted as any other and delivered once the process is continued, since no
   thread of a held space returns to user mode: an interrupt never runs a stopped process's handler,
-  and changes no hold (§ Stop and Capture Holds).
+  and changes no hold (§ Stop, Capture and Dump Holds).
 - **Stop as an address-space hold.** `STOP` is procmgr's hold of the process's address space and
   `CONTINUE` its release (`SYS_ASPACE_HOLD`, `SYS_ASPACE_RELEASE`): no thread executes a user
   instruction while the space is held, and no park is cancelled, so a call in flight completes and
   returns its outcome after the release
-  ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71)). A stop and a capture
-  share the kernel's one hold of the space as § Stop and Capture Holds describes.
+  ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71)). A stop, a capture
+  and a crash dump share the kernel's one hold of the space as § Stop, Capture and Dump Holds
+  describes.
 - **A process's own SEND.** A process may stop itself (`STOP_SELF`), take the events queued for it
   (`TAKE_EVENTS`), and end with a stated end cause (`EXIT_AS`), which a runtime uses to end as
   another process it stood in for ended. procmgr ends it as its exit does (§ Process Death), its
@@ -602,32 +599,37 @@ process as a concept below the language runtimes
   it starts, and passes a job-control handle to whatever presents the job to a person (the PTY
   service from v0.3.0, [#150](https://github.com/kottlerg/seraph/issues/150)).
 
-### Stop and Capture Holds
+### Stop, Capture and Dump Holds
 
 The kernel keeps at most one hold of an address space, refuses a second with `InvalidState`, and
 records no holder: any holder of a cap with `RIGHTS_AS_HOLD` may release it
 ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71), § `SYS_ASPACE_RELEASE`
 (72)). procmgr is the only holder of a process's space, since every space cap it hands out is
-derived without `RIGHTS_AS_HOLD`. Two of its actions hold the space: a stop (`STOP`, `STOP_SELF`,
-and `INTERRUPT`'s stop default) and a capture (one `SNAPSHOT` or `CHECKPOINT`,
-[procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Label 33: `SNAPSHOT`).
-procmgr takes the kernel's one hold for both and keeps, per process, which of them stands:
+derived without `RIGHTS_AS_HOLD`. Three of its actions hold the space: a stop (`STOP`, `STOP_SELF`,
+and `INTERRUPT`'s stop default), a capture (one `SNAPSHOT` or `CHECKPOINT`,
+[procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Label 33: `SNAPSHOT`), and a
+dump (`HOLD_FAULTED`, § Label 64: `HOLD_FAULTED` there), which the crash service asks for while it
+holds the fault the process is about to die of. procmgr takes the kernel's one hold for all three
+and keeps, per process, which of them stands:
 
 - `stop`: the cause of the stop that stands, or none;
 - `capture`: whether a capture stands;
+- `dump`: the dump that stands, or none: the dumper's thread, which the request carried, and the
+  thread whose fault is dumped;
 - `held`: whether procmgr's hold stands.
 
 While no transition of the process is in flight:
 
-1. `held` is true exactly when a stop or a capture stands.
+1. `held` is true exactly when a stop, a capture or a dump stands.
 2. procmgr asks the kernel to hold only a space it does not hold and to release only one it holds,
    so the kernel refuses none of procmgr's own calls.
-3. A capture is refused `SPACE_HELD` only by another capture. A capture of a stopped process rides
-   the stop's hold and leaves it held at its end.
-4. `CONTINUE` never ends a capture's hold, and a capture's end never ends a stop's hold.
-5. A stop during a capture takes no hold of its own: it is recorded and posted at once to the
-   observers that asked for stops and continues, and the capture's end leaves the space held, so the
-   process sees the stop begin when the capture ends.
+3. A capture is refused `SPACE_HELD` only by another capture, and a dump only by another dump. A
+   capture or a dump of a held process rides the hold and leaves it at its end.
+4. None of a `CONTINUE`, a capture's end and a dump's end ends a hold another of the three still
+   needs.
+5. A stop during a capture or a dump takes no hold of its own: it is recorded and posted at once to
+   the observers that asked for stops and continues, and the capture's end leaves the space held, so
+   the process sees the stop begin when the capture ends.
 
 Each event is planned from the state, makes its kernel call, if any, and then commits its new
 state:
@@ -637,14 +639,35 @@ state:
 | capture begins | `capture` | none | unchanged | `SPACE_HELD` |
 | capture begins | no `capture`, `held` | none | `capture` | the capture runs |
 | capture begins | not `held` | hold | `capture`, `held` | the capture runs |
-| capture ends | `stop` | none | no `capture`, `held` | |
-| capture ends | no `stop` | release | no `capture`, not `held` | |
+| capture ends | `stop` or `dump` | none | no `capture`, `held` | |
+| capture ends | no `stop`, no `dump` | release | no `capture`, not `held` | |
+| dump begins | `dump` | none | unchanged | `SPACE_HELD` |
+| dump begins | no `dump`, `held` | none | `dump` | `SUCCESS` |
+| dump begins | not `held` | hold | `dump`, `held` | `SUCCESS` |
+| dump ends | `stop` or `capture` | none | no `dump`, `held` | |
+| dump ends | no `stop`, no `capture` | release | no `dump`, not `held` | |
 | stop | `stop` | none | unchanged | `SUCCESS`, no event |
-| stop | no `stop`, `capture` | none | `stop` | `SUCCESS`, stop event |
-| stop | no `stop`, no `capture` | hold | `stop`, `held` | `SUCCESS`, stop event |
+| stop | no `stop`, `held` | none | `stop` | `SUCCESS`, stop event |
+| stop | not `held` | hold | `stop`, `held` | `SUCCESS`, stop event |
 | continue | no `stop` | none | unchanged | `SUCCESS`, no event |
-| continue | `stop`, `capture` | none | no `stop` | `SUCCESS`, continue event |
-| continue | `stop`, no `capture` | release | no `stop`, not `held` | `SUCCESS`, continue event |
+| continue | `stop`, and `capture` or `dump` | none | no `stop` | `SUCCESS`, continue event |
+| continue | `stop`, no `capture`, no `dump` | release | no `stop`, not `held` | `SUCCESS`, continue event |
+
+A dump needs no end of its own: the crash service declines the fault it dumped, and the faulting
+thread leaves the hold to its end, which ends the process
+([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71)). No other thread of the
+process runs in between, so none sees the process half dead. procmgr checks the thread the dump
+names once the space is held, and refuses a dump of one held at no fault, whose hold nothing would
+end. The dump ends with the process living on in one case, when the dumper's thread is destroyed
+while the fault still stands, another handler holding it. procmgr finds that when its reaper runs,
+before it serves any request, and after a teardown, and releases the hold unless a stop or a capture
+needs it. While a dump stands, procmgr refuses a debugger's attach (`ATTACH_PROCESS` with a
+watch), and it refuses a dump of a process with a debugger, since the debugger would take the fault
+the dump waits on and leave the hold standing.
+
+A capture takes a process as it lives. When a thread of the process ends of a fault while the
+capture reads it, declined by its handler under the hold, the capture fails `INVALID_BADGE`: the
+process ended during it.
 
 An `INTERRUPT` takes no transition of its own: its upcall is posted in any state and delivered
 after the release, and its stop default is the stop event above, its cause the interrupt, applied
@@ -654,7 +677,8 @@ The transitions of one process are made one at a time: while one is between its 
 commit, the next waits for that commit, and no lock is held across the kernel call. A capture is a
 transition when it begins and another when it ends, not across its reads, so a stop or a continue
 during a capture waits for one transition at most. The kernel's hold returns once every thread of
-the space has left its CPU, within the latency of `SYS_THREAD_STOP`.
+the space has left its CPU, within the latency
+[syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71) states.
 
 procmgr answers a refused kernel call without changing the state. A hold refused because the space
 ended answers `INVALID_BADGE`. A hold refused with `InvalidState`, by a hold procmgr did not take,
@@ -766,10 +790,10 @@ A process dies when:
   declined for want of memory it may hold first, and resume when memory is freed, with no death.
 
 Under the kill-process pattern and the `CSpace`/`AddressSpace` teardown, an object a concurrent
-syscall is still using is freed only once that syscall is done with it, and a stopped thread's
-teardown reaches the IPC source it was parked on only while that source is live (see
-[Capability Internals](../core/kernel/docs/capability-internals.md#storage-hybrid-radix-directory)
-§ Storage: Hybrid Radix Directory and
+syscall is still using is freed only once that syscall is done with it, and a thread's teardown
+reaches the IPC source it was parked on only while that source is live (see [Capability
+Internals](../core/kernel/docs/capability-internals.md#storage-hybrid-radix-directory) § Storage:
+Hybrid Radix Directory and
 [thread-lifecycle-and-sleep.md](../core/kernel/docs/thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)
 § `dealloc_object(Thread)` Drain Protocol, step 11); a waker that claimed the thread (device IRQ
 delivery, fault delivery, a death post) keeps that source live until its wake completes.
@@ -943,11 +967,10 @@ fault memmgr forwards, procmgr's crash endpoint); a thread with no bound handler
 replies `KILL`, or whose fault episode is cancelled by destruction of the handler thread (deletion
 of its last Thread capability), destruction of the handler endpoint while the fault is still queued
 on it, or a later receive on the handler thread that passes its capability and headroom checks,
-terminates, which surfaces through the normal process-death notification flow above; a stop of the
-faulting thread defers that termination (before any reply claims the fault it cancels the episode;
-after a `KILL` reply has claimed it, that disposition stands), and the thread terminates that way,
-and observers are posted, only if it is started again (see [Fault
-Handling](fault-handling.md#delivery-resume-and-kill)).
+terminates, which surfaces through the normal process-death notification flow above. While an
+address-space hold has the faulting thread, that termination, and the post to its observers, wait
+for the release, except that an exception fault left unhandled ends the thread at once
+([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71)).
 
 ---
 

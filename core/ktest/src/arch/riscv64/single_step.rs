@@ -87,9 +87,9 @@ pub fn run(ctx: &TestContext) -> TestResult
 fn with_frame(ctx: &TestContext, frame: u64) -> TestResult
 {
     write_stub(ctx, frame)?;
-    let b = cap_create_aspace(ctx.memory_base, 0, 8)
+    let b = cap_create_aspace(ctx.memory_base, 8)
         .map_err(|_| "integration::single_step: cap_create_aspace failed")?;
-    let Ok(cs) = cap_create_cspace(ctx.memory_base, 0, 4)
+    let Ok(cs) = cap_create_cspace(ctx.memory_base, 4)
     else
     {
         cap_delete(b).ok();
@@ -102,7 +102,7 @@ fn with_frame(ctx: &TestContext, frame: u64) -> TestResult
         cap_delete(b).ok();
         return Err("integration::single_step: cap_create_endpoint failed");
     };
-    let result = cap_create_thread(ctx.memory_base, b, cs, 0, 0)
+    let result = cap_create_thread(ctx.memory_base, b, cs, 0, 0, 0)
         .map_err(|_| "integration::single_step: cap_create_thread failed")
         .and_then(|th| {
             let stepped = start_and_step(ctx, b, frame, th, ep);
@@ -272,7 +272,7 @@ fn read_instruction(th: u64, pc: u64) -> Result<u32, &'static str>
 /// Receive a `FAULT_EXC_BREAKPOINT` on `ep`; returns its reported pointer.
 fn expect_breakpoint(ctx: &TestContext, ep: u64) -> Result<u64, &'static str>
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "integration::single_step: ipc_recv failed")?;
     if msg.label != FAULT_LABEL
@@ -288,7 +288,7 @@ fn expect_breakpoint(ctx: &TestContext, ep: u64) -> Result<u64, &'static str>
 /// Reply RESUME to the fault ktest holds.
 fn reply_resume(ctx: &TestContext) -> TestResult
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
         .map_err(|_| "integration::single_step: reply failed")
 }
@@ -297,7 +297,7 @@ fn reply_resume(ctx: &TestContext) -> TestResult
 fn read_regs(th: u64) -> Result<[u8; REGS_RISCV64_SIZE], &'static str>
 {
     let mut regs = [0u8; REGS_RISCV64_SIZE];
-    thread_read_regs(th, &mut regs)
+    thread_read_regs(th, 0, &mut regs)
         .map_err(|_| "integration::single_step: thread_read_regs failed")?;
     Ok(regs)
 }

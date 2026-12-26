@@ -42,7 +42,7 @@
 use ipc::IpcMessage;
 use syscall::{
     cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, cap_derive, cap_revoke,
-    ipc_buffer_set, notification_send, notification_wait, notification_wait_timeout, thread_exit,
+    notification_send, notification_wait, notification_wait_timeout, thread_exit,
 };
 use syscall_abi::{RIGHTS_EP_SEND_GRANT, SyscallError, cap_handle_gen, cap_handle_index};
 
@@ -118,7 +118,8 @@ pub fn run(ctx: &TestContext) -> TestResult
     // Child CSpace: a SEND|GRANT copy of `ep` (to call), a WAIT copy of `go` (to
     // park on), and a NOTIFY copy of `report` (to answer). `c1` arrives via the
     // reply.
-    let mut child = crate::spawn::new_child(ctx)
+    let ipc_page = crate::IpcPage::addr(core::ptr::addr_of_mut!(CHILD_IPC_PAGE));
+    let mut child = crate::spawn::new_child_with_buffer(ctx, ipc_page)
         .map_err(|_| "cross_cspace_revoke_no_alias: spawn::new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "cross_cspace_revoke_no_alias: cap_copy (child_ep) failed")?;
@@ -148,13 +149,13 @@ pub fn run(ctx: &TestContext) -> TestResult
     // Receive the child's call, derive `c1` from `target`, and hand it back in
     // the reply — the kernel moves it into the child's CSpace (cross-CSpace),
     // keeping the derivation edge to `target`.
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let _ = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "cross_cspace_revoke_no_alias: ipc_recv failed")?;
     let c1 = cap_derive(target, RIGHTS_NOTIFY)
         .map_err(|_| "cross_cspace_revoke_no_alias: cap_derive (c1) failed")?;
     let reply = IpcMessage::builder(0).cap(c1).build();
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&reply, ctx.ipc_buf) }
         .map_err(|_| "cross_cspace_revoke_no_alias: ipc_reply failed")?;
 
@@ -228,16 +229,9 @@ extern "C" fn child_entry(arg: u64) -> !
     } = unsafe { child_args(arg) };
 
     let buf_addr = crate::IpcPage::addr(core::ptr::addr_of_mut!(CHILD_IPC_PAGE));
-    // SAFETY: `CHILD_IPC_PAGE` is this child's own IPC page, used by one thread at a time
-    // (`IpcPage`'s rule); no Rust object lives in it, and the child
-    // reaches it only through the raw `buf_addr` pointer.
-    if unsafe { ipc_buffer_set(buf_addr) }.is_err()
-    {
-        thread_exit()
-    }
 
     // Call the parent; the reply carries the derived `c1` in cap_slots[0].
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     let Ok(reply) = (unsafe { ipc::ipc_call(ep_slot, &IpcMessage::new(0), buf_addr as *mut u64) })
     else
     {

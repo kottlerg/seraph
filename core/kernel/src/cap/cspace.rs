@@ -46,7 +46,7 @@ extern crate alloc;
 
 #[cfg(test)]
 use alloc::boxed::Box;
-use core::num::{NonZeroU32, NonZeroUsize};
+use core::num::NonZeroU32;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
@@ -419,14 +419,6 @@ const fn region_of(leaf: usize) -> (Region, usize)
     }
 }
 
-/// The regions past the direct one as `(first leaf, end leaf, directory
-/// levels)`, the end clamped to the ceiling.
-const DEEP_REGIONS: [(usize, usize, u32); 3] = [
-    (INDIRECT_BASE, DOUBLE_BASE, 1),
-    (DOUBLE_BASE, TRIPLE_BASE, 2),
-    (TRIPLE_BASE, MAX_LEAVES, 3),
-];
-
 // ── CSpace ────────────────────────────────────────────────────────────────────
 
 /// A capability space: a growable indexed collection of capability slots.
@@ -758,11 +750,6 @@ impl CSpace
         {
             self.set_free_tail(None);
         }
-        if let Some(new_head) = next
-            && let Some(head_slot) = self.slot(new_head.get())
-        {
-            head_slot.set_prev_free_link(None);
-        }
         // Clear the slot (removes free-list encoding) but keep the per-slot
         // generation that `free_slot` left, so the minted cap handle's
         // generation matches the slot the recipient will resolve (#349).
@@ -774,7 +761,7 @@ impl CSpace
     /// Allocate one zeroed backing page for a leaf or directory page.
     ///
     /// Production `CSpace`s are always retype-backed (root via
-    /// `boot_retype_cspace`, userspace via `sys_cap_create_cspace`) and pop
+    /// `boot_retype_cspace`, userspace via `build_cspace`) and pop
     /// from the wrapper's pool; the host-test stub allocates from the heap.
     /// `T` must be a page-sized-or-smaller type whose all-zeros bit pattern
     /// is a valid value (both `CSpacePage` and every `DirPage` are).
@@ -989,54 +976,6 @@ impl CSpace
         }
     }
 
-    /// Whether the level-`level` directory page above `leaf` (1 the page of
-    /// leaf pointers, up to the region's depth) is materialised. `leaf` is
-    /// below `MAX_LEAVES`.
-    fn dir_exists(&self, leaf: usize, level: u32) -> bool
-    {
-        const F2: usize = DIR_FANOUT * DIR_FANOUT;
-        const F3: usize = F2 * DIR_FANOUT;
-        let (region, rel) = region_of(leaf);
-        // SAFETY (each `load_entry`): every entry names a live directory page
-        // of the next level or that level's sentinel, and each index is
-        // reduced below DIR_FANOUT; a walk through a sentinel reads only
-        // sentinels.
-        match region
-        {
-            Region::Direct => false,
-            Region::Indirect =>
-            {
-                load_at(&self.indirect, rel / DIR_FANOUT, Ordering::Relaxed) != sentinel_dir()
-            }
-            Region::Double =>
-            {
-                let dir2 = load_at(&self.double, rel / F2, Ordering::Relaxed);
-                if level >= 2
-                {
-                    return dir2 != sentinel_dir2();
-                }
-                // SAFETY: see above.
-                unsafe { load_entry(dir2, (rel / DIR_FANOUT) % DIR_FANOUT) != sentinel_dir() }
-            }
-            Region::Triple =>
-            {
-                let dir3 = load_at(&self.triple, rel / F3, Ordering::Relaxed);
-                if level >= 3
-                {
-                    return dir3 != sentinel_dir3();
-                }
-                // SAFETY: see above.
-                let dir2 = unsafe { load_entry(dir3, (rel / F2) % DIR_FANOUT) };
-                if level == 2
-                {
-                    return dir2 != sentinel_dir2();
-                }
-                // SAFETY: see above.
-                unsafe { load_entry(dir2, (rel / DIR_FANOUT) % DIR_FANOUT) != sentinel_dir() }
-            }
-        }
-    }
-
     /// Grow the `CSpace` by one leaf page.
     ///
     /// Materialises leaf `next_leaf` (and, past the direct region, every
@@ -1080,10 +1019,9 @@ impl CSpace
         // are therefore handed out before the new leaf's, so allocation stays
         // in ascending index order across a grow (a run of consecutive
         // inserts gets consecutive indices, as `InitInfo`'s contiguous
-        // Memory-cap ranges require). The predecessor links make
-        // `remove_from_free_list` O(1).
+        // Memory-cap ranges require).
         let old_tail = self.free_tail();
-        let mut prev = old_tail;
+        let mut last = old_tail;
         let mut first: Option<NonZeroU32> = None;
         let mut new_free = 0usize;
         let mut slots = page.slots.iter().zip(base..).skip(start_slot).peekable();
@@ -1101,8 +1039,8 @@ impl CSpace
             let next = slots
                 .peek()
                 .and_then(|&(_, next)| NonZeroU32::new(next as u32));
-            slot.set_free(next, prev);
-            prev = Some(idx);
+            slot.set_free(next);
+            last = Some(idx);
             first.get_or_insert(idx);
             new_free = new_free.saturating_add(1);
         }
@@ -1118,7 +1056,7 @@ impl CSpace
             }
             None => self.set_free_head(first),
         }
-        self.set_free_tail(prev);
+        self.set_free_tail(last);
 
         // Publish. The entry exists: a leaf with no level-1 page is below
         // `INDIRECT_BASE`, the direct region's length, and a leaf's entry in
@@ -1255,81 +1193,6 @@ impl CSpace
         self.next_leaf()
     }
 
-    /// Pool pages a grow to cover `index`'s leaf would consume: the
-    /// missing leaves plus the missing directory pages over that span, at
-    /// every level. Zero when the covering leaf already exists; also zero for
-    /// an out-of-range index (the placement path rejects it instead).
-    ///
-    /// Growth is contiguous, so over the span only the directory pages above
-    /// the next leaf can already exist (published by a grow that then failed
-    /// lower down); the count is arithmetic per level, with one probe each.
-    ///
-    /// Callers use this to fail a doomed explicit placement fast, before
-    /// any pool page is consumed.
-    pub(crate) fn pages_to_cover(&self, index: u32) -> u64
-    {
-        let target_leaf = index as usize / L2_SIZE;
-        let next = self.next_leaf();
-        if target_leaf < next || target_leaf >= MAX_LEAVES
-        {
-            return 0;
-        }
-        // Every count below is of leaves or directory pages under
-        // `MAX_LEAVES`, with `next <= target_leaf` and `base <= first <= last`
-        // in each region: none saturates.
-        let mut pages = (target_leaf.saturating_sub(next) as u64).saturating_add(1);
-        for (base, end, depth) in DEEP_REGIONS
-        {
-            let first = next.max(base);
-            let last = target_leaf.min(end.saturating_sub(1));
-            if first > last
-            {
-                continue;
-            }
-            for level in 1..=depth
-            {
-                // The leaves one directory page of this level spans; never
-                // zero.
-                let Some(span) = NonZeroUsize::new(DIR_FANOUT.pow(level))
-                else
-                {
-                    continue;
-                };
-                let spanned = (last.saturating_sub(base) / span)
-                    .saturating_sub(first.saturating_sub(base) / span)
-                    .saturating_add(1);
-                let present = usize::from(self.dir_exists(first, level));
-                pages = pages.saturating_add(spanned.saturating_sub(present) as u64);
-            }
-        }
-        pages
-    }
-
-    /// Grow toward covering `index`'s leaf, materialising at most
-    /// `max_leaves` leaves in this call. Returns `Ok(true)` once the
-    /// covering leaf exists. Lets the explicit-placement syscall path
-    /// pre-grow in bounded batches under only this `CSpace`'s lock,
-    /// keeping each interrupts-off hold constant-sized.
-    /// An `index` beyond the structural ceiling is clamped to the last leaf: the
-    /// caller never passes one (`pages_to_cover` reports zero pages for it, and
-    /// `insert_cap_at` rejects it), so the clamp only keeps this function total.
-    pub(crate) fn grow_toward(&self, index: u32, max_leaves: usize) -> Result<bool, CapError>
-    {
-        let target_leaf = (index as usize / L2_SIZE).min(MAX_LEAVES - 1);
-        let mut grown = 0usize;
-        while self.next_leaf() <= target_leaf
-        {
-            if grown >= max_leaves
-            {
-                return Ok(false);
-            }
-            self.grow()?;
-            // Below `max_leaves`, checked above: does not saturate.
-            grown = grown.saturating_add(1);
-        }
-        Ok(true)
-    }
-
     /// Return a slot to the free list and clear its contents, at the next
     /// generation.
     ///
@@ -1386,11 +1249,6 @@ impl CSpace
         if old_head.is_none()
         {
             self.set_free_tail(Some(nz_index));
-        }
-        if let Some(old_head_idx) = old_head
-            && let Some(old_head_slot) = self.slot(old_head_idx.get())
-        {
-            old_head_slot.set_prev_free_link(Some(nz_index));
         }
         self.add_free(1);
     }
@@ -1538,134 +1396,6 @@ impl CSpace
             self.grow()?;
         }
         Ok(())
-    }
-
-    /// Remove a specific slot index from the free list.
-    ///
-    /// Returns `true` if the index was found and removed, `false` if not on the list.
-    ///
-    /// O(1) through the predecessor link (see
-    /// core/kernel/docs/capability-internals.md § Free Slot Tracking). Called by
-    /// `insert_cap_at` explicit placement under the `CSpace` spinlock.
-    pub fn remove_from_free_list(&self, target: u32) -> bool
-    {
-        let Some(target_nz) = NonZeroU32::new(target)
-        else
-        {
-            return false;
-        };
-        let (prev, next) = match self.slot(target)
-        {
-            Some(slot) if slot.is_on_free_list() => (slot.prev_free(), slot.next_free()),
-            _ => return false,
-        };
-        debug_assert_eq!(
-            prev.is_none(),
-            self.free_head() == Some(target_nz),
-            "free-list head/prev disagreement"
-        );
-        match prev
-        {
-            None => self.set_free_head(next),
-            Some(p) =>
-            {
-                if let Some(prev_slot) = self.slot(p.get())
-                {
-                    prev_slot.set_next_free_link(next);
-                }
-            }
-        }
-        if let Some(n) = next
-            && let Some(next_slot) = self.slot(n.get())
-        {
-            next_slot.set_prev_free_link(prev);
-        }
-        if next.is_none()
-        {
-            self.set_free_tail(prev);
-        }
-        self.take_free();
-        // Drop the free-list marker so the unlinked slot is canonical
-        // off-list (same state as an `allocate_slot` pop). Keep the
-        // generation so a cap later placed here via insert_cap_at carries
-        // the recycled slot's generation (#349).
-        if let Some(slot) = self.slot(target)
-        {
-            slot.clear_keep_generation();
-        }
-        true
-    }
-
-    /// Insert a capability at a caller-chosen slot index.
-    ///
-    /// Used by `SYS_CAP_COPY`'s explicit-slot path (non-zero destination slot)
-    /// to place a cap at a well-known index (e.g., init populating a child's
-    /// `CSpace`). The target slot must currently be Null.
-    ///
-    /// # Errors
-    ///
-    /// - [`CapError::InvalidIndex`] — index is 0, out of range, or occupied.
-    /// - [`CapError::PoolExhausted`] — slot-page pool empty during grow,
-    ///   including the grow that keeps [`IPC_RECV_RESERVE`] free slots
-    ///   behind the placement.
-    /// - [`CapError::OutOfSlots`] — the directory is structurally full with
-    ///   no more than the reserve free.
-    pub fn insert_cap_at(
-        &self,
-        index: u32,
-        tag: CapTag,
-        rights: Rights,
-        badge: u64,
-        object: core::ptr::NonNull<KernelObjectHeader>,
-    ) -> Result<(), CapError>
-    {
-        if index == 0
-        {
-            return Err(CapError::InvalidIndex); // slot 0 is permanently null
-        }
-
-        // Reject indices beyond the directory's structural ceiling.
-        //
-        // Below the ceiling, the grow loop that follows allocates every
-        // intermediate page up to the chosen index — bounded by the
-        // destination CSpace's donated pool, which is the intended bound:
-        // whoever funded that pool pays for the intervening pages.
-        if index as usize >= MAX_SLOTS_STRUCTURAL
-        {
-            return Err(CapError::InvalidIndex);
-        }
-
-        // Ensure the leaf covering this index is allocated. Leaves are
-        // contiguous behind the grow cursor, so every intermediate leaf up
-        // to the target is materialised on the way. Syscall paths pre-grow
-        // in bounded batches (`pre_grow_for_explicit_slot`) before taking
-        // the heavyweight locks, so this loop is a zero-iteration backstop
-        // for them (`sys_cap_copy` and `sys_cap_move`, the only syscall
-        // callers; the host tests drive this loop directly).
-        let leaf_idx = index as usize / L2_SIZE;
-        while self.next_leaf() <= leaf_idx
-        {
-            self.grow()?;
-        }
-
-        // Verify slot is currently Null (free).
-        {
-            let slot = self.slot(index).ok_or(CapError::InvalidIndex)?;
-            if !slot.is_null()
-            {
-                return Err(CapError::InvalidIndex);
-            }
-        }
-
-        // An explicit placement is a general allocation: it takes a free slot
-        // only while the IPC receive reserve stays free behind it.
-        self.pre_allocate(IPC_RECV_RESERVE + 1)?;
-
-        // Remove from free list (may or may not be on it if page was just grown).
-        self.remove_from_free_list(index);
-
-        let index = NonZeroU32::new(index).ok_or(CapError::InvalidIndex)?;
-        self.fill_slot(index, tag, rights, badge, object)
     }
 
     /// Count the number of non-null (occupied) slots.
@@ -2032,23 +1762,6 @@ mod tests
     }
 
     #[test]
-    fn insert_cap_at_grows_to_high_index()
-    {
-        // Placing a cap at index 200 (page 3) on a fresh CSpace must grow
-        // every intermediate page and land the cap at exactly that slot.
-        let cs = CSpace::new(0);
-        let obj = dummy_object();
-        cs.insert_cap_at(200, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
-            .expect("insert_cap_at(200) on a fresh CSpace failed");
-        let slot = cs.slot(200).expect("slot 200 unmapped after insert");
-        assert_eq!(slot.tag(), CapTag::Memory);
-        assert_eq!(slot.object(), Some(obj));
-        // Pages 0..=3 allocated: 55 + 3 * 56 usable slots.
-        assert_eq!(cs.allocated_slots(), (L2_SIZE - 1) + 3 * L2_SIZE);
-        assert_eq!(cs.populated_count(), 1);
-    }
-
-    #[test]
     fn memory_slot_count_follows_every_fill_and_free()
     {
         // Every insert path fills through one helper that counts the slots
@@ -2069,20 +1782,21 @@ mod tests
         let a = cs
             .insert_cap(CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .unwrap();
-        cs.insert_cap_at(9, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
+        let b = cs
+            .insert_cap(CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .unwrap();
         let c = cs
             .insert_cap_transfer(CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .unwrap();
-        assert!(
-            cs.insert_cap_at(9, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
-                .is_err()
+        assert_eq!(
+            poolless_cspace().insert_cap(CapTag::Memory, MemRights::MAP.erase(), 0, obj),
+            Err(CapError::PoolExhausted)
         );
         assert_eq!(count(obj), 3);
         cs.free_slot(a.get());
-        cs.free_slot(9);
+        cs.free_slot(b.get());
         assert_eq!(count(obj), 1);
-        cs.free_slot(9);
+        cs.free_slot(b.get());
         assert_eq!(count(obj), 1, "a double free must not uncount");
         cs.free_slot(c.get());
         assert_eq!(count(obj), 0);
@@ -2112,21 +1826,24 @@ mod tests
         let all = send | recv | EpRights::GRANT.erase();
         let cs = CSpace::new(0);
         let a = cs.insert_cap(CapTag::Endpoint, all, 0, obj).unwrap();
-        cs.insert_cap_at(9, CapTag::Endpoint, recv, 0, obj).unwrap();
+        let b = cs.insert_cap(CapTag::Endpoint, recv, 0, obj).unwrap();
         let c = cs
             .insert_cap_transfer(CapTag::Endpoint, recv, 0, obj)
             .unwrap();
         let s = cs.insert_cap(CapTag::Endpoint, send, 0, obj).unwrap();
-        assert!(cs.insert_cap_at(9, CapTag::Endpoint, recv, 0, obj).is_err());
+        assert_eq!(
+            poolless_cspace().insert_cap(CapTag::Endpoint, recv, 0, obj),
+            Err(CapError::PoolExhausted)
+        );
         assert_eq!(count(), 3, "the Send-only slot is not counted");
         // SAFETY: the state is leaked, so live for the test.
         assert!(unsafe { (*state).has_receiver() });
         cs.free_slot(s.get());
         assert_eq!(count(), 3, "freeing the Send-only slot uncounts nothing");
         cs.free_slot(a.get());
-        cs.free_slot(9);
+        cs.free_slot(b.get());
         assert_eq!(count(), 1);
-        cs.free_slot(9);
+        cs.free_slot(b.get());
         assert_eq!(count(), 1, "a double free must not uncount");
         cs.free_slot(c.get());
         assert_eq!(count(), 0);
@@ -2144,7 +1861,7 @@ mod tests
         let obj = dummy_object();
         cs.insert_cap(CapTag::Memory, MemRights::MAP.erase(), 0, obj)
             .unwrap();
-        cs.insert_cap_at(7, CapTag::Endpoint, EpRights::SEND.erase(), 0, obj)
+        cs.insert_cap(CapTag::Endpoint, EpRights::SEND.erase(), 0, obj)
             .unwrap();
         let mut seen = Vec::new();
         cs.for_each_object(|tag, rights, o| {
@@ -2169,13 +1886,17 @@ mod tests
         use core::cell::Cell;
         let cs = CSpace::new(0);
         let obj = dummy_object();
-        let per_leaf = L2_SIZE as u32;
-        // One cap in each of the first three leaves, the third grown by the
-        // explicit placement.
-        for index in [1, per_leaf + 1, 2 * per_leaf + 1]
+        // One cap in each of the first three leaves: an insert into a CSpace
+        // with no free slot grows a leaf, and the leaf's other slots are taken
+        // but left empty.
+        for _ in 0..3
         {
-            cs.insert_cap_at(index, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
+            cs.insert_cap_transfer(CapTag::Memory, MemRights::MAP.erase(), 0, obj)
                 .unwrap();
+            while cs.free_count() > 0
+            {
+                cs.allocate_transfer_slot().unwrap();
+            }
         }
         let leaves = Cell::new(0usize);
         let mut seen_in_leaf = Vec::new();
@@ -2186,42 +1907,6 @@ mod tests
         assert_eq!(leaves.get(), cs.next_leaf());
         // Each cap is passed after its own leaf's hook and before the next's.
         assert_eq!(seen_in_leaf, [1, 2, 3]);
-    }
-
-    #[test]
-    fn insert_cap_at_rejects_out_of_range_indices()
-    {
-        let cs = CSpace::new(0);
-        let obj = dummy_object();
-        let err = cs
-            .insert_cap_at(
-                MAX_SLOTS_STRUCTURAL as u32,
-                CapTag::Memory,
-                MemRights::MAP.erase(),
-                0,
-                obj,
-            )
-            .unwrap_err();
-        assert_eq!(err, CapError::InvalidIndex);
-        let err = cs
-            .insert_cap_at(0, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
-            .unwrap_err();
-        assert_eq!(err, CapError::InvalidIndex);
-        assert_eq!(cs.allocated_slots(), 0, "rejected inserts must not grow");
-    }
-
-    #[test]
-    fn insert_cap_at_rejects_occupied_slot()
-    {
-        let cs = CSpace::new(0);
-        let obj = dummy_object();
-        cs.insert_cap_at(5, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
-            .expect("first insert at slot 5 failed");
-        let err = cs
-            .insert_cap_at(5, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
-            .unwrap_err();
-        assert_eq!(err, CapError::InvalidIndex, "occupied slot must reject");
-        assert_eq!(cs.populated_count(), 1, "the live cap must be untouched");
     }
 
     #[test]
@@ -2277,112 +1962,7 @@ mod tests
 
         // A direct-region slot still resolves after the boundary crossing.
         assert!(cs.slot(1).is_some(), "direct-region slot lost");
-
-        // Deep explicit placement drives the cursor further into the
-        // indirect region through the same contiguous-grow path.
-        cs.insert_cap_at(8000, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
-            .expect("insert_cap_at(8000) failed");
-        let deep = cs.slot(8000).expect("slot 8000 unmapped");
-        assert_eq!(deep.object(), Some(obj));
-        assert_eq!(cs.next_leaf(), 8000 / L2_SIZE + 1);
-        assert_eq!(cs.populated_count(), direct_slots + 2);
-    }
-
-    #[test]
-    fn pages_to_cover_counts_leaves_and_dir_pages()
-    {
-        let cs = CSpace::new(0);
-        // Fresh CSpace, direct-region target: leaves only.
-        assert_eq!(cs.pages_to_cover(0), 1, "slot 0 needs leaf 0");
-        assert_eq!(cs.pages_to_cover((L2_SIZE - 1) as u32), 1);
-        assert_eq!(cs.pages_to_cover((3 * L2_SIZE) as u32), 4, "leaves 0..=3");
-        // First indirect target: all 129 leaves plus one directory page.
-        assert_eq!(
-            cs.pages_to_cover((L1_DIRECT * L2_SIZE) as u32),
-            (L1_DIRECT + 1) as u64 + 1
-        );
-        // Out of range: zero (the placement path rejects instead).
-        assert_eq!(cs.pages_to_cover(MAX_SLOTS_STRUCTURAL as u32), 0);
-        // Already covered after an allocation.
-        cs.allocate_slot().unwrap();
-        assert_eq!(cs.pages_to_cover(1), 0);
-        // Second target under an already-materialised directory page costs
-        // only the missing leaves.
-        cs.insert_cap_at(
-            (L1_DIRECT * L2_SIZE) as u32,
-            CapTag::Memory,
-            MemRights::MAP.erase(),
-            0,
-            dummy_object(),
-        )
-        .expect("indirect placement failed");
-        assert_eq!(
-            cs.pages_to_cover(((L1_DIRECT + 2) * L2_SIZE) as u32),
-            2,
-            "existing dir page must not be re-counted"
-        );
-    }
-
-    #[test]
-    fn grow_toward_batches_and_completes()
-    {
-        let cs = CSpace::new(0);
-        // Target leaf 9 with a 4-leaf batch: two partial calls, then done.
-        let target = (9 * L2_SIZE) as u32;
-        assert!(!cs.grow_toward(target, 4).unwrap());
-        assert_eq!(cs.leaf_count(), 4);
-        assert!(!cs.grow_toward(target, 4).unwrap());
-        assert_eq!(cs.leaf_count(), 8);
-        assert!(cs.grow_toward(target, 4).unwrap());
-        assert_eq!(cs.leaf_count(), 10);
-        // Covered target: immediate true, no growth.
-        assert!(cs.grow_toward(target, 0).unwrap());
-        assert_eq!(cs.leaf_count(), 10);
-    }
-
-    #[test]
-    fn remove_from_free_list_all_positions()
-    {
-        let cs = CSpace::new(0);
-        // Materialise the first page; free list = slots 1..=55 in order.
-        cs.allocate_slot().unwrap();
-        cs.free_slot(1);
-        let initial_free = cs.free_count();
-
-        // Not on the list: slot 0 (permanently null, never linked) and an
-        // out-of-range index.
-        assert!(!cs.remove_from_free_list(0));
-        assert!(!cs.remove_from_free_list(999_999));
-
-        // Head removal (slot 1 was pushed last, so it is the head).
-        assert!(cs.remove_from_free_list(1));
-        assert_ne!(cs.free_head(), NonZeroU32::new(1));
-
-        // Interior removal.
-        assert!(cs.remove_from_free_list(30));
-        // Tail removal (slot 55 is the deepest of the original threading).
-        assert!(cs.remove_from_free_list(55));
-        // Double removal: no longer on the list.
-        assert!(!cs.remove_from_free_list(30));
-        assert_eq!(cs.free_count(), initial_free - 3);
-
-        // Drain exactly the remaining free entries; every pop must be
-        // unique and none may be a removed index — proving the doubly-
-        // linked splices left a consistent list.
-        let mut seen = Vec::new();
-        for _ in 0..cs.free_count()
-        {
-            let idx = cs
-                .allocate_transfer_slot()
-                .expect("free list drained early");
-            assert!(!seen.contains(&idx), "duplicate index from free list");
-            assert!(
-                ![1u32, 30, 55].contains(&idx.get()),
-                "removed index resurfaced on the free list"
-            );
-            seen.push(idx);
-        }
-        assert!(cs.free_head().is_none());
+        assert_eq!(cs.populated_count(), direct_slots + 1);
     }
 
     #[test]
@@ -2429,6 +2009,14 @@ mod tests
             cs.free_head().is_none(),
             "free list must be empty after draining free_count entries"
         );
+    }
+
+    /// A `CSpace` with no slot and no pool page to grow with.
+    fn poolless_cspace() -> CSpace
+    {
+        let cs = CSpace::new(0);
+        cs.set_test_page_budget(0);
+        cs
     }
 
     /// A one-leaf `CSpace` whose pool is spent: `L2_SIZE - 1` usable slots.
@@ -2485,25 +2073,6 @@ mod tests
     }
 
     #[test]
-    fn explicit_placement_respects_the_ipc_reserve()
-    {
-        let cs = one_leaf_cspace();
-        let obj = dummy_object();
-        while cs.allocate_slot().is_ok()
-        {}
-        // Some slot of leaf 0 is still free (a reserved one); placing a cap
-        // there is a general allocation and is refused.
-        let target = (1..L2_SIZE as u32)
-            .find(|&i| cs.slot(i).is_some_and(CapabilitySlot::is_on_free_list))
-            .expect("a reserved slot is free");
-        assert_eq!(
-            cs.insert_cap_at(target, CapTag::Memory, MemRights::MAP.erase(), 0, obj),
-            Err(CapError::PoolExhausted)
-        );
-        assert_eq!(cs.free_count(), IPC_RECV_RESERVE);
-    }
-
-    #[test]
     fn transfer_insert_fills_a_reserved_slot()
     {
         let cs = one_leaf_cspace();
@@ -2533,29 +2102,6 @@ mod tests
             assert_eq!(idx, last + 1, "allocation skipped or reordered an index");
             last = idx;
         }
-    }
-
-    #[test]
-    fn removing_the_tail_keeps_appends_linked()
-    {
-        // After the free list's tail is unlinked by an explicit placement, the
-        // next grow must append behind the new tail, or the leaf's slots are
-        // lost to the list.
-        let cs = CSpace::new(0);
-        cs.allocate_slot().unwrap();
-        let tail = cs.free_tail().expect("a non-empty list has a tail");
-        assert!(cs.remove_from_free_list(tail.get()));
-        let free_before = cs.free_count();
-        cs.grow().unwrap();
-        assert_eq!(cs.free_count(), free_before + L2_SIZE);
-        let mut drained = 0;
-        while cs.free_count() > 0
-        {
-            cs.allocate_transfer_slot().unwrap();
-            drained += 1;
-        }
-        assert_eq!(drained, free_before + L2_SIZE);
-        assert!(cs.free_head().is_none() && cs.free_tail().is_none());
     }
 
     /// Every byte of the sentinel leaf is zero (every slot `Null`) and every
@@ -2634,11 +2180,10 @@ mod tests
         // Grow one leaf into the indirect region: its directory page is live,
         // and every other entry of that directory names the sentinel leaf.
         let cs = CSpace::new(0);
-        assert_eq!(
-            cs.grow_toward((L1_DIRECT * L2_SIZE) as u32, MAX_LEAVES),
-            Ok(true)
-        );
-        assert_eq!(cs.next_leaf(), L1_DIRECT + 1);
+        while cs.next_leaf() <= L1_DIRECT
+        {
+            cs.grow().unwrap();
+        }
         let first_indirect = (L1_DIRECT * L2_SIZE) as u32;
         assert!(cs.slot(first_indirect).is_some());
         let next_leaf = ((L1_DIRECT + 1) * L2_SIZE) as u32;
@@ -2681,49 +2226,49 @@ mod tests
         }
     }
 
-    /// Pool pages a grow from leaf `from` (the cursor forced there, as if
-    /// every leaf below it existed) to cover `index` consumes, read from the
-    /// host stub's page budget, and the `pages_to_cover` taken before it.
-    fn measured_cover(from: usize, index: u32) -> (u64, u64)
+    /// A `CSpace` whose grow cursor stands at `leaf`, as if every leaf below
+    /// it existed, with `budget` pool pages.
+    fn cspace_from_leaf(leaf: usize, budget: usize) -> CSpace
     {
         let cs = CSpace::new(0);
-        cs.next_leaf.store(from as u32, Ordering::Relaxed);
-        let budget = 1 << 20;
+        cs.next_leaf.store(leaf as u32, Ordering::Relaxed);
         cs.set_test_page_budget(budget);
-        let predicted = cs.pages_to_cover(index);
-        assert_eq!(cs.grow_toward(index, usize::MAX), Ok(true));
-        let left = cs.test_page_budget.load(Ordering::Relaxed);
-        (predicted, (budget - left) as u64)
+        cs
     }
 
+    // Defect guarded: a region crossing that buys a directory page twice, or
+    // leaves out a level, so the leaf hangs off a sentinel.
     #[test]
-    fn pages_to_cover_matches_the_pages_every_region_crossing_spends()
+    fn a_grow_buys_the_directory_pages_its_leaf_lacks()
     {
-        let slot = |leaf: usize| (leaf * L2_SIZE) as u32;
-        let cases = [
-            // Within the indirect region, across a level-1 page boundary.
-            (
-                INDIRECT_BASE + DIR_FANOUT - 2,
-                slot(INDIRECT_BASE + DIR_FANOUT + 1),
-            ),
+        let cases: [(usize, [usize; 2]); 7] = [
+            // The direct region has no directory page.
+            (0, [1, 1]),
+            // The indirect region: its page, then a leaf under it.
+            (INDIRECT_BASE, [2, 1]),
+            // Across a level-1 page boundary.
+            (INDIRECT_BASE + DIR_FANOUT - 1, [2, 2]),
             // Into the double region: its level-2 and level-1 pages.
-            (DOUBLE_BASE - 2, slot(DOUBLE_BASE + 1)),
-            // Within the double region, across a level-1 page boundary.
-            (DOUBLE_BASE + DIR_FANOUT - 1, slot(DOUBLE_BASE + DIR_FANOUT)),
-            // Across a level-2 page boundary of the double region.
-            (
-                DOUBLE_BASE + DIR_FANOUT * DIR_FANOUT - 1,
-                slot(DOUBLE_BASE + DIR_FANOUT * DIR_FANOUT),
-            ),
+            (DOUBLE_BASE - 1, [2, 3]),
+            // Across a level-1 page boundary under one level-2 page.
+            (DOUBLE_BASE + DIR_FANOUT - 1, [3, 2]),
             // Into the triple region: all three of its levels.
-            (TRIPLE_BASE - 2, slot(TRIPLE_BASE + DIR_FANOUT + 2)),
-            // The last leaf under the ceiling.
-            (MAX_LEAVES - 3, (MAX_SLOTS_STRUCTURAL - 1) as u32),
+            (TRIPLE_BASE - 1, [3, 4]),
+            // The last two leaves under the ceiling.
+            (MAX_LEAVES - 2, [4, 1]),
         ];
-        for (from, index) in cases
+        for (leaf, expected) in cases
         {
-            let (predicted, spent) = measured_cover(from, index);
-            assert_eq!(predicted, spent, "grow from leaf {from} to index {index}");
+            let budget = 16;
+            let cs = cspace_from_leaf(leaf, budget);
+            let mut left = budget;
+            for pages in expected
+            {
+                assert_eq!(cs.grow(), Ok(()));
+                let now = cs.test_page_budget.load(Ordering::Relaxed);
+                assert_eq!(left - now, pages, "growing from leaf {leaf}");
+                left = now;
+            }
         }
     }
 
@@ -2733,18 +2278,15 @@ mod tests
         let obj = dummy_object();
         for base in [DOUBLE_BASE, TRIPLE_BASE, MAX_LEAVES - 1]
         {
-            let cs = CSpace::new(0);
-            cs.next_leaf.store(base as u32, Ordering::Relaxed);
-            let index = (base * L2_SIZE + 5) as u32;
-            cs.insert_cap_at(index, CapTag::Memory, MemRights::MAP.erase(), 0, obj)
-                .unwrap_or_else(|e| panic!("placement at leaf {base} failed: {e:?}"));
-            assert_eq!(
-                cs.slot(index)
-                    .and_then(crate::cap::slot::CapabilitySlot::object),
-                Some(obj)
-            );
+            let cs = cspace_from_leaf(base, 16);
+            let first = (base * L2_SIZE) as u32;
+            let index = cs
+                .insert_cap(CapTag::Memory, MemRights::MAP.erase(), 0, obj)
+                .unwrap_or_else(|e| panic!("insert at leaf {base} failed: {e:?}"));
+            assert_eq!(index.get(), first);
+            assert_eq!(cs.slot(first).and_then(CapabilitySlot::object), Some(obj));
             assert!(
-                cs.slot(index - 6).is_none(),
+                cs.slot(first - 1).is_none(),
                 "the leaf below {base} resolved"
             );
             assert!(
@@ -2759,60 +2301,24 @@ mod tests
     #[test]
     fn the_ceiling_is_the_last_whole_leaf_of_the_index_field()
     {
-        let obj = dummy_object();
-        let cs = CSpace::new(0);
-        cs.next_leaf
-            .store((MAX_LEAVES - 1) as u32, Ordering::Relaxed);
-        let last = (MAX_SLOTS_STRUCTURAL - 1) as u32;
-        assert_eq!(
-            cs.insert_cap_at(last, CapTag::Memory, MemRights::MAP.erase(), 0, obj),
-            Ok(())
-        );
+        let cs = cspace_from_leaf(MAX_LEAVES - 1, 16);
+        // The last leaf's slots end at the last index; past them the directory
+        // is structurally full, with pool pages left.
+        let mut last = 0;
+        while let Ok(index) = cs.allocate_transfer_slot()
+        {
+            last = index.get();
+        }
+        assert_eq!(last, (MAX_SLOTS_STRUCTURAL - 1) as u32);
+        assert!(cs.slot(last).is_some());
+        assert_eq!(cs.allocate_transfer_slot(), Err(CapError::OutOfSlots));
         for past in [MAX_SLOTS_STRUCTURAL as u32, u32::MAX]
         {
-            assert_eq!(
-                cs.insert_cap_at(past, CapTag::Memory, MemRights::MAP.erase(), 0, obj),
-                Err(CapError::InvalidIndex)
-            );
             assert!(
                 cs.slot(past).is_none(),
                 "index {past} past the ceiling resolved"
             );
         }
-        // The last leaf's other slots are free; past them the directory is
-        // structurally full.
-        while cs.allocate_transfer_slot().is_ok()
-        {}
-        assert_eq!(cs.allocate_transfer_slot(), Err(CapError::OutOfSlots));
-    }
-
-    #[test]
-    fn pages_to_cover_counts_published_double_region_directories_once()
-    {
-        // A grow at the double region's first leaf that runs out after the
-        // level-2 page leaves it published: the next cover counts only the
-        // level-1 page and the leaf.
-        let cs = CSpace::new(0);
-        cs.next_leaf.store(DOUBLE_BASE as u32, Ordering::Relaxed);
-        let index = (DOUBLE_BASE * L2_SIZE) as u32;
-        assert_eq!(cs.pages_to_cover(index), 3);
-        cs.set_test_page_budget(1);
-        assert_eq!(cs.grow_toward(index, 1), Err(CapError::PoolExhausted));
-        assert_eq!(cs.pages_to_cover(index), 2);
-        cs.set_test_page_budget(2);
-        assert_eq!(cs.grow_toward(index, 1), Ok(true));
-        // From under live level-1 and level-2 pages, a span into the next
-        // level-1 page counts its leaves and that one page, as the grow spends.
-        let far = ((DOUBLE_BASE + DIR_FANOUT + 1) * L2_SIZE) as u32;
-        let predicted = cs.pages_to_cover(far);
-        assert_eq!(predicted, (DIR_FANOUT + 2) as u64);
-        let budget = 1 << 20;
-        cs.set_test_page_budget(budget);
-        assert_eq!(cs.grow_toward(far, usize::MAX), Ok(true));
-        assert_eq!(
-            predicted,
-            (budget - cs.test_page_budget.load(Ordering::Relaxed)) as u64
-        );
     }
 
     #[test]
@@ -2821,20 +2327,12 @@ mod tests
         // At the first triple-region leaf a grow buys three directory pages
         // and the leaf. With only the three, the leaf fails; the pages stay
         // published, so one more page completes the grow.
-        let cs = CSpace::new(0);
-        cs.next_leaf.store(TRIPLE_BASE as u32, Ordering::Relaxed);
+        let cs = cspace_from_leaf(TRIPLE_BASE, 3);
         let index = (TRIPLE_BASE * L2_SIZE) as u32;
-        assert_eq!(cs.pages_to_cover(index), 4);
-        cs.set_test_page_budget(3);
-        assert_eq!(cs.grow_toward(index, 1), Err(CapError::PoolExhausted));
-        assert_eq!(
-            cs.pages_to_cover(index),
-            1,
-            "a published directory page was re-counted"
-        );
+        assert_eq!(cs.grow(), Err(CapError::PoolExhausted));
         assert!(cs.slot(index).is_none());
         cs.set_test_page_budget(1);
-        assert_eq!(cs.grow_toward(index, 1), Ok(true));
+        assert_eq!(cs.grow(), Ok(()));
         assert!(cs.slot(index).is_some());
     }
 }

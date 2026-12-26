@@ -12,7 +12,7 @@ use std::os::seraph::{CSpaceHeadroom, startup_info};
 /// Capabilities one bound driver's resource takes in devmgr's `CSpace` while
 /// it is bound: devmgr's own cap, carved for the record, and the driver's
 /// copy, derived at the spawn. Each is also a body of the `CSpace`'s arena
-/// (an `Mmio`, `IoPort`, or `Interrupt` split or copy).
+/// (an `Mmio`, `IoPort`, or `Interrupt` derivation).
 const CAPS_PER_RESOURCE: u64 = 2;
 
 /// Slots a spawn holds beyond its resources' copies: the end round's

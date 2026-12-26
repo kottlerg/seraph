@@ -103,10 +103,9 @@ pub struct StartupInfo {
     pub self_cspace: u64,
     /// Cap slot of a baseline `SchedControl` cap, or zero. Pass it as the
     /// `sched_cap` argument to [`crate::os::seraph::syscall`]-level
-    /// `thread_set_priority` / `cap_create_thread` to set or assign a
-    /// thread's priority within the cap's band (`[1, band_max]`, chosen by
-    /// the spawner — see `CommandExt::sched_max`). Zero means no
-    /// scheduling authority was delegated.
+    /// `cap_create_thread` or `thread_set_priority` to give a thread a priority
+    /// within the cap's band (`[1, band_max]`, chosen by the spawner — see `CommandExt::sched_max`).
+    /// Zero means no scheduling authority was delegated.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub sched_control_cap: u64,
     /// Priority level the spawner placed this process's initial thread at.
@@ -230,10 +229,9 @@ pub struct StartupInfo {
     pub stack_pages: u32,
     /// `Endpoint` cap on the process's demand-paging pager, or zero when
     /// the process is not demand-paged. procmgr binds it as the main thread's
-    /// fault handler at creation, and the runtime copies the spawning thread's
-    /// bindings onto every thread it spawns
-    /// (`SYS_THREAD_INHERIT_FAULT_HANDLER`), which carries it on; the runtime
-    /// reads this field to tell that the process is demand-paged. See
+    /// fault handler at creation, and each thread the process creates in its own
+    /// address space starts with its creator's bindings, which carries it on;
+    /// the runtime reads this field to tell that the process is demand-paged. See
     /// `process_abi::ProcessInfo::pager_endpoint_cap`.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub pager_endpoint_cap: u64,
@@ -256,11 +254,11 @@ unsafe impl Sync for StartupInfo {}
 
 // ── Per-thread IPC buffer pointer ──────────────────────────────────────────
 //
-// Each thread registers its own 4 KiB IPC buffer page with the kernel via
-// `SYS_IPC_BUFFER_SET`. The kernel writes IPC payload into this page on
+// Each thread is created with its own 4 KiB IPC buffer page
+// (`SYS_CAP_CREATE_THREAD`). The kernel writes IPC payload into this page on
 // `ipc_recv` / `ipc_call` and reads from it on send; userspace IPC wrappers
 // (`ipc::ipc_call`/`ipc_recv`/`ipc_reply`) need the same VA to stage/consume
-// payloads. The VA is known only to the code that registered it — `_start`
+// payloads. The VA is known only to the code that created the thread or runs its entry — `_start`
 // for the main thread, the thread trampoline for spawned threads — so we
 // stash it in a thread-local slot here and expose it via
 // [`current_ipc_buf`].
@@ -277,11 +275,11 @@ unsafe impl Sync for StartupInfo {}
 static IPC_BUF_TLS: Cell<*mut u64> = Cell::new(core::ptr::null_mut());
 
 /// Record the current thread's IPC buffer VA. Called by `_start` and by the
-/// thread trampoline immediately after `syscall::ipc_buffer_set`.
+/// thread trampoline before any IPC-using code runs.
 ///
 /// # Safety
-/// `buf` must be null or the calling thread's IPC buffer page as registered
-/// via `syscall::ipc_buffer_set`: std's IPC paths (`log!`, the stdio and
+/// `buf` must be null or the calling thread's IPC buffer page as given
+/// to `syscall::cap_create_thread`: std's IPC paths (`log!`, the stdio and
 /// panic writers, registry lookups) pass [`current_ipc_buf`] to
 /// `ipc::ipc_call`, whose contract requires exactly that.
 #[stable(feature = "seraph_ext", since = "1.0.0")]
@@ -647,17 +645,10 @@ pub extern "C" fn _start(info_ptr: u64) -> ! {
     // paging mode.
     USER_VA_TOP.store(syscall::user_va_top().unwrap_or(0), Ordering::Release);
 
-    // Register the IPC buffer before any IPC-using code runs. Idempotent in
-    // the kernel, so services that call `ipc_buffer_set` again are fine.
-    // SAFETY: the creator maps `ipc_buffer_vaddr` as the main thread's own IPC
-    // page, outside every image, stack, heap and TLS mapping
-    // (docs/userspace-memory-model.md); std reaches it only through the raw
-    // `current_ipc_buf` pointer, holding no reference across an IPC syscall.
-    if unsafe { syscall::ipc_buffer_set(info.ipc_buffer_vaddr) }.is_ok() {
-        // SAFETY: the page was registered for this thread just above; a
-        // refused registration leaves the TLS pointer null.
-        unsafe { set_current_ipc_buf(info.ipc_buffer_vaddr as *mut u64) };
-    }
+    // SAFETY: `ipc_buffer_vaddr` is the page the creator mapped for the main
+    // thread and created it with, outside every image, stack, heap and TLS
+    // mapping (docs/userspace-memory-model.md).
+    unsafe { set_current_ipc_buf(info.ipc_buffer_vaddr as *mut u64) };
 
     // Build the argv and env slices from the argv/env region procmgr mapped
     // after the ProcessInfo page. Each offset is a byte offset from the page
@@ -2025,7 +2016,7 @@ pub fn wait_memory_pressure(
 /// retype-backed `AddressSpace`.
 ///
 /// Requests Memory backing from memmgr, in runs of any length, and retypes each
-/// run onto the AS's PT pool via `cap_create_aspace` augment-mode, so a map of
+/// run onto the AS's PT pool via `pool_donate`, so a map of
 /// the region draws its intermediate page tables from this caller-funded,
 /// memmgr-accounted budget rather than the fixed kernel PT reserve. Only the pool's shortfall against
 /// the region's worst case is donated.
@@ -2134,17 +2125,18 @@ pub fn cspace_slot_headroom(self_cspace: u64) -> u64 {
 ///
 /// A `CSpace` keeps its last `CSPACE_IPC_RECV_RESERVE` free slots for IPC
 /// capability transfer, so general allocations (`cap_create_*`, `cap_copy`,
-/// `cap_derive`, splits, received grants that a handler then derives from) fail
-/// with `OutOfMemory` first. A split, an `Mmio`, `IoPort`, or `Interrupt` copy,
-/// and an `Mmio` mapping past its object's inline records also take a body from
-/// the `CSpace`'s arena, which draws whole pages from the same growth budget.
+/// `cap_derive`, memory splits, received grants that a handler then derives
+/// from) fail with `OutOfMemory` first. A memory split, a derivation of an
+/// `Mmio`, `IoPort`, or `Interrupt` capability or of part of a `SchedControl`
+/// one, and an `Mmio` mapping past its object's inline records also take a body
+/// from the `CSpace`'s arena, which draws whole pages from the same growth budget.
 /// This helper measures the headroom above the reserve and the budget and, when
 /// either is short (`syscall_abi::cspace_topup_pages`), requests Memory from
 /// memmgr, in runs of any length, and donates each run to the pool via
-/// augment-mode `cap_create_cspace`.
+/// `pool_donate`.
 ///
 /// After a success, `slots` general allocations succeed and the arena can still
-/// take one more page, 31 bodies; a burst of `n` splits needs `slots` of at
+/// take one more page, 31 bodies; a burst of `n` such operations needs `slots` of at
 /// least `n` plus 56 for each 31 bodies past those. Call it before a known
 /// burst of cap acquisitions (a cache filling its slots) or periodically to
 /// hold headroom above a low-water mark.

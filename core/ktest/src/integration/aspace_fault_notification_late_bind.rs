@@ -10,7 +10,7 @@
 //!
 //! The address-space analogue of `death_notification_late_bind`: it exercises
 //! the retained-reason delivery of `core/kernel/docs/syscalls.md`
-//! § `SYS_ASPACE_BIND_NOTIFICATION` (kernel side: `record_aspace_end`
+//! § `SYS_CAP_BIND_DEATH` (kernel side: `record_aspace_end`
 //! and `AddressSpace::bind_or_retained`) and its read-back through
 //! § `SYS_CAP_INFO` (`AddressSpace::retained_end`), which the kernel
 //! records before it commits the faulting thread's `Exited` state.
@@ -31,10 +31,9 @@
 //! the exit path completes before the read and one round is made.
 
 use syscall::{
-    aspace_bind_notification, cap_create_aspace, cap_create_cspace, cap_create_thread, cap_delete,
-    cap_info, event_queue_create, event_queue_create_observed, event_try_recv,
-    event_try_recv_death, system_info, thread_bind_notification, thread_configure,
-    thread_set_affinity, thread_sleep, thread_start,
+    cap_bind_death, cap_create_aspace, cap_create_cspace, cap_create_thread, cap_delete, cap_info,
+    event_queue_create, event_queue_create_observed, event_try_recv, event_try_recv_death,
+    system_info, thread_configure, thread_set_affinity, thread_sleep, thread_start,
 };
 use syscall_abi::{
     CAP_INFO_ASPACE_END, CAP_INFO_THREAD_STATE, EXIT_FAULT_BASE, SyscallError, SystemInfoType,
@@ -168,13 +167,13 @@ fn round(ctx: &TestContext, placement: Placement) -> TestResult
     };
     // Dedicated address space + cspace + thread, so the recorded terminal fault
     // is isolated from the test's own address space.
-    let aspace = cap_create_aspace(ctx.memory_base, 0, 8)
+    let aspace = cap_create_aspace(ctx.memory_base, 8)
         .map_err(|_| "aspace_fault_notification_late_bind: cap_create_aspace failed")?;
     caps.aspace = aspace;
-    let cspace = cap_create_cspace(ctx.memory_base, 0, 4)
+    let cspace = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "aspace_fault_notification_late_bind: cap_create_cspace failed")?;
     caps.cspace = cspace;
-    let thread = cap_create_thread(ctx.memory_base, aspace, cspace, 0, 0)
+    let thread = cap_create_thread(ctx.memory_base, aspace, cspace, 0, 0, 0)
         .map_err(|_| "aspace_fault_notification_late_bind: cap_create_thread failed")?;
     caps.thread = thread;
 
@@ -191,8 +190,8 @@ fn round(ctx: &TestContext, placement: Placement) -> TestResult
     caps.thread_eq = thread_eq;
     for _ in 0..THREAD_OBSERVERS
     {
-        thread_bind_notification(thread, thread_eq, CORR)
-            .map_err(|_| "aspace_fault_notification_late_bind: thread_bind_notification failed")?;
+        cap_bind_death(thread, thread_eq, CORR)
+            .map_err(|_| "aspace_fault_notification_late_bind: cap_bind_death failed")?;
     }
     let polling = match placement
     {
@@ -231,11 +230,11 @@ fn round(ctx: &TestContext, placement: Placement) -> TestResult
 
     // Bind an aspace observer AFTER the fault; the retained reason must already
     // be queued when the bind returns (core/kernel/docs/syscalls.md
-    // § `SYS_ASPACE_BIND_NOTIFICATION`).
+    // § `SYS_CAP_BIND_DEATH`).
     let eq = event_queue_create(ctx.memory_base, 4)
         .map_err(|_| "aspace_fault_notification_late_bind: event_queue_create failed")?;
     caps.eq = eq;
-    aspace_bind_notification(aspace, eq, CORR)
+    cap_bind_death(aspace, eq, CORR)
         .map_err(|_| "aspace_fault_notification_late_bind: bind onto faulted aspace failed")?;
 
     let death = event_try_recv_death(eq).map_err(|_| {

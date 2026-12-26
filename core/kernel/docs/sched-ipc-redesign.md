@@ -162,18 +162,18 @@ which the `enqueue_and_wake` gate and its callers preserve:
 2. In each IPC primitive both refusals dequeue the waiter and restore `context_saved`, and the
    thread then passes through `schedule()`, which REQUEUES a runnable thread
    (`ParkCommit::RefusedWake`: still `Running`) and DRAINS a Stopped/Exited one
-   (`ParkCommit::RefusedStop`; a `RefusedStop` for a pending upcall the thread does not mask leaves
+   (`ParkCommit::RefusedCancel`; a `RefusedCancel` for a pending upcall leaves
    it `Running`, and requeues it); either way it resumes at the line after `schedule()` and reads
-   its park disposition. The variant decides that disposition: a `RefusedStop` rollback owns the
+   its park disposition. The variant decides that disposition: a `RefusedCancel` rollback owns the
    episode when no waker saw the registration (the source lock held from publish to rollback) or,
    for a receive's slot record published without a lock, once its withdrawal of the record wins,
-   and stamps it `INTERRUPTED`, so the restarted thread reports the cancellation; a lost
+   and stamps it `INTERRUPTED`, so the resumed thread reports the cancellation; a lost
    withdrawal leaves the episode with the claimant, which deposits, and nothing is stamped. A
    `RefusedWake` rollback leaves the coalesced deposit for the resume to deliver. `endpoint_call`
    stamps the episode cancelled on either refusal (a coalesced wake there is a stray that cancels
    the call), and `sys_thread_sleep`, which registers on no source, returns
    at once on `RefusedWake` (the zero-length sleep is done) and deschedules in place before
-   returning `Interrupted` on `RefusedStop`.
+   returning `Interrupted` on `RefusedCancel`.
 3. A `RefusedWake` rollback MUST NOT clobber the deposited field (it may clear
    only the waiter-queue entry and restore `context_saved`). This holds for
    `notification_wait`, `event_queue_recv`, `waitset_wait`, and `endpoint_recv`
@@ -384,8 +384,8 @@ each change; the binding statement of the resulting invariants is
   rule 7 lists (closing the stale-binding race).
   `sys_thread_set_priority` — missed by the first lifecycle pass — was likewise
   wrapped `sched_lock`-first (it reads `state` and writes `priority` under `sched_lock`,
-  then relinks the queue entry via `relocate_ready_priority`, which locks the run queue of the
-  thread's `resident_cpu`; an unserialized Scheduling-group writer otherwise).
+  and moves the queue entry under the run-queue lock of the thread's `resident_cpu`; an
+  unserialized Scheduling-group writer otherwise).
 
 - **Scaffolding retained, not removed.** `queued_on` (#244), `wake_in_flight`
   (#160), `reply_tcb` (#289), and `context_saved` (#117/#207/#144) are all kept —
@@ -422,11 +422,11 @@ These race fixes are independent of the lock and landed in the same migration
   The IPC arms' pop-time TCB pointer also needs a lifetime gate: the TCB's expiry
   pin (`expiry_pins_wait`), which the Thread dealloc arm waits out before freeing
   (Sleep List Invariant 9).
-- **Stop vs shootdown:** `sys_thread_stop`'s cross-CPU drain spin
-  (`core/kernel/src/syscall/thread.rs`) ran at IF=0 and could deadlock against an in-flight TLB
-  shootdown; it now runs under `preempt_disable` + IF-enabled (the #207 pattern
-  dealloc's UAF gate uses; [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md)
-  § `sys_thread_stop` Cross-CPU Stop Protocol).
+- **Stop vs shootdown:** the thread-stop syscall's cross-CPU drain spin ran at IF=0 and could
+  deadlock against an in-flight TLB shootdown; the wait of the address-space hold
+  (`core/kernel/src/sched/hold.rs`), which stops threads now, runs under `preempt_disable` +
+  IF-enabled (the #207 pattern dealloc's UAF gate uses;
+  [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Address-Space Hold).
 - **Reply-bound double-dispatch (the prime remaining #284 suspect):**
   `dealloc(server)` previously pre-set the client `bound`'s `state = Ready` under
   the SERVER's locks (not `bound`'s `sched_lock`) and linked it via the

@@ -133,12 +133,13 @@ revoke) or a kernel-internal owner releases the last reference (see
 objects the boot mints are retyped from the SEED reserve, pinned at the Phase 7 handoff from
 the front of the largest extent drained from the buddy allocator
 ([initialization.md](initialization.md) § Phase 7: Capability System). The bodies of
-split-derived caps (the `sys_memory_split` tail and the MMIO, IRQ, I/O-port and SchedControl
-split children), of Mmio, IoPort, and Interrupt copies and derivations, and the spilled mapping
-records of Mmio objects are placed in the body arena of the `CSpace` the call inserts into or
+the `sys_memory_split` tail and of Mmio, IoPort, Interrupt, and narrowed SchedControl
+derivations, and the spilled mapping records of Mmio objects are placed in the body arena of the
+`CSpace` the call inserts into or
 resolves through, and per-thread port-binding tables in pages of the bound thread's `CSpace`, each
 funded from that `CSpace`'s pool ([capability-internals.md](capability-internals.md) § Body Arena);
-every other userspace object comes from the capability a `cap_create_*` syscall names.
+every other userspace object comes from the capability a `SYS_CAP_CREATE` or
+`SYS_CAP_CREATE_THREAD` call names.
 Address spaces and CSpaces additionally own a page pool for their page tables and slot pages
 ([capability-internals.md](capability-internals.md) § Page Pools).
 
@@ -346,7 +347,7 @@ changes only under `pt_lock` (§ Large Leaves).
 
 The terminal-end observer state (the `death_observers` chain of observer nodes,
 `ended`, `end_reason`) changes and is read only under `death_lock`: the bind
-(`sys_aspace_bind_notification`) pushes a node, drawn from the observing queue's pool, under it, and
+(`sys_cap_bind_death`) pushes a node, drawn from the observing queue's pool, under it, and
 the terminal-fault path and `sys_aspace_exit` record the first end and, on that end alone, read the
 chain head under it before the ending thread's `Exited` commit (`record_aspace_end`; a later
 end reads none, so the space's observers are posted once), then walk the chain and post
@@ -356,7 +357,7 @@ the retained reason under it (`AddressSpace::retained_end`).
 
 ### Lifecycle
 
-1. **Creation** (`SYS_CAP_CREATE_ASPACE`): carve a slab from the source
+1. **Creation** (`SYS_CAP_CREATE`): carve a slab from the source
    Memory cap; page 0 holds the wrapper object, the in-place `AddressSpace`, and
    right after it the address space's active-CPU set (`cpu_count.div_ceil(64)` words,
    `attach_active_cpus`; `ACTIVE_CPU_WORDS_FIT` checks the page holds it at `MAX_CPUS`),
@@ -766,7 +767,7 @@ and demotion change no frame-map count and no pool debit; an unmap or a teardown
 lowers 512 counts (§ Frame Map Table), and the stack's frames go back with the pool's donations when
 the space is destroyed (§ Page Table Node Ownership).
 
-**Readers.** `translate_user_page` (`SYS_ASPACE_QUERY`) adds the page's offset in the window to
+**Readers.** `translate_user_page` adds the page's offset in the window to
 the leaf's frame. The teardown walk (`for_each_user_leaf`) and the page-run scan
 (`SYS_THREAD_LIST_PAGES`) report each of the 512 pages. The x86-64 spurious-fault check reads
 the large leaf as the page's leaf, and on RISC-V the Svade path sets a missing A or D on a
@@ -1062,7 +1063,7 @@ creation advances it after the edit and stamps the new value in the TCB (`guard_
 and each CPU records the epoch of its last guard flush (`PerCpuData::guard_epoch_flushed`).
 At every switch-in `schedule()` compares the incoming thread's stamp with that record and,
 when the stamp is newer, reads the current epoch, flushes the CPU's whole TLB in every
-address space (`flush_all_contexts`), and records the epoch it read
+address space (`flush_all_contexts`), and records the epoch it read, never a later one
 (`stack_guard::flush_before_run`), as `sched::enter` does before init's first run, which no
 switch-in starts. A stale translation of a thread's guard page lets an overflow through only
 while that thread runs on that CPU, and every run starts with a switch-in there or with
@@ -1092,13 +1093,14 @@ the guard cannot push its frame on the overflowed stack and escalates to a doubl
 which runs on IST1. On riscv64 an S-mode trap pushes its frame on the stack it interrupts,
 so the trap entry compares the frame's base with the hart's stack floor
 (`PerCpuData::kernel_stack_floor`, the base of the stack it runs on) and, below it,
-switches to a static overflow stack and halts (`interrupts::kernel_stack_overflow`)
-instead of nesting faults until the frames pass the guard. `context::switch` writes the
-incoming thread's floor (`SavedState::stack_floor`) at its stack-pointer swap, so no trap
-sees one stack with another's floor; the boot sets the handoff stack's and each AP's idle
-stack's before their first switch ([arch-interface.md](arch-interface.md) § `context`). The
-SSE entry, which runs on a stack of its own, sets the floor to that stack's base for the
-handler's run and restores the interrupted context's floor before it completes the event.
+switches to a static overflow stack (with shadow stacks on, and to that stack's own
+shadow stack) and halts (`interrupts::kernel_stack_overflow`) instead of nesting faults
+until the frames pass the guard. `context::switch` writes the incoming thread's floor
+(`SavedState::stack_floor`) at its stack-pointer swap, so no trap sees one stack with
+another's floor; the boot sets the handoff stack's and each AP's idle stack's before their
+first switch ([arch-interface.md](arch-interface.md) § `context`). The SSE entry, which
+runs on a stack of its own, sets the floor to that stack's base for the handler's run and
+restores the interrupted context's floor before it completes the event.
 
 A frame larger than a page could step over a single guard page. Each architecture keeps
 every overflow on the guard by its own means:
@@ -1128,34 +1130,66 @@ stack's guard and every riscv64 SSE stack's guard are unmapped.
 
 ### Shadow-Stack Pages
 
-When the kernel runs on x86-64 CET supervisor shadow stacks
-([return-address-integrity.md](return-address-integrity.md) § x86-64 Mechanism), every
-shadow stack is one 4 KiB page whose direct-map leaf has the shadow-stack encoding
-(present, R/W clear, Dirty set; `paging::shadow_direct_map_page`), so no ordinary store
-reaches it. `mm/stack_guard.rs` makes and ends these leaves under the same leaf lock and
-guard-table reserve as the holes:
+When the kernel runs on supervisor shadow stacks (CET on x86-64, Zicfiss on riscv64;
+[return-address-integrity.md](return-address-integrity.md)), every shadow stack is one
+4 KiB page whose direct-map leaf has the shadow-stack encoding (on x86-64 present, R/W
+clear, Dirty set; on riscv64 W set, R and X clear; `paging::shadow_direct_map_page`), so
+no ordinary store reaches it. `mm/stack_guard.rs` makes and ends these leaves under the
+same leaf lock and guard-table reserve as the holes:
 
-- Each CPU keeps `shadow_stack::CPU_PAGES` pages (its idle thread's shadow stack and the
-  two IST stacks') from the top of its idle block's spare, directly below the idle
+- Each CPU keeps `shadow_stack::CPU_PAGES` pages (its idle thread's shadow stack and, on
+  x86-64, the two IST stacks') from the top of its idle block's spare, directly below the idle
   stack's guard; Phase 4 writes them and gives them the encoding while only the boot CPU
   runs (`stack_guard::shadow_on_boot_cpu`), and the rest of the spare goes back to the
   buddy. The handoff stack's shadow stack is one buddy page converted the same way in
-  Phase 5. All of these are permanent.
+  Phase 5, and so is the shadow stack of riscv64's overflow stack (§ Kernel Stack
+  Guards). All of these are permanent.
 - A Thread slab's last page is its shadow stack. Thread creation writes the page's first
-  words, then converts it together with the guard hole (`stack_guard::hole`). Before
-  creation returns, the page is flushed on every online CPU by a kernel-page shootdown,
-  since a stale writable translation on any CPU, not only the one that runs the thread,
-  would let an ordinary store reach the shadow stack. Freeing the slab maps the page
-  read-write again with the guard (`stack_guard::close`) and flushes this CPU's entry.
-  Another CPU that kept the read-only entry faults on its first ordinary store to the
-  page. The x86-64 ring-0 page-fault path finds the live 4 KiB leaf writable, flushes the
-  entry and retries the store (`paging::kernel_write_fault_is_spurious`). A CPU that runs
-  the page as a new kernel stack flushes first by the guard epoch, as above.
+  words, then converts it together with the guard hole (`stack_guard::hole`). Freeing the
+  slab maps the page read-write again with the guard (`stack_guard::close`), flushes this
+  CPU's entry and advances the guard epoch. A CPU that runs the page as a new kernel stack
+  flushes first by the guard epoch, as above. The other CPUs' stale translations end by the
+  same epoch, with no shootdown:
+  - A stale writable translation of a new shadow stack, on any CPU and not only the one that
+    runs the thread, lets an ordinary store reach it. The creating CPU flushes its own entry.
+    While shadow stacks are on, every CPU compares the guard epoch with its record at each
+    timer tick and flushes its whole TLB when the epoch is newer
+    (`stack_guard::flush_if_behind`), so at most once a tick; the CPU that runs the thread
+    flushes before it does. Another CPU can therefore keep a writable translation of a live
+    shadow stack until its next tick. The tick period is 1 ms and an idle CPU takes its ticks
+    too, so the window is at most 1 ms, and longer while that CPU runs with interrupts masked.
+    No correct store uses the translation: only a store through a corrupted pointer, on a CPU
+    that had the page cached before the conversion, reaches the shadow stack in that window,
+    and a pointer whose value an attacker chooses can as well name the page tables, which the
+    direct map maps writable.
+    A shootdown at creation would end the window once every online CPU had answered, for one
+    interrupt to each of them at every creation. Measured on x86-64, it raises the cost of
+    creating, running and deleting a thread from 17,000 to 61,000 cycles at 4 CPUs and from
+    18,000 to 277,000 at 16, on a host that is itself a guest, where an interrupt between CPUs
+    is dearer than on bare metal
+    ([return-address-integrity.md](return-address-integrity.md) § Verification Record,
+    check 9). What the refill after the tick's flush costs was not measured.
+  - A stale shadow-stack translation, kept after the slab was freed, faults the CPU's first
+    ordinary store to the reused page, until the CPU's next tick ends it too.
+    - x86-64 raises a page fault. The ring-0 page-fault path finds the live 4 KiB leaf
+      writable, flushes the entry and retries the store
+      (`paging::kernel_write_fault_is_spurious`).
+    - riscv64 raises a store/AMO access fault, for a store, an AMO and a store-conditional
+      alike. Physical memory protection and memory attributes raise it too, so the S-mode trap
+      path retries one only when the live 4 KiB leaf permits the store and the hart is behind
+      the guard epoch, which `stack_guard::close` advances after its fill. The retry flushes
+      the whole TLB and brings the record up to date, so a refusal by the physical memory
+      system faults again and halts the hart. The check takes no lock, and up to the
+      retry the trap path stores only to per-CPU data and to the stacks the hart runs on, which
+      are the boot's or a thread's that the hart flushed for before it ran it, so a stale entry
+      cannot fault the path that resolves it.
 
 A shadow stack that outgrows its page runs onto the page below it. Below a Thread's
 shadow stack lies its save area's last page, and below the idle shadow stack lies a buddy
-page, both ordinary memory, so the shadow-stack push faults there. The IST shadow stacks
-lie above the idle one and hold one event each.
+page, both ordinary memory, so the shadow-stack push faults there. x86-64's IST shadow
+stacks lie above the idle one and hold one event each. QEMU's TCG raises no such fault on
+riscv64 ([return-address-integrity.md](return-address-integrity.md) § Verification Record,
+check 3).
 
 ### Kernel Stack Depth
 
@@ -1226,7 +1260,7 @@ needed. Their source depends on the mapping path:
 - `SYS_MEM_MAP` and `SYS_MMIO_MAP` into a retype-backed address space (every
   user address space, including init's bootstrap space) draw them from the
   page pool of the space's wrapper object, seeded at creation and refilled by
-  augment-mode donations from Memory caps; the map returns `OutOfMemory` when
+  `SYS_POOL_DONATE` donations from Memory caps; the map returns `OutOfMemory` when
   the pool is empty. The pooled map path marks each table it installs with a
   software bit in the parent entry (`POOLED_TABLE`); a reclaiming unmap
   (`MEM_UNMAP_RECLAIM_PTS`) returns a now-empty node to that pool only when

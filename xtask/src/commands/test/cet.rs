@@ -59,8 +59,9 @@ use crate::commands::test::cases::CaseArgs;
 use crate::context::Context;
 use crate::guest::Guest;
 use crate::qemu::{
-    Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu, RiscvZkr,
-    X86Paging, X86ShadowStack, build_qemu_argv, validate_sysroot_for_launch,
+    Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu,
+    RiscvZicfiss, RiscvZkr, X86Paging, X86ShadowStack, build_qemu_argv,
+    validate_sysroot_for_launch,
 };
 use crate::qemu_gdb::{Span, Stub, field_hex, function_path, stop_thread};
 use crate::socket_dir::SocketDir;
@@ -360,6 +361,7 @@ fn cet_spec<'a>(
         incoming: None,
         riscv_mmu: RiscvMmu::Sv48,
         riscv_zkr: RiscvZkr::On,
+        riscv_zicfiss: RiscvZicfiss::On,
         idle_wait: crate::qemu::IdleWait::Off,
         x86_paging: X86Paging::Four,
         x86_shadow_stack: X86ShadowStack::On,
@@ -489,7 +491,7 @@ fn corrupt_one_return(sock: &Path, at: u64) -> Result<(u64, u64)>
 
 /// The value written over a return address: one 16 bytes off, still in the
 /// caller's code, which the ordinary stack alone would follow.
-fn corrupted(ret: u64) -> u64
+pub(super) fn corrupted(ret: u64) -> u64
 {
     ret ^ 0x10
 }
@@ -578,7 +580,7 @@ fn check_fault(exception: Option<&str>, rip_line: Option<&String>, dispatch: Spa
 }
 
 /// `syscall::dispatch` in the kernel's symbol table.
-fn dispatch_span(data: &[u8]) -> Result<Span>
+pub(super) fn dispatch_span(data: &[u8]) -> Result<Span>
 {
     let file = object::File::parse(data).context("parsing the kernel ELF")?;
     let mut found = None;

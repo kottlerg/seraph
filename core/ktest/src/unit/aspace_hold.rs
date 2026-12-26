@@ -61,7 +61,7 @@ impl Drop for Cap
 /// A fresh, empty address space.
 fn fresh(ctx: &TestContext) -> Result<Cap, &'static str>
 {
-    cap_create_aspace(ctx.memory_base, 0, 8)
+    cap_create_aspace(ctx.memory_base, 8)
         .map(Cap)
         .map_err(|_| "aspace_hold: cap_create_aspace failed")
 }

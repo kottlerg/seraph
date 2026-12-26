@@ -42,8 +42,7 @@ pub(crate) mod walk;
 
 pub(crate) use syscall_abi::PAGE_SIZE;
 
-/// init main-thread IPC buffer.
-pub(crate) const INIT_IPC_BUF_VA: u64 = 0x0000_0000_C000_0000;
+use init_protocol::INIT_IPC_BUFFER_VA;
 
 /// Page span a single Thread retype consumes from its source Memory cap's
 /// front bump (`SystemInfoType::ThreadRetypeBytes`, whole pages: guard page,
@@ -752,15 +751,16 @@ fn run(info_ptr: u64) -> !
     // Every `cap_create_endpoint` retypes from the arena front.
     ENDPOINT_SLAB.store(init_arena.cap, core::sync::atomic::Ordering::Relaxed);
 
-    // Offset-map init's IPC buffer from the arena (zeroed by `place_page`) and
-    // register it.
-    // SAFETY: INIT_IPC_BUF_VA is a fixed page of init's private VA plan
-    // (below the kernel-chosen windows of `process-layout`), which only this
-    // once-run step maps.
+    // Offset-map init's IPC buffer from the arena (zeroed by `place_page`), at
+    // the address the kernel created this thread with.
+    // SAFETY: INIT_IPC_BUFFER_VA is a fixed page the init protocol keeps for
+    // the main thread (below the kernel-chosen windows of `process-layout`),
+    // which only this once-run step maps. No Rust object lives in it, and init
+    // reaches it only through the raw `ipc_buf` pointer.
     let placed = unsafe {
         init_arena.place_page(
             info.aspace_cap,
-            INIT_IPC_BUF_VA,
+            INIT_IPC_BUFFER_VA,
             syscall::MAP_WRITABLE,
             |_| {},
         )
@@ -768,14 +768,6 @@ fn run(info_ptr: u64) -> !
     if placed.is_none()
     {
         logging::log(LEVEL_EMERGENCY, "FATAL: cannot place IPC buffer page");
-        syscall::thread_exit();
-    }
-    // SAFETY: INIT_IPC_BUF_VA is the page placed above for the main thread
-    // alone; no Rust object lives in it, and init reaches it only through the
-    // raw `ipc_buf` pointer.
-    if unsafe { syscall::ipc_buffer_set(INIT_IPC_BUF_VA) }.is_err()
-    {
-        logging::log(LEVEL_EMERGENCY, "FATAL: ipc_buffer_set failed");
         syscall::thread_exit();
     }
 
@@ -875,28 +867,30 @@ fn run(info_ptr: u64) -> !
         logging::log(LEVEL_EMERGENCY, "FATAL: cannot derive badged log SEND");
         syscall::thread_exit();
     };
-    // INIT_IPC_BUF_VA is registered and page-aligned.
-    let ipc_buf = INIT_IPC_BUF_VA as *mut u64;
+    // INIT_IPC_BUFFER_VA is this thread's IPC buffer, placed above, page-aligned.
+    let ipc_buf = INIT_IPC_BUFFER_VA as *mut u64;
     logging::set_ipc_logging(init_log_send, ipc_buf);
     logging::register_name(logging::INIT_NAME);
 
-    // Split init's full-range root SchedControl into the baseline band the
-    // spawn chain distributes ([PRIORITY_MIN, sched_policy::BASELINE_PRIORITY_MAX])
-    // and the elevated remainder [29, 30], which stays in init's CSpace — no
-    // spawned process can ever reach it. The reap's teardown of init's
-    // CSpace releases the remainder (`docs/process-lifecycle.md` § Init
-    // reap). Both memmgr
+    // Derive from init's full-range root SchedControl the baseline band the
+    // spawn chain distributes ([PRIORITY_MIN, sched_policy::BASELINE_PRIORITY_MAX]).
+    // The root, the only cap over the levels above it, stays in init's CSpace,
+    // whose teardown by the reap releases it (`docs/process-lifecycle.md`
+    // § Init reap), so no spawned process can ever reach them. Both memmgr
     // and procmgr get a baseline copy; procmgr also uses it as the fan-out
-    // source for every process it creates. (#185) Runs after
-    // `spawn_log_thread`, which places init-logd from the still-unsplit root
-    // cap — the split consumes `info.sched_control_cap`'s slot.
-    let Ok((baseline_sched, _elevated)) = syscall::sched_split(
+    // source for every process it creates.
+    let Ok(baseline_sched) = syscall::cap_derive_range(
         info.sched_control_cap,
-        ipc::sched_policy::BASELINE_PRIORITY_MAX + 1,
+        syscall::RIGHTS_ALL,
+        0,
+        ipc::sched_policy::levels_up_to(ipc::sched_policy::BASELINE_PRIORITY_MAX),
     )
     else
     {
-        logging::log(LEVEL_EMERGENCY, "FATAL: SchedControl baseline split failed");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot derive the baseline SchedControl",
+        );
         syscall::thread_exit();
     };
 

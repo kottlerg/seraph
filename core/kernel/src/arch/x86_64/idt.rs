@@ -400,9 +400,8 @@ macro_rules! entry_swapgs_asm {
 ///   saves those the last return to ring 3 loaded, by `iretq` from a frame or
 ///   by `sysretq` from `syscall::STAR_VALUE`, since the GDT gives ring 3 no
 ///   other code or stack segment.
-/// - `sys_thread_configure` rejects a non-user entry or stack, and
-///   `SYS_THREAD_WRITE_REGS` sanitizes the frame via
-///   `TrapFrame::sanitize_for_user_resume`.
+/// - `SYS_THREAD_WRITE_REGS`, which writes a thread's first frame too,
+///   sanitizes the frame via `TrapFrame::sanitize_for_user_resume`.
 /// - The RIP the hardware saves on a ring-3 interrupt or trap is canonical
 ///   because `paging::user_va_top` keeps the top user page unmappable, so no
 ///   user instruction ends at the canonical boundary, and `syscall_entry`

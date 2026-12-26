@@ -1,9 +1,9 @@
 # shared/pmu
 
 Hardware performance counters behind a `PmuControl` capability: the portable events, the
-register packing of `SYS_PMU_INFO`, `SYS_PMU_CONFIGURE` and `SYS_PMU_BIND`, the per-vendor decode
-and event tables the kernel programs counters from, and, with the `client` feature, the user API
-a measuring thread reads its CPU's counters through. The access model is
+register packing of `CAP_INFO_PMU_COUNTERS`, `SYS_PMU_CONFIGURE` and `SYS_PMU_BIND`, the
+per-vendor decode and event tables the kernel programs counters from, and, with the `client`
+feature, the user API a measuring thread reads its CPU's counters through. The access model is
 [docs/capability-model.md](../../docs/capability-model.md) § `PmuControl`, the calls are
 [core/kernel/docs/syscalls.md](../../core/kernel/docs/syscalls.md) § Performance Counter Syscalls,
 and the kernel's mechanism is [core/kernel/docs/perfmon.md](../../core/kernel/docs/perfmon.md).
@@ -38,7 +38,7 @@ which adds the dependency on [`shared/syscall`](../syscall/README.md).
 `ItlbMisses`. Each, `Cycles` and `Instructions` included, is counted only where the CPU's user
 counters count it, as `Info::supports` reports. `PmuMode` is `User`, `Kernel` or `All`.
 
-`Info::pack` and `Info::unpack` carry `SYS_PMU_INFO`'s result; `EventList::encode` and
+`Info::pack` and `Info::unpack` carry `CAP_INFO_PMU_COUNTERS`'s result; `EventList::encode` and
 `EventList::decode` carry `SYS_PMU_CONFIGURE`'s event word and count, refusing more than
 `PMU_CONFIGURE_MAX` events, an unknown id and a repeated event; `pack_handles` and `entry` carry
 its handle word. `delta` is the count between two reads of a counter of a given width, across at

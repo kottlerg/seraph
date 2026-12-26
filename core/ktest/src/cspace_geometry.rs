@@ -5,7 +5,8 @@
 
 //! Mirrors of the kernel's `CSpace` directory geometry, for the cases that
 //! probe the boundaries of its slot regions (`unit::cap::lookup_bounds`) and
-//! the pages a `CSpace` spends on them (`unit::retype`).
+//! the pages a `CSpace` of a given size spends (`unit::cap_batches`,
+//! `unit::teardown_windows`).
 //!
 //! The kernel keeps these private (`L1_DIRECT`, `L1_INDIRECT`, `L1_DOUBLE` and
 //! `DIR_FANOUT` in core/kernel/src/cap/cspace.rs;
@@ -44,8 +45,8 @@ pub const SLOT_CEILING: u64 = (1 << CAP_INDEX_BITS) / CSPACE_SLOTS_PER_PAGE * CS
 
 /// Pool pages a `CSpace` with no grown leaf spends to cover slot `index` below
 /// the triple region: every leaf through the covering one, plus the directory
-/// pages above the leaves past the direct region at each level. Mirrors the
-/// kernel's `CSpace::pages_to_cover` from leaf 0.
+/// pages above the leaves past the direct region at each level. The
+/// pages the kernel's `CSpace` takes from its pool as it grows from empty.
 pub const fn pages_to_cover(index: u64) -> u64
 {
     // Every count here is a page count below `SLOT_CEILING`'s, far from the

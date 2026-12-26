@@ -273,7 +273,7 @@ fn start_unmapper(
 {
     STARTED.store(0, Ordering::Relaxed);
     UNMAP_RESULT.store(0, Ordering::Relaxed);
-    let child = spawn::new_child_at(ctx, ctx.sched_control_cap, UNMAPPER_PRIORITY)
+    let child = spawn::new_child_at(ctx, ctx.sched_control_cap, UNMAPPER_PRIORITY, 0)
         .map_err(|_| "mapping_call_delivery: spawn::new_child_at failed")?;
     let aspace = cap_copy(span.aspace(), child.cs, RIGHTS_ALL)
         .map_err(|_| "mapping_call_delivery: cap_copy (aspace) failed")?;
@@ -314,7 +314,7 @@ fn start_unmapper(
 fn observe(span: &AliasSpan<'_>, th: u64, aspace: u64, tally: &mut Tally) -> TestResult
 {
     let mut regs = [0u8; BUF];
-    thread_read_regs(th, &mut regs)
+    thread_read_regs(th, 0, &mut regs)
         .map_err(|_| "mapping_call_delivery: thread_read_regs (held unmapper) failed")?;
     tally.deliveries = tally.deliveries.saturating_add(1);
     if span.is_continuation(aspace, &regs)
@@ -340,7 +340,7 @@ fn observe(span: &AliasSpan<'_>, th: u64, aspace: u64, tally: &mut Tally) -> Tes
 /// Reply `FAULT_REPLY_RESUME` to the delivery the harness holds.
 fn reply_resume(ctx: &TestContext) -> TestResult
 {
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
         .map_err(|_| "mapping_call_delivery: reply to the delivery failed")
 }
@@ -439,7 +439,7 @@ fn serve_run_limit(
     let mut bits = 0;
     loop
     {
-        // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
         match unsafe {
             ipc::ipc_recv_timeout(ep, ctx.ipc_buf, crate::scaled_bound(DELIVERY_POLL_MS))
         }
@@ -499,7 +499,7 @@ fn attempt_upcall(ctx: &TestContext, span: &AliasSpan<'_>) -> Result<Attempt, &'
             Err(_) => return Err("mapping_call_delivery: thread_post_upcall failed"),
         }
         let mut tally = Tally::default();
-        // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
         let received =
             unsafe { ipc::ipc_recv_timeout(ep, ctx.ipc_buf, crate::scaled_bound(UPCALL_WAIT_MS)) };
         let mut bits = 0;

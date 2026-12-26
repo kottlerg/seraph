@@ -39,8 +39,8 @@ use crate::context::Context;
 use crate::guest::Guest;
 use crate::qemu::QemuDisplay;
 use crate::qemu::{
-    Firmware, GdbMode, InterruptRemapping, Iommu, QemuLaunchSpec, RiscvMmu, RiscvZkr, X86Paging,
-    X86ShadowStack, build_qemu_argv, validate_sysroot_for_launch,
+    Firmware, GdbMode, InterruptRemapping, Iommu, QemuLaunchSpec, RiscvMmu, RiscvZicfiss, RiscvZkr,
+    X86Paging, X86ShadowStack, build_qemu_argv, validate_sysroot_for_launch,
 };
 use crate::qmp;
 use crate::socket_dir::SocketDir;
@@ -118,6 +118,7 @@ fn launch(
         incoming,
         riscv_mmu: RiscvMmu::Sv48,
         riscv_zkr: RiscvZkr::On,
+        riscv_zicfiss: RiscvZicfiss::On,
         idle_wait: crate::qemu::IdleWait::Off,
         x86_paging: X86Paging::Four,
         x86_shadow_stack: X86ShadowStack::Off,

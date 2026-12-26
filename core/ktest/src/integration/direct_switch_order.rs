@@ -455,7 +455,15 @@ fn start_child(
     bit: u64,
 ) -> TestResult
 {
-    *child = spawn::new_child_at(ctx, ctx.sched_control_cap, spec.level)
+    let ipc_page = if matches!(spec.role, Role::Peer)
+    {
+        0
+    }
+    else
+    {
+        crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), slot)?
+    };
+    *child = spawn::new_child_at(ctx, ctx.sched_control_cap, spec.level, ipc_page)
         .map_err(|_| "direct_switch_order: spawn child failed")?;
     let (ep, ep2) = eps;
     let (done, go) = ntfs;
@@ -518,14 +526,10 @@ fn start_child(
         .map_err(|_| "direct_switch_order: start child failed")
 }
 
-/// Register IPC page `slot` as this thread's IPC buffer.
+/// IPC page `slot`, the IPC buffer this thread was created with.
 fn ipc_buffer(slot: usize) -> Option<*mut u64>
 {
     let addr = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), slot).ok()?;
-    // SAFETY: entry `slot` of `IPC_PAGES` is this child's own IPC page, used by
-    // one thread at a time (`IpcPage`'s rule); no Rust object lives in it, and
-    // the child reaches it only through the raw pointer returned.
-    unsafe { syscall::ipc_buffer_set(addr) }.ok()?;
     Some(addr as *mut u64)
 }
 
@@ -613,7 +617,7 @@ fn run_role(args: &ChildArgs) -> Option<()>
 #[inline(never)]
 fn receive(ep: u64, buf: *mut u64) -> Option<()>
 {
-    // SAFETY: buf is this thread's registered IPC buffer.
+    // SAFETY: buf is this thread's IPC buffer.
     unsafe { ipc::ipc_recv(ep, buf) }.ok().map(drop)
 }
 
@@ -621,7 +625,7 @@ fn receive(ep: u64, buf: *mut u64) -> Option<()>
 #[inline(never)]
 fn reply(buf: *mut u64) -> Option<()>
 {
-    // SAFETY: buf is this thread's registered IPC buffer.
+    // SAFETY: buf is this thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(0), buf) }.ok()
 }
 
@@ -629,7 +633,7 @@ fn reply(buf: *mut u64) -> Option<()>
 #[inline(never)]
 fn call(ep: u64, buf: *mut u64) -> Option<()>
 {
-    // SAFETY: buf is this thread's registered IPC buffer.
+    // SAFETY: buf is this thread's IPC buffer.
     unsafe { ipc::ipc_call(ep, &IpcMessage::new(1), buf) }
         .ok()
         .map(drop)

@@ -15,7 +15,7 @@
 //! the vector in the CPU's IRR or ISR; a check that read the two out of order,
 //! or ignored the CPU's registers, would recover it.
 //!
-//! The stand-in device is the UART level rig of `irq_shared_line`: the carved
+//! The stand-in device is the UART level rig of `irq_shared_line`: the
 //! UART line, routed level-triggered and active-high, raised by the UART's
 //! transmit-empty interrupt (`crate::arch::serial::raise_tx_interrupt`). One
 //! binding on it, and then:
@@ -58,7 +58,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         return Err("integration::irq_level_no_false_recovery: no KernelLog descriptor");
     }
     let line = crate::unit::hw::isolate_irq_id(ctx, UART_IRQ)
-        .ok_or("integration::irq_level_no_false_recovery: cannot carve the UART line")?;
+        .ok_or("integration::irq_level_no_false_recovery: cannot derive the UART line")?;
     let result = cap_derive(line, RIGHTS_ALL)
         .map_err(|_| "integration::irq_level_no_false_recovery: cap_derive failed")
         .and_then(|holder| {

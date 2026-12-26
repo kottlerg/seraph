@@ -112,9 +112,9 @@
 //! a read of the bootstrap bundle's header from the root filesystem succeeds.
 //! Without an IOMMU confining the device the phase is skipped.
 //!
-//! The IOMMU no-answer phase stops every thread of the IOMMU driver through
-//! the debug authority, so it holds devmgr's next request and never answers.
-//! devmgr must destroy that instance once its answer bound
+//! The IOMMU no-answer phase suspends every thread of the IOMMU driver
+//! through the debug authority, so it holds devmgr's next request and never
+//! answers. devmgr must destroy that instance once its answer bound
 //! (`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`) has passed and start another, and
 //! the fixture's DMA probe and interrupt probe, asked while no instance
 //! answers, must pass against the new one. Without an IOMMU confining the
@@ -149,6 +149,7 @@ use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
 use crate::phases::drivers::DEVICE_WAIT_MS;
 use crate::runner::Phase;
+use crate::suspend::Suspended;
 
 /// What a phase that needs the test-only devices or class files says when
 /// they are missing.
@@ -1577,16 +1578,17 @@ fn iommu_no_answer_phase(caps: &Caps)
         "{PHASE}: ATTACH_PROCESS lists no thread of the IOMMU driver"
     );
     let begun = Instant::now();
-    for thread in threads
-    {
-        syscall::thread_stop(thread)
-            .unwrap_or_else(|e| panic!("{PHASE}: stopping a thread of the IOMMU driver ({e})"));
-        let _ = syscall::cap_delete(thread);
-    }
+    let suspended = Suspended::new(&threads, PHASE);
 
     // The fixture's map waits in devmgr for the instance that answers it.
     assert_dma_probe(caps, PHASE);
     let took = begun.elapsed();
+    // Their process is gone, so none of them runs on.
+    drop(suspended);
+    for thread in threads
+    {
+        let _ = syscall::cap_delete(thread);
+    }
     let now = super::crash::badges_named(authority, name);
     assert!(
         !now.is_empty() && !now.contains(&stopped),

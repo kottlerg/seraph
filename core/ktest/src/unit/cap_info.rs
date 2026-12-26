@@ -22,15 +22,15 @@
 //! - `CAP_INFO_CSPACE_*` against a `CSpace` cap.
 //! - The `InitInfo` RAM Memory descriptors against their caps
 //!   (`ram_descriptors_match_caps`).
-//! - The `RIGHTS_MEM_PHYS` gate on `CAP_INFO_MEMORY_PHYS_BASE` and on the
-//!   `RIGHTS_AS_READ` an address-space retype mints (`phys_base_needs_the_right`).
+//! - The `RIGHTS_MEM_PHYS` gate on `CAP_INFO_MEMORY_PHYS_BASE`
+//!   (`phys_base_needs_the_right`).
 //! - Negative paths: null slot index (`InvalidCapability`) and tag-mismatched
 //!   selector (`InvalidArgument`).
 
 use syscall::{
     MAP_WRITABLE, RIGHTS_ALL, cap_create_aspace, cap_create_cspace, cap_create_endpoint,
     cap_create_notification, cap_delete, cap_derive, cap_info, cap_info_memory_mappings,
-    cap_info_phys_base, mem_map, mem_unmap,
+    cap_info_phys_base, mem_map, mem_unmap, pool_donate,
 };
 use syscall_abi::{
     CAP_INFO_CSPACE_BUDGET, CAP_INFO_CSPACE_CAPACITY, CAP_INFO_CSPACE_USED,
@@ -227,7 +227,7 @@ fn mappings_probe(ctx: &TestContext, memory_cap: u64) -> TestResult
     {
         return Err("cap_info::memory_mappings: an unmapped frame reported mappings");
     }
-    let other = cap_create_aspace(ctx.memory_base, 0, 8)
+    let other = cap_create_aspace(ctx.memory_base, 8)
         .map_err(|_| "cap_info::memory_mappings: cap_create_aspace failed")?;
     // SAFETY: `MAPPINGS_VA` is a scratch VA (crate docs § Scratch VAs) of
     // ktest's address space.
@@ -540,10 +540,7 @@ fn check_mask(cap: u64, expected: u64, what: &'static str) -> TestResult
 /// carries the right, answers; a derivation without it is refused
 /// `InsufficientRights`, alone and with itself as the credential, answers
 /// with the RAM cap as its credential, and a credential that is not a Memory
-/// cap is refused `InvalidCapability`. An `AddressSpace` retyped through the
-/// derivation is minted without `RIGHTS_AS_READ`, so `SYS_ASPACE_QUERY`
-/// cannot translate its pages; one retyped from the RAM cap carries it
-/// (`creation_masks_match_abi`).
+/// cap is refused `InvalidCapability`.
 pub fn phys_base_needs_the_right(ctx: &TestContext) -> TestResult
 {
     let memory = ctx.memory_base;
@@ -551,8 +548,7 @@ pub fn phys_base_needs_the_right(ctx: &TestContext) -> TestResult
         .map_err(|_| "phys_base_needs_the_right: a RAM cap's physical base was refused")?;
     let child = cap_derive(memory, RIGHTS_ALL & !syscall_abi::RIGHTS_MEM_PHYS)
         .map_err(|_| "phys_base_needs_the_right: cap_derive without PHYS failed")?;
-    let r = phys_gate_on(child, memory, base, ctx.aspace_cap)
-        .and_then(|()| aspace_read_follows_phys(child));
+    let r = phys_gate_on(child, memory, base, ctx.aspace_cap);
     cap_delete(child).map_err(|_| "phys_base_needs_the_right: cap_delete of the derivation")?;
     r
 }
@@ -582,26 +578,6 @@ fn phys_gate_on(child: u64, memory: u64, base: u64, other: u64) -> TestResult
     Ok(())
 }
 
-/// [`phys_base_needs_the_right`]'s address-space check: a retype through
-/// `child`, which lacks `RIGHTS_MEM_PHYS`, mints no `RIGHTS_AS_READ`.
-fn aspace_read_follows_phys(child: u64) -> TestResult
-{
-    let aspace = cap_create_aspace(child, 0, 4)
-        .map_err(|_| "phys_base_needs_the_right: cap_create_aspace through the derivation")?;
-    let rights = cap_info(aspace, CAP_INFO_TAG_RIGHTS).map(|v| unpack_tag_rights(v).1);
-    cap_delete(aspace).map_err(|_| "phys_base_needs_the_right: cap_delete of the aspace")?;
-    let rights = rights.map_err(|_| "phys_base_needs_the_right: TAG_RIGHTS of the aspace")?;
-    if u64::from(rights) & syscall_abi::RIGHTS_AS_READ != 0
-    {
-        return Err("phys_base_needs_the_right: an aspace retyped without PHYS carries READ");
-    }
-    if u64::from(rights) & syscall_abi::RIGHTS_AS_MAP == 0
-    {
-        return Err("phys_base_needs_the_right: an aspace retyped without PHYS lacks MAP");
-    }
-    Ok(())
-}
-
 /// `creation_masks_match_abi` tail: the aspace/cspace/thread arms.
 ///
 /// The aspace and cspace must outlive the thread bound to them, so their
@@ -610,14 +586,11 @@ fn aspace_read_follows_phys(child: u64) -> TestResult
 /// `creation_masks_match_abi`).
 fn bound_creation_masks(ctx: &TestContext) -> TestResult
 {
-    let aspace = syscall::cap_create_aspace(ctx.memory_base, 0, 4)
+    let aspace = syscall::cap_create_aspace(ctx.memory_base, 4)
         .map_err(|_| "creation_masks: cap_create_aspace failed")?;
     let r = check_mask(
         aspace,
-        syscall_abi::RIGHTS_AS_MAP
-            | syscall_abi::RIGHTS_AS_READ
-            | syscall_abi::RIGHTS_AS_CONTROL
-            | syscall_abi::RIGHTS_AS_HOLD,
+        syscall_abi::RIGHTS_AS_MAP | syscall_abi::RIGHTS_AS_CONTROL | syscall_abi::RIGHTS_AS_HOLD,
         "creation_masks: address space mint mask mismatch",
     );
     if r.is_err()
@@ -626,7 +599,7 @@ fn bound_creation_masks(ctx: &TestContext) -> TestResult
         return r;
     }
 
-    let Ok(cs) = cap_create_cspace(ctx.memory_base, 0, 4)
+    let Ok(cs) = cap_create_cspace(ctx.memory_base, 4)
     else
     {
         cap_delete(aspace).ok();
@@ -649,7 +622,7 @@ fn bound_creation_masks(ctx: &TestContext) -> TestResult
     // Thread bound to the aspace/cspace above; sched cap 0 + priority 0
     // creates at the band floor with no SchedControl. Never started —
     // deleted right after the mask read.
-    let Ok(thread) = syscall::cap_create_thread(ctx.memory_base, aspace, cs, 0, 0)
+    let Ok(thread) = syscall::cap_create_thread(ctx.memory_base, aspace, cs, 0, 0, 0)
     else
     {
         cap_delete(cs).ok();
@@ -676,15 +649,15 @@ fn bound_creation_masks(ctx: &TestContext) -> TestResult
 /// `L2_SIZE`), a fresh `init_pages = 4` cspace (3 pool pages, none consumed)
 /// reports `capacity == 3 × S`, `used == 0`, and `budget == 3` pages.
 /// Inserting one cap draws the first slot page from the pool, so capacity
-/// settles at `3 × S − 1` (slot 0 reserved) with `used == 1`. An
-/// augment-mode donation of 2 pages raises capacity by `2 × S`. The page
+/// settles at `3 × S − 1` (slot 0 reserved) with `used == 1`. A
+/// `pool_donate` of 2 pages raises capacity by `2 × S`. The page
 /// and slot arithmetic follows core/kernel/docs/capability-internals.md
 /// § Page Pools, § Representation, and § Storage: Hybrid Radix Directory.
 pub fn cspace_fields(ctx: &TestContext) -> TestResult
 {
     // Slots per leaf page: the kernel's `L2_SIZE`, published in the ABI.
     const L2_SIZE: u64 = CSPACE_SLOTS_PER_PAGE;
-    let cs = cap_create_cspace(ctx.memory_base, 0, 4).map_err(|_| "cap_create_cspace failed")?;
+    let cs = cap_create_cspace(ctx.memory_base, 4).map_err(|_| "cap_create_cspace failed")?;
 
     let fresh_capacity = cap_info(cs, CAP_INFO_CSPACE_CAPACITY)
         .map_err(|_| "cap_info(cspace, CSPACE_CAPACITY) failed")?;
@@ -715,8 +688,8 @@ pub fn cspace_fields(ctx: &TestContext) -> TestResult
     let after_used = cap_info(cs, CAP_INFO_CSPACE_USED)
         .map_err(|_| "cap_info(CSPACE_USED) after insert failed")?;
 
-    // Augment-mode donation must raise the backed capacity.
-    let augment_ok = cap_create_cspace(ctx.memory_base, cs, 2).is_ok();
+    // A donation must raise the backed capacity.
+    let augment_ok = pool_donate(ctx.memory_base, cs, 2).is_ok();
     let aug_capacity = cap_info(cs, CAP_INFO_CSPACE_CAPACITY)
         .map_err(|_| "cap_info(CSPACE_CAPACITY) after augment failed")?;
 
@@ -745,7 +718,7 @@ pub fn cspace_fields(ctx: &TestContext) -> TestResult
     }
     if !augment_ok
     {
-        return Err("augment-mode cap_create_cspace failed");
+        return Err("cap_info(CSPACE_CAPACITY): pool_donate failed");
     }
     if Some(aug_capacity) != after_capacity.checked_add(2 * L2_SIZE)
     {
@@ -780,32 +753,6 @@ pub fn tag_mismatch_invalid_arg(ctx: &TestContext) -> TestResult
     if err != Err(SyscallError::InvalidArgument as i64)
     {
         return Err("cap_info(notification, MEMORY_SIZE) did not return InvalidArgument");
-    }
-    Ok(())
-}
-
-/// `SYS_CAP_CREATE_CSPACE` rejects a non-zero arg3 with `InvalidArgument`.
-///
-/// arg3 carried the removed `max_slots` quota; it is reserved and must be
-/// zero in both create and augment modes. The 3-arg `cap_create_cspace`
-/// wrapper always passes 0, so the probe issues the raw entry point.
-pub fn cspace_create_rejects_nonzero_arg3(ctx: &TestContext) -> TestResult
-{
-    // Create-mode with arg3 = 1.
-    let ret = syscall::raw_cap_create_cspace(ctx.memory_base, 0, 4, 1);
-    if ret != SyscallError::InvalidArgument as i64
-    {
-        return Err("create-mode arg3 != 0 was not rejected with InvalidArgument");
-    }
-
-    // Augment-mode with arg3 = 1 against a valid target.
-    let cs = cap_create_cspace(ctx.memory_base, 0, 2)
-        .map_err(|_| "cap_create_cspace for augment-arg3 probe failed")?;
-    let ret = syscall::raw_cap_create_cspace(ctx.memory_base, cs, 2, 1);
-    cap_delete(cs).map_err(|_| "cap_delete(cspace) failed")?;
-    if ret != SyscallError::InvalidArgument as i64
-    {
-        return Err("augment-mode arg3 != 0 was not rejected with InvalidArgument");
     }
     Ok(())
 }

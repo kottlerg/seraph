@@ -179,13 +179,14 @@ pub unsafe fn populate_kernel_mmio(
     // what the firmware tables actually provided so a refusal is
     // diagnosable from the boot log.
     crate::bprintln!(
-        "[--------] boot: hart caps: timebase-frequency={} Hz, sstc={}, svpbmt={}, svinval={}, svnapot={}, ssaia={}",
+        "[--------] boot: hart caps: timebase-frequency={} Hz, sstc={}, svpbmt={}, svinval={}, svnapot={}, ssaia={}, zicfiss={}",
         km.timebase_freq,
         km.hart_caps & boot_protocol::HART_CAP_SSTC != 0,
         km.hart_caps & boot_protocol::HART_CAP_SVPBMT != 0,
         km.hart_caps & boot_protocol::HART_CAP_SVINVAL != 0,
         km.hart_caps & boot_protocol::HART_CAP_SVNAPOT != 0,
-        km.hart_caps & boot_protocol::HART_CAP_SSAIA != 0
+        km.hart_caps & boot_protocol::HART_CAP_SSAIA != 0,
+        km.hart_caps & boot_protocol::HART_CAP_ZICFISS != 0
     );
     for aplic in km.aplics.as_slice()
     {

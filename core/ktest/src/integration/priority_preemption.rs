@@ -119,7 +119,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "priority_preemption: cap_create_notification (done) failed")?;
 
     // ── Hog: spawn at a fair level, pin to CPU 0. ─────────────────────────────
-    let mut hog = crate::spawn::new_child_at(ctx, sched_cap, HOG_PRIORITY)
+    let mut hog = crate::spawn::new_child_at(ctx, sched_cap, HOG_PRIORITY, 0)
         .map_err(|_| "priority_preemption: spawn::new_child_at (hog) failed")?;
     let hog_done = cap_copy(done, hog.cs, RIGHTS_NOTIFY)
         .map_err(|_| "priority_preemption: cap_copy hog_done failed")?;
@@ -135,7 +135,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     thread_sleep(20).map_err(|_| "priority_preemption: sleep after hog failed")?;
 
     // ── Elevated: spawn at the lowest RT level, pin to CPU 0. ────────────────
-    let mut elevated = crate::spawn::new_child_at(ctx, sched_cap, RT_PRIORITY)
+    let mut elevated = crate::spawn::new_child_at(ctx, sched_cap, RT_PRIORITY, 0)
         .map_err(|_| "priority_preemption: spawn::new_child_at (elevated) failed")?;
     let elevated_done = cap_copy(done, elevated.cs, RIGHTS_NOTIFY)
         .map_err(|_| "priority_preemption: cap_copy elevated_done failed")?;

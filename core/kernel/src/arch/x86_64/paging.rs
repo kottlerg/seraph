@@ -3034,6 +3034,35 @@ mod tests
         assert!(!pte.is_present());
     }
 
+    // The defect caught: a direct-map entry with the Global bit (bit 8), which
+    // the CR3 reload that is `flush_all_contexts` without tagged TLBs leaves in
+    // the TLB, so a CPU the guard epoch says is up to date would keep a stale
+    // translation (`mm::stack_guard`).
+    #[test]
+    fn no_entry_the_kernel_builds_is_global()
+    {
+        const GLOBAL: u64 = 1 << 8;
+        for cache in [CacheMode::WriteBack, CacheMode::Uncacheable]
+        {
+            for (writable, executable) in [(false, false), (false, true), (true, false)]
+            {
+                let flags = PageFlags {
+                    readable: true,
+                    writable,
+                    executable,
+                    cache,
+                };
+                assert_eq!(PageTableEntry::new_page(0x3000, flags).0 & GLOBAL, 0);
+                assert_eq!(
+                    PageTableEntry::new_large_page(0x20_0000, flags).0 & GLOBAL,
+                    0
+                );
+            }
+        }
+        assert_eq!(PageTableEntry::new_table(0x3000).0 & GLOBAL, 0);
+        assert_eq!(PageTableEntry::new_shadow_stack_page(0x3000).0 & GLOBAL, 0);
+    }
+
     // ── Shadow stacks ─────────────────────────────────────────────────────────
 
     // The defect caught: a shadow-stack leaf that an ordinary store can write

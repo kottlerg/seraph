@@ -86,7 +86,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 
     // Receive the fault and verify it is the expected illegal-instruction
     // exception (not a VM fault).
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "fault_exception_redirect: ipc_recv failed")?;
     if msg.label != FAULT_LABEL || msg.badge != FAULT_BADGE
@@ -106,7 +106,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     // Read the fault-blocked thread's registers and confirm the captured IP in
     // the message matches the register frame.
     let mut reg_buf = [0u8; BUF];
-    thread_read_regs(child.th, &mut reg_buf[..BUF])
+    thread_read_regs(child.th, 0, &mut reg_buf)
         .map_err(|_| "fault_exception_redirect: thread_read_regs failed")?;
     let ip = u64::from_le_bytes(
         reg_buf[IP_OFFSET..IP_OFFSET + 8]
@@ -131,7 +131,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     unsafe { thread_write_regs(child.th, &reg_buf[..BUF]) }
         .map_err(|_| "fault_exception_redirect: thread_write_regs failed")?;
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
         .map_err(|_| "fault_exception_redirect: ipc_reply(RESUME) failed")?;
 

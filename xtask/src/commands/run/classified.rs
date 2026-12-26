@@ -298,6 +298,7 @@ fn run_waves(
             let mem_mib = args.launch.mem;
             let riscv_mmu = args.launch.riscv_mmu;
             let riscv_zkr = args.launch.riscv_zkr;
+            let riscv_zicfiss = args.launch.riscv_zicfiss;
             let idle_wait = args.launch.idle_wait;
             let x86_paging = args.launch.x86_paging;
             let x86_shadow_stack = args.launch.x86_shadow_stack;
@@ -385,6 +386,7 @@ fn run_waves(
                     incoming: None,
                     riscv_mmu,
                     riscv_zkr,
+                    riscv_zicfiss,
                     idle_wait,
                     x86_paging,
                     x86_shadow_stack,
@@ -2877,11 +2879,11 @@ mod tests
     fn a_focused_ktest_image_runs_only_when_accepted_and_on_its_own_marker()
     {
         let ktest = [ImageHarness::Ktest];
-        let focused = image_selection(&ktest, Some("stress::stop_"));
-        assert_eq!(focused, Some("stress::stop_"));
+        let focused = image_selection(&ktest, Some("stress::waiter_"));
+        assert_eq!(focused, Some("stress::waiter_"));
         // The record of a focused ktest focuses no image that boots another harness.
         assert_eq!(
-            image_selection(&[ImageHarness::Svctest], Some("stress::stop_")),
+            image_selection(&[ImageHarness::Svctest], Some("stress::waiter_")),
             None
         );
 
@@ -2889,7 +2891,7 @@ mod tests
             .unwrap_err()
             .to_string();
         assert!(
-            refused.contains("--ktest-only-ok") && refused.contains("stress::stop_"),
+            refused.contains("--ktest-only-ok") && refused.contains("stress::waiter_"),
             "{refused}"
         );
         let unfocused = check_focus(None, KtestFocus::Selected, false)

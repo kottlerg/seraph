@@ -6,8 +6,9 @@
 //! Integration: copies of a range-capability lineage, the `CSpace` arena that
 //! funds them, and a funded copy that outlives its funder.
 //!
-//! Takes a fresh lineage root (`crate::arch::fresh_range_root`: an `IoPort`
-//! split on x86-64, an `Mmio` split on riscv64) and checks, in order:
+//! Takes a fresh lineage root (`crate::arch::fresh_range_root`: a child over
+//! part of an `IoPort` cap on x86-64, of an `Mmio` cap on riscv64) and checks,
+//! in order:
 //!
 //! 1. [`COPIES`] copies, twice the former fixed per-lineage limit and one
 //!    more, derive from the root or from a copy; deleting the root while they
@@ -27,7 +28,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use syscall::{
     cap_copy, cap_create_cspace, cap_create_notification, cap_create_thread, cap_delete,
-    cap_derive, cap_info, notification_wait,
+    cap_derive, cap_info, notification_wait, pool_donate,
 };
 use syscall_abi::{CAP_INFO_MEMORY_AVAILABLE, RIGHTS_ALL, SyscallError};
 
@@ -59,7 +60,7 @@ extern "C" fn mover_entry(_arg: u64) -> !
 {
     let copy = MOVER_COPY.load(Ordering::Acquire);
     let dest = MOVER_DEST.load(Ordering::Acquire);
-    if let Ok(h) = syscall::cap_move(copy, dest, 0)
+    if let Ok(h) = syscall::cap_move(copy, dest)
     {
         MOVED.store(MOVED_OK | h, Ordering::Release);
     }
@@ -121,7 +122,7 @@ fn many_copies(root: u64, copies: &mut [u64; COPIES], made: &mut usize) -> TestR
 fn funded_by_destination(ctx: &TestContext, source: u64) -> TestResult
 {
     // One pool page: the copy's body takes it, and its slot has none.
-    let cs = cap_create_cspace(ctx.memory_base, 0, 2)
+    let cs = cap_create_cspace(ctx.memory_base, 2)
         .map_err(|_| "integration::range_copy_lineage: cap_create_cspace failed")?;
     let frame = crate::frame_pool::FrameGuard::new(ctx.aspace_cap);
     let result = match frame
@@ -139,7 +140,7 @@ fn outlives_funder(ctx: &TestContext, source: u64, cs: u64, frame: u64) -> TestR
     {
         return Err("integration::range_copy_lineage: an unfunded copy was not refused");
     }
-    cap_create_cspace(frame, cs, 1)
+    pool_donate(frame, cs, 1)
         .map_err(|_| "integration::range_copy_lineage: augment of the funding CSpace failed")?;
     let copy = cap_copy(source, cs, RIGHTS_ALL)
         .map_err(|_| "integration::range_copy_lineage: a funded copy was refused")?;
@@ -182,7 +183,7 @@ fn move_out(ctx: &TestContext, cs: u64, copy: u64) -> Result<u64, &'static str>
     let result = (|| {
         let child_done = cap_copy(done, cs, syscall_abi::RIGHTS_NTF_NOTIFY)
             .map_err(|_| "integration::range_copy_lineage: cap_copy(done) failed")?;
-        let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0)
+        let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, cs, 0, 0, 0)
             .map_err(|_| "integration::range_copy_lineage: cap_create_thread failed")?;
         let mut guard = crate::spawn::SpawnedChild { th, cs: 0 };
         MOVED.store(0, Ordering::Relaxed);

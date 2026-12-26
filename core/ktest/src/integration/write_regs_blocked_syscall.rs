@@ -3,18 +3,19 @@
 
 // core/ktest/src/integration/write_regs_blocked_syscall.rs
 
-//! Integration: a thread stopped while blocked inside a syscall has its
-//! register frame edited from another CPU, and the edit survives the blocked
-//! syscall's own return.
+//! Integration: a thread blocked inside a syscall has its register frame read
+//! from another CPU, and edited there once an upcall has cancelled the block,
+//! and the edit takes effect.
 //!
 //! A thread blocked in a syscall leaves the frame it entered with published
-//! as its `trap_frame`. While it is `Stopped`, `SYS_THREAD_READ_REGS` and
-//! `SYS_THREAD_WRITE_REGS` on another CPU read and rewrite that frame; on
-//! restart the blocked syscall returns `Interrupted`, writing its return
-//! value into the same frame, and the thread resumes from it. The syscall
-//! dispatcher and the trap entries therefore hold the frame only as a raw
-//! pointer, deriving a reference for each access that cannot block, so their
-//! accesses never overlap the foreign ones (`syscall::UserFrame` in
+//! as its `trap_frame`. While it is blocked, `SYS_THREAD_READ_REGS` on another
+//! CPU reads that frame. A posted upcall cancels the block: the syscall returns
+//! `Interrupted`, writing its return value into the same frame, and delivers the
+//! upcall at its return, where the thread waits for the reply and
+//! `SYS_THREAD_WRITE_REGS` on another CPU rewrites the frame it resumes from.
+//! The syscall dispatcher and the trap entries therefore hold the frame only as
+//! a raw pointer, deriving a reference for each access that cannot block, so
+//! their accesses never overlap the foreign ones (`syscall::UserFrame` in
 //! core/kernel/src/syscall/mod.rs; riscv64 `trap_dispatch` and
 //! `redirect_user_fault`; core/kernel/docs/arch-interface.md § `trap_frame`,
 //! the aliasing model). Before that model the handlers held a `&mut
@@ -25,62 +26,57 @@
 //! code may happen to behave either way, and no assertion can see a borrow.
 //! What this cell pins is the behaviour the frame model must preserve, which
 //! a compiler exploiting a live `&mut` across the block is free to break: a
-//! foreign edit of the frame of a thread blocked in a syscall takes effect
-//! on its resume. The edit changes the instruction pointer (the syscall
-//! returns into [`redirected_entry`] instead of its call site; on riscv64 the
-//! dispatcher re-reads `sepc` after the block instead of advancing a copy past
-//! the `ecall`) and the second C-argument register, which no failed syscall
-//! return writes (`rsi` on x86-64; `a1` on riscv64, the secondary return
-//! register written only on success). The syscall's return-value write must
-//! leave both edits in place, so [`redirected_entry`] receives the edited
-//! argument.
+//! foreign edit of the frame of a thread waiting inside the dispatcher takes
+//! effect on its resume. The edit changes the instruction pointer (the syscall
+//! returns into [`redirected_entry`] instead of its call site) and the second
+//! C-argument register (`rsi` on x86-64; `a1` on riscv64), and nothing the
+//! dispatcher does after the wait may write either, so [`redirected_entry`]
+//! receives the edited argument.
 //!
 //! A child pinned to CPU 1 loops: it reports that it is about to block, then
 //! blocks in one of three syscalls, rotating by round: an untimed
 //! `notification_wait`, an `ipc_recv` no one calls, and a long
 //! `thread_sleep`. The controller, pinned to CPU 0, runs [`ROUNDS`] rounds:
-//! it waits (bounded) for the report, stops the child, and reads its frame.
-//! The syscall-number register (`rax` on x86-64, which the dispatcher
-//! overwrites only on exit; `a7` on riscv64) must name the round's blocking
-//! syscall, which places the stop inside that syscall or at its entry
-//! instruction; a stop that landed earlier restarts the child unchanged and
-//! retries after 1 ms, bounded. The controller then points the instruction
-//! pointer at [`redirected_entry`] and the stack pointer at the top of the
-//! child's stack, writes the round's token into the argument register,
-//! publishes the round and the next round's syscall, writes the frame back,
-//! and restarts the child. It waits (bounded) for the child to record the
-//! round and the token, which it can learn only by entering
-//! [`redirected_entry`] afresh with the edited frame. Required: every round's
-//! stop lands in its syscall within the bound, every redirect records its
-//! round and its token, no blocking call ever returns to its call site (each
-//! is cancelled by the stop and resumed elsewhere), and the child, once
-//! deleted, has used at most half its `ChildStack`: a redirect that left the
-//! abandoned frames in place would grow the stack a frame a round, past its
-//! base into its guard, where the child faults.
+//! it waits (bounded) for the report, then until the child's registers read as
+//! those of a thread blocked in the round's syscall, checks that a write of
+//! them is refused with `InvalidState`, and suspends the child by an upcall
+//! ([`Suspender`]). It then points the instruction pointer at
+//! [`redirected_entry`] and the stack pointer at the top of the child's stack,
+//! writes the round's token into the argument register, publishes the round and
+//! the next round's syscall, writes the frame back, and resumes the child. It
+//! waits (bounded) for the child to record the round and the token, which it can
+//! learn only by entering [`redirected_entry`] afresh with the edited frame.
+//! Required: every redirect records its round and its token, no blocking call
+//! ever returns to its call site (each is cancelled by the upcall and resumed
+//! elsewhere), and the child, once deleted, has used at most half its
+//! `ChildStack`: a redirect that left the abandoned frames in place would grow
+//! the stack a frame a round, past its base into its guard, where the child
+//! faults.
 //!
 //! Needs **≥ 2 CPUs**.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use syscall::{
-    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, ipc_buffer_set,
-    notification_send, notification_wait, system_info, thread_read_regs, thread_set_affinity,
-    thread_sleep, thread_start, thread_stop, thread_write_regs, thread_yield,
+    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, notification_send,
+    notification_wait, system_info, thread_read_regs, thread_set_affinity, thread_sleep,
+    thread_write_regs, thread_yield,
 };
 use syscall_abi::{
     RIGHTS_EP_RECEIVE, SYS_IPC_RECV, SYS_NOTIFICATION_WAIT, SYS_THREAD_SLEEP, SyscallError,
     SystemInfoType,
 };
 
-use crate::arch::{ARG1_OFFSET, SYSCALL_NR_OFFSET};
+use crate::arch::ARG1_OFFSET;
 use crate::spawn::SpawnedChild;
 use crate::tally::{BadTally, await_report, log_error};
+use crate::upcall::Suspender;
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
 /// This cell's log name.
 const CELL: &str = "integration::write_regs_blocked_syscall";
 
-/// Rounds of block, stop, edit, and restart, rotating over the three
+/// Rounds of block, suspend, edit, and resume, rotating over the three
 /// blocking syscalls.
 const ROUNDS: u32 = 30;
 
@@ -97,15 +93,15 @@ const KIND_RECV: u32 = 1;
 const KIND_SLEEP: u32 = 2;
 const KINDS: u32 = 3;
 
-/// The sleep kind's duration: far past any round, so only the stop ends it.
+/// The sleep kind's duration: far past any round, so only the upcall ends it.
 const LONG_SLEEP_MS: u64 = 60_000;
 
 /// The child is about to block.
 const BIT_BLOCKING: u64 = 1 << 0;
 
-/// Bound on the retries of a stop that landed before the round's syscall,
-/// in 1 ms steps. Applied through [`crate::scaled_polls`].
-const PROBE_TRIES: u32 = 1000;
+/// Bound on the wait for the child to block in the round's syscall, in 1 ms
+/// polls. Applied through [`crate::scaled_polls`].
+const BLOCK_POLLS: u32 = 1000;
 
 /// Bound on the wait for a redirected child to record its round, in 1 ms
 /// polls. Applied through [`crate::scaled_polls`].
@@ -129,7 +125,7 @@ static CHILD_DONE: AtomicU64 = AtomicU64::new(0);
 /// The blocking syscall the child enters next ([`KIND_NOTIFICATION`],
 /// [`KIND_RECV`], or [`KIND_SLEEP`]).
 static KIND: AtomicU32 = AtomicU32::new(KIND_NOTIFICATION);
-/// The round the controller publishes before restarting an edited child.
+/// The round the controller publishes before resuming an edited child.
 static ROUND: AtomicU32 = AtomicU32::new(0);
 /// The round, and the token, the child last read on entering
 /// [`redirected_entry`]; rounds count from 1, so 0 is no redirect yet.
@@ -138,7 +134,7 @@ static TOKEN_SEEN: AtomicU64 = AtomicU64::new(0);
 /// Blocking calls that returned to their call site (with their result).
 static RETURNED: BadTally = BadTally::new();
 
-/// The child's IPC buffer page (its `ipc_recv` needs one registered).
+/// The child's IPC buffer page (its `ipc_recv` needs one).
 #[repr(C, align(4096))]
 struct IpcBufPage([u64; 512]);
 // Used only by this cell's single child.
@@ -162,8 +158,8 @@ pub fn run(ctx: &TestContext) -> TestResult
     }
     TOKEN_SEEN.store(0, Ordering::Release);
     KIND.store(kind_of(1), Ordering::Release);
-    // The yield moves the controller onto its CPU now, so every stop comes
-    // from another CPU than the child's.
+    // The yield moves the controller onto its CPU now, so every access
+    // to the child's frame comes from another CPU than the child's.
     let result = thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
         .map_err(|_| "integration::write_regs_blocked_syscall: pin controller failed")
         .and_then(|()| {
@@ -176,7 +172,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     restore?;
     RETURNED.check(
         CELL,
-        "integration::write_regs_blocked_syscall: a stopped blocking call returned to its call \
+        "integration::write_regs_blocked_syscall: a cancelled blocking call returned to its call \
          site instead of the edited instruction pointer",
     )
 }
@@ -242,8 +238,10 @@ fn scenario(ctx: &TestContext) -> TestResult
 /// the child.
 fn with_child(ctx: &TestContext, parts: &Parts) -> TestResult
 {
-    let child = spawn::new_child(ctx)
+    let child = spawn::new_child_with_buffer(ctx, core::ptr::addr_of!(CHILD_IPC_BUF) as u64)
         .map_err(|_| "integration::write_regs_blocked_syscall: spawn::new_child failed")?;
+    // Dropped after `release` has deleted the child.
+    let suspender = Suspender::new(ctx, child.th)?;
     let ran = publish_handles(&child, parts)
         .and_then(|()| {
             // SAFETY: `CHILD_STACK` is a static stack, reached only through `addr_of!`.
@@ -254,7 +252,7 @@ fn with_child(ctx: &TestContext, parts: &Parts) -> TestResult
                 spawn::configure_and_start_pinned(&child, child_entry, stack_top, 0, CHILD_CPU)
             }
         })
-        .and_then(|()| rounds(&child, parts.done));
+        .and_then(|()| rounds(&child, &suspender, parts.done));
     let released = release(child);
     ran?;
     released?;
@@ -299,7 +297,7 @@ fn publish_handles(child: &SpawnedChild, parts: &Parts) -> TestResult
 }
 
 /// Run [`ROUNDS`] rounds, stopping at the first that fails.
-fn rounds(child: &SpawnedChild, done: u64) -> TestResult
+fn rounds(child: &SpawnedChild, suspender: &Suspender, done: u64) -> TestResult
 {
     for round in 1..=ROUNDS
     {
@@ -310,53 +308,61 @@ fn rounds(child: &SpawnedChild, done: u64) -> TestResult
             BIT_BLOCKING,
             "integration::write_regs_blocked_syscall: the child never reported blocking",
         )?;
-        let mut regs = stop_in_syscall(child, kind_of(round))?;
-        edit_and_restart(child, round, &mut regs)?;
+        suspend_in_syscall(child, suspender, kind_of(round))?;
+        edit_and_resume(child, suspender, round)?;
         await_redirect(child, round)?;
     }
     Ok(())
 }
 
-/// Stop the child and read its frame until the frame shows it inside (or at
-/// the entry of) the syscall of `kind`; a stop that landed earlier restarts
-/// the child unchanged and retries after 1 ms, at most the scaled
-/// [`PROBE_TRIES`] times. Returns the frame, the child left stopped.
-fn stop_in_syscall(child: &SpawnedChild, kind: u32) -> Result<[u8; BUF], &'static str>
+/// Read the register frame of the child, which is blocked or suspended.
+fn read_frame(child: &SpawnedChild) -> Result<[u8; BUF], &'static str>
 {
-    let want = syscall_nr_of(kind);
-    for _ in 0..crate::scaled_polls(PROBE_TRIES)
-    {
-        thread_stop(child.th).map_err(|e| {
-            log_error(
-                "integration::write_regs_blocked_syscall thread_stop error=",
-                e,
-            );
-            "integration::write_regs_blocked_syscall: thread_stop of the child failed"
-        })?;
-        let mut regs = [0u8; BUF];
-        thread_read_regs(child.th, &mut regs[..BUF]).map_err(|e| {
-            log_error(
-                "integration::write_regs_blocked_syscall thread_read_regs error=",
-                e,
-            );
-            "integration::write_regs_blocked_syscall: thread_read_regs refused the stopped child"
-        })?;
-        if read_word(&regs, SYSCALL_NR_OFFSET)? == want
-        {
-            return Ok(regs);
-        }
-        thread_start(child.th)
-            .map_err(|_| "integration::write_regs_blocked_syscall: restart after probe failed")?;
-        let _ = thread_sleep(1);
-    }
-    Err("integration::write_regs_blocked_syscall: no stop landed in the blocking syscall")
+    let mut regs = [0u8; BUF];
+    thread_read_regs(child.th, 0, &mut regs).map_err(|e| {
+        log_error(
+            "integration::write_regs_blocked_syscall thread_read_regs error=",
+            e,
+        );
+        "integration::write_regs_blocked_syscall: thread_read_regs refused the child"
+    })?;
+    Ok(regs)
 }
 
-/// Point the stopped child's instruction pointer at [`redirected_entry`],
-/// write `round`'s token into the argument register, publish the round and
-/// the next round's syscall, write the frame back, and restart the child.
-fn edit_and_restart(child: &SpawnedChild, round: u32, regs: &mut [u8; BUF]) -> TestResult
+/// Wait until the child blocks in the syscall of `kind`, check that a write of
+/// its frame is refused there, and suspend it by an upcall, which cancels the
+/// block and which this thread receives.
+fn suspend_in_syscall(child: &SpawnedChild, suspender: &Suspender, kind: u32) -> TestResult
 {
+    spawn::wait_until_in_syscall(
+        child.th,
+        syscall_nr_of(kind),
+        crate::scaled_polls(BLOCK_POLLS),
+    )
+    .map_err(
+        |_| "integration::write_regs_blocked_syscall: the child never blocked in its syscall",
+    )?;
+    let regs = read_frame(child)?;
+    // SAFETY: the kernel refuses the write (the check below); were it made, the
+    // file is the child's own frame, read back unchanged.
+    let wrote = unsafe { thread_write_regs(child.th, &regs) };
+    if wrote != Err(SyscallError::InvalidState as i64)
+    {
+        return Err(
+            "integration::write_regs_blocked_syscall: a write of the blocked child's registers was \
+             not refused with InvalidState",
+        );
+    }
+    suspender.suspend(child.th)?;
+    suspender.receive()
+}
+
+/// Point the suspended child's instruction pointer at [`redirected_entry`],
+/// write `round`'s token into the argument register, publish the round and
+/// the next round's syscall, write the frame back, and resume the child.
+fn edit_and_resume(child: &SpawnedChild, suspender: &Suspender, round: u32) -> TestResult
+{
+    let mut regs = read_frame(child)?;
     ROUND.store(round, Ordering::Release);
     let next_round = round
         .checked_add(1)
@@ -372,17 +378,16 @@ fn edit_and_restart(child: &SpawnedChild, round: u32, regs: &mut [u8; BUF]) -> T
     // an `extern "C"` entry that never returns and needs nothing of the
     // abandoned frames, with the stack pointer at the entry ABI's alignment
     // below the top of `CHILD_STACK`, the child's own `ChildStack`; the child
-    // is stopped, so no code runs on those frames again, and it resumes on code
+    // is suspended, so no code runs on those frames again, and it resumes on code
     // and a stack it owns.
-    unsafe { thread_write_regs(child.th, &regs[..BUF]) }.map_err(|e| {
+    unsafe { thread_write_regs(child.th, &regs) }.map_err(|e| {
         log_error(
             "integration::write_regs_blocked_syscall thread_write_regs error=",
             e,
         );
-        "integration::write_regs_blocked_syscall: thread_write_regs refused the stopped child"
+        "integration::write_regs_blocked_syscall: thread_write_regs refused the suspended child"
     })?;
-    thread_start(child.th)
-        .map_err(|_| "integration::write_regs_blocked_syscall: restart of the edited child failed")
+    suspender.resume()
 }
 
 /// Wait (at most the scaled [`REDIRECT_POLLS`] 1 ms polls) for the child to
@@ -415,25 +420,12 @@ fn await_redirect(child: &SpawnedChild, round: u32) -> TestResult
     Err("integration::write_regs_blocked_syscall: the edited instruction pointer never took effect")
 }
 
-/// Read the little-endian word at `offset` of a register file.
-fn read_word(regs: &[u8; BUF], offset: usize) -> Result<u64, &'static str>
-{
-    crate::spawn::reg_word(regs, offset)
-}
-
-/// Stop the child, so its deletion tears down a thread off its CPU, then
-/// delete its Thread and `CSpace` caps. A stop refused with `InvalidState`
-/// finds the child already stopped (a failed round) or dead.
+/// Delete the child's Thread and `CSpace` caps.
 fn release(mut child: SpawnedChild) -> TestResult
 {
-    let stopped = match thread_stop(child.th)
-    {
-        Ok(()) => true,
-        Err(e) => e == SyscallError::InvalidState as i64,
-    };
     let thread_deleted = child.delete_thread().is_ok();
     let cspace_deleted = child.delete_cspace().is_ok();
-    if stopped && thread_deleted && cspace_deleted
+    if thread_deleted && cspace_deleted
     {
         Ok(())
     }
@@ -443,28 +435,20 @@ fn release(mut child: SpawnedChild) -> TestResult
     }
 }
 
-/// Child entry: register the IPC buffer, then block in a loop.
+/// Child entry: block in a loop.
 extern "C" fn child_entry(_arg: u64) -> !
 {
-    let buf = core::ptr::addr_of_mut!(CHILD_IPC_BUF).cast::<u64>();
-    // SAFETY: `buf` is this thread's own page-aligned IPC page (the static above),
-    // registered by one thread at a time; no Rust object lives in it, and the
-    // thread reaches it only through the raw `buf` pointer.
-    if let Err(e) = unsafe { ipc_buffer_set(buf as u64) }
-    {
-        RETURNED.record_error(e);
-    }
     block_loop()
 }
 
-/// Redirect target, entered on resume from a stopped blocking call with the
+/// Redirect target, entered on resume from a cancelled blocking call with the
 /// edited frame: `token` arrives in the second argument register the
 /// controller wrote (the first carries whatever the frame held: the failed
 /// syscall's return value on riscv64). Records the round the controller
 /// published and the token, then blocks again. Each redirect enters this at
 /// the top of `CHILD_STACK` (`spawn::redirect_to_entry_at`), abandoning the
-/// frames the child was stopped in, so the child's stack holds one call chain
-/// whatever the round count. A redirect on the stopped stack pointer instead
+/// frames the child was suspended in, so the child's stack holds one call chain
+/// whatever the round count. A redirect on the child's own stack pointer instead
 /// would add a `block_loop` frame each round, and [`ROUNDS`] of those
 /// overflow a `ChildStack` in a debug build.
 extern "C" fn redirected_entry(_arg0: u64, token: u64) -> !
@@ -475,7 +459,7 @@ extern "C" fn redirected_entry(_arg0: u64, token: u64) -> !
 }
 
 /// Report blocking, then block in the published syscall. Every block is
-/// ended by the controller's stop and resumed in [`redirected_entry`], so a
+/// ended by the controller's upcall and resumed in [`redirected_entry`], so a
 /// call that returns here is recorded as a failure; the loop then reports
 /// and blocks again.
 fn block_loop() -> !
@@ -489,7 +473,7 @@ fn block_loop() -> !
             KIND_RECV =>
             {
                 let buf = core::ptr::addr_of_mut!(CHILD_IPC_BUF).cast::<u64>();
-                // SAFETY: buf is this thread's registered IPC buffer.
+                // SAFETY: buf is this thread's IPC buffer.
                 unsafe { ipc::ipc_recv(CHILD_EP.load(Ordering::Acquire), buf) }.map(|m| m.label)
             }
             KIND_SLEEP => thread_sleep(LONG_SLEEP_MS).map(|()| 0),

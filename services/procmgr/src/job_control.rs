@@ -7,8 +7,9 @@
 //! interrupt, the observers, the event queue and the stated end
 //! (`procmgr_labels::STOP`, `CONTINUE`, `STOP_SELF`, `INTERRUPT`,
 //! `OBSERVE`, `TAKE_EVENTS`, `EXIT_AS`; docs/process-lifecycle.md § Jobs
-//! and Job Control), and the transitions of a process's holds a stop and a
-//! capture share (§ Stop and Capture Holds). A verb on a handle naming a job
+//! and Job Control), and the transitions of a process's holds a stop, a
+//! capture and a crash dump share (`procmgr_labels::HOLD_FAULTED`; § Stop,
+//! Capture and Dump Holds). A verb on a handle naming a job
 //! acts on each of its members through the verb on one process.
 
 use crate::process::{CapGuard, Tables};
@@ -19,11 +20,13 @@ use ipc::procmgr_labels::{
     OBSERVE_CAUSE_JOB_ENDED, OBSERVE_CAUSE_REQUESTED, OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END,
     OBSERVE_EVENT_STOP, ObserveRequest, ObserverEvent, TakenEvents,
 };
-use process_table::ProcessEntry;
 use process_table::ends::End;
-use process_table::holds::{HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted, StopCause};
+use process_table::holds::{
+    Dump, HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted, StopCause,
+};
 use process_table::jobs::{JobVerbKind, MemberAnswers, StartStep};
 use process_table::observers::Observer;
+use process_table::{NamedThread, ProcessEntry};
 use syscall_abi::SyscallError;
 
 /// Make `event` on the holds of the process `badge` names
@@ -313,6 +316,131 @@ pub fn start_in_job(
     };
     end_verb(tables, job);
     code
+}
+
+/// Handle `HOLD_FAULTED`: hold the space of the process one of whose threads
+/// `data[0]` names, for the dump of its fault, and keep `caps[0]`, the
+/// dumper's thread, as the dump's watch ([`check_dumps`]). Returns the reply
+/// code (`services/procmgr/docs/ipc-interface.md` § Label 64:
+/// `HOLD_FAULTED`); the watch of a refused request is deleted.
+pub fn handle_hold_faulted(req: &Request<'_>, tables: &Tables) -> u64
+{
+    let watch = CapGuard::new(req.cap(0));
+    match hold_faulted(tables, req.word(0), watch.cap())
+    {
+        Ok(()) =>
+        {
+            // The entry keeps it, until `check_dumps` or the teardown.
+            let _ = watch.disarm();
+            procmgr_errors::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+/// [`handle_hold_faulted`]'s hold. The fault is checked once the space is
+/// held, when a thread at a fault stays there but for its handler's answer
+/// and no debugger attaches (`ProcessEntry::takes_debugger`), so a dump that
+/// stands is of a fault the requester can end.
+///
+/// # Errors
+/// The reply code of the refusal.
+fn hold_faulted(tables: &Tables, target: u64, watch: u64) -> Result<(), u64>
+{
+    if syscall::cap_info(watch, syscall_abi::CAP_INFO_THREAD_STATE).is_err()
+    {
+        return Err(procmgr_errors::INVALID_ARGUMENT);
+    }
+    let (badge, faulted, aspace) = dump_target(&mut tables.lock().table, target)?;
+    let dump = Dump { watch, faulted };
+    let outcome = transition(
+        tables,
+        badge,
+        HoldEvent::DumpBegins(dump),
+        Some(aspace.cap()),
+    );
+    if outcome != Outcome::Made(None)
+    {
+        return Err(outcome.code());
+    }
+    let stands = tables
+        .lock()
+        .table
+        .find_by_badge(badge)
+        .map(|entry| !entry.has_debugger() && held_at_fault(entry, faulted));
+    match stands
+    {
+        Some(true) => Ok(()),
+        Some(false) =>
+        {
+            let ends = HoldEvent::DumpEnds(dump);
+            let _ = transition(tables, badge, ends, Some(aspace.cap()));
+            Err(procmgr_errors::INVALID_ARGUMENT)
+        }
+        // The process ended since; its teardown took the dump with the entry.
+        None => Err(procmgr_errors::INVALID_BADGE),
+    }
+}
+
+/// The process and the thread `target` names in `table`, and a copy of its
+/// address space's cap: one for the hold and its undoing, which then needs no
+/// slot.
+///
+/// # Errors
+/// The reply code of the refusal.
+fn dump_target(
+    table: &mut process_table::ProcessTable,
+    target: u64,
+) -> Result<(u64, NamedThread, CapGuard), u64>
+{
+    let (entry, faulted) =
+        process_table::attach_target(table, target).map_err(process_table::AttachRefusal::code)?;
+    let aspace = syscall::cap_derive(entry.aspace_cap, syscall::RIGHTS_ALL)
+        .map(CapGuard::new)
+        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+    Ok((entry.badge(), faulted, aspace))
+}
+
+/// Whether `thread` of `entry` reads held at a fault
+/// (`syscall_abi::THREAD_REGS_FAULT`).
+fn held_at_fault(entry: &ProcessEntry, thread: NamedThread) -> bool
+{
+    let mut head = [0u8; 8];
+    thread.cap_in(entry).is_some_and(|cap| {
+        syscall::thread_read_regs(cap, 0, &mut head)
+            .is_ok_and(|read| read.held == syscall_abi::THREAD_REGS_FAULT)
+    })
+}
+
+/// End the dump of every process whose dumper is gone, its thread destroyed
+/// and its cap so revoked, while the fault the dump is of stands: another
+/// handler holds it, and the process lives on by that handler's answer. A
+/// fault the dumper itself had received ended with its thread, unhandled, and
+/// ends the process, whose hold then stays until its own teardown; that
+/// holds from the destruction on, not from the thread's exit, so an exited
+/// watch alone ends no dump. A dump whose end could not be made is found again by
+/// the next check. Every caller of `process::check_debuggers` calls this
+/// after it, with the table lock released, since a transition takes it.
+pub fn check_dumps(tables: &Tables)
+{
+    let mut gone: Vec<(u64, Dump)> = Vec::new();
+    tables.lock().table.for_each(|entry| {
+        if let Some(dump) = entry.holds.dump()
+            && !entry.holds.in_flight()
+            && syscall::cap_info(dump.watch, syscall_abi::CAP_INFO_THREAD_STATE).is_err()
+            && held_at_fault(entry, dump.faulted)
+            && gone.try_reserve(1).is_ok()
+        {
+            gone.push((entry.badge(), dump));
+        }
+    });
+    for (badge, dump) in gone
+    {
+        if transition(tables, badge, HoldEvent::DumpEnds(dump), None) == Outcome::Made(None)
+        {
+            let _ = syscall::cap_delete(dump.watch);
+        }
+    }
 }
 
 /// Handle `STOP`, `CONTINUE` or `STOP_SELF` (`event`) on the process

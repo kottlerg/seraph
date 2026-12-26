@@ -12,31 +12,15 @@
 //! ## Approach
 //!
 //! The kernel orders the send queue by arrival, and it promises nothing about
-//! when a started thread reaches its first syscall: a thread at a fair level
-//! can be preempted at any tick before its `ipc_call` and requeued behind a
-//! thread started after it (core/kernel/docs/scheduler.md § Time Slice
-//! Policy). So the arrival order is fixed by strict priority, not by time.
-//! Callers A (label 1), B (label 2) and C (label 3) are started in that order
-//! at the strictly decreasing RT levels of [`CALLER_LEVELS`], all pinned to
-//! [`CALLER_CPU`], and a barrier thread is started last below them on the same
-//! CPU; its entry only exits. Each assertion rests on a kernel promise:
+//! when a started thread reaches its first syscall. So callers A (label 1), B
+//! (label 2) and C (label 3) are started one at a time, each only once the
+//! registers of the one before read as those of a thread blocked in
+//! `SYS_IPC_CALL` (`SYS_THREAD_READ_REGS`): the arrival order is A, B, C, and
+//! all three are on the send queue when the server first receives.
 //!
-//! - The arrival order is A, B, C: a CPU dispatches the highest non-empty run
-//!   queue, and a slice expiry with no peer at the thread's level or above
-//!   reselects the same thread (core/kernel/docs/scheduler.md § Scheduling
-//!   Classes and § Timer-Driven Preemption). B, started after A at a lower
-//!   level on A's CPU, runs only once A is not ready there, which is once A has
-//!   blocked in `ipc_call`; C likewise after B.
-//! - All three are on the send queue when the server first receives: the
-//!   barrier, below all three, runs and exits only once none of them is ready
-//!   on that CPU, and a caller that exits instead of calling is caught by its
-//!   thread state (`CAP_INFO_THREAD_STATE`). The server waits for the
-//!   barrier's exit under a `crate::scaled_polls` bound.
-//! - The receive order is the arrival order, whatever the callers' levels: the
-//!   server first moves the queued callers to the increasing levels of
-//!   [`RECV_LEVELS`] (`SYS_THREAD_SET_PRIORITY`, core/kernel/docs/syscalls.md),
-//!   so a queue ordered by priority would return C first, and a
-//!   last-in-first-out one would too. The labels must come back 1, 2, 3.
+//! The callers run at the increasing levels of [`CALLER_LEVELS`], so a queue
+//! ordered by priority would return C first, and a last-in-first-out one would
+//! too. The labels must come back 1, 2, 3.
 //!
 //! Each caller ORs a distinct bit into the shared `done` notification after receiving
 //! its reply; the server waits for all three bits before returning.
@@ -44,37 +28,24 @@
 use ipc::IpcMessage;
 use syscall::{
     cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, notification_send,
-    notification_wait, thread_exit, thread_set_priority,
+    notification_wait, thread_exit,
 };
-use syscall_abi::RIGHTS_EP_SEND_GRANT;
+use syscall_abi::{RIGHTS_EP_SEND_GRANT, SYS_IPC_CALL};
 
 use crate::spawn::SpawnedChild;
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
-/// CPU every caller and the barrier are pinned to, so strict priority on one
-/// run queue orders their arrivals.
-const CALLER_CPU: u32 = 0;
+/// RT levels callers A, B, C are created at: increasing, the reverse of their
+/// arrival order. All are below the harness thread's level (`PRIORITY_MAX`).
+const CALLER_LEVELS: [u8; 3] = [22, 23, 24];
 
-/// RT levels callers A, B, C are created at: strictly decreasing in start
-/// order, so each runs only once the callers started before it have blocked.
-/// All are below the harness thread's level (`PRIORITY_MAX`).
-const CALLER_LEVELS: [u8; 3] = [24, 23, 22];
-
-/// Level of the barrier thread: the lowest RT level, below every caller.
-const BARRIER_LEVEL: u8 = 21;
-
-/// Levels callers A, B, C are moved to once all three are queued: increasing,
-/// the reverse of their arrival order.
-const RECV_LEVELS: [u8; 3] = [22, 23, 24];
-
-/// 1 ms polls the server waits, at most, for the barrier to exit (stretched
-/// by `crate::scaled_polls`); a bound so a lost caller fails the test rather
-/// than hanging it.
-const BARRIER_POLLS: u32 = 10_000;
+/// 1 ms polls the server waits, at most, for a caller to block (stretched by
+/// `crate::scaled_polls`); a bound so a lost caller fails the test rather than
+/// hanging it.
+const BLOCK_POLLS: u32 = 10_000;
 
 // One stack per child to avoid aliasing; entries 0, 1, 2 are callers A, B, C.
 static mut CALLER_STACKS: [ChildStack; 3] = [ChildStack::ZERO, ChildStack::ZERO, ChildStack::ZERO];
-static mut BARRIER_STACK: ChildStack = ChildStack::ZERO;
 
 /// Per-caller arguments (slots in the caller's own `CSpace`), handed to
 /// `caller_entry` by address; entries 0, 1, 2 are callers A, B, C.
@@ -105,16 +76,14 @@ pub fn run(ctx: &TestContext) -> TestResult
         return Err("multi_caller_ipc_fifo: cap_create_notification failed");
     };
 
-    // The guards delete every child on every path, the callers first.
+    // The guards delete every caller on every path.
     let mut callers = [
         SpawnedChild::EMPTY,
         SpawnedChild::EMPTY,
         SpawnedChild::EMPTY,
     ];
-    let mut barrier = SpawnedChild::EMPTY;
-    let result = drive(ctx, ep, done, &mut callers, &mut barrier);
+    let result = drive(ctx, ep, done, &mut callers);
     drop(callers);
-    drop(barrier);
     cap_delete(ep).ok();
     cap_delete(done).ok();
     result?;
@@ -123,35 +92,15 @@ pub fn run(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-/// Start the callers and the barrier into the guards, wait until all three
-/// callers are queued, and check the receive order.
-fn drive(
-    ctx: &TestContext,
-    ep: u64,
-    done: u64,
-    callers: &mut [SpawnedChild; 3],
-    barrier: &mut SpawnedChild,
-) -> TestResult
+/// Start the callers into the guards, each once the one before is queued, and
+/// check the receive order.
+fn drive(ctx: &TestContext, ep: u64, done: u64, callers: &mut [SpawnedChild; 3]) -> TestResult
 {
     for (index, caller) in callers.iter_mut().enumerate()
     {
         *caller = start_caller(ctx, index, ep, done)?;
-    }
-    *barrier = start_barrier(ctx)?;
-
-    spawn::wait_until_exited(barrier.th, crate::scaled_polls(BARRIER_POLLS))
-        .map_err(|_| "multi_caller_ipc_fifo: the barrier never ran below the callers")?;
-    for caller in callers.iter()
-    {
-        if spawn::is_exited(caller.th)?
-        {
-            return Err("multi_caller_ipc_fifo: a caller exited before calling");
-        }
-    }
-    for (caller, &level) in callers.iter().zip(&RECV_LEVELS)
-    {
-        thread_set_priority(caller.th, level, ctx.sched_control_cap)
-            .map_err(|_| "multi_caller_ipc_fifo: re-level a queued caller failed")?;
+        spawn::wait_until_in_syscall(caller.th, SYS_IPC_CALL, crate::scaled_polls(BLOCK_POLLS))
+            .map_err(|_| "multi_caller_ipc_fifo: a caller never blocked in its call")?;
     }
 
     let labels = receive_three(ctx, ep)?;
@@ -182,12 +131,12 @@ fn receive_three(ctx: &TestContext, ep: u64) -> Result<[u64; 3], &'static str>
     let mut labels = [0u64; 3];
     for label in &mut labels
     {
-        // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
         let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
             .map_err(|_| "multi_caller_ipc_fifo: ipc_recv failed")?;
         *label = msg.label;
         crate::log_u64("multi_caller_ipc_fifo: received label=", msg.label);
-        // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+        // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
         unsafe { ipc::ipc_reply(&reply, ctx.ipc_buf) }
             .map_err(|_| "multi_caller_ipc_fifo: ipc_reply failed")?;
     }
@@ -195,7 +144,7 @@ fn receive_three(ctx: &TestContext, ep: u64) -> Result<[u64; 3], &'static str>
 }
 
 /// Create caller `index` (0, 1, 2 for A, B, C) at its `CALLER_LEVELS` level
-/// with copies of `ep` and `done`, and start it pinned to `CALLER_CPU`.
+/// with copies of `ep` and `done`, and start it.
 fn start_caller(
     ctx: &TestContext,
     index: usize,
@@ -206,7 +155,8 @@ fn start_caller(
     let level = *CALLER_LEVELS
         .get(index)
         .ok_or("multi_caller_ipc_fifo: caller index out of range")?;
-    let child = spawn::new_child_at(ctx, ctx.sched_control_cap, level)
+    let ipc_page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(CALLER_IPC_PAGES), index)?;
+    let child = spawn::new_child_at(ctx, ctx.sched_control_cap, level, ipc_page)
         .map_err(|_| "multi_caller_ipc_fifo: new_child_at caller failed")?;
     let ep_child = cap_copy(ep, child.cs, RIGHTS_EP_SEND_GRANT)
         .map_err(|_| "multi_caller_ipc_fifo: copy the endpoint failed")?;
@@ -231,33 +181,12 @@ fn start_caller(
     let stack = unsafe { ChildStack::top_at(core::ptr::addr_of!(CALLER_STACKS), index) }?;
     // SAFETY: the stack is this caller's own `ChildStack`, on which no other
     // live thread runs (`ChildStack`'s rule).
-    unsafe { spawn::configure_and_start_pinned(&child, caller_entry, stack, arg, CALLER_CPU) }
+    unsafe { spawn::configure_and_start(&child, caller_entry, stack, arg) }
         .map_err(|_| "multi_caller_ipc_fifo: start a caller failed")?;
     Ok(child)
 }
 
-/// Create the barrier at `BARRIER_LEVEL` and start it pinned to `CALLER_CPU`.
-fn start_barrier(ctx: &TestContext) -> Result<SpawnedChild, &'static str>
-{
-    let child = spawn::new_child_at(ctx, ctx.sched_control_cap, BARRIER_LEVEL)
-        .map_err(|_| "multi_caller_ipc_fifo: new_child_at barrier failed")?;
-    // SAFETY: `BARRIER_STACK` is a static stack, reached only through `addr_of!`.
-    let stack = unsafe { ChildStack::top(core::ptr::addr_of!(BARRIER_STACK)) };
-    // SAFETY: the stack is `BARRIER_STACK`, this test's own `ChildStack`, on
-    // which no other live thread runs (`ChildStack`'s rule).
-    unsafe { spawn::configure_and_start_pinned(&child, barrier_entry, stack, 0, CALLER_CPU) }
-        .map_err(|_| "multi_caller_ipc_fifo: start the barrier failed")?;
-    Ok(child)
-}
-
 // ── Child thread entries ──────────────────────────────────────────────────────
-
-/// Barrier entry: exit at once. Its exit is the evidence that it ran, which
-/// strict priority allows only once no caller is ready on its CPU.
-extern "C" fn barrier_entry(_arg: u64) -> !
-{
-    thread_exit()
-}
 
 /// IPC pages of the three [`caller_entry`] children, one per caller label.
 static mut CALLER_IPC_PAGES: [crate::IpcPage; 3] = [crate::IpcPage::ZERO; 3];
@@ -287,15 +216,8 @@ extern "C" fn caller_entry(arg: u64) -> !
     {
         thread_exit()
     };
-    // SAFETY: `CALLER_IPC_PAGES[page]` is this caller's own IPC page, used by one
-    // thread at a time (`IpcPage`'s rule); no Rust object lives in it, and the
-    // child reaches it only through the raw `buf_addr` pointer.
-    if unsafe { syscall::ipc_buffer_set(buf_addr) }.is_err()
-    {
-        thread_exit()
-    }
 
-    // SAFETY: buf_addr was registered as this thread's IPC buffer above.
+    // SAFETY: buf_addr is the IPC buffer this thread was created with.
     if unsafe { ipc::ipc_call(ep_slot, &IpcMessage::new(label), buf_addr as *mut u64) }.is_ok()
     {
         // OR the bit for this caller's label (label 1→bit0, 2→bit1, 3→bit2).

@@ -126,7 +126,7 @@ fn expect_gp(ctx: &TestContext, ep: u64, which: u64, cpu: u32) -> TestResult
             |_| "integration::umip_descriptor_reads_fault: configure_and_start_pinned failed",
         )?;
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "integration::umip_descriptor_reads_fault: ipc_recv failed")?;
     if msg.label != FAULT_LABEL || msg.badge != FAULT_BADGE || msg.word(0) != FAULT_KIND_EXCEPTION
@@ -154,7 +154,7 @@ fn expect_gp(ctx: &TestContext, ep: u64, which: u64, cpu: u32) -> TestResult
     }
 
     let mut regs = [0u8; BUF];
-    thread_read_regs(child.th, &mut regs[..BUF])
+    thread_read_regs(child.th, 0, &mut regs[..BUF])
         .map_err(|_| "integration::umip_descriptor_reads_fault: thread_read_regs failed")?;
     crate::spawn::redirect_to_entry(&mut regs[..], exit_entry as *const () as u64)?;
     // SAFETY: the frame was read from this fault-blocked child, so its stack
@@ -164,7 +164,7 @@ fn expect_gp(ctx: &TestContext, ep: u64, which: u64, cpu: u32) -> TestResult
     // ABI's alignment on that same stack.
     unsafe { thread_write_regs(child.th, &regs[..BUF]) }
         .map_err(|_| "integration::umip_descriptor_reads_fault: thread_write_regs failed")?;
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
         .map_err(|_| "integration::umip_descriptor_reads_fault: ipc_reply(RESUME) failed")?;
 

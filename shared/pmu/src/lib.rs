@@ -11,7 +11,7 @@
 //! Everything but [`client`] is pure logic, shared by the kernel and its
 //! callers and host-tested. The access model is docs/capability-model.md
 //! § `PmuControl`; the syscalls are core/kernel/docs/syscalls.md
-//! § `SYS_PMU_INFO` (80) onwards.
+//! § `SYS_PMU_CONFIGURE` onwards.
 
 #![no_std]
 
@@ -148,7 +148,7 @@ impl PmuMode
     }
 }
 
-/// A CPU's performance counters as `SYS_PMU_INFO` describes them.
+/// A CPU's performance counters as `CAP_INFO_PMU_COUNTERS` describes them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Info
 {
@@ -184,7 +184,7 @@ impl Info
         self.events & event.bit() != 0
     }
 
-    /// The `SYS_PMU_INFO` result word.
+    /// The `CAP_INFO_PMU_COUNTERS` result word.
     #[must_use]
     pub fn pack(self) -> u64
     {
@@ -193,7 +193,7 @@ impl Info
             | ((u64::from(self.events) & PMU_INFO_EVENTS_MASK) << PMU_INFO_EVENTS_SHIFT)
     }
 
-    /// The description a `SYS_PMU_INFO` result word carries.
+    /// The description a `CAP_INFO_PMU_COUNTERS` result word carries.
     #[must_use]
     pub const fn unpack(word: u64) -> Info
     {

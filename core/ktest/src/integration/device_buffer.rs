@@ -12,7 +12,8 @@
 //! - `SYS_THREAD_READ_MEM` of a ktest static, through ktest's own Thread cap;
 //! - `SYS_THREAD_WRITE_MEM` into a ktest static, which keeps its bytes;
 //! - `SYS_THREAD_LIST_PAGES` of ktest's own space;
-//! - `SYS_THREAD_READ_EXT_REGS` of a child held still by `SYS_THREAD_STOP`;
+//! - `SYS_THREAD_READ_REGS` of a child suspended in an upcall, of its frame
+//!   and of its extended state;
 //! - `SYS_KERNEL_LOG_READ`, through ktest's `KernelLog` cap.
 //!
 //! Each buffer starts [`BUF_OFFSET`] bytes into the page, and the part of it
@@ -24,19 +25,14 @@
 //! device memory still. The case skips when the boot hands ktest no probe
 //! `Mmio` cap.
 
-use core::sync::atomic::{AtomicU32, Ordering};
-
 use init_protocol::{CapType, InitInfo};
 use syscall::{
     cap_delete, cap_derive, kernel_log_read_raw, mem_map, mem_unmap_reclaim, mmio_map,
-    raw_syscall4, thread_read_mem_raw, thread_stop, thread_write_mem_raw,
+    raw_syscall4, thread_read_mem_raw, thread_read_regs_raw, thread_write_mem_raw,
 };
-use syscall_abi::{
-    KLOG_RECORD_MAX, MAP_WRITABLE, PageRun, SYS_THREAD_LIST_PAGES, SYS_THREAD_READ_EXT_REGS,
-    SyscallError,
-};
+use syscall_abi::{KLOG_RECORD_MAX, MAP_WRITABLE, PageRun, SYS_THREAD_LIST_PAGES, SyscallError};
 
-use crate::spawn::SpawnedChild;
+use crate::upcall::Suspender;
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
 /// ktest scratch VA of the probe device's page (crate docs § Scratch VAs).
@@ -72,9 +68,6 @@ const _: () = assert!(BUF_OFFSET + KLOG_RECORD_MAX <= 2 * 4096);
 /// write over.
 static mut TARGET: [u8; 8] = *b"devbuf!!";
 
-/// Spins the child has counted.
-static PROGRESS: AtomicU32 = AtomicU32::new(0);
-
 static mut CHILD_STACK: ChildStack = ChildStack::ZERO;
 
 pub fn run(ctx: &TestContext) -> TestResult
@@ -103,7 +96,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         return Err("integration::device_buffer: mmio_map of the probe page failed");
     }
     let calls = thread_calls(ctx)
-        .and_then(|()| ext_regs(ctx))
+        .and_then(|()| read_regs(ctx))
         .and_then(|()| klog(ctx));
     cap_delete(granted).map_err(|_| "integration::device_buffer: delete the Mmio cap failed")?;
     // Return the page table the map drew from ktest's page pool, which later
@@ -158,10 +151,9 @@ fn thread_calls(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-/// `SYS_THREAD_READ_EXT_REGS` of a stopped child into the device page.
-fn ext_regs(ctx: &TestContext) -> TestResult
+/// `SYS_THREAD_READ_REGS` of a suspended child into the device page.
+fn read_regs(ctx: &TestContext) -> TestResult
 {
-    PROGRESS.store(0, Ordering::Release);
     let child =
         spawn::new_child(ctx).map_err(|_| "integration::device_buffer: spawn::new_child failed")?;
     // SAFETY: `CHILD_STACK` is a static stack, reached only through `addr_of!`.
@@ -169,24 +161,30 @@ fn ext_regs(ctx: &TestContext) -> TestResult
     // SAFETY: the stack is `CHILD_STACK`, this test's own `ChildStack`, on
     // which no other live thread runs (`ChildStack`'s rule).
     let read = unsafe { spawn::configure_and_start(&child, spin_entry, stack_top, 0) }
-        .and_then(|()| read_stopped(&child));
+        .and_then(|()| Suspender::new(ctx, child.th))
+        .and_then(|suspender| read_suspended(child.th, &suspender).map(|()| suspender));
+    // The suspender outlives its thread (`Suspender`).
     drop(child);
-    read
+    read.map(|_| ())
 }
 
-/// Stop `child` and read its extended registers into the device page.
-fn read_stopped(child: &SpawnedChild) -> TestResult
+/// Suspend `thread` and read the start of its frame, and of its extended
+/// state, into the device page.
+fn read_suspended(thread: u64, suspender: &Suspender) -> TestResult
 {
-    thread_stop(child.th).map_err(|_| "integration::device_buffer: thread_stop failed")?;
-    // SAFETY: the buffer is the device mapping, which holds no Rust object;
-    // the kernel refuses it, and a kernel that took it would write 8 bytes
-    // there.
-    let read = unsafe { raw_syscall4(SYS_THREAD_READ_EXT_REGS, child.th, 0, buf(), 8) };
-    if read != SyscallError::InvalidAddress as i64
+    suspender.suspend(thread)?;
+    for offset in [0, crate::arch::TRAP_FRAME_BYTES]
     {
-        return Err(
-            "integration::device_buffer: a read_ext_regs into device memory was not refused",
-        );
+        // SAFETY: the buffer is the device mapping, which holds no Rust object;
+        // the kernel refuses it, and a kernel that took it would write 8 bytes
+        // there.
+        let read = unsafe { thread_read_regs_raw(thread, offset, buf() as *mut u8, 8) };
+        if read != Err(SyscallError::InvalidAddress as i64)
+        {
+            return Err(
+                "integration::device_buffer: a read_regs into device memory was not refused",
+            );
+        }
     }
     Ok(())
 }
@@ -248,12 +246,11 @@ fn klog_read(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-/// Child entry: spin in user mode until stopped.
+/// Child entry: spin in user mode until deleted.
 extern "C" fn spin_entry(_arg: u64) -> !
 {
     loop
     {
-        PROGRESS.fetch_add(1, Ordering::AcqRel);
         core::hint::spin_loop();
     }
 }

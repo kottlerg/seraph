@@ -57,7 +57,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 
     for (i, slot) in workers.iter_mut().enumerate()
     {
-        let cs = cap_create_cspace(memory, 0, 4)
+        let cs = cap_create_cspace(memory, 4)
             .map_err(|_| "stress::retype_concurrent: create_cspace failed")?;
         let child_memory = cap_copy(
             memory,
@@ -67,7 +67,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::retype_concurrent: cap_copy memory failed")?;
         let child_done = cap_copy(done, cs, syscall_abi::RIGHTS_NTF_NOTIFY)
             .map_err(|_| "stress::retype_concurrent: cap_copy done failed")?;
-        let th = cap_create_thread(memory, ctx.aspace_cap, cs, 0, 0)
+        let th = cap_create_thread(memory, ctx.aspace_cap, cs, 0, 0, 0)
             .map_err(|_| "stress::retype_concurrent: create_thread failed")?;
         *slot = crate::spawn::SpawnedChild { th, cs };
 

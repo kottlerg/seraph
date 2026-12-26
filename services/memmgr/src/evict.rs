@@ -285,6 +285,7 @@ pub(crate) fn start_worker(l: &mut MemLedger, self_cspace: u64, sched: u64) -> b
         self_cspace,
         sched,
         ipc::sched_policy::MEMMGR_WORKER_PRIORITY,
+        0,
     )
     else
     {

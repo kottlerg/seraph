@@ -3,7 +3,7 @@
 
 // core/kernel/src/syscall/sysinfo.rs
 
-//! System info and address-space query syscall handlers.
+//! The system info syscall handler.
 //!
 //! # Adding new `SystemInfoType` variants
 //! 1. Add the variant to `SystemInfoType` in `abi/syscall/src/lib.rs`.
@@ -234,72 +234,6 @@ fn numa_info(kind: u64, a1: u64, a2: u64) -> Result<u64, SyscallError>
         _ => crate::numa::distance(node(a1)?, node(a2)?).map(u32::from),
     };
     answer.map(u64::from).ok_or(SyscallError::InvalidArgument)
-}
-
-/// `SYS_ASPACE_QUERY` (41): translate a user virtual address in an address space.
-///
-/// arg0 = `AddressSpace` cap slot index (must have READ right).
-/// arg1 = virtual address to translate (must be 4 KiB-aligned, user range).
-///
-/// Returns the mapped physical address on success.
-/// Returns `InvalidAddress` if the virtual address is not mapped or
-/// fails the alignment/range checks.
-#[cfg(not(test))]
-pub fn sys_aspace_query(tf: UserFrame) -> Result<u64, SyscallError>
-{
-    use crate::cap::object::AddressSpaceObject;
-    use crate::cap::slot::AsRights;
-
-    let aspace_idx = tf.arg(0);
-    let virt = tf.arg(1);
-
-    // Virtual address must be page-aligned.
-    if virt & 0xFFF != 0
-    {
-        return Err(SyscallError::InvalidAddress);
-    }
-
-    // Virtual address must be in the user half. The walk below reads `virt`
-    // clamped as data, so a path past a mispredicted refusal walks VA 0, never
-    // the kernel half of the root (core/kernel/docs/capability-internals.md
-    // § Speculative-Execution Hardening).
-    let user_va_top = crate::mm::user_va_top();
-    if virt >= user_va_top
-    {
-        return Err(SyscallError::InvalidAddress);
-    }
-    let virt = crate::arch::nospec::mask_index_u64(virt, user_va_top);
-
-    // Resolve AddressSpace cap. READ right is required to inspect mappings.
-    // SAFETY: current_tcb() returns current thread; syscall context ensures it is set.
-    let tcb = unsafe { super::current_tcb() };
-    if tcb.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-    // SAFETY: tcb validated non-null above; cspace field set at thread creation.
-    let caller_cspace = unsafe { (*tcb).cspace };
-
-    // SAFETY: caller_cspace is a valid CSpace pointer; lookup_cap validates slot bounds and rights.
-    let aspace_slot = unsafe { super::lookup_cap(caller_cspace, aspace_idx, AsRights::READ) }?;
-    let as_ptr = {
-        let obj = aspace_slot.object.ok_or(SyscallError::InvalidCapability)?;
-        // SAFETY: tag confirmed AddressSpace; pointer is valid.
-        let as_obj = unsafe { &*(obj.as_ptr().cast::<AddressSpaceObject>()) };
-        as_obj.address_space
-    };
-    if as_ptr.is_null()
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
-
-    // SAFETY: as_ptr is a valid AddressSpace, in place in its wrapper page.
-    let aspace = unsafe { &*as_ptr };
-    match aspace.query_page(virt)
-    {
-        Some((phys, _raw_pte)) => Ok(phys),
-        None => Err(SyscallError::InvalidAddress),
-    }
 }
 
 #[cfg(test)]

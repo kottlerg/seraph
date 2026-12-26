@@ -73,7 +73,7 @@ use logd_codec::kernel::{Accept, Cursor, KERNEL_NAME, KernelLine};
 // reservation allocator).
 
 /// init log-thread IPC buffer (one page above the main IPC buffer).
-const LOG_THREAD_IPC_BUF_VA: u64 = crate::INIT_IPC_BUF_VA + crate::PAGE_SIZE;
+const LOG_THREAD_IPC_BUF_VA: u64 = init_protocol::INIT_IPC_BUFFER_VA + crate::PAGE_SIZE;
 
 /// init log-thread stack base.
 ///
@@ -333,15 +333,15 @@ pub unsafe fn spawn_log_thread(
     // Create the log thread by retyping from the arena front, bound to init's
     // own address space and CSpace. The retype holds an ancestor reference on
     // the arena's MemoryObject, pinning it for the thread's life. Placed at
-    // the init-logd level via the still-unsplit root SchedControl —
-    // `spawn_log_thread` runs before init's baseline split consumes that
-    // slot in `run()`.
+    // the init-logd level via init's root SchedControl, with the page placed
+    // above as its IPC buffer.
     let Ok(thread_cap) = syscall::cap_create_thread(
         arena.cap,
         info.aspace_cap,
         info.cspace_cap,
         info.sched_control_cap,
         ipc::sched_policy::INIT_LOGD_PRIORITY,
+        LOG_THREAD_IPC_BUF_VA,
     )
     else
     {
@@ -366,7 +366,9 @@ pub unsafe fn spawn_log_thread(
 
     // SAFETY: `log_thread_entry` is an `extern "C" fn(u64) -> !`; `stack_top`
     // tops the stack pages placed above for this thread alone, which nothing
-    // else uses for the thread's life; no TLS block is set.
+    // else uses for the thread's life; no TLS block is set. No Rust object
+    // lives in its IPC buffer page, which the thread reaches only through the
+    // raw `ipc_buf` pointer of its entry.
     let configured = unsafe {
         syscall::thread_configure(
             thread_cap,
@@ -388,25 +390,15 @@ pub unsafe fn spawn_log_thread(
     thread_cap
 }
 
-/// Entry point for the log thread. Registers its own IPC buffer then enters
-/// the log receive loop. Never returns.
+/// Entry point for the log thread: the log receive loop. Never returns.
 ///
 /// Called via `thread_configure` with `arg` = log endpoint cap slot (RECV).
 extern "C" fn log_thread_entry(arg: u64) -> !
 {
-    // Register this thread's IPC buffer.
-    // SAFETY: LOG_THREAD_IPC_BUF_VA is the page `spawn_log_thread` placed for
-    // this thread alone; no Rust object lives in it, and the thread reaches
-    // it only through the raw `ipc_buf` pointer below.
-    if unsafe { syscall::ipc_buffer_set(LOG_THREAD_IPC_BUF_VA) }.is_err()
-    {
-        write_init_logd_line(LEVEL_CRITICAL, b"ipc_buffer_set failed");
-        syscall::thread_exit();
-    }
-
     let log_ep = arg;
 
-    // LOG_THREAD_IPC_BUF_VA is the registered IPC buffer, page-aligned.
+    // LOG_THREAD_IPC_BUF_VA is the IPC buffer `spawn_log_thread` created this
+    // thread with, page-aligned.
     let ipc_buf = LOG_THREAD_IPC_BUF_VA as *mut u64;
 
     log_receive_loop(log_ep, ipc_buf);

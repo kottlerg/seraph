@@ -28,8 +28,7 @@
 //! service restores it. procmgr copies every listed page outside the regions
 //! with `SYS_THREAD_READ_MEM` into the next frames, reads each thread it holds a
 //! cap to (the main thread, then each registered one) into its heap
-//! (`SYS_THREAD_READ_REGS`, `SYS_THREAD_READ_EXT_REGS`), and releases the
-//! space. After the release it builds the layout
+//! (`SYS_THREAD_READ_REGS`), and releases the space. After the release it builds the layout
 //! (`process_table::snapshot::layout`), writes it and the thread records into
 //! frames of its own grant, and seals the layout and the data, in that order,
 //! into one memory object on the account.
@@ -52,6 +51,7 @@
 //! ([`Failure`]), and [`capture`] logs it once the hold and every grant
 //! are released.
 
+use crate::arch::current::REGS_SIZE;
 use crate::process::CapGuard;
 use ipc::memmgr_capture::{
     Chunk, DESCRIPTOR_WORDS, DESCRIPTORS_MAX, Descriptor, REPLY_WORDS, REQUEST_WORDS,
@@ -64,13 +64,15 @@ use ipc::reply::{self, Fault};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use process_table::app_read::WaitBudget;
 use process_table::holds::{HoldEvent, Outcome};
-use process_table::snapshot::{Described, Layout, Listing, Placed, copied_pages, layout, outside};
+use process_table::snapshot::{
+    Described, Layout, Listing, Placed, Unread, copied_pages, layout, outside, unread_thread,
+};
 use std::cell::Cell;
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::time::Duration;
 use syscall_abi::{
     MAX_PAGE_RUNS, MAX_THREAD_MEM_COPY, MSG_CAP_SLOTS_MAX, PAGE_RUN_NO_COPY, PAGE_SIZE, PageRun,
-    REGS_RISCV64_SIZE, REGS_X86_64_SIZE, SyscallError,
+    SyscallError,
 };
 
 /// How long procmgr waits, at most, on each call it makes on the
@@ -107,17 +109,6 @@ const WINDOW_PAGES: u64 = 64;
 // and the copy reads a page a call.
 const _: () = assert!(MAX_THREAD_MEM_COPY as u64 == PAGE_SIZE);
 
-/// Bytes of the buffer a thread's register file is read into: the larger
-/// architecture's file.
-const REGS_BUF_BYTES: usize = if REGS_X86_64_SIZE > REGS_RISCV64_SIZE
-{
-    REGS_X86_64_SIZE
-}
-else
-{
-    REGS_RISCV64_SIZE
-};
-
 /// Destination caps one `CAPTURE_CHUNKS` request carries at most: all of a
 /// message's cap slots but the last, which carries the image's handle.
 const DEST_CAPS: usize = MSG_CAP_SLOTS_MAX - 1;
@@ -141,7 +132,7 @@ const CAPTURE_STALL_PAUSES: u32 = 100;
 pub struct Context<'a>
 {
     /// procmgr's tables, whose entry of the target keeps the holds a capture
-    /// shares with a stop (`job_control::transition`).
+    /// shares with a stop and a dump (`job_control::transition`).
     pub tables: &'a crate::process::Tables,
     /// procmgr's own address space, where the frames are mapped to be filled.
     pub self_aspace: u64,
@@ -232,18 +223,17 @@ pub struct Captured
 /// refuses the mark.
 ///
 /// # Errors
-/// [`Consent::check`]'s code; `NOT_RESTORABLE` when memmgr refused a
-/// complete checkpoint's mark; `SPACE_HELD` when another capture of the target
-/// holds its space, or a hold procmgr did not take does
-/// (docs/process-lifecycle.md § Stop and Capture Holds); `INVALID_BADGE` when the target ended before or during the
-/// capture; `LIMIT` when the max of the account's budget node or of an
-/// ancestor refused its frames ([`Grants::cover`]); `OUT_OF_MEMORY` when
-/// the account refused otherwise or failed a call,
-/// granted a run procmgr refuses, or the object would take more grants than
-/// one seal names, when memmgr failed a request, or when procmgr's heap or
-/// address space refused the capture's own memory. An `OUT_OF_MEMORY`
-/// failure is logged ([`Failure::log`]) after the hold and the grants are
-/// released.
+/// [`Consent::check`]'s code; `NOT_RESTORABLE` when memmgr refused a complete
+/// checkpoint's mark; `SPACE_HELD` when another capture of the target holds its
+/// space, or a hold procmgr did not take does (docs/process-lifecycle.md §
+/// Stop, Capture and Dump Holds); `INVALID_BADGE` when the target ended before
+/// or during the capture; `LIMIT` when the max of the account's budget node or
+/// of an ancestor refused its frames ([`Grants::cover`]); `OUT_OF_MEMORY` when
+/// the account refused otherwise or failed a call, granted a run procmgr
+/// refuses, or the object would take more grants than one seal names, when
+/// memmgr failed a request, or when procmgr's heap or address space refused the
+/// capture's own memory. An `OUT_OF_MEMORY` failure is logged
+/// ([`Failure::log`]) after the hold and the grants are released.
 pub fn capture(
     ctx: &Context,
     target: &Target,
@@ -974,9 +964,9 @@ struct ThreadState
 {
     index: u64,
     state: u64,
-    regs: [u8; REGS_BUF_BYTES],
-    regs_len: usize,
-    ext: Vec<u8>,
+    /// The register image (`SYS_THREAD_READ_REGS`): the general registers,
+    /// then the extended state.
+    image: Vec<u8>,
 }
 
 impl ThreadState
@@ -984,11 +974,15 @@ impl ThreadState
     /// The record the layout holds of the thread.
     fn record(&self) -> ThreadRecord<'_>
     {
+        let (regs, ext) = self
+            .image
+            .split_at_checked(REGS_SIZE)
+            .unwrap_or((&self.image, &[]));
         ThreadRecord {
             index: self.index,
             state: self.state,
-            regs: self.regs.get(..self.regs_len).unwrap_or_default(),
-            ext: &self.ext,
+            regs,
+            ext,
         }
     }
 }
@@ -1007,13 +1001,15 @@ impl Threads
     }
 }
 
-/// Under the hold, read the state of each of the target's threads it holds
-/// a cap to: the main thread, then each registered one. A thread whose
-/// register file cannot be read (it exited, or its cap was revoked) has no
-/// record; one whose extended state cannot be read has a record with none.
+/// Under the hold, read the state of each of the target's threads procmgr
+/// holds a cap to: the main thread, then each registered one. A thread that
+/// has exited or not started, or whose cap was revoked, has no record.
 ///
 /// # Errors
-/// `OUT_OF_MEMORY` when procmgr's heap refuses the states.
+/// `INVALID_BADGE` when a thread ends of a fault, which ends the process
+/// (`process_table::snapshot::unread_thread`): a hold keeps no thread from an
+/// end its fault's handler decided. `OUT_OF_MEMORY` when procmgr's heap
+/// refuses the states.
 fn read_threads(target: &Target) -> Result<Threads, Failure>
 {
     let mut out = Vec::new();
@@ -1023,68 +1019,63 @@ fn read_threads(target: &Target) -> Result<Threads, Failure>
         .chain(target.registered.iter().map(|t| (t.index, t.cap.cap())));
     for (index, cap) in all
     {
-        let mut regs = [0u8; REGS_BUF_BYTES];
-        let Ok((len, state)) = syscall::thread_read_regs(cap, &mut regs)
-        else
+        if let Some((state, image)) = read_image(cap)?
         {
+            out.push(ThreadState {
+                index,
+                state,
+                image,
+            });
             continue;
-        };
-        let regs_len = usize::try_from(len)
-            .unwrap_or(usize::MAX)
-            .min(REGS_BUF_BYTES);
-        out.push(ThreadState {
-            index,
-            state,
-            regs,
-            regs_len,
-            ext: read_ext(cap)?,
-        });
+        }
+        let state = syscall::cap_info(cap, syscall_abi::CAP_INFO_THREAD_STATE).ok();
+        match unread_thread(state)
+        {
+            Unread::Absent =>
+            {}
+            Unread::Ending => return Err(Failure::code(procmgr_errors::INVALID_BADGE, "threads")),
+        }
     }
     Ok(Threads(out))
 }
 
-/// The extended-state image of the thread `cap` names: empty when the
-/// thread has none or it cannot be read whole.
+/// The state the thread `cap` names is held in (`THREAD_REGS_*`) and its
+/// register image, or `None` when it does not read. Under a hold a thread
+/// that reads once stops reading only as it ends.
 ///
 /// # Errors
 /// `OUT_OF_MEMORY` when procmgr's heap refuses the image.
-fn read_ext(cap: u64) -> Result<Vec<u8>, Failure>
+fn read_image(cap: u64) -> Result<Option<(u64, Vec<u8>)>, Failure>
 {
     let mut image = Vec::new();
     let mut chunk = [0u8; MAX_THREAD_MEM_COPY];
     loop
     {
-        let Ok((copied, size)) = syscall::thread_read_ext_regs(cap, image.len() as u64, &mut chunk)
+        let Ok(read) = syscall::thread_read_regs(cap, image.len() as u64, &mut chunk)
         else
         {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        let part = usize::try_from(copied)
+        let part = usize::try_from(read.copied)
             .ok()
             .and_then(|n| chunk.get(..n))
             .unwrap_or_default();
-        if part.is_empty()
-        {
-            // An offset at the image's end: whole when it is the size.
-            let whole = u64::try_from(image.len()).is_ok_and(|len| len == size);
-            return Ok(if whole { image } else { Vec::new() });
-        }
         image
             .try_reserve(part.len())
             .map_err(|_| Failure::oom("threads-heap"))?;
         image.extend_from_slice(part);
-        if u64::try_from(image.len()).is_ok_and(|len| len >= size)
+        // Only a window at or past the image's end is empty.
+        if part.is_empty() || image.len() as u64 >= read.size
         {
-            image.truncate(usize::try_from(size).unwrap_or(0));
-            return Ok(image);
+            return Ok(Some((read.held, image)));
         }
     }
 }
 
 /// The capture's hold of the target's space, which it shares with a stop
-/// (docs/process-lifecycle.md § Stop and Capture Holds), standing until the
-/// value drops, which ends it on every path: the kernel's hold is released
-/// then unless a stop stands.
+/// and a dump (docs/process-lifecycle.md § Stop, Capture and Dump Holds),
+/// standing until the value drops, which ends it on every path: the kernel's
+/// hold is released then unless a stop or a dump stands.
 struct Hold<'a>
 {
     tables: &'a crate::process::Tables,
@@ -1095,7 +1086,7 @@ struct Hold<'a>
 impl<'a> Hold<'a>
 {
     /// Begin a capture of `target`: hold its space, or ride the hold of a
-    /// stop that stands, through its copy of the space's cap.
+    /// stop or a dump that stands, through its copy of the space's cap.
     fn take(tables: &'a crate::process::Tables, target: &Target) -> Result<Self, Failure>
     {
         let (badge, aspace) = (target.badge, target.aspace.cap());

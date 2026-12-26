@@ -117,8 +117,7 @@ impl DriverWatch
     /// `EVENT_QUEUE_MAX_CAPACITY`, and each later queue twice the last. The
     /// set counts its binds, so each queue takes no more observers than its
     /// ring has entries, and every observer posts at most once
-    /// (core/kernel/docs/syscalls.md § `SYS_THREAD_BIND_NOTIFICATION` (47) and
-    /// § `SYS_ASPACE_BIND_NOTIFICATION` (53)): no death is dropped, however
+    /// (core/kernel/docs/syscalls.md § `SYS_CAP_BIND_DEATH` (47)): no death is dropped, however
     /// many drivers devmgr spawns. The job notification is a member of the
     /// wait set from the start. Returns `None`, logging why, when an object
     /// cannot be created or the job notification cannot join the wait set;
@@ -164,7 +163,7 @@ impl DriverWatch
     /// the driver's device badge as its correlator, on the set's queues.
     ///
     /// # Errors
-    /// The `SYS_THREAD_BIND_NOTIFICATION` error, or the set's growth error
+    /// The `SYS_CAP_BIND_DEATH` error, or the set's growth error
     /// (`death_set::DeathSet::bind_thread`).
     pub fn bind_thread(&self, thread_cap: u64, device_badge: u64) -> Result<(), i64>
     {

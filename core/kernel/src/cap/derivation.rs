@@ -297,7 +297,7 @@ pub(crate) unsafe fn resolve_slot(id: SlotId) -> Option<&'static super::slot::Ca
 /// under a parent in the caller's own registered `CSpace` (copy, derive,
 /// the revoke hoist) assert on the result in debug builds — for them a
 /// dropped link is an invariant violation. Callers linking under a foreign
-/// derivation parent (the reparent walk, the split tails) tolerate a parent
+/// derivation parent (the reparent walk) tolerate a parent
 /// whose `CSpace` has since unregistered — a dead link, see
 /// `truncate_dead_link` — and leave the child a clean root.
 ///
@@ -419,13 +419,12 @@ pub unsafe fn unlink_node(node: SlotId)
 }
 
 /// Maximum children re-linked per [`reparent_children`] call — the batch
-/// size for `SYS_CAP_DELETE` and the range splits (a consumed slot's
-/// children move under its parent) and for `SYS_CAP_MOVE` and IPC transfer
+/// size for `SYS_CAP_DELETE` (the deleted slot's children move under its
+/// parent) and for `SYS_CAP_MOVE` and IPC transfer
 /// (the source's children move under the destination). The bound and its
 /// rationale are defined in core/kernel/docs/capability-internals.md
-/// § Revocation Algorithm and § Move. The one walk that holds the lock end
-/// to end is `split::rollback_child`, whose rustdoc gives the reason. A longer
-/// child list only takes more batches; `reparent_children` reports the rest.
+/// § Revocation Algorithm and § Move. A longer child list only takes more
+/// batches; `reparent_children` reports the rest.
 pub const MAX_REPARENT_EDITS: usize = MAX_REVOKE_EDITS;
 
 /// Liveness backstop for the callers' [`reparent_children`] loops: more
@@ -436,9 +435,8 @@ pub const MAX_REPARENT_EDITS: usize = MAX_REVOKE_EDITS;
 ///
 /// The bound caps the work of one call, not the size of a child list it can
 /// move: every batch re-links its children for good, and none of the callers
-/// moves them back when the backstop trips (a delete returns, a split rolls
-/// back only its two new children, an abandoned move leaves the moved
-/// children under the destination). A retry therefore continues from the
+/// moves them back when the backstop trips (a delete returns, an abandoned
+/// move leaves the moved children under the destination). A retry therefore continues from the
 /// children still under the node, so a list of any length completes in
 /// finitely many calls (core/kernel/docs/capability-internals.md
 /// § Revocation Algorithm, § Move).
@@ -449,17 +447,16 @@ pub const MAX_REPARENT_BATCHES: u32 = 1 << 20;
 /// left, `false` when the budget ran out with children remaining — the
 /// caller releases `DERIVATION_LOCK`, revalidates `node`, and calls again.
 ///
-/// Used by `SYS_CAP_DELETE` and the range splits, so grandchildren remain
-/// revocable by the grandparent after the intermediate slot is consumed,
-/// and by `SYS_CAP_MOVE` and IPC transfer to migrate the source's children
-/// under the destination (core/kernel/docs/capability-internals.md § Move).
-/// Each child is detached into a clean derivation root by [`unlink_node`]
-/// and then re-linked by [`link_child`], which is all-or-nothing: a
-/// `new_parent` that fails to resolve leaves the child a root rather than
-/// holding a dangling parent pointer and stale sibling links. A head that
-/// fails to resolve, or whose pop makes no progress (a chain that does not
-/// lead back to `node`), is contained like the revoke walk's dead link:
-/// log, cut `node`'s child list, report done.
+/// Used by `SYS_CAP_DELETE`, so grandchildren remain revocable by the
+/// grandparent after the intermediate slot is deleted, and by `SYS_CAP_MOVE`
+/// and IPC transfer to migrate the source's children under the destination
+/// (core/kernel/docs/capability-internals.md § Move). Each child is detached
+/// into a clean derivation root by [`unlink_node`] and then re-linked by
+/// [`link_child`], which is all-or-nothing: a `new_parent` that fails to
+/// resolve leaves the child a root rather than holding a dangling parent
+/// pointer and stale sibling links. A head that fails to resolve, or whose pop
+/// makes no progress (a chain that does not lead back to `node`), is contained
+/// like the revoke walk's dead link: log, cut `node`'s child list, report done.
 ///
 /// # Safety
 ///
@@ -701,7 +698,7 @@ fn collected(
 /// the rest of the chain cannot be located to splice past it. Any live
 /// nodes chained behind the dead link are abandoned. How each walk
 /// reports and recovers from this — the revoke walk's `DeadLink` error, the
-/// reparent walk (delete, the range splits, and move) completing before its
+/// reparent walk (delete and move) completing before its
 /// caller frees `owner`, and the teardown drain continuing past it — is
 /// defined in core/kernel/docs/capability-internals.md § Revocation
 /// Algorithm.

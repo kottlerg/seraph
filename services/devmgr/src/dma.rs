@@ -165,7 +165,7 @@ impl HoldSpace
     {
         let created = std::os::seraph::object_slab_retype(
             HOLD_INIT_PAGES.saturating_mul(syscall_abi::PAGE_SIZE),
-            |memory| syscall::cap_create_aspace(memory, 0, HOLD_INIT_PAGES).ok(),
+            |memory| syscall::cap_create_aspace(memory, HOLD_INIT_PAGES).ok(),
         )?;
         let derived = syscall::cap_derive(created, syscall::RIGHTS_AS_MAP);
         let _ = syscall::cap_delete(created);

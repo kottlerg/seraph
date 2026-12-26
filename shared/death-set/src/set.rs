@@ -139,7 +139,7 @@ impl DeathSet
     /// `death_badge`. Every queue's ring has an entry per node of its pool,
     /// and the queue takes no more binds than that, a bind beyond them going
     /// to a further queue; since each observer posts at most once
-    /// (`SYS_THREAD_BIND_NOTIFICATION` and `SYS_ASPACE_BIND_NOTIFICATION`),
+    /// (`SYS_CAP_BIND_DEATH`),
     /// no post to the set is dropped and [`Self::drain`] never reports a
     /// full queue. A bind holds its queue's ring entry for the life of the
     /// set: the set grows with every observer bound on it.
@@ -261,7 +261,7 @@ impl DeathSet
     /// death, growing the set when every queue is out of nodes.
     ///
     /// # Errors
-    /// The `SYS_THREAD_BIND_NOTIFICATION` error; `OutOfMemory` when no
+    /// The `SYS_CAP_BIND_DEATH` error; `OutOfMemory` when no
     /// further queue can be created, or when the main wait set must widen
     /// and cannot (it is already `WAIT_SET_MAX_MEMBERS` wide, or the wider
     /// set cannot be funded); the `SYS_WAIT_SET_ADD` error that kept a new
@@ -272,18 +272,18 @@ impl DeathSet
     /// (every member is back in the old one).
     pub fn bind_thread(&self, thread_cap: u64, correlator: u64) -> Result<(), i64>
     {
-        self.bind_with(|q| syscall::thread_bind_notification(thread_cap, q, correlator))
+        self.bind_with(|q| syscall::cap_bind_death(thread_cap, q, correlator))
     }
 
     /// Bind a terminal-end observer on `aspace_cap`, posting `correlator`,
     /// growing the set as [`Self::bind_thread`] does.
     ///
     /// # Errors
-    /// The `SYS_ASPACE_BIND_NOTIFICATION` error, or a growth error as for
+    /// The `SYS_CAP_BIND_DEATH` error, or a growth error as for
     /// [`Self::bind_thread`].
     pub fn bind_aspace(&self, aspace_cap: u64, correlator: u64) -> Result<(), i64>
     {
-        self.bind_with(|q| syscall::aspace_bind_notification(aspace_cap, q, correlator))
+        self.bind_with(|q| syscall::cap_bind_death(aspace_cap, q, correlator))
     }
 
     /// Bind one death observer through `bind`, which is handed a queue cap

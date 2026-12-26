@@ -37,9 +37,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use ipc::IpcMessage;
 use syscall::{
-    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, ipc_buffer_set,
-    notification_send, notification_wait_timeout, system_info, thread_exit, thread_read_regs,
-    thread_set_affinity, thread_sleep, thread_yield,
+    cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, notification_send,
+    notification_wait_timeout, system_info, thread_exit, thread_read_regs, thread_set_affinity,
+    thread_sleep, thread_yield,
 };
 use syscall_abi::{
     RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND_GRANT, RIGHTS_NTF_NOTIFY, SyscallError, SystemInfoType,
@@ -221,6 +221,7 @@ fn spin(count: u64)
 
 /// Create a child holding `ep` with `ep_rights` and `done`, publish its
 /// arguments in `slot` and start it at `entry` on its stack, pinned to `cpu`.
+/// The child is created with the IPC buffer page of its slot's role.
 fn start(
     ctx: &TestContext,
     slot: usize,
@@ -231,7 +232,15 @@ fn start(
     cpu: u32,
 ) -> Result<spawn::SpawnedChild, &'static str>
 {
-    let child = spawn::new_child(ctx)
+    let page = if slot == SERVER_ARGS
+    {
+        core::ptr::addr_of_mut!(SERVER_IPC_BUF)
+    }
+    else
+    {
+        core::ptr::addr_of_mut!(CALLER_IPC_BUF)
+    };
+    let child = spawn::new_child_with_buffer(ctx, page as u64)
         .map_err(|_| "stress::recv_thread_delete_call: spawn::new_child failed")?;
     let child_ep = cap_copy(ep, child.cs, ep_rights)
         .map_err(|_| "stress::recv_thread_delete_call: cap_copy ep failed")?;
@@ -267,7 +276,7 @@ fn await_blocked(th: u64) -> TestResult
     let mut regs = [0u8; REGS_BUF];
     for poll in 0..crate::scaled_polls(READ_POLLS)
     {
-        if matches!(thread_read_regs(th, &mut regs), Ok((_, held)) if held == THREAD_REGS_SYSCALL)
+        if thread_read_regs(th, 0, &mut regs).is_ok_and(|read| read.held == THREAD_REGS_SYSCALL)
         {
             return Ok(());
         }
@@ -447,22 +456,6 @@ fn served(ctx: &TestContext) -> TestResult
 
 // ── Child entries ───────────────────────────────────────────────────────────
 
-/// This child's IPC buffer page, registered; exits the thread when the kernel
-/// refuses it.
-fn register(page: *mut IpcBufPage) -> *mut u64
-{
-    let buf = page.cast::<u64>();
-    // SAFETY: `buf` is this thread's own page-aligned IPC page (a static of
-    // this cell used by one child at a time), registered by one thread; no
-    // Rust object lives in it, and the thread reaches it only through the raw
-    // `buf` pointer.
-    if unsafe { ipc_buffer_set(buf as u64) }.is_err()
-    {
-        thread_exit()
-    }
-    buf
-}
-
 /// The `done` bit of a call's outcome.
 fn result_bit(outcome: &Result<IpcMessage, i64>) -> u64
 {
@@ -486,14 +479,14 @@ extern "C" fn caller_entry(arg: u64) -> !
         go,
         delay,
     } = unsafe { spawn::child_args(arg) };
-    let buf = register(core::ptr::addr_of_mut!(CALLER_IPC_BUF));
+    let buf = core::ptr::addr_of_mut!(CALLER_IPC_BUF).cast::<u64>();
     notification_send(done, BIT_CALLER_READY).ok();
     while GO.load(Ordering::Acquire) != go
     {
         core::hint::spin_loop();
     }
     spin(delay);
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     let outcome = unsafe { ipc::ipc_call(ep, &IpcMessage::new(0), buf) };
     notification_send(done, result_bit(&outcome)).ok();
     thread_exit()
@@ -505,10 +498,10 @@ extern "C" fn looping_caller_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start` published for this child.
     let ChildArgs { ep, done, .. } = unsafe { spawn::child_args(arg) };
-    let buf = register(core::ptr::addr_of_mut!(CALLER_IPC_BUF));
+    let buf = core::ptr::addr_of_mut!(CALLER_IPC_BUF).cast::<u64>();
     loop
     {
-        // SAFETY: `buf` was registered as this thread's IPC buffer above.
+        // SAFETY: `buf` is the IPC buffer this thread was created with.
         let outcome = unsafe { ipc::ipc_call(ep, &IpcMessage::new(0), buf) };
         if outcome.is_err()
         {
@@ -523,8 +516,8 @@ extern "C" fn server_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start` published for this child.
     let ChildArgs { ep, .. } = unsafe { spawn::child_args(arg) };
-    let buf = register(core::ptr::addr_of_mut!(SERVER_IPC_BUF));
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    let buf = core::ptr::addr_of_mut!(SERVER_IPC_BUF).cast::<u64>();
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     while unsafe { ipc::ipc_recv(ep, buf) }.is_ok()
     {
         // SAFETY: as above.
@@ -538,9 +531,9 @@ extern "C" fn serving_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `start` published for this child.
     let ChildArgs { ep, done, .. } = unsafe { spawn::child_args(arg) };
-    let buf = register(core::ptr::addr_of_mut!(SERVER_IPC_BUF));
+    let buf = core::ptr::addr_of_mut!(SERVER_IPC_BUF).cast::<u64>();
     let mut announced = false;
-    // SAFETY: `buf` was registered as this thread's IPC buffer above.
+    // SAFETY: `buf` is the IPC buffer this thread was created with.
     while unsafe { ipc::ipc_recv(ep, buf) }.is_ok()
     {
         if !announced

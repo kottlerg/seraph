@@ -10,7 +10,7 @@
     "linker-flavor": "ld.lld",
     "linker": "rust-lld",
     "panic-strategy": "abort",
-    "features": "+m,+a,+c,+svinval,+svpbmt,+svnapot",
+    "features": "+m,+a,+c,+svinval,+svpbmt,+svnapot,+zimop,+zcmop,+experimental-zicfiss",
     "code-model": "medium",
     "relocation-model": "pic",
     "position-independent-executables": true,

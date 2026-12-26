@@ -392,7 +392,8 @@ fn rounds(
     }
     let [server, caller, spinner] = children;
 
-    *server = spawn::new_child_at(ctx, ctx.sched_control_cap, case.server)
+    let server_page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), 0)?;
+    *server = spawn::new_child_at(ctx, ctx.sched_control_cap, case.server, server_page)
         .map_err(|_| "sync_ipc_placement: spawn server failed")?;
     let me = cap_copy(server.th, server.cs, syscall_abi::RIGHTS_THREAD_CONTROL)
         .map_err(|_| "sync_ipc_placement: cap_copy thread failed")?;
@@ -415,12 +416,13 @@ fn rounds(
 
     if case.spinner
     {
-        *spinner = spawn::new_child_at(ctx, ctx.sched_control_cap, FAIR)
+        *spinner = spawn::new_child_at(ctx, ctx.sched_control_cap, FAIR, 0)
             .map_err(|_| "sync_ipc_placement: spawn spinner failed")?;
         start(spinner, spinner_entry, 2, 0, K)?;
     }
 
-    *caller = spawn::new_child_at(ctx, ctx.sched_control_cap, case.caller)
+    let caller_page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), 1)?;
+    *caller = spawn::new_child_at(ctx, ctx.sched_control_cap, case.caller, caller_page)
         .map_err(|_| "sync_ipc_placement: spawn caller failed")?;
     let caller_done = cap_copy(done, caller.cs, syscall_abi::RIGHTS_NTF_NOTIFY)
         .map_err(|_| "sync_ipc_placement: cap_copy done failed")?;
@@ -558,14 +560,10 @@ fn counts(me: u64) -> Option<[u32; 3]>
     Some(out)
 }
 
-/// Register IPC page `slot` as this thread's IPC buffer.
+/// IPC page `slot`, the IPC buffer this thread was created with.
 fn ipc_buffer(slot: usize) -> Option<*mut u64>
 {
     let addr = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), slot).ok()?;
-    // SAFETY: entry `slot` of `IPC_PAGES` is this child's own IPC page, used by
-    // one thread at a time (`IpcPage`'s rule); no Rust object lives in it, and
-    // the child reaches it only through the raw pointer returned.
-    unsafe { syscall::ipc_buffer_set(addr) }.ok()?;
     Some(addr as *mut u64)
 }
 
@@ -611,7 +609,7 @@ extern "C" fn server_entry(arg: u64) -> !
         let received = match owed.take()
         {
             Some(label) => reply_and_receive(ep, label, buf),
-            // SAFETY: buf is this thread's registered IPC buffer.
+            // SAFETY: buf is this thread's IPC buffer.
             None => unsafe { ipc::ipc_recv(ep, buf) }.is_ok(),
         };
         if !received
@@ -649,7 +647,7 @@ extern "C" fn server_entry(arg: u64) -> !
 fn reply_and_receive(ep: u64, label: u64, buf: *mut u64) -> bool
 {
     let reply = IpcMessage::new(label);
-    // SAFETY: buf is the calling thread's registered IPC buffer (the server's
+    // SAFETY: buf is the calling thread's IPC buffer (the server's
     // `ipc_buffer`).
     unsafe { ipc::ipc_reply_recv(ep, &reply, buf, 0) }.is_ok()
 }
@@ -729,7 +727,7 @@ extern "C" fn caller_entry(arg: u64) -> !
             fail();
             break;
         }
-        // SAFETY: buf is this thread's registered IPC buffer.
+        // SAFETY: buf is this thread's IPC buffer.
         let Ok(reply) = (unsafe { ipc::ipc_call(ep, &request, buf) })
         else
         {

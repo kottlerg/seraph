@@ -87,6 +87,7 @@ use super::swap_client::{
 use crate::bootstrap::Caps;
 use crate::ipc_util::gate::GateCheck;
 use crate::runner::Phase;
+use crate::suspend::Suspended;
 
 pub fn phases() -> &'static [Phase]
 {
@@ -216,13 +217,9 @@ fn part_a(
         "{PHASE}: {swapped} pages of the fixture's main region swapped once isolated"
     );
 
-    // swapd's threads stopped: neither a write nor a restore proceeds.
+    // swapd's threads suspended: neither a write nor a restore proceeds.
     let swapd_threads = attach(authority, swapd, "swapd");
-    for &thread in &swapd_threads
-    {
-        syscall::thread_stop(thread)
-            .unwrap_or_else(|e| panic!("{PHASE}: stopping a thread of swapd ({e})"));
-    }
+    let suspended = Suspended::new(&swapd_threads, "swapd: swapd's threads");
     let (disk0, free0) = disk_and_free();
     assert_eq!(
         disk0, 0,
@@ -293,11 +290,7 @@ fn part_a(
 
     // swapd runs again: it receives the held fault, reads y's slot, hands
     // memmgr the bytes under a stale word, and resumes the fault.
-    for &thread in &swapd_threads
-    {
-        syscall::thread_start(thread)
-            .unwrap_or_else(|e| panic!("{PHASE}: starting a thread of swapd ({e})"));
-    }
+    drop(suspended);
     detach(authority, swapd, &swapd_threads, "swapd");
     let line = fixture.line(None, "touch");
     assert_eq!(

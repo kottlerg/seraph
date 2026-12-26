@@ -559,7 +559,8 @@ fn spawn_receiver(ctx: &TestContext, fx: &mut Fixture, ep: u64, cfg: Recv, cpu: 
         .children
         .get_mut(index)
         .ok_or("ipc_receiver_order: receiver index out of range")?;
-    *child = spawn::new_child_at(ctx, ctx.sched_control_cap, FAIR)
+    let ipc_page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), index)?;
+    *child = spawn::new_child_at(ctx, ctx.sched_control_cap, FAIR, ipc_page)
         .map_err(|_| "ipc_receiver_order: spawn receiver failed")?;
     let me = if cfg.unpin
     {
@@ -633,7 +634,8 @@ fn spawn_caller(
         .children
         .get_mut(index)
         .ok_or("ipc_receiver_order: caller index out of range")?;
-    *child = spawn::new_child_at(ctx, ctx.sched_control_cap, FAIR)
+    let ipc_page = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), index)?;
+    *child = spawn::new_child_at(ctx, ctx.sched_control_cap, FAIR, ipc_page)
         .map_err(|_| "ipc_receiver_order: spawn caller failed")?;
     let me = cap_copy(child.th, child.cs, RIGHTS_THREAD_CONTROL)
         .map_err(|_| "ipc_receiver_order: cap_copy thread failed")?;
@@ -975,14 +977,10 @@ fn wait_victim_exit(fx: &Fixture) -> TestResult
     spawn::wait_until_exited(victim, crate::scaled_polls(PARK_POLLS)).map(|_| ())
 }
 
-/// Register IPC page `slot` as this thread's IPC buffer.
+/// IPC page `slot`, the IPC buffer this thread was created with.
 fn ipc_buffer(slot: usize) -> Option<*mut u64>
 {
     let addr = crate::IpcPage::addr_at(core::ptr::addr_of_mut!(IPC_PAGES), slot).ok()?;
-    // SAFETY: entry `slot` of `IPC_PAGES` is this child's own IPC page, used by
-    // one thread at a time (`IpcPage`'s rule); no Rust object lives in it, and
-    // the child reaches it only through the raw pointer returned.
-    unsafe { syscall::ipc_buffer_set(addr) }.ok()?;
     Some(addr as *mut u64)
 }
 
@@ -1025,7 +1023,7 @@ extern "C" fn receiver_entry(arg: u64) -> !
 fn serve_once(args: &ChildArgs, buf: *mut u64) -> bool
 {
     note_park(args.id);
-    // SAFETY: buf is this thread's registered IPC buffer.
+    // SAFETY: buf is this thread's IPC buffer.
     let request = match unsafe { ipc::ipc_recv_timeout(args.ep, buf, args.timeout_ms) }
     {
         Ok(request) => request,
@@ -1059,7 +1057,7 @@ fn send_reply(args: &ChildArgs, buf: *mut u64)
         .word(0, u64::from(args.id))
         .word(1, u64::from(current_cpu()))
         .build();
-    // SAFETY: buf is this thread's registered IPC buffer.
+    // SAFETY: buf is this thread's IPC buffer.
     if unsafe { ipc::ipc_reply(&reply, buf) }.is_err()
     {
         CHILD_ERRORS.fetch_add(1, Ordering::AcqRel);
@@ -1103,7 +1101,7 @@ fn run_script(args: &ChildArgs) -> bool
         }
         let _ = thread_sleep(SETTLE_MS);
         let request = IpcMessage::builder(0).word(0, next.flag).build();
-        // SAFETY: buf is this thread's registered IPC buffer.
+        // SAFETY: buf is this thread's IPC buffer.
         let Ok(reply) = (unsafe { ipc::ipc_call(args.ep, &request, buf) })
         else
         {

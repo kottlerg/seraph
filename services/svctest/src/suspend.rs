@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/svctest/src/suspend.rs
+
+//! Threads suspended by an asynchronous upcall, as a debugger stops them
+//! (`docs/fault-handling.md` § Asynchronous Upcalls).
+//!
+//! A thread's upcall class is bound to an endpoint of svctest's, and the
+//! thread is posted an upcall that may be delivered at any instruction. A
+//! syscall it is blocked in returns `Interrupted`, unless it is a call, which
+//! the upcall waits for, as it waits for a fault in delivery. The delivery then
+//! suspends the thread until a handler answers. While it is queued on the
+//! endpoint, the thread's registers read ([`Suspended`]); once svctest
+//! received it, they can be written too ([`Suspender::redirect`]).
+
+use std::time::{Duration, Instant};
+
+use ipc::{IpcMessage, procmgr_labels};
+use syscall_abi::{
+    CAP_INFO_THREAD_UPCALL, FAULT_CLASS_UPCALL, FAULT_KIND_UPCALL, FAULT_LABEL, FAULT_REPLY_RESUME,
+    THREAD_REGS_FAULT, THREAD_UPCALL_PENDING, UPCALL_ANY_INSTRUCTION,
+};
+
+use crate::arch::current::{IP_OFFSET, REGS_SIZE};
+
+/// How long svctest waits, at most, for a posted upcall's delivery.
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The badge svctest's upcall bindings carry: procmgr's debugger binding kind
+/// over identity 2, as procmgr requires of a debugger's binding.
+const DEBUGGER_BADGE: u64 = ipc::badge::Badge::with_identity_bits(
+    procmgr_labels::DEBUGGER_BINDING,
+    ipc::badge::Rights::NONE,
+    2,
+)
+.raw();
+
+/// An address in the first page, which no process maps.
+const UNMAPPED_IP: u64 = 0;
+
+/// The registers of a thread, as `SYS_THREAD_READ_REGS` reads them.
+pub type Regs = [u8; REGS_SIZE];
+
+/// An endpoint the upcalls of threads are delivered to. Dropping it deletes
+/// the endpoint, which ends each delivery queued on it, and the thread of each
+/// runs on at its registers.
+pub struct Suspender
+{
+    endpoint: u64,
+    send: u64,
+}
+
+impl Suspender
+{
+    /// Create the endpoint. `what` names the phase in a failure.
+    pub fn new(what: &str) -> Self
+    {
+        let endpoint = std::os::seraph::create_endpoint()
+            .unwrap_or_else(|| panic!("{what}: creating an upcall endpoint"));
+        let send = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND, DEBUGGER_BADGE)
+            .unwrap_or_else(|e| panic!("{what}: an upcall SEND ({e})"));
+        Self { endpoint, send }
+    }
+
+    /// Bind `thread`'s upcall class to the endpoint. A delivery of an upcall
+    /// of the thread's in progress is queued on it, its registers as they are.
+    pub fn bind(&self, thread: u64, what: &str)
+    {
+        syscall::thread_set_fault_handler(thread, self.send, FAULT_CLASS_UPCALL)
+            .unwrap_or_else(|e| panic!("{what}: binding a thread's upcall class ({e})"));
+    }
+
+    /// Post `thread` the upcall that suspends it, delivered to this endpoint.
+    fn post(&self, thread: u64, what: &str)
+    {
+        self.bind(thread, what);
+        syscall::thread_post_upcall(thread, 0, UPCALL_ANY_INSTRUCTION)
+            .unwrap_or_else(|e| panic!("{what}: posting a thread an upcall ({e})"));
+    }
+
+    /// Suspend `thread` and write to it the registers `edit` makes of its
+    /// own, which it resumes at once answered ([`Self::resume`]). This thread
+    /// receives the delivery, so any fault it received and did not answer
+    /// ends, and so does this delivery when it receives again. Allocates
+    /// nothing until it fails.
+    ///
+    /// The thread is another process's, so the registers it resumes at touch
+    /// none of svctest's memory.
+    pub fn redirect(&self, thread: u64, what: &str, edit: impl FnOnce(&mut Regs))
+    {
+        self.post(thread, what);
+        let timeout = u64::try_from(DELIVERY_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        let msg =
+            unsafe { ipc::ipc_recv_timeout(self.endpoint, ipc_buf, timeout) }.unwrap_or_else(|e| {
+                panic!("{what}: no upcall delivered within {DELIVERY_TIMEOUT:?} ({e})")
+            });
+        assert!(
+            msg.label == FAULT_LABEL && msg.word(0) == FAULT_KIND_UPCALL,
+            "{what}: a message other than the upcall ({:#x}, kind {})",
+            msg.label,
+            msg.word(0)
+        );
+        let mut regs = [0u8; REGS_SIZE];
+        syscall::thread_read_regs(thread, 0, &mut regs)
+            .unwrap_or_else(|e| panic!("{what}: reading a suspended thread's registers ({e})"));
+        edit(&mut regs);
+        // SAFETY: the thread is bound to another process's address space, so
+        // what it runs from these registers touches none of svctest's memory.
+        unsafe { syscall::thread_write_regs(thread, &regs) }
+            .unwrap_or_else(|e| panic!("{what}: writing a suspended thread's registers ({e})"));
+    }
+
+    /// Answer the delivery [`Self::redirect`] received, so `thread` runs on at
+    /// its registers, and unbind its upcall class.
+    #[expect(
+        clippy::unused_self,
+        reason = "the answer is to the delivery received on this suspender's endpoint"
+    )]
+    pub fn resume(&self, thread: u64, what: &str)
+    {
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ipc_buf) }
+            .unwrap_or_else(|e| panic!("{what}: resuming a suspended thread ({e})"));
+        unbind(thread);
+    }
+
+    /// Send `thread`, the main thread of another process, to an instruction
+    /// pointer no process maps, so it takes a fault no handler resolves, which
+    /// ends its process. Receives as [`Self::redirect`] says, and allocates
+    /// nothing until it fails.
+    pub fn fault(&self, thread: u64, what: &str)
+    {
+        self.redirect(thread, what, |regs| {
+            set_word(regs, IP_OFFSET, UNMAPPED_IP, what);
+        });
+        self.resume(thread, what);
+    }
+}
+
+impl Drop for Suspender
+{
+    fn drop(&mut self)
+    {
+        let _ = syscall::cap_delete(self.send);
+        let _ = syscall::cap_delete(self.endpoint);
+    }
+}
+
+/// Clear `thread`'s upcall binding, which drops an upcall in delivery or
+/// pending, and the thread runs on. A thread that ended since has none.
+fn unbind(thread: u64)
+{
+    let _ = syscall::thread_set_fault_handler(thread, 0, FAULT_CLASS_UPCALL);
+}
+
+/// Write `value` at `offset` of `regs`.
+pub fn set_word(regs: &mut Regs, offset: usize, value: u64, what: &str)
+{
+    regs.get_mut(offset..offset.saturating_add(8))
+        .unwrap_or_else(|| panic!("{what}: offset {offset} within the registers"))
+        .copy_from_slice(&value.to_ne_bytes());
+}
+
+/// Threads that run no instruction until this is dropped, each suspended in an
+/// upcall's delivery that no thread received, so this thread stays free to
+/// receive. A thread that waited in a blocking syscall returns from it,
+/// `Interrupted`, when it runs on.
+pub struct Suspended
+{
+    threads: Vec<u64>,
+    /// Dropped after the threads run on.
+    suspender: Suspender,
+}
+
+impl Suspended
+{
+    /// Suspend `threads`, whose caps the caller keeps. `what` names the phase
+    /// and the process in a failure, which leaves none of them suspended.
+    pub fn new(threads: &[u64], what: &str) -> Self
+    {
+        let suspended = Self {
+            threads: threads.to_vec(),
+            suspender: Suspender::new(what),
+        };
+        for &thread in threads
+        {
+            suspended.suspender.post(thread, what);
+        }
+        for &thread in threads
+        {
+            await_suspended(thread, what);
+        }
+        suspended
+    }
+}
+
+impl Drop for Suspended
+{
+    fn drop(&mut self)
+    {
+        for &thread in &self.threads
+        {
+            unbind(thread);
+        }
+    }
+}
+
+/// Wait until `thread` is suspended in the delivery of the upcall posted to
+/// it: the delivery takes the pending upcall, and the thread then reads as
+/// held at a fault. While the upcall pends, a thread that reads so is at a
+/// fault of its own.
+fn await_suspended(thread: u64, what: &str)
+{
+    let start = Instant::now();
+    let mut word = [0u8; 8];
+    loop
+    {
+        let taken = syscall::cap_info(thread, CAP_INFO_THREAD_UPCALL)
+            .is_ok_and(|flags| flags & THREAD_UPCALL_PENDING == 0);
+        if taken
+            && syscall::thread_read_regs(thread, 0, &mut word)
+                .is_ok_and(|read| read.held == THREAD_REGS_FAULT)
+        {
+            return;
+        }
+        assert!(
+            start.elapsed() < DELIVERY_TIMEOUT,
+            "{what}: a thread was not suspended within {DELIVERY_TIMEOUT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}

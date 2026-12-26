@@ -105,7 +105,7 @@ impl ReleaseProbe
             release_page(memmgr_ep, page, region_id, ipc_buf);
             return None;
         };
-        if syscall::cap_move(endpoint, cspace, 0).is_err()
+        if syscall::cap_move(endpoint, cspace).is_err()
         {
             let _ = syscall::cap_delete(endpoint);
             release_page(memmgr_ep, page, region_id, ipc_buf);
@@ -311,7 +311,7 @@ pub fn handle_register(
         refuse(Refusal::Invalid(CapDisposition::Keep), caps, reply);
         // SAFETY: ipc_buf is the worker's registered IPC buffer page.
         unsafe { reply.flush(service_ep, ipc_buf) };
-        std::os::seraph::log!(warn: "init-reap: thread_bind_notification failed");
+        std::os::seraph::log!(warn: "init-reap: cap_bind_death failed");
         return;
     }
     guard.open(InitReapState {

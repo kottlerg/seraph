@@ -43,6 +43,7 @@ services/svctest/
     ├── put_back.rs            # Files a phase changes on the disk, put back when it ends or fails
     ├── reentry.rs             # argv-role dispatch into each phase module's child mode
     ├── thread_util.rs         # Thread-control helpers shared across phase modules
+    ├── suspend.rs             # Threads suspended, redirected and killed through an upcall
     ├── arch/
     │   ├── mod.rs             # Arch dispatch: the one file with `cfg(target_arch)`
     │   ├── x86_64/mod.rs      # Register-file size and instruction-pointer offset
@@ -532,7 +533,7 @@ zero.
 | `caps[30]` | `pwrmgr.shutdown.test` (`SEND\|GRANT`) | `pwrmgr_gate` phase: pwrmgr's gate refuses requests of a wrong shape through it, caps deleted; svcmgr seed-only check |
 | `caps[31]` | `timed.test` (`SEND\|GRANT`) | `timed_gate` phase: timed's gate refuses requests of a wrong shape through it, caps deleted; svcmgr seed-only check |
 | `caps[32]` | `stopsrc.ctl.test` (`SEND\|GRANT`) | `stopsrc_gate` phase: the fixture's gate refuses requests of a wrong shape and the stop labels through it, caps deleted; zero in a boot that does not stage `stopsrc` |
-| `caps[33]` | (`debug_authority`) | `crash_endpoint` phase; `logd_reserve` and `logd_restart` phases: find and attach to logd, and the `logd_reserve` phase to the `fatfs:/` and `fatfs:/data/owners` drivers; `logd_flush` phase: finds, attaches to, stops, and starts the serial driver; `logd_sinks` phase: finds, attaches to, stops, and kills the sink drivers, and finds, attaches to, and stops the restarted framebuffer driver; `serial_transmit` phase: finds and attaches to the serial driver, and stops and starts its transmitter thread; drivers hwrng restart phase: kills the virtio-rng driver; `rtc_create_retry` phase: finds devmgr and the RTC driver, attaches to devmgr, stops and starts its main thread, and kills the RTC driver; `timed_rtc_restart` phase: finds and kills the RTC driver and timed; `logdisk` phase: finds and kills logdisk; `vfsd_driver_death` phase: finds and kills the `/data/owners` fatfs driver, `RESTART_BURST` plus one times, the first time by pointing two of its threads at exit syscalls; `vfsd_session_driver_restart` phase: finds and kills that driver, and finds vfsd, attaches to it, and stops and starts its two threads that create a filesystem driver; `memmgr_swap` phase: finds the fixture child and attaches to it and to logd, reads their memory, and sends `MAKE_RESIDENT` for every process; `memmgr_node_reclaim` phase: sends `MAKE_RESIDENT` for every process; `memmgr_swap_client` phase: the same for its fixture child, and every other process's ranges; `memmgr_swap_raw` phase: the same, and `MAKE_RESIDENT` of one chunk of its fixture child, and `QUERY_RESIDENCY` of its main region, and for its badge once it has exited; `memmgr_superpage` phase: finds its fixture child, attaches to it and reads its memory, and sends `MAKE_RESIDENT` for every process; `swapd` phase: the same, and attaches to, stops, and reads the stacks of swapd, devmgr, virtio-blk, and the IOMMU driver, and kills swapd; `devmgr_iommu_restart` phase: finds and kills the IOMMU driver; `devmgr_iommu_no_answer` phase: finds and attaches to it, and stops its threads; `svcmgr_stop_service` phase: `LIST_PROCESSES` for `stopsrc`'s job; `memmgr_memory_object_text` phase: finds its child and svctest itself, and sends `MAKE_PRIVATE` for each; `procmgr_image_sharing` phase: finds its children, and sends `MAKE_RESIDENT` and `MAKE_PRIVATE` for them; `procmgr_snapshot` phase: finds its children and sends `SNAPSHOT` for them, and for the first one's badge once it has exited; `memmgr_swap` and `swapd` phases: send `SNAPSHOT` for the fixture child; `procmgr_capture_bound` phase: finds its child and sends `SNAPSHOT` for it; `memmgr_numa_refill` phase: finds its fixture child and sends `QUERY_RESIDENCY` of its regions by node; `sessiond_operator` phase: finds the leaders of a private and an operator session and their jobs, attaches to each and writes a page of its text; `crash_report_badges` phase: finds svctest itself and an operator session's leader, and sends `CRASH_REPORTER` for each and for a badge no process carries; svctest declares itself undebuggable at startup |
+| `caps[33]` | (`debug_authority`) | `crash_endpoint` phase; `logd_reserve` and `logd_restart` phases: find and attach to logd, and the `logd_reserve` phase to the `fatfs:/` and `fatfs:/data/owners` drivers; `logd_flush` phase: finds, attaches to, stops, and starts the serial driver; `logd_sinks` phase: finds, attaches to, stops, and kills the sink drivers, and finds, attaches to, and stops the restarted framebuffer driver; `serial_transmit` phase: finds and attaches to the serial driver, and stops and starts its transmitter thread; drivers hwrng restart phase: kills the virtio-rng driver; `rtc_create_retry` phase: finds devmgr and the RTC driver, attaches to devmgr, stops and starts its main thread, and kills the RTC driver; `timed_rtc_restart` phase: finds and kills the RTC driver and timed; `logdisk` phase: finds and kills logdisk; `vfsd_driver_death` phase: finds and kills the `/data/owners` fatfs driver, `RESTART_BURST` plus one times, the first time by pointing two of its threads at exit syscalls; `vfsd_session_driver_restart` phase: finds and kills that driver, and finds vfsd, attaches to it, and stops and starts its two threads that create a filesystem driver; `memmgr_swap` phase: finds the fixture child and attaches to it and to logd, reads their memory, and sends `MAKE_RESIDENT` for every process; `memmgr_node_reclaim` phase: sends `MAKE_RESIDENT` for every process; `memmgr_swap_client` phase: the same for its fixture child, and every other process's ranges; `memmgr_swap_raw` phase: the same, and `MAKE_RESIDENT` of one chunk of its fixture child, and `QUERY_RESIDENCY` of its main region, and for its badge once it has exited; `memmgr_superpage` phase: finds its fixture child, attaches to it and reads its memory, and sends `MAKE_RESIDENT` for every process; `swapd` phase: the same, and attaches to, stops, and reads the stacks of swapd, devmgr, virtio-blk, and the IOMMU driver, and kills swapd; `devmgr_iommu_restart` phase: finds and kills the IOMMU driver; `devmgr_iommu_no_answer` phase: finds and attaches to it, and suspends its threads; `svcmgr_stop_service` phase: `LIST_PROCESSES` for `stopsrc`'s job; `memmgr_memory_object_text` phase: finds its child and svctest itself, and sends `MAKE_PRIVATE` for each; `procmgr_image_sharing` phase: finds its children, and sends `MAKE_RESIDENT` and `MAKE_PRIVATE` for them; `procmgr_snapshot` phase: finds its children and sends `SNAPSHOT` for them, and for the first one's badge once it has exited; `memmgr_swap` and `swapd` phases: send `SNAPSHOT` for the fixture child; `procmgr_capture_bound` phase: finds its child and sends `SNAPSHOT` for it; `memmgr_numa_refill` phase: finds its fixture child and sends `QUERY_RESIDENCY` of its regions by node; `sessiond_operator` phase: finds the leaders of a private and an operator session and their jobs, attaches to each and writes a page of its text; `crash_report_badges` phase: finds svctest itself and an operator session's leader, and sends `CRASH_REPORTER` for each and for a badge no process carries; svctest declares itself undebuggable at startup |
 | `caps[34]` | (`stop_authority`) | `svcmgr_gate` phase: svcmgr's gate refuses the client labels on the stop badge and the stop labels of a wrong shape; `svcmgr_stop_service` phase: svcmgr's `STOP_CANDIDATE`, `LIST_CANDIDATES` and `LIST_STOP_SOURCES`; `sessiond_operator` and `oom_policy` phases: `LIST_STOP_SOURCES` for sessiond's stop SEND; `oom_policy`, `logd_reserve` and `rtc_create_retry` phases, no-stop case: `LIST_CANDIDATES` and `STOP_CANDIDATE` of memhog |
 | `caps[35]` | (`pmu_authority`) | `pmu_authority` phase: checks the copy carries `Configure` alone, refuses an event set a reading cannot hold, and, pinned, counts a loop's instructions and core cycles through `bench::EventCounters` where the CPU has counters (riscv64 under QEMU), or requires the open refused `NotSupported` where it has none (x86-64 under QEMU) |
 
@@ -764,15 +765,15 @@ retired slots and history of its two dead children, which register one name, thr
 their instance numbers to be 1 and 2, and requires logd's request gate to refuse a query on
 svctest's own log cap. The `logd_restart` phase kills logd through `caps[33]`: it finds logd by name
 (`LIST_PROCESSES`), attaches to it, requires the attach to report logd on the core path
-(`ATTACH_FLAG_NO_CORE`), stops its main thread, sets the thread's instruction pointer to 0, and
-starts it, so the thread faults and the fault takes the path any fault of logd takes, to crashd when
-the boot stages it, else to procmgr's decliner, and svcmgr restarts logd. It writes no log line
-until it finds, through `caps[6]`, svcmgr's `service died: logd` and `service restarted: logd` lines
-in the new instance's history, which holds only lines written after the respawn, and fails when they
-do not arrive within 30 s. It then requires svcmgr's open line of the new instance, `log sink open:
-logd`, stamped after its `service restarted: logd` line: svcmgr logs it once it reads the instance's
-gate bit, so the bit reached svcmgr and ended its watch of the instance's gate (Restart Protocol, [§
-Log sink start and emergency
+(`ATTACH_FLAG_NO_CORE`), suspends its main thread by an upcall, sets the thread's instruction
+pointer to 0, and resumes it, so the thread faults and the fault takes the path any fault of logd
+takes, to crashd when the boot stages it, else to procmgr's decliner, and svcmgr restarts logd. It
+writes no log line until it finds, through `caps[6]`, svcmgr's `service died: logd` and `service
+restarted: logd` lines in the new instance's history, which holds only lines written after the
+respawn, and fails when they do not arrive within 30 s. It then requires svcmgr's open line of the
+new instance, `log sink open: logd`, stamped after its `service restarted: logd` line: svcmgr logs
+it once it reads the instance's gate bit, so the bit reached svcmgr and ended its watch of the
+instance's gate (Restart Protocol, [§ Log sink start and emergency
 print](../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)); the `logd_reserve`
 phase requires it too. It logs how long the restart took, as svctest's first line to the new
 instance, whose table holds no name for svctest, and requires that line retained once, in a live
@@ -1322,9 +1323,11 @@ exits 0 only when refused `PermissionDenied`), `pipefault` (pipes), `stackoverfl
 destroyed; `declare`, run so by the `sessiond_operator` phase: it sends `DECLARE_NO_DEBUG` and
 `DECLARE_NO_CORE` and prints procmgr's two answers; and the crash endpoint: svctest, its recipe
 granting `debug_authority`, registers as the crash service and takes a `crashme` child's forwarded
-page fault, and the faults of two `registry-*` children, whose attach lists their live registered
+page fault, declining it with the child held for a dump (`HOLD_FAULTED`), and the faults of two
+`registry-*` children, whose attach lists their live registered
 threads and none that exited or was joined, and whose spawned thread's crash badge names it; on the
-first of those it acts as a debugger, finding the child with `LIST_PROCESSES` and having procmgr
+first of those it acts as a dumper, whose hold refuses a second dump and a debugger until its thread
+is gone, and as a debugger, finding the child with `LIST_PROCESSES` and having procmgr
 restore a registered thread it rebound, by `DETACH_PROCESS` and then by an attach's watch thread
 exiting; acts as the debugger of a `debugger-tag` child, whose thread registering with a gone
 debugger's binding is bound back to the crash endpoint and whose declaration, with svctest attached
@@ -1397,7 +1400,7 @@ device the phase is skipped. The DMA mapping bound phase (`devmgr_dma_mapping_bo
 sends `DMA_MAP` of one page through the copy of the fixture's DMA endpoint the DMA gate phase uses
 until devmgr refuses `TOO_MANY_MAPPINGS`, at the bound for one device (`MAX_MAPPINGS_PER_DEVICE`) on
 top of the fixture's own, and withdraws each mapping. The no-answer phase
-(`devmgr_iommu_no_answer`), after it, attaches to the IOMMU driver and stops its threads, so it
+(`devmgr_iommu_no_answer`), after it, attaches to the IOMMU driver and suspends its threads, so it
 answers nothing and does not die, and asks for the DMA probe: devmgr must destroy the driver at its
 answer bound (`iommu_labels::IOMMU_ANSWER_TIMEOUT_MS`, 30 s), restart it, and serve the probe's
 mapping on the new instance, under another badge, with the MSI still delivered. Without an IOMMU

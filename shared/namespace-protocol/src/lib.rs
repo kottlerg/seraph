@@ -196,7 +196,7 @@ pub enum EntryTarget
     /// to a [`Local`](Self::Local) entry, applied across the mount
     /// boundary. The composing backend stores the peer's *unbadged*
     /// namespace endpoint, never a pre-badged cap: the kernel forbids
-    /// re-badging an already-badged cap (`SYS_CAP_DERIVE_BADGE` rejects
+    /// re-badging an already-badged cap (`SYS_CAP_DERIVE` rejects
     /// a badged source), so attenuation can only cross the mount by
     /// minting afresh from the endpoint.
     External
@@ -764,7 +764,7 @@ fn walk_answer<'m, B: NamespaceBackend>(
         // Mount-boundary crossing: the badge is derived from the peer's
         // unbadged endpoint, rather than copied from a pre-badged mount cap,
         // because the kernel forbids re-badging an already-badged cap
-        // (`SYS_CAP_DERIVE_BADGE` rejects a badged source), so a stored badged
+        // (`SYS_CAP_DERIVE` with a badge rejects a badged source), so a stored badged
         // cap could only ever be copied at its original full rights.
         EntryTarget::External { endpoint, node } => (endpoint, node),
         EntryTarget::Forwarded { cap } =>

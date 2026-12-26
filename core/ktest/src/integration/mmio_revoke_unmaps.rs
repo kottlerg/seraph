@@ -22,7 +22,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use init_protocol::{CapType, InitInfo};
-use syscall::{aspace_query, cap_delete, cap_derive, cap_revoke, mmio_map, system_info};
+use syscall::{cap_delete, cap_derive, cap_revoke, mmio_map, system_info};
 use syscall_abi::{EXIT_FAULT_BASE, SystemInfoType};
 
 use crate::{ChildStack, TestContext, TestResult};
@@ -127,7 +127,7 @@ fn check(ctx: &TestContext, held: u64) -> TestResult
     {
         return abandon("integration::mmio_revoke_unmaps: cap_revoke failed");
     }
-    if aspace_query(ctx.aspace_cap, PROBE_VA).is_ok()
+    if crate::page_view::is_mapped(ctx.thread_cap, PROBE_VA)?
     {
         child.delete_cspace().ok();
         child.delete_thread().ok();

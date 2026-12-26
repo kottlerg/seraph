@@ -116,7 +116,7 @@ fn breakpoint(ctx: &TestContext, child: &spawn::SpawnedChild, ep: u64, sig: u64)
         .map_err(|_| "integration::fault_debug: start failed")?;
     let queued = queued_ip(child.th)?;
 
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep, ctx.ipc_buf) }
         .map_err(|_| "integration::fault_debug: ipc_recv failed")?;
     if msg.label != FAULT_LABEL || msg.badge != BADGE || msg.word(0) != FAULT_KIND_EXCEPTION
@@ -130,9 +130,9 @@ fn breakpoint(ctx: &TestContext, child: &spawn::SpawnedChild, ep: u64, sig: u64)
     let reported = msg.word(3);
 
     let mut regs = [0u8; BUF];
-    let (_, held) = thread_read_regs(child.th, &mut regs[..BUF])
+    let read = thread_read_regs(child.th, 0, &mut regs)
         .map_err(|_| "integration::fault_debug: thread_read_regs failed")?;
-    if held != THREAD_REGS_FAULT
+    if read.held != THREAD_REGS_FAULT
     {
         return Err("integration::fault_debug: the read did not report the fault-blocked hold");
     }
@@ -156,7 +156,7 @@ fn breakpoint(ctx: &TestContext, child: &spawn::SpawnedChild, ep: u64, sig: u64)
     // breakpoint had returned.
     unsafe { thread_write_regs(child.th, &regs[..BUF]) }
         .map_err(|_| "integration::fault_debug: thread_write_regs failed")?;
-    // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
+    // SAFETY: ctx.ipc_buf is the calling thread's IPC buffer.
     unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }
         .map_err(|_| "integration::fault_debug: reply failed")?;
 
@@ -183,9 +183,9 @@ fn queued_ip(th: u64) -> Result<u64, &'static str>
     let mut regs = [0u8; BUF];
     for _ in 0..crate::scaled_polls(QUEUE_POLLS)
     {
-        match thread_read_regs(th, &mut regs[..BUF])
+        match thread_read_regs(th, 0, &mut regs)
         {
-            Ok((_, THREAD_REGS_FAULT)) =>
+            Ok(read) if read.held == THREAD_REGS_FAULT =>
             {
                 // SAFETY: the kernel refuses the write (the check below), so
                 // the thread's frame is not changed; were it written, the file

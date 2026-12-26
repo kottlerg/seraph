@@ -8,10 +8,10 @@
 //!
 //! ## The hazard
 //!
-//! `SYS_CAP_CREATE_ENDPOINT` and `SYS_CAP_CREATE_NOTIFICATION` with an anchor
-//! carve and construct the object first, then revalidate the anchor under the
-//! derivation lock before they insert and link the new capability
-//! (`insert_created` in core/kernel/src/syscall/cap.rs). A `SYS_CAP_REVOKE`
+//! `SYS_CAP_CREATE` of an endpoint or a notification with an anchor
+//! carves and constructs the object first, then revalidates the anchor under
+//! the derivation lock before it inserts and links the new capability
+//! (`sys_cap_create` in core/kernel/src/syscall/create.rs). A `SYS_CAP_REVOKE`
 //! whose subtree needs more than one batch pins its root between batches, and
 //! an anchor pinned so is refused with `InvalidState`, as a `SYS_CAP_DERIVE`
 //! source is. A refusal there must undo the create whole: the carve given back
@@ -23,13 +23,23 @@
 //!
 //! The controller, pinned to CPU 0, and the creator, pinned to CPU 1, share
 //! ktest's own `CSpace` and Memory capability. Each of [`ROUNDS`] rounds the
-//! controller creates an endpoint, derives [`BALLAST`] capabilities from it
-//! (more than two revoke batches, `MAX_REVOKE_EDITS` in the kernel), publishes
-//! it as the round's anchor and opens the round. The creator loops anchored
+//! controller creates an endpoint, creates [`BALLAST`] objects anchored under
+//! it (more than two revoke batches, `MAX_REVOKE_EDITS` in the kernel),
+//! publishes it as the round's anchor and opens the round. The revoke frees
+//! each batch's objects before the next batch, outside the derivation lock and
+//! with the anchor still pinned, so a create can meet the pin for much of the
+//! revoke; capabilities derived from the anchor would leave nothing to free,
+//! and the lock free for an instant between batches. The creator loops anchored
 //! creates under it, endpoints and notifications in turn, deleting each one it
 //! makes at once. Once the creator has made one, or a bounded wait has passed,
 //! the controller revokes the anchor, closes the round, waits for the
 //! creator's acknowledgement, and deletes the anchor.
+//!
+//! The host decides whether a create runs inside a revoke, so while none has
+//! been refused, more rounds run after the fixed ones, up to
+//! [`super::MAX_EXTRA_ROUNDS`]. A host that runs the two guest CPUs on one of
+//! its own needs only to turn from the controller to the creator while the
+//! revoke frees a batch.
 //!
 //! Accepted results, per create: `Ok`, whose capability the creator deletes (a
 //! capability the revoke already freed deletes as a no-op; a failed delete is
@@ -39,33 +49,39 @@
 //! `InvalidState` (the race armed); and the Memory capability's available
 //! bytes and the `CSpace`'s populated slots are at the end what they were
 //! before the first round, so no refused create left a carve, a lease or a
-//! slot behind.
+//! slot behind. When no create was refused, the log's count of the rounds that
+//! had whole creates inside their revoke tells the two causes apart: a few or
+//! none where the host never ran the CPUs so, most of them where the kernel
+//! refuses no pinned anchor. A failed cell logs what its CPUs did
+//! ([`CpuWatch::report`]).
 //!
 //! Needs **≥ 2 CPUs**.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use syscall::{
-    RIGHTS_ALL, cap_create_endpoint, cap_create_endpoint_anchored, cap_create_notification,
-    cap_create_notification_anchored, cap_create_thread, cap_delete, cap_derive, cap_info,
-    cap_revoke, notification_send, system_info, thread_configure, thread_exit, thread_set_affinity,
-    thread_sleep, thread_start,
+    cap_create_endpoint, cap_create_endpoint_anchored, cap_create_notification,
+    cap_create_notification_anchored, cap_create_thread, cap_delete, cap_info, cap_revoke,
+    notification_send, system_info, thread_configure, thread_exit, thread_set_affinity,
+    thread_start,
 };
 use syscall_abi::{
     CAP_INFO_CSPACE_USED, CAP_INFO_MEMORY_AVAILABLE, EXIT_VOLUNTARY, SyscallError, SystemInfoType,
 };
 
+use super::await_within;
+use super::cpu_watch::CpuWatch;
 use crate::tally::{BadTally, await_report, log_cell_u64};
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
 /// This cell's log name.
 const CELL: &str = "stress::anchored_create_pinned";
 
-/// Rounds; each revokes one pinned anchor under the creator.
+/// Fixed rounds; each revokes one pinned anchor under the creator.
 const ROUNDS: u32 = 64;
 
-/// Capabilities derived from each round's anchor: more than two revoke
-/// batches, so the revoke releases the derivation lock with its root pinned.
+/// Objects created under each round's anchor: more than two revoke batches, so
+/// the revoke frees at least two batches of them with its root pinned.
 const BALLAST: usize = 600;
 
 /// CPUs needed: one each for the controller and the creator.
@@ -120,7 +136,14 @@ pub fn run(ctx: &TestContext) -> TestResult
     }
     thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
         .map_err(|_| "stress::anchored_create_pinned: pin controller failed")?;
-    let result = cell(ctx);
+    let result = CpuWatch::start(ctx, CELL, cpus).and_then(|watch| {
+        let result = cell(ctx);
+        if result.is_err()
+        {
+            watch.report();
+        }
+        result
+    });
     let restore = thread_set_affinity(ctx.thread_cap, u32::MAX)
         .map_err(|_| "stress::anchored_create_pinned: restore controller affinity failed");
     result?;
@@ -162,8 +185,8 @@ fn cell(ctx: &TestContext) -> TestResult
     let mut creator = None;
     let ran = start_creator(ctx, done, &mut creator).and_then(|()| {
         let before = footprint(ctx)?;
-        (0..ROUNDS).try_for_each(|_| round(ctx, done))?;
-        Ok(before)
+        let armed = rounds(ctx, done)?;
+        Ok((before, armed))
     });
     let ended = creator.map_or(Ok(()), finish);
     let after = footprint(ctx);
@@ -173,22 +196,72 @@ fn cell(ctx: &TestContext) -> TestResult
         .flatten()
         .filter(|&cap| cap_delete(cap).is_err())
         .count();
-    let before = ran?;
+    let (before, armed) = ran?;
     ended?;
     if failed_deletes != 0
     {
         return Err("stress::anchored_create_pinned: teardown failed");
     }
-    report(before, after?)
+    report(&armed, before, after?)
+}
+
+/// Creates that have returned an accepted result.
+fn results() -> u32
+{
+    OKS.load(Ordering::Acquire)
+        .wrapping_add(PINNED.load(Ordering::Acquire))
+}
+
+/// What the rounds did to arm the race.
+struct Armed
+{
+    /// Rounds run after the fixed rounds.
+    extra_rounds: u32,
+    /// Rounds in whose revoke at least one whole create ran.
+    overlapped: u32,
+}
+
+/// Run the [`ROUNDS`] fixed rounds and then, while no create has been
+/// refused, more of them until one has or [`super::MAX_EXTRA_ROUNDS`] have
+/// run, stopping at the first round that fails.
+fn rounds(ctx: &TestContext, done: u64) -> Result<Armed, &'static str>
+{
+    let mut armed = Armed {
+        extra_rounds: 0,
+        overlapped: 0,
+    };
+    let mut fixed = 0u32;
+    loop
+    {
+        if fixed < ROUNDS
+        {
+            fixed = fixed.saturating_add(1);
+        }
+        else if PINNED.load(Ordering::Acquire) == 0
+            && armed.extra_rounds < super::MAX_EXTRA_ROUNDS
+        {
+            armed.extra_rounds = armed.extra_rounds.saturating_add(1);
+        }
+        else
+        {
+            return Ok(armed);
+        }
+        if round(ctx, done)?
+        {
+            armed.overlapped = armed.overlapped.saturating_add(1);
+        }
+    }
 }
 
 /// Log the tallies, then check them.
-fn report(before: (u64, u64), after: (u64, u64)) -> TestResult
+fn report(armed: &Armed, before: (u64, u64), after: (u64, u64)) -> TestResult
 {
     let oks = OKS.load(Ordering::Acquire);
     let pinned = PINNED.load(Ordering::Acquire);
     log_cell_u64(CELL, " oks=", u64::from(oks));
     log_cell_u64(CELL, " pinned refusals=", u64::from(pinned));
+    log_cell_u64(CELL, " extra_rounds=", u64::from(armed.extra_rounds));
+    log_cell_u64(CELL, " overlapped rounds=", u64::from(armed.overlapped));
     BAD.check(
         CELL,
         "stress::anchored_create_pinned: an anchored create, or the delete of its result, \
@@ -225,7 +298,7 @@ fn report(before: (u64, u64), after: (u64, u64)) -> TestResult
 fn start_creator(ctx: &TestContext, done: u64, slot: &mut Option<u64>) -> TestResult
 {
     let th = *slot.insert(
-        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+        cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
             .map_err(|_| "stress::anchored_create_pinned: create creator failed")?,
     );
     // Stress stack 0 belongs to this cell's creator; stress tests run
@@ -244,19 +317,28 @@ fn start_creator(ctx: &TestContext, done: u64, slot: &mut Option<u64>) -> TestRe
 }
 
 /// One round: create the anchor and its ballast, open the round, wait for the
-/// creator's first `Ok`, revoke the anchor, close the round, wait for the
-/// creator's acknowledgement, and delete the anchor.
-fn round(ctx: &TestContext, done: u64) -> TestResult
+/// creator's first `Ok`, revoke the anchor, close the round, wait for the creator's
+/// acknowledgement, and delete the anchor. Returns whether a whole create ran
+/// inside the revoke: two returned in it, and the second began after the first.
+fn round(ctx: &TestContext, done: u64) -> Result<bool, &'static str>
 {
     let anchor = cap_create_endpoint(ctx.memory_base)
         .map_err(|_| "stress::anchored_create_pinned: create anchor failed")?;
-    for _ in 0..BALLAST
+    for made in 0..BALLAST
     {
-        if cap_derive(anchor, RIGHTS_ALL).is_err()
+        let created = if made % 2 == 0
+        {
+            cap_create_endpoint_anchored(ctx.memory_base, anchor)
+        }
+        else
+        {
+            cap_create_notification_anchored(ctx.memory_base, anchor)
+        };
+        if created.is_err()
         {
             let _ = cap_revoke(anchor);
             let _ = cap_delete(anchor);
-            return Err("stress::anchored_create_pinned: derive ballast failed");
+            return Err("stress::anchored_create_pinned: create ballast failed");
         }
     }
     ANCHOR.store(anchor, Ordering::Release);
@@ -268,7 +350,9 @@ fn round(ctx: &TestContext, done: u64) -> TestResult
     let _ = await_within(crate::scaled_bound(ROUND_WAIT_US), || {
         ROUND_OKS.load(Ordering::Acquire) != 0
     })?;
+    let before = results();
     let revoked = cap_revoke(anchor);
+    let overlapped = results().wrapping_sub(before) >= 2;
     CLOSED.store(1, Ordering::Release);
     let mut acc = 0u64;
     let acked = await_report(
@@ -282,41 +366,8 @@ fn round(ctx: &TestContext, done: u64) -> TestResult
     let deleted = cap_delete(anchor);
     revoked.map_err(|_| "stress::anchored_create_pinned: revoke failed")?;
     acked?;
-    deleted.map_err(|_| "stress::anchored_create_pinned: delete anchor failed")
-}
-
-/// Poll `reached` until it holds, for at most `bound_us` microseconds on the
-/// `ElapsedUs` clock, sleeping 1 ms between polls after the first 100 000.
-/// Returns whether `reached` held in time; a clock read that fails is the
-/// wait's own failure, so the wait is never unbounded.
-fn await_within(bound_us: u64, mut reached: impl FnMut() -> bool) -> Result<bool, &'static str>
-{
-    let start = elapsed_us()?;
-    let mut polls = 0u32;
-    while !reached()
-    {
-        if elapsed_us()?.saturating_sub(start) > bound_us
-        {
-            return Ok(false);
-        }
-        if polls < 100_000
-        {
-            polls = polls.saturating_add(1);
-            core::hint::spin_loop();
-        }
-        else
-        {
-            let _ = thread_sleep(1);
-        }
-    }
-    Ok(true)
-}
-
-/// Microseconds since boot; the clock the bounded wait is measured on.
-fn elapsed_us() -> Result<u64, &'static str>
-{
-    system_info(SystemInfoType::ElapsedUs as u64)
-        .map_err(|_| "stress::anchored_create_pinned: system_info(ElapsedUs) failed")
+    deleted.map_err(|_| "stress::anchored_create_pinned: delete anchor failed")?;
+    Ok(overlapped)
 }
 
 /// Set [`QUIT`], wait, bounded, for the creator to exit, and check it exited

@@ -20,7 +20,7 @@ use core::sync::atomic::Ordering;
 use super::run_queue::{PerCpuScheduler, on_fair_queue};
 use super::thread::{ThreadControlBlock, ThreadState};
 use super::turn::{self, Returned, TickCharge};
-use super::{Requeue, WakeHint, WakeLink, is_fair_level};
+use super::{Requeue, WakeHint, WakeLink, is_fair_level, residence};
 
 /// Link `tcb`, a woken thread at `priority`, on `sched` at `link`, a link
 /// that is none at the fair queue's tail ([`link_wake_at_fair_tail`]). A
@@ -201,13 +201,13 @@ pub enum Ticked
 }
 
 /// Charge one tick to `current` and advance the fair clock. A turn the thread
-/// holds is charged before its slice, cut to the level recorded for it as the
-/// slice is ([`turn::charge_tick`]): while it lasts the slice is left as it
-/// is. A running thread that a due tail thread, or a passed one it has run its
-/// quantum ahead of, is to go before (`PerCpuScheduler::fair_tick`) is asked to
-/// leave for the front segment, keeping its turn and the rest of its slice
-/// (core/kernel/docs/scheduler.md § Timer-Driven Preemption); one whose slice
-/// expires leaves at this tick anyway.
+/// holds is charged before its slice ([`turn::charge_tick`]): while it lasts
+/// the slice is left as it is. A running thread that a due tail thread, or a
+/// passed one it has run its quantum ahead of, is to go before
+/// (`PerCpuScheduler::fair_tick`) is asked to leave for the front segment,
+/// keeping its turn and the rest of its slice (core/kernel/docs/scheduler.md §
+/// Timer-Driven Preemption); one whose slice expires leaves at this tick
+/// anyway.
 ///
 /// # Safety
 /// `current` is the running thread of `sched`'s CPU, whose lock the caller
@@ -223,7 +223,7 @@ pub unsafe fn tick(sched: &PerCpuScheduler, current: *mut ThreadControlBlock) ->
     // CPU's tick under the lock held here.
     let remaining = unsafe { (*current).slice_remaining };
     // SAFETY: current is this CPU's running thread (contract).
-    let charge = unsafe { turn::charge_tick(current, sched.current_level()) };
+    let charge = unsafe { turn::charge_tick(current) };
     let charged = match charge
     {
         TickCharge::Callers | TickCharge::OwnTurn => Some((remaining, false)),
@@ -251,10 +251,123 @@ pub unsafe fn tick(sched: &PerCpuScheduler, current: *mut ThreadControlBlock) ->
     Ticked::RunsOn
 }
 
+/// What [`change_level`] did, and what its caller still owes the CPU.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LevelChange
+{
+    /// Nothing is owed: the thread has the level already, or the level is
+    /// written and the thread, `current` nowhere and queued nowhere, holds no
+    /// more than its quantum.
+    Written,
+    /// The level is written, and the queued thread moved to the tail of its
+    /// queue and holds no more than its quantum: the CPU is to be woken, as
+    /// after a link.
+    Queued,
+    /// The level is written, and the thread is `current` on this CPU, or on
+    /// one in its switch-out window: the CPU is asked to apply the level at its
+    /// next return to user mode (`percpu::return_work::LEVEL`,
+    /// [`apply_level`]).
+    AtReturn,
+    /// The thread is linked, and not on this CPU, which breaks residence
+    /// (`sched::residence`, R1): nothing is written, so that the level goes on
+    /// naming the queue that links it.
+    OffResident,
+}
+
+/// Change the level of `tcb`, which resides on `sched`'s CPU, to `level`
+/// (core/kernel/docs/scheduler.md § Changing a Thread's Priority). A queued
+/// thread moves to the tail of its new level's queue in one step
+/// (`PerCpuScheduler::relink`). One linked nowhere takes the level at the
+/// link or the dispatch flip that follows, which reads it under the
+/// `sched_lock`: a blocked or stopped one, and a `Ready` one a dispatch
+/// has dequeued or a wake is about to link. A raised thread this CPU took from
+/// the tail is no longer one its queue counted at its quantum.
+///
+/// The slice and the turn are cut here only when the thread is `current` on
+/// no CPU (`sched::residence`, R3), since the tick writes a slice under its
+/// CPU's lock alone, and also between a park's commit and the thread's
+/// `schedule()`. For any other thread the CPU cuts them at its next return to
+/// user mode, and a thread that leaves its CPU before that keeps what it
+/// holds, one quantum of its old level at most.
+///
+/// # Safety
+/// `tcb` is valid, neither `Exited` nor `Created`, and its `sched_lock` held;
+/// `sched` is the scheduler of its `resident_cpu`, whose lock is held.
+pub unsafe fn change_level(
+    sched: &PerCpuScheduler,
+    tcb: *mut ThreadControlBlock,
+    level: u8,
+) -> LevelChange
+{
+    // SAFETY: tcb valid (contract); priority is atomic.
+    let priority = unsafe { &(*tcb).priority };
+    let old = priority.load(Ordering::Relaxed);
+    if level == old
+    {
+        return LevelChange::Written;
+    }
+    // SAFETY: tcb valid; queued_on is atomic, and no path links the thread or
+    // moves its link while its sched_lock is held.
+    let linked = unsafe { (*tcb).queued_on.load(Ordering::Relaxed) } >= 0;
+    if linked
+        // SAFETY: sched's lock is held and tcb is valid (contract).
+        && !unsafe { sched.relink(tcb, old, level) }
+    {
+        return LevelChange::OffResident;
+    }
+    if level > old
+    {
+        // SAFETY: sched's lock is held (contract).
+        unsafe { sched.end_tail_pick(tcb) };
+    }
+    priority.store(level, Ordering::Relaxed);
+    // SAFETY: tcb valid; the save flag is atomic, and Acquire pairs with the
+    // switch that published it.
+    let saved = unsafe { (*tcb).context_saved.load(Ordering::Acquire) } != 0;
+    if !residence::off_cpu(core::ptr::eq(sched.current(), tcb), saved)
+    {
+        return LevelChange::AtReturn;
+    }
+    // SAFETY: tcb valid, current on no CPU, and its sched_lock held.
+    unsafe { turn::cut_to_level(tcb, level) };
+    if linked
+    {
+        LevelChange::Queued
+    }
+    else
+    {
+        LevelChange::Written
+    }
+}
+
+/// Apply the level of `current`, the thread running here, at a return to user
+/// mode that took `percpu::return_work::LEVEL`: record it as this CPU's
+/// running level, which the preemption decision after it and the wakes aimed
+/// here compare against, and cut the thread's slice and turn to it. The bit can
+/// outlive the thread it was posted for, which leaves another one running: that
+/// one's level is recorded already and it holds no more than its quantum, so
+/// nothing changes for it, or it is itself owed the cut.
+///
+/// # Safety
+/// `current` is the running thread of `sched`'s CPU, this one, with
+/// interrupts masked.
+pub unsafe fn apply_level(sched: &PerCpuScheduler, current: *mut ThreadControlBlock)
+{
+    // Read with no lock: a write after this load posts the bit again.
+    // SAFETY: current valid (contract); priority is atomic.
+    let level = unsafe { (*current).priority.load(Ordering::Relaxed) };
+    if level != sched.current_level()
+    {
+        sched.set_current_level(level);
+    }
+    // SAFETY: current runs here, with interrupts masked (contract).
+    unsafe { turn::cut_to_level(current, level) };
+}
+
 /// The requeue a return to user mode owes `current` for a debt or a request
 /// that names it, taking both: an expired slice a tick left owed sends it to
 /// its queue's tail ([`Requeue::Always`]), as the tick would have; otherwise a
-/// displacement request, at a fair level recorded and not stale
+/// displacement request, at a fair level
 /// (`PerCpuScheduler::takes_displacement`), sends it into the front segment
 /// behind the passes there ([`Requeue::Displaced`]), so a passed thread or a due
 /// tail thread runs before it. `None` when neither names it.
@@ -316,9 +429,9 @@ pub unsafe fn select_next<const PASS: bool>(
             // The passed thread is taken with no dequeue, so no tail pick
             // names it, and its level is recorded here as the running level,
             // under this lock, as a dequeue records a dequeued thread's.
-            // SAFETY: this CPU's run-queue lock is held; passed is a valid
-            // thread linked nowhere (contract).
-            unsafe { sched.record_direct_pass(passed, passed_level) };
+            // SAFETY: this CPU's run-queue lock is held, and it runs passed, a
+            // thread linked nowhere (contract), next.
+            unsafe { sched.record_direct_pass(passed_level) };
             return passed;
         }
         // SAFETY: this CPU's run-queue lock is held.
@@ -372,4 +485,177 @@ pub fn name_running(sched: &PerCpuScheduler, tcb: *mut ThreadControlBlock)
     sched.clear_displacement();
     sched.clear_owed_slice();
     sched.set_current(tcb);
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::super::RT_PRIORITY_MIN;
+    use super::super::thread::TCB_MAGIC;
+    use super::*;
+
+    /// A live, unlinked thread at `level` with its registers saved, holding
+    /// `slice` ticks of slice and a turn of as many.
+    fn thread(level: u8, slice: u32) -> *mut ThreadControlBlock
+    {
+        // SAFETY: every field of a TCB is valid when zeroed.
+        let mut tcb: ThreadControlBlock = unsafe { core::mem::zeroed() };
+        tcb.magic = TCB_MAGIC;
+        tcb.priority = core::sync::atomic::AtomicU8::new(level);
+        tcb.slice_remaining = slice;
+        tcb.lent_turn = core::sync::atomic::AtomicU64::new(slice.into());
+        tcb.queued_on.store(-1, Ordering::Relaxed);
+        tcb.context_saved.store(1, Ordering::Relaxed);
+        Box::into_raw(Box::new(tcb))
+    }
+
+    /// The level, the slice and the turn's ticks of `t`.
+    fn holds(t: *mut ThreadControlBlock) -> (u8, u32, u64)
+    {
+        // SAFETY: a live TCB of this single-threaded test.
+        let t = unsafe { &*t };
+        (
+            t.priority.load(Ordering::Relaxed),
+            t.slice_remaining,
+            turn::ticks(t.lent_turn.load(Ordering::Relaxed)),
+        )
+    }
+
+    fn change(s: &PerCpuScheduler, t: *mut ThreadControlBlock, level: u8) -> LevelChange
+    {
+        // SAFETY: single-threaded test; t is a live TCB.
+        unsafe { change_level(s, t, level) }
+    }
+
+    fn apply(s: &PerCpuScheduler)
+    {
+        // SAFETY: single-threaded test; the CPU's current thread is live.
+        unsafe { apply_level(s, s.current()) };
+    }
+
+    fn tail(s: &PerCpuScheduler, t: *mut ThreadControlBlock, level: u8)
+    {
+        // SAFETY: single-threaded test; t is a live, unlinked TCB.
+        assert!(unsafe { s.enqueue(t, level) });
+    }
+
+    /// A CPU that runs `t`, taken from its fair tail when `t` is fair.
+    fn runs(t: *mut ThreadControlBlock) -> PerCpuScheduler
+    {
+        let s = PerCpuScheduler::new();
+        let level = holds(t).0;
+        tail(&s, t, level);
+        // SAFETY: single-threaded test; the queue links live TCBs.
+        assert_eq!(unsafe { s.dequeue_highest() }, t);
+        s.set_current(t);
+        s.set_current_level(level);
+        s
+    }
+
+    // Defect caught: a change of the running thread's level that writes the
+    // slice its CPU's tick writes, from another CPU or in the window between a
+    // park's commit and the switch out; or one the CPU is not asked to apply,
+    // so the thread runs on for its old quantum and a thread that now outranks
+    // it waits.
+    #[test]
+    fn a_running_thread_keeps_its_slice_until_its_cpu_applies_the_level()
+    {
+        let (t, rt) = (thread(20, 20), thread(RT_PRIORITY_MIN, 10));
+        let s = runs(t);
+        assert_eq!(change(&s, t, 4), LevelChange::AtReturn);
+        assert_eq!((holds(t), s.current_level()), ((4, 20, 20), 20));
+        apply(&s);
+        assert_eq!((holds(t), s.current_level()), ((4, 4, 4), 4));
+
+        // Raised into the RT class, and lowered from it below a queued thread.
+        assert_eq!(change(&s, t, RT_PRIORITY_MIN + 1), LevelChange::AtReturn);
+        apply(&s);
+        assert_eq!(holds(t), (RT_PRIORITY_MIN + 1, 4, 0));
+        tail(&s, rt, RT_PRIORITY_MIN);
+        assert!(!s.outranked());
+        assert_eq!(change(&s, t, 4), LevelChange::AtReturn);
+        assert!(!s.outranked(), "the CPU compares with the level it runs at");
+        apply(&s);
+        assert!(s.outranked(), "the thread gives way at the same return");
+    }
+
+    // Defect caught: a thread parked, or stopped, whose switch out is not
+    // done, or one a dispatch has claimed and not switched to, taken for one
+    // that no CPU runs.
+    #[test]
+    fn a_thread_in_transition_is_changed_as_a_running_one()
+    {
+        // Parking: its CPU has gone on to another thread, its registers not
+        // yet saved.
+        let (t, next) = (thread(20, 20), thread(2, 2));
+        let s = runs(next);
+        // SAFETY: a live TCB of this single-threaded test.
+        unsafe { (*t).context_saved.store(0, Ordering::Relaxed) };
+        assert_eq!(change(&s, t, 4), LevelChange::AtReturn);
+        assert_eq!(holds(t), (4, 20, 20));
+        // The bit finds the next thread, which it changes in nothing.
+        apply(&s);
+        assert_eq!((holds(next), s.current_level()), ((2, 2, 2), 2));
+
+        // Claimed from the tail and raised before the flip: no longer one the
+        // queue counted at its quantum.
+        let claimed = thread(2, 2);
+        let s = PerCpuScheduler::new();
+        tail(&s, claimed, 2);
+        // SAFETY: single-threaded test; the queue links live TCBs.
+        assert_eq!(unsafe { s.dequeue_highest() }, claimed);
+        s.set_current(claimed);
+        assert!(!s.view().from_tail.is_null());
+        assert_eq!(change(&s, claimed, 9), LevelChange::AtReturn);
+        assert!(s.view().from_tail.is_null());
+        assert_eq!(holds(claimed), (9, 2, 2));
+    }
+
+    // Defect caught: a thread on no CPU that runs on, once dispatched, for the
+    // quantum of the level it was lowered from.
+    #[test]
+    fn a_thread_on_no_cpu_is_cut_with_the_change()
+    {
+        let (runner, parked, queued) = (thread(2, 2), thread(20, 20), thread(20, 20));
+        let s = runs(runner);
+        assert_eq!(change(&s, parked, 4), LevelChange::Written);
+        assert_eq!(holds(parked), (4, 4, 4));
+        // Raised, it holds what it held.
+        assert_eq!(change(&s, parked, 9), LevelChange::Written);
+        assert_eq!(holds(parked), (9, 4, 4));
+
+        tail(&s, queued, 20);
+        assert_eq!(change(&s, queued, RT_PRIORITY_MIN), LevelChange::Queued);
+        assert_eq!(holds(queued), (RT_PRIORITY_MIN, 10, 0));
+        assert!(s.outranked());
+        // SAFETY: single-threaded test; the queue links live TCBs.
+        assert_eq!(unsafe { s.dequeue_highest() }, queued);
+    }
+
+    // Defect caught: a change to the level a thread has that moves it to its
+    // queue's tail, behind the threads that were behind it.
+    #[test]
+    fn a_change_to_the_same_level_moves_nothing()
+    {
+        let (runner, first, second) = (thread(2, 2), thread(4, 4), thread(4, 4));
+        let s = runs(runner);
+        tail(&s, first, 4);
+        tail(&s, second, 4);
+        assert_eq!(change(&s, first, 4), LevelChange::Written);
+        assert_eq!(change(&s, runner, 2), LevelChange::Written);
+        // SAFETY: single-threaded test; the queue links live TCBs.
+        assert_eq!(unsafe { s.dequeue_highest() }, first);
+    }
+
+    // Defect caught: a level written over a link on another CPU, whose removal
+    // then looks in the wrong queue.
+    #[test]
+    fn a_thread_linked_elsewhere_keeps_its_level()
+    {
+        let queued = thread(20, 20);
+        let (here, there) = (PerCpuScheduler::new(), PerCpuScheduler::new());
+        tail(&there, queued, 20);
+        assert_eq!(change(&here, queued, 4), LevelChange::OffResident);
+        assert_eq!(holds(queued), (20, 20, 20));
+    }
 }

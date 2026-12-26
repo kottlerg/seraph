@@ -103,7 +103,7 @@ pub mod property;
 ///     moves.
 /// v17: The root `CSpace` carries one body page, enough for init's first split,
 ///     not sixteen (#801). Init funds its own `CSpace` body arena from its RAM
-///     with an augment-mode `cap_create_cspace` before it splits further; an
+///     (`SYS_POOL_DONATE`) before it splits further; an
 ///     init that does not fund fails its later splits with `OutOfMemory`.
 ///     Field layout unchanged; semantic change to what the root `CSpace`
 ///     carries.
@@ -139,7 +139,11 @@ pub mod property;
 ///     persistent-store region's `Memory` cap (Map and Write, mappings
 ///     write through to memory), or zero when the boot has no region. Every
 ///     field after it moves 8 bytes on.
-pub const INIT_PROTOCOL_VERSION: u32 = 23;
+/// v24: The kernel gives init's first thread its IPC buffer page, at
+///     [`INIT_IPC_BUFFER_VA`], where init maps a page before its first message
+///     that needs one. Field layout unchanged; an init built against v23 would
+///     register a page of its own with a call the kernel no longer has.
+pub const INIT_PROTOCOL_VERSION: u32 = 24;
 
 /// Length of [`InitModuleName::name`], matching
 /// `boot_protocol::BOOT_MODULE_NAME_LEN` (256, `objsig::NAME_MAX`) so the
@@ -186,6 +190,16 @@ pub const INIT_STACK_PAGES: usize = 4;
 /// init's orphan-cap table. Both sides must agree: changing this constant is a
 /// protocol change — bump [`INIT_PROTOCOL_VERSION`].
 pub const INIT_INFO_MAX_PAGES: usize = 64;
+
+/// Virtual address of the IPC buffer page of init's first thread.
+///
+/// A thread's IPC buffer is fixed when it is created
+/// (`core/kernel/docs/syscalls.md` § IPC Buffer), and the kernel creates this
+/// thread, so the address is part of the protocol. The kernel maps nothing
+/// there: init places a page of its own, writable, before its first message that
+/// needs the buffer. The address is below every window the kernel chooses init's
+/// layout from, and init's image must leave it free.
+pub const INIT_IPC_BUFFER_VA: u64 = 0xC000_0000;
 
 // ── InitInfo ─────────────────────────────────────────────────────────────────
 
@@ -282,8 +296,8 @@ pub struct InitInfo
     /// 0..32768, each the source `id - gsi_base` of an APLIC domain,
     /// `abi/boot-protocol/README.md` § riscv64 Interrupt Ids); the cap's
     /// `CapDescriptor` `aux1` gives the count, and `SYS_IRQ_REGISTER` refuses an id no discovered
-    /// controller implements. Userspace splits this cap with `SYS_IRQ_SPLIT`
-    /// to produce single-IRQ sub-caps for device drivers.
+    /// controller implements. Userspace narrows this cap with `SYS_CAP_DERIVE`
+    /// to single-IRQ sub-caps for device drivers.
     pub irq_range_cap: u64,
 
     /// Handle of the read-only `Memory` cap covering the 4 KiB page
@@ -424,7 +438,7 @@ pub struct CapDescriptor
     /// Type-specific primary metadata:
     /// - `Memory`: physical base address
     /// - `Mmio`: physical base address
-    /// - `Interrupt`: starting IRQ line number (range cap; split via `SYS_IRQ_SPLIT`)
+    /// - `Interrupt`: starting IRQ line number (range cap; narrowed with `SYS_CAP_DERIVE`)
     /// - `IoPort`: I/O port base
     /// - `SchedControl`: minimum priority level in the cap's range
     pub aux0: u64,
@@ -565,7 +579,7 @@ pub enum CapType
     /// retypable Untyped/map-as-memory object. Matches `CapTag::Memory = 1`.
     Memory = 1,
     /// Hardware interrupt range. Matches `CapTag::Interrupt = 6`.
-    /// `aux0 = start`, `aux1 = count`. Use `SYS_IRQ_SPLIT` to narrow.
+    /// `aux0 = start`, `aux1 = count`. Use `SYS_CAP_DERIVE` to narrow.
     Interrupt = 6,
     /// Memory-mapped I/O region. Matches `CapTag::Mmio = 7`.
     Mmio = 7,

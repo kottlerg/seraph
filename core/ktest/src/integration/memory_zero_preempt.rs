@@ -207,7 +207,7 @@ fn start_child(
     cpu: u32,
 ) -> Result<spawn::SpawnedChild, &'static str>
 {
-    let child = spawn::new_child_at(ctx, ctx.sched_control_cap, priority)
+    let child = spawn::new_child_at(ctx, ctx.sched_control_cap, priority, 0)
         .map_err(|_| "memory_zero_preempt: spawn::new_child_at failed")?;
     let cap =
         cap_copy(cap, child.cs, rights).map_err(|_| "memory_zero_preempt: cap_copy failed")?;

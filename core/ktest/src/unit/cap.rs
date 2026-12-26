@@ -5,21 +5,22 @@
 
 //! Tier 1 tests for capability syscalls.
 //!
-//! Covers: `SYS_CAP_CREATE_*` (with the anchor of the endpoint and
-//! notification creates), `SYS_CAP_COPY` (both auto-allocate and
-//! explicit-slot paths), `SYS_CAP_MOVE`, `SYS_CAP_DERIVE`, `SYS_CAP_DERIVE_BADGE`,
-//! `SYS_ENDPOINT_BADGE`, `SYS_ENDPOINT_IDENTIFY`, `SYS_CAP_REVOKE`, `SYS_CAP_DELETE`, `CSpace`
-//! teardown (batched drain, bound-thread stop), and the bounds of handle resolution itself.
+//! Covers: `SYS_CAP_CREATE` (with the anchor of an endpoint or a notification)
+//! and `SYS_CAP_CREATE_THREAD`, `SYS_CAP_DERIVE` (within one `CSpace`, into
+//! another, and with a badge; `unit::hw` and `unit::thread` cover its ranges),
+//! `SYS_CAP_MOVE`, `SYS_ENDPOINT_BADGE`, `SYS_ENDPOINT_IDENTIFY`,
+//! `SYS_CAP_REVOKE`, `SYS_CAP_DELETE`, `CSpace` teardown (batched drain,
+//! bound-thread stop), and the bounds of handle resolution itself.
 //!
 //! Each function tests one syscall or one distinct behaviour. Tests clean up
 //! caps they create where convenient, but leaks are acceptable — ktest exits
 //! after all tests finish.
 
 use syscall::{
-    cap_copy, cap_create_aspace, cap_create_cspace, cap_create_endpoint, cap_create_notification,
-    cap_delete, cap_derive, cap_derive_badge, cap_info, cap_insert, cap_move, cap_revoke,
-    endpoint_badge, endpoint_identify, event_queue_create, event_try_recv, notification_send,
-    notification_wait, thread_bind_notification,
+    cap_bind_death, cap_copy, cap_create_aspace, cap_create_cspace, cap_create_endpoint,
+    cap_create_notification, cap_delete, cap_derive, cap_derive_badge, cap_info, cap_move,
+    cap_revoke, endpoint_badge, endpoint_identify, event_queue_create, event_try_recv,
+    notification_send, notification_wait, pool_donate,
 };
 use syscall_abi::SyscallError;
 
@@ -43,7 +44,7 @@ static SELF_DELETE_ARGS: crate::spawn::ArgBlock<(u64, u64), 1> =
 // Notification NOTIFY (send) right, from syscall_abi (abi/syscall).
 const RIGHTS_NOTIFY: u64 = syscall_abi::RIGHTS_NTF_NOTIFY;
 
-// ── SYS_CAP_CREATE_NOTIFICATION ────────────────────────────────────────────────────
+// ── SYS_CAP_CREATE: notification ─────────────────────────────────────────────
 
 /// `cap_create_notification` returns a usable slot.
 pub fn create_notification(ctx: &TestContext) -> TestResult
@@ -54,7 +55,7 @@ pub fn create_notification(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-// ── SYS_CAP_CREATE_ENDPOINT ──────────────────────────────────────────────────
+// ── SYS_CAP_CREATE: endpoint ─────────────────────────────────────────────────
 
 /// `cap_create_endpoint` returns a usable slot.
 pub fn create_endpoint(ctx: &TestContext) -> TestResult
@@ -64,7 +65,7 @@ pub fn create_endpoint(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-// ── Anchored SYS_CAP_CREATE_ENDPOINT and SYS_CAP_CREATE_NOTIFICATION ─────────
+// ── SYS_CAP_CREATE beneath an anchor ─────────────────────────────────────────
 
 /// The rights a capability carries, from `CAP_INFO_TAG_RIGHTS`.
 fn rights_of(cap: u64) -> Result<u64, i64>
@@ -100,7 +101,7 @@ pub fn anchored_create_links_under_anchor(ctx: &TestContext) -> TestResult
     let anchor = cap_derive(root, syscall::RIGHTS_ALL).map_err(|_| "anchored: derive failed")?;
     let plain =
         cap_create_endpoint(ctx.memory_base).map_err(|_| "anchored: create plain failed")?;
-    let other = cap_create_cspace(ctx.memory_base, 0, 4).map_err(|_| "anchored: cspace failed")?;
+    let other = cap_create_cspace(ctx.memory_base, 4).map_err(|_| "anchored: cspace failed")?;
     let other_used = cap_info(other, syscall_abi::CAP_INFO_CSPACE_USED)
         .map_err(|_| "anchored: cap_info(other used) failed")?;
     let (available, _) = create_footprint(ctx)?;
@@ -181,9 +182,98 @@ pub fn anchored_create_refusals_leave_nothing(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-// ── SYS_CAP_CREATE_EVENT_Q ───────────────────────────────────────────────────
+// ── SYS_CAP_CREATE: arguments a type does not take ───────────────────────────
 
-/// `SYS_CAP_CREATE_EVENT_Q` (via `event_queue_create`) returns a usable slot.
+/// A create refuses with `InvalidArgument`, leaving no object, no slot and no
+/// debit, each argument its type does not take: an anchor for an event queue, a
+/// wait set, an address space or a `CSpace`, whose teardown a revoke of the
+/// anchor would pay for
+/// (core/kernel/docs/capability-internals.md § Anchored Creation); a size for an
+/// endpoint or a notification; observers for any type but an event queue. A
+/// type the call does not create is refused the same way.
+pub fn create_untaken_argument_err(ctx: &TestContext) -> TestResult
+{
+    use syscall_abi::{
+        CAP_TAG_ADDRESS_SPACE, CAP_TAG_CSPACE, CAP_TAG_ENDPOINT, CAP_TAG_EVENT_QUEUE,
+        CAP_TAG_MEMORY, CAP_TAG_NOTIFICATION, CAP_TAG_WAIT_SET,
+    };
+    /// `CapTag::Thread`, a type `SYS_CAP_CREATE_THREAD` creates.
+    const CAP_TAG_THREAD: u8 = 8;
+    let anchor =
+        cap_create_endpoint(ctx.memory_base).map_err(|_| "untaken: create anchor failed")?;
+    let [
+        endpoint,
+        notification,
+        queue,
+        wait_set,
+        aspace,
+        cspace,
+        memory,
+        thread,
+    ] = [
+        CAP_TAG_ENDPOINT,
+        CAP_TAG_NOTIFICATION,
+        CAP_TAG_EVENT_QUEUE,
+        CAP_TAG_WAIT_SET,
+        CAP_TAG_ADDRESS_SPACE,
+        CAP_TAG_CSPACE,
+        CAP_TAG_MEMORY,
+        CAP_TAG_THREAD,
+    ]
+    .map(u64::from);
+    // Object type, anchor, size and observers. Every size is one its type
+    // takes, but for the types that take none.
+    let cases = [
+        [queue, anchor, 8, 0],
+        [wait_set, anchor, 8, 0],
+        [aspace, anchor, 4, 0],
+        [cspace, anchor, 4, 0],
+        [endpoint, 0, 1, 0],
+        [notification, 0, 1, 0],
+        [endpoint, 0, 0, 1],
+        [notification, 0, 0, 1],
+        [wait_set, 0, 8, 1],
+        [aspace, 0, 4, 1],
+        [cspace, 0, 4, 1],
+        [memory, 0, 4, 0],
+        [thread, 0, 4, 0],
+        [endpoint | (1 << 32), 0, 0, 0],
+        [u64::MAX, 0, 0, 0],
+    ];
+    let before = create_footprint(ctx)?;
+    for [object_type, anchor, size, observers] in cases
+    {
+        // SAFETY: raw_syscall6's four conditions hold (`raw_syscall3`):
+        // SYS_CAP_CREATE takes no pointer and uses no IPC buffer, and changes no
+        // mapping and no thread; the memory it carves is mapped nowhere, and
+        // it fills a fresh slot.
+        let ret = unsafe {
+            syscall::raw_syscall6(
+                syscall_abi::SYS_CAP_CREATE,
+                ctx.memory_base,
+                object_type,
+                anchor,
+                size,
+                observers,
+                0,
+            )
+        };
+        if ret != SyscallError::InvalidArgument as i64
+        {
+            crate::log_u64("cap::create_untaken_argument_err object_type=", object_type);
+            return Err("untaken: an argument the type does not take was not refused");
+        }
+    }
+    if create_footprint(ctx)? != before
+    {
+        return Err("untaken: a refused create left a debit or a slot behind");
+    }
+    cap_delete(anchor).map_err(|_| "untaken: delete anchor failed")
+}
+
+// ── SYS_CAP_CREATE: event queue ──────────────────────────────────────────────
+
+/// `event_queue_create` returns a usable slot.
 pub fn create_event_q(ctx: &TestContext) -> TestResult
 {
     let slot = event_queue_create(ctx.memory_base, 8).map_err(|_| "event_queue_create failed")?;
@@ -191,22 +281,22 @@ pub fn create_event_q(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-// ── SYS_CAP_CREATE_CSPACE ────────────────────────────────────────────────────
+// ── SYS_CAP_CREATE: CSpace ───────────────────────────────────────────────────
 
 /// `cap_create_cspace` succeeds with a valid page count.
 pub fn create_cspace(ctx: &TestContext) -> TestResult
 {
-    let slot = cap_create_cspace(ctx.memory_base, 0, 4).map_err(|_| "cap_create_cspace failed")?;
+    let slot = cap_create_cspace(ctx.memory_base, 4).map_err(|_| "cap_create_cspace failed")?;
     cap_delete(slot).map_err(|_| "cap_delete after create_cspace failed")?;
     Ok(())
 }
 
-// ── SYS_CAP_CREATE_ASPACE ────────────────────────────────────────────────────
+// ── SYS_CAP_CREATE: address space ────────────────────────────────────────────
 
 /// `cap_create_aspace` returns a usable slot.
 pub fn create_aspace(ctx: &TestContext) -> TestResult
 {
-    let slot = cap_create_aspace(ctx.memory_base, 0, 8).map_err(|_| "cap_create_aspace failed")?;
+    let slot = cap_create_aspace(ctx.memory_base, 8).map_err(|_| "cap_create_aspace failed")?;
     cap_delete(slot).map_err(|_| "cap_delete after create_aspace failed")?;
     Ok(())
 }
@@ -229,24 +319,18 @@ pub fn create_thread(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-// ── SYS_CAP_CREATE_WAIT_SET ──────────────────────────────────────────────────
+// ── SYS_CAP_CREATE: wait set ─────────────────────────────────────────────────
 
-/// `cap_create_wait_set` (via `wait_set_create`) returns a usable slot.
+/// `wait_set_create` returns a usable slot.
 pub fn create_wait_set(ctx: &TestContext) -> TestResult
 {
-    let slot = cap_create_wait_set(ctx.memory_base).map_err(|_| "cap_create_wait_set failed")?;
+    let slot = syscall::wait_set_create(ctx.memory_base, crate::WS_CAPACITY)
+        .map_err(|_| "wait_set_create failed")?;
     cap_delete(slot).map_err(|_| "cap_delete after create_wait_set failed")?;
     Ok(())
 }
 
-// Thin wrapper — the syscall wrapper is `wait_set_create` in shared/syscall but
-// the underlying syscall number is `SYS_CAP_CREATE_WAIT_SET`.
-fn cap_create_wait_set(memory_cap: u64) -> Result<u64, i64>
-{
-    syscall::wait_set_create(memory_cap, crate::WS_CAPACITY)
-}
-
-// ── SYS_CAP_COPY ─────────────────────────────────────────────────────────────
+// ── SYS_CAP_DERIVE to another CSpace ─────────────────────────────────────────
 
 /// `cap_copy` places a copy of a cap into another `CSpace`.
 ///
@@ -257,8 +341,8 @@ pub fn copy(ctx: &TestContext) -> TestResult
 {
     let sig = cap_create_notification(ctx.memory_base)
         .map_err(|_| "create_notification for copy test failed")?;
-    let dest_cs = cap_create_cspace(ctx.memory_base, 0, 4)
-        .map_err(|_| "create_cspace for copy test failed")?;
+    let dest_cs =
+        cap_create_cspace(ctx.memory_base, 4).map_err(|_| "create_cspace for copy test failed")?;
 
     // Copy with all rights — `syscall::RIGHTS_ALL` passes through whatever rights the source has.
     cap_copy(sig, dest_cs, syscall::RIGHTS_ALL).map_err(|_| "cap_copy failed")?;
@@ -271,58 +355,6 @@ pub fn copy(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-// ── SYS_CAP_COPY explicit slot (cap_insert) ──────────────────────────────────
-
-/// `cap_insert` places a copy at a caller-chosen slot index in another `CSpace`.
-///
-/// Like `cap_copy` but the destination slot is explicit. We verify the returned
-/// handle names the requested slot, that a placement into a recycled slot of
-/// the caller's own `CSpace` returns a handle carrying the slot's new
-/// generation which addresses the copy while the old handle stays stale, and
-/// that the source is unaffected (insert is a copy, not a move).
-pub fn insert(ctx: &TestContext) -> TestResult
-{
-    let sig = cap_create_notification(ctx.memory_base)
-        .map_err(|_| "create_notification for insert test failed")?;
-    let dest_cs = cap_create_cspace(ctx.memory_base, 0, 4)
-        .map_err(|_| "create_cspace for insert test failed")?;
-
-    // Insert at slot 5 in dest_cs; the returned handle names that slot.
-    let handle =
-        cap_insert(sig, dest_cs, 5, syscall::RIGHTS_ALL).map_err(|_| "cap_insert failed")?;
-    if syscall_abi::cap_handle_index(handle) != 5
-    {
-        return Err("cap_insert handle does not name the requested slot");
-    }
-
-    let old = cap_create_notification(ctx.memory_base)
-        .map_err(|_| "create_notification for recycled-slot insert failed")?;
-    cap_delete(old).map_err(|_| "cap_delete before recycled-slot insert failed")?;
-    let index = syscall_abi::cap_handle_index(old);
-    let recycled = cap_insert(sig, ctx.cspace_cap, index, syscall::RIGHTS_ALL)
-        .map_err(|_| "cap_insert into recycled slot failed")?;
-    let stale_ok = notification_send(old, 0x1).is_ok();
-    let fresh_ok = notification_send(recycled, 0x1).is_ok();
-    cap_delete(recycled).map_err(|_| "cap_delete recycled insert failed")?;
-    if syscall_abi::cap_handle_index(recycled) != index
-        || syscall_abi::cap_handle_gen(recycled) == syscall_abi::cap_handle_gen(old)
-    {
-        return Err("cap_insert into recycled slot returned a stale-generation handle");
-    }
-    if stale_ok || !fresh_ok
-    {
-        return Err("cap_insert handle into recycled slot does not address the copy");
-    }
-
-    // Source slot is preserved (insert = copy, not move).
-    notification_send(sig, 0x1)
-        .map_err(|_| "notification_send on source after cap_insert failed")?;
-
-    cap_delete(sig).map_err(|_| "cap_delete sig after insert test failed")?;
-    cap_delete(dest_cs).map_err(|_| "cap_delete dest_cs after insert test failed")?;
-    Ok(())
-}
-
 // ── SYS_CAP_MOVE ─────────────────────────────────────────────────────────────
 
 /// `cap_move` transfers a cap to another `CSpace` and nulls the source slot.
@@ -330,11 +362,11 @@ pub fn r#move(ctx: &TestContext) -> TestResult
 {
     let sig = cap_create_notification(ctx.memory_base)
         .map_err(|_| "create_notification for move test failed")?;
-    let dest_cs = cap_create_cspace(ctx.memory_base, 0, 4)
-        .map_err(|_| "create_cspace for move test failed")?;
+    let dest_cs =
+        cap_create_cspace(ctx.memory_base, 4).map_err(|_| "create_cspace for move test failed")?;
 
-    // Move to dest_cs; auto-allocate destination slot (dest_index = 0).
-    cap_move(sig, dest_cs, 0).map_err(|_| "cap_move failed")?;
+    // Move to dest_cs.
+    cap_move(sig, dest_cs).map_err(|_| "cap_move failed")?;
 
     // Source slot must now be null — using it should fail.
     let err = notification_send(sig, 0x1);
@@ -599,13 +631,12 @@ pub fn revoke_large_subtree(ctx: &TestContext) -> TestResult
 }
 
 /// `cap_move` relocates a cap with more children than one reparent batch
-/// (`MAX_REPARENT_EDITS`; core/kernel/docs/capability-internals.md § Move),
-/// through both destination modes, and every child follows: a child deleted
-/// afterwards hands its own child to the moved slot, and a revoke on the
-/// moved slot clears them all.
+/// (`MAX_REPARENT_EDITS`; core/kernel/docs/capability-internals.md § Move), and
+/// every child follows: a child deleted afterwards hands its own child to the
+/// moved slot, and a revoke on the moved slot clears them all.
 ///
-/// Same-`CSpace` moves — the destination is ktest's own `CSpace` cap — so
-/// the moved handle can be exercised, revoked, and deleted from here.
+/// The destination is ktest's own `CSpace`, so the moved handle can be
+/// exercised, revoked, and deleted from here.
 pub fn move_large_subtree(ctx: &TestContext) -> TestResult
 {
     const CHILDREN: usize = 600;
@@ -613,119 +644,74 @@ pub fn move_large_subtree(ctx: &TestContext) -> TestResult
     let used0 = cap_info(ctx.cspace_cap, syscall_abi::CAP_INFO_CSPACE_USED)
         .map_err(|_| "cap_info(USED) baseline failed")?;
 
-    for explicit in [false, true]
-    {
-        let sig = cap_create_notification(ctx.memory_base)
-            .map_err(|_| "create_notification for move_large_subtree failed")?;
-        let mut probes: [Option<u64>; 3] = [None; 3];
-        let mut grandchild = None;
-        for i in 0..CHILDREN
-        {
-            let child = cap_derive(sig, RIGHTS_NOTIFY).map_err(|_| "cap_derive (move) failed")?;
-            if i == 0
-            {
-                probes[0] = Some(child);
-            }
-            else if i == CHILDREN / 2
-            {
-                probes[1] = Some(child);
-                grandchild = Some(
-                    cap_derive(child, RIGHTS_NOTIFY)
-                        .map_err(|_| "cap_derive (move grandchild) failed")?,
-                );
-            }
-            else if i == CHILDREN - 1
-            {
-                probes[2] = Some(child);
-            }
-        }
-        let [Some(head), Some(mid), Some(tail)] = probes
-        else
-        {
-            return Err("move_large_subtree built no probes");
-        };
-        let grandchild = grandchild.ok_or("move_large_subtree built no grandchild")?;
-
-        // Explicit mode targets a just-freed index.
-        let dest_index = if explicit
-        {
-            let t = cap_create_notification(ctx.memory_base)
-                .map_err(|_| "create_notification (placement) failed")?;
-            cap_delete(t).map_err(|_| "cap_delete (placement) failed")?;
-            syscall_abi::cap_handle_index(t)
-        }
-        else
-        {
-            0
-        };
-        let moved = cap_move(sig, ctx.cspace_cap, dest_index).map_err(|_| "cap_move failed")?;
-        if explicit && syscall_abi::cap_handle_index(moved) != dest_index
-        {
-            return Err("explicit cap_move landed at another index");
-        }
-        if notification_send(sig, 0x1).is_ok()
-        {
-            return Err("source slot still usable after cap_move");
-        }
-        notification_send(moved, 0x1).map_err(|_| "moved cap unusable")?;
-
-        // The deleted probe's child re-links under the moved slot only if
-        // the migration rewrote its parent pointer.
-        cap_delete(mid).map_err(|_| "cap_delete (mid probe) failed")?;
-        notification_send(grandchild, 0x1).map_err(|_| "grandchild unusable before revoke")?;
-        cap_revoke(moved).map_err(|_| "cap_revoke (moved) failed")?;
-        for cap in [head, tail, grandchild]
-        {
-            if notification_send(cap, 0x1).is_ok()
-            {
-                return Err("descendant still usable after revoke of the moved slot");
-            }
-        }
-
-        let used = cap_info(ctx.cspace_cap, syscall_abi::CAP_INFO_CSPACE_USED)
-            .map_err(|_| "cap_info(USED) after revoke failed")?;
-        if Some(used) != used0.checked_add(1)
-        {
-            return Err("slot count not restored after revoke of the moved slot");
-        }
-        cap_delete(moved).map_err(|_| "cap_delete (moved) failed")?;
-        let used = cap_info(ctx.cspace_cap, syscall_abi::CAP_INFO_CSPACE_USED)
-            .map_err(|_| "cap_info(USED) final failed")?;
-        if used != used0
-        {
-            return Err("slot count not at baseline after deleting the moved slot");
-        }
-    }
-    Ok(())
-}
-
-// ── SYS_CAP_COPY explicit slot negative ──────────────────────────────────────
-
-/// `cap_insert` to an already-occupied destination slot must return an error.
-pub fn insert_to_occupied_slot_err(ctx: &TestContext) -> TestResult
-{
     let sig = cap_create_notification(ctx.memory_base)
-        .map_err(|_| "create_notification for occupied-slot test failed")?;
-    let dest_cs = cap_create_cspace(ctx.memory_base, 0, 4)
-        .map_err(|_| "create_cspace for occupied-slot test failed")?;
-
-    // First insert at slot 5 — must succeed.
-    cap_insert(sig, dest_cs, 5, syscall::RIGHTS_ALL)
-        .map_err(|_| "first cap_insert to slot 5 failed")?;
-
-    // Second insert at the same slot 5 — must fail (slot is occupied).
-    let err = cap_insert(sig, dest_cs, 5, syscall::RIGHTS_ALL);
-    if err.is_ok()
+        .map_err(|_| "create_notification for move_large_subtree failed")?;
+    let mut probes: [Option<u64>; 3] = [None; 3];
+    let mut grandchild = None;
+    for i in 0..CHILDREN
     {
-        return Err("cap_insert to occupied slot should fail");
+        let child = cap_derive(sig, RIGHTS_NOTIFY).map_err(|_| "cap_derive (move) failed")?;
+        if i == 0
+        {
+            probes[0] = Some(child);
+        }
+        else if i == CHILDREN / 2
+        {
+            probes[1] = Some(child);
+            grandchild = Some(
+                cap_derive(child, RIGHTS_NOTIFY)
+                    .map_err(|_| "cap_derive (move grandchild) failed")?,
+            );
+        }
+        else if i == CHILDREN - 1
+        {
+            probes[2] = Some(child);
+        }
+    }
+    let [Some(head), Some(mid), Some(tail)] = probes
+    else
+    {
+        return Err("move_large_subtree built no probes");
+    };
+    let grandchild = grandchild.ok_or("move_large_subtree built no grandchild")?;
+
+    let moved = cap_move(sig, ctx.cspace_cap).map_err(|_| "cap_move failed")?;
+    if notification_send(sig, 0x1).is_ok()
+    {
+        return Err("source slot still usable after cap_move");
+    }
+    notification_send(moved, 0x1).map_err(|_| "moved cap unusable")?;
+
+    // The deleted probe's child re-links under the moved slot only if
+    // the migration rewrote its parent pointer.
+    cap_delete(mid).map_err(|_| "cap_delete (mid probe) failed")?;
+    notification_send(grandchild, 0x1).map_err(|_| "grandchild unusable before revoke")?;
+    cap_revoke(moved).map_err(|_| "cap_revoke (moved) failed")?;
+    for cap in [head, tail, grandchild]
+    {
+        if notification_send(cap, 0x1).is_ok()
+        {
+            return Err("descendant still usable after revoke of the moved slot");
+        }
     }
 
-    cap_delete(sig).map_err(|_| "cap_delete sig after occupied-slot test failed")?;
-    cap_delete(dest_cs).map_err(|_| "cap_delete dest_cs after occupied-slot test failed")?;
+    let used = cap_info(ctx.cspace_cap, syscall_abi::CAP_INFO_CSPACE_USED)
+        .map_err(|_| "cap_info(USED) after revoke failed")?;
+    if Some(used) != used0.checked_add(1)
+    {
+        return Err("slot count not restored after revoke of the moved slot");
+    }
+    cap_delete(moved).map_err(|_| "cap_delete (moved) failed")?;
+    let used = cap_info(ctx.cspace_cap, syscall_abi::CAP_INFO_CSPACE_USED)
+        .map_err(|_| "cap_info(USED) final failed")?;
+    if used != used0
+    {
+        return Err("slot count not at baseline after deleting the moved slot");
+    }
     Ok(())
 }
 
-// ── SYS_CAP_COPY negative ─────────────────────────────────────────────────────
+// ── SYS_CAP_DERIVE to another CSpace, negative ────────────────────────────────
 
 /// `cap_copy` using a non-`CSpace` cap as the destination `CSpace` must fail.
 ///
@@ -781,89 +767,6 @@ pub fn delete_null_slot_ok(ctx: &TestContext) -> TestResult
 
     // Second delete on the now-null slot must succeed (no-op).
     cap_delete(sig).map_err(|_| "second cap_delete on null slot returned error")?;
-    Ok(())
-}
-
-// ── SYS_CAP_COPY explicit slot negative (out of bounds) ──────────────────────
-
-/// `cap_insert` with a slot index beyond the destination `CSpace` capacity, or
-/// outside the handle's index field, must fail.
-pub fn insert_out_of_bounds_err(ctx: &TestContext) -> TestResult
-{
-    let sig = cap_create_notification(ctx.memory_base)
-        .map_err(|_| "create_notification for insert_oob test failed")?;
-    let dest_cs = cap_create_cspace(ctx.memory_base, 0, 4)
-        .map_err(|_| "create_cspace for insert_oob test failed")?;
-
-    // Slot 99999 is below the structural ceiling but past every leaf this
-    // 4-page `CSpace`'s pool can back, so the insert fails (`OutOfMemory`).
-    let err = cap_insert(sig, dest_cs, 99999, syscall::RIGHTS_ALL);
-    if err.is_ok()
-    {
-        return Err("cap_insert at out-of-bounds slot should fail");
-    }
-
-    // The wrapper refuses index 0, which the kernel reads as "allocate a
-    // slot"; the kernel refuses an index above the handle's index field,
-    // which the wrapper's `u32` index cannot carry, so that case goes raw.
-    let invalid = SyscallError::InvalidArgument as i64;
-    let above_field = (syscall_abi::CAP_INDEX_MASK + 1) | 5;
-    // SAFETY: raw_syscall4's four conditions hold. SYS_CAP_COPY takes no
-    // pointer and uses no IPC buffer; it changes no mapping and no thread;
-    // its destination is `dest_cs`, not the caller's CSpace, so it changes
-    // no slot of the caller's CSpace.
-    let raw = unsafe {
-        syscall::raw_syscall4(
-            syscall_abi::SYS_CAP_COPY,
-            sig,
-            dest_cs,
-            above_field,
-            syscall::RIGHTS_ALL,
-        )
-    };
-    if cap_insert(sig, dest_cs, 0, syscall::RIGHTS_ALL) != Err(invalid) || raw != invalid
-    {
-        return Err("cap_insert with slot 0 or an index above CAP_INDEX_MASK should fail");
-    }
-
-    cap_delete(sig).map_err(|_| "cap_delete sig after insert_oob test failed")?;
-    cap_delete(dest_cs).map_err(|_| "cap_delete dest_cs after insert_oob test failed")?;
-    Ok(())
-}
-
-// ── SYS_CAP_MOVE explicit slot negative (out of bounds) ──────────────────────
-
-/// `cap_move` to an index with bits above the handle's index field must fail
-/// with `InvalidArgument`, not land in the slot its low bits name, and leave
-/// the source in place.
-pub fn move_out_of_bounds_err(ctx: &TestContext) -> TestResult
-{
-    let sig = cap_create_notification(ctx.memory_base)
-        .map_err(|_| "create_notification for move_oob test failed")?;
-    let dest_cs = cap_create_cspace(ctx.memory_base, 0, 4)
-        .map_err(|_| "create_cspace for move_oob test failed")?;
-
-    // The wrapper's `u32` index cannot carry bits above the index field, so
-    // the move goes raw.
-    let above_field = (syscall_abi::CAP_INDEX_MASK + 1) | 5;
-    // SAFETY: raw_syscall3's four conditions hold. SYS_CAP_MOVE takes no
-    // pointer and uses no IPC buffer; it changes no mapping and no thread;
-    // in the caller's CSpace it changes only `sig`, the slot its source
-    // argument names.
-    let moved =
-        unsafe { syscall::raw_syscall3(syscall_abi::SYS_CAP_MOVE, sig, dest_cs, above_field) };
-    let source_kept = notification_send(sig, 0x1).is_ok();
-
-    cap_delete(sig).ok();
-    cap_delete(dest_cs).map_err(|_| "cap_delete dest_cs after move_oob test failed")?;
-    if moved != SyscallError::InvalidArgument as i64
-    {
-        return Err("cap_move to an index above CAP_INDEX_MASK should fail");
-    }
-    if !source_kept
-    {
-        return Err("refused cap_move left the source slot empty");
-    }
     Ok(())
 }
 
@@ -1010,6 +913,51 @@ pub fn derive_zero_rights(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
+// ── SYS_CAP_DERIVE: a range where none is taken ──────────────────────────────
+
+/// A range on a capability whose type has none, and an offset with no length,
+/// are refused with `InvalidArgument` and fill no slot.
+pub fn derive_untaken_range_err(ctx: &TestContext) -> TestResult
+{
+    let sig = cap_create_notification(ctx.memory_base)
+        .map_err(|_| "create_notification for derive_untaken_range failed")?;
+    let used = create_footprint(ctx)?.1;
+    // Source, offset and length.
+    let cases = [
+        [sig, 0, 1],
+        [ctx.memory_base, 0, syscall_abi::PAGE_SIZE],
+        [ctx.cspace_cap, 0, 1],
+        [sig, 1, 0],
+        [ctx.sched_control_cap, 1, 0],
+    ];
+    for [source, offset, length] in cases
+    {
+        // SAFETY: raw_syscall6's four conditions hold (`raw_syscall3`):
+        // SYS_CAP_DERIVE takes no pointer and uses no IPC buffer, changes no
+        // mapping and no thread, and fills a fresh slot.
+        let ret = unsafe {
+            syscall::raw_syscall6(
+                syscall_abi::SYS_CAP_DERIVE,
+                source,
+                syscall::RIGHTS_ALL,
+                0,
+                0,
+                offset,
+                length,
+            )
+        };
+        if ret != SyscallError::InvalidArgument as i64
+        {
+            return Err("a range the source does not take was not refused");
+        }
+    }
+    if create_footprint(ctx)?.1 != used
+    {
+        return Err("a refused derive left a slot behind");
+    }
+    cap_delete(sig).map_err(|_| "cap_delete sig after derive_untaken_range failed")
+}
+
 // ── SYS_CAP_REVOKE negative (null slot) ──────────────────────────────────────
 
 /// `cap_revoke` on a null slot returns an error.
@@ -1028,10 +976,10 @@ pub fn revoke_null_slot_err(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-// ── SYS_CAP_CREATE_EVENT_Q negative ──────────────────────────────────────────
+// ── SYS_CAP_CREATE: event queue, negative ────────────────────────────────────
 
 /// `event_queue_create(0)` must return `InvalidArgument` (capacity bounds per
-/// core/kernel/docs/syscalls.md § `SYS_CAP_CREATE_EVENT_Q`).
+/// core/kernel/docs/syscalls.md § `SYS_CAP_CREATE`).
 pub fn create_event_q_zero_capacity_err(ctx: &TestContext) -> TestResult
 {
     let err = event_queue_create(ctx.memory_base, 0);
@@ -1044,7 +992,7 @@ pub fn create_event_q_zero_capacity_err(ctx: &TestContext) -> TestResult
 
 /// `event_queue_create(EVENT_QUEUE_MAX_CAPACITY + 1)`, and an observer count
 /// past the same ceiling, must return `InvalidArgument` (see
-/// core/kernel/docs/syscalls.md § `SYS_CAP_CREATE_EVENT_Q`).
+/// core/kernel/docs/syscalls.md § `SYS_CAP_CREATE`).
 pub fn create_event_q_over_max_err(ctx: &TestContext) -> TestResult
 {
     let err = event_queue_create(ctx.memory_base, syscall_abi::EVENT_QUEUE_MAX_CAPACITY + 1);
@@ -1066,7 +1014,7 @@ pub fn create_event_q_over_max_err(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-// ── SYS_CAP_DERIVE_BADGE ────────────────────────────────────────────────────
+// ── SYS_CAP_DERIVE with a badge ─────────────────────────────────────────────
 
 /// `cap_derive_badge` attaches a badge to a derived capability.
 pub fn derive_badge(ctx: &TestContext) -> TestResult
@@ -1121,7 +1069,7 @@ pub fn derive_badge_rebadge_err(ctx: &TestContext) -> TestResult
 }
 
 /// `cap_derive` from a badged cap carries the badge
-/// (core/kernel/docs/syscalls.md § `SYS_CAP_DERIVE_BADGE`), read back through
+/// (core/kernel/docs/syscalls.md § `SYS_CAP_DERIVE`), read back through
 /// the endpoint's Receive cap (`SYS_ENDPOINT_BADGE`).
 pub fn derive_inherits_badge(ctx: &TestContext) -> TestResult
 {
@@ -1405,7 +1353,7 @@ pub fn cspace_teardown_multibatch(ctx: &TestContext) -> TestResult
         crate::spawn::new_child(ctx).map_err(|_| "teardown_batch: spawn::new_child failed")?;
     // Headroom for the derive burst (the default child pool backs
     // 3 × `CSPACE_SLOTS_PER_PAGE` − 1 slots).
-    cap_create_cspace(ctx.memory_base, child.cs, 4)
+    pool_donate(ctx.memory_base, child.cs, 4)
         .map_err(|_| "teardown_batch: child cspace augment failed")?;
     let child_ep = cap_copy(ep, child.cs, syscall_abi::RIGHTS_EP_SEND)
         .map_err(|_| "teardown_batch: cap_copy ep failed")?;
@@ -1495,9 +1443,9 @@ pub fn cspace_teardown_keeps_children_revocable(ctx: &TestContext) -> TestResult
 {
     let a = cap_create_notification(ctx.memory_base)
         .map_err(|_| "teardown_revocable: create_notification failed")?;
-    let cs2 = cap_create_cspace(ctx.memory_base, 0, 4)
+    let cs2 = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "teardown_revocable: create_cspace (second) failed")?;
-    let cs3 = cap_create_cspace(ctx.memory_base, 0, 4)
+    let cs3 = cap_create_cspace(ctx.memory_base, 4)
         .map_err(|_| "teardown_revocable: create_cspace (third) failed")?;
 
     let mut c = None;
@@ -1508,8 +1456,8 @@ pub fn cspace_teardown_keeps_children_revocable(ctx: &TestContext) -> TestResult
         c = Some(c_here);
         let c3 =
             cap_derive(b, RIGHTS_NOTIFY).map_err(|_| "teardown_revocable: derive C3 failed")?;
-        cap_move(c3, cs3, 0).map_err(|_| "teardown_revocable: cap_move(C3) failed")?;
-        cap_move(b, cs2, 0).map_err(|_| "teardown_revocable: cap_move(B) failed")?;
+        cap_move(c3, cs3).map_err(|_| "teardown_revocable: cap_move(C3) failed")?;
+        cap_move(b, cs2).map_err(|_| "teardown_revocable: cap_move(B) failed")?;
         let used3 = cap_info(cs3, syscall_abi::CAP_INFO_CSPACE_USED)
             .map_err(|_| "teardown_revocable: cap_info(third USED) failed")?;
 
@@ -1554,14 +1502,10 @@ pub fn cspace_teardown_keeps_children_revocable(ctx: &TestContext) -> TestResult
 
 /// Length of the [`cspace_teardown_reverse_chain_stays_revocable`] chain:
 /// with one child each, more steps than one drain batch (`MAX_DRAIN_EDITS`).
-const REVERSE_CHAIN_LEN: u32 = 300;
+const REVERSE_CHAIN_LEN: usize = 300;
 
-/// Index the chain's top takes in the dying `CSpace`; each slot below it
-/// takes the next lower index, down to 11.
-const REVERSE_CHAIN_TOP_INDEX: u32 = REVERSE_CHAIN_LEN + 10;
-
-/// Slot pages for each of the test's two `CSpace`s: the six leaves 310 slots
-/// span, and headroom.
+/// Slot pages for each of the test's two `CSpace`s: the five leaves 300
+/// slots span, and headroom.
 const REVERSE_CHAIN_PAGES: u64 = 10;
 
 /// A teardown re-links the children of a long chain of dying slots under the
@@ -1569,54 +1513,48 @@ const REVERSE_CHAIN_PAGES: u64 = 10;
 /// (core/kernel/docs/capability-internals.md § Teardown Drain).
 ///
 /// A, in ktest's `CSpace`, heads a derive chain B1 → B2 → … → B300; each Bi
-/// derives one child Ci. Every Bi is moved into a second `CSpace` at
-/// explicit indices that descend down the chain, so each parent sits at a
-/// higher index than its child, and every Ci into a third. Deleting the
-/// second `CSpace`'s only capability tears the chain down in several drain
-/// batches; A's revoke must then free every Ci, the third `CSpace`'s `USED`
-/// count returning to zero.
+/// derives one child Ci. The whole chain is moved into a second `CSpace` from
+/// its foot up: a fresh `CSpace` fills its slots in ascending order, which the
+/// test checks, so each parent sits at a higher index than its child. Every Ci
+/// moves into a third. Deleting the second `CSpace`'s only capability tears the
+/// chain down in several drain batches; A's revoke must then free every Ci, the
+/// third `CSpace`'s `USED` count returning to zero.
 pub fn cspace_teardown_reverse_chain_stays_revocable(ctx: &TestContext) -> TestResult
 {
     let a = cap_create_notification(ctx.memory_base)
         .map_err(|_| "reverse_chain: create_notification failed")?;
-    let cs2 = cap_create_cspace(ctx.memory_base, 0, REVERSE_CHAIN_PAGES)
+    let cs2 = cap_create_cspace(ctx.memory_base, REVERSE_CHAIN_PAGES)
         .map_err(|_| "reverse_chain: create_cspace (second) failed")?;
-    let cs3 = cap_create_cspace(ctx.memory_base, 0, REVERSE_CHAIN_PAGES)
+    let cs3 = cap_create_cspace(ctx.memory_base, REVERSE_CHAIN_PAGES)
         .map_err(|_| "reverse_chain: create_cspace (third) failed")?;
 
     let body = || -> TestResult {
-        // Build the chain one link at a time, so ktest's own CSpace holds at
-        // most three of its slots: derive the next link and the child from
-        // the current link, then move both out.
-        let mut cur =
-            cap_derive(a, RIGHTS_NOTIFY).map_err(|_| "reverse_chain: derive B1 failed")?;
-        for i in 0..REVERSE_CHAIN_LEN
+        let mut chain = [0u64; REVERSE_CHAIN_LEN];
+        let mut above = a;
+        for link in &mut chain
         {
+            *link =
+                cap_derive(above, RIGHTS_NOTIFY).map_err(|_| "reverse_chain: derive Bi failed")?;
+            above = *link;
             let child =
-                cap_derive(cur, RIGHTS_NOTIFY).map_err(|_| "reverse_chain: derive Ci failed")?;
-            cap_move(child, cs3, 0).map_err(|_| "reverse_chain: cap_move(Ci) failed")?;
-            let next = if i.saturating_add(1) < REVERSE_CHAIN_LEN
-            {
-                Some(
-                    cap_derive(cur, RIGHTS_NOTIFY)
-                        .map_err(|_| "reverse_chain: derive Bi failed")?,
-                )
-            }
-            else
-            {
-                None
-            };
-            cap_move(cur, cs2, REVERSE_CHAIN_TOP_INDEX.saturating_sub(i))
+                cap_derive(above, RIGHTS_NOTIFY).map_err(|_| "reverse_chain: derive Ci failed")?;
+            cap_move(child, cs3).map_err(|_| "reverse_chain: cap_move(Ci) failed")?;
+        }
+        let mut below = 0;
+        for &link in chain.iter().rev()
+        {
+            let index = cap_move(link, cs2)
+                .map(syscall_abi::cap_handle_index)
                 .map_err(|_| "reverse_chain: cap_move(Bi) failed")?;
-            match next
+            if index <= below
             {
-                Some(n) => cur = n,
-                None => break,
+                return Err("reverse_chain: a parent landed below its child");
             }
+            below = index;
         }
         let used3 = cap_info(cs3, syscall_abi::CAP_INFO_CSPACE_USED)
             .map_err(|_| "reverse_chain: cap_info(third USED) failed")?;
-        if used3 != u64::from(REVERSE_CHAIN_LEN)
+        if used3 != REVERSE_CHAIN_LEN as u64
         {
             return Err("reverse_chain: the third CSpace does not hold every child");
         }
@@ -1654,8 +1592,8 @@ fn check_stop_observers(ctx: &TestContext, thread: u64, early: u64) -> TestResul
 {
     let late = event_queue_create(ctx.memory_base, 4)
         .map_err(|_| "stop_bound: event_queue_create (late) failed")?;
-    thread_bind_notification(thread, late, STOP_CORR_LATE)
-        .map_err(|_| "stop_bound: thread_bind_notification (late) failed")?;
+    cap_bind_death(thread, late, STOP_CORR_LATE)
+        .map_err(|_| "stop_bound: cap_bind_death (late) failed")?;
     let expected = syscall::DeathEvent {
         exit_reason: syscall_abi::EXIT_KILLED,
         correlator: STOP_CORR_LATE,
@@ -1719,8 +1657,8 @@ pub fn cspace_delete_stops_bound_thread(ctx: &TestContext) -> TestResult
     // Observer bound before the stop: the teardown walk posts nothing to it.
     let early = syscall::event_queue_create_observed(ctx.memory_base, 4, 1)
         .map_err(|_| "stop_bound: event_queue_create (early) failed")?;
-    thread_bind_notification(child.th, early, STOP_CORR_EARLY)
-        .map_err(|_| "stop_bound: thread_bind_notification (early) failed")?;
+    cap_bind_death(child.th, early, STOP_CORR_EARLY)
+        .map_err(|_| "stop_bound: cap_bind_death (early) failed")?;
 
     child
         .delete_cspace()

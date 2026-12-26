@@ -69,7 +69,7 @@ pub unsafe fn enable_fpu_vector() {}
 
 /// Write a new thread's initial extended state into its save area: the image
 /// its first load restores ([`first_use_trap`]), and the one
-/// `SYS_THREAD_READ_EXT_REGS` reads until the thread's first switch-out
+/// `SYS_THREAD_READ_REGS` reads until the thread's first switch-out
 /// after that use.
 ///
 /// The area is zeroed, and zero is the initial value of every field:
@@ -629,7 +629,7 @@ pub fn vlenb() -> u64
 
 /// Offset of `v0` in the save area: the 32 F/D registers and `fcsr` (264
 /// bytes), then `vstart`, `vl`, `vtype` and `vcsr`, padded to 304. The
-/// save area is the image `SYS_THREAD_READ_EXT_REGS` reads, so the ABI states
+/// save area is the image `SYS_THREAD_READ_REGS` reads, so the ABI states
 /// its layout (`syscall::EXT_REGS_RISCV64_*`). The save and restore asm
 /// ([`save_fp_to`], [`save_v_to`] and their restores) takes those offsets as
 /// `const` operands, and the area's size is computed from this one

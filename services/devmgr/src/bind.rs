@@ -39,7 +39,7 @@ use firmware::lines::{HoldError, LineError};
 use firmware::pci::{BarSpan, InterruptPlan, MessagesRefused, Msi, Msix};
 use firmware::pci_records::{PciRecords, RecordState};
 use firmware::records::{PlatformRecord, PlatformRecords};
-use firmware::resource::{CarveError, Span, SpanTable, SplitError};
+use firmware::resource::{CarveError, Carved, SpanTable};
 use firmware::restart::{CREATE_RETRY_LIMIT, RecordId, Retries, Teardown};
 use firmware::roster::Roster;
 use restart_budget::RestartBudget;
@@ -2109,7 +2109,7 @@ fn carve_bars(
                 phys,
                 phys.saturating_add(bytes)
             );
-            let Some(span) = crate::carve_bar(caps, phys, bytes)
+            let Some(carved) = crate::carve_bar(caps, phys, bytes)
             else
             {
                 std::os::seraph::log!(
@@ -2120,14 +2120,14 @@ fn carve_bars(
                 return None;
             };
             dev.push(Resource::Mmio {
-                cap: span.slot,
+                cap: carved.cap,
                 bar: Some(index),
                 phys,
                 bytes,
                 offset,
             });
             dev.push_bar(BarCap {
-                span,
+                carved,
                 bar: firmware::hotplug::bar_page_span(bar_phys, bar_size),
             });
         }
@@ -2686,9 +2686,9 @@ fn msix_table(
         return None;
     };
     Some(MsixTable {
-        cap: carved.slot,
+        cap: carved.cap,
         bar: BarCap {
-            span: carved,
+            carved,
             bar: firmware::hotplug::bar_page_span(bar_phys, bar_size),
         },
         pages: bytes.div_ceil(PAGE_SIZE),
@@ -2713,7 +2713,7 @@ fn acquire_single_irq_cap(gsi: u32, irq_range: &mut IrqRangeAllocator) -> Option
             );
             Some(cap)
         }
-        Err(LineError::Hold(HoldError::Split(CarveError::NotCovered))) =>
+        Err(LineError::Hold(HoldError::Carve(CarveError::NotCovered))) =>
         {
             std::os::seraph::log!(
                 warn: "GSI {}: no IRQ cap, outside the held IRQ range",
@@ -2769,12 +2769,10 @@ pub fn config_page(caps: &mut caps::DevmgrCaps, address: (u16, u8, u8, u8)) -> O
             phys,
             firmware::pci::FUNCTION_CONFIG_BYTES,
             PAGE_SIZE,
-            |span: &Span<u64>, at| {
-                let offset = at.checked_sub(span.base).ok_or(SplitError::Failed)?;
-                syscall::mmio_split(span.slot, offset).map_err(|_| SplitError::Failed)
-            },
+            crate::derive_mmio,
         )
-        .ok()?;
+        .ok()?
+        .cap;
     caps.config_pages.push((address, cap));
     Some(cap)
 }
@@ -2985,8 +2983,8 @@ impl PciDeviceCaps
     /// target's remapping entry is cleared before its cap is deleted
     /// ([`release_message`]), so a message the device writes all the same
     /// is blocked. The caps on its BARs, its `Mmio` resources' and its MSI-X
-    /// table's, are given back to the held BAR pages `held`
-    /// ([`return_bar`]), so its pages stay devmgr's: a later bind carves
+    /// table's, are deleted and their pages given back to the held BAR pages
+    /// `held` ([`return_bar`]), so the pages stay devmgr's: a later bind carves
     /// them again, and a hotplug removal returns them to the apertures.
     pub fn release(&self, held: &mut SpanTable<u64>)
     {
@@ -3011,11 +3009,11 @@ impl PciDeviceCaps
                 {
                     let _ = syscall::cap_delete(resource.cap());
                 }
-                // Given back with the other BAR caps below; one not recorded
-                // there is deleted.
+                // Released with the other BAR caps below; one not recorded
+                // there is deleted here.
                 Resource::Mmio { cap, .. } =>
                 {
-                    if !self.bars.iter().any(|b| b.span.slot == *cap)
+                    if !self.bars.iter().any(|b| b.carved.cap == *cap)
                     {
                         let _ = syscall::cap_delete(*cap);
                     }
@@ -3200,48 +3198,39 @@ fn release_hold(
 
 /// A cap devmgr carved on a function's BARs: the cap with the range it
 /// covers, and the page span of the BAR it lies in
-/// (`firmware::hotplug::bar_page_span`), inside which it is merged with the
-/// held BAR pages beside it when it is given back ([`return_bar`]).
+/// (`firmware::hotplug::bar_page_span`), inside which that range is joined with
+/// the held BAR pages beside it when it is given back ([`return_bar`]).
 #[derive(Clone, Copy)]
 pub struct BarCap
 {
     /// The cap with the range it covers.
-    pub span: Span<u64>,
+    pub carved: Carved<u64>,
     /// The BAR's pages, `(base, end)`.
     pub bar: (u64, u64),
 }
 
-/// Give the cap devmgr carved on a function's BARs, `bar`, back to the held
-/// BAR pages `held` (`caps::DevmgrCaps::slot_bars`): every copy derived from
-/// it (the driver's, and their mappings) is revoked first, so the pages are
-/// devmgr's alone again, and a bind carves them, or a hotplug removal returns
-/// them to the apertures, once more. It is merged with each adjacent held
-/// span inside its BAR's pages ([`crate::merge_mmio`]), so the BAR's pages
-/// a bind split come back as one span, and no span reaches past the BAR,
-/// since a removal returns only a span inside a removed function's BAR
-/// (`firmware::hotplug::remove`). Deleted, logged, when a copy cannot be
-/// revoked or the table cannot grow; its pages are then lost for the boot.
+/// Give the pages of the cap devmgr carved on a function's BARs, `bar`, back to
+/// the held BAR pages `held` (`caps::DevmgrCaps::slot_bars`): every copy
+/// derived from the cap (the driver's, and their mappings) is revoked first,
+/// then the cap is deleted, so the pages are devmgr's alone again, and a bind
+/// carves them, or a hotplug removal returns them to the apertures, once more.
+/// Their range is joined with each held span it touches inside its BAR's pages,
+/// so the BAR's pages a bind carved come back as one span, and no span reaches
+/// past the BAR, since a removal returns only a span inside a removed
+/// function's BAR (`firmware::hotplug::remove`). Not given back, logged, when a
+/// copy cannot be revoked or the table cannot grow; the pages are then lost for
+/// the boot.
 pub fn return_bar(held: &mut SpanTable<u64>, bar: BarCap)
 {
-    let BarCap { span, bar } = bar;
-    let kept = syscall::cap_revoke_all(span.slot).is_ok()
-        && matches!(
-            held.insert_merged(
-                span.slot,
-                span.base,
-                span.end.saturating_sub(span.base),
-                bar,
-                crate::merge_mmio,
-            ),
-            Ok(true)
-        );
-    if !kept
+    let BarCap { carved, bar } = bar;
+    let alone = syscall::cap_revoke_all(carved.cap).is_ok();
+    let _ = syscall::cap_delete(carved.cap);
+    if !(alone && held.give_back(carved.span, bar).is_ok())
     {
-        let _ = syscall::cap_delete(span.slot);
         std::os::seraph::log!(
             warn: "BAR pages {:#x}..{:#x} not given back",
-            span.base,
-            span.end
+            carved.span.base,
+            carved.span.end
         );
     }
 }

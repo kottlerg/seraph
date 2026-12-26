@@ -163,7 +163,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     // ── AddressSpace ─────────────────────────────────────────────────────────
     //
     // An 8-page slab: page 0 wrapper, page 1 root PT, pages 2..8 PT pool.
-    let aspace_cap = cap_create_aspace(memory, 0, 8)
+    let aspace_cap = cap_create_aspace(memory, 8)
         .map_err(|_| "integration::retype_reclaim: cap_create_aspace failed")?;
     let mid = read_available(memory)?;
     if mid >= baseline
@@ -182,7 +182,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     // A 4-page slab: page 0 wrapper, three pool pages that would back three
     // leaves (3 × `CSPACE_SLOTS_PER_PAGE` − 1 slots, slot 0 reserved) on
     // demand.
-    let cspace_cap = cap_create_cspace(memory, 0, 4)
+    let cspace_cap = cap_create_cspace(memory, 4)
         .map_err(|_| "integration::retype_reclaim: cap_create_cspace failed")?;
     let mid = read_available(memory)?;
     if mid >= baseline
@@ -202,11 +202,11 @@ pub fn run(ctx: &TestContext) -> TestResult
     // cap, mint a thread, then delete in reverse-creation order. The thread
     // is never started — `cap_create_thread` constructs a suspended TCB; we
     // just verify mint-then-delete reclaims correctly.
-    let aspace_for_thread = cap_create_aspace(memory, 0, 8)
+    let aspace_for_thread = cap_create_aspace(memory, 8)
         .map_err(|_| "integration::retype_reclaim: cap_create_aspace (for thread) failed")?;
-    let cspace_for_thread = cap_create_cspace(memory, 0, 4)
+    let cspace_for_thread = cap_create_cspace(memory, 4)
         .map_err(|_| "integration::retype_reclaim: cap_create_cspace (for thread) failed")?;
-    let thread_cap = cap_create_thread(memory, aspace_for_thread, cspace_for_thread, 0, 0)
+    let thread_cap = cap_create_thread(memory, aspace_for_thread, cspace_for_thread, 0, 0, 0)
         .map_err(|_| "integration::retype_reclaim: cap_create_thread failed")?;
     let mid = read_available(memory)?;
     if mid >= baseline
@@ -238,7 +238,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "integration::retype_reclaim: batch sig1 failed")?;
     let w1 = wait_set_create(memory, crate::WS_CAPACITY)
         .map_err(|_| "integration::retype_reclaim: batch ws1 failed")?;
-    let a1 = cap_create_aspace(memory, 0, 8)
+    let a1 = cap_create_aspace(memory, 8)
         .map_err(|_| "integration::retype_reclaim: batch aspace1 failed")?;
 
     cap_delete(a1).map_err(|_| "integration::retype_reclaim: batch delete a1 failed")?;

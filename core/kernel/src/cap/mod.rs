@@ -14,7 +14,7 @@
 //! - MMIO apertures (coarse non-RAM ranges from the boot protocol)
 //!   → [`CapTag::Mmio`] caps (MAP | WRITE)
 //! - One root [`CapTag::Interrupt`] range cap covering every valid IRQ id
-//!   (userspace narrows via `sys_irq_split`)
+//!   (userspace narrows it with `SYS_CAP_DERIVE`)
 //! - Per `AcpiReclaimable` region, the ACPI RSDP page, and the DTB blob →
 //!   read-only [`CapTag::Memory`] caps so userspace can parse firmware tables
 //! - One root [`CapTag::IoPort`] cap covering the full 64K I/O port
@@ -60,7 +60,7 @@ pub mod retype;
 pub mod slot;
 pub mod slot_header;
 pub mod sole_reference;
-pub mod split;
+pub mod sub_range;
 pub mod transfer;
 
 #[expect(
@@ -430,7 +430,7 @@ const ROOT_CSPACE_BOOT_EXTRA_SLOTS: u64 = 4;
 /// is bounded in steady state. Growth past the seeded pool returns the
 /// refillable `OutOfMemory`. init's own use of slots fits inside the pool,
 /// since its forward of RAM caps to memmgr moves them out and takes none of
-/// its slots (services/init/src/bootstrap.rs); init's one augment of this
+/// its slots (services/init/src/bootstrap.rs); init's one donation to this
 /// `CSpace` funds its bodies and port-binding tables
 /// (`init_cspace_fund_pages` there).
 #[cfg(not(test))]
@@ -481,8 +481,8 @@ fn root_cspace_init_pages() -> u64
 /// (`TEMP_MAP_BASE` + `ELF_PAGE_TEMP_VA` scratch) and `sys_mmio_map` for init's
 /// own MMIO (the riscv64 serial UART, one page). 16 pool pages cover that
 /// footprint with margin. The footprint is fixed by init's own code, so no
-/// hardware count grows it; the pool also takes augment-mode
-/// `SYS_CAP_CREATE_ASPACE` donations, which ktest uses.
+/// hardware count grows it; the pool also takes `SYS_POOL_DONATE`
+/// donations, which ktest uses.
 #[cfg(not(test))]
 pub(crate) const INIT_ASPACE_PAGES: u64 = 18;
 
@@ -1361,9 +1361,8 @@ fn promote_largest_extent<T>(extents: &mut [T], size: impl Fn(&T) -> u64) -> usi
 /// header is suitable for [`insert_or_fatal`] / direct cap insertion;
 /// the AS pointer is what TCBs store as `tcb.address_space`.
 ///
-/// Mirrors `sys_cap_create_aspace` create-mode but skips the syscall
-/// boilerplate (no caller validation, no augment-mode); used by Phase 9
-/// for init's bootstrap AS.
+/// Mirrors `syscall::create::build_address_space` without the syscall's
+/// caller validation; used by Phase 9 for init's bootstrap AS.
 ///
 /// `init_pages` MUST be `>= 2`. Calls [`crate::fatal`] on retype-allocator
 /// exhaustion (boot cannot recover).
@@ -1488,7 +1487,7 @@ pub(crate) unsafe fn boot_retype_aspace(
 /// with pages `1..init_pages` seeding the slot-page pool. Returns
 /// `(wrapper_header, cspace)`.
 ///
-/// Mirrors `sys_cap_create_cspace` create-mode; used by
+/// Mirrors `syscall::create::build_cspace`; used by
 /// [`init_capability_system`] for the root `CSpace`.
 ///
 /// `init_pages` MUST be `>= 1`. Calls [`crate::fatal`] on retype-allocator
@@ -2270,7 +2269,7 @@ fn populate_cspace(
 
     // MMIO apertures → one Mmio cap each, MAP | WRITE. Init is root
     // authority and holds these coarse caps until userspace narrows them
-    // (via `mmio_split`) and delegates device-sized sub-caps to drivers.
+    // (with `SYS_CAP_DERIVE`) and delegates device-sized sub-caps to drivers.
     //
     // On RISC-V the kernel's UART MMIO range is advertised via
     // `BootInfo.kernel_mmio.uart_base` rather than the coarse aperture
@@ -2343,7 +2342,7 @@ fn populate_cspace(
 
     // One root SchedControl capability spanning the full userspace priority
     // range. Holding it (plus its band) is the authority to assign priorities
-    // in that band; init narrows it with `SYS_SCHED_SPLIT` and delegates
+    // in that band; init narrows it with `SYS_CAP_DERIVE` and delegates
     // baseline bands to services. Presence-only — no rights bit.
     let ptr = mint_phase7_body(SchedControlObject {
         header: KernelObjectHeader::with_ancestor(ObjectType::SchedControl, seed_header_nn()),
@@ -2369,7 +2368,7 @@ fn populate_cspace(
 
     // Root Interrupt range capability — covers every valid IRQ source on
     // this arch. Userspace narrows it to single-IRQ children via
-    // `SYS_IRQ_SPLIT` and delegates one per device.
+    // `SYS_CAP_DERIVE` and delegates one per device.
     //
     // x86-64: 32768 GSI lines, every pin of the `MAX_IOAPICS` (128) I/O
     // APICs the boot protocol carries. RISC-V: the 32768-id space of up to `MAX_APLICS`
@@ -2597,9 +2596,9 @@ fn populate_cspace(
     );
 
     // One PmuControl capability, on every architecture: the authority to
-    // program performance counters for user mode (`SYS_PMU_INFO`,
-    // `SYS_PMU_CONFIGURE`, `SYS_PMU_BIND`), minted whether or not a CPU has a
-    // PMU, which `SYS_PMU_INFO` reports. Init finds it by its descriptor; no
+    // program performance counters for user mode (`SYS_PMU_CONFIGURE`,
+    // `SYS_PMU_BIND`), minted whether or not a CPU has a PMU, which
+    // `CAP_INFO_PMU_COUNTERS` reports. Init finds it by its descriptor; no
     // `InitInfo` field names it.
     let ptr = mint_phase7_body(object::PmuControlObject {
         header: KernelObjectHeader::with_ancestor(ObjectType::PmuControl, seed_header_nn()),

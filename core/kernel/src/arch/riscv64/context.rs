@@ -46,6 +46,7 @@ use crate::arch::ThreadKind;
 /// | 104    | s11     |
 /// | 112    | a0      |
 /// | 120    | stack_floor |
+/// | 128    | ssp     |
 #[derive(Debug, Default, Clone, Copy)]
 #[repr(C)]
 pub struct SavedState
@@ -77,6 +78,10 @@ pub struct SavedState
     /// (`interrupts::trap_entry`) always compares against the stack the hart
     /// runs on.
     pub stack_floor: u64,
+    /// The thread's shadow-stack pointer (`super::shadow_stack`), whose top
+    /// word is a copy of `ra`: `switch` checks the one against the other. 0
+    /// with shadow stacks off.
+    pub ssp: u64,
 }
 
 impl SavedState
@@ -100,13 +105,14 @@ impl SavedState
     }
 }
 
-/// Seed the initial TLS base for a thread being configured.
+/// Record the TLS base a register write (`SYS_THREAD_WRITE_REGS`) gives a
+/// thread.
 ///
 /// RISC-V carries the user-mode TLS pointer in `TrapFrame.tp`, which
 /// `return_to_user` restores on every U-mode entry (including the first).
 /// `SavedState` holds only kernel-mode callee-saved registers; `tp` is a
 /// per-hart kernel register here and is never thread-switched. This hook is
-/// therefore a no-op on RISC-V — `TrapFrame::set_tls_base` handles it.
+/// therefore a no-op on RISC-V: the frame the write stores holds `tp`.
 #[inline]
 pub fn seed_tls_base(_saved: &mut SavedState, _tls_base: u64) {}
 
@@ -118,25 +124,21 @@ pub fn set_stack_floor(saved: &mut SavedState, floor: u64)
     saved.stack_floor = floor;
 }
 
-/// Record a new thread's shadow stack: a no-op, as the kernel runs on no
-/// shadow stack on riscv64 (`shadow_stack::enabled`).
+/// Record a new thread's fresh shadow stack (`shadow_stack::init_stack`), for
+/// its first switch-in to take.
 #[inline]
-pub fn set_shadow_stack(_saved: &mut SavedState, _stack: super::shadow_stack::ShadowStack) {}
-
-/// The thread's supervisor shadow-stack token: none on riscv64.
-#[inline]
-pub fn shadow_stack_token(_saved: &SavedState) -> u64
+pub fn set_shadow_stack(saved: &mut SavedState, stack: super::shadow_stack::ShadowStack)
 {
-    0
+    saved.ssp = stack.ssp;
 }
 
-/// Round a user-supplied stack pointer to the ABI alignment expected at an
-/// `extern "C"` entry point. On RISC-V `LP64D` the return address lives in `ra`,
-/// not on the stack, so function entry expects `sp` ≡ 0 (mod 16).
+/// The shadow-stack pointer a thread's first run that is not a switch-in
+/// starts at (`sched::enter`, `shadow_stack::load_thread_token`); 0 with shadow
+/// stacks off.
 #[inline]
-pub fn align_initial_stack(sp: u64) -> u64
+pub fn shadow_stack_token(saved: &SavedState) -> u64
 {
-    sp & !0xF
+    saved.ssp
 }
 
 // ── new_state ─────────────────────────────────────────────────────────────────
@@ -171,6 +173,13 @@ pub fn new_state(entry: u64, stack_top: u64, arg: u64, _kind: ThreadKind) -> Sav
 ///
 /// For a thread's first run, `next.ra` is its entry function. For a resumed
 /// thread, `next.ra` is the return address from its previous `switch` call.
+///
+/// With shadow stacks on (`shadow_stack::enabled`), `switch` pushes its return
+/// address to the outgoing thread's shadow stack, moves `ssp` to next's, and
+/// checks `next.ra` against the word there before it returns
+/// (core/kernel/docs/return-address-integrity.md § riscv64 Mechanism). Both
+/// moves precede the `*save_flag` publication, after which another hart may run
+/// the outgoing thread on its shadow stack.
 ///
 /// # Safety
 /// Both pointers must be valid, aligned `SavedState` values. Caller must have
@@ -207,6 +216,10 @@ pub unsafe extern "C" fn switch(
         // the flag publication; this leading fence covers the writes
         // that precede the save block.
         "fence rw, rw",
+        // The shadow copy of the resume address, for the check at the next
+        // switch-in. A no-op with shadow stacks off, as the check below is.
+        super::shadow_stack::sspush_ra_asm!(),
+        super::shadow_stack::ssrdp_asm!("t1"), // 0 with shadow stacks off
         // ── Save current thread to *a0 ────────────────────────────────────
         // `ra` holds the return address from the `call switch` instruction;
         // saving it means the resumed thread will "return" to the call site.
@@ -226,6 +239,7 @@ pub unsafe extern "C" fn switch(
         "sd s9,    88(a0)",
         "sd s10,   96(a0)",
         "sd s11,  104(a0)",
+        "sd t1,   128(a0)",
         // ── Restore next thread from *a1 ──────────────────────────────────
         // `*save_flag = 1` (below) stays after `ld sp, 0(a1)`, per
         // core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership
@@ -237,6 +251,10 @@ pub unsafe extern "C" fn switch(
         // slab is never a guard), so no trap sees one stack with the other's
         // floor.
         "sd t0, {floor}(tp)",
+        "beqz t1, 2f", // shadow stacks off: no ssp to write
+        "ld t0,   128(a1)",
+        "csrw {csr_ssp}, t0",
+        "2:",
         "ld s0,    16(a1)",
         "ld s1,    24(a1)",
         "ld s2,    32(a1)",
@@ -260,8 +278,11 @@ pub unsafe extern "C" fn switch(
         "fence rw, w",    // Release fence: order saves before flag
         "sw   t0, 0(a2)", // *save_flag = 1
         "1:",
+        // The resume address against its copy on next's shadow stack.
+        super::shadow_stack::sspopchk_ra_asm!(),
         "ret", // jr ra → jumps to next thread's entry or resume point
         floor = const crate::percpu::PERCPU_KERNEL_STACK_FLOOR_OFFSET,
+        csr_ssp = const super::shadow_stack::CSR_SSP,
     );
 }
 
@@ -331,8 +352,8 @@ pub unsafe extern "C" fn return_to_user(tf: *const super::trap_frame::TrapFrame)
     core::arch::naked_asm!(
         // Drain prior memory ops on this hart before reading TrapFrame
         // fields. On a first dispatch of a freshly-spawned thread the
-        // writer (procmgr populating ProcessInfo + sys_thread_configure
-        // populating this TrapFrame) ran on a different hart; without
+        // writer (procmgr populating ProcessInfo and this TrapFrame, by
+        // SYS_THREAD_WRITE_REGS) ran on a different hart; without
         // this fence a freshly-allocated TCB's u64 fields can be observed
         // partially zero (lower-half stale from page-zero), leaving the
         // new thread with a half-published pointer.
@@ -342,6 +363,16 @@ pub unsafe extern "C" fn return_to_user(tf: *const super::trap_frame::TrapFrame)
         "ld t0, 248(a0)",
         "csrw sepc, t0",
         super::interrupts::user_resume_store_asm!("t0"),
+        // Empty the shadow stack: the frames live here never return, and the
+        // next trap from U-mode starts at ssp. Its page's end is its top.
+        super::shadow_stack::ssrdp_asm!("t0"),
+        "beqz t0, 1f",
+        "addi t0, t0, -1",
+        "li t1, {page_mask}",
+        "or t0, t0, t1",
+        "addi t0, t0, 1",
+        "csrw {csr_ssp}, t0",
+        "1:",
         // Set sstatus for U-mode return:
         //   SPP  = 0 (bit 8): return to U-mode after sret.
         //   SPIE = 1 (bit 5): enable interrupts after sret.
@@ -387,6 +418,8 @@ pub unsafe extern "C" fn return_to_user(tf: *const super::trap_frame::TrapFrame)
         "ld x31, 240(a0)", // t6
         "ld x10,  72(a0)", // a0 — restore last (was TrapFrame pointer)
         "sret",
+        page_mask = const crate::mm::PAGE_SIZE - 1,
+        csr_ssp = const super::shadow_stack::CSR_SSP,
         resume_pc = const crate::percpu::PERCPU_USER_RESUME_PC_OFFSET,
     );
 }

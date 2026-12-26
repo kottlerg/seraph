@@ -181,7 +181,7 @@ fn race(ctx: &TestContext, parts: &mut Parts) -> TestResult
         let badged = cap_derive_badge(ep, RIGHTS_ALL, handler_badge)
             .map_err(|_| "stress::fault_bind_race: cap_derive_badge failed")?;
         *badged_slot = Some(badged);
-        let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+        let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
             .map_err(|_| "stress::fault_bind_race: create handler failed")?;
         *handler_slot = Some(th);
         // SAFETY: one publish per handler index, before that handler starts.
@@ -228,7 +228,7 @@ fn race(ctx: &TestContext, parts: &mut Parts) -> TestResult
 /// rebind, and an unbind against its deliveries, then reap it.
 fn round(ctx: &TestContext, parts: &mut Parts, badged: [u64; 2]) -> TestResult
 {
-    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+    let th = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
         .map_err(|_| "stress::fault_bind_race: create faulter failed")?;
     parts.faulter = Some(th);
     thread_set_fault_handler(th, badged[0], FAULT_CLASS_ALL)
@@ -331,7 +331,7 @@ extern "C" fn faulter_entry(_arg: u64) -> !
 
 /// Handler: receive on the endpoint and reply `RESUME` to each fault,
 /// counting it and checking its badge; end on the quit call or the
-/// endpoint's loss. No IPC buffer is registered: the badge and label arrive
+/// endpoint's loss. It has no IPC buffer: the badge and label arrive
 /// in registers, and the replies carry no data words.
 extern "C" fn handler_entry(arg: u64) -> !
 {

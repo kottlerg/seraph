@@ -26,7 +26,7 @@
 //! The stand-in device is the UART ktest already owns: setting its
 //! transmit-empty interrupt enable while the holding register is empty
 //! raises its line (`crate::arch::serial::raise_tx_interrupt`). The cell
-//! carves that one line from a derived copy of the root Interrupt cap and
+//! derives a capability over that one line from the root Interrupt cap and
 //! first proves delivery: a raise must signal a bound notification. Then,
 //! each round, the controller, pinned to CPU 0, creates a notification,
 //! derives a copy of the line, routes the line through it (`SYS_IRQ_ROUTE`),
@@ -153,12 +153,10 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use init_protocol::InitInfo;
 use syscall::{
     RIGHTS_ALL, cap_create_notification, cap_create_thread, cap_delete, cap_derive, irq_ack,
-    irq_register, irq_route, irq_split, notification_send, notification_try_wait,
-    notification_wait_timeout, system_info, thread_configure, thread_exit, thread_set_affinity,
-    thread_start,
+    irq_register, irq_route, notification_send, notification_try_wait, notification_wait_timeout,
+    system_info, thread_configure, thread_exit, thread_set_affinity, thread_start,
 };
 use syscall_abi::SystemInfoType;
 
@@ -385,7 +383,8 @@ pub fn run(ctx: &TestContext) -> TestResult
     }
     thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
         .map_err(|_| "stress::irq_route_delete_race: pin controller failed")?;
-    let line = carve_line(ctx);
+    let line = crate::unit::hw::isolate_irq_id(ctx, UART_IRQ)
+        .ok_or("stress::irq_route_delete_race: no Interrupt cap covers the UART line");
     let result = line.and_then(|line| {
         let raced = race(ctx, line, cpus);
         quiet_tx_interrupt();
@@ -397,34 +396,6 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::irq_route_delete_race: restore controller affinity failed");
     result?;
     restore
-}
-
-/// An Interrupt cap naming exactly the UART's line, split from a derived copy
-/// of the root Interrupt cap, so the root stays whole.
-fn carve_line(ctx: &TestContext) -> Result<u64, &'static str>
-{
-    // SAFETY: the kernel maps the read-only InitInfo page at `init_info_va`
-    // for ktest's lifetime.
-    let info = unsafe { &*(ctx.init_info_va as *const InitInfo) };
-    let copy = cap_derive(info.irq_range_cap, RIGHTS_ALL)
-        .map_err(|_| "stress::irq_route_delete_race: derive root Interrupt cap failed")?;
-    let Ok((below, from_line)) = irq_split(copy, UART_IRQ)
-    else
-    {
-        cap_delete(copy).ok();
-        return Err("stress::irq_route_delete_race: split at the UART line failed");
-    };
-    cap_delete(below).ok();
-    match irq_split(from_line, UART_IRQ + 1)
-    {
-        Ok((line, above)) =>
-        {
-            cap_delete(above).ok();
-            Ok(line)
-        }
-        // The range ends at the UART line: `from_line` is the line alone.
-        Err(_) => Ok(from_line),
-    }
 }
 
 /// Prove the stand-in delivers, then run [`CYCLES`] notification rounds and
@@ -454,7 +425,7 @@ fn race_with(ctx: &TestContext, line: u64, cpus: u64, done: u64) -> TestResult
     QUIT.store(0, Ordering::Release);
     SPARE.store(spare, Ordering::Release);
     DONE.store(done, Ordering::Release);
-    let deleter = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
+    let deleter = cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0, 0)
         .map_err(|_| "stress::irq_route_delete_race: create deleter failed")?;
     // SAFETY: `DELETER_STACK` is a static stack, reached only through `addr_of!`.
     let top = unsafe { ChildStack::top(core::ptr::addr_of!(DELETER_STACK)) };

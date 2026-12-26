@@ -685,7 +685,7 @@ fn start_job_threads(viewd: &'static Viewd, request: u64)
 }
 
 /// The jobs endpoint, created beneath `anchor`, viewd's copy of the request
-/// endpoint, in the derivation tree (`SYS_CAP_CREATE_ENDPOINT`'s anchor),
+/// endpoint, in the derivation tree (`SYS_CAP_CREATE`'s anchor),
 /// so sessiond's revoke of the request endpoint's original at the session's
 /// end frees it and every job badge minted on it, wherever the badge went
 /// (docs/session-supervision.md § Per-session endpoints). `None` when no

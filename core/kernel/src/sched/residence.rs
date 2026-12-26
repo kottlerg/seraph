@@ -61,16 +61,14 @@ pub const fn commit_lock(state: ThreadState, resident_cpu: u32) -> CommitLock
 }
 
 /// What a search of the resident CPU's run queue for the thread's link found:
-/// the drain of a `Stopped` or `Exited` commit or of an address-space hold's
-/// stop, which removes the link, or a priority relocation, which moves it to
-/// another level of the same queue.
+/// the drain of an `Exited` commit or of an address-space hold's stop, which
+/// removes the link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unlink
 {
     /// The thread is linked on no run queue.
     NotLinked,
-    /// The thread was linked on the resident CPU's queue, and is removed (or,
-    /// by a relocation, moved).
+    /// The thread was linked on the resident CPU's queue, and is removed.
     Removed,
     /// The thread is linked, but not on the resident CPU's queue: R1 is
     /// broken. Debug builds panic; release builds redo the operation under
@@ -80,8 +78,8 @@ pub enum Unlink
 
 /// The [`Unlink`] of a search that read `linked` (`queued_on >= 0`) under
 /// the thread's `sched_lock` and the resident CPU's lock, and, when linked,
-/// `removed`, the result of the removal (or the relocation's move) from the
-/// resident CPU's queue under that CPU's lock.
+/// `removed`, the result of the removal from the resident CPU's queue under
+/// that CPU's lock.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "`linked` and `removed` are data: the link read and the removal's result"
@@ -108,7 +106,7 @@ pub const fn off_cpu(current_on_resident: bool, context_saved: bool) -> bool
     !current_on_resident && context_saved
 }
 
-/// Whether a start target may be linked: no waker owes it a wake (`owed`),
+/// Whether a thread a hold stopped may be linked by the release: no waker owes it a wake (`owed`),
 /// and it is off every CPU with its save published ([`off_cpu`]).
 #[expect(
     clippy::fn_params_excessive_bools,
@@ -117,71 +115,6 @@ pub const fn off_cpu(current_on_resident: bool, context_saved: bool) -> bool
 pub const fn ready_to_link(owed: bool, saved: bool, current_on_resident: bool) -> bool
 {
     !owed && off_cpu(current_on_resident, saved)
-}
-
-/// What one pass of a start's settle loop decides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Settle
-{
-    /// The thread is neither `Created` nor `Stopped`: a concurrent start
-    /// resumed it, or it is `Exited`. Nothing is written.
-    Refused,
-    /// The thread is not yet safe to link. With `prod`, it is `current` on
-    /// its resident CPU, which the start prods so it reschedules.
-    Wait
-    {
-        /// The resident CPU still runs the thread.
-        prod: bool,
-    },
-    /// The thread is off every CPU, its save published, and owed no wake: the
-    /// start commits it `Ready`.
-    Commit,
-}
-
-/// The [`Settle`] of a start target whose `state`, owed-wake pin (`owed`)
-/// and `context_saved` (`saved`) were read under its `sched_lock`, and
-/// whether it is `current` on its resident CPU, read under that CPU's lock
-/// (false, with no CPU lock, for a `Created` thread: R0).
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "all are data: the pin, `context_saved` and `current` reads"
-)]
-pub const fn start_settle(
-    state: ThreadState,
-    owed: bool,
-    saved: bool,
-    current_on_resident: bool,
-) -> Settle
-{
-    if !matches!(state, ThreadState::Created | ThreadState::Stopped)
-    {
-        Settle::Refused
-    }
-    else if current_on_resident
-    {
-        Settle::Wait { prod: true }
-    }
-    else if !ready_to_link(owed, saved, current_on_resident)
-    {
-        Settle::Wait { prod: false }
-    }
-    else
-    {
-        Settle::Commit
-    }
-}
-
-/// Whether a commit of `state` posts the stopped check (`STOPPED`) to the
-/// resident CPU: an `Exited` commit of a thread `current` there. A CPU in
-/// the thread's switch-out window needs none, since it never returns the
-/// thread to user mode (R2).
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "`current_on_resident` is data: the `current` read of the resident CPU"
-)]
-pub const fn posts_stopped(state: ThreadState, current_on_resident: bool) -> bool
-{
-    matches!(state, ThreadState::Exited) && current_on_resident
 }
 
 #[cfg(test)]
@@ -247,70 +180,20 @@ mod tests
         assert_eq!(unlink(true, false), Unlink::OffResident);
     }
 
-    // Defect caught: a start of a thread that is running again, or exited.
+    // Defect caught: a release that links a thread its resident CPU still runs
+    // (a second CPU would dispatch it, #314/#293), one whose last save has not
+    // published (it would run on a stale frame), or one a waker still owes a
+    // wake (the late wake would link a later park).
     #[test]
-    fn a_start_of_a_thread_neither_created_nor_stopped_is_refused()
+    fn only_a_settled_thread_is_linked_by_the_release()
     {
-        for state in [
-            ThreadState::Ready,
-            ThreadState::Running,
-            ThreadState::Blocked,
-            ThreadState::Exited,
-        ]
+        for bits in 0..8u8
         {
+            let (owed, saved, current) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
             assert_eq!(
-                start_settle(state, false, true, false),
-                Settle::Refused,
-                "{state:?}"
-            );
-        }
-    }
-
-    // Defect caught: a start that links a thread its resident CPU still runs
-    // (a second CPU would dispatch it, #314/#293), or that waits for it
-    // without prodding that CPU.
-    #[test]
-    fn a_start_waits_for_and_prods_the_resident_cpu_running_its_target()
-    {
-        for state in [ThreadState::Created, ThreadState::Stopped]
-        {
-            for (owed, saved) in [(false, true), (true, false)]
-            {
-                assert_eq!(
-                    start_settle(state, owed, saved, true),
-                    Settle::Wait { prod: true },
-                    "{state:?}"
-                );
-            }
-        }
-    }
-
-    // Defect caught: a start that links a thread whose last save has not
-    // published (it would run on a stale frame) or that a waker still owes
-    // a wake (the late wake would link a later park).
-    #[test]
-    fn a_start_waits_for_the_save_and_an_owed_wake()
-    {
-        assert_eq!(
-            start_settle(ThreadState::Stopped, false, false, false),
-            Settle::Wait { prod: false }
-        );
-        assert_eq!(
-            start_settle(ThreadState::Stopped, true, true, false),
-            Settle::Wait { prod: false }
-        );
-    }
-
-    // Defect caught: a start that never commits a settled thread.
-    #[test]
-    fn a_settled_start_target_commits()
-    {
-        for state in [ThreadState::Created, ThreadState::Stopped]
-        {
-            assert_eq!(
-                start_settle(state, false, true, false),
-                Settle::Commit,
-                "{state:?}"
+                ready_to_link(owed, saved, current),
+                !owed && saved && !current,
+                "owed={owed} saved={saved} current={current}"
             );
         }
     }
@@ -338,9 +221,7 @@ mod tests
 #[cfg(kani)]
 mod proofs
 {
-    use super::{
-        CommitLock, Settle, Unlink, commit_lock, off_cpu, posts_stopped, start_settle, unlink,
-    };
+    use super::{CommitLock, Unlink, commit_lock, off_cpu, ready_to_link, unlink};
     use crate::sched::thread::ThreadState;
 
     /// CPUs of the model.
@@ -605,7 +486,7 @@ mod proofs
                         self.resident = cpu;
                     }
                 }
-                // A lifecycle commit: a stop, an exit or kill, or a start.
+                // A lifecycle commit: a hold's stop, an exit or kill, or a start.
                 9 => self.commit(choice),
                 // The start's link (`enqueue_ready_thread`), under the
                 // sched_lock and the target CPU's lock.
@@ -626,8 +507,12 @@ mod proofs
         }
 
         /// A lifecycle commit, under the sched_lock and the lock
-        /// [`commit_lock`] names: a stop (`choice` 0), an exit or kill
-        /// (1), or a start (2).
+        /// [`commit_lock`] names: `Stopped` (`choice` 0), an exit or kill
+        /// (1), or `Ready` (2). The code commits `Stopped` only from
+        /// `Ready` (a hold's stop), `Blocked` (a diverted wake), `Running` (a
+        /// diverted requeue) and `Created` (a deferred start), each at a point
+        /// this model lets come at any step; it commits `Ready` from `Created`
+        /// (a start) and from a settled `Stopped` (a release).
         fn commit(&mut self, choice: u8)
         {
             let current_on_resident = match commit_lock(self.state, self.resident as u32)
@@ -643,8 +528,16 @@ mod proofs
             };
             if choice % 3 == 2
             {
-                if start_settle(self.state, self.reserved, self.saved, current_on_resident)
-                    == Settle::Commit
+                let startable = match self.state
+                {
+                    ThreadState::Created => true,
+                    ThreadState::Stopped =>
+                    {
+                        ready_to_link(self.reserved, self.saved, current_on_resident)
+                    }
+                    _ => false,
+                };
+                if startable
                 {
                     assert!(
                         !self.current.iter().any(|&c| c),
@@ -676,7 +569,8 @@ mod proofs
             self.state = state;
             self.start_owed = false;
             if let Some(cpu) = locked
-                && posts_stopped(state, current_on_resident)
+                && state == ThreadState::Exited
+                && current_on_resident
             {
                 self.posted[cpu] = true;
             }

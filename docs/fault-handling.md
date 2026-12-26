@@ -1012,12 +1012,14 @@ capability to its endpoint. Whether a badge value is guessable plays no part.
 A redirected delivery ([`FAULT_REPLY_REDIRECT`](#reply)) carries the derivation badge of the
 Endpoint cap the redirecting handler named, a cap that handler holds: the redirector, like a
 binder, chooses which of its caps to name, never the badge value. A redirect needs any Endpoint cap,
-as a binding does, and lets no thread choose what a fault message says: the message is the
-kernel's, for a fault the redirector held the reply to, and a holder of any cap to an endpoint can
-already make its own thread's faults reach it by binding. A redirector learns nothing of the
-endpoint it names and grants the target no capability; the target, like any handler, holds the
-reply to the fault and reaches the faulting thread otherwise only through a Thread capability it
-holds.
+as a binding does, and gives no thread a way of sending `FAULT_LABEL`: the message is the kernel's,
+for a fault the redirector held the reply to, and a holder of any cap to an endpoint can already
+make its own thread's faults reach it by binding. Data words 0 to 3 describe the fault as the kernel
+took it; data word 4 is the redirector's own ([Fault Message](#fault-message)), so a target trusts
+it only as far as it trusts the holders of the badge the delivery carries. A redirector learns
+nothing of the endpoint it names and grants the target no capability; the target, like any handler,
+holds the reply to the fault and reaches the faulting thread otherwise only through a Thread
+capability it holds.
 
 ---
 

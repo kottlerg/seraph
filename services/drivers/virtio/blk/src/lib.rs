@@ -22,6 +22,8 @@
 //! ([`RequestTiming`]), from which the driver logs a request slower than
 //! [`SLOW_REQUEST`] with the reading of where its time went ([`SlowCause`]).
 
+use std::collections::VecDeque;
+
 use core::fmt;
 use core::time::Duration;
 
@@ -227,9 +229,10 @@ impl PartitionTable
 pub const MAX_REGIONS_PER_PARTITION: usize = 4;
 
 /// Registrations of one partition the driver holds something for at once: its
-/// live regions, and its ended ones whose sole-reference post the service
-/// loop has not applied, each of which holds a place in a sweep queue
-/// ([`SweepQueues`]). Twice [`MAX_REGIONS_PER_PARTITION`], so a client that
+/// live regions, and its ended ones not settled yet. An ended region holds a
+/// place in a sweep queue ([`SweepQueues`]) until the service loop has
+/// applied its sole-reference post, and one in the reaper's queue
+/// ([`ReapQueue`]) until its capabilities are gone. Twice [`MAX_REGIONS_PER_PARTITION`], so a client that
 /// replaces every region it holds is never refused for the ones it gave up,
 /// while one that registers and unregisters in a loop spends its own room and
 /// no other partition's; `docs/limits.md` classifies the bound.
@@ -396,11 +399,16 @@ struct Entry<K>
 }
 
 /// An ended region the driver still holds something for, charged to the badge
-/// it was registered through until its post is applied.
+/// it was registered through until its post is applied and its capabilities
+/// are gone.
 struct Ended
 {
     id: RegionId,
     partition: u64,
+    /// Its post is still to be applied.
+    awaits_post: bool,
+    /// The reaper has not reported it done.
+    awaits_reap: bool,
 }
 
 /// What a sole-reference post did to the region table
@@ -410,7 +418,7 @@ pub enum Post<K>
 {
     /// The region was live: its client holds no liveness cap any more. It
     /// has left the table; the caller unregisters the returned region.
-    Ended(Region, K),
+    Ended(RegionId, Region, K),
     /// The post names no live region: one its client unregistered or its
     /// partition's retire ended, whose binding posted at that release and
     /// which it settles, or a value no registration takes.
@@ -428,7 +436,8 @@ pub enum Post<K>
 /// is live, the end of its client's lease ([`RegionTable::post`]). The post
 /// a removed region's binding still owes names no region, since no
 /// identifier is taken twice, and the region stays charged to its partition
-/// until that post is applied. The table grows with the regions; no count
+/// until that post is applied and the reaper has reported its capabilities
+/// gone ([`RegionTable::reaped`]). The table grows with the regions; no count
 /// bounds it but [`MAX_REGIONS_PER_PARTITION`] and [`MAX_UNSETTLED_REGIONS`]
 /// for each partition. Only the service loop's thread touches it.
 pub struct RegionTable<K>
@@ -535,26 +544,30 @@ impl<K> RegionTable<K>
     }
 
     /// Take one live region registered for `partition` from the table, as
-    /// [`RegionTable::remove`] does. Returns the region and what was kept
-    /// with it, or `None` once `partition` holds no live region;
+    /// [`RegionTable::remove`] does. Returns its identifier, the region and
+    /// what was kept with it, or `None` once `partition` holds no live region;
     /// [`Grants::retire`] calls it until `None`.
-    pub fn remove_one_of(&mut self, partition: u64) -> Option<(Region, K)>
+    pub fn remove_one_of(&mut self, partition: u64) -> Option<(RegionId, Region, K)>
     {
         let at = self
             .entries
             .iter()
             .position(|e| e.region.partition == partition)?;
-        Some(self.end(at))
+        let id = self.entries.get(at)?.id;
+        let (region, kept) = self.end(at);
+        Some((id, region, kept))
     }
 
     /// Take the live region at `at` from the table and charge it as ended,
-    /// its post still to come.
+    /// its post still to come and its capabilities to be reaped.
     fn end(&mut self, at: usize) -> (Region, K)
     {
         let e = self.entries.swap_remove(at);
         self.ended.push(Ended {
             id: e.id,
             partition: e.region.partition,
+            awaits_post: true,
+            awaits_reap: true,
         });
         (e.region, e.kept)
     }
@@ -595,8 +608,8 @@ impl<K> RegionTable<K>
     }
 
     /// Apply a sole-reference post carrying `correlator`: end the live
-    /// region it names, or settle the ended one it names. Every other value
-    /// is [`Post::Stale`] too and changes nothing.
+    /// region it names, or record the post of the ended one it names. Every
+    /// other value is [`Post::Stale`] too and changes nothing.
     pub fn post(&mut self, correlator: u64) -> Post<K>
     {
         let Some(id) = RegionId::from_correlator(correlator)
@@ -605,12 +618,192 @@ impl<K> RegionTable<K>
             return Post::Stale;
         };
         let ended = self.remove(id);
-        self.ended.retain(|e| e.id != id);
+        self.settle(id, |e| e.awaits_post = false);
         match ended
         {
-            Some((region, kept)) => Post::Ended(region, kept),
+            Some((region, kept)) => Post::Ended(id, region, kept),
             None => Post::Stale,
         }
+    }
+
+    /// The reaper has deleted every capability of the ended region `id`
+    /// names: the driver holds nothing more for it once its post is applied
+    /// too. A region that is live, or settled, is left as it is.
+    pub fn reaped(&mut self, id: RegionId)
+    {
+        self.settle(id, |e| e.awaits_reap = false);
+    }
+
+    /// Record `event` on the ended region `id` names, and drop its charge
+    /// once nothing of it is left to come.
+    fn settle(&mut self, id: RegionId, event: impl Fn(&mut Ended))
+    {
+        self.ended.retain_mut(|e| {
+            if e.id == id
+            {
+                event(e);
+            }
+            e.awaits_post || e.awaits_reap
+        });
+    }
+}
+
+// ── Reaping ────────────────────────────────────────────────────────────────
+
+/// How one capability of a [`Reap`] goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End
+{
+    /// Delete it: what its client derived from its own copy is the client's.
+    Delete,
+    /// Revoke everything derived from it, then delete it.
+    Revoke,
+}
+
+/// A capability syscall of the reaper: `cap_revoke` or `cap_delete` on a
+/// slot, with its error code.
+pub type CapCall<'a> = &'a mut dyn FnMut(u64) -> Result<(), i64>;
+
+/// The capabilities of one ended region or retired grant, which the reaper
+/// thread deletes in order. A client can have derived any number of
+/// capabilities from its copies of them, so their end can take any time, and
+/// the service loop does not wait for it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reap<D>
+{
+    /// What the reaper reports done.
+    what: D,
+    /// Each capability and how it goes; an entry of slot 0 names none.
+    caps: [(u64, End); 3],
+    /// The first of `caps` still to go.
+    at: usize,
+}
+
+impl<D> Reap<D>
+{
+    /// The end of `caps` in their order, reported as `what`.
+    #[must_use]
+    pub const fn new(what: D, caps: [(u64, End); 3]) -> Self
+    {
+        Self { what, caps, at: 0 }
+    }
+
+    /// Carry the end on until every capability is gone, `Ok` with what was
+    /// reaped, or until the kernel ends a call before its work is done
+    /// (`Interrupted`, past the descendants one call covers), `Err` with the
+    /// rest. Any other error is passed over: the slot names nothing the
+    /// driver still holds.
+    ///
+    /// # Errors
+    /// The unfinished end, to be carried on in a later turn.
+    pub fn turn(mut self, revoke: CapCall<'_>, delete: CapCall<'_>) -> Result<D, Self>
+    {
+        let interrupted = Err(syscall_abi::SyscallError::Interrupted as i64);
+        while let Some(&(cap, end)) = self.caps.get(self.at)
+        {
+            if cap != 0
+                && ((end == End::Revoke && revoke(cap) == interrupted)
+                    || delete(cap) == interrupted)
+            {
+                return Err(self);
+            }
+            self.at = self.at.saturating_add(1);
+        }
+        Ok(self.what)
+    }
+}
+
+/// What the reaper thread has to do and what it has done, shared with the
+/// service loop under a lock neither holds across a capability syscall.
+///
+/// Room for an end is promised when the region or grant is made
+/// ([`ReapQueue::promise`]), so handing one over never fails and never
+/// allocates. An unfinished end goes to the tail ([`ReapQueue::again`]), so
+/// the capabilities one client derived put one turn, not their whole number,
+/// ahead of another client's. The invariant, host-tested: the ends waiting,
+/// in a turn, and reported but not taken are at most those promised, and both
+/// buffers hold room for the promised.
+#[derive(Debug)]
+pub struct ReapQueue<D>
+{
+    waiting: VecDeque<Reap<D>>,
+    done: Vec<D>,
+    promised: usize,
+}
+
+impl<D> Default for ReapQueue<D>
+{
+    fn default() -> Self
+    {
+        Self::new()
+    }
+}
+
+impl<D> ReapQueue<D>
+{
+    /// Nothing to reap.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self {
+            waiting: VecDeque::new(),
+            done: Vec::new(),
+            promised: 0,
+        }
+    }
+
+    /// Promise room for one more end; `false`, promising nothing, when the
+    /// heap cannot grow.
+    pub fn promise(&mut self) -> bool
+    {
+        let need = self.promised.saturating_add(1);
+        let waiting = need.saturating_sub(self.waiting.len());
+        let done = need.saturating_sub(self.done.len());
+        if self.waiting.try_reserve(waiting).is_err() || self.done.try_reserve(done).is_err()
+        {
+            return false;
+        }
+        self.promised = need;
+        true
+    }
+
+    /// Take back a promise no end will use.
+    pub fn release(&mut self)
+    {
+        self.promised = self.promised.saturating_sub(1);
+    }
+
+    /// Hand over an end room was promised for.
+    pub fn hand(&mut self, end: Reap<D>)
+    {
+        self.waiting.push_back(end);
+    }
+
+    /// The end whose turn it is, which the reaper gives back with
+    /// [`ReapQueue::again`] or [`ReapQueue::done`].
+    pub fn take_next(&mut self) -> Option<Reap<D>>
+    {
+        self.waiting.pop_front()
+    }
+
+    /// Put an unfinished end behind the others.
+    pub fn again(&mut self, end: Reap<D>)
+    {
+        self.waiting.push_back(end);
+    }
+
+    /// Report `what` reaped, for the service loop to take.
+    pub fn done(&mut self, what: D)
+    {
+        self.done.push(what);
+    }
+
+    /// Take one report, its promise used up.
+    pub fn take_done(&mut self) -> Option<D>
+    {
+        let what = self.done.pop()?;
+        self.promised = self.promised.saturating_sub(1);
+        Some(what)
     }
 }
 
@@ -847,7 +1040,7 @@ pub enum Delivery
 ///   region transfer is served only while its region is live and its badge
 ///   still scopes ([`Grants::region`]);
 /// - a retire leaves no live region of the badge: each leaves the table and
-///   is handed to the caller to unmap and release, and the sole-reference
+///   is handed to the caller to unmap and reap, and the sole-reference
 ///   post its release owes names no region;
 /// - no badge is minted twice: a retired badge never names a grant again,
 ///   and a range registered again takes a new badge;
@@ -924,7 +1117,7 @@ impl<K> Grants<K>
             0,
             "an undelivered grant has no region"
         );
-        self.retire(badge, |_, _| {}).then_some(badge)
+        self.retire(badge, |_, _, _| {}).then_some(badge)
     }
 
     /// What a request carrying `badge` reaches; `None` for every badge
@@ -942,17 +1135,17 @@ impl<K> Grants<K>
     /// Retire the partition grant `badge` names: remove the badge, so no
     /// later request carrying it is served, and end every live region
     /// registered through it, each handed to `release` to unmap and to
-    /// release its capabilities. `false`, changing nothing, when `badge`
+    /// have its capabilities reaped. `false`, changing nothing, when `badge`
     /// is no live partition badge (a whole-disk badge, a retired one).
-    pub fn retire(&mut self, badge: u64, mut release: impl FnMut(Region, K)) -> bool
+    pub fn retire(&mut self, badge: u64, mut release: impl FnMut(RegionId, Region, K)) -> bool
     {
         if !self.partitions.remove(badge)
         {
             return false;
         }
-        while let Some((region, kept)) = self.regions.remove_one_of(badge)
+        while let Some((id, region, kept)) = self.regions.remove_one_of(badge)
         {
-            release(region, kept);
+            release(id, region, kept);
         }
         true
     }
@@ -999,6 +1192,13 @@ impl<K> Grants<K>
     pub fn post(&mut self, correlator: u64) -> Post<K>
     {
         self.regions.post(correlator)
+    }
+
+    /// The reaper has ended the capabilities of the region `id` names
+    /// ([`RegionTable::reaped`]).
+    pub fn reaped(&mut self, id: RegionId)
+    {
+        self.regions.reaped(id);
     }
 
     /// Live regions registered through `badge`.
@@ -1949,8 +2149,8 @@ mod tests
     }
 
     // Defect caught: a partition that registers and unregisters in a loop, no
-    // post of an ended region applied, filling the sweep queues every
-    // partition's registrations take a place in.
+    // ended region settled, filling the sweep queues every partition's
+    // registrations take a place in, or the reaper's.
     #[test]
     fn a_partition_that_churns_spends_its_own_room_alone()
     {
@@ -1978,16 +2178,210 @@ mod tests
                 t.insert(id, region(partition), ()).unwrap();
             }
         }
-        // Each post applied gives the partition one registration back.
+        // Each region settled gives the partition one registration back.
         for (id, key) in churned
         {
             assert_eq!(t.admit(1), None);
             assert_eq!(t.post(id.correlator()), Post::Stale);
             assert!(q.posted(key));
+            assert_eq!(t.admit(1), None, "its capabilities are still to go");
+            t.reaped(id);
             let again = t.admit(1).expect("the settled region's room");
             t.insert(again, region(1), ()).unwrap();
             assert!(t.remove(again).is_some());
         }
+    }
+
+    // Defect caught: a region whose post came first, its client having died,
+    // charged for good, or charged no more while its capabilities stand.
+    #[test]
+    fn an_ended_region_is_charged_until_its_post_and_its_reap_in_either_order()
+    {
+        let mut t: RegionTable<()> = RegionTable::new();
+        for post_first in [true, false]
+        {
+            let id = t.admit(1).unwrap();
+            t.insert(id, region(1), ()).unwrap();
+            t.reaped(id);
+            assert!(t.get(id).is_some(), "a live region is not reaped");
+            if post_first
+            {
+                assert_eq!(t.post(id.correlator()), Post::Ended(id, region(1), ()));
+                assert_eq!(t.ended_of(1), 1);
+                t.reaped(id);
+            }
+            else
+            {
+                assert!(t.remove(id).is_some());
+                t.reaped(id);
+                assert_eq!(t.ended_of(1), 1);
+                assert_eq!(t.post(id.correlator()), Post::Stale);
+            }
+            assert_eq!(t.ended_of(1), 0);
+        }
+        assert!(t.ended.is_empty());
+    }
+
+    /// A kernel whose calls each cover `batch` of a slot's descendants.
+    struct Trees
+    {
+        /// `(slot, descendants)` of each live slot.
+        slots: Vec<(u64, u32)>,
+        batch: u32,
+        log: Vec<(&'static str, u64)>,
+    }
+
+    impl Trees
+    {
+        fn revoke(&mut self, slot: u64) -> Result<(), i64>
+        {
+            self.log.push(("revoke", slot));
+            let (_, left) = self.slots.iter_mut().find(|(s, _)| *s == slot).unwrap();
+            *left = left.saturating_sub(self.batch);
+            if *left == 0
+            {
+                Ok(())
+            }
+            else
+            {
+                Err(syscall_abi::SyscallError::Interrupted as i64)
+            }
+        }
+
+        fn delete(&mut self, slot: u64) -> Result<(), i64>
+        {
+            self.log.push(("delete", slot));
+            self.slots.retain(|(s, _)| *s != slot);
+            Ok(())
+        }
+
+        /// One turn of the reaper thread over `q`; what it reported done.
+        fn turn(&mut self, q: &mut ReapQueue<u32>) -> Option<u32>
+        {
+            let end = q.take_next()?;
+            let trees = std::cell::RefCell::new(self);
+            let ended = end.turn(&mut |s| trees.borrow_mut().revoke(s), &mut |s| {
+                trees.borrow_mut().delete(s)
+            });
+            match ended
+            {
+                Ok(what) =>
+                {
+                    q.done(what);
+                    q.take_done()
+                }
+                Err(rest) =>
+                {
+                    q.again(rest);
+                    None
+                }
+            }
+        }
+    }
+
+    // Defect caught: one client's tree of derived capabilities holding back
+    // the clean-up of another's, handed over after it.
+    #[test]
+    fn a_large_tree_puts_one_turn_ahead_of_another_clients_end()
+    {
+        let mut q = ReapQueue::new();
+        let mut trees = Trees {
+            slots: vec![(10, 1_000), (20, 1)],
+            batch: 10,
+            log: Vec::new(),
+        };
+        for (what, slot) in [(1, 10), (2, 20)]
+        {
+            assert!(q.promise());
+            q.hand(Reap::new(
+                what,
+                [(slot, End::Revoke), (0, End::Delete), (0, End::Delete)],
+            ));
+        }
+        assert_eq!(trees.turn(&mut q), None);
+        assert_eq!(
+            trees.turn(&mut q),
+            Some(2),
+            "the second turn ends the other"
+        );
+        let mut turns = 2;
+        while trees.turn(&mut q).is_none()
+        {
+            turns += 1;
+            assert!(turns < 200, "the large tree never ends");
+        }
+        assert_eq!(trees.slots, []);
+        assert!(q.take_next().is_none());
+        assert_eq!(q.promised, 0);
+    }
+
+    // Defect caught: an interrupted end begun again from its first capability,
+    // a capability deleted while its descendants stand, or a client's own
+    // copies of the Memory cap it lent revoked.
+    #[test]
+    fn an_end_goes_on_where_it_stopped_and_revokes_what_it_must()
+    {
+        let mut q = ReapQueue::new();
+        let mut trees = Trees {
+            slots: vec![(1, 5), (2, 15), (3, 0)],
+            batch: 10,
+            log: Vec::new(),
+        };
+        assert!(q.promise());
+        q.hand(Reap::new(
+            7,
+            [(1, End::Delete), (2, End::Revoke), (3, End::Revoke)],
+        ));
+        assert_eq!(trees.turn(&mut q), None);
+        assert_eq!(trees.turn(&mut q), Some(7));
+        assert_eq!(
+            trees.log,
+            [
+                ("delete", 1),
+                ("revoke", 2),
+                ("revoke", 2),
+                ("delete", 2),
+                ("revoke", 3),
+                ("delete", 3),
+            ]
+        );
+    }
+
+    // Defect caught: a hand-over that allocates, so an unregistration fails
+    // or a region's capabilities are lost when the heap is spent.
+    #[test]
+    fn room_for_every_promised_end_is_held_from_its_promise()
+    {
+        let mut q: ReapQueue<u32> = ReapQueue::new();
+        for round in 0..3
+        {
+            for n in 0..50_usize
+            {
+                assert!(q.promise());
+                assert!(q.waiting.capacity() >= q.promised);
+                assert!(q.done.capacity() - q.done.len() >= q.promised - q.done.len());
+                assert_eq!(q.promised, n + 1);
+            }
+            let (waiting, done) = (q.waiting.capacity(), q.done.capacity());
+            for what in 0..50
+            {
+                q.hand(Reap::new(what, [(0, End::Delete); 3]));
+            }
+            while let Some(end) = q.take_next()
+            {
+                q.done(end.turn(&mut |_| Ok(()), &mut |_| Ok(())).unwrap());
+            }
+            assert_eq!((waiting, done), (q.waiting.capacity(), q.done.capacity()));
+            let mut taken = 0;
+            while q.take_done().is_some()
+            {
+                taken += 1;
+            }
+            assert_eq!((taken, q.promised), (50, 0), "round {round}");
+        }
+        assert!(q.promise());
+        q.release();
+        assert_eq!(q.promised, 0);
     }
 
     // Defect caught: a client that replaces every region it holds refused for
@@ -2068,7 +2462,7 @@ mod tests
         let mut t: RegionTable<u8> = RegionTable::new();
         let id = t.admit(9).unwrap();
         t.insert(id, region(9), 4).unwrap();
-        assert_eq!(t.post(id.correlator()), Post::Ended(region(9), 4));
+        assert_eq!(t.post(id.correlator()), Post::Ended(id, region(9), 4));
         assert_eq!(t.get(id), None);
         assert_eq!(t.live(), 0);
         assert_eq!(t.post(id.correlator()), Post::Stale);
@@ -2282,7 +2676,7 @@ mod tests
     fn retire(g: &mut Grants<u8>, badge: u64) -> Option<Vec<u8>>
     {
         let mut ended = Vec::new();
-        let done = g.retire(badge, |r, kept| {
+        let done = g.retire(badge, |_, r, kept| {
             assert_eq!(r.partition, badge, "a retire ended another badge's region");
             ended.push(kept);
         });

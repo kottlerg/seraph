@@ -17,7 +17,8 @@
 //! over IPC: every block transfer moves through a region the client
 //! registered, which the driver maps for the device once.
 //! A sweeper thread unregisters the region of a client that holds no
-//! liveness cap any more ([`start_sweeper`]).
+//! liveness cap any more ([`start_sweeper`]), and a reaper thread deletes the
+//! capabilities of the regions that ended ([`Reaper`]).
 
 mod io;
 
@@ -27,12 +28,12 @@ use ipc::gate::{Admitted, gate};
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, blk_labels, devmgr_labels, memmgr_errors, memmgr_labels};
 use std::os::seraph::{StartupInfo, reserve_pages, startup_info};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use syscall_abi::PAGE_SIZE;
 use virtio_blk::{
-    Geometry, Grants, IoOutcome, OwnOp, Placement, Post, Region, RegionAccess, RegionId,
-    RegionRefusal, RequestTiming, Scope, SweepQueues,
+    End, Geometry, Grants, IoOutcome, OwnOp, Placement, Post, Reap, ReapQueue, Region,
+    RegionAccess, RegionId, RegionRefusal, RequestTiming, Scope, SweepQueues,
 };
 use virtio_core::bootstrap::{DeliveredDevice, DeviceInterrupt};
 use virtio_core::pci::{ConfigError, PciTransport};
@@ -656,6 +657,9 @@ pub struct BlkRuntime<'a>
     /// The wait set over the sweep queues, which the sweeper thread waits on
     /// ([`start_sweeper`]); each queue's member badge is its capability.
     sweep_set: u64,
+    /// The reaper thread's queue, which every ended region's capabilities are
+    /// handed to.
+    reaper: Arc<Reaper>,
     /// Logical block size and capacity; every wire LBA and count is in
     /// these blocks.
     geometry: Geometry,
@@ -1018,7 +1022,7 @@ fn handle_register_partition(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut R
         syscall::cap_derive_badge(rt.service_ep, syscall::RIGHTS_EP_SEND_GRANT, badge)
     else
     {
-        rt.grants.retire(badge, |_, _| {});
+        rt.grants.retire(badge, |_, _, _| {});
         reject(out);
         return;
     };
@@ -1075,6 +1079,125 @@ struct RegionCaps
     liveness: u64,
 }
 
+impl RegionCaps
+{
+    /// The end of the capabilities of the region `id` named. The Memory cap
+    /// goes first, so the region's frames are held no longer than need be,
+    /// and by its deletion alone, since what the client derived from it is
+    /// the client's. The revocation of the liveness cap is the fall to one
+    /// reference that the binding of a region its client unregistered posts
+    /// on.
+    const fn end(&self, id: RegionId) -> Reap<RegionId>
+    {
+        Reap::new(
+            id,
+            [
+                (self.memory, End::Delete),
+                (self.root, End::Revoke),
+                (self.liveness, End::Revoke),
+            ],
+        )
+    }
+}
+
+/// The queue of ended regions' capabilities the reaper thread deletes
+/// ([`start_reaper`]).
+///
+/// A client derives what it likes from its region cap, its liveness cap and
+/// its Memory cap, so how long a revoke or a delete of them takes is the
+/// client's choice. The service loop therefore ends the device's reach and
+/// the region's place in the table itself, which every client waits for, and
+/// leaves the capabilities to this thread, which gives each region's one turn
+/// after the other ([`ReapQueue`]).
+struct Reaper
+{
+    queue: Mutex<ReapQueue<RegionId>>,
+    /// Signalled when an end is handed over.
+    handed: Condvar,
+}
+
+impl Reaper
+{
+    /// The queue. No holder panics or makes a syscall that a client can
+    /// prolong while it holds the lock.
+    fn lock(&self) -> MutexGuard<'_, ReapQueue<RegionId>>
+    {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hand over `end`, room for which was promised at its registration.
+    fn hand(&self, end: Reap<RegionId>)
+    {
+        self.lock().hand(end);
+        self.handed.notify_one();
+    }
+
+    /// The reaper thread: give each end handed over its turn, for the
+    /// driver's life.
+    fn run(&self) -> !
+    {
+        loop
+        {
+            let mut queue = self.lock();
+            let end = loop
+            {
+                match queue.take_next()
+                {
+                    Some(end) => break end,
+                    None =>
+                    {
+                        queue = self
+                            .handed
+                            .wait(queue)
+                            .unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+            };
+            drop(queue);
+            match end.turn(&mut syscall::cap_revoke, &mut syscall::cap_delete)
+            {
+                Ok(id) => self.lock().done(id),
+                Err(rest) =>
+                {
+                    self.lock().again(rest);
+                    let _ = syscall::thread_yield();
+                }
+            }
+        }
+    }
+}
+
+/// Start the reaper thread. Exits when it cannot be started, since the
+/// capabilities of ended regions would then accumulate.
+fn start_reaper() -> Arc<Reaper>
+{
+    let reaper = Arc::new(Reaper {
+        queue: Mutex::new(ReapQueue::new()),
+        handed: Condvar::new(),
+    });
+    let shared = Arc::clone(&reaper);
+    let started = std::thread::Builder::new()
+        .name("blk-reap".into())
+        .spawn(move || shared.run());
+    if started.is_err()
+    {
+        std::os::seraph::log!(error: "region reaper thread not started");
+        setup_failed();
+    }
+    reaper
+}
+
+/// Take what the reaper thread has done, so each region it finished with is
+/// charged to its client no more.
+fn settle_reaped(rt: &mut BlkRuntime)
+{
+    let mut queue = rt.reaper.lock();
+    while let Some(id) = queue.take_done()
+    {
+        rt.grants.reaped(id);
+    }
+}
+
 /// Handle a `BLK_REGISTER_REGION` request (README § Label 6:
 /// `BLK_REGISTER_REGION`): register the region the Memory cap in `caps[0]`
 /// covers ([`register_region`]) and reply its region cap and its liveness
@@ -1115,10 +1238,10 @@ fn handle_register_region(
 ///
 /// The caller is a partition or whole-disk badge, and the access `data[0]`
 /// names needs `MAP`, and `MAP|WRITE` when the device writes. The region
-/// takes an identifier and the room for its entry in the [`RegionTable`]
-/// and a place in a sweep queue ([`sweep_queue`]), so it is paid for before
-/// it is mapped for the device once (`DMA_MAP`); it then gets its
-/// capabilities ([`region_caps`]). Each step that fails undoes the ones
+/// takes an identifier and the room for its entry in the [`RegionTable`],
+/// room in the reaper's queue for its end, and a place in a sweep queue
+/// ([`sweep_queue`]), so it is paid for before it is mapped for the device
+/// once and made live ([`make_region`]). Each step that fails undoes the ones
 /// before it, and every refusal for want of room is `REGION_LIMIT`. The
 /// driver keeps `mem_cap` while the region stands.
 ///
@@ -1154,6 +1277,7 @@ fn register_region(
     {
         return Err(ipc::blk_errors::INVALID_MEMORY_CAP);
     }
+    settle_reaped(rt);
     let id = rt
         .grants
         .admit_region(partition)
@@ -1162,6 +1286,29 @@ fn register_region(
             RegionRefusal::NoScope => ipc::blk_errors::OUT_OF_BOUNDS,
             RegionRefusal::Limit => ipc::blk_errors::REGION_LIMIT,
         })?;
+    if !rt.reaper.lock().promise()
+    {
+        return Err(ipc::blk_errors::REGION_LIMIT);
+    }
+    let made = make_region(rt, id, mem_cap, (partition, access, len), ipc_buf);
+    if made.is_err()
+    {
+        rt.reaper.lock().release();
+    }
+    made
+}
+
+/// The steps of [`register_region`] once the region `id` is admitted for the
+/// badge, access and length in `asked`: map it for the device (`DMA_MAP`),
+/// make its capabilities ([`region_caps`]), and make it live.
+fn make_region(
+    rt: &mut BlkRuntime,
+    id: RegionId,
+    mem_cap: u64,
+    (partition, access, len): (u64, RegionAccess, u64),
+    ipc_buf: *mut u64,
+) -> Result<(u64, u64), u64>
+{
     let queue = sweep_queue(rt).ok_or(ipc::blk_errors::REGION_LIMIT)?;
     let dma_access = if access.device_writes()
     {
@@ -1209,14 +1356,10 @@ fn register_region(
         // `admit` took the identifier and the entry's room, and nothing has
         // changed the table since; refused all the same, the binding's post
         // names no live region and is dropped.
-        // The caller deletes `mem_cap` with the refusal.
-        drop_caps(&[region_cap, liveness_cap]);
-        release_region(
-            rt.dma_ep,
-            &region,
-            &RegionCaps { memory: 0, ..kept },
-            ipc_buf,
-        );
+        // The caller deletes `mem_cap` with the refusal; no client has held
+        // the caps made here.
+        unmap_region(rt.dma_ep, &region, ipc_buf);
+        drop_caps(&[region_cap, kept.root, liveness_cap, kept.liveness]);
         return Err(ipc::blk_errors::REGION_LIMIT);
     }
     Ok((region_cap, liveness_cap))
@@ -1291,19 +1434,22 @@ fn unmap_region(dma_ep: u64, region: &Region, ipc_buf: *mut u64)
     }
 }
 
-/// Unregister `region`, which has left the table: unmap it for the device,
-/// delete the Memory cap kept for it, and revoke and delete the region root and
-/// the liveness parent, so no copy of the client's region cap or liveness cap
-/// is left. The revocation of the liveness child is the fall to one reference
-/// that the binding of a region its client unregistered posts on.
-fn release_region(dma_ep: u64, region: &Region, kept: &RegionCaps, ipc_buf: *mut u64)
+/// Unregister the region `id` named, which has left the table: unmap it for
+/// the device, and hand its capabilities to the reaper thread, which deletes
+/// the Memory cap kept for it and revokes every copy of its region cap and
+/// liveness cap soon after. The region cap names no live region meanwhile, so
+/// a request on it is refused.
+fn release_region(
+    dma_ep: u64,
+    reaper: &Reaper,
+    id: RegionId,
+    region: &Region,
+    kept: &RegionCaps,
+    ipc_buf: *mut u64,
+)
 {
     unmap_region(dma_ep, region, ipc_buf);
-    let _ = syscall::cap_delete(kept.memory);
-    let _ = syscall::cap_revoke_all(kept.root);
-    let _ = syscall::cap_delete(kept.root);
-    let _ = syscall::cap_revoke_all(kept.liveness);
-    let _ = syscall::cap_delete(kept.liveness);
+    reaper.hand(kept.end(id));
 }
 
 /// Run the transfer a `BLK_READ_REGION` (`dir` = [`io::IoDirection::Read`])
@@ -1353,7 +1499,7 @@ fn region_transfer(
         if let Some((region, kept)) = rt.grants.remove_region(id)
         {
             std::os::seraph::log!(warn: "region ended: registered Memory cap revoked");
-            release_region(rt.dma_ep, &region, &kept, ipc_buf);
+            release_region(rt.dma_ep, &rt.reaper, id, &region, &kept, ipc_buf);
         }
         return ipc::blk_errors::OUT_OF_BOUNDS;
     }
@@ -1431,13 +1577,13 @@ fn handle_unregister_region(
     out: &mut Reply,
 )
 {
-    let removed =
-        RegionId::from_correlator(msg.identity()).and_then(|id| rt.grants.remove_region(id));
+    let removed = RegionId::from_correlator(msg.identity())
+        .and_then(|id| Some((id, rt.grants.remove_region(id)?)));
     out.set_status(match removed
     {
-        Some((region, kept)) =>
+        Some((id, (region, kept))) =>
         {
-            release_region(rt.dma_ep, &region, &kept, ipc_buf);
+            release_region(rt.dma_ep, &rt.reaper, id, &region, &kept, ipc_buf);
             ipc::blk_errors::SUCCESS
         }
         None => ipc::blk_errors::OUT_OF_BOUNDS,
@@ -1458,9 +1604,9 @@ fn handle_retire_partition(
     out: &mut Reply,
 )
 {
-    let dma_ep = rt.dma_ep;
-    let retired = rt.grants.retire(msg.badge(), |region, kept| {
-        release_region(dma_ep, &region, &kept, ipc_buf);
+    let (dma_ep, reaper) = (rt.dma_ep, &rt.reaper);
+    let retired = rt.grants.retire(msg.badge(), |id, region, kept| {
+        release_region(dma_ep, reaper, id, &region, &kept, ipc_buf);
     });
     out.set_status(
         if retired
@@ -1484,9 +1630,9 @@ fn handle_retire_partition(
 fn handle_sweep(msg: &Admitted<'_, OwnOp>, ipc_buf: *mut u64, rt: &mut BlkRuntime, out: &mut Reply)
 {
     let _ = rt.sweep.posted(msg.word(1));
-    if let Post::Ended(region, kept) = rt.grants.post(msg.word(0))
+    if let Post::Ended(id, region, kept) = rt.grants.post(msg.word(0))
     {
-        release_region(rt.dma_ep, &region, &kept, ipc_buf);
+        release_region(rt.dma_ep, &rt.reaper, id, &region, &kept, ipc_buf);
     }
     out.set_status(ipc::blk_errors::SUCCESS);
 }
@@ -1833,6 +1979,7 @@ fn main() -> !
         grants: Grants::new(),
         sweep: SweepQueues::new(),
         sweep_set,
+        reaper: start_reaper(),
         geometry,
         device_faulted: false,
     };

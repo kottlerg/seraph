@@ -134,8 +134,8 @@ pub const BLK_READ_REGION: u64 = 7;
 pub const BLK_WRITE_REGION: u64 = 8;
 /// Unregister the region the region cap names, sent on it with no data word and
 /// no capability. Once the reply arrives the device reaches no frame of the
-/// region, and every copy of the region and liveness caps is revoked. Specified
-/// in `services/drivers/virtio/blk/README.md` § Label 9:
+/// region and no request on a copy of its region cap is served; the driver
+/// revokes the copies of the region and liveness caps soon after. Specified in `services/drivers/virtio/blk/README.md` § Label 9:
 /// `BLK_UNREGISTER_REGION`.
 pub const BLK_UNREGISTER_REGION: u64 = 9;
 /// Retire the partition grant whose cap it is sent on, with no data word and no

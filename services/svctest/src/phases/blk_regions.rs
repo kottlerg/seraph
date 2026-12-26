@@ -110,7 +110,10 @@ const CHILD_STOP_BADGE: u64 = 0x5B02;
 /// mounted filesystems and swapd hold on the same disk.
 const MANY_GRANTS: usize = 20;
 
-/// How long svctest waits for the driver to end a dead child's registration.
+/// Copies of region b's cap that must go with its registration.
+const REGION_CAP_COPIES: usize = 64;
+
+/// How long svctest waits for the driver to revoke an ended region's caps.
 /// A test wait bound.
 const REVOKE_WAIT: Duration = Duration::from_secs(60);
 
@@ -165,6 +168,22 @@ fn geometry_label(cap: u64) -> u64
 fn gone(cap: u64) -> bool
 {
     syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_err()
+}
+
+/// Wait until each of `caps` names no capability in svctest's `CSpace`: the
+/// driver answers a request that ends a region before its reaper thread has
+/// revoked the region's caps.
+fn await_gone(caps: &[u64], what: &str)
+{
+    let start = Instant::now();
+    while !caps.iter().all(|&cap| gone(cap))
+    {
+        assert!(
+            start.elapsed() < REVOKE_WAIT,
+            "blk_regions: {what}: a cap of an ended region was not revoked"
+        );
+        let _ = syscall::thread_yield();
+    }
 }
 
 /// A region svctest registered: its region and liveness caps, the grant it
@@ -318,10 +337,13 @@ impl Region
             blk_errors::SUCCESS,
             "blk_regions: {what}: BLK_UNREGISTER_REGION status"
         );
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+        let after = unsafe { ipc::ipc_call(self.cap, &msg, current_ipc_buf()) };
         assert!(
-            gone(self.cap) && gone(self.liveness),
-            "blk_regions: {what}: a cap of the unregistered region survived its unregistration"
+            after.is_err() || after.is_ok_and(|r| r.label != blk_errors::SUCCESS),
+            "blk_regions: {what}: a request on the unregistered region's cap was served"
         );
+        await_gone(&[self.cap, self.liveness], what);
         self.release(what);
     }
 
@@ -587,9 +609,9 @@ fn many_regions(disk: u64)
         );
         for region in regions
         {
-            assert!(
-                gone(region.cap) && gone(region.liveness),
-                "blk_regions: one of many regions outlived its grant's retire"
+            await_gone(
+                &[region.cap, region.liveness],
+                "one of many regions, its grant retired",
             );
             region.release("one of many regions");
         }
@@ -597,12 +619,20 @@ fn many_regions(disk: u64)
     }
 }
 
-/// Unregister `b`: a read on its region cap must fail to be delivered, and
+/// Unregister `b`, whose region cap svctest derived copies from: every copy
+/// must be revoked, a read on the region cap must fail to be delivered, and
 /// `a`, beside it, must still read.
 fn unregistration(a: &Region, b: Region, per_page: u64)
 {
     let b_cap = b.cap;
+    let copies: Vec<u64> = (0..REGION_CAP_COPIES)
+        .map(|_| {
+            syscall::cap_derive(b_cap, syscall::RIGHTS_EP_SEND)
+                .expect("blk_regions: a copy of region b's cap")
+        })
+        .collect();
     b.unregister("region b");
+    await_gone(&copies, "the copies of region b's cap");
     let dead = IpcMessage::builder(blk_labels::BLK_READ_REGION)
         .word(0, 0)
         .word(1, per_page)
@@ -834,9 +864,9 @@ fn revoked_memory(partition: u64)
         blk_errors::OUT_OF_BOUNDS,
         "blk_regions: a transfer on a region whose Memory cap was revoked"
     );
-    assert!(
-        gone(region.cap) && gone(region.liveness),
-        "blk_regions: a region whose Memory cap was revoked outlived its next transfer"
+    await_gone(
+        &[region.cap, region.liveness],
+        "a region whose Memory cap was revoked, after its next transfer",
     );
     region.release("region of a revoked cap");
 }
@@ -878,10 +908,7 @@ fn released_while_mapped(partition: u64)
         blk_errors::OUT_OF_BOUNDS,
         "blk_regions: {what}: a transfer on the released region"
     );
-    assert!(
-        gone(cap) && gone(liveness),
-        "blk_regions: {what}: the released region outlived its next transfer"
-    );
+    await_gone(&[cap, liveness], what);
     super::memmgr::await_deferred_at_most(
         baseline,
         "blk_regions: the released region's pages after its mapping ended",
@@ -992,16 +1019,13 @@ fn retire_after_revoke(disk: u64, partition: u64)
         "the retire after the revoke",
     );
     let registrations = racer.join().expect("blk_regions: racer thread panicked");
-    assert!(
-        gone(first.cap) && gone(first.liveness),
-        "blk_regions: the holder's region outlived the retire"
-    );
+    await_gone(&[first.cap, first.liveness], "the holder's region, retired");
     first.release("holder's region");
     for registered in registrations
     {
-        assert!(
-            gone(registered.cap) && gone(registered.liveness),
-            "blk_regions: a region the racer registered outlived the retire"
+        await_gone(
+            &[registered.cap, registered.liveness],
+            "a region the racer registered, retired",
         );
         super::memmgr::release_grant(registered.grant, registered.grant_id);
     }
@@ -1057,8 +1081,10 @@ struct Registered
 /// `made`, until a call on `holder` fails, the revoke having taken it, or
 /// is refused `OUT_OF_BOUNDS`, the retire having reached the driver first.
 /// At most two of its regions stay registered: past that it unregisters
-/// the oldest, so the partition's bound is never reached. Returns every
-/// region it registered.
+/// the oldest. It outruns the driver's reaper thread, so its ended regions
+/// can bring it to the bound on what the driver still holds for a partition;
+/// a registration refused `REGION_LIMIT` is tried again. Returns every region
+/// it registered.
 fn register_until_cut_off(holder: u64, made: &AtomicUsize) -> Vec<Registered>
 {
     let ipc_buf = current_ipc_buf();
@@ -1092,6 +1118,12 @@ fn register_until_cut_off(holder: u64, made: &AtomicUsize) -> Vec<Registered>
         {
             super::memmgr::release_grant(grant, grant_id);
             return all;
+        }
+        if reply.label == blk_errors::REGION_LIMIT && reply.caps().is_empty()
+        {
+            super::memmgr::release_grant(grant, grant_id);
+            let _ = syscall::thread_yield();
+            continue;
         }
         let &[cap, liveness] = reply.caps()
         else

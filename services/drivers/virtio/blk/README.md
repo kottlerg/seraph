@@ -19,10 +19,10 @@ virtio/blk/
 └── src/
     ├── lib.rs                 # Geometry, transfer-length bound, partition table, region table
     │                          #   (fresh identifiers, badges, correlators, region bound),
-    │                          #   sweep queues, outcome-to-reply mapping, request timing
-    │                          #   (host-tested)
-    ├── main.rs                # Driver entry, IPC service loop, region handlers, sweeper thread,
-    │                          #   interrupt-service thread, fail-stop
+    │                          #   reaper queue, sweep queues, outcome-to-reply mapping,
+    │                          #   request timing (host-tested)
+    ├── main.rs                # Driver entry, IPC service loop, region handlers, sweeper and
+    │                          #   reaper threads, interrupt-service thread, fail-stop
     └── io.rs                  # IoLayout (header + status DMA), descriptor chain submission
 ```
 
@@ -264,9 +264,11 @@ serves it.
 Unregister the region. Sent on its region cap, with no data word. Before the
 reply the driver withdraws the region's
 mapping (`DMA_UNMAP`, which replies once the device reaches none of its
-frames), deletes the Memory cap it kept, and revokes every copy of the
-region cap and of the liveness cap. Served after the driver has failed stop
-too. Reply: label 0 (success), or `OUT_OF_BOUNDS` (3) for a cap naming no
+frames) and takes the region from its table, so a later request on a copy of
+its region cap is answered `OUT_OF_BOUNDS`. After the reply its reaper
+thread deletes the Memory cap it kept and revokes every copy of the region
+cap and of the liveness cap (§ DMA Discipline), and a call on such a copy
+then fails. Served after the driver has failed stop too. Reply: label 0 (success), or `OUT_OF_BOUNDS` (3) for a cap naming no
 live region (a second unregistration included).
 
 ### Label 10: `BLK_RETIRE_PARTITION`
@@ -274,8 +276,8 @@ live region (a second unregistration included).
 Retire the partition badge of the cap the request is sent on, with no data word (§ Grants and
 regions). The driver removes the badge, so it serves no later request carrying it, and unregisters
 every region registered through it as `BLK_UNREGISTER_REGION` does, all before the reply: once the
-reply arrives the device reaches no frame of them and no copy of their region or liveness caps is
-left. Served after the driver has failed stop too. Reply: label 0 (success), whether or not the
+reply arrives the device reaches no frame of them, and no request on a copy of their region caps is
+served. The copies of their region and liveness caps are revoked after it, as a region's are. Served after the driver has failed stop too. Reply: label 0 (success), whether or not the
 badge held a region; or `OUT_OF_BOUNDS` (3) on any other client badge: a retired partition badge (a
 second retire included), or a whole-disk or un-badged cap.
 
@@ -332,7 +334,7 @@ registered: the room for a region's record is reserved before the region is
 mapped, and its record and room go at its unregistration. Each partition
 grant holds at most `MAX_REGIONS_PER_PARTITION` (4) live regions, the
 whole-disk badge counting as one, and at most `MAX_UNSETTLED_REGIONS` (8)
-with the ended ones that still hold a sweep queue's place (below); no other
+with the ended ones the driver has not settled (below); no other
 count bounds the table, so the driver holds memory for the regions its
 clients registered alone. One
 disk's regions are bounded by the live grants on it and by devmgr's
@@ -363,12 +365,31 @@ as a `SWEEP` request on a `SEND` of its own, so the region table is touched
 only by the service loop's thread and no lock is held across a device wait or
 a call to devmgr. The service loop unregisters the region the post names as
 `BLK_UNREGISTER_REGION` would, with no further block request needed. An
-unregistered region's binding posts too, when the unregistration revokes the
-liveness cap: no identifier is taken twice, so that post names no live
-region and is dropped, and its place in the queue is free again. Until then
-the ended region stays charged to the badge it was registered through, so a
-client that registers and unregisters in a loop is refused `REGION_LIMIT` at
-its own bound, before it takes the queues' places of the others. Until the
+unregistered region's binding posts too, when the revocation of its
+liveness cap leaves the driver's alone: no identifier is taken twice, so that
+post names no live region and is dropped, and its place in the queue is free
+again.
+
+A client derives what it likes from its region cap, its liveness cap and the
+Memory cap it registered, so how long the end of the driver's copies takes is
+the client's choice. The service loop unmaps an ended region and takes it from
+the table itself, and hands the capabilities to a reaper thread, which
+deletes the Memory cap (what the client derived from its own copy stays the
+client's) and revokes and deletes the driver's two parents of the region and
+liveness caps. One turn of the reaper covers one region until its caps are
+gone or the kernel ends a revoke at the descendants one call covers
+(`Interrupted`), and an unfinished region goes behind the others, so a client
+that derived a large tree puts one turn ahead of another client's region, not
+the tree. Room in the reaper's queue is promised at the registration
+(`virtio_blk::ReapQueue`), so an unregistration never fails for want of it.
+
+An ended region stays charged to the badge it was registered through until
+its post is applied and the reaper has finished with it, so a client that
+registers and unregisters in a loop, or derives a large tree from each
+region, is refused `REGION_LIMIT` at its own bound, before it takes the
+others' places in the sweep queues or fills the reaper's.
+
+Until the
 region is unregistered, devmgr holds its
 frames out of memmgr's pool by a mapping of its own, which a revoke of the
 cap the client registered does not withdraw

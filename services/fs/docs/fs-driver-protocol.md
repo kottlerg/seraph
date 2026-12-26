@@ -82,10 +82,10 @@ A badge with both kind bits names nothing, and no row admits it. A request on
 an open cap whose open is closed, whose node was freed, or whose session ended
 is answered `fs_errors::INVALID_BADGE`, and `NS_STAT`, whose replies carry
 `NsError` codes, `NsError::NotFound`
-(`namespace_protocol::driver::dead_open`). A server that admits the table but
-keeps no opens answers every request on an open cap so: vfsd, at its namespace
-endpoints, answers `NS_STAT` there with `NotFound` and never reads an open's
-id as a node's.
+(`namespace_protocol::driver::dead_open`). vfsd's namespace endpoints admit
+the table but keep no opens: they answer `NS_STAT` on any open cap `NotFound`
+too, never reading an open's id as a node's, and every `FS_*` label
+`fs_errors::UNKNOWN_OPCODE`, as on a node cap.
 
 vfsd's namespace endpoints and the view service's drivers gate on the
 same table. The view service's tmpfs backend

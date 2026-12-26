@@ -708,8 +708,9 @@ so nothing here depends on what a `File` saw earlier:
 - **Rename.** `rename` stays within one directory: it refuses `InvalidInput` a source and a
   destination whose parents are not one path from one starting directory, the root or the working
   directory.
-- **Replies.** A reply is taken whole or not at all: one with other words or capabilities than its
-  request's success carries is `InvalidData`, and every capability of a reply not taken is deleted.
+- **Replies.** A reply is taken whole or not at all, and every capability of a reply not taken is
+  deleted. A success with other words or capabilities than its request's carries is `InvalidData`
+  for an `FS_*` request and `Other`, as a storage failure is, for an `NS_*` one.
 
 ---
 

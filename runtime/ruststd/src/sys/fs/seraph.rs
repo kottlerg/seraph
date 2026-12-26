@@ -970,14 +970,21 @@ fn release_split_parent(split: &SplitParent)
 /// The bytes a server's `SUCCESS` reply says it wrote of the `sent` ones sent
 /// to go at `at`, and the position after them: the offset plus the count, or
 /// the end of the file an append's reply gives (fs-driver-protocol.md § Label
-/// 4). `InvalidData` for a reply of other words, or one that counts more bytes
-/// than were sent or than lie below the end it gives.
-fn take_written(reply: &IpcMessage, at: WriteAt, sent: usize) -> io::Result<(usize, u64)>
+/// 4). `InvalidData` for a reply of other words, of other than `caps`
+/// capabilities, or one that counts more bytes than were sent or than lie below
+/// the end it gives. The capabilities themselves are the caller's to delete.
+fn take_written(
+    reply: &IpcMessage,
+    at: WriteAt,
+    sent: usize,
+    caps: usize,
+) -> io::Result<(usize, u64)>
 {
+    let whole = reply.caps().len() == caps;
     let (count, end) = match (at, reply.words())
     {
-        (WriteAt::Offset(offset), &[count]) => (count, offset.saturating_add(count)),
-        (WriteAt::End, &[count, end]) if count <= end => (count, end),
+        (WriteAt::Offset(offset), &[count]) if whole => (count, offset.saturating_add(count)),
+        (WriteAt::End, &[count, end]) if whole && count <= end => (count, end),
         _ =>
         {
             return Err(io::const_error!(
@@ -1013,10 +1020,16 @@ fn write_place(at: WriteAt) -> (u64, u64)
 /// `File`'s live size, takes the length the reply gives, so it stays right when
 /// the write is abandoned there. A length that reaches the offset, or an append
 /// so answered, is `InvalidData`, the server having no gap to fill, and so is a
-/// reply of other words than the length.
-fn take_extended(reply: &IpcMessage, at: WriteAt, size: &AtomicU64) -> io::Result<()>
+/// reply of other words than the length or of other than `caps` capabilities,
+/// which are the caller's to delete.
+fn take_extended(
+    reply: &IpcMessage,
+    at: WriteAt,
+    size: &AtomicU64,
+    caps: usize,
+) -> io::Result<()>
 {
-    let (WriteAt::Offset(offset), &[len]) = (at, reply.words())
+    let (WriteAt::Offset(offset), &[len], true) = (at, reply.words(), reply.caps().len() == caps)
     else
     {
         return Err(io::const_error!(
@@ -1060,20 +1073,20 @@ fn write_inline(
         // SAFETY: ipc_buf is the registered IPC buffer.
         let reply = unsafe { deadline_call(file_cap, &msg, ipc_buf) }
             .map_err(|e| call_error(file_cap, e, "seraph fs: FS_WRITE ipc_call failed"))?;
-        // No reply of § Label 4 carries one, and a server may answer this
-        // loop many times.
+        // No reply of § Label 4 carries one, so none is taken that does; a
+        // server may answer this loop many times.
         delete_reply_caps(&reply);
         if reply.label != fs_errors::EXTENDED
         {
             break reply;
         }
-        take_extended(&reply, at, size)?;
+        take_extended(&reply, at, size, 0)?;
     };
     if reply.label != fs_errors::SUCCESS
     {
         return Err(map_fs_error(&reply));
     }
-    take_written(&reply, at, payload.len())
+    take_written(&reply, at, payload.len(), 0)
 }
 
 /// A `File`'s write source frame: a page from memmgr, mapped writable at a
@@ -1194,6 +1207,10 @@ fn release_write_frame(frame: WriteFrame, aspace: u64)
     let _ = syscall::cap_delete(frame.cap);
     release_frame_run(frame.region_id);
 }
+
+/// The capabilities a driver's reply to a taken or extended `FS_WRITE_MEMORY`
+/// carries: the source page, moved back.
+const LENT_BACK: usize = 1;
 
 /// How one `FS_WRITE_MEMORY` chunk failed.
 enum ChunkError
@@ -1393,14 +1410,14 @@ fn write_frame_chunk(
     })?;
     if reply.label == fs_errors::EXTENDED
     {
-        take_extended(&reply, at, size).map_err(ChunkError::Settled)?;
+        take_extended(&reply, at, size, LENT_BACK).map_err(ChunkError::Settled)?;
         return Ok(None);
     }
     if reply.label != fs_errors::SUCCESS
     {
         return Err(ChunkError::Settled(map_fs_error(&reply)));
     }
-    take_written(&reply, at, chunk.len()).map(Some).map_err(ChunkError::Settled)
+    take_written(&reply, at, chunk.len(), LENT_BACK).map(Some).map_err(ChunkError::Settled)
 }
 
 /// Send `FS_CLOSE` on the open cap of every `File` not yet dropped, and of

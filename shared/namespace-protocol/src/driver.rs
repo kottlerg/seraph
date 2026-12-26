@@ -595,9 +595,9 @@ pub fn holder(admitted: &Admitted<'_, DriverOp>) -> Holder
 }
 
 /// The code that answers a request of `label` on an open cap whose open is not
-/// live, or on any open cap at a server that keeps no opens: `NS_STAT`'s
-/// replies carry [`crate::NsError`] codes, among which `INVALID_BADGE`'s number
-/// means another error.
+/// live: `NS_STAT`'s replies carry [`crate::NsError`] codes, among which
+/// `INVALID_BADGE`'s number means another error. A server that keeps no opens
+/// answers `NS_STAT` on any open cap so.
 #[must_use]
 pub const fn dead_open(label: u64) -> u64
 {

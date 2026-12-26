@@ -22,9 +22,10 @@
 //! retried ([`memory_wait`]), the create flags a recipe asks procmgr for
 //! ([`create_flags`]), the correlator of a core member's death observers
 //! ([`core_death_correlator`]), what a derive that fails does to a published name
-//! ([`resolve`]), and the providers a seed cycle seeds before they
-//! launch, with the registry steps for the endpoints svcmgr creates for them
-//! ([`seed_cycle`]). Nothing here touches a syscall, IPC, or
+//! ([`resolve`]), what it reports of the files a configuration directory holds
+//! and its signed index does not name ([`unnamed`]), and the providers a seed
+//! cycle seeds before they launch, with the registry steps for the endpoints
+//! svcmgr creates for them ([`seed_cycle`]). Nothing here touches a syscall, IPC, or
 //! `std::os::seraph` surface, so the whole crate is host-reachable and
 //! host-tested — the `.svc` and class files are
 //! external input and their parsers carry unit tests per
@@ -51,6 +52,7 @@ pub mod seed_cycle;
 pub mod serial_clients;
 pub mod sink_watch;
 pub mod stop;
+pub mod unnamed;
 
 pub use death_tag::DeathTag;
 

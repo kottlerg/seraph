@@ -12,9 +12,10 @@
 //!   * resolve binary paths into per-file caps before issuing
 //!     `procmgr_labels::CREATE_FROM_FILE` ([`walk_to_file`]);
 //!   * derive attenuated subtree / cwd caps to install on children via
-//!     `procmgr_labels::CONFIGURE_NAMESPACE` ([`walk_to_dir`]).
+//!     `procmgr_labels::CONFIGURE_NAMESPACE` ([`walk_to_dir`]), or walk
+//!     under one deadline for the whole walk ([`walk_to_dir_within`]).
 //!
-//! Both helpers walk as std does in `runtime/ruststd/src/sys/fs/seraph.rs`,
+//! The helpers walk as std does in `runtime/ruststd/src/sys/fs/seraph.rs`,
 //! through the same [`namespace_protocol::client::PathWalk`]: each
 //! `NS_LOOKUP` carries as many of the remaining components as fit one
 //! request, the server walks as many of them as it owns, and the walk
@@ -25,11 +26,13 @@
 //! the returned cap carries at most `requested_rights` on every bit.
 //! `0xFFFF` requests everything the caller is allowed. The server is trusted
 //! with neither the caller's thread nor its capability slots: each request
-//! waits at most `timeout_ms`, and each reply is decoded whole
-//! ([`PathWalk::take_reply`]) before the walk uses any of it, every cap of one
-//! that does not continue the walk deleted.
+//! waits at most `timeout_ms`, or for what is left of the walk's deadline, and
+//! each reply is decoded whole ([`PathWalk::take_reply`]) before the walk uses
+//! any of it, every cap of one that does not continue the walk deleted.
 
 #![no_std]
+
+use core::time::Duration;
 
 use ipc::IpcMessage;
 use namespace_protocol::client::{PathWalk, Reached};
@@ -72,7 +75,7 @@ pub struct WalkedFile
 /// # Safety
 /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer page
 /// as given to `syscall::cap_create_thread` (the contract of
-/// `ipc::ipc_call_timeout`, which each request is issued through).
+/// `ipc::ipc_call_within`, which each request is issued through).
 pub unsafe fn walk_to_file(
     root_cap: u64,
     path: &[u8],
@@ -82,7 +85,15 @@ pub unsafe fn walk_to_file(
 ) -> Result<WalkedFile, NsError>
 {
     // SAFETY: the caller's contract makes `ipc_buf` the registered IPC page.
-    let end = unsafe { walk(root_cap, path, requested_rights, timeout_ms, ipc_buf) }?;
+    let end = unsafe {
+        walk(
+            root_cap,
+            path,
+            requested_rights,
+            || bound(timeout_ms),
+            ipc_buf,
+        )
+    }?;
     let error = match end.kind
     {
         NodeKind::File =>
@@ -127,7 +138,7 @@ pub unsafe fn walk_to_file(
 /// # Safety
 /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer page
 /// as given to `syscall::cap_create_thread` (the contract of
-/// `ipc::ipc_call_timeout`, which each request is issued through).
+/// `ipc::ipc_call_within`, which each request is issued through).
 pub unsafe fn walk_to_dir(
     root_cap: u64,
     path: &[u8],
@@ -137,7 +148,39 @@ pub unsafe fn walk_to_dir(
 ) -> Result<u64, NsError>
 {
     // SAFETY: the caller's contract makes `ipc_buf` the registered IPC page.
-    let end = unsafe { walk(root_cap, path, requested_rights, timeout_ms, ipc_buf) }?;
+    unsafe {
+        walk_to_dir_within(
+            root_cap,
+            path,
+            requested_rights,
+            || bound(timeout_ms),
+            ipc_buf,
+        )
+    }
+}
+
+/// [`walk_to_dir`] with each request waiting for what `left` returns as it is
+/// sent (`ipc::ipc_call_within`: `None` without end, zero for a deadline that
+/// has passed, which sends nothing). A `left` that counts down to one deadline
+/// bounds the whole walk, where `timeout_ms` bounds each of its requests.
+///
+/// # Errors
+/// Those of [`walk_to_dir`]; [`NsError::IoError`] once nothing is left.
+///
+/// # Safety
+/// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer page
+/// as given to `syscall::cap_create_thread` (the contract of
+/// `ipc::ipc_call_within`, which each request is issued through).
+pub unsafe fn walk_to_dir_within(
+    root_cap: u64,
+    path: &[u8],
+    requested_rights: u64,
+    left: impl FnMut() -> Option<Duration>,
+    ipc_buf: *mut u64,
+) -> Result<u64, NsError>
+{
+    // SAFETY: the caller's contract makes `ipc_buf` the registered IPC page.
+    let end = unsafe { walk(root_cap, path, requested_rights, left, ipc_buf) }?;
     if end.kind != NodeKind::Dir
     {
         let _ = syscall::cap_delete(end.cap);
@@ -146,8 +189,15 @@ pub unsafe fn walk_to_dir(
     Ok(end.cap)
 }
 
-/// Shared walk used by [`walk_to_file`] and [`walk_to_dir`]: the entry the
-/// final reply reports, whose cap the caller owns. Refuses an empty path (an
+/// The wait `timeout_ms` asks for: `0` waits without end.
+fn bound(timeout_ms: u32) -> Option<Duration>
+{
+    (timeout_ms != 0).then(|| Duration::from_millis(u64::from(timeout_ms)))
+}
+
+/// Shared walk used by [`walk_to_file`] and [`walk_to_dir_within`]: the entry
+/// the final reply reports, whose cap the caller owns. Each request waits for
+/// what `left` returns as it is sent. Refuses an empty path (an
 /// empty walk would hand back the caller's own input cap, which the helper
 /// does not own) and a component that fails [`validate_name`], before any
 /// request.
@@ -166,7 +216,7 @@ unsafe fn walk(
     root_cap: u64,
     path: &[u8],
     requested_rights: u64,
-    timeout_ms: u32,
+    mut left: impl FnMut() -> Option<Duration>,
     ipc_buf: *mut u64,
 ) -> Result<Reached, NsError>
 {
@@ -187,7 +237,7 @@ unsafe fn walk(
         let from = reached.map_or(root_cap, |entry| entry.cap);
         // SAFETY: the caller's contract makes ipc_buf this thread's
         // registered IPC buffer page.
-        let called = unsafe { ipc::ipc_call_timeout(from, &msg, ipc_buf, timeout_ms) };
+        let called = unsafe { ipc::ipc_call_within(from, &msg, ipc_buf, left()) };
         if let Some(passed) = reached.take()
         {
             let _ = syscall::cap_delete(passed.cap);

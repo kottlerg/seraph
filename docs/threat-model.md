@@ -569,20 +569,22 @@ service executes as built, since procmgr verified it.
   chose one deadline in all: a file create or a verified read (`file_deadline` in
   `services/procmgr/process-table/src/client_waits.rs`), an app's or a signed statement's request
   (`APP_REQUEST_DEADLINE_MS` in `services/procmgr/process-table/src/app_read.rs`), and a capture's
-  calls on its account (`ACCOUNT_WAIT_MS` in `services/procmgr/src/snapshot.rs`). The calls these
-  bounds end are also in `services/devmgr/src/bind.rs`, `services/devmgr/src/platform.rs`,
+  calls on its account (`ACCOUNT_WAIT_MS` in `services/procmgr/src/snapshot.rs`); and vfsd gives
+  each request on its namespace endpoint or a session's endpoint, and each `PATH_ROOT`, one for all
+  its waits on filesystem drivers (`services/vfsd/src/deadline.rs`). The calls these bounds end are
+  also in `services/devmgr/src/bind.rs`, `services/devmgr/src/platform.rs`,
   `services/devmgr/src/spawn.rs` and `services/devmgr/src/iommu.rs`,
-  `services/vfsd/src/partition.rs`, `services/vfsd/src/worker_pool.rs` and
-  `services/vfsd/src/sessions/mod.rs`, `services/procmgr/src/image.rs`,
-  `services/procmgr/src/client_wait.rs`, `services/procmgr/src/app_read.rs`,
-  `services/procmgr/src/unsealed.rs` and `services/procmgr/src/trust.rs`, and
-  `services/svcmgr/src/bounded_file.rs`. (3) Each per-client resource is bounded: a process's
-  registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
-  `services/procmgr/process-table/src/threads.rs`), its requests in flight that wait on servers its
-  sender chose, file creates, verified reads, reads and creates from an app, a statement's reads and
-  trust extensions, and snapshots and checkpoints, which call an account the sender presents, one
-  per sender and three in all, so they never hold every request worker, of which senders other than
-  the fatal services (system-reserve drivers and services among them) hold two at most, so they
+  `services/vfsd/src/partition.rs`, `services/vfsd/src/worker_pool.rs`,
+  `services/vfsd/src/sessions/mod.rs` and `services/vfsd/src/sessions/drivers.rs`,
+  `services/procmgr/src/image.rs`, `services/procmgr/src/client_wait.rs`,
+  `services/procmgr/src/app_read.rs`, `services/procmgr/src/unsealed.rs` and
+  `services/procmgr/src/trust.rs`, and `services/svcmgr/src/bounded_file.rs`. (3) Each per-client
+  resource is bounded: a process's registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused
+  in `services/procmgr/process-table/src/threads.rs`), its requests in flight that wait on servers
+  its sender chose, file creates, verified reads, reads and creates from an app, a statement's reads
+  and trust extensions, and snapshots and checkpoints, which call an account the sender presents,
+  one per sender and three in all, so they never hold every request worker, of which senders other
+  than the fatal services (system-reserve drivers and services among them) hold two at most, so they
   never hold off a fatal service, which procmgr records at its create (`WAITS_MAX` and `OTHERS_MAX`
   in `services/procmgr/process-table/src/client_waits.rs`), and the senders of one process tree, a
   session's leader or a process a fatal service created with all it creates, or a session's view

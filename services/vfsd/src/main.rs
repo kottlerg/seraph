@@ -23,6 +23,7 @@
 //! See `services/vfsd/README.md` for the design and
 //! `services/fs/docs/fs-driver-protocol.md` for the driver-side protocol.
 
+mod deadline;
 mod driver;
 mod grants;
 mod headroom;
@@ -38,7 +39,6 @@ mod worker_pool;
 use std::os::seraph::startup_info;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 use ipc::fs_labels::UnmountReply;
 use ipc::gate::{Admitted, gate};
@@ -53,54 +53,40 @@ use namespace_protocol::{NodeOp, NodeRequest, NsError};
 use root_backend::{Mount, VfsdRootBackend};
 use worker_pool::WorkerPool;
 
+use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS};
 use crate::partition::{BlockCalls, BlockFault};
 
-/// Number of threads that recv on the service endpoint. A concurrency knob that
-/// bounds no capacity: a request that finds every handler busy waits in the
-/// endpoint's queue for the next free thread. Nothing a handler blocks on, its
-/// own IPC or a lock another request holds across its IPC, calls the service
-/// endpoint, so the count cannot deadlock: not what a `MOUNT` handler blocks on
-/// (the worker pool, procmgr's `CREATE_FROM_FILE`, whose binary reads go to the
-/// fs driver that minted the file cap, the `NS_LOOKUP` walk the namespace
-/// thread serves, the driver's bootstrap round, within
+/// Number of threads that recv on the service endpoint. A concurrency knob
+/// that bounds no capacity: a request that finds every handler busy waits in
+/// the endpoint's queue for the next free thread. Nothing a handler blocks on,
+/// its own IPC or a lock another request holds across its IPC, calls the
+/// service endpoint, so the count cannot deadlock: not what a `MOUNT` handler
+/// blocks on (the worker pool, procmgr's `CREATE_FROM_FILE`, whose binary
+/// reads go to the fs driver that minted the file cap, the `NS_LOOKUP` walk
+/// the namespace thread serves, the driver's bootstrap round, within
 /// `ipc::bootstrap::ROUNDS_BOUND_MS`, and its `FS_MOUNT` probe, within
 /// `driver::PROBE_TIMEOUT_MS`) and what an `UNMOUNT` handler blocks on (the
 /// driver's `FS_UNMOUNT` and its death, each within a bound, procmgr's
-/// `DESTROY_PROCESS`, and the `NS_LOOKUP` walk for a fall-through cap), nor the
-/// read of the storage statement after a runtime root `MOUNT` (the `NS_LOOKUP`
-/// walk to it and procmgr's `READ_VERIFIED`, whose read goes to the root fs
-/// driver) nor the discovery of new disks a `MOUNT` and each
+/// `DESTROY_PROCESS`, and the `NS_LOOKUP` walk for a fall-through cap), nor
+/// the read of the storage statement after a runtime root `MOUNT` (the
+/// `NS_LOOKUP` walk to it and procmgr's `READ_VERIFIED`, whose read goes to
+/// the root fs driver) nor the discovery of new disks a `MOUNT` and each
 /// `GET_SWAP_PARTITION` run before their role lookup: devmgr's `QUERY_DEVICE`,
 /// the GPT reads of each new disk and the registration and unregistration of a
 /// scratch page around them, and the forced unmount of a mount on a new disk
 /// found withdrawn, which blocks as an `UNMOUNT` does. A `GET_SWAP_PARTITION`
 /// handler also waits for the discovery lock, held across one discovery, and
 /// for the swap lock, which its holder keeps across a hand-out: one
-/// `BLK_RETIRE_PARTITION` and one `REGISTER_PARTITION` call to the block driver
-/// and one discovery. A session minter's request (`sessions::serve_minter`)
-/// blocks on memmgr and on filesystem drivers, each driver call within
-/// [`FALLTHROUGH_TIMEOUT_MS`]: the calls of its own walk, of an owner
-/// directory's creation or of a session's end. A `PATH_ROOT` or `OWNER_ROOT`
-/// whose walk reaches a driver also waits for `Sessions::making`, which each
-/// request ahead of it, on this endpoint or a session's, keeps across one
-/// request to memmgr and one `FS_ADD_SESSION_ENDPOINT` call: a driver that does
-/// not answer thus holds every such request up, those to other drivers
-/// included, by that bound for each one ahead, and enough of them hold every
-/// handler. None of devmgr, memmgr, the block drivers and the filesystem
-/// drivers calls vfsd's service endpoint.
+/// `BLK_RETIRE_PARTITION` and one `REGISTER_PARTITION` call to the block
+/// driver and one discovery. A session minter's request
+/// (`sessions::serve_minter`) blocks on memmgr and on filesystem drivers: the
+/// calls of its own walk, within one [`Deadline`] with the wait for another
+/// request that is making the same session's endpoint to a driver, or taking
+/// its run (`sessions::drivers::reach`), those of an owner directory's
+/// creation, within one for each step, and those of a session's end, within
+/// one for each driver. None of devmgr, memmgr, the block drivers and the
+/// filesystem drivers calls vfsd's service endpoint.
 const SERVICE_THREAD_COUNT: usize = 4;
-
-/// Bound on a fall-through call the namespace thread makes to the root
-/// filesystem. The thread serves every walk, so a root fs driver that stops
-/// answering would otherwise hold up every lookup, those into healthy mounts
-/// included; a call that has not returned within the bound is answered
-/// `NsError::IoError`. The walk that finds a fall-through directory after an
-/// unmount (`walk_root_mount_path`) takes the same bound, since it can run
-/// on the watch thread.
-const FALLTHROUGH_TIMEOUT_MS: u32 = ipc::fs_labels::FS_ANSWER_TIMEOUT_MS;
-
-/// [`FALLTHROUGH_TIMEOUT_MS`] as a duration.
-const FALLTHROUGH_TIMEOUT: Duration = Duration::from_millis(FALLTHROUGH_TIMEOUT_MS as u64);
 
 // Every path the storage statement names is one vfsd mounts at.
 const _: () = assert!(storage_statement::MAX_PATH_LEN <= MAX_MOUNT_PATH);
@@ -727,10 +713,10 @@ fn dispatch_service_request(
 ///
 /// One thread is sufficient: every backend operation is an in-memory walk
 /// of one node's children, or of one node's ancestors; the only blocking
-/// call is the optional fall-through call to a root-fs cap, bounded by
-/// [`FALLTHROUGH_TIMEOUT_MS`] per call, so a root fs driver that stops
-/// answering delays a walk queued behind fall-through calls by up to the
-/// bound for each of them. A
+/// call is the fall-through to a root-fs cap, all of whose calls for one
+/// request end by one [`Deadline`], so a root fs driver that stops
+/// answering delays a walk queued behind fall-throughs by up to
+/// [`FALLTHROUGH_TIMEOUT_MS`] for each of them. A
 /// multi-threaded recv on `namespace_ep` would only buy concurrency
 /// between independent `NS_*` requests and is not load-bearing today.
 ///
@@ -763,6 +749,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
             }
         };
         guard.on_success();
+        let deadline = Deadline::start();
 
         let admitted = match gate(&fs_driver::TABLE, &recv)
         {
@@ -787,7 +774,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
         // filesystem, captured at install time. This preserves the
         // namespace-model invariant that root-fs entries remain
         // reachable unless explicitly shadowed by a registered mount.
-        if try_forward_lookup_fallthrough(rt, None, &request, ipc_buf, &mut reply)
+        if try_forward_lookup_fallthrough(rt, None, &request, deadline, ipc_buf, &mut reply)
         {
             continue;
         }
@@ -796,7 +783,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
         // with a `fallthrough_cap` lists its local children first, then
         // the underlying root-fs directory's entries, so a listing shows
         // both mounts and root-fs contents (mirroring lookup fall-through).
-        if try_forward_readdir_fallthrough(rt, &request, ipc_buf, &mut reply)
+        if try_forward_readdir_fallthrough(rt, &request, deadline, ipc_buf, &mut reply)
         {
             continue;
         }
@@ -873,7 +860,7 @@ pub(crate) fn delete_caps(caps: &[u64])
 /// take (its `CSpace` full, or the caller gone, as when its own call timed
 /// out during the fall-through call) deletes the cap rather than leaving a
 /// slot of vfsd's `CSpace` taken per lookup. A call that has not returned
-/// within [`FALLTHROUGH_TIMEOUT_MS`] is answered `NsError::IoError`; any other
+/// by the request's `deadline` is answered `NsError::IoError`; any other
 /// failed call goes to normal dispatch, which answers `NotFound`.
 ///
 /// A request on a session's endpoint (`session`) is relayed on the session's
@@ -886,6 +873,7 @@ fn try_forward_lookup_fallthrough(
     rt: &'static VfsdRuntime,
     session: Option<SessionId>,
     request: &NodeRequest<'_>,
+    deadline: Deadline,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> bool
@@ -939,7 +927,7 @@ fn try_forward_lookup_fallthrough(
     let target = match session
     {
         None => fallthrough,
-        Some(id) => match sessions::fallthrough_cap(rt, id, fallthrough, ipc_buf)
+        Some(id) => match sessions::fallthrough_cap(rt, id, fallthrough, deadline, ipc_buf)
         {
             Ok(cap) => cap,
             Err(error) =>
@@ -949,7 +937,7 @@ fn try_forward_lookup_fallthrough(
             }
         },
     };
-    let answer = fallthrough_call(target, &forward, FALLTHROUGH_TIMEOUT, ipc_buf);
+    let answer = fallthrough_call(target, &forward, deadline, ipc_buf);
     if target != fallthrough
     {
         let _ = syscall::cap_delete(target);
@@ -964,18 +952,17 @@ fn try_forward_lookup_fallthrough(
 }
 
 /// Call the root filesystem through the fall-through cap `fallthrough`,
-/// within the `left` of [`FALLTHROUGH_TIMEOUT`] its request has. Returns the driver's reply, or an
-/// `NsError::IoError` reply, logged, when the bound expired first; `None`
+/// by its request's `deadline`. Returns the driver's reply, or an
+/// `NsError::IoError` reply, logged, when the deadline passed first; `None`
 /// when the call failed otherwise.
 fn fallthrough_call(
     fallthrough: u64,
     msg: &IpcMessage,
-    left: Duration,
+    deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Option<IpcMessage>
 {
-    // SAFETY: ipc_buf is the thread-registered IPC buffer.
-    match unsafe { ipc::ipc_call_within(fallthrough, msg, ipc_buf, Some(left)) }
+    match deadline.call(fallthrough, msg, ipc_buf)
     {
         Ok(reply) => Some(reply),
         Err(code) if code == syscall_abi::SyscallError::WouldBlock as i64 =>
@@ -1014,12 +1001,13 @@ fn fallthrough_call(
 /// (as the lookup path does) before enumerating. Per client `NS_READDIR`
 /// this re-probes the fall-through dir from index 0, so a full listing is
 /// O(n²); acceptable for the small synthetic nodes (root, `/esp`). The probes
-/// of one request take at most [`FALLTHROUGH_TIMEOUT_MS`] together, however
+/// of one request end by its `deadline`, however
 /// many entries the driver names; past it, and at an answer the protocol does
 /// not allow, the enumeration ends with `NsError::IoError`.
 fn try_forward_readdir_fallthrough(
     rt: &'static VfsdRuntime,
     request: &NodeRequest<'_>,
+    deadline: Deadline,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> bool
@@ -1062,14 +1050,12 @@ fn try_forward_readdir_fallthrough(
     let target = idx.saturating_sub(local_count);
     let mut matched = 0u32;
     let mut probe = 0u32;
-    let began = Instant::now();
     loop
     {
         let req = IpcMessage::builder(ns_labels::NS_READDIR)
             .word(0, u64::from(probe))
             .build();
-        let left = FALLTHROUGH_TIMEOUT.saturating_sub(began.elapsed());
-        let Some(answer) = fallthrough_call(fallthrough, &req, left, ipc_buf)
+        let Some(answer) = fallthrough_call(fallthrough, &req, deadline, ipc_buf)
         else
         {
             return false;
@@ -2519,7 +2505,7 @@ impl grant::GrantOps for PartitionIo
 /// subsequent unmatched lookups against that intermediate then reply
 /// `NotFound` instead of forwarding. A walked cap the tree refuses,
 /// because the node no longer needs one by the time the walk ends, is
-/// deleted. Every skip is logged.
+/// deleted. Every skip is logged. Each walk has a [`Deadline`] of its own.
 fn populate_fallthrough_caps(rt: &VfsdRuntime, ipc_buf: *mut u64, intermediates: &[u32])
 {
     for &node_idx in intermediates
@@ -2543,7 +2529,7 @@ fn populate_fallthrough_caps(rt: &VfsdRuntime, ipc_buf: *mut u64, intermediates:
             );
             continue;
         }
-        if let Ok(cap) = walk_root_mount_path(root_mount_cap, &path, ipc_buf)
+        if let Ok(cap) = walk_root_mount_path(root_mount_cap, &path, Deadline::start(), ipc_buf)
         {
             let stored = rt.root_backend.lock().set_fallthrough_cap(node_idx, cap);
             if !stored
@@ -2575,19 +2561,23 @@ pub(crate) fn next_instance() -> u64
 
 /// Walk `root_mount_cap` to the directory at `path` (a `/`-prefixed
 /// slash-separated component list) and return its cap, which the caller owns
-/// ([`ns_client::walk_to_dir`]). Each request is bounded by
-/// [`FALLTHROUGH_TIMEOUT_MS`], since the walk also runs on the watch thread
-/// (`finish_unmount` of a driver's teardown), which a root fs that stops
-/// answering must not hold.
+/// ([`ns_client::walk_to_dir_within`]). The walk ends by `deadline`, however
+/// many requests it takes: it runs for a session's request, and on the watch
+/// thread (`finish_unmount` of a driver's teardown), which a driver that
+/// answers late, or not at all, must not hold.
 ///
 /// # Errors
 ///
 /// `NotFound` for an empty path, or when a component names another entry than
 /// a directory; the driver's own error when it refuses a request; `IoError`
-/// when a request is not answered, or its reply is not one the protocol
+/// when a request is not answered in time, or its reply is not one the protocol
 /// allows.
-fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64)
--> Result<u64, NsError>
+fn walk_root_mount_path(
+    root_mount_cap: u64,
+    path: &[u8],
+    deadline: Deadline,
+    ipc_buf: *mut u64,
+) -> Result<u64, NsError>
 {
     if path.iter().all(|&b| b == b'/')
     {
@@ -2595,11 +2585,11 @@ fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64)
     }
     // SAFETY: ipc_buf is the thread-registered IPC buffer page.
     let walked = unsafe {
-        ns_client::walk_to_dir(
+        ns_client::walk_to_dir_within(
             root_mount_cap,
             path,
             0xFFFF,
-            FALLTHROUGH_TIMEOUT_MS,
+            || Some(deadline.left()),
             ipc_buf,
         )
     };

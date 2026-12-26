@@ -45,7 +45,8 @@ use session::drivers::{Reach, run_pages};
 use syscall_abi::SyscallError;
 
 use super::{release_page, request_pages};
-use crate::{FALLTHROUGH_TIMEOUT_MS, VfsdRuntime};
+use crate::VfsdRuntime;
+use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS};
 
 /// What vfsd holds of one session's endpoint to one driver instance.
 pub(super) struct Endpoint
@@ -146,9 +147,9 @@ pub(super) enum Unreached
 /// The key of the next endpoint; never zero, which a driver refuses.
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 
-/// Make sure session `id` holds an endpoint to `driver`, made now when it
-/// holds none. `driver`'s SEND is kept with a made endpoint and deleted
-/// otherwise.
+/// Make sure session `id` holds an endpoint to `driver`, made now, by
+/// `deadline`, when it holds none. `driver`'s SEND is kept with a made
+/// endpoint and deleted otherwise.
 ///
 /// # Errors
 ///
@@ -157,6 +158,7 @@ pub(super) fn reach(
     rt: &VfsdRuntime,
     id: SessionId,
     driver: Driver,
+    deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<(), Unreached>
 {
@@ -235,7 +237,14 @@ pub(super) fn reach(
         return Err(Unreached::Failed);
     };
     let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-    let added = add(driver.service, key, made.receive, made.send, ipc_buf);
+    let added = add(
+        driver.service,
+        key,
+        made.receive,
+        made.send,
+        deadline,
+        ipc_buf,
+    );
     let endpoint = Endpoint {
         instance: driver.instance,
         key,
@@ -304,14 +313,19 @@ fn make(rt: &VfsdRuntime, id: SessionId) -> Option<Made>
     None
 }
 
-/// Hand the driver on `service` the endpoint `key` names: its receive side
-/// and the SEND it mints on, bounded by [`FALLTHROUGH_TIMEOUT_MS`].
-fn add(service: u64, key: u64, receive: u64, send: u64, ipc_buf: *mut u64)
--> Result<(), Unreached>
+/// Hand the driver on `service` the endpoint `key` names, by `deadline`: its
+/// receive side and the SEND it mints on.
+fn add(
+    service: u64,
+    key: u64,
+    receive: u64,
+    send: u64,
+    deadline: Deadline,
+    ipc_buf: *mut u64,
+) -> Result<(), Unreached>
 {
     let msg = fs_labels::endpoint_message(&EndpointRequest::Add { key, receive, send });
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_timeout(service, &msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) };
+    let reply = deadline.call(service, &msg, ipc_buf);
     // A transfer the call made left these handles naming nothing, so their
     // deletes fail; a refused or unsent one left them vfsd's.
     let _ = syscall::cap_delete(receive);
@@ -371,10 +385,10 @@ pub(super) fn end(
     }
 }
 
-/// Revoke every parent, so every cap minted for the session dies at once;
-/// tell each driver, bounded, unless a call to it failed in this operation;
-/// then revoke and delete each original, which reaches the receive side
-/// the driver holds.
+/// Revoke every parent, so every cap minted for the session dies at once; tell
+/// each driver, each within a deadline of its own, unless a call to it failed
+/// in this operation; then revoke and delete each original, which reaches the
+/// receive side the driver holds.
 fn end_endpoints(endpoints: &[Endpoint], failed: &mut Vec<u64>, ipc_buf: *mut u64)
 {
     for endpoint in endpoints
@@ -388,10 +402,7 @@ fn end_endpoints(endpoints: &[Endpoint], failed: &mut Vec<u64>, ipc_buf: *mut u6
             continue;
         }
         let msg = fs_labels::endpoint_message(&EndpointRequest::End { key: endpoint.key });
-        // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-        let reply = unsafe {
-            ipc::ipc_call_timeout(endpoint.service, &msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS)
-        };
+        let reply = Deadline::start().call(endpoint.service, &msg, ipc_buf);
         let ended = reply.is_ok_and(|reply| {
             // The reply carries no cap; any it does is deleted unread.
             super::delete_caps(reply.caps());

@@ -33,6 +33,7 @@ vfsd/
 ├── src/
 │   ├── main.rs              # Entry, root self-mount, service + namespace loops, MOUNT,
 │   │                        # UNMOUNT and GET_SWAP_PARTITION handlers
+│   ├── deadline.rs          # The bound on what one request waits for fs drivers
 │   ├── driver.rs            # Spawning and tearing down fatfs driver instances
 │   ├── grants.rs            # Granting a partition to a mount and cutting a grant off
 │   ├── headroom.rs          # vfsd's own `CSpace` held above a low-water mark of slots
@@ -160,8 +161,8 @@ vfsd/
   disk ends vfsd, and svcmgr shuts the system down. Once the root is
   mounted, vfsd sends `DECLINE_RESTART` on the `block` class SEND for
   the root disk's ordinal, so devmgr does not restart that disk's driver.
-  Fall-through calls to the root filesystem are bounded (10 s, answered
-  `IoError`). See
+  One request's calls to filesystem drivers are bounded together (10 s,
+  answered `IoError`). See
   [`docs/namespace-composition.md`](docs/namespace-composition.md#driver-death-and-device-loss).
   On both paths a vfsd logging at any level but info creates the
   driver with its own level as the driver's `SERAPH_LOG` env entry, so

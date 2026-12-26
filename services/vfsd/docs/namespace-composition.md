@@ -517,16 +517,16 @@ SEND's parent ends each of them, and serves every request on the endpoint itself
   says (`VfsdRootBackend::walk_start`: the first mount on the path, or the root filesystem's
   directory the path falls through to) on the session's endpoint to that driver, walks the rest of
   the path there one component at a time, keeps the driver's cap on it at the anchor's rights in the
-  session's record page, and relays each request on the anchor to that cap, within
-  `FALLTHROUGH_TIMEOUT_MS`: a walk as an `NS_FORWARD` at the rights the caller's badge and request
-  allow, `NS_STAT` and `NS_READDIR` as they came; any other label with its caps only on a badge that
-  carries exactly the anchor's rights. A held cap that has died (its driver restarted, or its mount
-  was removed) is walked to again once, the same way. A request is answered `NotFound` only when
-  that walk learns that no directory is there; one whose walk meets a bound is answered
-  `OutOfResources`, and one whose walk fails otherwise or meets a mount being restarted, or that is
-  not answered within the bound, `IoError`, the caps it carried revoked wherever they went. A
-  filesystem request reads each in `fs_errors`' codes
-  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Sessions).
+  session's record page, and relays each request on the anchor to that cap: a walk as an
+  `NS_FORWARD` at the rights the caller's badge and request allow, `NS_STAT` and `NS_READDIR` as
+  they came; any other label with its caps only on a badge that carries exactly the anchor's rights.
+  A held cap that has died (its driver restarted, or its mount was removed) is walked to again once,
+  the same way, and the request sent on what the walk found, all within the request's one bound
+  (`FALLTHROUGH_TIMEOUT_MS`). A request is answered `NotFound` only when that walk learns that no
+  directory is there; one whose walk meets a bound is answered `OutOfResources`, and one whose walk
+  fails otherwise or meets a mount being restarted, or that is not answered within the bound,
+  `IoError`, the caps it carried revoked wherever they went. A filesystem request reads each in
+  `fs_errors`' codes ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Sessions).
 
 A path that ends on a synthetic node with no mount on it is a root on that node; one that reaches a
 mount, or a name the tree does not hold, is an anchor (`VfsdRootBackend::session_root`).
@@ -535,9 +535,11 @@ to `PATH_ROOT`.
 
 Each open session's receive side is a member of one of vfsd's session wait sets, 64 sessions to a
 set, and the set's receive thread serves its sessions' requests in turn; a set and its thread are
-made at the first session of their group and kept. A relay holds the thread up to
-`FALLTHROUGH_TIMEOUT_MS`, so a session's request queued behind relays of its set's other sessions
-waits up to that bound for each.
+made at the first session of their group and kept. Every wait of one request for filesystem drivers
+(the making of an endpoint, or the wait for another request that is making it, a walk, the relay or
+the fall-through call) ends by one deadline (`src/deadline.rs`), `FALLTHROUGH_TIMEOUT_MS` after the
+request was received. A request so holds the thread up to that bound, and a session's request queued
+behind those of its set's other sessions waits up to the bound for each.
 
 `OPEN_SESSION` takes as the receive side only an endpoint cap with `RECEIVE`. The minter can still
 revoke it, at any time, and the kernel takes a member out of a wait set only by a live cap on it:
@@ -667,30 +669,29 @@ vfsd holds two un-badged endpoints:
   and the filesystem drivers calls vfsd's service endpoint. A request past the last free handler
   waits in the endpoint queue.
 - **Namespace endpoint** — `NS_LOOKUP`, `NS_FORWARD`, `NS_STAT`,
-  `NS_READDIR`. Single dispatcher thread; the `NamespaceBackend` methods
-  are in-memory walks of one node's children or ancestors, and the only
-  blocking call is the optional fall-through call, bounded by
-  `FALLTHROUGH_TIMEOUT_MS` (10 s): a root driver that stops answering
-  holds the dispatcher up to that bound per fall-through call, so a lookup
-  queued behind such calls waits up to the bound for each of them, and a
-  lookup that crosses another mount never reaches the root driver itself.
-  The same endpoint is the kernel-derivation parent for every system-root
-  cap vfsd ever issues via `cap_derive_badge` (the synthetic root cap,
-  plus a fresh cap per synthetic intermediate descent). Every request on
-  it passes the request gate with the namespace protocol's table
-  (`driver::TABLE`), which a request on a filesystem driver's endpoint
-  passes too, since a node cap may lead to either; a request the table
-  refuses is answered `REQUEST_REFUSED`, and an `FS_*` label it admits is
-  answered `fs_errors::UNKNOWN_OPCODE`, since vfsd's own nodes hold no
-  file. No `NS_*` request carries a cap, and none a caller sends stays in
-  vfsd: the gate deletes those of a request it refuses, the dispatcher
-  those of an `FS_*` request. Such a cap arrives only through a synthetic
-  intermediate's cap, minted `SEND_GRANT`: the system-root cap is `SEND`
-  alone. Nor does a reply leave a cap behind: a lookup reply's node cap,
-  minted by vfsd's own dispatch or, for a fall-through lookup, by the root
-  filesystem, is kept by no one in vfsd, and vfsd deletes it when the
-  reply is not delivered (the caller is gone, or its `CSpace` cannot take
-  the cap).
+  `NS_READDIR`. Single dispatcher thread; the `NamespaceBackend` methods are
+  in-memory walks of one node's children or ancestors, and the only blocking
+  calls are a request's fall-through calls, which share one bound of
+  `FALLTHROUGH_TIMEOUT_MS` (10 s): a root driver that stops answering holds
+  the dispatcher up to that bound per request, so a lookup queued behind
+  such requests waits up to the bound for each of them, and a lookup that
+  crosses another mount never reaches the root driver itself. The same
+  endpoint is the kernel-derivation parent for every system-root cap vfsd
+  ever issues via `cap_derive_badge` (the synthetic root cap, plus a fresh
+  cap per synthetic intermediate descent). Every request on it passes the
+  request gate with the namespace protocol's table (`driver::TABLE`), which
+  a request on a filesystem driver's endpoint passes too, since a node cap
+  may lead to either; a request the table refuses is answered
+  `REQUEST_REFUSED`, and an `FS_*` label it admits is answered
+  `fs_errors::UNKNOWN_OPCODE`, since vfsd's own nodes hold no file. No
+  `NS_*` request carries a cap, and none a caller sends stays in vfsd: the
+  gate deletes those of a request it refuses, the dispatcher those of an
+  `FS_*` request. Such a cap arrives only through a synthetic intermediate's
+  cap, minted `SEND_GRANT`: the system-root cap is `SEND` alone. Nor does a
+  reply leave a cap behind: a lookup reply's node cap, minted by vfsd's own
+  dispatch or, for a fall-through lookup, by the root filesystem, is kept by
+  no one in vfsd, and vfsd deletes it when the reply is not delivered (the
+  caller is gone, or its `CSpace` cannot take the cap).
 
 At startup vfsd spawns the namespace dispatcher first, then self-mounts
 root, `/esp`, and `/data/owners`, then spawns the service threads, and its

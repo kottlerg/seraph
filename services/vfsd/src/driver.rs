@@ -628,7 +628,7 @@ fn spawn_via_vfs(
             system_root_cap,
             FATFS_PATH.trim_start_matches('/').as_bytes(),
             rights,
-            crate::FALLTHROUGH_TIMEOUT_MS,
+            crate::deadline::FALLTHROUGH_TIMEOUT_MS,
             std::os::seraph::current_ipc_buf(),
         )
     };

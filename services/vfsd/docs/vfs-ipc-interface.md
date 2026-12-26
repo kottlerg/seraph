@@ -390,12 +390,12 @@ node:
   that directory at the anchor's rights, and relays each request on the anchor to it: `NS_LOOKUP`,
   and `NS_FORWARD` with a path, as an `NS_FORWARD` at the rights the caller's badge and request
   allow; `NS_STAT` and `NS_READDIR` as they came, without caps; `NS_FORWARD` with no path is
-  answered on the session's endpoint, and `NS_LOOKUP` with no name refused as on any node; any
-  other label is relayed with its caps only when the
-  caller's badge carries exactly the anchor's rights, and is refused `PermissionDenied` otherwise. A
-  held cap that has died (its driver restarted, or its mount was removed) is walked to again once,
-  on the session's endpoint to the driver. Each relay is bounded by vfsd's fall-through bound; the
-  caps of a relay not answered within it are revoked wherever they went: vfsd relays
+  answered on the session's endpoint, and `NS_LOOKUP` with no name refused as on any node; any other
+  label is relayed with its caps only when the caller's badge carries exactly the anchor's rights,
+  and is refused `PermissionDenied` otherwise. A held cap that has died (its driver restarted, or
+  its mount was removed) is walked to again once, on the session's endpoint to the driver. A
+  request's relay, that walk included, is bounded as a whole by vfsd's fall-through bound (§
+  Bounds); the caps of a relay not answered within it are revoked wherever they went: vfsd relays
   derivations of the caller's caps, never the caps themselves.
 
 A driver's answer to a relay comes back as it is. vfsd's own refusal of a request on an anchor is in
@@ -440,12 +440,17 @@ a mount is there and the losses since vfsd started.
 | Sessions per wait set and receive thread | 64; 16 sets | — |
 | Filesystem drivers a session reaches | 8 (`vfsd_session::drivers::MAX_SESSION_DRIVERS`) | `OutOfResources` on a walk; `TABLE_FULL` to `PATH_ROOT` and `OWNER_ROOT` |
 
-A session's end (`END_SESSION`, or each session of a `RESET_SESSIONS`) calls each driver the
-session reached once (`FS_END_SESSION_ENDPOINT`), each call bounded by vfsd's fall-through bound
-(`FALLTHROUGH_TIMEOUT_MS`, 10 s), and calls no driver again in the same request after one call to
-it failed. A request therefore waits at most the bound times the driver instances its sessions
-reached: 8 bounds for an `END_SESSION`, and for a `RESET_SESSIONS` the bound times the distinct
-instances across the minter's sessions.
+A request on a session's endpoint, a request on the namespace endpoint and a `PATH_ROOT` each wait
+for filesystem drivers for the fall-through bound (`FALLTHROUGH_TIMEOUT_MS`, 10 s) in all, however
+many calls they make; an `OWNER_ROOT` for that long at each directory of the owner's path. A session
+that waits for a driver delays no session of another wait set, and those of its own for that long at
+most for each of its requests.
+
+A session's end (`END_SESSION`, or each session of a `RESET_SESSIONS`) calls each driver the session
+reached once (`FS_END_SESSION_ENDPOINT`), each call bounded by vfsd's fall-through bound, and calls
+no driver again in the same request after one call to it failed. A request therefore waits at most
+the bound times the driver instances its sessions reached: 8 bounds for an `END_SESSION`, and for a
+`RESET_SESSIONS` the bound times the distinct instances across the minter's sessions.
 
 The records are the host-tested [`vfsd-session`](../session/src/lib.rs) crate's.
 

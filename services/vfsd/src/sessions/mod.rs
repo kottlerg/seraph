@@ -35,6 +35,11 @@
 //! anchor's walk ([`enter`]). One such endpoint is made at a time, under
 //! [`Sessions::making`], which is taken inside neither lock.
 //!
+//! The calls to drivers one request makes end together by the request's one
+//! [`Deadline`], taken as the request is received; an `OWNER_ROOT` alone, which
+//! writes, has one for each directory it walks to or makes
+//! ([`owner_directory`]).
+//!
 //! A session's caps are used outside the lock: a minter request mints on the
 //! session's SEND under it ([`mint_root`]), but a receive thread takes its
 //! request from the receive side, mints on the SEND and relays to an anchor's
@@ -70,8 +75,9 @@ use session::{
 };
 use syscall_abi::{MAP_WRITABLE, PAGE_SIZE, SyscallError};
 
+use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS};
 use crate::lock::{Held, Locked};
-use crate::{FALLTHROUGH_TIMEOUT_MS, OWNERS_PATH, VfsdRuntime, delete_caps};
+use crate::{OWNERS_PATH, VfsdRuntime, delete_caps};
 
 mod drivers;
 
@@ -776,6 +782,7 @@ fn path_root(
     ipc_buf: *mut u64,
 ) -> Result<IpcMessage, u64>
 {
+    let deadline = Deadline::start();
     let rights = rights_of(raw_rights)?;
     is_open(rt, minter, id)?;
     let root = rt.root_backend.lock().session_root(path.as_bytes());
@@ -785,7 +792,7 @@ fn path_root(
         SessionRoot::Sealed => Err(vfsd_errors::UNAUTHORIZED),
         SessionRoot::Local(node) => mint_root(rt, minter, id, u64::from(node), rights),
         SessionRoot::Anchor => anchored_root(rt, minter, id, rights, path, ipc_buf, |rt, buf| {
-            anchor_cap(rt, id, path.as_bytes(), rights, buf).map_err(|why| match why
+            anchor_cap(rt, id, path.as_bytes(), rights, deadline, buf).map_err(|why| match why
             {
                 Some(Unreached::Limit) => vfsd_errors::TABLE_FULL,
                 Some(Unreached::Failed) | None => vfsd_errors::NOT_FOUND,
@@ -853,8 +860,8 @@ fn anchored_root(
 }
 
 /// A driver cap of session `id` on the directory at `path` of vfsd's tree
-/// at exactly `rights`: entered ([`enter`]), then narrowed by an
-/// `NS_FORWARD` with no path.
+/// at exactly `rights`, by `deadline`: entered ([`enter`]), then narrowed by
+/// an `NS_FORWARD` with no path.
 ///
 /// # Errors
 ///
@@ -864,11 +871,12 @@ fn anchor_cap(
     id: SessionId,
     path: &[u8],
     rights: NamespaceRights,
+    deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<u64, Option<Unreached>>
 {
-    let full = enter(rt, id, path, ipc_buf)?;
-    let narrowed = narrow(full, rights, ipc_buf);
+    let full = enter(rt, id, path, deadline, ipc_buf)?;
+    let narrowed = narrow(full, rights, deadline, ipc_buf);
     let _ = syscall::cap_delete(full);
     narrowed.map_err(walk_failure)
 }
@@ -878,7 +886,7 @@ fn anchor_cap(
 /// (`VfsdRootBackend::walk_start`), at a mount's root or at the root
 /// filesystem's directory a node falls through to, minted on the session's
 /// endpoint to that driver, then the rest of the path walked one component
-/// at a time on the caps the driver mints, each bounded. Every cap of the
+/// at a time on the caps the driver mints, all by `deadline`. Every cap of the
 /// walk is the driver's mint on that endpoint, so the session's end ends it.
 ///
 /// # Errors
@@ -892,6 +900,7 @@ fn enter(
     rt: &VfsdRuntime,
     id: SessionId,
     path: &[u8],
+    deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<u64, Option<Unreached>>
 {
@@ -923,7 +932,7 @@ fn enter(
         })?,
     };
     let driver = Driver::of(&mount).ok_or(Some(Unreached::Failed))?;
-    let start = driver_cap(rt, id, driver, badge, ipc_buf).map_err(Some)?;
+    let start = driver_cap(rt, id, driver, badge, deadline, ipc_buf).map_err(Some)?;
     let mut rest = Vec::new();
     for component in path
         .split(|&b| b == b'/')
@@ -937,7 +946,7 @@ fn enter(
     {
         return Ok(start);
     }
-    let end = crate::walk_root_mount_path(start, &rest, ipc_buf);
+    let end = crate::walk_root_mount_path(start, &rest, deadline, ipc_buf);
     let _ = syscall::cap_delete(start);
     end.map_err(walk_failure)
 }
@@ -964,24 +973,26 @@ const fn walk_failure(error: NsError) -> Option<Unreached>
 }
 
 /// A SEND of session `id` on its endpoint to `driver`, carrying `badge`;
-/// the endpoint made first when the session holds none.
+/// the endpoint made first, by `deadline`, when the session holds none.
 fn driver_cap(
     rt: &VfsdRuntime,
     id: SessionId,
     driver: Driver,
     badge: u64,
+    deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<u64, Unreached>
 {
     let instance = driver.instance();
-    drivers::reach(rt, id, driver, ipc_buf)?;
+    drivers::reach(rt, id, driver, deadline, ipc_buf)?;
     drivers::mint(rt, id, instance, badge).ok_or(Unreached::Failed)
 }
 
 /// A SEND of session `id` on its endpoint to the root filesystem's driver
 /// carrying the badge of `fallthrough`, a fall-through cap of vfsd's tree:
 /// what a lookup relayed to the root filesystem for the session goes on, so
-/// the cap the driver answers with is the session's.
+/// the cap the driver answers with is the session's. The endpoint is made
+/// first, by `deadline`, when the session holds none.
 ///
 /// # Errors
 ///
@@ -991,6 +1002,7 @@ pub(crate) fn fallthrough_cap(
     rt: &VfsdRuntime,
     id: SessionId,
     fallthrough: u64,
+    deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<u64, NsError>
 {
@@ -1005,7 +1017,7 @@ pub(crate) fn fallthrough_cap(
         NsError::IoError
     })?;
     let driver = Driver::of(&root).ok_or(NsError::IoError)?;
-    driver_cap(rt, id, driver, badge, ipc_buf).map_err(ns_error)
+    driver_cap(rt, id, driver, badge, deadline, ipc_buf).map_err(ns_error)
 }
 
 /// The `NsError` a walk answers when the session's endpoint to a driver is
@@ -1023,15 +1035,20 @@ const fn ns_error(unreached: Unreached) -> NsError
 ///
 /// # Errors
 ///
-/// The driver's error, or `IoError` when it does not answer, or answers as
-/// the protocol does not allow ([`remint_reply`]).
-fn narrow(cap: u64, rights: NamespaceRights, ipc_buf: *mut u64) -> Result<u64, NsError>
+/// The driver's error, or `IoError` when it does not answer by `deadline`, or
+/// answers as the protocol does not allow ([`remint_reply`]).
+fn narrow(
+    cap: u64,
+    rights: NamespaceRights,
+    deadline: Deadline,
+    ipc_buf: *mut u64,
+) -> Result<u64, NsError>
 {
     let msg = IpcMessage::builder(ns_labels::NS_FORWARD)
         .word(0, forward_rights_word(rights, rights))
         .build();
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
+    let reply = deadline
+        .call(cap, &msg, ipc_buf)
         .map_err(|_| NsError::IoError)?;
     let narrowed = remint_reply(reply.label, reply.words(), reply.caps());
     if narrowed.is_err()
@@ -1077,6 +1094,11 @@ fn owner_root(
 /// `files/` and `settings/` when absent and given either it lacks, as a
 /// driver cap of session `id` at `rights`, walked on the session's
 /// endpoint to the owners' driver ([`enter`]).
+///
+/// It writes, so the walk to `/data/owners`, each directory ([`directory_in`])
+/// and the narrowing have a [`Deadline`] each: a creation on slow storage is
+/// not cut off by the ones before it, and no session's receive thread waits
+/// for it.
 fn owner_directory(
     rt: &VfsdRuntime,
     id: SessionId,
@@ -1085,7 +1107,7 @@ fn owner_directory(
     ipc_buf: *mut u64,
 ) -> Result<u64, u64>
 {
-    let owners = enter(rt, id, OWNERS_PATH, ipc_buf).map_err(|why| match why
+    let owners = enter(rt, id, OWNERS_PATH, Deadline::start(), ipc_buf).map_err(|why| match why
     {
         Some(Unreached::Limit) => vfsd_errors::TABLE_FULL,
         Some(Unreached::Failed) => vfsd_errors::IO_ERROR,
@@ -1109,7 +1131,7 @@ fn owner_directory(
             }
         }
     }
-    let narrowed = narrow(dir, rights, ipc_buf);
+    let narrowed = narrow(dir, rights, Deadline::start(), ipc_buf);
     let _ = syscall::cap_delete(dir);
     narrowed.map_err(|_| vfsd_errors::IO_ERROR)
 }
@@ -1117,11 +1139,13 @@ fn owner_directory(
 /// The directory `name` in the directory `parent` addresses, made when
 /// absent: a full-rights driver cap on it, or `IO_ERROR` when the driver
 /// refuses, answers something else, or does not answer within
-/// [`FALLTHROUGH_TIMEOUT_MS`].
+/// [`FALLTHROUGH_TIMEOUT_MS`], which bounds its walks and its creation
+/// together.
 fn directory_in(parent: u64, name: &[u8], ipc_buf: *mut u64) -> Result<u64, u64>
 {
+    let deadline = Deadline::start();
     let failed = |_: NsError| vfsd_errors::IO_ERROR;
-    match crate::walk_root_mount_path(parent, name, ipc_buf)
+    match crate::walk_root_mount_path(parent, name, deadline, ipc_buf)
     {
         Err(NsError::NotFound) =>
         {}
@@ -1131,8 +1155,8 @@ fn directory_in(parent: u64, name: &[u8], ipc_buf: *mut u64) -> Result<u64, u64>
     let mkdir = IpcMessage::builder(fs_labels::FS_MKDIR | (name_len << 16))
         .bytes(0, name)
         .build();
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_timeout(parent, &mkdir, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
+    let reply = deadline
+        .call(parent, &mkdir, ipc_buf)
         .map_err(|_| vfsd_errors::IO_ERROR)?;
     match ipc::reply::take::<1, 1>(&reply, &[fs_errors::EXISTS])
     {
@@ -1145,7 +1169,7 @@ fn directory_in(parent: u64, name: &[u8], ipc_buf: *mut u64) -> Result<u64, u64>
         // A creation raced this one: the directory is there.
         Err(Fault::Refused(_)) =>
         {
-            crate::walk_root_mount_path(parent, name, ipc_buf).map_err(failed)
+            crate::walk_root_mount_path(parent, name, deadline, ipc_buf).map_err(failed)
         }
         Err(Fault::Malformed) => Err(vfsd_errors::IO_ERROR),
     }
@@ -1425,6 +1449,7 @@ fn serve_session(
     reply: &mut Reply,
 )
 {
+    let deadline = Deadline::start();
     let admitted = match gate(&fs_driver::TABLE, recv)
     {
         Ok(admitted) => admitted,
@@ -1437,7 +1462,9 @@ fn serve_session(
     if let Holder::Node(node, rights) = fs_driver::holder(&admitted)
         && let Some(index) = anchor_index(node.raw())
     {
-        serve_anchor(rt, id, index, rights, mint, &admitted, ipc_buf, reply);
+        serve_anchor(
+            rt, id, index, rights, mint, &admitted, deadline, ipc_buf, reply,
+        );
         return;
     }
     let Some(request) = crate::node_request(&admitted, reply)
@@ -1445,12 +1472,12 @@ fn serve_session(
     {
         return;
     };
-    if crate::try_forward_lookup_fallthrough(rt, Some(id), &request, ipc_buf, reply)
-        || crate::try_forward_readdir_fallthrough(rt, &request, ipc_buf, reply)
+    if crate::try_forward_lookup_fallthrough(rt, Some(id), &request, deadline, ipc_buf, reply)
+        || crate::try_forward_readdir_fallthrough(rt, &request, deadline, ipc_buf, reply)
     {
         return;
     }
-    serve_tree(rt, id, mint, &request, ipc_buf, reply);
+    serve_tree(rt, id, mint, &request, deadline, ipc_buf, reply);
 }
 
 /// Serve a request on a synthetic node of session `id`'s endpoint from the
@@ -1463,6 +1490,7 @@ fn serve_tree(
     id: SessionId,
     mint: u64,
     request: &NodeRequest<'_>,
+    deadline: Deadline,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -1495,7 +1523,7 @@ fn serve_tree(
             driver.drop_unreached();
             return;
         }
-        if let Err(unreached) = drivers::reach(rt, id, driver, ipc_buf)
+        if let Err(unreached) = drivers::reach(rt, id, driver, deadline, ipc_buf)
         {
             reply.set(IpcMessage::new(ns_error(unreached).as_label()));
             return;
@@ -1582,7 +1610,7 @@ impl NamespaceBackend for NoEntries
 #[expect(
     clippy::too_many_arguments,
     reason = "the anchor's session, index, rights and SEND, as serve_session holds them, with the \
-              request and its reply"
+              request, its deadline and its reply"
 )]
 fn serve_anchor(
     rt: &VfsdRuntime,
@@ -1591,6 +1619,7 @@ fn serve_anchor(
     rights: NamespaceRights,
     mint: u64,
     admitted: &Admitted<'_, DriverOp>,
+    deadline: Deadline,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -1654,7 +1683,9 @@ fn serve_anchor(
         lent = caps;
         copy_of(admitted, &lent.sent)
     };
-    answer_relay(rt, id, index, anchor, &relayed, &lent, ipc_buf, reply);
+    answer_relay(
+        rt, id, index, anchor, &relayed, &lent, deadline, ipc_buf, reply,
+    );
 }
 
 /// Relay `relayed` on anchor `index` of session `id` ([`relay`]), release
@@ -1670,11 +1701,12 @@ fn answer_relay(
     anchor: Anchor,
     relayed: &IpcMessage,
     lent: &Lent,
+    deadline: Deadline,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
 {
-    let outcome = relay(rt, id, index, anchor, relayed, ipc_buf);
+    let outcome = relay(rt, id, index, anchor, relayed, deadline, ipc_buf);
     lent.end(
         outcome
             .as_ref()
@@ -1706,8 +1738,8 @@ fn copy_of(admitted: &Admitted<'_, DriverOp>, caps: &[u64]) -> IpcMessage
 #[derive(Clone, Copy)]
 enum Unanswered
 {
-    /// [`FALLTHROUGH_TIMEOUT_MS`] ended the call: the request may have been
-    /// received, its caps with it, or not.
+    /// The request's [`Deadline`] ended the call, or had passed before it: the
+    /// request may have been received, its caps with it, or not.
     Expired,
     /// No call was made, or the call was refused or cut off.
     Unsent,
@@ -1742,84 +1774,68 @@ impl Unanswered
     }
 }
 
-/// Call anchor `index`'s held cap with `msg`, bounded by
-/// [`FALLTHROUGH_TIMEOUT_MS`]; a held cap that is gone (the driver restarted,
-/// or none is held) is walked to again once.
+/// How a relay's call that failed with `code` ended.
+fn unanswered(code: i64) -> Unanswered
+{
+    if code == SyscallError::WouldBlock as i64
+    {
+        Unanswered::Expired
+    }
+    else
+    {
+        Unanswered::Unsent
+    }
+}
+
+/// Call anchor `index`'s held cap with `msg`, by `deadline`; a held cap that
+/// is gone (the driver restarted, or none is held) is walked to again once, by
+/// the same deadline, and the call made on what the walk found.
 fn relay(
     rt: &VfsdRuntime,
     id: SessionId,
     index: usize,
     anchor: Anchor,
     msg: &IpcMessage,
+    deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<IpcMessage, Unanswered>
 {
-    let mut cap = anchor.cap;
-    for attempt in 0..2
+    let held = anchor.cap;
+    if held != 0
     {
-        if cap != 0
+        match deadline.call(held, msg, ipc_buf)
         {
-            // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-            match unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
-            {
-                Ok(answer) => return Ok(answer),
-                Err(code) if code == SyscallError::WouldBlock as i64 =>
-                {
-                    return Err(Unanswered::Expired);
-                }
-                Err(code)
-                    if code != SyscallError::InvalidCapability as i64
-                        && code != SyscallError::NoReceiver as i64 =>
-                {
-                    return Err(Unanswered::Unsent);
-                }
-                Err(_) =>
-                {}
-            }
-        }
-        if attempt == 1
-        {
-            break;
-        }
-        let rights = NamespaceRights::from_raw(anchor.rights);
-        let fresh = anchor_cap(rt, id, anchor.path.as_bytes(), rights, ipc_buf)
-            .map_err(|why| why.map_or(Unanswered::Absent, Unanswered::Unreached))?;
-        let sessions = &rt.sessions;
-        let mut state = sessions.lock();
-        let open = state.table.at(id.slot).is_some_and(|(now, _)| now == id);
-        let stored = open
-            && sessions
-                .anchors(&mut state, id.slot)
-                .replace_cap(index, cap, fresh);
-        drop(state);
-        if stored
-        {
-            if cap != 0
-            {
-                let _ = syscall::cap_delete(cap);
-            }
-            cap = fresh;
-        }
-        else
-        {
-            // The session ended, or another relay stored its own walk: this
-            // call is made once with the fresh cap, which is not kept.
-            // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-            let relayed =
-                match unsafe { ipc::ipc_call_timeout(fresh, msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
-                {
-                    Ok(answer) => Ok(answer),
-                    Err(code) if code == SyscallError::WouldBlock as i64 =>
-                    {
-                        Err(Unanswered::Expired)
-                    }
-                    Err(_) => Err(Unanswered::Unsent),
-                };
-            let _ = syscall::cap_delete(fresh);
-            return relayed;
+            Ok(answer) => return Ok(answer),
+            Err(code)
+                if code == SyscallError::InvalidCapability as i64
+                    || code == SyscallError::NoReceiver as i64 =>
+            {}
+            Err(code) => return Err(unanswered(code)),
         }
     }
-    Err(Unanswered::Unsent)
+    let rights = NamespaceRights::from_raw(anchor.rights);
+    let fresh = anchor_cap(rt, id, anchor.path.as_bytes(), rights, deadline, ipc_buf)
+        .map_err(|why| why.map_or(Unanswered::Absent, Unanswered::Unreached))?;
+    let sessions = &rt.sessions;
+    let mut state = sessions.lock();
+    let open = state.table.at(id.slot).is_some_and(|(now, _)| now == id);
+    let stored = open
+        && sessions
+            .anchors(&mut state, id.slot)
+            .replace_cap(index, held, fresh);
+    drop(state);
+    if stored && held != 0
+    {
+        let _ = syscall::cap_delete(held);
+    }
+    let relayed = deadline.call(fresh, msg, ipc_buf).map_err(unanswered);
+    if !stored
+    {
+        // The session ended, or another relay stored its own walk: this
+        // call's cap is not kept.
+        let _ = syscall::cap_delete(fresh);
+    }
+    relayed
 }
 
 /// The caps a relay carries for its caller. Each of the caller's caps

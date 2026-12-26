@@ -24,8 +24,11 @@
 //! it does not (`crate::arch::UNASSIGNED_ACCESS_FAULTS`), and the kernel
 //! survives them. `SYS_THREAD_WRITE_REGS` from it, a copy in 64-byte blocks on
 //! riscv64, fails with `InvalidAddress` on both, since the register file runs on
-//! into the unmapped page after it. A `SYS_GETRANDOM` of a child whose faults go
-//! to an endpoint returns the same result with no fault delivered.
+//! into the unmapped page after it. A child whose faults go to an endpoint and
+//! whose IPC buffer is the device page makes a `SYS_GETRANDOM` with the same
+//! result and a `SYS_IPC_CALL` that sends the capability its buffer names,
+//! which fails with `InvalidAddress` or, where the read completes, with
+//! `InvalidCapability`, and no fault is delivered.
 //!
 //! Each buffer starts [`BUF_OFFSET`] bytes into the page, and the part of it
 //! on the device page lies past the probe device's registers on QEMU's
@@ -40,11 +43,15 @@ use core::sync::atomic::{AtomicI64, Ordering};
 use init_protocol::{CapType, InitInfo};
 
 use syscall::{
-    cap_create_endpoint, cap_delete, cap_derive, entropy_contribute_raw, getrandom_raw,
-    kernel_log_read_raw, mem_map, mem_unmap_reclaim, mmio_map, raw_syscall4, thread_exit,
-    thread_read_mem_raw, thread_read_regs_raw, thread_write_mem_raw, thread_write_regs_raw,
+    MsgRegs, RIGHTS_EP_SEND_GRANT, cap_copy, cap_create_endpoint, cap_delete, cap_derive,
+    entropy_contribute_raw, getrandom_raw, kernel_log_read_raw, mem_map, mem_unmap_reclaim,
+    mmio_map, raw_ipc_call, raw_syscall4, thread_exit, thread_read_mem_raw, thread_read_regs_raw,
+    thread_write_mem_raw, thread_write_regs_raw,
 };
-use syscall_abi::{KLOG_RECORD_MAX, MAP_WRITABLE, PageRun, SYS_THREAD_LIST_PAGES, SyscallError};
+use syscall_abi::{
+    KLOG_RECORD_MAX, MAP_WRITABLE, MSG_CAP_HANDLES_WORD, PageRun, SYS_THREAD_LIST_PAGES,
+    SyscallError,
+};
 
 use crate::upcall::Suspender;
 use crate::{ChildStack, TestContext, TestResult, spawn};
@@ -92,7 +99,17 @@ const FAULT_BADGE: u64 = 0xDEB_0001;
 const EXIT_POLLS: u32 = 2000;
 
 /// What the child's `SYS_GETRANDOM` returned; [`NO_RESULT`] until it did.
-static CHILD_RESULT: AtomicI64 = AtomicI64::new(NO_RESULT);
+static CHILD_DRAWN: AtomicI64 = AtomicI64::new(NO_RESULT);
+
+/// The error of the child's `SYS_IPC_CALL`; [`NO_RESULT`] until it returned
+/// one.
+static CHILD_CALLED: AtomicI64 = AtomicI64::new(NO_RESULT);
+
+/// Offset of the one capability handle the child's call sends, in its IPC
+/// buffer: past the registers a decode window starts with (the I/O APIC's
+/// `IOREGSEL`, the UART's eight) and short of the I/O APIC's `IOWIN`, at 0x10.
+const HANDLE_OFFSET: usize = MSG_CAP_HANDLES_WORD * 8;
+const _: () = assert!(HANDLE_OFFSET % DECODE_WINDOW == 8);
 
 /// A value no syscall returns.
 const NO_RESULT: i64 = i64::MIN;
@@ -256,46 +273,64 @@ fn own_copies(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-/// `SYS_GETRANDOM` into the device page by a child whose faults go to an
-/// endpoint ktest never receives on: the call returns to the child, where a
-/// delivery would leave it blocked.
+/// The calls of [`own_copy_entry`] by a child whose IPC buffer is the device
+/// page and whose faults go to an endpoint ktest never receives on: both calls
+/// return to the child, where a delivery would leave it blocked.
 fn own_copy_with_handler(ctx: &TestContext) -> TestResult
 {
-    CHILD_RESULT.store(NO_RESULT, Ordering::Release);
+    CHILD_DRAWN.store(NO_RESULT, Ordering::Release);
+    CHILD_CALLED.store(NO_RESULT, Ordering::Release);
     let endpoint = cap_create_endpoint(ctx.memory_base)
         .map_err(|_| "integration::device_buffer: cap_create_endpoint failed")?;
-    let ran = spawn::new_child(ctx).and_then(|child| {
+    let ran = spawn::new_child_with_buffer(ctx, DEVICE_VA).and_then(|child| {
         crate::bind_fault_handler(child.th, endpoint, FAULT_BADGE)
             .map_err(|_| "integration::device_buffer: bind the fault handler failed")?;
+        let sender = cap_copy(endpoint, child.cs, RIGHTS_EP_SEND_GRANT)
+            .map_err(|_| "integration::device_buffer: copy the endpoint to the child failed")?;
         // SAFETY: `CHILD_STACK` is a static stack, reached only through `addr_of!`.
         let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(CHILD_STACK)) };
         // SAFETY: the stack is `CHILD_STACK`, this test's own `ChildStack`,
         // whose last user, the child of `read_regs`, was deleted.
-        unsafe { spawn::configure_and_start(&child, getrandom_entry, stack_top, 0) }?;
+        unsafe { spawn::configure_and_start(&child, own_copy_entry, stack_top, sender) }?;
         spawn::wait_until_exited(child.th, crate::scaled_polls(EXIT_POLLS)).map_err(
-            |_| "integration::device_buffer: a refused getrandom did not return to its caller",
+            |_| "integration::device_buffer: a child's call on the device page did not return",
         )
     });
     let deleted = cap_delete(endpoint);
     ran?;
     deleted.map_err(|_| "integration::device_buffer: delete the endpoint failed")?;
-    if CHILD_RESULT.load(Ordering::Acquire) != own_copy_result(OWN_COPIES[0].1)
+    if CHILD_DRAWN.load(Ordering::Acquire) != own_copy_result(OWN_COPIES[0].1)
     {
         return Err("integration::device_buffer: the child's getrandom returned another result");
+    }
+    let refusal = if crate::arch::UNASSIGNED_ACCESS_FAULTS
+    {
+        SyscallError::InvalidAddress
+    }
+    else
+    {
+        SyscallError::InvalidCapability
+    };
+    if CHILD_CALLED.load(Ordering::Acquire) != refusal as i64
+    {
+        return Err("integration::device_buffer: the child's ipc_call returned another result");
     }
     Ok(())
 }
 
-/// Child entry: draw the first of [`OWN_COPIES`] into the device page, store
-/// the result, and exit.
-extern "C" fn getrandom_entry(_arg: u64) -> !
+/// Child entry: draw the first of [`OWN_COPIES`] into the device page, call the
+/// endpoint `sender` names with one capability, whose handle the kernel reads
+/// at [`HANDLE_OFFSET`] of the page, store the two results, and exit.
+extern "C" fn own_copy_entry(sender: u64) -> !
 {
     // SAFETY: as in `own_copies`, for the same span.
     let drawn = unsafe { getrandom_raw(buf() as *mut u8, OWN_COPIES[0].1) };
-    CHILD_RESULT.store(
+    CHILD_DRAWN.store(
         drawn.map_or_else(|e| e, u64::cast_signed),
         Ordering::Release,
     );
+    let called = raw_ipc_call(sender, 0, 0, 1, &MsgRegs::default());
+    CHILD_CALLED.store(called.err().unwrap_or(NO_RESULT), Ordering::Release);
     thread_exit()
 }
 

@@ -8,22 +8,22 @@
 //! the requests of `ipc::acpid_labels` on acpid's service endpoint, and the
 //! event thread that takes the SCI.
 //!
-//! The evaluation thread owns the namespace, so every evaluation runs on
-//! it, in turn: it takes [`Work`] from a channel (a power request a
-//! receiver forwards, a GPE the event thread found, the power button to
-//! enable again once its press was delivered, or the end of devmgr's
-//! hotplug job) and blocks on nothing else. After each, it acts on the
-//! `Notify` calls the evaluations made: each hotplug event of a slot below
-//! a port goes to the hotplug thread, which asks devmgr to run the slot's
-//! job and hands its end back, on which the evaluation thread runs the
-//! slot's `_EJ0` and `_OST` ([`hotplug`]).
-//! The event thread blocks on the SCI's notification alone: on each SCI it
-//! disables what fired ([`events::scan`]), hands it on, and acknowledges
-//! the interrupt; it runs no AML and makes no IPC. Each receiver blocks in
-//! `ipc_recv`, on the evaluation thread's answer to a request it forwarded,
-//! or, for `WAIT_EVENT`, on the event mailbox. At most one `WAIT_EVENT`
-//! waits at a time, a later one taking its place, so the other receiver is
-//! free for `SLEEP` and `RESET`.
+//! The evaluation thread owns the namespace, so every evaluation runs on it, in
+//! turn: it takes [`Work`] from a channel (a power request a receiver forwards,
+//! a GPE the event thread found, a power-button press it found, to log, the
+//! power button to enable again once its press was delivered, or the end of
+//! devmgr's hotplug job) and blocks on nothing else. After each, it acts on the
+//! `Notify` calls the evaluations made: each hotplug event of a slot below a
+//! port goes to the hotplug thread, which asks devmgr to run the slot's job and
+//! hands its end back, on which the evaluation thread runs the slot's `_EJ0`
+//! and `_OST` ([`hotplug`]). The event thread blocks on the SCI's notification
+//! alone: on each SCI it disables what fired ([`events::scan`]), hands it on,
+//! and acknowledges the interrupt; it runs no AML and makes no IPC, a log line
+//! included, so a slow logd holds up no event. Each receiver blocks in
+//! `ipc_recv`, on the evaluation thread's answer to a request it forwarded, or,
+//! for `WAIT_EVENT`, on the event mailbox. At most one `WAIT_EVENT` waits at a
+//! time, a later one taking its place, so the other receiver is free for
+//! `SLEEP` and `RESET`.
 
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -65,6 +65,8 @@ enum Work
     /// A `QUERY_SLEEP` of the state a receiver forwards, and where its
     /// answer goes.
     QuerySleep(u8, SyncSender<Result<SleepControl, u64>>),
+    /// The power button was pressed, which is logged.
+    Pressed,
     /// A power-button press was delivered: clear it and enable the button.
     Rearm,
     /// devmgr's job of the hotplug event of the slot device `.0` ended:
@@ -257,6 +259,7 @@ pub fn serve(
                     dispatch(gpe, armed, ns.as_deref_mut(), platform);
                 }
             }
+            Work::Pressed => std::os::seraph::log!("power button pressed"),
             Work::Rearm =>
             {
                 if let Some(armed) = &armed
@@ -666,12 +669,14 @@ fn watch(
 }
 
 /// Hand `fired` on: the power button to the mailbox, each GPE to the
-/// evaluation thread.
+/// evaluation thread. That thread logs the press, since a log line here is a
+/// call to logd that would hold up the SCI. It is told before the mailbox is,
+/// so the line precedes the sleep the press brings.
 fn deliver(fired: &Fired, mailbox: &Mailbox, work: &Sender<Work>)
 {
     if fired.power_button
     {
-        std::os::seraph::log!("power button pressed");
+        let _ = work.send(Work::Pressed);
         mailbox.post(acpid_labels::EVENT_POWER_BUTTON);
     }
     for &gpe in &fired.gpes

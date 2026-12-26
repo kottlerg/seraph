@@ -192,9 +192,9 @@ set, hands it on and acknowledges the interrupt; it runs no AML and makes no IPC
 thread runs each GPE's method: for `_Exx` it clears the status first, for `_Lxx` after the method,
 and then enables the GPE again. A `Notify` the method makes of a PCI hotplug slot is acted on after
 it (§ Hotplug); any other is logged and dropped ([docs/startup.md](docs/startup.md) § The host). A
-power-button press is logged as `power button pressed` and posted for `WAIT_EVENT`; its status is
-cleared and the button enabled again once a `WAIT_EVENT` reply that carries it is delivered. pwrmgr
-waits in `WAIT_EVENT` and powers the platform off on a press
+power-button press is posted for `WAIT_EVENT`, and the evaluation thread logs it as `power button
+pressed`; its status is cleared and the button enabled again once a `WAIT_EVENT` reply that carries
+it is delivered. pwrmgr waits in `WAIT_EVENT` and powers the platform off on a press
 ([pwrmgr](../pwrmgr/README.md#responsibilities)). RISC-V platforms have no fixed events: QEMU
 `virt`'s FADT is hardware-reduced.
 

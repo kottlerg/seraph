@@ -53,7 +53,7 @@ const ARMED_MARKER: &str = "events armed";
 /// `services/terminal`.
 const READY_MARKER: &str = "terminal: READY for injection";
 
-/// acpid's line when its event thread finds the press. Kept in sync with
+/// acpid's line for a press its event thread found. Kept in sync with
 /// `services/acpid/src/server.rs`.
 const PRESS_MARKER: &str = "power button pressed";
 

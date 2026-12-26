@@ -1349,7 +1349,9 @@ gate of the fixture at ordinal 1 refuses an unknown label, a fault message, and 
 labels do not take; `QUERY_DEVICE_LOCATION` locates ordinals 0 and 1 at the `pci-testdev` functions
 `0000:00:15.0` and `0000:00:16.0` and answers `NO_DEVICE` at ordinal 2; and logd's history
 (`caps[6]`) holds devmgr's line for the death of the instance devmgr binds between them, which exits
-before its next bootstrap request, so devmgr abandoned that bind and went on binding; `FAULT_EXIT`
+before its next bootstrap request, so devmgr abandoned that bind and went on binding, and the line
+of the instance that never reports ready for a call devmgr was woken by and could no longer receive,
+after which the settle still ended at its bound; `FAULT_EXIT`
 on ordinal 0 makes the next `QUERY_DEVICE` and the next `QUERY_DEVICE_LOCATION` on it answer
 `WITHDRAWN`; `FAULT_WORKER` on ordinal 1, whose worker thread then faults, returns a call queued on
 it and makes the next query on it answer `WITHDRAWN`; the free pool then returns to its size before

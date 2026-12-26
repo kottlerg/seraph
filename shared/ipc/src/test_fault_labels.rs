@@ -10,7 +10,8 @@
 //! only through [`devmgr_labels::BIND_DRIVERS`](crate::devmgr_labels::BIND_DRIVERS), since it is installed outside
 //! `/system/services/drivers/`. Each instance takes its role from the resource list
 //! devmgr delivers it: a function with no BAR 2 serves; one whose BAR 2 is
-//! [`HANG_BAR_BYTES`] long holds [`HOLD_BYTES`] and never reports ready; one
+//! [`HANG_BAR_BYTES`] long holds [`HOLD_BYTES`], leaves devmgr's settle a wake
+//! whose call has expired ([`CALL_LAPSED`]), and never reports ready; one
 //! whose BAR 2 is [`ORPHAN_BAR_BYTES`] long holds [`HOLD_BYTES`] and fails its
 //! bootstrap's terminal round, so devmgr destroys it mid-bootstrap; one whose
 //! BAR 2 is [`DIE_BAR_BYTES`] long exits before its next bootstrap request, so
@@ -35,6 +36,9 @@ use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 /// Length of the BAR 2 (QEMU `membar=4K`) of a function whose fixture
 /// holds [`HOLD_BYTES`] and never reports ready.
 pub const HANG_BAR_BYTES: u64 = 4 << 10;
+/// The line that fixture logs once a call it made on its settle batch's driver
+/// endpoint has expired with devmgr woken by it and kept from receiving it.
+pub const CALL_LAPSED: &str = "a call to devmgr expired before its receive";
 /// Length of the BAR 2 (QEMU `membar=8K`) of a function whose fixture
 /// holds [`HOLD_BYTES`] and fails its bootstrap's terminal round.
 pub const ORPHAN_BAR_BYTES: u64 = 8 << 10;

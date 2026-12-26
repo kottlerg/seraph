@@ -54,7 +54,9 @@
 //! the two `pci-testdev` functions the launch attaches with no BAR 2, that devmgr
 //! logged the death of the fixture that exits before its bootstrap request
 //! (read from logd's history through `logd.query`) and went on binding, so
-//! the second serving fixture holds ordinal 1, that a served
+//! the second serving fixture holds ordinal 1, that the settle ended although
+//! the never-ready fixture had left it a wake whose call had expired before
+//! devmgr's receive (the fixture's line, read there too), that a served
 //! fixture's death withdraws it (a call queued on it returns, its ordinal
 //! replies `WITHDRAWN`) while ordinal 1 keeps its fixture, that a fault of a
 //! thread other than the main thread of the fixture at ordinal 1 withdraws
@@ -782,7 +784,20 @@ fn on_demand_bind_phase(caps: &Caps)
         "devmgr_on_demand_bind: the settle ended after {settle:?}, before its bound {bound:?}, \
          with a fixture that never reports ready"
     );
-    assert_death_in_bootstrap_logged(caps.logd_query);
+    assert_logged(
+        caps.logd_query,
+        DIED_IN_BOOTSTRAP,
+        "devmgr logged no driver death during its bootstrap: the fixture that exits before its \
+         next bootstrap request was not bound, or its death was not seen",
+    );
+    // devmgr took that call's wake and found nothing to receive, and the settle
+    // still ended: a receive that waited there would have held the queries
+    // above for good, with no further call of the batch to end it.
+    assert_logged(
+        caps.logd_query,
+        ipc::test_fault_labels::CALL_LAPSED,
+        "the fixture that never reports ready left the settle no wake whose call had expired",
+    );
     let second = second_fixture(fault);
     assert_fixture_locations(fault);
     // Take the bits of the second fixture's serving, which the query above
@@ -835,14 +850,13 @@ fn on_demand_bind_phase(caps: &Caps)
 
 /// The line devmgr logs when a driver dies before a bootstrap request it
 /// waits for (`serve_list_round` in `services/devmgr/src/spawn.rs`).
-const DIED_IN_BOOTSTRAP: &[u8] = b"driver died in bootstrap";
+const DIED_IN_BOOTSTRAP: &str = "driver died in bootstrap";
 
-/// devmgr logged the death of the fixture that exits before its next
-/// bootstrap request, read from logd's history through `query`
-/// (`logd.query`): the function was bound, and devmgr's wait for that
-/// request saw the death. Polled for at most [`DEVICE_WAIT_MS`], since the
-/// line reaches logd's history after devmgr sends it.
-fn assert_death_in_bootstrap_logged(query: u64)
+/// A line that holds `text` is in logd's history, read through `query`
+/// (`logd.query`); `missing` says what its absence means. Polled for at most
+/// [`DEVICE_WAIT_MS`], since a line reaches logd's history after its writer
+/// sends it.
+fn assert_logged(query: u64, text: &str, missing: &str)
 {
     assert!(
         query != 0,
@@ -855,8 +869,8 @@ fn assert_death_in_bootstrap_logged(query: u64)
         let logged = super::procmgr::logd_history_with(query, None, |entry| {
             entry
                 .bytes
-                .windows(DIED_IN_BOOTSTRAP.len())
-                .any(|w| w == DIED_IN_BOOTSTRAP)
+                .windows(text.len())
+                .any(|w| w == text.as_bytes())
         })
         .into_iter()
         .any(|hit| hit);
@@ -866,9 +880,7 @@ fn assert_death_in_bootstrap_logged(query: u64)
         }
         assert!(
             start.elapsed() < wait,
-            "devmgr_on_demand_bind: devmgr logged no driver death during its bootstrap within \
-             {wait:?}: the fixture that exits before its next bootstrap request was not bound, or \
-             its death was not seen"
+            "devmgr_on_demand_bind: no line \"{text}\" within {wait:?}: {missing}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }

@@ -1399,7 +1399,6 @@ asserts it is served; it then asks the driver to probe: a copy through a mapped 
 and where an IOMMU confines the device a copy to the page's device address after its unmap must not
 reach the page, and devmgr must have taken an IOMMU fault for the device at that address. The
 probe's reply carries, from devmgr's `DMA_FAULTS`, the confinement flag, the count of faults devmgr
-probe's reply carries, from devmgr's `DMA_FAULTS`, the confinement flag, the count of faults devmgr
 took for the device, which must be above the reply's count from before that last copy, itself no
 lower than the count of the probe before, and the latest faulting address, which must be the page of
 the unmapped address. Without an IOMMU it checks the mapped copies only and requires no fault. The

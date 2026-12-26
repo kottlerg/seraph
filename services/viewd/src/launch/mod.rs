@@ -341,10 +341,11 @@ impl Launches
     /// Before, the job holds no process, its first one not yet started
     /// (`calls::check_child`), so the only call in its view is the view
     /// service's own walk to that process's working directory, the leader's
-    /// launch's, which is not counted.
+    /// launch's, which is not counted. A job that ended since the call read its
+    /// view is counted: it had a process.
     pub(crate) fn counts(&self, job: u32) -> bool
     {
-        self.state().jobs.launched(job)
+        self.state().jobs.counts(job)
     }
 
     /// Whether `ADOPT_LEADER` was answered already.

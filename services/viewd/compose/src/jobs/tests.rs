@@ -388,3 +388,23 @@ fn a_job_past_its_guarantee_leaves_each_other_its_own()
     assert_eq!(spend(&mut held, other), Err(Refused::Limit));
     assert_eq!(spend(&mut held, greedy), Err(Refused::Limit));
 }
+
+// Defect caught: a call in the view of a job that ended meanwhile taken for the
+// leader's own, and so made without an admission, on the thread kept for the
+// leader.
+#[test]
+fn only_a_job_with_no_process_yet_is_not_counted()
+{
+    let mut held = Held::new(Bounds::SESSION);
+    let job = start(&mut held).unwrap();
+    assert!(!held.counts(job));
+    let place = launch(&mut held, job, Ends::WithJob).unwrap();
+    assert!(!held.counts(job));
+    let first = installed(&mut held, place);
+    assert!(held.counts(job));
+    assert!(matches!(
+        held.ended(first, Posted::JobEnded),
+        Ended::Job(..)
+    ));
+    assert!(held.counts(job));
+}

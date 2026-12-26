@@ -273,7 +273,8 @@ the pauses and the bound of a launch refused `CWD_BUSY` (below). Every forwarded
 counted but the tmpfs trees', whose thread serves from memory and calls no server a client reaches;
 the session view's are not counted, and neither is the walk of the leader's launch to its child's
 working directory, made in the child's launch view before its job has a process
-(`Launches::counts`). So one namespace thread is always free of the launch views' calls and serves
+(`Launches::counts`). A call that read its launch view just before the job ended is counted as any
+other of the job's. So one namespace thread is always free of the launch views' calls and serves
 the leader's walks, and one job's wedged server holds at most two threads.
 
 A jobs thread waits on a server only in the walk to a child's working directory: the kernel confirms

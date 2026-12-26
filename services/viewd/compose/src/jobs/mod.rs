@@ -672,6 +672,16 @@ impl<J, V> Table<J, V>
         self.jobs.get(&job).is_some_and(|job| job.launched)
     }
 
+    /// Whether the calls made in the launch views of the job `job` are counted
+    /// against it (`crate::forwards`): all but those of a job held whose first
+    /// process was not launched. A job that ended counts as well: a call that
+    /// read its view before the end is a launch view's all the same.
+    #[must_use]
+    pub fn counts(&self, job: u32) -> bool
+    {
+        self.jobs.get(&job).is_none_or(|job| job.launched)
+    }
+
     /// What is kept of the launch view `view`; `None` when it is not held.
     #[must_use]
     pub fn view(&self, view: u32) -> Option<&V>

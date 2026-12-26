@@ -67,7 +67,9 @@
 # request-gate phase reaches the RTC driver through.
 # svcmgr.grant is a SEND|GRANT on svcmgr's own service endpoint with no
 # right, svctest's test twin: the svcmgr_stray_caps phase sends
-# requests carrying caps through it, which svcmgr must delete.
+# requests carrying caps through it, which svcmgr must delete, and the
+# svcmgr_worker_fault_restart phase the call it lets expire, whose cap
+# shows whether svcmgr received it.
 # svctest resolves the public pwrmgr.deny right-less twin itself via
 # QUERY_ENDPOINT. debug_authority = yes delivers procmgr's
 # DEBUG_AUTHORITY SEND|GRANT in the slot after the seeds, and svctest,

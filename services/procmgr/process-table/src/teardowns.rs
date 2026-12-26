@@ -6,9 +6,11 @@
 //! The teardowns whose tails are still running, as a destroy waits on them.
 //!
 //! A teardown takes a process's entry under procmgr's table lock and runs its
-//! tail after releasing it: the `PROCESS_DIED` to memmgr, the image release,
-//! the end posts and the death forward to logd. A `DESTROY_PROCESS` or
-//! `DESTROY_CHILD` replies once every tail begun before its wait has run,
+//! tail after releasing it: the release of the process's kernel objects, the
+//! `PROCESS_DIED` to memmgr, the image release, the end posts and the death
+//! forward to logd. A `RELEASE_HOLD` waits as a destroy does, so its
+//! `PROCESS_DIED` follows the release of the kernel objects. A
+//! `DESTROY_PROCESS` or `DESTROY_CHILD` replies once every tail begun before its wait has run,
 //! which, after its own drain of the subtree's marked entries, covers each
 //! process of its subtree, whichever thread took the entry
 //! (services/procmgr/docs/ipc-interface.md § Label 8). [`Teardowns`] is the

@@ -11,7 +11,8 @@
 pub const SUCCESS: u64 = 0;
 /// ELF image validation failed, or the image holds more loadable segments or
 /// pages than a create loads (`LOAD_SEGMENTS_MAX` and `IMAGE_PAGES_MAX` of
-/// `services/procmgr/process-table/src/image_load.rs`).
+/// `services/procmgr/process-table/src/image_load.rs`), or two of its
+/// segments touch one page.
 pub const INVALID_ELF: u64 = 1;
 /// Out of memory during process creation.
 pub const OUT_OF_MEMORY: u64 = 2;
@@ -97,9 +98,10 @@ pub const SPACE_HELD: u64 = 20;
 /// installer root and the granted entries of a view
 /// (`process_table::view::INSTALLS_OPEN_MAX`, `GRANTED_MAX`), the
 /// verified-index handles of a process
-/// (`procmgr_labels::INDEX_HANDLES_PER_PROCESS`), and the trust files of a
+/// (`procmgr_labels::INDEX_HANDLES_PER_PROCESS`), the trust files of a
 /// directory and the roots of an anchor set (the handle's count,
-/// `objsig::SET_MAX`). Nothing the request took is kept.
+/// `objsig::SET_MAX`), and the regions and runs of a snapshot's layout
+/// (`procmgr_snapshot::ENTRIES_MAX`). Nothing the request took is kept.
 pub const LIMIT: u64 = 21;
 /// `procmgr_labels::CHECKPOINT` refused: the process is at no quiesce point
 /// (`procmgr_labels::QUIESCE`), or left it before the capture's hold;

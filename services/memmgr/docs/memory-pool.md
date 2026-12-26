@@ -1871,8 +1871,9 @@ counter for its subtree: the pages charged to the node and to every node below i
 node to the top holds at most `MAX_NODE_DEPTH` (256) nodes, a top-level node being 1 deep: memmgr
 refuses a sub-node (`NODE_CREATE`, `CREATE_SUB_NODE`) or a process's node (`REGISTER_PROCESS`) under
 a node that deep with `LIMIT`, so every walk of a chain is bounded (§ Concurrency, Run limit).
-procmgr registers each child under its creator's node (Create-time ceiling, below), so the bound
-holds a spawn chain as well as nested sub-nodes; the deepest chain the default image makes, a
+procmgr registers each child under its creator's node (Create-time ceiling, below), or under the
+node a `CREATE_CHARGE_NODE` handle names, so the bound holds nested sub-nodes, and a spawn chain
+only while each child is charged to its creator's node; the deepest chain the default image makes, a
 program a session's shell starts with its file-session and read-session sub-nodes, is about 7. A
 process record points at a node; nothing assumes one node per process. The charge covers each grant,
 demand-fault run of an uncommitted region and page-table donation memmgr accounts to the process

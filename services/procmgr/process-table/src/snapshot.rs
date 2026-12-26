@@ -4,24 +4,31 @@
 // services/procmgr/process-table/src/snapshot.rs
 
 //! The pure parts of `SNAPSHOT` (`services/procmgr/docs/ipc-interface.md`
-//! § Label 33: `SNAPSHOT`): the joining of the runs `SYS_THREAD_LIST_PAGES`
-//! lists over several calls, the pages a capture copies, and the layout built
-//! from what the capture found.
+//! § Label 33: `SNAPSHOT`): the layout built from what a capture finds
+//! ([`Builder`]), the pages it copies ([`Outside`]), the writing of the
+//! layout ([`LayoutWriter`]), how long it waits for the swap service
+//! ([`SwapWait`]), and what a thread that does not read is ([`unread_thread`]).
 //!
 //! A space's user half has two authorities. memmgr's ledger holds every page
 //! of a region the process registered, mapped or not: under the hold, memmgr
 //! describes each region and each page of it (`memmgr_labels::CAPTURE_CHUNKS`),
-//! gathered here as a [`Described`], and writes the bytes it holds into the
-//! first data pages of the object. The kernel's page table holds every page
-//! outside the regions, which no pager backs and which is mapped whenever it
-//! is in the space: the capture copies the listed pages outside every region
-//! ([`outside`]) into the next data pages, in address order, a page whose
-//! copy failed taking none. [`layout`] turns both into the object's regions
-//! and runs (`ipc::procmgr_snapshot`), and is the model of the layout's
+//! and writes the bytes it holds into the first data pages of the object. The
+//! kernel's page table holds every page outside the regions, which no pager
+//! backs and which is mapped whenever it is in the space: the capture copies
+//! the listed pages outside every region ([`Outside`]) into the next data
+//! pages, in address order, a page whose copy failed taking none. The
+//! [`Builder`] turns both into the object's regions and runs
+//! (`ipc::procmgr_snapshot`) as they come, and is the model of the layout's
 //! invariant: every page of every region and every listed page outside them
 //! is covered by exactly one run, no run crosses a region's boundary, a page
 //! of a region memmgr described no form of, or of a class this side does not
 //! know, is absent, and the capture is complete when no run is.
+//!
+//! procmgr is a fatal service (docs/supervision.md § Fatal Services), so what
+//! a target can make a capture cost it is bounded here: a run is joined to the
+//! one before it as it is added, the regions and runs are at most
+//! [`ENTRIES_MAX`] together, and each step takes time linear in what memmgr
+//! described and the kernel listed.
 
 extern crate alloc;
 
@@ -31,8 +38,8 @@ use ipc::memmgr_capture::{
     Chunk, REGION_COMMITTED, REGION_NO_EVICT, REGION_PRIVATE, Region, RegionClass,
 };
 use ipc::procmgr_snapshot::{
-    self, NO_OBJECT_PAGE, REGION_CLASS_SHIFT, RUN_ABSENT, RUN_IMAGE, RUN_ZERO, RegionEntry, Run,
-    layout_pages,
+    self, ENTRIES_MAX, HEADER_BYTES, Header, NO_OBJECT_PAGE, REGION_CLASS_SHIFT, RUN_ABSENT,
+    RUN_IMAGE, RUN_ZERO, RegionEntry, Run, layout_pages,
 };
 use syscall_abi::{
     EXIT_FAULT_BASE, EXIT_RUN_LIMIT, PAGE_RUN_EXECUTE, PAGE_RUN_NO_COPY, PAGE_RUN_READ,
@@ -47,18 +54,45 @@ pub enum Unread
     /// It has exited, has not started, or is destroyed: a capture without it
     /// is a capture of the process as it stands.
     Absent,
-    /// It ends of a fault, and the process with it: nothing is captured.
+    /// The process ends: nothing is captured.
     Ending,
+    /// It runs, and the process has not ended: a registered thread of another
+    /// address space, which the hold does not stop, or one of the process's
+    /// on its way, in the kernel, to the end a declined fault gives it, which
+    /// ends the process as it arrives. A short wait tells them apart.
+    Running,
+}
+
+/// Which of a process's threads procmgr knows a thread is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role
+{
+    /// The main thread, which procmgr started in the process's space.
+    Main,
+    /// A registered thread, which may run in another space
+    /// (`services/procmgr/docs/ipc-interface.md` § Label 22:
+    /// `REGISTER_THREAD`), so neither its running nor its fault says that the
+    /// process ends.
+    Registered,
 }
 
 /// Judge a thread that does not read under a capture's hold from `state`, its
-/// `CAP_INFO_THREAD_STATE` answer, `None` when its cap was revoked. The hold
-/// stops every thread where it reads but one that runs to its end: a thread
-/// whose fault's handler declined it. It is alive until it exits, and then
-/// carries its fault's reason.
+/// `CAP_INFO_THREAD_STATE` answer, and from `end`, the held space's
+/// `CAP_INFO_ASPACE_END` answer, asked after `state`, each `None` when the
+/// cap was revoked: the kernel records a space's end before the exit of the
+/// thread that ends it, so a thread read as exited of that end finds it
+/// recorded.
+///
+/// The hold stops every thread of the space where it reads but one that runs
+/// to its end: a thread whose fault's handler declined it.
 #[must_use]
-pub fn unread_thread(state: Option<u64>) -> Unread
+pub fn unread_thread(role: Role, state: Option<u64>, end: Option<u64>) -> Unread
 {
+    let main = role == Role::Main;
+    if end != Some(0)
+    {
+        return Unread::Ending;
+    }
     let Some(packed) = state
     else
     {
@@ -67,8 +101,9 @@ pub fn unread_thread(state: Option<u64>) -> Unread
     let reason = packed & 0xFFFF_FFFF;
     match (packed >> 32) as u32
     {
-        THREAD_STATE_ALIVE => Unread::Ending,
-        THREAD_STATE_EXITED if (EXIT_FAULT_BASE..=EXIT_RUN_LIMIT).contains(&reason) =>
+        THREAD_STATE_ALIVE if main => Unread::Ending,
+        THREAD_STATE_ALIVE => Unread::Running,
+        THREAD_STATE_EXITED if main && (EXIT_FAULT_BASE..=EXIT_RUN_LIMIT).contains(&reason) =>
         {
             Unread::Ending
         }
@@ -76,157 +111,210 @@ pub fn unread_thread(state: Option<u64>) -> Unread
     }
 }
 
-/// The runs of one listing of a space, in ascending address order, a run
-/// that continues the one before it with its protection joined to it, as the
-/// last run of one `SYS_THREAD_LIST_PAGES` call and the first of the next may.
-#[derive(Default)]
-pub struct Listing
-{
-    runs: Vec<PageRun>,
-}
-
-impl Listing
-{
-    /// Add the runs one call listed, after those of the calls before it.
-    ///
-    /// # Errors
-    /// The heap's refusal of the runs' memory.
-    pub fn push(&mut self, listed: &[PageRun]) -> Result<(), TryReserveError>
-    {
-        for run in listed
-        {
-            if let Some(last) = self.runs.last_mut()
-                && last.prot == run.prot
-                && last.va.checked_add(last.pages.saturating_mul(PAGE_SIZE)) == Some(run.va)
-            {
-                last.pages = last.pages.saturating_add(run.pages);
-                continue;
-            }
-            self.runs.try_reserve(1)?;
-            self.runs.push(*run);
-        }
-        Ok(())
-    }
-
-    /// The runs listed.
-    #[must_use]
-    pub fn runs(&self) -> &[PageRun]
-    {
-        &self.runs
-    }
-
-    /// Pages a copy of the listing takes ([`copied_pages`]).
-    #[must_use]
-    pub fn copied_pages(&self) -> u64
-    {
-        copied_pages(&self.runs)
-    }
-}
-
-/// Pages a copy of `runs` takes: every page but those of `PAGE_RUN_NO_COPY`
-/// runs, which `SYS_THREAD_READ_MEM` refuses.
-#[must_use]
-pub fn copied_pages(runs: &[PageRun]) -> u64
-{
-    runs.iter()
-        .filter(|r| r.prot & PAGE_RUN_NO_COPY == 0)
-        .fold(0u64, |n, r| n.saturating_add(r.pages))
-}
-
-/// A chunk memmgr described, and the data page of its first written page:
-/// its written pages follow in page order.
+/// What an ask for a target's chunks on disk found since the ask before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Placed
+pub enum Ask
 {
-    pub chunk: Chunk,
-    pub data: u64,
+    /// The swap service restored a chunk.
+    Restored,
+    /// It restored none.
+    Stalled,
 }
 
-/// What memmgr described of the held space's regions
-/// (`memmgr_capture::Descriptor`), each list in ascending address order.
-#[derive(Debug, Default)]
-pub struct Described
+/// How long one capture still waits for the swap service, which restores the
+/// target's chunks on disk while the capture asks for them again: at most
+/// `stall_pauses` pauses in a row that restore none in each part of the
+/// capture, and a total over all of them. procmgr trusts neither the service
+/// nor the target to end the wait (docs/supervision.md § Fatal Services,
+/// rule 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwapWait
 {
-    /// The regions.
-    pub regions: Vec<Region>,
-    /// The chunks, with their data pages.
-    pub chunks: Vec<Placed>,
-    /// The ranges of whole chunks with no entry, as `(va, pages)`.
-    pub ranges: Vec<(u64, u64)>,
+    left_ns: u64,
+    stall_pauses: u32,
+    stalled: u32,
+    since: Option<u64>,
 }
 
-/// The parts of the listed runs `listed` outside every region of `regions`
-/// (ascending, disjoint), in address order: the pages a capture copies from
-/// the space itself, since memmgr describes every page of a region.
-///
-/// # Errors
-/// The heap's refusal of the runs' memory.
-pub fn outside(listed: &[PageRun], regions: &[Region]) -> Result<Vec<PageRun>, TryReserveError>
+impl SwapWait
 {
-    let mut out = Vec::new();
-    let mut next = 0usize;
-    for run in listed
+    /// A wait of `total_ms` milliseconds in all.
+    #[must_use]
+    pub const fn new(total_ms: u64, stall_pauses: u32) -> Self
     {
-        let end = run.va.saturating_add(run.pages.saturating_mul(PAGE_SIZE));
+        Self {
+            left_ns: total_ms.saturating_mul(1_000_000),
+            stall_pauses,
+            stalled: 0,
+            since: None,
+        }
+    }
+
+    /// Whether to pause and ask again, an ask that ended at `now_ns` having
+    /// left chunks on disk and found `ask`. The time since the ask before
+    /// counts toward the total, the pause and the ask both. Once the pauses in
+    /// a row that restore nothing reach their bound, or the total is spent, it
+    /// stays `false`, until [`Self::next_part`] for the first.
+    #[must_use]
+    pub fn goes_on(&mut self, ask: Ask, now_ns: u64) -> bool
+    {
+        if let Some(since) = self.since.replace(now_ns)
+        {
+            self.left_ns = self.left_ns.saturating_sub(now_ns.saturating_sub(since));
+        }
+        if self.stalled < self.stall_pauses
+        {
+            self.stalled = match ask
+            {
+                Ask::Restored => 0,
+                Ask::Stalled => self.stalled.saturating_add(1),
+            };
+        }
+        self.stalled < self.stall_pauses && self.left_ns > 0
+    }
+
+    /// No chunk is waited for: the time until the next ask that leaves one
+    /// on disk is not the swap service's.
+    pub const fn over(&mut self)
+    {
+        self.since = None;
+    }
+
+    /// The next part of the capture begins, with the pauses in a row that
+    /// restore nothing counted anew.
+    pub const fn next_part(&mut self)
+    {
+        self.since = None;
+        self.stalled = 0;
+    }
+}
+
+/// Pages a copy of `run` takes: its pages, but none for a `PAGE_RUN_NO_COPY`
+/// run, which `SYS_THREAD_READ_MEM` refuses.
+#[must_use]
+pub const fn copied_pages(run: &PageRun) -> u64
+{
+    if run.prot & PAGE_RUN_NO_COPY == 0
+    {
+        run.pages
+    }
+    else
+    {
+        0
+    }
+}
+
+/// The byte after the `pages` pages from `va`.
+const fn end_of(va: u64, pages: u64) -> u64
+{
+    va.saturating_add(pages.saturating_mul(PAGE_SIZE))
+}
+
+/// A walk, in address order, of the parts of the listed runs outside every
+/// region: the pages a capture copies from the space itself, since memmgr
+/// describes every page of a region. The regions are passed over once in all.
+#[derive(Default)]
+pub struct Outside
+{
+    /// The first region that may end past the runs walked.
+    next: usize,
+}
+
+impl Outside
+{
+    /// The next part of `run` outside every region of `regions` (ascending,
+    /// disjoint), which `run` then starts past; `None` once no part is left.
+    pub fn take(&mut self, regions: &[RegionEntry], run: &mut PageRun) -> Option<PageRun>
+    {
+        let end = end_of(run.va, run.pages);
         let mut at = run.va;
         while at < end
         {
-            while regions.get(next).is_some_and(|r| r.end() <= at)
+            while regions
+                .get(self.next)
+                .is_some_and(|r| end_of(r.va, r.pages) <= at)
             {
-                next = next.saturating_add(1);
+                self.next = self.next.saturating_add(1);
             }
-            let stop = match regions.get(next)
+            let stop = match regions.get(self.next)
             {
                 // Inside the region: its pages are memmgr's to describe.
                 Some(r) if r.va <= at =>
                 {
-                    at = r.end().min(end);
+                    at = end_of(r.va, r.pages).min(end);
                     continue;
                 }
                 Some(r) => r.va.min(end),
                 None => end,
             };
-            out.try_reserve(1)?;
-            out.push(PageRun {
+            let part = PageRun {
                 va: at,
                 pages: stop.saturating_sub(at) / PAGE_SIZE,
                 prot: run.prot,
-            });
-            at = stop;
+            };
+            run.va = stop;
+            run.pages = end.saturating_sub(stop) / PAGE_SIZE;
+            return Some(part);
         }
+        run.pages = 0;
+        None
     }
-    Ok(out)
 }
 
-/// The layout of a capture: its regions and runs, in ascending address
-/// order, with their object pages, and what the header says of them.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Layout
+/// Why the [`Builder`] refused what a capture found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused
 {
-    /// The regions, as `ipc::procmgr_snapshot::RegionEntry` entries.
-    pub regions: Vec<RegionEntry>,
-    /// The runs, as `ipc::procmgr_snapshot::Run` entries.
-    pub runs: Vec<Run>,
-    /// Pages of the layout itself.
-    pub layout_pages: u64,
-    /// Data pages the runs use, after the layout's.
-    pub data_pages: u64,
-    /// No run is absent.
-    pub complete: bool,
+    /// The heap refused an entry's room.
+    Heap,
+    /// The regions and runs would be more than [`ENTRIES_MAX`].
+    Entries,
+    /// memmgr described the regions, or the pages of one, out of address
+    /// order.
+    Order,
 }
 
-/// The layout of a capture whose listed pages outside every region are
-/// `outside` ([`outside`]), copied from data page `first_copy` on, whose
-/// copy failed for the pages at the addresses `failed` (ascending), of
-/// whose regions memmgr described `described`, and whose thread records, and
-/// checkpoint section when it has one, take `tail_bytes` after the runs, in
-/// the layout's pages.
+impl From<TryReserveError> for Refused
+{
+    fn from(_: TryReserveError) -> Self
+    {
+        Self::Heap
+    }
+}
+
+/// The region whose pages memmgr is describing.
+#[derive(Clone, Copy)]
+struct Open
+{
+    region: Region,
+    /// The first page of the region nothing described yet.
+    at: u64,
+    /// The runs inside the regions before this one's: none of its runs joins
+    /// one of those.
+    first: usize,
+}
+
+/// The form of a page of a region.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form
+{
+    /// Its bytes, at a data page.
+    Bytes(u64),
+    /// Zero.
+    Zero,
+    /// The image's, at an image object page.
+    Image(u64),
+    /// Absent.
+    Absent,
+}
+
+/// The layout of a capture as it is built from what the capture finds, each
+/// part in ascending address order: memmgr's descriptors of the regions
+/// ([`Self::region`], [`Self::chunk`], [`Self::range`]), and the listed pages
+/// outside them ([`Self::copied`], [`Self::device`]).
 ///
-/// Outside the regions, each page of `outside` that is not
-/// `PAGE_RUN_NO_COPY` and whose copy held takes the next data page, in
-/// address order, as the copy placed it; a run is cut where a copy failed,
-/// the failed pages [`RUN_ABSENT`]; a `PAGE_RUN_NO_COPY` run has no object
-/// page and is not absent.
+/// Outside the regions, a copied page has the data page its copy took, or is
+/// absent; a `PAGE_RUN_NO_COPY` run has no object page and is not absent.
 ///
 /// Inside a region, every page takes the region's protection, readable, and
 /// one form: a written page of a chunk its data page; a backed page memmgr
@@ -235,61 +323,328 @@ pub struct Layout
 /// [`RUN_IMAGE`] at its object page for the image's, and absent for another
 /// object's, whose every page memmgr writes; a page no chunk or range covers
 /// absent; and every page of a region of a class this side does not know
-/// absent. Adjacent runs of one region, or both outside every region, with
-/// one flag word, whose pages follow one another in the object or which have
-/// none, are joined.
+/// absent.
 ///
-/// # Errors
-/// The heap's refusal of the runs' memory.
-pub fn layout(
-    outside: &[PageRun],
-    first_copy: u64,
-    failed: &[u64],
-    described: &Described,
-    tail_bytes: u64,
-) -> Result<Layout, TryReserveError>
+/// Adjacent runs of one region, or both outside every region, with one flag
+/// word, whose pages follow one another in the object or which have none, are
+/// joined as they are added, so the builder holds [`procmgr_snapshot::ENTRY_BYTES`]
+/// for each entry of the final layout, and refuses more than [`ENTRIES_MAX`].
+#[derive(Default)]
+pub struct Builder
 {
-    let mut runs = Runs::default();
-    let mut failed = failed.iter().copied().peekable();
-    let mut data = first_copy;
-    for run in outside
+    regions: Vec<RegionEntry>,
+    /// The runs inside the regions. Until [`Self::finish`] a run's object page
+    /// is its data page.
+    inside: Vec<Run>,
+    /// The runs outside them, as `inside`.
+    outside: Vec<Run>,
+    open: Option<Open>,
+    /// The data page past the last one written.
+    data_pages: u64,
+}
+
+impl Builder
+{
+    /// The regions described.
+    #[must_use]
+    pub fn regions(&self) -> &[RegionEntry]
     {
-        let end = run.va.saturating_add(run.pages.saturating_mul(PAGE_SIZE));
-        if run.prot & PAGE_RUN_NO_COPY != 0
+        &self.regions
+    }
+
+    /// Add the region `region`, its pages described by the chunks and ranges
+    /// after it. One memmgr repeats, asked for its first chunk again, adds
+    /// nothing.
+    ///
+    /// # Errors
+    /// [`Refused::Order`] when it starts below the end of the region before,
+    /// or repeats its base with other arguments; else as [`Refused`].
+    pub fn region(&mut self, region: &Region) -> Result<(), Refused>
+    {
+        if let Some(open) = self.open
         {
-            runs.push(OUTSIDE, run.va, run.pages, run.prot, NO_OBJECT_PAGE)?;
-            continue;
-        }
-        let mut at = run.va;
-        while at < end
-        {
-            while failed.next_if(|&va| va < at).is_some()
-            {}
-            let stop = failed.peek().copied().filter(|&va| va < end);
-            let (pages, flags, page) = match stop
+            if open.region == *region
             {
-                Some(va) if va == at => (1, run.prot | RUN_ABSENT, NO_OBJECT_PAGE),
-                Some(va) => (va.saturating_sub(at) / PAGE_SIZE, run.prot, data),
-                None => (end.saturating_sub(at) / PAGE_SIZE, run.prot, data),
-            };
-            runs.push(OUTSIDE, at, pages, flags, page)?;
-            at = at.saturating_add(pages.saturating_mul(PAGE_SIZE));
-            if page != NO_OBJECT_PAGE
+                return Ok(());
+            }
+            if region.va < open.region.end()
             {
-                data = data.saturating_add(pages);
+                return Err(Refused::Order);
             }
         }
+        self.close()?;
+        self.room()?;
+        self.regions.try_reserve(1)?;
+        self.regions.push(entry(region));
+        self.open = Some(Open {
+            region: *region,
+            at: region.va,
+            first: self.inside.len(),
+        });
+        Ok(())
     }
-    let mut regions = Vec::new();
-    regions.try_reserve(described.regions.len())?;
-    let mut data_end = data;
-    for (index, region) in described.regions.iter().enumerate()
+
+    /// Add the chunk `chunk` of the region added last, its written pages at
+    /// the data pages from `data` on. One in no region describes nothing.
+    ///
+    /// # Errors
+    /// [`Refused::Order`] when it starts below the end of the chunk or range
+    /// before; else as [`Refused`].
+    pub fn chunk(&mut self, chunk: &Chunk, data: u64) -> Result<(), Refused>
     {
-        regions.push(entry(region));
-        let end = runs.push_region(index as u64, region, described)?;
-        data_end = data_end.max(end);
+        // Counted whether or not a run names them: memmgr wrote them, and the
+        // pages after follow them in the object.
+        self.data_pages = self
+            .data_pages
+            .max(data.saturating_add(chunk.written_pages()));
+        let Some((open, end)) = self.reach(chunk.va, chunk.end())?
+        else
+        {
+            return Ok(());
+        };
+        let mut rank = 0u64;
+        for i in 0..end.saturating_sub(chunk.va) / PAGE_SIZE
+        {
+            let page = end_of(chunk.va, i);
+            let bit = |mask: u16| i < 16 && (u64::from(mask) >> i) & 1 != 0;
+            let form = if bit(chunk.written)
+            {
+                let at = data.saturating_add(rank);
+                rank = rank.saturating_add(1);
+                Form::Bytes(at)
+            }
+            else if bit(chunk.backed)
+            {
+                Form::Absent
+            }
+            else
+            {
+                origin(&open.region, page)
+            };
+            self.span(&open, page, end_of(page, 1), form)?;
+        }
+        Ok(())
     }
-    runs.finish(regions, data_end, tail_bytes)
+
+    /// Add the `pages` pages from `va`, whole chunks with no entry, of the
+    /// region added last. A range in no region describes nothing.
+    ///
+    /// # Errors
+    /// As [`Self::chunk`].
+    pub fn range(&mut self, va: u64, pages: u64) -> Result<(), Refused>
+    {
+        match self.reach(va, end_of(va, pages))?
+        {
+            Some((open, end)) => self.span(&open, va, end, origin(&open.region, va)),
+            None => Ok(()),
+        }
+    }
+
+    /// Add the page at `va`, outside every region, with protection `prot`:
+    /// its copy at the data page `page`, or absent when the copy failed.
+    ///
+    /// # Errors
+    /// [`Refused::Heap`] or [`Refused::Entries`].
+    pub fn copied(&mut self, va: u64, prot: u64, page: Option<u64>) -> Result<(), Refused>
+    {
+        if let Some(page) = page
+        {
+            self.data_pages = self.data_pages.max(page.saturating_add(1));
+        }
+        self.push_outside(Run {
+            va,
+            pages: 1,
+            flags: if page.is_some()
+            {
+                prot
+            }
+            else
+            {
+                prot | RUN_ABSENT
+            },
+            object_page: page.unwrap_or(NO_OBJECT_PAGE),
+        })
+    }
+
+    /// Add `run`, a `PAGE_RUN_NO_COPY` run outside every region.
+    ///
+    /// # Errors
+    /// As [`Self::copied`].
+    pub fn device(&mut self, run: &PageRun) -> Result<(), Refused>
+    {
+        self.push_outside(Run {
+            va: run.va,
+            pages: run.pages,
+            flags: run.prot,
+            object_page: NO_OBJECT_PAGE,
+        })
+    }
+
+    /// The layout, whose thread records, and checkpoint section when it has
+    /// one, take `tail_bytes` after the runs, in the layout's pages.
+    ///
+    /// # Errors
+    /// [`Refused::Heap`] or [`Refused::Entries`], for the rest of the last
+    /// region.
+    pub fn finish(mut self, tail_bytes: u64) -> Result<Layout, Refused>
+    {
+        self.close()?;
+        let whole = |runs: &[Run]| runs.iter().all(|r| r.flags & RUN_ABSENT == 0);
+        let complete = whole(&self.inside) && whole(&self.outside);
+        Ok(Layout {
+            // The entries are at most `ENTRIES_MAX`, so only the tail can
+            // overflow, and no grant covers such a layout.
+            layout_pages: layout_pages(self.entries(), tail_bytes).unwrap_or(u64::MAX),
+            data_pages: self.data_pages,
+            complete,
+            regions: self.regions,
+            inside: self.inside,
+            outside: self.outside,
+        })
+    }
+
+    /// The regions and runs added.
+    fn entries(&self) -> u64
+    {
+        [self.regions.len(), self.inside.len(), self.outside.len()]
+            .into_iter()
+            .fold(0, |n, len| n.saturating_add(len as u64))
+    }
+
+    /// That one more entry may be added.
+    fn room(&self) -> Result<(), Refused>
+    {
+        if self.entries() < ENTRIES_MAX
+        {
+            Ok(())
+        }
+        else
+        {
+            Err(Refused::Entries)
+        }
+    }
+
+    /// The open region, and the end inside it of the chunk or range
+    /// `[va, end)`, the pages before it that nothing described added absent;
+    /// `None` when it lies in no region, or in one of a class this side does
+    /// not know, whose pages are absent whatever memmgr says of them.
+    fn reach(&mut self, va: u64, end: u64) -> Result<Option<(Open, u64)>, Refused>
+    {
+        let Some(open) = self.open.filter(|o| va < o.region.end())
+        else
+        {
+            return Ok(None);
+        };
+        if va < open.at
+        {
+            return Err(Refused::Order);
+        }
+        if matches!(open.region.class, RegionClass::Unknown(_))
+        {
+            return Ok(None);
+        }
+        self.span(&open, open.at, va, Form::Absent)?;
+        let end = end.min(open.region.end()).max(va);
+        self.open = Some(Open { at: end, ..open });
+        Ok(Some((open, end)))
+    }
+
+    /// End the open region: its pages that nothing described are absent.
+    fn close(&mut self) -> Result<(), Refused>
+    {
+        match self.open.take()
+        {
+            Some(open) => self.span(&open, open.at, open.region.end(), Form::Absent),
+            None => Ok(()),
+        }
+    }
+
+    /// Add the pages `[va, end)` of the region `open`, of form `form` from
+    /// their first: bytes or image pages that follow one another.
+    fn span(&mut self, open: &Open, va: u64, end: u64, form: Form) -> Result<(), Refused>
+    {
+        let pages = end.saturating_sub(va) / PAGE_SIZE;
+        if pages == 0
+        {
+            return Ok(());
+        }
+        let prot = (open.region.prot & (PAGE_RUN_WRITE | PAGE_RUN_EXECUTE)) | PAGE_RUN_READ;
+        let (flags, object_page) = match form
+        {
+            Form::Bytes(page) => (prot, page),
+            Form::Zero => (prot | RUN_ZERO, NO_OBJECT_PAGE),
+            Form::Image(page) => (prot | RUN_IMAGE, page),
+            Form::Absent => (prot | RUN_ABSENT, NO_OBJECT_PAGE),
+        };
+        let run = Run {
+            va,
+            pages,
+            flags,
+            object_page,
+        };
+        if self.inside.len() > open.first && join(&mut self.inside, &run)
+        {
+            return Ok(());
+        }
+        self.room()?;
+        self.inside.try_reserve(1)?;
+        self.inside.push(run);
+        Ok(())
+    }
+
+    /// Add `run`, outside every region.
+    fn push_outside(&mut self, run: Run) -> Result<(), Refused>
+    {
+        if join(&mut self.outside, &run)
+        {
+            return Ok(());
+        }
+        self.room()?;
+        self.outside.try_reserve(1)?;
+        self.outside.push(run);
+        Ok(())
+    }
+}
+
+/// The form the class of `region` gives its page at `va`.
+fn origin(region: &Region, va: u64) -> Form
+{
+    match region.class
+    {
+        RegionClass::Demand | RegionClass::Zero => Form::Zero,
+        RegionClass::Image => Form::Image(
+            region
+                .first_page
+                .saturating_add(va.saturating_sub(region.va) / PAGE_SIZE),
+        ),
+        RegionClass::Object | RegionClass::Unknown(_) => Form::Absent,
+    }
+}
+
+/// Join `run` to the last of `runs` when it continues it: it starts where
+/// that one ends, with its flags, and its pages follow that one's in the
+/// object, or in the image, or neither has any.
+fn join(runs: &mut [Run], run: &Run) -> bool
+{
+    let Some(last) = runs.last_mut()
+    else
+    {
+        return false;
+    };
+    let pages_follow = if last.object_page == NO_OBJECT_PAGE
+    {
+        run.object_page == NO_OBJECT_PAGE
+    }
+    else
+    {
+        last.object_page.checked_add(last.pages) == Some(run.object_page)
+    };
+    let joins = end_of(last.va, last.pages) == run.va && last.flags == run.flags && pages_follow;
+    if joins
+    {
+        last.pages = last.pages.saturating_add(run.pages);
+    }
+    joins
 }
 
 /// The layout entry of `region`.
@@ -323,256 +678,246 @@ fn entry(region: &Region) -> RegionEntry
     }
 }
 
-/// The region tag of a run outside every region.
-const OUTSIDE: u64 = u64::MAX;
-
-/// One run as it is built, and the region it lies in ([`OUTSIDE`] for none),
-/// which a join does not cross.
-#[derive(Clone, Copy)]
-struct Tagged
+/// The layout of a capture: its regions and runs, in ascending address
+/// order, and what the header says of them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Layout
 {
-    run: Run,
-    region: u64,
+    /// The regions, as `ipc::procmgr_snapshot::RegionEntry` entries.
+    pub regions: Vec<RegionEntry>,
+    /// The runs inside the regions, and those outside them, their bytes
+    /// placed from the first data page ([`Self::runs`]).
+    inside: Vec<Run>,
+    outside: Vec<Run>,
+    /// Pages of the layout itself.
+    pub layout_pages: u64,
+    /// Data pages the runs use, after the layout's.
+    pub data_pages: u64,
+    /// No run is absent.
+    pub complete: bool,
 }
 
-/// The runs of a layout as they are built, sorted on [`Runs::finish`].
-#[derive(Default)]
-struct Runs
+impl Layout
 {
-    runs: Vec<Tagged>,
-}
-
-/// The form of a page of a region.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Form
-{
-    /// Its bytes, at a data page.
-    Bytes(u64),
-    /// Zero.
-    Zero,
-    /// The image's, at an image object page.
-    Image(u64),
-    /// Absent.
-    Absent,
-}
-
-impl Runs
-{
-    /// Add a run of region `region`, unless it has no page.
-    fn push(
-        &mut self,
-        region: u64,
-        va: u64,
-        pages: u64,
-        flags: u64,
-        object_page: u64,
-    ) -> Result<(), TryReserveError>
+    /// How many runs the layout has.
+    #[must_use]
+    pub fn run_count(&self) -> u64
     {
-        if pages == 0
-        {
-            return Ok(());
-        }
-        self.runs.try_reserve(1)?;
-        self.runs.push(Tagged {
-            run: Run {
-                va,
-                pages,
-                flags,
-                object_page,
-            },
-            region,
-        });
-        Ok(())
+        (self.inside.len() as u64).saturating_add(self.outside.len() as u64)
     }
 
-    /// Add the pages `[va, end)` of region `index`, whose pages'
-    /// protection is `prot`, of form `form` from their first: bytes or
-    /// image pages that follow one another.
-    fn push_span(
-        &mut self,
-        index: u64,
-        va: u64,
-        end: u64,
-        prot: u64,
-        form: Form,
-    ) -> Result<(), TryReserveError>
+    /// The runs, as `ipc::procmgr_snapshot::Run` entries in ascending address
+    /// order, their bytes placed after the layout's pages.
+    pub fn runs(&self) -> impl Iterator<Item = Run> + '_
     {
-        let pages = end.saturating_sub(va) / PAGE_SIZE;
-        let (flags, page) = match form
-        {
-            Form::Bytes(page) => (prot, page),
-            Form::Zero => (prot | RUN_ZERO, NO_OBJECT_PAGE),
-            Form::Image(page) => (prot | RUN_IMAGE, page),
-            Form::Absent => (prot | RUN_ABSENT, NO_OBJECT_PAGE),
-        };
-        self.push(index, va, pages, flags, page)
-    }
-
-    /// Add the runs of region `index`, `region`, from what `described`
-    /// says of its pages. Returns the data page past the last its chunks
-    /// take.
-    fn push_region(
-        &mut self,
-        index: u64,
-        region: &Region,
-        described: &Described,
-    ) -> Result<u64, TryReserveError>
-    {
-        let prot = (region.prot & (PAGE_RUN_WRITE | PAGE_RUN_EXECUTE)) | PAGE_RUN_READ;
-        let (base, end) = (region.va, region.end());
-        let origin = |va: u64| match region.class
-        {
-            RegionClass::Demand | RegionClass::Zero => Form::Zero,
-            RegionClass::Image => Form::Image(
-                region
-                    .first_page
-                    .saturating_add(va.saturating_sub(base) / PAGE_SIZE),
-            ),
-            RegionClass::Object | RegionClass::Unknown(_) => Form::Absent,
-        };
-        if matches!(region.class, RegionClass::Unknown(_))
-        {
-            self.push(index, base, region.pages, prot | RUN_ABSENT, NO_OBJECT_PAGE)?;
-            return Ok(0);
-        }
-        // The chunks and ranges inside the region, merged in address order;
-        // one that starts below the page reached, or past the region, is
-        // memmgr's error and describes nothing.
-        let chunks = described
-            .chunks
-            .iter()
-            .filter(|p| p.chunk.va >= base && p.chunk.va < end);
-        let ranges = described
-            .ranges
-            .iter()
-            .filter(|(va, _)| *va >= base && *va < end);
-        let mut items: Vec<(u64, Option<&Placed>, u64)> = Vec::new();
-        for p in chunks
-        {
-            items.try_reserve(1)?;
-            items.push((p.chunk.va, Some(p), p.chunk.end()));
-        }
-        for &(va, pages) in ranges
-        {
-            items.try_reserve(1)?;
-            items.push((va, None, va.saturating_add(pages.saturating_mul(PAGE_SIZE))));
-        }
-        items.sort_unstable_by_key(|(va, _, _)| *va);
-        let (mut at, mut data_end) = (base, 0u64);
-        for (va, chunk, item_end) in items
-        {
-            if va < at
+        let mut inside = self.inside.iter().copied().peekable();
+        let mut outside = self.outside.iter().copied().peekable();
+        core::iter::from_fn(move || {
+            let mut run = match (inside.peek(), outside.peek())
             {
-                continue;
-            }
-            self.push_span(index, at, va, prot, Form::Absent)?;
-            let item_end = item_end.min(end);
-            let Some(p) = chunk
-            else
-            {
-                self.push_span(index, va, item_end, prot, origin(va))?;
-                at = at.max(item_end);
-                continue;
-            };
-            let mut rank = 0u64;
-            for i in 0..item_end.saturating_sub(va) / PAGE_SIZE
-            {
-                let page = va.saturating_add(i.saturating_mul(PAGE_SIZE));
-                let bit = |mask: u16| i < 16 && (u64::from(mask) >> i) & 1 != 0;
-                let form = if bit(p.chunk.written)
-                {
-                    let at = p.data.saturating_add(rank);
-                    rank = rank.saturating_add(1);
-                    data_end = data_end.max(at.saturating_add(1));
-                    Form::Bytes(at)
-                }
-                else if bit(p.chunk.backed)
-                {
-                    Form::Absent
-                }
-                else
-                {
-                    origin(page)
-                };
-                self.push_span(index, page, page.saturating_add(PAGE_SIZE), prot, form)?;
-            }
-            at = at.max(item_end);
-        }
-        self.push_span(index, at, end, prot, Form::Absent)?;
-        Ok(data_end)
-    }
-
-    /// Sort the runs by address, join each to the one before it where it
-    /// continues it in its region, and place their bytes after the layout's
-    /// pages, which hold `tail_bytes` after the runs.
-    fn finish(
-        mut self,
-        regions: Vec<RegionEntry>,
-        data_pages: u64,
-        tail_bytes: u64,
-    ) -> Result<Layout, TryReserveError>
-    {
-        self.runs.sort_by_key(|t| t.run.va);
-        let mut joined: Vec<Tagged> = Vec::new();
-        joined.try_reserve(self.runs.len())?;
-        for t in self.runs
-        {
-            if let Some(last) = joined.last_mut()
-                && last.region == t.region
-                && continues(&last.run, &t.run)
-            {
-                last.run.pages = last.run.pages.saturating_add(t.run.pages);
-                continue;
-            }
-            joined.push(t);
-        }
-        let mut runs: Vec<Run> = Vec::new();
-        runs.try_reserve(joined.len())?;
-        // The heap holds the entries, so their layout's bytes fit a `u64`.
-        let entries = (regions.len() as u64).saturating_add(joined.len() as u64);
-        let layout_pages = layout_pages(entries, tail_bytes).unwrap_or(u64::MAX);
-        for t in joined
-        {
-            let mut run = t.run;
+                (Some(a), Some(b)) if b.va < a.va => outside.next(),
+                (Some(_), _) => inside.next(),
+                (None, _) => outside.next(),
+            }?;
             if run.has_bytes()
             {
-                run.object_page = run.object_page.saturating_add(layout_pages);
+                run.object_page = run.object_page.saturating_add(self.layout_pages);
             }
-            runs.push(run);
-        }
-        let complete = runs.iter().all(|r| r.flags & RUN_ABSENT == 0);
-        Ok(Layout {
-            regions,
-            runs,
-            layout_pages,
-            data_pages,
-            complete,
+            Some(run)
         })
     }
 }
 
-/// Whether `run` continues `last`: it starts where `last` ends, with its
-/// flags, and its pages follow `last`'s in the object, or in the image, or
-/// neither has any.
-fn continues(last: &Run, run: &Run) -> bool
+/// Bytes of a page, as a `usize`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a page's 4096 bytes fit every target's `usize`"
+)]
+const PAGE_BYTES: usize = PAGE_SIZE as usize;
+
+/// Whole pages of zeros in the heap, on a page's boundary, as
+/// `SYS_MEMORY_WRITE` reads its source: the bytes from the first boundary in a
+/// block of a page more.
+pub struct Pages
 {
-    let end = last.va.saturating_add(last.pages.saturating_mul(PAGE_SIZE));
-    let pages_follow = if last.object_page == NO_OBJECT_PAGE
+    block: Vec<u8>,
+    start: usize,
+    count: usize,
+}
+
+impl Pages
+{
+    /// `count` pages of zeros; `None` when the heap refuses their room.
+    #[must_use]
+    pub fn zeroed(count: usize) -> Option<Self>
     {
-        run.object_page == NO_OBJECT_PAGE
+        let bytes = count.checked_add(1)?.checked_mul(PAGE_BYTES)?;
+        let mut block: Vec<u8> = Vec::new();
+        block.try_reserve_exact(bytes).ok()?;
+        // Within the room reserved, so the block stays where it is, and
+        // nothing grows it later.
+        block.resize(bytes, 0);
+        let start = block.as_ptr().align_offset(PAGE_BYTES);
+        (start < PAGE_BYTES).then_some(Self {
+            block,
+            start,
+            count,
+        })
     }
-    else
+
+    /// How many pages there are.
+    #[must_use]
+    pub const fn count(&self) -> usize
     {
-        last.object_page.checked_add(last.pages) == Some(run.object_page)
-    };
-    end == run.va && last.flags == run.flags && pages_follow
+        self.count
+    }
+
+    /// The bytes of the `n` pages from page `first`; none when there are not
+    /// so many.
+    #[must_use]
+    pub fn get(&self, first: usize, n: usize) -> &[u8]
+    {
+        self.span(first, n)
+            .and_then(|(from, to)| self.block.get(from..to))
+            .unwrap_or_default()
+    }
+
+    /// The bytes of page `index`, to write; none past the last.
+    pub fn page_mut(&mut self, index: usize) -> &mut [u8]
+    {
+        self.span(index, 1)
+            .and_then(|(from, to)| self.block.get_mut(from..to))
+            .unwrap_or_default()
+    }
+
+    fn span(&self, first: usize, n: usize) -> Option<(usize, usize)>
+    {
+        let end = first.checked_add(n).filter(|end| *end <= self.count)?;
+        let at = |page: usize| page.checked_mul(PAGE_BYTES)?.checked_add(self.start);
+        Some((at(first)?, at(end)?))
+    }
+}
+
+/// Why a [`LayoutWriter`] wrote no more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteError<E>
+{
+    /// The bytes would run past the layout's pages.
+    Room,
+    /// The sink refused a page.
+    Sink(E),
+}
+
+/// The bytes of a layout as they are written, a page at a time, so procmgr
+/// holds two pages of the layout and maps none of the object's: what follows
+/// the header in order ([`Self::put`]), then the header ([`Self::finish`]),
+/// whose words are known last. A sink takes each page with its index in the
+/// object.
+pub struct LayoutWriter
+{
+    /// The layout's first page, kept for the header, then the page being
+    /// filled past it.
+    held: Pages,
+    /// The next byte's offset in the object.
+    at: u64,
+    /// Pages of the layout.
+    pages: u64,
+}
+
+impl LayoutWriter
+{
+    /// A writer of a layout of `pages` pages, at the byte after its header;
+    /// `None` when the heap refuses the two pages it holds.
+    #[must_use]
+    pub fn new(pages: u64) -> Option<Self>
+    {
+        Some(Self {
+            held: Pages::zeroed(2)?,
+            at: HEADER_BYTES as u64,
+            pages,
+        })
+    }
+
+    /// Write `bytes` after those written.
+    ///
+    /// # Errors
+    /// [`WriteError`]; the layout is not whole then.
+    pub fn put<E>(
+        &mut self,
+        mut bytes: &[u8],
+        sink: &mut impl FnMut(u64, &[u8]) -> Result<(), E>,
+    ) -> Result<(), WriteError<E>>
+    {
+        while !bytes.is_empty()
+        {
+            let index = self.at / PAGE_SIZE;
+            if index >= self.pages
+            {
+                return Err(WriteError::Room);
+            }
+            let from = usize::try_from(self.at % PAGE_SIZE).unwrap_or(PAGE_BYTES);
+            let room = self
+                .held
+                .page_mut(usize::from(index != 0))
+                .get_mut(from..)
+                .ok_or(WriteError::Room)?;
+            let n = room.len().min(bytes.len());
+            let (part, rest) = bytes.split_at(n);
+            for (slot, byte) in room.iter_mut().zip(part)
+            {
+                *slot = *byte;
+            }
+            bytes = rest;
+            self.at = self.at.saturating_add(n as u64);
+            if self.at.is_multiple_of(PAGE_SIZE) && index != 0
+            {
+                self.flush(index, sink)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the page begun, zeros over what is left of the layout's pages,
+    /// then the first page, with `header` at its start.
+    ///
+    /// # Errors
+    /// As [`Self::put`].
+    pub fn finish<E>(
+        mut self,
+        header: &Header,
+        sink: &mut impl FnMut(u64, &[u8]) -> Result<(), E>,
+    ) -> Result<(), WriteError<E>>
+    {
+        // The page being filled holds zeros past the bytes put, and nothing
+        // but zeros once it is written.
+        for index in (self.at / PAGE_SIZE).max(1)..self.pages
+        {
+            self.flush(index, sink)?;
+        }
+        header
+            .encode(self.held.page_mut(0))
+            .ok_or(WriteError::Room)?;
+        sink(0, self.held.get(0, 1)).map_err(WriteError::Sink)
+    }
+
+    /// Hand the page being filled to `sink` as page `index`, and zero it.
+    fn flush<E>(
+        &mut self,
+        index: u64,
+        sink: &mut impl FnMut(u64, &[u8]) -> Result<(), E>,
+    ) -> Result<(), WriteError<E>>
+    {
+        sink(index, self.held.get(1, 1)).map_err(WriteError::Sink)?;
+        self.held.page_mut(1).fill(0);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests
 {
     use super::*;
-    use ipc::memmgr_capture::REGION_PRIVATE;
+    use alloc::vec;
     use syscall_abi::{
         EXIT_KILLED, EXIT_VOLUNTARY, MAP_EXECUTABLE, MAP_READ, MAP_WRITABLE, THREAD_STATE_CREATED,
     };
@@ -583,30 +928,243 @@ mod tests
     const NONE: u64 = NO_OBJECT_PAGE;
 
     // Defect caught: a capture that seals the image of a process whose thread
-    // a declined fault ends under the hold as a live process's, or that fails
-    // for a thread that had exited, or had not started, before it.
+    // a declined fault ends under the hold as a live process's; that fails for
+    // a thread that had exited, or had not started, before it; or that takes a
+    // running or faulted registered thread of another address space for the
+    // process's end, so that every capture of a live process fails.
     #[test]
-    fn only_a_thread_that_ends_of_a_fault_fails_a_capture()
+    fn a_process_ends_by_its_space_or_its_main_thread_alone()
     {
         let packed = |state: u32, reason: u64| Some((u64::from(state) << 32) | reason);
-        for ending in [
-            packed(THREAD_STATE_ALIVE, 0),
-            packed(THREAD_STATE_EXITED, EXIT_FAULT_BASE),
-            packed(THREAD_STATE_EXITED, EXIT_FAULT_BASE + 14),
-            packed(THREAD_STATE_EXITED, EXIT_RUN_LIMIT),
-        ]
-        {
-            assert_eq!(unread_thread(ending), Unread::Ending, "{ending:x?}");
-        }
-        for absent in [
+        let faulted = [EXIT_FAULT_BASE, EXIT_FAULT_BASE + 14, EXIT_RUN_LIMIT]
+            .map(|reason| packed(THREAD_STATE_EXITED, reason));
+        let gone = [
             None,
             packed(THREAD_STATE_CREATED, 0),
             packed(THREAD_STATE_EXITED, EXIT_VOLUNTARY),
             packed(THREAD_STATE_EXITED, 7),
             packed(THREAD_STATE_EXITED, EXIT_KILLED),
-        ]
+        ];
+        let alive = packed(THREAD_STATE_ALIVE, 0);
+        for state in faulted.into_iter().chain(gone).chain([alive])
         {
-            assert_eq!(unread_thread(absent), Unread::Absent, "{absent:x?}");
+            for role in [Role::Main, Role::Registered]
+            {
+                for end in [None, Some(1 << 63)]
+                {
+                    assert_eq!(
+                        unread_thread(role, state, end),
+                        Unread::Ending,
+                        "{state:x?}"
+                    );
+                }
+            }
+        }
+        for state in faulted
+        {
+            assert_eq!(
+                unread_thread(Role::Main, state, Some(0)),
+                Unread::Ending,
+                "{state:x?}"
+            );
+            assert_eq!(
+                unread_thread(Role::Registered, state, Some(0)),
+                Unread::Absent,
+                "{state:x?}"
+            );
+        }
+        for state in gone
+        {
+            assert_eq!(
+                unread_thread(Role::Main, state, Some(0)),
+                Unread::Absent,
+                "{state:x?}"
+            );
+            assert_eq!(
+                unread_thread(Role::Registered, state, Some(0)),
+                Unread::Absent,
+                "{state:x?}"
+            );
+        }
+        assert_eq!(unread_thread(Role::Main, alive, Some(0)), Unread::Ending);
+        assert_eq!(
+            unread_thread(Role::Registered, alive, Some(0)),
+            Unread::Running
+        );
+    }
+
+    const MS: u64 = 1_000_000;
+
+    // Defect caught: a swap service that restores one chunk just inside each
+    // stall bound holding a capture, and a held target, for as long as the
+    // target has chunks on disk.
+    #[test]
+    fn a_swap_service_that_restores_a_chunk_now_and_then_ends_the_wait_at_the_total()
+    {
+        let mut wait = SwapWait::new(1_000, 10);
+        let (mut now, mut asks) = (5_000 * MS, 0u64);
+        while wait.goes_on(
+            if asks % 9 == 0
+            {
+                Ask::Restored
+            }
+            else
+            {
+                Ask::Stalled
+            },
+            now,
+        )
+        {
+            now += 10 * MS;
+            asks += 1;
+        }
+        assert_eq!(asks, 100);
+        // The total is spent for the next part of the capture too.
+        wait.next_part();
+        assert!(!wait.goes_on(Ask::Restored, now));
+    }
+
+    #[test]
+    fn a_swap_service_that_restores_nothing_ends_the_wait_at_the_stall_bound()
+    {
+        let mut wait = SwapWait::new(1_000_000, 3);
+        assert!(wait.goes_on(Ask::Restored, 0));
+        assert!(wait.goes_on(Ask::Stalled, 1));
+        assert!(wait.goes_on(Ask::Stalled, 2));
+        assert!(!wait.goes_on(Ask::Stalled, 3));
+        // Another chunk, in the same part, is not waited for again.
+        wait.over();
+        assert!(!wait.goes_on(Ask::Restored, 4));
+        wait.next_part();
+        assert!(wait.goes_on(Ask::Restored, 5));
+    }
+
+    #[test]
+    fn the_time_between_waits_is_not_the_swap_services()
+    {
+        let mut wait = SwapWait::new(10, 100);
+        assert!(wait.goes_on(Ask::Restored, 0));
+        assert!(wait.goes_on(Ask::Restored, 9 * MS));
+        wait.over();
+        assert!(wait.goes_on(Ask::Restored, 1_000 * MS));
+        assert!(!wait.goes_on(Ask::Restored, 1_001 * MS));
+    }
+
+    /// A chunk, and the data page of its first written page.
+    #[derive(Clone, Copy)]
+    struct Placed
+    {
+        chunk: Chunk,
+        data: u64,
+    }
+
+    /// What memmgr described of a space's regions, each list ascending.
+    #[derive(Default)]
+    struct Described
+    {
+        regions: Vec<Region>,
+        chunks: Vec<Placed>,
+        ranges: Vec<(u64, u64)>,
+    }
+
+    /// A layout with its runs as a reader finds them.
+    #[derive(Debug)]
+    struct Flat
+    {
+        regions: Vec<RegionEntry>,
+        runs: Vec<Run>,
+        layout_pages: u64,
+        data_pages: u64,
+        complete: bool,
+    }
+
+    /// A builder given `d` as memmgr describes it: each region, then its
+    /// chunks and ranges in address order.
+    fn described(d: &Described) -> Builder
+    {
+        let mut b = Builder::default();
+        for r in &d.regions
+        {
+            b.region(r).unwrap();
+            let inside = |va: u64| va >= r.va && va < r.end();
+            let mut items: Vec<(u64, Result<Placed, u64>)> = d
+                .chunks
+                .iter()
+                .filter(|p| inside(p.chunk.va))
+                .map(|p| (p.chunk.va, Ok(*p)))
+                .chain(
+                    d.ranges
+                        .iter()
+                        .filter(|(va, _)| inside(*va))
+                        .map(|&(va, pages)| (va, Err(pages))),
+                )
+                .collect();
+            items.sort_unstable_by_key(|(va, _)| *va);
+            for (va, item) in items
+            {
+                match item
+                {
+                    Ok(p) => b.chunk(&p.chunk, p.data).unwrap(),
+                    Err(pages) => b.range(va, pages).unwrap(),
+                }
+            }
+        }
+        b
+    }
+
+    /// The parts of `listed` outside the regions `regions`.
+    fn outside(listed: &[PageRun], regions: &[Region]) -> Vec<PageRun>
+    {
+        let entries: Vec<RegionEntry> = regions.iter().map(entry).collect();
+        let mut walk = Outside::default();
+        let mut out = Vec::new();
+        for run in listed
+        {
+            let mut run = *run;
+            while let Some(part) = walk.take(&entries, &mut run)
+            {
+                out.push(part);
+            }
+        }
+        out
+    }
+
+    /// The layout of `d` with the pages of `listed` outside its regions
+    /// copied from data page `first_copy` on, but those at `failed`.
+    fn layout(
+        listed: &[PageRun],
+        first_copy: u64,
+        failed: &[u64],
+        d: &Described,
+        tail_bytes: u64,
+    ) -> Flat
+    {
+        let mut b = described(d);
+        let mut data = first_copy;
+        for run in outside(listed, &d.regions)
+        {
+            if run.prot & PAGE_RUN_NO_COPY != 0
+            {
+                b.device(&run).unwrap();
+                continue;
+            }
+            for i in 0..run.pages
+            {
+                let va = run.va + i * P;
+                let page = (!failed.contains(&va)).then_some(data);
+                b.copied(va, run.prot, page).unwrap();
+                data += u64::from(page.is_some());
+            }
+        }
+        let l = b.finish(tail_bytes).unwrap();
+        let runs: Vec<Run> = l.runs().collect();
+        assert_eq!(runs.len() as u64, l.run_count());
+        Flat {
+            runs,
+            layout_pages: l.layout_pages,
+            data_pages: l.data_pages,
+            complete: l.complete,
+            regions: l.regions,
         }
     }
 
@@ -652,16 +1210,16 @@ mod tests
     }
 
     /// The layout of `d` with nothing listed outside its regions.
-    fn regions_only(d: &Described) -> Layout
+    fn regions_only(d: &Described) -> Flat
     {
-        layout(&[], 0, &[], d, 0).unwrap()
+        layout(&[], 0, &[], d, 0)
     }
 
     /// The layout invariant: runs ascending and disjoint, every page of every
     /// region covered by runs of that region alone with its protection, no
     /// run outside the regions but on a listed page, bytes in distinct object
     /// pages, and complete exactly when no run is absent.
-    fn check(l: &Layout, listed: &[PageRun])
+    fn check(l: &Flat, listed: &[PageRun])
     {
         for pair in l.runs.windows(2)
         {
@@ -723,25 +1281,178 @@ mod tests
         assert_eq!(l.complete, l.runs.iter().all(|x| x.flags & RUN_ABSENT == 0));
     }
 
+    // Defect caught: a build whose heap follows the pages of the target
+    // instead of the entries of its layout.
     #[test]
-    fn a_listing_joins_a_run_that_continues_the_last_with_its_protection()
+    fn a_page_that_continues_the_last_run_takes_no_entry()
     {
-        let mut listing = Listing::default();
-        listing
-            .push(&[listed(0x1000, 2, RW), listed(0x5000, 1, RW)])
-            .unwrap();
-        listing
-            .push(&[listed(0x6000, 3, RW), listed(0x9000, 1, PAGE_RUN_READ)])
-            .unwrap();
+        let mut b = Builder::default();
+        b.region(&region(
+            0x100_0000,
+            1 << 12,
+            RegionClass::Demand,
+            MAP_WRITABLE,
+            0,
+        ))
+        .unwrap();
+        for i in 0..256
+        {
+            let p = placed(0x100_0000 + i * 16 * P, 16, 0xFFFF, 0xFFFF, i * 16);
+            b.chunk(&p.chunk, p.data).unwrap();
+            assert_eq!(b.entries(), 2);
+        }
+        for i in 0..1_000
+        {
+            b.copied(0x1_0000 + i * P, RW, Some((1 << 12) + i)).unwrap();
+            assert_eq!(b.entries(), 3);
+        }
+        // Another protection, and a page after a gap, take one each.
+        b.copied(0x1_0000 + 1_000 * P, RX, Some(5_096)).unwrap();
+        b.copied(0x1_0000 + 1_002 * P, RX, Some(5_097)).unwrap();
+        assert_eq!(b.entries(), 5);
+        assert_eq!(copied_pages(&listed(0x1000, 7, RW)), 7);
+        assert_eq!(copied_pages(&listed(0x1000, 7, RW | PAGE_RUN_NO_COPY)), 0);
+    }
+
+    // Defect caught: a target whose layout takes procmgr's heap past any
+    // bound.
+    #[test]
+    fn a_layout_past_its_most_entries_is_refused()
+    {
+        let mut b = Builder::default();
+        // Every second page, so none joins.
+        for i in 0..ENTRIES_MAX
+        {
+            b.copied(0x1000 + 2 * i * P, RW, None).unwrap();
+        }
+        let next = 0x1000 + 2 * ENTRIES_MAX * P;
+        assert_eq!(b.copied(next, RW, None), Err(Refused::Entries));
         assert_eq!(
-            listing.runs(),
-            [
-                listed(0x1000, 2, RW),
-                listed(0x5000, 4, RW),
-                listed(0x9000, 1, PAGE_RUN_READ)
-            ]
+            b.region(&region(next, 1, RegionClass::Zero, RW, 0)),
+            Err(Refused::Entries)
         );
-        assert_eq!(listing.copied_pages(), 7);
+        // A page that joins the last run still fits, and the layout stands.
+        b.copied(next - P, RW, None).unwrap();
+        let l = b.finish(0).unwrap();
+        assert_eq!(l.run_count(), ENTRIES_MAX);
+
+        let mut b = Builder::default();
+        b.region(&region(0x1000, 1 << 32, RegionClass::Demand, RW, 0))
+            .unwrap();
+        // Two runs a chunk: its first page, and the zero pages after it.
+        let mut refused = None;
+        for i in 0..ENTRIES_MAX
+        {
+            let p = placed(0x1000 + i * 16 * P, 16, 1, 1, i);
+            if let Err(e) = b.chunk(&p.chunk, p.data)
+            {
+                refused = Some((i, e));
+                break;
+            }
+        }
+        assert_eq!(refused, Some((ENTRIES_MAX / 2 - 1, Refused::Entries)));
+    }
+
+    #[test]
+    fn a_descriptor_out_of_order_is_refused_and_a_repeated_region_adds_nothing()
+    {
+        let mut b = Builder::default();
+        let r = region(0x10000, 32, RegionClass::Demand, RW, 0);
+        b.region(&r).unwrap();
+        b.region(&r).unwrap();
+        assert_eq!(b.regions().len(), 1);
+        assert_eq!(
+            b.region(&region(0x10000, 16, RegionClass::Demand, RW, 0)),
+            Err(Refused::Order)
+        );
+        assert_eq!(
+            b.region(&region(0x20000, 16, RegionClass::Demand, RW, 0)),
+            Err(Refused::Order)
+        );
+        b.range(0x10000, 16).unwrap();
+        assert_eq!(b.range(0x10000, 16), Err(Refused::Order));
+        assert_eq!(
+            b.chunk(&placed(0x18000, 16, 1, 1, 0).chunk, 0),
+            Err(Refused::Order)
+        );
+        b.chunk(&placed(0x20000, 16, 1, 1, 0).chunk, 0).unwrap();
+        b.region(&region(0x30000, 16, RegionClass::Demand, RW, 0))
+            .unwrap();
+    }
+
+    /// The bytes a [`LayoutWriter`] of `pages` pages hands on for `parts`
+    /// after `header`, each page once.
+    fn written(pages: u64, header: &Header, parts: &[&[u8]]) -> Result<Vec<u8>, WriteError<()>>
+    {
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; usize::try_from(pages).unwrap()];
+        let mut sink = |index: u64, page: &[u8]| {
+            let slot = &mut out[usize::try_from(index).unwrap()];
+            assert!(slot.is_none(), "page {index} written twice");
+            *slot = Some(page.to_vec());
+            Ok(())
+        };
+        let mut w = LayoutWriter::new(pages).unwrap();
+        for part in parts
+        {
+            w.put(part, &mut sink)?;
+        }
+        w.finish(header, &mut sink)?;
+        Ok(out.into_iter().flat_map(|p| p.unwrap()).collect())
+    }
+
+    // Defect caught: a layout with an entry torn at a page's end, or a page of
+    // it left as the account granted it.
+    #[test]
+    fn a_layout_is_written_whole_across_its_pages()
+    {
+        let header = Header {
+            flags: 0,
+            layout_pages: 4,
+            data_pages: 0,
+            region_count: 0,
+            run_count: 200,
+            image: procmgr_snapshot::Image {
+                hash: [9; 64],
+                len: 1,
+            },
+            load_bias: 7,
+            thread_count: 0,
+            thread_bytes: 0,
+        };
+        // Entries of 32 bytes after a header of 152 straddle every page end.
+        let entries: Vec<Run> = (0..200)
+            .map(|i| run(0x1000 * (i + 1), 1, RW, 0x0101_0101 * (i + 1)))
+            .collect();
+        let bytes: Vec<[u8; 32]> = entries.iter().map(Run::to_bytes).collect();
+        let parts: Vec<&[u8]> = bytes.iter().map(|b| &b[..]).collect();
+        let out = written(4, &header, &parts).unwrap();
+        assert_eq!(Header::decode(&out), Some(header));
+        for (i, e) in entries.iter().enumerate()
+        {
+            assert_eq!(Run::decode(&out, 0, i), Some(*e));
+        }
+        // Zeros to the end of the last page.
+        assert!(out[HEADER_BYTES + 200 * 32..].iter().all(|&b| b == 0));
+        assert_eq!(out.len(), 4 * PAGE_BYTES);
+        // One part may cover more than a page, and end on one's boundary.
+        let fill = vec![5u8; 2 * PAGE_BYTES - HEADER_BYTES];
+        let out = written(2, &header, &[&fill]).unwrap();
+        assert!(out[HEADER_BYTES..].iter().all(|&b| b == 5));
+        assert_eq!(written(2, &header, &[&fill, &[1]]), Err(WriteError::Room));
+    }
+
+    #[test]
+    fn pages_lie_on_a_page_boundary_one_after_another()
+    {
+        let mut pages = Pages::zeroed(3).unwrap();
+        assert_eq!(pages.count(), 3);
+        pages.page_mut(1).fill(7);
+        let all = pages.get(0, 3);
+        assert_eq!(all.len(), 3 * PAGE_BYTES);
+        assert!(all.as_ptr().addr().is_multiple_of(PAGE_BYTES));
+        assert_eq!(all[PAGE_BYTES - 1..=PAGE_BYTES], [0, 7]);
+        assert_eq!(pages.get(1, 1), [7u8; PAGE_BYTES]);
+        assert!(pages.get(2, 2).is_empty() && pages.page_mut(3).is_empty());
     }
 
     #[test]
@@ -764,8 +1475,7 @@ mod tests
                 listed(0x40000, 1, RW | PAGE_RUN_NO_COPY),
             ],
             &regions,
-        )
-        .unwrap();
+        );
         assert_eq!(
             out,
             [
@@ -774,7 +1484,7 @@ mod tests
                 listed(0x40000, 1, RW | PAGE_RUN_NO_COPY)
             ]
         );
-        assert_eq!(copied_pages(&out), 6);
+        assert_eq!(out.iter().map(copied_pages).sum::<u64>(), 6);
     }
 
     #[test]
@@ -784,7 +1494,7 @@ mod tests
             listed(0x1000, 4, RW),
             listed(0x5000, 2, RW | PAGE_RUN_NO_COPY),
         ];
-        let l = layout(&listing, 0, &[0x2000, 0x3000], &Described::default(), 0).unwrap();
+        let l = layout(&listing, 0, &[0x2000, 0x3000], &Described::default(), 0);
         assert_eq!(
             l.runs,
             [
@@ -1028,8 +1738,8 @@ mod tests
             ..Described::default()
         };
         let listing = [listed(0x1000, 2, RW), listed(0x10000, 3, RW)];
-        let out = outside(&listing, &d.regions).unwrap();
-        let l = layout(&out, 3, &[], &d, 0).unwrap();
+        let out = outside(&listing, &d.regions);
+        let l = layout(&out, 3, &[], &d, 0);
         assert_eq!(
             l.runs,
             [
@@ -1055,7 +1765,7 @@ mod tests
                 )
             })
             .collect();
-        let l = layout(&runs, 0, &[], &Described::default(), 0).unwrap();
+        let l = layout(&runs, 0, &[], &Described::default(), 0);
         assert_eq!(l.layout_pages, 2);
         assert_eq!(l.runs.first().map(|r| r.object_page), Some(2));
         assert_eq!(l.runs.last().map(|r| r.object_page), Some(126));
@@ -1068,9 +1778,9 @@ mod tests
         // byte more takes a second layout page, and moves the run's bytes.
         let listing = [listed(0x1000, 2, RW)];
         let room = P - (procmgr_snapshot::HEADER_BYTES + procmgr_snapshot::ENTRY_BYTES) as u64;
-        let l = layout(&listing, 0, &[], &Described::default(), room).unwrap();
+        let l = layout(&listing, 0, &[], &Described::default(), room);
         assert_eq!((l.layout_pages, l.runs[0].object_page), (1, 1));
-        let l = layout(&listing, 0, &[], &Described::default(), room + 1).unwrap();
+        let l = layout(&listing, 0, &[], &Described::default(), room + 1);
         assert_eq!((l.layout_pages, l.runs[0].object_page), (2, 2));
         assert_eq!(l.data_pages, 2);
     }
@@ -1154,15 +1864,15 @@ mod tests
                 }
                 va += pages * P;
             }
-            let out = outside(&listing, &d.regions).unwrap();
+            let out = outside(&listing, &d.regions);
             let failed: Vec<u64> = out
                 .iter()
                 .filter(|_| rng.next(4) == 0)
                 .map(|r| r.va)
                 .collect();
-            let l = layout(&out, data, &failed, &d, 0).unwrap();
+            let l = layout(&out, data, &failed, &d, 0);
             check(&l, &listing);
-            let copied = copied_pages(&out) - failed.len() as u64;
+            let copied = out.iter().map(copied_pages).sum::<u64>() - failed.len() as u64;
             assert_eq!(l.data_pages, data + copied);
         }
     }

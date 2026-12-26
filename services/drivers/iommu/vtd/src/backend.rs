@@ -946,10 +946,12 @@ impl Backend for Vtd
         }
     }
 
-    /// An adopting backend requires every unit's remapping table pointer to
-    /// be the one this call would write (the table's address, its size,
-    /// and the destination width), so the dead instance's entries stay
-    /// live through the replay.
+    /// Until its commit, an adopting backend requires every unit's remapping
+    /// table pointer to be the one this call would write (the table's
+    /// address, its size, and the destination width), so the dead instance's
+    /// entries stay live through the replay. Once committed with no table set
+    /// up, every unit's remapping is off ([`Self::settle_remapping`]), and
+    /// the table is a new one ([`Start::adopts_table`]).
     fn remap_enable(
         &mut self,
         entries: u32,
@@ -971,39 +973,33 @@ impl Backend for Vtd
             entries,
             extended: extended && self.units.iter().all(|u| u.ecap & regs::ECAP_EIM != 0),
         };
-        match self.start
+        if self.start.adopts_table(self.committed)
         {
-            Start::Reset =>
+            let irta = remap::irta(table.base, entries, table.extended);
+            if self
+                .units
+                .iter()
+                .any(|u| u.read32(regs::GSTS) & regs::G_IRE == 0 || u.read64(regs::IRTA) != irta)
             {
-                self.zero_pages(table.base, pages);
-                for unit in 0..self.units.len()
-                {
-                    if let Err(e) = self.remap_unit(unit, table, entries)
-                    {
-                        // A unit left remapping is the error to report.
-                        return Err(self.remap_disable().err().unwrap_or(e));
-                    }
-                }
+                return Err(BackendError::Invalid);
             }
-            Start::Adopt =>
+            let words = usize::try_from(entries.div_ceil(64)).map_err(|_| BackendError::Invalid)?;
+            let mut touched = Vec::new();
+            touched
+                .try_reserve_exact(words)
+                .map_err(|_| BackendError::OutOfMemory)?;
+            touched.resize(words, 0);
+            self.touched = touched;
+        }
+        else
+        {
+            self.zero_pages(table.base, pages);
+            for unit in 0..self.units.len()
             {
-                let irta = remap::irta(table.base, entries, table.extended);
-                if self.units.iter().any(|u| {
-                    u.read32(regs::GSTS) & regs::G_IRE == 0 || u.read64(regs::IRTA) != irta
-                })
+                if let Err(e) = self.remap_unit(unit, table, entries)
                 {
-                    return Err(BackendError::Invalid);
-                }
-                if !self.committed
-                {
-                    let words =
-                        usize::try_from(entries.div_ceil(64)).map_err(|_| BackendError::Invalid)?;
-                    let mut touched = Vec::new();
-                    touched
-                        .try_reserve_exact(words)
-                        .map_err(|_| BackendError::OutOfMemory)?;
-                    touched.resize(words, 0);
-                    self.touched = touched;
+                    // A unit left remapping is the error to report.
+                    return Err(self.remap_disable().err().unwrap_or(e));
                 }
             }
         }

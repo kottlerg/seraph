@@ -123,7 +123,9 @@ pub const MAP_MSI: u64 = 8;
 /// turns remapping off again with it when the kernel does not take the
 /// remappable formats. A restarted driver finds remapping on from the
 /// table and adopts it as it stands, interrupts still delivered through
-/// its entries. A request with no answer can have turned remapping on;
+/// its entries, for a request made before its [`COMMIT`]; one made after,
+/// the boot's first when the earlier instance died before it, sets a new
+/// table up. A request with no answer can have turned remapping on;
 /// devmgr then sets no table up again, and the restarted driver's
 /// [`COMMIT`] turns remapping off.
 ///
@@ -144,8 +146,8 @@ pub const MAP_MSI: u64 = 8;
 /// short table cap, a table already set up, units that translate more
 /// than one PCI segment (an entry names its requester by a source ID
 /// with no segment), an IOMMU family or unit that does not remap
-/// interrupts, or a restarted driver whose units do not remap from the
-/// table given.
+/// interrupts, or a restarted driver, before its [`COMMIT`], whose units
+/// do not remap from the table given.
 pub const REMAP_SETUP: u64 = 9;
 /// Make one entry of the remapping table deliver to a CPU's vector for
 /// one requester, replacing what it held; the reply follows the

@@ -47,11 +47,12 @@ The driver runs the units in legacy translation mode:
   address.
 
 Restart. A driver devmgr restarts adopts each unit (`FLAG_ADOPT`): the unit must be translating from
-its anchor in legacy mode, and the backend waits for the dead instance's invalidation queue to
-drain and replaces it with its own (`QIE` off and on again, translation and interrupt remapping
-left on), then builds devmgr's replayed domains under a staging root table. `REMAP_SETUP` requires
-each unit to remap from the table given, in the destination width a setup would give, and adopts the
-table with its entries as they stand; `REMAP_SET` and `REMAP_CLEAR` record the entry they touch.
+its anchor in legacy mode, and the backend waits for the dead instance's invalidation queue to drain
+and replaces it with its own (`QIE` off and on again, translation and interrupt remapping left on),
+then builds devmgr's replayed domains under a staging root table. Before the commit `REMAP_SETUP`
+requires each unit to remap from the table given, in the destination width a setup would give, and
+adopts the table with its entries as they stand; after a commit that turned remapping off, it sets a
+new table up, as on a boot instance; `REMAP_SET` and `REMAP_CLEAR` record the entry they touch.
 `COMMIT` copies each staged root entry into the anchor, one aligned 64-bit store (a legacy root
 entry's upper word is reserved zero, and the context table it names holds the same domain IDs and
 ranges), runs the context-cache and then the IOTLB global invalidations, draining reads and writes,

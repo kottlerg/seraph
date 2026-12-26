@@ -15,9 +15,9 @@
 
 extern crate alloc;
 
-use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
+use firmware_tables::EcamLocation;
 use ipc::devmgr_labels::{PRT_NO_ROUTE, WINDOW_BUS, WINDOW_IO, WINDOW_MEMORY};
 
 use crate::aml::CrsResource;
@@ -43,6 +43,13 @@ pub const CONFIG_WRITE_FLOOR: u64 = 0x40;
 pub const CONFIG_SPACE_LEN: u64 = 0x1000;
 /// The devices of one bus.
 pub const PRT_DEVICES: usize = 32;
+/// The memory pages devmgr keeps for acpid's region grants, each one
+/// capability slot and one [`Grants`] entry for the boot: 4 MiB of registers,
+/// far above what the operation regions of a real firmware name.
+pub const MAX_REGION_PAGES: usize = 1024;
+/// The host bridges devmgr records for acpid: as many as one PCI segment has
+/// buses, where a machine has a few.
+pub const MAX_HOST_BRIDGES: usize = 256;
 
 // ── Ranges and region grants ──────────────────────────────────────────
 
@@ -226,9 +233,32 @@ pub fn region_refusal(
         .or_else(|| facs.and_then(refused(Holder::Facs)))
 }
 
+/// What a memory page devmgr is to keep for acpid is asked for by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageUse
+{
+    /// An operation region, at any page acpid names.
+    Region,
+    /// A register the FADT names, of which it has three at most.
+    Register,
+}
+
+/// Why devmgr keeps no further page for acpid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoRoom
+{
+    /// It keeps [`MAX_REGION_PAGES`] already.
+    Full,
+    /// Its `CSpace` is short of its headroom.
+    Headroom,
+    /// The table of kept grants cannot grow.
+    Memory,
+}
+
 /// The memory grants devmgr keeps for acpid: each carved range and the cap
 /// over it, so a range granted once is granted again, as a derivation, to an
-/// acpid that restarts, instead of being lost to the first one's exit.
+/// acpid that restarts, instead of being lost to the first one's exit. They
+/// are at most [`MAX_REGION_PAGES`] and the pages of the FADT's registers.
 pub struct Grants<S>
 {
     kept: Vec<(Range, S)>,
@@ -261,16 +291,49 @@ impl<S: Copy> Grants<S>
             .find(|(range, _)| range.contains(want))
     }
 
-    /// Keep `slot` as the cap over `range`.
+    /// Room for one more page, asked for by `page`: taken before the page is
+    /// carved, so a page devmgr carves is one it keeps. `hold` holds devmgr's
+    /// `CSpace` headroom, and returns whether it is held; a register's page
+    /// does not ask it, since a repeat adds none.
     ///
     /// # Errors
-    /// Returns the allocation error when the table cannot grow; nothing is
-    /// kept, and the caller still holds the cap.
-    pub fn keep(&mut self, range: Range, slot: S) -> Result<(), TryReserveError>
+    /// Returns [`NoRoom`] when devmgr keeps no further page.
+    pub fn room(
+        &mut self,
+        page: PageUse,
+        hold: impl FnOnce() -> bool,
+    ) -> Result<Room<'_, S>, NoRoom>
     {
-        self.kept.try_reserve(1)?;
+        if page == PageUse::Region
+        {
+            if self.kept.len() >= MAX_REGION_PAGES
+            {
+                return Err(NoRoom::Full);
+            }
+            if !hold()
+            {
+                return Err(NoRoom::Headroom);
+            }
+        }
+        self.kept.try_reserve(1).map_err(|_| NoRoom::Memory)?;
+        Ok(Room {
+            kept: &mut self.kept,
+        })
+    }
+}
+
+/// Room for one page in [`Grants`], reserved.
+pub struct Room<'a, S>
+{
+    kept: &'a mut Vec<(Range, S)>,
+}
+
+impl<S> Room<'_, S>
+{
+    /// Keep `slot` as the cap over `range`.
+    pub fn keep(self, range: Range, slot: S)
+    {
         self.kept.push((range, slot));
-        Ok(())
     }
 }
 
@@ -628,6 +691,29 @@ impl BridgeRoutes
     }
 }
 
+/// A host bridge's root bus an ECAM window devmgr scanned decodes, so one
+/// whose functions can have device records: the only bus devmgr records a
+/// bridge on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostBus
+{
+    segment: u16,
+    bus: u8,
+}
+
+impl HostBus
+{
+    /// `bus` of `segment`, when one of `windows` decodes it.
+    #[must_use]
+    pub fn decoded(windows: &[EcamLocation], segment: u16, bus: u8) -> Option<Self>
+    {
+        windows
+            .iter()
+            .any(|w| w.segment == segment && (w.start_bus..=w.end_bus).contains(&bus))
+            .then_some(Self { segment, bus })
+    }
+}
+
 /// How devmgr took a push.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Push
@@ -643,8 +729,9 @@ pub enum Push
 }
 
 /// The bridges acpid pushed results for: the host bridges, in segment, then
-/// bus order, and the PCI-to-PCI bridges whose `_PRT` it pushed, in address
-/// order.
+/// bus order, at most [`MAX_HOST_BRIDGES`], each made by its first push that
+/// passed its check, and the PCI-to-PCI bridges whose `_PRT` it pushed, in
+/// address order, each the address of a device record.
 #[derive(Default)]
 pub struct Bridges
 {
@@ -746,10 +833,12 @@ impl Bridges
         self.below.get_mut(at)
     }
 
-    /// The bridge at `(segment, bus)`, made with nothing held when absent;
-    /// `None` when a new bridge cannot be recorded.
-    fn entry(&mut self, segment: u16, bus: u8) -> Option<&mut Bridge>
+    /// The bridge on `host`, made with nothing held when absent; `None` when
+    /// a new bridge cannot be recorded: [`MAX_HOST_BRIDGES`] are, or the list
+    /// cannot grow.
+    fn entry(&mut self, host: HostBus) -> Option<&mut Bridge>
     {
+        let HostBus { segment, bus } = host;
         let at = match self
             .list
             .binary_search_by_key(&(segment, bus), |b| (b.segment, b.bus))
@@ -757,6 +846,10 @@ impl Bridges
             Ok(at) => at,
             Err(at) =>
             {
+                if self.list.len() >= MAX_HOST_BRIDGES
+                {
+                    return None;
+                }
                 self.list.try_reserve(1).ok()?;
                 self.list.insert(
                     at,
@@ -778,29 +871,28 @@ impl Bridges
     /// Take the bridge's `_OSC` result: the first is kept for the boot.
     ///
     /// `None` when a new bridge cannot be recorded; nothing is held then.
-    pub fn push_osc(&mut self, segment: u16, bus: u8, osc: Osc) -> Option<Push>
+    pub fn push_osc(&mut self, host: HostBus, osc: Osc) -> Option<Push>
     {
-        let bridge = self.entry(segment, bus)?;
+        let bridge = self.entry(host)?;
         Some(keep(&mut bridge.osc, osc))
     }
 
     /// Take the bridge's `_CRS` windows, checked against `functions` (the
     /// device records, removed ones left out) and the boot `apertures`
     /// (`(base, end)`): the first that pass are kept for the boot
-    /// ([`check_windows`]).
+    /// ([`check_windows`]). A refused push records no bridge.
     ///
     /// `None` when a new bridge cannot be recorded; nothing is held then.
     pub fn push_windows<'a>(
         &mut self,
-        segment: u16,
-        bus: u8,
+        host: HostBus,
         windows: Vec<Window>,
         functions: impl Iterator<Item = &'a PciDevice> + Clone,
         apertures: &[(u64, u64)],
     ) -> Option<Push>
     {
-        let bridge = self.entry(segment, bus)?;
-        if let Some(held) = &bridge.windows
+        let HostBus { segment, bus } = host;
+        if let Some(held) = self.find(segment, bus).and_then(|b| b.windows.as_ref())
         {
             return Some(
                 if held.value == windows
@@ -817,7 +909,7 @@ impl Bridges
         {
             Ok(covered) =>
             {
-                bridge.windows = Some(Held {
+                self.entry(host)?.windows = Some(Held {
                     value: windows,
                     covered,
                 });
@@ -827,21 +919,21 @@ impl Bridges
         }
     }
 
-    /// Take a `_PRT` of `mode` under the host bridge at `(segment, bus)`:
-    /// its root bus's when `bridge` is `None`, else that of the PCI-to-PCI
-    /// bridge at `bridge`, which must be one of `records` (every record,
-    /// for the walk up from each function) in the same segment. It is checked
-    /// by `rule` against `functions` (the records, removed ones left out)
-    /// whose interrupt it routes ([`intx_route`], this bridge counted as
-    /// pushed): those on the host bridge's buses ([`Bridge::buses`]) routed on
-    /// its root bus, or those routed on this bridge's secondary bus;
-    /// `expected` gives the line devmgr gives a function. The first that
-    /// passes is kept for the boot ([`check_prt`]). A host bridge's table
-    /// that comes before its windows, or a table that comes before the same
-    /// bridge's table of `rule`'s earlier mode, is refused
-    /// ([`Disagreement::Order`]). A PCI-to-PCI bridge is recorded at its
-    /// first push whatever the check finds, so that the functions below it are
-    /// routed by its tables alone ([`Bridges::line`]).
+    /// Take a `_PRT` of `mode` under the host bridge on `host`: its root bus's
+    /// when `bridge` is `None`, else that of the PCI-to-PCI bridge at `bridge`,
+    /// which must be one of `records` (every record, for the walk up from each
+    /// function) in the same segment. It is checked by `rule` against
+    /// `functions` (the records, removed ones left out) whose interrupt it
+    /// routes ([`intx_route`], this bridge counted as pushed): those on the
+    /// host bridge's buses ([`Bridge::buses`]) routed on its root bus, or those
+    /// routed on this bridge's secondary bus; `expected` gives the line devmgr
+    /// gives a function. The first that passes is kept for the boot
+    /// ([`check_prt`]). A host bridge's table that comes before its windows,
+    /// which records no bridge, or a table that comes before the same bridge's
+    /// table of `rule`'s earlier mode, is refused ([`Disagreement::Order`]). A
+    /// PCI-to-PCI bridge is recorded at its first push whatever the check
+    /// finds, so that the functions below it are routed by its tables alone
+    /// ([`Bridges::line`]).
     ///
     /// `None` when a new bridge cannot be recorded; nothing is held then.
     #[expect(
@@ -851,8 +943,7 @@ impl Bridges
     )]
     pub fn push_prt<'a>(
         &mut self,
-        segment: u16,
-        bus: u8,
+        host: HostBus,
         bridge: Option<Address>,
         mode: PrtMode,
         table: &PrtTable,
@@ -862,32 +953,31 @@ impl Bridges
         expected: impl Fn(&PciDevice) -> Option<u32>,
     ) -> Option<Push>
     {
-        match bridge
+        let HostBus { segment, bus } = host;
+        if let Some(at) = bridge
         {
-            None =>
+            let configured = at.0 == segment
+                && records.iter().any(|d| {
+                    address(d) == at
+                        && d.bridge_buses
+                            .is_some_and(|(secondary, _)| secondary > d.bus)
+                });
+            if !configured
             {
-                self.entry(segment, bus)?;
+                return Some(Push::Refused(Disagreement::NotBridge));
             }
-            Some(at) =>
-            {
-                let configured = at.0 == segment
-                    && records.iter().any(|d| {
-                        address(d) == at
-                            && d.bridge_buses
-                                .is_some_and(|(secondary, _)| secondary > d.bus)
-                    });
-                if !configured
-                {
-                    return Some(Push::Refused(Disagreement::NotBridge));
-                }
-                self.below_entry(at)?;
-            }
+            self.below_entry(at)?;
         }
         let (held, earlier, buses) = match bridge
         {
             None =>
             {
-                let b = self.find(segment, bus)?;
+                // Its first record is made by its windows.
+                let Some(b) = self.find(segment, bus)
+                else
+                {
+                    return Some(Push::Refused(Disagreement::Order));
+                };
                 (b.prt(mode), rule.after.map(|m| b.prt(m)), b.buses())
             }
             Some(at) =>
@@ -936,7 +1026,7 @@ impl Bridges
         let checked = check_prt(table, routed_here, expected);
         let slot = match bridge
         {
-            None => self.entry(segment, bus)?.prt_mut(mode),
+            None => self.entry(host)?.prt_mut(mode),
             Some(at) => self.below_entry(at)?.prt_mut(mode),
         };
         match checked
@@ -1096,6 +1186,13 @@ mod tests
     use crate::binding::{RecordKeys, container};
     use crate::scan::MAX_BARS;
     use virtio_core::VirtioPciStartupInfo;
+
+    /// The host bridges of the tests, on bus 0 and bus 0x80 of segment 0.
+    const HOST: HostBus = HostBus { segment: 0, bus: 0 };
+    const HOST_80: HostBus = HostBus {
+        segment: 0,
+        bus: 0x80,
+    };
 
     fn function(at: Address, pin: u8) -> PciDevice
     {
@@ -1319,13 +1416,66 @@ mod tests
     {
         let mut grants = Grants::new();
         assert_eq!(grants.within(&memory(0x1000, 0x2000)), None);
-        assert_eq!(grants.keep(memory(0x1000, 0x3000), 7u64), Ok(()));
+        assert_eq!(
+            keep_page(&mut grants, PageUse::Region, memory(0x1000, 0x3000)),
+            Ok(())
+        );
         assert_eq!(
             grants.within(&memory(0x2000, 0x3000)),
             Some((memory(0x1000, 0x3000), 7))
         );
         assert_eq!(grants.within(&memory(0x2000, 0x4000)), None);
         assert_eq!(grants.within(&io(0x1000, 0x2000)), None);
+    }
+
+    /// Keep the cap 7 over `range`, with the headroom held.
+    fn keep_page(grants: &mut Grants<u64>, page: PageUse, range: Range) -> Result<(), NoRoom>
+    {
+        grants.room(page, || true).map(|room| room.keep(range, 7))
+    }
+
+    // Defect caught: an acpid that names one page after another growing
+    // devmgr's kept capabilities for the whole boot.
+    #[test]
+    fn region_pages_are_kept_up_to_their_bound_and_registers_beside_them()
+    {
+        let page = |n: usize| {
+            let base = u64::try_from(n).unwrap() * PAGE_SIZE;
+            memory(base, base + PAGE_SIZE)
+        };
+        let mut grants = Grants::new();
+        for n in 0..MAX_REGION_PAGES
+        {
+            assert_eq!(keep_page(&mut grants, PageUse::Region, page(n)), Ok(()));
+        }
+        let past = page(MAX_REGION_PAGES);
+        assert_eq!(
+            keep_page(&mut grants, PageUse::Region, past),
+            Err(NoRoom::Full)
+        );
+        assert_eq!(grants.within(&past), None);
+        assert_eq!(
+            grants.within(&page(3)),
+            Some((page(3), 7)),
+            "a kept page is still served"
+        );
+        assert_eq!(keep_page(&mut grants, PageUse::Register, past), Ok(()));
+    }
+
+    #[test]
+    fn a_short_cspace_keeps_no_region_page_and_still_keeps_a_register()
+    {
+        let mut grants: Grants<u64> = Grants::new();
+        assert!(matches!(
+            grants.room(PageUse::Region, || false),
+            Err(NoRoom::Headroom)
+        ));
+        let room = grants.room(PageUse::Register, || panic!("a register does not ask"));
+        room.unwrap().keep(memory(0x1000, 0x2000), 7);
+        assert_eq!(
+            grants.within(&memory(0x1000, 0x2000)),
+            Some((memory(0x1000, 0x2000), 7))
+        );
     }
 
     #[test]
@@ -1506,8 +1656,7 @@ mod tests
         // Before the windows, no table is taken.
         assert_eq!(
             bridges.push_prt(
-                0,
-                0,
+                HOST,
                 None,
                 PrtMode::PicMode,
                 &pic,
@@ -1520,13 +1669,12 @@ mod tests
         );
         let windows = vec![window(WindowKind::Bus, 0, 0x100)];
         assert_eq!(
-            bridges.push_windows(0, 0, windows, functions.iter(), &APERTURES),
+            bridges.push_windows(HOST, windows, functions.iter(), &APERTURES),
             Some(Push::Kept)
         );
         let mut push = |mode, table: &PrtTable, rule| {
             bridges.push_prt(
-                0,
-                0,
+                HOST,
                 None,
                 mode,
                 table,
@@ -1609,8 +1757,7 @@ mod tests
         // takes no table.
         assert_eq!(
             bridges.push_prt(
-                0,
-                0,
+                HOST,
                 None,
                 PrtMode::Routes,
                 &routes,
@@ -1624,13 +1771,12 @@ mod tests
 
         let windows = vec![window(WindowKind::Bus, 0, 0x100)];
         assert_eq!(
-            bridges.push_windows(0, 0, windows, functions.iter(), &APERTURES),
+            bridges.push_windows(HOST, windows, functions.iter(), &APERTURES),
             Some(Push::Kept)
         );
         assert_eq!(
             bridges.push_prt(
-                0,
-                0,
+                HOST,
                 None,
                 PrtMode::Routes,
                 &table(&[(4, 1, 33)]),
@@ -1647,8 +1793,7 @@ mod tests
         );
         assert_eq!(
             bridges.push_prt(
-                0,
-                0,
+                HOST,
                 None,
                 PrtMode::Routes,
                 &routes,
@@ -1692,15 +1837,14 @@ mod tests
 
         let windows = vec![window(WindowKind::Bus, 0, 0x100)];
         assert_eq!(
-            bridges.push_windows(0, 0, windows, functions.iter(), &APERTURES),
+            bridges.push_windows(HOST, windows, functions.iter(), &APERTURES),
             Some(Push::Kept)
         );
         // Windows alone: no table to route by.
         assert_eq!(line(&bridges, PrtMode::PicMode, &leaf), None);
         assert_eq!(
             bridges.push_prt(
-                0,
-                0,
+                HOST,
                 None,
                 PrtMode::PicMode,
                 &pic,
@@ -1769,8 +1913,7 @@ mod tests
     {
         let programmed = |f: &PciDevice| (f.irq_line != 0).then(|| u32::from(f.irq_line));
         bridges.push_prt(
-            0,
-            0,
+            HOST,
             at,
             mode,
             table,
@@ -1856,7 +1999,7 @@ mod tests
         let root_pic = table(&[(0x1C, 1, 10), (0x1C, 2, 11), (0x1C, 3, 10), (0x1C, 4, 11)]);
         let windows = vec![window(WindowKind::Bus, 0, 0x100)];
         assert_eq!(
-            bridges.push_windows(0, 0, windows, records.iter(), &APERTURES),
+            bridges.push_windows(HOST, windows, records.iter(), &APERTURES),
             Some(Push::Kept)
         );
         assert_eq!(
@@ -1903,6 +2046,90 @@ mod tests
         assert_eq!(line(&bridges, &deep), Some(6));
     }
 
+    // Defect caught: a bridge recorded for every (segment, bus) pair acpid
+    // names, decoded by no window.
+    #[test]
+    fn a_host_bus_is_one_an_ecam_window_decodes()
+    {
+        let ecam = |segment, start_bus, end_bus| EcamLocation {
+            phys_base: 0xB000_0000,
+            size: (u64::from(end_bus - start_bus) + 1) << 20,
+            segment,
+            start_bus,
+            end_bus,
+        };
+        let windows = [ecam(0, 0, 0x3F), ecam(2, 0x80, 0xFF)];
+        for (segment, bus, decoded) in [
+            (0, 0, true),
+            (0, 0x3F, true),
+            (0, 0x40, false),
+            (1, 0, false),
+            (2, 0x7F, false),
+            (2, 0xFF, true),
+        ]
+        {
+            assert_eq!(
+                HostBus::decoded(&windows, segment, bus).is_some(),
+                decoded,
+                "{segment}:{bus}"
+            );
+        }
+        assert_eq!(HostBus::decoded(&[], 0, 0), None);
+    }
+
+    // Defect caught: the table of host bridges growing past its bound.
+    #[test]
+    fn host_bridges_are_recorded_up_to_their_bound()
+    {
+        let osc = Osc {
+            evaluated: true,
+            status: 0,
+            control: 0,
+        };
+        let host = |segment, bus| HostBus { segment, bus };
+        let mut bridges = Bridges::new();
+        for bus in 0..=u8::MAX
+        {
+            assert_eq!(bridges.push_osc(host(0, bus), osc), Some(Push::Kept));
+        }
+        assert_eq!(bridges.iter().count(), MAX_HOST_BRIDGES);
+        assert_eq!(bridges.push_osc(host(1, 0), osc), None);
+        let none: [PciDevice; 0] = [];
+        let windows = vec![window(WindowKind::Bus, 0, 0x100)];
+        assert_eq!(
+            bridges.push_windows(host(1, 0), windows, none.iter(), &APERTURES),
+            None
+        );
+        assert_eq!(bridges.iter().count(), MAX_HOST_BRIDGES);
+        assert_eq!(bridges.push_osc(host(0, 7), osc), Some(Push::Same));
+    }
+
+    #[test]
+    fn a_refused_first_push_records_no_bridge()
+    {
+        let none: [PciDevice; 0] = [];
+        let mut bridges = Bridges::new();
+        let elsewhere = vec![window(WindowKind::Bus, 1, 0x100)];
+        assert_eq!(
+            bridges.push_windows(HOST, elsewhere, none.iter(), &APERTURES),
+            Some(Push::Refused(Disagreement::BusRange))
+        );
+        assert_eq!(
+            bridges.push_prt(
+                HOST,
+                None,
+                PrtMode::Routes,
+                &table(&[]),
+                PIC,
+                &none,
+                none.iter(),
+                |_| None
+            ),
+            Some(Push::Refused(Disagreement::Order))
+        );
+        assert!(bridges.get(0).is_none());
+    }
+
     #[test]
     fn the_first_result_of_each_bridge_is_kept_and_bridges_are_listed_in_address_order()
     {
@@ -1916,10 +2143,10 @@ mod tests
             ..granted
         };
         let mut bridges = Bridges::new();
-        assert_eq!(bridges.push_osc(0, 0x80, granted), Some(Push::Kept));
-        assert_eq!(bridges.push_osc(0, 0, granted), Some(Push::Kept));
-        assert_eq!(bridges.push_osc(0, 0, granted), Some(Push::Same));
-        assert_eq!(bridges.push_osc(0, 0, fewer), Some(Push::Differs));
+        assert_eq!(bridges.push_osc(HOST_80, granted), Some(Push::Kept));
+        assert_eq!(bridges.push_osc(HOST, granted), Some(Push::Kept));
+        assert_eq!(bridges.push_osc(HOST, granted), Some(Push::Same));
+        assert_eq!(bridges.push_osc(HOST, fewer), Some(Push::Differs));
         assert_eq!(
             bridges.get(0).map(|b| (b.bus, b.osc)),
             Some((0, Some(granted)))
@@ -1929,15 +2156,15 @@ mod tests
 
         let none: [PciDevice; 0] = [];
         assert_eq!(
-            bridges.push_windows(0, 0, q35_windows(), none.iter(), &APERTURES),
+            bridges.push_windows(HOST, q35_windows(), none.iter(), &APERTURES),
             Some(Push::Kept)
         );
         assert_eq!(
-            bridges.push_windows(0, 0, q35_windows(), none.iter(), &APERTURES),
+            bridges.push_windows(HOST, q35_windows(), none.iter(), &APERTURES),
             Some(Push::Same)
         );
         assert_eq!(
-            bridges.push_windows(0, 0, q35_windows()[..2].to_vec(), none.iter(), &APERTURES),
+            bridges.push_windows(HOST, q35_windows()[..2].to_vec(), none.iter(), &APERTURES),
             Some(Push::Differs)
         );
         assert_eq!(
@@ -1950,7 +2177,7 @@ mod tests
         // A refused push holds nothing: the bridge at 0x80 has no windows.
         let below = vec![window(WindowKind::Bus, 0, 0x80)];
         assert_eq!(
-            bridges.push_windows(0, 0x80, below, none.iter(), &APERTURES),
+            bridges.push_windows(HOST_80, below, none.iter(), &APERTURES),
             Some(Push::Refused(Disagreement::BusRange))
         );
         assert!(

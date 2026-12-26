@@ -23,6 +23,8 @@ use firmware::hotplug::{
 use firmware::pci_records::RecordState;
 use firmware::resource::SpanTable;
 use firmware::scan::{ConfigSpace, MAX_BARS, PciDevice};
+use firmware::turn::{HOTPLUG_JOBS, Turn};
+use restart_budget::RestartBudget;
 use std::os::seraph::thread::BuilderExt;
 use syscall_abi::PAGE_SIZE;
 
@@ -66,6 +68,11 @@ struct Candidate
     /// Whether the slot's grant has waited for devmgr's `CSpace` headroom,
     /// which is logged once.
     held_back: bool,
+    /// The add jobs of acpid that recorded a function, whose binds each add a
+    /// catalog entry kept for the boot: a slot has a budget of them, as a
+    /// driver has of its restarts, so removal and add events in turn for a
+    /// card that stays add entries no faster.
+    adds: RestartBudget,
 }
 
 /// A job the poller or acpid posts to the control thread, which runs the
@@ -242,6 +249,7 @@ impl Hotplug
                 slot,
                 grant: Grant::Waiting,
                 held_back: false,
+                adds: RestartBudget::new(),
             });
         }
         let (posted, jobs) = mpsc::channel();
@@ -472,9 +480,11 @@ impl Hotplug
         Grant::Managed
     }
 
-    /// Run every job the poller and acpid posted, in the order they were
-    /// posted, each to its end before the next: one slot's removal job posted
-    /// while its add job waits runs after it, and withdraws what it bound.
+    /// Run the jobs the poller and acpid posted, at most [`HOTPLUG_JOBS`], in
+    /// the order they were posted, each to its end before the next: one slot's
+    /// removal job posted while its add job waits runs after it, and withdraws
+    /// what it bound. Returns whether more can be posted, so the control loop
+    /// goes round without waiting.
     ///
     /// An add job records the functions behind the slot ([`add`]), then,
     /// once the drivers directory is installed, binds them in a
@@ -486,7 +496,8 @@ impl Hotplug
     /// acpid's job runs only on a slot the firmware drives, and is refused,
     /// logged, on any other. Its add job records nothing while live records
     /// lie behind the slot, as a device check of a card already recorded
-    /// does. Each acpid job ends with its reply: the functions recorded or
+    /// does, nor past the slot's budget of adds, when it is refused, logged,
+    /// `OUT_OF_RESOURCES`. Each acpid job ends with its reply: the functions recorded or
     /// removed.
     ///
     /// An add job keeps capabilities, so while devmgr's `CSpace` headroom
@@ -495,15 +506,16 @@ impl Hotplug
     /// `OUT_OF_RESOURCES`, and a managed slot's card stays unrecorded until
     /// its removal. A removal job runs whatever the headroom.
     pub fn run(
-        &self,
+        &mut self,
         registry: &Registry,
         records: &mut bind::Records,
         carve: &mut bind::Carve,
         watch: &mut settle::DriverWatch,
         ipc_buf: *mut u64,
-    )
+    ) -> bool
     {
-        while let Ok(job) = self.jobs.try_recv()
+        let mut turn = Turn::new(HOTPLUG_JOBS);
+        while let Some(job) = turn.next(|| self.jobs.try_recv().ok())
         {
             // A settle of an earlier job's batch can take the IOMMU driver's
             // death; its restart runs before this job binds or withdraws.
@@ -513,7 +525,7 @@ impl Hotplug
                 Job::Added(index, owner) => (index, owner, false),
                 Job::Removed(index, owner) => (index, owner, true),
             };
-            let Some(candidate) = self.candidates.get(index)
+            let Some(candidate) = self.candidates.get_mut(index)
             else
             {
                 owner.reply(Reply::status(errors::NO_DEVICE));
@@ -576,19 +588,22 @@ impl Hotplug
                 }
                 continue;
             }
-            run_add(&slot, &owner, registry, records, carve, watch, ipc_buf);
+            run_add(candidate, &owner, registry, records, carve, watch, ipc_buf);
         }
+        turn.spent()
     }
 }
 
-/// Run the add job of `slot`, posted by `owner`, to its reply
+/// Run the add job of `candidate`'s slot, posted by `owner`, to its reply
 /// ([`Hotplug::run`]): an acpid job records nothing while live records lie
-/// behind the slot, and any add job is refused, recording nothing, while
+/// behind the slot, and is refused once the slot's budget of them
+/// (`Candidate::adds`) is spent for its window, charged only for a job that
+/// records a function; any add job is refused, recording nothing, while
 /// devmgr's `CSpace` headroom is short and its top-up refused
-/// (`firmware::headroom::hotplug_refusal`); else [`add`], then
-/// [`bind_added`] when it recorded a function.
+/// (`firmware::headroom::hotplug_refusal`); else [`add`], then [`bind_added`]
+/// when it recorded a function.
 fn run_add(
-    slot: &Slot,
+    candidate: &mut Candidate,
     owner: &Owner,
     registry: &Registry,
     records: &mut bind::Records,
@@ -597,7 +612,9 @@ fn run_add(
     ipc_buf: *mut u64,
 )
 {
+    let slot = candidate.slot;
     let (s, b, d, f) = slot.port;
+    let mut charged = candidate.adds;
     if matches!(owner, Owner::Acpi(_))
     {
         if records.live_pci().any(|r| slot.holds(address(r)))
@@ -610,6 +627,20 @@ fn run_add(
                 f
             );
             owner.reply(Reply::success(&[0]));
+            return;
+        }
+        if !charged.try_charge(crate::now_ns())
+        {
+            std::os::seraph::log!(
+                warn: "hotplug: slot {}:{}:{}.{}: card not added, {} adds within {} s",
+                s,
+                b,
+                d,
+                f,
+                restart_budget::RESTART_BURST,
+                restart_budget::RESTART_WINDOW_NS / 1_000_000_000
+            );
+            owner.reply(Reply::status(errors::OUT_OF_RESOURCES));
             return;
         }
         std::os::seraph::log!(
@@ -633,9 +664,10 @@ fn run_add(
         owner.reply(Reply::status(code));
         return;
     }
-    let added = add(slot, records, carve.caps);
+    let added = add(&slot, records, carve.caps);
     if added > 0
     {
+        candidate.adds = charged;
         bind_added(registry, records, carve, watch, ipc_buf);
     }
     owner.reply(Reply::success(&[u64::try_from(added).unwrap_or(u64::MAX)]));

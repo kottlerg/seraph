@@ -11,7 +11,9 @@
 //! left, and the IPC receive reserve the next top-up's reply needs, stay
 //! free. Only the requests and jobs whose kept capabilities grow with
 //! requests are refused; the others keep none, or a fixed number that a
-//! repeat does not add to.
+//! repeat does not add to. acpid's `ACPI_REGION_GRANT` is refused in its job,
+//! for a memory page devmgr does not keep yet alone
+//! ([`crate::acpid::Grants::room`]).
 
 use ipc::{devmgr_dma_errors, devmgr_dma_labels, devmgr_errors, devmgr_labels};
 
@@ -19,8 +21,10 @@ use ipc::{devmgr_dma_errors, devmgr_dma_labels, devmgr_errors, devmgr_labels};
 /// short: `OUT_OF_RESOURCES` for `WATCH_CLASS`, each of which keeps a
 /// Notification; `None` for every other operation. `SET_DRIVERS_DIR` keeps
 /// two directory caps at most, the drivers directory's and the platform
-/// tables', once per boot, `BIND_DRIVERS` one while its pass is pending, and
-/// the rest keep nothing past the reply.
+/// tables', once per boot, `BIND_DRIVERS` one while its pass is pending;
+/// `ACPI_REGION_GRANT` is judged in its job, once it is known whether its page
+/// is kept already ([`crate::acpid::Grants::room`]); and the rest keep nothing
+/// past the reply, or what a repeat does not add to.
 #[must_use]
 pub fn registry_refusal(op: devmgr_labels::RegistryOp) -> Option<u64>
 {

@@ -290,7 +290,7 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 | `devmgr.shutdown` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `REGISTRY_QUERY_AUTHORITY` and `SHUTDOWN_DEVICE_AUTHORITY` (seeded by pwrmgr only) | no |
 | `devmgr.bind` | svcmgr (minted from the endowed devmgr-registry source) | client-kind `SEND\|GRANT` on devmgr's registry endpoint carrying `REGISTRY_QUERY_AUTHORITY` and `BIND_AUTHORITY`, gating `BIND_DRIVERS`, which moves a directory cap (seeded by svctest only) | no |
 | `devmgr.acpi` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `REGISTRY_QUERY_AUTHORITY` and `ACPI_AUTHORITY`, gating the labels acpid calls (seeded by acpid only) | no |
-| `devmgr.class.<stem>` | svcmgr (a `MINT_CLASS_SEND` reply, one per class file; `<stem>` is the class file's name without `.class`) | class SEND on devmgr's registry endpoint: a badge of its class kind carrying the class file's rights over the class's slot ([Device class files](service-definitions.md#device-class-files)) | no |
+| `devmgr.class.<stem>` | svcmgr (from the endowed devmgr-registry source, with the badge of a `MINT_CLASS_SEND` reply, one per class file; `<stem>` is the class file's name without `.class`) | class SEND on devmgr's registry endpoint: a badge of its class kind carrying the class file's rights over the class's slot and a holder number of the seed's own ([Device class files](service-definitions.md#device-class-files)) | no |
 | `vfsd.mount` | svcmgr (endowed `MOUNT_AUTHORITY` SEND) | client-kind SEND on vfsd's service endpoint carrying the mount right (`vfsd_labels::authority_badge`) over identity 0 (seeded by svctest and the hotplug-check disk mode) | no |
 | `vfsd.deny` | svcmgr (endowed `DENY_BADGE` SEND) | no-rights (`DENY_BADGE`: client kind, identity 1) SEND on vfsd's service endpoint, the negative-test twin (seeded by svctest only) | no |
 | `vfsd.swap` | svcmgr (endowed `SWAP_AUTHORITY` SEND) | client-kind SEND on vfsd's service endpoint carrying the swap right over identity 0, the `GET_SWAP_PARTITION` surface (seeded by swapd's recipe; by svctest's too, to drive only the request gate's refusal of `GET_SWAP_PARTITION`) | no |
@@ -796,15 +796,18 @@ missing or refused is reported and passed over, a file of the directory the inde
 reported and not read, and an index that is missing or refused leaves no class configured. The files
 are signed as the recipes are, the index under `/system/config/devmgr/classes/index`. For each file
 it sends devmgr `devmgr_labels::MINT_CLASS_SEND`, on a derivation of its endowed badge-0
-devmgr-registry source whose client badge carries `CLASS_AUTHORITY`, and publishes the class SEND
-devmgr replies with seed-only as `devmgr.class.<stem>`, `<stem>` being the file name without
+devmgr-registry source whose client badge carries `CLASS_AUTHORITY`, and publishes the class of the
+badge devmgr replies with seed-only as `devmgr.class.<stem>`, `<stem>` being the file name without
 `.class` (`ipc::published_names::DEVMGR_CLASS_PREFIX`). A service reaches a class only when its
-`seed` line names that publication. A file that cannot be parsed, or whose class devmgr refuses, is
-logged and skipped. Each report of a file or an index svcmgr does not read, a file it cannot parse,
-or a class it does not configure or publish is a line at warn naming the file's install path, and a
-pass that configures no class names the directory, as the recipes' reports do (§ Reconciliation); a
-boot that logs one fails `cargo xtask run --runs` the same way. The files are read through vfsd and
-the classes minted by devmgr, and either found dead ends the pass ([restart-protocol.md § Death
+`seed` line names that publication. svcmgr derives each seed of it from the same source, with that
+badge and a holder number it gives no other seed of the boot, a restarted instance's included, so a
+client's share of what devmgr keeps for a class is its own; the derive asks devmgr nothing. A file
+that cannot be parsed, or whose class devmgr refuses, is logged and skipped. Each report of a file
+or an index svcmgr does not read, a file it cannot parse, or a class it does not configure or
+publish is a line at warn naming the file's install path, and a pass that configures no class names
+the directory, as the recipes' reports do (§ Reconciliation); a boot that logs one fails `cargo
+xtask run --runs` the same way. The files are read through vfsd and the classes minted by devmgr,
+and either found dead ends the pass ([restart-protocol.md § Death
 detection](restart-protocol.md#death-detection)).
 
 The grammar is the `.svc` grammar: line-oriented `key = value`, `#` comments, an unknown or
@@ -823,7 +826,7 @@ differently attenuated SEND on that class under its own stem: `serial-deny.class
 The parser refuses another kind, a right the class's row does not name (a class with no row names
 none, so only `client` is read for it), a raw bit position, a right repeated, and an empty piece.
 devmgr mints the class SEND with a badge of its class kind carrying those rights over the class's
-slot (`devmgr_labels::class_badge`). The shipped classes:
+slot (`devmgr_labels::class_badge`), of holder 0. The shipped classes:
 
 | Class | `grants` |
 |---|---|

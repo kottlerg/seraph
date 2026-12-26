@@ -272,16 +272,14 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     ([svcmgr IPC interface § Label 4](../../svcmgr/docs/ipc-interface.md#label-4-query_endpoint)
     lists every name seeded so). svctest
     is the only recipe seeding it.
-  - `devmgr.class.<stem>` — one class SEND per class file of
-    `/system/config/devmgr/classes/`, minted by devmgr on `MINT_CLASS_SEND` and
-    published seed-only ([svcmgr service definitions § Device class
-    files](../../svcmgr/docs/service-definitions.md#device-class-files)):
-    `services/terminal` seeds `devmgr.class.input`, `devmgr.class.framebuffer`, and
-    `devmgr.class.serial`; timed seeds `devmgr.class.rtc`; the `debug-echo` fixture, which
-    only the `debug-port` case stages, and the GDB stub, which only the
-    `--debug-target` option of `cargo xtask run`, and
-    the `debug-port` case's GDB stub boot, stage, are the only recipes seeding
-    `devmgr.class.debug-port`.
+  - `devmgr.class.<stem>` — one class per class file of `/system/config/devmgr/classes/`, its badge
+    given by devmgr on `MINT_CLASS_SEND`, each seed a class SEND svcmgr derives from the endowed
+    source, published seed-only ([svcmgr service definitions § Device class
+    files](../../svcmgr/docs/service-definitions.md#device-class-files)): `services/terminal` seeds
+    `devmgr.class.input`, `devmgr.class.framebuffer`, and `devmgr.class.serial`; timed seeds
+    `devmgr.class.rtc`; the `debug-echo` fixture, which only the `debug-port` case stages, and the
+    GDB stub, which only the `--debug-target` option of `cargo xtask run`, and the `debug-port`
+    case's GDB stub boot, stage, are the only recipes seeding `devmgr.class.debug-port`.
   - `vfsd.mount` / `vfsd.deny` — the endowed `MOUNT_AUTHORITY`-badged and
     `DENY_BADGE`-badged SENDs on vfsd's service endpoint, published as
     they arrive; svctest is the only recipe seeding them.

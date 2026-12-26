@@ -38,8 +38,9 @@ use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 /// faults devmgr has taken for the device and `data[5]` the IOVA of the
 /// latest (`devmgr_dma_labels::DMA_FAULTS`), which, for a confined
 /// device, the fixture asks for until the copy after the unmap is
-/// counted, within [`FAULT_WAIT_MS`]. Any other reply label is a setup
-/// failure.
+/// counted, within [`FAULT_WAIT_MS`]; `data[6]` = the faults it counted
+/// before that copy, so the copy's fault is counted when `data[4]` is
+/// greater. Any other reply label is a setup failure.
 pub const DMA_PROBE: u64 = 1;
 /// How long a confined fixture asks for its faults before it replies
 /// with the count it has: past devmgr's take of the IOMMU driver's
@@ -101,7 +102,7 @@ pub const EXIT_DELAY_MS: u64 = 100;
 /// riscv64 the forged address is the interrupt file page beside the
 /// target's (the paired hart's file, its own address with bit 12
 /// flipped), and the fixture then asks for its faults as [`DMA_PROBE`]
-/// does, until one names that page. On `x86_64` it is a remappable
+/// does, until one more names that page. On `x86_64` it is a remappable
 /// message naming handle `0xFFFF`, which no remapping table holds, made
 /// only when the fixture's own message is remappable; QEMU records no
 /// requester for a fault the DMA engine's write raises, so devmgr
@@ -116,8 +117,9 @@ pub const EXIT_DELAY_MS: u64 = 100;
 /// `data[4]` = the fixture's own message address, 0 when the device is
 /// not confined or holds no MSI vector; `data[5]` = the forged address;
 /// `data[6]` = the IOMMU faults devmgr has taken for the device and
-/// `data[7]` the IOVA of the latest. Any other reply label is a setup
-/// failure.
+/// `data[7]` the IOVA of the latest; `data[8]` = the faults devmgr had
+/// taken before the forged write, 0 when it was not made. Any other reply
+/// label is a setup failure.
 pub const MSI_FORGE: u64 = 5;
 /// Start the DMA stream: map one page of the fixture's memory for the
 /// device (`devmgr_dma_labels::DMA_MAP`, as [`DMA_PROBE`] maps its page),
@@ -159,6 +161,11 @@ pub const DMA_STREAM_STOP: u64 = 8;
 /// Reply: `SUCCESS` with `caps[0]` = the copy; any other reply label is a
 /// failed derivation.
 pub const DMA_SEND_COPY: u64 = 9;
+/// Hand out a copy of the `Interrupt` cap the fixture holds, so the harness
+/// can check that it ends with the fixture's withdrawal. Request: no data.
+/// Reply: `SUCCESS` with `caps[0]` = the copy; any other reply label when the
+/// fixture holds no interrupt or none is derived.
+pub const INTERRUPT_COPY: u64 = 10;
 
 /// The operations of the test-dma protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +189,8 @@ pub enum Op
     StreamStop,
     /// [`DMA_SEND_COPY`].
     SendCopy,
+    /// [`INTERRUPT_COPY`].
+    InterruptCopy,
 }
 
 /// A row of the test-dma protocol: `op` on the whole label `opcode`, from a client
@@ -200,7 +209,7 @@ const fn row(op: Op, opcode: u64) -> Row<Op>
 }
 
 /// The endpoint's gate rows.
-const ROWS: [Row<Op>; 9] = [
+const ROWS: [Row<Op>; 10] = [
     row(Op::Probe, DMA_PROBE),
     row(Op::InterruptProbe, INTERRUPT_PROBE),
     row(Op::InterruptChurn, INTERRUPT_CHURN),
@@ -210,6 +219,7 @@ const ROWS: [Row<Op>; 9] = [
     row(Op::StreamCount, DMA_STREAM_COUNT),
     row(Op::StreamStop, DMA_STREAM_STOP),
     row(Op::SendCopy, DMA_SEND_COPY),
+    row(Op::InterruptCopy, INTERRUPT_COPY),
 ];
 
 /// The table the fixture checks every request on its service endpoint
@@ -217,7 +227,7 @@ const ROWS: [Row<Op>; 9] = [
 pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label the fixture's service endpoint serves.
-pub const LABELS: [u64; 9] = [
+pub const LABELS: [u64; 10] = [
     DMA_PROBE,
     INTERRUPT_PROBE,
     INTERRUPT_CHURN,
@@ -227,6 +237,7 @@ pub const LABELS: [u64; 9] = [
     DMA_STREAM_COUNT,
     DMA_STREAM_STOP,
     DMA_SEND_COPY,
+    INTERRUPT_COPY,
 ];
 
 const _: () = core::assert!(

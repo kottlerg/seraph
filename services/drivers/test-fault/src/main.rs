@@ -20,8 +20,9 @@
 //!   withdraws; `FAULT_WORKER` replies, then receives nothing more and starts
 //!   a thread that faults, the death of a driver by a worker thread's fault;
 //! - a function whose BAR 2 is `HANG_BAR_BYTES` long takes the whole list,
-//!   then holds `HOLD_BYTES` of touched memory and neither reports ready nor
-//!   exits, so devmgr's settle ends at its bound and destroys it;
+//!   then holds `HOLD_BYTES` of touched memory, leaves devmgr's settle a wake
+//!   whose call has expired, and neither reports ready nor exits, so the
+//!   settle ends at its bound and destroys it;
 //! - a function whose BAR 2 is `ORPHAN_BAR_BYTES` long holds `HOLD_BYTES`
 //!   once that BAR's round arrives and answers the next round with a request
 //!   devmgr's bootstrap server refuses, so devmgr destroys it before its
@@ -37,6 +38,10 @@ use driver_binding::resources::{Resource, ResourceList};
 use ipc::gate::gate;
 use ipc::{IpcMessage, test_fault_labels};
 use std::os::seraph::startup_info;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use syscall_abi::SyscallError;
 
 driver_binding::driver_declaration!(Declaration {
     name: "test-fault",
@@ -134,7 +139,7 @@ fn main() -> !
     };
     if role_bar_bytes(&list) == Some(test_fault_labels::HANG_BAR_BYTES)
     {
-        hang();
+        hang(eps.devmgr_query, ipc_buf);
     }
 
     // SAFETY: ipc_buf is the registered IPC buffer page.
@@ -172,10 +177,105 @@ fn hold(held: &[u8]) -> !
     }
 }
 
-/// The hang role: never report ready.
-fn hang() -> !
+/// The hang role: leave the settle a lapsed wake on `devmgr`, the batch's
+/// driver endpoint, and never report ready.
+fn hang(devmgr: u64, ipc_buf: *mut u64) -> !
 {
-    hold(&touch("hang"))
+    let held = touch("hang");
+    match lapse_call(devmgr, ipc_buf)
+    {
+        Ok(()) => std::os::seraph::log!("{}", test_fault_labels::CALL_LAPSED),
+        Err(why) => std::os::seraph::log!("no call to devmgr lapsed: {}", why),
+    }
+    hold(&held)
+}
+
+/// How long [`lapse_call`]'s threads hold the CPUs at most, should the call
+/// they wait for never end.
+const LAPSE_HOLD: Duration = Duration::from_secs(1);
+
+/// Wake devmgr's settle with a call that has left the driver endpoint before
+/// devmgr receives it. A first call, which only a settle answers, shows that
+/// the settle has begun. Then a thread on every CPU spins at this driver's
+/// level, which is above devmgr's (`ipc::sched_policy`), so devmgr, woken by
+/// the second call, does not run until the threads end, and that call expires
+/// after 1 ms. devmgr then takes the wake and finds nothing queued.
+///
+/// # Errors
+/// Returns what kept the second call from expiring.
+fn lapse_call(devmgr: u64, ipc_buf: *mut u64) -> Result<(), &'static str>
+{
+    let info = IpcMessage::new(ipc::devmgr_labels::QUERY_DEVICE_INFO);
+    // SAFETY: ipc_buf is the registered IPC buffer page.
+    unsafe { ipc::ipc_call(devmgr, &info, ipc_buf) }.map_err(|_| "the settle did not answer")?;
+
+    let cpus = std::thread::available_parallelism()
+        .map_err(|_| "the CPU count is unknown")?
+        .get();
+    let go = Arc::new(AtomicBool::new(false));
+    let spinning = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let mut spinners = Vec::with_capacity(cpus);
+    for cpu in 0..cpus
+    {
+        let shared = (go.clone(), spinning.clone(), done.clone());
+        let spawned = std::thread::Builder::new()
+            .name("test-fault-spin".into())
+            .spawn(move || spin_on(cpu, &shared.0, &shared.1, &shared.2));
+        match spawned
+        {
+            Ok(spinner) => spinners.push(spinner),
+            Err(_) => done.store(true, Ordering::Release),
+        }
+    }
+    go.store(true, Ordering::Release);
+    let began = Instant::now();
+    while spinning.load(Ordering::Acquire) < cpus && began.elapsed() < LAPSE_HOLD
+    {
+        let _ = syscall::thread_sleep(1);
+    }
+    let held = spinning.load(Ordering::Acquire) == cpus && !done.load(Ordering::Acquire);
+    // SAFETY: as above.
+    let call = unsafe { ipc::ipc_call_timeout(devmgr, &info, ipc_buf, 1) };
+    done.store(true, Ordering::Release);
+    for spinner in spinners
+    {
+        let _ = spinner.join();
+    }
+    match call
+    {
+        _ if !held => Err("a CPU was not held"),
+        Err(e) if e == SyscallError::WouldBlock as i64 => Ok(()),
+        Err(_) => Err("the call failed"),
+        Ok(_) => Err("devmgr answered"),
+    }
+}
+
+/// One spinning thread of [`lapse_call`], on `cpu`: asleep until `go`, so that
+/// every thread is made first, then counted in `spinning` and busy until
+/// `done` or [`LAPSE_HOLD`]. A thread that cannot be pinned is not counted.
+fn spin_on(cpu: usize, go: &AtomicBool, spinning: &AtomicUsize, done: &AtomicBool)
+{
+    let thread = std::os::seraph::thread::current_thread_cap();
+    let pinned =
+        u32::try_from(cpu).is_ok_and(|cpu| syscall::thread_set_affinity(thread, cpu).is_ok());
+    // The wake after a sleep puts the thread on its CPU, so it sleeps once even
+    // when `go` is already set.
+    let _ = syscall::thread_sleep(1);
+    while !go.load(Ordering::Acquire)
+    {
+        let _ = syscall::thread_sleep(1);
+    }
+    if !pinned
+    {
+        return;
+    }
+    spinning.fetch_add(1, Ordering::AcqRel);
+    let began = Instant::now();
+    while !done.load(Ordering::Acquire) && began.elapsed() < LAPSE_HOLD
+    {
+        core::hint::spin_loop();
+    }
 }
 
 /// The orphan role: touch the memory first, so it is held whether or not

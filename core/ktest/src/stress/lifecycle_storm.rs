@@ -28,6 +28,23 @@
 //! create, the bind of its upcalls, the configure, the pin and the start) are
 //! steps of their own.
 //!
+//! A storm of seconds on a wide boot whose image also takes well under one may
+//! be a queue. When a boot has more vCPUs than the host runs at once, a FIFO
+//! lock that every CPU takes keeps passing to a vCPU the host is not running,
+//! and everyone behind it waits for that vCPU's next turn. The cell's
+//! controllers share such a lock, that of ktest's `CSpace`: every create,
+//! delete and receive takes it. A delete takes it while it holds
+//! `DERIVATION_LOCK`, which every delete in the kernel takes. That lock is not
+//! FIFO, but its holder's wait for the `CSpace` lock is a wait for every other
+//! delete too, with interrupts disabled, and one long enough makes the
+//! watchdog report a stalled CPU. So a slow storm whose create, delete or
+//! suspend step grew (the suspend step times the receive of its upcall too) can
+//! be a queue at the `CSpace` lock, and one whose delete step grew also a queue
+//! at `DERIVATION_LOCK`; growth in the other steps alone points at another
+//! lock. The cell does not measure the time the host keeps a vCPU off, and a
+//! storm slowed by the host alone shows only in the step times too: rule that
+//! out before looking for a lock.
+//!
 //! The kernel design it exercises is core/kernel/docs/scheduling-internals.md
 //! § Lock Hierarchy and § `ThreadState` Transitions.
 //!
@@ -192,7 +209,7 @@ fn step_message(step: u32) -> &'static str
     {
         STEP_CREATE => "stress::lifecycle_storm: a controller's cap_create_thread failed",
         STEP_BIND => "stress::lifecycle_storm: a worker's SYS_THREAD_SET_FAULT_HANDLER failed",
-        STEP_CONFIGURE => "stress::lifecycle_storm: a worker's SYS_THREAD_CONFIGURE failed",
+        STEP_CONFIGURE => "stress::lifecycle_storm: a worker's thread_configure failed",
         STEP_PIN => "stress::lifecycle_storm: a worker's SYS_THREAD_SET_AFFINITY failed",
         STEP_FIRST_START => "stress::lifecycle_storm: a worker's SYS_THREAD_START failed",
         STEP_SUSPEND => "stress::lifecycle_storm: a controller's upcall post or receive failed",

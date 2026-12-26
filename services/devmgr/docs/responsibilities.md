@@ -352,10 +352,12 @@ responsibilities are:
   sends none, and its death observers are bound only after its rounds, so devmgr does not wait for a
   request without bound: each wait is a receive bounded at `ipc::bootstrap::WATCH_POLL_MS` (50 ms),
   after each expiry of which devmgr reads the driver's main thread through the thread cap of its
-  create reply and the clock (`ipc::bootstrap::serve_round_until`). A driver that is dead, or whose
-  rounds have not ended `ipc::bootstrap::ROUNDS_BOUND_MS` (12 s) after its start, ends them as a
-  failed bootstrap does: devmgr logs it, destroys the process, withdraws the device, leaves it
-  without a driver, and goes on with the bind's next device. devmgr
+  create reply and the clock (`ipc::bootstrap::serve_round_until`). Every driver keeps its SEND on
+  the one endpoint devmgr serves rounds on, so a wait can take another driver's request: devmgr
+  answers it `NO_CHILD`, reads the thread and the clock as after an expiry, and waits on. A
+  driver that is dead, or whose rounds have not ended `ipc::bootstrap::ROUNDS_BOUND_MS` (12 s) after
+  its start, ends them as a failed bootstrap does: devmgr logs it, destroys the process, withdraws
+  the device, leaves it without a driver, and goes on with the bind's next device. devmgr
   binds no driver to a PCI device whose configuration page it cannot carve or map, since it could
   not clear that function's Bus Master Enable. Then the driver's service endpoint is revoked
   and deleted and its BAR, DMA, configuration-page, and IRQ caps released: each

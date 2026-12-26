@@ -179,17 +179,20 @@ service executes as built, since procmgr verified it.
   Badges). A partition's block-device badge, for example, bounds every transfer to the partition
   (`resolve_lba` in `services/drivers/virtio/blk/src/main.rs`).
 - sessiond checks every request against its endpoint's constant table before any handler runs,
-  through the request gate of `shared/ipc` (`ipc::gate`; `sessiond_labels::SERVICE_TABLE` on its
-  service endpoint, `STOP_TABLE` on its stop endpoint, `RESOLVE_TABLE` on its resolve endpoint): a
-  request whose label, badge kind, rights, word count or capability count no row admits is refused
-  with one reply, and its capabilities deleted, so a label of one endpoint sent on the other is
-  refused as one it does not serve ([ipc-design.md](ipc-design.md) § Request Contract).
+  through the request gate (`ipc::gate`, `shared/ipc/src/gate.rs`; `sessiond_labels::SERVICE_TABLE`
+  on its service endpoint, `STOP_TABLE` on its stop endpoint, `RESOLVE_TABLE` on its resolve
+  endpoint; `services/sessiond/src`, `services/sessiond/table/src`): a request whose label, badge
+  kind, rights, word count or capability count no row admits is refused with one reply, and its
+  capabilities deleted, so a label of one endpoint sent on the other is refused as one it does not
+  serve ([ipc-design.md](ipc-design.md) § Request Contract).
 - A creator that serves its child's bootstrap rounds checks each request on the round endpoint
   through the same gate against `ipc::bootstrap::TABLE`, which admits the one request of the
-  protocol alone, and answers one on any badge but its child's with no round
-  (init, devmgr, svcmgr and std's `Command` through `ipc::bootstrap::serve_round_until`; vfsd and
-  sessiond in their own round code, `bootstrap_loop` in `services/vfsd/src/worker.rs` and the
-  `answer` functions of `services/sessiond/src/view.rs` and `services/sessiond/src/statement.rs`).
+  protocol alone. A request on any badge but its child's is answered with no round and costs the
+  child nothing: the creator goes on waiting for the child, to the same deadline (init, devmgr,
+  svcmgr and std's `Command` through `ipc::bootstrap::serve_round_until`,
+  `shared/ipc/src/bootstrap.rs`; vfsd and sessiond in their own round code, `bootstrap_loop` in
+  `services/vfsd/src/worker.rs` and the `answer` functions of `services/sessiond/src/view.rs` and
+  `services/sessiond/src/statement.rs`).
 - init-logd, which serves the master log endpoint until real-logd takes it over, checks each request
   through the same gate against `ipc::init_log::TABLE`: real-logd's rows, so a badge real-logd makes
   no sender slot for gets none that the handover would pass on, and the handover labels on an
@@ -205,41 +208,78 @@ service executes as built, since procmgr verified it.
   (`runtime/ruststd/src/sys/fs/release_handler.rs`).
 - A service that serves one endpoint from a pool of threads, as procmgr and devmgr do, gives the
   pool its table, and the pool's worker hands its handler an admitted request alone
-  (`shared/recv-pool`).
+  (`shared/recv-pool/src/lib.rs`).
 - svcmgr, pwrmgr, timed and crashd check every request through the same gate before any handler
-  runs: svcmgr's service endpoint against `svcmgr_labels::TABLE`, pwrmgr's against
-  `pwrmgr_labels::TABLE`, timed's against `timed_labels::TABLE`, and crashd's live-core endpoint
-  against `crashd_labels::TABLE`. The publish, the handover, a shutdown and a live core are each
-  admitted on a client badge that carries the label's right alone, and the stop labels on a badge of
-  the stop kind alone, so no process's registry SEND reaches one. A name a request carries is
-  decoded by `svcmgr_labels::unpack_named_request` and `unpack_name_block`, which refuse it unless
-  the message holds exactly the words the name needs and zero past it, under the parser rule. crashd
-  takes a fault, on procmgr's forwards and on the endpoint of a hold, only as
-  `crashd_labels::FAULT_TABLE` admits it, and gdbstub a stop only as
-  `procmgr_labels::DEBUGGER_TABLE` does; a fault neither admits is answered `FAULT_REPLY_KILL`. The
-  `stopsrc` test fixture, which svctest's images alone stage, checks its requests against
-  `stopsrc_labels::TABLE` the same way.
+  runs: svcmgr's service endpoint against `svcmgr_labels::TABLE` (`services/svcmgr/src/main.rs`),
+  pwrmgr's against `pwrmgr_labels::TABLE` (`services/pwrmgr/src/main.rs`), timed's against
+  `timed_labels::TABLE` (`services/timed/src/main.rs`), and crashd's live-core endpoint against
+  `crashd_labels::TABLE` (`services/crashd/src/live.rs`). The publish, the handover, a shutdown and
+  a live core are each admitted on a client badge that carries the label's right alone, and the stop
+  labels on a badge of the stop kind alone, so no process's registry SEND reaches one. A name a
+  request carries is decoded by `svcmgr_labels::unpack_named_request` and `unpack_name_block`, which
+  refuse it unless the message holds exactly the words the name needs and zero past it, under the
+  parser rule. crashd takes a fault, on procmgr's forwards and on the endpoint of a hold, only as
+  `crashd_labels::FAULT_TABLE` admits it (`services/crashd/src/main.rs`,
+  `services/crashd/src/hold.rs`), and gdbstub a stop only as `procmgr_labels::DEBUGGER_TABLE` does
+  (`services/gdbstub/src/main.rs`); a fault neither admits is answered `FAULT_REPLY_KILL`.
 - memmgr checks every message on its one endpoint, the kernel's fault messages included, against
-  `memmgr_labels::TABLE` through the same gate, before it takes a lock: the rows name each label's
-  badge kind (a client, a node handle, an object handle), its rights, and its word and capability
-  counts. The labels that name another process carry the right `memmgr_labels::PROCESS_AUTHORITY`,
-  which init mints into procmgr's badge and memmgr mints into none
+  `memmgr_labels::TABLE` through the same gate, before it takes a lock
+  (`services/memmgr/src/main.rs`): the rows name each label's badge kind (a client, a node handle,
+  an object handle), its rights, and its word and capability counts. The labels that name another
+  process carry the right `memmgr_labels::PROCESS_AUTHORITY`, which init mints into procmgr's badge
+  and memmgr mints into none
   ([services/memmgr/docs/ipc-interface.md](../services/memmgr/docs/ipc-interface.md) § Badge
   Discipline).
 - devmgr, acpid and the IOMMU drivers check every request through the same gate before any handler
-  runs: devmgr's registry endpoint against `devmgr_labels::REGISTRY_TABLE`, the endpoint its
-  drivers query it on against `DRIVER_TABLE`, and its DMA endpoint against
-  `devmgr_dma_labels::TABLE` (`services/devmgr/src/main.rs`, `settle.rs`, `dma.rs`); acpid's
-  service endpoint against `acpid_labels::TABLE` (`services/acpid/src/server.rs`); an IOMMU driver's
-  endpoint against `iommu_labels::TABLE` (`services/drivers/iommu/core`). Each table states the
-  badge kind and right of each label, so a class SEND reaches no registry label, a registry SEND no
-  driver, and a driver no label of another's. The variable-length registry requests are decoded by
-  `devmgr_labels::decode_dir_path` and `decode_mint` and by `devmgr-firmware`'s `acpid_request`,
-  each held to its layout under the parser rule.
+  runs: devmgr's registry endpoint against `devmgr_labels::REGISTRY_TABLE`, the endpoint its drivers
+  query it on against `DRIVER_TABLE`, and its DMA endpoint against `devmgr_dma_labels::TABLE`
+  (`services/devmgr/src/main.rs`, `services/devmgr/src/settle.rs`, `services/devmgr/src/dma.rs`);
+  acpid's service endpoint against `acpid_labels::TABLE` (`services/acpid/src/server.rs`); an IOMMU
+  driver's endpoint against `iommu_labels::TABLE` (`services/drivers/iommu/core/src`). Each table
+  states the badge kind and right of each label, so a class SEND reaches no registry label, a
+  registry SEND no driver, and a driver no label of another's. The variable-length registry requests
+  are decoded by `devmgr_labels::decode_dir_path` and `decode_mint` and by `devmgr-firmware`'s
+  `acpid_request` (`services/devmgr/firmware/src/acpid_request.rs`), each held to its layout under
+  the parser rule.
+- logd checks every request on the master log endpoint against `log_labels::TABLE`
+  (`services/logd/src/main.rs`) and every request on a session's log endpoint against
+  `log_labels::SESSION_TABLE` (`services/logd/src/sessions.rs`), through the same gate before any
+  handler runs. The master endpoint serves a read, a sink control or a flush only on a client badge
+  that carries its right, and opens or resets a session only on the session minter's kind; a
+  session's endpoint serves a read only on its reader's kind, and its end only on the minter's. The
+  calls logd's own threads make to it come on logd's own process badge, which no other sender's
+  capability carries, and are checked against a table of their own
+  (`services/logd/src/internal.rs`), so no client reaches one. sessiond keeps each session's
+  endpoint across a restart of logd, so lines sent meanwhile wait for the next logd; a session the
+  next logd refuses stays unserved until a later logd takes it, and its senders wait out their own
+  bounds. Only the endpoint whose `END_SESSION` was in flight when logd ended does sessiond answer
+  itself, through the same table and keeping nothing it is sent, until that request is answered
+  (`services/sessiond/src/logd.rs`;
+  [services/logd/docs/ipc-interface.md](../services/logd/docs/ipc-interface.md) § Endpoint).
+- A device driver checks every request on its service endpoint against its class's constant table,
+  through the same gate before any handler runs: a serial driver `serial_labels::TABLE`
+  (`services/drivers/serial/src/main.rs`, `services/drivers/virtio/console/src/main.rs`), the
+  framebuffer driver `fb_labels::TABLE` (`services/drivers/framebuffer/src/main.rs`), an RTC driver
+  `rtc_labels::TABLE` (`services/drivers/cmos/src/main.rs`,
+  `services/drivers/goldfish-rtc/src/main.rs`), the input driver `input_labels::TABLE`
+  (`services/drivers/virtio/input/src/main.rs`), an entropy driver `hwrng_protocol::TABLE`
+  (`services/drivers/tpm/src/main.rs`, `services/drivers/virtio/rng/src/main.rs`) and the block
+  driver `blk_labels::TABLE` (`services/drivers/virtio/blk/src/main.rs`). A write to a serial port
+  or the framebuffer needs the class's write right, and a read of a device its read right. The block
+  driver moves data only on the badge of a region it registered, and registers a partition only for
+  a badge that carries `blk_labels::MOUNT_AUTHORITY`. The requests of its own sweeper thread come on
+  a badge of a kind no client's capability carries, against `SWEEP_TABLE`
+  (`services/drivers/virtio/blk/src/lib.rs`).
+- The test fixtures that serve an endpoint, which no default image holds, check their requests the
+  same way: `stopsrc`, `memhog` and `crasher` against `stopsrc_labels::TABLE`,
+  `memhog_labels::TABLE` and `restart_probe_labels::TABLE` (`services/fixtures/service-modes/src`),
+  the test-only drivers against `test_dma_labels::TABLE` and `test_fault_labels::TABLE`
+  (`services/drivers/test-dma/src/main.rs`, `services/drivers/test-fault/src/main.rs`), and the
+  server session's leader against a table of its own (`services/fixtures/leader/src/endpoint.rs`).
 - `READ_STATEMENT`, which has sessiond make one read of the provisioning statement, is a test hook:
   sessiond serves it only under the services-layer hold and refuses it `INVALID_ARGUMENT` in any
-  other image, so no session of a default image can ask for a read (`services/sessiond`;
-  `sessiond_labels::READ_STATEMENT`).
+  other image, so no session of a default image can ask for a read
+  (`services/sessiond/src/statement.rs`; `sessiond_labels::READ_STATEMENT`).
 - The records of the configuration reader are hostile input to sessiond, the reader being a
   process that decodes a signed but untrusted statement. sessiond decodes them from a copy in its
   own memory, taken once after it has observed the reader's exit of 0 and revoked every cap to the
@@ -247,127 +287,141 @@ service executes as built, since procmgr verified it.
   record unless every byte is its profile's one encoding, under the parser rule (§ Fuzz targets and
   proof harnesses, `sessiond-records`; `services/sessiond/config/src/record.rs`).
 - procmgr checks every request on its service endpoint against one constant table,
-  `procmgr_labels::TABLE`, through the same gate before any handler runs: each label is served on
-  the badge kinds, with the right and the word and capability counts of its rows, and any other
-  request is refused with one reply, and its capabilities deleted, so no handle, token or creator
-  procmgr hands out is served a label of another kind, and no process is served a label of an
-  authority its badge does not carry. The init-reap labels, whose un-badged sender the badge layout
-  does not tell from a client badge with no right, procmgr then refuses to any badge but 0
-  (`services/procmgr/src/init_reap.rs`). While no crash service is registered procmgr receives the
-  faults of its crash endpoint itself and checks each against `procmgr_labels::CRASH_TABLE`; a fault
-  no row admits is answered `FAULT_REPLY_KILL`, as every fault the thread declines is
-  (`services/procmgr/src/crash.rs`;
+  `procmgr_labels::TABLE`, through the same gate before any handler runs
+  (`services/procmgr/src/main.rs`; its handlers decide on the state
+  `services/procmgr/process-table/src` holds): each label is served on the badge kinds, with the
+  right and the word and capability counts of its rows, and any other request is refused with one
+  reply, and its capabilities deleted, so no handle, token or creator procmgr hands out is served a
+  label of another kind, and no process is served a label of an authority its badge does not carry.
+  The init-reap labels, whose un-badged sender the badge layout does not tell from a client badge
+  with no right, procmgr then refuses to any badge but 0 (`services/procmgr/src/init_reap.rs`).
+  While no crash service is registered procmgr receives the faults of its crash endpoint itself and
+  checks each against `procmgr_labels::CRASH_TABLE`; a fault no row admits is answered
+  `FAULT_REPLY_KILL`, as every fault the thread declines is (`services/procmgr/src/crash.rs`;
   [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Messages).
 - vfsd checks every request on its service endpoint against one constant table,
-  `vfsd_labels::TABLE`, and every request on its namespace endpoint and its sessions' endpoints
-  against the fs-driver protocol's, `namespace_protocol::driver::TABLE`, through the same gate
-  before any handler runs. A filesystem driver checks every request of the namespace (`NS_*`) and
-  filesystem (`FS_*`) labels, on its service endpoint and its per-session endpoints, against that
-  second table, so a request on a node cap is judged alike whichever server the cap leads to: a
-  label on a badge of another kind, or without the label's namespace right, is refused
-  `REQUEST_REFUSED` with its capabilities deleted, whoever sent it. swapd's endpoint serves only the
-  fault memmgr redirects, checked against `swapd_labels::TABLE`: every other fault is answered
-  `FAULT_REPLY_KILL`, and the badge svcmgr publishes on the endpoint is of a kind no row admits
+  `vfsd_labels::TABLE`, and every request on its namespace endpoint (`services/vfsd/src/main.rs`)
+  and its sessions' endpoints (`services/vfsd/src/sessions/mod.rs`) against the fs-driver
+  protocol's, `namespace_protocol::driver::TABLE`, through the same gate before any handler runs. A
+  filesystem driver checks every request of the namespace (`NS_*`) and filesystem (`FS_*`) labels,
+  on its service endpoint and its per-session endpoints, against that second table
+  (`services/fs/fat/src/main.rs`), so a request on a node cap is judged alike whichever server the
+  cap leads to: a label on a badge of another kind, or without the label's namespace right, is
+  refused `REQUEST_REFUSED` with its capabilities deleted, whoever sent it. swapd's endpoint serves
+  only the fault memmgr redirects, checked against `swapd_labels::TABLE`
+  (`services/swapd/src/main.rs`): every other fault is answered `FAULT_REPLY_KILL`, and the badge
+  svcmgr publishes on the endpoint is of a kind no row admits
   ([services/vfsd/docs/vfs-ipc-interface.md](../services/vfsd/docs/vfs-ipc-interface.md) § Request
   table; [fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md);
   [services/swapd/docs/operation.md](../services/swapd/docs/operation.md) § Restore).
 - The view service checks every request on its namespace, request and jobs endpoints against one
   constant table, `viewd_labels::TABLE`, through the same gate before any handler runs: the
-  namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT` and
-  `ADOPT_LEADER`, on the badge of sessiond's SEND, `RESOLVE_COMMAND` and `RESOLVE_APP`, on a
-  resolver's, `JOB_BADGE`, `REFERRALS` and `VOLUME_PLACER`, on a resolver's that carries
-  `RESOLVER_RIGHT_JOBS`, `LAUNCH_VIEW`, `INHERIT_VIEW`, `TICKET`, and `RESOLVE_COMMAND` and
+  namespace endpoint serves only the namespace protocol, and the request endpoint only `NAMED_CAPS`,
+  `SPACES`, `INIT` and `ADOPT_LEADER`, on the badge of sessiond's SEND, `RESOLVE_COMMAND` and
+  `RESOLVE_APP`, on a resolver's, `JOB_BADGE`, `REFERRALS` and `VOLUME_PLACER`, on a resolver's that
+  carries `RESOLVER_RIGHT_JOBS`, `LAUNCH_VIEW`, `INHERIT_VIEW`, `TICKET`, and `RESOLVE_COMMAND` and
   `RESOLVE_APP` each on a row of its own, on a job badge that carries `JOB_RIGHT_LAUNCH` (the
   leader's on the request endpoint, a launch view's on the jobs endpoint), and `ADD_VOLUME`, on a
-  volume placer that carries `VOLUME_RIGHT_ADD` and nothing else, so a request on the wrong
-  endpoint is refused `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused
-  `ALREADY_INIT`; an `INIT` names the session's image grants by the profile's name and the
-  SHA-512 of the body sessiond accepted (`VIEW_GRANTS`), which is all the view service takes from
-  sessiond of them: it reads the file through procmgr's verified read, takes it only at that digest,
-  and decodes it itself, so a wrong name or digest leaves the session with its machine grants within
-  the ceiling, when it took them, and otherwise with the defaults alone; an
-  `INIT` names the statement's machine grants of the profile by the same name and the SHA-512 of
-  image policy's grants ceiling sessiond accepted (`VIEW_MACHINE_GRANTS`, only beside the machine
-  set's handle): the view service reads the grants through that handle and the ceiling through
-  procmgr's verified read, takes the ceiling only at that digest, and decodes both itself, so a
-  wrong name, digest or ceiling leaves the session with its image grants alone; a
-  `LAUNCH_VIEW` makes no call on its launcher handle before procmgr confirms it on the view
-  service's installer, so no request holds the request endpoint's thread on a server its caller
-  chose, and a launch view's calls through a forwarded entry and walks are admitted by job and in
-  all, so no job holds the leader's thread
-  ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Threads); a launch beyond its
-  job's ceiling is referred to the leader without holding a thread, a `TICKET` reads only its own
-  job's and view's tickets, and a job holds `REFERRALS_PER_JOB` (4) tickets at most, so no job fills
-  the leader's queue, while the one capability a referral keeps of its caller, a Notification's
-  notify right alone, checked by `cap_info`, is only sent to, without blocking; a volume's root,
-  checked by `cap_info` as an endpoint with Send and Grant, is kept under a name of one path
-  component the placer cannot make `.`, `..` or a path, a name placed once, at most `VOLUMES_MAX`
-  (16) a session, and is only forwarded to, each call bounded by `CALL_TIMEOUT_MS`; a resolve on a
-  job badge resolves only a command of the view the badge names, when that view holds `/commands`,
-  or an app its `/apps` lists, and answers with the view service's own read-only trees of the apps,
-  never a store directory or a node of the session's storage: the tree of a command's app, and of an
-  interpreted entry's interpreter, is answered whether or not the view's `/apps` lists that app, so
-  the badge's holder can create, as with a held `/apps` tree, any entry of a command's app or of an
-  interpreter that is not hidden, and launch it into its job within its own view; and a launch's
-  `LAUNCH_ASKS` grants an ask of the launched entry only within the launcher's own view, through the
-  grant a named path takes, leaving out what that view does not hold, and refers one beyond the
-  job's ceiling to the leader as a named path, so it widens no launch past its launcher or its
-  ceiling ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch, § The
-  grant, § Referrals; [services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes;
-  [services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
-  `services/viewd`).
+  volume placer that carries `VOLUME_RIGHT_ADD` and nothing else, so a request on the wrong endpoint
+  is refused `REQUEST_REFUSED`, and an `INIT`, a `NAMED_CAPS` or a `SPACES` after an `INIT` that
+  succeeded is refused `ALREADY_INIT`; a `NAMED_CAPS` or a `SPACES` is taken whole or not at all,
+  each name of the form its kind has and not sent before, at most `NAMED_MAX` (16) named
+  capabilities and `SPACES_MAX` (8) spaces in all, and each space's root checked by `cap_info` as an
+  endpoint with Send and Grant; an `INIT` names the session's image grants by the profile's name and
+  the SHA-512 of the body sessiond accepted (`VIEW_GRANTS`), which is all the view service takes
+  from sessiond of them: it reads the file through procmgr's verified read, takes it only at that
+  digest, and decodes it itself, so a wrong name or digest leaves the session with its machine
+  grants within the ceiling, when it took them, and otherwise with the defaults alone; an `INIT`
+  names the statement's machine grants of the profile by the same name and the SHA-512 of image
+  policy's grants ceiling sessiond accepted (`VIEW_MACHINE_GRANTS`, only beside the machine set's
+  handle): the view service reads the grants through that handle and the ceiling through procmgr's
+  verified read, takes the ceiling only at that digest, and decodes both itself, so a wrong name,
+  digest or ceiling leaves the session with its image grants alone; a `LAUNCH_VIEW` makes no call on
+  its launcher handle before the kernel confirms, through the view service's installer
+  (`SYS_ENDPOINT_IDENTIFY`), that the handle is on procmgr's endpoint, and only then has procmgr
+  narrow it and confirm on the installer that the child is one of the leader's tree not yet started,
+  so no request holds the request endpoint's thread on a server its caller chose, and a launch
+  view's calls through a forwarded entry and walks are admitted by job and in all, so no job holds
+  the leader's thread ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Threads); a
+  launch beyond its job's ceiling is referred to the leader without holding a thread, a `TICKET`
+  reads only its own job's and view's tickets, and a job holds `REFERRALS_PER_JOB` (4) tickets at
+  most, so no job fills the leader's queue, while the one capability a referral keeps of its caller,
+  a Notification's notify right alone, checked by `cap_info`, is only sent to, without blocking; a
+  volume's root, checked by `cap_info` as an endpoint with Send and Grant, is kept under a name of
+  one path component the placer cannot make `.`, `..` or a path, a name placed once, at most
+  `VOLUMES_MAX` (16) a session, and is only forwarded to, each call bounded by `CALL_TIMEOUT_MS`; a
+  resolve on a job badge resolves only a command of the view the badge names, when that view holds
+  `/commands`, or an app its `/apps` lists, and answers with the view service's own read-only trees
+  of the apps, never a store directory or a node of the session's storage: the tree of a command's
+  app, and of an interpreted entry's interpreter, is answered whether or not the view's `/apps`
+  lists that app, so the badge's holder can create, as with a held `/apps` tree, any entry of a
+  command's app or of an interpreter that is not hidden, and launch it into its job within its own
+  view; and a launch's `LAUNCH_ASKS` grants an ask of the launched entry only within the launcher's
+  own view, through the grant a named path takes, leaving out what that view does not hold, and
+  refers one beyond the job's ceiling to the leader as a named path, so it widens no launch past its
+  launcher or its ceiling ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The
+  launch, § The grant, § Referrals; [services/viewd/docs/view.md](../services/viewd/docs/view.md) §
+  Volumes; [services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
+  `services/viewd/src`, `services/viewd/compose/src`).
 - The view service checks every request on its tmpfs endpoint, which serves the session's in-memory
   trees, against the fs-driver protocol's constant table, `namespace_protocol::driver::TABLE`,
   through the same gate before any handler runs: a label, badge kind, rights, word count or
   capability count no row admits is refused `REQUEST_REFUSED` and its capabilities deleted, a mount
   label is refused, since no copy of the endpoint is un-badged, and a node id that names no live
-  node of a tree, by its slot's generation, is refused `INVALID_BADGE`. It reads a client's page
-  for `FS_WRITE_MEMORY` once, through a read-only mapping, into its own memory before any byte is
-  written, and hands a client a copy of a file's page for `FS_READ_MEMORY`, never the page the
-  tree keeps, so no client changes a file through a page it was lent or was handed. A socket's
-  receive cap goes to its binder alone, each connection's send cap carries a badge the socket
-  never repeats, and removing a socket or a FIFO revokes every cap handed out on its kernel
-  objects, so a removed name reaches nobody. The view service creates those objects beneath its
-  copy of the tmpfs endpoint, so the session's end revokes every cap handed out on them too. A
-  FIFO's ring header, which its ends write, is read for its `closed` flag through one atomic load
-  compared with zero. Every page of the trees, and
-  of their sockets' and FIFOs' objects, is charged to a node of the session, so a client fills
-  only its own session's quota ([services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md);
-  `services/viewd`).
+  node of a tree, by its slot's generation, is refused, `INVALID_BADGE` on an `FS_*` label and
+  `NotFound` on an `NS_*` label. It reads a client's page for `FS_WRITE_MEMORY` once, through a
+  read-only mapping, into its own memory before any byte is written, and hands a client a copy of a
+  file's page for `FS_READ_MEMORY`, never the page the tree keeps, so no client changes a file
+  through a page it was lent or was handed. A socket's receive cap goes to its binder alone, each
+  connection's send cap carries a badge the socket never repeats, and removing a socket or a FIFO
+  revokes every cap handed out on its kernel objects, so a removed name reaches nobody. The view
+  service creates those objects beneath its copy of the tmpfs endpoint, so the session's end revokes
+  every cap handed out on them too. A FIFO's ring header, which its ends write, is read for its
+  `closed` flag through one atomic load compared with zero. Every page of the trees, and of their
+  sockets' and FIFOs' objects, is charged to a node of the session, so a client fills only its own
+  session's quota ([services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md);
+  `services/viewd/src/tmpfs`, `services/viewd/tmpfs/src`).
 - The view service checks every request on its apps endpoint, which serves the view's app trees,
-  against the same table through the same gate before any handler runs, and a node id that names no
-  app of the view or no node of its tree is refused `INVALID_BADGE`. It serves only reads, from a
-  tree it builds only from a seal procmgr verified under the row's pin and seal hash, and refuses
-  every change: the gate refuses, `REQUEST_REFUSED`, each that an app cap's kind or rights do not
-  admit, every mount label among them, and the service refuses the rest, `PERMISSION_DENIED`,
-  whatever rights the cap carries. Every byte it hands over it read from the store itself and
-  checked against the seal first, a file's against its line and the seal's own files whole, and a
-  page it hands for `FS_READ_MEMORY` is a copy only it wrote, so neither the store's server nor a
-  changed file in the store gives a reader a byte the seal does not commit, but for the seal
-  object's trailer: the view service does not check it, whatever procmgr has verified, so the
-  store's server chooses the trailer each read returns, and its records mean something only to a
-  verifier that checks those same bytes, and only for the record that passes. An open's nodes and
-  pages are charged to its client's node, so a client fills only its own quota
-  ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md); `services/viewd`).
+  against the same table through the same gate before any handler runs, and a node id that is none
+  of an app tree's, or names no node of its app's tree, is refused, `INVALID_BADGE` on an `FS_*`
+  label and `NotFound` on an `NS_*` label; one whose app the view does not hold, or whose app's tree
+  cannot be had, is refused `IO_ERROR` or `IoError`. It serves only reads, from a tree it builds
+  only from a seal procmgr verified under the row's pin and seal hash, and refuses every change: the
+  gate refuses, `REQUEST_REFUSED`, each that an app cap's kind or rights do not admit, every mount
+  label among them, and the service refuses the rest, `PERMISSION_DENIED`, whatever rights the cap
+  carries. Every byte it hands over it read from the store itself and checked against the seal
+  first, a file's against its line and the seal's own files whole, and a page it hands for
+  `FS_READ_MEMORY` is a copy only it wrote, so neither the store's server nor a changed file in the
+  store gives a reader a byte the seal does not commit, but for the seal object's trailer: the view
+  service does not check it, whatever procmgr has verified, so the store's server chooses the
+  trailer each read returns, and its records mean something only to a verifier that checks those
+  same bytes, and only for the record that passes. An open's nodes and pages are charged to its
+  client's node, so a client fills only its own quota
+  ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md); `services/viewd/src/apps`,
+  `services/viewd/apps/src`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
-  svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no
-  lock but that of sessiond's tables, which no thread holds across a call, and that of its
-  configuration reader, which the read holds only to set or clear the running reader, and calls only
-  procmgr and memmgr, so no client of its service endpoint can delay a stop. An interface holds at
-  most `SESSIONS_PER_INTERFACE` sessions, and the slots the console reserve keeps are taken only by
-  an interface whose badge carries the console right, so no interface can take every slot from the
+  svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no lock
+  but that of sessiond's tables, which no thread holds across a call, and that of its configuration
+  reader, which the read holds only to set or clear the running reader, and calls only procmgr and
+  memmgr, so no client of its service endpoint can delay a stop. An interface holds at most
+  `SESSIONS_PER_INTERFACE` sessions, and the slots the console reserve keeps are taken only by an
+  interface whose badge carries the console right, so no interface can take every slot from the
   console. A session ranks above every job (`stop_labels::rank_session`), so oomd stops no session
   while a job is listed ([session-supervision.md](session-supervision.md) § Stop Sources;
-  `services/sessiond`, `shared/ipc/src/stop_labels.rs`).
+  `services/sessiond/src/stop.rs`, `services/sessiond/table/src`, `shared/ipc/src/stop_labels.rs`).
 - A server session's declared endpoint is served by the server's leader, which receives its requests
   with badges sessiond alone mints: each client session's SEND carries the client kind, the rights
   its profile's `uses` entry names, within those the server's profile declares, and an identity
-  sessiond draws for that client and that endpoint. A session is handed such a SEND only when its
-  profile names the endpoint and the server's owner is its own or image policy admits it, never on a
-  request, and the un-badged original stays in sessiond, so no client reaches a server it was not
-  admitted to or carries a right it was not given. The server gates its labels on those rights
-  (`Badge::grants`) ([session-supervision.md](session-supervision.md) § Per-session endpoints;
-  `services/sessiond`).
+  sessiond draws for that client and that endpoint. A session is given such a SEND only when its
+  profile names the endpoint and the server admits it: the server's owner is its own, image policy's
+  `clients.<profile>` line names its profile, or the `clients` list of the server's own profile
+  does. Under `endpoint_restart = keep` the SEND is given at the session's open; under `revoke` the
+  session is given a resolver instead, on which `RESOLVE_ENDPOINT` returns the SEND of the session
+  and the `uses` entry the resolver's badge names, so a request selects nothing its profile does not
+  name (`services/sessiond/src/resolve.rs`). The un-badged original stays in sessiond, so no client
+  reaches a server it was not admitted to or carries a right it was not given. The server gates its
+  labels on those rights (`Badge::grants`) ([session-supervision.md](session-supervision.md) §
+  Per-session endpoints; `services/sessiond/src/endpoints.rs`).
 - procmgr's stop, continue, interrupt and observation of a process add no authority class: they are
   served on a process handle, whose holder can already destroy the process, which ends what a stop
   only pauses, on a launcher handle carrying their rights, and on a job-control handle narrowed from
@@ -463,15 +517,28 @@ service executes as built, since procmgr verified it.
   backs off and ends the process when a failure persists, so a wedged receive cannot spin
   ([ipc-design.md](ipc-design.md) § Receive-Failure Policy; `shared/ipc/src/recv_guard.rs`).
 - The variable-length wire formats are decoded by code the sender and the receiver share, in
-  `shared/ipc` (`shared/ipc/src/log_record.rs`, `shared/ipc/src/log_query.rs`,
+  `shared/ipc/src` (`shared/ipc/src/log_record.rs`, `shared/ipc/src/log_query.rs`,
   `shared/ipc/src/log_control.rs`, `shared/ipc/src/procmgr_snapshot.rs`,
-  `shared/ipc/src/memmgr_capture.rs`, `shared/ipc/src/memmgr_requests.rs` and the
-  label modules), `shared/namespace-protocol` and `shared/hwrng-protocol`.
+  `shared/ipc/src/memmgr_capture.rs`, `shared/ipc/src/memmgr_requests.rs` and the label modules),
+  `shared/namespace-protocol/src` and `shared/hwrng-protocol/src`.
 - A server reads memory a client lent it, and can still write, once: each byte is loaded once into
   the server's own memory, and every check and use reads that copy
   ([coding-standards.md](coding-standards.md) § Peer-Writable Memory; `shmem::PeerMemory` in
   `shared/shmem/src/peer.rs`). [peer-writable-memory.md](peer-writable-memory.md) lists every site
-  that reads such memory.
+  that reads such memory. In a service or the runtime these are the ring's reads
+  (`shared/shmem/src/lib.rs`), the view service's of a FIFO ring's `closed` flag
+  (`services/viewd/src/tmpfs/pages.rs`), a file's page (`runtime/ruststd/src/sys/fs/seraph.rs`),
+  memmgr's copies of a process's pages and of a swap slot (`services/memmgr/src/evict.rs`,
+  `services/memmgr/src/disk.rs`), procmgr's of a create's arguments, an image and a trust file
+  (`services/procmgr/src/process.rs`, `services/procmgr/src/image.rs`,
+  `services/procmgr/src/trust_store.rs`), vfsd's of a disk block (`services/vfsd/src/partition.rs`),
+  acpid's and devmgr's of tables and modules (`services/acpid/src/startup.rs`,
+  `services/acpid/src/table.rs`, `services/devmgr/src/decls.rs`, `services/devmgr/src/tables.rs`),
+  logd's of the pstore region (`services/logd/src/pstore.rs`, `services/logd/codec/src/pstore.rs`),
+  a filesystem driver's of a disk sector and of a cached page (`services/fs/fat/src/cache.rs`), and
+  those of a filesystem driver, the view service and sessiond in the files named above. The kernel
+  copies a caller's memory by the same rule (`core/kernel/src/uaccess.rs`,
+  `core/kernel/src/mm/address_space.rs`, `core/kernel/src/syscall/mem.rs`).
 - A log sender chooses the stamp of its lines only within a bound: logd and init-logd stamp a line
   with its receipt less the age the sender's label carries, which saturates at `AGE_MAX_US` (about
   134 s), so a line is backdated by at most that and is never stamped after its receipt; logd's
@@ -479,10 +546,10 @@ service executes as built, since procmgr verified it.
   them in that order ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § The record;
   `emitted_at` in `services/logd/src/main.rs`, `ipc::stream_labels::age_of`).
 - A fatal service's inputs follow the four rules of [supervision.md](supervision.md) § Fatal
-  Services, against this attacker as client and as server. (1) Each decoder of less-trusted input
-  carries a property, a fuzz target and proofs: the request decoders of `shared/ipc` and
-  `shared/namespace-protocol` listed below, procmgr's decoders of a create request's argv, env and
-  memory max (`decode_header`, `checked_total` and `ArgvEnvTally` in
+  Services, against this attacker as client and as server. (1) These decoders of less-trusted input
+  carry a property, a fuzz target and proofs, and others do not (the gaps below): the request
+  decoders of `shared/ipc` and `shared/namespace-protocol` listed below, procmgr's decoders of a
+  create request's argv, env and memory max (`decode_header`, `checked_total` and `ArgvEnvTally` in
   `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
   `services/procmgr/process-table/src/lib.rs`), vfsd's partition-table decoder (`services/vfsd/gpt`,
   § Disk Images), devmgr's decoder of acpid's requests
@@ -503,28 +570,42 @@ service executes as built, since procmgr verified it.
   chose one deadline in all: a file create or a verified read (`file_deadline` in
   `services/procmgr/process-table/src/client_waits.rs`), an app's or a signed statement's request
   (`APP_REQUEST_DEADLINE_MS` in `services/procmgr/process-table/src/app_read.rs`), and a capture's
-  calls on its account (`ACCOUNT_WAIT_MS` in `services/procmgr/src/snapshot.rs`). (3) Each
-  per-client resource is bounded: a process's registered threads in procmgr
-  (`REGISTERED_THREADS_MAX`, refused in `services/procmgr/process-table/src/threads.rs`), its
-  requests in flight that wait on servers its sender chose, file creates, verified reads, reads and
-  creates from an app, a statement's reads and trust extensions, and snapshots and checkpoints,
-  which call an account the sender presents, one per sender and three in all, so they never hold
-  every request worker, of which senders other than the fatal services (system-reserve drivers and
-  services among them) hold two at most, so they never hold off a fatal service, which procmgr
-  records at its create (`WAITS_MAX` and `OTHERS_MAX` in
-  `services/procmgr/process-table/src/client_waits.rs`), and the senders of one process tree, a
-  session or a process a fatal service created with all it creates, one, a freed place going to the
-  trees refused one oldest first, so no tree holds another's request off past one request of each
-  tree queued before it (`ClientWaits` in the same file), a device's DMA mappings in devmgr
-  (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the drivers a session
-  reaches on endpoints of its own in vfsd (`MAX_SESSION_DRIVERS` in
-  `services/vfsd/session/src/drivers.rs`), the per-session endpoints a filesystem driver serves
-  (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), the observers procmgr binds
-  of one process (`OBSERVERS_MAX` in `services/procmgr/process-table/src/observers.rs`), and the
-  interrupt codes procmgr queues for one process, held in its entry with the oldest dropped and
-  counted (`QUEUE_MAX` in `services/procmgr/process-table/src/events.rs`). (4) A reply from a
-  less-trusted server is taken whole or not at all, and every capability of one not taken is
-  deleted: a filesystem driver's lookup, listing, `NS_STAT` and re-mint replies by the decoders of
+  calls on its account (`ACCOUNT_WAIT_MS` in `services/procmgr/src/snapshot.rs`). The calls these
+  bounds end are also in `services/devmgr/src/bind.rs`, `services/devmgr/src/platform.rs`,
+  `services/devmgr/src/spawn.rs` and `services/devmgr/src/iommu.rs`,
+  `services/vfsd/src/partition.rs`, `services/vfsd/src/worker_pool.rs` and
+  `services/vfsd/src/sessions/mod.rs`, `services/procmgr/src/image.rs`,
+  `services/procmgr/src/client_wait.rs`, `services/procmgr/src/app_read.rs`,
+  `services/procmgr/src/unsealed.rs` and `services/procmgr/src/trust.rs`, and
+  `services/svcmgr/src/bounded_file.rs`. (3) Each per-client resource is bounded: a process's
+  registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
+  `services/procmgr/process-table/src/threads.rs`), its requests in flight that wait on servers its
+  sender chose, file creates, verified reads, reads and creates from an app, a statement's reads and
+  trust extensions, and snapshots and checkpoints, which call an account the sender presents, one
+  per sender and three in all, so they never hold every request worker, of which senders other than
+  the fatal services (system-reserve drivers and services among them) hold two at most, so they
+  never hold off a fatal service, which procmgr records at its create (`WAITS_MAX` and `OTHERS_MAX`
+  in `services/procmgr/process-table/src/client_waits.rs`), and the senders of one process tree, a
+  session's leader or a process a fatal service created with all it creates, or a session's view
+  service, one, so a session can hold two, a freed place going to the trees refused one oldest
+  first, so no tree holds another's request off past one request of each tree queued before it
+  (`ClientWaits` in the same file), a device's DMA mappings in devmgr (`MAX_MAPPINGS_PER_DEVICE` in
+  `services/devmgr/firmware/src/dma.rs`), the drivers a session reaches on endpoints of its own in
+  vfsd (`MAX_SESSION_DRIVERS` in `services/vfsd/session/src/drivers.rs`), vfsd's sessions, the
+  anchors of each and the watches of its owners directory (`MAX_SESSIONS`, `MAX_ANCHORS` and
+  `MAX_OWNER_WATCHES` in `shared/ipc/src/vfsd_labels.rs`) and its mounts (`MAX_MOUNTS` in
+  `services/vfsd/root-backend/src/lib.rs`), the watchers of a device class in devmgr
+  (`MAX_CLASS_WATCHERS`, `services/devmgr/firmware/src/watchers.rs`), what memmgr keeps for a
+  process, its regions, sub-nodes and memory objects, charged to the process's budget node
+  (`services/memmgr/free-pool/src/budget.rs`), the crash dump procmgr holds a process for, one at a
+  time (`services/procmgr/process-table/src/holds.rs`), the per-session endpoints a filesystem
+  driver serves (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), the observers
+  procmgr binds of one process (`OBSERVERS_MAX` in
+  `services/procmgr/process-table/src/observers.rs`), and the interrupt codes procmgr queues for one
+  process, held in its entry with the oldest dropped and counted (`QUEUE_MAX` in
+  `services/procmgr/process-table/src/events.rs`). (4) A reply from a less-trusted server is taken
+  whole or not at all, and every capability of one not taken is deleted: a filesystem driver's
+  lookup, listing, `NS_STAT` and re-mint replies by the decoders of
   `shared/namespace-protocol/src/client.rs`, which the runtime's walks and listings also run, its
   unmount and session endpoint replies by `unmount_reply` and `endpoint_reply` in
   `shared/ipc/src/fs_labels.rs`, a memory grant's by `memmgr_grant_layout`, and every other by the
@@ -552,7 +633,7 @@ service executes as built, since procmgr verified it.
   `shared/namespace-protocol/fuzz/namespace-protocol/seeds/`; a pull request whose change can affect
   it runs it locally (`cargo xtask fuzz namespace-protocol`), as it runs `hwrng-protocol`, and
   `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
-- The `proofs` modules of `shared/namespace-protocol` prove the badge decode on every badge, the
+- The `proofs` modules of `shared/namespace-protocol/src` prove the badge decode on every badge, the
   fs-driver table's reading of a badge and its decoders' bounds on every request up to their bounds,
   the `NS_FORWARD` rights word on every label, badge and word, the answer to every upstream reply of
   a forwarded walk, the path's cut on every request, the name and path checks by their steps (each
@@ -610,14 +691,15 @@ service executes as built, since procmgr verified it.
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a pull
   request whose change can affect it runs it locally (`cargo xtask fuzz ipc`), as it runs
   `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
-- The `proofs` modules of `shared/ipc` prove the same decoders: a record and a history reply by
-  their steps (each field at any offset of a payload past its longest key, and its length prefixes
-  and each entry at any offset of any payload or reply) and whole to a short bound, each request,
-  reply, slot entry, name, stop source, descriptor, list entry and candidate on every message or
-  word up to its bounds, each label, event word and process answer on every value, each
-  snapshot part at every offset of a buffer past its size, each syscall wrapper's decoder on
-  every message up to its bounds, and the request gate on every label, badge and request up to its
-  bounds ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
+- The `proofs` modules of `shared/ipc/src` prove the same decoders, but for those the gaps below
+  name: a record and a history reply by their steps (each field at any offset of a payload past its
+  longest key, and its length prefixes and each entry at any offset of any payload or reply) and
+  whole to a short bound, each request, reply, slot entry, name, stop source, descriptor, list entry
+  and candidate on every message or word up to its bounds, each label, event word and process answer
+  on every value, each snapshot part at every offset of a buffer past its size, each syscall
+  wrapper's decoder on every message up to its bounds, and the request gate on every label, badge
+  and request up to its bounds ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs
+  run them.
 - `procmgr-create` (`xtask/fuzz/targets/src/bin/procmgr-create.rs`) drives
   `procmgr_process_table::property::create_request_holds`
   (`services/procmgr/process-table/src/property.rs`) over a create request's label and words, the
@@ -627,11 +709,12 @@ service executes as built, since procmgr verified it.
   in chunks of any length; a pull request whose change can affect it runs it locally (`cargo xtask
   fuzz procmgr-create`), as it runs `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on
   each push to `master`.
-- The `proofs` modules of `services/procmgr/process-table` (`src/create_blobs.rs`, `src/names.rs`,
-  `src/lib.rs`) prove the header and the memory max on every message, the lengths' sum and its
-  refusals on every header, cap and region, and the tally and the name by their steps (a chunk from
-  any state) and whole to a short bound ([testing.md](testing.md) § Bounded verification); CI's
-  `kani` jobs run them.
+- The `proofs` modules of `services/procmgr/process-table/src/create_blobs.rs`,
+  `services/procmgr/process-table/src/names.rs` and `services/procmgr/process-table/src/lib.rs`
+  prove the header and the memory max on every message, the lengths' sum and its refusals on every
+  header, cap and region, and the tally and the name by their steps (a chunk from any state) and
+  whole to a short bound ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run
+  them.
 - `devmgr-acpid` (`xtask/fuzz/targets/src/bin/devmgr-acpid.rs`) drives
   `devmgr_firmware::property::acpid_holds` over a label and the data words of a message, from the
   seeds in `services/devmgr/firmware/fuzz/devmgr-acpid/seeds/`, one or more of each request acpid
@@ -643,14 +726,63 @@ service executes as built, since procmgr verified it.
 
 **Gaps.**
 
-- No review has yet covered every label of every service against this attacker. The audit of this
-  section ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.
-- A crash service's authority outlives its registration by one fault. procmgr revokes the service's
-  receive capability when the registered thread dies, but a receive another thread of the service
-  was already waiting in does not end with it: that thread can take one fault more, and the faulting
-  thread waits until it answers or ends (`services/procmgr/src/crash.rs`). No fatal service waits on
-  it. The service could hold the same fault while it was registered, and its debug authority stops
-  any process it can hold a fault of.
+- The first audit of this section ([#1923](https://github.com/kottlerg/seraph/issues/1923)) read the
+  files its mitigations and harness list name and found defects in them. Each is an open item of its
+  scope's rolling Issue, titled `<scope>: defects found by review`, until it is fixed, and a
+  mitigation above holds only as far as those items leave it. The gaps below name those that leave
+  this attacker the most.
+- Some requests hold a service's threads or fill its records past any bound, in the fatal services
+  against rule (3): acpid's registry requests in devmgr
+  ([#2647](https://github.com/kottlerg/seraph/issues/2647)), session opens and interfaces in
+  sessiond ([#2662](https://github.com/kottlerg/seraph/issues/2662)), live-core and hold requests in
+  crashd ([#2651](https://github.com/kottlerg/seraph/issues/2651)), one partition's regions in the
+  block driver ([#2652](https://github.com/kottlerg/seraph/issues/2652)), the cached pages a client
+  releases and keeps mapped in fatfs ([#52](https://github.com/kottlerg/seraph/issues/52),
+  [#2649](https://github.com/kottlerg/seraph/issues/2649)), and requests of procmgr
+  ([#2648](https://github.com/kottlerg/seraph/issues/2648)) and vfsd
+  ([#2671](https://github.com/kottlerg/seraph/issues/2671)).
+- A fatal service's receive after its wait set reports a call has no bound, against rule (2), so a
+  caller whose call has since timed out leaves the thread waiting until another call comes: svcmgr's
+  ([#2645](https://github.com/kottlerg/seraph/issues/2645)), and devmgr's of a batch being settled
+  ([#2647](https://github.com/kottlerg/seraph/issues/2647)).
+- A session's compromised view service can name another verified app than the one sessiond asked it
+  for, and that app then runs as the session's leader
+  ([#2662](https://github.com/kottlerg/seraph/issues/2662)).
+- fatfs can leave a reader's mapping on a cluster a later file is given
+  ([#2649](https://github.com/kottlerg/seraph/issues/2649)).
+- A client of a server it does not trust does not everywhere delete the capabilities of a reply it
+  does not take, so such a server can fill the client's `CSpace`
+  ([#2646](https://github.com/kottlerg/seraph/issues/2646),
+  [#2649](https://github.com/kottlerg/seraph/issues/2649),
+  [#2658](https://github.com/kottlerg/seraph/issues/2658)).
+- Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
+  (1). Many handlers of memmgr, procmgr, devmgr and svcmgr read words of their requests themselves,
+  outside the decoders rule (1) names: in memmgr, `REGISTER_REGION`'s range, protection and flags
+  and, through `PressureBits::from_words`, `REGISTER_PRESSURE`'s
+  ([#2644](https://github.com/kottlerg/seraph/issues/2644)); in procmgr, the cursors of
+  `LIST_PROCESSES`, `LIST_CHILDREN` and `QUERY_LIVE_PROCESSES`
+  ([#2648](https://github.com/kottlerg/seraph/issues/2648)); in devmgr, the access word of a
+  `DMA_MAP` (`check_access`), the ordinal of a class request (`instance_ordinal`) and the words of a
+  `QUERY_ACPI_TABLE` and a `QUERY_ACPI_RESOURCES` (`locate_acpi_table`, `query_resources`,
+  [#2647](https://github.com/kottlerg/seraph/issues/2647)); and in svcmgr, the key of a
+  `STOP_CANDIDATE` (`DeathTag::from_correlator`) and the cursors of `LIST_CANDIDATES` and
+  `LIST_STOP_SOURCES` ([#2645](https://github.com/kottlerg/seraph/issues/2645)). These are examples,
+  not the whole list. procmgr's split of a create's capabilities into their roles has none either
+  (`split_create_caps`, `CreateTailCaps::of_create` and `split_app_caps`,
+  [#2648](https://github.com/kottlerg/seraph/issues/2648)). The fuzz target drives logd's
+  `QUERY_ORIGIN` and slot identity decoders (`decode_origin_request`, `origin_entry` and
+  `SlotIdentity::decode` in `shared/ipc/src/log_query.rs`), and no proof covers them
+  ([#2646](https://github.com/kottlerg/seraph/issues/2646)).
+- Revoking a receive capability does not end a receive already waiting on its endpoint
+  ([#2612](https://github.com/kottlerg/seraph/issues/2612)), so each thread left in one can take one
+  message more. At the take-back of the crash endpoint, each thread of the crash service still
+  waiting can take one fault, and the faulting thread, which can be svcmgr's, devmgr's or vfsd's,
+  then waits until that thread answers or ends, so its process neither runs on nor dies
+  (`services/procmgr/src/crash.rs`). The service could hold the same fault while it was registered,
+  and its debug authority stops any process it can hold a fault of. On a server session's endpoint
+  under `endpoint_restart = keep`, a process outside the ended session that was given the receive
+  capability can take one request, with its capabilities, for each thread it left waiting, from the
+  clients of the server's next session, and answer it (`services/sessiond/src/endpoints.rs`).
 
 ---
 

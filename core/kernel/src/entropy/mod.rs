@@ -24,16 +24,15 @@
 //! - [`health`] — NIST SP 800-90B continuous health tests gating the hardware RNG.
 //! - [`selftest`] — boot-time power-on self-test of the per-CPU generators.
 //!
-//! The sponge, health tests, and reseed policy are pure and host-testable;
-//! the pool, per-CPU generators, jitter source, VMGENID detector, self-test,
-//! and draw API are hardware-coupled and compiled only for the kernel target.
+//! The sponge, health tests, reseed policy and per-CPU generators are pure and
+//! host-testable; the pool, jitter source, VMGENID detector, self-test, and
+//! draw API are hardware-coupled and compiled only for the kernel target.
 
+pub mod cpurng;
 pub mod health;
 pub mod reseed_policy;
 pub mod sponge;
 
-#[cfg(not(test))]
-pub mod cpurng;
 #[cfg(not(test))]
 pub mod jitter;
 #[cfg(not(test))]
@@ -48,9 +47,9 @@ mod imp
 {
     use core::sync::atomic::{AtomicPtr, Ordering};
 
-    use super::cpurng::CpuRng;
-    use super::pool;
+    use super::cpurng::{CpuRng, Inputs};
     use super::sponge::Prng;
+    use super::{jitter, pool, vmgenid};
     use crate::mm::BuddyAllocator;
 
     static CPURNG_PTR: AtomicPtr<CpuRng> = AtomicPtr::new(core::ptr::null_mut());
@@ -89,7 +88,7 @@ mod imp
         }
         pool::install(pool_ptr);
 
-        super::jitter::init_storage(n, allocator);
+        jitter::init_storage(n, allocator);
         super::selftest::init_storage(n, allocator);
     }
 
@@ -105,7 +104,7 @@ mod imp
     pub fn init(boot_seed: &[u8], vmgenid_paddr: u64)
     {
         seed_pool_from_sources(boot_seed);
-        super::vmgenid::init(vmgenid_paddr);
+        vmgenid::init(vmgenid_paddr);
         pool::mark_seeded();
         super::selftest::capture(crate::arch::current::cpu::current_cpu() as usize);
         mark_stale_current_cpu();
@@ -219,6 +218,40 @@ mod imp
         }
     }
 
+    /// What CPU `.0`'s generator reads of the machine: its jitter, the VMGENID
+    /// GUID, the timer and the central pool.
+    struct Machine(usize);
+
+    impl Inputs for Machine
+    {
+        type Jitter = [u8; jitter::CONTRIBUTION_BYTES];
+
+        fn guid(&self) -> Option<[u8; 16]>
+        {
+            vmgenid::read_guid()
+        }
+
+        fn now_us(&self) -> u64
+        {
+            crate::arch::current::timer::elapsed_us().unwrap_or(0)
+        }
+
+        fn jitter(&self) -> Option<Self::Jitter>
+        {
+            jitter::collect(self.0)
+        }
+
+        fn pool_seed(&self, mix: &[&[u8]], seed: &mut [u8])
+        {
+            pool::mix_and_draw_seed(mix, seed);
+        }
+
+        fn try_pool_seed(&self, mix: &[&[u8]], seed: &mut [u8]) -> bool
+        {
+            pool::try_mix_and_draw_seed(mix, seed)
+        }
+    }
+
     /// Borrow CPU `cpu`'s generator.
     ///
     /// # Safety
@@ -236,21 +269,21 @@ mod imp
         unsafe { &mut *slot }
     }
 
-    /// Run `f` on the calling CPU's generator, with the CPU's index, with
+    /// Run `f` on the calling CPU's generator, with its [`Machine`], with
     /// interrupts disabled from before the CPU is read to after `f` returns.
     ///
     /// The disable pins this CPU and bars every maskable interrupt, and with it
     /// any other draw on this CPU, for the whole call; the non-maskable entries
     /// draw nothing (`core/kernel/docs/entropy.md` § Draw API and consumers).
     /// So no two draws on one CPU overlap, and two never serve the same bytes.
-    fn with_this_cpu_rng(f: impl FnOnce(&mut CpuRng, usize))
+    fn with_this_cpu_rng(f: impl FnOnce(&mut CpuRng, &Machine))
     {
         // SAFETY: kernel context; the matching restore is below.
         let saved = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
         let cpu = crate::arch::current::cpu::current_cpu() as usize;
         // SAFETY: cpu < CPU_COUNT; interrupts are disabled until the restore
         // below, which gives this call exclusive access to the CPU's generator.
-        f(unsafe { cpu_rng(cpu) }, cpu);
+        f(unsafe { cpu_rng(cpu) }, &Machine(cpu));
         // SAFETY: `saved` came from the matching disable above.
         unsafe {
             crate::arch::current::cpu::restore_interrupts(saved);
@@ -259,8 +292,9 @@ mod imp
 
     /// Fill `out` with fresh cryptographically-secure random bytes from the
     /// calling CPU's generator: each call its own squeeze and ratchet, so no
-    /// byte of the output stays in the generator. The path for keys, seeds and
-    /// long-lived layout (`SYS_GETRANDOM`, ASLR).
+    /// byte of the output stays in the generator, and a due mandatory reseed
+    /// waited for. The path for keys, seeds and long-lived layout
+    /// (`SYS_GETRANDOM`, ASLR).
     ///
     /// Kernel-internal. MUST NOT be called from an interrupt handler or a
     /// non-maskable entry (it takes non-reentrant per-CPU generator state), nor
@@ -268,20 +302,22 @@ mod imp
     pub fn fill_bytes(out: &mut [u8])
     {
         debug_assert!(pool::is_seeded(), "entropy draw before pool seeded");
-        with_this_cpu_rng(|rng, cpu| rng.fill(cpu, out));
+        with_this_cpu_rng(|rng, machine| rng.fill(machine, out));
     }
 
     /// Draw a uniformly-random `u32` from the calling CPU's buffered block.
     ///
     /// The small-draw path, for identifiers: the bytes come from a block squeezed
     /// ahead, whose undrawn bytes stay in memory until drawn or erased
-    /// (`core/kernel/docs/entropy.md` § Scope and threat model). Shares
-    /// [`fill_bytes`]'s contract.
+    /// (`core/kernel/docs/entropy.md` § Scope and threat model). Never waits for
+    /// the pool, which every CPU shares: a due mandatory reseed whose pool is
+    /// held folds the CPU's jitter into its generator instead (§ Per-CPU CSPRNG
+    /// and reseed policy). Shares [`fill_bytes`]'s contract.
     pub fn next_u32() -> u32
     {
         debug_assert!(pool::is_seeded(), "entropy draw before pool seeded");
         let mut b = [0u8; 4];
-        with_this_cpu_rng(|rng, cpu| rng.draw(cpu, &mut b));
+        with_this_cpu_rng(|rng, machine| rng.draw(machine, &mut b));
         u32::from_le_bytes(b)
     }
 

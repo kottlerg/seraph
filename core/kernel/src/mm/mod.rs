@@ -12,6 +12,7 @@
 
 pub mod address_space;
 pub mod buddy;
+pub mod direct_map;
 pub mod frame_map;
 pub mod icache;
 pub mod init;

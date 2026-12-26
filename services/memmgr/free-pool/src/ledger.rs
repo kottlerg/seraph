@@ -4053,7 +4053,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
 
     /// Undo the most recent [`Ledger::push_frame`] or [`Ledger::push_grant`]
     /// on `rec`, releasing its charge, and a grant's link, and return the
-    /// descriptor. The frame's cap is the caller's to return to the pool.
+    /// descriptor. The frame's cap is the caller's to return to the pool. The
+    /// caller has held the ledger since that push: another holder may push on
+    /// the list too, and a grant is then undone by its region id
+    /// ([`Ledger::withdraw_grant`]).
     pub fn pop_frame(&mut self, rec: NodeIdx) -> Option<FrameDesc>
     {
         let mut r = self.record(rec)?;
@@ -8558,6 +8561,42 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
+    /// Undo the [`Ledger::push_grant`] on `rec` that gave `region_id`, wherever
+    /// its frame lies on the frame list by now, releasing its charge and its
+    /// link, and return the descriptor. The frame's cap is the caller's to
+    /// return to the pool. `None`, changing nothing, for an id
+    /// [`Ledger::release_frame_by_region`] would match no grant to: the run is
+    /// then not the caller's to return.
+    #[must_use]
+    pub fn withdraw_grant(&mut self, rec: NodeIdx, region_id: u64) -> Option<FrameDesc>
+    {
+        let (idx, f, charged) = self.take_grant(rec, region_id)?;
+        self.arena.free(idx);
+        budget::uncharge(&mut self.arena, charged, u64::from(f.page_count));
+        Some(f)
+    }
+
+    /// Take the grant `region_id` of `rec` off its frame list, its grant tree
+    /// and its holder count, still charged. Returns the frame's slot, off the
+    /// list, the frame, and the node it is charged to; `None` for an id that
+    /// names no unsealed grant of `rec`.
+    fn take_grant(&mut self, rec: NodeIdx, region_id: u64)
+    -> Option<(NodeIdx, FrameDesc, NodeIdx)>
+    {
+        let r = self.record(rec)?;
+        let link = self.grant_link(&r, region_id)?;
+        let g = self.link(link)?;
+        self.drop_link(&r, link);
+        let idx = self.detach_frame(rec, g.frame);
+        let Node::Frame(f) = self.arena.get(idx).node
+        else
+        {
+            return None;
+        };
+        let charged = self.unhold(&r, &f);
+        Some((idx, f, charged))
+    }
+
     /// Take back the grant of `rec` that [`Ledger::push_grant`] gave
     /// `region_id`, found in the record's grant tree and taken off the frame
     /// list in constant time ([`Self::detach_frame`]), pooled or deferred as
@@ -8570,26 +8609,11 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         mut quiescent: impl FnMut(&FreeRun) -> bool,
     ) -> bool
     {
-        let Some(r) = self.record(rec)
+        let Some((idx, f, charged)) = self.take_grant(rec, region_id)
         else
         {
             return false;
         };
-        let Some((link, g)) = self
-            .grant_link(&r, region_id)
-            .and_then(|link| self.link(link).map(|g| (link, g)))
-        else
-        {
-            return false;
-        };
-        self.drop_link(&r, link);
-        let idx = self.detach_frame(rec, g.frame);
-        let Node::Frame(f) = self.arena.get(idx).node
-        else
-        {
-            return false;
-        };
-        let charged = self.unhold(&r, &f);
         retire(
             &mut self.arena,
             &mut self.pool,
@@ -9715,6 +9739,40 @@ mod tests
     }
 
     #[test]
+    fn withdraw_grant_takes_the_grants_runs_whatever_was_pushed_since()
+    {
+        let mut l = ledger();
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let grant = |l: &mut Ledger<VecStore, VecWords>, cap, pages, phys| {
+            l.push_grant(rec, cap, pages, phys, UNMAPPED, GrantCharge::Own)
+                .unwrap()
+        };
+        let kept = grant(&mut l, 1, 1, 0x1000);
+        // A grant of two runs, and, before its undo, the page-table donation
+        // of an eviction's map back, pushed on the same list.
+        let ids = [grant(&mut l, 2, 2, 0x2000), grant(&mut l, 3, 4, 0x8000)];
+        assert!(l.push_frame(rec, frame(4, 8, 0x1_0000, UNMAPPED)));
+        assert_eq!(l.counts(rec).unwrap().own, 15);
+
+        let withdrawn = ids.map(|id| l.withdraw_grant(rec, id).map(|f| f.cap_slot));
+        assert_eq!(withdrawn, [Some(2), Some(3)]);
+        // The withdrawn runs are the caller's: uncharged, not pooled, and
+        // named by no id, so nothing returns them a second time.
+        assert_eq!(l.counts(rec).unwrap().own, 9);
+        assert_eq!(l.pool.free_pages(), 0);
+        for id in [ids[0], ids[1], NO_REGION_ID]
+        {
+            assert!(l.withdraw_grant(rec, id).is_none());
+            assert!(!l.release_frame_by_region(rec, id, pool_all));
+        }
+        // The donation and the earlier grant stay on the record, and its
+        // teardown returns them alone.
+        assert_eq!(l.granted_frame(rec, kept).map(|(_, f)| f.cap_slot), Some(1));
+        l.remove_process(1, pool_all, |_| {}).unwrap();
+        assert_eq!(l.pool.free_pages(), 9);
+    }
+
+    #[test]
     fn release_frame_by_region_takes_only_the_named_grant_of_the_caller()
     {
         let mut l = ledger();
@@ -9870,10 +9928,11 @@ mod tests
     impl GrantModel
     {
         /// One random step on the process `p`: a grant, a frame with no id, a
-        /// grant undone at once, a release (with releases that must miss), a
-        /// seal kept or undone at once, an undone seal of an object kept since,
-        /// an object's release and retirement, a caps update, a retirement of
-        /// the objects a dead sealer left, or the process's death, whole or in
+        /// grant undone, at once or after a frame joined the list, a release
+        /// (with releases that must miss), a seal kept or undone at once, an
+        /// undone seal of an object kept since, an object's release and
+        /// retirement, a caps update, a retirement of the objects a dead
+        /// sealer left, or the process's death, whole or in
         /// small batches with retirements between them, and a new one in its
         /// place.
         fn step(&mut self, l: &mut Ledger<VecStore, VecWords>, rng: &mut Rng, p: usize)
@@ -9905,11 +9964,19 @@ mod tests
                 }
                 3 =>
                 {
-                    // A grant undone at once, as a failed reply's undo does.
+                    // A grant undone as a failed reply's undo does, a frame
+                    // pushed on the list before it or not.
                     let id = l
                         .push_grant(rec, cap, 1, cap << 20, UNMAPPED, GrantCharge::Own)
                         .unwrap();
-                    assert_eq!(l.pop_frame(rec).map(|f| f.region_id), Some(id));
+                    if rng.below(2) == 0
+                    {
+                        self.cap += 1;
+                        let later = self.cap;
+                        assert!(l.push_frame(rec, frame(later, 1, later << 20, UNMAPPED)));
+                        self.procs[p].plain_pages += 1;
+                    }
+                    assert_eq!(l.withdraw_grant(rec, id).map(|f| f.cap_slot), Some(cap));
                     assert_eq!(l.granted_frame(rec, id), None);
                 }
                 4 | 5 if !self.procs[p].grants.is_empty() => self.release(l, rng, p),

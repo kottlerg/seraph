@@ -1132,13 +1132,16 @@ to `MAX_IOPORT_BINDINGS` (252) records of `(IoPort object, base, count)`, after 
 of its three pages. The three pages come from
 the pool of the bound thread's own `CSpace` ([§ Body Arena](#body-arena)), taken and installed under
 the thread's `sched_lock` while it is not `Exited`, and return there when the thread is destroyed
-or, first, when that `CSpace` dies. `sys_ioport_bind` records the binding and permits its ports
-under the thread's `sched_lock`; a bind through an object the thread already records changes
-nothing, and a distinct object past the 252nd returns `QuotaExceeded`. Each binding is made through
-a distinct `IoPort` object, so the bound is one thread's fan-out over separately held port ranges,
-and its page is funded by the thread's `CSpace`. A bind of another thread also invalidates every
-CPU's TSS bitmap (below), so a target already running elsewhere picks up the new ports at its next
-port access. The bitmap is always the union of the recorded bindings.
+or, first, when that `CSpace` dies. The `CSpace`'s wrapper counts the tables its pool has out
+(`CSpaceKernelObject::holds_port_tables`), a table from when all its pages are taken until the last
+is back, so the teardown walks the thread registry for them only when there is one.
+`sys_ioport_bind` records the binding and permits its ports under the thread's `sched_lock`; a bind
+through an object the thread already records changes nothing, and a distinct object past the 252nd
+returns `QuotaExceeded`. Each binding is made through a distinct `IoPort` object, so the bound is
+one thread's fan-out over separately held port ranges, and its page is funded by the thread's
+`CSpace`. A bind of another thread also invalidates every CPU's TSS bitmap (below), so a target
+already running elsewhere picks up the new ports at its next port access. The bitmap is always the
+union of the recorded bindings.
 
 The IoPort dealloc arm runs `withdraw_everywhere` before the object's bytes go. It walks
 the thread registry and, under each thread's `sched_lock`, drops the records naming the

@@ -114,11 +114,13 @@ scan, with the thread cap init endowed, and a resync right after reconciliation 
 A child that dies after `START_PROCESS` and before its bootstrap request sends none, so svcmgr does
 not wait for a request without bound. Its wait for each of a child's requests
 ([`serve_boot_slots`](../src/definitions/launch.rs), through `ipc::bootstrap::serve_round_until`) is
-a receive bounded at `ipc::bootstrap::WATCH_POLL_MS` (50 ms), and after each one that expires svcmgr
-reads the child's main thread through its own thread cap, as a resync does (the kernel's reason for
-an exited thread, `EXIT_KILLED` for a revoked cap); a round that fails is read the same way. A dead
-child ends the serve: svcmgr releases the caps of the rounds it did not serve and routes the death
-at once through `restart::handle_death`, under the instance's tag, as any other death:
+a receive bounded at `ipc::bootstrap::WATCH_POLL_MS` (50 ms), and after each one that expires, or
+takes the request of another child, whose SEND on the endpoint outlives its rounds and which is
+answered `NO_CHILD`, svcmgr reads the child's main thread through its own thread cap, as a resync
+does (the kernel's reason for an exited thread, `EXIT_KILLED` for a revoked cap); a round that fails
+is read the same way. A dead child ends the serve: svcmgr releases the caps of the rounds it did not
+serve and routes the death at once through `restart::handle_death`, under the instance's tag, as any
+other death:
 
 - On the first launch the service is recorded as launched, and its provided names published, as
   for a child that took its rounds, since the endpoint outlives the instance; its death is routed
@@ -540,9 +542,9 @@ identical across both code paths:
   `START_PROCESS` (`svcmgr_defs::boot_round::round_deadline_ns`): the log sink's kill deadline
   (§ Hung log sink), and for every other service `BOOTSTRAP_ROUND_BOUND_MS` (12000 ms), the
   same measured value as `SINK_STEP_BOUND_MS` (docs/limits.md). A child that dies before its
-  request ends them at once (§ Death detection). A live child that has not asked by the deadline
-  is logged at warn, `<name> hung in bootstrap, after=<ms> ms`, and routed as a death during its
-  bootstrap with `EXIT_KILLED` (§ Decision tree): the routing's release
+  request ends them at once (§ Death detection). A live child whose request was not received by the
+  deadline is logged at warn, `<name> hung in bootstrap, after=<ms> ms`, and routed as a death
+  during its bootstrap with `EXIT_KILLED` (§ Decision tree): the routing's release
   (`release_instance`) destroys it, and its restart is charged to the budget as any death's. A
   service that keeps hanging so holds svcmgr's thread for one bound per round until its budget
   ends it down, at most `2 x RESTART_BURST - 1` (5) rounds by the arithmetic of § Hung log sink,

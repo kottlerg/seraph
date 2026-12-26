@@ -9,9 +9,10 @@
 //! tries. Pure and host-testable; the per-CPU generator supplies its
 //! bookkeeping and acts on the returned [`Action`].
 //!
-//! Two tiers: **Mandatory** reseeds use the blocking pool path;
-//! **Opportunistic** reseeds use the non-spinning path and defer one draw on
-//! contention. The triggers and their rationale are specified in
+//! Two tiers: a **Mandatory** reseed precedes any output, a fresh fill waiting
+//! for the pool and a small draw standing in for a held pool from its CPU's own
+//! jitter; an **Opportunistic** one uses the non-spinning path and defers one
+//! draw on contention. The triggers and their rationale are specified in
 //! [entropy.md](../../docs/entropy.md) § Per-CPU CSPRNG and reseed policy.
 
 /// Draws between reseeds. Bounds how much output depends on any single seed
@@ -24,8 +25,8 @@ pub const RESEED_DRAW_INTERVAL: u64 = 256;
 pub const RESEED_TIME_BUDGET_US: u64 = 1_000_000;
 
 /// Overdue multiplier past which the time budget escalates from an
-/// opportunistic reseed to a mandatory one, keeping the budget a hard bound
-/// under sustained pool-lock contention.
+/// opportunistic reseed to a mandatory one, keeping the budget a hard bound for
+/// the fresh fills under sustained pool-lock contention.
 pub const RESEED_OVERDUE_FACTOR: u64 = 2;
 
 /// What the generator must do before producing output.
@@ -36,7 +37,9 @@ pub enum Action
     None,
     /// Reseed via the non-spinning pool path; on contention, defer one draw.
     Opportunistic,
-    /// Reseed via the blocking pool path before any output.
+    /// Reseed before any output: a fresh fill waits for the pool, and a small
+    /// draw that finds it held folds its CPU's jitter into the generator and
+    /// stays due.
     Mandatory,
 }
 

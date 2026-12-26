@@ -38,6 +38,7 @@ mod idle_wake_race;
 mod irq_route_delete_race;
 mod lifecycle_storm;
 mod load_balance_handoff_steal;
+mod merge_tail_create;
 mod msg_inject_delete_race;
 mod mutual_hold;
 mod priority_dealloc_race;
@@ -189,6 +190,7 @@ pub fn run_all(ctx: &TestContext)
         cspace_registry_arena::run(ctx)
     );
     run_integration_test!("stress::copy_source_delete", copy_source_delete::run(ctx));
+    run_integration_test!("stress::merge_tail_create", merge_tail_create::run(ctx));
     run_integration_test!(
         "stress::anchored_create_pinned",
         anchored_create_pinned::run(ctx)

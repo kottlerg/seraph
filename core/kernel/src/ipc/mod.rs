@@ -513,7 +513,7 @@ impl BoundSource
 /// # Safety
 /// `tcb` must be a valid TCB. The caller must hold no IPC source lock, no
 /// `sched_lock`, no per-CPU scheduler lock, and no sleep-list lock; it MAY
-/// hold `THREAD_REGISTRY_LOCK`, which orders before all of them.
+/// hold a registry list lock, which orders before all of them.
 #[cfg(not(test))]
 pub(crate) unsafe fn lock_bound_source(
     tcb: *mut ThreadControlBlock,

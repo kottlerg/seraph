@@ -48,12 +48,11 @@ The following ordering MUST be observed everywhere in the kernel. Acquiring lock
 skipping levels, risks deadlock.
 
 ```
-   THREAD_REGISTRY_LOCK                      (outermost; live-thread list — the
-        │                                    object-teardown walk takes source,
-        │                                    sleep-list, sched, and run-queue
-        │                                    locks under it, never the
-        │                                    derivation lock; see § Thread
-        │                                    Registry)
+   a CPU's thread-registry list lock         (outermost; at most one held; live-thread
+        │                                    list — the object-teardown walk takes
+        │                                    source, sleep-list, sched, and run-queue
+        │                                    locks under it, never the derivation
+        │                                    lock; see § Thread Registry)
         ▼
        source IPC lock                derivation tree lock
    (sig.lock | ep.lock |    (outer)   (cap revocation;
@@ -65,7 +64,7 @@ skipping levels, risks deadlock.
         │                                    (cancel_ipc_block's plain-sleep
         │                                    cancel); either
         │                                    nesting may itself sit under
-        │                                    THREAD_REGISTRY_LOCK in
+        │                                    a registry list lock in
         │                                    the object-teardown walk — never
         │                                    over any other lock)
         ▼
@@ -107,43 +106,46 @@ skipping levels, risks deadlock.
    most one is held, nothing is taken under it, and it MUST NOT contain calls that re-enter IPC or
    scheduler code while held.
 
-   **`THREAD_REGISTRY_LOCK` orders before every IPC-source lock, sleep-list lock, `sched_lock`, and
-   run-queue lock, and is never taken under any of them.** The live-thread registry
-   (`core/kernel/src/sched/thread_registry.rs`) is linked at thread construction and unlinked at
-   dealloc with `THREAD_REGISTRY_LOCK` held alone. The object-teardown walk
-   (`stop_threads_bound_to`) holds it while cancelling IPC blocks (`cancel_ipc_block`: the target's
-   `sched_lock`, with its sleep-list lock nested for a plain sleeper, then the source lock, waited
-   for in its ticket queue with no `sched_lock` held and then held with the target's `sched_lock`
-   under it (rule 7), with its sleep-list lock nested for a timed waiter) and writing `Exited` under
-   its `sched_lock` and its resident CPU's lock, and the `IoPort` withdrawal walk
+   **A registry list lock orders before every IPC-source lock, sleep-list lock, `sched_lock`, and
+   run-queue lock, and is never taken under any of them; at most one registry list lock is held at a
+   time.** The live-thread registry (`core/kernel/src/sched/thread_registry.rs`) is one list per
+   CPU, each under its own lock; a thread is linked at construction and unlinked at dealloc with its
+   list's registry lock held alone. The object-teardown walk (`stop_threads_bound_to`) holds the
+   registry lock while cancelling IPC blocks (`cancel_ipc_block`: the target's `sched_lock`, with
+   its sleep-list lock nested for a plain sleeper, then the source lock, waited for in its ticket
+   queue with no `sched_lock` held and then held with the target's `sched_lock` under it (rule 7),
+   with its sleep-list lock nested for a timed waiter) and writing `Exited` under its `sched_lock`
+   and its resident CPU's lock, and the `IoPort` withdrawal walk
    (`cap::ioport_bindings::withdraw_everywhere`) holds it while it takes each thread's `sched_lock`
    to drop a binding and rebuild the thread's bitmap, so the registry lock sits above all of those
    in the hierarchy — the only edges it adds, and ones no path traverses in reverse. It must not be
    held while waiting for another CPU to make progress (a CPU spinning on it inside `register`
    cannot deschedule): the teardown walk marks under the lock and waits after releasing it. A walk
-   (`thread_registry::for_each`) holds the lock, interrupts-off on the walking CPU, for one batch at
-   a time: it visits threads until it has spent `REGISTRY_BATCH_COST` (64), a thread it passes
-   costing 1 and one it acts on 8 (a park's cancel and a commit, or a hold's stop or a release's
-   start, each under the thread's `sched_lock` and its resident CPU's lock), then releases the lock,
-   opens an interrupt window (`interrupt_window`), and takes the lock again. So no hold grows with
-   the number of live threads, and thread creation on other CPUs waits for at most one batch. The
-   walk resumes from a cursor that stays attached to the registry across the gap: an unregister of
-   the thread the cursor names moves it to the next one, and a thread registered meanwhile is linked
-   at the head, behind every cursor. A walk therefore visits once each thread registered for its
-   whole span, never one after its unregister, and none registered after it began, which no caller
-   owes a visit (§ Thread Registry); and it takes at most as many steps as the registry held when it
-   began, so a list corrupted into a cycle is detected (fatal) rather than walked forever. The
-   softlockup watchdog walks the registry via `try_walk_batch` (a non-blocking `try_lock`, so a
-   contended or CPU-died lock degrades to a deferred or cut-short section rather than a hang), one
-   batch per call on a cursor of its own (`TryWalk`) that stays attached to the registry between
-   calls: its owed-wake scan and its dump each walk one batch per timer tick (the dump from an
-   overflow handler walks its batches back to back, try-locking the lock again with no window), so
-   the timer interrupt holds the lock for one batch whatever the number of live threads; under it
-   the walk only try-locks each walked thread's `sched_lock` and, under that, the lock of the source
-   the thread is bound to; the one lock it waits for under the registry lock is the console's
-   `CONSOLE_LOCK` (`kprintln_direct!`, which under it first writes the unread kernel log records,
-   reading the ring without its lock), a leaf no holder keeps across another acquisition, so that
-   wait is on no CPU that needs the registry (§ Softlockup Watchdog). See § Thread Registry.
+   (`thread_registry::for_each`) goes through the lists in CPU order and takes each list's lock at
+   least once, an empty list included; it holds one list's lock, interrupts-off on the walking CPU,
+   for one batch at a time: it visits threads until it has spent `REGISTRY_BATCH_COST` (64), a
+   thread it passes costing 1 and one it acts on 8 (a park's cancel and a commit, or a hold's stop
+   or a release's start, each under the thread's `sched_lock` and its resident CPU's lock), then
+   releases the lock, opens an interrupt window (`interrupt_window`), and takes a list's lock again.
+   So no hold grows with the number of live threads, and creation and deletion of threads on that
+   one CPU's list wait for at most one batch. The walk resumes from a cursor that stays attached to
+   the registry across the gap: an unregister of the thread the cursor names moves it to the next
+   one, and a thread registered meanwhile is linked at the head of its CPU's list, behind any cursor
+   on that list. A walk therefore visits once each thread registered for its whole span, never one
+   after its unregister, and may miss only one registered after it began, which no caller owes a
+   visit (§ Thread Registry); and on each list it takes at most as many steps as that list held when
+   the walk came to it, so a list corrupted into a cycle is detected (fatal) rather than walked
+   forever. The softlockup watchdog walks the registry via `try_walk_batch` (a non-blocking
+   `try_lock`, so a contended or CPU-died lock degrades to a deferred or cut-short section rather
+   than a hang), one batch per call on a cursor of its own (`TryWalk`) that stays attached to the
+   registry between calls: its owed-wake scan and its dump each walk one batch per timer tick (the
+   dump from an overflow handler walks its batches back to back, try-locking the lock again with no
+   window), so the timer interrupt holds the lock for one batch whatever the number of live threads;
+   under it the walk only try-locks each walked thread's `sched_lock` and, under that, the lock of
+   the source the thread is bound to; the one lock it waits for under the registry lock is the
+   console's `CONSOLE_LOCK` (`kprintln_direct!`, which under it first writes the unread kernel log
+   records, reading the ring without its lock), a leaf no holder keeps across another acquisition,
+   so that wait is on no CPU that needs the registry (§ Softlockup Watchdog). See § Thread Registry.
 
 4. **Per-TCB-then-cross-CPU acquisition rule.** A path mutating a TCB's Scheduling field group MUST
    acquire `(*tcb).sched_lock` FIRST (outermost among the scheduler locks), THEN any per-CPU
@@ -298,24 +300,24 @@ skipping levels, risks deadlock.
    (`sched::commit_cancelling_park`) masks interrupts for one pass, and a pass the thread's new park
    refused is made again only after an interrupt window, in which the thread may park, run, exit or
    be torn down, so the next pass reads everything again under the thread's `sched_lock` and the
-   commit's locks. The object-teardown walk holds `THREAD_REGISTRY_LOCK`, under which no window
-   opens, so it makes one pass per thread and a new walk, after the lock's release and a window, for
-   a thread a refused pass left (§ Thread Registry). The upcall post makes one pass and repeats
-   none. The sleep-list timer runs in interrupt context on every CPU each tick: its tries wait
-   behind no holder, and its one ticket wait a tick, made before its pop with no lock and no claim
-   held, adds at most one hold of that source lock per other CPU, each as long as the longest hold
-   of that source kind (a notification send, an event-queue post, an endpoint call's or receive's
-   bind, a wait-set notify, each with its wake, or one batch of a drain, rule 9), and the two
-   `sched_lock` holds. No holder of a source lock waits, while it holds it, for another CPU's
-   progress beyond a lock ordered after the source (the thread's `sched_lock`, a run-queue lock, a
-   sleep-list lock, a wait set's lock), a receive record's pinning claim, which its CPU makes with
-   interrupts masked and ends without a source lock, or its own local APIC's dispatch of a wakeup
-   IPI; so a holder ahead of the timer's ticket needs nothing the masked tick holds. **Locks held at
-   the ticket wait.** The `dealloc_object(Thread)` commit and step-11 unlink (`dealloc_object` is
-   never called with a lock held), the upcall post (`SYS_THREAD_POST_UPCALL`), and a fault-handler
-   binder's `ipc::fault::redeliver_in_flight` hold no lock while they wait for their ticket; the
-   object-teardown walk holds `THREAD_REGISTRY_LOCK` alone (rule 3). No path waits for
-   `THREAD_REGISTRY_LOCK` while it holds a source lock: the lock is taken by thread creation
+   commit's locks. The object-teardown walk holds a registry list lock, under which no window opens,
+   so it makes one pass per thread and a new walk, after the lock's release and a window, for a
+   thread a refused pass left (§ Thread Registry). The upcall post makes one pass and repeats none.
+   The sleep-list timer runs in interrupt context on every CPU each tick: its tries wait behind no
+   holder, and its one ticket wait a tick, made before its pop with no lock and no claim held, adds
+   at most one hold of that source lock per other CPU, each as long as the longest hold of that
+   source kind (a notification send, an event-queue post, an endpoint call's or receive's bind, a
+   wait-set notify, each with its wake, or one batch of a drain, rule 9), and the two `sched_lock`
+   holds. No holder of a source lock waits, while it holds it, for another CPU's progress beyond a
+   lock ordered after the source (the thread's `sched_lock`, a run-queue lock, a sleep-list lock, a
+   wait set's lock), a receive record's pinning claim, which its CPU makes with interrupts masked
+   and ends without a source lock, or its own local APIC's dispatch of a wakeup IPI; so a holder
+   ahead of the timer's ticket needs nothing the masked tick holds. **Locks held at the ticket
+   wait.** The `dealloc_object(Thread)` commit and step-11 unlink (`dealloc_object` is never called
+   with a lock held), the upcall post (`SYS_THREAD_POST_UPCALL`), and a fault-handler binder's
+   `ipc::fault::redeliver_in_flight` hold no lock while they wait for their ticket; the
+   object-teardown walk holds a registry list lock alone (rule 3). No path waits for a registry list
+   lock while it holds a source lock: a list's lock is taken by thread creation
    (`sys_cap_create_thread`'s registration and its rollback) and its free
    (`dealloc_object(Thread)`'s unregistration), and by the registry walks of the object teardown,
    the address-space hold (`sched::hold`), and the `IoPort` withdrawal and table release
@@ -533,19 +535,22 @@ deferred-reclaim head are atomics with their own orderings (§ Atomic Ordering I
 drain's one batch of wakes (rule 5); no page-table walks, buddy allocations, IPC
 syscalls, or other long-latency operations under any spinlock.
 
-**Kernel-stack guard lock.** `mm::stack_guard`'s lock, a `crate::sync::Spinlock`, serialises
-the direct-map holes under the kernel stacks, the shadow-stack pages' leaves, and their
-leaf-table reserve ([memory-internals.md](memory-internals.md) § Kernel Stack Guards,
-§ Shadow-Stack Pages). It is a leaf taken alone: thread creation, the Thread slab's reclaim, and
-the boot take it with no other lock held and acquire nothing under it. Its hold is at most three
-direct-map walks of the paging depth's levels (a guard, with shadow stacks on the thread's
-shadow-stack page, and the guard's undo when that second edit fails) plus, at a chunk's first
-edit, the 512 entries of the leaf table that splits it, a bounded walk the no-page-table-walk
-rule above excepts for this lock alone. No edit under it sends a TLB shootdown; the local flushes
-run after its release. Thread creation, and the slab's reclaim when it ends a shadow stack, advance
-the guard epoch after the release, and other CPUs can keep a stale translation until they compare
-their record with it
-([memory-internals.md](memory-internals.md) § Kernel Stack Guards, § Shadow-Stack Pages).
+**Direct map split lock.** The lock of `mm::direct_map`'s table reserve, a `crate::sync::Spinlock`,
+serialises the reserve's free list and the splits of the direct map's 2 MiB leaves that draw from it
+([memory-internals.md](memory-internals.md) § Kernel Stack Guards). It is a leaf taken alone: thread
+creation and the boot take it with no other lock held and acquire nothing under it. Its hold is one
+push at boot, or one split: the re-read of the chunk's directory entry and the 512 entries of the
+leaf table that replaces it, a bounded table fill the no-page-table-walk rule above excepts for this
+lock alone. A chunk is split at most once in a boot, so a creation takes the lock only for a chunk
+that no earlier edit split, and a deletion never takes it.
+
+It does not serialise the entries of the kernel stacks' guard pages and of the shadow-stack pages.
+Each is written without a lock by the page's owner alone, and the retype allocator's lock hands the
+page from one owner to the next
+([memory-internals.md](memory-internals.md) § Kernel Stack Guards, § Shadow-Stack Pages). No edit
+sends a TLB shootdown: thread creation, and the slab's reclaim when it ends a shadow stack, advance
+the guard epoch after the edit, and other CPUs can keep a stale translation until they compare their
+record with it.
 
 **Bare spin locks (MUST).** The derivation tree lock (`cap::derivation::DERIVATION_LOCK`), the
 per-`MemoryObject` reader-writer lock, the per-`MemoryObject` retype-allocator lock, the `CSpace`
@@ -634,10 +639,10 @@ write, and the canonical helper / locks held. Deviations from this table are bug
 | `Running` | `Blocked` (`BlockedOnFault`) | fault redirection — `ipc::fault::fault_dispatch`, or `ipc::fault::copy_fault_dispatch` for a restartable syscall's user-copy fault, delivering a kernel-unresolvable fault to the thread's bound handler endpoint | running CPU (arch fault handler, or the syscall dispatcher's `syscall::deliver_copy_fault` for a user-copy fault) | `endpoint_call(ep, tcb, BlockedOnFault)`, the fault message built in `tcb`'s `ipc_msg`: with a handler waiting it commits `commit_blocked_under_local_lock(tcb, BlockedOnFault, handler)`; otherwise it commits `BlockedOnSend` (`in_fault_delivery` set), and a later receive rebinds it to `BlockedOnFault` via `commit_reply_rebind_under_local_lock`; kernel-synthesized, the faulter takes the caller role in the endpoint call/reply machinery (see [fault-handling.md](../../../docs/fault-handling.md#mechanism-overview)) |
 | `Blocked` (`BlockedOnFault`) | `Ready` | fault reply (`sys_ipc_reply`), cancellation (handler-thread destruction in `dealloc_object(Thread)`, via `server_reply_wake`; the endpoint's drain (`release_waiters`) when no Receive-right capability is left, which records `NoReceiver`; the handler's next `SYS_IPC_RECV`, via `release_unreplied_caller`; each records `Kill`), or a fault-handler binding change (`ipc::fault::claim_fault_park`, which records `Redeliver`; the binding-change `Blocked` → `Ready` row above gives its locks) | wake-issuing CPU | the wake-claim winner records `fault_outcome` (`Resume`, `Declined` for a `FAULT_REPLY_KILL` reply, `Forwarded` for a `FAULT_REPLY_FORWARD` reply to a virtual-memory delivery, `Redirected` or `RedirectRefused` for a `FAULT_REPLY_REDIRECT` reply, `Kill`, `Redeliver`, or `NoReceiver` (`FAULT_OUTCOME_NO_RECEIVER` = 8, a handler endpoint with no Receive-right capability left)) then `enqueue_and_wake(target_cpu)` (`cancel_ipc_block` records `Redeliver` without a wake — the teardown commit that follows leaves the faulter `Exited` — and the `dealloc_object(Thread)` unlink of a dying faulter records nothing); the faulter resumes inside `fault_dispatch` or `copy_fault_dispatch` (re-executing its faulting instruction or syscall, delivering the fault again under the binding current then on `Redeliver`, delivering it to the endpoint `fault_redirect` holds on `Redirected`, delivering it through the exception class on `Forwarded` (`copy_fault_dispatch` takes `Forwarded` as a decline), or taking the unhandled outcome: the kill path, or a copy fault's `InvalidAddress`; `NoReceiver` is also the unhandled outcome, and `deliver_once` returns it at once, without parking, for a delivery to an endpoint with none left, or `Redeliver` when a binding change cancelled that delivery first (`fault_rebound`)) rather than returning a syscall value (see [fault-handling.md](../../../docs/fault-handling.md#delivery-resume-and-kill)) |
 | `*` | `Exited` | `sys_exit` / `sys_aspace_exit` (self) or fault handler | running CPU | `exit_current(reason)` (on the dying CPU; the exit reason and `Exited` are written in one hold of the thread's `sched_lock` and its CPU's `scheduler.lock`, refused if already `Exited`; the case `resident_cpu ==` this CPU of *Residence* below), then `schedule(Requeue::IfRunnable)` |
-| `*` | `Exited` | object teardown (`stop_threads_bound_to`) | calling CPU | under `THREAD_REGISTRY_LOCK`: one pass of the park-cancelling commit (`commit_cancelling_park_once(Exited)`) with `EXIT_KILLED` (cancelling a `Blocked` target's park first); a pass refused because the target parked again inside it is made again by a later walk, after the registry lock is released and an interrupt window; waits for marked threads after releasing the registry lock (§ Thread Registry) |
+| `*` | `Exited` | object teardown (`stop_threads_bound_to`) | calling CPU | under its list's registry lock: one pass of the park-cancelling commit (`commit_cancelling_park_once(Exited)`) with `EXIT_KILLED` (cancelling a `Blocked` target's park first); a pass refused because the target parked again inside it is made again by a later walk, after the registry lock is released and an interrupt window; waits for marked threads after releasing the registry lock (§ Thread Registry) |
 | `*` | `Exited` | `dealloc_object(Thread)` (refcount → 0) | calling CPU | `commit_cancelling_park(Exited)` with no exit reason: `cancel_ipc_block` first (the thread leaves any wait queue before the mark), then the commit under its `sched_lock` and its resident CPU's lock, refused while `park_seq` differs from the snapshot and made again by a new pass after an interrupt window, which writes `Exited` and removes the thread from that CPU's queue; then waits unconditionally for `sched.current != tcb` on its resident CPU *and* `tcb.context_saved == 1` (*Residence*, R3) (see Cross-CPU TCB Ownership) before freeing |
 | `Exited` | `*` | any lifecycle write (`sys_thread_start`, a second exit) | calling CPU | refused: the `Exited` commit (`commit_exited`, `exit_current`, `commit_cancelling_park`) returns `ExitCommit::Refused` before it takes any CPU lock; `commit_start` returns `StartCommit::Refused`, and `enqueue_ready_thread` returns `ReadyLink::Exited` when the target is `Exited` under the thread's `sched_lock` — `Exited` is terminal. A `sys_thread_start` that races an object teardown (§ Thread Registry) or an exit returns `InvalidArgument` and does not revive the thread (see [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#lifecycle-state-machine)). |
-| `Ready` | `Stopped` | `sys_aspace_hold` on a `Ready` thread of the held space | calling CPU | registry walk (`THREAD_REGISTRY_LOCK`), the thread's `sched_lock`, then its resident CPU's scheduler.lock (*Residence*): the `Stopped` commit, the hold mark set, and `remove_from_queue` on that CPU (`stop_ready_resident`; for a link off that CPU, the same under every CPU's lock, `stop_ready_all_locks`; [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Address-Space Hold) |
+| `Ready` | `Stopped` | `sys_aspace_hold` on a `Ready` thread of the held space | calling CPU | registry walk (its list's registry lock), the thread's `sched_lock`, then its resident CPU's scheduler.lock (*Residence*): the `Stopped` commit, the hold mark set, and `remove_from_queue` on that CPU (`stop_ready_resident`; for a link off that CPU, the same under every CPU's lock, `stop_ready_all_locks`; [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Address-Space Hold) |
 | `Blocked` | `Stopped` | a wake of a thread an address-space hold marked `Pending` | wake-issuing CPU | `enqueue_and_wake`'s `Blocked` arm under the woken thread's `sched_lock`: commits `Stopped` and clears the mark instead of linking, clears the park binding, and releases `wake_in_flight`; the waker's deposit is already in the TCB. The wake that ends an exception-class delivery unhandled links the thread instead ([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Address-Space Hold) |
 | `Running` | `Stopped` | `schedule()`'s requeue of a runnable `current` an address-space hold marked `Pending` | running CPU | `current.sched_lock`: commits `Stopped` and clears the mark instead of requeuing, before the cross-CPU affinity branch, so nothing is linked |
 | `Created` | `Stopped` | `sys_thread_start` of a thread of a held address space | calling CPU | `commit_start`: under the thread's `sched_lock` alone, writes `Stopped` (`StartCommit::Deferred`) and links nothing |
@@ -812,10 +817,11 @@ R3, that an `Exited` thread runs on no CPU its `STOPPED` post missed, and that a
 locks. `scan_bound_current`, phase 2 of `stop_threads_bound_to` (§ Thread Registry), must find a
 bound thread `current` on any CPU that phase 1 did not commit (one that exited on its own, or was
 bound after the walk): a question about every CPU or every thread. A registry walk would cost O(live
-threads) per pass and hold the registry lock, which serialises thread creation system-wide; the
-sweep holds each CPU lock for one pointer compare and a try-locked `state` read, stops no scheduler,
-and runs once per address-space or `CSpace` teardown, not per thread. `watchdog_dump` (§ Softlockup
-Watchdog) try-locks each CPU for a diagnostic snapshot, which no userspace call drives.
+threads) per pass and hold each list's registry lock in turn, which serialises creation and deletion
+of threads on that one CPU's list; the sweep holds each CPU lock for one pointer compare and a
+try-locked `state` read, stops no scheduler, and runs once per address-space or `CSpace` teardown,
+not per thread. `watchdog_dump` (§ Softlockup Watchdog) try-locks each CPU for a diagnostic
+snapshot, which no userspace call drives.
 
 **Priority change.** `sys_thread_set_priority` (`sched::set_priority`) holds `(*tcb).sched_lock`
 across its read of `state` and `resident_cpu` and everything it does, so it is serialised against
@@ -1009,7 +1015,7 @@ to any field MUST hold the lock specified for that field's group. Documented exc
 of `state` that hold no `sched_lock`: `running_thread_stopped` (`core/kernel/src/sched/mod.rs`)
 probes the running thread's own `state` with a volatile read that decides only whether to confirm —
 a positive probe is confirmed under the thread's `sched_lock`, which every `Exited` writer holds;
-and the object-teardown walk (`mark_bound_threads` under `THREAD_REGISTRY_LOCK`) reads `state` to
+and the object-teardown walk (`mark_bound_threads` under its list's registry lock) reads `state` to
 skip threads already `Exited` (`scan_bound_current` reads it under the bound thread's `sched_lock`,
 try-locked under the remote CPU's `scheduler.lock`). Those reads are sound only because `Exited` is
 monotone (§ ThreadState Transitions): a positive `Exited` read is final, and a negative read is
@@ -1045,7 +1051,7 @@ after it and the idle pull bound (§ Wake Protocol Invariants, "Target CPU selec
 | **Fair-tick mark** | `fair_ticks_mark_cpu`, `fair_ticks_mark` | The thread itself: written only by its own `SYS_SYSTEM_INFO(FairTicks)` call (`sched::fair_ticks_since_mark`), Relaxed, and set unmarked (`NO_FAIR_TICKS_MARK`) by every TCB construction: the Thread retype, the idle threads' and init's. | Read and written only by that call, on the CPU the thread runs on; no other CPU and no other path reads them. |
 | **Late-tick cursor** | `late_ticks` (`LateTickCursor`: `cpu`, `next`, `current`, `lost`) | The thread itself: written only by its own `SYS_SYSTEM_INFO(LateTicks)` call (`sched::late_tick::query`), Relaxed, and set to name no CPU (`NO_CURSOR`) by every TCB construction: the Thread retype, the idle threads' and init's. | Read and written only by that call, on the CPU the thread runs on, with interrupts masked; no other CPU and no other path reads them. |
 | **Reply prediction** | `serves_reply_recv` | The thread itself: written only by its own receive (`receive_on`), Relaxed, before the receive can link it on a recv queue or publish it in its CPU's parked-receiver slot, and cleared by every TCB construction. | Read Relaxed without a lock by `select_target_cpu`'s synchronous rule, on the wake of a call that claimed the thread, which orders the write before the read: a call or a fault delivery that dequeued it from that queue under `ep.lock`, whose release after the link it acquired, or one that claimed its slot record, whose AcqRel compare-and-swap reads the record's SeqCst publish whether or not it holds `ep.lock`; and only with an unpinned waker; a placement hint (§ Wake Protocol Invariants, "Target CPU selection"). |
-| **Registry** | `registry` (its `next` and `prev` links) | `THREAD_REGISTRY_LOCK` (§ Thread Registry): spliced in at construction and out at dealloc under it. | Every registry walk (the softlockup watchdog's, the object-teardown, hold, release and `IoPort` walks) reads the links only under that lock. |
+| **Registry** | `registry_cpu` (written once, at construction) and `registry` (its `next` and `prev` links) | The lock of `registry_cpu`'s list (§ Thread Registry): spliced in at construction and out at dealloc under it. | Every registry walk (the softlockup watchdog's, the object-teardown, hold, release and `IoPort` walks) reads the links only under that lock. |
 
 **`sched_lock` (`core/kernel/src/sched/thread.rs`).** A per-TCB IRQ-disabling ticket `Spinlock` (the
 same `crate::sync::Spinlock` as every other lock here), keyed on the TCB pointer. It is not an
@@ -2249,7 +2255,7 @@ the ordering choice is required for correctness; relaxations would introduce a r
 | `deferred_reclaim_head` (per `PerCpuScheduler`, `AtomicPtr<u8>`) | `core/kernel/src/sched/run_queue.rs` (decl); push in `push_deferred_reclaim` and drain in `drain_deferred_reclaim` (`core/kernel/src/cap/object.rs`) | AcqRel `compare_exchange` push (Acquire on failure and on the head load) | Acquire `load` fast-path empty check, then AcqRel `swap(null)` drain | Lock-free Treiber stack: the push's Release publishes the node's intrusive link written before the CAS, and the drain's Acquire swap observes it, so the draining CPU walks fully linked nodes. |
 | `fault_handlers` (per TCB, one per fault class) | `core/kernel/src/sched/thread.rs` (decl) | AcqRel `swap` in `ipc::fault::publish_bindings` (`sys_thread_set_fault_handler`: bind/rebind/unbind of each selected class) under the target's `sched_lock`, the new thread's construction (the creator's bindings, before the thread is visible), and the `dealloc_object(Thread)` release of every class | Acquire `load` in `ipc::fault::fault_dispatch` (`pin_binding`, the faulting class) under the faulting thread's own `sched_lock`, with `inc_ref` of the loaded endpoint in the same hold, and in `ipc::fault::InheritedBindings::of` (a creator's bindings, for a new thread) and `sys_thread_get_fault_handler` under the thread's `sched_lock`; lock-free in the `has_handler` pre-check, which decides nothing | The binder holds the thread's `CONTROL` cap and runs on another CPU than the target. Binder and dispatcher serialise on the target's `sched_lock`: the dispatcher's single load under it sees one binding whole, and its `inc_ref` lands while that binding's reference still holds the endpoint, because the binder releases the previous object (`release_ref`) only after it unlocks, exactly once per rebind (the binder's `lookup_cap` pins the target Thread and the new endpoint for the call; [capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel Object Reference Counting). A null load means no handler: the fault is unhandled (the kill, or, for a restartable syscall's user copy, `InvalidAddress`; [docs/fault-handling.md](../../../docs/fault-handling.md) § Reply). The `dealloc_object(Thread)` release runs once the thread is off every CPU and no binder can pin it, so it races neither side. |
 | `DeliveryGate::seq` (per CPU), `IrqRoute::bindings`, the `LineMasks` words, and `IrqBinding::next`, `IrqBinding::notification` and `IrqBinding::holder` (per IRQ line and binding) | `core/kernel/src/irq.rs` (decl) | `seq`: written only by its own CPU, with interrupts disabled: SeqCst `fetch_add` in `DeliveryGate::enter` (`deliver`, from `dispatch_device_irq`; and on x86-64 `within_own_gate`, from the stuck-entry check `ioapic::check_stuck_entries`) before the slot entry is read, Release `fetch_add` in `DeliveryGate::exit` after the delivery's last access to a binding, a notification, and a woken waiter. `bindings` and `next`: SeqCst `store` in `link_line` (a new binding, linked at the head after its own fields) and in `unbind_line` (the unlink), under the routing lock. `notification`: SeqCst `store` in `link_line`, `bind_message`, and `renotify` (a rebind), under the routing lock. After the wait, `unregister` stores null to `notification` and `next` with Relaxed, under the lock: the binding is unlinked or its slot unbound, and no delivery that could read it is running. `holder` (the object whose counted reference the binding holds), `IrqBinding::bit`, `IrqRoute::mode` (the mode the line's route recorded), `IrqRoute::target` (the packed CPU and slot a routed line is delivered to) and `IrqRoute::holders` (the route holders) are read and written only under the lock, Relaxed. `InterruptObject::route_held` is stored `true` Relaxed by `irq::route` under the lock and loaded Relaxed in the Interrupt dealloc arm (`cap/object.rs`) after the object's last reference is gone. `bound`: SeqCst `fetch_or` in `take` and `fetch_and` in `unbind_begin`, under the lock; `owing`: SeqCst `fetch_or` in `LineMasks::deliver` (interrupt context) and `take`, `fetch_and` in `ack` and `unbind_settle`, under the lock | `seq`: SeqCst `load`, then an Acquire `load` spin while it is odd and unchanged (`DeliveryGate::wait_out`, spin site `irq:route-drain`), on the CPU that delivers the source a change just unlinked a binding from, unbound a message target of, replaced a binding's notification on, released the slot of, or linked a first binding to, before the change releases the routing lock. `bound`: SeqCst `load` in `deliver_line` after the gate's entry. `bindings`, `next`, `notification`: SeqCst `load` in `deliver_line`'s walk and in `deliver` for a bound message target | A Dekker pair: the gate's entry precedes the slot-entry, mask, list, and notification loads, and a change's SeqCst slot-entry store, unlink, bound-bit clear, or notification store precedes its gate load, all SeqCst. A delivery that read a binding or a notification before a change removed it is therefore ordered before that write, so it either reads the new state and touches nothing removed, or its odd count is seen by the change, which waits for the Release exit before releasing the lock. An unbind clears its owing bit only after that wait, so a delivery that read the old bound mask cannot leave the removed bit owing. A line's first binding is linked before its gate load, so a delivery that read the empty list entered first and is waited for, and its mask, which precedes its exit, reaches the controller before the receiver's first acknowledgement can unmask the line. A bound binding holds a counted reference on its Notification's object, so a `NotificationState` outlives every binding that names it, and the Notification teardown touches no route. The exit orders every access the delivery made to the `IrqBinding` before the Interrupt arm frees its object, and to the `NotificationState` before a rebind or an unbind gives up the reference the binding held ([ipc-internals.md](ipc-internals.md) § Device IRQ delivery). |
-| `GUARD_EPOCH` (the kernel-stack guard epoch) | `core/kernel/src/mm/stack_guard.rs` (decl; advanced in `hole` and, with shadow stacks on, in `close`; read in `flush_before_run` and `flush_if_behind`) | AcqRel `fetch_add` in `hole` and `close`, after the edit under the guard lock | Acquire `load` in `flush_before_run` (every `schedule()` switch-in and `sched::enter`), before the CPU's whole-TLB flush, whose record is the epoch loaded then; and in `flush_if_behind` (with shadow stacks on: every timer tick, and on riscv64 an S-mode store access fault) | The edit is published before the epoch it is stamped with; a CPU whose Acquire load reads an epoch at or past a thread's stamp therefore flushes after that thread's edit is visible and drops its stale guard translation. Each advance is an RMW on one chain, so every earlier hole is covered too. The same flush drops a stale not-present entry for any page a guard fill (`close`) made present again before the thread's hole, since that fill's edit, under the same guard lock, precedes the hole that advanced the epoch; a page reused as the thread's kernel stack is such a page, which is why the flush is the whole TLB rather than the guard page alone. A CPU whose record equals the epoch keeps no translation of a page as a shadow stack after the `close` that ended it, which is what lets riscv64 retry a store access fault on a CPU that is behind and halt on one that is not. A Relaxed advance or read, or a record of an epoch read after the flush, would let a CPU record an epoch whose edit it did not flush. |
+| `GUARD_EPOCH` (the kernel-stack guard epoch) | `core/kernel/src/mm/stack_guard.rs` (decl; advanced in `hole` and, with shadow stacks on, in `close`; read in `flush_before_run` and `flush_if_behind`) | AcqRel `fetch_add` in `hole` and `close`, after the edit, which takes no lock | Acquire `load` in `flush_before_run` (every `schedule()` switch-in and `sched::enter`), before the CPU's whole-TLB flush, whose record is the epoch loaded then; and in `flush_if_behind` (with shadow stacks on: every timer tick, and on riscv64 an S-mode store access fault) | The edit is published before the epoch it is stamped with; a CPU whose Acquire load reads an epoch at or past a thread's stamp therefore flushes after that thread's edit is visible and drops its stale guard translation. Each advance is an RMW on one chain, so every earlier hole is covered too. The same flush drops a stale not-present entry for any page a guard fill (`close`) made present again before the thread's hole, since that fill's edit precedes the advance of the hole: `close` runs before the slab's free, and the retype allocator's lock (Release at its unlock, Acquire at the next owner's lock) hands the page to the creator whose `hole` advances the epoch; a page reused as the thread's kernel stack is such a page, which is why the flush is the whole TLB rather than the guard page alone. A CPU whose record equals the epoch keeps no translation of a page as a shadow stack after the `close` that ended it, which is what lets riscv64 retry a store access fault on a CPU that is behind and halt on one that is not. A Relaxed advance or read, or a record of an epoch read after the flush, would let a CPU record an epoch whose edit it did not flush. |
 | `TABLE_BASE`, `TABLE_LINES`, and `GATES` (the IRQ routing table and the delivery gates) | `core/kernel/src/irq.rs` (decl) | Release `store` of the gate slab's base, then of the table's base, then of its line count, once in `init_table` (Phase 5, BSP) | Acquire `load` of the line count, then of the table's base, in `route_of` (`dispatch_device_irq`); Acquire `load` of the gate slab's base in `gate` (`dispatch_device_irq`, and a change's wait) | Publication: a reader of a nonzero line count sees the base and the zero-filled table stored before it, and a reader of a non-null gate base the zero-filled gates. No source is routed or minted before `init_table`, so a delivery before it finds no gate, delivers nothing, and is acknowledged. |
 | `VECTOR_ROWS` and `EID_ROWS`, and the `SlotEntry` words of their rows (per-CPU slot to source: x86-64 device vectors, riscv64 IMSIC identities) | `core/kernel/src/arch/x86_64/ioapic.rs`, `core/kernel/src/arch/riscv64/aia.rs` (decl); `SlotEntry` in `core/kernel/src/irq.rs` | `VECTOR_ROWS`: Release `store` of the slab base once in `init_vector_storage`, and `EID_ROWS` once in `init_eid_storage` (both from `init_ap_percpu_storage`, Phase 4, BSP, before any source is routed). Entries: SeqCst `store` (`SlotEntry::store`) under the IRQ routing lock, on the row of the CPU the source is routed or minted to: `Line` when a line is routed to the slot and `Unbound` when a message target is minted on it (`ioapic::assign_vector`, `aia::take_identity`), `Bound` by `irq::bind_message`, `Unbound` by `irq::unbind_message`, and `Free` when the slot is released (`ioapic::release_vector`, `aia::release_identity`); the x86-64 row's `cursor` is read and written only under that lock, Relaxed, and its `level_lines` written under that lock by `ioapic::route` and `ioapic::unroute`, Relaxed; its `check_countdown` is read and written only by the row's CPU's timer interrupt, Relaxed | `VECTOR_ROWS`, `EID_ROWS`: Acquire `load` in `vector_row`, `eid_row`. Entries: SeqCst `load` in `irq::deliver` after the CPU's gate entry, on the current CPU's row, reached through `ioapic::slot_for_vector` (`idt::irq_dispatch`) or `aia::claim` (`dispatch_external`), interrupt context, and in `ioapic::check_stuck_entries` inside the gate, which also loads the row's `level_lines` Relaxed before it; SeqCst `load` under the routing lock by its holder | Publication: the entry is stored before the controller is programmed to deliver the source to the slot (an x86-64 redirection entry, an APLIC target), or before the message target's capability is returned to its minter, so a delivery on the slot reads the source it was assigned; a clearing store pairs with the CPU's gate (the `DeliveryGate::seq` row). A delivery latched before a release reads `Free` and signals nothing, unless the slot was taken again before it was serviced, when it reaches the new owner as one spurious delivery. On a level-triggered x86-64 line a delivery latched before a release also leaves the entry's Remote IRR set until its EOI. The release's mask writes the entry from its kept low dword, whose Remote IRR bit is zero, which clears the bit on an I/O APIC that lists it read/write (the ICH9); on one that makes it read-only (the 82093AA) it stays set when the line is routed again before that delivery's EOI, and `ioapic::route` EOIs the pin before programming the line again. A stale `level_lines` read only runs or skips one check: the check judges only the slots it reads inside the gate. |
 | `KEPT_ENTRIES` and `KEPT_ENTRY_COUNT`, and the `KeptEntry` words of their table (each GSI's kept x86-64 I/O APIC redirection-entry low dword, `low`, and the stuck-entry check's `marks`) | `core/kernel/src/arch/x86_64/ioapic.rs` (decl) | Relaxed `store` of `KEPT_ENTRY_COUNT`, then Release `store` of the table's base to `KEPT_ENTRIES`, once in `init_entry_storage` (Phase 5, BSP, before any GSI is routed). Words: Relaxed `store` of `low` by `ioapic::route`, and of `marks` by `ioapic::route` and the stuck-entry check (`check_line`), under `IOAPIC_LOCK` | Acquire `load` of `KEPT_ENTRIES`, then Relaxed `load` of `KEPT_ENTRY_COUNT`, in `kept_entries`. Words: Relaxed `load` of `low` by `ioapic::mask`, `ioapic::unmask` and `ioapic::unroute` (`write_kept`) and the check, and of `marks` by `ioapic::route` and the check, under `IOAPIC_LOCK` | The base's Release publishes the count stored before it and the zero-filled table. Every access to a word holds `IOAPIC_LOCK`, which orders it with the redirection-entry writes it goes with, so a mask or an unmask writes the word the last route kept. |
@@ -2861,58 +2867,60 @@ spin overruns and identify the stuck participants. Zero overhead in healthy path
 
 ## Thread Registry
 
-`core/kernel/src/sched/thread_registry.rs` is an intrusive doubly-linked list of
-every live non-idle TCB, threaded through each TCB's `registry` links and guarded by
-`THREAD_REGISTRY_LOCK` (Lock Hierarchy rule 3); the list and its walk cursors are the generic,
-host-tested `RegistryList` of `core/kernel/src/sched/registry_list.rs`. It serves four readers: the
-softlockup watchdog, which enumerates `Blocked` waiters that the per-CPU
-`current` dump cannot reach; object teardown, which finds every thread bound
-to a dying `CSpace` or `AddressSpace`; the address-space hold and release, which
-find every thread of the held space
-([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Address-Space Hold); and
-the `IoPort` teardown, which withdraws the
-bindings made through the dying object from every thread's port-binding table
-([capability-internals.md](capability-internals.md) § IoPort Bindings).
+`core/kernel/src/sched/thread_registry.rs` holds every live non-idle TCB on one of a set of
+intrusive doubly-linked lists, one per CPU, threaded through each TCB's `registry` links. A TCB is
+on the list of the CPU that created it, which its `registry_cpu` names for its whole life, and each
+list has a lock of its own (*the registry lock*, below, is the lock of the one list at hand; Lock
+Hierarchy rule 3), so creates on different CPUs, and deletes of threads created on different CPUs,
+do not wait for one another here. The set is the generic, host-tested `SplitRegistry` of
+`core/kernel/src/sched/split_registry.rs`, over the `RegistryList` and its walk cursors of
+`core/kernel/src/sched/registry_list.rs`. It serves four readers: the softlockup watchdog, which
+enumerates `Blocked` waiters that the per-CPU `current` dump cannot reach; object teardown, which
+finds every thread bound to a dying `CSpace` or `AddressSpace`; the address-space hold and release,
+which find every thread of the held space
+([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Address-Space Hold); and the
+`IoPort` teardown, which withdraws the bindings made through the dying object from every thread's
+port-binding table ([capability-internals.md](capability-internals.md) § IoPort Bindings).
 
-**Membership.** `register` splices a TCB onto the head; `unregister` removes it.
+**Membership.** `register` splices a TCB onto the head of its list; `unregister` removes it.
 A thread is registered in `sys_cap_create_thread` as soon as its TCB is
 constructed — before its capability is inserted, because the TCB already names
 its `CSpace` and `AddressSpace` and a teardown of either must find it (the
 rollback arm unregisters before freeing the TCB) — and on init's bootstrap
 thread. It is unregistered in the `dealloc_object(Thread)` arm strictly before
 the TCB is poisoned/freed: a walk dereferences a node only under
-`THREAD_REGISTRY_LOCK`, and keeps no pointer to one across a release of it but
+its list's lock, and keeps no pointer to one across a release of it but
 its cursor, which the unregister moves on, so unlinking before the free
 guarantees no walk observes a dangling node. Idle TCBs are deliberately not registered — they are
 never `Blocked`, bound to no object, and already shown by the per-CPU `current` dump.
 
-**Walk.** A walk holds the lock for one batch at a time (`REGISTRY_BATCH_COST`,
-64: a thread it passes costs 1, one its visit acts on, under that thread's
-`sched_lock` and at most its resident CPU's lock, costs 8). Between batches it releases the lock
-and resumes from a cursor, a `Cursor` attached to the list under the lock, which
-`unregister` moves off a thread it unlinks and `register` never passes (a new
-thread goes onto the head, behind every cursor). A walk therefore visits once each
-thread registered for its whole span, never one after its unregister, and none
-registered after it began; every caller is complete without the latter: a thread
-bound to a dying object after phase 1 is sent back to phase 1 by phase 2 (below),
-a thread created into a held space has its start deferred (the space is
-`Holding` before the walk), one created after an `IoPort` died has no binding to
-it, and one created into a dying `CSpace` fails its creation's revalidation. A
-walk's steps are bounded by the registry's length at its start, so a list
-corrupted into a cycle is detected when a walk outruns it. `for_each` blocks on
-the lock, opens an interrupt window between batches, and visits every node:
-teardown must not skip a thread, and a cycle halts the kernel (`fatal`), since a
-thread it cannot reach could still be running on the object being freed.
-`try_walk_batch` walks one batch per call, taking the lock with a non-blocking
-`try_lock` (it runs in the watchdog's interrupt context), on a cursor
-(`TryWalk`) of its caller's that stays attached to the registry between calls,
-as `for_each`'s does across its windows: the owed-wake scan and the dump each
-own one, and each calls once per timer tick until the walk ends. If the lock is
-contended (a register, unregister or other walk in flight) the call reports it
-and the caller tries again at its next tick; the dump cuts its walk short after
-`WATCHDOG_DUMP_CONTENDED_TICKS` (64) contended ticks in a row, so a CPU that
-died holding the lock ends it rather than keeping it forever, since the watchdog
-must never block, and a cycle ends a walk.
+**Walk.** A walk takes the lists in CPU order and holds one list's lock at a time. It spends
+`REGISTRY_BATCH_COST` (64) before it lets go of a lock and opens a window: a thread it passes costs
+1, one its visit acts on, under that thread's `sched_lock` and at most its resident CPU's lock,
+costs 8, and taking a list costs 1. It resumes from a cursor, a `Cursor` attached under the lock to
+the list it stands in, which `unregister` moves off a thread it unlinks and `register` never passes
+(a new thread goes onto its list's head, behind every cursor there). A walk therefore visits once
+each thread registered for its whole span, never one after its unregister, and it may miss one
+registered after it began. It takes the lock of every list, an empty one too, so a thread it misses
+was registered after the walk let go of that list's lock, and its creator, which registers under
+that lock before it looks again at what it created the thread into, then sees everything the walker
+wrote before the walk. Every caller is complete by that: a thread bound to a dying object after
+phase 1 is sent back to phase 1 by phase 2 (below), a thread created into a held space has its start
+deferred (the space is `Holding` before the walk), one created after an `IoPort` died has no binding
+to it, and one created into a dying `CSpace` fails its creation's revalidation. A walk's steps on a
+list are bounded by the list's length when the walk came to it, so a list corrupted into a cycle is
+detected when a walk outruns it. `for_each` blocks on each list's lock, opens an interrupt window
+between batches, and visits every node: teardown must not skip a thread, and a cycle halts the
+kernel (`fatal`), since a thread it cannot reach could still be running on the object being freed.
+`try_walk_batch` walks one batch per call, taking a lock with a non-blocking `try_lock` (it runs in
+the watchdog's interrupt context), on a cursor (`TryWalk`) of its caller's that stays attached to
+its list between calls, as `for_each`'s does across its windows: the owed-wake scan and the dump
+each own one, and each calls once per timer tick until the walk ends. If the lock is contended (a
+register, unregister or other walk in flight on that list) before the call has moved on, the call
+reports it and the caller tries again at its next tick; the dump cuts its walk short after
+`WATCHDOG_DUMP_CONTENDED_TICKS` (64) contended ticks in a row, so a CPU that died holding a list's
+lock ends it rather than keeping it forever, since the watchdog must never block, and a cycle ends
+its walk of that list.
 
 **Object teardown (`stop_threads_bound_to`).** Deleting the last capability to a `CSpace` or
 `AddressSpace` must not free storage a bound thread is still using, so `dealloc_object` for either

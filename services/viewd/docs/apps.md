@@ -258,13 +258,18 @@ asking for an app on such a store holds the thread for that time at each request
 requests wait behind it. The deadline ends before the caller's own bound on its call, 10 s for
 procmgr and for a walk of the view, so the caller is there for the answer.
 
-No request reads more of the store than two blocks and the nodes of their paths,
-one a level, or the whole of a seal file, at most `objsig::app::SEAL_OBJECT_MAX`, so a request holds
-the thread for a bounded number of store reads whatever the file's length
-([docs/limits.md](../../../docs/limits.md) § Other services gives the measured cost). The namespace
-threads only mint the roots of the trees, which reads no lock. The sessions, the lent pages among
-them, and the trees each sit under a lock, and no handler takes one while it holds the other. The
-files held are the apps thread's own.
+A request's reads of the store have a bound that does not grow with the file's length. Its own
+are two blocks and the nodes of their paths, one a level, once more when a held file is opened
+again, with an opening's top node (§ Files held); or the whole of a seal file, at most
+`objsig::app::SEAL_OBJECT_MAX`. Before them, a request on an app whose tree is not held builds the
+tree (§ Trees): it reads the whole seal object and each of its sub-listings, at most
+`objsig::app::MAX_LISTINGS` of `objsig::app::LISTING_MAX` bytes, until the lines pass `LINES_MAX`,
+and at the app's first reach it first waits for procmgr's verification of the seal, which reads the
+seal itself. The request's deadline bounds them all in time
+([docs/limits.md](../../../docs/limits.md) § Other services gives the measured cost of an open and
+a read of a file whose tree is held). The namespace threads only mint the roots of the trees, which
+reads no lock. The sessions, the lent pages among them, and the trees each sit under a lock, and no
+handler takes one while it holds the other. The files held are the apps thread's own.
 
 ---
 

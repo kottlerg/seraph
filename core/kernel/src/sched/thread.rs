@@ -429,9 +429,11 @@ pub const PARK_DISPOSITION_NONE: u8 = 0;
 pub const PARK_DISPOSITION_REPLY: u8 = 1;
 
 /// The park was cancelled (an upcall, the thread's teardown, the dealloc of its
-/// notification, event queue, wait set, or server thread, or a refusal of the
-/// park commit); the resume returns `Interrupted` and must not read the wake
-/// deposit (`ipc_msg`/`wakeup_value`/`wakeup_tag`).
+/// notification, event queue, wait set, or server thread, a refusal of the
+/// park commit, or, for a receive, the endpoint's interrupt drain, when a
+/// capability with the Receive right left its slot and others are left); the
+/// resume returns `Interrupted` and must not read the wake deposit
+/// (`ipc_msg`/`wakeup_value`/`wakeup_tag`).
 pub const PARK_DISPOSITION_INTERRUPTED: u8 = 2;
 
 /// The park's timeout expired: the sleep-list timer claimed it through
@@ -1181,6 +1183,13 @@ pub struct ThreadControlBlock
     /// removal: a slot a claim has emptied, or that holds a later record, no
     /// longer names this thread.
     pub recv_park_slot: *const crate::ipc::recv_park::RecvParkSlot,
+
+    /// The round of the endpoint (`EndpointState::recv_round`) at which this
+    /// thread last joined its receive queue, by which a drain that ends the
+    /// endpoint's receives tells those it must end from later ones. Read and
+    /// written only under the lock of the endpoint it is queued on (the
+    /// bare-field exception of docs/coding-standards.md § Concurrency).
+    pub recv_round: u32,
 
     // === Fault-handler binding ===
     /// Bound fault-handler endpoint object per fault class (`null` = none).

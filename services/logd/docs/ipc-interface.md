@@ -844,12 +844,13 @@ again ([`handover-protocol.md`](handover-protocol.md) § Answers before the rele
   is, and the entries of the owners whose count, at most `LOG_SCOPE_OWNERS_MAX` (8), bits 24-31
   hold. logd joins the receive side to its session wait set and serves the endpoint from then on
   (§ Session endpoints), and replies `data[0]` the session's id (`SessionId`: slot in bits 0-15,
-  generation in bits 16-47). Refused `SESSION_INVALID` (1) for no cap, a malformed word, a bit of
-  `data[0]` it does not define, or more owners than eight or than the request's words carry,
-  `SESSION_FULL` (2) while logd serves `LOG_SESSIONS_MAX` (1024) sessions, the most its session wait
-  set holds, and `SESSION_NO_MEMORY` (3) when the receive side does not join it; a refused request's
-  caps are deleted. logd mints nothing on the endpoint, so it is handed no SEND, and its memory for
-  the session is its own, charged to no node of the session: `LOG_SESSIONS_MAX` bounds the records
+  generation in bits 16-47). Refused `SESSION_INVALID` (1) for no cap, a cap that is not an
+  endpoint's receive side, a malformed word, a bit of `data[0]` it does not define, or more owners
+  than eight or than the request's words carry, `SESSION_FULL` (2) while logd serves
+  `LOG_SESSIONS_MAX` (1024) sessions, the most its session wait set holds, and `SESSION_NO_MEMORY`
+  (3) when the receive side does not join it; a refused request's caps are deleted. logd mints
+  nothing on the endpoint, so it is handed no SEND, and its memory for the session is its own,
+  charged to no node of the session: `LOG_SESSIONS_MAX` bounds the records
   and `LOG_SCOPE_OWNERS_MAX` the scope each holds ([docs/limits.md](../../../docs/limits.md) § init
   and logd).
 - **`RESET_SESSIONS` (25).** No word and no cap. Ends every session of the calling minter, as
@@ -871,8 +872,9 @@ process's capability on the endpoint and leaves logd's.
 ## Session endpoints
 
 logd serves the sessions' endpoints on one session thread, which waits on a `WaitSet` of up to
-`LOG_SESSIONS_MAX` members, one per session's receive side, made at logd's start. The thread checks
-each message against the request gate's `log_labels::SESSION_TABLE`:
+`LOG_SESSIONS_MAX` members, one per session's receive side, made at logd's start and again when the
+owner ended it (below). The thread checks each message against the request gate's
+`log_labels::SESSION_TABLE`:
 
 | Label | Served on |
 |---|---|
@@ -898,6 +900,21 @@ remains (`QUERY_ORIGIN`). A cap whose receive side the session thread may still 
 deleted only once the thread has left it: the thread names the slot it serves, and the owner, which
 clears the slot's receive side first, defers the delete of the one the thread is at to its next
 call.
+
+A minter ends each session it opened with `END_SESSION` or `RESET_SESSIONS`. Revoking the receive
+side ends no session by itself: the session holds its place among the `LOG_SESSIONS_MAX`, its origin
+not ended, until logd meets the loss. It does when a call queued on the endpoint has the wait set
+report it, whose receive then fails with `InvalidCapability`, and the thread has the owner end the
+session without that drain; when the set is made again; or at the minter's own end. Neither thread
+can take such a receive side out of the wait set, which would report the endpoint for as long as a
+call is queued on it. So when a removal fails the owner deletes the set, which takes every member
+out and wakes the thread, and the thread makes the next set and lends it to the owner
+(`internal::SESSION_RENEW`), which adds each open session's receive side to it and ends a session
+whose receive side cannot join. Meanwhile an `OPEN_SESSION` is served, its receive side joining the
+next set, and the calls queued on the other sessions' endpoints wait: the next set reports them. A
+set the thread cannot make for want of memory it tries again after `RENEW_BACKOFF_MS` (100 ms). The
+wait's other failures follow [docs/ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure
+Policy.
 
 The revoke withdraws the session's SENDs, not the calls made on them before it. The kernel takes a
 caller off an endpoint's send queue only when the endpoint's last receive side goes
@@ -1003,7 +1020,8 @@ crash report:
   as consumed (§ Wait-set): the crash report's sender outlives the process, so it logs that line and
   the rest of its block elsewhere ([crashd operation](../../crashd/docs/operation.md#per-fault) §
   Per Fault). A crash report whose first line comes after its process's death makes a slot that the
-  next resync evicts.
+  next resync evicts, at the latest the one the slots made since the last call for (§ Death-queue
+  resync).
 
 ### `log_labels::CRASH_ORIGIN` (27)
 
@@ -1071,11 +1089,11 @@ label has no row in. The owner receives on its own IPC buffer page and keeps
   and none can deadlock. logd's other threads take the heap lock only to start, in a death-queue
   resync (its helper thread, the helper's list of live processes and the channel that returns it, §
   Death-queue resync), and on the session thread while it makes a chunk of the session readers'
-  subscription pool or deletes one it could not complete, when it takes the object slab's lock too
-  (§ Session readers), so outside those the owner is its only taker. A resync's holder, or the
-  session thread, that waits for a CPU while it holds the lock is the one wait of the request path
-  on another thread. A debug build asserts that the owner makes none of the calls of logd's own
-  threads.
+  subscription pool or deletes one it could not complete (§ Session readers), or makes the session
+  wait set again (§ Session endpoints), when it takes the object slab's lock too, so outside those
+  the owner is its only taker. A resync's holder, or the session thread, that waits for a CPU while
+  it holds the lock is the one wait of the request path on another thread. A debug build asserts
+  that the owner makes none of the calls of logd's own threads.
 - **Start.** logd spawns the owner and the sinks' writers before the handover pull, while
   init-logd still serves the endpoint. The main thread owns the state until
   the release is acknowledged, then hands it to the owner, which receives from then on (the gate,
@@ -1088,10 +1106,10 @@ label has no row in. The owner receives on its own IPC buffer page and keeps
   reader's registration completes once the owner serves procmgr's log calls. The writers and the
   reader wait on their notifications until the gate, and the calls to the owner start only then.
 - **The session thread** calls the owner for each stream message and each `END_SESSION` a
-  session's endpoint carries (§ Session endpoints), on a lent buffer of its own, and waits on
-  nothing else of logd's. It makes each chunk of the session readers' subscription pool, on the
-  reader request that finds the pool full (§ Session readers), with the runtime's object slab,
-  whose growth calls memmgr.
+  session's endpoint carries, and for a wait set it made again (§ Session endpoints), on a lent
+  buffer of its own, and waits on nothing else of logd's. It makes that set, and each chunk of the
+  session readers' subscription pool on the reader request that finds the pool full (§ Session
+  readers), with the runtime's object slab, whose growth calls memmgr.
 - **The asker thread** asks procmgr each sender slot's app identity ([sinks.md](sinks.md)
   § Sender identity). The owner queues an ask as it makes a slot, at most `IDENTITY_ASKS` (64),
   and signals the asker's notification, a non-blocking syscall. On the signal the asker calls the
@@ -1324,7 +1342,7 @@ logd's main thread waits on a `WaitSet` of up to 13 members (`WS_MEMBERS`):
 | Badge | Source | Purpose |
 |---|---|---|
 | `WS_BADGE_DEATH` (1) | RECV on logd's death-notification `EventQueue` | drained on the wake |
-| `WS_BADGE_RESYNC` (2) | logd's resync `Notification` | bit `RESYNC_WALK_DONE` (1): the resync helper thread's walk has ended; bit `RESYNC_REQUESTED` (2): a drain asks for a resync (§ Death-queue resync) |
+| `WS_BADGE_RESYNC` (2) | logd's resync `Notification` | bit `RESYNC_WALK_DONE` (1): the resync helper thread's walk has ended; bit `RESYNC_REQUESTED` (2): the owner asks for a resync (§ Death-queue resync) |
 | `WS_BADGE_WATCHES` (3, 4) | the serial and the framebuffer class watch `Notification`s, each when devmgr registered it, at start or, for one devmgr did not answer within `DRIVER_RESOLVE_MS`, once the gate is open ([handover protocol](handover-protocol.md#startup-ordering) § Startup ordering) | the class's driver changed; the sink's driver is resolved again (§ Output sinks) |
 | `WS_BADGE_SUBSCRIPTIONS` (5) | RECV on the `EventQueue` of the `logd.query` and `logd.follow` pools, of `SUBSCRIBERS_MAX + SINK_SUBSCRIBERS_MAX` (12) entries and observer nodes, when logd could make it | drained on the wake: each post whose correlator names a subscription's index and current generation ends it (§ Subscriptions) |
 | `WS_BADGE_SUBSCRIPTIONS` + n (6 to 13) | RECV on the `EventQueue` of chunk n of the session readers' pool, of as many entries and observer nodes as the chunk has indices, from when the session thread makes it (§ Session readers) | drained as the queue above |
@@ -1346,6 +1364,8 @@ logd drops it and replies as for one it consumed, rather than give the badge a l
 refuses a crash report's `STREAM_BYTES` or `STREAM_RECORD` `CRASH_REPORT_ENDED` instead (§ Crash
 reports).
 procmgr draws process badges at random, so a new process takes one of those badges only by chance.
+Past those evictions, a message on a dead process's log capability, which another process can hold
+after the death, gives the badge a live slot again, which a resync evicts (§ Death-queue resync).
 
 ## Death-notification cascade
 
@@ -1402,7 +1422,11 @@ takes since one last found the queue empty; when they reach a full
 queue's worth, as one drain from a full queue would take, the drain may have
 followed such a drop (a dropped post leaves a full queue of events behind it for
 that drain or the next), so it asks the main thread for a resync
-(`RESYNC_REQUESTED`), counts again from zero, and the main thread starts it:
+(`RESYNC_REQUESTED`), counts again from zero, and the main thread starts it.
+
+The owner asks for one too each time it has made `RESYNC_SLOTS` (128) slots since it last asked so
+(`SlotTable::resync_due`), so the slots that messages on dead processes' capabilities make
+(§ Wait-set) stay within that count and those made while a walk runs. A resync runs as follows:
 
 1. The owner, at the main thread's call, snapshots the badges of its child
    slots: every badge at or above `log_badges::LOG_BADGE_FIRST_CHILD` with no
@@ -1420,7 +1444,11 @@ that drain or the next), so it asks the main thread for a resync
    `reclaim (resync): badge=<badge> name=<name>` for each (a record with the
    message `reclaim (resync):` and the death drain's fields but `exit_reason`).
    A slot created after the snapshot is no candidate, so a sender that starts
-   during the walk keeps its slot. A failed walk evicts nothing.
+   during the walk keeps its slot. A failed walk evicts nothing. The owner drains
+   the death queue before it evicts, so a death posted by then is taken as one.
+   procmgr posts a death after its teardown, once the process is out of its
+   table: a slot the resync evicted first takes the later death's exit reason,
+   and logd logs the `reclaim:` line beside the resync's.
 
 One walk runs at a time. A request for a resync while one is in flight marks
 another due, and it starts as soon as the current walk ends, so the deaths

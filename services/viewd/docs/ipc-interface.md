@@ -82,8 +82,8 @@ The tmpfs endpoint checks each request against the fs-driver protocol's table,
 gate). It serves the `NS_*` and `FS_*` labels of
 [services/fs/docs/fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) on node and open
 caps, apart from the labels of a filesystem driver's service cap (`FS_MOUNT`, `FS_UNMOUNT`,
-`FS_ADD_SESSION_ENDPOINT`, `FS_END_SESSION_ENDPOINT`): no copy of the endpoint is unbadged, so a
-request the table admits on the un-badged kind is refused `UNKNOWN_OPCODE`.
+`FS_ADD_SESSION_ENDPOINT`, `FS_END_SESSION_ENDPOINT`): no unbadged cap on the endpoint leaves the
+view service, and a request the table admits on the un-badged kind is refused `UNKNOWN_OPCODE`.
 
 The apps endpoint checks each request against the same table, `namespace_protocol::driver::TABLE`,
 and answers a refusal `REQUEST_REFUSED` the same way; its requests are in [apps.md](apps.md).
@@ -150,6 +150,7 @@ verified-index handle once it has composed the view.
 | `ALREADY_INIT` | The view is composed already |
 | `SET_REFUSED` | A set, or one of its sub-listings, cannot be read, does not verify or does not parse; logged |
 | `OUT_OF_MEMORY` | The in-memory trees cannot be made, their thread started, or the leader's root or the in-memory owner root minted |
+| `IO_ERROR` | memmgr does not state the max of the jobs node, which sizes the windows of the sessions ([tmpfs.md](tmpfs.md) § Charging) |
 
 A refused `INIT`'s caps are deleted.
 
@@ -347,7 +348,7 @@ and ended with the job ([tmpfs.md](tmpfs.md) § A job's scratch).
 | `INVALID_ARGUMENT` | The paths do not decode, a path names no root entry a launch grants, or memmgr refuses `cap[0]` as a node handle |
 | `NOT_INIT` | No `INIT` has composed the view |
 | `NOT_IN_VIEW` | The leader's view does not hold a path, a volume the session has not placed or a space it does not hold among them |
-| `LIMIT` | The view service holds `JOBS_MAX` (16) jobs, the session has spent its job serials, or no job tree id is free |
+| `LIMIT` | The view service holds `JOBS_MAX` (16) jobs, the places its ended jobs left taken leave no share of `PROCESSES_PER_JOB` (96) for one more ([launch.md](launch.md) § Bounds), the session has spent its job serials, or no job tree id is free |
 | `IO_ERROR` | The call to memmgr for the `/scratch` root's page failed |
 | `OUT_OF_MEMORY` | The badge could not be minted, or the node gave no page for the `/scratch` root |
 
@@ -419,7 +420,7 @@ stays unstarted. `TICKET` on the same badge reads the referral's end (§ Label 8
 | `REFERRALS_FULL` | A path, or with `LAUNCH_ASKS` a part an ask places, lies beyond the job's ceiling or is covered only by an ask on consent while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
 | `CWD_ABSENT` | The child's composed view does not hold the working directory |
 | `CWD_BUSY` | The walk to a working directory outside the tmpfs trees is not admitted while other walks wait on servers (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all), checked once the request decodes and its badge resolves, before any refusal or referral that needs procmgr or the composition (a path naming no entry a launch grants among them), which a request sent again once a walk ends then meets; or, once the launch reaches the walk, the walk is not admitted among the launch views' forwarded calls (`FORWARDS_PER_JOB` 2 a job, `LAUNCH_FORWARDS_MAX` 3 in all); nothing was installed, and the request may be sent again on the same launcher handle until one ends, for `viewd_labels::BUSY_WAIT_MS` (20 s) at most, by when a walk a stalled server holds has ended. Not `LIMIT`, which stays until the launcher or its job frees something |
-| `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views or observes `PROCESSES_MAX` (96) processes, holds `EVENTS` (256) observers whose end it has not received, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256) |
+| `LIMIT` | The job holds its `PROCESSES_PER_JOB` (96) places, one for each of its processes and each observer whose end the view service has not received, no view serial is left for it ([launch.md](launch.md) § Bounds), or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr or a read failed, or the walk to the working directory failed |
 | `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |
@@ -439,13 +440,17 @@ the means to read the leader's app. sessiond mints the installer on its session 
 | cap[0] | The view installer (`procmgr_labels::VIEW_INSTALLER`) |
 | cap[1] | The leader's launcher handle, narrowed to `LAUNCHER_RIGHT_QUERY` alone |
 
-A request with any other cap count is refused by the gate. On cap[1] the view service reads
-procmgr's record of the leader's app (`QUERY_IDENTITY`), never sessiond's word, maps it to an app of
-the view as a launch does, and reads the entry's manifest under the recorded seal: the session view
-then serves the leader its app's own storage as its entry declares it ([view.md](view.md) § The
-tree). With `INIT`'s `VIEW_SERVER`, the view service also composes here the holdings the server's
-session view holds from then on, the leader's entry's asks granted by the session's rules within
-the whole session ([view.md](view.md) § The tree).
+A request with any other cap count is refused by the gate. The kernel first confirms that both caps
+are on procmgr's endpoint (`SYS_ENDPOINT_IDENTIFY`): cap[0], which procmgr mints with the right to
+be the key of that question, against the procmgr capability procmgr gave the view service at its
+creation, then cap[1] against cap[0]. So no call waits on a server the sender chose, and the record
+is procmgr's. On cap[1] the view service then reads procmgr's record of the leader's app
+(`QUERY_IDENTITY`), never sessiond's word, maps it to an app of the view as a launch does, and reads
+the entry's manifest under the recorded seal: the session view then serves the leader its app's own
+storage as its entry declares it ([view.md](view.md) § The tree). With `INIT`'s `VIEW_SERVER`, the
+view service also composes here the holdings the server's session view holds from then on, the
+leader's entry's asks granted by the session's rules within the whole session
+([view.md](view.md) § The tree).
 
 The view service answers within `ADOPT_DEADLINE_MS` (50 s) of the start of its answer: each call
 it makes is bounded by what remains of it, and a call the deadline ends fails the request
@@ -459,7 +464,7 @@ Reply `SUCCESS` with no word and no cap. cap[1] is deleted on every path.
 | `INVALID_ARGUMENT` | The instance does not decode or is not of the entry-name form; the installer is deleted |
 | `NOT_INIT` | No `INIT` has composed the view; the installer is deleted |
 | `ALREADY_ADOPTED` | An installer was adopted already; the installer is deleted |
-| `NOT_ADMITTED` | procmgr recorded no app identity for the leader, or no set row of the session maps it; the installer is deleted |
+| `NOT_ADMITTED` | A cap is not on procmgr's endpoint, or cap[0] cannot be the key; procmgr recorded no app identity for the leader, or no set row of the session maps it; the installer is deleted |
 | `MANIFEST_REFUSED` | As for `LAUNCH_VIEW`; the installer is deleted |
 | `LIMIT` | The groups of the leader's app do not fit the session's `GROUPS_HELD_MAX` (256); the installer is deleted |
 | `IO_ERROR` | A call to procmgr or a read failed or ran past the deadline; the installer is deleted |
@@ -612,7 +617,7 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 | `NOT_ADMITTED` | As for `LAUNCH_VIEW`, for the launcher handle |
 | `CWD_ABSENT` | The view does not hold the working directory |
 | `CWD_BUSY` | As for `LAUNCH_VIEW`: the walk to a working directory outside the tmpfs trees is not admitted while other walks wait on servers (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all), checked once the request decodes and its badge resolves, before any refusal that needs procmgr, which a request sent again once a walk ends then meets; or, once the launch reaches the walk, the walk is not admitted among the launch views' forwarded calls (`FORWARDS_PER_JOB` 2 a job, `LAUNCH_FORWARDS_MAX` 3 in all); nothing was installed, and the request may be sent again on the same launcher handle until one ends, for `viewd_labels::BUSY_WAIT_MS` (20 s) at most, by when a walk a stalled server holds has ended. Not `LIMIT`, which stays until the launcher or its job frees something |
-| `LIMIT` | The view service observes `PROCESSES_MAX` (96) processes or holds `EVENTS` (256) observers whose end it has not received |
+| `LIMIT` | The job holds its `PROCESSES_PER_JOB` (96) places, as for `LAUNCH_VIEW` |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr failed, or the walk to the working directory failed |
 | `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |

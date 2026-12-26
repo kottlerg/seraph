@@ -422,6 +422,7 @@ fn run(
 {
     let mut check = FileCheck::new(line)?;
     let mut cache = HeapCache::default();
+    cache.reserve(check.levels())?;
     let mut scratch = [0u8; BLOCK_LEN];
     let mut walk = Walk {
         hash: &Sha512Tree,

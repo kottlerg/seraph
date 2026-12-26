@@ -78,6 +78,7 @@ use ipc::{memmgr_errors, procmgr_errors};
 use syscall_abi::PAGE_SIZE;
 
 use super::process_kill::{IOMMU_NAME, kill};
+use super::session_servers::ServersUp;
 use super::swap::{
     CHUNK_LEN, CHUNK_PAGES, Fill, HOG_TICK, Hog, Ready, StackPages, attach, await_swapped,
     chunk_reads_pattern, detach, main_pages, main_to_disk, make_resident, page_present,
@@ -313,8 +314,11 @@ fn part_a(
 /// fixture's main region to disk, then restore every other chunk on disk,
 /// requiring each of `stacks` to read while the level is at `CRITICAL`.
 /// Returns the bytes on disk. The wait counts only the bytes on disk that
-/// must be the main region's ([`main_to_disk`]).
+/// must be the main region's ([`main_to_disk`]). Each call takes its own wait
+/// for the boot servers, since oomd may stop them while an earlier one holds
+/// the level at `CRITICAL`.
 fn to_disk(
+    up: ServersUp,
     authority: u64,
     hog: &mut Hog,
     fixture: &mut super::swap::Fixture,
@@ -323,6 +327,7 @@ fn to_disk(
     stacks: &[(String, StackPages)],
 ) -> u64
 {
+    up.spend();
     hog.fill_to_low();
     await_swapped(hog, fixture, 4 * CHUNK_PAGES);
     let _ = hog.fill_to_floor();
@@ -360,7 +365,8 @@ fn part_b(
 ) -> u64
 {
     let authority = caps.debug_authority;
-    let disk1 = to_disk(authority, hog, fixture, ready, process, stacks);
+    let up = ServersUp::await_all(caps, PHASE);
+    let disk1 = to_disk(up, authority, hog, fixture, ready, process, stacks);
 
     // The want path.
     let threads = attach(authority, process, "the fixture");
@@ -450,7 +456,8 @@ fn part_c(
 )
 {
     let authority = caps.debug_authority;
-    let on_disk = to_disk(authority, hog, fixture, ready, process, &[]);
+    let up = ServersUp::await_all(caps, PHASE);
+    let on_disk = to_disk(up, authority, hog, fixture, ready, process, &[]);
     std::os::seraph::log!(
         "{PHASE}: part C: {} of the main region on disk",
         byte_size::ByteSize(on_disk)
@@ -489,7 +496,7 @@ fn swapd_phase(caps: &Caps)
     assert_ne!(caps.memmgr_swap, 0, "{PHASE}: no memmgr.swap seed");
     refusals(caps.swapd_restore);
 
-    let mut hog = Hog::new();
+    let mut hog = Hog::new(ServersUp::await_all(caps, PHASE));
     let _ = settle_resident(authority, PHASE, None);
     let baseline = phase_baseline(PHASE);
     let reserve = pool().reserve_pages();

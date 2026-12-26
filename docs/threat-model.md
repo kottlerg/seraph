@@ -361,9 +361,13 @@ service executes as built, since procmgr verified it.
   its launcher handle before the kernel confirms, through the view service's installer
   (`SYS_ENDPOINT_IDENTIFY`), that the handle is on procmgr's endpoint, and only then has procmgr
   narrow it and confirm on the installer that the child is one of the leader's tree not yet started,
-  so no request holds the request endpoint's thread on a server its caller chose, and a launch
-  view's calls through a forwarded entry and walks are admitted by job and in all, so no job holds
-  the leader's thread ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Threads); a
+  and an `ADOPT_LEADER` makes none on either of its handles before the kernel confirms the installer
+  against the procmgr capability the view service was created with, and the leader's handle against
+  the installer, so no request holds the request endpoint's thread on a server its caller chose, and
+  a launch view's calls through a forwarded entry and walks are admitted by job and in all, so no
+  job holds the leader's thread ([services/viewd/docs/view.md](../services/viewd/docs/view.md)
+  § Threads); a job's launch views and the processes observed for it are bounded by a share of its
+  own (`PROCESSES_PER_JOB`), so no job's processes refuse another job's launch or the leader's; a
   launch beyond its job's ceiling is referred to the leader without holding a thread, a `TICKET`
   reads only its own job's and view's tickets, and a job holds `REFERRALS_PER_JOB` (4) tickets at
   most, so no job fills the leader's queue, while the one capability a referral keeps of its caller,
@@ -416,8 +420,11 @@ service executes as built, since procmgr verified it.
   store gives a reader a byte the seal does not commit, but for the seal object's trailer: the view
   service does not check it, whatever procmgr has verified, so the store's server chooses the
   trailer each read returns, and its records mean something only to a verifier that checks those
-  same bytes, and only for the record that passes. An open's nodes and pages are charged to its
-  client's node, so a client fills only its own quota
+  same bytes, and only for the record that passes. An open's record and the pages lent
+  on it are charged to its client's node, so a client fills only its own quota, and no count bounds
+  the opens of all clients together; the store's files the reads go through are held in a cache of
+  `FILES_HELD` (16) every client shares, so a client that reads many slows the others' reads and
+  refuses none
   ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md); `services/viewd/src/apps`,
   `services/viewd/apps/src`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
@@ -831,16 +838,10 @@ service executes as built, since procmgr verified it.
   rule (1) names, with no property, fuzz target or proof
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)). This is an example: no list of the
   fatal services' decoders shows that no other is without one.
-- Revoking a receive capability does not end a receive already waiting on its endpoint
-  ([#2612](https://github.com/kottlerg/seraph/issues/2612)), so each thread left in one can take one
-  message more. At the take-back of the crash endpoint, each thread of the crash service still
-  waiting can take one fault, and the faulting thread, which can be svcmgr's, devmgr's or vfsd's,
-  then waits until that thread answers or ends, so its process neither runs on nor dies
-  (`services/procmgr/src/crash.rs`). The service could hold the same fault while it was registered,
-  and its debug authority stops any process it can hold a fault of. On a server session's endpoint
-  under `endpoint_restart = keep`, a process outside the ended session that was given the receive
-  capability can take one request, with its capabilities, for each thread it left waiting, from the
-  clients of the server's next session, and answer it (`services/sessiond/src/endpoints.rs`).
+- A holder of the Receive right on an endpoint can end the waiting receives of its other receivers
+  at will, by deriving receive capabilities and deleting them ([IPC Design §
+  Endpoints](ipc-design.md#endpoints)). Each receives again, so the cost is their CPU time; the
+  holder gains no right, since it could take their calls instead.
 
 ---
 

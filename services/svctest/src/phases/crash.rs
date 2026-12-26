@@ -35,10 +35,11 @@
 //! procmgr takes the endpoint back: a `crashme exception` child it spawns dies
 //! of its fault though svctest receives nothing. A second registration then
 //! succeeds, and is given back the same way, with a thread of svctest still
-//! waiting in a receive on it: a third registration succeeds all the same,
-//! since the handover sends that thread nothing, and the second's cap receives
-//! nothing more. With crashd staged (a manual boot of any other set) the
-//! endpoint is taken and the phase checks only the refusal.
+//! waiting in a receive on it: the take-back ends that receive with
+//! `Interrupted`, a third registration succeeds without waiting for the
+//! thread, and the second's cap receives nothing more. With crashd staged (a
+//! manual boot of any other set) the endpoint is taken and the phase checks
+//! only the refusal.
 
 use std::os::seraph::process::ChildExt;
 use std::process::{Command, Stdio};
@@ -274,9 +275,9 @@ impl WatchThread
     }
 }
 
-/// How long [`StaleReceiver`]'s receive waits: past the registration made
-/// while it waits, which takes procmgr's decliner `PARK_CHECK_MS` (100 ms) on
-/// an idle machine.
+/// How long [`StaleReceiver`]'s receive waits when nothing ends it: past the
+/// take-back of its cap and the registration after that, which waits for
+/// procmgr's decliner, `PARK_CHECK_MS` (100 ms) at most on an idle machine.
 const STALE_RECEIVE_MS: u64 = 5_000;
 
 /// A thread of a crash service that is gone, waiting in a receive its cap was
@@ -1091,7 +1092,7 @@ pub fn crash_endpoint_phase(caps: &Caps)
     assert_eq!(
         reply.label,
         procmgr_errors::SUCCESS,
-        "crash_endpoint: registration beside a stale receiver"
+        "crash_endpoint: registration over a waiting receiver"
     );
     assert!(
         start.elapsed() < Duration::from_millis(STALE_RECEIVE_MS),
@@ -1105,8 +1106,8 @@ pub fn crash_endpoint_phase(caps: &Caps)
     );
     assert_eq!(
         receiver.end(),
-        Err(SyscallError::WouldBlock as i64),
-        "crash_endpoint: the handover sent the stale receiver a message"
+        Err(SyscallError::Interrupted as i64),
+        "crash_endpoint: the take-back did not end the receive waiting under the cap"
     );
     for &cap in reply.caps()
     {

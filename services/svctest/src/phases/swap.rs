@@ -89,6 +89,7 @@ use syscall_abi::{FAULT_ACCESS_READ, FAULT_KIND_VM, FAULT_LABEL, PAGE_SIZE, Sysc
 
 use crate::arch::current::REGS_SIZE;
 use crate::bootstrap::Caps;
+use crate::phases::session_servers::ServersUp;
 use crate::phases::snapshot::{Attached, account, snapshot};
 use crate::runner::Phase;
 use crate::suspend::Suspended;
@@ -525,9 +526,12 @@ pub(super) struct Hog
 
 impl Hog
 {
-    /// An empty hog whose list has room for [`HOG_MAX_GRANTS`] grants.
-    pub(super) fn new() -> Self
+    /// An empty hog whose list has room for [`HOG_MAX_GRANTS`] grants, made
+    /// with the boot servers up. Its later fills check no wait
+    /// ([`ServersUp`]).
+    pub(super) fn new(up: ServersUp) -> Self
     {
+        up.spend();
         Self::with_capacity(HOG_MAX_GRANTS)
     }
 
@@ -1345,7 +1349,7 @@ fn swap_phase(caps: &Caps)
 
     // The hog's list is made before the baseline, so it is not a change of it,
     // and so is the snapshot's room's.
-    let mut hog = Hog::new();
+    let mut hog = Hog::new(ServersUp::await_all(caps, PHASE));
     let mut room = Hog::with_capacity(usize::try_from(ROOM_LIST_GRANTS).unwrap_or(usize::MAX));
     // An earlier phase that took the level to `LOW` may have had memmgr evict
     // chunks of any process: make them resident first, so the store starts

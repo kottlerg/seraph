@@ -13,7 +13,7 @@
 //! walk did not list ([`evictable`]). A slot created after the snapshot is
 //! never a candidate, so a sender that starts during the walk keeps its slot.
 //! [`WalkGate`] decides when a walk runs: one at a time, and one more after
-//! it when a drain asked for a resync meanwhile.
+//! it when a resync was asked for meanwhile.
 //! The protocol is in `services/logd/docs/ipc-interface.md`
 //! § Death-queue resync.
 
@@ -117,8 +117,8 @@ pub const fn snapshot_order(badge: u64) -> (u64, u64)
     }
 }
 
-/// When logd's live-process walks run: at most one at a time, and, when a
-/// drain asks for a resync while one is in flight, exactly one more once it
+/// When logd's live-process walks run: at most one at a time, and, when the
+/// owner asks for a resync while one is in flight, exactly one more once it
 /// ends, since the running walk's snapshot and list may miss the deaths
 /// dropped meanwhile. Requests made during a walk coalesce into that one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -142,7 +142,7 @@ impl WalkGate
         }
     }
 
-    /// A drain asks for a resync. Returns `true` when the caller is to start
+    /// The owner asks for a resync. Returns `true` when the caller is to start
     /// a walk now (the gate then counts it in flight); `false` when one is in
     /// flight, which marks another due.
     pub fn request(&mut self) -> bool

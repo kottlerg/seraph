@@ -563,6 +563,7 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
                 ipc_wait_prev: core::ptr::null_mut(),
                 ipc_wait_queue: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 recv_park_slot: core::ptr::null(),
+                recv_round: 0,
                 fault_handlers: bindings.handlers(),
                 fault_badges: bindings.badges(),
                 fault_outcome: core::sync::atomic::AtomicU8::new(0),
@@ -972,7 +973,7 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
     // final batch's hold performs the unlink and the free.
     let mut batches: u32 = 0;
     let mut expected = None;
-    let obj_ptr = loop
+    let freed = loop
     {
         crate::cap::DERIVATION_LOCK.write_lock();
 
@@ -1037,17 +1038,24 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
         unsafe { crate::cap::derivation::unlink_node(node) };
 
         // DERIVATION_LOCK is held, and the slot was found live under this hold.
-        cs.free_found(target.index, target.slot);
+        let freed = cs.free_found(target.index, target.slot);
 
         crate::cap::DERIVATION_LOCK.write_unlock();
-        break obj_ptr;
+        break freed;
+    };
+    let Some(freed) = freed
+    else
+    {
+        // No slot without an object passes resolve_delete_target.
+        return Ok(0);
     };
 
-    // An endpoint the free left with no receiver has its waiters released
-    // before the slot's reference goes.
+    // The receives on an endpoint whose Receive capability this was end before
+    // the slot's reference goes.
     // SAFETY: the freed slot's reference is still held; no lock is held.
-    unsafe { crate::ipc::endpoint::release_if_unreceivable(obj_ptr) };
+    unsafe { crate::ipc::endpoint::end_receives(freed) };
 
+    let obj_ptr = freed.object();
     // Dec-ref outside the lock — dealloc_object may take other locks.
     // SAFETY: obj_ptr captured under DERIVATION_LOCK while the slot was live;
     // unlink_node + free_slot above ensure no other CSpace path can re-dec_ref
@@ -1237,24 +1245,26 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
 #[cfg(not(test))]
 const MAX_REVOKE_BATCHES: u32 = 1 << 12;
 
-/// Dec-ref each collected object and deallocate those that reach refcount
-/// zero, first releasing the waiters of an endpoint the revoke left with no
-/// receiver. Must run outside `DERIVATION_LOCK` — `dealloc_object` may
-/// acquire the frame allocator and other inner locks, and the endpoint drain
-/// takes `ep.lock`.
+/// Release each reference a revoke's batch collected, and deallocate the
+/// objects whose last it was, first ending the receives on an endpoint a
+/// Receive capability of which was revoked: once for a run of such
+/// capabilities on one endpoint, whatever other capabilities lie between them
+/// ([`DrainRun`](crate::cap::freed_ref::DrainRun)). Must run outside
+/// `DERIVATION_LOCK` — `dealloc_object` may acquire the frame allocator and
+/// other inner locks, and the endpoint drain takes `ep.lock`.
 #[cfg(not(test))]
-fn dealloc_revoked(snapshot: &[Option<core::ptr::NonNull<crate::cap::object::KernelObjectHeader>>])
+fn dealloc_revoked(snapshot: &[Option<crate::cap::freed_ref::FreedRef>])
 {
-    for entry in snapshot
+    let mut drains = crate::cap::freed_ref::DrainRun::default();
+    for freed in snapshot.iter().flatten()
     {
-        let Some(obj_ptr) = *entry
-        else
+        if drains.owes(*freed)
         {
-            continue;
-        };
-        // SAFETY: the freed slot's reference, collected by
-        // revoke_subtree_batch, is still held; no lock is held.
-        unsafe { crate::ipc::endpoint::release_if_unreceivable(obj_ptr) };
+            // SAFETY: the freed slot's reference, collected by
+            // revoke_subtree_batch, is still held; no lock is held.
+            unsafe { crate::ipc::endpoint::end_receives(*freed) };
+        }
+        let obj_ptr = freed.object();
         // SAFETY: obj_ptr from revoke_subtree_batch; was a live capability object.
         let remaining = unsafe { (*obj_ptr.as_ptr()).dec_ref() };
         if remaining == 0
@@ -1331,11 +1341,11 @@ pub fn sys_cap_move(tf: UserFrame) -> Result<u64, SyscallError>
     {
         MoveStep::Done { handle, release } =>
         {
-            if let Some(obj) = release
+            if let Some(freed) = release
             {
                 // SAFETY: the freed source slot's reference; syscall context
                 // with no lock held (`DERIVATION_LOCK` was released above).
-                unsafe { release_moved_object(obj) };
+                unsafe { release_moved_object(freed) };
             }
             Ok(handle)
         }

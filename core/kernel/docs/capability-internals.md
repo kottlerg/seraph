@@ -179,16 +179,21 @@ word is its **header word** (`cap::slot_header::SlotHeader`, one `AtomicU64`):
 | 32-62 | the per-slot generation ([§ Per-Slot Generation](#per-slot-generation)) |
 | 63 | held: a lookup under the `CSpace` lock is entering, and no other enters |
 
-**The read section.** `pin_checked` (behind `pin_slot` and `lookup_cap`) loads the word. A word
-that is `Null` or of another generation than the handle's answers `InvalidCapability` at once,
-decided on that word. Otherwise the lookup enters the slot's **read section** with a
-compare-and-swap that adds one reader to the word it read (Acquire), reads the badge and the
-object, takes its reference on the object, and leaves with a `fetch_sub` of its reader (Release).
-The type and rights checks are computed from the word it entered on. A lost compare-and-swap
-decides again on the word it found, at most `ENTER_TRIES` (4) times. A closing word answers as the
-free it announces will: `InvalidCapability`. The first try is inline and tests the word in one step
-(`HeaderWord::admits`); when it fails, an out-of-line path loads the word again, decides what
-refused it, and makes the other tries (`CSpace::enter_slot`).
+**The read section.** `pin_checked` (behind `pin_slot`, `lookup_cap` and `lookup_receiver`) loads
+the word. A word that is `Null` or of another generation than the handle's answers
+`InvalidCapability` at once, decided on that word. Otherwise the lookup enters the slot's **read
+section** with a compare-and-swap that adds one reader to the word it read (Acquire), reads the
+badge and the object, takes its reference on the object, and leaves with a `fetch_sub` of its reader
+(Release). The type and rights checks are computed from the word it entered on. A lost
+compare-and-swap decides again on the word it found, at most `ENTER_TRIES` (4) times. A closing word
+answers as the free it announces will: `InvalidCapability`. The first try is inline and tests the
+word in one step (`HeaderWord::admits`); when it fails, an out-of-line path loads the word again,
+decides what refused it, and makes the other tries (`CSpace::enter_slot`).
+
+A receive also reads the word without entering (`NamedCap::held`, a `SeqCst` load): it asks whether
+the capability it resolved is still in its slot, after it has published itself as a receiver or
+taken the endpoint's lock, and reads neither the badge nor the object
+([ipc-internals.md](ipc-internals.md) § Wait Queues, Ordering).
 
 **The locked fallback.** A held word, a full reader count, or a fourth lost compare-and-swap sends
 the lookup to the `CSpace` lock (`CSpace::enter_slot`), under which it enters the same read section:
@@ -287,7 +292,7 @@ input is the index or span, whose value the branch does not fix.
 | `CSpace::leaf_ptr`, direct arm | handle index | `direct[leaf]` past the inline root | the leaf index is masked against `L1_DIRECT`; a failed bound selects `SENTINEL_LEAF` |
 | `CSpace::leaf_ptr`, indirect, double-indirect, and triple-indirect arms | handle index | the region's root array past the inline root, then each directory entry | the region-relative index is masked against the region's span (`L1_INDIRECT × DIR_FANOUT`, `L1_DOUBLE × DIR_FANOUT²`, or, in the triple region, the leaves below `MAX_LEAVES`) before any load, and each directory index is reduced below `DIR_FANOUT`; a failed bound selects `SENTINEL_LEAF` |
 | Leaf and directory pointers | handle index | a null leaf or directory dereferenced at an offset below one page | no pointer is null: unallocated entries name `SENTINEL_LEAF`, `SENTINEL_DIR`, `SENTINEL_DIR2`, or `SENTINEL_DIR3`, so the path has no null test |
-| `syscall::pin_checked` (`pin_slot`, `lookup_cap`) | handle | the handler's typed accesses of a slot's object | occupancy, generation, type, and the rights the lookup requires are computed as values from a copy of the header word the lookup entered on, hidden ahead of the read-section entry's own branch, and folded into the object through `mask_if` ahead of the branches that refuse them: on a path past a failed check, the object is null |
+| `syscall::pin_checked` (`pin_slot`, `lookup_cap`, `lookup_receiver`) | handle | the handler's typed accesses of a slot's object | occupancy, generation, type, and the rights the lookup requires are computed as values from a copy of the header word the lookup entered on, hidden ahead of the read-section entry's own branch, and folded into the object through `mask_if` ahead of the branches that refuse them: on a path past a failed check, the object is null |
 | `prevalidate_sender_caps` | the handle of a capability to send | the object's reference count | occupancy and generation are computed as a value from the header word the read-section entry hid and returned, and folded into the object (`CapabilitySlot::object_for`); past a failed check, the object is null |
 | the lookups under `DERIVATION_LOCK` that work on the slot itself: `check_transfer_ref_limits`, `stage_move` and, in the move's later holds, `drive_batch`, `sys_cap_delete`, `sys_cap_revoke`, and the tail of `sys_memory_merge` | the handle of a capability to move, delete, revoke or merge | the slot's object, again when the path frees the slot, and the objects of the slot's descendants, freed by a revoke | in each hold, occupancy and generation are computed as a value ahead of the branch that refuses the handle, and folded into the slot's index and its address (`CSpace::live_slot`), by which alone the rest of the path names the slot; past a failed check they are index 0 and an empty slot, which hold no object and no child |
 | `sys_cap_info`, `wait_set_source`, the `sys_wait_set_add` and `sys_wait_set_remove` source dispatch, `object_for_new_slot` | the slot's tag | a cast to the wrong object or state type | each tag arm casts the pointer selected by its own tag against the hidden tag (`PinnedCap::object_of`, `PinnedCap::tag_mask`, or `object_for_new_slot`'s `hidden_tag`) |
@@ -878,16 +883,19 @@ drop runs outside it but only lowers the count. `SYS_MEMORY_SPLIT` and `SYS_MEMO
 to refuse an object another slot names
 ([syscalls.md](syscalls.md#sys_memory_split-33) § `SYS_MEMORY_SPLIT`).
 
-An Endpoint counts the slots that name it with the Receive right
-(`EndpointState::receivers`) through the same hooks: `SlotPermit::fill` calls `note_slot_filled`,
-and `CSpace::free_slot` and a dying `CSpace`'s object drop call `note_slot_released`, each of which
-dispatches on the slot's tag and rights (a Memory slot to `slot_count`, an Endpoint slot with the
-Receive right to `receivers`). A slot without the Receive right and a fault-handler binding are
-not counted, and a wait-set membership is no reference at all. Where a release leaves the count at
-zero (`SYS_CAP_DELETE`,
-a revoke's `dealloc_revoked`, `release_moved_object`, and a dying `CSpace`'s drop),
-`release_if_unreceivable` releases the endpoint's queued callers and parked receivers before the
-reference goes ([ipc-internals.md](ipc-internals.md) § Endpoint).
+An Endpoint counts the slots that name it with the Receive right (`EndpointState::receivers`)
+through the same hooks: `SlotPermit::fill` calls `note_slot_filled`, and `CSpace::free_slot` and a
+dying `CSpace`'s object drop call `note_slot_released`, each of which dispatches on the slot's tag
+and rights (a Memory slot to `slot_count`, an Endpoint slot with the Receive right to `receivers`).
+A slot without the Receive right and a fault-handler binding are not counted, and a wait-set
+membership is no reference at all. Where a release leaves the count at zero, the endpoint's queued
+callers and parked receivers are released before the reference goes: by `end_receives` in
+`SYS_CAP_DELETE`, a revoke's `dealloc_revoked` and `release_moved_object`, and by
+`release_if_unreceivable` in a dying `CSpace`'s drop. `CSpace::free_slot` returns the slot's
+reference as a `FreedRef` (`cap/freed_ref.rs`), which carries whether the slot held the Receive
+right on an endpoint, so when others are left `end_receives` ends the receives parked on it, and
+costs any other freed capability one test ([ipc-internals.md](ipc-internals.md) § Wait Queues,
+Interrupt drain).
 
 The count is the low 31 bits of the 32-bit word and cannot wrap; bit 31 is `REF_OBSERVED`, set while
 a sole-reference observer is bound (§ Sole-Reference Observers), and every reader masks it

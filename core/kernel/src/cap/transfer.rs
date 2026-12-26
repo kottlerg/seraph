@@ -24,6 +24,7 @@ use super::cspace::{CSpace, SlotPermit};
 use super::derivation::{
     MAX_REPARENT_EDITS, link_child, reparent_children, resolve_slot, unlink_node,
 };
+use super::freed_ref::FreedRef;
 use super::object::KernelObjectHeader;
 use super::slot::SlotId;
 
@@ -63,7 +64,7 @@ pub enum MoveStep
     Done
     {
         handle: u64,
-        release: Option<NonNull<KernelObjectHeader>>,
+        release: Option<FreedRef>,
     },
     /// Children remain. Release `DERIVATION_LOCK` and continue with
     /// [`move_cap_drive`].
@@ -278,13 +279,13 @@ pub fn move_cap_drive(mv: CapMove) -> MoveStep
             MoveStep::Pending(next) => mv = next,
             MoveStep::Done { handle, release } =>
             {
-                if let Some(obj) = release
+                if let Some(freed) = release
                 {
                     // SAFETY: the freed source slot's reference;
                     // `DERIVATION_LOCK` is released, and this function's
                     // precondition (syscall context, interrupts disabled, no
                     // lock held) covers `release_moved_object`'s contract.
-                    unsafe { release_moved_object(obj) };
+                    unsafe { release_moved_object(freed) };
                 }
                 return MoveStep::Done {
                     handle,
@@ -355,8 +356,10 @@ unsafe fn drive_batch(mv: &CapMove, batches: &mut u32, backstop: u32) -> MoveSte
     }
 }
 
-/// Drop the object reference a freed source slot held; frees the object if
-/// that was the last reference, through
+/// End the receives of an endpoint whose Receive capability the move took out
+/// of its source slot ([`end_receives`](crate::ipc::endpoint::end_receives)),
+/// then drop the object reference the slot held; frees the object if that was
+/// the last reference, through
 /// [`release_ref`](super::object::release_ref), which states where each type
 /// is freed. The source slot's object may be bound to the running thread
 /// (see core/kernel/docs/capability-internals.md § Move), which is why the
@@ -364,22 +367,23 @@ unsafe fn drive_batch(mv: &CapMove, batches: &mut u32, backstop: u32) -> MoveSte
 ///
 /// # Safety
 ///
-/// - `obj` must carry an outstanding reference the caller owns — the one the
+/// - `freed` must carry an outstanding reference the caller owns — the one the
 ///   freed source slot held, as reported by [`MoveStep::Done`].
 /// - The remaining preconditions are `release_ref`'s: syscall context with
 ///   interrupts disabled, and no `DERIVATION_LOCK`, IPC source, per-TCB
 ///   `sched_lock`, per-CPU scheduler, or sleep-list lock held.
 #[cfg(not(test))]
-pub unsafe fn release_moved_object(obj: NonNull<KernelObjectHeader>)
+pub unsafe fn release_moved_object(freed: FreedRef)
 {
-    // The source slot's free can leave an endpoint with no receiver, when a
-    // revoke took the destination meanwhile.
+    // The reference held until the release below is the freed slot's own, not
+    // the destination's, so the endpoint outlives the drain whatever another
+    // CPU does with the moved capability.
     // SAFETY: the freed source slot's reference is still held; the lock
     // preconditions are the caller's.
-    unsafe { crate::ipc::endpoint::release_if_unreceivable(obj) };
+    unsafe { crate::ipc::endpoint::end_receives(freed) };
     // SAFETY: forwarded caller contract; the freed source slot's reference
     // is the one released.
-    unsafe { super::object::release_ref(obj) };
+    unsafe { super::object::release_ref(freed.object()) };
 }
 
 /// Host-test variant: the harness leaks its objects, so only the count is
@@ -389,10 +393,10 @@ pub unsafe fn release_moved_object(obj: NonNull<KernelObjectHeader>)
 ///
 /// As for the kernel variant.
 #[cfg(test)]
-pub unsafe fn release_moved_object(obj: NonNull<KernelObjectHeader>)
+pub unsafe fn release_moved_object(freed: FreedRef)
 {
     // SAFETY: a leaked test header.
-    unsafe { obj.as_ref().dec_ref() };
+    unsafe { freed.object().as_ref().dec_ref() };
 }
 
 /// One migration batch: detach the destination from wherever it hangs (a
@@ -436,7 +440,7 @@ unsafe fn move_cap_step(mv: &CapMove) -> MoveStep
     // pointer.
     MoveStep::Done {
         handle: mv.handle,
-        release: freed.then_some(mv.object),
+        release: freed,
     }
 }
 
@@ -491,24 +495,19 @@ unsafe fn take_source_position(mv: &CapMove)
 }
 
 /// Free the source slot; the free path resets its links, pin, and
-/// generation. Returns whether the slot was freed — `false` when its `CSpace`
+/// generation. Returns the reference the slot held — `None` when its `CSpace`
 /// no longer resolves, in which case the slot and the reference it holds
 /// belong to that `CSpace`'s teardown.
 ///
 /// # Safety
 ///
 /// Caller must hold `DERIVATION_LOCK` for writing.
-unsafe fn free_source(mv: &CapMove) -> bool
+unsafe fn free_source(mv: &CapMove) -> Option<FreedRef>
 {
-    let Some(cs) = super::lookup_cspace(mv.src.cspace_id, mv.src.epoch)
-    else
-    {
-        return false;
-    };
+    let cs = super::lookup_cspace(mv.src.cspace_id, mv.src.epoch)?;
     // SAFETY: a registry-resolved CSpace stays allocated while
     // DERIVATION_LOCK is held.
-    unsafe { (*cs).free_slot(mv.src.index.get()) };
-    true
+    unsafe { (*cs).free_slot(mv.src.index.get()) }
 }
 
 /// The slot `id`, while it still holds the capability the move is relocating:
@@ -750,7 +749,7 @@ mod tests
             panic!("three children complete in one batch: {step:?}");
         };
         assert_eq!(
-            release,
+            release.map(FreedRef::object),
             Some(obj),
             "the freed source's reference is handed back"
         );
@@ -760,7 +759,7 @@ mod tests
             "destination reference taken, source's outstanding"
         );
         // SAFETY: the reference handed back above.
-        unsafe { release_moved_object(obj) };
+        unsafe { release_moved_object(release.expect("source reference")) };
         assert_eq!(refcount(obj), 1);
 
         let dst = dst_of(ID_B, handle);
@@ -1307,10 +1306,10 @@ mod tests
         {
             panic!("a childless source completes in one batch: {step:?}");
         };
-        assert_eq!(release, Some(full_obj));
+        assert_eq!(release.map(FreedRef::object), Some(full_obj));
         assert_eq!(refcount(full_obj), REF_COUNT_LIMIT + 1);
         // SAFETY: the reference handed back above.
-        unsafe { release_moved_object(full_obj) };
+        unsafe { release_moved_object(release.expect("source reference")) };
         assert_eq!(refcount(full_obj), REF_COUNT_LIMIT);
         crate::cap::unregister_cspace(ID_A);
         crate::cap::unregister_cspace(ID_B);

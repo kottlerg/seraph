@@ -17,15 +17,19 @@
 //! (`endpoint_restart = revoke`), so `revoke-client`'s leader holds a
 //! resolver under the endpoint's name and resolves a SEND on it, which the
 //! next restart revokes.
+//!
+//! A phase that fills memory takes a [`ServersUp`] first, the wait for the
+//! servers an earlier fill had stopped.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use ipc::stop_labels;
+use ipc::{IpcMessage, procmgr_errors, procmgr_labels, stop_labels};
 
 use super::session_endpoints::identity;
 use super::sessiond::Session;
 use crate::bootstrap::Caps;
+use crate::thread_util::parked_syscall;
 
 /// `app-server`'s rank in the services layer's image policy, by which its
 /// session is found among the stop candidates.
@@ -198,6 +202,127 @@ pub(super) fn revoke_and_resolve(operator: u64, send: u64, phase: &str)
         "{phase}: the SEND resolved after revoke-server's restart kept the identity {before:#x}"
     );
     client.close(phase);
+}
+
+/// The boot servers that start again after every stop a run makes, by profile
+/// name and rank. Each other boot profile of the services layer has no restart,
+/// or one, which the `sessiond_operator` phase spends.
+const RESTARTING: [(&str, u32); 2] = [("revoke-server", REVOKE_RANK), ("owner-server", OWNER_RANK)];
+
+/// How long [`ServersUp::await_all`] waits: [`OWNER_RESTART_WAIT`], with room
+/// for a start beside the load of the phase before. A test wait bound.
+const SERVERS_WAIT: Duration = Duration::from_secs(60);
+
+/// Shows that every server of [`RESTARTING`] ran when it was made. What fills
+/// memmgr's pool takes one (`super::swap::Hog`, `super::oom`'s fill through
+/// memhog, `super::crashd_hold`'s filler, `super::swapd`'s write-out), and spends it. A
+/// hog spends it when it is made, so nothing checks the hog's later fills: a
+/// phase that fills to the floor again after it held memory critical, where
+/// oomd may have stopped the servers, must wait again first.
+///
+/// oomd stops the boot servers in a phase that holds memory critical for its
+/// grace, and sessiond starts each again 10 s later, once the level it reads is
+/// below critical. A fill that begins between that read and the leader's first
+/// grant leaves the leader no page for its heap: its runtime logs a `FATAL:`
+/// line, which fails the boot.
+pub(super) struct ServersUp(());
+
+impl ServersUp
+{
+    /// Wait, up to [`SERVERS_WAIT`], until sessiond lists a session of each
+    /// server and no leader is still starting. Logs how long it waited when
+    /// that did not hold at once.
+    pub(super) fn await_all(caps: &Caps, phase: &str) -> Self
+    {
+        assert_ne!(caps.debug_authority, 0, "{phase}: no debug authority");
+        let send = super::sessiond::stop_send(caps, phase);
+        let started = Instant::now();
+        let mut waited = false;
+        while let Some(missing) = not_up(send, caps.debug_authority, phase)
+        {
+            assert!(
+                started.elapsed() < SERVERS_WAIT,
+                "{phase}: {missing} did not run in {SERVERS_WAIT:?}: the fill would race its start"
+            );
+            waited = true;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = syscall::cap_delete(send);
+        if waited
+        {
+            std::os::seraph::log!(
+                "{phase}: boot servers up again after {} ms",
+                started.elapsed().as_millis()
+            );
+        }
+        Self(())
+    }
+
+    /// Use the wait up: what takes one by value calls this.
+    pub(super) fn spend(self)
+    {
+        let Self(()) = self;
+    }
+}
+
+/// The first of what [`ServersUp::await_all`] waits for that is not up: a
+/// server sessiond lists no session of, or else a leader still starting.
+fn not_up(send: u64, authority: u64, phase: &str) -> Option<&'static str>
+{
+    RESTARTING
+        .iter()
+        .find(|&&(_, rank)| server_key_of(send, rank, phase).is_none())
+        .map(|&(name, _)| name)
+        .or_else(|| {
+            // An app leader is created without argv, so its name is empty, as
+            // is that of a service whose recipe states no argv.
+            super::crash::badges_named(authority, b"")
+                .into_iter()
+                .any(|process| starting(authority, process, phase))
+                .then_some("a session's leader")
+        })
+}
+
+/// Whether `process` may still be making its heap: its main thread runs, or
+/// waits in an IPC call, the one syscall a runtime blocks in until its heap is
+/// made. A leader with no stdin then parks for good
+/// (`services/fixtures/leader`), and a service waits for its work. `false` for
+/// a process that refuses the attach: one that has ended since it was listed,
+/// or one that has declared itself undebuggable, which no leader here does.
+fn starting(authority: u64, process: u64, phase: &str) -> bool
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let call = |msg: &IpcMessage| {
+        // SAFETY: ipc_buf is the registered IPC buffer.
+        unsafe { ipc::ipc_call(authority, msg, ipc_buf) }
+            .unwrap_or_else(|e| panic!("{phase}: call of label {} failed: {e:?}", msg.label))
+    };
+    let reply = call(
+        &IpcMessage::builder(procmgr_labels::ATTACH_PROCESS)
+            .word(0, process)
+            .word(1, 0)
+            .build(),
+    );
+    if reply.label != procmgr_errors::SUCCESS
+    {
+        return false;
+    }
+    // The main thread's cap comes first.
+    let starting = reply
+        .caps()
+        .first()
+        .and_then(|&main| parked_syscall(main))
+        .is_none_or(|(nr, _)| nr == syscall_abi::SYS_IPC_CALL);
+    for &thread in reply.caps()
+    {
+        let _ = syscall::cap_delete(thread);
+    }
+    let _ = call(
+        &IpcMessage::builder(procmgr_labels::DETACH_PROCESS)
+            .word(0, process)
+            .build(),
+    );
+    starting
 }
 
 /// The key of `app-server`'s session, if one is listed.

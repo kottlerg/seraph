@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use super::crashd::{cores, is_fault_exit};
 use super::procmgr::{logd_history_each, logd_newest_seq};
+use super::session_servers::ServersUp;
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
@@ -307,15 +308,16 @@ fn address_of(bytes: &[u8]) -> Option<u64>
     u64::from_str_radix(core::str::from_utf8(hex.get(..end)?).ok()?, 16).ok()
 }
 
-/// Start `crashme oom-fill <hold_ms>` for `phase` and wait for its `full`: the
-/// pool is then full down to the growth floor, and memmgr declines a demand
+/// Start `crashme oom-fill <hold_ms>` for `phase`, with the boot servers up,
+/// and wait for its `full`: the pool is then full down to the growth floor, and memmgr declines a demand
 /// fault of any process outside it.
 #[expect(
     clippy::zombie_processes,
     reason = "the child is returned at `full`, and the caller waits on it (`wait_within`)"
 )]
-fn start_filler(phase: &str, hold_ms: u64) -> Child
+fn start_filler(up: ServersUp, phase: &str, hold_ms: u64) -> Child
 {
+    up.spend();
     let mut child = Command::new(CRASHME)
         .arg("oom-fill")
         .arg(hold_ms.to_string())
@@ -372,8 +374,8 @@ fn oom_hold_phase(caps: &Caps)
 {
     let phase = "crashd_oom_hold";
     let stall = stall(phase);
-    check_resume(phase, caps.logd_query);
-    check_endings(phase, caps.logd_query, stall);
+    check_resume(caps, phase);
+    check_endings(caps, phase, stall);
 }
 
 /// A fixture writes the pages of a demand region while a filler keeps the pool
@@ -382,11 +384,12 @@ fn oom_hold_phase(caps: &Caps)
 ///
 /// Between the filler's `full` and its exit the phase allocates nothing and
 /// touches no new stack page, since a fault of its own would be held too.
-fn check_resume(phase: &str, query: u64)
+fn check_resume(caps: &Caps, phase: &str)
 {
-    let mut toucher = start_toucher(phase, query, "oom-touch");
+    let up = ServersUp::await_all(caps, phase);
+    let mut toucher = start_toucher(phase, caps.logd_query, "oom-touch");
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    let mut filler = start_filler(phase, RESUME_FILL_MS);
+    let mut filler = start_filler(up, phase, RESUME_FILL_MS);
     toucher.go();
     let status = toucher.finish(OOM_WAIT);
     let fill = wait_within(&mut filler, phase, "oom-fill (resume)", OOM_WAIT);
@@ -425,8 +428,10 @@ fn start_toucher(phase: &str, query: u64, mode: &str) -> Faulter
 /// the fixture's next access is then held anew. The filler therefore keeps the
 /// pool full until the fixtures have ended, and the phase then kills it: only
 /// the last hold of each has to outlast the stall.
-fn check_endings(phase: &str, query: u64, stall: Duration)
+fn check_endings(caps: &Caps, phase: &str, stall: Duration)
 {
+    let up = ServersUp::await_all(caps, phase);
+    let query = caps.logd_query;
     let bound = OOM_WAIT.saturating_add(stall);
     // Longer than the phase waits for the fixtures, so only the phase's kill
     // ends it.
@@ -439,7 +444,7 @@ fn check_endings(phase: &str, query: u64, stall: Duration)
     let mut handler = start_toucher(phase, query, "oom-handle");
     let mut copier = start_toucher(phase, query, "oom-copy");
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    let mut filler = start_filler(phase, u64::try_from(fill_ms).unwrap_or(u64::MAX));
+    let mut filler = start_filler(up, phase, u64::try_from(fill_ms).unwrap_or(u64::MAX));
     let start = Instant::now();
     toucher.go();
     handler.go();
@@ -505,7 +510,7 @@ fn hold_share_phase(caps: &Caps)
         stall > Duration::from_millis(SHARE_FILL_MS),
         "{phase}: crashd's {stall:?} stall ends inside the {SHARE_FILL_MS} ms fill"
     );
-    let shared = (0..SHARE_ATTEMPTS).any(|_| share_once(phase, caps.logd_query));
+    let shared = (0..SHARE_ATTEMPTS).any(|_| share_once(caps, phase));
     assert!(
         shared,
         "{phase}: in none of {SHARE_ATTEMPTS} attempts did oom-touch's fault find every slot held"
@@ -515,8 +520,10 @@ fn hold_share_phase(caps: &Caps)
 /// One attempt of [`hold_share_phase`]: whether the other process's fault found
 /// every slot held. It fails the phase when that process's write was not held
 /// and resumed, whether or not it did.
-fn share_once(phase: &str, query: u64) -> bool
+fn share_once(caps: &Caps, phase: &str) -> bool
 {
+    let up = ServersUp::await_all(caps, phase);
+    let query = caps.logd_query;
     let threads = oom_hold::SLOTS as u64;
     let mut crowd = Faulter::start(
         phase,
@@ -526,7 +533,7 @@ fn share_once(phase: &str, query: u64) -> bool
     );
     let mut toucher = start_toucher(phase, query, "oom-touch");
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    let mut filler = start_filler(phase, SHARE_FILL_MS);
+    let mut filler = start_filler(up, phase, SHARE_FILL_MS);
     crowd.go();
     if !crowd.await_each_held(threads)
     {

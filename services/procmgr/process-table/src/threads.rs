@@ -35,11 +35,10 @@ use ipc::procmgr_labels::{
 
 use crate::Headroom;
 
-/// Registered threads below which a registration never sweeps: the first
-/// sweep comes at this many, and later ones at twice what the last sweep
-/// kept, or at the bound when that lies past it, each once half as many
-/// requests as threads it reads came since the last
-/// ([`ThreadRegistry::needs_sweep`]).
+/// Registered threads below which a registration sweeps only when the pages
+/// the process paid for cover no more: the first sweep comes at this many at
+/// the latest, and later ones at twice what the last sweep kept, at least this
+/// many, or at the bound when that lies past it ([`ThreadRegistry::needs_sweep`]).
 const FIRST_SWEEP_AT: usize = 64;
 
 /// One registered thread.
@@ -186,7 +185,7 @@ pub struct ThreadRegistry
     /// process releases by its region id.
     pages: Vec<u64>,
     /// The count at which the next registration sweeps out the threads that
-    /// are gone.
+    /// are gone, when its pages cover that many.
     sweep_at: usize,
     /// Registrations, accepted or refused, since the last sweep: a sweep
     /// waits for at least half as many as the threads it reads.
@@ -237,19 +236,24 @@ impl ThreadRegistry
     }
 
     /// Whether the next registration sweeps first: the registry reached the
-    /// count its last sweep set, or the bound when that count lies past it,
-    /// and at least half as many registrations as it holds came since the
-    /// last sweep. Below the bound the second holds whenever the first does,
-    /// since the registry doubled from what that sweep kept; at the bound it
-    /// spaces the sweeps. The requests between two sweeps therefore number at
-    /// least half the threads a sweep reads, so the sweeps cost at most two
-    /// thread-state reads per request on average, and threads that are gone
-    /// hold the bound for at most half a registry's worth of requests.
+    /// count its last sweep set, all that its pages cover, or the bound,
+    /// whichever is least, and at least half as many registrations as it holds
+    /// came since the last sweep. The second always holds at the count, since
+    /// the registry doubled from what that sweep kept; at the bound, and where
+    /// the next thread needs a page, it spaces the sweeps. The requests between
+    /// two sweeps therefore number at least half the threads a sweep reads, so
+    /// the sweeps cost at most two thread-state reads per request on average.
+    ///
+    /// Threads that are gone hold the bound, or the room the pages cover, for at
+    /// most half as many requests as the registry holds. A process whose last
+    /// sweep kept no more than half of what its pages cover is asked for no
+    /// page until another sweep ran.
     #[must_use]
     pub fn needs_sweep(&self) -> bool
     {
         let len = self.threads.len();
-        len >= self.sweep_at.min(REGISTERED_THREADS_MAX) && self.requests >= len / 2
+        let full = self.paid_for().min(REGISTERED_THREADS_MAX);
+        len >= self.sweep_at.min(full) && self.requests >= len / 2
     }
 
     /// Drop every thread `is_live` reports gone, handing each to `dropped`
@@ -510,6 +514,93 @@ mod tests
         assert_eq!(reg.take_pages(), [0u64; 0]);
     }
 
+    /// Serve one registration of `cap` as procmgr does, with the threads
+    /// `is_live` reports gone swept when a sweep is due, and an account that
+    /// refuses every page.
+    fn register_refused(
+        reg: &mut ThreadRegistry,
+        cap: u64,
+        is_live: impl Fn(u64) -> bool,
+    ) -> Result<(), RegisterRefusal>
+    {
+        if reg.needs_sweep()
+        {
+            reg.sweep(|t| is_live(t.cap), |_| {});
+        }
+        reg.reserve_within(
+            Headroom::Held,
+            &mut PageOffer::Refused(procmgr_errors::LIMIT),
+        )?;
+        reg.push(thread(cap, 0));
+        Ok(())
+    }
+
+    // Defect caught: a process is charged a page, or refused one at its
+    // budget's max, for entries of threads that have exited.
+    #[test]
+    fn threads_that_are_gone_cost_their_process_no_page()
+    {
+        // Half of the free threads live at a time, however many come and go.
+        let live = REGISTERED_THREADS_FREE as u64 / 2;
+        let mut reg = ThreadRegistry::new();
+        for cap in 1..=1000
+        {
+            assert_eq!(
+                register_refused(&mut reg, cap, |c| c + live >= cap),
+                Ok(()),
+                "thread {cap}"
+            );
+        }
+        // The same past the free threads, with one page paid for.
+        let covered = REGISTERED_THREADS_FREE + REGISTERED_THREADS_PER_PAGE;
+        let live = covered as u64 / 2;
+        let mut reg = ThreadRegistry::new();
+        reg.pages.push(1);
+        for cap in 1..=1000
+        {
+            assert_eq!(
+                register_refused(&mut reg, cap, |c| c + live >= cap),
+                Ok(()),
+                "thread {cap}"
+            );
+        }
+        assert_eq!(reg.take_pages(), [1]);
+    }
+
+    // Defect caught: threads a sweep kept, and that exit after it, hold the
+    // paid room for good once the account refuses a page.
+    #[test]
+    fn threads_gone_after_a_sweep_hold_the_paid_room_for_half_as_many_requests()
+    {
+        const FREE: u64 = REGISTERED_THREADS_FREE as u64;
+        let mut reg = ThreadRegistry::new();
+        for cap in 1..=FREE
+        {
+            assert_eq!(register_refused(&mut reg, cap, |_| true), Ok(()));
+        }
+        // The sweep finds all of them live; then every one exits.
+        let refused = Err(RegisterRefusal::Account(procmgr_errors::LIMIT));
+        assert_eq!(register_refused(&mut reg, 100, |_| true), refused);
+        for _ in 1..FREE / 2
+        {
+            assert!(!reg.needs_sweep());
+            assert_eq!(register_refused(&mut reg, 100, |c| c > FREE), refused);
+        }
+        assert_eq!(register_refused(&mut reg, 100, |c| c > FREE), Ok(()));
+        assert_eq!(reg.len(), 1);
+    }
+
+    /// An empty registry whose process paid for the pages of every thread up
+    /// to the bound, so the pages set no sweep.
+    fn all_paid() -> ThreadRegistry
+    {
+        let mut reg = ThreadRegistry::new();
+        reg.pages = (0..REGISTERED_THREADS_MAX.div_ceil(REGISTERED_THREADS_PER_PAGE) as u64)
+            .map(|i| i + 1)
+            .collect();
+        reg
+    }
+
     // Defect caught: a refused page admits the thread, or a page the registry
     // did not use is lost to the process.
     #[test]
@@ -625,7 +716,7 @@ mod tests
     #[test]
     fn at_the_bound_a_sweep_waits_for_half_a_registry_of_requests()
     {
-        let mut reg = ThreadRegistry::new();
+        let mut reg = all_paid();
         for i in 0..REGISTERED_THREADS_MAX as u64
         {
             if reg.needs_sweep()
@@ -689,7 +780,7 @@ mod tests
     #[test]
     fn a_registration_sweeps_only_once_the_registry_doubles()
     {
-        let mut reg = ThreadRegistry::new();
+        let mut reg = all_paid();
         for i in 0..FIRST_SWEEP_AT as u64
         {
             assert!(!reg.needs_sweep());
@@ -702,7 +793,7 @@ mod tests
         assert_eq!(reg.len(), 10);
         assert!(!reg.needs_sweep());
         // All 64 stay live: the next sweep waits for twice as many.
-        let mut reg = ThreadRegistry::new();
+        let mut reg = all_paid();
         for i in 0..FIRST_SWEEP_AT as u64
         {
             reserve_paid(&mut reg).unwrap();

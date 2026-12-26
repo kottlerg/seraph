@@ -1725,11 +1725,11 @@ or its own.
 
 Before it adds the thread, procmgr drops from the registry the threads that have exited or whose cap
 was revoked, when the registry has reached the count its last sweep set (64 at first, then twice
-what the sweep kept, at least 64), or the bound when that count lies past it, and at least half as
-many registrations as it holds, refused ones included, came since the last sweep. A sweep therefore
-comes after at least half as many requests as threads it reads, so the sweeps cost at most two
-thread-state reads per request on average, and threads that are gone hold the bound for at most
-half a registry's worth of requests.
+what the sweep kept, at least 64), all that the pages below cover, or the bound, whichever is least,
+and at least half as many registrations as it holds, refused ones included, came since the last
+sweep. A sweep therefore comes after at least half as many requests as threads it reads, so the
+sweeps cost at most two thread-state reads per request on average, and threads that are gone hold
+the bound, or the room the pages cover, for at most half as many requests as the registry holds.
 
 The registry holds at most `procmgr_labels::REGISTERED_THREADS_MAX` (16384) threads per process
 ([docs/limits.md](../../../docs/limits.md) § Shared IPC and protocol crates); past it a thread runs

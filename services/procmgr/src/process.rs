@@ -2779,9 +2779,9 @@ pub enum Unregistered
 /// `badge` names (`REGISTER_THREAD`), consuming the cap on success.
 ///
 /// The cap must be a Thread cap with `RIGHTS_THREAD`. A registry whose sweep
-/// is due (`ThreadRegistry::needs_sweep`: its sweep count, or the bound, and
-/// enough requests since the last sweep) first drops the threads that are
-/// gone ([`thread_is_listed`]). A thread whose exception class is bound under the
+/// is due (`ThreadRegistry::needs_sweep`: its sweep count, all its pages
+/// cover, or the bound, and enough requests since the last sweep) first drops
+/// the threads that are gone ([`thread_is_listed`]). A thread whose exception class is bound under the
 /// sender's process badge or a crash badge (`ProcessEntry::is_crash_binding`), as one
 /// that copied its spawner's bindings is, or under a debugger's badge while
 /// the process has no debugger watched, as one that copied a debugger's

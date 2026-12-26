@@ -298,7 +298,8 @@ impl IpcDelivery
 /// thread with no IPC buffer page), `InvalidAddress` (the
 /// IPC buffer page is unmapped), `InvalidState` (a cap slot is
 /// pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
-/// transfer), `NoReceiver` (no capability with the Receive right on the
+/// transfer), `QuotaExceeded` (a cap's object has its reference count at its
+/// 2^30 ceiling), `NoReceiver` (no capability with the Receive right on the
 /// endpoint is left, at the call or while it was queued), or `Interrupted`
 /// (the call was cancelled while blocked, including by the receiver receiving
 /// again before it replied). A `data_count` above `MSG_DATA_WORDS_MAX` or a
@@ -433,8 +434,10 @@ pub fn raw_ipc_recv_timeout(ep: u64, timeout_ms: u64) -> Result<IpcDelivery, i64
 /// `cap_count > 0` from a thread with no IPC buffer page), `InvalidAddress` (the
 /// IPC buffer page is unmapped), `InvalidState` (a reply cap slot
 /// is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC
-/// capability transfer), or `QuotaExceeded` / `OutOfMemory` (the caller's
-/// `CSpace` cannot accept the reply caps). The reply never blocks, so it never
+/// capability transfer), `QuotaExceeded` (the caller's `CSpace` directory
+/// cannot accept the reply caps, or a reply cap's object has its reference
+/// count at its 2^30 ceiling), or `OutOfMemory` (the caller's `CSpace` slot
+/// pool cannot back them). The reply never blocks, so it never
 /// returns `Interrupted`. A `data_count` above `MSG_DATA_WORDS_MAX` or a
 /// `cap_count` above `MSG_CAP_SLOTS_MAX` is clamped to the maximum, not
 /// rejected. An error consumes the pending reply: a caller that was pending

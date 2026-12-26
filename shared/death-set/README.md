@@ -27,6 +27,13 @@ hands every pending death event to the service, reporting a queue that gave up a
 so the service resyncs; `try_recv` takes one, uncounted, for a counted set. A `DeathSet` is `Send`
 and not `Sync`: a service whose threads share one holds it behind a lock.
 
+A member may be a queue another process can revoke, as an interface's end queue in sessiond is. The
+kernel takes a source out of a wait set only through a live capability, so a revoked one stays,
+ready while the other process posts to it. `remove_member` then replaces the wait set by one of its
+size without the source; `drop_strays` does so again after a replacement memory was short for; and
+`take_lost` names each member a replacement could not carry, whose wakes have ended, for the service
+to end what it stood for.
+
 In the counted form devmgr holds (`DeathSet::new_counted`), the wait set reserves room for members
 of the service's own, which `add_member` and `remove_member` put in and take out and a
 replacement of the wait set moves across, and each queue takes no more binds than its pool holds,
@@ -51,7 +58,9 @@ resync).
 
 ### Host tests
 
-Where a bind goes and when the set grows is the `DeathQueues` policy of
+The account of the members beside the queues, and the move of a wait set's members into its
+replacement with a source revoked, or a step refused, at any point of it, are host-tested in
+`src/members.rs`. Where a bind goes and when the set grows is the `DeathQueues` policy of
 [`runtime/ruststd/death-queues`](../../runtime/ruststd/README.md), host-tested there. The set itself
 makes the syscalls and funds the objects through `std::os::seraph`, so it compiles only for seraph
 (`src/set.rs`, under `cfg(target_os = "seraph")`, which the workspace's `unexpected_cfgs` check-cfg
@@ -77,6 +86,7 @@ shared/death-set/
 └── src/
     ├── lib.rs                  # Crate root: the modules and their exports
     ├── set.rs                  # DeathSet: queue and wait-set creation, binds, growth, drain
+    ├── members.rs              # The members beside the queues: the account, a wait set's move
     ├── overflow.rs             # OverflowWatch and drain_queues: a drain's overflow report
     └── model.rs                # KernelQueue: the kernel's event-queue ring, for host tests
 ```

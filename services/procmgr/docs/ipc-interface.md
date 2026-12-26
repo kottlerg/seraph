@@ -2265,8 +2265,8 @@ creator endpoint the create carries, when it carries one, is the child's way to 
 | Code | Name | Meaning |
 |---|---|---|
 | 2 | `OUT_OF_MEMORY` | As for `CREATE_FROM_FILE`, or procmgr's heap could not hold the child's identity or a copy of a seal's root |
-| 4 | `INVALID_BADGE` | The tree creator the create came on has ended (§ Tree creator), or no live process carries the badge |
-| 7 | `INVALID_ARGUMENT` | Step 2's checks, `CREATE_FROM_FILE`'s that apply, or an executable's line of zero bytes or longer than `READ_VERIFIED_IMAGE_MAX` |
+| 4 | `INVALID_BADGE` | The tree creator the create came on had ended when procmgr read the request (§ Tree creator) |
+| 7 | `INVALID_ARGUMENT` | Step 2's checks, `CREATE_FROM_FILE`'s that apply, a badge that names no live process or one a destroy has begun on before the reply delivers the child among them, a tree creator that ends during the create, or an executable's line of zero bytes or longer than `READ_VERIFIED_IMAGE_MAX` |
 | 10 | `IO_ERROR` | As for `READ_APP_FILE` (§ Label 38) |
 | 13 | `UNAUTHORIZED` | The creator's signature policy does not hold the app role; a hidden entry from a creator whose identity is not the app's, on no session creator carrying `SESSION_RIGHT_HIDDEN_ENTRY`; an own program from a creator with no recorded identity |
 | 18 | `SIGNATURE_REFUSED` | The app's seal does not verify in the app role under the pin and the request's identifier, a cached root names another identifier, or the object is empty or past `SEAL_OBJECT_MAX` |

@@ -58,7 +58,8 @@
 //!
 //! And a thread of another space ([`foreign_thread`]): a
 //! `snapshot-registrar` child starts a `snapshot-spinner`, whose one thread
-//! never blocks, and registers that thread with procmgr as its own. The phase
+//! counts in a page the two share and never blocks once the count moves, and
+//! then registers that thread with procmgr as its own. The phase
 //! requires a `SNAPSHOT` of the registrar, whose hold stops the registrar's
 //! threads and not the spinner's, to reply `SUCCESS` with a complete object
 //! that records the registrar's main thread and no other.
@@ -66,6 +67,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::{current_ipc_buf, startup_info};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ipc::procmgr_snapshot::{
@@ -137,6 +139,13 @@ const DELEGATOR_BADGE: u64 = 0xDE1E;
 
 /// Milliseconds the phase waits for the delegator's call.
 const DELEGATOR_WAIT_MS: u64 = 10_000;
+
+/// The badge of the spinner's creator endpoint.
+const SPINNER_BADGE: u64 = 0x5919;
+
+/// Milliseconds the registrar waits for the spinner's request, and then for
+/// its count to move.
+const SPINNER_WAIT_MS: u64 = 10_000;
 
 /// Exit codes of the delegator: no creator endpoint, the derive of its own
 /// space cap refused, the call to the phase failed.
@@ -1353,17 +1362,93 @@ fn call_label(handle: u64) -> u64
 
 // ── A thread of another space ────────────────────────────────────────────────
 
-/// The `snapshot-spinner` role: spin until the registrar destroys this process.
+/// Map the one page `grant` names, writable, at a fresh reservation of this
+/// process, as the word the spinner counts in, or `None` when a step fails.
+/// The mapping lasts until [`unmap_turns`], or the process's end.
+fn map_turns(grant: u64) -> Option<(std::os::seraph::ReservedRange, &'static AtomicU64)>
+{
+    let range = std::os::seraph::reserve_pages(1).ok()?;
+    let va = range.va_start();
+    // SAFETY: `range` is a fresh page reservation from the per-process arena,
+    // owned here: VA no Rust object or IPC page occupies.
+    unsafe {
+        std::os::seraph::mem_map_funded(
+            grant,
+            startup_info().self_aspace,
+            va,
+            0,
+            1,
+            MAP_READ | MAP_WRITABLE,
+        )
+    }
+    .ok()?;
+    // SAFETY: the page is mapped writable at the page-aligned `va` until the
+    // caller unmaps it, and both processes access the word atomically alone.
+    Some((range, unsafe { AtomicU64::from_ptr(va as *mut u64) }))
+}
+
+/// Remove what [`map_turns`] mapped at `range`, whose word nothing in this
+/// process uses any more.
+fn unmap_turns(range: std::os::seraph::ReservedRange)
+{
+    // SAFETY: the page [`map_turns`] mapped, no reference to which is left.
+    unsafe { syscall::mem_unmap(startup_info().self_aspace, range.va_start(), 1) }
+        .unwrap_or_else(|e| panic!("{PHASE}: unmapping the spinner's page failed ({e})"));
+    std::os::seraph::unreserve_pages(range);
+}
+
+/// The `snapshot-spinner` role: ask the registrar for a page, and count in it
+/// until the registrar destroys this process. The loop makes no system call
+/// and touches no page it has not touched in its first turn, so once the word
+/// moves, this thread runs whenever it has a CPU and never waits in the kernel.
 fn spinner_main() -> !
 {
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let round = unsafe {
+        ipc::bootstrap::request_round(startup_info().creator_endpoint, current_ipc_buf())
+    }
+    .unwrap_or_else(|e| panic!("{PHASE}: the spinner's request replied {e:#x}"));
+    let (_, turns) =
+        map_turns(round.caps[0]).unwrap_or_else(|| panic!("{PHASE}: the spinner mapped no page"));
     loop
     {
+        turns.fetch_add(1, Ordering::Relaxed);
         std::hint::spin_loop();
     }
 }
 
+/// Give the spinner, which asks on `endpoint`, one page, and wait until it
+/// counts in it.
+fn await_spinning(endpoint: u64)
+{
+    let ipc_buf = current_ipc_buf();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_recv_timeout(endpoint, ipc_buf, SPINNER_WAIT_MS) }
+        .unwrap_or_else(|e| panic!("{PHASE}: the spinner never asked for its page ({e})"));
+    let (grant, _) = try_request_contiguous(1)
+        .unwrap_or_else(|e| panic!("{PHASE}: the spinner's page was refused {e:#x}"));
+    let copy = syscall::cap_derive(grant, syscall::RIGHTS_ALL)
+        .unwrap_or_else(|e| panic!("{PHASE}: deriving the spinner's page failed ({e})"));
+    let (range, turns) =
+        map_turns(grant).unwrap_or_else(|| panic!("{PHASE}: the registrar mapped no page"));
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::bootstrap::reply_round(true, &[copy], &[], ipc_buf) }
+        .unwrap_or_else(|e| panic!("{PHASE}: answering the spinner failed ({e})"));
+    let start = Instant::now();
+    // The second turn: the first may still fault.
+    while turns.load(Ordering::Relaxed) < 2
+    {
+        assert!(
+            start.elapsed() < Duration::from_millis(SPINNER_WAIT_MS),
+            "{PHASE}: the spinner did not spin within {SPINNER_WAIT_MS} ms"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    unmap_turns(range);
+}
+
 /// The `snapshot-registrar` role: print `ready` and wait for a line, start a
-/// spinner, register its thread with procmgr as a thread of this process, print
+/// spinner, wait until it spins ([`await_spinning`]), register its thread with procmgr as a thread of this process, print
 /// `registered`, and destroy the spinner at the next line or the end of stdin.
 fn registrar_main() -> !
 {
@@ -1373,7 +1458,10 @@ fn registrar_main() -> !
     println!("ready");
     let _ = std::io::stdin().read_line(&mut line);
     let what = "the spinner";
-    let reply = budget::try_create_role(SPINNER_ROLE, 0, None, None, None, what);
+    let endpoint = std::os::seraph::create_endpoint().expect("endpoint retype");
+    let send = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND_GRANT, SPINNER_BADGE)
+        .expect("cap_derive_badge of the spinner's creator endpoint");
+    let reply = budget::try_create_role(SPINNER_ROLE, 0, None, None, Some(send), what);
     let &[process, thread] = reply.caps()
     else
     {
@@ -1383,6 +1471,7 @@ fn registrar_main() -> !
         )
     };
     budget::start(process, what);
+    await_spinning(endpoint);
     let copy = syscall::cap_derive(thread, syscall::RIGHTS_THREAD)
         .unwrap_or_else(|e| panic!("{PHASE}: deriving {what}'s thread failed ({e})"));
     budget::expect_reply(

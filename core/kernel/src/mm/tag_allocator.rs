@@ -260,7 +260,7 @@ const fn tag_bit(t: usize) -> u64
 /// tags on `cpu_count` CPUs, or `None` when tagging stays off.
 ///
 /// Usable tags are `1..n`; tagging needs strictly more of them than CPUs, so a
-/// claim always finds an inactive victim (core/kernel/docs/memory-internals.md
+/// claim's retried scan finds an inactive victim (core/kernel/docs/memory-internals.md
 /// § Context Switch TLB Handling). Within that gate the count is trimmed so the
 /// per-CPU tag state fits [`TAG_STATE_BUDGET_BYTES`], but never below the gate:
 /// the budget costs flushes, never the tagged path.
@@ -508,8 +508,8 @@ mod glue
     /// Claim a tag for `as_ref`, allocating or evicting as needed.
     ///
     /// Returns a usable tag in `1..num_tags`; it never returns 0 while tagging
-    /// is enabled (the enablement gate guarantees a free-or-inactive tag always
-    /// exists). Stamps `as_ref.tag_gen` and publishes `as_ref.tag`.
+    /// is enabled (the enablement gate guarantees that the retry of the scan for
+    /// a free or inactive tag ends). Stamps `as_ref.tag_gen` and publishes `as_ref.tag`.
     ///
     /// The current CPU must already be marked active on `as_ref` (the scheduler
     /// does this before `activate`), so this space cannot be chosen as its own
@@ -538,8 +538,10 @@ mod glue
 
             // Pool full: evict the least-recently-claimed space whose tag is not
             // currently active on any CPU. The enablement gate in [`enable`] guarantees
-            // such a tag exists (core/kernel/docs/memory-internals.md § Context Switch
-            // TLB Handling). The outer loop retries the scan to ride out a candidate
+            // such a tag exists once the switches in flight past their claims, each
+            // active on two spaces, have cleared the outgoing one
+            // (core/kernel/docs/memory-internals.md § Context Switch TLB Handling). The
+            // outer loop retries the scan to ride out those, and a candidate
             // activating between selection and the active check (the least-recently-
             // claimed tag is almost always inactive, so the first pass succeeds in
             // practice).

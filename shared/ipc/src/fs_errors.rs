@@ -93,5 +93,9 @@ pub const OUT_OF_MEMORY: u64 = 16;
 /// its new length, still below the request's offset. The client sends the same
 /// request again until it answers another code.
 pub const EXTENDED: u64 = 17;
-/// Unknown opcode on fs-driver endpoint.
+/// The endpoint does not serve this label, though the protocol's table admits
+/// it: a service-level `FS_*` label on a per-session endpoint or on a tmpfs or
+/// app tree's endpoint, or an `FS_*` label on a node of vfsd's. A label no row
+/// of the table names is refused by the request gate instead, with
+/// `gate::REQUEST_REFUSED`.
 pub const UNKNOWN_OPCODE: u64 = 0xFF;

@@ -21,8 +21,8 @@ this document covers the labels that remain fs-driver-specific:
   lent in a page of its own that the client pays for and gives back.
 - `FS_CLOSE` — release an open's driver-side bookkeeping; the holder
   still `cap_delete`s its open cap.
-- `FS_WRITE` / `FS_WRITE_MEMORY` — inline and memory-cap writes on a
-  file node cap or open cap.
+- `FS_WRITE` / `FS_WRITE_MEMORY` — inline and memory-cap writes on a file node
+  cap or open cap, at an offset or at the file's end.
 - `FS_CREATE` / `FS_MKDIR` — create a file or an empty directory in a
   directory; a create can open the new file in a session in the same
   request.
@@ -71,16 +71,21 @@ errors. The kinds of cap, by the badge's shape:
   by a 54-bit id in bits 0..40 and 50..64.
   The open's own opcodes (`FS_READ_MEMORY`, `FS_RELEASE_MEMORY`,
   `FS_CLOSE`) and the stateless file opcodes (`FS_READ`, `FS_WRITE`,
-  `FS_WRITE_MEMORY`, `FS_TRUNCATE`) are dispatched by label, the latter on
-  the open's node.
+  `FS_WRITE_MEMORY`, `FS_TRUNCATE`, and `NS_STAT`, the one `NS_*` label an
+  open cap takes) are dispatched by label, the latter on the open's node.
 - `badge != 0` with `SESSION` set alone — a session cap, minted at
   [`FS_SESSION`](#label-23-fs_session). It carries no request of its own;
   `FS_OPEN`, and `FS_CREATE` with `CREATE_OPEN`, carry a copy of it as a
   capability.
 
-A badge with both kind bits names nothing, and no row admits it. A
-request on an open cap whose open is closed, whose node was freed, or
-whose session ended is answered `fs_errors::INVALID_BADGE`.
+A badge with both kind bits names nothing, and no row admits it. A request on
+an open cap whose open is closed, whose node was freed, or whose session ended
+is answered `fs_errors::INVALID_BADGE`, and `NS_STAT`, whose replies carry
+`NsError` codes, `NsError::NotFound`
+(`namespace_protocol::driver::dead_open`). A server that admits the table but
+keeps no opens answers every request on an open cap so: vfsd, at its namespace
+endpoints, answers `NS_STAT` there with `NotFound` and never reads an open's
+id as a node's.
 
 vfsd's namespace endpoints and the view service's drivers gate on the
 same table. The view service's tmpfs backend
@@ -385,8 +390,12 @@ both.
 [`FS_CLOSE`](#label-3-fs_close) MUST be sent on the open cap. The stateless
 file labels ([`FS_READ`](#label-2-fs_read), [`FS_WRITE`](#label-4-fs_write),
 [`FS_WRITE_MEMORY`](#label-12-fs_write_memory),
-[`FS_TRUNCATE`](#label-17-fs_truncate)) accept either the node cap or the
-open cap, with the rights its badge carries.
+[`FS_TRUNCATE`](#label-17-fs_truncate)) accept either the node cap or the open
+cap, with the rights its badge carries. So does `NS_STAT`, which needs `STAT`:
+a client that keeps the open cap alone learns the file's length and kind from
+it, as they are at the request, since others may write the file
+([shared/namespace-protocol/README.md](../../../shared/namespace-protocol/README.md)
+§ NS_STAT).
 
 **Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (the
 badge names no node, or a directory; or `caps[0]` is a capability on the
@@ -411,12 +420,11 @@ deletes the carried cap ([Refusals](#refusals-memory-bounds-and-failures)).
 of the node, or until its session ends ([§ Label 23](#label-23-fs_session)).
 Its id is drawn from one 54-bit counter, shared with session ids, that never
 repeats in the driver's life, so an open cap kept past its open's end is
-answered `INVALID_BADGE`, never with another open's state; once the counter
-is spent the driver answers `TOO_MANY_OPEN`. Its client pays for its record
-and for each page a read lends it, on its session's node, whose max bounds
-both. An open cap
-alone does not keep the open alive: its session does (§ Label 23,
-**Delegation**).
+answered `INVALID_BADGE`, or `NotFound` to `NS_STAT`, never with another
+open's state; once the counter is spent the driver answers `TOO_MANY_OPEN`.
+Its client pays for its record and for each page a read lends it, on its
+session's node, whose max bounds both. An open cap alone does not keep the
+open alive: its session does (§ Label 23, **Delegation**).
 
 An `FS_OPEN` whose reply cannot reach the client (it died mid-call, or its
 `CSpace` cannot take the reply's cap) moves no cap, and the driver releases
@@ -619,7 +627,9 @@ request for more than 504 bytes with a short read of at most 504; see
 | `data[0]` | Bytes actually read |
 | `data[1..]` | File data, packed little-endian |
 
-A read at or past end of file succeeds with `data[0] = 0`.
+A read at or past end of file succeeds with `data[0] = 0`. A client takes only
+a reply of this shape, with no cap, at most the bytes it asked for, and no
+word past the ones they fill (`ipc::fs_labels::read_reply`).
 
 **Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (the
 badge names no node, a directory, or a closed open), `IO_ERROR` (the
@@ -706,8 +716,12 @@ client never received.
 | `label` | `0` |
 | `data[0]` | `bytes_valid` (zero on EOF) |
 | `data[1]` | Cookie echoed back |
-| `data[2]` | `memory_data_offset` |
+| `data[2]` | `memory_data_offset` (omitted on EOF) |
 | `caps[0]` | Memory cap (`MAP` rights, single page; omitted on EOF) |
+
+A client takes only a reply of this shape
+(`ipc::fs_labels::read_memory_reply`), and releases the cookie of one it does
+not take.
 
 **Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (a
 closed open, or an open whose node was freed), `BAD_MEMORY_OFFSET`
@@ -863,13 +877,25 @@ carry the `WRITE` namespace right.
 
 | Field | Value |
 |---|---|
-| `label` | `FS_WRITE \| (byte_len << 16)` (bits 0-15 = label, bits 16-31 = payload bytes, ≤504) |
-| `data[0]` | File byte offset |
+| `label` | `FS_WRITE \| (byte_len << 16)` (bits 0-15 = label, bits 16-31 = payload bytes, ≤504), with `WRITE_APPEND` (bit 32) for an append |
+| `data[0]` | File byte offset; 0 in an append |
 | `bytes(1, &payload)` | Payload bytes (`byte_len` of them) starting at byte 8 |
 
-**Reply (success)**: `label = 0`, `data[0]` = bytes_written. A caller iterates on a short
-count; the FAT driver always reports the whole payload and replies an error (`NO_SPACE`)
-instead of a short count.
+**Reply (success)**: `label = 0`, `data[0]` = bytes_written. A caller iterates
+on a short count; the FAT driver always reports the whole payload and replies
+an error (`NO_SPACE`) instead of a short count. The reply to an append also
+carries `data[1]` = the file's length after the write, the position the client
+stands at next.
+
+**Append.** A request with `WRITE_APPEND` writes its payload at the file's
+end. The driver reads the end and writes there within the one request, with no
+other change of the file between, so two clients that append to one file
+overwrite nothing of each other's and leave no gap; the client names no
+offset, since any it knew could have passed. A longer write is several
+requests, each of which goes to the end as it finds it, so another client's
+bytes can lie between them. An append needs the `WRITE` right and no other. A
+driver that does not know the flag refuses the label (`REQUEST_REFUSED`), as
+the gate refuses any label no row names.
 
 A write whose offset lies past the file's end extends the file, and the bytes between the old
 end and the offset read as zeros, through [`FS_READ`](#label-2-fs_read) and
@@ -880,24 +906,27 @@ data, or a block past the old end.
 **Reply (extended)**: `label = EXTENDED` (17), `data[0]` = the file's new length. A driver that
 serves one request at a time bounds how much of the gap one request fills: the FAT driver fills at
 most 64 KiB (`fat_parse::file_write::GAP_MAX`). A request whose offset lies farther past the end
-writes none of its payload. The driver makes the file longer by the bound, its new bytes reading as
-zeros, and replies `EXTENDED` with a length that is still below the offset. The client sends the
-same request again until the reply is another one; the std client does so inside one `write`. A
-client that stops before that, or whose repeat fails, leaves the file as long as the last `EXTENDED`
-said, zeros past its old end. A write far past the end of a file on a volume without room for it is
-such a case: the requests extend the file until one is refused `NO_SPACE`.
+writes none of its payload. The driver makes the file longer by the bound, its
+new bytes reading as zeros, and replies `EXTENDED` with a length that is still
+below the offset. The client sends the same request again until the reply is
+another one; the std client does so inside one `write`. An append has no gap
+and is never answered `EXTENDED`. A client that stops before that, or whose
+repeat fails, leaves the file as long as the last `EXTENDED` said, zeros past
+its old end. A write far past the end of a file on a volume without room for
+it is such a case: the requests extend the file until one is refused
+`NO_SPACE`.
 
 **Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `INVALID_ARGUMENT` (a
-`byte_len` of zero, or one past the payload bytes the message carries),
-`IO_ERROR` (a failed block access, or a corrupt chain), `OUT_OF_MEMORY`
-(the driver's heap cannot hold a buffer the write needs; the sector
-being written is left as it was, cached and on the device), `NO_SPACE`
-(no free cluster, or the write would end past `u32::MAX` bytes, the
-largest FAT file size; the driver refuses the latter before allocating).
-A failed write leaves the file's length as it was, and the driver gives
-back the storage it took for it
-([crash-safety.md](../fat/docs/crash-safety.md) § Write ordering); bytes
-of the file the write covers may already hold the new data.
+`byte_len` of zero, or one past the payload bytes the message carries, or an
+append whose `data[0]` is not 0), `IO_ERROR` (a failed block access, or a
+corrupt chain), `OUT_OF_MEMORY` (the driver's heap cannot hold a buffer the
+write needs; the sector being written is left as it was, cached and on the
+device), `NO_SPACE` (no free cluster, or the write would end past `u32::MAX`
+bytes, the largest FAT file size; the driver refuses the latter before
+allocating). A failed write leaves the file's length as it was, and the driver
+gives back the storage it took for it
+([crash-safety.md](../fat/docs/crash-safety.md) § Write ordering); bytes of
+the file the write covers may already hold the new data.
 
 ---
 
@@ -912,14 +941,17 @@ crossover Issue tracks per-arch tuning.
 
 | Field | Value |
 |---|---|
-| `label` | `FS_WRITE_MEMORY` (12) |
-| `data[0]` | File byte offset |
+| `label` | `FS_WRITE_MEMORY` (12), with `WRITE_APPEND` (bit 32) for an append |
+| `data[0]` | File byte offset; 0 in an append |
 | `data[1]` | Bytes to write from the memory cap (`≤ PAGE_SIZE - memory_data_offset`) |
 | `data[2]` | Byte offset within the source memory cap where the data begins |
 | `caps[0]` | Source Memory cap (`MAP` rights, read-only mapping authority; one page) |
 
-**Reply (success)**: `label = 0`, `data[0]` = bytes_written,
-`caps[0]` = the source Memory cap moved back to the caller.
+**Reply (success)**: `label = 0`, `data[0]` = bytes_written, and for an append
+`data[1]` = the file's length after the write, `caps[0]` = the source Memory
+cap moved back to the caller.
+
+An append goes to the file's end as [`FS_WRITE`](#label-4-fs_write) says.
 
 The driver mem-maps the source memory cap read-only into its own address
 space for the duration of the copy. The cap returns to the caller in
@@ -938,9 +970,9 @@ it than the driver fills in one request is answered `EXTENDED`, as for
 **Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `IO_ERROR` and
 `OUT_OF_MEMORY` (as for [`FS_WRITE`](#label-4-fs_write); `OUT_OF_MEMORY`
 also when the page tables the map of the source page needs are refused),
-`NO_SPACE` (as for `FS_WRITE`), `IO_ERROR` too for no `caps[0]` or one
-that is not a Memory cap with `MAP`, `BAD_MEMORY_OFFSET` (a count of
-zero, or bytes past the page).
+`NO_SPACE` (as for `FS_WRITE`), `IO_ERROR` too for no `caps[0]` or one that is
+not a Memory cap with `MAP`, `BAD_MEMORY_OFFSET` (a count of zero, or bytes
+past the page), `INVALID_ARGUMENT` (an append whose `data[0]` is not 0).
 
 ---
 

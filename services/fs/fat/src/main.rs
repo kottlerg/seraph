@@ -152,7 +152,7 @@ use ipc::fs_labels::{EndpointOp, EndpointRequest};
 use ipc::gate::Admitted;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, fs_labels};
-use namespace_protocol::driver::{self, CreateOpen, DriverOp, Holder, WriteMemory};
+use namespace_protocol::driver::{self, CreateOpen, DriverOp, Holder, WriteAt, WriteMemory};
 use namespace_protocol::{
     NamespaceRights, NodeId, NodeKind, NodeRequest, OpenRef, pack as pack_badge,
 };
@@ -816,8 +816,8 @@ fn set_loop(sh: &'static Shared, set: u64) -> !
 ///   `FS_TRUNCATE`), and directory mutation (`FS_CREATE`, `FS_REMOVE`,
 ///   `FS_MKDIR`, `FS_RENAME`).
 /// - An open, resolved through [`Opens`]: the open's own `FS_READ_MEMORY`,
-///   `FS_RELEASE_MEMORY`, and `FS_CLOSE`, and the stateless file ops on the
-///   open's node.
+///   `FS_RELEASE_MEMORY`, and `FS_CLOSE`, and the stateless file ops and
+///   `NS_STAT` on the open's node.
 ///
 /// A session cap carries no request of its own: no row of the table admits
 /// it, and `FS_OPEN` reads it from the cap it carries. The table's other
@@ -899,7 +899,7 @@ fn serve(
             let Some(node) = node
             else
             {
-                reply_dropping_caps(admitted, ipc::fs_errors::INVALID_BADGE, reply);
+                reply_dropping_caps(admitted, driver::dead_open(admitted.label()), reply);
                 return;
             };
             (node, rights, Some(open))
@@ -919,7 +919,7 @@ fn serve(
             let mut backend = FatfsBackend::new(state, cache, ipc_buf, nodes);
             namespace_protocol::dispatch_request(
                 &mut backend,
-                &NodeRequest::new(op, admitted),
+                &NodeRequest::resolved(op, node_id, admitted),
                 ep.mint,
                 reply,
             );
@@ -2197,9 +2197,10 @@ impl file_write::SectorIo for CacheIo<'_>
 }
 
 /// `FS_WRITE` inline write. Badge = file node cap or open cap (must carry
-/// `WRITE`), `node_id` the node either names.
-/// `label[16..32]` = byte length (≤504), `data[0]` = offset, payload
-/// bytes packed from word 1 onward.
+/// `WRITE`), `node_id` the node either names. `label[16..32]` = byte length
+/// (≤504), `data[0]` = offset, payload bytes packed from word 1 onward. An
+/// append (`WRITE_APPEND`) goes to the node's size, which no other request
+/// changes before the write: the turn holds the driver's lock.
 fn handle_write(
     node_id: NodeId,
     admitted: &Admitted<'_, DriverOp>,
@@ -2221,7 +2222,7 @@ fn handle_write(
         reply_err(ipc::fs_errors::IS_A_DIRECTORY, reply);
         return;
     }
-    let (offset, payload) = match driver::decode_write(admitted)
+    let (at, payload) = match driver::decode_write(admitted)
     {
         Ok(write) => write,
         Err(code) =>
@@ -2231,22 +2232,30 @@ fn handle_write(
         }
     };
 
+    let offset = at.offset(u64::from(node.size));
     match write_file(
         node_id, &node, offset, payload, state, nodes, cache, ipc_buf,
     )
     {
-        Ok(outcome) => reply.set(write_answer(&outcome, payload.len()).build()),
+        Ok(outcome) => reply.set(write_answer(&outcome, at, offset, payload.len()).build()),
         Err(code) => reply_err(code, reply),
     }
 }
 
-/// The reply to a write of `len` bytes that left `outcome`: `SUCCESS` with
-/// the bytes written, or `EXTENDED` with the file's new size.
-fn write_answer(outcome: &WriteOutcome, len: usize) -> ipc::IpcMessageBuilder
+/// The reply to a write of `len` bytes asked for at `at`, which was `offset`,
+/// that left `outcome`: `SUCCESS` as [`driver::written_reply`] words it, or
+/// `EXTENDED` with the file's new size.
+fn write_answer(
+    outcome: &WriteOutcome,
+    at: WriteAt,
+    offset: u64,
+    len: usize,
+) -> ipc::IpcMessageBuilder
 {
     match *outcome
     {
-        WriteOutcome::Whole => IpcMessage::builder(ipc::fs_errors::SUCCESS).word(0, len as u64),
+        // The write ends within `u32::MAX`, as `write_file_bytes` checked.
+        WriteOutcome::Whole => driver::written_reply(at, len, offset.saturating_add(len as u64)),
         WriteOutcome::Extended(size) =>
         {
             IpcMessage::builder(ipc::fs_errors::EXTENDED).word(0, u64::from(size))
@@ -2307,7 +2316,7 @@ fn handle_write_memory(
     }
 
     let WriteMemory {
-        offset,
+        at,
         count: byte_count,
         page_offset: memory_data_offset,
     } = match driver::decode_write_memory(admitted)
@@ -2425,11 +2434,13 @@ fn handle_write_memory(
         return;
     }
 
+    let offset = at.offset(u64::from(node.size));
     match write_file(node_id, &node, offset, &buf, state, nodes, cache, ipc_buf)
     {
         Ok(outcome) =>
         {
-            reply.set_or_delete_caps(write_answer(&outcome, byte_count).cap(src_cap).build());
+            let answer = write_answer(&outcome, at, offset, byte_count);
+            reply.set_or_delete_caps(answer.cap(src_cap).build());
         }
         Err(code) => reply_with(code, reply),
     }

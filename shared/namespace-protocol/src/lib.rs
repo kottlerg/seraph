@@ -414,11 +414,11 @@ impl<'m> NodeRequest<'m>
     /// The request `admitted` as the namespace operation `op`, the one its
     /// row names.
     ///
-    /// A badge with a kind flag (`README.md` § Badge shape), which no row of
-    /// [`driver::TABLE`] admits for an `NS_*` label but a table of another
-    /// badge layout does not tell from a node's, names no node: its low bits
-    /// are an open or session id. It is read as holding no right, so the
-    /// request is refused whatever it asks.
+    /// A badge with a kind flag (`README.md` § Badge shape) names no node: its
+    /// low bits are an open or session id. It is read as holding no right, so
+    /// the request is refused whatever it asks. An open's `NS_STAT`, the one
+    /// `NS_*` request [`driver::TABLE`] admits on such a badge, goes through
+    /// [`Self::resolved`].
     #[must_use]
     pub fn new<Op: Copy>(op: NodeOp, admitted: &ipc::gate::Admitted<'m, Op>) -> Self
     {
@@ -441,6 +441,30 @@ impl<'m> NodeRequest<'m>
         }
     }
 
+    /// The request `admitted` as the namespace operation `op` on `node`, the
+    /// node its cap leads to, with the rights its badge holds: for a server
+    /// that keeps opens. The server resolves the node ([`driver::holder`]), a
+    /// node cap's from the badge and an open cap's from the open, which it
+    /// alone knows; a request on an open that is not live is answered
+    /// [`driver::dead_open`].
+    #[must_use]
+    pub fn resolved<Op: Copy>(
+        op: NodeOp,
+        node: NodeId,
+        admitted: &ipc::gate::Admitted<'m, Op>,
+    ) -> Self
+    {
+        let (_, rights) = badge::unpack(admitted.badge());
+        Self {
+            op,
+            node,
+            rights,
+            label: admitted.label(),
+            words: admitted.words(),
+            data: admitted.data_bytes(),
+        }
+    }
+
     /// The operation the request's row names.
     #[must_use]
     pub const fn op(&self) -> NodeOp
@@ -453,6 +477,13 @@ impl<'m> NodeRequest<'m>
     pub const fn node(&self) -> NodeId
     {
         self.node
+    }
+
+    /// The rights the request acts with.
+    #[must_use]
+    pub const fn rights(&self) -> NamespaceRights
+    {
+        self.rights
     }
 
     /// The first data word: zero when the request carries none.
@@ -524,10 +555,9 @@ impl<'m> NodeRequest<'m>
 /// receive their service-level and file-IO opcodes alongside `NS_*`;
 /// composers like vfsd interpose synthetic-tree fast-paths before
 /// dispatch). A server gates each message on its table, passes an admitted
-/// `NS_*` request here ([`NodeRequest::new`]) and handles every other
-/// operation itself. Backends do not see the wire
-/// layer — they only see decoded `NodeId` / `&[u8]` / `u64`
-/// arguments.
+/// `NS_*` request here ([`NodeRequest::new`], [`NodeRequest::resolved`]) and
+/// handles every other operation itself. Backends do not see the wire layer —
+/// they only see decoded `NodeId` / `&[u8]` / `u64` arguments.
 ///
 /// The rights each operation asks are checked here as well as by a table
 /// that asks them of the badge ([`driver::TABLE`]), since a server whose own

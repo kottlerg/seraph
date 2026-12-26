@@ -316,8 +316,7 @@ struct BegunMoves
     /// The moves with children left to migrate, by the cap's place.
     pending: [Option<crate::cap::transfer::CapMove>; MSG_CAP_SLOTS_MAX],
     /// The references of the source slots already freed.
-    releases:
-        [Option<core::ptr::NonNull<crate::cap::object::KernelObjectHeader>>; MSG_CAP_SLOTS_MAX],
+    releases: [Option<crate::cap::freed_ref::FreedRef>; MSG_CAP_SLOTS_MAX],
 }
 
 /// What [`begin_transfer`] did.
@@ -540,12 +539,12 @@ unsafe fn transfer_caps(
         );
     }
 
-    for obj in begun.releases.iter().flatten()
+    for freed in begun.releases.iter().flatten()
     {
         // SAFETY: each is a freed source slot's reference; syscall context
         // with no lock held (`DERIVATION_LOCK` was released above; the caller
         // holds none, per this function's contract).
-        unsafe { release_moved_object(*obj) };
+        unsafe { release_moved_object(*freed) };
     }
     // Still no lock held, as `move_cap_drive` requires.
     for (out, mv) in dst_handles_out.iter_mut().zip(&begun.pending)
@@ -1176,15 +1175,18 @@ enum ReceiveOf
 
 /// The receive step of `SYS_IPC_RECV` on `ep_state`: [`Received`] when a
 /// caller was waiting or `tcb` parked on the recv queue (or its park was
-/// refused), `Err(WouldBlock)` for an empty try-once, and `Err(NoReceiver)`
-/// when no capability with the Receive right on the endpoint is left.
+/// refused), `Err(WouldBlock)` for an empty try-once, `Err(NoReceiver)` when
+/// no capability with the Receive right on the endpoint is left, and
+/// `Err(Interrupted)` when one is but `cap`, the one the syscall resolved, has
+/// left its slot.
 ///
 /// `of` names the syscall the receive belongs to; whether it is
 /// `SYS_IPC_REPLY_RECV` is recorded in `tcb`'s `serves_reply_recv` before
 /// the receive can link `tcb` on the recv queue.
 ///
 /// # Safety
-/// `ep_state` must be a pinned Endpoint's state and `tcb` the running thread,
+/// `ep_state` must be a pinned Endpoint's state, `cap` the capability with the
+/// Receive right on it that the syscall resolved, and `tcb` the running thread,
 /// with no scheduler lock and no `ep.lock` held.
 #[cfg(not(test))]
 #[expect(
@@ -1195,6 +1197,7 @@ enum ReceiveOf
 #[inline(always)]
 unsafe fn receive_on(
     ep_state: *mut crate::ipc::endpoint::EndpointState,
+    cap: crate::cap::cspace::NamedCap<'_>,
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     timeout_ms: u64,
     of: ReceiveOf,
@@ -1216,7 +1219,7 @@ unsafe fn receive_on(
     let received = if try_once
     {
         // SAFETY: the caller's contract.
-        unsafe { crate::ipc::endpoint::endpoint_try_recv(ep_state, tcb) }
+        unsafe { crate::ipc::endpoint::endpoint_try_recv(ep_state, cap, tcb) }
     }
     else
     {
@@ -1229,7 +1232,7 @@ unsafe fn receive_on(
             crate::sched::sleep_deadline_after_ms(timeout_ms)
         };
         // SAFETY: the caller's contract.
-        unsafe { crate::ipc::endpoint::endpoint_recv(ep_state, tcb, deadline) }
+        unsafe { crate::ipc::endpoint::endpoint_recv(ep_state, cap, tcb, deadline) }
     };
     match received
     {
@@ -1238,6 +1241,7 @@ unsafe fn receive_on(
         Err(crate::ipc::endpoint::RecvMiss::NoSender) => Ok(Received::Parked),
         Err(crate::ipc::endpoint::RecvMiss::ParkRefused) => Ok(Received::ParkRefused),
         Err(crate::ipc::endpoint::RecvMiss::NoReceiver) => Err(SyscallError::NoReceiver),
+        Err(crate::ipc::endpoint::RecvMiss::Interrupted) => Err(SyscallError::Interrupted),
     }
 }
 
@@ -1254,9 +1258,10 @@ unsafe fn receive_on(
 /// has the upcall dropped and resumes), once the capability check and the
 /// cap-slot pre-allocation pass. A try-once receive releases it only when it
 /// binds the next caller, and an empty one leaves it bound.
-/// Fails with `NoReceiver`, at once or when parked, once no capability with
-/// the Receive right on the endpoint is left (the caller's own was freed
-/// after its lookup).
+/// Fails with `Interrupted`, at once or when parked, when a capability with the
+/// Receive right on the endpoint leaves its slot by a delete, a revoke or a
+/// move, the caller's own or another's, and with `NoReceiver` when it was the
+/// last one.
 /// Blocks server until a caller sends. On return, the message label, badge,
 /// and delivered count word (`syscall::ipc_delivered_counts`) are in the
 /// return registers, and the data words in the server's message registers or
@@ -1286,6 +1291,13 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
         let ep_obj = obj_ptr.cast::<crate::cap::object::EndpointObject>();
         (*ep_obj).state
     };
+    // The capability itself, for the receive to ask later whether it is still
+    // there.
+    // SAFETY: cspace_ptr is the running thread's own CSpace, live while it
+    // runs, whose slots never move.
+    let cap = unsafe { &*cspace_ptr }
+        .named_cap(ep_idx)
+        .ok_or(SyscallError::InvalidCapability)?;
 
     // SAFETY: cspace_ptr validated above: the running thread's own CSpace,
     // live while it runs; tcb is the running thread; no lock is held.
@@ -1299,7 +1311,7 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
     // before the park below (or the return of the immediate delivery); tcb is
     // the running thread (current_tcb above); no scheduler lock and no ep.lock
     // held.
-    let result = unsafe { receive_on(ep_state, tcb, timeout_ms, ReceiveOf::Recv) }?;
+    let result = unsafe { receive_on(ep_state, cap, tcb, timeout_ms, ReceiveOf::Recv) }?;
 
     // SAFETY: tcb validated above; ipc_buffer is written only at
     // its creation.
@@ -1576,6 +1588,13 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
         let ep_obj = obj_ptr.cast::<crate::cap::object::EndpointObject>();
         (*ep_obj).state
     };
+    // The capability itself, for the receive to ask later whether it is still
+    // there.
+    // SAFETY: cspace_ptr is the running thread's own CSpace, live while it
+    // runs, whose slots never move.
+    let cap = unsafe { &*cspace_ptr }
+        .named_cap(ep_idx)
+        .ok_or(SyscallError::InvalidCapability)?;
     // SAFETY: cspace_ptr is the running thread's own CSpace, live while it
     // runs; tcb is the running thread; no lock is held.
     unsafe { preallocate_receive(tcb, cspace_ptr) }?;
@@ -1592,7 +1611,7 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
     unsafe { crate::sched::thread::open_park_episode(tcb) };
     // SAFETY: ep_state is the state of the Endpoint `slot` pins until the drop
     // below; tcb is the running thread; no scheduler lock and no ep.lock held.
-    let received = unsafe { receive_on(ep_state, tcb, timeout_ms, ReceiveOf::ReplyRecv) };
+    let received = unsafe { receive_on(ep_state, cap, tcb, timeout_ms, ReceiveOf::ReplyRecv) };
     drop(slot);
 
     // The deferred wake. The claim pinned the caller until now, so its level

@@ -53,9 +53,10 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use super::free_slots::FreeSlots;
+use super::freed_ref::FreedRef;
 use super::object::{CSpaceKernelObject, KernelObjectHeader};
 use super::slot::{CSpaceId, CapTag, CapabilitySlot, Rights};
-use super::slot_header::{Entry, HeaderWord};
+use super::slot_header::{Entry, HeaderWord, SlotHeader};
 use crate::arch::nospec;
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -1166,6 +1167,16 @@ impl CSpace
         NonZeroU32::new(index).map(|index| (index, named))
     }
 
+    /// The capability `handle` names, to ask later whether it is still there
+    /// ([`NamedCap`]); `None` when no slot backs its index.
+    pub fn named_cap(&self, handle: u64) -> Option<NamedCap<'_>>
+    {
+        Some(NamedCap {
+            header: self.slot(syscall::cap_handle_index(handle))?.header(),
+            generation: syscall::cap_handle_gen(handle),
+        })
+    }
+
     /// Number of allocated leaf pages; leaves `0..leaf_count()` are exactly
     /// the allocated ones (the grow cursor keeps them contiguous).
     ///
@@ -1189,25 +1200,21 @@ impl CSpace
     /// most one read section of each (core/kernel/docs/capability-internals.md
     /// § Lockless Lookup).
     ///
+    /// Returns the reference the slot held on its object, which the caller now
+    /// owns ([`FreedRef`]).
+    ///
     /// Silently ignores an out-of-range, unmapped, or zero index. A Null slot
     /// is on the recycled stack, never used, or a sibling's about to be
     /// filled, and is refused with a warning.
-    pub fn free_slot(&self, index: u32)
+    pub fn free_slot(&self, index: u32) -> Option<FreedRef>
     {
-        let Some(nz_index) = NonZeroU32::new(index)
-        else
-        {
-            return;
-        };
-        if let Some(slot) = self.slot(index)
-        {
-            self.free_found(nz_index, slot);
-        }
+        let nz_index = NonZeroU32::new(index)?;
+        self.free_found(nz_index, self.slot(index)?)
     }
 
     /// [`Self::free_slot`] of `slot`, which the caller found at `index` of
     /// this `CSpace` ([`Self::live_slot`]).
-    pub fn free_found(&self, index: NonZeroU32, slot: &CapabilitySlot)
+    pub fn free_found(&self, index: NonZeroU32, slot: &CapabilitySlot) -> Option<FreedRef>
     {
         debug_assert!(
             self.slot(index.get())
@@ -1219,9 +1226,10 @@ impl CSpace
         {
             #[cfg(not(test))]
             crate::kprintln!(warn: "cspace: slot freed twice, index={}", index);
-            return;
+            return None;
         }
-        if let Some(object) = slot.object()
+        let object = slot.object();
+        if let Some(object) = object
         {
             // SAFETY: an occupied slot holds a reference on its object, so the
             // object it names is live, of the type its tag names, and its fill
@@ -1233,6 +1241,7 @@ impl CSpace
         // lookup_cap (#349).
         slot.free();
         self.free.push(index, |next| slot.set_next_free(next));
+        object.map(|object| FreedRef::new(word.tag(), word.rights(), object))
     }
 
     /// Enter the read section of `slot`, a slot of this `CSpace`, for a lookup
@@ -1394,6 +1403,30 @@ impl CSpace
                 }
             }
         }
+    }
+}
+
+// ── Named capability ──────────────────────────────────────────────────────────
+
+/// A capability a handler resolved in the running thread's `CSpace`, by its
+/// slot's header and its generation, to ask later whether it is still there:
+/// a receive asks after it published its receiver
+/// (`core/kernel/src/ipc/recv_park/mod.rs` § Ordering). It holds nothing, neither
+/// the capability nor its object.
+#[derive(Clone, Copy)]
+pub struct NamedCap<'a>
+{
+    header: &'a SlotHeader,
+    generation: u32,
+}
+
+impl NamedCap<'_>
+{
+    /// Whether the slot still holds the capability and no free of it has
+    /// begun. `SeqCst` ([`SlotHeader::load_rendezvous`]).
+    pub fn held(&self) -> bool
+    {
+        self.header.load_rendezvous().resolves(self.generation)
     }
 }
 

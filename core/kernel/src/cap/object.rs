@@ -583,6 +583,14 @@ pub unsafe fn note_slot_released(
     }
 }
 
+/// Whether a slot of `tag` and `rights` carries the Receive right on an
+/// endpoint.
+pub fn carries_receive(tag: crate::cap::slot::CapTag, rights: crate::cap::slot::Rights) -> bool
+{
+    tag == crate::cap::slot::CapTag::Endpoint
+        && rights.contains(crate::cap::slot::EpRights::RECEIVE.erase())
+}
+
 /// The state of the endpoint `object` when a slot of `tag` and `rights` on
 /// it carries the Receive right, else `None`.
 ///
@@ -594,8 +602,7 @@ unsafe fn receiving_endpoint<'a>(
     object: NonNull<KernelObjectHeader>,
 ) -> Option<&'a crate::ipc::endpoint::EndpointState>
 {
-    if tag != crate::cap::slot::CapTag::Endpoint
-        || !rights.contains(crate::cap::slot::EpRights::RECEIVE.erase())
+    if !carries_receive(tag, rights)
     {
         return None;
     }

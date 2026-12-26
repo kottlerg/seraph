@@ -237,7 +237,7 @@ endpoints, then wakes each with a call. The endpoint's thread takes its mark aft
 and ends every session whose client holds no copy of its liveness cap any more, so a client that is
 gone gives back what it held here without another client's `FS_SESSION`. Without the registration,
 logged, those sessions end at the endpoint's next sweep on `FS_SESSION`
-([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) § Label 18). The marks come before the
+([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) § Label 23). The marks come before the
 wakes, so a signal reaches both; the next signal waits for the wakes, up to one request of the apps
 endpoint ([apps.md](apps.md) § Threads and locks).
 

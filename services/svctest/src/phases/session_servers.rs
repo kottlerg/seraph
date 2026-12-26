@@ -227,8 +227,8 @@ pub(super) struct ServersUp(());
 impl ServersUp
 {
     /// Wait, up to [`SERVERS_WAIT`], until sessiond lists a session of each
-    /// server and every leader is parked for good, its heap made. Logs how long
-    /// it waited when a server was not up at once.
+    /// server and no leader is still starting. Logs how long it waited when
+    /// that did not hold at once.
     pub(super) fn await_all(caps: &Caps, phase: &str) -> Self
     {
         assert_ne!(caps.debug_authority, 0, "{phase}: no debug authority");
@@ -257,7 +257,7 @@ impl ServersUp
 }
 
 /// The first of what [`ServersUp::await_all`] waits for that is not up: a
-/// server sessiond lists no session of, or else a leader not parked.
+/// server sessiond lists no session of, or else a leader still starting.
 fn not_up(send: u64, authority: u64, phase: &str) -> Option<&'static str>
 {
     RESTARTING
@@ -265,19 +265,22 @@ fn not_up(send: u64, authority: u64, phase: &str) -> Option<&'static str>
         .find(|&&(_, rank)| server_key_of(send, rank, phase).is_none())
         .map(|&(name, _)| name)
         .or_else(|| {
-            // An app leader is created without argv, so its name is empty.
+            // An app leader is created without argv, so its name is empty, as
+            // is that of a service whose recipe states no argv.
             super::crash::badges_named(authority, b"")
                 .into_iter()
-                .any(|leader| !main_parked(authority, leader, phase))
+                .any(|process| starting(authority, process, phase))
                 .then_some("a session's leader")
         })
 }
 
-/// Whether the main thread of `process` waits on a Notification, as a leader
-/// with no stdin does for good once its runtime is up
-/// (`services/fixtures/leader`). `false` for a process that has ended since it
-/// was listed.
-fn main_parked(authority: u64, process: u64, phase: &str) -> bool
+/// Whether `process` may still be making its heap: its main thread runs, or
+/// waits in an IPC call, the one syscall a runtime blocks in until its heap is
+/// made. A leader with no stdin then parks for good
+/// (`services/fixtures/leader`), and a service waits for its work. `false` for
+/// a process that refuses the attach: one that has ended since it was listed,
+/// or one that has declared itself undebuggable, which no leader here does.
+fn starting(authority: u64, process: u64, phase: &str) -> bool
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let call = |msg: &IpcMessage| {
@@ -296,11 +299,11 @@ fn main_parked(authority: u64, process: u64, phase: &str) -> bool
         return false;
     }
     // The main thread's cap comes first.
-    let parked = reply
+    let starting = reply
         .caps()
         .first()
         .and_then(|&main| parked_syscall(main))
-        .is_some_and(|(nr, _)| nr == syscall_abi::SYS_NOTIFICATION_WAIT);
+        .is_none_or(|(nr, _)| nr == syscall_abi::SYS_IPC_CALL);
     for &thread in reply.caps()
     {
         let _ = syscall::cap_delete(thread);
@@ -310,7 +313,7 @@ fn main_parked(authority: u64, process: u64, phase: &str) -> bool
             .word(0, process)
             .build(),
     );
-    parked
+    starting
 }
 
 /// The key of `app-server`'s session, if one is listed.

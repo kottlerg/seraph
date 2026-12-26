@@ -221,7 +221,7 @@ so the client copies data out once before it parses or checks it.
 | 3 | `OUT_OF_BOUNDS` | The badge is neither a whole-disk badge nor a registered partition's (a retired partition's is not) |
 | 5 | `INVALID_MEMORY_CAP` | The cap is absent, not a Memory cap, empty, or missing the rights the access needs; or `data[0]` names no access |
 | 7 | `DEVICE_FAULT` | The driver has failed stop after a lost request, or devmgr refused the mapping for a reason other than its bounds |
-| 8 | `REGION_LIMIT` | The partition already holds `MAX_REGIONS_PER_PARTITION` (4) regions, devmgr refused the mapping (`TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE`; `OUT_OF_RESOURCES` for a region larger than its `MAX_MAPPING_BYTES` or for want of device address space or memory), or the driver could not fund the region's table entry, sweep queue (its `MAX_SWEEP_QUEUES` queues full included) or capabilities |
+| 8 | `REGION_LIMIT` | The partition already holds `MAX_REGIONS_PER_PARTITION` (4) live regions, or `MAX_UNSETTLED_REGIONS` (8) with the ended ones the driver has not settled yet (§ DMA Discipline), devmgr refused the mapping (`TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE`; `OUT_OF_RESOURCES` for a region larger than its `MAX_MAPPING_BYTES` or for want of device address space or memory), or the driver could not fund the region's table entry, sweep queue (its `MAX_SWEEP_QUEUES` queues full included) or capabilities |
 
 A refused request deletes the Memory cap it carried.
 
@@ -331,8 +331,10 @@ address, length and access, in a table on its heap that grows as regions are
 registered: the room for a region's record is reserved before the region is
 mapped, and its record and room go at its unregistration. Each partition
 grant holds at most `MAX_REGIONS_PER_PARTITION` (4) live regions, the
-whole-disk badge counting as one, and no other count bounds the table, so
-the driver holds memory for the regions its clients registered alone. One
+whole-disk badge counting as one, and at most `MAX_UNSETTLED_REGIONS` (8)
+with the ended ones that still hold a sweep queue's place (below); no other
+count bounds the table, so the driver holds memory for the regions its
+clients registered alone. One
 disk's regions are bounded by the live grants on it and by devmgr's
 `MAX_MAPPINGS_PER_DEVICE`, which refuses a registration (`REGION_LIMIT`)
 even on a grant below its own 4; vfsd, the mount authority, keeps one live
@@ -363,7 +365,10 @@ a call to devmgr. The service loop unregisters the region the post names as
 `BLK_UNREGISTER_REGION` would, with no further block request needed. An
 unregistered region's binding posts too, when the unregistration revokes the
 liveness cap: no identifier is taken twice, so that post names no live
-region and is dropped, and its place in the queue is free again. Until the
+region and is dropped, and its place in the queue is free again. Until then
+the ended region stays charged to the badge it was registered through, so a
+client that registers and unregisters in a loop is refused `REGION_LIMIT` at
+its own bound, before it takes the queues' places of the others. Until the
 region is unregistered, devmgr holds its
 frames out of memmgr's pool by a mapping of its own, which a revoke of the
 cap the client registered does not withdraw

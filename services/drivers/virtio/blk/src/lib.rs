@@ -14,7 +14,7 @@
 //! the reply label a request's outcome maps to. Each is a wire-contract
 //! decision (`shared/ipc::blk_labels`, `shared/ipc::blk_errors`), so they
 //! live where a host test can pin them. It also holds the registered regions
-//! ([`RegionTable`]): their fresh identifiers, the per-partition bound,
+//! ([`RegionTable`]): their fresh identifiers, the per-partition bounds,
 //! the badge a region cap carries and the correlator its liveness binding
 //! posts, and the offset and length checks of a region transfer; the event
 //! queues those bindings post to, made as registrations need them
@@ -226,6 +226,15 @@ impl PartitionTable
 /// `blk_labels::MOUNT_AUTHORITY` holder registers, and this bound.
 pub const MAX_REGIONS_PER_PARTITION: usize = 4;
 
+/// Registrations of one partition the driver holds something for at once: its
+/// live regions, and its ended ones whose sole-reference post the service
+/// loop has not applied, each of which holds a place in a sweep queue
+/// ([`SweepQueues`]). Twice [`MAX_REGIONS_PER_PARTITION`], so a client that
+/// replaces every region it holds is never refused for the ones it gave up,
+/// while one that registers and unregisters in a loop spends its own room and
+/// no other partition's; `docs/limits.md` classifies the bound.
+pub const MAX_UNSETTLED_REGIONS: usize = 2 * MAX_REGIONS_PER_PARTITION;
+
 /// Badge of the SEND on its own service endpoint through which the driver's
 /// sweeper thread hands the service loop each sole-reference post, so every
 /// change to the region table is made on the service loop's thread: the one
@@ -386,6 +395,14 @@ struct Entry<K>
     kept: K,
 }
 
+/// An ended region the driver still holds something for, charged to the badge
+/// it was registered through until its post is applied.
+struct Ended
+{
+    id: RegionId,
+    partition: u64,
+}
+
 /// What a sole-reference post did to the region table
 /// ([`RegionTable::post`]).
 #[derive(Debug, PartialEq, Eq)]
@@ -395,8 +412,8 @@ pub enum Post<K>
     /// has left the table; the caller unregisters the returned region.
     Ended(Region, K),
     /// The post names no live region: one its client unregistered or its
-    /// partition's retire ended, whose binding posted at that release, or a
-    /// value no registration takes.
+    /// partition's retire ended, whose binding posted at that release and
+    /// which it settles, or a value no registration takes.
     Stale,
 }
 
@@ -410,12 +427,16 @@ pub enum Post<K>
 /// ([`RegionTable::remove_one_of`]), or at its sole-reference post while it
 /// is live, the end of its client's lease ([`RegionTable::post`]). The post
 /// a removed region's binding still owes names no region, since no
-/// identifier is taken twice. The table grows with the regions; no count
-/// bounds it but [`MAX_REGIONS_PER_PARTITION`] for each partition. Only the
-/// service loop's thread touches it.
+/// identifier is taken twice, and the region stays charged to its partition
+/// until that post is applied. The table grows with the regions; no count
+/// bounds it but [`MAX_REGIONS_PER_PARTITION`] and [`MAX_UNSETTLED_REGIONS`]
+/// for each partition. Only the service loop's thread touches it.
 pub struct RegionTable<K>
 {
     entries: Vec<Entry<K>>,
+    /// The ended regions still charged. Holds room for every live region too,
+    /// taken at its admission, so ending one never fails.
+    ended: Vec<Ended>,
     /// Next fresh identifier. It only grows, to one past the identity
     /// field at most: reaching that takes 2^48 registrations.
     next_id: u64,
@@ -437,6 +458,7 @@ impl<K> RegionTable<K>
     {
         Self {
             entries: Vec::new(),
+            ended: Vec::new(),
             next_id: 1,
         }
     }
@@ -444,17 +466,24 @@ impl<K> RegionTable<K>
     /// Take the identifier of a registration for `partition`, and reserve
     /// the room for its entry, so the registration is paid for before the
     /// driver maps the region. `None`, taking nothing, when `partition`
-    /// already holds [`MAX_REGIONS_PER_PARTITION`] live regions, the
+    /// already holds [`MAX_REGIONS_PER_PARTITION`] live regions or
+    /// [`MAX_UNSETTLED_REGIONS`] with its ended ones still charged, the
     /// identifiers are spent, or the heap cannot grow. An identifier taken
     /// and never inserted (a registration that failed later) is not taken
     /// again: a binding made for it may still post.
     pub fn admit(&mut self, partition: u64) -> Option<RegionId>
     {
-        if self.live_of(partition) >= MAX_REGIONS_PER_PARTITION || self.next_id > IDENTITY_MASK
+        let live = self.live_of(partition);
+        if live >= MAX_REGIONS_PER_PARTITION
+            || live.saturating_add(self.ended_of(partition)) >= MAX_UNSETTLED_REGIONS
+            || self.next_id > IDENTITY_MASK
         {
             return None;
         }
         self.entries.try_reserve(1).ok()?;
+        self.ended
+            .try_reserve(self.entries.len().saturating_add(1))
+            .ok()?;
         let id = RegionId(self.next_id);
         // Within the identity field, checked above: no saturation.
         self.next_id = self.next_id.saturating_add(1);
@@ -474,6 +503,10 @@ impl<K> RegionTable<K>
             return Err(kept);
         }
         if self.entries.try_reserve(1).is_err()
+            || self
+                .ended
+                .try_reserve(self.entries.len().saturating_add(1))
+                .is_err()
         {
             return Err(kept);
         }
@@ -511,8 +544,29 @@ impl<K> RegionTable<K>
             .entries
             .iter()
             .position(|e| e.region.partition == partition)?;
+        Some(self.end(at))
+    }
+
+    /// Take the live region at `at` from the table and charge it as ended,
+    /// its post still to come.
+    fn end(&mut self, at: usize) -> (Region, K)
+    {
         let e = self.entries.swap_remove(at);
-        Some((e.region, e.kept))
+        self.ended.push(Ended {
+            id: e.id,
+            partition: e.region.partition,
+        });
+        (e.region, e.kept)
+    }
+
+    /// Ended regions registered for `partition` and still charged to it.
+    #[must_use]
+    pub fn ended_of(&self, partition: u64) -> usize
+    {
+        self.ended
+            .iter()
+            .filter(|e| e.partition == partition)
+            .count()
     }
 
     /// Live regions registered for `partition`.
@@ -537,16 +591,22 @@ impl<K> RegionTable<K>
     pub fn remove(&mut self, id: RegionId) -> Option<(Region, K)>
     {
         let at = self.entries.iter().position(|e| e.id == id)?;
-        let e = self.entries.swap_remove(at);
-        Some((e.region, e.kept))
+        Some(self.end(at))
     }
 
     /// Apply a sole-reference post carrying `correlator`: end the live
-    /// region it names. Every other value is [`Post::Stale`] and changes
-    /// nothing.
+    /// region it names, or settle the ended one it names. Every other value
+    /// is [`Post::Stale`] too and changes nothing.
     pub fn post(&mut self, correlator: u64) -> Post<K>
     {
-        match RegionId::from_correlator(correlator).and_then(|id| self.remove(id))
+        let Some(id) = RegionId::from_correlator(correlator)
+        else
+        {
+            return Post::Stale;
+        };
+        let ended = self.remove(id);
+        self.ended.retain(|e| e.id != id);
+        match ended
         {
             Some((region, kept)) => Post::Ended(region, kept),
             None => Post::Stale,
@@ -753,8 +813,9 @@ pub enum RegionRefusal
     /// The badge reaches nothing: no whole-disk badge, and no partition
     /// badge that stands (`blk_errors::OUT_OF_BOUNDS`).
     NoScope,
-    /// The badge's regions are at their bound, or the driver cannot pay for
-    /// the region's entry (`blk_errors::REGION_LIMIT`).
+    /// The badge's regions are at a bound, the live ones or those with the
+    /// ended ones still charged, or the driver cannot pay for the region's
+    /// entry (`blk_errors::REGION_LIMIT`).
     Limit,
 }
 
@@ -1885,6 +1946,68 @@ mod tests
         // Unregistering one frees room for the partition at once.
         assert_eq!(t.remove(first.unwrap()), Some((region(1), 0)));
         assert!(t.admit(1).is_some(), "room after an unregistration");
+    }
+
+    // Defect caught: a partition that registers and unregisters in a loop, no
+    // post of an ended region applied, filling the sweep queues every
+    // partition's registrations take a place in.
+    #[test]
+    fn a_partition_that_churns_spends_its_own_room_alone()
+    {
+        let mut t: RegionTable<()> = RegionTable::new();
+        let mut q = SweepQueues::new();
+        let mut next_key = 1;
+        let mut churned = Vec::new();
+        while let Some(id) = t.admit(1)
+        {
+            assert!(churned.len() < 1000, "the churn is never refused");
+            let key = bind(&mut q, &mut next_key).expect("a place for the post");
+            t.insert(id, region(1), ()).unwrap();
+            assert!(t.remove(id).is_some());
+            churned.push((id, key));
+        }
+        assert_eq!(churned.len(), MAX_UNSETTLED_REGIONS);
+        assert_eq!((t.live_of(1), t.ended_of(1)), (0, MAX_UNSETTLED_REGIONS));
+        // Every other partition registers up to its own bound.
+        for partition in 2..=100
+        {
+            for _ in 0..MAX_REGIONS_PER_PARTITION
+            {
+                let id = t.admit(partition).expect("another partition's room");
+                assert!(bind(&mut q, &mut next_key).is_some());
+                t.insert(id, region(partition), ()).unwrap();
+            }
+        }
+        // Each post applied gives the partition one registration back.
+        for (id, key) in churned
+        {
+            assert_eq!(t.admit(1), None);
+            assert_eq!(t.post(id.correlator()), Post::Stale);
+            assert!(q.posted(key));
+            let again = t.admit(1).expect("the settled region's room");
+            t.insert(again, region(1), ()).unwrap();
+            assert!(t.remove(again).is_some());
+        }
+    }
+
+    // Defect caught: a client that replaces every region it holds refused for
+    // the ones it gave up, whose posts are still to come.
+    #[test]
+    fn a_partition_replaces_all_its_regions_before_any_post()
+    {
+        let mut t: RegionTable<()> = RegionTable::new();
+        for _ in 0..2
+        {
+            while t.remove_one_of(1).is_some()
+            {}
+            for _ in 0..MAX_REGIONS_PER_PARTITION
+            {
+                let id = t.admit(1).expect("a replacement");
+                t.insert(id, region(1), ()).unwrap();
+            }
+        }
+        assert_eq!(t.live_of(1), MAX_REGIONS_PER_PARTITION);
+        assert_eq!(t.ended_of(1), MAX_REGIONS_PER_PARTITION);
     }
 
     // Defect caught: a fixed table of region slots bounding the mounts of one

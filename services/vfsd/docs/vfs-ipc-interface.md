@@ -161,10 +161,9 @@ driver is spawned, so no two drivers serve one partition. A mount that
 fails after the spawn (the `FS_MOUNT` probe, an install a concurrent
 `MOUNT` beat, an install past the tree's
 `MAX_MOUNTS` or one that cannot allocate its tree nodes, or a disk removed
-during the mount) retires the partition grant vfsd made: it revokes the caps
-derived from the partition cap and retires its badge with virtio-blk
+during the mount) retires the partition grant vfsd made
 (`BLK_RETIRE_PARTITION`), which removes the partition from virtio-blk's
-table and ends the driver's block regions of it. It then revokes the new
+table and ends the driver's partition cap and block regions of it. It then revokes the new
 driver's service endpoint, which stops a driver that receives on it, ends
 the driver's process (`DESTROY_PROCESS`), whatever it does, and deletes the
 process handle and the death queue. A grant whose retire fails is cut off
@@ -237,7 +236,7 @@ and vfsd replies `BUSY` with the driver's count of live opens, unless the mount'
 meanwhile, when vfsd unmounts the mount as the loss does and replies `NO_MOUNT`. Only opens
 count: a client whose cwd is under the mount, or that holds a node cap there, is not asked.
 Otherwise, whether the driver answered `SUCCESS`, anything else or nothing in time, vfsd tears
-the driver down: it revokes the partition cap, revokes and deletes the driver's service endpoint,
+the driver down: it retires the partition grant, revokes and deletes the driver's service endpoint,
 waits a bounded time for the driver's death, destroys its process, and removes the mount's record
 ([`namespace-composition.md`](namespace-composition.md#unmount) § Unmount). The path then falls
 through to the root filesystem: lookups and listings serve its directory of the same name, or
@@ -303,23 +302,22 @@ disk that holds the partition, through which its holder reads and writes the par
 no block outside it ([services/drivers/virtio/blk/README.md](../../drivers/virtio/blk/README.md)).
 The caller's badge MUST be a client badge carrying `SWAP_AUTHORITY`.
 
-Every request derives the caller's cap from a grant of its own. One holder at a time reaches the
-partition: a request first cuts off the grant the previous one made, if one stands (revoke the
-caps derived from the kept cap, the previous holder's among them; retire the grant, which ends
-the block regions registered through it and refuses every later request carrying its badge;
-delete the kept cap;
+Every request hands the caller the partition cap of a grant of its own. One holder at a time reaches
+the partition: a request first cuts off the grant the previous one made, if one stands (retire the
+grant, which ends the previous holder's cap and the block regions registered through it, and after
+which no request of that holder is served; delete the kept grant cap;
 [virtio-blk README](../../drivers/virtio/blk/README.md#grants-and-regions) § Grants and regions).
-A grant its holder retired already counts as cut off. The request then resolves the role (the
+The request then resolves the role (the
 same resolution as `MOUNT`: the statement's `swap` line, else the boot disk by type GUID and
 priority), registers the partition's range with that disk's block driver as a new grant, keeps
-the partition cap the driver returns until the next request cuts it off, and derives the new
-holder's cap from it. vfsd's startup does none of this, so a disk with no swap partition is a
+the grant cap the driver returns until the next request cuts it off, and returns the partition cap.
+vfsd's startup does none of this, so a disk with no swap partition is a
 supported configuration: vfsd boots and mounts as it would otherwise, and each request then
 replies `NO_MOUNT`. A lookup or registration that fails keeps nothing, and the next request
 tries again. One lock covers the whole hand-out, so two concurrent requests leave exactly one
-live cap. A retire that fails other than for the block driver's death derives nothing, leaving
+live cap. A retire that fails other than for the block driver's death hands out nothing, leaving
 the previous holder the only one, and the next request tries the cut-off again; a registration
-or a derivation that fails leaves no holder, never a stale one, until a later request succeeds.
+that fails leaves no holder, never a stale one, until a later request succeeds.
 The pure decisions are [`vfsd-swap`](../swap/src/lib.rs) and [`vfsd-grant`](../grant/src/lib.rs),
 host-tested.
 

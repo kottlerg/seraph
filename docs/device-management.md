@@ -254,8 +254,8 @@ A driver programs its device only with the device address of a DMA mapping of th
   region's frame stays mapped, and the driver keeps its capability, until the region is
   unregistered: by its client;
   by the driver once the client holds no liveness capability for it, its process gone; by the
-  retire of the partition grant the client registered it through, which the grant's holder
-  sends after revoking the client's partition capability
+  retire of the partition grant the client registered it through, which whoever registered the
+  partition (vfsd) sends to cut the client off
   ([virtio-blk README](../services/drivers/virtio/blk/README.md#grants-and-regions)
   § Grants and regions); or by the driver at the next transfer after the client revoked
   the capability it registered, which takes the driver's and devmgr's copies with it, since

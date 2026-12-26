@@ -18,10 +18,10 @@
 //! free to see the root's death and a disk's loss.
 //!
 //! The new driver serves the same partition through a new grant of it: the dead
-//! driver's grant is cut off (`grants::end`: revoke, retire, delete), and the
-//! restart registers the partition again with its block driver, under a new
-//! badge (`grants::make`), and hands the new driver a derivation of the new
-//! partition cap, which the mount keeps from then on. The driver runs on a new
+//! driver's grant is cut off (`grants::end`: retire, delete), and the restart
+//! registers the partition again with its block driver, as a new grant
+//! (`grants::make`), and hands the new driver its partition cap; the mount keeps
+//! the new grant cap from then on. The driver runs on a new
 //! service endpoint, with a new death queue. Its record replaces the dead one's
 //! in the hold that adds its death queue to the watch set
 //! (`VfsdRootBackend::finish_restart`), and clients resolve the mount's path
@@ -47,8 +47,8 @@ pub fn now_ns() -> u64
 /// thread began, `dead` being the dead driver's record.
 ///
 /// On the watch thread: cut off the dead driver's partition grant
-/// (`grants::end`: revoke its derivations, retire its badge, which ends
-/// the block regions registered through it, and delete the partition cap);
+/// (`grants::end`: retire it, which ends its partition cap and the block
+/// regions registered through it, and delete the grant cap);
 /// revoke and delete its service endpoint, which invalidates every cap
 /// derived from it, the caps clients hold through the mount among them;
 /// end every session's endpoint to it (`sessions::instance_gone`), so a
@@ -60,7 +60,7 @@ pub fn now_ns() -> u64
 /// live. A thread that cannot be started abandons the restart here.
 pub fn restart_mount(rt: &'static VfsdRuntime, idx: u32, dead: &Mount, ipc_buf: *mut u64)
 {
-    grants::end(rt, crate::place_of(dead), dead.partition, ipc_buf);
+    grants::end(rt, crate::place_of(dead), dead.grant, ipc_buf);
     driver::teardown_driver(dead.endpoint);
     crate::sessions::instance_gone(rt, dead.instance);
     crate::destroy_driver(dead, ipc_buf);
@@ -91,7 +91,7 @@ fn respawn(rt: &'static VfsdRuntime, idx: u32, dead: &Mount)
     }
     match start_driver(rt, idx, dead, ipc_buf)
     {
-        Some((path, fatfs, partition)) => land(rt, idx, &path, &fatfs, partition, dead, ipc_buf),
+        Some((path, fatfs, grant)) => land(rt, idx, &path, &fatfs, grant, dead, ipc_buf),
         None => abandon(rt, idx, ipc_buf),
     }
 }
@@ -99,9 +99,9 @@ fn respawn(rt: &'static VfsdRuntime, idx: u32, dead: &Mount)
 /// Start the new driver of the mount at node `idx`, at its path, which the
 /// driver's `argv` names as a mount's does, from the installed
 /// `/system/services/fs/fatfs` (`driver::spawn_fatfs_driver` with no boot-module
-/// cap), on a derivation of a new grant of `dead`'s partition, registered
+/// cap), on the partition cap of a new grant of `dead`'s partition, registered
 /// with its disk's block driver, and probe it with `FS_MOUNT`. Returns
-/// the mount's path, the started driver and the new partition cap; `None`,
+/// the mount's path, the started driver and the new grant cap; `None`,
 /// logged, when the disk was removed, the path cannot be built, the
 /// partition cannot be granted, or the driver does not start, every cap
 /// made for it released and the new grant cut off.
@@ -127,7 +127,7 @@ fn start_driver(
         return None;
     };
     let place = crate::place_of(dead);
-    let Ok(partition) = grants::make(rt, place, dead.length_lba, ipc_buf)
+    let Ok(granted) = grants::make(rt, place, dead.length_lba, ipc_buf)
     else
     {
         std::os::seraph::log!(
@@ -135,23 +135,14 @@ fn start_driver(
         );
         return None;
     };
-    let Ok(partition_ep) = syscall::cap_derive(partition, syscall::RIGHTS_EP_SEND_GRANT)
-    else
-    {
-        std::os::seraph::log!(
-            critical: "restart: partition cap derive failed"
-        );
-        grants::end(rt, place, partition, ipc_buf);
-        return None;
-    };
-    // `spawn_fatfs_driver` owns `partition_ep` from here.
+    // `spawn_fatfs_driver` owns the partition cap from here.
     // A restart is never of the root mount, whose driver is a reserve node.
     let Some(fatfs) = driver::spawn_fatfs_driver(
         &rt.caps,
         &rt.pool,
         &path,
         driver::Membership::Outside,
-        partition_ep,
+        granted.partition,
         0,
         rt.system_root_cap,
         ipc_buf,
@@ -161,15 +152,15 @@ fn start_driver(
         std::os::seraph::log!(
             critical: "restart: the driver did not start"
         );
-        grants::end(rt, place, partition, ipc_buf);
+        grants::end(rt, place, granted.grant, ipc_buf);
         return None;
     };
-    Some((path, fatfs, partition))
+    Some((path, fatfs, granted.grant))
 }
 
 /// End the restart of the mount at node `idx`, at `path`, with the started
-/// driver `fatfs` on the new grant `partition`: its record, which keeps
-/// `partition`, replaces `dead`'s in the hold that adds its
+/// driver `fatfs` on the new grant `grant`: its record, which keeps `grant`,
+/// replaces `dead`'s in the hold that adds its
 /// death queue to the watch set (the claim rule of `watch`), so lookups
 /// cross into it from then on. Then the disk is checked again
 /// (`watch::unmount_if_removed`), since the claims of a disk lost during the
@@ -180,7 +171,7 @@ fn land(
     idx: u32,
     path: &[u8],
     fatfs: &driver::FatfsDriver,
-    partition: u64,
+    grant: u64,
     dead: &Mount,
     ipc_buf: *mut u64,
 )
@@ -193,7 +184,7 @@ fn land(
         endpoint: fatfs.endpoint,
         process: fatfs.process,
         death_queue: fatfs.death_queue,
-        partition,
+        grant,
         instance: crate::next_instance(),
         ..*dead
     };
@@ -214,7 +205,7 @@ fn land(
         std::os::seraph::log!(
             critical: "restart of {shown}: the new driver is not observed"
         );
-        crate::discard_driver(rt, fatfs, crate::place_of(dead), partition, ipc_buf);
+        crate::discard_driver(rt, fatfs, crate::place_of(dead), grant, ipc_buf);
         abandon(rt, idx, ipc_buf);
         return;
     }

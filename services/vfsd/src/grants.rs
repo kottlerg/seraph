@@ -12,9 +12,9 @@
 //! the block driver run between them, the place taken in the ledger keeping
 //! another `MOUNT` from the partition.
 
-use grant::{Place, TakeError};
+use grant::{Place, Registration, TakeError};
 
-use crate::{PartitionIo, VfsdRuntime, derive_and_register_partition, held_disk_cap};
+use crate::{PartitionIo, VfsdRuntime, held_disk_cap, register_partition};
 
 /// Why a partition was not granted; logged.
 #[derive(Clone, Copy, Debug)]
@@ -32,8 +32,8 @@ pub enum NotGranted
 
 /// Grant the partition of `length_lba` blocks at `place`: register it with its
 /// disk's block driver, once an earlier grant of it whose cut-off failed is
-/// cut off, and return the partition cap, which the caller keeps and ends with
-/// [`end`].
+/// cut off, and return the grant's two caps: the partition cap, for the
+/// driver, and the grant cap, which the caller keeps and ends with [`end`].
 ///
 /// # Errors
 ///
@@ -43,7 +43,7 @@ pub fn make(
     place: Place,
     length_lba: u64,
     ipc_buf: *mut u64,
-) -> Result<u64, NotGranted>
+) -> Result<Registration, NotGranted>
 {
     let taken = rt.grants.lock().take(place);
     let earlier = taken.map_err(|why| {
@@ -70,9 +70,8 @@ pub fn make(
             return Err(NotGranted::Uncut);
         }
     }
-    let registered = held_disk_cap(rt, place.disk).and_then(|blk_ep| {
-        derive_and_register_partition(blk_ep, place.first_lba, length_lba, ipc_buf)
-    });
+    let registered = held_disk_cap(rt, place.disk)
+        .and_then(|blk_ep| register_partition(blk_ep, place.first_lba, length_lba, ipc_buf));
     registered.ok_or_else(|| {
         rt.grants.lock().give_back(place);
         std::os::seraph::log!(
@@ -83,15 +82,16 @@ pub fn make(
     })
 }
 
-/// End the grant of the partition at `place` whose kept cap is `partition`
-/// ([`grant::cut_off`]): revoke the caps derived from it, retire its badge with
-/// the block driver, delete it. When the retire fails for a reason other than
-/// the block driver's death, logged, the driver the partition was granted to
-/// may keep a block region of the badge: the ledger then keeps the cap, and
-/// the partition goes to no one before a later [`make`] cuts the grant off.
-pub fn end(rt: &VfsdRuntime, place: Place, partition: u64, ipc_buf: *mut u64)
+/// End the grant of the partition at `place` whose grant cap is `kept`
+/// ([`grant::cut_off`]): retire it with the block driver, which ends the
+/// partition cap of the driver it was granted to and that driver's block
+/// regions, and delete `kept`. When the retire fails for a reason other than
+/// the block driver's death, logged, that driver may still reach the
+/// partition: the ledger then keeps the cap, and the partition goes to no one
+/// before a later [`make`] cuts the grant off.
+pub fn end(rt: &VfsdRuntime, place: Place, kept: u64, ipc_buf: *mut u64)
 {
-    let cut = grant::cut_off(&mut PartitionIo(ipc_buf), partition);
+    let cut = grant::cut_off(&mut PartitionIo(ipc_buf), kept);
     if cut.is_err()
     {
         std::os::seraph::log!(
@@ -99,7 +99,7 @@ pub fn end(rt: &VfsdRuntime, place: Place, partition: u64, ipc_buf: *mut u64)
             place.first_lba
         );
     }
-    rt.grants.lock().settle(place, partition, cut);
+    rt.grants.lock().settle(place, kept, cut);
 }
 
 /// Delete the kept caps of the grants on the removed disk at `disk` whose
@@ -114,6 +114,6 @@ pub fn forget_disk(rt: &VfsdRuntime, disk: usize)
         {
             return;
         };
-        crate::log_cap_delete("partition cap of a removed disk", cap);
+        crate::log_cap_delete("grant cap of a removed disk", cap);
     }
 }

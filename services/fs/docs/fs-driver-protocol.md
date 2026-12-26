@@ -237,7 +237,7 @@ request in flight and before any later one. After the reply the driver
 receives nothing: a client that calls through a node cap or an open cap
 afterwards finds no receiver until vfsd tears the endpoint down. vfsd does
 that after any answer but `BUSY` to an unforced request, and after no
-answer in its timeout: it revokes the partition cap and the service
+answer in its timeout: it retires the partition grant and revokes the service
 endpoint, waits a bounded time for the driver's death, and destroys the
 process, so a driver that does not exit is killed
 ([services/vfsd/docs/namespace-composition.md](../../vfsd/docs/namespace-composition.md#unmount)
@@ -1400,24 +1400,30 @@ through `std::os::seraph::startup_info()`), per
 The block device endpoint is partition-scoped: vfsd registers the
 partition bound with virtio-blk before delivering this cap, so the
 driver reads by partition-relative LBA and virtio-blk enforces the
-bound on every block transfer. The cap is a derivation of the
-partition cap vfsd keeps for the mount, so vfsd can revoke it. See
+bound on every block transfer. vfsd keeps the grant cap of the same
+grant for the mount, with which it retires the grant and so ends this cap. See
 [`services/vfsd/docs/vfs-ipc-interface.md`](../../vfsd/docs/vfs-ipc-interface.md)
 § Label 10: `MOUNT` for the registration step and
 [`services/drivers/virtio/blk/README.md`](../../drivers/virtio/blk/README.md).
-Revoking it does not by itself end the driver's region transfers: virtio-blk mints the region
-caps from its own endpoint, so vfsd retires the partition with every revoke
+The retire ends the driver's region caps too
 ([Loss of the block device](#loss-of-the-block-device)).
+
+The driver puts no bound on a block request. virtio-blk gives each partition's holder one request
+in turn, so a request waits for one request of every other partition in use, and its silence says
+nothing of the block driver
+([services/drivers/virtio/blk/README.md](../../drivers/virtio/blk/README.md) § Service order).
 
 ---
 
 ## Loss of the block device
 
 The driver loses its block device for good when vfsd retires the partition (`BLK_RETIRE_PARTITION`,
-which it sends with every revoke of the capability: at an unmount, a restart, or any other cut-off)
-or the block driver dies; either revokes the driver's region caps. A revoke of the block device
-capability alone ends no region transfer, since virtio-blk mints the region caps from its own
-endpoint ([services/drivers/virtio/blk/README.md](../../drivers/virtio/blk/README.md)). It tells
+at an unmount, a restart, or any other cut-off) or the block driver dies. Either revokes the block
+device capability and the driver's region caps, and the driver does the same in both cases: it does
+not learn which one it was, and has no use for the device in either. A request it had queued when
+the partition was retired fails once virtio-blk has revoked those capabilities
+([services/drivers/virtio/blk/README.md](../../drivers/virtio/blk/README.md)
+§ Label 10: `BLK_RETIRE_PARTITION`). It tells
 that loss from a failure that passes by asking the kernel about the cap the failed `SYS_IPC_CALL`
 was sent on (the region cap, for a transfer) and about the block device capability (`SYS_CAP_INFO`,
 [core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md#sys_cap_info-36) §

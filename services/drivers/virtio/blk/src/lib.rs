@@ -128,6 +128,14 @@ fn sectors_per_block(block_size: u32) -> u64
     u64::from(block_size) / VIRTIO_SECTOR_SIZE
 }
 
+/// Partition grants the driver holds something for at once: the live ones,
+/// each of whose endpoints is a member of the service loop's wait set beside
+/// the service endpoint, and the retired ones whose endpoint the reaper has not
+/// deleted yet. One less than the members a wait set can have, the service
+/// endpoint being one. A registration past it is refused
+/// (`blk_errors::REGISTER_REJECTED`); `docs/limits.md` classifies the bound.
+pub const MAX_GRANTS: usize = syscall_abi::WAIT_SET_MAX_MEMBERS as usize - 1;
+
 /// Per-badge partition bound: the LBA range, in logical blocks, a
 /// partition-badged caller may access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,12 +152,15 @@ pub struct PartitionBound
 /// registration had, whether or not its range is already registered; a
 /// retire ([`Grants::retire`], or [`Grants::settle_delivery`] for a grant
 /// whose reply never reached its caller) removes the entry, and its badge
-/// names nothing from then on. The table holds one entry per live grant. It
-/// grows on the heap with them; nothing in it is fixed-size.
-#[derive(Default)]
-pub struct PartitionTable
+/// names nothing from then on. The table holds one entry per live grant, with
+/// what the driver keeps for the grant, its endpoint, and grows on the heap
+/// with them up to [`MAX_GRANTS`], against which a retired grant counts until
+/// its endpoint is gone ([`Grants::grant_reaped`]).
+pub struct PartitionTable<E>
 {
-    entries: Vec<PartitionBound>,
+    entries: Vec<(PartitionBound, E)>,
+    /// Retired grants whose endpoint the reaper has not deleted yet.
+    retired: usize,
     /// Identity of the next fresh partition badge
     /// (`blk_labels::partition_badge`). It only grows, so no badge is minted
     /// twice; it starts above the identity devmgr's badges on the endpoint
@@ -160,13 +171,22 @@ pub struct PartitionTable
     next_identity: u64,
 }
 
-impl PartitionTable
+impl<E> Default for PartitionTable<E>
+{
+    fn default() -> Self
+    {
+        Self::new()
+    }
+}
+
+impl<E> PartitionTable<E>
 {
     #[must_use]
     pub fn new() -> Self
     {
         Self {
             entries: Vec::new(),
+            retired: 0,
             next_identity: ipc::devmgr_labels::DRIVER_CLIENT_IDENTITY + 1,
         }
     }
@@ -176,43 +196,62 @@ impl PartitionTable
     #[must_use]
     pub fn lookup(&self, badge: u64) -> Option<PartitionBound>
     {
+        self.find(badge).map(|&(bound, _)| bound)
+    }
+
+    fn find(&self, badge: u64) -> Option<&(PartitionBound, E)>
+    {
         if badge == 0
         {
             return None;
         }
-        self.entries.iter().copied().find(|b| b.badge == badge)
+        self.entries.iter().find(|(b, _)| b.badge == badge)
     }
 
-    /// Register the range `[base_lba, base_lba + length_lba)` as a new grant
-    /// and return its fresh badge.
+    /// Register the range `[base_lba, base_lba + length_lba)` as a new grant,
+    /// keeping `endpoint` with it, and return the grant's fresh identity.
     ///
-    /// Returns `None` for an empty range, when the fresh-badge counter has
-    /// passed the identity field, or when the heap cannot grow the table. The
-    /// caller checks the range against the device capacity first.
-    pub fn register(&mut self, base_lba: u64, length_lba: u64) -> Option<u64>
+    /// The caller checks the range against the device capacity first.
+    ///
+    /// # Errors
+    /// `endpoint`, for an empty range, past [`MAX_GRANTS`], when the
+    /// fresh-identity counter has passed the identity field, or when the heap
+    /// cannot grow the table.
+    pub fn register(&mut self, base_lba: u64, length_lba: u64, endpoint: E) -> Result<u64, E>
     {
-        if length_lba == 0
+        let identity = self.next_identity;
+        let held = self.entries.len().saturating_add(self.retired);
+        let Some(badge) = blk_labels::partition_badge(identity)
+        else
         {
-            return None;
+            return Err(endpoint);
+        };
+        if length_lba == 0 || held >= MAX_GRANTS || self.entries.try_reserve(1).is_err()
+        {
+            return Err(endpoint);
         }
-        let badge = ipc::blk_labels::partition_badge(self.next_identity)?;
-        self.entries.try_reserve(1).ok()?;
         // Within the identity field, checked above: no saturation.
-        self.next_identity = self.next_identity.saturating_add(1);
-        self.entries.push(PartitionBound {
+        self.next_identity = identity.saturating_add(1);
+        let bound = PartitionBound {
             badge,
             base_lba,
             length_lba,
-        });
-        Some(badge)
+        };
+        self.entries.push((bound, endpoint));
+        Ok(identity)
     }
 
-    /// Remove the grant `badge` names; `false` when it names none.
-    fn remove(&mut self, badge: u64) -> bool
+    /// Take the grant `badge` names from the table, counting its endpoint
+    /// as one to be deleted; `None` when it names none.
+    fn remove(&mut self, badge: u64) -> Option<E>
     {
-        let before = self.entries.len();
-        self.entries.retain(|b| b.badge != badge || badge == 0);
-        self.entries.len() != before
+        let at = self
+            .entries
+            .iter()
+            .position(|(b, _)| b.badge == badge && badge != 0)?;
+        let (_, endpoint) = self.entries.swap_remove(at);
+        self.retired = self.retired.saturating_add(1);
+        Some(endpoint)
     }
 }
 
@@ -230,12 +269,12 @@ pub const MAX_REGIONS_PER_PARTITION: usize = 4;
 
 /// Registrations of one partition the driver holds something for at once: its
 /// live regions, and its ended ones not settled yet. An ended region holds a
-/// place in a sweep queue ([`SweepQueues`]) until the service loop has
-/// applied its sole-reference post, and one in the reaper's queue
-/// ([`ReapQueue`]) until its capabilities are gone. Twice [`MAX_REGIONS_PER_PARTITION`], so a client that
-/// replaces every region it holds is never refused for the ones it gave up,
-/// while one that registers and unregisters in a loop spends its own room and
-/// no other partition's; `docs/limits.md` classifies the bound.
+/// place in a sweep queue ([`SweepQueues`]) until the service loop has applied
+/// its sole-reference post, and one in the reaper's queue ([`ReapQueue`]) until
+/// its capabilities are gone. Twice [`MAX_REGIONS_PER_PARTITION`], so a client
+/// that replaces every region it holds is never refused for the ones it gave
+/// up, while one that registers and unregisters in a loop spends its own room
+/// and no other partition's; `docs/limits.md` classifies the bound.
 pub const MAX_UNSETTLED_REGIONS: usize = 2 * MAX_REGIONS_PER_PARTITION;
 
 /// Badge of the SEND on its own service endpoint through which the driver's
@@ -987,6 +1026,19 @@ impl SweepQueues
     }
 }
 
+// The live grants and the whole-disk badge, each at its bound, leave room in the
+// sweep queues: no client's registrations can refuse another's.
+const _: () = {
+    let mut capacity = 0;
+    let mut queue = 0;
+    while queue < MAX_SWEEP_QUEUES
+    {
+        capacity += (FIRST_SWEEP_QUEUE as usize) << queue;
+        queue += 1;
+    }
+    assert!((MAX_GRANTS + 1) * MAX_UNSETTLED_REGIONS <= capacity);
+};
+
 // ── Grants: partition badges and their regions ─────────────────────────────
 
 /// What a request's badge reaches, as [`Grants::scope`] resolves it.
@@ -1047,16 +1099,21 @@ pub enum Delivery
 /// - the table holds only grants a delivered cap carries: a grant whose
 ///   `REGISTER_PARTITION` reply did not reach its caller is retired once the
 ///   send's outcome is known ([`Grants::settle_delivery`]).
-pub struct Grants<K>
+///
+/// `K` is what the driver keeps for each region and `E` for each grant, its
+/// endpoint. A grant is named by its identity: its partition badge
+/// (`blk_labels::partition_badge`) and its grant badge
+/// (`blk_labels::grant_badge`) are over that identity.
+pub struct Grants<K, E>
 {
-    partitions: PartitionTable,
+    partitions: PartitionTable<E>,
     regions: RegionTable<K>,
-    /// The grant whose cap the reply in flight carries
+    /// The identity of the grant whose caps the reply in flight carries
     /// ([`Grants::await_delivery`]), until the send's outcome settles it.
     unsettled: Option<u64>,
 }
 
-impl<K> Default for Grants<K>
+impl<K, E> Default for Grants<K, E>
 {
     fn default() -> Self
     {
@@ -1064,7 +1121,7 @@ impl<K> Default for Grants<K>
     }
 }
 
-impl<K> Grants<K>
+impl<K, E> Grants<K, E>
 {
     /// No grant and no region.
     #[must_use]
@@ -1078,46 +1135,60 @@ impl<K> Grants<K>
     }
 
     /// `REGISTER_PARTITION`: grant `[base_lba, base_lba + length_lba)` under
-    /// a fresh badge ([`PartitionTable::register`]).
-    pub fn register_partition(&mut self, base_lba: u64, length_lba: u64) -> Option<u64>
+    /// a fresh identity, which it returns, keeping `endpoint` with the grant
+    /// ([`PartitionTable::register`]).
+    ///
+    /// # Errors
+    /// `endpoint`, when the grant cannot be made.
+    pub fn register_partition(
+        &mut self,
+        base_lba: u64,
+        length_lba: u64,
+        endpoint: E,
+    ) -> Result<u64, E>
     {
-        self.partitions.register(base_lba, length_lba)
+        self.partitions.register(base_lba, length_lba, endpoint)
     }
 
-    /// The reply just set carries the only cap of the grant `badge`, so the
-    /// grant stands only if that reply is delivered: the next
+    /// What was kept with the live grant whose partition badge `badge` is.
+    #[must_use]
+    pub fn endpoint(&self, badge: u64) -> Option<&E>
+    {
+        self.partitions.find(badge).map(|(_, endpoint)| endpoint)
+    }
+
+    /// The reply just set carries the only caps of the grant `identity`, so
+    /// the grant stands only if that reply is delivered: the next
     /// [`Grants::settle_delivery`] keeps or retires it. One reply is in flight
     /// at a time, so one grant waits at most.
-    pub fn await_delivery(&mut self, badge: u64)
+    pub fn await_delivery(&mut self, identity: u64)
     {
         debug_assert!(
             self.unsettled.is_none(),
             "a reply's outcome is settled before the next turn's reply is set"
         );
-        self.unsettled = Some(badge);
+        self.unsettled = Some(identity);
     }
 
     /// After a send of the service loop's reply: keep the grant
     /// [`Grants::await_delivery`] marked when the reply was delivered, and
     /// retire it when it was [`Delivery::Lost`], since no cap carries its badge and no
-    /// `BLK_RETIRE_PARTITION` can name it. Returns the badge retired; `None`
-    /// when the grant was kept or none waited. Nothing waits afterwards.
+    /// `BLK_RETIRE_PARTITION` can name it. Returns what was kept with the grant
+    /// retired, for the caller to end; `None` when the grant was kept or none
+    /// waited. Nothing waits afterwards.
     ///
     /// No region was registered through the retired badge: a registration is
     /// a request sent on a cap carrying it, and none was delivered.
-    pub fn settle_delivery(&mut self, outcome: Delivery) -> Option<u64>
+    pub fn settle_delivery(&mut self, outcome: Delivery) -> Option<E>
     {
-        let badge = self.unsettled.take()?;
+        let identity = self.unsettled.take()?;
         if outcome == Delivery::Delivered
         {
             return None;
         }
-        debug_assert_eq!(
-            self.regions.live_of(badge),
-            0,
-            "an undelivered grant has no region"
-        );
-        self.retire(badge, |_, _, _| {}).then_some(badge)
+        self.retire(identity, |_, _, _| {
+            debug_assert!(false, "an undelivered grant has no region");
+        })
     }
 
     /// What a request carrying `badge` reaches; `None` for every badge
@@ -1132,22 +1203,32 @@ impl<K> Grants<K>
         self.partitions.lookup(badge).map(Scope::Partition)
     }
 
-    /// Retire the partition grant `badge` names: remove the badge, so no
+    /// Retire the partition grant `identity` names: remove its badge, so no
     /// later request carrying it is served, and end every live region
     /// registered through it, each handed to `release` to unmap and to
-    /// have its capabilities reaped. `false`, changing nothing, when `badge`
-    /// is no live partition badge (a whole-disk badge, a retired one).
-    pub fn retire(&mut self, badge: u64, mut release: impl FnMut(RegionId, Region, K)) -> bool
+    /// have its capabilities reaped. Returns what was kept with the grant, for
+    /// the caller to end, which counts against [`MAX_GRANTS`] until
+    /// [`Grants::grant_reaped`]; `None`, changing nothing, when `identity`
+    /// names no live grant.
+    pub fn retire(
+        &mut self,
+        identity: u64,
+        mut release: impl FnMut(RegionId, Region, K),
+    ) -> Option<E>
     {
-        if !self.partitions.remove(badge)
-        {
-            return false;
-        }
+        let badge = blk_labels::partition_badge(identity)?;
+        let endpoint = self.partitions.remove(badge)?;
         while let Some((id, region, kept)) = self.regions.remove_one_of(badge)
         {
             release(id, region, kept);
         }
-        true
+        Some(endpoint)
+    }
+
+    /// The reaper has deleted the endpoint of one retired grant.
+    pub fn grant_reaped(&mut self)
+    {
+        self.partitions.retired = self.partitions.retired.saturating_sub(1);
     }
 
     /// Take the identifier of a region registered through `badge`, which it
@@ -1877,8 +1958,8 @@ mod tests
     fn every_registration_is_a_fresh_badge_and_a_removed_one_names_nothing()
     {
         let mut t = PartitionTable::new();
-        let a = t.register(2048, 100).expect("fresh range");
-        let b = t.register(2048, 100).expect("the same range again");
+        let a = t.register(2048, 100, 'a').expect("fresh range");
+        let b = t.register(2048, 100, 'b').expect("the same range again");
         assert_ne!(a, b);
         assert_eq!(t.entries.len(), 2);
         assert_eq!(
@@ -1889,11 +1970,13 @@ mod tests
                 length_lba: 100
             })
         );
-        assert!(t.remove(a));
-        assert!(!t.remove(a));
+        assert_eq!(t.remove(a), Some('a'));
+        assert_eq!(t.remove(a), None);
         assert_eq!(t.lookup(a), None);
         assert!(t.lookup(b).is_some());
-        let c = t.register(2048, 100).expect("the range after its retire");
+        let c = t
+            .register(2048, 100, 'c')
+            .expect("the range after its retire");
         assert!(c != a && c != b);
         assert_eq!(t.entries.len(), 2);
     }
@@ -1902,9 +1985,9 @@ mod tests
     fn partition_table_refuses_empty_ranges_and_never_names_badge_zero()
     {
         let mut t = PartitionTable::new();
-        assert_eq!(t.register(10, 0), None);
+        assert_eq!(t.register(10, 0, 'e'), Err('e'));
         assert_eq!(t.lookup(0), None);
-        let a = t.register(10, 1).expect("fresh range");
+        let a = t.register(10, 1, 'e').expect("fresh range");
         assert_ne!(a, 0);
         assert_eq!(t.lookup(a + 1), None);
     }
@@ -1915,16 +1998,16 @@ mod tests
     fn partition_badges_stop_at_the_identity_field()
     {
         let mut t = PartitionTable::new();
-        let first = t.register(0, 1).expect("first fresh badge");
+        let first = t.register(0, 1, 'e').expect("first fresh badge");
         assert_eq!(
             ipc::badge::Badge::from_raw(first).identity(),
             ipc::devmgr_labels::DRIVER_CLIENT_IDENTITY + 1
         );
         t.next_identity = ipc::badge::IDENTITY_MASK;
-        let last = t.register(0, 1).expect("last fresh badge");
+        let last = t.register(0, 1, 'e').expect("last fresh badge");
         assert_eq!(last, ipc::badge::IDENTITY_MASK);
-        assert_eq!(t.register(1, 1), None);
-        assert_eq!(t.register(0, 1), None);
+        assert_eq!(t.register(1, 1, 'e'), Err('e'));
+        assert_eq!(t.register(0, 1, 'e'), Err('e'));
         assert!(t.lookup(last).is_some());
     }
 
@@ -2019,8 +2102,8 @@ mod tests
     fn a_badge_scopes_by_the_mount_right_or_its_grant()
     {
         use ipc::badge::Kind;
-        let mut g: Grants<()> = Grants::new();
-        let grant = g.register_partition(8, 4).expect("grant");
+        let mut g: Grants<(), ()> = Grants::new();
+        let grant = g.register_partition(8, 4, ()).expect("grant");
         let whole = ipc::devmgr_labels::driver_badge(blk_labels::MOUNT_AUTHORITY);
         assert_eq!(g.scope(whole), Some(Scope::WholeDisk));
         assert!(matches!(g.scope(grant), Some(Scope::Partition(_))));
@@ -2248,11 +2331,10 @@ mod tests
             }
         }
 
-        fn delete(&mut self, slot: u64) -> Result<(), i64>
+        fn delete(&mut self, slot: u64)
         {
             self.log.push(("delete", slot));
             self.slots.retain(|(s, _)| *s != slot);
-            Ok(())
         }
 
         /// One turn of the reaper thread over `q`; what it reported done.
@@ -2261,7 +2343,8 @@ mod tests
             let end = q.take_next()?;
             let trees = std::cell::RefCell::new(self);
             let ended = end.turn(&mut |s| trees.borrow_mut().revoke(s), &mut |s| {
-                trees.borrow_mut().delete(s)
+                trees.borrow_mut().delete(s);
+                Ok(())
             });
             match ended
             {
@@ -2355,7 +2438,7 @@ mod tests
         let mut q: ReapQueue<u32> = ReapQueue::new();
         for round in 0..3
         {
-            for n in 0..50_usize
+            for n in 0..50
             {
                 assert!(q.promise());
                 assert!(q.waiting.capacity() >= q.promised);
@@ -2663,7 +2746,7 @@ mod tests
     }
 
     /// Register a region through `badge` in `g`, keeping `kept` with it.
-    fn grant_region(g: &mut Grants<u8>, badge: u64, kept: u8) -> RegionId
+    fn grant_region(g: &mut Grants<u8, char>, badge: u64, kept: u8) -> RegionId
     {
         let id = g.admit_region(badge).expect("region admitted");
         g.insert_region(id, region(badge), kept)
@@ -2671,9 +2754,10 @@ mod tests
         id
     }
 
-    /// Retire `badge` in `g`, returning what was kept with each region it
+    /// Retire `badge` in `g`, a partition badge being its grant's identity
+    /// (a client badge with no right), returning what was kept with each region it
     /// ended, sorted, or `None` when the retire was refused.
-    fn retire(g: &mut Grants<u8>, badge: u64) -> Option<Vec<u8>>
+    fn retire(g: &mut Grants<u8, char>, badge: u64) -> Option<Vec<u8>>
     {
         let mut ended = Vec::new();
         let done = g.retire(badge, |_, r, kept| {
@@ -2681,7 +2765,7 @@ mod tests
             ended.push(kept);
         });
         ended.sort_unstable();
-        done.then_some(ended)
+        done.map(|_| ended)
     }
 
     // Defect caught: a partition grant revoked by its granter leaving the
@@ -2689,9 +2773,9 @@ mod tests
     #[test]
     fn a_retire_ends_every_region_of_its_badge_and_no_other()
     {
-        let mut g: Grants<u8> = Grants::new();
-        let a = g.register_partition(0, 64).unwrap();
-        let b = g.register_partition(64, 64).unwrap();
+        let mut g: Grants<u8, char> = Grants::new();
+        let a = g.register_partition(0, 64, 'e').unwrap();
+        let b = g.register_partition(64, 64, 'e').unwrap();
         let disk = ipc::devmgr_labels::driver_badge(ipc::blk_labels::MOUNT_AUTHORITY);
         let ids: Vec<RegionId> = [(1, a), (2, b), (3, a), (4, disk), (5, a)]
             .into_iter()
@@ -2770,10 +2854,10 @@ mod tests
         );
         for order in orderings(&events)
         {
-            let mut g: Grants<u8> = Grants::new();
-            let other = g.register_partition(0, 64).unwrap();
+            let mut g: Grants<u8, char> = Grants::new();
+            let other = g.register_partition(0, 64, 'e').unwrap();
             let kept_other = grant_region(&mut g, other, 9);
-            let badge = g.register_partition(0, 64).unwrap();
+            let badge = g.register_partition(0, 64, 'e').unwrap();
             let early = grant_region(&mut g, badge, 1);
             let mut retired = false;
             for event in &order
@@ -2823,7 +2907,7 @@ mod tests
             // The other grant of the same range is untouched.
             assert_eq!(g.region(kept_other).map(|(_, k)| *k), Some(9));
             // The granter grants the range again under a new badge.
-            let again = g.register_partition(0, 64).unwrap();
+            let again = g.register_partition(0, 64, 'e').unwrap();
             assert!(again != badge && again != other, "{order:?}");
             grant_region(&mut g, again, 3);
             assert_eq!(g.scope(badge), None, "{order:?}");
@@ -2836,19 +2920,19 @@ mod tests
     #[test]
     fn a_grant_whose_reply_is_lost_is_retired_and_a_delivered_one_kept()
     {
-        let mut g: Grants<u8> = Grants::new();
+        let mut g: Grants<u8, char> = Grants::new();
         // Nothing waits: a settle changes nothing, delivered or not.
         assert_eq!(g.settle_delivery(Delivery::Lost), None);
 
         let lost: Vec<u64> = (0..4)
             .map(|_| {
-                let badge = g.register_partition(0, 64).unwrap();
+                let badge = g.register_partition(0, 64, 'e').unwrap();
                 g.await_delivery(badge);
-                assert_eq!(g.settle_delivery(Delivery::Lost), Some(badge));
+                assert_eq!(g.settle_delivery(Delivery::Lost), Some('e'));
                 badge
             })
             .collect();
-        let kept = g.register_partition(0, 64).unwrap();
+        let kept = g.register_partition(0, 64, 'e').unwrap();
         g.await_delivery(kept);
         assert_eq!(g.settle_delivery(Delivery::Delivered), None);
         // A later turn's settle, with nothing waiting, keeps the grant.
@@ -2870,15 +2954,35 @@ mod tests
         assert_eq!(g.partitions.entries, []);
     }
 
+    // Defect caught: a grant past the members the service loop's wait set can
+    // hold, a refused registration's endpoint lost, or a retired grant's
+    // endpoint counted no more while the reaper still has it, or for good.
+    #[test]
+    fn a_grant_counts_against_the_bound_until_its_endpoint_is_gone()
+    {
+        let mut g: Grants<u8, char> = Grants::new();
+        let ids: Vec<u64> = (0..MAX_GRANTS)
+            .map(|_| g.register_partition(0, 1, 'e').unwrap())
+            .collect();
+        assert_eq!(g.register_partition(0, 1, 'x'), Err('x'));
+        assert_eq!(g.retire(ids[0], |_, _, _| {}), Some('e'));
+        assert_eq!(g.endpoint(ids[0]), None);
+        assert_eq!(g.endpoint(ids[1]), Some(&'e'));
+        assert_eq!(g.register_partition(0, 1, 'x'), Err('x'));
+        g.grant_reaped();
+        g.register_partition(0, 1, 'x').unwrap();
+        assert_eq!(g.register_partition(0, 1, 'x'), Err('x'));
+    }
+
     #[test]
     fn a_retired_badge_never_scopes_even_one_minted_past_it()
     {
-        let mut g: Grants<u8> = Grants::new();
-        let a = g.register_partition(0, 8).unwrap();
+        let mut g: Grants<u8, char> = Grants::new();
+        let a = g.register_partition(0, 8, 'e').unwrap();
         assert!(retire(&mut g, a).is_some());
         for _ in 0..16
         {
-            let b = g.register_partition(0, 8).unwrap();
+            let b = g.register_partition(0, 8, 'e').unwrap();
             assert_ne!(b, a);
             assert_eq!(g.scope(a), None);
         }

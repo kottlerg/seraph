@@ -276,7 +276,8 @@ services/svctest/
         ├── blk_regions.rs     # virtio-blk's registered DMA regions on a scratch partition:
         │                      #   a round trip, the refusals, one region per cap, the bound,
         │                      #   many grants' regions, unregistration, a killed child's
-        │                      #   registration ended
+        │                      #   registration ended, one grant's backlog delaying no other,
+        │                      #   a retire ending its holder's caps
         ├── app_read.rs        # procmgr's read of an app's file by its seal: a program file
         │                      #   returned as stored, an unlisted name refused, each refusal
         │                      #   fixture refused as its defect says, and more seals than

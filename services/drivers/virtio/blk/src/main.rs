@@ -18,16 +18,17 @@
 //! registered, which the driver maps for the device once.
 //! A sweeper thread unregisters the region of a client that holds no
 //! liveness cap any more ([`start_sweeper`]), and a reaper thread deletes the
-//! capabilities of the regions that ended ([`Reaper`]).
+//! capabilities of the regions and partition grants that ended ([`Reaper`]).
 
+mod headroom;
 mod io;
 
 use ipc::badge::Badge;
 use ipc::blk_labels::Op;
 use ipc::gate::{Admitted, gate};
-use ipc::serve::{Reply, next_request};
+use ipc::serve::{Reply, next_request_timeout};
 use ipc::{IpcMessage, blk_labels, devmgr_labels, memmgr_errors, memmgr_labels};
-use std::os::seraph::{StartupInfo, reserve_pages, startup_info};
+use std::os::seraph::{ObjectGrant, StartupInfo, reserve_pages, startup_info};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use syscall_abi::PAGE_SIZE;
@@ -636,13 +637,15 @@ pub struct BlkRuntime<'a>
     /// When the interrupt-service thread last signalled `completion`, which
     /// it records before each signal; a slow request's line reads it.
     pub relays: Arc<io::Relays>,
-    /// Un-badged `SEND_GRANT` cap on this driver's service endpoint;
-    /// kept so `handle_register_partition` can `cap_derive_badge` per-
-    /// partition badged caps from it. The kernel rejects re-badging
-    /// of a badged source, so partition cap derivation must happen
-    /// here (server-side) and not at the caller (which holds a cap badged
-    /// with `MOUNT_AUTHORITY`).
+    /// Un-badged cap on this driver's service endpoint, which the grant caps
+    /// and the region caps of whole-disk registrants are derived from, and
+    /// which anchors each partition grant's endpoint
+    /// ([`grant_endpoint`]).
     pub service_ep: u64,
+    /// The wait set over the service endpoint and every live grant's endpoint,
+    /// which the service loop waits on ([`next_turn`]); a member's badge is its
+    /// grant's partition badge, and [`SERVICE_MEMBER`] the service endpoint's.
+    wait_set: u64,
     /// The device's DMA capability, through which each registered region is
     /// mapped for the device for its registration.
     dma_ep: u64,
@@ -650,15 +653,15 @@ pub struct BlkRuntime<'a>
     /// capabilities the driver keeps for each region. Only this thread
     /// touches it: the sweeper thread hands it each post as a request
     /// ([`start_sweeper`]).
-    grants: Grants<RegionCaps>,
+    grants: Grants<RegionCaps, GrantEndpoint>,
     /// The event queues the regions' liveness bindings post to, made as
     /// registrations need them ([`SweepQueues`]).
     sweep: SweepQueues,
     /// The wait set over the sweep queues, which the sweeper thread waits on
     /// ([`start_sweeper`]); each queue's member badge is its capability.
     sweep_set: u64,
-    /// The reaper thread's queue, which every ended region's capabilities are
-    /// handed to.
+    /// The reaper thread's queue, which every ended region's capabilities and
+    /// every retired grant's endpoint are handed to.
     reaper: Arc<Reaper>,
     /// Logical block size and capacity; every wire LBA and count is in
     /// these blocks.
@@ -754,39 +757,110 @@ fn isr_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
 /// A client's request the gate admitted.
 type Request<'a> = Admitted<'a, Op>;
 
-/// Handle incoming IPC requests on the service endpoint.
-fn service_loop(service_ep: u64, ipc_buf: *mut u64, rt: &mut BlkRuntime) -> !
+/// The badge of the service endpoint's member in the service loop's wait set,
+/// which no partition badge is.
+const SERVICE_MEMBER: u64 = 0;
+
+/// Create the service loop's wait set, with room for every grant's endpoint
+/// beside the service endpoint, which it adds. Exits when it cannot be made,
+/// since the driver would then serve no partition.
+fn service_wait_set(service_ep: u64) -> u64
+{
+    let members = syscall_abi::WAIT_SET_MAX_MEMBERS;
+    let set = std::os::seraph::object_slab_retype(
+        std::os::seraph::wait_set_retype_bytes(u64::from(members)),
+        |slab| syscall::wait_set_create(slab, members).ok(),
+    );
+    let Some(set) = set
+    else
+    {
+        std::os::seraph::log!(error: "service wait set not created");
+        setup_failed();
+    };
+    if let Err(e) = syscall::wait_set_add(set, service_ep, SERVICE_MEMBER)
+    {
+        std::os::seraph::log!(error: "service endpoint not added to its wait set, err={e}");
+        setup_failed();
+    }
+    set
+}
+
+/// Send `reply`'s reply when one is set, settle the grant it carried
+/// ([`Grants::settle_delivery`]), and receive the next request into `msg`
+/// (README § Service order): the service endpoint's when one waits there, or else
+/// one request of the endpoint whose turn it is among those that hold any,
+/// which the wait set returns in rotation. `Ok(false)` when the endpoint it
+/// returned was drained meanwhile, or is the service endpoint, which the next
+/// turn tries first.
+///
+/// The set is asked anew each turn and the member looked up in the grants as
+/// they are, so an endpoint retired in the turn before is never received on.
+fn next_turn(
+    rt: &mut BlkRuntime,
+    reply: &mut Reply,
+    ipc_buf: *mut u64,
+    msg: &mut IpcMessage,
+) -> Result<bool, i64>
+{
+    let mut try_receive = |endpoint: u64, reply: &mut Reply| {
+        // SAFETY: ipc_buf is the registered IPC buffer page.
+        let got =
+            unsafe { next_request_timeout(endpoint, reply, ipc_buf, syscall::WAIT_TRY_ONCE, msg) };
+        match got
+        {
+            Ok(()) => Ok(true),
+            Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let got = try_receive(rt.service_ep, reply);
+    // The last turn's reply is sent, whether or not a request came: a
+    // partition grant whose reply did not reach its caller is retired before
+    // any request is served.
+    let delivery = if reply.undelivered()
+    {
+        virtio_blk::Delivery::Lost
+    }
+    else
+    {
+        virtio_blk::Delivery::Delivered
+    };
+    if let Some(endpoint) = rt.grants.settle_delivery(delivery)
+    {
+        end_grant(rt.wait_set, &rt.reaper, endpoint);
+    }
+    if got?
+    {
+        return Ok(true);
+    }
+    let member = syscall::wait_set_wait(rt.wait_set)?;
+    match rt.grants.endpoint(member)
+    {
+        Some(endpoint) => try_receive(endpoint.cap, reply),
+        None => Ok(false),
+    }
+}
+
+/// Handle incoming IPC requests on the service endpoint and on the partition
+/// grants' ([`next_turn`]).
+fn service_loop(ipc_buf: *mut u64, rt: &mut BlkRuntime) -> !
 {
     std::os::seraph::log!("ready");
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
-    let mut reply = Reply::new();
+    let mut reply = Reply::in_wait_set();
+    let mut msg = IpcMessage::new(0);
     loop
     {
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        let got = unsafe { next_request(service_ep, &mut reply, ipc_buf) };
-        // The last turn's reply is sent, whether or not a request came: a
-        // partition grant whose reply did not reach its caller is retired
-        // before any request is served.
-        rt.grants.settle_delivery(
-            if reply.undelivered()
-            {
-                virtio_blk::Delivery::Lost
-            }
-            else
-            {
-                virtio_blk::Delivery::Delivered
-            },
-        );
-        let msg = match got
+        match next_turn(rt, &mut reply, ipc_buf, &mut msg)
         {
-            Ok(msg) => msg,
+            Ok(true) => guard.on_success(),
+            Ok(false) => continue,
             Err(e) =>
             {
                 guard.on_failure(e);
                 continue;
             }
-        };
-        guard.on_success();
+        }
 
         // The driver's own thread sends on a badge of a kind no client's cap
         // carries, which has a table of its own.
@@ -986,55 +1060,164 @@ fn resolve_lba(badge: u64, lba: u64, rt: &BlkRuntime) -> Result<u64, u64>
 ///
 /// Data words: `[base_lba, length_lba]`, in logical
 /// blocks. The driver registers the range as a new grant under a fresh badge
-/// ([`Grants::register_partition`]), derives a badged `SEND_GRANT` cap on
-/// its own service endpoint scoped to that badge, and returns the cap in
-/// `caps[0]` of the reply.
+/// ([`Grants::register_partition`]) on an endpoint of its own
+/// ([`grant_endpoint`]), which joins the service loop's wait set, and returns
+/// the partition cap, a `SEND_GRANT` on that endpoint badged with the
+/// partition badge, in `caps[0]` of the reply, and the grant cap, a `SEND` on
+/// the service endpoint badged with the grant badge, in `caps[1]`.
 /// Server-side derivation is required because
 /// [`MOUNT_AUTHORITY`] caps are badged and the kernel rejects
 /// re-badging of a badged source — the caller cannot mint partition
 /// caps itself.
 fn handle_register_partition(msg: &Request<'_>, rt: &mut BlkRuntime, out: &mut Reply)
 {
-    let reject = |out: &mut Reply| {
-        out.set_status(ipc::blk_errors::REGISTER_REJECTED);
-    };
     let base_lba = msg.word(0);
     let length_lba = msg.word(1);
 
     // Bound must fit inside device capacity.
     let end = base_lba.saturating_add(length_lba);
-    if end > rt.geometry.capacity
-    {
-        reject(out);
-        return;
-    }
-
-    let Some(badge) = rt.grants.register_partition(base_lba, length_lba)
+    let made = (end <= rt.geometry.capacity)
+        .then(|| make_grant(rt, base_lba, length_lba))
+        .flatten();
+    let Some((identity, partition_cap, grant_cap)) = made
     else
     {
-        reject(out);
+        out.set_status(ipc::blk_errors::REGISTER_REJECTED);
         return;
     };
 
-    // A failed derivation retires the grant at once, since no cap carries
-    // it; the table holds only grants a delivered cap carries.
-    let Ok(partition_cap) =
-        syscall::cap_derive_badge(rt.service_ep, syscall::RIGHTS_EP_SEND_GRANT, badge)
-    else
-    {
-        rt.grants.retire(badge, |_, _, _| {});
-        reject(out);
-        return;
-    };
-
-    // The reply carries the grant's only cap: when it is not delivered, the
-    // send deletes the cap and the service loop's next turn retires the grant
+    // The reply carries the grant's only caps: when it is not delivered, the
+    // send deletes them and the service loop's next turn retires the grant
     // (`Grants::settle_delivery`).
     let reply = IpcMessage::builder(ipc::blk_errors::SUCCESS)
         .cap(partition_cap)
+        .cap(grant_cap)
         .build();
     out.set_or_delete_caps(reply);
-    rt.grants.await_delivery(badge);
+    rt.grants.await_delivery(identity);
+}
+
+/// What the driver keeps for a partition grant: its endpoint, and the memory
+/// run the endpoint was made from when that run is the endpoint's alone, to be
+/// given back once the endpoint is gone.
+struct GrantEndpoint
+{
+    cap: u64,
+    run: Option<ObjectGrant>,
+}
+
+/// Make the endpoint a grant's holder sends on, beneath the driver's service
+/// endpoint in the derivation tree (`SYS_CAP_CREATE`'s anchor), so devmgr's
+/// revoke of the service endpoint at the driver's withdrawal takes it and
+/// every cap minted from it (docs/device-management.md § DMA-Safe Teardown).
+///
+/// # Errors
+/// The kernel's refusal, or 0 when the endpoint's memory was not had.
+fn grant_endpoint(service_ep: u64) -> Result<GrantEndpoint, i64>
+{
+    let mut refusal = 0;
+    let made = std::os::seraph::endpoint_retype_bytes().and_then(|bytes| {
+        std::os::seraph::object_slab_retype_reclaimable(bytes, |slab| {
+            syscall::cap_create_endpoint_anchored(slab, service_ep)
+                .map_err(|e| refusal = e)
+                .ok()
+        })
+    });
+    made.map(|(cap, run)| GrantEndpoint { cap, run })
+        .ok_or(refusal)
+}
+
+/// Make a grant of `[base_lba, base_lba + length_lba)`, which lies on the
+/// device: the capability slots it takes ([`headroom::hold`]), room in the
+/// reaper's queue for its end, its endpoint, its entry in the table, its two
+/// caps, and its endpoint's place in the service loop's wait set. Returns its
+/// identity, its partition cap and its grant cap; `None`, with the step logged
+/// and nothing of the grant left but what the reaper still has to delete, when
+/// a step fails.
+fn make_grant(rt: &mut BlkRuntime, base_lba: u64, length_lba: u64) -> Option<(u64, u64, u64)>
+{
+    if !headroom::hold()
+    {
+        std::os::seraph::log!(warn: "partition grant not made: no capability slots");
+        return None;
+    }
+    settle_reaped(rt);
+    if !rt.reaper.lock().promise()
+    {
+        std::os::seraph::log!(warn: "partition grant not made: no room in the reaper's queue");
+        return None;
+    }
+    let endpoint = match grant_endpoint(rt.service_ep)
+    {
+        Ok(endpoint) => endpoint,
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "partition grant not made: no endpoint, err={e}");
+            rt.reaper.lock().release();
+            return None;
+        }
+    };
+    let cap = endpoint.cap;
+    let identity = match rt.grants.register_partition(base_lba, length_lba, endpoint)
+    {
+        Ok(identity) => identity,
+        Err(refused) =>
+        {
+            std::os::seraph::log!(
+                warn: "partition grant not made: the range is empty or the table full"
+            );
+            // Nothing was derived from it.
+            drop_caps(&[refused.cap]);
+            if let Some(run) = refused.run
+            {
+                std::os::seraph::object_slab_release(run);
+            }
+            rt.reaper.lock().release();
+            return None;
+        }
+    };
+    // The table mints no identity past the badge's field.
+    let badge = blk_labels::partition_badge(identity).unwrap_or(0);
+    let partition_cap = syscall::cap_derive_badge(cap, syscall::RIGHTS_EP_SEND_GRANT, badge);
+    let grant_cap = syscall::cap_derive_badge(
+        rt.service_ep,
+        syscall::RIGHTS_EP_SEND,
+        blk_labels::grant_badge(identity).unwrap_or(0),
+    );
+    let joined = syscall::wait_set_add(rt.wait_set, cap, badge);
+    if let (Ok(partition_cap), Ok(grant_cap), Ok(())) = (partition_cap, grant_cap, joined)
+    {
+        return Some((identity, partition_cap, grant_cap));
+    }
+    std::os::seraph::log!(
+        warn: "partition grant not made: partition cap {partition_cap:?}, grant cap {grant_cap:?}, \
+         member {joined:?}"
+    );
+    drop_caps(&[partition_cap.unwrap_or(0), grant_cap.unwrap_or(0)]);
+    if let Some(endpoint) = rt.grants.retire(identity, |_, _, _| {})
+    {
+        end_grant(rt.wait_set, &rt.reaper, endpoint);
+    }
+    None
+}
+
+/// End the endpoint of a grant that has left the table: take it from the
+/// service loop's wait set, so no request queued on it is served, and hand it
+/// to the reaper thread, which deletes it with every copy of the grant's
+/// partition cap and region caps. The callers still queued on it then fail.
+fn end_grant(wait_set: u64, reaper: &Reaper, endpoint: GrantEndpoint)
+{
+    // Refused for a grant whose registration failed before its endpoint
+    // joined the set.
+    let _ = syscall::wait_set_remove(wait_set, endpoint.cap);
+    reaper.hand(Reap::new(
+        Reaped::Grant(endpoint.run),
+        [
+            (endpoint.cap, End::Revoke),
+            (0, End::Delete),
+            (0, End::Delete),
+        ],
+    ));
 }
 
 /// Handle a `BLK_GET_GEOMETRY` request: reply the logical block size and
@@ -1087,10 +1270,10 @@ impl RegionCaps
     /// the client's. The revocation of the liveness cap is the fall to one
     /// reference that the binding of a region its client unregistered posts
     /// on.
-    const fn end(&self, id: RegionId) -> Reap<RegionId>
+    const fn end(&self, id: RegionId) -> Reap<Reaped>
     {
         Reap::new(
-            id,
+            Reaped::Region(id),
             [
                 (self.memory, End::Delete),
                 (self.root, End::Revoke),
@@ -1100,18 +1283,29 @@ impl RegionCaps
     }
 }
 
-/// The queue of ended regions' capabilities the reaper thread deletes
-/// ([`start_reaper`]).
+/// What an end the reaper thread carried out was of.
+enum Reaped
+{
+    /// The capabilities of the region that was registered under this
+    /// identifier.
+    Region(RegionId),
+    /// The endpoint of a retired grant, with the memory run to give back once
+    /// it is gone ([`GrantEndpoint`]).
+    Grant(Option<ObjectGrant>),
+}
+
+/// The queue of ended regions' capabilities and retired grants' endpoints the
+/// reaper thread deletes ([`start_reaper`]).
 ///
-/// A client derives what it likes from its region cap, its liveness cap and
-/// its Memory cap, so how long a revoke or a delete of them takes is the
-/// client's choice. The service loop therefore ends the device's reach and
-/// the region's place in the table itself, which every client waits for, and
-/// leaves the capabilities to this thread, which gives each region's one turn
-/// after the other ([`ReapQueue`]).
+/// A client derives what it likes from its partition cap, its region cap, its
+/// liveness cap and its Memory cap, so how long a revoke or a delete of them
+/// takes is the client's choice. The service loop therefore ends the device's
+/// reach and the region's or grant's place in the table itself, which every
+/// client waits for, and leaves the capabilities to this thread, which gives
+/// each end one turn after the other ([`ReapQueue`]).
 struct Reaper
 {
-    queue: Mutex<ReapQueue<RegionId>>,
+    queue: Mutex<ReapQueue<Reaped>>,
     /// Signalled when an end is handed over.
     handed: Condvar,
 }
@@ -1120,13 +1314,13 @@ impl Reaper
 {
     /// The queue. No holder panics or makes a syscall that a client can
     /// prolong while it holds the lock.
-    fn lock(&self) -> MutexGuard<'_, ReapQueue<RegionId>>
+    fn lock(&self) -> MutexGuard<'_, ReapQueue<Reaped>>
     {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Hand over `end`, room for which was promised at its registration.
-    fn hand(&self, end: Reap<RegionId>)
+    fn hand(&self, end: Reap<Reaped>)
     {
         self.lock().hand(end);
         self.handed.notify_one();
@@ -1156,7 +1350,15 @@ impl Reaper
             drop(queue);
             match end.turn(&mut syscall::cap_revoke, &mut syscall::cap_delete)
             {
-                Ok(id) => self.lock().done(id),
+                Ok(Reaped::Grant(run)) =>
+                {
+                    if let Some(run) = run
+                    {
+                        std::os::seraph::object_slab_release(run);
+                    }
+                    self.lock().done(Reaped::Grant(None));
+                }
+                Ok(region) => self.lock().done(region),
                 Err(rest) =>
                 {
                     self.lock().again(rest);
@@ -1168,7 +1370,7 @@ impl Reaper
 }
 
 /// Start the reaper thread. Exits when it cannot be started, since the
-/// capabilities of ended regions would then accumulate.
+/// capabilities of ended regions and grants would then accumulate.
 fn start_reaper() -> Arc<Reaper>
 {
     let reaper = Arc::new(Reaper {
@@ -1188,13 +1390,18 @@ fn start_reaper() -> Arc<Reaper>
 }
 
 /// Take what the reaper thread has done, so each region it finished with is
-/// charged to its client no more.
+/// charged to its client no more, and each grant counts against
+/// [`virtio_blk::MAX_GRANTS`] no more.
 fn settle_reaped(rt: &mut BlkRuntime)
 {
     let mut queue = rt.reaper.lock();
-    while let Some(id) = queue.take_done()
+    while let Some(done) = queue.take_done()
     {
-        rt.grants.reaped(id);
+        match done
+        {
+            Reaped::Region(id) => rt.grants.reaped(id),
+            Reaped::Grant(_) => rt.grants.grant_reaped(),
+        }
     }
 }
 
@@ -1277,6 +1484,10 @@ fn register_region(
     {
         return Err(ipc::blk_errors::INVALID_MEMORY_CAP);
     }
+    if !headroom::hold()
+    {
+        return Err(ipc::blk_errors::REGION_LIMIT);
+    }
     settle_reaped(rt);
     let id = rt
         .grants
@@ -1342,7 +1553,14 @@ fn make_region(
         len,
         access,
     };
-    let Some((kept, region_cap, liveness_cap)) = region_caps(rt, id, mem_cap, queue)
+    // A holder's region cap is minted on its grant's endpoint, so its transfers
+    // wait their grant's turn, and a whole-disk registrant's on the service
+    // endpoint.
+    let endpoint = rt
+        .grants
+        .endpoint(partition)
+        .map_or(rt.service_ep, |grant| grant.cap);
+    let Some((kept, region_cap, liveness_cap)) = region_caps(endpoint, id, mem_cap, queue)
     else
     {
         unmap_region(rt.dma_ep, &region, ipc_buf);
@@ -1366,7 +1584,7 @@ fn make_region(
 }
 
 /// Make the capabilities of the region `id` names: the region root, a SEND
-/// on the service endpoint badged [`RegionId::badge`], and the client's copy
+/// on `endpoint` badged [`RegionId::badge`], and the client's copy
 /// of it; and the liveness Notification's parent and its rights-less child,
 /// the parent bound to the sweep queue `queue` with the region's correlator
 /// (`SYS_CAP_BIND_SOLE_REFERENCE`) last, so a region whose capabilities exist
@@ -1375,14 +1593,13 @@ fn make_region(
 /// no binding made, when a derivation, the Notification's funding, or the
 /// binding fails.
 fn region_caps(
-    rt: &BlkRuntime,
+    endpoint: u64,
     id: RegionId,
     memory: u64,
     queue: u64,
 ) -> Option<(RegionCaps, u64, u64)>
 {
-    let root =
-        syscall::cap_derive_badge(rt.service_ep, syscall::RIGHTS_EP_SEND, id.badge()).ok()?;
+    let root = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND, id.badge()).ok()?;
     let Ok(region_cap) = syscall::cap_derive(root, syscall::RIGHTS_EP_SEND)
     else
     {
@@ -1590,13 +1807,13 @@ fn handle_unregister_region(
     });
 }
 
-/// Handle a `BLK_RETIRE_PARTITION` request on a partition cap (README
-/// § Label 10: `BLK_RETIRE_PARTITION`): retire the caller's partition badge
-/// ([`Grants::retire`]), so no later request carrying it is served, and
+/// Handle a `BLK_RETIRE_PARTITION` request on a grant cap (README § Label 10:
+/// `BLK_RETIRE_PARTITION`): retire the grant it names ([`Grants::retire`]),
 /// release every region registered through it as `BLK_UNREGISTER_REGION`
-/// would ([`release_region`]), before the reply. Any other badge, a
-/// retired one among them, is answered `OUT_OF_BOUNDS`. Served after a lost
-/// request too, since the reset device reaches nothing.
+/// would ([`release_region`]), and end its endpoint ([`end_grant`]), so no
+/// request of its holder is served, whenever it was sent, all before the
+/// reply. A retired grant's cap is answered `OUT_OF_BOUNDS`. Served after a
+/// lost request too, since the reset device reaches nothing.
 fn handle_retire_partition(
     msg: &Request<'_>,
     ipc_buf: *mut u64,
@@ -1605,19 +1822,18 @@ fn handle_retire_partition(
 )
 {
     let (dma_ep, reaper) = (rt.dma_ep, &rt.reaper);
-    let retired = rt.grants.retire(msg.badge(), |id, region, kept| {
+    let retired = rt.grants.retire(msg.identity(), |id, region, kept| {
         release_region(dma_ep, reaper, id, &region, &kept, ipc_buf);
     });
-    out.set_status(
-        if retired
+    out.set_status(match retired
+    {
+        Some(endpoint) =>
         {
+            end_grant(rt.wait_set, reaper, endpoint);
             ipc::blk_errors::SUCCESS
         }
-        else
-        {
-            ipc::blk_errors::OUT_OF_BOUNDS
-        },
-    );
+        None => ipc::blk_errors::OUT_OF_BOUNDS,
+    });
 }
 
 /// Handle the sweeper's [`virtio_blk::SWEEP`] request: `data[1]` names
@@ -1975,6 +2191,7 @@ fn main() -> !
         completion,
         relays,
         service_ep: caps.service_ep,
+        wait_set: service_wait_set(caps.service_ep),
         dma_ep: caps.dma_ep,
         grants: Grants::new(),
         sweep: SweepQueues::new(),
@@ -1984,5 +2201,5 @@ fn main() -> !
         device_faulted: false,
     };
     report_ready(caps.devmgr_ep, ipc_buf);
-    service_loop(caps.service_ep, ipc_buf, &mut rt);
+    service_loop(ipc_buf, &mut rt);
 }

@@ -267,8 +267,10 @@ service executes as built, since procmgr verified it.
   (`services/drivers/tpm/src/main.rs`, `services/drivers/virtio/rng/src/main.rs`) and the block
   driver `blk_labels::TABLE` (`services/drivers/virtio/blk/src/main.rs`). A write to a serial port
   or the framebuffer needs the class's write right, and a read of a device its read right. The block
-  driver moves data only on the badge of a region it registered, and registers a partition only for
-  a badge that carries `blk_labels::MOUNT_AUTHORITY`. The requests of its own sweeper thread come on
+  driver checks the requests on each partition grant's endpoint against the same table, moves data
+  only on the badge of a region it registered, registers a partition only for a badge that carries
+  `blk_labels::MOUNT_AUTHORITY`, and ends a partition grant only on the grant cap that registration
+  returned, which the partition's holder never has. The requests of its own sweeper thread come on
   a badge of a kind no client's capability carries, against `SWEEP_TABLE`
   (`services/drivers/virtio/blk/src/lib.rs`).
 - The test fixtures that serve an endpoint, which no default image holds, check their requests the
@@ -618,7 +620,13 @@ service executes as built, since procmgr verified it.
   session's leader or a process a fatal service created with all it creates, or a session's view
   service, one, so a session can hold two, a freed place going to the trees refused one oldest
   first, so no tree holds another's request off past one request of each tree queued before it
-  (`ClientWaits` in the same file), a device's DMA mappings in devmgr (`MAX_MAPPINGS_PER_DEVICE` in
+  (`ClientWaits` in the same file), what the holder of a partition has of the block driver, its
+  regions with the ended ones whose clean-up is not done (`MAX_REGIONS_PER_PARTITION` and
+  `MAX_UNSETTLED_REGIONS` in `services/drivers/virtio/blk/src/lib.rs`), one request served in turn
+  with every other holder's and after vfsd's (`next_turn` in
+  `services/drivers/virtio/blk/src/main.rs`), and one step of the clean-up of its capabilities in
+  turn with the others' (`ReapQueue` in `services/drivers/virtio/blk/src/lib.rs`), a device's DMA
+  mappings in devmgr (`MAX_MAPPINGS_PER_DEVICE` in
   `services/devmgr/firmware/src/dma.rs`), the requests that hold one of devmgr's registry workers
   while they wait for its control thread, at most as many of one badge as acpid has threads that
   call it and one fewer in all than the workers (`Waits` in
@@ -796,8 +804,7 @@ service executes as built, since procmgr verified it.
   this attacker the most.
 - Some requests hold a service's threads or fill its records past any bound, in the fatal services
   against rule (3): hold requests in crashd
-  ([#2651](https://github.com/kottlerg/seraph/issues/2651)), one partition's regions in the block
-  driver ([#2652](https://github.com/kottlerg/seraph/issues/2652)), and requests of procmgr
+  ([#2651](https://github.com/kottlerg/seraph/issues/2651)), and requests of procmgr
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)) and vfsd
   ([#2671](https://github.com/kottlerg/seraph/issues/2671)).
 - A session's compromised view service chooses which verified seal of the profile's leader runs.

@@ -95,10 +95,10 @@ partition lost and logs it once: every fault on a chunk on disk is forwarded wit
 same failed driver.
 
 When a transfer's call fails, swapd asks the kernel about the buffer's region cap and the partition
-cap (`SYS_CAP_INFO`). If either is revoked (devmgr revoked the dead driver's endpoint, and with it
-the partition cap vfsd keeps and derives each hand-out from, so no instance can take the partition
-again), swapd marks the partition lost, as for `DEVICE_FAULT`. An interrupted call (a stop of the
-calling thread) is made again. Any other error is logged and fails that transfer only.
+cap (`SYS_CAP_INFO`). If either is revoked (devmgr revoked the dead driver's endpoint and every
+cap beneath it, so no instance can take the partition again; or vfsd retired the grant), swapd marks
+the partition lost, as for `DEVICE_FAULT`. An interrupted call (a stop of the calling thread) is
+made again. Any other error is logged and fails that transfer only.
 
 ---
 

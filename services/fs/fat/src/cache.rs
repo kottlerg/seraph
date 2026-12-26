@@ -1453,11 +1453,10 @@ pub fn block_call_totals() -> (Duration, u64)
 /// A failed call is told apart by the capability it was sent on and the
 /// block capability ([`BLOCK_DEV`]). Once either names nothing
 /// (`InvalidCapability` from `SYS_CAP_INFO`), the device was taken away:
-/// vfsd revokes the block capability and retires its partition, which revokes
-/// the region caps, or the block driver died. A revoke of the block
-/// capability alone ends no region transfer, and is found only by a call
-/// that fails (services/fs/docs/fs-driver-protocol.md § Loss of the block
-/// device). The device is gone for good, so the failure is logged once,
+/// vfsd retired the partition, which revokes every cap on it before a call
+/// still queued fails, or the block driver died
+/// (services/fs/docs/fs-driver-protocol.md § Loss of the block device). The
+/// device is gone for good, so the failure is logged once,
 /// [`device_gone`] turns true, and every later block call fails without a
 /// syscall. A failed call through capabilities that still name their
 /// endpoint, and an error reply, are transient: the caller answers its

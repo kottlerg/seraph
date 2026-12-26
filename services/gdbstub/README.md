@@ -40,6 +40,7 @@ gdbstub/
 └── src/
     ├── main.rs            # Startup, attach, fault receivers, the session's syscalls, packet loop
     ├── lib.rs             # Host-tested: stop signals, step errors; module roots
+    ├── attach.rs          # Host-tested: the attach's walk of procmgr's thread list, and its watch
     ├── session.rs         # Host-tested: the stop state machine of a session, and its invariants
     ├── control.rs         # Host-tested: badges, stop credit and settling, slots, rewind, resumes
     ├── regs.rs            # Host-tested: kernel register file <-> GDB register block
@@ -91,7 +92,9 @@ Framing, command parsing, and the target descriptions are `shared/gdb-rsp`
    Interface](../procmgr/docs/ipc-interface.md) § Label 20: `ATTACH_PROCESS`). A thread whose bind
    fails keeps its place in the table, so the indices after it stay those of procmgr's list, and is
    not shown to GDB. A refused or failed page, that of a process held for its core dump included,
-   deletes the caps already taken and has procmgr drop the watch again (`DETACH_PROCESS`). A list
+   deletes the caps already taken and has procmgr drop the watch again (`DETACH_PROCESS`). An
+   attach whose watch cannot be derived, or does not reach procmgr, fails the same way, since
+   nothing would restore the target's crash bindings if the stub died attached. A list
    whose walk a thread's exit can have torn ([Stop Model](#stop-model), Crediting a stop) is taken
    again, `REFRESH_TRIES` walks in all; the attach keeps a list still torn then and refreshes its
    table no more.

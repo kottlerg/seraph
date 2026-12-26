@@ -144,7 +144,7 @@ pub struct Stop
 }
 
 /// A page of procmgr's thread list for the target (`ATTACH_PROCESS`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Page
 {
     /// The length of the list.

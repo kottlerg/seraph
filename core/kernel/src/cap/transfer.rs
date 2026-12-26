@@ -123,10 +123,8 @@ pub unsafe fn check_transfer_ref_limits(cs: &CSpace, handles: &[u64]) -> Result<
     for &handle in handles
     {
         let at_limit = cs
-            .slot(syscall::cap_handle_index(handle))
-            // The word is read first: that read comes with the object a fill
-            // wrote before it published the slot.
-            .and_then(|slot| slot.object_for(slot.word(), syscall::cap_handle_gen(handle)))
+            .live_slot(handle)
+            .and_then(|(_, slot)| slot.object())
             // SAFETY: caller contract: an occupied slot stays occupied, and
             // its object live, while DERIVATION_LOCK is held.
             .is_some_and(|o| unsafe { o.as_ref() }.at_ref_limit());
@@ -190,19 +188,10 @@ unsafe fn stage_move(
 {
     // SAFETY: caller contract.
     let src_cs = unsafe { &*src_cspace };
-    let src_idx = syscall::cap_handle_index(src_handle);
-    let src_idx_nz = NonZeroU32::new(src_idx).ok_or(SyscallError::InvalidCapability)?;
-    let src = src_cs
-        .slot(src_idx)
+    let (src_idx, src) = src_cs
+        .live_slot(src_handle)
         .ok_or(SyscallError::InvalidCapability)?;
     let word = src.word();
-    let generation = syscall::cap_handle_gen(src_handle);
-    // Ahead of the refusal (`CapabilitySlot::object_for`).
-    let object = src.object_for(word, generation);
-    if !word.live(generation)
-    {
-        return Err(SyscallError::InvalidCapability);
-    }
     // A multi-batch revoke, move, or IPC capability transfer already in
     // flight on this slot (see `CapabilitySlot::pinned`). Transient —
     // retry once it ends.
@@ -210,7 +199,7 @@ unsafe fn stage_move(
     {
         return Err(SyscallError::InvalidState);
     }
-    let object = object.ok_or(SyscallError::InvalidCapability)?;
+    let object = src.object().ok_or(SyscallError::InvalidCapability)?;
 
     // The destination takes its own object reference while both slots name
     // the object (capability-internals.md § Move). It is checked like any new
@@ -241,7 +230,7 @@ unsafe fn stage_move(
     src.pin();
 
     Ok(CapMove {
-        src: SlotId::current(src_cs.id(), src_idx_nz),
+        src: SlotId::current(src_cs.id(), src_idx),
         src_gen: word.generation(),
         dst: SlotId::current(dst_cs.id(), dst.index),
         dst_gen: dst.generation(),

@@ -291,6 +291,13 @@ const fn sentinel_leaf() -> *mut CSpacePage
     (&raw const SENTINEL_LEAF).cast::<CSpacePage>().cast_mut()
 }
 
+/// An empty slot, the first of [`SENTINEL_LEAF`], which [`CSpace::live_slot`]
+/// selects for a handle that names no capability. Nothing writes through it.
+const fn empty_slot() -> *mut CapabilitySlot
+{
+    sentinel_leaf().cast::<CapabilitySlot>()
+}
+
 /// [`SENTINEL_DIR`] as the pointer type a level-1 entry holds. Its entries
 /// are never stored to: a grow under it publishes a fresh directory page
 /// first.
@@ -1132,6 +1139,33 @@ impl CSpace
         page.slots.get(idx % L2_SIZE)
     }
 
+    /// The slot `handle` names, with its index, while the slot holds the
+    /// handle's capability: occupied, and of the handle's generation. For the
+    /// paths that work on the slot itself under `DERIVATION_LOCK`, under which
+    /// no slot is freed, so the answer holds for the caller's hold.
+    ///
+    /// The index and the slot are selected through a mask of both checks
+    /// (core/kernel/docs/capability-internals.md § Speculative-Execution
+    /// Hardening): on a mispredicted path past the refusal they are index 0
+    /// and an empty slot, so no object is reached through either.
+    pub fn live_slot(&self, handle: u64) -> Option<(NonZeroU32, &CapabilitySlot)>
+    {
+        let index = syscall::cap_handle_index(handle);
+        let slot = self.slot(index)?;
+        let live = nospec::mask_if(slot.word().live(syscall::cap_handle_gen(handle)));
+        let named = nospec::select_ptr(live, core::ptr::from_ref(slot).cast_mut(), empty_slot());
+        // SAFETY: `named` is `slot`, or the first slot of the static
+        // `SENTINEL_LEAF`; both live as long as this borrow, and a slot is
+        // of atomic fields only.
+        let named = unsafe { &*named };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the mask is all-ones or zero, and so is its low half"
+        )]
+        let index = index & live as u32;
+        NonZeroU32::new(index).map(|index| (index, named))
+    }
+
     /// Number of allocated leaf pages; leaves `0..leaf_count()` are exactly
     /// the allocated ones (the grow cursor keeps them contiguous).
     ///
@@ -1165,11 +1199,21 @@ impl CSpace
         {
             return;
         };
-        let Some(slot) = self.slot(index)
-        else
+        if let Some(slot) = self.slot(index)
         {
-            return;
-        };
+            self.free_found(nz_index, slot);
+        }
+    }
+
+    /// [`Self::free_slot`] of `slot`, which the caller found at `index` of
+    /// this `CSpace` ([`Self::live_slot`]).
+    pub fn free_found(&self, index: NonZeroU32, slot: &CapabilitySlot)
+    {
+        debug_assert!(
+            self.slot(index.get())
+                .is_some_and(|at| core::ptr::eq(at, slot)),
+            "cspace: freed slot is not the index's"
+        );
         let word = slot.word();
         if word.tag() == CapTag::Null
         {
@@ -1188,7 +1232,7 @@ impl CSpace
         // the prior occupant now carries a stale generation and fails
         // lookup_cap (#349).
         slot.free();
-        self.free.push(nz_index, |next| slot.set_next_free(next));
+        self.free.push(index, |next| slot.set_next_free(next));
     }
 
     /// Enter the read section of `slot`, a slot of this `CSpace`, for a lookup
@@ -1681,6 +1725,33 @@ mod tests
         assert!(slot.rights().contains(MemRights::MAP.erase()));
         assert!(slot.rights().contains(MemRights::WRITE.erase()));
         assert_eq!(slot.object(), Some(obj));
+    }
+
+    #[test]
+    fn a_live_slot_is_found_by_its_own_handle_alone()
+    {
+        let cs = CSpace::new(0);
+        let object = dummy_object();
+        let index = cs.insert_cap_typed(MemRights::MAP, object).unwrap();
+        let generation = cs.slot(index.get()).unwrap().generation();
+        let handle = |index, generation| syscall::cap_handle_encode(index, generation);
+        let find = |handle| cs.live_slot(handle).map(|(i, slot)| (i, slot.object()));
+        let own = handle(index.get(), generation);
+        assert_eq!(find(own), Some((index, Some(object))));
+        assert_eq!(find(handle(index.get(), generation + 1)), None);
+        assert_eq!(find(handle(0, 0)), None, "the null slot");
+        assert_eq!(
+            find(handle(3 * L2_SIZE as u32, generation)),
+            None,
+            "no page"
+        );
+        cs.free_slot(index.get());
+        assert_eq!(find(own), None, "a freed slot");
+        assert_eq!(
+            find(handle(index.get(), generation + 1)),
+            None,
+            "an empty slot has no capability of its next generation"
+        );
     }
 
     #[test]

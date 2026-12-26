@@ -773,13 +773,13 @@ impl CapabilitySlot
         NonNull::new(self.object.load(Ordering::Relaxed))
     }
 
-    /// The kernel object for a lookup by a `generation` handle that does not
-    /// pin it: `None` unless `word`, this slot's header word, is live for the
-    /// handle. The pointer is selected through a mask, so a mispredicted
-    /// lookup finds null and never the object of the capability now in the
-    /// slot (core/kernel/docs/capability-internals.md § Speculative-Execution
-    /// Hardening). Called ahead of the branch on `word` that refuses the
-    /// handle, or with a `word` hidden from it ([`nospec::mask_if`]).
+    /// The kernel object for a lookup of a `generation` handle that entered
+    /// the slot's read section on `word` and does not pin the object: `None`
+    /// unless `word` is live for the handle. The pointer is selected through a
+    /// mask, so a mispredicted lookup finds null and never the object of the
+    /// capability now in the slot (core/kernel/docs/capability-internals.md
+    /// § Speculative-Execution Hardening). `word` is hidden from the entry's
+    /// tests (`SlotHeader::enter_first`), as [`nospec::mask_if`] requires.
     #[inline]
     pub fn object_for(
         &self,

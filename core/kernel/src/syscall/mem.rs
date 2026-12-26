@@ -1790,12 +1790,16 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
             (tail_handle, tail_obj_nn),
         )
     };
-    if let Err(e) = consumed
+    let tail_index = match consumed
     {
-        DERIVATION_LOCK.write_unlock();
-        release_objects();
-        return Err(e);
-    }
+        Ok(index) => index,
+        Err(e) =>
+        {
+            DERIVATION_LOCK.write_unlock();
+            release_objects();
+            return Err(e);
+        }
+    };
 
     // ── Mutate parent in place: grow size, take the tail's ledger. A retype
     //    that pinned the tail before this call then finds nothing to carve. ──
@@ -1815,7 +1819,7 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
 
     // SAFETY: caller_cspace is the running thread's own CSpace, live while the
     // thread runs; DERIVATION_LOCK is held.
-    unsafe { (*caller_cspace).free_slot(syscall::cap_handle_index(tail_handle)) };
+    unsafe { (*caller_cspace).free_slot(tail_index.get()) };
 
     DERIVATION_LOCK.write_unlock();
     // Drop both write locks before releasing the tail's reference (the
@@ -1868,7 +1872,8 @@ fn merged_size(
 
 /// Check that `cspace`'s slots `parent` and `tail`, each a handle and the
 /// object `lookup_cap` found there, may be merged, and take the tail out of
-/// the derivation tree.
+/// the derivation tree. Returns the index of the tail's slot, which the caller
+/// frees.
 ///
 /// Each object must be named by its slot alone: growing the parent would grow
 /// what another slot naming it reaches, and consuming the tail would leave
@@ -1892,7 +1897,7 @@ unsafe fn unlink_merged_tail(
         u64,
         core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
     ),
-) -> Result<(), SyscallError>
+) -> Result<core::num::NonZeroU32, SyscallError>
 {
     use crate::cap::object::MemoryObject;
 
@@ -1920,7 +1925,8 @@ unsafe fn unlink_merged_tail(
     {
         return Err(SyscallError::InvalidArgument);
     }
-    let tail_index = core::num::NonZeroU32::new(syscall::cap_handle_index(tail.0))
+    let (tail_index, _) = slots
+        .live_slot(tail.0)
         .ok_or(SyscallError::InvalidCapability)?;
     // SAFETY: DERIVATION_LOCK held (contract); the slot was checked above.
     unsafe {
@@ -1929,7 +1935,7 @@ unsafe fn unlink_merged_tail(
             tail_index,
         ));
     }
-    Ok(())
+    Ok(tail_index)
 }
 
 // Test stub.

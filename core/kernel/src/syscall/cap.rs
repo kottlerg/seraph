@@ -852,8 +852,20 @@ fn log_self_cap_delete_refused(tcb: *mut crate::sched::thread::ThreadControlBloc
     );
 }
 
-/// Resolve `SYS_CAP_DELETE`'s target under `DERIVATION_LOCK`: the slot's
-/// object and derivation parent, or the syscall's early result — `Ok(0)` for
+/// `SYS_CAP_DELETE`'s target, resolved under `DERIVATION_LOCK`.
+#[cfg(not(test))]
+struct DeleteTarget<'a>
+{
+    /// The slot's index.
+    index: core::num::NonZeroU32,
+    /// The slot.
+    slot: &'a crate::cap::slot::CapabilitySlot,
+    /// The slot's object.
+    object: core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
+}
+
+/// Resolve `SYS_CAP_DELETE`'s target under `DERIVATION_LOCK`: the slot and
+/// its object, or the syscall's early result — `Ok(0)` for
 /// an idempotent Null slot (or, after the first batch, a slot a concurrent
 /// delete finished), else the rejecting error. `expected` is the object the
 /// first batch resolved (`None` on the first batch): a later batch that finds
@@ -861,76 +873,56 @@ fn log_self_cap_delete_refused(tcb: *mut crate::sched::thread::ThreadControlBloc
 /// slot whose generation wrapped while the lock was released, and reports
 /// success like the finished-delete case.
 ///
-/// # Safety
-///
-/// Caller must hold `DERIVATION_LOCK` write lock; `caller_cspace` must be
-/// valid and non-null.
+/// The caller holds the `DERIVATION_LOCK` write lock, under which the slot
+/// stays as it was found.
 #[cfg(not(test))]
-unsafe fn resolve_delete_target(
-    caller_cspace: *mut crate::cap::cspace::CSpace,
-    slot_idx: u32,
+fn resolve_delete_target(
+    cs: &crate::cap::cspace::CSpace,
     slot_handle: u64,
     expected: Option<core::ptr::NonNull<crate::cap::object::KernelObjectHeader>>,
-) -> Result<
-    (
-        core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
-        Option<crate::cap::slot::SlotId>,
-    ),
-    Result<u64, SyscallError>,
->
+) -> Result<DeleteTarget<'_>, Result<u64, SyscallError>>
 {
-    // SAFETY: caller contract.
-    match unsafe { (*caller_cspace).slot(slot_idx) }
+    let Some((index, slot)) = cs.live_slot(slot_handle)
+    else
     {
-        Some(slot) =>
-        {
-            let word = slot.word();
-            let generation = syscall::cap_handle_gen(slot_handle);
-            // Ahead of the refusals (`CapabilitySlot::object_for`).
-            let object = slot.object_for(word, generation);
-            if !word.live(generation)
+        // A Null slot, empty on entry or cleared by a concurrent delete or
+        // revoke, is a success. A stale handle to a recycled slot (#349) is
+        // not: it must not succeed against the unrelated capability now at the
+        // index. After the first batch a recycled index means that a
+        // concurrent delete finished this slot, a success again.
+        let slot = cs
+            .slot(syscall::cap_handle_index(slot_handle))
+            .ok_or(Err(SyscallError::InvalidCapability))?;
+        return Err(
+            if slot.is_null() || expected.is_some()
             {
-                // A Null slot, empty on entry or cleared by a concurrent
-                // delete or revoke, is a success. A stale handle to a recycled
-                // slot (#349) is not: it must not succeed against the
-                // unrelated capability now at the index. After the first batch
-                // a recycled index means that a concurrent delete finished
-                // this slot, a success again.
-                return Err(
-                    if word.tag() == crate::cap::slot::CapTag::Null || expected.is_some()
-                    {
-                        Ok(0)
-                    }
-                    else
-                    {
-                        Err(SyscallError::InvalidCapability)
-                    },
-                );
+                Ok(0)
             }
-            // Another object: the generation wrapped across the windows in
-            // which the lock was released.
-            if let Some(expected) = expected
-                && object != Some(expected)
-            {
-                return Err(Ok(0));
-            }
-            // A revoke, move, or IPC capability transfer is mid-flight on this
-            // slot (`CapabilitySlot::pinned`;
-            // `core/kernel/docs/capability-internals.md` § Revocation Algorithm).
-            // Transient — retry after the operation completes.
-            if word.pinned()
-            {
-                return Err(Err(SyscallError::InvalidState));
-            }
-            let Some(obj) = object
             else
             {
-                return Err(Err(SyscallError::InvalidCapability));
-            };
-            Ok((obj, slot.deriv_parent.get()))
-        }
-        None => Err(Err(SyscallError::InvalidCapability)),
+                Err(SyscallError::InvalidCapability)
+            },
+        );
+    };
+    let object = slot.object().ok_or(Err(SyscallError::InvalidCapability))?;
+    // Another object: the generation wrapped across the windows in which the
+    // lock was released.
+    if expected.is_some_and(|expected| object != expected)
+    {
+        return Err(Ok(0));
     }
+    // A revoke, move, or IPC capability transfer is mid-flight on this slot
+    // (`CapabilitySlot::pinned`; `core/kernel/docs/capability-internals.md`
+    // § Revocation Algorithm). Transient — retry after the operation completes.
+    if slot.pinned()
+    {
+        return Err(Err(SyscallError::InvalidState));
+    }
+    Ok(DeleteTarget {
+        index,
+        slot,
+        object,
+    })
 }
 
 /// `SYS_CAP_DELETE` (31): delete a capability slot.
@@ -964,12 +956,14 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
     {
         return Err(SyscallError::InvalidCapability);
     }
-    // SAFETY: caller_cspace validated non-null above.
-    let cspace_id = unsafe { (*caller_cspace).id() };
+    // SAFETY: caller_cspace validated non-null above; it is the running
+    // thread's bound CSpace, live for the call.
+    let cs = unsafe { &*caller_cspace };
 
-    let slot_idx_nz =
-        core::num::NonZeroU32::new(slot_idx).ok_or(SyscallError::InvalidCapability)?;
-    let node = crate::cap::slot::SlotId::current(cspace_id, slot_idx_nz);
+    if slot_idx == 0
+    {
+        return Err(SyscallError::InvalidCapability);
+    }
 
     // Resolve the slot, unlink, and clear under DERIVATION_LOCK so a concurrent
     // revoke_subtree_batch on a parent cap cannot race-clear this slot between the
@@ -982,18 +976,18 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
     {
         crate::cap::DERIVATION_LOCK.write_lock();
 
-        // SAFETY: caller_cspace validated non-null above; DERIVATION_LOCK held.
-        let (obj_ptr, parent) =
-            match unsafe { resolve_delete_target(caller_cspace, slot_idx, slot_handle, expected) }
+        let target = match resolve_delete_target(cs, slot_handle, expected)
+        {
+            Ok(target) => target,
+            Err(early) =>
             {
-                Ok(target) => target,
-                Err(early) =>
-                {
-                    crate::cap::DERIVATION_LOCK.write_unlock();
-                    return early;
-                }
-            };
+                crate::cap::DERIVATION_LOCK.write_unlock();
+                return early;
+            }
+        };
+        let obj_ptr = target.object;
         expected = Some(obj_ptr);
+        let node = crate::cap::slot::SlotId::current(cs.id(), target.index);
 
         // #341: refuse to delete any capability to the running thread's own Thread
         // object (core/kernel/docs/syscalls.md § SYS_CAP_DELETE): a last-cap delete
@@ -1020,7 +1014,7 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
         let done = unsafe {
             crate::cap::derivation::reparent_children(
                 node,
-                parent,
+                target.slot.deriv_parent.get(),
                 crate::cap::derivation::MAX_REPARENT_EDITS,
             )
         };
@@ -1042,10 +1036,8 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
         // SAFETY: DERIVATION_LOCK held; node is a valid SlotId.
         unsafe { crate::cap::derivation::unlink_node(node) };
 
-        // SAFETY: caller_cspace is the running thread's bound CSpace, validated
-        // non-null above; DERIVATION_LOCK is held, and the slot was confirmed
-        // live above under this hold.
-        unsafe { (*caller_cspace).free_slot(slot_idx) };
+        // DERIVATION_LOCK is held, and the slot was found live under this hold.
+        cs.free_found(target.index, target.slot);
 
         crate::cap::DERIVATION_LOCK.write_unlock();
         break obj_ptr;
@@ -1097,7 +1089,6 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
 pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
 {
     let slot_handle = tf.arg(0);
-    let slot_idx = syscall::cap_handle_index(slot_handle);
 
     // SAFETY: syscall entry ensures current_tcb() returns active thread's TCB.
     let tcb = unsafe { current_tcb() };
@@ -1111,12 +1102,9 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
     {
         return Err(SyscallError::InvalidCapability);
     }
-    // SAFETY: caller_cspace validated non-null above.
-    let cspace_id = unsafe { (*caller_cspace).id() };
-
-    let slot_idx_nz =
-        core::num::NonZeroU32::new(slot_idx).ok_or(SyscallError::InvalidCapability)?;
-    let root = crate::cap::slot::SlotId::current(cspace_id, slot_idx_nz);
+    // SAFETY: caller_cspace validated non-null above; it is the running
+    // thread's bound CSpace, live for the call.
+    let cs = unsafe { &*caller_cspace };
 
     // Revoke the subtree in batches of up to MAX_REVOKE_EDITS constant-time
     // tree edits (`core/kernel/docs/capability-internals.md` § Revocation Algorithm).
@@ -1148,20 +1136,12 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
         // slot recycled while the lock is dropped between batches, in which
         // case the remaining subtree now belongs to whatever reparenting the
         // concurrent operation performed, and this revoke must stop.
-        let root_live = {
-            // SAFETY: caller_cspace validated non-null above. Free paths
-            // (delete/revoke) run under DERIVATION_LOCK, so a freed root is
-            // observed stably here; re-population of a recycled index takes
-            // no lock and can race this read, but the
-            // generation bump on free makes a raced read fail closed (the
-            // handle's generation no longer matches).
-            let cs = unsafe { &*caller_cspace };
-            cs.slot(slot_idx).is_some_and(|slot| {
-                slot.tag() != crate::cap::slot::CapTag::Null
-                    && slot.generation() == syscall::cap_handle_gen(slot_handle)
-            })
-        };
-        if !root_live
+        // Free paths (delete/revoke) run under DERIVATION_LOCK, so a freed root
+        // is observed stably here; re-population of a recycled index takes no
+        // lock and can race this read, but the generation bump on free makes a
+        // raced read fail closed (the handle's generation no longer matches).
+        let Some((index, slot)) = cs.live_slot(slot_handle)
+        else
         {
             crate::cap::DERIVATION_LOCK.write_unlock();
             return if first_batch
@@ -1172,29 +1152,22 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
             {
                 Ok(0)
             };
-        }
+        };
 
         if first_batch
         {
             // A pin already set means another thread's revoke, move, or IPC
             // capability transfer is in flight on this slot; refuse rather
             // than interleave two pin lifetimes on one slot.
-            // SAFETY: caller_cspace validated; marker accessed only under
-            // DERIVATION_LOCK.
-            let already = unsafe {
-                (*caller_cspace)
-                    .slot(slot_idx)
-                    .is_none_or(crate::cap::slot::CapabilitySlot::pinned)
-            };
-            if already
+            if slot.pinned()
             {
                 crate::cap::DERIVATION_LOCK.write_unlock();
                 return Err(SyscallError::InvalidState);
             }
-            // SAFETY: as above.
-            unsafe { pin_slot(caller_cspace, slot_idx) };
+            slot.pin();
         }
 
+        let root = crate::cap::slot::SlotId::current(cs.id(), index);
         // SAFETY: DERIVATION_LOCK held; root is a valid SlotId.
         let (objects, status) = unsafe { crate::cap::derivation::revoke_subtree_batch(root) };
         // `objects` is a prefix of derivation's MAX_REVOKE_EDITS-entry output
@@ -1220,9 +1193,7 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
         {
             // Final batch (or backstop): release the root before dropping
             // the lock.
-            // SAFETY: caller_cspace validated; marker accessed only under
-            // DERIVATION_LOCK.
-            unsafe { unpin_slot(caller_cspace, slot_idx) };
+            slot.unpin();
             crate::cap::DERIVATION_LOCK.write_unlock();
         }
         else
@@ -1265,38 +1236,6 @@ pub fn sys_cap_revoke(tf: UserFrame) -> Result<u64, SyscallError>
 /// retry from finishing.
 #[cfg(not(test))]
 const MAX_REVOKE_BATCHES: u32 = 1 << 12;
-
-/// Pin `slot_idx` of `cspace` for the duration of a multi-batch revoke
-/// (see `CapabilitySlot::pinned`).
-///
-/// # Safety
-///
-/// Caller must hold `DERIVATION_LOCK` (the marker's synchronisation domain)
-/// and `cspace` must be a valid `CSpace` pointer.
-#[cfg(not(test))]
-unsafe fn pin_slot(cspace: *mut crate::cap::cspace::CSpace, slot_idx: u32)
-{
-    // SAFETY: caller contract.
-    if let Some(slot) = unsafe { (*cspace).slot(slot_idx) }
-    {
-        slot.pin();
-    }
-}
-
-/// Clear the pin set by [`pin_slot`].
-///
-/// # Safety
-///
-/// As for [`pin_slot`].
-#[cfg(not(test))]
-unsafe fn unpin_slot(cspace: *mut crate::cap::cspace::CSpace, slot_idx: u32)
-{
-    // SAFETY: caller contract.
-    if let Some(slot) = unsafe { (*cspace).slot(slot_idx) }
-    {
-        slot.unpin();
-    }
-}
 
 /// Dec-ref each collected object and deallocate those that reach refcount
 /// zero, first releasing the waiters of an endpoint the revoke left with no

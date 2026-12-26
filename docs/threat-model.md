@@ -703,13 +703,13 @@ service executes as built, since procmgr verified it.
   `shared/ipc/fuzz/ipc/seeds/`: logd's decode of a `STREAM_RECORD` payload and of its query
   requests, a client's decode of logd's query replies, the snapshot object's header, entries, thread
   records and checkpoint section, svcmgr's name and stop-source codecs, memmgr's capture descriptors
-  and destination and its requests of a variable length (`shared/ipc/src/memmgr_requests.rs`: the
-  region ids of `RELEASE_MEMORY_CAPS` and `SEAL_OBJECT`, `CAPTURE_CHUNKS`, `OBJECT_READ` and
-  `FILL_REGION`), a request's name block (`name_block`), procmgr's create name, its `READ_VERIFIED`
-  request and reply (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`),
-  its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app
-  block (`AppTarget::decode`), its `CREATE_UNSEALED` request's path (`unsealed_path`), a creator's
-  decode of its `QUERY_IDENTITY` answer (`IdentityAnswer::decode`), its `QUERY_ROOT` request
+  and destination and its requests (`shared/ipc/src/memmgr_requests.rs`: every request with a word
+  it checks or more than one word, and the address and access of a page fault), a request's name
+  block (`name_block`), procmgr's create name, its `READ_VERIFIED` request and reply
+  (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`), its `READ_APP_FILE`
+  request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app block
+  (`AppTarget::decode`), its `CREATE_UNSEALED` request's path (`unsealed_path`), a creator's decode
+  of its `QUERY_IDENTITY` answer (`IdentityAnswer::decode`), its `QUERY_ROOT` request
   (`QueryRootRequest::decode`), its `QUERY_SENDER_IDENTITY` request
   (`SenderIdentityRequest::decode`) and the root scope the answers carry (`RootScope::decode`), its
   `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT` and `EXIT_AS` requests
@@ -827,11 +827,10 @@ service executes as built, since procmgr verified it.
   does not take, so such a server can fill the client's `CSpace`
   ([#2646](https://github.com/kottlerg/seraph/issues/2646),
   [#2658](https://github.com/kottlerg/seraph/issues/2658)).
-- Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
-  (1). Many handlers of memmgr read words of their requests themselves, outside the decoders rule
-  (1) names: `REGISTER_REGION`'s range, protection and flags and, through
-  `PressureBits::from_words`, `REGISTER_PRESSURE`'s
-  ([#2644](https://github.com/kottlerg/seraph/issues/2644)). These are examples, not the whole list.
+- procmgr reads the first thread an `ATTACH_PROCESS` asks for in its handler, outside the decoders
+  rule (1) names, with no property, fuzz target or proof
+  ([#2648](https://github.com/kottlerg/seraph/issues/2648)). This is an example: no list of the
+  fatal services' decoders shows that no other is without one.
 - Revoking a receive capability does not end a receive already waiting on its endpoint
   ([#2612](https://github.com/kottlerg/seraph/issues/2612)), so each thread left in one can take one
   message more. At the take-back of the crash endpoint, each thread of the crash service still

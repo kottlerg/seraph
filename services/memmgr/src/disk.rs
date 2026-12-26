@@ -27,11 +27,14 @@
 //! § `SYS_CAP_REVOKE`), so neither a write into it nor a copy out of it faults
 //! or blocks.
 
+use core::num::NonZeroU64;
+
 use free_pool::chunk::SealTag;
 use free_pool::disk::{self, KEY_BYTES, Registered, SLOT_WORDS_PER_PAGE, SlotError};
 use free_pool::lock::{Claim, Claimed};
 use free_pool::{CHUNK_BYTES, ClockHand, FaultPath, Fit, NodeIdx, SwapError};
 use free_pool::{WANT_WORDS, WantList};
+use ipc::memmgr_requests::{decode_swap_done, decode_swap_register};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use shmem::PeerMemory;
 use syscall_abi::PAGE_SIZE;
@@ -332,15 +335,18 @@ pub(crate) fn handle_register(
 {
     let cap = cap_of(req, 0);
     let want = cap_of(req, 1);
-    let want_bits = req.word(1);
-    let total = req.word(0).min(MAX_SLOTS);
+    let asked = decode_swap_register(req.words(), req.caps().len());
     let ours = syscall::endpoint_badge(service_ep, cap).is_ok();
-    let want_ok = want == 0 || (want_bits != 0 && crate::is_notify_cap(want));
-    if state().key.is_none()
-        || ours
-        || !is_endpoint_cap(cap)
-        || !want_ok
-        || !l.slots.set_total(total)
+    let taken = asked
+        .filter(|asked| asked.want_bits.is_none() || crate::is_notify_cap(want))
+        .filter(|_| state().key.is_some() && !ours && is_endpoint_cap(cap))
+        .map(|asked| {
+            let total = asked.slots.min(MAX_SLOTS);
+            (total, asked.want_bits.map_or(0, NonZeroU64::get))
+        })
+        .filter(|&(total, _)| l.slots.set_total(total));
+    let Some((total, want_bits)) = taken
+    else
     {
         let _ = syscall::cap_delete(cap);
         if want != 0
@@ -349,7 +355,7 @@ pub(crate) fn handle_register(
         }
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
-    }
+    };
     let mut s = state();
     for prior in [
         core::mem::replace(&mut s.endpoint, cap),
@@ -361,7 +367,7 @@ pub(crate) fn handle_register(
             let _ = syscall::cap_delete(prior);
         }
     }
-    s.want_bits = if want == 0 { 0 } else { want_bits };
+    s.want_bits = want_bits;
     // Words posted for the swap service before it registered stay posted: a
     // restarted swap service restores them as its predecessor would have.
     if want != 0 && !s.wants.is_empty()
@@ -560,14 +566,14 @@ fn take(l: &mut MemLedger, cap: u64, window: &mut Window<'_>) -> (u64, [u64; 3])
 /// or `INVALID_ARGUMENT` for a slot that holds no write in flight.
 pub(crate) fn handle_done(l: &mut MemLedger, req: &Request<'_>, answer: &mut Answer)
 {
-    let done = u32::try_from(req.word(0)).is_ok_and(|slot| {
-        if req.word(1) == 0
+    let done = decode_swap_done(req.words()).is_some_and(|asked| {
+        if asked.written
         {
-            l.finish_write(slot, crate::quiescent).is_ok()
+            l.finish_write(asked.slot, crate::quiescent).is_ok()
         }
         else
         {
-            l.abandon_write(slot).is_ok()
+            l.abandon_write(asked.slot).is_ok()
         }
     });
     answer.set_status(

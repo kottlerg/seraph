@@ -4,13 +4,14 @@
 // shared/ipc/src/property/memmgr.rs
 
 //! memmgr's protocol: the request gate decides each request on memmgr's table
-//! ([`memmgr_labels::TABLE`]), and memmgr reads the requests of a variable
-//! length ([`region_ids`], [`decode_capture`], [`decode_object_read`],
-//! [`decode_fill`]) and a request's destination ([`dest_spans`]); its client
+//! ([`memmgr_labels::TABLE`]), and memmgr reads each request of more
+//! than one field ([`region_ids`], [`decode_capture`],
+//! [`decode_object_read`], [`decode_fill`], and those of a fixed length,
+//! [`fixed_requests_hold`]) and a request's destination ([`dest_spans`]); its client
 //! reads its grant reply ([`memmgr_grant_layout`]), and procmgr its capture
 //! descriptors ([`Descriptor::decode`]).
 
-use syscall_abi::PAGE_SIZE;
+use syscall_abi::{FAULT_KIND_VM, MAP_EXECUTABLE, MAP_READ, MAP_WRITABLE, PAGE_SIZE};
 
 use super::Input;
 use crate::badge::{Badge, Kind, Rights};
@@ -21,8 +22,11 @@ use crate::memmgr_labels::{
     REGISTER_PHYS_CLASS, REGISTER_POOL_STATUS, decode_pressure, pressure_reply, register_rights,
 };
 use crate::memmgr_requests::{
-    CaptureRequest, FillChunk, ObjectRead, decode_capture, decode_fill, decode_object_read,
-    region_ids,
+    CaptureRequest, FillChunk, ObjectRead, PageRange, decode_attach, decode_capture,
+    decode_event_bits, decode_fill, decode_grant, decode_no_lend, decode_object_read,
+    decode_page_fault, decode_process_range, decode_range, decode_reclaim, decode_region,
+    decode_register_pressure, decode_register_process, decode_residency, decode_shrink,
+    decode_sub_node, decode_swap_done, decode_swap_register, region_ids,
 };
 use crate::{IpcMessage, memmgr_errors, memmgr_grant_layout, memmgr_labels};
 
@@ -52,6 +56,7 @@ pub(super) fn holds(input: &Input<'_>)
     object_read_holds(input.data(), input.cap_count());
     fill_request_holds(input.data());
     fill_runs_hold(input.shape_pair(2), input.datum(0));
+    fixed_requests_hold(input.data(), input.cap_count());
     input.gate_holds(&memmgr_labels::TABLE);
 }
 
@@ -480,6 +485,260 @@ pub(crate) fn hold_word_holds(badge: u64, word: u64)
     );
 }
 
+/// Each decoder of a memmgr request of a fixed length takes exactly the words
+/// `services/memmgr/docs/ipc-interface.md` gives its label, on `words` with
+/// `caps` capabilities, and reads each field whole.
+pub(crate) fn fixed_requests_hold(words: &[u64], caps: usize)
+{
+    grant_request_holds(words);
+    process_request_holds(words);
+    range_requests_hold(words);
+    region_request_holds(words);
+    attach_request_holds(words, caps);
+    process_range_requests_hold(words);
+    event_requests_hold(words);
+    node_requests_hold(words);
+    swap_requests_hold(words, caps);
+    page_fault_holds(words);
+}
+
+/// Whether `[base, base + len)` is one or more whole pages whose end the
+/// address space holds.
+fn whole_pages(base: u64, len: u64) -> bool
+{
+    let end = u128::from(base).saturating_add(u128::from(len));
+    len != 0 && (base | len) & (PAGE_SIZE - 1) == 0 && end <= u128::from(u64::MAX)
+}
+
+/// Whether `prot` is one of none, read, write, execute, read and write, or
+/// read and execute.
+fn is_prot(prot: u64) -> bool
+{
+    [
+        0,
+        MAP_READ,
+        MAP_WRITABLE,
+        MAP_EXECUTABLE,
+        MAP_READ | MAP_WRITABLE,
+        MAP_READ | MAP_EXECUTABLE,
+    ]
+    .contains(&prot)
+}
+
+/// The two words of a range.
+fn range_words(range: PageRange) -> (u64, u64)
+{
+    (range.base, range.len)
+}
+
+/// [`decode_grant`] takes one word: 1 to `u32::MAX` pages, and the two flag
+/// bits 32 and 33.
+fn grant_request_holds(words: &[u64])
+{
+    let expected = match *words
+    {
+        [word] if word % (1 << 32) != 0 && word < 1 << 34 =>
+        {
+            Some((word % (1 << 32), word / (1 << 32)))
+        }
+        _ => None,
+    };
+    let got = decode_grant(words).map(|g| (u64::from(g.pages), u64::from(g.flags)));
+    assert_eq!(got, expected, "a grant request was misread");
+}
+
+/// [`decode_register_process`] takes three words whose flags are defined, and
+/// reads the max only with `REGISTER_MAX`.
+fn process_request_holds(words: &[u64])
+{
+    let expected = match *words
+    {
+        [flags, parent, max] if flags & !REGISTER_FLAGS == 0 =>
+        {
+            let max = (flags & memmgr_labels::REGISTER_MAX != 0).then_some(max);
+            Some((flags, parent, max, register_rights(flags)))
+        }
+        _ => None,
+    };
+    let got = decode_register_process(words).map(|r| (r.flags, r.parent, r.max, Some(r.rights)));
+    assert_eq!(got, expected, "a process registration was misread");
+}
+
+/// [`decode_range`] takes two words, whole pages; [`decode_shrink`] those of
+/// them whose length is whole chunks.
+fn range_requests_hold(words: &[u64])
+{
+    let expected = match *words
+    {
+        [base, len] if whole_pages(base, len) => Some((base, len)),
+        _ => None,
+    };
+    assert_eq!(
+        decode_range(words).map(range_words),
+        expected,
+        "a range request was misread"
+    );
+    assert_eq!(
+        decode_shrink(words).map(range_words),
+        expected.filter(|&(_, len)| len % memmgr_labels::DEMAND_CHUNK_BYTES == 0),
+        "a shrink request was misread"
+    );
+}
+
+/// [`decode_region`] takes four words: whole pages, a protection and the flag
+/// bits 0 (committed) and 1 (not evicted).
+fn region_request_holds(words: &[u64])
+{
+    let expected = match *words
+    {
+        [base, len, prot, flags] if whole_pages(base, len) && is_prot(prot) && flags < 4 =>
+        {
+            Some((base, len, prot, flags % 2 == 1, flags >= 2))
+        }
+        _ => None,
+    };
+    let got =
+        decode_region(words).map(|r| (r.range.base, r.range.len, r.prot, r.commit, r.no_evict));
+    assert_eq!(got, expected, "a region request was misread");
+}
+
+/// [`decode_attach`] takes five words: whole pages, a protection, an object
+/// page and the flag bit 0 (private), with write only when private and execute
+/// only with an object.
+fn attach_request_holds(words: &[u64], caps: usize)
+{
+    let expected = match *words
+    {
+        [base, len, prot, first, flags]
+            if whole_pages(base, len)
+                && is_prot(prot)
+                && flags < 2
+                && (flags == 1 || prot & MAP_WRITABLE == 0)
+                && (caps != 0 || prot & MAP_EXECUTABLE == 0) =>
+        {
+            Some((base, len, prot, first, flags == 1))
+        }
+        _ => None,
+    };
+    let got = decode_attach(words, caps)
+        .map(|a| (a.range.base, a.range.len, a.prot, a.first_page, a.private));
+    assert_eq!(got, expected, "an attachment request was misread");
+}
+
+/// [`decode_process_range`] takes a process, any address and a length that is
+/// not 0 and ends in the address space; [`decode_residency`] a process, whole
+/// pages and a node as its number and one; [`decode_no_lend`] any two words.
+fn process_range_requests_hold(words: &[u64])
+{
+    let expected = match *words
+    {
+        [process, va, len]
+            if len != 0 && u128::from(va).saturating_add(u128::from(len)) < 1 << 64 =>
+        {
+            Some((process, va, len))
+        }
+        _ => None,
+    };
+    let got = decode_process_range(words).map(|r| (r.process, r.va, r.end.wrapping_sub(r.va)));
+    assert_eq!(got, expected, "a process range was misread");
+
+    let expected = match *words
+    {
+        [process, base, len, node] if whole_pages(base, len) => Some((process, base, len, node)),
+        _ => None,
+    };
+    let got = decode_residency(words).map(|r| {
+        let node = r.node.map_or(0, |node| node.wrapping_add(1));
+        (r.process, r.range.base, r.range.len, node)
+    });
+    assert_eq!(got, expected, "a residency query was misread");
+
+    let expected = <[u64; 2]>::try_from(words).ok();
+    let got = decode_no_lend(words).map(|r| [r.process, r.from]);
+    assert_eq!(got, expected, "a no-lend request was misread");
+}
+
+/// [`decode_register_pressure`] takes two words of 32 bits, the first not 0;
+/// [`decode_event_bits`] one word that is not 0.
+fn event_requests_hold(words: &[u64])
+{
+    let expected = match *words
+    {
+        [level, draw] if level != 0 && (level | draw) >> 32 == 0 => Some((level, draw)),
+        _ => None,
+    };
+    let got = decode_register_pressure(words).map(|r| (u64::from(r.level), u64::from(r.draw_room)));
+    assert_eq!(got, expected, "a pressure registration was misread");
+
+    let expected = match *words
+    {
+        [bits] if bits != 0 => Some(bits),
+        _ => None,
+    };
+    let got = decode_event_bits(words).map(core::num::NonZeroU64::get);
+    assert_eq!(got, expected, "an event registration was misread");
+}
+
+/// [`decode_sub_node`] takes a max and the flag bit 0 (in the reserve);
+/// [`decode_reclaim`] a floor and a weight from `NODE_WEIGHT_MIN` to
+/// `NODE_WEIGHT_MAX`.
+fn node_requests_hold(words: &[u64])
+{
+    let expected = match *words
+    {
+        [max, flags] if flags < 2 => Some((max, flags == 1)),
+        _ => None,
+    };
+    let got = decode_sub_node(words).map(|r| (r.max, r.reserve));
+    assert_eq!(got, expected, "a sub-node request was misread");
+
+    let least = u64::from(memmgr_labels::NODE_WEIGHT_MIN);
+    let most = u64::from(memmgr_labels::NODE_WEIGHT_MAX);
+    let expected = match *words
+    {
+        [floor, weight] if weight >= least && weight <= most => Some((floor, weight)),
+        _ => None,
+    };
+    let got = decode_reclaim(words).map(|r| (r.floor, u64::from(r.weight)));
+    assert_eq!(got, expected, "a reclaim request was misread");
+}
+
+/// [`decode_swap_register`] takes a slot count that is not 0 and, with a
+/// second capability, bits that are not 0, which it reads only then;
+/// [`decode_swap_done`] a slot of 32 bits and a status, 0 for written.
+fn swap_requests_hold(words: &[u64], caps: usize)
+{
+    let expected = match *words
+    {
+        [slots, _] if slots != 0 && caps < 2 => Some((slots, 0)),
+        [slots, bits] if slots != 0 && bits != 0 => Some((slots, bits)),
+        _ => None,
+    };
+    let got = decode_swap_register(words, caps)
+        .map(|r| (r.slots, r.want_bits.map_or(0, core::num::NonZeroU64::get)));
+    assert_eq!(got, expected, "a swap registration was misread");
+
+    let expected = match *words
+    {
+        [slot, status] if slot >> 32 == 0 => Some((slot, status == 0)),
+        _ => None,
+    };
+    let got = decode_swap_done(words).map(|r| (u64::from(r.slot), r.written));
+    assert_eq!(got, expected, "a swap completion was misread");
+}
+
+/// [`decode_page_fault`] takes three words or more, the first the kind of a
+/// page fault, and reads the second and the third.
+fn page_fault_holds(words: &[u64])
+{
+    let expected = (words.len() >= 3 && words.first() == Some(&FAULT_KIND_VM)).then(|| {
+        let at = |i: usize| words.get(i).copied().unwrap_or_default();
+        (at(1), at(2))
+    });
+    let got = decode_page_fault(words).map(|f| (f.va, f.access));
+    assert_eq!(got, expected, "a page fault was misread");
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -590,5 +849,48 @@ mod tests
                 "no seed is refused {refusal:?}"
             );
         }
+    }
+
+    // Defect caught: seeds that no longer reach past the checks of a decoder of
+    // memmgr's requests of a fixed length, so the search starts from a request
+    // each refuses.
+    #[test]
+    fn the_seeds_reach_each_decoder_of_a_fixed_request()
+    {
+        use crate::memmgr_requests::{
+            decode_attach, decode_event_bits, decode_grant, decode_no_lend, decode_page_fault,
+            decode_process_range, decode_range, decode_reclaim, decode_region,
+            decode_register_pressure, decode_register_process, decode_residency, decode_shrink,
+            decode_sub_node, decode_swap_done, decode_swap_register,
+        };
+        let messages = seed_messages();
+        let reaches =
+            |f: &dyn Fn(&[u64], usize) -> bool| messages.iter().any(|(m, d)| f(d, m.caps().len()));
+        assert!(reaches(&|d, _| decode_grant(d).is_some()));
+        assert!(reaches(
+            &|d, _| decode_register_process(d).is_some_and(|r| r.max.is_some())
+        ));
+        assert!(reaches(&|d, _| decode_range(d).is_some()));
+        assert!(reaches(&|d, _| decode_shrink(d).is_some()));
+        assert!(reaches(&|d, _| decode_region(d).is_some_and(|r| r.commit)));
+        assert!(reaches(
+            &|d, caps| decode_attach(d, caps).is_some_and(|a| a.private)
+        ));
+        assert!(reaches(&|d, _| decode_process_range(d).is_some()));
+        assert!(reaches(
+            &|d, _| decode_residency(d).is_some_and(|r| r.node.is_some())
+        ));
+        assert!(reaches(&|d, _| decode_no_lend(d).is_some()));
+        assert!(reaches(&|d, _| decode_register_pressure(d).is_some()));
+        assert!(reaches(&|d, _| decode_event_bits(d).is_some()));
+        assert!(reaches(
+            &|d, _| decode_sub_node(d).is_some_and(|r| r.reserve)
+        ));
+        assert!(reaches(&|d, _| decode_reclaim(d).is_some()));
+        assert!(reaches(
+            &|d, caps| decode_swap_register(d, caps).is_some_and(|r| r.want_bits.is_some())
+        ));
+        assert!(reaches(&|d, _| decode_swap_done(d).is_some()));
+        assert!(reaches(&|d, _| decode_page_fault(d).is_some()));
     }
 }

@@ -25,7 +25,7 @@ use super::derivation::{
     MAX_REPARENT_EDITS, link_child, reparent_children, resolve_slot, unlink_node,
 };
 use super::object::KernelObjectHeader;
-use super::slot::{CapTag, SlotId};
+use super::slot::SlotId;
 
 /// A move whose child migration has not finished: both slots are live and
 /// pinned, the destination hangs under the source as its derivation child
@@ -306,14 +306,14 @@ pub fn move_cap_drive(mv: CapMove) -> MoveStep
 /// Caller must hold `DERIVATION_LOCK` for writing.
 unsafe fn drive_batch(mv: &CapMove, batches: &mut u32, backstop: u32) -> MoveStep
 {
-    // SAFETY: caller contract; `live` resolves through the registry.
+    // SAFETY: caller contract.
     let src_live = unsafe { live(mv.src, mv.src_gen, mv.object) };
-    // SAFETY: caller contract; `live` resolves through the registry.
+    // SAFETY: caller contract.
     let dst_live = unsafe { live(mv.dst, mv.dst_gen, mv.object) };
     match (src_live, dst_live)
     {
-        (false, false) => MoveStep::Lost(SyscallError::InvalidCapability),
-        (false, true) =>
+        (None, None) => MoveStep::Lost(SyscallError::InvalidCapability),
+        (None, Some(dst)) =>
         {
             // Whoever took the source — an ancestor's revoke (after hoisting the
             // destination out from under it), or the teardown of the source's
@@ -321,33 +321,33 @@ unsafe fn drive_batch(mv: &CapMove, batches: &mut u32, backstop: u32) -> MoveSte
             // remaining children under the source's parent) — releases the
             // reference it holds; the destination is the capability now.
             // SAFETY: caller contract; dst resolved live.
-            unsafe { unpin(mv.dst) };
+            unsafe { unpin(dst) };
             MoveStep::Done {
                 handle: mv.handle,
                 release: None,
             }
         }
-        (true, false) =>
+        (Some(src), None) =>
         {
             // SAFETY: caller contract; src resolved live.
-            unsafe { unpin(mv.src) };
+            unsafe { unpin(src) };
             MoveStep::Lost(SyscallError::InvalidState)
         }
-        (true, true) =>
+        (Some(src), Some(dst)) =>
         {
             // The backstop below ends the move once the count reaches it.
             *batches = batches.saturating_add(1);
             // SAFETY: caller contract; both slots live and pinned.
-            let step = unsafe { move_cap_step(mv) };
+            let step = unsafe { move_cap_step(&CapMove { src, dst, ..*mv }) };
             if let MoveStep::Pending(_) = step
                 && *batches >= backstop
             {
                 // Liveness backstop: leave the destination where the step
                 // re-linked it, as a derived child of the source.
                 // SAFETY: caller contract; source slot live.
-                unsafe { unpin(mv.src) };
+                unsafe { unpin(src) };
                 // SAFETY: caller contract; destination slot live.
-                unsafe { unpin(mv.dst) };
+                unsafe { unpin(dst) };
                 return MoveStep::Abandoned { handle: mv.handle };
             }
             step
@@ -511,29 +511,31 @@ unsafe fn free_source(mv: &CapMove) -> bool
     true
 }
 
-/// Whether `id` still holds the capability the move is relocating: occupied,
-/// same generation, same object, and its `CSpace` not draining. A slot of a
-/// `CSpace` whose teardown drain has begun counts as gone, so the move takes
-/// no capability into or out of it (core/kernel/docs/capability-internals.md
-/// § Move).
+/// The slot `id`, while it still holds the capability the move is relocating:
+/// occupied, same generation, same object, and its `CSpace` not draining. A
+/// slot of a `CSpace` whose teardown drain has begun counts as gone, so the
+/// move takes no capability into or out of it
+/// (core/kernel/docs/capability-internals.md § Move).
+///
+/// A hold works on the slot by the name this returns, whose index is masked by
+/// the checks ([`CSpace::live_slot`]), and not by the name an earlier hold
+/// saved: the slot can have been freed and filled again since.
 ///
 /// # Safety
 ///
 /// Caller must hold `DERIVATION_LOCK`.
-unsafe fn live(id: SlotId, generation: u32, object: NonNull<KernelObjectHeader>) -> bool
+unsafe fn live(id: SlotId, generation: u32, object: NonNull<KernelObjectHeader>) -> Option<SlotId>
 {
+    let cs = super::lookup_cspace(id.cspace_id, id.epoch)?;
     // SAFETY: a registry-resolved `CSpace` stays allocated while
-    // DERIVATION_LOCK is held (caller contract); the flag is atomic.
-    let draining = super::lookup_cspace(id.cspace_id, id.epoch)
-        .is_none_or(|cs| unsafe { (*cs).is_draining() });
-    if draining
+    // DERIVATION_LOCK is held (caller contract).
+    let cs = unsafe { &*cs };
+    if cs.is_draining()
     {
-        return false;
+        return None;
     }
-    // SAFETY: caller contract.
-    unsafe { resolve_slot(id) }.is_some_and(|s| {
-        s.tag() != CapTag::Null && s.generation() == generation && s.object() == Some(object)
-    })
+    let (index, slot) = cs.live_slot(syscall::cap_handle_encode(id.index.get(), generation))?;
+    (slot.object() == Some(object)).then_some(SlotId { index, ..id })
 }
 
 /// Clear the in-flight pin on `id` if it resolves.
@@ -951,6 +953,15 @@ mod tests
         let dst = dst_of(ID_B, mv.handle());
         revoke_takes_source(a, root, src, dst);
         assert_eq!(refcount(obj), 1, "only the destination's reference remains");
+        // Another capability to the object fills the freed slot.
+        let refill = occupy(a, ID_A);
+        assert_eq!(refill, src, "the freed slot is handed out next");
+        // SAFETY: single-threaded test ownership of the leaked CSpace.
+        unsafe {
+            (*a).slot(refill.index.get())
+                .expect("refilled slot")
+                .set_object(obj);
+        };
 
         let step = move_cap_drive(mv);
         assert!(
@@ -961,6 +972,9 @@ mod tests
         let d = snap(dst).expect("destination live");
         assert!(!d.pinned);
         assert_eq!(d.parent, Some(root), "left where the revoke hoisted it");
+        let r = snap(refill).expect("the refilled slot is not the source, and stays");
+        assert_eq!(r.object, Some(obj));
+        assert!(!r.pinned);
         crate::cap::unregister_cspace(ID_A);
         crate::cap::unregister_cspace(ID_B);
     }

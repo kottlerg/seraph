@@ -375,11 +375,13 @@ the apps the case names, each from its own `RESOLVE_APP`. Each case has a job of
   there, and launches a child of `test.seraph.nested` running `scratch-member` on its job badge with
   the working directory `/scratch/d`, which the view service accepts on a launch view's badge. It
   passes usertest a cap on `/scratch/d` in a call, which usertest holds while that process waits on
-  it: a lookup of `keep` in it succeeds, and a child of `test.seraph.asks.none` launched in a job of
-  its own sees `/scratch` empty and writable. Then the child starts, reads `/scratch/shared`, writes
-  and removes `here` in its working directory, finds `viewd.job` in its granted table, and calls the
-  socket. Once the job has ended, within 10 s a lookup of `keep` in the kept cap answers not found:
-  the job's tree ended with the job.
+  it: a lookup of `keep` in it succeeds, usertest makes three FIFOs there, maps the ring of each and
+  removes it, and a child of `test.seraph.asks.none` launched in a job of its own sees `/scratch`
+  empty and writable. Then the child starts, reads `/scratch/shared`, writes and removes `here` in
+  its working directory, finds `viewd.job` in its granted table, and calls the socket. Once the job
+  has ended, within 10 s a lookup of `keep` in the kept cap answers not found: the job's tree ended
+  with the job. The three rings still read as they did, and once usertest unmaps them, within 10 s
+  the node the jobs are charged to holds three pages fewer.
 
 ---
 

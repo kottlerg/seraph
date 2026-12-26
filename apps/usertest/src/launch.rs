@@ -492,6 +492,35 @@ fn jobs_node() -> Result<u64, String>
     }
 }
 
+/// The pages charged to [`jobs_node`] but for its metadata: those of the
+/// jobs' `/scratch`es. memmgr rechecks the pages it holds back while an
+/// address space maps them first (`RELEASE_MEMORY_CAPS` of no grant).
+pub(crate) fn scratch_pages() -> Result<u64, String>
+{
+    let recheck = IpcMessage::builder(memmgr_labels::RELEASE_MEMORY_CAPS)
+        .word(0, 0)
+        .build();
+    let reply = ipc_call(
+        startup_info().memmgr_endpoint,
+        &recheck,
+        "RELEASE_MEMORY_CAPS",
+    )?;
+    if reply.label != memmgr_errors::SUCCESS
+    {
+        return Err(format!("RELEASE_MEMORY_CAPS replied {:#x}", reply.label));
+    }
+    let usage = ipc_call(
+        jobs_node()?,
+        &IpcMessage::new(memmgr_labels::NODE_QUERY_USAGE),
+        "NODE_QUERY_USAGE",
+    )?;
+    if usage.label != memmgr_errors::SUCCESS
+    {
+        return Err(format!("NODE_QUERY_USAGE replied {:#x}", usage.label));
+    }
+    Ok(usage.word(0).saturating_sub(usage.word(6)))
+}
+
 /// A charge-only handle of [`jobs_node`] (`NODE_CHARGE_HANDLE`), for a
 /// `JOB_BADGE` to hand the view service.
 fn job_charge() -> Result<u64, String>

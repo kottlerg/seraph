@@ -12,7 +12,7 @@
 
 use core::fmt::Write as _;
 use ipc::viewd_labels;
-use ipc::{IpcMessage, procmgr_errors, procmgr_labels, viewd_errors};
+use ipc::{IpcMessage, fs_labels, procmgr_errors, procmgr_labels, viewd_errors};
 use std::os::seraph::{current_ipc_buf, namespace_lookup_dir, root_dir_cap};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -20,9 +20,10 @@ use syscall_abi::SyscallError;
 
 use crate::launch::{
     add_volume, call, create_app_with, delete_caps, destroy, expect, ipc_call, job_badge,
-    launch_view, other_job_scratch, paths_of, resolve_app, wait_exit,
+    launch_view, other_job_scratch, paths_of, resolve_app, scratch_pages, wait_exit,
 };
 use crate::report;
+use crate::tmpfs::{self, Caps, End};
 
 /// The label of a child's call for the store directories it creates from;
 /// the answer carries them in order.
@@ -549,13 +550,14 @@ fn nested_in(resolver: u64, job: u64, case: &Nested) -> Result<(), String>
 /// Receive the calls of the `scratch` child `creator` serves: [`DIRECTORIES`],
 /// answered with the store directory of `test.seraph.nested`, and
 /// [`SCRATCH_HELD`], whose cap is left in `kept`; while the child waits for
-/// the answer, the cap holds the job's `keep` and a job of its own has an
-/// empty `/scratch`, and then the call is answered `SUCCESS`. Each wait is
-/// bounded by [`CALL_WAIT_MS`].
-fn serve_scratch(creator: &Creator, resolver: u64, kept: &mut Option<u64>) -> Result<(), String>
+/// the answer, the cap holds the job's `keep`, usertest keeps the rings of
+/// FIFOs it made and removed there mapped ([`keep_rings`]) and a job of its
+/// own has an empty `/scratch`, and then the call is answered `SUCCESS`. Each
+/// wait is bounded by [`CALL_WAIT_MS`].
+fn serve_scratch(creator: &Creator, resolver: u64, kept: &mut Kept) -> Result<(), String>
 {
     let mut directories = false;
-    while kept.is_none()
+    while kept.directory.is_none()
     {
         // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
         let msg =
@@ -586,8 +588,10 @@ fn serve_scratch(creator: &Creator, resolver: u64, kept: &mut Option<u64>) -> Re
                     let _ = answer(&IpcMessage::new(procmgr_errors::INVALID_ARGUMENT));
                     return Err(format!("SCRATCH_HELD carried {} caps", msg.caps().len()));
                 };
-                *kept = Some(cap);
-                let checked = holds_keep(cap).and_then(|()| other_job_scratch(resolver));
+                kept.directory = Some(cap);
+                let checked = holds_keep(cap)
+                    .and_then(|()| keep_rings(cap, &mut kept.rings))
+                    .and_then(|()| other_job_scratch(resolver));
                 let code = if checked.is_ok()
                 {
                     procmgr_errors::SUCCESS
@@ -608,6 +612,85 @@ fn serve_scratch(creator: &Creator, resolver: u64, kept: &mut Option<u64>) -> Re
         }
     }
     Ok(())
+}
+
+/// What [`job_scratch`] keeps of the job's `/scratch/d` past the job.
+#[derive(Default)]
+struct Kept
+{
+    /// The directory cap the job's first process passes.
+    directory: Option<u64>,
+    /// The mapped rings of the FIFOs made and removed in it.
+    rings: Vec<End>,
+}
+
+/// The FIFOs [`keep_rings`] makes.
+const RINGS_KEPT: u8 = 3;
+
+/// Make [`RINGS_KEPT`] FIFOs in `directory`, one after the other, map the
+/// ring of each from its read end, and remove it: `rings` keeps them mapped.
+fn keep_rings(directory: u64, rings: &mut Vec<End>) -> Result<(), String>
+{
+    for _ in 0..RINGS_KEPT
+    {
+        let mut caps = Caps(Vec::new());
+        let name: (&[u8], &[u64]) = (b"ring", &[]);
+        let made = tmpfs::call(
+            directory,
+            fs_labels::FS_MKFIFO,
+            name,
+            "FS_MKFIFO in the job's /scratch/d",
+            &mut caps,
+        )?;
+        let node = made.cap(0, "FS_MKFIFO in the job's /scratch/d")?;
+        rings.push(End::open(node, fs_labels::FS_OPEN_FIFO_READ, &mut caps)?);
+        tmpfs::call(
+            directory,
+            fs_labels::FS_REMOVE,
+            name,
+            "FS_REMOVE of a FIFO in the job's /scratch/d",
+            &mut caps,
+        )?;
+    }
+    Ok(())
+}
+
+/// Once the job is ended, its FIFOs' rings are readable where usertest maps
+/// them, and their pages are charged to the job's node; unmapped, their
+/// charge goes, with no other job started, within [`JOB_END_TIMEOUT`].
+fn rings_go_back(rings: Vec<End>) -> Result<(), String>
+{
+    if !rings.iter().all(End::holds_ring)
+    {
+        return Err("a mapped ring reads other bytes after the job's end".to_string());
+    }
+    let kept = u64::from(RINGS_KEPT);
+    let mapped = scratch_pages()?;
+    let Some(rest) = mapped.checked_sub(kept)
+    else
+    {
+        return Err(format!(
+            "{mapped} pages charged for the jobs' /scratch while {kept} of its rings are mapped"
+        ));
+    };
+    drop(rings);
+    let start = Instant::now();
+    loop
+    {
+        let left = scratch_pages()?;
+        if left <= rest
+        {
+            return Ok(());
+        }
+        if start.elapsed() > JOB_END_TIMEOUT
+        {
+            return Err(format!(
+                "{left} pages stay charged for the jobs' /scratch, not {rest}, once no end maps \
+                 the {kept} rings"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Check `directory` holds the file `keep`.
@@ -1086,23 +1169,25 @@ fn wedged_child(
 /// child with `/scratch/d` as its working directory; the child reads what
 /// the first process wrote and calls the socket. While the child waits, a job
 /// of its own has an empty `/scratch`; once the job has ended, a cap on the
-/// job's `/scratch/d` answers not found.
+/// job's `/scratch/d` answers not found, and the rings of FIFOs removed from
+/// it go back once usertest maps them no more ([`rings_go_back`]).
 fn job_scratch(resolver: u64) -> Result<(), String>
 {
     let job = job_of(resolver, &[])?;
-    let mut kept = None;
-    let verdict = job_scratch_in(resolver, job, &mut kept);
+    let mut kept = Kept::default();
+    let verdict = job_scratch_in(resolver, job, &mut kept)
+        .and_then(|()| rings_go_back(core::mem::take(&mut kept.rings)));
     let _ = syscall::cap_delete(job);
-    if let Some(cap) = kept
+    if let Some(cap) = kept.directory
     {
         let _ = syscall::cap_delete(cap);
     }
     verdict
 }
 
-/// The part of [`job_scratch`] that holds `job`; the directory cap the
-/// first process passes is left in `kept`.
-fn job_scratch_in(resolver: u64, job: u64, kept: &mut Option<u64>) -> Result<(), String>
+/// The part of [`job_scratch`] that holds `job`, up to its end; the
+/// directory cap the first process passes and the rings are left in `kept`.
+fn job_scratch_in(resolver: u64, job: u64, kept: &mut Kept) -> Result<(), String>
 {
     let target = "test.seraph.nested";
     let (directory, pin, seal_hash) = resolve_app(resolver, target)?;
@@ -1124,7 +1209,9 @@ fn job_scratch_in(resolver: u64, job: u64, kept: &mut Option<u64>) -> Result<(),
     }
     exited_clean(handle)?;
     await_job_end(job)?;
-    let cap = (*kept).ok_or_else(|| "the first process passed no directory".to_string())?;
+    let cap = kept
+        .directory
+        .ok_or_else(|| "the first process passed no directory".to_string())?;
     let start = Instant::now();
     loop
     {

@@ -51,8 +51,8 @@ The rules a tree keeps (`services/viewd/tmpfs/src/lib.rs`):
 - **Rename.** An entry is renamed within its directory, onto a name the directory does not hold.
 - **Kinds.** A tree holds directories, files, sockets and FIFOs. A socket or a FIFO holds no
   bytes: its record keeps the object its kernel objects are (§ Sockets and FIFOs), whose pages,
-  one for a socket and two for a FIFO, the tree counts against its page bound. A refused make
-  or renewal takes no page.
+  one for a socket and two for a FIFO, the tree counts against its page bound until the object
+  ends. A refused make or renewal takes no page.
 
 ---
 
@@ -81,7 +81,9 @@ nothing. Each tree store maps its pages into a window of the view service's addr
 leader's `/scratch`; and one of `SCRATCH_PAGES` for each job tree id, reserved when a job first
 takes the id and kept for the view service's life. A node whose max is above its window, or unset,
 is bound by the window instead, and a tree page past it answers `NO_SPACE`, as a tree's own bounds
-do ([docs/limits.md](../../../docs/limits.md) § Other services). A page memmgr refuses for want of
+do ([docs/limits.md](../../../docs/limits.md) § Other services). The ring page of an ended FIFO that
+an end still maps is no page of the tree's or the window's, and the node's max alone bounds it
+(§ Sockets and FIFOs, The end of an object). A page memmgr refuses for want of
 memory answers `OUT_OF_MEMORY` (fs-driver-protocol.md § Refusals: memory, bounds, and failures). The
 tmpfs sessions and their opens are charged to each client's own node, through the charge-only handle
 its `FS_SESSION` carries, as every filesystem driver charges them
@@ -176,9 +178,12 @@ the tree's node as its other pages are.
   before the open answers, and the spent one is ended.
 - **The end of an object.** Removing the node, or renewing its pipe, revokes every cap handed
   out on its objects, deletes them and gives their pages back, so a removed name reaches nobody.
-  A ring page an end still maps stays granted, charged to the tree's node, until no address space
-  maps it (`CAP_INFO_MEMORY_MAPPINGS`), and goes back when the tree next makes or ends an object;
-  revoking a cap leaves its holder's mapping, so an end never faults on its ring.
+  A FIFO's ring page goes back to memmgr with them, as a lent page does, though an end may still
+  map it: revoking a cap leaves its holder's mapping, so an end never faults on its ring, and
+  memmgr keeps the page out of its pool, charged to the tree's node, until no address space maps it
+  ([memory-pool.md](../../memmgr/docs/memory-pool.md#reclamation) § Reclamation). The view service
+  keeps no page, capability or record of an ended object, so what ends keep mapped adds no work to
+  a later request, and the end of a job's tree leaves nothing for another to give back.
 - **The session's end.** The view service creates a socket's endpoint and a FIFO's notifications
   as children of its copy of the tmpfs endpoint, which sessiond derives from the original it keeps
   ([capability-model.md](../../../docs/capability-model.md) § Object Creation). At the session's

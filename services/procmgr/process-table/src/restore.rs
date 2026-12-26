@@ -19,11 +19,11 @@ use alloc::vec::Vec;
 use ipc::memmgr_labels::{self, DEMAND_CHUNK_BYTES, FILL_CHUNKS};
 use ipc::procmgr_labels::ArgvEnvHeader;
 use ipc::procmgr_snapshot::{
-    Checkpoint, Header, Image, REGION_COMMIT, REGION_DEMAND, REGION_NO_EVICT, REGION_PRIVATE,
-    REGION_ZERO, RUN_ZERO, RegionEntry, Run, SNAPSHOT_CHECKPOINT, SNAPSHOT_COMPLETE,
-    checkpoint_offset,
+    CHECKPOINT_BYTES, Checkpoint, Header, Image, REGION_COMMIT, REGION_DEMAND, REGION_NO_EVICT,
+    REGION_PRIVATE, REGION_ZERO, RUN_ZERO, RegionEntry, Run, SNAPSHOT_CHECKPOINT,
+    SNAPSHOT_COMPLETE, checkpoint_offset, layout_pages,
 };
-use syscall_abi::{PAGE_RUN_EXECUTE, PAGE_SIZE};
+use syscall_abi::{MAP_EXECUTABLE, PAGE_RUN_EXECUTE, PAGE_SIZE};
 
 /// Pages of one demand chunk, the unit a `FILL_REGION` mask names pages of.
 const CHUNK_PAGES: u64 = DEMAND_CHUNK_BYTES / PAGE_SIZE;
@@ -52,6 +52,42 @@ pub fn checkpoint_header(page: &[u8]) -> Option<Header>
     let header = Header::decode(page)?;
     let needed = SNAPSHOT_COMPLETE | SNAPSHOT_CHECKPOINT;
     (header.flags & needed == needed).then_some(header)
+}
+
+/// Where a restore finds the parts of a checkpoint's layout it reads: the
+/// thread records between them are left where they are, since a restored
+/// process starts at its restore entry
+/// (docs/checkpoint-restore.md § Restore creation), so what procmgr reads of
+/// a layout is bounded by `ipc::procmgr_snapshot::ENTRIES_MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parts
+{
+    /// Pages from the object's first that hold the header, the regions and
+    /// the runs.
+    pub entry_pages: u64,
+    /// The page the checkpoint section starts in.
+    pub section_page: u64,
+    /// The section's offset in that page.
+    pub section_offset: usize,
+    /// Pages the section lies in, 1 or 2.
+    pub section_pages: u64,
+}
+
+/// The [`Parts`] of the layout `header` heads; `None` on overflow, which no
+/// header [`checkpoint_header`] took gives.
+#[must_use]
+pub fn layout_parts(header: &Header) -> Option<Parts>
+{
+    let entries = header.region_count.checked_add(header.run_count)?;
+    let at = checkpoint_offset(entries, header.thread_bytes)? as u64;
+    let section_page = at / PAGE_SIZE;
+    let end = at.checked_add(CHECKPOINT_BYTES as u64)?;
+    Some(Parts {
+        entry_pages: layout_pages(entries, 0)?,
+        section_page,
+        section_offset: usize::try_from(at % PAGE_SIZE).ok()?,
+        section_pages: end.div_ceil(PAGE_SIZE).checked_sub(section_page)?,
+    })
 }
 
 /// Why [`Layout::decode`] decoded no layout.
@@ -182,16 +218,17 @@ fn ascending(spans: impl Iterator<Item = (u64, u64)>) -> bool
 
 impl Layout
 {
-    /// Decode the layout `bytes`, the object's first
-    /// [`Header::layout_pages`] pages, whose header is `header`
-    /// ([`checkpoint_header`]).
+    /// Decode the layout whose header is `header` ([`checkpoint_header`]) from
+    /// its regions and runs in `bytes`, the object's first
+    /// [`Parts::entry_pages`] pages, and its checkpoint section, which starts
+    /// `section`.
     ///
     /// # Errors
-    /// [`DecodeError::Malformed`] when an entry or the checkpoint section is
-    /// not all in `bytes`, or the regions or runs are not each ascending
-    /// spans apart from one another; [`DecodeError::OutOfMemory`] when the
-    /// heap refuses their room.
-    pub fn decode(bytes: &[u8], header: Header) -> Result<Self, DecodeError>
+    /// [`DecodeError::Malformed`] when an entry is not all in `bytes`, the
+    /// checkpoint section is not all in `section`, or the regions or runs are
+    /// not each ascending spans apart from one another;
+    /// [`DecodeError::OutOfMemory`] when the heap refuses their room.
+    pub fn decode(bytes: &[u8], section: &[u8], header: Header) -> Result<Self, DecodeError>
     {
         let region_n = usize::try_from(header.region_count).map_err(|_| DecodeError::Malformed)?;
         let run_n = usize::try_from(header.run_count).map_err(|_| DecodeError::Malformed)?;
@@ -207,13 +244,7 @@ impl Layout
         {
             runs.push(Run::decode(bytes, header.region_count, i).ok_or(DecodeError::Malformed)?);
         }
-        let entries = header
-            .region_count
-            .checked_add(header.run_count)
-            .ok_or(DecodeError::Malformed)?;
-        let checkpoint = checkpoint_offset(entries, header.thread_bytes)
-            .and_then(|at| Checkpoint::decode(bytes, at))
-            .ok_or(DecodeError::Malformed)?;
+        let checkpoint = Checkpoint::decode(section, 0).ok_or(DecodeError::Malformed)?;
         if !ascending(regions.iter().map(|r| (r.va, r.pages)))
             || !ascending(runs.iter().map(|r| (r.va, r.pages)))
         {
@@ -227,14 +258,21 @@ impl Layout
         })
     }
 
-    /// Whether the checkpoint is of the verified body `image` and every
+    /// Whether the checkpoint is of the verified body `image` and no
+    /// executable byte of the restored process comes from the snapshot: every
     /// executable run lies in one of the `text` spans (`[start, end)`), the
     /// pages of the image's executable segments at the checkpoint's load
-    /// bias, so no executable byte comes from the snapshot.
+    /// bias, and no region that is made again ([`Layout::remake`]) is
+    /// executable, since its fills ([`Layout::fills`]) would put the
+    /// snapshot's bytes there, over the image's own where the two overlap.
     #[must_use]
     pub fn binds(&self, image: Image, text: &[(u64, u64)]) -> bool
     {
         self.checkpoint.image == image
+            && !self
+                .regions
+                .iter()
+                .any(|region| region.flags & MAP_EXECUTABLE != 0 && Self::remake(region).is_some())
             && self
                 .runs
                 .iter()
@@ -383,19 +421,24 @@ impl Layout
         }
     }
 
-    /// The `FILL_REGION` requests that back every page the snapshot holds
-    /// bytes of in a region made again that a fill can back: a demand
-    /// region, or a private attachment of the zero object. Each chunk lies
-    /// `DEMAND_CHUNK_BYTES` apart from its region's base, a request names at
-    /// most `FILL_CHUNKS` in ascending order, and its named pages' object
-    /// pages follow one another: a page whose object page does not follow the
-    /// one before starts a new request. A zero run stays unbacked.
+    /// Hand `send` the `FILL_REGION` requests that back every page the
+    /// snapshot holds bytes of in a region made again that a fill can back: a
+    /// demand region, or a private attachment of the zero object. Each chunk
+    /// lies a multiple of `DEMAND_CHUNK_BYTES` from its region's base, a
+    /// request names at most `FILL_CHUNKS` in ascending order, and its named
+    /// pages' object pages follow one another: a page whose object page does
+    /// not follow the one before starts a new request. A zero run stays
+    /// unbacked.
     ///
     /// # Errors
-    /// The heap's refusal of the requests' room.
-    pub fn fills(&self) -> Result<Vec<Fill>, TryReserveError>
+    /// The first error `send` returns, no request being handed out after it.
+    pub fn fills<E>(&self, send: impl FnMut(&Fill) -> Result<(), E>) -> Result<(), E>
     {
-        let mut out = Fills::default();
+        let mut out = Fills {
+            send,
+            current: None,
+            next: 0,
+        };
         for region in &self.regions
         {
             let fillable = match Self::remake(region)
@@ -429,25 +472,24 @@ impl Layout
                 }
             }
         }
-        out.finish()
+        out.hand_out()
     }
 }
 
-/// The builder of [`Layout::fills`]: the requests made, the one being
+/// The builder of [`Layout::fills`]: what takes the requests, the one being
 /// filled, and the object page its next named page must take.
-#[derive(Default)]
-struct Fills
+struct Fills<F>
 {
-    done: Vec<Fill>,
+    send: F,
     current: Option<Fill>,
     next: u64,
 }
 
-impl Fills
+impl<E, F: FnMut(&Fill) -> Result<(), E>> Fills<F>
 {
     /// Name every page of `run`, a run with bytes inside the region
     /// `[base, end)`, in address order.
-    fn push_run(&mut self, base: u64, end: u64, run: &Run) -> Result<(), TryReserveError>
+    fn push_run(&mut self, base: u64, end: u64, run: &Run) -> Result<(), E>
     {
         for page in 0..run.pages
         {
@@ -468,7 +510,7 @@ impl Fills
 
     /// Name the page `bit` of the chunk at `chunk`, taking object page
     /// `object_page`; pages are pushed in ascending address order.
-    fn push(&mut self, chunk: u64, bit: u16, object_page: u64) -> Result<(), TryReserveError>
+    fn push(&mut self, chunk: u64, bit: u16, object_page: u64) -> Result<(), E>
     {
         if let Some(fill) = self.current.as_mut()
             && self.next == object_page
@@ -489,11 +531,7 @@ impl Fills
                 return Ok(());
             }
         }
-        if let Some(fill) = self.current.take()
-        {
-            self.done.try_reserve(1)?;
-            self.done.push(fill);
-        }
+        self.hand_out()?;
         let mut chunks = [(0, 0); MAX_CHUNKS];
         if let Some(slot) = chunks.first_mut()
         {
@@ -508,15 +546,12 @@ impl Fills
         Ok(())
     }
 
-    /// The requests, the last one included.
-    fn finish(mut self) -> Result<Vec<Fill>, TryReserveError>
+    /// Hand out the request being filled, if there is one.
+    fn hand_out(&mut self) -> Result<(), E>
     {
-        if let Some(fill) = self.current.take()
-        {
-            self.done.try_reserve(1)?;
-            self.done.push(fill);
-        }
-        Ok(self.done)
+        self.current
+            .take()
+            .map_or(Ok(()), |fill| (self.send)(&fill))
     }
 }
 
@@ -526,8 +561,8 @@ mod tests
     use super::*;
     use alloc::vec;
     use ipc::procmgr_snapshot::{
-        CHECKPOINT_BYTES, NO_OBJECT_PAGE, REGION_CLASS_SHIFT, REGION_IMAGE, REGION_OBJECT,
-        RUN_ABSENT, RUN_IMAGE, SNAPSHOT_IMAGE,
+        HEADER_BYTES, NO_OBJECT_PAGE, REGION_CLASS_SHIFT, REGION_IMAGE, REGION_OBJECT, RUN_ABSENT,
+        RUN_IMAGE, SNAPSHOT_IMAGE,
     };
     use syscall_abi::{PAGE_RUN_NO_COPY, PAGE_RUN_READ, PAGE_RUN_WRITE};
 
@@ -605,6 +640,18 @@ mod tests
         }
     }
 
+    /// The requests [`Layout::fills`] hands out.
+    fn fills_of(layout: &Layout) -> Vec<Fill>
+    {
+        let mut out = Vec::new();
+        let sent: Result<(), ()> = layout.fills(|fill| {
+            out.push(*fill);
+            Ok(())
+        });
+        assert_eq!(sent, Ok(()));
+        out
+    }
+
     /// The layout page of `regions` and `runs` with the checkpoint section,
     /// under a header with `flags`.
     fn encoded(regions: &[RegionEntry], runs: &[Run], flags: u64) -> (Vec<u8>, Header)
@@ -623,6 +670,15 @@ mod tests
         let at = checkpoint_offset((regions.len() + runs.len()) as u64, 0).unwrap();
         checkpoint().encode(&mut bytes, at).unwrap();
         (bytes, h)
+    }
+
+    /// The layout `bytes` holds under the header `h`, its parts found as a
+    /// restore finds them.
+    fn decoded(bytes: &[u8], h: Header) -> Result<Layout, DecodeError>
+    {
+        let parts = layout_parts(&h).unwrap();
+        let at = usize::try_from(parts.section_page * P).unwrap() + parts.section_offset;
+        Layout::decode(bytes, &bytes[at..], h)
     }
 
     // Defect guarded: a restore from a debugger's `SNAPSHOT`, or from a
@@ -650,7 +706,7 @@ mod tests
             run(0x10_2000, 30, RW | RUN_ZERO, NO_OBJECT_PAGE),
         ];
         let (bytes, h) = encoded(&regions, &runs, SNAPSHOT_COMPLETE | SNAPSHOT_CHECKPOINT);
-        let l = Layout::decode(&bytes, h).unwrap();
+        let l = decoded(&bytes, h).unwrap();
         assert_eq!(
             (l.regions.as_slice(), l.runs.as_slice()),
             (&regions[..], &runs[..])
@@ -658,10 +714,41 @@ mod tests
         assert_eq!(l.checkpoint, checkpoint());
         // The checkpoint section must be in the bytes.
         let cut = checkpoint_offset(3, 0).unwrap() + CHECKPOINT_BYTES - 1;
+        assert_eq!(decoded(&bytes[..cut], h), Err(DecodeError::Malformed));
+    }
+
+    // Defect guarded: a restore that reads thread records it does not use, or
+    // a section across two pages by its first alone.
+    #[test]
+    fn a_layouts_parts_leave_out_its_thread_records()
+    {
+        let mut h = header(1, 2, SNAPSHOT_COMPLETE | SNAPSHOT_CHECKPOINT);
+        let at = HEADER_BYTES + 3 * 32;
         assert_eq!(
-            Layout::decode(&bytes[..cut], h),
-            Err(DecodeError::Malformed)
+            layout_parts(&h),
+            Some(Parts {
+                entry_pages: 1,
+                section_page: 0,
+                section_offset: at,
+                section_pages: 1,
+            })
         );
+        // The section's first word ends the page after 9 pages of records.
+        h.thread_bytes = 10 * P - 8 - at as u64;
+        assert_eq!(
+            layout_parts(&h),
+            Some(Parts {
+                entry_pages: 1,
+                section_page: 9,
+                section_offset: usize::try_from(P).unwrap() - 8,
+                section_pages: 2,
+            })
+        );
+        // 123 entries fill the first page to its last bytes.
+        h.run_count = 123;
+        assert_eq!(layout_parts(&h).unwrap().entry_pages, 2);
+        h.thread_bytes = u64::MAX;
+        assert_eq!(layout_parts(&h), None);
     }
 
     // Defect guarded: overlapping or unordered runs, which the span lookup's
@@ -672,19 +759,19 @@ mod tests
         let flags = SNAPSHOT_COMPLETE | SNAPSHOT_CHECKPOINT;
         let overlapping = [run(0x10_0000, 2, RW, 1), run(0x10_1000, 1, RW, 3)];
         let (bytes, h) = encoded(&[], &overlapping, flags);
-        assert_eq!(Layout::decode(&bytes, h), Err(DecodeError::Malformed));
+        assert_eq!(decoded(&bytes, h), Err(DecodeError::Malformed));
         let unordered = [run(0x20_0000, 1, RW, 1), run(0x10_0000, 1, RW, 2)];
         let (bytes, h) = encoded(&[], &unordered, flags);
-        assert_eq!(Layout::decode(&bytes, h), Err(DecodeError::Malformed));
+        assert_eq!(decoded(&bytes, h), Err(DecodeError::Malformed));
         let empty = [run(0x10_0000, 0, RW, 1)];
         let (bytes, h) = encoded(&[], &empty, flags);
-        assert_eq!(Layout::decode(&bytes, h), Err(DecodeError::Malformed));
+        assert_eq!(decoded(&bytes, h), Err(DecodeError::Malformed));
         let regions = [
             region(0x10_0000, 4, REGION_DEMAND, 0),
             region(0x10_2000, 4, REGION_DEMAND, 0),
         ];
         let (bytes, h) = encoded(&regions, &[], flags);
-        assert_eq!(Layout::decode(&bytes, h), Err(DecodeError::Malformed));
+        assert_eq!(decoded(&bytes, h), Err(DecodeError::Malformed));
     }
 
     // Defect guarded: a restore that takes an executable byte from the
@@ -713,6 +800,36 @@ mod tests
         assert!(!past.binds(IMG, &text));
         let outside = layout(&[], &[run(0x6000_0000, 1, RX, 1)]);
         assert!(!outside.binds(IMG, &text));
+    }
+
+    // Defect guarded: a region the restore makes again over the image's text,
+    // whose fill puts the snapshot's bytes where procmgr verified the body.
+    // Its runs lie in the text, so only the region tells it from the image.
+    #[test]
+    fn a_checkpoint_with_an_executable_region_of_its_own_is_not_bound()
+    {
+        let text = [(0x4000_0000, 0x4000_4000)];
+        let runs = [
+            run(0x4000_0000, 1, RX | RUN_IMAGE, 0),
+            run(0x4000_1000, 1, RX, 1),
+            run(0x4000_2000, 2, RX | RUN_IMAGE, 2),
+        ];
+        let executable = |class| {
+            let mut entry = region(0x4000_1000, 1, class, 0);
+            entry.flags = (entry.flags & !REGION_PROT_MASK) | RX;
+            entry
+        };
+        assert!(!layout(&[executable(REGION_DEMAND)], &runs).binds(IMG, &text));
+        // An executable attachment of the zero object, which memmgr makes
+        // none of, is refused the same way.
+        assert!(!layout(&[executable(REGION_ZERO)], &runs).binds(IMG, &text));
+        // One without a run, whose first fetch would back it.
+        assert!(!layout(&[executable(REGION_DEMAND)], &[]).binds(IMG, &text));
+        // The image's own attachment is executable and is not made again, and
+        // a region that carries no execute bit runs nothing.
+        assert!(layout(&[executable(REGION_IMAGE)], &runs).binds(IMG, &text));
+        let data = region(0x5000_0000, 2, REGION_DEMAND, 0);
+        assert!(layout(&[data], &[run(0x5000_0000, 2, RW, 1)]).binds(IMG, &text));
     }
 
     #[test]
@@ -843,7 +960,7 @@ mod tests
             run(base + 65 * P, 1, RW | RUN_ZERO, NO_OBJECT_PAGE),
             run(base + 66 * P, 1, RW, 20),
         ];
-        let fills = layout(&regions, &runs).fills().unwrap();
+        let fills = fills_of(&layout(&regions, &runs));
         assert_eq!(fills.len(), 3);
         let chunk = |i: u64| base + i * DEMAND_CHUNK_BYTES;
         // Pages 0-1, 16, 47 and 48 take object pages 5 to 9 in order over
@@ -868,6 +985,19 @@ mod tests
     }
 
     #[test]
+    fn a_refused_request_ends_the_fills()
+    {
+        let regions = [region(0x10_0000, 16, REGION_DEMAND, 0)];
+        let runs = [run(0x10_0000, 1, RW, 1), run(0x10_2000, 1, RW, 5)];
+        let mut sent = 0;
+        let ended = layout(&regions, &runs).fills(|_| {
+            sent += 1;
+            Err(sent)
+        });
+        assert_eq!((ended, sent), (Err(1), 1));
+    }
+
+    #[test]
     fn a_request_names_at_most_fill_chunks_chunks()
     {
         let regions = [region(0, 16 * 6, REGION_DEMAND, 0)];
@@ -880,7 +1010,7 @@ mod tests
             runs_with_gaps.push(*r);
             runs_with_gaps.push(run(r.va + P, 15, RW | RUN_ZERO, NO_OBJECT_PAGE));
         }
-        let fills = layout(&regions, &runs_with_gaps).fills().unwrap();
+        let fills = fills_of(&layout(&regions, &runs_with_gaps));
         assert_eq!(fills.len(), 2);
         assert_eq!(fills[0].chunks().len(), MAX_CHUNKS);
         assert_eq!((fills[1].first, fills[1].chunks().len()), (104, 2));
@@ -905,7 +1035,7 @@ mod tests
             run(0x40_0000, 1, RW, 4),
             run(0x50_0000, 1, RW, 5),
         ];
-        let fills = layout(&regions, &runs).fills().unwrap();
+        let fills = fills_of(&layout(&regions, &runs));
         assert_eq!(fills.len(), 1);
         assert_eq!(
             (fills[0].first, fills[0].chunks()),

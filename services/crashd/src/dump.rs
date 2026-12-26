@@ -27,7 +27,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use core_file::layout::{self, Run};
+use core_file::layout::{self, Core, LayoutError, Run};
 use core_file::notes::{self, Auxv, Cause, Process, Thread};
 use core_file::policy::Policy;
 use core_file::store::{self, Kind, Owner, StoreError};
@@ -234,26 +234,16 @@ fn capture(
             ext: &t.ext,
         })
         .collect();
-    let notes = notes::encode(
-        arch::current::MACHINE,
-        &Process {
-            pid: u32::try_from(target.process & u64::from(u32::MAX)).unwrap_or(0),
-            name: &name,
-            cause: target.cause,
-            auxv,
-        },
-        &threads,
-    );
-    let Ok(core) = layout::plan(
-        arch::current::MACHINE,
-        &notes,
-        &runs,
-        &first,
-        CORE_BYTES_MAX,
-    )
-    else
+    let process = Process {
+        pid: u32::try_from(target.process & u64::from(u32::MAX)).unwrap_or(0),
+        name: &name,
+        cause: target.cause,
+        auxv,
+    };
+    let core = match lay_out(&process, &threads, &runs, &first)
     {
-        return Outcome::Failed("the notes alone exceed the core budget");
+        Ok(core) => core,
+        Err(outcome) => return outcome,
     };
     let source = Source {
         reader,
@@ -264,6 +254,31 @@ fn capture(
     write_core(&core, &name, target.owner, |file| {
         write_loads(file, &core, &source, &mut bound)
     })
+}
+
+/// The core of `process`, its `threads` and `runs`, laid out within
+/// [`CORE_BYTES_MAX`], the runs that hold the addresses of `first` first.
+///
+/// # Errors
+/// [`Outcome::Failed`] when the notes alone exceed that budget, or the heap
+/// refuses the layout.
+pub fn lay_out(
+    process: &Process<'_>,
+    threads: &[Thread<'_>],
+    runs: &[Run],
+    first: &[u64],
+) -> Result<Core, Outcome>
+{
+    let machine = arch::current::MACHINE;
+    notes::encode(machine, process, threads, CORE_BYTES_MAX)
+        .and_then(|notes| layout::plan(machine, &notes, runs, first, CORE_BYTES_MAX))
+        .map_err(|error| {
+            Outcome::Failed(match error
+            {
+                LayoutError::HeadOverBudget => "the notes alone exceed the core budget",
+                LayoutError::Memory => "no memory for the core's layout",
+            })
+        })
 }
 
 /// Have memmgr restore the chunks it evicted of `process` from the page of

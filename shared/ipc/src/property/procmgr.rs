@@ -576,7 +576,8 @@ pub(crate) fn trust_dirs_holds(req: &IpcMessage)
 /// The checks of procmgr's app and handle requests and replies:
 /// `CREATE_FROM_APP`'s app block, `QUERY_IDENTITY`'s answer, a launcher's
 /// `NARROW`, `OBSERVE`, a `START_PROCESS`'s numbers, `INTERRUPT`, `EXIT_AS`,
-/// an `INSTALL_VIEW` round, a `CONFIGURE_TREE` round, `LIST_JOBS`,
+/// an `INSTALL_VIEW` round, a `CONFIGURE_TREE` round, `LIST_JOBS`, the other
+/// listings' cursor, `CONFIGURE_PIPE`'s direction, `QUIESCE`,
 /// `TAKE_EVENTS`'s reply, an `OPEN_INDEX` request and reply, a `READ_MEMBER`
 /// request, a `TRUST_EXTEND` request's directories, a `QUERY_ROOT` request and
 /// reply, and a `QUERY_SENDER_IDENTITY` request.
@@ -588,6 +589,9 @@ fn app_requests_hold(msg: &IpcMessage)
     trust_dirs_holds(msg);
     tree_round_holds(msg);
     list_jobs_request_holds(msg);
+    list_request_holds(msg);
+    pipe_direction_holds(msg);
+    quiesce_request_holds(msg);
     create_from_app_request_holds(msg);
     identity_answer_holds(msg);
     query_root_request_holds(msg);
@@ -934,7 +938,7 @@ pub(crate) fn install_round_read_holds(req: &IpcMessage)
 /// the handle naming the process; or the two words `TREE_LOG_SOURCE` and
 /// `LOG_SOURCE_SYSTEM` and that one cap; or `TREE_LOG_SOURCE` and
 /// `LOG_SOURCE_SESSION` or `LOG_SOURCE_SERVICE` and two caps, the handle and
-/// the session's endpoint. What it reads, built again by `tree_round` over
+/// the session's endpoint; and no cap of it is 0. What it reads, built again by `tree_round` over
 /// the handle, carries the request's words and caps, and is read back the
 /// same.
 ///
@@ -955,7 +959,7 @@ pub(crate) fn tree_round_holds(req: &IpcMessage)
             &[TREE_LOG_SOURCE, LOG_SOURCE_SESSION | LOG_SOURCE_SERVICE],
             2
         )
-    );
+    ) && req.caps().iter().all(|&cap| cap != 0);
     let decoded = TreeRound::decode(req);
     assert_eq!(
         decoded.is_some(),
@@ -993,6 +997,55 @@ pub(crate) fn list_jobs_request_holds(req: &IpcMessage)
         expected,
         "a LIST_JOBS request was misread"
     );
+}
+
+/// `procmgr_labels::list_after` starts a listing at its first page exactly
+/// when word 0 is zero, resumes it after word 1 exactly when word 0 is 1, and
+/// takes no other request, whatever words follow; a word a request does not
+/// carry reads zero.
+pub(crate) fn list_request_holds(req: &IpcMessage)
+{
+    let after = crate::procmgr_labels::list_after(req);
+    assert!(
+        match word_of(req, 0)
+        {
+            0 => after == Some(None),
+            1 => after == Some(Some(word_of(req, 1))),
+            _ => after.is_none(),
+        },
+        "a listing's cursor was misread"
+    );
+}
+
+/// `procmgr_labels::pipe_direction` gives word 0 exactly when it is one of the
+/// three directions, 0 to 2.
+pub(crate) fn pipe_direction_holds(req: &IpcMessage)
+{
+    let word = word_of(req, 0);
+    assert!(
+        crate::procmgr_labels::pipe_direction(req) == (word <= 2).then_some(word),
+        "a CONFIGURE_PIPE direction was misread"
+    );
+}
+
+/// `procmgr_labels::QuiesceRequest::decode` takes a request exactly when it
+/// carries both a nonzero word 0 and a nonzero cap[0], which it reads as the
+/// point's stack pointer and Notification, or neither, which ends the point.
+pub(crate) fn quiesce_request_holds(req: &IpcMessage)
+{
+    use crate::procmgr_labels::QuiesceRequest;
+    let sp = word_of(req, 0);
+    let cap = req.caps().first().copied().unwrap_or(0);
+    let holds = match QuiesceRequest::decode(req)
+    {
+        Some(QuiesceRequest::Enter { restore_sp, notify }) =>
+        {
+            sp != 0 && cap != 0 && restore_sp == sp && notify == cap
+        }
+        Some(QuiesceRequest::End) => sp == 0 && cap == 0,
+        None => (sp == 0) != (cap == 0),
+    };
+    assert!(holds, "a QUIESCE request was misread");
 }
 
 /// `procmgr_labels::unpack_job_entry` reads entry `index` of a `LIST_JOBS`
@@ -1428,7 +1481,7 @@ pub(crate) fn root_scope_read(msg: &IpcMessage, at: usize) -> Option<(u64, usize
 /// Whether `read` is the root scope at word `at` of `msg`: its scope the
 /// scope word, its label the message's own bytes of the label before the
 /// first NUL, borrowed in place.
-fn root_scope_is(read: &RootScope<'_>, msg: &IpcMessage, at: usize) -> bool
+pub(super) fn root_scope_is(read: &RootScope<'_>, msg: &IpcMessage, at: usize) -> bool
 {
     root_scope_read(msg, at).is_some_and(|(scope, len)| {
         let first = at.saturating_add(1).saturating_mul(WORD);

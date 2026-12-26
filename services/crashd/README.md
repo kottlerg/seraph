@@ -55,9 +55,9 @@ Definitions](../svcmgr/docs/service-definitions.md)). Whether a system reports c
 decision: an image without the recipe has no crash service, and a faulting process dies as it does
 with no handler bound.
 
-How crashd registers with procmgr, handles each fault under a 2 s bound, holds a fault declined
-for want of memory, writes a core under a 60 s bound of its own, writes a live core under the same
-bound, and which processes and threads it cannot report is in
+How crashd registers with procmgr, reports each fault under a 2 s bound and declines it, holds a
+fault declined for want of memory, writes a core under a 60 s bound of its own, writes a live core
+under the same bound, and which processes and threads it cannot report is in
 [docs/operation.md](docs/operation.md).
 
 ---

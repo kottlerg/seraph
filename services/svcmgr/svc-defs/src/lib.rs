@@ -5,30 +5,30 @@
 
 //! Pure `.svc` service-definition types and parser for svcmgr.
 //!
-//! Holds the plain-data recipe record ([`Definition`] and its component
-//! enums), the `key = value` parser ([`parse`]), the grammar of a `provides`
-//! entry and the badge svcmgr mints for it ([`provides`]), the parser of the
-//! device class files svcmgr configures devmgr's classes from ([`class`]), the
-//! argv/env wire-blob encoder ([`build_blob`]) whose output the parser
-//! bounds by the child's argv/env region, and the policies svcmgr applies at
-//! runtime: the deadline of a child's bootstrap rounds ([`boot_round`]), the
-//! rights of a recipe's `cwd` cap ([`cwd_rights`]), whether a restarted log
-//! sink is owed the handover SEND ([`log_sink_handover_owed`]), the
-//! death-observer correlator and the rule that routes a death post by it
-//! ([`death_tag`]), the reading of a service's death from the caps svcmgr holds
-//! on it ([`death_caps`]), the eligibility rule of a stop ([`stop`]), the order of
-//! the `SET_DRIVERS_DIR` step and its liveness reads ([`drivers_dir`]), what
-//! follows a restart whose create failed and when one that waits for memory is
-//! retried ([`memory_wait`]), the create flags a recipe asks procmgr for
-//! ([`create_flags`]), the correlator of a core member's death observers
-//! ([`core_death_correlator`]), what a derive that fails does to a published name
-//! ([`resolve`]), what it reports of the files a configuration directory holds
-//! and its signed index does not name ([`unnamed`]), and the providers a seed
-//! cycle seeds before they launch, with the registry steps for the endpoints
-//! svcmgr creates for them ([`seed_cycle`]). Nothing here touches a syscall, IPC, or
-//! `std::os::seraph` surface, so the whole crate is host-reachable and
-//! host-tested — the `.svc` and class files are
-//! external input and their parsers carry unit tests per
+//! Holds the plain-data recipe record ([`Definition`] and its component enums),
+//! the `key = value` parser ([`parse`]), the grammar of a `provides` entry and
+//! the badge svcmgr mints for it ([`provides`]), the parser of the device class
+//! files svcmgr configures devmgr's classes from ([`class`]), the argv/env
+//! wire-blob encoder ([`build_blob`]) whose output the parser bounds by the
+//! child's argv/env region, and the policies svcmgr applies at runtime: the
+//! deadline of a child's bootstrap rounds ([`boot_round`]), the rights of a
+//! recipe's `cwd` cap ([`cwd_rights`]), whether a restarted log sink is owed
+//! the handover SEND ([`log_sink_handover_owed`]), the death-observer
+//! correlator and the rule that routes a death post by it ([`death_tag`]), the
+//! reading of a service's death from the caps svcmgr holds on it
+//! ([`death_caps`]), the eligibility rule of a stop and the cursor of the lists
+//! of its candidates ([`stop`]), the order of the `SET_DRIVERS_DIR` step and
+//! its liveness reads ([`drivers_dir`]), what follows a restart whose create
+//! failed and when one that waits for memory is retried ([`memory_wait`]), the
+//! create flags a recipe asks procmgr for ([`create_flags`]), the correlator of
+//! a core member's death observers ([`core_death_correlator`]), what a derive
+//! that fails does to a published name ([`resolve`]), what it reports of the
+//! files a configuration directory holds and its signed index does not name
+//! ([`unnamed`]), and the providers a seed cycle seeds before they launch, with
+//! the registry steps for the endpoints svcmgr creates for them
+//! ([`seed_cycle`]). Nothing here touches a syscall, IPC, or `std::os::seraph`
+//! surface, so the whole crate is host-reachable and host-tested — the `.svc`
+//! and class files are external input and their parsers carry unit tests per
 //! [coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants).
 //! The impure launch/restart machinery that consumes a parsed [`Definition`]
 //! stays in `svcmgr` (`definitions::launch` / `definitions::reconcile`).

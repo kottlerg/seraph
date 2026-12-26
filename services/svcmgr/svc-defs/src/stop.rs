@@ -228,6 +228,23 @@ pub const fn stop_refusal(facts: &StopFacts) -> Option<StopRefusal>
     }
 }
 
+/// The proof of `property::list_cursor_holds`, which the fuzz target
+/// `svcmgr-defs` drives, over every cursor a request can carry.
+#[cfg(kani)]
+mod proofs
+{
+    use crate::property;
+
+    /// Every cursor, over a table of any length, examines exactly the slots
+    /// from it to the table's end, and is answered with a greater one that
+    /// resumes the walk. The values have no loop to unwind.
+    #[kani::proof]
+    fn every_list_cursor_is_read_exactly_and_advances()
+    {
+        property::list_cursor_holds(kani::any(), kani::any(), kani::any());
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

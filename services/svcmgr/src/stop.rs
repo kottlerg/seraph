@@ -70,10 +70,10 @@ fn stoppable(state: &SvcmgrState, idx: usize) -> bool
         && state.table.services.get(idx).is_some_and(service_running)
 }
 
-/// Handle `stop_labels::STOP_CANDIDATE`: stop the service whose key,
-/// `key`, names its table slot and instance (a `DeathTag` correlator),
-/// reply, then route its death through its restart policy. Each reply goes
-/// through `reply`, empty here, and one that work follows is sent at once.
+/// Handle `stop_labels::STOP_CANDIDATE`: stop the service whose table slot and
+/// instance `tag`, read from the request's key, names, reply, then route its
+/// death through its restart policy. Each reply goes through `reply`, empty
+/// here, and one that work follows is sent at once.
 ///
 /// In order: a key whose slot holds no service, or a service the rule
 /// refuses, or whose instance is not the one running, or that has no running
@@ -89,19 +89,21 @@ fn stoppable(state: &SvcmgrState, idx: usize) -> bool
 /// service restarts. A death post of the destroyed instance that arrives
 /// later carries its instance and is dropped.
 pub(crate) fn handle_stop_candidate(
-    key: u64,
+    tag: DeathTag,
     state: &mut SvcmgrState,
     ctx: &RestartCtx,
     reply: &mut Reply,
 )
 {
     let ipc_buf = ctx.ipc_buf;
-    let tag = DeathTag::from_correlator(key);
     let idx = tag.index();
     let Some(svc) = state.table.services.get(idx)
     else
     {
-        crate::log!(warn: "stop of key {key:#x} refused: no service in slot {idx}");
+        crate::log!(
+            warn: "stop of key {:#x} refused: no service in slot {idx}",
+            tag.correlator()
+        );
         reply.set_status(stop_labels::NO_CANDIDATE);
         return;
     };
@@ -219,7 +221,7 @@ fn page(
 /// Slots are never reused, so a cursor names the same place for svcmgr's
 /// lifetime.
 pub(crate) fn handle_list_candidates(
-    cursor: u64,
+    cursor: ListCursor,
     state: &SvcmgrState,
     ctx: &RestartCtx,
     reply: &mut Reply,
@@ -231,7 +233,6 @@ pub(crate) fn handle_list_candidates(
         reply.set_status(stop_labels::UNAVAILABLE);
         return;
     }
-    let cursor = ListCursor::new(cursor);
     let len = state.table.services.len();
     let mut words = [0u64; syscall_abi::MSG_DATA_WORDS_MAX];
     let mut count = 0usize;
@@ -301,9 +302,8 @@ pub(crate) fn handle_list_candidates(
 /// carries, or at the table's end, and the reply's `data[1]` is the next
 /// call's cursor ([`ListCursor::next`]). The reply moves each SEND out of
 /// svcmgr's `CSpace`; a reply that does not deliver deletes them.
-pub(crate) fn handle_list_stop_sources(cursor: u64, state: &SvcmgrState, reply: &mut Reply)
+pub(crate) fn handle_list_stop_sources(cursor: ListCursor, state: &SvcmgrState, reply: &mut Reply)
 {
-    let cursor = ListCursor::new(cursor);
     let len = state.table.services.len();
     let mut words = [0u64; syscall_abi::MSG_DATA_WORDS_MAX];
     let mut caps = [0u64; svcmgr_labels::LIST_STOP_SOURCES_PAGE];

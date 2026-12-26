@@ -651,34 +651,33 @@ impl Kernel for Sys
         {
             // The registers were not written; only a planted c.ebreak needs
             // taking back.
-            arch::finish_step_text(cap, undo);
+            let _ = arch::finish_step_text(cap, undo);
             return false;
         }
         self.step = Some(undo);
         true
     }
 
-    fn undo_step_text(&mut self, cap: u64)
+    fn undo_step_text(&mut self, cap: u64) -> bool
     {
-        if let Some(undo) = self.step
+        let undone = self
+            .step
+            .is_none_or(|undo| arch::finish_step_text(cap, undo));
+        if undone
         {
-            arch::finish_step_text(cap, undo);
+            self.step = None;
         }
+        undone
     }
 
     fn undo_step_regs(&mut self, cap: u64)
     {
-        let Some(undo) = self.step.take()
-        else
-        {
-            return;
-        };
         let mut file = [0u8; 512];
         let size = regs::file_size(ARCH);
         if let Some(part) = file.get_mut(..size)
             && syscall::thread_read_regs(cap, 0, part).is_ok()
         {
-            arch::finish_step_regs(undo, part);
+            arch::finish_step_regs(part);
             // SAFETY: read from this held thread just above; only the step's
             // trap flag changed.
             let _ = unsafe { syscall::thread_write_regs(cap, part) };
@@ -687,7 +686,6 @@ impl Kernel for Sys
 
     fn step_abandoned(&mut self, _cap: u64)
     {
-        self.step = None;
         if ARCH == gdb_rsp::target::Arch::X86_64
         {
             std::os::seraph::log!(warn: "step abandoned with its trap flag set");

@@ -32,14 +32,16 @@
 //!    breakpoint hit or a fault that GDB has not been told of, its pointer
 //!    set back to a breakpoint first, which the thread then takes again; a
 //!    stop no thread claims is answered [`control::decline_label`].
-//! 4. A step is undone (its text through any live thread, its registers on
-//!    the held stepped thread) at the end of every all-stop that holds its
-//!    thread, before its thread's slot is taken again, and at the detach.
+//! 4. No step outlasts the run it was made for: every all-stop ends with its
+//!    text undone, through any live thread, before anything else writes the
+//!    text. Its registers are undone with it on a stepped thread that is
+//!    held, and otherwise at that thread's next stop, whichever comes
+//!    ([`Slot::armed`]), which is not reported when the step made it.
 //! 5. Every exit, a detach or the drop when every thread has exited, answers
-//!    every held stop; the detach also undoes the step, writes every
-//!    breakpoint back through a live thread when one is left, answers the
-//!    stops that arrive before procmgr's rebind, and has procmgr restore the
-//!    crash bindings.
+//!    every held stop; the detach also stops a running target first, writes
+//!    every breakpoint back through a live thread when one is left, answers
+//!    the stops that arrive before procmgr's rebind, and has procmgr restore
+//!    the crash bindings.
 //!    A new connection to the attached session also stops the target and
 //!    writes every breakpoint back ([`Session::connect`]), since its GDB
 //!    knows of neither a resume nor a breakpoint of the one before.
@@ -215,11 +217,12 @@ pub trait Kernel
     /// `false` when the step cannot be armed, which leaves the thread as it
     /// was.
     fn prepare_step(&mut self, cap: u64) -> bool;
-    /// Undo the step's text through the thread, any live one of the target.
-    fn undo_step_text(&mut self, cap: u64);
-    /// Undo the step's registers on the held stepped thread.
+    /// Undo the last step's text through the thread, any live one of the
+    /// target; `false` when the kernel refuses the write.
+    fn undo_step_text(&mut self, cap: u64) -> bool;
+    /// Undo a step's registers on its thread, held in an upcall or a fault.
     fn undo_step_regs(&mut self, cap: u64);
-    /// The stepped thread is alive and never stopped: its registers keep
+    /// A stepped thread is alive and never stopped: its registers keep
     /// what the step set.
     fn step_abandoned(&mut self, cap: u64);
     /// Write `bytes` into the target's text through the thread; `false`
@@ -303,6 +306,9 @@ struct Slot
     /// stop of it can be reported. Any other thread stays held while the
     /// target runs.
     resumed: bool,
+    /// An all-stop ended this thread's step without holding it: its
+    /// registers are still set to step, and are undone at its next stop.
+    armed: bool,
 }
 
 impl Slot
@@ -311,17 +317,6 @@ impl Slot
     {
         self.bound && !self.gone
     }
-}
-
-/// What an undo of the step does when the stepped thread is alive and not
-/// held.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Unheld
-{
-    /// Keep the step pending, for the thread's next stop.
-    Pending,
-    /// Undo the step's text anyway, and leave its registers (a detach).
-    Abandon,
 }
 
 /// Where an all-stop's upcall to a thread stands.
@@ -387,6 +382,7 @@ pub struct Session
     /// How far past a software breakpoint the architecture reports the
     /// pointer.
     advance: u64,
+    /// The slot whose step runs, from its resume to the next all-stop's end.
     stepping: Option<usize>,
     /// The target was resumed and no stop has been reported since.
     running: bool,
@@ -471,7 +467,7 @@ impl Session
         let index = free.unwrap_or(self.threads.len());
         if free.is_some() && self.stepping == Some(index)
         {
-            self.undo_step(k, Unheld::Pending);
+            self.undo_step(k);
         }
         let bound = k.bind(index, cap);
         let slot = Slot {
@@ -483,6 +479,7 @@ impl Session
             upcall: Upcall::Unposted,
             gone: !bound && !k.alive(cap),
             resumed: self.running,
+            armed: false,
         };
         if let Some(entry) = self.threads.get_mut(index)
         {
@@ -576,8 +573,8 @@ impl Session
     /// can have had its stop taken for its spawner's, so every unreported
     /// hold of a breakpoint hit or fault is restarted
     /// ([`Self::restart_unreported`]) and the new threads are stopped too.
-    /// Its end makes every held stop reported and finishes the step when
-    /// its thread is held.
+    /// Its end makes every held stop reported and undoes the step
+    /// ([`Self::undo_step`]).
     pub fn stop_all(&mut self, k: &mut impl Kernel)
     {
         let start = k.now();
@@ -648,7 +645,7 @@ impl Session
                 h.reported = true;
             }
         }
-        self.undo_step(k, Unheld::Pending);
+        self.undo_step(k);
         self.running = false;
     }
 
@@ -962,7 +959,20 @@ impl Session
             reported: false,
         });
         t.upcall = Upcall::Unposted;
+        self.disarm(k, index);
         true
+    }
+
+    /// Undo the registers of an interrupted step on slot `index`'s thread,
+    /// which is held, or stopped at a delivery not answered yet
+    /// ([`Slot::armed`]).
+    fn disarm(&mut self, k: &mut impl Kernel, index: usize)
+    {
+        if let Some(t) = self.threads.get_mut(index).filter(|t| t.armed)
+        {
+            t.armed = false;
+            k.undo_step_regs(t.cap);
+        }
     }
 
     /// Resume both `held`, slot `index`'s unreported stop, and `stop`, a
@@ -1064,8 +1074,9 @@ impl Session
     /// in a call when the target ran, and any stop of one the all-stop could
     /// not hold, as a thread still masking upcalls. An upcall of a thread
     /// GDB resumed was posted to it when it stopped on a fault first, or
-    /// while it was held in a call, and is resumed; the first other stop
-    /// held stops the target. Returns the slot and stop to report
+    /// while it was held in a call, and is resumed, as is the `#DB` of a step
+    /// an earlier all-stop interrupted ([`Slot::armed`]); the first other
+    /// stop held stops the target. Returns the slot and stop to report
     /// ([`Self::report`]).
     pub fn poll(&mut self, k: &mut impl Kernel) -> Option<(usize, Stop)>
     {
@@ -1076,19 +1087,23 @@ impl Session
         }
         let now = k.now();
         let stop = self.next_stop(k, now)?;
+        // Only the thread the badge names makes an upcall or a step's `#DB`.
+        let index = control::thread_index(stop.badge);
+        let slot = index.and_then(|i| self.threads.get(i));
         if stop.kind == syscall_abi::FAULT_KIND_UPCALL
+            || (control::origin(stop.kind, stop.detail) == Origin::Own
+                && slot.is_some_and(|t| t.armed))
         {
-            // The stub posts an upcall only to a thread of its table, so its
-            // badge names its thread.
-            let unresumed = control::thread_index(stop.badge)
-                .and_then(|i| self.threads.get(i))
-                .is_some_and(|t| !t.resumed);
-            if unresumed
+            if slot.is_some_and(|t| !t.resumed)
             {
                 let _ = self.hold_known(k, stop);
             }
             else
             {
+                if let Some(index) = index
+                {
+                    self.disarm(k, index);
+                }
                 k.reply(stop.receiver, syscall_abi::FAULT_REPLY_RESUME);
             }
             return None;
@@ -1229,13 +1244,15 @@ impl Session
     /// A new GDB connection to the attached target. The one before can have
     /// vanished with the target running and its breakpoints planted, which
     /// the new GDB takes for stopped and knows nothing of: stop the target
-    /// ([`Self::interrupt`]), write each breakpoint back, a thread held at a
-    /// hit of one set back to it, and select every thread for a `c` or `s`.
+    /// ([`Self::interrupt`]), take the stops that have arrived, write each
+    /// breakpoint back, a thread held at a hit of one set back to it, and
+    /// select every thread for a `c` or `s`.
     /// A breakpoint whose write is refused stays in the table, so a detach
     /// tries it again.
     pub fn connect(&mut self, k: &mut impl Kernel)
     {
         self.interrupt(k);
+        self.take_arrived(k);
         self.resume_thread = None;
         let taken = self.breakpoints.take_all();
         let cap = self.any_cap();
@@ -1396,60 +1413,48 @@ impl Session
         true
     }
 
-    /// Undo the step in flight: its text through any live thread, its
-    /// registers when its thread is held. A stepped thread that is alive and
-    /// not held keeps the step pending, or has it abandoned, as `unheld`
-    /// says.
-    fn undo_step(&mut self, k: &mut impl Kernel, unheld: Unheld)
+    /// Undo the step in flight: its text through the first live thread that
+    /// takes the write, the stepped one tried first, and its registers when
+    /// the stepped thread is held. A stepped thread that is alive and not
+    /// held has them undone at its next stop ([`Slot::armed`]).
+    fn undo_step(&mut self, k: &mut impl Kernel)
     {
-        let Some(s) = self.stepping
+        let Some(s) = self.stepping.take()
         else
         {
             return;
         };
-        let stepped = self
-            .threads
-            .get(s)
-            .map(|t| (t.cap, t.held.is_some(), t.gone));
-        if let Some((_, false, false)) = stepped
-            && unheld == Unheld::Pending
+        self.alive_count(k);
+        let stepped = self.threads.get(s);
+        let _ = stepped
+            .into_iter()
+            .chain(&self.threads)
+            .filter(|t| !t.gone)
+            .any(|t| k.undo_step_text(t.cap));
+        if let Some(t) = self.threads.get_mut(s).filter(|t| !t.gone)
         {
-            return;
+            t.armed = true;
+            if t.held.is_some()
+            {
+                self.disarm(k, s);
+            }
         }
-        let text = match stepped
-        {
-            Some((cap, _, false)) => Some(cap),
-            _ => self.any_cap(),
-        };
-        if let Some(cap) = text
-        {
-            k.undo_step_text(cap);
-        }
-        match stepped
-        {
-            Some((cap, true, _)) => k.undo_step_regs(cap),
-            Some((cap, false, false)) => k.step_abandoned(cap),
-            _ =>
-            {}
-        }
-        self.stepping = None;
     }
 
     // ── Exits ────────────────────────────────────────────────────────────
 
-    /// Detach: undo the step, write every breakpoint back, resume every
-    /// thread, answer the stops that arrive before procmgr's rebind
+    /// Detach: stop the target when it runs, write every breakpoint back,
+    /// resume every thread, answer the stops that arrive before procmgr's rebind
     /// ([`DRAIN_WAIT`]), have procmgr restore the crash bindings, unbind
     /// the upcall class, and drop the caps. Returns procmgr's answer.
     pub fn detach(mut self, k: &mut impl Kernel) -> bool
     {
-        if self.stepping.is_some()
+        // The text is written only while the target is stopped.
+        self.interrupt(k);
+        if self.threads.iter().any(|t| t.armed && t.live())
         {
-            self.undo_step(k, Unheld::Pending);
-        }
-        if self.stepping.is_some()
-        {
-            // The stepped thread runs on: one more all-stop for its stop.
+            // An interrupted step's thread runs on: one more all-stop for its
+            // stop, which undoes the step's registers.
             self.run();
             self.stop_all(k);
         }
@@ -1458,7 +1463,6 @@ impl Session
         // below finds it by.
         self.refresh(k);
         self.alive_count(k);
-        self.undo_step(k, Unheld::Abandon);
         let taken: Vec<Breakpoint> = self.breakpoints.take_all();
         if let Some(cap) = self.any_cap()
         {
@@ -1475,6 +1479,13 @@ impl Session
             .collect();
         self.release(k, &every);
         self.drain(k, &taken);
+        for t in self.threads.iter().filter(|t| t.armed)
+        {
+            if k.alive(t.cap)
+            {
+                k.step_abandoned(t.cap);
+            }
+        }
         let detached = k.detach_process();
         for t in &self.threads
         {
@@ -1486,7 +1497,8 @@ impl Session
 
     /// Answer the stops that arrive within [`DRAIN_WAIT`], until none has
     /// come for [`DRAIN_QUIET`]: each resumed, a hit of one of the `taken`
-    /// breakpoints set back to it first, since its bytes are written back.
+    /// breakpoints set back to it first, since its bytes are written back,
+    /// and an interrupted step's registers undone.
     /// The clock is read before each stop: a thread resumed at a fault stops
     /// again at once.
     fn drain(&mut self, k: &mut impl Kernel, taken: &[Breakpoint])
@@ -1505,11 +1517,15 @@ impl Session
             {
                 return;
             };
-            if let Some(cap) = control::thread_index(stop.badge)
-                .and_then(|i| self.threads.get(i))
-                .map(|t| t.cap)
+            if let Some(index) = control::thread_index(stop.badge)
+                && let Some(cap) = self.cap(index)
             {
                 self.set_back(k, cap, &stop, taken);
+                if control::origin(stop.kind, stop.detail) == Origin::Own
+                    || k.pc(cap) == Some(stop.ip)
+                {
+                    self.disarm(k, index);
+                }
             }
             k.reply(stop.receiver, syscall_abi::FAULT_REPLY_RESUME);
         }
@@ -1878,6 +1894,11 @@ mod tests
         crash_endpoint: Vec<usize>,
         /// A step's text is planted and not yet undone.
         step_text: bool,
+        /// The planted breakpoint at the step's successor, whose instruction
+        /// the step saved and its undo writes back.
+        step_over: Option<u64>,
+        /// Where a breakpoint's bytes were written back while a thread ran.
+        wrote_running: Vec<u64>,
         /// Breakpoint instructions the target was built with.
         compiled: Vec<u64>,
         /// Threads that exit when next resumed.
@@ -1944,6 +1965,8 @@ mod tests
                 detached: false,
                 crash_endpoint: Vec::new(),
                 step_text: false,
+                step_over: None,
+                wrote_running: Vec::new(),
                 compiled: Vec::new(),
                 exit_on_resume: Vec::new(),
                 deaf: Vec::new(),
@@ -2233,6 +2256,13 @@ mod tests
             {
                 self.deliver(t, kind, detail);
             }
+            else if self
+                .calls
+                .iter()
+                .any(|&(u, from, reply)| u == t && from <= self.time && self.time < reply)
+            {
+                // Its next instruction is a call, which it stays in.
+            }
             else if self.threads[t].stepping
             {
                 self.threads[t].pc += 4;
@@ -2467,7 +2497,7 @@ mod tests
             true
         }
 
-        fn undo_step_text(&mut self, cap: u64)
+        fn undo_step_text(&mut self, cap: u64) -> bool
         {
             if self.threads[thread_of(cap)].run == Run::Exited
             {
@@ -2475,6 +2505,12 @@ mod tests
                     .push(String::from("step text written through an exited thread"));
             }
             self.step_text = false;
+            if let Some(addr) = self.step_over.take()
+                && !self.planted.contains(&addr)
+            {
+                self.planted.push(addr);
+            }
+            true
         }
 
         fn undo_step_regs(&mut self, cap: u64)
@@ -2489,6 +2525,10 @@ mod tests
             if self.threads[thread_of(cap)].run == Run::Exited
             {
                 return false;
+            }
+            if self.threads.iter().any(|t| t.run == Run::Running)
+            {
+                self.wrote_running.push(addr);
             }
             self.planted.retain(|&a| a != addr);
             self.restored.push(addr);
@@ -3269,6 +3309,7 @@ mod tests
                     upcall: Upcall::Unposted,
                     gone: true,
                     resumed: false,
+                    armed: false,
                 });
             }
         };
@@ -3835,6 +3876,94 @@ mod tests
             assert!(s.detach(&mut sim));
             sim.assert_sound();
         }
+    }
+
+    /// A session whose thread 0 is stepped into a call that lasts to the time
+    /// returned, with a breakpoint planted at the step's successor.
+    fn stepped_into_a_call() -> (Sim, Session, u64)
+    {
+        let (mut sim, mut s) = attached();
+        sim.plant(&mut s, 0x44);
+        let returns = sim.time + STOP_WAIT * 3;
+        sim.calls.push((0, sim.time, returns));
+        let r = s.resume(&mut sim, Plan::Step { thread: 0 }, None);
+        assert_eq!(r, Resumed::Running);
+        sim.step_over = Some(0x44);
+        assert_eq!(sim.threads[0].run, Run::Running);
+        (sim, s, returns)
+    }
+
+    // Defect caught: a step still pending on a thread in a call when a new
+    // GDB connected was undone after the breakpoints, so the breakpoint at
+    // the step's successor was planted again with no owner; or the vanished
+    // GDB's step stopped the target under the new one.
+    #[test]
+    fn a_connection_undoes_a_step_whose_thread_is_in_a_call()
+    {
+        for detach in [false, true]
+        {
+            let (mut sim, mut s, returns) = stepped_into_a_call();
+            s.connect(&mut sim);
+            assert!(!s.is_running() && !s.is_held(0));
+            assert!(!sim.step_text);
+            assert_eq!(sim.planted.first(), None);
+            if !detach
+            {
+                resume(&mut sim, &mut s);
+                sim.time = returns;
+                assert_eq!(s.poll(&mut sim), None, "the step made no stop");
+                assert_eq!(sim.threads[0].run, Run::Running);
+                assert!(s_has_no_step(&sim));
+            }
+            assert!(s.detach(&mut sim));
+            assert_eq!(sim.planted.first(), None);
+            sim.assert_sound();
+        }
+    }
+
+    // Defect caught: a second step took the place of an interrupted one whose
+    // thread was still in a call, which kept its trap flag for ever; and a
+    // call's return in the detach's drain left the flag set.
+    #[test]
+    fn an_interrupted_step_is_undone_at_its_thread_s_next_stop()
+    {
+        let (mut sim, mut s, returns) = stepped_into_a_call();
+        let other = sim.spawn(Some(0), true);
+        assert!(s.interrupt(&mut sim));
+        assert!(!s.is_held(0) && s.is_held(other));
+        let r = s.resume(&mut sim, Plan::Step { thread: other }, None);
+        assert_eq!(r, Resumed::Running);
+        let (index, stop) = s.poll(&mut sim).expect("the second step's stop");
+        assert_eq!((index, stop.detail), (other, DBG));
+        assert!(sim.threads[0].stepping && !sim.threads[other].stepping);
+        sim.time = returns;
+        assert_eq!(s.poll(&mut sim), None);
+        assert!(s.is_held(0));
+        assert!(s_has_no_step(&sim));
+        assert!(s.detach(&mut sim));
+        sim.assert_sound();
+
+        let (mut sim, s, returns) = stepped_into_a_call();
+        sim.time = returns - 1;
+        assert!(s.detach(&mut sim));
+        assert!(s_has_no_step(&sim));
+        assert_eq!(sim.planted.first(), None);
+        sim.assert_sound();
+    }
+
+    // Defect caught: a detach from a running target wrote its breakpoints
+    // back under the running threads.
+    #[test]
+    fn a_detach_stops_a_running_target_before_it_writes_the_text()
+    {
+        let (mut sim, mut s) = attached();
+        sim.plant(&mut s, 0x100);
+        resume(&mut sim, &mut s);
+        assert!(s.detach(&mut sim));
+        assert_eq!(sim.planted.first(), None);
+        assert_eq!(sim.wrote_running.first(), None);
+        assert_eq!(sim.threads[0].run, Run::Running);
+        sim.assert_sound();
     }
 
     // Defect caught: a pointer GDB moved off a hit set back to the breakpoint

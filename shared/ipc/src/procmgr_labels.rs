@@ -327,9 +327,11 @@ pub const CREATE_RESTORE: u64 = 1 << 37;
 /// child is a fatal service (docs/supervision.md § Fatal Services), which
 /// procmgr records on its entry. The bound on the requests that wait on
 /// servers their senders chose then keeps it a place that no other sender
-/// takes, and puts no deadline in all on its file creates and verified reads
-/// (`process_table::client_waits`); each child it creates roots a process
-/// tree of its own; and it may set [`CREATE_SESSION_CREATOR`]. Honoured only
+/// takes, and gives its file creates and verified reads a longer deadline in
+/// all than another sender's, 40 ms more for each page of the file and at most
+/// 194 s, past which the request fails with `IO_ERROR` as another's does
+/// (`process_table::client_waits::file_deadline`); each child it creates roots
+/// a process tree of its own; and it may set [`CREATE_SESSION_CREATOR`]. Honoured only
 /// from the un-badged creator; procmgr refuses it from any other
 /// (`INVALID_ARGUMENT`). The standing is the child's alone: the child's own
 /// children do not take it. init sets it on the fatal services it creates. Bits 38 and 39

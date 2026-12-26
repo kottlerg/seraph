@@ -204,8 +204,8 @@ pub struct ProcessEntry
     /// Whether the child is a fatal service, which the un-badged creator
     /// asked with `procmgr_labels::CREATE_FATAL` ([`child_fatal`]), so the
     /// bound on the requests that wait on servers their senders chose keeps
-    /// it a place and puts no deadline on its file reads ([`client_waits`]),
-    /// each child it creates roots a tree of its own (`tree_of_child`), and
+    /// it a place and gives its file reads a longer deadline
+    /// ([`client_waits::file_deadline`]), each child it creates roots a tree of its own (`tree_of_child`), and
     /// it may ask for a session creator.
     pub fatal: bool,
     /// The child's entry point, its ELF entry relocated by the load bias,

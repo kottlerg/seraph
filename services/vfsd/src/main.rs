@@ -23,7 +23,9 @@
 //! See `services/vfsd/README.md` for the design and
 //! `services/fs/docs/fs-driver-protocol.md` for the driver-side protocol.
 
+mod deadline;
 mod driver;
+mod grants;
 mod headroom;
 mod lock;
 mod partition;
@@ -37,7 +39,6 @@ mod worker_pool;
 use std::os::seraph::startup_info;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 use ipc::fs_labels::UnmountReply;
 use ipc::gate::{Admitted, gate};
@@ -52,56 +53,40 @@ use namespace_protocol::{NodeOp, NodeRequest, NsError};
 use root_backend::{Mount, VfsdRootBackend};
 use worker_pool::WorkerPool;
 
+use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT_MS};
 use crate::partition::{BlockCalls, BlockFault};
 
-/// Number of threads that recv on the service endpoint. A concurrency
-/// knob that bounds no capacity: a request that finds every handler busy
-/// waits in the endpoint's queue for the next free thread. Nothing a handler
-/// blocks on, its own IPC or a lock another request holds across its IPC,
-/// calls the service endpoint, so the count cannot deadlock: not what a
-/// `MOUNT` handler blocks on (the worker pool, procmgr's
-/// `CREATE_FROM_FILE`, whose binary reads go to the fs driver that minted
-/// the file cap, the `NS_LOOKUP` walk the namespace thread serves, the
-/// driver's bootstrap round, within `ipc::bootstrap::ROUNDS_BOUND_MS`, and its
-/// `FS_MOUNT` probe, within `driver::PROBE_TIMEOUT_MS`) and what an `UNMOUNT` handler blocks on (the
+/// Number of threads that recv on the service endpoint. A concurrency knob
+/// that bounds no capacity: a request that finds every handler busy waits in
+/// the endpoint's queue for the next free thread. Nothing a handler blocks on,
+/// its own IPC or a lock another request holds across its IPC, calls the
+/// service endpoint, so the count cannot deadlock: not what a `MOUNT` handler
+/// blocks on (the worker pool, procmgr's `CREATE_FROM_FILE`, whose binary
+/// reads go to the fs driver that minted the file cap, the `NS_LOOKUP` walk
+/// the namespace thread serves, the driver's bootstrap round, within
+/// `ipc::bootstrap::ROUNDS_BOUND_MS`, and its `FS_MOUNT` probe, within
+/// `driver::PROBE_TIMEOUT_MS`) and what an `UNMOUNT` handler blocks on (the
 /// driver's `FS_UNMOUNT` and its death, each within a bound, procmgr's
-/// `DESTROY_PROCESS`, and the `NS_LOOKUP` walk for a fall-through cap),
-/// nor the read of the
-/// storage statement after a runtime root `MOUNT` (the `NS_LOOKUP` walk to
-/// it and procmgr's `READ_VERIFIED`, whose read goes to the root fs
-/// driver) nor the discovery of new
-/// disks a `MOUNT` and each `GET_SWAP_PARTITION` run before their role
-/// lookup: devmgr's `QUERY_DEVICE`, the GPT reads of each new disk and the
-/// registration and unregistration of the scratch page around them, and the
-/// forced unmount of a mount on a new disk found withdrawn, which blocks as
-/// an `UNMOUNT` does. A `GET_SWAP_PARTITION` handler also waits for the
-/// discovery lock, held across one discovery, and for the swap lock, which
-/// its holder keeps across a hand-out: one `BLK_RETIRE_PARTITION` and one
-/// `REGISTER_PARTITION` call to the block driver and one discovery. A session
-/// minter's request (`sessions::serve_minter`) blocks on memmgr and on
-/// filesystem drivers, each driver call within [`FALLTHROUGH_TIMEOUT_MS`]:
-/// the calls of its own walk, of an owner directory's creation or of a
-/// session's end. A `PATH_ROOT` or `OWNER_ROOT` whose walk reaches a driver
-/// also waits for `Sessions::making`, which each request ahead of it, on this
-/// endpoint or a session's, keeps across one request to memmgr and one
-/// `FS_ADD_SESSION_ENDPOINT` call: a driver that does not answer thus holds
-/// every such request up, those to other drivers included, by that bound for
-/// each one ahead, and enough of them hold every handler. None of devmgr,
-/// memmgr, the block drivers and the filesystem drivers calls vfsd's service
-/// endpoint.
+/// `DESTROY_PROCESS`, and the `NS_LOOKUP` walk for a fall-through cap), nor
+/// the read of the storage statement after a runtime root `MOUNT` (the
+/// `NS_LOOKUP` walk to it and procmgr's `READ_VERIFIED`, whose read goes to
+/// the root fs driver) nor the discovery of new disks a `MOUNT` and each
+/// `GET_SWAP_PARTITION` run before their role lookup: devmgr's `QUERY_DEVICE`,
+/// the GPT reads of each new disk and the registration and unregistration of a
+/// scratch page around them, and the forced unmount of a mount on a new disk
+/// found withdrawn, which blocks as an `UNMOUNT` does. A `GET_SWAP_PARTITION`
+/// handler also waits for the discovery lock, held across one discovery, and
+/// for the swap lock, which its holder keeps across a hand-out: one
+/// `BLK_RETIRE_PARTITION` and one `REGISTER_PARTITION` call to the block
+/// driver and one discovery. A session minter's request
+/// (`sessions::serve_minter`) blocks on memmgr and on filesystem drivers: the
+/// calls of its own walk, within one [`Deadline`] with the wait for another
+/// request that is making the same session's endpoint to a driver, or taking
+/// its run (`sessions::drivers::reach`), those of an owner directory's
+/// creation, within one for each step, and those of a session's end, within
+/// one for each driver. None of devmgr, memmgr, the block drivers and the
+/// filesystem drivers calls vfsd's service endpoint.
 const SERVICE_THREAD_COUNT: usize = 4;
-
-/// Bound on a fall-through call the namespace thread makes to the root
-/// filesystem. The thread serves every walk, so a root fs driver that stops
-/// answering would otherwise hold up every lookup, those into healthy mounts
-/// included; a call that has not returned within the bound is answered
-/// `NsError::IoError`. The walk that finds a fall-through directory after an
-/// unmount (`walk_root_mount_path`) takes the same bound, since it can run
-/// on the watch thread.
-const FALLTHROUGH_TIMEOUT_MS: u32 = ipc::fs_labels::FS_ANSWER_TIMEOUT_MS;
-
-/// [`FALLTHROUGH_TIMEOUT_MS`] as a duration.
-const FALLTHROUGH_TIMEOUT: Duration = Duration::from_millis(FALLTHROUGH_TIMEOUT_MS as u64);
 
 // Every path the storage statement names is one vfsd mounts at.
 const _: () = assert!(storage_statement::MAX_PATH_LEN <= MAX_MOUNT_PATH);
@@ -338,8 +323,8 @@ fn setup_failed() -> !
 #[expect(
     clippy::too_many_lines,
     reason = "vfsd's main is the in-order startup transcript — bootstrap caps, worker pool, block \
-              class watch, GPT scratch alloc, disk discovery, namespace endpoint create, runtime \
-              leak, namespace- and watch-thread spawn, service-thread fanout, then the calling \
+              class watch, disk discovery, namespace endpoint create, runtime leak, \
+              namespace- and watch-thread spawn, service-thread fanout, then the calling \
               thread's own service loop. Each step depends on the prior step's locals; splitting introduces threading \
               those locals through helper arguments without buying any structural clarity"
 )]
@@ -407,23 +392,12 @@ fn main() -> !
         setup_failed();
     };
 
-    // Allocate a single scratch page for GPT block reads. vfsd reuses it
-    // across every disk's GPT reads, registering it as a region with each
-    // disk's block driver for that disk's reads alone
-    // (`partition::Discovery::discover`), and never frees it or its VA
-    // reservation.
-    let Some(mut discovery) =
-        partition::Discovery::new(caps.block_class, caps.memmgr_ep, caps.self_aspace, ipc_buf)
-    else
-    {
-        std::os::seraph::log!(emergency: "FATAL: GPT scratch allocation failed");
-        setup_failed();
-    };
-
     // Hold every block device devmgr serves and parse each one's GPT: the
     // boot disk is found among them, and a statement may name a partition on
     // any of them.
     std::os::seraph::log!(debug: "querying devmgr for block devices");
+    let mut discovery =
+        partition::Discovery::new(caps.block_class, caps.memmgr_ep, caps.self_aspace);
     let disks = discovery.discover(ipc_buf);
     if disks.is_empty()
     {
@@ -488,6 +462,7 @@ fn main() -> !
         system_root_cap,
         root_backend: Locked::new(tree),
         swap: Locked::new(swap::SwapPartition::new()),
+        grants: Locked::new(grant::Grants::new()),
         boot_disk,
         statement: OnceLock::new(),
         sessions,
@@ -546,9 +521,8 @@ fn main() -> !
 pub struct VfsdRuntime
 {
     pub caps: VfsdCaps,
-    /// Disk discovery's state: the next ordinal to query and the GPT scratch
-    /// page. Held across a whole discovery, so one runs at a time; taken
-    /// before `disks`, never after it.
+    /// Disk discovery's state: the next ordinal to query. Held across a whole
+    /// discovery, so one runs at a time; taken before `disks`, never after it.
     pub discovery: Locked<partition::Discovery>,
     /// Every block device devmgr served vfsd, each with its whole-disk cap
     /// and its used GPT partition entries, in the order found: at startup,
@@ -584,6 +558,10 @@ pub struct VfsdRuntime
     /// across a whole hand-out, so one request's registration and another's
     /// cut-off never interleave.
     pub swap: Locked<swap::SwapPartition>,
+    /// The partitions granted to mounts' drivers ([`grants`]). Held only for
+    /// a read or an update of the ledger, never across IPC, and never together
+    /// with another lock.
+    pub grants: Locked<grant::Grants>,
     /// The disk the firmware booted from, identified once at startup
     /// ([`identify_boot_disk`]); `None` when there is none, and then no
     /// role resolves on any disk. A disk index in `disks`, which keeps a
@@ -653,6 +631,10 @@ pub struct BootDisk
 /// - `rt.disks` — `Locked`; held only across reads and updates of the disk
 ///   table, taken after `rt.discovery` when both are, and never together
 ///   with `rt.root_backend`.
+/// - `rt.grants` — `Locked`; held only for a read or an update of the
+///   ledger, and never together with another lock. Of two concurrent MOUNTs
+///   of a partition, the second is refused at the ledger
+///   (`grants::make`) while the first one's grant of it stands.
 ///
 /// No `do_mount`- or `do_unmount`-touched state is shared without one of
 /// these locks. Each is taken with a hold of the thread's log lines, sent
@@ -731,10 +713,10 @@ fn dispatch_service_request(
 ///
 /// One thread is sufficient: every backend operation is an in-memory walk
 /// of one node's children, or of one node's ancestors; the only blocking
-/// call is the optional fall-through call to a root-fs cap, bounded by
-/// [`FALLTHROUGH_TIMEOUT_MS`] per call, so a root fs driver that stops
-/// answering delays a walk queued behind fall-through calls by up to the
-/// bound for each of them. A
+/// call is the fall-through to a root-fs cap, all of whose calls for one
+/// request end by one [`Deadline`], so a root fs driver that stops
+/// answering delays a walk queued behind fall-throughs by up to
+/// [`FALLTHROUGH_TIMEOUT_MS`] for each of them. A
 /// multi-threaded recv on `namespace_ep` would only buy concurrency
 /// between independent `NS_*` requests and is not load-bearing today.
 ///
@@ -767,6 +749,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
             }
         };
         guard.on_success();
+        let deadline = Deadline::start();
 
         let admitted = match gate(&fs_driver::TABLE, &recv)
         {
@@ -791,7 +774,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
         // filesystem, captured at install time. This preserves the
         // namespace-model invariant that root-fs entries remain
         // reachable unless explicitly shadowed by a registered mount.
-        if try_forward_lookup_fallthrough(rt, None, &request, ipc_buf, &mut reply)
+        if try_forward_lookup_fallthrough(rt, None, &request, deadline, ipc_buf, &mut reply)
         {
             continue;
         }
@@ -800,7 +783,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
         // with a `fallthrough_cap` lists its local children first, then
         // the underlying root-fs directory's entries, so a listing shows
         // both mounts and root-fs contents (mirroring lookup fall-through).
-        if try_forward_readdir_fallthrough(rt, &request, ipc_buf, &mut reply)
+        if try_forward_readdir_fallthrough(rt, &request, deadline, ipc_buf, &mut reply)
         {
             continue;
         }
@@ -877,7 +860,7 @@ pub(crate) fn delete_caps(caps: &[u64])
 /// take (its `CSpace` full, or the caller gone, as when its own call timed
 /// out during the fall-through call) deletes the cap rather than leaving a
 /// slot of vfsd's `CSpace` taken per lookup. A call that has not returned
-/// within [`FALLTHROUGH_TIMEOUT_MS`] is answered `NsError::IoError`; any other
+/// by the request's `deadline` is answered `NsError::IoError`; any other
 /// failed call goes to normal dispatch, which answers `NotFound`.
 ///
 /// A request on a session's endpoint (`session`) is relayed on the session's
@@ -890,6 +873,7 @@ fn try_forward_lookup_fallthrough(
     rt: &'static VfsdRuntime,
     session: Option<SessionId>,
     request: &NodeRequest<'_>,
+    deadline: Deadline,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> bool
@@ -943,7 +927,7 @@ fn try_forward_lookup_fallthrough(
     let target = match session
     {
         None => fallthrough,
-        Some(id) => match sessions::fallthrough_cap(rt, id, fallthrough, ipc_buf)
+        Some(id) => match sessions::fallthrough_cap(rt, id, fallthrough, deadline, ipc_buf)
         {
             Ok(cap) => cap,
             Err(error) =>
@@ -953,7 +937,7 @@ fn try_forward_lookup_fallthrough(
             }
         },
     };
-    let answer = fallthrough_call(target, &forward, FALLTHROUGH_TIMEOUT, ipc_buf);
+    let answer = fallthrough_call(target, &forward, deadline, ipc_buf);
     if target != fallthrough
     {
         let _ = syscall::cap_delete(target);
@@ -968,18 +952,17 @@ fn try_forward_lookup_fallthrough(
 }
 
 /// Call the root filesystem through the fall-through cap `fallthrough`,
-/// within the `left` of [`FALLTHROUGH_TIMEOUT`] its request has. Returns the driver's reply, or an
-/// `NsError::IoError` reply, logged, when the bound expired first; `None`
+/// by its request's `deadline`. Returns the driver's reply, or an
+/// `NsError::IoError` reply, logged, when the deadline passed first; `None`
 /// when the call failed otherwise.
 fn fallthrough_call(
     fallthrough: u64,
     msg: &IpcMessage,
-    left: Duration,
+    deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Option<IpcMessage>
 {
-    // SAFETY: ipc_buf is the thread-registered IPC buffer.
-    match unsafe { ipc::ipc_call_within(fallthrough, msg, ipc_buf, Some(left)) }
+    match deadline.call(fallthrough, msg, ipc_buf)
     {
         Ok(reply) => Some(reply),
         Err(code) if code == syscall_abi::SyscallError::WouldBlock as i64 =>
@@ -1018,12 +1001,13 @@ fn fallthrough_call(
 /// (as the lookup path does) before enumerating. Per client `NS_READDIR`
 /// this re-probes the fall-through dir from index 0, so a full listing is
 /// O(n²); acceptable for the small synthetic nodes (root, `/esp`). The probes
-/// of one request take at most [`FALLTHROUGH_TIMEOUT_MS`] together, however
+/// of one request end by its `deadline`, however
 /// many entries the driver names; past it, and at an answer the protocol does
 /// not allow, the enumeration ends with `NsError::IoError`.
 fn try_forward_readdir_fallthrough(
     rt: &'static VfsdRuntime,
     request: &NodeRequest<'_>,
+    deadline: Deadline,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> bool
@@ -1066,14 +1050,12 @@ fn try_forward_readdir_fallthrough(
     let target = idx.saturating_sub(local_count);
     let mut matched = 0u32;
     let mut probe = 0u32;
-    let began = Instant::now();
     loop
     {
         let req = IpcMessage::builder(ns_labels::NS_READDIR)
             .word(0, u64::from(probe))
             .build();
-        let left = FALLTHROUGH_TIMEOUT.saturating_sub(began.elapsed());
-        let Some(answer) = fallthrough_call(fallthrough, &req, left, ipc_buf)
+        let Some(answer) = fallthrough_call(fallthrough, &req, deadline, ipc_buf)
         else
         {
             return false;
@@ -1197,7 +1179,7 @@ impl swap::SwapOps for SwapIo<'_>
         // disk devmgr serves, so the discovery first holds each disk served
         // since the last one; else the boot disk's by type and priority.
         discover_new_disks(self.rt, self.ipc_buf);
-        resolve_role(self.rt, Want::Swap).map(|(location, _)| location)
+        resolve_role(self.rt, Want::Swap)
     }
 
     fn register(&mut self, location: &gpt::PartitionLocation) -> Option<u64>
@@ -1365,20 +1347,19 @@ impl core::fmt::Display for Bound
     }
 }
 
-/// Resolve `want` to a partition and its disk's whole-disk cap, over the
-/// held disks (docs/storage.md § GPT Role-GUID Discovery). With no boot
-/// disk nothing resolves. The root resolves on the boot disk by type and
-/// priority, `/esp` is the boot ESP on the boot disk, and a role the
-/// statement names resolves to the named partition on the disk the
-/// statement binds it to only (`gpt::resolve_named`: the boot disk, or the
-/// disks at a PCI location); a role not named resolves on the boot disk by
+/// Resolve `want` to a partition, over the held disks (docs/storage.md § GPT
+/// Role-GUID Discovery). With no boot disk nothing resolves. The root resolves
+/// on the boot disk by type and priority, `/esp` is the boot ESP on the boot
+/// disk, and a role the statement names resolves to the named partition on the
+/// disk the statement binds it to only (`gpt::resolve_named`: the boot disk, or
+/// the disks at a PCI location); a role not named resolves on the boot disk by
 /// type and priority. A disk neither the boot disk nor named takes no role.
-/// Logs the partition it resolved, with its disk's location, or why none:
-/// for a named partition seen only on a disk outside its place, that disk.
+/// Logs the partition it resolved, with its disk's location, or why none: for a
+/// named partition seen only on a disk outside its place, that disk.
 fn resolve_role(
     rt: &VfsdRuntime,
     want: Want<'_>,
-) -> Result<(gpt::PartitionLocation, u64), gpt::GptLookupError>
+) -> Result<gpt::PartitionLocation, gpt::GptLookupError>
 {
     let Some(boot) = rt.boot_disk
     else
@@ -1416,7 +1397,6 @@ fn resolve_role(
         let disk = disks.get(location.disk);
         (
             location,
-            disk.map_or(0, |d| d.blk_ep),
             disk.map_or(0, |d| d.ordinal),
             disk.and_then(|d| d.location),
         )
@@ -1442,14 +1422,14 @@ fn resolve_role(
     let bound = named.map(|(disk, _)| Bound(disk));
     match held
     {
-        Ok((location, blk_ep, ordinal, at)) =>
+        Ok((location, ordinal, at)) =>
         {
             std::os::seraph::log!(
                 "{want}: partition {how}, first_lba={} disk={ordinal} location={}",
                 location.first_lba,
                 Where(at)
             );
-            Ok((location, blk_ep))
+            Ok(location)
         }
         Err(e) =>
         {
@@ -1969,9 +1949,19 @@ fn driver_unmount(endpoint: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmou
     }
 }
 
+/// The place in the ledger of the partition `mount` holds.
+pub(crate) fn place_of(mount: &Mount) -> grant::Place
+{
+    grant::Place {
+        disk: mount.disk,
+        first_lba: mount.first_lba,
+    }
+}
+
 /// Tear down the driver of a mount whose unmount began: cut off its
-/// partition grant ([`release_partition`]), so it reaches the disk no more,
-/// its block regions included; revoke its service
+/// partition grant ([`grants::end`]), so it reaches the disk no more,
+/// its block regions included, a failed cut-off keeping the partition from
+/// the next mount; revoke its service
 /// endpoint ([`driver::teardown_driver`]), which invalidates every cap a
 /// client holds on the mount, and then end every session's endpoint to it
 /// ([`sessions::instance_gone`]); wait, bounded, for its death to post; then
@@ -1979,7 +1969,7 @@ fn driver_unmount(endpoint: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmou
 /// exit needs and one that did takes as a no-op.
 fn teardown_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 {
-    release_partition(mount.partition, ipc_buf);
+    grants::end(rt, place_of(mount), mount.partition, ipc_buf);
     driver::teardown_driver(mount.endpoint);
     sessions::instance_gone(rt, mount.instance);
     match syscall::event_recv_timeout(mount.death_queue, DRIVER_DEATH_TIMEOUT_MS)
@@ -2001,23 +1991,17 @@ fn teardown_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 /// is left of its process; its death has posted, so nothing is waited for.
 fn teardown_dead_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 {
-    release_partition(mount.partition, ipc_buf);
+    grants::end(rt, place_of(mount), mount.partition, ipc_buf);
     driver::teardown_driver(mount.endpoint);
     sessions::instance_gone(rt, mount.instance);
     destroy_driver(mount, ipc_buf);
 }
 
-/// Destroy a torn-down driver's process (`DESTROY_PROCESS`, a no-op for one
-/// that exited), and delete its process handle and death queue.
+/// Destroy a torn-down driver's process ([`driver::end_child`]), which it may
+/// have left already, and delete its death queue.
 fn destroy_driver(mount: &Mount, ipc_buf: *mut u64)
 {
-    let destroy = IpcMessage::new(ipc::procmgr_labels::DESTROY_PROCESS);
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    if let Err(code) = unsafe { ipc::ipc_call(mount.process, &destroy, ipc_buf) }
-    {
-        std::os::seraph::log!(warn: "unmount: DESTROY_PROCESS failed, code={code}");
-    }
-    log_cap_delete("driver process handle", mount.process);
+    driver::end_child(mount.process, ipc_buf);
     log_cap_delete("driver death queue", mount.death_queue);
 }
 
@@ -2109,8 +2093,8 @@ enum Discover
     First,
 }
 
-/// The partition `want` resolves to ([`resolve_role`]), and the whole-disk
-/// cap of the disk that holds it. On [`Discover::First`] the disks devmgr
+/// The partition `want` resolves to ([`resolve_role`]). On
+/// [`Discover::First`] the disks devmgr
 /// served since the last discovery are held first, so a partition the
 /// statement names on a disk added after startup is found. A failure,
 /// which the resolution logs, returns `vfsd_errors::NO_MOUNT`; the caller
@@ -2121,7 +2105,7 @@ fn find_partition(
     ipc_buf: *mut u64,
     want: Want<'_>,
     discover: Discover,
-) -> Result<(gpt::PartitionLocation, u64), u64>
+) -> Result<gpt::PartitionLocation, u64>
 {
     if discover == Discover::First
     {
@@ -2208,7 +2192,7 @@ fn hold_new_disks(
               registration with virtio-blk, fatfs spawn, synthetic-root install, and \
               namespace-root cap minting share the `partition` / `fatfs` / `driver_ep` locals, \
               and every failure arm after the spawn releases the mount through \
-              `release_failed_mount`; folding a subset into helpers would thread those locals \
+              `discard_driver`; folding a subset into helpers would thread those locals \
               through and hide which arm releases what"
 )]
 fn do_mount_internal(
@@ -2219,8 +2203,12 @@ fn do_mount_internal(
     discover: Discover,
 ) -> Result<u64, u64>
 {
-    let (location, blk_ep) = find_partition(rt, ipc_buf, want, discover)?;
+    let location = find_partition(rt, ipc_buf, want, discover)?;
     let (partition_lba, partition_len) = (location.first_lba, location.length_lba);
+    let place = grant::Place {
+        disk: location.disk,
+        first_lba: partition_lba,
+    };
     std::os::seraph::log!(
         debug: "mount: partition on disk {} first_block={partition_lba} blocks={partition_len}",
         location.disk
@@ -2252,18 +2240,17 @@ fn do_mount_internal(
     // the driver a derivation of it, so revoking the kept cap cuts the
     // driver off the partition (`docs/namespace-composition.md` § Mount
     // record).
-    let Some(partition) =
-        derive_and_register_partition(blk_ep, partition_lba, partition_len, ipc_buf)
-    else
+    let partition = grants::make(rt, place, partition_len, ipc_buf).map_err(|why| match why
     {
-        std::os::seraph::log!(warn: "mount: partition cap registration failed");
-        return Err(ipc::vfsd_errors::SPAWN_FAILED);
-    };
+        grants::NotGranted::Granted => ipc::vfsd_errors::TABLE_FULL,
+        grants::NotGranted::Uncut => ipc::vfsd_errors::IO_ERROR,
+        grants::NotGranted::Unregistered => ipc::vfsd_errors::SPAWN_FAILED,
+    })?;
     let Ok(partition_ep) = syscall::cap_derive(partition, syscall::RIGHTS_EP_SEND_GRANT)
     else
     {
         std::os::seraph::log!(warn: "mount: partition cap derive failed");
-        release_partition(partition, ipc_buf);
+        grants::end(rt, place, partition, ipc_buf);
         return Err(ipc::vfsd_errors::SPAWN_FAILED);
     };
 
@@ -2297,7 +2284,7 @@ fn do_mount_internal(
     {
         std::os::seraph::log!(warn: "mount: fatfs spawn failed");
         log_cap_delete("module_cap (spawn-fail)", module_cap_for_spawn);
-        release_partition(partition, ipc_buf);
+        grants::end(rt, place, partition, ipc_buf);
         return Err(ipc::vfsd_errors::SPAWN_FAILED);
     };
     let driver_ep = fatfs.send;
@@ -2343,9 +2330,8 @@ fn do_mount_internal(
         else
         {
             std::os::seraph::log!(warn: "mount: root fall-through cap derive failed");
-            // Revoking the endpoint also invalidates `caller_root_cap` and
-            // stops the driver, which nothing would reach otherwise.
-            release_failed_mount(&fatfs, partition, ipc_buf);
+            // Revoking the endpoint also invalidates `caller_root_cap`.
+            discard_driver(rt, &fatfs, place, partition, ipc_buf);
             return Err(ipc::vfsd_errors::IO_ERROR);
         };
         c
@@ -2374,8 +2360,9 @@ fn do_mount_internal(
             length_lba: partition_len,
             instance: next_instance(),
         };
-        // A concurrent MOUNT of the partition may have installed since the
-        // check before the spawn: one driver serves a partition.
+        // One driver serves a partition. The ledger kept every other grant of
+        // it away since this one was made; a mount of it whose driver died
+        // since the check before the spawn gave its grant up for a new one.
         let observed = if backend.holds_partition(location.disk, partition_lba)
         {
             false
@@ -2406,9 +2393,9 @@ fn do_mount_internal(
         // checks before the spawn, the tree holds its most mounts, or it could
         // not grow, or the watch set refused the death queue. Revoking the
         // endpoint invalidates `install_cap` and `caller_root_cap` (both
-        // derive from it) and stops the driver nothing would reach.
+        // derive from it).
         std::os::seraph::log!(warn: "mount: synthetic-root install failed");
-        release_failed_mount(&fatfs, partition, ipc_buf);
+        discard_driver(rt, &fatfs, place, partition, ipc_buf);
         return Err(ipc::vfsd_errors::TABLE_FULL);
     };
 
@@ -2437,30 +2424,24 @@ fn do_mount_internal(
 }
 
 /// Release what a mount transaction holds once it fails after its driver
-/// started: the partition grant is cut off ([`release_partition`]),
+/// started, or a restart whose new driver took no place in the tree: the
+/// partition grant is cut off ([`grants::end`]),
 /// cutting the driver off its partition; the driver's service endpoint is revoked
-/// ([`driver::teardown_driver`]), invalidating every cap minted from it
-/// and stopping the driver; and the process handle and death queue are
-/// deleted.
-fn release_failed_mount(fatfs: &driver::FatfsDriver, partition: u64, ipc_buf: *mut u64)
+/// ([`driver::teardown_driver`]), invalidating every cap minted from it; and
+/// its process is destroyed ([`driver::end_child`]), since nothing else ends a
+/// driver that does not exit by itself, and its death queue deleted.
+pub(crate) fn discard_driver(
+    rt: &VfsdRuntime,
+    fatfs: &driver::FatfsDriver,
+    place: grant::Place,
+    partition: u64,
+    ipc_buf: *mut u64,
+)
 {
-    release_partition(partition, ipc_buf);
+    grants::end(rt, place, partition, ipc_buf);
     driver::teardown_driver(fatfs.endpoint);
-    log_cap_delete("driver process handle", fatfs.process);
+    driver::end_child(fatfs.process, ipc_buf);
     log_cap_delete("driver death queue", fatfs.death_queue);
-}
-
-/// End a partition grant vfsd made and nothing grants again from
-/// ([`grant::release`]): revoke the caps derived from `partition`, retire
-/// its badge with the block driver, delete it, the cap deleted whatever the
-/// outcome. A retire that failed for a reason other than the driver's death
-/// is logged: the cut-off holder may keep a block region of the badge.
-pub(crate) fn release_partition(partition: u64, ipc_buf: *mut u64)
-{
-    if grant::release(&mut PartitionIo(ipc_buf), partition).is_err()
-    {
-        std::os::seraph::log!(warn: "partition grant not retired");
-    }
 }
 
 /// The operations of a partition cut-off ([`grant::GrantOps`]) on this
@@ -2524,7 +2505,7 @@ impl grant::GrantOps for PartitionIo
 /// subsequent unmatched lookups against that intermediate then reply
 /// `NotFound` instead of forwarding. A walked cap the tree refuses,
 /// because the node no longer needs one by the time the walk ends, is
-/// deleted. Every skip is logged.
+/// deleted. Every skip is logged. Each walk has a [`Deadline`] of its own.
 fn populate_fallthrough_caps(rt: &VfsdRuntime, ipc_buf: *mut u64, intermediates: &[u32])
 {
     for &node_idx in intermediates
@@ -2548,7 +2529,7 @@ fn populate_fallthrough_caps(rt: &VfsdRuntime, ipc_buf: *mut u64, intermediates:
             );
             continue;
         }
-        if let Ok(cap) = walk_root_mount_path(root_mount_cap, &path, ipc_buf)
+        if let Ok(cap) = walk_root_mount_path(root_mount_cap, &path, Deadline::start(), ipc_buf)
         {
             let stored = rt.root_backend.lock().set_fallthrough_cap(node_idx, cap);
             if !stored
@@ -2580,19 +2561,23 @@ pub(crate) fn next_instance() -> u64
 
 /// Walk `root_mount_cap` to the directory at `path` (a `/`-prefixed
 /// slash-separated component list) and return its cap, which the caller owns
-/// ([`ns_client::walk_to_dir`]). Each request is bounded by
-/// [`FALLTHROUGH_TIMEOUT_MS`], since the walk also runs on the watch thread
-/// (`finish_unmount` of a driver's teardown), which a root fs that stops
-/// answering must not hold.
+/// ([`ns_client::walk_to_dir_within`]). The walk ends by `deadline`, however
+/// many requests it takes: it runs for a session's request, and on the watch
+/// thread (`finish_unmount` of a driver's teardown), which a driver that
+/// answers late, or not at all, must not hold.
 ///
 /// # Errors
 ///
 /// `NotFound` for an empty path, or when a component names another entry than
 /// a directory; the driver's own error when it refuses a request; `IoError`
-/// when a request is not answered, or its reply is not one the protocol
+/// when a request is not answered in time, or its reply is not one the protocol
 /// allows.
-fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64)
--> Result<u64, NsError>
+fn walk_root_mount_path(
+    root_mount_cap: u64,
+    path: &[u8],
+    deadline: Deadline,
+    ipc_buf: *mut u64,
+) -> Result<u64, NsError>
 {
     if path.iter().all(|&b| b == b'/')
     {
@@ -2600,11 +2585,11 @@ fn walk_root_mount_path(root_mount_cap: u64, path: &[u8], ipc_buf: *mut u64)
     }
     // SAFETY: ipc_buf is the thread-registered IPC buffer page.
     let walked = unsafe {
-        ns_client::walk_to_dir(
+        ns_client::walk_to_dir_within(
             root_mount_cap,
             path,
             0xFFFF,
-            FALLTHROUGH_TIMEOUT_MS,
+            || Some(deadline.left()),
             ipc_buf,
         )
     };

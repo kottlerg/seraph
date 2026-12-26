@@ -17,11 +17,19 @@
 //! driver's death at any step ends the grant with it: devmgr revokes a dead driver's service
 //! endpoint, from which the kept cap and every region cap derive.
 //!
+//! [`Grants`] is the ledger of the partitions mounts are given: it allows one grant of a
+//! partition at a time, and keeps the cap of a grant whose cut-off failed, so the partition
+//! goes to no new holder until that grant is cut off.
+//!
 //! The crate performs no I/O; vfsd supplies the operations through [`GrantOps`], so the
 //! sequence is host-tested (see
 //! [coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants)).
 
 #![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
 
 use ipc::reply;
 
@@ -121,19 +129,123 @@ pub fn cut_off(ops: &mut impl GrantOps, cap: u64) -> Result<(), CutOffFailed>
     Ok(())
 }
 
-/// [`cut_off`] where nothing tries it again (an unmount, a failed mount, an abandoned restart):
-/// `cap` is deleted whatever the outcome.
-///
-/// # Errors
-/// [`CutOffFailed`], after the delete: the grant may still reach the partition.
-pub fn release(ops: &mut impl GrantOps, cap: u64) -> Result<(), CutOffFailed>
+/// The partition a grant is of: its disk's index in vfsd's disk table, which names the same
+/// disk for the rest of the boot, and the first block of the partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place
 {
-    let cut = cut_off(ops, cap);
-    if cut.is_err()
+    pub disk: usize,
+    pub first_lba: u64,
+}
+
+/// What stands on a [`Place`] of the ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing
+{
+    /// A holder has the partition, or a grant of it is being made or cut off.
+    Granted,
+    /// The grant of this kept cap ended for vfsd and its cut-off failed.
+    Uncut(u64),
+}
+
+/// Why [`Grants::take`] gave no place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TakeError
+{
+    /// The partition is granted already.
+    Granted,
+    /// The ledger could not grow.
+    OutOfMemory,
+}
+
+/// The grants vfsd made of partitions to mounts, one entry a partition. A partition with no
+/// entry is granted to no one.
+///
+/// Whoever grants a partition takes its place first ([`Grants::take`]) and settles it when the
+/// grant ended ([`Grants::settle`]) or was not made ([`Grants::give_back`]). The IPC between
+/// runs outside the ledger's lock, the taken place keeping others from the partition.
+#[derive(Debug, Default)]
+pub struct Grants
+{
+    entries: Vec<(Place, Standing)>,
+}
+
+impl Grants
+{
+    /// No partition granted.
+    #[must_use]
+    pub const fn new() -> Self
     {
-        ops.delete(cap);
+        Self {
+            entries: Vec::new(),
+        }
     }
-    cut
+
+    /// Take `place` for a new grant. `Some` is the kept cap of an earlier grant of it that the
+    /// caller must cut off, settling the place with the outcome, before it registers the
+    /// partition again.
+    ///
+    /// # Errors
+    /// [`TakeError`], with the ledger unchanged.
+    pub fn take(&mut self, place: Place) -> Result<Option<u64>, TakeError>
+    {
+        let Some((_, standing)) = self.entries.iter_mut().find(|(at, _)| *at == place)
+        else
+        {
+            self.entries
+                .try_reserve(1)
+                .map_err(|_| TakeError::OutOfMemory)?;
+            self.entries.push((place, Standing::Granted));
+            return Ok(None);
+        };
+        match core::mem::replace(standing, Standing::Granted)
+        {
+            Standing::Granted => Err(TakeError::Granted),
+            Standing::Uncut(cap) => Ok(Some(cap)),
+        }
+    }
+
+    /// Give back `place`, taken for a grant that was not made.
+    pub fn give_back(&mut self, place: Place)
+    {
+        self.entries.retain(|(at, _)| *at != place);
+    }
+
+    /// Settle `place` with how the cut-off of the grant on it, whose kept cap is `cap`, ended:
+    /// the place is free again, or, the cut-off having failed, the ledger keeps `cap` for the
+    /// next [`Grants::take`].
+    pub fn settle(&mut self, place: Place, cap: u64, cut: Result<(), CutOffFailed>)
+    {
+        match cut
+        {
+            Ok(()) => self.give_back(place),
+            Err(CutOffFailed) =>
+            {
+                if let Some((_, standing)) = self.entries.iter_mut().find(|(at, _)| *at == place)
+                {
+                    *standing = Standing::Uncut(cap);
+                }
+            }
+        }
+    }
+
+    /// Take out the kept cap of one grant on the disk at `disk` whose cut-off failed, for the
+    /// caller to delete: the disk is gone, and every grant on it with its driver. `None` when
+    /// none is left. The place of a grant still held is settled by whoever ends it.
+    pub fn take_uncut(&mut self, disk: usize) -> Option<u64>
+    {
+        let (index, cap) =
+            self.entries
+                .iter()
+                .enumerate()
+                .find_map(|(index, (at, standing))| match standing
+                {
+                    Standing::Uncut(cap) if at.disk == disk => Some((index, *cap)),
+                    Standing::Uncut(_) | Standing::Granted => None,
+                })?;
+        self.entries.swap_remove(index);
+        Some(cap)
+    }
 }
 
 #[cfg(test)]
@@ -396,19 +508,109 @@ mod tests
         assert_eq!(d.held, Vec::<u64>::new());
     }
 
-    #[test]
-    fn a_release_deletes_the_cap_whatever_the_outcome()
+    const PLACE: Place = Place {
+        disk: 1,
+        first_lba: 2048,
+    };
+
+    /// Grant `place` on `driver` as vfsd does: take the place, cut off what an earlier grant
+    /// left, register. `None` when a step refuses it, the place settled.
+    fn grant_place(grants: &mut Grants, driver: &mut Driver, place: Place) -> Option<u64>
     {
-        let mut d = Driver::default();
-        let kept = d.register().unwrap();
+        if let Some(earlier) = grants.take(place).ok()?
+        {
+            let cut = cut_off(driver, earlier);
+            if cut.is_err()
+            {
+                grants.settle(place, earlier, cut);
+                return None;
+            }
+        }
+        let kept = driver.register();
+        if kept.is_none()
+        {
+            grants.give_back(place);
+        }
+        kept
+    }
+
+    // Defect caught: a partition whose grant was not retired registered again, a second driver
+    // writing it while the first one's regions still reach it.
+    #[test]
+    fn a_partition_whose_cut_off_failed_goes_to_no_new_holder_until_it_is_cut_off()
+    {
+        let (mut grants, mut d) = (Grants::new(), Driver::default());
+        let first = grant_place(&mut grants, &mut d, PLACE).unwrap();
+        d.derive(first).unwrap();
         d.fault = Some(Fault::Retire);
-        assert_eq!(release(&mut d, kept), Err(CutOffFailed));
-        assert_eq!(d.held, Vec::<u64>::new());
-        let other = d.register().unwrap();
+        let cut = cut_off(&mut d, first);
+        grants.settle(PLACE, first, cut);
+        assert!(d.reached(first));
+
+        assert_eq!(grant_place(&mut grants, &mut d, PLACE), None);
+        assert_eq!(d.held, [first], "the cap that cuts the grant off is kept");
+        assert_eq!(d.grants, [first], "nothing registered over it");
+
         d.fault = None;
-        assert_eq!(release(&mut d, other), Ok(()));
-        assert_eq!(d.held, Vec::<u64>::new());
-        assert_eq!(d.grants, [kept]);
+        let second = grant_place(&mut grants, &mut d, PLACE).unwrap();
+        assert!(!d.reached(first));
+        assert_eq!(d.held, [second]);
+        assert_eq!(d.grants, [second]);
+    }
+
+    #[test]
+    fn a_partition_has_one_grant_at_a_time_and_another_is_apart_from_it()
+    {
+        let (mut grants, mut d) = (Grants::new(), Driver::default());
+        let first = grant_place(&mut grants, &mut d, PLACE).unwrap();
+        assert_eq!(grants.take(PLACE), Err(TakeError::Granted));
+        let elsewhere = Place { disk: 2, ..PLACE };
+        let further = Place {
+            first_lba: 4096,
+            ..PLACE
+        };
+        assert_eq!(grants.take(elsewhere), Ok(None));
+        assert_eq!(grants.take(further), Ok(None));
+        let cut = cut_off(&mut d, first);
+        grants.settle(PLACE, first, cut);
+        assert_eq!(grants.take(PLACE), Ok(None));
+        assert_eq!(grants.take(elsewhere), Err(TakeError::Granted));
+    }
+
+    // Defect caught: a refused registration leaving the partition taken for good.
+    #[test]
+    fn a_place_whose_grant_was_not_made_is_free()
+    {
+        let (mut grants, mut d) = (Grants::new(), Driver::default());
+        d.die();
+        assert_eq!(grant_place(&mut grants, &mut d, PLACE), None);
+        assert_eq!(grants.take(PLACE), Ok(None));
+    }
+
+    #[test]
+    fn a_removed_disk_gives_up_the_uncut_caps_of_its_grants_alone()
+    {
+        let mut grants = Grants::new();
+        let further = Place {
+            first_lba: 4096,
+            ..PLACE
+        };
+        let elsewhere = Place { disk: 2, ..PLACE };
+        for (place, cap) in [(PLACE, 7), (further, 8), (elsewhere, 9)]
+        {
+            assert_eq!(grants.take(place), Ok(None));
+            grants.settle(place, cap, Err(CutOffFailed));
+        }
+        let held = Place {
+            first_lba: 8192,
+            ..PLACE
+        };
+        assert_eq!(grants.take(held), Ok(None));
+        let mut taken: Vec<u64> = core::iter::from_fn(|| grants.take_uncut(1)).collect();
+        taken.sort_unstable();
+        assert_eq!(taken, [7, 8]);
+        assert_eq!(grants.take(held), Err(TakeError::Granted));
+        assert_eq!(grants.take(elsewhere), Ok(Some(9)));
     }
 
     // Defect caught: a second grant of the range sharing the first's badge, so the first

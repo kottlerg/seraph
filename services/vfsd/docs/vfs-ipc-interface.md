@@ -165,8 +165,13 @@ during the mount) retires the partition grant vfsd made: it revokes the caps
 derived from the partition cap and retires its badge with virtio-blk
 (`BLK_RETIRE_PARTITION`), which removes the partition from virtio-blk's
 table and ends the driver's block regions of it. It then revokes the new
-driver's service endpoint, which stops the driver, and deletes the
-driver's process handle and death queue.
+driver's service endpoint, which stops a driver that receives on it, ends
+the driver's process (`DESTROY_PROCESS`), whatever it does, and deletes the
+process handle and the death queue. A grant whose retire fails is cut off
+again before the partition is granted anew, and a mount of the partition is
+refused (`IO_ERROR`) while that fails
+([`namespace-composition.md`](namespace-composition.md#revocation)
+§ Revocation).
 
 When the requested role is the rootfs (`MountRole::Root`, byte `0`),
 vfsd additionally reads the storage statement and auto-mounts the boot
@@ -203,11 +208,11 @@ arch-neutral `SERAPH_DATA` type GUID.
 length, `NO_MOUNT` if the role resolves to no partition after the query for new disks (none of the
 role's type on the boot disk, or the named partition not on the disk the statement binds it to, of
 another type there, or there twice), if duplicate-priority partitions are detected, or if the disk
-was removed during the mount, `SPAWN_FAILED`, `IO_ERROR`, `TABLE_FULL` if the synthetic-root install
-fails: root already mounted, the path already a mount point (one restarting or whose removal is
-under way included), the path `/data` or at or below `/data/machine`, the role's partition already
-mounted at another path (likewise), a path component the namespace protocol's name rule rejects, the
-tree already holding `MAX_MOUNTS` (1023) mounts
+was removed during the mount, `SPAWN_FAILED`, `IO_ERROR`, the partition's last grant not retired
+included, `TABLE_FULL` if the synthetic-root install fails: root already mounted, the path already a
+mount point (one restarting or whose removal is under way included), the path `/data` or at or below
+`/data/machine`, the role's partition already mounted at another path (likewise), a path component
+the namespace protocol's name rule rejects, the tree already holding `MAX_MOUNTS` (1023) mounts
 ([`namespace-composition.md`](namespace-composition.md#synthetic-root-state)), or no memory to grow
 the tree).
 
@@ -385,12 +390,12 @@ node:
   that directory at the anchor's rights, and relays each request on the anchor to it: `NS_LOOKUP`,
   and `NS_FORWARD` with a path, as an `NS_FORWARD` at the rights the caller's badge and request
   allow; `NS_STAT` and `NS_READDIR` as they came, without caps; `NS_FORWARD` with no path is
-  answered on the session's endpoint, and `NS_LOOKUP` with no name refused as on any node; any
-  other label is relayed with its caps only when the
-  caller's badge carries exactly the anchor's rights, and is refused `PermissionDenied` otherwise. A
-  held cap that has died (its driver restarted, or its mount was removed) is walked to again once,
-  on the session's endpoint to the driver. Each relay is bounded by vfsd's fall-through bound; the
-  caps of a relay not answered within it are revoked wherever they went: vfsd relays
+  answered on the session's endpoint, and `NS_LOOKUP` with no name refused as on any node; any other
+  label is relayed with its caps only when the caller's badge carries exactly the anchor's rights,
+  and is refused `PermissionDenied` otherwise. A held cap that has died (its driver restarted, or
+  its mount was removed) is walked to again once, on the session's endpoint to the driver. A
+  request's relay, that walk included, is bounded as a whole by vfsd's fall-through bound (§
+  Bounds); the caps of a relay not answered within it are revoked wherever they went: vfsd relays
   derivations of the caller's caps, never the caps themselves.
 
 A driver's answer to a relay comes back as it is. vfsd's own refusal of a request on an anchor is in
@@ -435,12 +440,19 @@ a mount is there and the losses since vfsd started.
 | Sessions per wait set and receive thread | 64; 16 sets | — |
 | Filesystem drivers a session reaches | 8 (`vfsd_session::drivers::MAX_SESSION_DRIVERS`) | `OutOfResources` on a walk; `TABLE_FULL` to `PATH_ROOT` and `OWNER_ROOT` |
 
-A session's end (`END_SESSION`, or each session of a `RESET_SESSIONS`) calls each driver the
-session reached once (`FS_END_SESSION_ENDPOINT`), each call bounded by vfsd's fall-through bound
-(`FALLTHROUGH_TIMEOUT_MS`, 10 s), and calls no driver again in the same request after one call to
-it failed. A request therefore waits at most the bound times the driver instances its sessions
-reached: 8 bounds for an `END_SESSION`, and for a `RESET_SESSIONS` the bound times the distinct
-instances across the minter's sessions.
+A request on a session's endpoint, a request on the namespace endpoint and a `PATH_ROOT` each wait
+for filesystem drivers for the fall-through bound (`FALLTHROUGH_TIMEOUT_MS`, 10 s) in all, however
+many calls they make. An `OWNER_ROOT`, which makes directories, has the bound five times: for the
+walk to `/data/owners`, for each of the owner's three directories and for the narrowing. A session
+that waits for a driver delays no session of another wait set, and those of its own for the bound at
+most for each of its requests.
+
+A session's end (`END_SESSION`, or each session of a `RESET_SESSIONS`) calls each driver the session
+reached once (`FS_END_SESSION_ENDPOINT`). The calls of one request to one driver share the
+fall-through bound, and a driver that failed a call or used the bound up is called no more in the
+request (`vfsd_session::waits`). A request therefore waits at most the bound times the driver
+instances its sessions reached: 8 bounds for an `END_SESSION`, and for a `RESET_SESSIONS` the bound
+times the distinct instances across the minter's sessions.
 
 The records are the host-tested [`vfsd-session`](../session/src/lib.rs) crate's.
 
@@ -458,7 +470,8 @@ Open a session on the endpoint whose receive side the request carries (§ Sessio
 | `caps[2]` | Charge-only handle to the node the session's page is charged to |
 
 **Reply**: `SUCCESS` with `data[0]` the session's id; `INVALID_ARGUMENT` for fewer than three caps,
-or a `caps[1]` that is not a `SEND|GRANT` on an endpoint; `TABLE_FULL` at 1024 sessions;
+a `caps[0]` that is not a `RECEIVE` on an endpoint, or a `caps[1]` that is not a `SEND|GRANT` on
+one; `TABLE_FULL` at 1024 sessions;
 `OUT_OF_MEMORY` when the page cannot be charged to the node or mapped, the wait set or its thread
 cannot be made, or vfsd's `CSpace` cannot be topped up
 ([namespace-composition.md](namespace-composition.md) § `CSpace` headroom); `IO_ERROR` when the

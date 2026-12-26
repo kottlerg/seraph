@@ -590,8 +590,13 @@ enum Answer<'m>
     Forward(ForwardedWalk<'m>),
 }
 
-/// The reply [`dispatch_request`] leaves for `request`.
-fn request_reply<B: NamespaceBackend>(
+/// The reply [`dispatch_request`] leaves for `request`, for a server that may
+/// not send it: one whose backend found it must do more before it can answer
+/// serves the request again, and sets a turn's one reply
+/// ([`ipc::serve::Reply::set`]) from the last answer. The caller owns the
+/// caps of the reply, and deletes those of one it does not send.
+#[must_use = "the reply's caps are the caller's to send or delete"]
+pub fn request_reply<B: NamespaceBackend>(
     backend: &mut B,
     request: &NodeRequest<'_>,
     namespace_endpoint: u64,

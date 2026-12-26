@@ -23,15 +23,20 @@ vfsd/
 │                            # inputs (fuzz/gpt/), the fuzz target `gpt` (docs/testing.md
 │                            # § Fuzzing)
 ├── grant/                   # `vfsd-grant` crate: pure host-tested cut-off of a partition grant
+│                            # and ledger of the grants of mounts
 ├── root-backend/            # `vfsd-root-backend` crate: VfsdRootBackend (NamespaceBackend impl)
 ├── session/                 # `vfsd-session` crate: pure host-tested records of the session
 │                            # minters' sessions: the session table, anchors, owners watches,
-│                            # each session's endpoints to the fs drivers it reaches
+│                            # each session's endpoints to the fs drivers it reaches, the wait
+│                            # sets of the sessions' receive sides, and what a session's end
+│                            # waits for each driver
 ├── swap/                    # `vfsd-swap` crate: pure host-tested swap-partition hand-out
 ├── src/
 │   ├── main.rs              # Entry, root self-mount, service + namespace loops, MOUNT,
 │   │                        # UNMOUNT and GET_SWAP_PARTITION handlers
-│   ├── driver.rs            # Spawning fatfs driver instances
+│   ├── deadline.rs          # The bound on what one request waits for fs drivers
+│   ├── driver.rs            # Spawning and tearing down fatfs driver instances
+│   ├── grants.rs            # Granting a partition to a mount and cutting a grant off
 │   ├── headroom.rs          # vfsd's own `CSpace` held above a low-water mark of slots
 │   ├── lock.rs              # vfsd's state locks, each taken with a hold of the log lines
 │   ├── partition.rs         # Disk and partition discovery: block I/O over the gpt crate
@@ -75,19 +80,19 @@ vfsd/
   request waits on another's IPC only through a lock: a `GET_SWAP_PARTITION`
   on the discovery lock and the swap lock, held across a discovery of new
   disks and two calls to the block driver (`BLK_RETIRE_PARTITION`,
-  `REGISTER_PARTITION`), and a `PATH_ROOT` or `OWNER_ROOT` on the lock under
-  which a session's driver endpoint is made, held across one request to memmgr
-  and one bounded call to a filesystem driver. None of those servers calls the
-  service endpoint, so the thread count is a concurrency knob, not a
-  correctness bound. `MOUNT` mounts the root or the data role at a path,
-  resolved as the self-mount resolves it, gated on the `MOUNT_AUTHORITY` badge
-  right, as the request table gates every label of the endpoint; root, `/esp`,
-  and the data paths are self-mounted, and svctest and the hotplug-check
-  fixture (disk mode) are its only in-tree callers. `UNMOUNT`, on the same
-  badge right, removes a mount below `/`: it asks the driver to unmount
-  (refused `BUSY` while a file is open, unless forced), tears the driver down,
-  and leaves the path falling through to the root filesystem, apart from
-  `/data/owners`, which stays sealed and empty
+  `REGISTER_PARTITION`). A `PATH_ROOT` or `OWNER_ROOT` waits, bounded, for
+  another request that is making the same session's endpoint to a driver, and
+  for no other session's. None of those servers calls the service endpoint, so
+  the thread count is a concurrency knob, not a correctness bound. `MOUNT`
+  mounts the root or the data role at a path, resolved as the self-mount
+  resolves it, gated on the `MOUNT_AUTHORITY` badge right, as the request
+  table gates every label of the endpoint; root, `/esp`, and the data paths
+  are self-mounted, and svctest and the hotplug-check fixture (disk mode) are
+  its only in-tree callers. `UNMOUNT`, on the same badge right, removes a
+  mount below `/`: it asks the driver to unmount (refused `BUSY` while a file
+  is open, unless forced), tears the driver down, and leaves the path falling
+  through to the root filesystem, apart from `/data/owners`, which stays
+  sealed and empty
   ([`docs/namespace-composition.md`](docs/namespace-composition.md#sealed-nodes)
   § Sealed nodes). See
   [`docs/vfs-ipc-interface.md`](docs/vfs-ipc-interface.md) and
@@ -157,8 +162,8 @@ vfsd/
   disk ends vfsd, and svcmgr shuts the system down. Once the root is
   mounted, vfsd sends `DECLINE_RESTART` on the `block` class SEND for
   the root disk's ordinal, so devmgr does not restart that disk's driver.
-  Fall-through calls to the root filesystem are bounded (10 s, answered
-  `IoError`). See
+  One request's calls to filesystem drivers are bounded together (10 s,
+  answered `IoError`). See
   [`docs/namespace-composition.md`](docs/namespace-composition.md#driver-death-and-device-loss).
   On both paths a vfsd logging at any level but info creates the
   driver with its own level as the driver's `SERAPH_LOG` env entry, so
@@ -175,15 +180,15 @@ vfsd/
   on the same SEND: the PCI function devmgr bound its driver to, kept with
   the disk and logged; the boot-disk identification reads it),
   and parses each disk's GPT
-  partition table through one scratch page reused across disks: per disk it registers the page on
-  the whole-disk cap (`BLK_REGISTER_REGION`), reads each sector with `BLK_READ_REGION`, copies it
-  out and unregisters the region when the disk's discovery ends (a refused registration, or a
+  partition table through a scratch page of the disk's own: it takes the page from memmgr and
+  registers it on the whole-disk cap (`BLK_REGISTER_REGION`), reads each sector with
+  `BLK_READ_REGION`, copies it out, and at the end of the disk's discovery unregisters the region
+  and gives the page back to memmgr, which hands the page to no one else while the driver, whatever
+  it answered, still holds a capability on it or a mapping of it (a refused registration, or a
   driver that does not answer within `BLK_ANSWER_TIMEOUT_MS` over the whole read, leaves that disk
-  with no partitions, logged, and a driver that did not confirm the end of its region keeps the
-  page, the next disk being read through a fresh one), keeping every
-  used entry of each header's `num_parts`-entry array, at most
-  `gpt::MAX_PARTITIONS` (256), from the primary GPT or, when the primary
-  fails its CRC32 or `MyLBA` checks or holds more used entries than that,
+  with no partitions, logged), keeping every used entry of each header's `num_parts`-entry array, at
+  most `gpt::MAX_PARTITIONS` (256), from the primary GPT or, when the primary fails its CRC32 or
+  `MyLBA` checks or holds more used entries than that,
   the backup at the disk's last LBA (a disk neither of whose GPT copies can be read and
   validated contributes none). It then identifies the boot disk
   (`gpt::find_boot_disk`: the held disk at the PCI location the bootloader

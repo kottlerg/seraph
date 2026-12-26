@@ -24,15 +24,21 @@
 //! `VfsdRuntime::root_backend` only where the owners state follows the tree
 //! ([`owners_follow`]) and where a walk on the session's endpoint crosses a
 //! mount on the session's endpoint to its driver ([`serve_tree`]), and
-//! `root_backend` is never taken inside it. The wait sets are made under
-//! [`Sessions::sets`], held across the retype and the thread spawn, and never
-//! together with either.
+//! `root_backend` is never taken inside it. The wait sets are among them, so a
+//! session's receive side joins and leaves its set in the hold that changes the
+//! session; one is made under [`Sessions::set_making`], held across the retype
+//! and the thread spawn, and taken inside neither.
 //!
 //! Every cap a session reaches a filesystem driver through is minted on an
 //! endpoint vfsd made for that session and driver ([`drivers`]): a walk's
 //! crossing of a mount, a lookup relayed to the root filesystem, and an
-//! anchor's walk ([`enter`]). One such endpoint is made at a time, under
-//! [`Sessions::making`], which is taken inside neither lock.
+//! anchor's walk ([`enter`]). No lock is held while one is made.
+//!
+//! The calls to drivers one request makes, and its wait for an endpoint
+//! another request is making, end together by the request's one
+//! [`Deadline`], taken as the request is received; an `OWNER_ROOT` alone, which
+//! writes, has one for each directory it walks to or makes
+//! ([`owner_directory`]).
 //!
 //! A session's caps are used outside the lock: a minter request mints on the
 //! session's SEND under it ([`mint_root`]), but a receive thread takes its
@@ -42,7 +48,8 @@
 //! (`session::Serving`), so no slot the thread uses is freed, and taken by
 //! another cap, under it.
 
-use std::os::seraph::{mem_map_funded, reserve_pages, startup_info};
+use std::os::seraph::{ObjectGrant, mem_map_funded, reserve_pages, startup_info};
+use std::time::Duration;
 
 use ipc::gate::{Admitted, gate};
 use ipc::reply::Fault;
@@ -58,22 +65,30 @@ use namespace_protocol::{
     NamespaceBackend, NamespaceRights, NodeId, NodeKind, NodeOp, NodeRequest, NsError,
     forward_rights_word,
 };
-use root_backend::{SessionRoot, SessionTree, VfsdRootBackend, WalkStart};
+use root_backend::{Mount, SessionRoot, SessionTree, VfsdRootBackend, WalkStart};
 use session::drivers::Drivers;
 use session::refusal::refusal_label;
+use session::sets::WaitSet;
+use session::waits::Waits;
 use session::{
     Anchor, Anchors, MAX_SESSIONS, MAX_SETS, Owners, PAGE_BYTES, SESSIONS_PER_SET, Serving, Table,
     Watches, anchor_index, anchor_node, set_of,
 };
 use syscall_abi::{MAP_WRITABLE, PAGE_SIZE, SyscallError};
 
+use crate::deadline::{Deadline, FALLTHROUGH_TIMEOUT, FALLTHROUGH_TIMEOUT_MS};
 use crate::lock::{Held, Locked};
-use crate::{FALLTHROUGH_TIMEOUT_MS, OWNERS_PATH, VfsdRuntime, delete_caps};
+use crate::{OWNERS_PATH, VfsdRuntime, delete_caps};
 
 mod drivers;
 
 pub(crate) use drivers::instance_gone;
-use drivers::{Driver, Endpoint, Run, Unreached};
+use drivers::{Driver, Endpoint, Run, Settled, Unreached};
+
+/// How long a set's receive thread waits before it serves on from a stray set
+/// it could not replace, so the member it cannot take out does not spin it. A
+/// tuning value: it only spaces retries and bounds no capacity.
+const RENEW_BACKOFF: Duration = Duration::from_millis(100);
 
 /// One open session: the caps its minter handed vfsd, and the record page
 /// charged to its node.
@@ -104,18 +119,22 @@ struct State
     serving: Serving<(Open, [u64; MAX_ANCHORS])>,
     /// Each open session's endpoints to the drivers it reaches, and its run.
     drivers: Drivers<Endpoint, Run>,
+    /// Each session wait set, [`MAX_SETS`] of them, made at its first session,
+    /// with the grant that gives its memory back.
+    sets: Vec<WaitSet<Option<ObjectGrant>>>,
 }
 
 /// vfsd's session state ([`VfsdRuntime::sessions`]).
 pub struct Sessions
 {
     state: Locked<State>,
-    /// Each session wait set's cap, zero until its first session opens.
-    sets: Locked<[u64; MAX_SETS]>,
-    /// Held while a session's endpoint to a driver is made
-    /// (`drivers::reach`), so one is made at a time; taken inside neither
-    /// `state` nor `VfsdRuntime::root_backend`.
-    making: Locked<()>,
+    /// Held while a session wait set is made or replaced ([`session_set`],
+    /// [`renew_set`]), so one is at a time; taken inside neither `state` nor
+    /// `VfsdRuntime::root_backend`.
+    set_making: Locked<()>,
+    /// The makings of endpoints to drivers that have ended
+    /// (`drivers::reach`).
+    settled: Settled,
     /// First VA of the window that maps the record pages: slot `s`'s page
     /// lies at `window + s * PAGE_SIZE`. Reserved for the process's life.
     window: u64,
@@ -128,12 +147,15 @@ pub struct Sessions
 impl Sessions
 {
     /// The empty state, with the record-page window reserved; `None` when
-    /// the heap cannot hold the table or the window cannot be reserved.
+    /// the heap cannot hold the tables or the window cannot be reserved.
     pub fn new(aspace: u64, owners_node: u32) -> Option<Self>
     {
         let table = Table::new()?;
         let serving = Serving::new()?;
         let drivers = Drivers::new()?;
+        let mut sets = Vec::new();
+        sets.try_reserve_exact(MAX_SETS).ok()?;
+        sets.resize_with(MAX_SETS, WaitSet::default);
         let window = reserve_pages(MAX_SESSIONS as u64).ok()?.va_start();
         Some(Self {
             state: Locked::new(State {
@@ -142,9 +164,10 @@ impl Sessions
                 owners: Owners::default(),
                 serving,
                 drivers,
+                sets,
             }),
-            sets: Locked::new([0; MAX_SETS]),
-            making: Locked::new(()),
+            set_making: Locked::new(()),
+            settled: Settled::new(),
             window,
             aspace,
             owners_node,
@@ -296,9 +319,13 @@ fn open(
 ) -> Result<IpcMessage, u64>
 {
     let [receive, mint, charge] = caps;
-    // Every cap of the session is minted from `mint`, and one that carries
-    // caps on (a creation's, a relay's) needs GRANT.
-    if !sends_with_grant(mint)
+    // The session's thread waits on `receive` and receives from it: any other
+    // object a wait set takes (a Notification, an EventQueue) would be reported
+    // for good, no receive taking what it holds. Every cap of the session is
+    // minted from `mint`, and one that carries caps on (a creation's, a
+    // relay's) needs GRANT.
+    if !endpoint_grants(receive, syscall::RIGHTS_EP_RECEIVE)
+        || !endpoint_grants(mint, syscall::RIGHTS_EP_SEND_GRANT)
     {
         delete_caps(&caps);
         return Err(vfsd_errors::INVALID_ARGUMENT);
@@ -362,15 +389,23 @@ fn open(
         let _ = sessions.anchors(&mut state, slot).clear();
         joining
     };
-    // The set is made, or found, with `Sessions::sets` alone held; the
+    // The set is made, or found, with `Sessions::set_making` alone held; the
     // session, joining, is found by no other request meanwhile.
     let slot = joining.id().slot;
-    let set = session_set(rt, set_of(slot));
-    let mut state = sessions.lock();
+    let ready = session_set(rt, set_of(slot));
+    let mut held = sessions.lock();
+    let state = &mut *held;
     let joined = state.table.join(joining, |record| {
-        let set = set.ok_or(vfsd_errors::OUT_OF_MEMORY)?;
-        syscall::wait_set_add(set, record.receive, u64::from(slot))
-            .map_err(|_| vfsd_errors::IO_ERROR)
+        let set = state
+            .sets
+            .get_mut(set_of(slot))
+            .filter(|_| ready)
+            .ok_or(vfsd_errors::OUT_OF_MEMORY)?;
+        let cap = set.cap().ok_or(vfsd_errors::OUT_OF_MEMORY)?;
+        syscall::wait_set_add(cap, record.receive, u64::from(slot))
+            .map_err(|_| vfsd_errors::IO_ERROR)?;
+        set.joined(index_in_set(slot));
+        Ok(())
     });
     match joined
     {
@@ -380,8 +415,8 @@ fn open(
             // of it; an end always frees its row, so none is.
             let mut left = Vec::new();
             let run = state.drivers.start(id, |endpoint| left.push(endpoint));
-            drop(state);
-            drivers::end(&left, run, &mut Vec::new(), ipc_buf);
+            drop(held);
+            drivers::end(&left, run, &mut Waits::new(FALLTHROUGH_TIMEOUT), ipc_buf);
             Ok(IpcMessage::builder(vfsd_errors::SUCCESS)
                 .word(0, id.word())
                 .build())
@@ -392,7 +427,7 @@ fn open(
             // serves it; nothing found the session, so its page holds no
             // anchor.
             sessions.unmap_page(slot);
-            drop(state);
+            drop(held);
             drop_session(&record, [0; MAX_ANCHORS], ipc_buf);
             Err(code)
         }
@@ -401,32 +436,145 @@ fn open(
     }
 }
 
-/// The wait set of index `set`, made with its receive thread at its first
-/// session; `None` when either cannot be made.
-fn session_set(rt: &'static VfsdRuntime, set: usize) -> Option<u64>
+/// The index in its wait set of the session in `slot`.
+fn index_in_set(slot: u16) -> usize
 {
-    let mut sets = rt.sessions.sets.lock();
-    let slot = sets.get_mut(set)?;
-    if *slot != 0
-    {
-        return Some(*slot);
-    }
+    usize::from(slot) % SESSIONS_PER_SET
+}
+
+/// A new wait set of [`SESSIONS_PER_SET`] members, and the grant that gives its
+/// memory back once it is deleted, when it has one of its own.
+fn new_set() -> Option<(u64, Option<ObjectGrant>)>
+{
     let members = u32::try_from(SESSIONS_PER_SET).ok()?;
-    let cap = std::os::seraph::object_slab_retype(
+    std::os::seraph::object_slab_retype_reclaimable(
         std::os::seraph::wait_set_retype_bytes(u64::from(members)),
         |slab| syscall::wait_set_create(slab, members).ok(),
-    )?;
+    )
+}
+
+/// Delete the wait set `cap`, whose members all leave it, and give its memory
+/// back.
+fn end_set(cap: u64, grant: Option<ObjectGrant>)
+{
+    let _ = syscall::cap_delete(cap);
+    if let Some(grant) = grant
+    {
+        std::os::seraph::object_slab_release(grant);
+    }
+}
+
+/// Make the wait set of index `set` ready for one more session: made with its
+/// receive thread at its first, and replaced when it is stray, whose leftover
+/// member may hold the place the session needs. `false` when it cannot be.
+fn session_set(rt: &'static VfsdRuntime, set: usize) -> bool
+{
+    let making = rt.sessions.set_making.lock();
+    let made = match rt.sessions.lock().sets.get(set)
+    {
+        Some(known) => known.cap().is_some(),
+        None => return false,
+    };
+    if made
+    {
+        drop(making);
+        return renew_set(rt, set);
+    }
+    let Some((cap, grant)) = new_set()
+    else
+    {
+        return false;
+    };
+    if let Some(known) = rt.sessions.lock().sets.get_mut(set)
+    {
+        known.make(cap, grant);
+    }
     let spawned = std::thread::Builder::new()
         .name(std::format!("vfsd-session-{set}"))
-        .spawn(move || set_loop(rt, cap));
+        .spawn(move || set_loop(rt, set));
     if spawned.is_err()
     {
-        let _ = syscall::cap_delete(cap);
-        return None;
+        let unmade = rt
+            .sessions
+            .lock()
+            .sets
+            .get_mut(set)
+            .and_then(WaitSet::unmake);
+        if let Some((cap, grant)) = unmade
+        {
+            end_set(cap, grant);
+        }
+        return false;
     }
-    *slot = cap;
-    drop(sets);
-    Some(cap)
+    true
+}
+
+/// Replace the wait set of index `set` when it is stray
+/// ([`WaitSet::renew`]): each open session's receive side moves from the old
+/// set to the new one, and the old one is deleted, which lets the member no cap
+/// takes out go, in one hold of [`Sessions::state`]. The receive sides are
+/// taken out first because the delete alone may not do it yet: the set's
+/// receive thread can be entering a wait, which holds the old set past its
+/// delete. A call queued on an endpoint is reported by the set it joins, so
+/// none is missed; the receive thread, waiting on the old set, is woken by its
+/// end and waits on the new one. `false` when a stray set could not be
+/// replaced, and stays.
+fn renew_set(rt: &VfsdRuntime, set: usize) -> bool
+{
+    let sessions = &rt.sessions;
+    let making = sessions.set_making.lock();
+    let stray = sessions.lock().sets.get(set).is_some_and(WaitSet::is_stray);
+    if !stray
+    {
+        return true;
+    }
+    let Some((cap, grant)) = new_set()
+    else
+    {
+        std::os::seraph::log!(warn: "session: no memory to replace a wait set");
+        return false;
+    };
+    let mut held = sessions.lock();
+    let state = &mut *held;
+    let table = &state.table;
+    let old = state.sets.get_mut(set).and_then(|known| {
+        known.renew(
+            cap,
+            grant,
+            |old, index| {
+                let slot = set
+                    .checked_mul(SESSIONS_PER_SET)
+                    .and_then(|first| first.checked_add(index))
+                    .and_then(|slot| u16::try_from(slot).ok());
+                let carried = slot.is_some_and(|slot| {
+                    table.at(slot).is_some_and(|(_, open)| {
+                        syscall::wait_set_remove(old, open.receive)
+                            .and_then(|()| {
+                                syscall::wait_set_add(cap, open.receive, u64::from(slot))
+                            })
+                            .is_ok()
+                    })
+                });
+                if !carried
+                {
+                    std::os::seraph::log!(
+                        warn: "session: a receive side is gone, its session is served no more"
+                    );
+                }
+                carried
+            },
+            |old| {
+                let _ = syscall::cap_delete(old);
+            },
+        )
+    });
+    drop(held);
+    drop(making);
+    if let Some(grant) = old.flatten()
+    {
+        std::os::seraph::object_slab_release(grant);
+    }
+    true
 }
 
 /// What a closed session held on the drivers' side: its endpoints to them
@@ -477,24 +625,30 @@ fn take(
 /// member holds no reference on its endpoint, but the session's creator
 /// keeps the endpoint's original, so a receive side deleted while a member
 /// would leave the endpoint, its queued callers, and its place in the set
-/// until the creator's delete frees the endpoint.
+/// until the creator's delete frees the endpoint. A receive side its creator
+/// revoked leaves them so already, and its set is replaced ([`renew_set`]).
 fn close(rt: &VfsdRuntime, minter: Minter, id: SessionId) -> Option<(Closed, Ended)>
 {
     let sessions = &rt.sessions;
-    let set = sessions
-        .sets
-        .lock()
-        .get(set_of(id.slot))
-        .copied()
-        .unwrap_or(0);
     let mut state = sessions.lock();
     let (record, caps, ended) = take(sessions, &mut state, minter, id)?;
-    if set == 0 || syscall::wait_set_remove(set, record.receive).is_err()
-    {
-        std::os::seraph::log!(warn: "session: a receive side was not in its wait set");
-    }
+    let stray = state.sets.get_mut(set_of(id.slot)).is_some_and(|set| {
+        set.leave(index_in_set(id.slot), |cap| {
+            syscall::wait_set_remove(cap, record.receive).is_ok()
+        });
+        set.is_stray()
+    });
     let held = state.serving.close(id, (record, caps));
     drop(state);
+    // A making the end freed ended there, whatever its maker still does.
+    sessions.settled.note();
+    if stray
+    {
+        std::os::seraph::log!(warn: "session: a receive side could not leave its wait set");
+        // One that could not be replaced now is at the next open into it, or
+        // by its receive thread.
+        let _ = renew_set(rt, set_of(id.slot));
+    }
     let closed = match held
     {
         Some((record, caps)) => Closed::Now(record, caps),
@@ -524,7 +678,8 @@ fn end(
 ) -> Result<IpcMessage, u64>
 {
     let (closed, ended) = close(rt, minter, id).ok_or(vfsd_errors::NO_SESSION)?;
-    drivers::end(&ended.endpoints, ended.run, &mut Vec::new(), ipc_buf);
+    let mut waits = Waits::new(FALLTHROUGH_TIMEOUT);
+    drivers::end(&ended.endpoints, ended.run, &mut waits, ipc_buf);
     if let Closed::Now(record, caps) = closed
     {
         drop_session(&record, caps, ipc_buf);
@@ -532,13 +687,13 @@ fn end(
     Ok(IpcMessage::new(vfsd_errors::SUCCESS))
 }
 
-/// [`vfsd_labels::RESET_SESSIONS`]. A driver a call of the reset failed
-/// to is called no more in it, so the reset's calls take at most one bound
-/// per driver instance.
+/// [`vfsd_labels::RESET_SESSIONS`]. The reset's calls to one driver share one
+/// bound ([`Waits`]), and one that failed a call or used it up is called no
+/// more in the reset, so its calls take at most one bound per driver instance.
 fn reset(rt: &VfsdRuntime, minter: Minter, ipc_buf: *mut u64) -> IpcMessage
 {
     let mut ended = 0u64;
-    let mut failed = Vec::new();
+    let mut waits = Waits::new(FALLTHROUGH_TIMEOUT);
     loop
     {
         let next = rt.sessions.lock().table.first_of(minter);
@@ -549,7 +704,7 @@ fn reset(rt: &VfsdRuntime, minter: Minter, ipc_buf: *mut u64) -> IpcMessage
         };
         if let Some((closed, held)) = close(rt, minter, id)
         {
-            drivers::end(&held.endpoints, held.run, &mut failed, ipc_buf);
+            drivers::end(&held.endpoints, held.run, &mut waits, ipc_buf);
             if let Closed::Now(record, caps) = closed
             {
                 drop_session(&record, caps, ipc_buf);
@@ -593,12 +748,11 @@ fn is_open(rt: &VfsdRuntime, minter: Minter, id: SessionId) -> Result<(), u64>
         .ok_or(vfsd_errors::NO_SESSION)
 }
 
-/// Whether `cap` is a SEND with GRANT on an endpoint.
-fn sends_with_grant(cap: u64) -> bool
+/// Whether `cap` names an endpoint and carries every right of `rights`.
+fn endpoint_grants(cap: u64, rights: u64) -> bool
 {
     syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_ok_and(|info| {
-        info >> 32 == u64::from(syscall::CAP_TAG_ENDPOINT)
-            && info & syscall::RIGHTS_EP_SEND_GRANT == syscall::RIGHTS_EP_SEND_GRANT
+        info >> 32 == u64::from(syscall::CAP_TAG_ENDPOINT) && info & rights == rights
     })
 }
 
@@ -638,6 +792,7 @@ fn path_root(
     ipc_buf: *mut u64,
 ) -> Result<IpcMessage, u64>
 {
+    let deadline = Deadline::start();
     let rights = rights_of(raw_rights)?;
     is_open(rt, minter, id)?;
     let root = rt.root_backend.lock().session_root(path.as_bytes());
@@ -647,7 +802,7 @@ fn path_root(
         SessionRoot::Sealed => Err(vfsd_errors::UNAUTHORIZED),
         SessionRoot::Local(node) => mint_root(rt, minter, id, u64::from(node), rights),
         SessionRoot::Anchor => anchored_root(rt, minter, id, rights, path, ipc_buf, |rt, buf| {
-            anchor_cap(rt, id, path.as_bytes(), rights, buf).map_err(|why| match why
+            anchor_cap(rt, id, path.as_bytes(), rights, deadline, buf).map_err(|why| match why
             {
                 Some(Unreached::Limit) => vfsd_errors::TABLE_FULL,
                 Some(Unreached::Failed) | None => vfsd_errors::NOT_FOUND,
@@ -715,8 +870,8 @@ fn anchored_root(
 }
 
 /// A driver cap of session `id` on the directory at `path` of vfsd's tree
-/// at exactly `rights`: entered ([`enter`]), then narrowed by an
-/// `NS_FORWARD` with no path.
+/// at exactly `rights`, by `deadline`: entered ([`enter`]), then narrowed by
+/// an `NS_FORWARD` with no path.
 ///
 /// # Errors
 ///
@@ -726,11 +881,12 @@ fn anchor_cap(
     id: SessionId,
     path: &[u8],
     rights: NamespaceRights,
+    deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<u64, Option<Unreached>>
 {
-    let full = enter(rt, id, path, ipc_buf)?;
-    let narrowed = narrow(full, rights, ipc_buf);
+    let full = enter(rt, id, path, deadline, ipc_buf)?;
+    let narrowed = narrow(full, rights, deadline, ipc_buf);
     let _ = syscall::cap_delete(full);
     narrowed.map_err(walk_failure)
 }
@@ -740,7 +896,7 @@ fn anchor_cap(
 /// (`VfsdRootBackend::walk_start`), at a mount's root or at the root
 /// filesystem's directory a node falls through to, minted on the session's
 /// endpoint to that driver, then the rest of the path walked one component
-/// at a time on the caps the driver mints, each bounded. Every cap of the
+/// at a time on the caps the driver mints, all by `deadline`. Every cap of the
 /// walk is the driver's mint on that endpoint, so the session's end ends it.
 ///
 /// # Errors
@@ -754,6 +910,7 @@ fn enter(
     rt: &VfsdRuntime,
     id: SessionId,
     path: &[u8],
+    deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<u64, Option<Unreached>>
 {
@@ -785,7 +942,7 @@ fn enter(
         })?,
     };
     let driver = Driver::of(&mount).ok_or(Some(Unreached::Failed))?;
-    let start = driver_cap(rt, id, driver, badge, ipc_buf).map_err(Some)?;
+    let start = driver_cap(rt, id, driver, badge, deadline, ipc_buf).map_err(Some)?;
     let mut rest = Vec::new();
     for component in path
         .split(|&b| b == b'/')
@@ -799,7 +956,7 @@ fn enter(
     {
         return Ok(start);
     }
-    let end = crate::walk_root_mount_path(start, &rest, ipc_buf);
+    let end = crate::walk_root_mount_path(start, &rest, deadline, ipc_buf);
     let _ = syscall::cap_delete(start);
     end.map_err(walk_failure)
 }
@@ -826,24 +983,26 @@ const fn walk_failure(error: NsError) -> Option<Unreached>
 }
 
 /// A SEND of session `id` on its endpoint to `driver`, carrying `badge`;
-/// the endpoint made first when the session holds none.
+/// the endpoint made first, by `deadline`, when the session holds none.
 fn driver_cap(
     rt: &VfsdRuntime,
     id: SessionId,
     driver: Driver,
     badge: u64,
+    deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<u64, Unreached>
 {
     let instance = driver.instance();
-    drivers::reach(rt, id, driver, ipc_buf)?;
+    drivers::reach(rt, id, driver, deadline, ipc_buf)?;
     drivers::mint(rt, id, instance, badge).ok_or(Unreached::Failed)
 }
 
 /// A SEND of session `id` on its endpoint to the root filesystem's driver
 /// carrying the badge of `fallthrough`, a fall-through cap of vfsd's tree:
 /// what a lookup relayed to the root filesystem for the session goes on, so
-/// the cap the driver answers with is the session's.
+/// the cap the driver answers with is the session's. The endpoint is made
+/// first, by `deadline`, when the session holds none.
 ///
 /// # Errors
 ///
@@ -853,6 +1012,7 @@ pub(crate) fn fallthrough_cap(
     rt: &VfsdRuntime,
     id: SessionId,
     fallthrough: u64,
+    deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<u64, NsError>
 {
@@ -867,7 +1027,7 @@ pub(crate) fn fallthrough_cap(
         NsError::IoError
     })?;
     let driver = Driver::of(&root).ok_or(NsError::IoError)?;
-    driver_cap(rt, id, driver, badge, ipc_buf).map_err(ns_error)
+    driver_cap(rt, id, driver, badge, deadline, ipc_buf).map_err(ns_error)
 }
 
 /// The `NsError` a walk answers when the session's endpoint to a driver is
@@ -885,15 +1045,20 @@ const fn ns_error(unreached: Unreached) -> NsError
 ///
 /// # Errors
 ///
-/// The driver's error, or `IoError` when it does not answer, or answers as
-/// the protocol does not allow ([`remint_reply`]).
-fn narrow(cap: u64, rights: NamespaceRights, ipc_buf: *mut u64) -> Result<u64, NsError>
+/// The driver's error, or `IoError` when it does not answer by `deadline`, or
+/// answers as the protocol does not allow ([`remint_reply`]).
+fn narrow(
+    cap: u64,
+    rights: NamespaceRights,
+    deadline: Deadline,
+    ipc_buf: *mut u64,
+) -> Result<u64, NsError>
 {
     let msg = IpcMessage::builder(ns_labels::NS_FORWARD)
         .word(0, forward_rights_word(rights, rights))
         .build();
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
+    let reply = deadline
+        .call(cap, &msg, ipc_buf)
         .map_err(|_| NsError::IoError)?;
     let narrowed = remint_reply(reply.label, reply.words(), reply.caps());
     if narrowed.is_err()
@@ -939,6 +1104,11 @@ fn owner_root(
 /// `files/` and `settings/` when absent and given either it lacks, as a
 /// driver cap of session `id` at `rights`, walked on the session's
 /// endpoint to the owners' driver ([`enter`]).
+///
+/// It writes, so the walk to `/data/owners`, each directory ([`directory_in`])
+/// and the narrowing have a [`Deadline`] each: a creation on slow storage is
+/// not cut off by the ones before it, and no session's receive thread waits
+/// for it.
 fn owner_directory(
     rt: &VfsdRuntime,
     id: SessionId,
@@ -947,7 +1117,7 @@ fn owner_directory(
     ipc_buf: *mut u64,
 ) -> Result<u64, u64>
 {
-    let owners = enter(rt, id, OWNERS_PATH, ipc_buf).map_err(|why| match why
+    let owners = enter(rt, id, OWNERS_PATH, Deadline::start(), ipc_buf).map_err(|why| match why
     {
         Some(Unreached::Limit) => vfsd_errors::TABLE_FULL,
         Some(Unreached::Failed) => vfsd_errors::IO_ERROR,
@@ -971,7 +1141,7 @@ fn owner_directory(
             }
         }
     }
-    let narrowed = narrow(dir, rights, ipc_buf);
+    let narrowed = narrow(dir, rights, Deadline::start(), ipc_buf);
     let _ = syscall::cap_delete(dir);
     narrowed.map_err(|_| vfsd_errors::IO_ERROR)
 }
@@ -979,11 +1149,13 @@ fn owner_directory(
 /// The directory `name` in the directory `parent` addresses, made when
 /// absent: a full-rights driver cap on it, or `IO_ERROR` when the driver
 /// refuses, answers something else, or does not answer within
-/// [`FALLTHROUGH_TIMEOUT_MS`].
+/// [`FALLTHROUGH_TIMEOUT_MS`], which bounds its walks and its creation
+/// together.
 fn directory_in(parent: u64, name: &[u8], ipc_buf: *mut u64) -> Result<u64, u64>
 {
+    let deadline = Deadline::start();
     let failed = |_: NsError| vfsd_errors::IO_ERROR;
-    match crate::walk_root_mount_path(parent, name, ipc_buf)
+    match crate::walk_root_mount_path(parent, name, deadline, ipc_buf)
     {
         Err(NsError::NotFound) =>
         {}
@@ -993,8 +1165,8 @@ fn directory_in(parent: u64, name: &[u8], ipc_buf: *mut u64) -> Result<u64, u64>
     let mkdir = IpcMessage::builder(fs_labels::FS_MKDIR | (name_len << 16))
         .bytes(0, name)
         .build();
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_timeout(parent, &mkdir, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
+    let reply = deadline
+        .call(parent, &mkdir, ipc_buf)
         .map_err(|_| vfsd_errors::IO_ERROR)?;
     match ipc::reply::take::<1, 1>(&reply, &[fs_errors::EXISTS])
     {
@@ -1007,7 +1179,7 @@ fn directory_in(parent: u64, name: &[u8], ipc_buf: *mut u64) -> Result<u64, u64>
         // A creation raced this one: the directory is there.
         Err(Fault::Refused(_)) =>
         {
-            crate::walk_root_mount_path(parent, name, ipc_buf).map_err(failed)
+            crate::walk_root_mount_path(parent, name, deadline, ipc_buf).map_err(failed)
         }
         Err(Fault::Malformed) => Err(vfsd_errors::IO_ERROR),
     }
@@ -1139,10 +1311,10 @@ pub(crate) fn release_page(region: u64, ipc_buf: *mut u64)
 
 // ── Session endpoints ──────────────────────────────────────────────────────
 
-/// A session wait set's receive thread: waits on the set, takes the request
-/// on the receive side it reports, and serves it ([`serve_session`]). The
-/// reply goes alone, before the next wait.
-fn set_loop(rt: &'static VfsdRuntime, set: u64)
+/// The receive thread of the session wait set of index `set`: waits on the
+/// set, takes the request on the receive side it reports, and serves it
+/// ([`serve_session`]). The reply goes alone, before the next wait.
+fn set_loop(rt: &'static VfsdRuntime, set: usize)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     if ipc_buf.is_null()
@@ -1153,10 +1325,39 @@ fn set_loop(rt: &'static VfsdRuntime, set: u64)
     serve_set(rt, set, ipc_buf);
 }
 
+/// The cap of the wait set of index `set`, zero, which names nothing, before
+/// it is made; and whether the set is stray.
+fn set_now(rt: &VfsdRuntime, set: usize) -> (u64, bool)
+{
+    rt.sessions
+        .lock()
+        .sets
+        .get(set)
+        .map_or((0, false), |known| {
+            (known.cap().unwrap_or(0), known.is_stray())
+        })
+}
+
+/// A session a set reported, as its receive thread serves it.
+struct Reported
+{
+    id: SessionId,
+    receive: u64,
+    mint: u64,
+}
+
 /// [`set_loop`]'s loop, on the thread's registered IPC buffer `ipc_buf`. The
-/// wait goes through a receive guard (docs/ipc-design.md § Receive-Failure
-/// Policy), so one that keeps failing ends vfsd instead of spinning.
-fn serve_set(rt: &'static VfsdRuntime, set: u64, ipc_buf: *mut u64) -> !
+/// wait and the receive go through a receive guard (docs/ipc-design.md
+/// § Receive-Failure Policy), so one that keeps failing ends vfsd instead of
+/// spinning.
+///
+/// A receive side that names nothing any more, its minter having revoked it, is
+/// not such a failure: its endpoint is still a member, reported for as long as
+/// a call is queued on it, so the set is replaced ([`renew_set`]) before the
+/// next wait. A receive that finds nothing queued is no failure either: the
+/// caller left, or its session's receive side was reported by a set since
+/// replaced.
+fn serve_set(rt: &'static VfsdRuntime, set: usize, ipc_buf: *mut u64) -> !
 {
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::in_wait_set();
@@ -1176,52 +1377,79 @@ fn serve_set(rt: &'static VfsdRuntime, set: u64, ipc_buf: *mut u64) -> !
                 drop_session(&record, caps, ipc_buf);
             }
         }
-        let token = match syscall::wait_set_wait(set)
+        let (mut waited, stray) = set_now(rt, set);
+        if stray
+        {
+            if !renew_set(rt, set)
+            {
+                std::thread::sleep(RENEW_BACKOFF);
+            }
+            waited = set_now(rt, set).0;
+        }
+        let token = match syscall::wait_set_wait(waited)
         {
             Ok(token) => token,
             Err(e) =>
             {
-                guard.on_failure(e);
+                // The set was replaced, which ended the one waited on.
+                if set_now(rt, set).0 == waited
+                {
+                    guard.on_failure(e);
+                }
                 continue;
             }
         };
-        guard.on_success();
-        let Ok(slot) = u16::try_from(token)
+        let Some(session) = u16::try_from(token)
+            .ok()
+            .and_then(|slot| report(rt, slot, &mut served))
         else
         {
-            continue;
-        };
-        let found = {
-            let mut state = rt.sessions.lock();
-            let found = state
-                .table
-                .at(slot)
-                .map(|(id, record)| (id, record.receive, record.mint));
-            if let Some((id, ..)) = found
-            {
-                state.serving.begin(id);
-                served = Some(id);
-            }
-            drop(state);
-            found
-        };
-        // A session ended since its receive side was reported is not served.
-        let Some((id, receive, mint)) = found
-        else
-        {
+            // A session ended since its receive side was reported is not
+            // served; a member its end could not take out made the set stray.
+            guard.on_success();
             continue;
         };
         // SAFETY: ipc_buf is this thread's registered IPC buffer.
-        let Ok(recv) = (unsafe { ipc::ipc_try_recv(receive, ipc_buf) })
-        else
+        match unsafe { ipc::ipc_try_recv(session.receive, ipc_buf) }
         {
-            continue;
-        };
-        serve_session(rt, id, mint, &recv, ipc_buf, &mut reply);
+            Ok(recv) =>
+            {
+                guard.on_success();
+                serve_session(rt, session.id, session.mint, &recv, ipc_buf, &mut reply);
+            }
+            Err(e) if e == SyscallError::WouldBlock as i64 => guard.on_success(),
+            Err(e) if e == SyscallError::InvalidCapability as i64 =>
+            {
+                guard.on_success();
+                if let Some(known) = rt.sessions.lock().sets.get_mut(set)
+                {
+                    known.mark_stray();
+                }
+            }
+            Err(e) => guard.on_failure(e),
+        }
     }
 }
 
-/// Serve one request on session `id`'s endpoint.
+/// The open session in `slot`, marked served in the state and in `served`
+/// before its caps are used; `None` when the slot holds none.
+fn report(rt: &VfsdRuntime, slot: u16, served: &mut Option<SessionId>) -> Option<Reported>
+{
+    let mut state = rt.sessions.lock();
+    let session = state.table.at(slot).map(|(id, record)| Reported {
+        id,
+        receive: record.receive,
+        mint: record.mint,
+    })?;
+    state.serving.begin(session.id);
+    drop(state);
+    *served = Some(session.id);
+    Some(session)
+}
+
+/// Serve one request on session `id`'s endpoint, received now: every wait on a
+/// filesystem driver it needs ends by one [`Deadline`], so it holds the
+/// set's receive thread for that long at most.
 fn serve_session(
     rt: &'static VfsdRuntime,
     id: SessionId,
@@ -1231,6 +1459,7 @@ fn serve_session(
     reply: &mut Reply,
 )
 {
+    let deadline = Deadline::start();
     let admitted = match gate(&fs_driver::TABLE, recv)
     {
         Ok(admitted) => admitted,
@@ -1243,7 +1472,9 @@ fn serve_session(
     if let Holder::Node(node, rights) = fs_driver::holder(&admitted)
         && let Some(index) = anchor_index(node.raw())
     {
-        serve_anchor(rt, id, index, rights, mint, &admitted, ipc_buf, reply);
+        serve_anchor(
+            rt, id, index, rights, mint, &admitted, deadline, ipc_buf, reply,
+        );
         return;
     }
     let Some(request) = crate::node_request(&admitted, reply)
@@ -1251,62 +1482,68 @@ fn serve_session(
     {
         return;
     };
-    if crate::try_forward_lookup_fallthrough(rt, Some(id), &request, ipc_buf, reply)
-        || crate::try_forward_readdir_fallthrough(rt, &request, ipc_buf, reply)
+    if crate::try_forward_lookup_fallthrough(rt, Some(id), &request, deadline, ipc_buf, reply)
+        || crate::try_forward_readdir_fallthrough(rt, &request, deadline, ipc_buf, reply)
     {
         return;
     }
-    serve_tree(rt, id, mint, &request, ipc_buf, reply);
+    serve_tree(rt, id, mint, &request, deadline, ipc_buf, reply);
 }
 
 /// Serve a request on a synthetic node of session `id`'s endpoint from the
-/// tree as a session endpoint serves it ([`SessionTree`]). A lookup that
-/// crosses a mount mints on the session's endpoint to the mount's driver,
-/// read under `Sessions::state`, taken inside `root_backend`; when the
-/// session holds none, it is made and the request served once more.
+/// tree ([`tree_answer`]). When a lookup crosses a mount the session holds no
+/// endpoint to the driver of, the endpoint is made by `deadline` and the
+/// request served once more; the reply is set once, from the last answer. A
+/// driver whose SEND cannot be derived (torn down meanwhile), and one that
+/// changed since the endpoint was made, leave the crossing's `IoError`.
 fn serve_tree(
     rt: &'static VfsdRuntime,
     id: SessionId,
     mint: u64,
     request: &NodeRequest<'_>,
+    deadline: Deadline,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
 {
-    for pass in 0..2
+    let (first, crossed) = tree_answer(rt, id, mint, request);
+    let Some(driver) = crossed.and_then(|mount| Driver::of(&mount))
+    else
     {
-        let wanted = {
-            let mut backend = rt.root_backend.lock();
-            let state = rt.sessions.lock();
-            let endpoint_to = |instance| state.drivers.live(id, instance).map(Endpoint::parent);
-            let mut tree = SessionTree::new(&mut backend, &endpoint_to);
-            namespace_protocol::dispatch_request(&mut tree, request, mint, reply);
-            let wanted = tree.wanted();
-            drop(state);
-            let mount = wanted.and_then(|idx| backend.mounted(idx));
-            drop(backend);
-            mount
-        };
-        // No crossing without an endpoint: the reply stands. A driver whose
-        // SEND cannot be derived (torn down meanwhile) leaves it too.
-        let Some(driver) = wanted.and_then(|mount| Driver::of(&mount))
-        else
-        {
-            return;
-        };
-        // The second pass crossed a mount whose driver changed meanwhile: its
-        // `IoError` stands.
-        if pass == 1
-        {
-            driver.drop_unreached();
-            return;
-        }
-        if let Err(unreached) = drivers::reach(rt, id, driver, ipc_buf)
-        {
-            reply.set(IpcMessage::new(ns_error(unreached).as_label()));
-            return;
-        }
+        reply.set_or_delete_caps(first);
+        return;
+    };
+    // The answer is the crossing's error, which carries no cap.
+    delete_caps(first.caps());
+    match drivers::reach(rt, id, driver, deadline, ipc_buf)
+    {
+        Ok(()) => reply.set_or_delete_caps(tree_answer(rt, id, mint, request).0),
+        Err(unreached) => reply.set(IpcMessage::new(ns_error(unreached).as_label())),
     }
+}
+
+/// The answer to `request` of the tree as session `id`'s endpoint serves it
+/// ([`SessionTree`]), and the mount a lookup crossed for which the session
+/// holds no endpoint, the answer then `IoError`. A lookup that crosses a
+/// mount mints on the session's endpoint to the mount's driver, read under
+/// `Sessions::state`, taken inside `root_backend`.
+fn tree_answer(
+    rt: &VfsdRuntime,
+    id: SessionId,
+    mint: u64,
+    request: &NodeRequest<'_>,
+) -> (IpcMessage, Option<Mount>)
+{
+    let mut backend = rt.root_backend.lock();
+    let state = rt.sessions.lock();
+    let endpoint_to = |instance| state.drivers.live(id, instance).map(Endpoint::parent);
+    let mut tree = SessionTree::new(&mut backend, &endpoint_to);
+    let answer = namespace_protocol::request_reply(&mut tree, request, mint);
+    let wanted = tree.wanted();
+    drop(state);
+    let crossed = wanted.and_then(|idx| backend.mounted(idx));
+    drop(backend);
+    (answer, crossed)
 }
 
 /// The backend of a node vfsd serves no entry of: an anchor's own
@@ -1388,7 +1625,7 @@ impl NamespaceBackend for NoEntries
 #[expect(
     clippy::too_many_arguments,
     reason = "the anchor's session, index, rights and SEND, as serve_session holds them, with the \
-              request and its reply"
+              request, its deadline and its reply"
 )]
 fn serve_anchor(
     rt: &VfsdRuntime,
@@ -1397,6 +1634,7 @@ fn serve_anchor(
     rights: NamespaceRights,
     mint: u64,
     admitted: &Admitted<'_, DriverOp>,
+    deadline: Deadline,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -1460,7 +1698,9 @@ fn serve_anchor(
         lent = caps;
         copy_of(admitted, &lent.sent)
     };
-    answer_relay(rt, id, index, anchor, &relayed, &lent, ipc_buf, reply);
+    answer_relay(
+        rt, id, index, anchor, &relayed, &lent, deadline, ipc_buf, reply,
+    );
 }
 
 /// Relay `relayed` on anchor `index` of session `id` ([`relay`]), release
@@ -1476,11 +1716,12 @@ fn answer_relay(
     anchor: Anchor,
     relayed: &IpcMessage,
     lent: &Lent,
+    deadline: Deadline,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
 {
-    let outcome = relay(rt, id, index, anchor, relayed, ipc_buf);
+    let outcome = relay(rt, id, index, anchor, relayed, deadline, ipc_buf);
     lent.end(
         outcome
             .as_ref()
@@ -1512,8 +1753,8 @@ fn copy_of(admitted: &Admitted<'_, DriverOp>, caps: &[u64]) -> IpcMessage
 #[derive(Clone, Copy)]
 enum Unanswered
 {
-    /// [`FALLTHROUGH_TIMEOUT_MS`] ended the call: the request may have been
-    /// received, its caps with it, or not.
+    /// The request's [`Deadline`] ended the call, or had passed before it: the
+    /// request may have been received, its caps with it, or not.
     Expired,
     /// No call was made, or the call was refused or cut off.
     Unsent,
@@ -1548,84 +1789,68 @@ impl Unanswered
     }
 }
 
-/// Call anchor `index`'s held cap with `msg`, bounded by
-/// [`FALLTHROUGH_TIMEOUT_MS`]; a held cap that is gone (the driver restarted,
-/// or none is held) is walked to again once.
+/// How a relay's call that failed with `code` ended.
+fn unanswered(code: i64) -> Unanswered
+{
+    if code == SyscallError::WouldBlock as i64
+    {
+        Unanswered::Expired
+    }
+    else
+    {
+        Unanswered::Unsent
+    }
+}
+
+/// Call anchor `index`'s held cap with `msg`, by `deadline`; a held cap that
+/// is gone (the driver restarted, or none is held) is walked to again once, by
+/// the same deadline, and the call made on what the walk found.
 fn relay(
     rt: &VfsdRuntime,
     id: SessionId,
     index: usize,
     anchor: Anchor,
     msg: &IpcMessage,
+    deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<IpcMessage, Unanswered>
 {
-    let mut cap = anchor.cap;
-    for attempt in 0..2
+    let held = anchor.cap;
+    if held != 0
     {
-        if cap != 0
+        match deadline.call(held, msg, ipc_buf)
         {
-            // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-            match unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
-            {
-                Ok(answer) => return Ok(answer),
-                Err(code) if code == SyscallError::WouldBlock as i64 =>
-                {
-                    return Err(Unanswered::Expired);
-                }
-                Err(code)
-                    if code != SyscallError::InvalidCapability as i64
-                        && code != SyscallError::NoReceiver as i64 =>
-                {
-                    return Err(Unanswered::Unsent);
-                }
-                Err(_) =>
-                {}
-            }
-        }
-        if attempt == 1
-        {
-            break;
-        }
-        let rights = NamespaceRights::from_raw(anchor.rights);
-        let fresh = anchor_cap(rt, id, anchor.path.as_bytes(), rights, ipc_buf)
-            .map_err(|why| why.map_or(Unanswered::Absent, Unanswered::Unreached))?;
-        let sessions = &rt.sessions;
-        let mut state = sessions.lock();
-        let open = state.table.at(id.slot).is_some_and(|(now, _)| now == id);
-        let stored = open
-            && sessions
-                .anchors(&mut state, id.slot)
-                .replace_cap(index, cap, fresh);
-        drop(state);
-        if stored
-        {
-            if cap != 0
-            {
-                let _ = syscall::cap_delete(cap);
-            }
-            cap = fresh;
-        }
-        else
-        {
-            // The session ended, or another relay stored its own walk: this
-            // call is made once with the fresh cap, which is not kept.
-            // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-            let relayed =
-                match unsafe { ipc::ipc_call_timeout(fresh, msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
-                {
-                    Ok(answer) => Ok(answer),
-                    Err(code) if code == SyscallError::WouldBlock as i64 =>
-                    {
-                        Err(Unanswered::Expired)
-                    }
-                    Err(_) => Err(Unanswered::Unsent),
-                };
-            let _ = syscall::cap_delete(fresh);
-            return relayed;
+            Ok(answer) => return Ok(answer),
+            Err(code)
+                if code == SyscallError::InvalidCapability as i64
+                    || code == SyscallError::NoReceiver as i64 =>
+            {}
+            Err(code) => return Err(unanswered(code)),
         }
     }
-    Err(Unanswered::Unsent)
+    let rights = NamespaceRights::from_raw(anchor.rights);
+    let fresh = anchor_cap(rt, id, anchor.path.as_bytes(), rights, deadline, ipc_buf)
+        .map_err(|why| why.map_or(Unanswered::Absent, Unanswered::Unreached))?;
+    let sessions = &rt.sessions;
+    let mut state = sessions.lock();
+    let open = state.table.at(id.slot).is_some_and(|(now, _)| now == id);
+    let stored = open
+        && sessions
+            .anchors(&mut state, id.slot)
+            .replace_cap(index, held, fresh);
+    drop(state);
+    if stored && held != 0
+    {
+        let _ = syscall::cap_delete(held);
+    }
+    let relayed = deadline.call(fresh, msg, ipc_buf).map_err(unanswered);
+    if !stored
+    {
+        // The session ended, or another relay stored its own walk: this
+        // call's cap is not kept.
+        let _ = syscall::cap_delete(fresh);
+    }
+    relayed
 }
 
 /// The caps a relay carries for its caller. Each of the caller's caps

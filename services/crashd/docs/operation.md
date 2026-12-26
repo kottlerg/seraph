@@ -552,15 +552,15 @@ where each 4 KiB write allocates a cluster: the 0.9 MiB core of crashme's `worke
 
 - **Threads that never registered.** A thread the runtime spawns registers itself with procmgr
   before it runs its code ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Thread
-  registration). A thread that did not (procmgr refused it at the per-process bound, or the call
-  failed, or the process does not use the runtime's spawn) is not in the attach list, and its
-  faults carry its spawner's badge, or the process badge when procmgr refused it at the bound or
-  for its heap while it carried a debugger's binding and bound it back under that badge. crashd
-  cannot read its registers, so its block carries `thread=unidentified`, the fault, the image
-  placement, and the bytes at the instruction pointer, and no registers and no stack walk. When its
-  spawner was a registered thread that has since exited and been dropped from the registry, the
-  spawner's crash badge names no thread any more: the attach is refused, and the block is
-  `status=unattached`, with the fault message's fields alone.
+  registration). A thread that did not (procmgr refused it at the per-process bound, for its own
+  heap or for a page of the process's account, or the call failed, or the process does not use the
+  runtime's spawn) is not in the attach list, and its faults carry its spawner's badge, or the
+  process badge when procmgr refused it for one of those three while it carried a debugger's binding
+  and bound it back under that badge. crashd cannot read its registers, so its block carries
+  `thread=unidentified`, the fault, the image placement, and the bytes at the instruction pointer,
+  and no registers and no stack walk. When its spawner was a registered thread that has since exited
+  and been dropped from the registry, the spawner's crash badge names no thread any more: the attach
+  is refused, and the block is `status=unattached`, with the fault message's fields alone.
 - **Uncovered processes.** init, memmgr, and procmgr are not created by procmgr. The debug port's
   virtio-console driver, which the GDB stub waits on, and crashd declare themselves undebuggable at
   startup, as svctest and the GDB stub, debug-authority holders, do in a boot that stages them;

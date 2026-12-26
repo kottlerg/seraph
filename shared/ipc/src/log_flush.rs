@@ -643,10 +643,15 @@ mod tests
         let mut slept = false;
         let mut deleted = [0u64; 4];
         let mut count = 0usize;
+        // Time passes, so a wait that goes on ends and fails the test.
+        let mut now_ms = 0u64;
         wait_with(
             1000,
             Flush::Barrier,
-            || 0,
+            || {
+                now_ms += 100;
+                now_ms
+            },
             |_, _| {
                 calls += 1;
                 Some(

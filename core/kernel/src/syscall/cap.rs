@@ -1008,8 +1008,9 @@ pub fn sys_cap_delete(tf: UserFrame) -> Result<u64, SyscallError>
             core::ptr::eq(obj_tcb, tcb)
         }
         {
-            log_self_cap_delete_refused(tcb, slot_idx);
             crate::cap::DERIVATION_LOCK.write_unlock();
+            // After the hold: the console's lock is a queue.
+            log_self_cap_delete_refused(tcb, slot_idx);
             return Err(SyscallError::InvalidState);
         }
 

@@ -89,10 +89,10 @@ impl Head
 ///
 /// A pop would corrupt the stack only if its CPU stopped between its read of
 /// the head and its swap for exactly a multiple of 2^32 changes. The CPU runs
-/// the pop with interrupts masked, so only the host can stop it there; 2^32
-/// atomic changes of one word take longer than the heartbeat watchdog lets a
-/// CPU stand still (core/kernel/docs/capability-internals.md § Free Slot
-/// Tracking).
+/// the pop with interrupts masked, so only what is below the kernel (the host
+/// of a virtual machine, the firmware) can stop it there, and it would have to
+/// for the minutes that 2^32 syscalls take. Accepted
+/// (core/kernel/docs/capability-internals.md § Free Slot Tracking).
 pub struct FreeSlots
 {
     /// The permits: free slots no taker has claimed.

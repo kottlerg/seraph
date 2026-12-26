@@ -1751,11 +1751,11 @@ impl Snapshot
         // through them.
         if let Some(obj) = self.object
         {
-            // SAFETY: the slot was read occupied inside its read section or
-            // under the held lock. A free closes and drains the section, and
-            // runs under that lock, before its caller releases the slot's
-            // reference, so obj names a live object whose count is at least
-            // one, and this inc_ref lands before any release can reach zero.
+            // SAFETY: the slot was read occupied inside its read section, in
+            // which this call still is. A free closes and drains the section
+            // before its caller releases the slot's reference, so obj names a
+            // live object whose count is at least one, and this inc_ref lands
+            // before any release can reach zero.
             unsafe { obj.as_ref() }.inc_ref();
         }
     }

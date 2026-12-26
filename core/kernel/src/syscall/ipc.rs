@@ -3682,8 +3682,8 @@ mod tests
     }
 
     /// A reply past its claim on a model: the claimed caller's kind, the
-    /// deposit's outcome (`Err` for a staging, pre-allocation or transfer
-    /// failure of a call's reply, or a refused redirect of a fault's), and what
+    /// deposit's outcome (`Err` for a staging or transfer failure of a
+    /// call's reply, or a refused redirect of a fault's), and what
     /// the turn's move finds.
     struct ReplyModel
     {
@@ -3746,7 +3746,7 @@ mod tests
     const TURNS: [Returned; 3] = [Returned::NotHeld, Returned::InTime, Returned::RanOut];
 
     // Defect caught (#1609): a reply whose deposit failed after its claim (a
-    // payload, pre-allocation or capability-transfer failure) woke its caller
+    // payload or capability-transfer failure) woke its caller
     // with no move of the turn, so the server kept the caller's lent turn and
     // ran on it while the caller, linked at the tail, started a fresh one: the
     // turn was copied, not moved.

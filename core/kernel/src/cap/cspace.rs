@@ -1147,7 +1147,8 @@ impl CSpace
     ///
     /// The caller MUST hold `DERIVATION_LOCK`: it keeps every other free out,
     /// and the derivation code's occupancy gate (`resolve_slot`) relies on no
-    /// slot becoming free while it holds that lock. This takes no lock itself.
+    /// slot becoming free while it holds that lock. This takes no lock itself,
+    /// but for the console's to warn of a double free.
     ///
     /// Closes the slot to lockless lookups and waits until those inside it
     /// have left before it writes the slot ([`CapabilitySlot::free`]): at
@@ -1327,8 +1328,9 @@ impl CSpace
             let page = self.leaf_ptr(leaf_idx);
             if page != sentinel_leaf()
             {
-                // SAFETY: page is a live leaf owned by this CSpace (not the
-                // sentinel, checked above) and not aliased outside the lock.
+                // SAFETY: page is a live leaf of this CSpace (not the
+                // sentinel, checked above), which it keeps until it is
+                // dropped, and every field of a slot is an atomic.
                 let page = unsafe { &*page };
                 let start = usize::from(leaf_idx == 0);
                 for slot in page.slots.iter().skip(start)

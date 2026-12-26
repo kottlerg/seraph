@@ -374,15 +374,16 @@ halting on the first slot out of place (`cap::extend_slot_run_or_fatal`;
 **A slot popped twice.** A pop reads the head, reads the link of the slot the head names, and swaps
 the head for that link. Between the two another CPU can pop that slot and more, and push the slot
 back; the index is then the same and the link is not. The head word's upper half counts the stack's
-changes, modulo 2^32, so the swap fails. Corruption would take a CPU stopped between its read and
-its swap for exactly a multiple of 2^32 changes. Interrupts are masked there, so only the host of a
-virtual machine can stop the CPU that long: each change is part of a syscall that makes or deletes a
-capability, and 2^32 of them take minutes. The heartbeat watchdog ends the boot of a machine of
-fewer than 256 CPUs when one of them stands still for 8 s ([scheduling-internals.md § Softlockup
-Watchdog](scheduling-internals.md#softlockup-watchdog)). On a larger machine, whose limit is longer,
-what is left is a stop that no process controls and that ends on one count in 2^32; it is accepted,
-as a `SlotId`'s random epoch and a handle's generation are ([§ Representation](#representation), [§
-Per-Slot Generation](#per-slot-generation)).
+changes, modulo 2^32, so the swap fails. What is left is a CPU stopped between its read and its swap
+for exactly a multiple of 2^32 changes: its swap would then succeed and put a slot in use back on
+the stack. Interrupts are masked between the two, so nothing the kernel runs stops the CPU there;
+the host of a virtual machine can, and so can the firmware. It would have to for minutes, since each
+change is part of a syscall that makes or deletes a capability, and to let the CPU go on at one
+count in 2^32. The process that owns the CSpace chooses how many changes it makes, but not when its
+CPU is stopped nor for how long. No watchdog excludes the case: one that finds the CPU standing
+still reports it and does not stop the kernel. It is accepted, as the wraps of a `SlotId`'s epoch
+and of a handle's generation are ([§ Representation](#representation), [§ Per-Slot
+Generation](#per-slot-generation)).
 
 **A slot freed twice.** A free runs under the derivation write lock and finds the slot `Null` when
 an earlier one freed it, so it is refused with a warning, and no slot is on the stack twice.
@@ -1361,6 +1362,9 @@ behind no other CPU:
 - A free waits, inside a hold, for the lookups already inside the slot's read section: at most one
   each, of a few instructions with interrupts masked ([§ Lockless Lookup](#lockless-lookup)).
 - The objects a hold orphans are released after it.
+- A hold prints nothing, since the console's lock is a queue. The exceptions are the warnings of a
+  broken invariant, which no correct path reaches: a slot freed twice, a dead derivation link, and a
+  parent link the teardown drain finds stale or in a cycle.
 
 The rule holds the lock's cost to the edits themselves. A lock taken inside the hold adds its own
 queue to every other holder's wait, and on a machine whose virtual CPUs outnumber the host's, where

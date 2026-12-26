@@ -376,14 +376,14 @@ the head for that link. Between the two another CPU can pop that slot and more, 
 back; the index is then the same and the link is not. The head word's upper half counts the stack's
 changes, modulo 2^32, so the swap fails. What is left is a CPU stopped between its read and its swap
 for exactly a multiple of 2^32 changes: its swap would then succeed and put a slot in use back on
-the stack. Interrupts are masked between the two, so nothing the kernel runs stops the CPU there;
-the host of a virtual machine can, and so can the firmware. It would have to for minutes, since each
-change is part of a syscall that makes or deletes a capability, and to let the CPU go on at one
-count in 2^32. The process that owns the CSpace chooses how many changes it makes, but not when its
-CPU is stopped nor for how long. No watchdog excludes the case: one that finds the CPU standing
-still reports it and does not stop the kernel. It is accepted, as the wraps of a `SlotId`'s epoch
-and of a handle's generation are ([§ Representation](#representation), [§ Per-Slot
-Generation](#per-slot-generation)).
+the stack. Interrupts are masked between the two, so all the kernel can run there is a non-maskable
+interrupt's short handler; the host of a virtual machine can stop the CPU there, and so can the
+firmware. It would have to for minutes, since each change is part of a syscall that makes or deletes
+a capability, and to let the CPU go on at one count in 2^32. The process that owns the CSpace
+chooses how many changes it makes, but not when its CPU is stopped nor for how long. No watchdog
+excludes the case: one that finds the CPU standing still reports it and does not stop the kernel. It
+is accepted, as the wraps of a `SlotId`'s epoch and of a handle's generation are
+([§ Representation](#representation), [§ Per-Slot Generation](#per-slot-generation)).
 
 **A slot freed twice.** A free runs under the derivation write lock and finds the slot `Null` when
 an earlier one freed it, so it is refused with a warning, and no slot is on the stack twice.

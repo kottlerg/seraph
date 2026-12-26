@@ -602,12 +602,14 @@ unsafe fn transfer_caps_between_threads(
 /// Doing the move here keeps the server's resumed `sys_ipc_recv` off the
 /// hazardous path of re-deriving the caller from `reply_tcb`, which a concurrent
 /// `cancel_ipc_block` / `dealloc_object(Thread)` can clear to null or free. The
-/// server pre-allocated worst-case headroom before blocking, so the move cannot
-/// OOM; on failure — reachable when a source cap goes stale or is pinned by an
-/// in-flight revoke, move, or IPC capability transfer between the send and this
-/// transfer, or its object reaches the reference ceiling meanwhile — the
-/// message is delivered without caps (the sender keeps them; the
-/// transfer fails atomically) rather than stranding the already-parked caller.
+/// server found worst-case headroom before blocking, and a move that finds less,
+/// since other transfers into the same `CSpace` took it, grows the `CSpace`. On
+/// failure — reachable when that growth is refused, or when a source cap goes
+/// stale or is pinned by an in-flight revoke, move, or IPC capability transfer
+/// between the send and this transfer, or its object reaches the reference
+/// ceiling meanwhile — the message is delivered without caps (the sender keeps
+/// them; the transfer fails atomically) rather than stranding the
+/// already-parked caller.
 ///
 /// # Safety
 /// `caller_tcb` must be the running thread; `server_tcb` a valid TCB pinned by

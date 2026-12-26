@@ -4402,7 +4402,9 @@ pub mod checkpoint {
     /// `ResourceBusy` when the process is at no quiesce point
     /// (`NOT_QUIESCED`); `NotFound` when it ended; `PermissionDenied` when
     /// the cap is not a process handle, which a launcher handle is not either;
-    /// `QuotaExceeded` when the account's max refused the frames;
+    /// `QuotaExceeded` when the account's max refused the frames, or the
+    /// process's memory is split into more regions and runs than a layout
+    /// holds (`ipc::procmgr_snapshot::ENTRIES_MAX`);
     /// `Unsupported` when memmgr refused the checkpoint mark, so no restore
     /// would accept the object (`NOT_RESTORABLE`); `WouldBlock` when another capture holds the
     /// process's space, or the hold was interrupted, so the caller may ask

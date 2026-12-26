@@ -467,7 +467,7 @@ fn refusal(code: u64) -> &'static str
     {
         procmgr_errors::NOT_ATTACHABLE => "undebuggable",
         procmgr_errors::SPACE_HELD => "held by another capture",
-        procmgr_errors::LIMIT => "snapshot over the account's max",
+        procmgr_errors::LIMIT => "snapshot over the account's max or a layout's most entries",
         procmgr_errors::OUT_OF_MEMORY => "snapshot not funded",
         _ => "snapshot refused",
     }

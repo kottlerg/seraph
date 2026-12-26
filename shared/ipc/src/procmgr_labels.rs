@@ -1416,7 +1416,9 @@ pub const MAKE_PRIVATE: u64 = 32;
 /// or the hold was interrupted (a stop refuses no capture: the capture of a
 /// stopped process shares the stop's hold and leaves it stopped); `LIMIT`
 /// when the max of the account's budget node or of an ancestor refused its
-/// frames; `OUT_OF_MEMORY` when the account refused otherwise or failed a
+/// frames, or its layout would have more than
+/// `crate::procmgr_snapshot::ENTRIES_MAX` regions and runs, which no node's
+/// max moves; `OUT_OF_MEMORY` when the account refused otherwise or failed a
 /// call, granted a run procmgr refuses, or the object would take more grants
 /// than one seal names; `procmgr_errors::BUSY`, after the checks before the
 /// capture and before any call on the account, for the causes that code

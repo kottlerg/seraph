@@ -1552,18 +1552,18 @@ the teardown of a `DESTROY_PROCESS`, which posts no death ([README](../README.md
 and at the end of the registration itself: once the cap is gone (procmgr's teardown of the service
 revokes every cap derived from its main thread) or its thread has exited, procmgr revokes the
 service's `RECV` cap, deletes the kept cap and signals the decliner, which receives again, declining
-the faults already queued. A receive a thread was already waiting in under that cap does not end
-with the revoke: each such thread that outlives the service can take one fault more, and the
-faulting thread, which can be svcmgr's, devmgr's or vfsd's, then waits until that thread answers or
-ends. Replies: `INVALID_ARGUMENT` for a `caps[0]` that is not on procmgr's endpoint, or when procmgr
-has no crash endpoint; `INVALID_BADGE` when `caps[0]` names no live process; `CRASH_SERVICE_PRESENT`
-while a registered service lives or another registration is being made; `OUT_OF_MEMORY` when a cap
-cannot be derived. `caps[0]` is deleted whatever the outcome. A `SUCCESS` reply that cannot deliver
-the `RECV` cap (the caller's `CSpace` cannot take it, or the caller is gone) registers nothing:
-procmgr deletes the `RECV` cap and the kept thread cap and signals the decliner, as at the
-take-back. svctest's `crash_endpoint` phase drives the registration, the refusals of a second one,
-of a Thread cap and of a process that has ended, the handover, the take-back, and a registration
-after it, with a thread of the service before it still waiting in a receive.
+the faults already queued. The revoke ends every receive waiting on the endpoint
+([docs/ipc-design.md](../../../docs/ipc-design.md) § Endpoints), so a thread that outlives the
+service takes no fault after it. Replies: `INVALID_ARGUMENT` for a `caps[0]` that is not on
+procmgr's endpoint, or when procmgr has no crash endpoint; `INVALID_BADGE` when `caps[0]` names no
+live process; `CRASH_SERVICE_PRESENT` while a registered service lives or another registration is
+being made; `OUT_OF_MEMORY` when a cap cannot be derived. `caps[0]` is deleted whatever the outcome.
+A `SUCCESS` reply that cannot deliver the `RECV` cap (the caller's `CSpace` cannot take it, or the
+caller is gone) registers nothing: procmgr deletes the `RECV` cap and the kept thread cap and
+signals the decliner, as at the take-back. svctest's `crash_endpoint` phase drives the registration,
+the refusals of a second one, of a Thread cap and of a process that has ended, the handover, the
+take-back, which ends the receive a thread still waits in under the cap, and a registration after
+it.
 
 ### Label 20: `ATTACH_PROCESS`
 

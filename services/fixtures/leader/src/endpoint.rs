@@ -150,20 +150,24 @@ pub fn serve_if_given()
 }
 
 /// Receive each request on `endpoint` and answer it, one the gate refuses
-/// with its refusal, until a receive fails.
+/// with its refusal, until a receive fails. A receive that ended with
+/// `Interrupted` is made again: the endpoint outlives the session whose leader
+/// serves it, so another session's end can take its capability to the endpoint
+/// while this one waits (docs/ipc-design.md § Receive-Failure Policy).
 fn serve(endpoint: u64) -> !
 {
     let buf = current_ipc_buf();
     loop
     {
         // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
-        let Ok(request) = (unsafe { ipc::ipc_recv(endpoint, buf) })
-        else
+        let request = match unsafe { ipc::ipc_recv(endpoint, buf) }
         {
-            loop
+            Ok(request) => request,
+            Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 => continue,
+            Err(_) => loop
             {
                 thread::park();
-            }
+            },
         };
         let reply = match gate(&TABLE, &request)
         {

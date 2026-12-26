@@ -105,6 +105,9 @@ core/kernel/
 │   │   ├── arena.rs            # CSpace body arena: chunk carving, span cuts
 │   │   ├── cspace.rs           # CSpace: slot storage, lookup, growth
 │   │   ├── slot.rs             # Capability slot representation and rights
+│   │   ├── slot_header.rs      # A slot's header word: its fields and the lookups' read section
+│   │   ├── free_slots.rs       # A CSpace's free slots and the permits to fill them
+│   │   ├── freed_ref.rs        # The reference a freed slot held, marked when it carried Receive
 │   │   ├── derivation.rs       # Derivation tree, revocation algorithm
 │   │   ├── drain.rs            # CSpace teardown drain: re-links derivations out of dying slots
 │   │   ├── ioport_bindings.rs  # Per-thread I/O-port binding table and its withdrawal
@@ -257,6 +260,8 @@ blocked waiters through `ipc::WaitQueue` in `mod.rs`, which also holds the share
 timed-park arming. An endpoint's receivers queue through `RecvQueue` in `recv_park/`, a
 `WaitQueue` beside the receivers published without the endpoint's lock in the CPUs'
 parked-receiver tables, from which a call on the receiver's CPU claims it without the lock.
+`endpoint.rs` also ends the receives of an endpoint when a capability with its Receive right leaves
+its slot.
 See [`docs/ipc-internals.md`](docs/ipc-internals.md).
 
 ### `klog/`

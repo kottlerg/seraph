@@ -34,9 +34,21 @@ use syscall_abi::SyscallError;
 /// call on the view service's tree, which makes the seal's verification at
 /// the tree's first reach when it reads an app from the tree, is bounded at
 /// `FILE_CAP_CALL_TIMEOUT_MS` (10 s), so the view service answers that call
-/// within its bound, the verification's read and the tree's store reads
-/// given the other half of it.
+/// within its bound ([`REQUEST_DEADLINE_MS`]).
 pub const PROCMGR_BUSY_WAIT_MS: u64 = 5_000;
+
+/// The time from its receipt in which the view service answers one request on
+/// an app tree, whatever the store's server does (docs/limits.md): every call
+/// the request makes, the seal's verification and its wait on `BUSY` among
+/// them, is given what remains of it, and a call it ends fails the request.
+/// Past [`PROCMGR_BUSY_WAIT_MS`], so a verification admitted at the end of
+/// that wait has time left; under `ipc::fs_labels::FS_ANSWER_TIMEOUT_MS`, the
+/// bound procmgr and the view service's own forwards put on the request, so
+/// its caller is still there for the answer.
+pub const REQUEST_DEADLINE_MS: u32 = 8_000;
+
+const _: () = assert!(REQUEST_DEADLINE_MS as u64 > PROCMGR_BUSY_WAIT_MS);
+const _: () = assert!(REQUEST_DEADLINE_MS < ipc::fs_labels::FS_ANSWER_TIMEOUT_MS);
 
 /// The order of the view service's own requests to procmgr: while a request
 /// that goes first waits (a [`First`] is held), every request that yields

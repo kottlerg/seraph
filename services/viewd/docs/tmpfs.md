@@ -51,8 +51,8 @@ The rules a tree keeps (`services/viewd/tmpfs/src/lib.rs`):
 - **Rename.** An entry is renamed within its directory, onto a name the directory does not hold.
 - **Kinds.** A tree holds directories, files, sockets and FIFOs. A socket or a FIFO holds no
   bytes: its record keeps the object its kernel objects are (§ Sockets and FIFOs), whose pages,
-  one for a socket and two for a FIFO, the tree counts against its page bound. A refused make
-  or renewal takes no page.
+  one for a socket and two for a FIFO, the tree counts against its page bound until the object
+  ends. A refused make or renewal takes no page.
 
 ---
 
@@ -81,12 +81,24 @@ nothing. Each tree store maps its pages into a window of the view service's addr
 leader's `/scratch`; and one of `SCRATCH_PAGES` for each job tree id, reserved when a job first
 takes the id and kept for the view service's life. A node whose max is above its window, or unset,
 is bound by the window instead, and a tree page past it answers `NO_SPACE`, as a tree's own bounds
-do
-([docs/limits.md](../../../docs/limits.md) § Other services). A page memmgr refuses for want of
+do ([docs/limits.md](../../../docs/limits.md) § Other services). The ring page of an ended FIFO that
+an end still maps is no page of the tree's or the window's, and the node's max alone bounds it
+(§ Sockets and FIFOs, The end of an object). A page memmgr refuses for want of
 memory answers `OUT_OF_MEMORY` (fs-driver-protocol.md § Refusals: memory, bounds, and failures). The
 tmpfs sessions and their opens are charged to each client's own node, through the charge-only handle
 its `FS_SESSION` carries, as every filesystem driver charges them
 ([services/fs/session/README.md](../../fs/session/README.md)).
+
+The sessions' pages and the pages lent to them map into a window of the view service's address
+space, one for the tmpfs endpoint and one for the apps endpoint, each of as many pages as the jobs
+node's max, which the view service asks memmgr at `INIT`, and at most `SESSION_WINDOW_PAGES_MAX`
+(16 GiB) (`viewd_tmpfs::session_pages`). The session's clients are charged beneath that node, so a
+client's own node refuses it before it fills the window every client's sessions share. The index of
+the sessions has a window beside it that the index of a full one fits
+(`viewd_tmpfs::index_pages`). The index takes at most two 4-byte heads for a session or an open,
+three while it grows, against the 64 or 128 bytes its client's node pays for the record. An index
+page the session-scratch node refuses leaves the index as it is, its chains longer, and
+refuses nobody but a session made before the index has its first page.
 
 Each grant the view service holds takes a slot of its `CSpace`, so the tmpfs thread holds the
 `CSpace` 64 slots above its use before it takes a page, and tops it up by 256 slots from the view
@@ -123,7 +135,8 @@ fs-driver protocol's
   `FS_TRUNCATE`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY` and `FS_CLOSE`.
 - **The un-badged kind.** `FS_MOUNT`, `FS_UNMOUNT`, `FS_ADD_SESSION_ENDPOINT` and
   `FS_END_SESSION_ENDPOINT` answer `UNKNOWN_OPCODE`: the tmpfs endpoint is no vfsd mount, and no
-  copy of it is un-badged.
+  cap on it handed out of the view service is un-badged. The one un-badged SEND is the donation-end
+  thread's, whose wake call the gate refuses (§ Threads and locks).
 
 A removal closes every open of the removed file, and the pages lent on them go back; a
 removed socket or FIFO takes its kernel objects with it (§ Sockets and FIFOs).
@@ -167,9 +180,12 @@ the tree's node as its other pages are.
   before the open answers, and the spent one is ended.
 - **The end of an object.** Removing the node, or renewing its pipe, revokes every cap handed
   out on its objects, deletes them and gives their pages back, so a removed name reaches nobody.
-  A ring page an end still maps stays granted, charged to the tree's node, until no address space
-  maps it (`CAP_INFO_MEMORY_MAPPINGS`), and goes back when the tree next makes or ends an object;
-  revoking a cap leaves its holder's mapping, so an end never faults on its ring.
+  A FIFO's ring page goes back to memmgr with them, as a lent page does, though an end may still
+  map it: revoking a cap leaves its holder's mapping, so an end never faults on its ring, and
+  memmgr keeps the page out of its pool, charged to the tree's node, until no address space maps it
+  ([memory-pool.md](../../memmgr/docs/memory-pool.md#reclamation) § Reclamation). The view service
+  keeps no page, capability or record of an ended object, so what ends keep mapped adds no work to
+  a later request, and the end of a job's tree leaves nothing for another to give back.
 - **The session's end.** The view service creates a socket's endpoint and a FIFO's notifications
   as children of its copy of the tmpfs endpoint, which sessiond derives from the original it keeps
   ([capability-model.md](../../../docs/capability-model.md) § Object Creation). At the session's
@@ -214,6 +230,18 @@ forwards its `/scratch` to, read and write ([launch.md](launch.md) § The launch
 ---
 
 ## Threads and locks
+
+One more thread waits for memmgr's donation-end signal
+([memmgr's IPC interface](../../memmgr/docs/ipc-interface.md) § Label 34), which the view service
+registers for once at `INIT`, for the tmpfs and the apps endpoint together, since memmgr keeps one
+registration a process (`fs_session::donation`, `main.rs`). At a signal it marks a sweep on both
+endpoints, then wakes each with a call. The endpoint's thread takes its mark after its turn's reply
+and ends every session whose client holds no copy of its liveness cap any more, so a client that is
+gone gives back what it held here without another client's `FS_SESSION`. Without the registration,
+logged, those sessions end at the endpoint's next sweep on `FS_SESSION`
+([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) § Label 23). The marks come before the
+wakes, so a signal reaches both; the next signal waits for the wakes, up to one request of the apps
+endpoint ([apps.md](apps.md) § Threads and locks).
 
 One thread receives on the tmpfs endpoint, so the trees see one request at a time; the view
 service's request thread makes a job's tree on a `JOB_BADGE`, and the launch drain thread ends it at

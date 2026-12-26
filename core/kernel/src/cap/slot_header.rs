@@ -266,6 +266,14 @@ impl SlotHeader
         HeaderWord(self.0.load(Ordering::Acquire))
     }
 
+    /// [`Self::load`], `SeqCst`: a receive's read of its own capability after
+    /// it published its receiver, one side of the rendezvous with the free of
+    /// that capability (`core/kernel/src/ipc/recv_park/mod.rs` § Ordering).
+    pub fn load_rendezvous(&self) -> HeaderWord
+    {
+        HeaderWord(self.0.load(Ordering::SeqCst))
+    }
+
     /// Enter the slot's read section on `seen`, a word read from this header
     /// that is [`HeaderWord::enterable`]: add one reader if the word is still
     /// `seen`. Returns the word entered on, or the word found instead, on

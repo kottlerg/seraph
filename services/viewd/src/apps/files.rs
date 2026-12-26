@@ -8,35 +8,38 @@
 //! open cap, each block checked against the seal's line before a byte of it
 //! is handed over (services/viewd/docs/apps.md § Block checks).
 //!
-//! `FS_OPEN` checks that the store's file is as long as its line and, for a
-//! file over one block, that its tree file (`seal.tree/<root>` in the app's
-//! directory) is as long as the line's tree and its top node hashes to the
-//! line's root (`viewd_apps::FileCheck::open`); it reads no block. The open
-//! takes one page for each level of the tree, charged through its session's
-//! charge-only handle, in which the nodes of the last block's path are kept
-//! once checked. A read reads its block into a buffer of viewd's, reads and
-//! checks the nodes of its path not kept, each into a buffer of viewd's
-//! before it is hashed, checks the block's leaf against its level-0 node
+//! An open is its session's record alone, which the client's node pays for:
+//! it names the node, and holds no file of the store. The files behind the
+//! opens' and the node caps' reads are held in a cache every client shares
+//! (`viewd_apps::FileCache`), the apps thread's own ([`Reader`]), and a read
+//! of a file it does not hold opens it. A held file is the store's file and
+//! its tree file (`seal.tree/<root>` in the app's directory), open, with the
+//! nodes of the last block's path, once checked, in memory of viewd's.
+//!
+//! `FS_OPEN` opens the store's file afresh, checks that it is as long as its
+//! line and, for a file over one block, that its tree file is as long as the
+//! line's tree and its top node hashes to the line's root
+//! (`viewd_apps::FileCheck::open`), as every opening does; it reads no block.
+//! A read reads its block into a buffer of viewd's, reads and checks the
+//! nodes of its path not kept, each into a buffer of viewd's before it is
+//! hashed, checks the block's leaf against its level-0 node
 //! (`viewd_apps::FileCheck::block`), and hands over only the checked bytes:
 //! `FS_READ` in its reply, `FS_READ_MEMORY` as a copy in a page charged
-//! through the same handle and lent map-only. A file of one block is checked by
-//! its SHA-512 at each read. A read on a node cap, which names no open, checks
-//! its blocks' paths in the same way on the heap and keeps nothing.
+//! through the open's session's charge-only handle and lent map-only. A file
+//! of one block is checked by its SHA-512 at each read.
 //!
 //! The seal's own files, `seal` and `seal.<i>` (`viewd_apps::SealFile`),
-//! have no line and no tree: `FS_OPEN` checks the store's file's length and
-//! takes no page, and each read reads the whole file into a buffer on the
+//! have no line and no tree and are not held: `FS_OPEN` checks the store's
+//! file's length, and each read reads the whole file into a buffer on the
 //! heap, checks it against what commits it (`SealFile::check`), copies out
 //! what it asked for and frees the buffer before it replies.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
-use fs_session::charged::{Grant, PageWindow, release_page, request_page};
 use fs_session::lent::{self, Lent, LentBytes};
-use fs_session::page::PageStore;
 use fs_session::request::{
-    OpenRequest, Started, lend_page, record_open, request_session, start_session, sweep_sessions,
+    OpenRequest, Started, lend_page, record_open, request_session, start_session,
 };
 use fs_session::sweep::SweepSchedule;
 use ipc::IpcMessage;
@@ -47,19 +50,11 @@ use objsig::app::store;
 use objsig::app::tree::BLOCK_LEN;
 use syscall_abi::PAGE_SIZE;
 use viewd_apps::{
-    AppNode, Checked, Digest, Fault, FileCheck, FileLine, HeapCache, Kind, NodeCache, SealFile,
+    AppNode, Checked, Failed, Fault, FileCache, FileCheck, FileLine, HeapCache, Kind, SealFile,
     Sha512Tree, Walk,
 };
 
-use super::{Apps, Request, State, Undo, reply_keeping_none};
-use crate::tmpfs::pages::hold_headroom;
-
-/// Opens of the view's app trees at once, in every session; an open past
-/// it refused `TOO_MANY_OPEN` (docs/limits.md).
-pub(super) const OPENS_MAX: usize = 256;
-
-/// Words of one hash in a node.
-const HASH_WORDS: usize = 8;
+use super::{Apps, Request, Undo, reply_keeping_none};
 
 /// Bytes of a block, the unit a read checks.
 const BLOCK: u64 = BLOCK_LEN as u64;
@@ -76,27 +71,49 @@ enum Served
     Seal(SealFile),
 }
 
-/// An open of a file of an app tree.
-pub(super) struct OpenFile
+impl Served
 {
-    pub(super) open: OpenRef,
-    /// The app's index in the view, for the log.
-    app: usize,
-    opened: Opened,
+    /// The file's length.
+    const fn length(&self) -> u64
+    {
+        match self
+        {
+            Self::Line(line) => line.length,
+            Self::Seal(seal) => seal.length(),
+        }
+    }
 }
 
-/// What an open reads.
-enum Opened
+/// A buffer of one block.
+type Block = [u8; BLOCK_LEN];
+
+/// What the apps thread reads the store with, its own: the files it holds
+/// open, and the buffers their blocks and nodes are read into and checked in.
+pub(super) struct Reader
 {
-    /// A file a line names, boxed, as its check and node pages outweigh a
-    /// seal file's open many times over.
-    Line(Box<LineOpen>),
-    /// A file of the seal, read whole and checked at each read.
-    Seal(SealFile),
+    files: FileCache<LineOpen>,
+    /// Three blocks: a node an opening checks, a block, and a node of the
+    /// block's path.
+    blocks: Vec<u8>,
 }
 
-/// An open of a file a line names: the store's file and its tree file, its
-/// line, its check, and the pages the check keeps its nodes in.
+impl Reader
+{
+    /// A reader that holds no file; `None` when its buffers cannot be had.
+    pub(super) fn new() -> Option<Self>
+    {
+        let mut blocks = Vec::new();
+        blocks.try_reserve_exact(BLOCK_LEN.saturating_mul(3)).ok()?;
+        blocks.resize(BLOCK_LEN.saturating_mul(3), 0);
+        Some(Self {
+            files: FileCache::default(),
+            blocks,
+        })
+    }
+}
+
+/// A file a line names, held open: the store's file and its tree file, its
+/// line and its check.
 struct LineOpen
 {
     file: File,
@@ -104,134 +121,119 @@ struct LineOpen
     tree: Option<File>,
     line: FileLine,
     check: FileCheck,
-    /// The pages of the checked nodes, one a level of the tree, by number in
-    /// the window.
-    nodes: Vec<(Grant, u32)>,
-}
-
-impl OpenFile
-{
-    /// Give back the pages of the nodes.
-    pub(super) fn release(self, window: &mut PageWindow)
-    {
-        self.opened.release(window);
-    }
-
-    /// The length of the open's file.
-    const fn length(&self) -> u64
-    {
-        match &self.opened
-        {
-            Opened::Line(line) => line.line.length,
-            Opened::Seal(seal) => seal.length(),
-        }
-    }
-}
-
-impl Opened
-{
-    /// Give back the pages of the nodes, which only an open of a line's
-    /// file holds.
-    fn release(self, window: &mut PageWindow)
-    {
-        match self
-        {
-            Self::Line(line) => release_pages(line.nodes, window),
-            Self::Seal(_) =>
-            {}
-        }
-    }
 }
 
 impl LineOpen
 {
-    /// Block `index` read from the store into the first block of
-    /// `buffer` and checked against the line by its path, the nodes read
-    /// into the second: its checked bytes, or `IO_ERROR`, logged under the
-    /// view's app at `app`.
+    /// Block `index` read from the store into `block` and checked against
+    /// the line by its path, the nodes not in `nodes` read into `scratch`:
+    /// its checked bytes.
     fn checked_block<'b>(
         &mut self,
-        window: &mut PageWindow,
+        nodes: &mut HeapCache,
         index: u64,
-        buffer: &'b mut [u8],
-        apps: &Apps,
-        app: usize,
-    ) -> Result<Checked<'b>, u64>
+        block: &'b mut Block,
+        scratch: &mut Block,
+    ) -> Result<Checked<'b>, Fault>
     {
-        let Self {
-            file,
-            tree,
-            line,
-            check,
-            nodes,
-        } = self;
-        let (block, scratch) = buffer.split_at_mut(BLOCK_LEN);
-        let geometry = check.geometry().ok_or(ipc::fs_errors::IO_ERROR)?;
-        let len = geometry.block_len(index).ok_or(ipc::fs_errors::IO_ERROR)?;
-        let block = block.get_mut(..len).ok_or(ipc::fs_errors::IO_ERROR)?;
-        if read_at(file, index.saturating_mul(BLOCK_LEN as u64), block).is_err()
-        {
-            apps.log_fault(app, &line.path, Fault::Length);
-            return Err(ipc::fs_errors::IO_ERROR);
-        }
+        let geometry = self.check.geometry().ok_or(Fault::Length)?;
+        let len = geometry.block_len(index).ok_or(Fault::Length)?;
+        let block = block.get_mut(..len).ok_or(Fault::Length)?;
+        read_at(&mut self.file, index.saturating_mul(BLOCK), block)
+            .map_err(|e| read_fault(&e, Fault::Length))?;
         let block: &'b [u8] = block;
-        let mut cache = PageCache {
-            window,
-            pages: nodes,
-        };
         let mut walk = Walk {
             hash: &Sha512Tree,
-            cache: &mut cache,
-            read: tree_read(tree),
+            cache: nodes,
+            read: tree_read(&mut self.tree),
             scratch,
         };
-        check.block(&mut walk, index, block).map_err(|fault| {
-            apps.log_fault(app, &line.path, fault);
-            ipc::fs_errors::IO_ERROR
-        })
-    }
-}
-
-/// The pages of an open's nodes as its check's cache: a node kept for a
-/// level is written into that level's page, which only viewd maps.
-struct PageCache<'a>
-{
-    window: &'a mut PageWindow,
-    pages: &'a [(Grant, u32)],
-}
-
-impl NodeCache for PageCache<'_>
-{
-    fn keep(&mut self, level: u32, node: &[u8]) -> Result<(), Fault>
-    {
-        let (_, no) = usize::try_from(level)
-            .ok()
-            .and_then(|level| self.pages.get(level))
-            .ok_or(Fault::Memory)?;
-        let page = self.window.page_mut(*no).ok_or(Fault::Memory)?;
-        page.0.fill(0);
-        page.bytes_mut()
-            .get_mut(..node.len())
-            .ok_or(Fault::Memory)?
-            .copy_from_slice(node);
-        Ok(())
+        self.check.block(&mut walk, index, block)
     }
 
-    fn hash(&self, level: u32, slot: usize) -> Option<Digest>
+    /// The bytes of the file from `offset` to `end`, within the file, into
+    /// `out`, each block read and checked first: how many.
+    fn copy_range(
+        &mut self,
+        nodes: &mut HeapCache,
+        (offset, end): (u64, u64),
+        (block, scratch): (&mut Block, &mut Block),
+        out: &mut [u8],
+    ) -> Result<usize, Fault>
     {
-        let (_, no) = self.pages.get(usize::try_from(level).ok()?)?;
-        let at = slot.checked_mul(HASH_WORDS)?;
-        let words = self
-            .window
-            .page(*no)?
-            .0
-            .get(at..at.checked_add(HASH_WORDS)?)?;
-        let mut hash = [0u8; 64];
-        for (bytes, word) in hash.as_chunks_mut::<8>().0.iter_mut().zip(words)
+        let mut done = 0usize;
+        let mut at = offset;
+        while at < end
         {
-            *bytes = word.to_le_bytes();
+            let checked = self.checked_block(nodes, at / BLOCK, block, scratch)?;
+            let from = usize::try_from(at % BLOCK).unwrap_or(0);
+            let want = usize::try_from(end.saturating_sub(at)).unwrap_or(0);
+            let bytes = checked.bytes().get(from..).unwrap_or_default();
+            let take = bytes.len().min(want);
+            if take == 0
+            {
+                break;
+            }
+            out.get_mut(done..done.saturating_add(take))
+                .ok_or(Fault::Length)?
+                .copy_from_slice(bytes.get(..take).unwrap_or_default());
+            done = done.saturating_add(take);
+            at = at.saturating_add(take as u64);
         }
-        Some(hash)
+        Ok(done)
+    }
+}
+
+/// The node of an app tree `node` names; `INVALID_BADGE` for one of no app.
+fn app_node(node: NodeId) -> Result<AppNode, u64>
+{
+    AppNode::unpack(node.raw()).ok_or(ipc::fs_errors::INVALID_BADGE)
+}
+
+/// Whether a call on the store that failed with `error` was refused memory,
+/// by the driver or by the max of viewd's own node.
+fn no_memory(error: &std::io::Error) -> bool
+{
+    matches!(
+        error.kind(),
+        ErrorKind::OutOfMemory | ErrorKind::QuotaExceeded
+    )
+}
+
+/// The fault of a read of the store that failed with `error`, `short` when
+/// the file ends before what was asked for.
+fn read_fault(error: &std::io::Error, short: Fault) -> Fault
+{
+    if error.kind() == ErrorKind::UnexpectedEof
+    {
+        short
+    }
+    else if no_memory(error)
+    {
+        Fault::Memory
+    }
+    else
+    {
+        Fault::Store
+    }
+}
+
+/// The code of a call to open a file of the store that failed with
+/// `error`: the memory and the place it needs are viewd's own, so what the
+/// max of viewd's node refuses is no `LIMIT` of the client's.
+fn open_code(error: &std::io::Error) -> u64
+{
+    if no_memory(error)
+    {
+        ipc::fs_errors::OUT_OF_MEMORY
+    }
+    else if error.kind() == ErrorKind::ResourceBusy
+    {
+        ipc::fs_errors::TOO_MANY_OPEN
+    }
+    else
+    {
+        ipc::fs_errors::IO_ERROR
     }
 }
 
@@ -243,78 +245,37 @@ fn read_at(file: &mut File, offset: u64, out: &mut [u8]) -> std::io::Result<()>
 }
 
 /// The read of a check's nodes from `tree`, the tree file: `Tree` when it
-/// has none, or the bytes cannot be read.
+/// has none, or ends before them.
 fn tree_read(tree: &mut Option<File>) -> impl FnMut(u64, &mut [u8]) -> Result<(), Fault> + '_
 {
     move |offset, out| {
         let file = tree.as_mut().ok_or(Fault::Tree)?;
-        read_at(file, offset, out).map_err(|_| Fault::Tree)
+        read_at(file, offset, out).map_err(|e| read_fault(&e, Fault::Tree))
     }
 }
 
-/// Unmap and give back the pages `pages`; a page that will not unmap stays
-/// mapped, and charged, until viewd ends.
-fn release_pages(pages: Vec<(Grant, u32)>, window: &mut PageWindow)
+/// A copy of `line`; `OUT_OF_MEMORY` when the heap cannot hold its path.
+fn copy_of(line: &FileLine) -> Result<FileLine, u64>
 {
-    for (grant, no) in pages
-    {
-        if window.unmap(no)
-        {
-            release_page(grant);
-        }
-        else
-        {
-            std::os::seraph::log!(warn: "apps: a node page could not be unmapped; it stays held");
-        }
-    }
-}
-
-/// A page charged through `handle`, mapped in `window`: its grant and its
-/// number; the code of the refusal otherwise, nothing kept.
-fn take_page(window: &mut PageWindow, handle: u64) -> Result<(Grant, u32), u64>
-{
-    if !hold_headroom()
-    {
-        return Err(ipc::fs_errors::TOO_MANY_OPEN);
-    }
-    // SAFETY: the IPC buffer is the calling thread's registered one, and the
-    // request it serves was read out of it before this call and is answered
-    // after it.
-    let grant = unsafe { request_page(handle, std::os::seraph::current_ipc_buf()) }?;
-    match window.map(grant.cap)
-    {
-        Ok(no) => Ok((grant, no)),
-        Err(code) =>
-        {
-            release_page(grant);
-            Err(code)
-        }
-    }
-}
-
-/// A buffer of two blocks: a block read, then a node of its path.
-///
-/// The zeros are copied in a block at a time rather than written by
-/// `Vec::resize`, whose loop writes a byte at a time with the debug profile's
-/// pointer checks on each byte, so that it never becomes a `memset`; every
-/// block read takes a new buffer.
-fn block_buffer() -> Result<Vec<u8>, u64>
-{
-    static ZERO_BLOCK: [u8; BLOCK_LEN] = [0; BLOCK_LEN];
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(BLOCK_LEN.saturating_mul(2))
+    let mut path = Vec::new();
+    path.try_reserve_exact(line.path.len())
         .map_err(|_| ipc::fs_errors::OUT_OF_MEMORY)?;
-    buffer.extend_from_slice(&ZERO_BLOCK);
-    buffer.extend_from_slice(&ZERO_BLOCK);
-    Ok(buffer)
+    path.extend_from_slice(&line.path);
+    Ok(FileLine {
+        path,
+        role: line.role,
+        length: line.length,
+        digest: line.digest,
+        tree: line.tree,
+    })
 }
 
 impl Apps
 {
-    /// Log that the file at `path` of the view's app at `app` does not
-    /// check against its line, or a file of the seal against what commits it.
-    fn log_fault(&self, app: usize, path: &[u8], fault: Fault)
+    /// Log why the file at `path` of the view's app at `app` does not check
+    /// against its line, or a file of the seal against what commits it, or
+    /// cannot be read: the code to answer.
+    fn refuse(&self, app: usize, path: &[u8], fault: Fault) -> u64
     {
         let ident = self.places.get(app).map_or_else(String::new, |place| {
             String::from_utf8_lossy(&place.identifier).into_owned()
@@ -326,8 +287,14 @@ impl Apps
             Fault::Hash => "does not hash to its line",
             Fault::Tree => "has a tree file that does not check against its line",
             Fault::Memory => "could not be checked for want of memory",
+            Fault::Store => "could not be read from its store",
         };
-        std::os::seraph::log!(warn: "apps: {ident}/{path} {why}: refused");
+        std::os::seraph::log!(warn: "apps: {ident}/{path} {why}");
+        match fault
+        {
+            Fault::Memory => ipc::fs_errors::OUT_OF_MEMORY,
+            Fault::Length | Fault::Hash | Fault::Tree | Fault::Store => ipc::fs_errors::IO_ERROR,
+        }
     }
 
     /// The kind of the node `node` of an app tree: `INVALID_BADGE` for a
@@ -335,17 +302,21 @@ impl Apps
     /// had.
     fn node_kind(&self, node: NodeId) -> Result<Kind, u64>
     {
-        let node = AppNode::unpack(node.raw()).ok_or(ipc::fs_errors::INVALID_BADGE)?;
+        let node = app_node(node)?;
         let tree = self.tree(node.app).ok_or(ipc::fs_errors::IO_ERROR)?;
         tree.kind(node.node).ok_or(ipc::fs_errors::INVALID_BADGE)
     }
 
-    /// The app and what the node `node`, a file of an app tree, serves.
-    /// `INVALID_BADGE` for a node of no app or no node, `IS_A_DIRECTORY` for
-    /// a directory, `IO_ERROR` for an app whose tree cannot be had.
-    fn served(&self, node: NodeId) -> Result<(usize, Served), u64>
+    /// What the node `node`, a file of an app tree, serves: by the file
+    /// `reader` holds for it, or by its tree. `INVALID_BADGE` for a node of no
+    /// app or no node, `IS_A_DIRECTORY` for a directory, `IO_ERROR` for an app
+    /// whose tree cannot be had.
+    fn served(&self, reader: &Reader, node: AppNode) -> Result<Served, u64>
     {
-        let node = AppNode::unpack(node.raw()).ok_or(ipc::fs_errors::INVALID_BADGE)?;
+        if let Some(file) = reader.files.held(node)
+        {
+            return copy_of(&file.line).map(Served::Line);
+        }
         let tree = self.tree(node.app).ok_or(ipc::fs_errors::IO_ERROR)?;
         match tree.kind(node.node)
         {
@@ -355,47 +326,34 @@ impl Apps
             {
                 if let Some(seal) = tree.seal_file(node.node)
                 {
-                    return Ok((node.app, Served::Seal(seal)));
+                    return Ok(Served::Seal(seal));
                 }
                 let line = tree.line(node.node).ok_or(ipc::fs_errors::INVALID_BADGE)?;
-                let mut path = Vec::new();
-                path.try_reserve_exact(line.path.len())
-                    .map_err(|_| ipc::fs_errors::OUT_OF_MEMORY)?;
-                path.extend_from_slice(&line.path);
-                Ok((
-                    node.app,
-                    Served::Line(FileLine {
-                        path,
-                        role: line.role,
-                        length: line.length,
-                        digest: line.digest,
-                        tree: line.tree,
-                    }),
-                ))
+                copy_of(line).map(Served::Line)
             }
         }
     }
 
     /// The store's file at `path` of the view's app at `app`, opened, `length`
-    /// bytes long: `IO_ERROR`, logged, otherwise.
+    /// bytes long: `IO_ERROR` otherwise, logged for another length, and
+    /// [`open_code`]'s when the store does not open it.
     fn store_file(&self, app: usize, path: &[u8], length: u64) -> Result<File, u64>
     {
         let place = self.places.get(app).ok_or(ipc::fs_errors::IO_ERROR)?;
         let full = [place.directory.as_slice(), b"/", path].concat();
         let full = String::from_utf8(full).map_err(|_| ipc::fs_errors::IO_ERROR)?;
-        let file = File::open(&full).map_err(|_| ipc::fs_errors::IO_ERROR)?;
-        let size = file.metadata().map_err(|_| ipc::fs_errors::IO_ERROR)?.len();
+        let file = File::open(&full).map_err(|e| open_code(&e))?;
+        let size = file.metadata().map_err(|e| open_code(&e))?.len();
         if size != length
         {
-            self.log_fault(app, path, Fault::Length);
-            return Err(ipc::fs_errors::IO_ERROR);
+            return Err(self.refuse(app, path, Fault::Length));
         }
         Ok(file)
     }
 
     /// The store's file of `seal`, a file of the seal of the view's app at
-    /// `app`, opened, as long as the tree gives it: `IO_ERROR`, logged,
-    /// otherwise.
+    /// `app`, opened, as long as the tree gives it, as [`Self::store_file`]
+    /// opens it.
     fn seal_store_file(&self, app: usize, seal: &SealFile) -> Result<File, u64>
     {
         let name = seal.name().ok_or(ipc::fs_errors::OUT_OF_MEMORY)?;
@@ -420,13 +378,12 @@ impl Apps
             .map_err(|_| ipc::fs_errors::OUT_OF_MEMORY)?;
         into.resize(len, 0);
         let fault = |fault| {
-            if let Some(name) = seal.name()
-            {
-                self.log_fault(app, &name, fault);
-            }
-            ipc::fs_errors::IO_ERROR
+            seal.name().map_or(ipc::fs_errors::OUT_OF_MEMORY, |name| {
+                self.refuse(app, &name, fault)
+            })
         };
-        file.read_exact(into).map_err(|_| fault(Fault::Length))?;
+        file.read_exact(into)
+            .map_err(|e| fault(read_fault(&e, Fault::Length)))?;
         let into: &'b [u8] = into;
         seal.check(into).map_err(fault)
     }
@@ -455,7 +412,8 @@ impl Apps
 
     /// The tree file of `line` of the view's app at `app`, opened, and its
     /// length: `None` for a line with no tree; `IO_ERROR`, logged, when the
-    /// store holds none.
+    /// store holds none, and [`open_code`]'s when it is short of what the
+    /// opening takes.
     fn tree_file(&self, app: usize, line: &FileLine) -> Result<Option<(File, u64)>, u64>
     {
         let Some(root) = line.tree
@@ -478,9 +436,10 @@ impl Apps
             let size = file.metadata()?.len();
             Ok((file, size))
         });
-        opened.map(Some).map_err(|_| {
-            self.log_fault(app, &line.path, Fault::Tree);
-            ipc::fs_errors::IO_ERROR
+        opened.map(Some).map_err(|e| match open_code(&e)
+        {
+            ipc::fs_errors::IO_ERROR => self.refuse(app, &line.path, Fault::Tree),
+            code => code,
         })
     }
 
@@ -510,8 +469,6 @@ impl Apps
             let _ = syscall::cap_delete(cap);
         }
         let started = start_session(handle, self.endpoint, 0, &self.sessions, sweeps, self);
-        // A sweep may have ended sessions, and their opens with them.
-        self.drop_ended_opens();
         match started
         {
             Ok(Started {
@@ -536,18 +493,19 @@ impl Apps
         }
     }
 
-    /// `FS_OPEN` on a file's node cap: the file's length and its tree
-    /// file's top node checked against its line, a page for each level of
-    /// its tree charged through the session's handle, and an open in the
-    /// session the request's session cap names; its open cap in the reply.
+    /// `FS_OPEN` on a file's node cap: the store's file opened afresh, its
+    /// length and its tree file's top node checked against its line, and an
+    /// open in the session the request's session cap names; its open cap in
+    /// the reply.
     pub(super) fn open(
         &self,
         request: &Request<'_, '_>,
-        sweeps: &mut SweepSchedule,
+        reader: &mut Reader,
         reply: &mut Reply,
     ) -> Option<Undo>
     {
-        let (app, served) = match self.served(request.node)
+        let file = app_node(request.node).and_then(|node| Ok((node, self.served(reader, node)?)));
+        let file = match file
         {
             Ok(file) => file,
             Err(code) =>
@@ -570,7 +528,7 @@ impl Apps
             rights: request.rights,
             service: self.endpoint,
         };
-        match self.open_file(session, app, served, open, sweeps)
+        match self.open_file(reader, session, file, open)
         {
             Ok((id, cap)) =>
             {
@@ -593,165 +551,146 @@ impl Apps
     /// answer, nothing of the open kept.
     fn open_file(
         &self,
+        reader: &mut Reader,
         session: u64,
-        app: usize,
-        served: Served,
+        (node, served): (AppNode, Served),
         open: OpenRequest,
-        sweeps: &mut SweepSchedule,
     ) -> Result<(u64, u64), u64>
     {
-        if self.state().opens.len() >= OPENS_MAX
-        {
-            // The opens of clients that are gone are ended only by a sweep,
-            // whose schedule counts new sessions, not opens.
-            sweep_sessions(&self.sessions, sweeps);
-            self.drop_ended_opens();
-        }
-        if self.state().opens.len() >= OPENS_MAX
-        {
-            return Err(ipc::fs_errors::TOO_MANY_OPEN);
-        }
-        let Some(handle) = self.sessions().charge_handle(session)
-        else
+        // Before any call on the store, which the client of an ended session
+        // could otherwise go on asking for at no charge.
+        if self.sessions().charge_handle(session).is_none()
         {
             return Err(ipc::fs_errors::INVALID_BADGE);
-        };
-        let opened = match served
-        {
-            Served::Line(line) => self
-                .open_line(app, line, handle)
-                .map(|line| Opened::Line(Box::new(line))),
-            Served::Seal(seal) => self.seal_store_file(app, &seal).map(|_| Opened::Seal(seal)),
-        }?;
-        let fail = |opened: Opened, code| {
-            opened.release(&mut self.state().window);
-            code
-        };
-        if self.state().opens.try_reserve(1).is_err()
-        {
-            return Err(fail(opened, ipc::fs_errors::OUT_OF_MEMORY));
         }
-        let id = match record_open(session, open, &self.sessions, self)
+        // The file the opening put out of the cache is closed after the open
+        // is made: its close is a call on its own store's server.
+        let _replaced = match served
         {
-            Ok(id) => id,
-            Err(code) => return Err(fail(opened, code)),
-        };
-        self.state().opens.push(OpenFile {
-            open: OpenRef(id),
-            app,
-            opened,
-        });
+            Served::Line(line) => self.open_afresh(reader, node, line),
+            Served::Seal(seal) => self.seal_store_file(node.app, &seal).map(|_| None),
+        }?;
+        let id = record_open(session, open, &self.sessions, self)?;
         let Some(cap) = open.mint(id)
         else
         {
             self.sessions().close(OpenRef(id));
-            self.drop_ended_opens();
             return Err(ipc::fs_errors::IO_ERROR);
         };
         Ok((id, cap))
     }
 
-    /// The open of `line`'s file of the view's app at `app`: the file's
-    /// length and its tree file's top node checked against the line, and a
-    /// page for each level of its tree charged through `handle`; the code to
-    /// answer otherwise, nothing kept.
-    fn open_line(&self, app: usize, line: FileLine, handle: u64) -> Result<LineOpen, u64>
+    /// Open `line`'s file, at `node`, and hold it in `reader`: the file it
+    /// takes the place of, or the code to answer.
+    fn open_afresh(
+        &self,
+        reader: &mut Reader,
+        node: AppNode,
+        line: FileLine,
+    ) -> Result<Option<Box<LineOpen>>, u64>
     {
+        let Reader { files, blocks } = reader;
+        let (blocks, _) = blocks.as_chunks_mut::<BLOCK_LEN>();
+        let scratch = blocks.first_mut().ok_or(ipc::fs_errors::IO_ERROR)?;
+        files.open(node, |nodes| self.open_line(node.app, line, nodes, scratch))
+    }
+
+    /// `line`'s file of the view's app at `app`, opened: its length and its
+    /// tree file's top node, read into `scratch`, checked against the line,
+    /// with the memory of the tree's nodes in `nodes`; the code to answer
+    /// otherwise.
+    fn open_line(
+        &self,
+        app: usize,
+        line: FileLine,
+        nodes: &mut HeapCache,
+        scratch: &mut Block,
+    ) -> Result<LineOpen, u64>
+    {
+        let refuse = |fault| self.refuse(app, &line.path, fault);
+        let mut check = FileCheck::new(&line).map_err(refuse)?;
+        nodes.reserve(check.levels()).map_err(refuse)?;
         let file = self.store_file(app, &line.path, line.length)?;
-        let mut check = FileCheck::new(&line).map_err(|fault| {
-            self.log_fault(app, &line.path, fault);
-            ipc::fs_errors::IO_ERROR
-        })?;
         let (mut tree, tree_size) = match self.tree_file(app, &line)?
         {
             Some((tree, size)) => (Some(tree), size),
             None => (None, 0),
         };
-        let nodes = self.node_pages(handle, check.levels())?;
-        let fail = |nodes, code| {
-            release_pages(nodes, &mut self.state().window);
-            code
+        let mut walk = Walk {
+            hash: &Sha512Tree,
+            cache: nodes,
+            read: tree_read(&mut tree),
+            scratch,
         };
-        let mut buffer = match block_buffer()
-        {
-            Ok(buffer) => buffer,
-            Err(code) => return Err(fail(nodes, code)),
-        };
-        let mut state = self.state();
-        let opened = {
-            let mut cache = PageCache {
-                window: &mut state.window,
-                pages: &nodes,
-            };
-            let mut walk = Walk {
-                hash: &Sha512Tree,
-                cache: &mut cache,
-                read: tree_read(&mut tree),
-                scratch: &mut buffer,
-            };
-            check.open(&mut walk, tree_size)
-        };
-        drop(state);
-        if let Err(fault) = opened
-        {
-            self.log_fault(app, &line.path, fault);
-            return Err(fail(nodes, ipc::fs_errors::IO_ERROR));
-        }
+        let opened = check.open(&mut walk, tree_size);
+        drop(walk);
+        opened.map_err(refuse)?;
         Ok(LineOpen {
             file,
             tree,
             line,
             check,
-            nodes,
         })
     }
 
-    /// `levels` pages charged through `handle`, mapped in the window, for
-    /// an open's check to keep its nodes in: the code a refused page answers
-    /// otherwise, nothing kept.
-    fn node_pages(&self, handle: u64, levels: u32) -> Result<Vec<(Grant, u32)>, u64>
+    /// Run `read` on `line`'s file, at `node`, as `reader` holds it or
+    /// opened for it (`viewd_apps::FileCache::read`), with a buffer for a block
+    /// and one for the nodes of its path: what it returns, or the code to
+    /// answer, logged.
+    fn read_line<R>(
+        &self,
+        reader: &mut Reader,
+        node: AppNode,
+        line: FileLine,
+        mut read: impl FnMut(
+            &mut LineOpen,
+            &mut HeapCache,
+            (&mut Block, &mut Block),
+        ) -> Result<R, Fault>,
+    ) -> Result<R, u64>
     {
-        let mut pages = Vec::new();
-        let count = usize::try_from(levels).map_err(|_| ipc::fs_errors::IO_ERROR)?;
-        if pages.try_reserve_exact(count).is_err()
+        let Reader { files, blocks } = reader;
+        let ([opening, block, scratch], _) = blocks.as_chunks_mut::<BLOCK_LEN>()
+        else
         {
-            return Err(ipc::fs_errors::OUT_OF_MEMORY);
-        }
-        let mut state = self.state();
-        for _ in 0..count
-        {
-            match take_page(&mut state.window, handle)
-            {
-                Ok(page) => pages.push(page),
-                Err(code) =>
-                {
-                    release_pages(pages, &mut state.window);
-                    drop(state);
-                    return Err(code);
-                }
-            }
-        }
-        drop(state);
-        Ok(pages)
+            return Err(ipc::fs_errors::IO_ERROR);
+        };
+        files.read(
+            node,
+            |nodes| self.open_line(node.app, line, nodes, opening),
+            |file, nodes| {
+                read(file, nodes, (&mut *block, &mut *scratch)).map_err(|fault| {
+                    let code = self.refuse(node.app, &file.line.path, fault);
+                    match fault
+                    {
+                        Fault::Store => Failed::Store(code),
+                        Fault::Length | Fault::Hash | Fault::Tree | Fault::Memory =>
+                        {
+                            Failed::Refused(code)
+                        }
+                    }
+                })
+            },
+        )
     }
 
     /// `FS_READ`: up to `driver::READ_MAX` bytes from the offset, every
     /// block they lie in checked before a byte of it is copied; the count in
-    /// word 0 and the bytes after it.
-    pub(super) fn read(&self, request: &Request<'_, '_>, open: Option<OpenRef>, reply: &mut Reply)
+    /// word 0 and the bytes after it. On an open cap as on a node cap: an
+    /// open's node is the request's.
+    pub(super) fn read(&self, request: &Request<'_, '_>, reader: &mut Reader, reply: &mut Reply)
     {
         let (offset, max) = driver::decode_read(request.admitted);
         let mut out = [0u8; driver::READ_MAX];
         let out_len = max.min(driver::READ_MAX);
-        let read = match open
-        {
-            Some(open) => self.read_open(open, offset, out.get_mut(..out_len).unwrap_or_default()),
-            None => self.read_node(
-                request.node,
+        let read = app_node(request.node).and_then(|node| {
+            self.read_range(
+                reader,
+                node,
                 offset,
                 out.get_mut(..out_len).unwrap_or_default(),
-            ),
-        };
+            )
+        });
         match read
         {
             Ok(n) => reply.set(
@@ -764,117 +703,29 @@ impl Apps
         }
     }
 
-    /// The bytes of `open`'s file from `offset` into `out`, each block
+    /// The bytes of the file at `node` from `offset` into `out`, each block
     /// read and checked by its path: how many.
-    fn read_open(&self, open: OpenRef, offset: u64, out: &mut [u8]) -> Result<usize, u64>
+    fn read_range(
+        &self,
+        reader: &mut Reader,
+        node: AppNode,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, u64>
     {
-        if let Some((app, seal)) = self.open_seal(open)?
-        {
-            return self.read_seal(app, &seal, offset, out);
-        }
-        let mut buffer = block_buffer()?;
-        let mut state = self.state();
-        let State { opens, window, .. } = &mut *state;
-        let file = opens
-            .iter_mut()
-            .find(|file| file.open == open)
-            .ok_or(ipc::fs_errors::INVALID_BADGE)?;
-        let app = file.app;
-        let Opened::Line(file) = &mut file.opened
-        else
-        {
-            return Err(ipc::fs_errors::INVALID_BADGE);
-        };
-        let end = offset
-            .saturating_add(out.len() as u64)
-            .min(file.line.length);
-        let mut done = 0usize;
-        let mut at = offset;
-        while at < end
-        {
-            let index = at / BLOCK;
-            let checked = file.checked_block(window, index, &mut buffer, self, app)?;
-            let from = usize::try_from(at % BLOCK).unwrap_or(0);
-            let want = usize::try_from(end.saturating_sub(at)).unwrap_or(0);
-            let bytes = checked.bytes().get(from..).unwrap_or_default();
-            let take = bytes.len().min(want);
-            if take == 0
-            {
-                break;
-            }
-            out.get_mut(done..done.saturating_add(take))
-                .ok_or(ipc::fs_errors::IO_ERROR)?
-                .copy_from_slice(bytes.get(..take).unwrap_or_default());
-            done = done.saturating_add(take);
-            at = at.saturating_add(take as u64);
-        }
-        drop(state);
-        Ok(done)
-    }
-
-    /// The bytes of the file `node` names from `offset` into `out`, each
-    /// block read and checked by its path as an open's is, the nodes kept on
-    /// the heap until the reply: how many.
-    fn read_node(&self, node: NodeId, offset: u64, out: &mut [u8]) -> Result<usize, u64>
-    {
-        let line = match self.served(node)?
-        {
-            (app, Served::Seal(seal)) => return self.read_seal(app, &seal, offset, out),
-            (app, Served::Line(line)) => (app, line),
-        };
-        let (app, line) = line;
-        let end = offset.saturating_add(out.len() as u64).min(line.length);
+        let served = self.served(reader, node)?;
+        let end = offset.saturating_add(out.len() as u64).min(served.length());
         if offset >= end
         {
             return Ok(0);
         }
-        let fault = |fault| {
-            self.log_fault(app, &line.path, fault);
-            ipc::fs_errors::IO_ERROR
-        };
-        let mut file = self.store_file(app, &line.path, line.length)?;
-        let mut check = FileCheck::new(&line).map_err(fault)?;
-        let (mut tree, tree_size) = match self.tree_file(app, &line)?
+        match served
         {
-            Some((tree, size)) => (Some(tree), size),
-            None => (None, 0),
-        };
-        let mut buffer = block_buffer()?;
-        let (block, scratch) = buffer.split_at_mut(BLOCK_LEN);
-        let mut cache = HeapCache::default();
-        let mut walk = Walk {
-            hash: &Sha512Tree,
-            cache: &mut cache,
-            read: tree_read(&mut tree),
-            scratch,
-        };
-        check.open(&mut walk, tree_size).map_err(fault)?;
-        let geometry = check.geometry().ok_or(ipc::fs_errors::IO_ERROR)?;
-        let mut done = 0usize;
-        let mut at = offset;
-        while at < end
-        {
-            let index = at / BLOCK;
-            let len = geometry.block_len(index).ok_or(ipc::fs_errors::IO_ERROR)?;
-            let bytes = block.get_mut(..len).ok_or(ipc::fs_errors::IO_ERROR)?;
-            read_at(&mut file, index.saturating_mul(BLOCK), bytes)
-                .map_err(|_| fault(Fault::Length))?;
-            let checked = check.block(&mut walk, index, bytes).map_err(fault)?;
-            let from = usize::try_from(at % BLOCK).unwrap_or(0);
-            let want = usize::try_from(end.saturating_sub(at)).unwrap_or(0);
-            let bytes = checked.bytes().get(from..).unwrap_or_default();
-            let take = bytes.len().min(want);
-            if take == 0
-            {
-                break;
-            }
-            out.get_mut(done..done.saturating_add(take))
-                .ok_or(ipc::fs_errors::IO_ERROR)?
-                .copy_from_slice(bytes.get(..take).unwrap_or_default());
-            done = done.saturating_add(take);
-            at = at.saturating_add(take as u64);
+            Served::Seal(seal) => self.read_seal(node.app, &seal, offset, out),
+            Served::Line(line) => self.read_line(reader, node, line, |file, nodes, buffers| {
+                file.copy_range(nodes, (offset, end), buffers, out)
+            }),
         }
-        Ok(done)
     }
 
     /// `FS_READ_MEMORY` on `open`: the block that holds the offset, read
@@ -888,6 +739,7 @@ impl Apps
     pub(super) fn read_memory(
         &self,
         request: &Request<'_, '_>,
+        reader: &mut Reader,
         open: OpenRef,
         reply: &mut Reply,
     ) -> Option<Undo>
@@ -901,24 +753,22 @@ impl Apps
                 return None;
             }
         };
-        let length = self
-            .state()
-            .opens
-            .iter()
-            .find(|file| file.open == open)
-            .map(OpenFile::length);
-        let Some(length) = length
-        else
+        let file = app_node(request.node).and_then(|node| Ok((node, self.served(reader, node)?)));
+        let file = match file
         {
-            reply.set_status(ipc::fs_errors::INVALID_BADGE);
-            return None;
+            Ok(file) => file,
+            Err(code) =>
+            {
+                reply.set_status(code);
+                return None;
+            }
         };
-        if offset >= length
+        if offset >= file.1.length()
         {
             reply.set(lent::reply(cookie, None));
             return None;
         }
-        match self.lend(open, offset, cookie)
+        match self.lend(reader, file, open, (offset, cookie))
         {
             Ok(page) =>
             {
@@ -936,30 +786,52 @@ impl Apps
         }
     }
 
-    /// [`Self::read_memory`]'s steps for the block at `offset`: the page
-    /// lent, held on `open` under `cookie`; the code to answer otherwise,
-    /// nothing kept. The block is read and checked before the page is taken.
-    fn lend(&self, open: OpenRef, offset: u64, cookie: u64) -> Result<Option<Lent>, u64>
+    /// [`Self::read_memory`]'s steps for the block of the file `served`, at
+    /// `node`, that holds the offset: the page lent, held on `open` under the
+    /// cookie; the code to answer otherwise, nothing kept. The block is read
+    /// and checked before the page is taken.
+    fn lend(
+        &self,
+        reader: &mut Reader,
+        (node, served): (AppNode, Served),
+        open: OpenRef,
+        (offset, cookie): (u64, u64),
+    ) -> Result<Option<Lent>, u64>
     {
         let index = offset / BLOCK;
-        let mut buffer = block_buffer()?;
-        let mut whole = Vec::new();
-        let sealed = match self.open_seal(open)?
+        match served
         {
-            Some((app, seal)) => Some(self.seal_bytes(app, &seal, &mut whole)?),
-            None => None,
-        };
-        let block = if let Some(checked) = &sealed
-        {
-            let from = usize::try_from(index.saturating_mul(BLOCK))
-                .map_err(|_| ipc::fs_errors::IO_ERROR)?;
-            let bytes = checked.bytes().get(from..).unwrap_or_default();
-            bytes.get(..BLOCK_LEN).unwrap_or(bytes)
+            Served::Seal(seal) =>
+            {
+                let mut whole = Vec::new();
+                let checked = self.seal_bytes(node.app, &seal, &mut whole)?;
+                let from = usize::try_from(index.saturating_mul(BLOCK))
+                    .map_err(|_| ipc::fs_errors::IO_ERROR)?;
+                let bytes = checked.bytes().get(from..).unwrap_or_default();
+                let block = bytes.get(..BLOCK_LEN).unwrap_or(bytes);
+                self.lend_block(open, (offset, cookie), block)
+            }
+            // The client's node refusing the page is no failure of the read,
+            // which would put the file out of the cache.
+            Served::Line(line) =>
+            {
+                self.read_line(reader, node, line, |file, nodes, (block, scratch)| {
+                    let checked = file.checked_block(nodes, index, block, scratch)?;
+                    Ok(self.lend_block(open, (offset, cookie), checked.bytes()))
+                })?
+            }
         }
-        else
-        {
-            self.open_block(open, index, &mut buffer)?.bytes()
-        };
+    }
+
+    /// Lend a page that holds `block`, the checked block the offset lies in,
+    /// on `open` under the cookie; the code to answer otherwise, nothing kept.
+    fn lend_block(
+        &self,
+        open: OpenRef,
+        (offset, cookie): (u64, u64),
+        block: &[u8],
+    ) -> Result<Option<Lent>, u64>
+    {
         let at = offset % PAGE_SIZE;
         let len = (block.len() as u64).saturating_sub(at);
         lend_page(open, cookie, &self.sessions, self, |page| {
@@ -970,50 +842,5 @@ impl Apps
             held.copy_from_slice(block);
             Ok((len > 0).then_some(LentBytes { at, len }))
         })
-    }
-
-    /// Block `index` of the line's file `open` names, read into `buffer` and
-    /// checked by its path.
-    fn open_block<'b>(
-        &self,
-        open: OpenRef,
-        index: u64,
-        buffer: &'b mut [u8],
-    ) -> Result<Checked<'b>, u64>
-    {
-        let mut state = self.state();
-        let State { opens, window, .. } = &mut *state;
-        let file = opens
-            .iter_mut()
-            .find(|file| file.open == open)
-            .ok_or(ipc::fs_errors::INVALID_BADGE)?;
-        let app = file.app;
-        let Opened::Line(file) = &mut file.opened
-        else
-        {
-            return Err(ipc::fs_errors::INVALID_BADGE);
-        };
-        let checked = file.checked_block(window, index, buffer, self, app);
-        drop(state);
-        checked
-    }
-
-    /// The app and the seal file of `open`; `None` for an open of a line's
-    /// file, `INVALID_BADGE` for no live open.
-    fn open_seal(&self, open: OpenRef) -> Result<Option<(usize, SealFile)>, u64>
-    {
-        let state = self.state();
-        let file = state
-            .opens
-            .iter()
-            .find(|file| file.open == open)
-            .ok_or(ipc::fs_errors::INVALID_BADGE)?;
-        let seal = match file.opened
-        {
-            Opened::Seal(seal) => Some((file.app, seal)),
-            Opened::Line(_) => None,
-        };
-        drop(state);
-        Ok(seal)
     }
 }

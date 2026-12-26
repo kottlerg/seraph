@@ -7,7 +7,9 @@
 //! [`RecvParkSlot`] claim word: a receiver's lock-free park into its CPU's
 //! slot, with its eviction of another endpoint's receiver; a call's local
 //! claim; a call's locked slow path, with its scan of the slots and its
-//! queue as a sender; a remover's claim; and an endpoint's drain and dealloc
+//! queue as a sender; a remover's claim; an endpoint's drain and dealloc; and
+//! the drain that ends the receives when a Receive capability is freed, with
+//! the free before it and a window between its holds
 //! (core/kernel/docs/ipc-internals.md § Wait Queues).
 //!
 //! Each step is one access of shared memory or one lock operation. Each
@@ -16,27 +18,36 @@
 //! reaches memory at once; any other store waits in the buffer, which
 //! drains in order at steps of its own. The rendezvous's accesses are
 //! `SeqCst` in the kernel, so the model checks the algorithm under them, and
-//! each variant that weakens one loses a wake.
+//! each variant that weakens one loses a wake. Two orderings that TSO gives
+//! for nothing, and riscv64 does not, are modelled by their effect: the free's
+//! change of the slot's header, no `SeqCst` access in the kernel, waits in the
+//! buffer until the fence after it, and a header load that is not `SeqCst`
+//! runs before the publish it follows.
 //!
 //! The checked properties: each park episode is claimed at most once, and
 //! only by a claimant of the endpoint it parks on; no final state leaves an
 //! endpoint with a queued sender and an unclaimed receiver, or a drained
 //! endpoint with either; no claimed receiver is linked to a queue; a removal
 //! that loses a receiver to a lock-free claim returns only once the claimant
-//! has pinned it; no step touches a freed endpoint; no agent waits on a slot
+//! has pinned it; once a free of a Receive capability and its drain are over,
+//! no call has a receive made through that capability, none waits, and no
+//! receive that waited before the free still does; no step touches a freed
+//! endpoint; no agent waits on a slot
 //! in transit while it holds an endpoint lock; and no state but a final one
 //! has no step.
 
 use core::sync::atomic::Ordering::Relaxed;
 use std::collections::HashMap;
 
-use super::{ParkRecord, RecvParkSlot, RecvQueue};
+use super::{ParkRecord, RecvParkSlot, RecvQueue, Settle};
 use crate::sched::thread::ThreadControlBlock;
 
-/// CPUs, slots per CPU, and endpoints of the modelled machine.
+/// CPUs, slots per CPU, endpoints, and Receive capabilities of the modelled
+/// machine.
 const CPUS: usize = 3;
 const SLOTS: usize = 2;
 const EPS: usize = 4;
+const CAPS: usize = 3;
 
 /// The protocol's choices. [`Protocol::KERNEL`] is the kernel's; each other
 /// value weakens one to a known wrong form.
@@ -77,6 +88,21 @@ struct Protocol
     /// A receiver whose park commit refuses and whose withdrawal loses blocks
     /// until its claimant's wake; when false it resumes at once.
     block_lost: bool,
+    /// The parker reads its own capability's header after it publishes.
+    recheck_cap: bool,
+    /// That read is `SeqCst`; when false it runs before the publish.
+    sc_cap_load: bool,
+    /// The free's drain runs a `SeqCst` fence before its first read.
+    free_fence: bool,
+    /// The parker's record is tentative until its reads pass; when false it is
+    /// live at once.
+    tentative: bool,
+    /// A receive on the locked path reads its own capability's header under
+    /// the lock.
+    recheck_cap_locked: bool,
+    /// The free's drain raises the endpoint's round once it has visited every
+    /// CPU's slot; when false, before it visits the first.
+    raise_after_slots: bool,
 }
 
 impl Protocol
@@ -93,6 +119,12 @@ impl Protocol
         drain_waits_transits: true,
         pin_wait: true,
         block_lost: true,
+        recheck_cap: true,
+        sc_cap_load: true,
+        free_fence: true,
+        tentative: true,
+        recheck_cap_locked: true,
+        raise_after_slots: true,
     };
 }
 
@@ -163,6 +195,11 @@ enum Store
     {
         ep: usize, count: u8
     },
+    /// The free of capability `cap`, its slot's header no longer resolving.
+    Freed
+    {
+        cap: usize
+    },
 }
 
 /// One endpoint.
@@ -177,6 +214,8 @@ struct Ep
     senders: Vec<usize>,
     send_nonempty: bool,
     receivers: u8,
+    /// The round the receivers that join the queue record.
+    round: u32,
     /// Each CPU's slot hint.
     hint: [usize; CPUS],
     drained: bool,
@@ -214,6 +253,13 @@ struct Thread
     /// Whether its claimant pinned it (its `wake_in_flight`), which a
     /// remover that lost the claim relies on.
     pinned: bool,
+    /// The capability it receives through.
+    cap: usize,
+    /// The endpoint's round when it joined the queue.
+    round: u32,
+    /// The agents, by bit, whose free its current episode waited before: each
+    /// must end it.
+    owed: u8,
     /// Whether an upcall is pending for it, so its park's commit refuses.
     upcall: bool,
     /// The agent that claimed its current episode.
@@ -252,6 +298,29 @@ enum Role
     {
         ep: usize, dealloc: Free
     },
+    /// The free of the Receive capability `cap` on `ep`, which has another,
+    /// and the drain that ends the endpoint's receives, one a hold.
+    Interrupt
+    {
+        ep: usize, cap: usize
+    },
+}
+
+/// How far a drain that ends an endpoint's receives has come.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum At
+{
+    /// At CPU `k`'s slot, with the round it raised first, in the variant that
+    /// does.
+    Slots
+    {
+        k: usize, own: Option<u32>
+    },
+    /// At the queue, having raised the round to `own`.
+    Queue
+    {
+        own: u32
+    },
 }
 
 /// Whether a drain frees its endpoint after.
@@ -269,7 +338,8 @@ enum Start
     Now,
     /// Once agent `a` is done.
     After(usize),
-    /// Once thread `t` is parked, in a slot or on its queue.
+    /// Once thread `t` is parked, in a slot, its record settled, or on its
+    /// queue.
     Parked(usize),
 }
 
@@ -309,6 +379,9 @@ enum Pc
     PPublish
     {
         idx: usize,
+        /// Whether the capability was held, read ahead of the publish by the
+        /// variant whose load may run early.
+        early: Option<bool>,
     },
     PReadSn
     {
@@ -319,6 +392,18 @@ enum Pc
     {
         idx: usize,
         stamp: u64,
+    },
+    PReadCap
+    {
+        idx: usize,
+        stamp: u64,
+    },
+    /// The record's settling: live when `waits`, else empty.
+    PSettle
+    {
+        idx: usize,
+        stamp: u64,
+        waits: bool,
     },
     PReclaim
     {
@@ -420,6 +505,33 @@ enum Pc
         count: Option<u64>,
     },
     DFree,
+    // The free and the drain that ends the receives.
+    IFence,
+    ILock
+    {
+        at: At,
+    },
+    INext
+    {
+        at: At,
+    },
+    ISlot
+    {
+        k: usize,
+        idx: usize,
+        own: Option<u32>,
+    },
+    IClaim
+    {
+        k: usize,
+        idx: usize,
+        stamp: u64,
+        own: Option<u32>,
+    },
+    IUnlock
+    {
+        at: At,
+    },
     // Every role.
     Unlock
     {
@@ -450,6 +562,10 @@ struct State
     bufs: Vec<Vec<Store>>,
     /// The agent whose interrupts-off section runs on each CPU.
     cpu_owner: [Option<usize>; CPUS],
+    /// Whether each capability is still in its slot, as memory holds it.
+    held: [bool; CAPS],
+    /// Whether the free of each capability is over, its drain included.
+    ended: [bool; CAPS],
     /// The first property broken.
     bad: Option<&'static str>,
 }
@@ -475,6 +591,9 @@ impl State
                     loc: Loc::Running,
                     last: None,
                     pinned: false,
+                    cap: 0,
+                    round: 0,
+                    owed: 0,
                     upcall: false,
                     claimer: None,
                     delivered: false,
@@ -491,8 +610,17 @@ impl State
                 .collect(),
             bufs: vec![Vec::new(); agents.len()],
             cpu_owner: [None; CPUS],
+            held: [true; CAPS],
+            ended: [false; CAPS],
             bad: None,
         }
+    }
+
+    /// Have thread `t` receive through capability `cap` rather than 0.
+    fn through(mut self, t: usize, cap: usize) -> Self
+    {
+        self.threads[t].cap = cap;
+        self
     }
 
     /// Give thread `t` a pending upcall, which refuses its park's commit.
@@ -545,7 +673,8 @@ impl State
                 Store::Slot { .. }
                 | Store::Hint { .. }
                 | Store::SendNonempty { .. }
-                | Store::Receivers { .. } => None,
+                | Store::Receivers { .. }
+                | Store::Freed { .. } => None,
             })
             .unwrap_or(self.slots[cpu][idx])
     }
@@ -561,7 +690,8 @@ impl State
                 Store::Slot { .. }
                 | Store::Hint { .. }
                 | Store::SendNonempty { .. }
-                | Store::Receivers { .. } => None,
+                | Store::Receivers { .. }
+                | Store::Freed { .. } => None,
             })
             .unwrap_or(self.eps[ep].hint[cpu])
     }
@@ -577,7 +707,8 @@ impl State
                 Store::Slot { .. }
                 | Store::Hint { .. }
                 | Store::SendNonempty { .. }
-                | Store::Receivers { .. } => None,
+                | Store::Receivers { .. }
+                | Store::Freed { .. } => None,
             })
             .unwrap_or(self.eps[ep].send_nonempty)
     }
@@ -593,9 +724,15 @@ impl State
                 Store::Slot { .. }
                 | Store::Hint { .. }
                 | Store::SendNonempty { .. }
-                | Store::Receivers { .. } => None,
+                | Store::Receivers { .. }
+                | Store::Freed { .. } => None,
             })
             .unwrap_or(self.eps[ep].receivers)
+    }
+
+    fn load_held(&self, a: usize, cap: usize) -> bool
+    {
+        self.held[cap] && !self.bufs[a].contains(&Store::Freed { cap })
     }
 
     fn commit(&mut self, s: Store)
@@ -606,6 +743,7 @@ impl State
             Store::Hint { ep, cpu, idx } => self.eps[ep].hint[cpu] = idx,
             Store::SendNonempty { ep, set } => self.eps[ep].send_nonempty = set,
             Store::Receivers { ep, count } => self.eps[ep].receivers = count,
+            Store::Freed { cap } => self.held[cap] = false,
         }
     }
 
@@ -679,6 +817,11 @@ impl State
         {
             self.fail("a claim of a receiver parked on another endpoint");
         }
+        let call = matches!(self.agents[a].role, Role::Slow { .. } | Role::Local { .. });
+        if call && self.ended[th.cap]
+        {
+            self.fail(STALE_TOOK_CALL);
+        }
         self.threads[t].loc = Loc::Claimed;
         self.threads[t].pinned = how == Claim::Locked;
         self.threads[t].claimer = Some(a);
@@ -748,6 +891,17 @@ impl State
     }
 }
 
+/// The property that a call took, or a queued caller was bound to, a receive
+/// made through a capability whose free was over.
+const STALE_TOOK_CALL: &str = "a call taken by a receive whose capability had gone";
+
+/// The property that a receive that waited before a free outlasted its drain.
+const NOT_ENDED: &str = "a receive that waited before the free outlasted its drain";
+
+/// The property that a receive made through a capability whose free was over
+/// was left waiting.
+const STALE_WAITS: &str = "a receive left waiting whose capability has gone";
+
 /// Who claims a slot's record.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Claim
@@ -785,7 +939,12 @@ fn startable(s: &State, a: usize) -> bool
     {
         Start::Now => true,
         Start::After(b) => s.agents[b].pc == Pc::Done,
-        Start::Parked(t) => matches!(s.threads[t].loc, Loc::Slot { .. } | Loc::Fifo),
+        Start::Parked(t) => match s.threads[t].loc
+        {
+            Loc::Slot { cpu, idx, .. } => s.slots[cpu][idx].stamp & super::PARK_TENTATIVE == 0,
+            Loc::Fifo => true,
+            Loc::Running | Loc::Claimed => false,
+        },
     };
     let cpu_free = ag.cpu.is_none_or(|c| s.cpu_owner[c].is_none_or(|o| o == a));
     (ag.pc != Pc::Init || started) && cpu_free
@@ -821,7 +980,8 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             ns.threads[t].pinned = false;
             ns.threads[t].claimer = None;
             ns.threads[t].delivered = false;
-            if ns.load_receivers(a, ep) == 0
+            ns.threads[t].owed = 0;
+            if ns.load_receivers(a, ep) == 0 || !ns.load_held(a, ns.threads[t].cap)
             {
                 Pc::Done
             }
@@ -830,7 +990,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 Pc::PChoose
             }
         }
-        (Role::Park { ep, .. }, Pc::PChoose) =>
+        (Role::Park { t, ep }, Pc::PChoose) =>
         {
             let hint = ns.load_hint(a, ep, cpu);
             let sw = ns.load_slot(a, cpu, hint);
@@ -842,7 +1002,10 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             }
             else if mine
             {
-                Pc::PPublish { idx: hint }
+                Pc::PPublish {
+                    idx: hint,
+                    early: (!p.sc_cap_load).then(|| ns.load_held(a, ns.threads[t].cap)),
+                }
             }
             else if let Some(idx) = (0..SLOTS).find(|&i| ns.load_slot(a, cpu, i).stamp == 0)
             {
@@ -900,6 +1063,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                     ns.fail("a claimed receiver linked to the queue");
                 }
                 ns.eps[ep2].fifo.push(x);
+                ns.threads[x].round = ns.eps[ep2].round;
                 ns.threads[x].loc = Loc::Fifo;
                 ns.threads[x].last = None;
                 if p.mark_linked
@@ -914,50 +1078,105 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             ns.eps[ep2].lock = None;
             Pc::PHint { idx }
         }
-        (Role::Park { ep, .. }, Pc::PHint { idx }) =>
+        (Role::Park { t, ep }, Pc::PHint { idx }) =>
         {
             ns.touch(ep);
             if ns.load_hint(a, ep, cpu) != idx
             {
                 ns.store(a, Store::Hint { ep, cpu, idx }, Order::SeqCst);
             }
-            Pc::PPublish { idx }
+            Pc::PPublish {
+                idx,
+                early: (!p.sc_cap_load).then(|| ns.load_held(a, ns.threads[t].cap)),
+            }
         }
-        (Role::Park { t, ep }, Pc::PPublish { idx }) =>
+        (Role::Park { t, ep }, Pc::PPublish { idx, early }) =>
         {
             ns.last_stamp[cpu] += 1;
             let stamp = ns.last_stamp[cpu];
             let mut word = ns.load_slot(a, cpu, idx);
             let addr = ns.threads[t].addr;
             word.real(|sw| sw.publish(fake(u8::try_from(ep + 1).unwrap()), fake(addr + 1), stamp));
+            if !p.tentative
+            {
+                word.stamp = stamp;
+            }
             ns.store(a, Store::Slot { cpu, idx, word }, order(p.sc_publish));
             ns.threads[t].loc = Loc::Slot { cpu, idx, stamp };
             ns.threads[t].last = Some((cpu, idx, stamp));
-            if p.recheck_after_publish
+            if early == Some(false)
+            {
+                Pc::PSettle {
+                    idx,
+                    stamp,
+                    waits: false,
+                }
+            }
+            else if p.recheck_after_publish
             {
                 Pc::PReadSn { idx, stamp }
             }
             else
             {
-                Pc::Done
+                Pc::PSettle {
+                    idx,
+                    stamp,
+                    waits: true,
+                }
             }
         }
         (Role::Park { ep, .. }, Pc::PReadSn { idx, stamp }) =>
         {
             if ns.load_sn(a, ep)
             {
-                Pc::PReclaim { stamp, idx }
+                Pc::PSettle {
+                    idx,
+                    stamp,
+                    waits: false,
+                }
             }
             else
             {
                 Pc::PReadRecv { idx, stamp }
             }
         }
-        (Role::Park { t, ep }, Pc::PReadRecv { idx, stamp }) =>
+        (Role::Park { ep, .. }, Pc::PReadRecv { idx, stamp }) =>
         {
-            if ns.load_receivers(a, ep) == 0
+            if ns.load_receivers(a, ep) != 0 && p.recheck_cap && p.sc_cap_load
             {
-                Pc::PReclaim { stamp, idx }
+                Pc::PReadCap { idx, stamp }
+            }
+            else
+            {
+                Pc::PSettle {
+                    idx,
+                    stamp,
+                    waits: ns.load_receivers(a, ep) != 0,
+                }
+            }
+        }
+        (Role::Park { t, .. }, Pc::PReadCap { idx, stamp }) => Pc::PSettle {
+            idx,
+            stamp,
+            waits: ns.load_held(a, ns.threads[t].cap),
+        },
+        (Role::Park { .. }, Pc::PSettle { idx, stamp, waits }) if !p.tentative && !waits =>
+        {
+            Pc::PReclaim { stamp, idx }
+        }
+        (Role::Park { t, .. }, Pc::PSettle { idx, stamp, waits }) =>
+        {
+            if p.tentative
+            {
+                let mut word = ns.load_slot(a, cpu, idx);
+                word.real(|sw| sw.settle(stamp, Settle::of(|| waits)));
+                // A Release store.
+                ns.store(a, Store::Slot { cpu, idx, word }, Order::Buffered);
+            }
+            if !waits
+            {
+                ns.threads[t].loc = Loc::Running;
+                Pc::PSlowLock
             }
             else if ns.threads[t].upcall
             {
@@ -1032,17 +1251,23 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         }
         (Role::Park { t, ep }, Pc::PSlow) =>
         {
-            if ns.load_receivers(a, ep) == 0
+            let cap = ns.threads[t].cap;
+            if ns.load_receivers(a, ep) == 0 || (p.recheck_cap_locked && !ns.load_held(a, cap))
             {
-                // NoReceiver: the receive returns.
+                // NoReceiver or Interrupted: the receive returns.
             }
             else if ns.eps[ep].senders.is_empty()
             {
                 ns.eps[ep].fifo.push(t);
                 ns.threads[t].loc = Loc::Fifo;
+                ns.threads[t].round = ns.eps[ep].round;
             }
             else
             {
+                if ns.ended[cap]
+                {
+                    ns.fail(STALE_TOOK_CALL);
+                }
                 let sender = ns.eps[ep].senders.remove(0);
                 ns.agents[sender].pc = Pc::Done;
                 ns.refresh_send_ready(a, ep);
@@ -1161,6 +1386,11 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             {
                 let (queue, _, rec) = ns.load_slot(a, k, idx).record();
                 let named = usize::from(queue) == ep + 1;
+                if named && rec.tentative()
+                {
+                    // A few accesses of its receiver away.
+                    return None;
+                }
                 if named && (rec.is_live() || (rec.untaken_transit() && p.take_transit))
                 {
                     Pc::SClaim {
@@ -1237,6 +1467,8 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             | Pc::PPublish { .. }
             | Pc::PReadSn { .. }
             | Pc::PReadRecv { .. }
+            | Pc::PReadCap { .. }
+            | Pc::PSettle { .. }
             | Pc::PReclaim { .. }
             | Pc::PSlowLock
             | Pc::PSlow
@@ -1260,6 +1492,12 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             | Pc::DWHint { .. }
             | Pc::DWSlot { .. }
             | Pc::DFree
+            | Pc::IFence
+            | Pc::ILock { .. }
+            | Pc::INext { .. }
+            | Pc::ISlot { .. }
+            | Pc::IClaim { .. }
+            | Pc::IUnlock { .. }
             | Pc::Done => unreachable!("{pc:?} is not a call's"),
         },
 
@@ -1390,6 +1628,10 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         {
             let (queue, _, rec) = ns.load_slot(a, k, idx).record();
             let named = usize::from(queue) == ep + 1;
+            if named && rec.tentative()
+            {
+                return None;
+            }
             if named && (rec.is_live() || (rec.untaken_transit() && p.take_transit))
             {
                 Pc::DClaim {
@@ -1467,6 +1709,162 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             Pc::Done
         }
 
+        // The free of cap on ep, then the drain that ends ep's receives.
+        (Role::Interrupt { ep, cap }, Pc::Init) =>
+        {
+            for t in 0..ns.threads.len()
+            {
+                let th = ns.threads[t];
+                let waits = match th.loc
+                {
+                    Loc::Slot { cpu, idx, stamp } =>
+                    {
+                        ns.slots[cpu][idx].stamp & !super::PARK_TRANSIT == stamp
+                    }
+                    Loc::Fifo => true,
+                    Loc::Running | Loc::Claimed => false,
+                };
+                if th.ep == ep && waits
+                {
+                    ns.threads[t].owed |= 1 << a;
+                }
+            }
+            ns.store(a, Store::Freed { cap }, Order::Buffered);
+            Pc::IFence
+        }
+        (Role::Interrupt { .. }, Pc::IFence) =>
+        {
+            if p.free_fence
+            {
+                ns.drain_buffer(a);
+            }
+            Pc::ILock {
+                at: At::Slots { k: 0, own: None },
+            }
+        }
+        (Role::Interrupt { ep, .. }, Pc::ILock { at }) =>
+        {
+            if !ns.lock(a, ep)
+            {
+                return None;
+            }
+            Pc::INext { at }
+        }
+        (
+            Role::Interrupt { ep, .. },
+            Pc::INext {
+                at: At::Slots { k, own },
+            },
+        ) =>
+        {
+            if k == CPUS || (!p.raise_after_slots && own.is_none())
+            {
+                let own = own.unwrap_or_else(|| {
+                    ns.eps[ep].round += 1;
+                    ns.eps[ep].round
+                });
+                Pc::INext {
+                    at: if k == CPUS
+                    {
+                        At::Queue { own }
+                    }
+                    else
+                    {
+                        At::Slots { k, own: Some(own) }
+                    },
+                }
+            }
+            else
+            {
+                Pc::ISlot {
+                    k,
+                    idx: ns.load_hint(a, ep, k),
+                    own,
+                }
+            }
+        }
+        (Role::Interrupt { ep, .. }, Pc::ISlot { k, idx, own }) =>
+        {
+            let (queue, _, rec) = ns.load_slot(a, k, idx).record();
+            let named = usize::from(queue) == ep + 1;
+            if named && rec.tentative()
+            {
+                return None;
+            }
+            if named && (rec.is_live() || (rec.untaken_transit() && p.take_transit))
+            {
+                Pc::IClaim {
+                    k,
+                    idx,
+                    stamp: rec.stamp,
+                    own,
+                }
+            }
+            else
+            {
+                Pc::INext {
+                    at: At::Slots { k: k + 1, own },
+                }
+            }
+        }
+        (Role::Interrupt { ep, .. }, Pc::IClaim { k, idx, stamp, own }) =>
+        {
+            let (_, receiver, rec) = ns.load_slot(a, k, idx).record();
+            let seen = ParkRecord { stamp, ..rec };
+            if ns.claim_slot(p, a, (k, idx), (receiver, seen), ep, Claim::Locked)
+            {
+                Pc::IUnlock {
+                    at: At::Slots { k: k + 1, own },
+                }
+            }
+            else
+            {
+                Pc::ISlot { k, idx, own }
+            }
+        }
+        (
+            Role::Interrupt { ep, cap },
+            Pc::INext {
+                at: At::Queue { own },
+            },
+        ) =>
+        {
+            let older = ns.eps[ep]
+                .fifo
+                .first()
+                .copied()
+                .filter(|&t| super::round_before(ns.threads[t].round, own));
+            if let Some(t) = older
+            {
+                ns.eps[ep].fifo.remove(0);
+                ns.claim_thread(a, t, ep, Claim::Locked);
+                Pc::IUnlock {
+                    at: At::Queue { own },
+                }
+            }
+            else
+            {
+                ns.eps[ep].lock = None;
+                ns.ended[cap] = true;
+                let left = |t: &Thread| {
+                    t.owed & (1 << a) != 0 && matches!(t.loc, Loc::Slot { .. } | Loc::Fifo)
+                };
+                if ns.threads.iter().any(left)
+                {
+                    ns.fail(NOT_ENDED);
+                }
+                Pc::Done
+            }
+        }
+        (Role::Interrupt { ep, .. }, Pc::IUnlock { at }) =>
+        {
+            // The window between two holds, which gives the CPU up.
+            ns.eps[ep].lock = None;
+            ns.cpu_owner[cpu] = None;
+            ns.agents[a].pc = Pc::ILock { at };
+            return Some(ns);
+        }
+
         (_, Pc::Unlock { ep }) =>
         {
             ns.eps[ep].lock = None;
@@ -1485,10 +1883,12 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             }
         }
     }
-    // A blocked receiver gives its CPU up, as its schedule() does.
+    // A blocked receiver gives its CPU up, as its schedule() does. What runs
+    // there next sees every store the section made.
     if (next == Pc::Done || next == Pc::PBlocked)
         && let Some(c) = ag.cpu
     {
+        ns.drain_buffer(a);
         ns.cpu_owner[c] = None;
     }
     Some(ns)
@@ -1520,6 +1920,10 @@ fn final_check(s: &State) -> Option<&'static str>
             ag.pc,
             Pc::VCheck
                 | Pc::DWSlot { .. }
+                | Pc::SSlot { .. }
+                | Pc::DSlot { .. }
+                | Pc::ISlot { .. }
+                | Pc::ILock { .. }
                 | Pc::SLock
                 | Pc::VLock
                 | Pc::DLock
@@ -1530,6 +1934,11 @@ fn final_check(s: &State) -> Option<&'static str>
     })
     {
         return Some("a deadlock: a waiter with no step");
+    }
+    let stale = |t: &Thread| s.ended[t.cap] && matches!(t.loc, Loc::Slot { .. } | Loc::Fifo);
+    if s.threads.iter().any(stale)
+    {
+        return Some(STALE_WAITS);
     }
     for (e, ep) in s.eps.iter().enumerate()
     {
@@ -1757,6 +2166,61 @@ fn drain_against_publish() -> State
     )
 }
 
+/// 6c: the free of capability 0 on E0, which has another, against a park
+/// through it, and a call on E0 once the free is over.
+fn free_against_park() -> State
+{
+    State::new(
+        &[(0, E0)],
+        &[
+            (Role::Park { t: 0, ep: E0 }, C0, Start::Now),
+            (Role::Interrupt { ep: E0, cap: 0 }, C1, Start::Now),
+            (Role::Slow { ep: E0 }, C2, Start::After(1)),
+        ],
+    )
+}
+
+/// 6d: 6c with the park's CPU holding a receiver of E0 in its slot, thread 1
+/// through capability 1, so the park takes the queue.
+fn free_against_queued_park() -> State
+{
+    State::new(
+        &[(0, E0), (1, E0)],
+        &[
+            (Role::Park { t: 0, ep: E0 }, C0, Start::Now),
+            (Role::Interrupt { ep: E0, cap: 0 }, C1, Start::Now),
+        ],
+    )
+    .through(1, 1)
+    .parked(1, 0, 0)
+}
+
+/// 6e: receivers of E1 through capability 1 in the slots of CPU 0 (thread 3)
+/// and CPU 1 (X, thread 0), whose table is full with X its oldest record. The
+/// free of capability 0 on E1, from CPU 2, ends both, and between the two
+/// holds that end them thread 2's park on E0 from CPU 1 evicts X to E1's
+/// queue. With two `frees`, that of capability 1 runs its drain as well. The
+/// receivers of the other endpoints hold theirs through capability 2.
+fn free_against_eviction(frees: usize) -> State
+{
+    let mut agents = vec![
+        (Role::Park { t: 2, ep: E0 }, C1, Start::Now),
+        (Role::Interrupt { ep: E1, cap: 0 }, C2, Start::Now),
+    ];
+    if frees > 1
+    {
+        agents.push((Role::Interrupt { ep: E1, cap: 1 }, C0, Start::Now));
+    }
+    State::new(&[(0, E1), (1, E2), (2, E0), (3, E1)], &agents)
+        .through(0, 1)
+        .through(3, 1)
+        .through(1, 2)
+        .through(2, 2)
+        .parked(3, 0, 0)
+        .parked(0, 1, 0)
+        .parked(1, 1, 1)
+}
+
 /// 7 to 9: CPU 0's table is full, X (thread 0, E1) its oldest record and
 /// Y (thread 1, E2) the other; thread 2's park on E0 evicts X, against
 /// `other` on E1 from CPU 1.
@@ -1943,6 +2407,101 @@ fn a_park_without_its_recheck_stays_parked_past_the_drain()
 }
 
 #[test]
+fn a_freed_capability_leaves_no_receive_made_through_it()
+{
+    holds(Protocol::KERNEL, free_against_park());
+    holds(Protocol::KERNEL, free_against_queued_park());
+}
+
+#[test]
+fn a_weakened_access_of_the_free_or_the_park_leaves_a_stale_receive()
+{
+    for (what, p) in [
+        (
+            "publish",
+            Protocol {
+                sc_publish: false,
+                ..Protocol::KERNEL
+            },
+        ),
+        (
+            "header load",
+            Protocol {
+                sc_cap_load: false,
+                ..Protocol::KERNEL
+            },
+        ),
+        (
+            "fence",
+            Protocol {
+                free_fence: false,
+                ..Protocol::KERNEL
+            },
+        ),
+        (
+            "recheck",
+            Protocol {
+                recheck_cap: false,
+                ..Protocol::KERNEL
+            },
+        ),
+    ]
+    {
+        let why = explore(p, free_against_park()).map(|(why, _)| why);
+        assert!(
+            matches!(why, Some(STALE_TOOK_CALL | STALE_WAITS)),
+            "{what}: {why:?}"
+        );
+    }
+}
+
+#[test]
+fn a_record_live_before_its_receiver_read_its_capability_takes_a_call()
+{
+    breaks(
+        Protocol {
+            tentative: false,
+            ..Protocol::KERNEL
+        },
+        free_against_park(),
+        STALE_TOOK_CALL,
+    );
+}
+
+#[test]
+fn a_queued_receive_that_reads_no_capability_under_the_lock_is_left()
+{
+    breaks(
+        Protocol {
+            recheck_cap_locked: false,
+            ..Protocol::KERNEL
+        },
+        free_against_queued_park(),
+        STALE_WAITS,
+    );
+}
+
+#[test]
+fn a_receiver_evicted_between_two_holds_of_the_drain_is_ended()
+{
+    holds(Protocol::KERNEL, free_against_eviction(1));
+    breaks(
+        Protocol {
+            raise_after_slots: false,
+            ..Protocol::KERNEL
+        },
+        free_against_eviction(1),
+        NOT_ENDED,
+    );
+}
+
+#[test]
+fn two_drains_of_one_endpoint_end_every_receive()
+{
+    holds(Protocol::KERNEL, free_against_eviction(2));
+}
+
+#[test]
 fn an_eviction_against_a_slow_call_loses_no_receiver()
 {
     holds(Protocol::KERNEL, eviction_against(Role::Slow { ep: E1 }));
@@ -2093,7 +2652,11 @@ fn a_busy_endpoint_keeps_its_slot()
     s.threads[1].loc = Loc::Claimed;
     let s = step(Protocol::KERNEL, &s, 0).unwrap();
     let s = step(Protocol::KERNEL, &s, 0).unwrap();
-    assert_eq!(s.agents[0].pc, Pc::PPublish { idx: 1 });
+    let publish = Pc::PPublish {
+        idx: 1,
+        early: None,
+    };
+    assert_eq!(s.agents[0].pc, publish);
 }
 
 #[test]

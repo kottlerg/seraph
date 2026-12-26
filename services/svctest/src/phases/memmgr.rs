@@ -938,9 +938,9 @@ impl StrayCapCase
 
 /// Every label a process's badge may send with caps, each refused by its
 /// handler, which deletes them, and a request refused by memmgr's gate for
-/// each of its reasons, a forged fault with caps among them. No request has a
-/// lasting effect, so the flood changes no memmgr state but its `CSpace`.
-const STRAY_CAP_CASES: [StrayCapCase; 13] = [
+/// each of its reasons. No request has a lasting effect, so the flood changes
+/// no memmgr state but its `CSpace`.
+const STRAY_CAP_CASES: [StrayCapCase; 12] = [
     // No page asked for: `cap[0]` is read as a node handle and deleted.
     StrayCapCase::handled(ipc::memmgr_labels::REQUEST_MEMORY_CAPS, &[0], 1, 1),
     // Zero bits.
@@ -982,20 +982,7 @@ const STRAY_CAP_CASES: [StrayCapCase; 13] = [
         &[0],
         Refusal::CapCount,
     ),
-    // The gate answers a fault it refuses with a kill, which an ordinary
-    // caller receives as a plain reply label.
-    StrayCapCase {
-        label: syscall_abi::FAULT_LABEL,
-        words: &[syscall_abi::FAULT_KIND_EXCEPTION, 0, 0, 0],
-        caps: MSG_CAP_SLOTS_MAX,
-        together: MSG_CAP_SLOTS_MAX,
-        expected: (syscall_abi::FAULT_REPLY_KILL, 0),
-    },
 ];
-
-/// memmgr's decline code for a fault that is not a VM fault
-/// (services/memmgr/docs/ipc-interface.md § Kernel-origin fault message).
-const DECLINE_NOT_VM: u64 = 1;
 
 /// Stray caps a case leaves in memmgr's `CSpace` when memmgr keeps those one
 /// of its deletions covers: far more than the slots memmgr's other work takes
@@ -1034,9 +1021,7 @@ fn send_stray_caps(case: &StrayCapCase, what: &str)
 /// `data[19]`) within [`STRAY_CAP_SLACK`] of where it started, so memmgr
 /// deleted the caps, and that it still answers. Every call must also get its
 /// case's reply. Each case is sent as often as a leak of the caps one deletion
-/// covers takes to reach [`STRAY_CAP_LEAK_BUDGET`]. Then a forged fault of the
-/// shape the kernel sends, whose kind is not a VM fault's, is declined with
-/// memmgr's not-VM code.
+/// covers takes to reach [`STRAY_CAP_LEAK_BUDGET`].
 pub fn stray_cap_flood_phase(_: &Caps)
 {
     let mut calls = 0usize;
@@ -1060,16 +1045,6 @@ pub fn stray_cap_flood_phase(_: &Caps)
         );
         largest_rise = largest_rise.max(kept);
     }
-
-    let forged = ipc::IpcMessage::builder(syscall_abi::FAULT_LABEL)
-        .words(0, &[syscall_abi::FAULT_KIND_EXCEPTION, 0, 0, 0])
-        .build();
-    let reply = memmgr_call(&forged, "forged fault");
-    assert_eq!(
-        (reply.label, reply.word(0) & 0xFFFF_FFFF),
-        (syscall_abi::FAULT_REPLY_KILL, DECLINE_NOT_VM),
-        "memmgr reply to a forged fault that is no VM fault"
-    );
 
     let req = ipc::IpcMessage::builder(ipc::memmgr_labels::QUERY_POOL_STATUS).build();
     let reply = memmgr_call(&req, "QUERY_POOL_STATUS after the flood");

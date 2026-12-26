@@ -3820,6 +3820,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         ipc_wait_prev: core::ptr::null_mut(),
         ipc_wait_queue: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
         recv_park_slot: core::ptr::null(),
+        recv_round: 0,
         fault_handlers: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) };
             crate::ipc::fault::FAULT_CLASSES],
         fault_badges: [const { core::sync::atomic::AtomicU64::new(0) };

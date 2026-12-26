@@ -12,7 +12,7 @@
 
 use core::fmt::Write as _;
 use ipc::viewd_labels;
-use ipc::{IpcMessage, procmgr_errors, procmgr_labels, viewd_errors};
+use ipc::{IpcMessage, fs_labels, procmgr_errors, procmgr_labels, viewd_errors};
 use std::os::seraph::{current_ipc_buf, namespace_lookup_dir, root_dir_cap};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -20,9 +20,10 @@ use syscall_abi::SyscallError;
 
 use crate::launch::{
     add_volume, call, create_app_with, delete_caps, destroy, expect, ipc_call, job_badge,
-    launch_view, other_job_scratch, paths_of, resolve_app, wait_exit,
+    launch_view, other_job_scratch, paths_of, resolve_app, scratch_pages, wait_exit,
 };
 use crate::report;
+use crate::tmpfs::{self, Caps, End};
 
 /// The label of a child's call for the store directories it creates from;
 /// the answer carries them in order.
@@ -59,6 +60,17 @@ const WEDGED_HELD_WAIT: Duration = Duration::from_secs(3);
 /// within it of the first, or the forwards no longer hold what the case
 /// claims.
 const VIEWD_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The calls the slow server answers, and how long after it received each:
+/// each answer comes within the view service's bound, and a walk of as many
+/// components takes longer than that bound.
+const SLOW_CALLS: u32 = 3;
+const SLOW_ANSWER: Duration = Duration::from_secs(4);
+
+const _: () = assert!(
+    SLOW_ANSWER.as_secs() < VIEWD_CALL_TIMEOUT.as_secs()
+        && SLOW_CALLS as u64 * SLOW_ANSWER.as_secs() > VIEWD_CALL_TIMEOUT.as_secs()
+);
 
 /// How long a leader check made while the forwards are held may take.
 const LEADER_CHECK_LIMIT: Duration = Duration::from_secs(5);
@@ -538,13 +550,14 @@ fn nested_in(resolver: u64, job: u64, case: &Nested) -> Result<(), String>
 /// Receive the calls of the `scratch` child `creator` serves: [`DIRECTORIES`],
 /// answered with the store directory of `test.seraph.nested`, and
 /// [`SCRATCH_HELD`], whose cap is left in `kept`; while the child waits for
-/// the answer, the cap holds the job's `keep` and a job of its own has an
-/// empty `/scratch`, and then the call is answered `SUCCESS`. Each wait is
-/// bounded by [`CALL_WAIT_MS`].
-fn serve_scratch(creator: &Creator, resolver: u64, kept: &mut Option<u64>) -> Result<(), String>
+/// the answer, the cap holds the job's `keep`, usertest keeps the rings of
+/// FIFOs it made and removed there mapped ([`keep_rings`]) and a job of its
+/// own has an empty `/scratch`, and then the call is answered `SUCCESS`. Each
+/// wait is bounded by [`CALL_WAIT_MS`].
+fn serve_scratch(creator: &Creator, resolver: u64, kept: &mut Kept) -> Result<(), String>
 {
     let mut directories = false;
-    while kept.is_none()
+    while kept.directory.is_none()
     {
         // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
         let msg =
@@ -575,8 +588,10 @@ fn serve_scratch(creator: &Creator, resolver: u64, kept: &mut Option<u64>) -> Re
                     let _ = answer(&IpcMessage::new(procmgr_errors::INVALID_ARGUMENT));
                     return Err(format!("SCRATCH_HELD carried {} caps", msg.caps().len()));
                 };
-                *kept = Some(cap);
-                let checked = holds_keep(cap).and_then(|()| other_job_scratch(resolver));
+                kept.directory = Some(cap);
+                let checked = holds_keep(cap)
+                    .and_then(|()| keep_rings(cap, &mut kept.rings))
+                    .and_then(|()| other_job_scratch(resolver));
                 let code = if checked.is_ok()
                 {
                     procmgr_errors::SUCCESS
@@ -597,6 +612,85 @@ fn serve_scratch(creator: &Creator, resolver: u64, kept: &mut Option<u64>) -> Re
         }
     }
     Ok(())
+}
+
+/// What [`job_scratch`] keeps of the job's `/scratch/d` past the job.
+#[derive(Default)]
+struct Kept
+{
+    /// The directory cap the job's first process passes.
+    directory: Option<u64>,
+    /// The mapped rings of the FIFOs made and removed in it.
+    rings: Vec<End>,
+}
+
+/// The FIFOs [`keep_rings`] makes.
+const RINGS_KEPT: u8 = 3;
+
+/// Make [`RINGS_KEPT`] FIFOs in `directory`, one after the other, map the
+/// ring of each from its read end, and remove it: `rings` keeps them mapped.
+fn keep_rings(directory: u64, rings: &mut Vec<End>) -> Result<(), String>
+{
+    for _ in 0..RINGS_KEPT
+    {
+        let mut caps = Caps(Vec::new());
+        let name: (&[u8], &[u64]) = (b"ring", &[]);
+        let made = tmpfs::call(
+            directory,
+            fs_labels::FS_MKFIFO,
+            name,
+            "FS_MKFIFO in the job's /scratch/d",
+            &mut caps,
+        )?;
+        let node = made.cap(0, "FS_MKFIFO in the job's /scratch/d")?;
+        rings.push(End::open(node, fs_labels::FS_OPEN_FIFO_READ, &mut caps)?);
+        tmpfs::call(
+            directory,
+            fs_labels::FS_REMOVE,
+            name,
+            "FS_REMOVE of a FIFO in the job's /scratch/d",
+            &mut caps,
+        )?;
+    }
+    Ok(())
+}
+
+/// Once the job is ended, its FIFOs' rings are readable where usertest maps
+/// them, and their pages are charged to the job's node; unmapped, their
+/// charge goes, with no other job started, within [`JOB_END_TIMEOUT`].
+fn rings_go_back(rings: Vec<End>) -> Result<(), String>
+{
+    if !rings.iter().all(End::holds_ring)
+    {
+        return Err("a mapped ring reads other bytes after the job's end".to_string());
+    }
+    let kept = u64::from(RINGS_KEPT);
+    let mapped = scratch_pages()?;
+    let Some(rest) = mapped.checked_sub(kept)
+    else
+    {
+        return Err(format!(
+            "{mapped} pages charged for the jobs' /scratch while {kept} of its rings are mapped"
+        ));
+    };
+    drop(rings);
+    let start = Instant::now();
+    loop
+    {
+        let left = scratch_pages()?;
+        if left <= rest
+        {
+            return Ok(());
+        }
+        if start.elapsed() > JOB_END_TIMEOUT
+        {
+            return Err(format!(
+                "{left} pages stay charged for the jobs' /scratch, not {rest}, once no end maps \
+                 the {kept} rings"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Check `directory` holds the file `keep`.
@@ -867,7 +961,9 @@ fn held_checks(
 /// `/files`; all within the view service's wait on the first forward. Then the
 /// first process of another job (`wedged-walks`) holds its two forwards with
 /// plain walks, so its launch, admitted among the walks of launches, meets the
-/// forwards' bound and is answered `CWD_BUSY`. The count of failed cases.
+/// forwards' bound and is answered `CWD_BUSY`. Last, the server answers each
+/// call late but in time, one component at a time ([`slow_walk`]). The count
+/// of failed cases.
 pub(crate) fn wedged_forwards(resolver: u64, placer: u64) -> usize
 {
     let Some(receive) = std::os::seraph::create_endpoint()
@@ -880,6 +976,10 @@ pub(crate) fn wedged_forwards(resolver: u64, placer: u64) -> usize
     };
     let mut failed = 0usize;
     let (verdict, checks, walks) = wedged_run(resolver, placer, receive);
+    failed = failed.saturating_add(report(
+        "volume slow: a launch's walk ends within one bound, whatever its calls",
+        slow_walk(resolver, receive),
+    ));
     let _ = syscall::cap_delete(receive);
     if let Some((walk, launch, cwd)) = checks
     {
@@ -903,6 +1003,59 @@ pub(crate) fn wedged_forwards(resolver: u64, placer: u64) -> usize
             "volume: a wedged server holds only its job's forwards",
             verdict,
         ))
+}
+
+/// The leader's `LAUNCH_VIEW` of a child of `test.seraph.asks.volume` whose
+/// working directory is three directories below `/volumes/wedged`, whose
+/// server on `receive` answers each call [`SLOW_ANSWER`] after it received
+/// it, one component consumed: every call is answered within the view
+/// service's bound and the three together are not, so the walk ends at its
+/// bound and the launch is refused `IO_ERROR`. The child is destroyed
+/// unstarted.
+///
+/// The defect caught: a walk bounded a call at a time, whose server holds the
+/// thread that serves the leader for as many bounds as the path has components.
+fn slow_walk(resolver: u64, receive: u64) -> Result<(), String>
+{
+    let server = std::thread::spawn(move || {
+        for _ in 0..SLOW_CALLS
+        {
+            // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+            let msg = unsafe { ipc::ipc_recv_timeout(receive, current_ipc_buf(), CALL_WAIT_MS) }
+                .map_err(|e| format!("the slow server received no call ({e})"))?;
+            delete_caps(&msg);
+            std::thread::sleep(SLOW_ANSWER);
+            let directory = syscall::cap_derive(receive, syscall::RIGHTS_EP_SEND_GRANT)
+                .map_err(|e| format!("copying the slow server's endpoint failed ({e})"))?;
+            // A directory reached by one component of the request's path.
+            let reply = IpcMessage::builder(0)
+                .word(0, 1)
+                .word(1, 0)
+                .word(2, 1)
+                .cap(directory)
+                .build();
+            // The last caller's wait ends before its answer, which then finds
+            // no caller.
+            let _ = answer(&reply);
+        }
+        Ok::<(), String>(())
+    });
+    let verdict = job_of(resolver, &["/volumes/wedged"]).and_then(|job| {
+        let launched = create_app_with(resolver, "test.seraph.asks.volume", &["view"], None)
+            .and_then(|handle| {
+                let code = paths_of(&["/volumes/wedged"]).and_then(|paths| {
+                    launch_view(job, (&paths, Some("/volumes/wedged/a/b/c")), handle)
+                });
+                destroy(handle);
+                expect(code?, viewd_errors::IO_ERROR)
+            });
+        let _ = syscall::cap_delete(job);
+        launched
+    });
+    let answered = server
+        .join()
+        .map_err(|_| "the slow server panicked".to_string())?;
+    verdict.and(answered)
 }
 
 /// The body of [`wedged_forwards`] with the server's endpoint `receive`:
@@ -1016,23 +1169,25 @@ fn wedged_child(
 /// child with `/scratch/d` as its working directory; the child reads what
 /// the first process wrote and calls the socket. While the child waits, a job
 /// of its own has an empty `/scratch`; once the job has ended, a cap on the
-/// job's `/scratch/d` answers not found.
+/// job's `/scratch/d` answers not found, and the rings of FIFOs removed from
+/// it go back once usertest maps them no more ([`rings_go_back`]).
 fn job_scratch(resolver: u64) -> Result<(), String>
 {
     let job = job_of(resolver, &[])?;
-    let mut kept = None;
-    let verdict = job_scratch_in(resolver, job, &mut kept);
+    let mut kept = Kept::default();
+    let verdict = job_scratch_in(resolver, job, &mut kept)
+        .and_then(|()| rings_go_back(core::mem::take(&mut kept.rings)));
     let _ = syscall::cap_delete(job);
-    if let Some(cap) = kept
+    if let Some(cap) = kept.directory
     {
         let _ = syscall::cap_delete(cap);
     }
     verdict
 }
 
-/// The part of [`job_scratch`] that holds `job`; the directory cap the
-/// first process passes is left in `kept`.
-fn job_scratch_in(resolver: u64, job: u64, kept: &mut Option<u64>) -> Result<(), String>
+/// The part of [`job_scratch`] that holds `job`, up to its end; the
+/// directory cap the first process passes and the rings are left in `kept`.
+fn job_scratch_in(resolver: u64, job: u64, kept: &mut Kept) -> Result<(), String>
 {
     let target = "test.seraph.nested";
     let (directory, pin, seal_hash) = resolve_app(resolver, target)?;
@@ -1054,7 +1209,9 @@ fn job_scratch_in(resolver: u64, job: u64, kept: &mut Option<u64>) -> Result<(),
     }
     exited_clean(handle)?;
     await_job_end(job)?;
-    let cap = (*kept).ok_or_else(|| "the first process passed no directory".to_string())?;
+    let cap = kept
+        .directory
+        .ok_or_else(|| "the first process passed no directory".to_string())?;
     let start = Instant::now();
     loop
     {

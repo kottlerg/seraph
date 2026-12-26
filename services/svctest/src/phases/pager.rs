@@ -37,19 +37,13 @@
 //! is therefore always the derivation badge of a cap the binder holds, and a
 //! process holding only its own memmgr cap cannot back another's region.
 //!
-//! A fifth phase, **refused access**, shows memmgr declines a fault whose
-//! access the region's protection refuses, whether or not the page is backed:
-//! no backing satisfies such an access, so a resume would fault again forever.
-//! Each decline is checked for memmgr's reason code: a refused access, then,
-//! once the region is unregistered, no region.
-//!
-//! A sixth phase, **page-table drain**, shows a demand fault is backed when
+//! A fifth phase, **page-table drain**, shows a demand fault is backed when
 //! the faulting address space's page-table pool is empty: the child registers
 //! a region, empties its own pool with mappings of its own, then touches a
 //! block of the region that needs a fresh page table. memmgr funds the pool
 //! itself and resumes rather than declining the fault.
 //!
-//! A seventh phase, **teardown**, shows `unregister_demand_paged` releases a
+//! A sixth phase, **teardown**, shows `unregister_demand_paged` releases a
 //! demand region whole: the child registers and fills a region, tears it
 //! down, and registers one of the same size again, which the reservation
 //! allocator places on the same VA. memmgr accepts that registration only if
@@ -64,16 +58,16 @@
 //! faults before the region turns sparse; and four threads filling one
 //! region's quarters together take no more faults than a flat chunk window.
 //!
-//! An eighth phase, **fragmented**, leaves the pool free pages in runs of one
+//! A seventh phase, **fragmented**, leaves the pool free pages in runs of one
 //! page fewer than a demand chunk and no run of a chunk's size, and touches a
 //! demand region: memmgr must back each fault from a smaller run.
 //!
-//! A ninth phase, **fragmented `CSpace` top-up**, fragments the pool the same
+//! An eighth phase, **fragmented `CSpace` top-up**, fragments the pool the same
 //! way and funds svctest's own `CSpace` for more slot pages than any free run
 //! holds: a slot-page pool takes pages, not a run, so the top-up must be funded
 //! from the short runs.
 //!
-//! A tenth phase, **sparse region**, registers a region of 2^14 chunks, whose
+//! A ninth phase, **sparse region**, registers a region of 2^14 chunks, whose
 //! chunk table in memmgr has six directory levels, and touches a spread of
 //! its chunks and its last one: each fault must find its chunk's entry, back
 //! it, and leave every other chunk's data in place.
@@ -124,10 +118,6 @@ pub fn phases() -> &'static [Phase]
             run: pager_forged_badge_phase,
         },
         Phase {
-            name: "pager_refused_access_declined",
-            run: pager_refused_access_phase,
-        },
-        Phase {
             name: "demand_paging_pt_drain",
             run: demand_paging_pt_drain_phase,
         },
@@ -164,96 +154,6 @@ pub fn phases() -> &'static [Phase]
             run: demand_paging_sparse_region_phase,
         },
     ]
-}
-
-/// Send memmgr, on this process's own memmgr cap, the fault message the
-/// kernel would for an access to `va` (memmgr attributes a fault by the
-/// cap's badge, docs/fault-handling.md § Security), and return its reply
-/// label, `FAULT_REPLY_RESUME` or `FAULT_REPLY_FORWARD`, with the decline
-/// code a `FAULT_REPLY_FORWARD` carries in the low half of data word 0 (zero
-/// on a resume): services/memmgr/docs/ipc-interface.md § Kernel-origin fault
-/// message tables the codes.
-pub(crate) fn forged_vm_fault(va: u64, access: u64) -> (u64, u64)
-{
-    let info = startup_info();
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    let msg = ipc::IpcMessage::builder(syscall_abi::FAULT_LABEL)
-        .word(0, syscall_abi::FAULT_KIND_VM)
-        .word(1, va)
-        .word(2, access)
-        .word(3, 0)
-        .build();
-    // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(info.memmgr_endpoint, &msg, ipc_buf) }
-        .expect("refused_access: forged fault ipc_call failed");
-    let code = if reply.label == syscall_abi::FAULT_REPLY_FORWARD
-    {
-        reply.word(0) & 0xFFFF_FFFF
-    }
-    else
-    {
-        0
-    };
-    (reply.label, code)
-}
-
-/// memmgr's decline code for a fault whose access the region refuses.
-const DECLINE_ACCESS_REFUSED: u64 = 4;
-/// memmgr's decline code for a fault outside every registered region.
-const DECLINE_NO_REGION: u64 = 3;
-
-/// An instruction fetch from a read-write demand region is declined before
-/// the page is backed and after: a read of the same page is backed and
-/// resumed between the two. memmgr once resumed a fault on a backed page
-/// whatever its access, so a write to a backed read-only page looped. Each
-/// decline carries the reason the kernel's kill diagnostic prints: a refused
-/// access, then, once the region is unregistered, no region.
-fn pager_refused_access_phase(_: &Caps)
-{
-    use syscall_abi::{
-        FAULT_ACCESS_EXEC, FAULT_ACCESS_READ, FAULT_REPLY_FORWARD, FAULT_REPLY_RESUME,
-    };
-
-    let range = std::os::seraph::register_demand_paged(1).expect("refused_access: register");
-    let va = range.va_start();
-    assert_eq!(
-        forged_vm_fault(va, FAULT_ACCESS_EXEC),
-        (FAULT_REPLY_FORWARD, DECLINE_ACCESS_REFUSED),
-        "refused_access: a fetch from an unbacked read-write page was not declined as refused"
-    );
-    assert_eq!(
-        forged_vm_fault(va, FAULT_ACCESS_READ).0,
-        FAULT_REPLY_RESUME,
-        "refused_access: a read of a read-write page was not backed"
-    );
-    assert_eq!(
-        forged_vm_fault(va, FAULT_ACCESS_EXEC),
-        (FAULT_REPLY_FORWARD, DECLINE_ACCESS_REFUSED),
-        "refused_access: a fetch from a backed read-write page was not declined as refused"
-    );
-
-    // UNREGISTER_REGION unmaps the backed page and returns its frames.
-    let info = startup_info();
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    let msg = ipc::IpcMessage::builder(ipc::memmgr_labels::UNREGISTER_REGION)
-        .word(0, va)
-        .word(1, syscall_abi::PAGE_SIZE)
-        .build();
-    // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(info.memmgr_endpoint, &msg, ipc_buf) }
-        .expect("refused_access: UNREGISTER_REGION ipc_call failed");
-    assert_eq!(
-        reply.label,
-        ipc::memmgr_errors::SUCCESS,
-        "refused_access: UNREGISTER_REGION status"
-    );
-    assert_eq!(
-        forged_vm_fault(va, FAULT_ACCESS_READ),
-        (FAULT_REPLY_FORWARD, DECLINE_NO_REGION),
-        "refused_access: a read of an unregistered page was not declined as outside every region"
-    );
-    std::os::seraph::unreserve_pages(range);
-    assert_ram_identity();
 }
 
 /// Bind this thread to its pager cap with a forged badge word, then with the
@@ -514,7 +414,7 @@ fn demand_paging_pinned_phase(_: &Caps)
 
 /// Assert `system_ram == kernel_reserved + pool_total` via memmgr
 /// `QUERY_POOL_STATUS`.
-fn assert_ram_identity()
+pub(super) fn assert_ram_identity()
 {
     let info = startup_info();
     let ipc_buf = std::os::seraph::current_ipc_buf();

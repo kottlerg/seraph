@@ -28,16 +28,26 @@ Endpoints are rendezvous points: they buffer no messages, only queues of blocked
 (served in arrival order) and blocked receivers.
 
 An endpoint counts the capabilities that carry its Receive right, in every CSpace; a wait-set
-membership and a fault-handler binding are not among them. Receive is derived only from a
-capability that has it, so once the count reaches zero no thread can receive on the endpoint
-again, and nothing waits on it for a receiver: every caller in its send queue returns
-`NoReceiver`, as does every thread parked in a receive on it (its capability deleted or revoked
-under it), and every later call fails at once with `NoReceiver`. A call a server has already
-received is not affected: it ends by the reply, or by the server thread's teardown with
-`Interrupted`. A Receive-right capability that no thread uses still counts, so a supervisor that
-holds the source of a persistent endpoint keeps its callers waiting across a restart of the
-server, while an endpoint whose only Receive-right capabilities die with the server fails its
+membership and a fault-handler binding are not among them. Receive is derived only from a capability
+that has it, so once the count reaches zero no thread can receive on the endpoint again, and nothing
+waits on it for a receiver: every caller in its send queue returns `NoReceiver`, as does every
+thread parked in a receive on it, and every later call fails at once with `NoReceiver`. A call a
+server has already received is not affected: it ends by the reply, or by the server thread's
+teardown with `Interrupted`. A Receive-right capability that no thread uses still counts, so a
+supervisor that holds the source of a persistent endpoint keeps its callers waiting across a restart
+of the server, while an endpoint whose only Receive-right capabilities die with the server fails its
 callers when they do.
+
+A receive ends with the capability it was made through. When a capability that carries the Receive
+right leaves its slot (it is deleted, revoked, or moved, by `SYS_CAP_MOVE` or in a message) and
+others are left, every receive waiting on the endpoint returns `Interrupted`, whichever capability
+it was made through: a receiver whose own capability went is refused when it receives again, and one
+that still holds the right receives again and waits as before. Queued callers stay queued. A receive
+that has read its capability and does not wait yet ends the same way, so once the delete, revoke or
+move has returned, no receive made through that capability takes a call. A holder of the Receive
+right can so make the endpoint's other receivers receive again, which adds nothing to its authority:
+it could take their calls. The teardown of a CSpace interrupts no receive, since every thread bound
+to that CSpace is stopped first: none is left that receives through its capabilities.
 
 ### The Call/Reply Model
 
@@ -378,11 +388,13 @@ An endpoint that receives fault messages has a `FAULT_LABEL` row in its table fo
 a fault reaches it with: the kind of each binding of a thread's faults to it, inherited bindings
 included, and the kind of each capability a handler's `FAULT_REPLY_REDIRECT` names to it
 ([fault-handling.md](fault-handling.md) § Fault Message). Each row has the kernel's shape: the data
-words of a fault message (four, or five for a forward or a redirect) and no capabilities. The gate
-answers a `FAULT_LABEL` message it refuses with `FAULT_REPLY_KILL`, not `REQUEST_REFUSED`: the
-kernel reads every reply label to a fault-blocked thread it does not define as
-`FAULT_REPLY_RESUME` ([fault-handling.md](fault-handling.md) § Reply), which would deliver the
-fault again.
+words of a fault message (four, or five for a forward or a redirect) and no capabilities. Only the
+kernel sends a fault message, but any holder of a capability to an endpoint can bind its own
+threads' faults to it ([fault-handling.md](fault-handling.md) § Security), so an endpoint that
+serves no fault can still receive one, which its gate refuses. The gate answers a `FAULT_LABEL`
+message it refuses with `FAULT_REPLY_KILL`, not `REQUEST_REFUSED`: the kernel reads every
+reply label to a fault-blocked thread it does not define as `FAULT_REPLY_RESUME`
+([fault-handling.md](fault-handling.md) § Reply), which would deliver the fault again.
 
 ---
 
@@ -472,11 +484,12 @@ Two mechanisms make the condition diagnosable:
   route its waits through it too, as the VirtIO drivers' interrupt-service loop,
   `virtio_core::isr::serve_interrupts`, does, so
   `EXIT_RECV_WEDGE` also ends a driver whose interrupt wait wedged. `Interrupted` receives are
-  exempt — an upcall that cancels a receive returns one, so they neither extend nor reset the
-  streak. Non-blocking drain loops (`event_try_recv`) do not use the guard, nor do loops over the
-  other try-once or bounded waits (`ipc_try_recv`, `ipc_recv_timeout`, `notification_try_wait`,
-  `wait_set_wait_timeout`, and the rest), for which `WouldBlock` is an expected outcome, not a
-  failure.
+  exempt: an upcall that cancels a receive returns one, as does another Receive capability that
+  leaves its slot ([§ Endpoints](#endpoints)), so they neither extend nor reset the streak, and the
+  loop receives again. Non-blocking drain loops (`event_try_recv`) do not use the guard, nor do
+  loops over the other try-once or bounded waits (`ipc_try_recv`, `ipc_recv_timeout`,
+  `notification_try_wait`, `wait_set_wait_timeout`, and the rest), for which `WouldBlock` is an
+  expected outcome, not a failure.
 
 A wedged service supervised by svcmgr under `restart = always` is relaunched with a fresh
 CSpace — bounded self-recovery. Unsupervised processes die loudly instead of spinning.

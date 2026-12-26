@@ -4,23 +4,29 @@
 // services/fs/session/src/donation.rs
 
 //! The end of a donation, which is when a driver sweeps its sessions for
-//! those whose client is gone, and the wake of the driver's service loop that its
-//! helper threads share.
+//! those whose client is gone, and the wake of a service loop that its helper
+//! threads share.
 //!
 //! memmgr signals a Notification the driver registered
 //! (`memmgr_labels::REGISTER_DONATION_END`) when a donation the driver holds
 //! grants on ends, as it does when a client's process exits. The
-//! donation-end thread waits on it, marks a sweep pending ([`take_sweep`]),
-//! and wakes the service loop with a [`LOOP_WAKE`] call ([`wake_loop`]),
-//! which the loop's request gate refuses; the next dispatching thread takes
-//! the mark after its turn's reply and sweeps ([`crate::request::sweep_sessions`]).
+//! donation-end thread waits on it, marks a sweep pending on every service loop
+//! of the driver, and wakes each with a [`LOOP_WAKE`] call ([`wake_loop`]),
+//! which the loop's request gate refuses; the loop's next dispatching thread
+//! takes the mark after its turn's reply and sweeps
+//! ([`crate::request::sweep_sessions`]). memmgr keeps one registration a
+//! process, so a driver of several service endpoints, as the view service is,
+//! registers once for all its loops ([`spawn_for_loops`]); one of a single
+//! endpoint uses the mark this module keeps ([`spawn_donation_end_thread`],
+//! [`take_sweep`]).
 
 use std::os::seraph::startup_info;
 use std::os::seraph::thread::BuilderExt;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use ipc::IpcMessage;
 use namespace_protocol::driver::LABELS;
+
+use crate::sweep::{SweepLoop, SweepMark, mark_and_wake};
 
 /// Label of a helper thread's wake call, sent unbadged on the service
 /// endpoint. No request uses it, so the service loop's request gate refuses
@@ -35,9 +41,9 @@ const _: () = {
     }
 };
 
-/// Set by the donation-end thread when memmgr signals the end of a donation;
-/// a dispatching thread takes it after its turn's reply ([`take_sweep`]).
-static SESSION_SWEEP_PENDING: AtomicBool = AtomicBool::new(false);
+/// The mark of the one service loop [`spawn_donation_end_thread`] serves; a
+/// dispatching thread takes it after its turn's reply ([`take_sweep`]).
+static SESSION_SWEEP: SweepMark = SweepMark::new();
 
 /// The bit memmgr signals on the donation-end Notification.
 const DONATION_END_BIT: u64 = 1;
@@ -47,7 +53,7 @@ const DONATION_END_BIT: u64 = 1;
 #[must_use]
 pub fn take_sweep() -> bool
 {
-    SESSION_SWEEP_PENDING.swap(false, Ordering::AcqRel)
+    SESSION_SWEEP.take()
 }
 
 /// Wake the service loop with a [`LOOP_WAKE`] call on `wake`, an unbadged
@@ -72,15 +78,23 @@ pub fn wake_loop(wake: u64) -> bool
     }
 }
 
+/// [`spawn_for_loops`] for a driver of the one service endpoint `service`,
+/// whose loop takes its mark with [`take_sweep`].
+pub fn spawn_donation_end_thread<const TOUCH: usize>(name: &str, service: u64)
+{
+    spawn_for_loops::<TOUCH>(name, &[(&SESSION_SWEEP, service)]);
+}
+
 /// Register a Notification with memmgr for the end of the donations the
 /// driver holds grants on (`memmgr_labels::REGISTER_DONATION_END`), and start
 /// the donation-end thread, named `name`, on it and on an unbadged SEND
-/// derived from `service`, with `TOUCH` bytes of its stack touched at its
+/// derived from the service endpoint of each of `loops`, beside the mark its
+/// loop takes, with `TOUCH` bytes of its stack touched at its
 /// spawn (`std::os::seraph::thread::BuilderExt::spawn_backed`). Logged and
-/// skipped when the Notification, the registration, the cap, or the thread
+/// skipped when the Notification, the registration, a cap, or the thread
 /// cannot be had: sessions whose client is gone are then ended only by the
 /// sweeps `FS_SESSION` and `FS_UNMOUNT` make.
-pub fn spawn_donation_end_thread<const TOUCH: usize>(name: &str, service: u64)
+pub fn spawn_for_loops<const TOUCH: usize>(name: &str, loops: &[(&'static SweepMark, u64)])
 {
     let Some(signal) =
         std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |slab| {
@@ -101,24 +115,32 @@ pub fn spawn_donation_end_thread<const TOUCH: usize>(name: &str, service: u64)
         let _ = syscall::cap_delete(signal);
         return;
     }
-    let Ok(wake) = syscall::cap_derive(service, syscall::RIGHTS_EP_SEND)
-    else
+    let mut held = Vec::with_capacity(loops.len());
+    for &(mark, service) in loops
     {
-        std::os::seraph::log!(warn: "donation-end: no wake cap");
-        let _ = syscall::cap_delete(signal);
-        return;
-    };
-    if std::thread::Builder::new()
-        .name(name.into())
-        .spawn_backed::<TOUCH, _, _>(move || donation_end_thread(signal, wake))
-        .is_err()
-    {
-        std::os::seraph::log!(
-            warn: "donation-end thread spawn failed"
-        );
-        let _ = syscall::cap_delete(wake);
-        let _ = syscall::cap_delete(signal);
+        match syscall::cap_derive(service, syscall::RIGHTS_EP_SEND)
+        {
+            Ok(wake) => held.push(SweepLoop { mark, wake }),
+            Err(_) => std::os::seraph::log!(warn: "donation-end: no wake cap"),
+        }
     }
+    let wakes: Vec<u64> = held.iter().map(|held| held.wake).collect();
+    if !wakes.is_empty()
+        && std::thread::Builder::new()
+            .name(name.into())
+            .spawn_backed::<TOUCH, _, _>(move || donation_end_thread(signal, held))
+            .is_ok()
+    {
+        return;
+    }
+    std::os::seraph::log!(
+        warn: "donation-end thread spawn failed"
+    );
+    for wake in wakes
+    {
+        let _ = syscall::cap_delete(wake);
+    }
+    let _ = syscall::cap_delete(signal);
 }
 
 /// Hand memmgr a Notify copy of `signal` to signal [`DONATION_END_BIT`] on.
@@ -146,12 +168,16 @@ fn register_donation_end(signal: u64) -> bool
     reply.is_ok_and(|r| r.label == ipc::memmgr_errors::SUCCESS)
 }
 
-/// Wait on `signal`; at each signal, mark a session sweep pending and wake
-/// the service loop ([`wake_loop`]). Signals that arrive before a dispatching thread
-/// takes the mark are one sweep. Ends when the wait or the wake fails.
-fn donation_end_thread(signal: u64, wake: u64)
+/// Wait on `signal`; at each signal, mark a session sweep pending on each of
+/// `loops` and wake it ([`wake_loop`]). Signals that arrive before a
+/// dispatching thread takes the mark are one sweep. Ends when the wait fails,
+/// or the wake of every loop has.
+fn donation_end_thread(signal: u64, mut loops: Vec<SweepLoop>)
 {
-    loop
+    let delete = |cap| {
+        let _ = syscall::cap_delete(cap);
+    };
+    while !loops.is_empty()
     {
         match syscall::notification_wait(signal)
         {
@@ -166,11 +192,11 @@ fn donation_end_thread(signal: u64, wake: u64)
                 break;
             }
         }
-        if !SESSION_SWEEP_PENDING.swap(true, Ordering::AcqRel) && !wake_loop(wake)
-        {
-            break;
-        }
+        mark_and_wake(&mut loops, wake_loop, delete);
     }
-    let _ = syscall::cap_delete(wake);
-    let _ = syscall::cap_delete(signal);
+    for held in loops
+    {
+        delete(held.wake);
+    }
+    delete(signal);
 }

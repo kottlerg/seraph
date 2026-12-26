@@ -30,7 +30,7 @@
 use core::num::NonZeroU64;
 
 use free_pool::chunk::SealTag;
-use free_pool::disk::{self, KEY_BYTES, Registered, SLOT_WORDS_PER_PAGE, SlotError};
+use free_pool::disk::{self, KEY_BYTES, Registered, RestoreFor, SLOT_WORDS_PER_PAGE, SlotError};
 use free_pool::lock::{Claim, Claimed};
 use free_pool::{CHUNK_BYTES, ClockHand, FaultPath, Fit, NodeIdx, SwapError};
 use free_pool::{WANT_WORDS, WantList};
@@ -224,8 +224,8 @@ pub(crate) fn free_slots(l: &MemLedger) -> u64
 /// Reply to a fault on the chunk whose entry names the disk node `disk`
 /// by its path ([`free_pool::fault_path`]): redirect it to the swap
 /// service's endpoint with the slot word ([`disk::slot_word`]), or, once for
-/// each restore of the chunk that found no memory, decline it as that restore
-/// was ([`hold::take_left`]), or decline it with code 12. `badge` is the
+/// each restore made for a held fault that found no memory, redirect it to the
+/// hold ([`hold::take_left`]), or decline it with code 12. `badge` is the
 /// faulting process's. Returns `false` for a path that is not the disk tier's,
 /// replying nothing.
 pub(crate) fn reply_fault(
@@ -606,8 +606,9 @@ pub(crate) fn handle_wanted(answer: &mut Answer)
 
 /// `SWAP_RESTORE` (services/memmgr/docs/ipc-interface.md § Label 25):
 /// `data[0]` the slot word of a fault's redirect or of `SWAP_TAKE`'s reply
-/// ([`disk::slot_word`]), `caps[0]` a Memory cap holding the slot's bytes
-/// from offset 0, moved back on every reply. A word that names no chunk on
+/// ([`disk::slot_word`]), `data[1]` whether a fault the swap service holds
+/// waits on the restore ([`RestoreFor`]), `caps[0]` a Memory cap holding the
+/// slot's bytes from offset 0, moved back on every reply. A word that names no chunk on
 /// disk ([`free_pool::Ledger::on_disk_named`]), its slot holding none or a
 /// later seal's, replies `RESTORE_STALE` and changes nothing: the request
 /// was made for a use of the slot that has ended, and the swap service
@@ -628,8 +629,9 @@ pub(crate) fn handle_wanted(answer: &mut Answer)
 /// (`evict::restore`): admitted, its pages filled and mapped with G
 /// released, its slot freed. A restore memmgr cannot make replies
 /// `RESTORE_DECLINED` with that restore's decline word, the chunk staying on
-/// disk, or, for want of memory with a hold registered, `RESTORE_STALE`, the
-/// decline left for the chunk's next fault ([`hold::leave`]). Reply:
+/// disk, or, for want of memory with a held fault and a hold registered,
+/// `RESTORE_STALE`, the decline left for the chunk's next fault
+/// ([`hold::leave`]). Reply:
 /// `SUCCESS`; `RESTORE_DECLINED`; `RESTORE_STALE`; or `INVALID_ARGUMENT` for a
 /// small cap, or one memmgr cannot map.
 pub(crate) fn handle_restore(held: &mut Held, req: &Request<'_>, answer: &mut Answer)
@@ -642,7 +644,8 @@ pub(crate) fn handle_restore(held: &mut Held, req: &Request<'_>, answer: &mut An
     {
         clock.count();
     }
-    if label == memmgr_errors::RESTORE_DECLINED && hold::leave(held, req.word(0), word)
+    if label == memmgr_errors::RESTORE_DECLINED
+        && hold::leave(held, req.word(0), RestoreFor::from_word(req.word(1)), word)
     {
         (label, word) = (memmgr_errors::RESTORE_STALE, 0);
     }

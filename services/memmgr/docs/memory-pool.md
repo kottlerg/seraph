@@ -2926,23 +2926,24 @@ A good slot is restored as a compressed chunk is ([Eviction](#eviction), States)
 page at a time into the buffer's last page, which no stream reaches, and a raw chunk's opened pages
 copied whole into the new runs: admitted, with direct reclaim, its pages written whole into new runs
 and mapped with G released, its slot and disk node freed. A restore memmgr cannot make is declined
-with that restore's code, and the chunk stays on disk. One it cannot make for want of memory, with a
-hold registered ([ipc-interface.md](ipc-interface.md) § Label 41), is `RESTORE_STALE` instead, the
-code left on the chunk's disk node: the swap service resumes the thread, whose next fault memmgr
-redirects to the hold with the code, once, so the fault after a resume from the hold goes to the
-swap service again. A tag failure makes the chunk lost, its slot freed: the reply carries the
-decline word of code 12 with detail 1, which the swap service forwards the held fault with, so the
-faulting thread is killed, as every later fault on the chunk is. A fault on a chunk on disk with no
-swap service registered is declined with code 12 and detail 0. Detail 2 is the swap service's own:
-it could not read the chunk's slot, and it forwards the held fault with it; the chunk stays on disk.
-A redirect for which memmgr's `CSpace` has no slot for the copy of the swap service's endpoint it
-names (§ Receive loop) is declined with code 12 and detail 3, and the chunk stays on disk. memmgr
-produces details 0, 1 and 3. `SWAP_RESTORE` names a slot word, which `SWAP_TAKE`'s reply also
-carries, not a fault, so the swap service may also restore ahead of one, as it does for a debugger's
-`MAKE_RESIDENT` or procmgr's `CAPTURE_CHUNKS` of a chunk on disk: memmgr posts the chunk's slot word
-to a list of at most `SWAP_WANTED_WORDS` words, sends on the Notification the swap service
-registered for it, and the swap service takes the words with `SWAP_WANTED` ([Eviction](#eviction),
-Debugger reads).
+with that restore's code, and the chunk stays on disk. One a held fault waits on that it cannot make
+for want of memory, with a hold registered ([ipc-interface.md](ipc-interface.md) § Label 41), is
+`RESTORE_STALE` instead, the code left on the chunk's disk node: the swap service resumes the
+thread, whose next fault memmgr redirects to the hold with the code, once, so the fault after a
+resume from the hold goes to the swap service again. The request says whether a fault waits on it,
+and one made ahead of any leaves no code, which would answer a fault that comes at any later time. A
+tag failure makes the chunk lost, its slot freed: the reply carries the decline word of code 12 with
+detail 1, which the swap service forwards the held fault with, so the faulting thread is killed, as
+every later fault on the chunk is. A fault on a chunk on disk with no swap service registered is
+declined with code 12 and detail 0. Detail 2 is the swap service's own: it could not read the
+chunk's slot, and it forwards the held fault with it; the chunk stays on disk. A redirect for which
+memmgr's `CSpace` has no slot for the copy of the swap service's endpoint it names (§ Receive loop)
+is declined with code 12 and detail 3, and the chunk stays on disk. memmgr produces details 0, 1 and
+3. `SWAP_RESTORE` names a slot word, which `SWAP_TAKE`'s reply also carries, not a fault, so the
+swap service may also restore ahead of one, as it does for a debugger's `MAKE_RESIDENT` or procmgr's
+`CAPTURE_CHUNKS` of a chunk on disk: memmgr posts the chunk's slot word to a list of at most
+`SWAP_WANTED_WORDS` words, sends on the Notification the swap service registered for it, and the
+swap service takes the words with `SWAP_WANTED` ([Eviction](#eviction), Debugger reads).
 
 **Read-back is serial.** virtio-blk keeps one request in flight
 ([virtio-blk README](../../drivers/virtio/blk/README.md)), and one driver instance serves the root,

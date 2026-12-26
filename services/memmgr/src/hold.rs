@@ -15,6 +15,7 @@
 use core::num::NonZeroU16;
 
 use free_pool::NodeIdx;
+use free_pool::disk::RestoreFor;
 use free_pool::lock::Claim;
 use ipc::badge::Badge;
 use ipc::memmgr_labels::HoldFault;
@@ -57,28 +58,27 @@ fn held_code(word: u64) -> Option<NonZeroU16>
 
 /// Decline a virtual-memory fault of the process whose badge is `badge`, for
 /// `reason` with `detail`: redirected to the hold's endpoint when the reason is
-/// one of [`HELD`], a hold is registered and the process is not its own, else
-/// as [`crate::decline_fault`] declines it.
+/// one of [`HELD`] and the redirect can be made ([`redirect`]), else as
+/// [`crate::decline_fault`] declines it.
 pub(crate) fn decline(answer: &mut Answer, badge: u64, reason: FaultDecline, detail: u64)
 {
-    let word = crate::decline_word(reason, detail);
-    match held_code(word)
+    let code = held_code(crate::decline_word(reason, detail));
+    if !code.is_some_and(|code| redirect(answer, badge, code))
     {
-        Some(code) => decline_held(answer, badge, code),
-        None => crate::decline_fault(answer, reason, detail),
+        crate::decline_fault(answer, reason, detail);
     }
 }
 
-/// Decline a virtual-memory fault of the process whose badge is `badge` with
-/// the code `code`, one of [`HELD`], as [`decline`] does. A copy of the
-/// endpoint that memmgr's `CSpace` has no slot for leaves the forward.
-fn decline_held(answer: &mut Answer, badge: u64, code: NonZeroU16)
+/// Redirect a virtual-memory fault of the process whose badge is `badge`,
+/// declined with the code `code`, one of [`HELD`], to the hold's endpoint.
+/// `false`, replying nothing, when no hold covers the process, or memmgr's
+/// `CSpace` has no slot for the copy of the endpoint.
+fn redirect(answer: &mut Answer, badge: u64, code: NonZeroU16) -> bool
 {
     let Some(ep) = endpoint_for(badge)
     else
     {
-        crate::forward_fault(answer, u64::from(code.get()));
-        return;
+        return false;
     };
     let word = HoldFault::of(Badge::from_raw(badge), code.get()).word();
     let reply = IpcMessage::builder(syscall_abi::FAULT_REPLY_REDIRECT)
@@ -88,6 +88,7 @@ fn decline_held(answer: &mut Answer, badge: u64, code: NonZeroU16)
     // The kernel resolves the cap without moving it; the answer deletes the
     // copy once the reply is sent.
     answer.set_naming(reply, ep);
+    true
 }
 
 /// A copy of the hold's endpoint for one redirect of a fault of the process
@@ -114,12 +115,12 @@ fn covers(badge: u64) -> bool
 
 /// Leave the decline word `declined` of a restore of the on-disk chunk the slot
 /// word `slot_word` names for the chunk's next fault, which [`take_left`]
-/// answers with it. The swap service holds the fault such a restore is for, or
-/// none for one made ahead of a fault, and could only forward it: told that the
-/// restore is stale, it resumes the thread, which faults again into memmgr, and
-/// memmgr redirects that fault itself. `false`, nothing left, for a decline not
-/// of [`HELD`] and a process no hold covers.
-pub(crate) fn leave(l: &mut MemLedger, slot_word: u64, declined: u64) -> bool
+/// answers with it. The swap service holds the fault the restore is `asked`
+/// for, and could only forward it: told that the restore is stale, it resumes
+/// the thread, which faults again into memmgr, and memmgr redirects that fault
+/// itself. `false`, nothing left, for a restore made ahead of any fault, a
+/// decline not of [`HELD`] and a process no hold covers.
+pub(crate) fn leave(l: &mut MemLedger, slot_word: u64, asked: RestoreFor, declined: u64) -> bool
 {
     let Some(code) = held_code(declined)
     else
@@ -130,22 +131,19 @@ pub(crate) fn leave(l: &mut MemLedger, slot_word: u64, declined: u64) -> bool
         .on_disk_named(slot_word)
         .and_then(|n| l.record(n.rec))
         .map(|r| r.badge);
-    badge.is_some_and(covers) && l.leave_decline(slot_word, code)
+    badge.is_some_and(covers) && l.leave_decline(slot_word, asked, code)
 }
 
-/// Decline a fault of the process whose badge is `badge` on the chunk whose
-/// disk node is `disk` with the code [`leave`] left on it, taking the code, so
-/// the chunk's next fault goes to the swap service again. `false`, replying
-/// nothing, when none was left.
+/// Redirect a fault of the process whose badge is `badge` on the chunk whose
+/// disk node is `disk` to the hold with the code [`leave`] left on it, taking
+/// the code, so the chunk's next fault goes to the swap service again.
+/// `false`, replying nothing, when none was left, and when the redirect cannot
+/// be made any more ([`redirect`]): the swap service then tries the restore
+/// again, rather than the fault being forwarded on a code of an earlier one.
 pub(crate) fn take_left(l: &mut MemLedger, badge: u64, disk: NodeIdx, answer: &mut Answer) -> bool
 {
-    let Some(code) = l.take_decline(disk)
-    else
-    {
-        return false;
-    };
-    decline_held(answer, badge, code);
-    true
+    l.take_decline(disk)
+        .is_some_and(|code| redirect(answer, badge, code))
 }
 
 /// `HOLD_REGISTER` (services/memmgr/docs/ipc-interface.md § Label 41):

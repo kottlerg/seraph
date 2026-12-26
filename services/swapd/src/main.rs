@@ -35,7 +35,7 @@ use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::swapd_labels::{self, REDIRECT_BADGE, SwapdOp};
 use ipc::{IpcMessage, blk_labels, memmgr_errors, memmgr_labels, vfsd_errors, vfsd_labels};
-use layout::{AfterTake, Extent, FaultReply, Geometry, Transfer};
+use layout::{AfterTake, Extent, FaultReply, Geometry, RestoreFor, Transfer};
 use std::os::seraph::thread::BuilderExt;
 use syscall_abi::{FAULT_REDIRECT_WORD, FAULT_REPLY_FORWARD, FAULT_REPLY_RESUME, SyscallError};
 
@@ -420,12 +420,13 @@ fn read_slot(swap: &Swap, word: u64, buf: &Buffer) -> bool
     false
 }
 
-/// `SWAP_RESTORE` of `word` with the bytes `buf` holds: memmgr's reply
-/// label and word 0, the reply moving the buffer's cap back.
-fn swap_restore(swap: &Swap, word: u64, buf: &mut Buffer) -> (u64, u64)
+/// `SWAP_RESTORE` of `word` with the bytes `buf` holds, made for `asked`:
+/// memmgr's reply label and word 0, the reply moving the buffer's cap back.
+fn swap_restore(swap: &Swap, word: u64, asked: RestoreFor, buf: &mut Buffer) -> (u64, u64)
 {
     let msg = IpcMessage::builder(memmgr_labels::SWAP_RESTORE)
         .word(0, word)
+        .word(1, asked.word())
         .cap(buf.cap)
         .build();
     let reply = call(swap.memmgr, &msg, "SWAP_RESTORE");
@@ -436,15 +437,15 @@ fn swap_restore(swap: &Swap, word: u64, buf: &mut Buffer) -> (u64, u64)
     (reply.label, reply.word(0))
 }
 
-/// Restore the chunk `word` names: read its slot and hand memmgr the bytes.
-/// The reply its held fault takes.
-fn restore(swap: &Swap, word: u64, buf: &mut Buffer) -> FaultReply
+/// Restore the chunk `word` names, for `asked`: read its slot and hand memmgr
+/// the bytes. The reply its held fault takes.
+fn restore(swap: &Swap, word: u64, asked: RestoreFor, buf: &mut Buffer) -> FaultReply
 {
     if !read_slot(swap, word, buf)
     {
         return FaultReply::Forward(layout::UNREADABLE_WORD);
     }
-    let (label, decline) = swap_restore(swap, word, buf);
+    let (label, decline) = swap_restore(swap, word, asked, buf);
     layout::fault_reply(label, decline)
 }
 
@@ -478,7 +479,8 @@ fn serve_faults(swap: &Swap, recv: u64, mut buf: Buffer, ipc_buf: *mut u64) -> !
             {
                 SwapdOp::Restore =>
                 {
-                    fault_answer(restore(swap, admitted.word(FAULT_REDIRECT_WORD), &mut buf))
+                    let word = admitted.word(FAULT_REDIRECT_WORD);
+                    fault_answer(restore(swap, word, RestoreFor::HeldFault, &mut buf))
                 }
             },
             Err(refused) => refused.reply(),
@@ -544,7 +546,7 @@ fn serve_wants(swap: &Swap, want: u64, mut buf: Buffer) -> !
         let count = usize::try_from(reply.word(0)).unwrap_or(0);
         for i in (1..=count).take(usize::try_from(memmgr_labels::SWAP_WANTED_WORDS).unwrap_or(0))
         {
-            let _ = restore(swap, reply.word(i), &mut buf);
+            let _ = restore(swap, reply.word(i), RestoreFor::Ahead, &mut buf);
         }
     }
 }

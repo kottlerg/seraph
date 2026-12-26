@@ -44,13 +44,14 @@ other message and answers it `REQUEST_REFUSED`, or `FAULT_REPLY_KILL` when it is
 published SEND on the endpoint carries the client kind, which no row names, so its holder reaches
 nothing. For a fault, swapd reads the bytes the word names (`BLK_READ_REGION` into its restore
 buffer, the slot's byte count in whole blocks) and hands them to memmgr with the word
-(`SWAP_RESTORE`). It resumes the fault (`FAULT_REPLY_RESUME`) on `SUCCESS` or `RESTORE_STALE`, which
-is memmgr's answer too when the restore found no memory and crashd holds such faults ([memmgr IPC
-Interface](../../memmgr/docs/ipc-interface.md) § Label 41), and
-forwards it (`FAULT_REPLY_FORWARD`) with memmgr's decline word on `RESTORE_DECLINED`. A read the
-device fails is made again, three reads in all (`READ_TRIES`); a slot swapd cannot read, a word that
-names no slot of the partition, and swapd's own malformed request (`INVALID_ARGUMENT`) forward the
-fault with code 12 and detail 2, the slot unreadable, the chunk staying on disk.
+(`SWAP_RESTORE`), saying that a held fault waits on them. It resumes the fault
+(`FAULT_REPLY_RESUME`) on `SUCCESS` or `RESTORE_STALE`, which is memmgr's answer too when the
+restore found no memory and crashd holds such faults ([memmgr IPC
+Interface](../../memmgr/docs/ipc-interface.md) § Label 41), and forwards it (`FAULT_REPLY_FORWARD`)
+with memmgr's decline word on `RESTORE_DECLINED`. A read the device fails is made again, three reads
+in all (`READ_TRIES`); a slot swapd cannot read, a word that names no slot of the partition, and
+swapd's own malformed request (`INVALID_ARGUMENT`) forward the fault with code 12 and detail 2, the
+slot unreadable, the chunk staying on disk.
 
 ## Want
 
@@ -58,8 +59,9 @@ A debugger's or crashd's `MAKE_RESIDENT`, or procmgr's `CAPTURE_CHUNKS` for a `S
 chunk on disk has memmgr post the chunk's slot word and send on swapd's Notification ([memmgr IPC
 Interface](../../memmgr/docs/ipc-interface.md) § Label 21, § Label 31). The want thread wakes,
 takes the words posted (`SWAP_WANTED`, at most eight), and restores each as the main thread
-restores a fault's, ahead of any fault; the reader asks again and finds the chunk resident. A word
-whose chunk a fault restored meanwhile is `RESTORE_STALE` and changes nothing.
+restores a fault's, but saying that no fault waits on it, so memmgr leaves the decline of one it has
+no memory for to no later fault; the reader asks again and finds the chunk resident. A word whose
+chunk a fault restored meanwhile is `RESTORE_STALE` and changes nothing.
 
 ## Write-out
 

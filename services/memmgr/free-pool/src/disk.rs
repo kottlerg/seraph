@@ -436,6 +436,48 @@ pub fn word_len(word: u64) -> u32
     field_len(word >> SLOT_BITS)
 }
 
+/// What the swap service asks a restore of a chunk on disk for, word 1 of its
+/// `SWAP_RESTORE` (services/memmgr/docs/ipc-interface.md § Label 25).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreFor
+{
+    /// A fault the swap service holds, whose thread it resumes or whose fault
+    /// it forwards on the reply.
+    HeldFault,
+    /// No fault: a chunk a reader of another process asked for
+    /// (`SWAP_WANTED`).
+    Ahead,
+}
+
+impl RestoreFor
+{
+    /// The request's word: 1 for a held fault, 0 for none.
+    #[must_use]
+    pub const fn word(self) -> u64
+    {
+        match self
+        {
+            Self::HeldFault => 1,
+            Self::Ahead => 0,
+        }
+    }
+
+    /// What the request's word `word` asks for: any word but 0 names a held
+    /// fault.
+    #[must_use]
+    pub const fn from_word(word: u64) -> Self
+    {
+        if word == 0
+        {
+            Self::Ahead
+        }
+        else
+        {
+            Self::HeldFault
+        }
+    }
+}
+
 /// What a fault on a chunk of a demand region needs before the page can be
 /// backed, by the chunk's state (`services/memmgr/docs/memory-pool.md`
 /// § Eviction, § Disk tier).
@@ -797,6 +839,17 @@ mod tests
         // SAFETY: VecWords grows on write.
         unsafe { s.add_page() };
         assert_eq!((s.take(100), s.pages()), (Some(512), 2));
+    }
+
+    #[test]
+    fn a_restore_asked_with_no_word_set_waits_for_no_fault()
+    {
+        for asked in [RestoreFor::HeldFault, RestoreFor::Ahead]
+        {
+            assert_eq!(RestoreFor::from_word(asked.word()), asked);
+        }
+        assert_eq!(RestoreFor::Ahead.word(), 0);
+        assert_eq!(RestoreFor::from_word(u64::MAX), RestoreFor::HeldFault);
     }
 
     #[test]

@@ -769,14 +769,16 @@ pub const SWAP_TAKE: u64 = 23;
 pub const SWAP_DONE: u64 = 24;
 /// Swap authority only: hand memmgr a slot's bytes, read back for a fault
 /// redirected to the swap service or ahead of one. `data[0]` the slot word
-/// of the redirect or of [`SWAP_TAKE`]'s reply, `caps[0]` a Memory cap
-/// holding the slot's bytes from offset 0. memmgr checks the tag, decrypts,
-/// and makes the chunk resident. Reply: `SUCCESS`; `RESTORE_DECLINED` with
-/// `data[0]` the decline word the swap service forwards the held fault
-/// with; or `RESTORE_STALE` for a word that names no chunk on disk, and for a
-/// restore memmgr has no memory for while a hold is registered
-/// ([`HOLD_REGISTER`]), after which the swap service resumes the held fault;
-/// `caps[0]` moved back on every reply.
+/// of the redirect or of [`SWAP_TAKE`]'s reply, `data[1]` nonzero when a
+/// fault the swap service holds waits on the restore and 0 for one made ahead
+/// of a fault, `caps[0]` a Memory cap holding the slot's bytes from offset 0.
+/// memmgr checks the tag, decrypts, and makes the chunk resident. Reply:
+/// `SUCCESS`; `RESTORE_DECLINED` with `data[0]` the decline word the swap
+/// service forwards the held fault with; or `RESTORE_STALE` for a word that
+/// names no chunk on disk, and for a restore a held fault waits on that memmgr
+/// has no memory for while a hold is registered ([`HOLD_REGISTER`]), after
+/// which the swap service resumes the held fault; `caps[0]` moved back on
+/// every reply.
 /// Specified in `services/memmgr/docs/ipc-interface.md` § Label 25:
 /// `SWAP_RESTORE`.
 pub const SWAP_RESTORE: u64 = 25;
@@ -1746,7 +1748,7 @@ const ROWS: [Row<MemmgrOp>; 42] = [
         SWAP_RESTORE,
         Kind::CLIENT,
         Need::Every(SWAP_AUTHORITY),
-        Count::exactly(1),
+        Count::exactly(2),
         Count::exactly(1),
     ),
     row(

@@ -271,8 +271,8 @@ pub(super) fn done(swap: u64, slot: u32, status: u64, what: &str) -> u64
     swap_call(swap, &msg, what).label
 }
 
-/// `SWAP_RESTORE` of the slot word `word` with `bytes`, written into `buf`:
-/// memmgr's reply label and word 0.
+/// `SWAP_RESTORE` of the slot word `word` with `bytes`, written into `buf`,
+/// ahead of any fault: memmgr's reply label and word 0.
 pub(super) fn restore(
     swap: u64,
     word: u64,
@@ -284,6 +284,7 @@ pub(super) fn restore(
     buf.write(bytes);
     let msg = IpcMessage::builder(memmgr_labels::SWAP_RESTORE)
         .word(0, word)
+        .word(1, 0)
         .cap(buf.cap)
         .build();
     let reply = swap_call(swap, &msg, what);

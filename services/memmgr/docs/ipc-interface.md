@@ -1458,6 +1458,7 @@ service or ahead of one.
 |---|---|
 | label | 25 |
 | data[0] | the slot word: the redirect's (§ Kernel-origin fault message), or `SWAP_TAKE`'s `data[2]` |
+| data[1] | nonzero when a fault the swap service holds waits on the restore, `0` for a restore made ahead of any fault |
 | caps[0] | a Memory cap holding the slot's bytes from offset 0 |
 
 The slot word names one use of a slot: the slot, its byte count, and the
@@ -1479,8 +1480,8 @@ lost and frees its slot.
 |---|---|---|
 | 0 | `SUCCESS` | The chunk is resident |
 | 4 | `INVALID_ARGUMENT` | `caps[0]` no Memory cap, smaller than the slot's bytes, or not mappable: a request the swap service corrects; the fault it holds stays held |
-| 11 | `RESTORE_DECLINED` | `data[0]` the fault decline word the swap service forwards the held fault with (`FAULT_REPLY_FORWARD`): code 12 with detail 1 when the tag failed and the chunk is lost, else the code of the restore memmgr could not make, the chunk staying on disk. A restore declined for want of memory (code 6, 7, 8 or 11) of a chunk whose process a registered hold covers is `RESTORE_STALE` instead |
-| 12 | `RESTORE_STALE` | The word names no chunk on disk, and nothing changed; or the restore found no memory with a hold registered, the chunk staying on disk. The swap service resumes the held fault (`FAULT_REPLY_RESUME`): the thread faults again and memmgr serves the fault as the chunk now stands, mapped when another restore made it resident, or as declined for want of memory by this restore, with a hold registered (§ Label 41), the decline left for that fault |
+| 11 | `RESTORE_DECLINED` | `data[0]` the fault decline word the swap service forwards the held fault with (`FAULT_REPLY_FORWARD`): code 12 with detail 1 when the tag failed and the chunk is lost, else the code of the restore memmgr could not make, the chunk staying on disk. A restore a held fault waits on (`data[1]`) that is declined for want of memory (code 6, 7, 8 or 11), of a chunk whose process a registered hold covers, is `RESTORE_STALE` instead |
+| 12 | `RESTORE_STALE` | The word names no chunk on disk, and nothing changed; or the restore a held fault waits on found no memory with a hold registered, the chunk staying on disk. The swap service resumes the held fault (`FAULT_REPLY_RESUME`): the thread faults again and memmgr serves the fault as the chunk now stands, mapped when another restore made it resident, or as declined for want of memory by this restore, with a hold registered (§ Label 41), the decline left for that fault |
 
 #### Label 26: `SWAP_WANTED`
 
@@ -2238,9 +2239,11 @@ instead while one is registered (§ Label 41), for every process but the one tha
 thread stays fault-blocked until the receiver resumes the fault or forwards it with the code. When
 memmgr's own `CSpace` has no slot for the copy of the endpoint the redirect names
 ([`memory-pool.md`](memory-pool.md#receive-loop) § Receive loop), the fault is forwarded. A restore
-the swap service asks for that finds no memory (§ Label 25) is answered `RESTORE_STALE` with a hold
-registered, and the chunk's next fault, which the swap service's resume brings, is redirected to the
-hold with that restore's code in place of another redirect to the swap service.
+the swap service asks for a fault it holds (§ Label 25) that finds no memory is answered
+`RESTORE_STALE` with a hold registered, and the chunk's next fault, which the swap service's resume
+brings, is redirected to the hold with that restore's code in place of another redirect to the swap
+service; when no hold can take it by then, it goes to the swap service. A restore made ahead of any
+fault leaves no code: no fault waits on it.
 
 A fault on a chunk memmgr is evicting, or holds raw on its own runs, maps the chunk's runs back and
 resumes, a raw chunk's write cancelled, declined with code 10 or 9 when a page-table donation the

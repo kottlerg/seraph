@@ -11,6 +11,7 @@
 
 #![no_std]
 
+pub use free_pool::disk::RestoreFor;
 use free_pool::disk::{SLOT_BYTES, word_len, word_slot};
 use ipc::{blk_errors, memmgr_errors};
 

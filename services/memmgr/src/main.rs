@@ -4117,32 +4117,24 @@ enum FaultDecline
 /// hold crashd registered, if any.
 pub(crate) fn decline_fault(answer: &mut Answer, reason: FaultDecline, detail: u64)
 {
-    let word = decline_word(reason, detail);
-    if matches!(reason, FaultDecline::NotVm)
+    let label = if matches!(reason, FaultDecline::NotVm)
     {
-        let reply = IpcMessage::builder(syscall_abi::FAULT_REPLY_KILL)
-            .word(0, word)
-            .build();
-        answer.set(reply);
-        return;
+        syscall_abi::FAULT_REPLY_KILL
     }
-    forward_fault(answer, word);
+    else
+    {
+        syscall_abi::FAULT_REPLY_FORWARD
+    };
+    let reply = IpcMessage::builder(label)
+        .word(0, decline_word(reason, detail))
+        .build();
+    answer.set(reply);
 }
 
 /// The reason word of a decline for `reason` with `detail`.
 pub(crate) const fn decline_word(reason: FaultDecline, detail: u64) -> u64
 {
     (detail << 32) | reason as u64
-}
-
-/// Decline a virtual-memory fault with the reason word `word`
-/// ([`decline_word`]): a `FAULT_REPLY_FORWARD`.
-pub(crate) fn forward_fault(answer: &mut Answer, word: u64)
-{
-    let reply = IpcMessage::builder(syscall_abi::FAULT_REPLY_FORWARD)
-        .word(0, word)
-        .build();
-    answer.set(reply);
 }
 
 /// Admit as much of a demand fault's span of `span_pages` as the budget node of

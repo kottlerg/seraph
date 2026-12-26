@@ -11316,7 +11316,8 @@ unsafe fn schedule_dispatch<const PASS: bool>(
     //
     // Three cases:
     //   (a) nxt_as != null && nxt_as != cur_as → full switch: mark the new space
-    //       active, activate it, then mark the old one (if any) inactive.
+    //       active, activate it, then mark the old one (if any) inactive; with
+    //       the kernel root in between when the new space has no tag yet.
     //   (b) nxt_as == null && cur_as != null → switching to kernel/idle thread:
     //       load the kernel root, mark the old space inactive. Without the
     //       clear, active_cpus grows monotonically and TLB shootdowns target
@@ -11341,25 +11342,12 @@ unsafe fn schedule_dispatch<const PASS: bool>(
     {
         let cpu = crate::arch::current::cpu::current_cpu();
 
-        // Load the incoming root first, so satp/CR3 no longer points at the
-        // outgoing one when its bit clears below. In case (a) this CPU is
-        // active on both spaces until then, which the tag allocator's eviction
-        // allows for (core/kernel/docs/memory-internals.md § Context Switch TLB
-        // Handling): nothing between the activate and the clear waits.
-        if nxt_as.is_null()
+        // Load the incoming root straight over the outgoing one when the space
+        // holds a tag to load it under. In that window this CPU is active on
+        // both spaces, and nothing in it waits.
+        let entered = if nxt_as.is_null()
         {
-            // Case (b). sfence.vma is deliberately omitted: kernel-mapped
-            // translations are identical across every address space (global
-            // mappings), and the next case-(a) activate flushes stale user
-            // entries before user code runs again.
-            // SAFETY: the kernel root table is a valid root with the kernel
-            // mappings; the next user entry goes through
-            // `AddressSpace::activate` (case a), so no stale user entry is used.
-            unsafe {
-                crate::arch::current::paging::write_satp_no_fence(
-                    crate::mm::paging::kernel_root_table_pa(),
-                );
-            }
+            false
         }
         else
         {
@@ -11369,20 +11357,47 @@ unsafe fn schedule_dispatch<const PASS: bool>(
             // Release ordering: prior address space setup is visible before
             // the space is marked active for TLB shootdown purposes.
             nxt_space.mark_active_on_cpu(cpu);
-            // `AddressSpace::activate` owns the TLB-flush decision.
             // SAFETY: the space is marked active on this CPU above; this runs at
             // ring 0 / S-mode, in kernel mappings every address space shares.
-            unsafe { nxt_space.activate() };
-        }
+            unsafe { nxt_space.activate_if_tagged() }
+        };
 
         if !cur_as.is_null()
         {
+            if !entered
+            {
+                // Case (b), or an incoming space that has to claim a tag. The
+                // claim can wait for the tag pool, whose holder can be looking
+                // for a tag active on no CPU, so this CPU leaves the outgoing
+                // space first (core/kernel/docs/memory-internals.md § Context
+                // Switch TLB Handling). sfence.vma is deliberately omitted:
+                // kernel-mapped translations are identical across every address
+                // space (global mappings), and the next activate flushes stale
+                // user entries before user code runs again.
+                // SAFETY: the kernel root table is a valid root with the kernel
+                // mappings; the next user entry goes through an activate of its
+                // space, so no stale user entry is used.
+                unsafe {
+                    crate::arch::current::paging::write_satp_no_fence(
+                        crate::mm::paging::kernel_root_table_pa(),
+                    );
+                }
+            }
             // SAFETY: cur_as is a valid AddressSpace pointer from the previous
             // thread's TCB, no longer loaded on this CPU (above) and not freed
             // while this CPU's bit is set; mark_inactive_on_cpu uses Release
             // ordering to ensure all TLB-dependent operations complete before
             // clearing the active bit.
             unsafe { (*cur_as).mark_inactive_on_cpu(cpu) };
+        }
+
+        if !entered && !nxt_as.is_null()
+        {
+            // SAFETY: nxt_as is a valid AddressSpace pointer, as above.
+            let nxt_space = unsafe { &*nxt_as };
+            // SAFETY: the space is marked active on this CPU, which is active
+            // on no other space; ring 0 / S-mode, as above.
+            unsafe { nxt_space.activate() };
         }
     }
     stages::lap(cpu, stages::Stage::Aspace);

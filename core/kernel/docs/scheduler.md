@@ -715,13 +715,18 @@ context_switch(current_tcb, next_tcb):
     //    CR3/satp: entering a space sets the bit before activating it, and
     //    leaving one clears the bit once the next root is loaded.
     if current_tcb.address_space != next_tcb.address_space:
+        entered = false
         if next_tcb.address_space != null:
             next_tcb.address_space.mark_active_on_cpu(cpu)
-            next_tcb.address_space.activate()
-        else:
-            arch::current::paging::write_satp_no_fence(kernel_root)
+            # false when it must claim a tag, which can wait: the CPU leaves the
+            # outgoing space first (memory-internals.md § Context Switch TLB Handling)
+            entered = next_tcb.address_space.activate_if_tagged()
         if current_tcb.address_space != null:
+            if not entered:
+                arch::current::paging::write_satp_no_fence(kernel_root)
             current_tcb.address_space.mark_inactive_on_cpu(cpu)
+        if next_tcb.address_space != null and not entered:
+            next_tcb.address_space.activate()
 
     // 2b. Extended state (§ What Gets Saved and Restored): save current_tcb's
     //     live registers, then, after the Acquire of next_tcb's context_saved,

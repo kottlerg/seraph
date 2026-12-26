@@ -303,7 +303,9 @@ pub trait NamespaceBackend
     ///
     /// # Errors
     ///
-    /// Returns [`NsError`] variants for backend-defined failures.
+    /// Returns [`NsError`] variants for backend-defined failures. A client
+    /// reads [`NsError::InvalidOffset`]'s code as `END_OF_DIR`, so `NS_READDIR`
+    /// answers `IoError` in its place.
     fn readdir_entry(&mut self, dir: NodeId, idx: u32) -> Result<Option<EntryName>, NsError>;
 
     /// Whether any entry of `dir` may carry a non-empty
@@ -1132,6 +1134,9 @@ fn handle_readdir<B: NamespaceBackend>(
                 .build()
         }
         Ok(None) => ipc::IpcMessage::new(ipc::fs_labels::END_OF_DIR),
+        // `InvalidOffset` has the code of `END_OF_DIR`, which would end the
+        // client's listing as if it were whole.
+        Err(NsError::InvalidOffset) => ipc::IpcMessage::new(NsError::IoError.as_label()),
         Err(err) => ipc::IpcMessage::new(err.as_label()),
     }
 }
@@ -1325,8 +1330,8 @@ mod tests
     struct ListDir
     {
         entries: &'static [(&'static [u8], u32)],
-        /// Backend index at which `readdir_entry` fails with `IoError`.
-        fail_at: Option<u32>,
+        /// Backend index at which `readdir_entry` fails, and its error.
+        fail_at: Option<(u32, NsError)>,
         /// Value `may_hide_entries` reports.
         hides: bool,
     }
@@ -1340,9 +1345,10 @@ mod tests
 
         fn readdir_entry(&mut self, _dir: NodeId, idx: u32) -> Result<Option<EntryName>, NsError>
         {
-            if self.fail_at == Some(idx)
+            if let Some((at, error)) = self.fail_at
+                && at == idx
             {
-                return Err(NsError::IoError);
+                return Err(error);
             }
             Ok(self.entries.get(idx as usize).map(|&(name, vis)| {
                 EntryName::new(name, NodeKind::File, NamespaceRights::from_raw(vis)).unwrap()
@@ -1468,7 +1474,7 @@ mod tests
         // caller without ADMIN asking for visible index 1 scans through it.
         let mut dir = ListDir {
             entries: MIXED_DIR,
-            fail_at: Some(1),
+            fail_at: Some((1, NsError::IoError)),
             hides: true,
         };
         let r = NamespaceRights::from_raw(rights::READDIR);
@@ -1502,7 +1508,7 @@ mod tests
         // index: index 2 is backend entry 2 with no scan from 0.
         let mut dir = ListDir {
             entries: MIXED_DIR,
-            fail_at: Some(0),
+            fail_at: Some((0, NsError::IoError)),
             hides: false,
         };
         let r = NamespaceRights::from_raw(rights::READDIR);
@@ -1540,13 +1546,46 @@ mod tests
         assert_eq!(handle_readdir(&mut dir, &admitted(&first)).label, 0);
     }
 
+    // Defect caught: a backend's failure answered with the label a client reads
+    // as the end of the directory, so the listing is cut short and no error
+    // shows.
+    #[test]
+    fn readdir_never_answers_a_failure_as_the_end_of_the_directory()
+    {
+        assert_eq!(
+            NsError::InvalidOffset.as_label(),
+            ipc::fs_labels::END_OF_DIR
+        );
+        for (error, label) in [
+            (NsError::InvalidOffset, NsError::IoError.as_label()),
+            (NsError::IoError, NsError::IoError.as_label()),
+            (NsError::Busy, NsError::Busy.as_label()),
+        ]
+        {
+            let mut dir = ListDir {
+                entries: MIXED_DIR,
+                fail_at: Some((0, error)),
+                hides: false,
+            };
+            let mut msg = ipc::IpcMessage::builder(ipc::ns_labels::NS_READDIR)
+                .word(0, 0)
+                .build();
+            msg.badge = pack(NodeId::ROOT, NamespaceRights::from_raw(rights::READDIR));
+            assert_eq!(
+                handle_readdir(&mut dir, &admitted(&msg)).label,
+                label,
+                "{error:?}"
+            );
+        }
+    }
+
     #[test]
     fn readdir_direct_path_reports_end_of_directory_without_scanning()
     {
-        // `fail_at: Some(0)` proves no scan from index 0 happens.
+        // The failure at index 0 proves no scan from it happens.
         let mut dir = ListDir {
             entries: MIXED_DIR,
-            fail_at: Some(0),
+            fail_at: Some((0, NsError::IoError)),
             hides: false,
         };
         let r = NamespaceRights::from_raw(rights::READDIR);
@@ -1558,7 +1597,7 @@ mod tests
     {
         let mut dir = ListDir {
             entries: MIXED_DIR,
-            fail_at: Some(2),
+            fail_at: Some((2, NsError::IoError)),
             hides: false,
         };
         let r = NamespaceRights::from_raw(rights::READDIR);

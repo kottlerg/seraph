@@ -328,7 +328,8 @@ the index.
 fs-driver surface to keep one end-of-iteration sentinel across the
 two protocols.
 
-**Reply (error)** — label is the matching `NsError` code.
+**Reply (error)** — label is the matching `NsError` code, never `InvalidOffset`, whose code is
+`END_OF_DIR`'s: `dispatch_request` answers `IoError` for a backend that returns it.
 
 The server MUST refuse the request if the caller's badge lacks the `READDIR`
 rights bit: the request gate does, with its own refusal;
@@ -442,10 +443,10 @@ takes. A new label takes a row for each kind of cap it is sent on.
 | 3 | `NotADirectory` | Operation requires a directory; node is a file |
 | 4 | `IsADirectory` | Operation requires a file; node is a directory |
 | 5 | `InvalidName` | Name failed `validate_name` |
-| 6 | `InvalidOffset` | Read past EOF |
-| 7 | `InvalidMemoryCap` | `FS_READ_MEMORY` reply target Memory-cap shape wrong |
-| 8 | `InvalidCookie` | Memory-cap cookie zero or duplicate |
-| 9 | `Evicted` | Page referenced by a held cookie has been evicted |
+| 6 | `InvalidOffset` | Reserved for `NS_READ` and `NS_READ_MEMORY`: read past EOF |
+| 7 | `InvalidMemoryCap` | Reserved for `NS_READ_MEMORY`: Memory cap without the rights or the shape required |
+| 8 | `InvalidCookie` | Reserved for `NS_READ_MEMORY`: cookie zero or duplicate |
+| 9 | `Evicted` | Reserved for `NS_READ_MEMORY`: the page a held cookie names has been evicted |
 | 10 | `IoError` | Backend storage failed |
 | 11 | `NotSupported` | Operation not implemented on this server, an `NS_FORWARD` rights word with a reserved bit set, or a walk that reaches a forwarded entry on a server that does not forward |
 | 12 | `OutOfResources` | Server resource exhaustion |
@@ -456,6 +457,11 @@ anything, and `OutOfResources` otherwise. The view service answers it for a laun
 forward it does not admit ([view.md](../../services/viewd/docs/view.md) § Threads). std sends such a
 walk again within a bound ([runtime/ruststd/README.md](../../runtime/ruststd/README.md)
 § Namespace capabilities).
+
+No server sends codes 6 to 9: `NS_READ` and `NS_READ_MEMORY` are not implemented (§ Backend trait).
+The `FS_*` labels, `FS_READ_MEMORY` among them, answer with `ipc::fs_errors` codes, where the same
+numbers mean other things ([fs-driver-protocol.md](../../services/fs/docs/fs-driver-protocol.md) §
+Label 7).
 
 Reordering or renumbering breaks the wire contract. The crate's
 `tests::error_codes_match_protocol_specification` test guards against

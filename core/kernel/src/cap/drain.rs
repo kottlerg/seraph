@@ -92,10 +92,16 @@ pub(super) unsafe fn drain_batch(
     // conversion never fails.
     let slot_count = u32::try_from(cs.leaf_count().saturating_mul(L2_SIZE)).unwrap_or(u32::MAX);
     let end = cursor.saturating_add(budget).min(slot_count);
-    for index in (*cursor..end).filter_map(NonZeroU32::new)
+    // Most slots of a small CSpace are empty: they are passed here, without
+    // the registry lookup of a splice.
+    let linked = |index: &NonZeroU32| {
+        cs.slot(index.get())
+            .is_some_and(|slot| !slot.is_null() && !slot.unlinked())
+    };
+    for index in (*cursor..end).filter_map(NonZeroU32::new).filter(linked)
     {
-        // An empty slot does not resolve. A child list with a dead end is
-        // dropped and logged, and the drain goes on.
+        // A child list with a dead end is dropped and logged, and the drain
+        // goes on.
         // SAFETY: DERIVATION_LOCK held (caller contract).
         let _ = unsafe { splice_out(SlotId::with_epoch(dying_id, dying_epoch, index)) };
     }

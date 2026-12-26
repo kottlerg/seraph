@@ -1596,7 +1596,7 @@ cannot take a lineage out of its ancestors' reach by exiting.
 drain(dying CSpace):
     first hold: mark the CSpace draining
     for each slot index, in order, MAX_DRAIN_EDITS to a hold:
-        splice the slot out, if it is occupied
+        splice the slot out, if it is occupied and linked
     final hold: unregister the CSpace
 ```
 

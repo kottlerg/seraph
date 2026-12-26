@@ -43,11 +43,23 @@
 //! `NS_READDIR` and issuing per-entry `FS_REMOVE`; after each removal
 //! the cursor restarts at index 0 because FAT compacts slot indices.
 //!
+//! ## Append
+//! Every write of a `File` opened with `append` carries
+//! [`fs_labels::WRITE_APPEND`]: the driver writes at the file's end as it finds
+//! it within the one request, whatever this `File`'s position, and its reply
+//! gives the new position.
+//!
+//! ## Length
+//! The file's length is the driver's. `metadata`, `SeekFrom::End` and
+//! `stream_len` ask for it with `NS_STAT` on the open cap each time, and a read
+//! at or past the length last seen asks the driver for bytes before it reports
+//! end of file. The length a `File` keeps only chooses how a read is sent.
+//!
 //! ## Truncate
-//! `OpenOptions::truncate(true)` on an existing file and
-//! `File::set_len(0)` ride the new `FS_TRUNCATE` label. v1 supports
-//! `new_len == 0` only; the corresponding extend-with-zero-fill case
-//! is tracked in the `ruststd::fs` completeness-gaps issue.
+//! `OpenOptions::truncate(true)` on an existing file and `File::set_len(0)`
+//! send `FS_TRUNCATE`. v1 supports `new_len == 0` only; the corresponding
+//! extend-with-zero-fill case is tracked in the `ruststd::fs` completeness-gaps
+//! issue.
 //!
 //! ## Metadata
 //! `std::fs::metadata` / `symlink_metadata` / `exists` walk the path
@@ -102,8 +114,10 @@ use crate::os::seraph::{BusyWait, deadline_call};
 use crate::string::String;
 use crate::sys::stdio::seraph::{Stderr, Stdin, Stdout};
 use argv_env::dev::{DESCRIPTOR_PREFIX, DevPath, Stream, dev_path};
+use ipc::fs_labels::MemoryRead;
 use ipc::{IpcMessage, fs_errors, fs_labels, ns_labels};
 use namespace_protocol::client::{self, PathWalk};
+use namespace_protocol::driver::WriteAt;
 use namespace_protocol::{NodeKind, NsError, validate_name};
 use syscall_abi::{MSG_DATA_WORDS_MAX, PAGE_SIZE};
 
@@ -746,6 +760,34 @@ fn delete_reply_caps(reply: &IpcMessage)
     }
 }
 
+/// The `WORDS` data words and `CAPS` capabilities of `reply`, a filesystem
+/// server's reply to a request whose success carries just those, taken whole or
+/// not at all (`ipc::reply::take`): every capability of a reply not taken is
+/// deleted. `malformed` is the error of a success reply of other counts.
+fn take_reply<const WORDS: usize, const CAPS: usize>(
+    reply: &IpcMessage,
+    malformed: &'static str,
+) -> io::Result<([u64; WORDS], [u64; CAPS])>
+{
+    // A refusal's label is read for its error once its caps are gone.
+    ipc::reply::take(reply, &[]).map_err(|_| refused_or_malformed(reply, malformed))
+}
+
+/// The error of `reply`, a filesystem server's reply its reader did not take:
+/// what its label reports, or `InvalidData` for a success reply of another
+/// shape than its request's, named by `malformed`.
+fn refused_or_malformed(reply: &IpcMessage, malformed: &'static str) -> io::Error
+{
+    if reply.label == fs_errors::SUCCESS
+    {
+        io::Error::new(io::ErrorKind::InvalidData, malformed)
+    }
+    else
+    {
+        map_fs_error(reply)
+    }
+}
+
 /// The error of the walk `walk` that `reply` ended, `error` being what
 /// [`PathWalk::take_reply`] read in it: the gate's refusal by its reason, a
 /// server's refusal naming the component it failed at, or a reply the walk
@@ -796,6 +838,26 @@ pub(crate) struct SplitParent
     pub parent_cap: u64,
     pub parent_owned: bool,
     pub leaf: Vec<u8>,
+    /// Whether the walk to the parent starts at the root directory, not at the
+    /// current one.
+    absolute: bool,
+    /// The path walked from there to the parent.
+    parent: String,
+}
+
+impl SplitParent
+{
+    /// Whether this parent and `other` are one walk of the same components from
+    /// the same directory. Two parents that differ here can still be one
+    /// directory, reached by two ways.
+    fn same_walk(&self, other: &Self) -> bool
+    {
+        // Empty components are skipped, as `PathWalk` skips them.
+        let components = |path: &str| -> Vec<String> {
+            path.split('/').filter(|c| !c.is_empty()).map(String::from).collect()
+        };
+        self.absolute == other.absolute && components(&self.parent) == components(&other.parent)
+    }
 }
 
 pub(crate) fn split_parent_and_leaf(
@@ -865,6 +927,8 @@ pub(crate) fn split_parent_and_leaf(
         ));
     }
 
+    let absolute = path_str.starts_with('/');
+    let parent = String::from(parent_str);
     // `parent_str` is empty when the parent is the anchor (e.g.
     // path = "/foo" → parent_str = "", anchor = root; path = "foo" →
     // parent_str = "", anchor = cwd). Return the anchor cap without
@@ -876,6 +940,8 @@ pub(crate) fn split_parent_and_leaf(
             parent_cap: anchor_cap,
             parent_owned: false,
             leaf: leaf_bytes.to_vec(),
+            absolute,
+            parent,
         });
     }
 
@@ -884,6 +950,8 @@ pub(crate) fn split_parent_and_leaf(
         parent_cap: walked.dir_cap,
         parent_owned: true,
         leaf: leaf_bytes.to_vec(),
+        absolute,
+        parent,
     })
 }
 
@@ -899,15 +967,63 @@ fn release_split_parent(split: &SplitParent)
 
 // ── Write helpers ─────────────────────────────────────────────────────────
 
-/// Take `reply`, a server's `EXTENDED` answer to a write at `offset` past the
+/// The bytes a server's `SUCCESS` reply says it wrote of the `sent` ones sent
+/// to go at `at`, and the position after them: the offset plus the count, or
+/// the end of the file an append's reply gives (fs-driver-protocol.md § Label
+/// 4). `InvalidData` for a reply of other words, or one that counts more bytes
+/// than were sent or than lie below the end it gives.
+fn take_written(reply: &IpcMessage, at: WriteAt, sent: usize) -> io::Result<(usize, u64)>
+{
+    let (count, end) = match (at, reply.words())
+    {
+        (WriteAt::Offset(offset), &[count]) => (count, offset.saturating_add(count)),
+        (WriteAt::End, &[count, end]) if count <= end => (count, end),
+        _ =>
+        {
+            return Err(io::const_error!(
+                io::ErrorKind::InvalidData,
+                "seraph fs: malformed reply to a write",
+            ));
+        }
+    };
+    match usize::try_from(count)
+    {
+        Ok(count) if count <= sent => Ok((count, end)),
+        _ => Err(io::const_error!(
+            io::ErrorKind::InvalidData,
+            "seraph fs: a write reported more bytes than were sent",
+        )),
+    }
+}
+
+/// The label bit and the first word that tell the server a write goes at `at`:
+/// an append names no offset.
+fn write_place(at: WriteAt) -> (u64, u64)
+{
+    match at
+    {
+        WriteAt::Offset(offset) => (0, offset),
+        WriteAt::End => (fs_labels::WRITE_APPEND, 0),
+    }
+}
+
+/// Take `reply`, a server's `EXTENDED` answer to a write at `at` past the
 /// file's end: it wrote no byte of the payload and made the file longer, and
 /// the write is sent again (fs-driver-protocol.md § Label 4). `size`, the
-/// `File`'s live size, takes the length the reply gives, so it stays right
-/// when the write is abandoned there. A length that reaches `offset` is
-/// `InvalidData`: the server had no gap left to fill.
-fn take_extended(reply: &IpcMessage, offset: u64, size: &AtomicU64) -> io::Result<()>
+/// `File`'s live size, takes the length the reply gives, so it stays right when
+/// the write is abandoned there. A length that reaches the offset, or an append
+/// so answered, is `InvalidData`, the server having no gap to fill, and so is a
+/// reply of other words than the length.
+fn take_extended(reply: &IpcMessage, at: WriteAt, size: &AtomicU64) -> io::Result<()>
 {
-    let len = reply.word(0);
+    let (WriteAt::Offset(offset), &[len]) = (at, reply.words())
+    else
+    {
+        return Err(io::const_error!(
+            io::ErrorKind::InvalidData,
+            "seraph fs: malformed answer to a write past the end",
+        ));
+    };
     if len >= offset
     {
         return Err(io::const_error!(
@@ -919,21 +1035,22 @@ fn take_extended(reply: &IpcMessage, offset: u64, size: &AtomicU64) -> io::Resul
     Ok(())
 }
 
-/// Inline `FS_WRITE` of at most `WRITE_INLINE_THRESHOLD` bytes at
-/// `offset` against `file_cap`, sent again while the server answers that it
-/// extended the file toward `offset` ([`take_extended`]). Returns
-/// `bytes_written` reported by the server (may be short; callers iterate), or
-/// `InvalidData` when the server reports more bytes than `payload` holds.
+/// Inline `FS_WRITE` of at most `WRITE_INLINE_THRESHOLD` bytes at `at` against
+/// `file_cap`, sent again while the server answers that it extended the file
+/// toward the offset ([`take_extended`]). Returns the bytes written the server
+/// reports (may be short; callers iterate) and the position after them
+/// ([`take_written`]).
 fn write_inline(
     file_cap: u64,
     size: &AtomicU64,
-    offset: u64,
+    at: WriteAt,
     payload: &[u8],
     ipc_buf: *mut u64,
-) -> io::Result<usize>
+) -> io::Result<(usize, u64)>
 {
     debug_assert!(payload.len() <= WRITE_INLINE_THRESHOLD);
-    let label = fs_labels::FS_WRITE | ((payload.len() as u64) << 16);
+    let (append, offset) = write_place(at);
+    let label = fs_labels::FS_WRITE | append | ((payload.len() as u64) << 16);
     let msg = IpcMessage::builder(label)
         .word(0, offset)
         .bytes(1, payload)
@@ -950,21 +1067,13 @@ fn write_inline(
         {
             break reply;
         }
-        take_extended(&reply, offset, size)?;
+        take_extended(&reply, at, size)?;
     };
     if reply.label != fs_errors::SUCCESS
     {
         return Err(map_fs_error(&reply));
     }
-    let written = reply.word(0) as usize;
-    if written > payload.len()
-    {
-        return Err(io::const_error!(
-            io::ErrorKind::InvalidData,
-            "seraph fs: FS_WRITE reported more bytes than were sent",
-        ));
-    }
-    Ok(written)
+    take_written(&reply, at, payload.len())
 }
 
 /// A `File`'s write source frame: a page from memmgr, mapped writable at a
@@ -1112,19 +1221,21 @@ enum ChunkError
 /// driver answered, leaves the frame idle. A chunk the driver answers by
 /// extending the file toward it is sent again.
 ///
-/// Returns the bytes written. An error after some chunks reached the file
-/// returns their count instead, as a short write, so the caller's position
-/// stays in step with the file; the error recurs on the next call.
+/// Returns the bytes written and the position after them. An error after some
+/// chunks reached the file returns those instead, as a short write, so the
+/// caller's position stays in step with the file; the error recurs on the next
+/// call. Each chunk of an append goes to the end of the file as its own request
+/// finds it, so a concurrent appender's bytes can lie between two of them.
 fn write_memory_chunks(
     file_cap: u64,
     size: &AtomicU64,
     slot: &Mutex<Option<Box<WriteFrame>>>,
     aspace: u64,
     memmgr_ep: u64,
-    base_offset: u64,
+    base: WriteAt,
     payload: &[u8],
     ipc_buf: *mut u64,
-) -> io::Result<usize>
+) -> io::Result<(usize, u64)>
 {
     let kept = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
     let frame = match kept
@@ -1133,19 +1244,25 @@ fn write_memory_chunks(
         None => Box::new(acquire_write_frame(aspace, memmgr_ep)?),
     };
     let mut total: usize = 0;
+    let mut end = 0;
     let mut error = None;
     let mut frame_idle = true;
     while total < payload.len()
     {
         let chunk = &payload[total..(payload.len().min(total + PAGE_SIZE_USIZE))];
-        let chunk_offset = base_offset.saturating_add(total as u64);
-        match write_frame_chunk(file_cap, size, &frame, chunk_offset, chunk, ipc_buf)
+        let chunk_at = match base
+        {
+            WriteAt::Offset(offset) => WriteAt::Offset(offset.saturating_add(total as u64)),
+            WriteAt::End => WriteAt::End,
+        };
+        match write_frame_chunk(file_cap, size, &frame, chunk_at, chunk, ipc_buf)
         {
             Ok(None) =>
             {}
-            Ok(Some(n)) =>
+            Ok(Some((n, after))) =>
             {
                 total += n;
+                end = after;
                 if n < chunk.len()
                 {
                     // Short write — let the caller (`write_all`) iterate.
@@ -1181,7 +1298,7 @@ fn write_memory_chunks(
     match error
     {
         Some(e) if total == 0 => Err(e),
-        _ => Ok(total),
+        _ => Ok((total, end)),
     }
 }
 
@@ -1195,17 +1312,17 @@ fn write_memory_chunks(
 /// its slot empty and succeeds doing nothing, while one the kernel left here
 /// is freed.
 ///
-/// Returns the bytes written, `None` when the driver extended the file toward
-/// `offset` instead ([`take_extended`]) and the chunk is to be sent again, or
-/// `InvalidData` when the driver reports more than `chunk` holds.
+/// Returns the bytes written and the position after them ([`take_written`]), or
+/// `None` when the driver extended the file toward the offset instead
+/// ([`take_extended`]) and the chunk is to be sent again.
 fn write_frame_chunk(
     file_cap: u64,
     size: &AtomicU64,
     frame: &WriteFrame,
-    offset: u64,
+    at: WriteAt,
     chunk: &[u8],
     ipc_buf: *mut u64,
-) -> Result<Option<usize>, ChunkError>
+) -> Result<Option<(usize, u64)>, ChunkError>
 {
     // SAFETY: the frame is mapped writable for one page at `frame.va()` and
     // used by this write alone; `chunk.len() <= PAGE_SIZE`.
@@ -1226,7 +1343,8 @@ fn write_frame_chunk(
     let lent = syscall::cap_derive(frame.cap, syscall_abi::RIGHTS_MEM_MAP).map_err(|_| {
         ChunkError::Settled(io::Error::other("seraph fs: cap_derive of write frame failed"))
     })?;
-    let msg = IpcMessage::builder(fs_labels::FS_WRITE_MEMORY)
+    let (append, offset) = write_place(at);
+    let msg = IpcMessage::builder(fs_labels::FS_WRITE_MEMORY | append)
         .word(0, offset)
         .word(1, chunk.len() as u64)
         .word(2, 0)
@@ -1234,12 +1352,9 @@ fn write_frame_chunk(
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { deadline_call(file_cap, &msg, ipc_buf) };
-    if let Ok(r) = &reply
+    if let Ok(reply) = &reply
     {
-        for &cap in r.caps()
-        {
-            let _ = syscall::cap_delete(cap);
-        }
+        delete_reply_caps(reply);
     }
     // The kernel moves the derivation only when the driver receives the
     // message, so a handle that still resolves finds it here: the driver never
@@ -1278,22 +1393,14 @@ fn write_frame_chunk(
     })?;
     if reply.label == fs_errors::EXTENDED
     {
-        take_extended(&reply, offset, size).map_err(ChunkError::Settled)?;
+        take_extended(&reply, at, size).map_err(ChunkError::Settled)?;
         return Ok(None);
     }
     if reply.label != fs_errors::SUCCESS
     {
         return Err(ChunkError::Settled(map_fs_error(&reply)));
     }
-    let n = reply.word(0) as usize;
-    if n > chunk.len()
-    {
-        return Err(ChunkError::Settled(io::const_error!(
-            io::ErrorKind::InvalidData,
-            "seraph fs: FS_WRITE_MEMORY reported more bytes than were sent",
-        )));
-    }
-    Ok(Some(n))
+    take_written(&reply, at, chunk.len()).map(Some).map_err(ChunkError::Settled)
 }
 
 /// Send `FS_CLOSE` on the open cap of every `File` not yet dropped, and of
@@ -1305,7 +1412,8 @@ fn write_frame_chunk(
 /// finds its session's liveness cap gone with the process. The caps are left
 /// for the exit to free. A crash or a kill runs no exit hook and sends no
 /// `FS_CLOSE`; the driver releases such an open with its session once it finds
-/// the session's liveness cap gone.
+/// the session's liveness cap gone. An open whose close does not fit in the
+/// time the exit gives them (`session::close_noted`) is left to that too.
 pub(crate) fn close_open_files()
 {
     let ipc_buf = crate::os::seraph::current_ipc_buf();
@@ -1314,12 +1422,7 @@ pub(crate) fn close_open_files()
         return;
     }
     session::close_unclosed(ipc_buf);
-    let close = IpcMessage::new(fs_labels::FS_CLOSE);
-    for cap in session::open_caps()
-    {
-        // SAFETY: ipc_buf is the registered IPC buffer.
-        let _ = unsafe { deadline_call(cap, &close, ipc_buf) };
-    }
+    session::close_noted(ipc_buf);
 }
 
 /// Send `FS_CLOSE` on `open_cap`, an open cap this process no longer uses,
@@ -1334,6 +1437,11 @@ fn close_open(open_cap: u64, ipc_buf: *mut u64)
         let close = IpcMessage::new(fs_labels::FS_CLOSE);
         // SAFETY: ipc_buf is the registered IPC buffer.
         let sent = unsafe { deadline_call(open_cap, &close, ipc_buf) };
+        if let Ok(reply) = &sent
+        {
+            // A close is answered by its label alone.
+            delete_reply_caps(reply);
+        }
         if sent.err() != Some(syscall_abi::SyscallError::WouldBlock as i64)
         {
             let _ = syscall::cap_delete(open_cap);
@@ -1345,28 +1453,16 @@ fn close_open(open_cap: u64, ipc_buf: *mut u64)
 
 /// Send `FS_OPEN` on the file node cap `node_cap`, moving `session` (a
 /// SEND-only copy of this process's session cap with the node's driver) to the
-/// driver in `caps[0]`, and return the open cap the reply carries
-/// (fs-driver-protocol.md § Label 18). Every other reply cap is deleted.
+/// driver in `caps[0]`, and return the open cap, all the reply carries
+/// (fs-driver-protocol.md § Label 18).
 fn file_open(node_cap: u64, session: u64, ipc_buf: *mut u64) -> io::Result<u64>
 {
     let msg = IpcMessage::builder(fs_labels::FS_OPEN).cap(session).build();
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { deadline_call(node_cap, &msg, ipc_buf) }
         .map_err(|e| call_error(node_cap, e, "seraph fs: FS_OPEN ipc_call failed"))?;
-    let (opened, surplus) = match *reply.caps()
-    {
-        [open, ref rest @ ..] if reply.label == fs_errors::SUCCESS => (Some(open), rest),
-        _ => (None, reply.caps()),
-    };
-    for &cap in surplus
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-    if reply.label != fs_errors::SUCCESS
-    {
-        return Err(map_fs_error(&reply));
-    }
-    opened.ok_or_else(|| io::Error::other("seraph fs: FS_OPEN reply carries no open cap"))
+    let ([], [open]) = take_reply(&reply, "seraph fs: malformed FS_OPEN reply")?;
+    Ok(open)
 }
 
 /// Send `FS_TRUNCATE(0)` against `file_cap`. v1 only supports the
@@ -1378,10 +1474,7 @@ fn file_truncate_zero(file_cap: u64, ipc_buf: *mut u64) -> io::Result<()>
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { deadline_call(file_cap, &msg, ipc_buf) }
         .map_err(|e| call_error(file_cap, e, "seraph fs: FS_TRUNCATE ipc_call failed"))?;
-    if reply.label != fs_errors::SUCCESS
-    {
-        return Err(map_fs_error(&reply));
-    }
+    let ([], []) = take_reply(&reply, "seraph fs: malformed FS_TRUNCATE reply")?;
     Ok(())
 }
 
@@ -1460,22 +1553,8 @@ fn create_and_open_in(
     let _ = syscall::cap_delete(session);
     let reply = reply
         .map_err(|e| call_error(split.parent_cap, e, "seraph fs: FS_CREATE ipc_call failed"))?;
-    let (opened, surplus) = match *reply.caps()
-    {
-        [open, ref rest @ ..] if reply.label == fs_errors::SUCCESS => (Some(open), rest),
-        _ => (None, reply.caps()),
-    };
-    for &cap in surplus
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-    if reply.label != fs_errors::SUCCESS
-    {
-        return Err(map_fs_error(&reply));
-    }
-    let open = opened
-        .ok_or_else(|| io::Error::other("seraph fs: FS_CREATE reply carries no open cap"))?;
-    Ok((open, reply.word(1)))
+    let ([_, size], [open]) = take_reply(&reply, "seraph fs: malformed FS_CREATE reply")?;
+    Ok((open, size))
 }
 
 /// Open the existing file at `path` (`File::open` without `create` or
@@ -1807,10 +1886,10 @@ impl fmt::Debug for File
 /// An open of a file node.
 struct NodeFile
 {
-    /// The open cap [`fs_labels::FS_OPEN`] minted for this `File`.
-    /// Receives every file-scoped op (FS_READ, FS_READ_MEMORY, FS_WRITE,
-    /// FS_WRITE_MEMORY, FS_TRUNCATE, FS_CLOSE, synchronous
-    /// client-initiated FS_RELEASE_MEMORY).
+    /// The open cap [`fs_labels::FS_OPEN`] minted for this `File`. Receives
+    /// every file-scoped op (NS_STAT, FS_READ, FS_READ_MEMORY, FS_WRITE,
+    /// FS_WRITE_MEMORY, FS_TRUNCATE, FS_CLOSE, synchronous client-initiated
+    /// FS_RELEASE_MEMORY).
     file_cap: u64,
     /// Process aspace cap, captured at open for `mem_map` / `mem_unmap`.
     aspace: u64,
@@ -1825,17 +1904,18 @@ struct NodeFile
     write_frame: Mutex<Option<Box<WriteFrame>>>,
     /// Current read/write offset; advanced by every successful op.
     pos: AtomicU64,
-    /// Live file size. Initial value from the open walk's size hint;
-    /// mutated on every write that extends past EOF and reset by
-    /// `truncate`.
+    /// The file's length as this `File` last saw it: at the open, and in each
+    /// reply since that told more. Others change the file too, so it only
+    /// chooses how a read is sent ([`Self::read`]); what the length is, the
+    /// driver answers ([`Self::length`]).
     size: AtomicU64,
     /// `OpenOptions::write || OpenOptions::append`. Drives the write
     /// path's permission check; the server enforces `WRITE` rights
     /// anyway, but the local check returns `Unsupported` faster.
     writable: bool,
-    /// `OpenOptions::append`. When set, every write recomputes its
-    /// effective offset as `max(pos, size)` so the bytes always land
-    /// at EOF even if another writer extended the file since open.
+    /// `OpenOptions::append`. When set, every write goes to the end of the
+    /// file, which the driver finds within the write's own request
+    /// ([`WriteAt::End`]), wherever the position is.
     append: bool,
     /// The file among the open ones (`os::seraph::checkpoint::FILE`).
     _held: crate::os::seraph::checkpoint::Held<{ crate::os::seraph::checkpoint::FILE }>,
@@ -1867,7 +1947,10 @@ impl NodeFile
         // ── Create or open ───────────────────────────────────────
         //
         // A create opens the file in the same request, so an open this
-        // process's node refuses creates nothing (`create_and_open_at`).
+        // process's node refuses creates nothing (`create_and_open_at`), and
+        // the size its reply gives is the file's at the open. The other two
+        // learn the size before they open, and it can have changed since.
+        let mut size_at_open = false;
         let opened = if let Some(node_cap) = descriptor
         {
             open_descriptor(node_cap, opts, ipc_buf)
@@ -1876,6 +1959,7 @@ impl NodeFile
         {
             // `create_new` fails if the leaf already exists; `create` opens
             // it then.
+            size_at_open = true;
             create_and_open_at(path, ipc_buf, !opts.create_new)
         }
         else
@@ -1888,7 +1972,7 @@ impl NodeFile
         //
         // On the open cap, once the open exists: an open the driver or this
         // process's node refuses leaves the file as it was.
-        if opts.truncate && size != 0
+        if opts.truncate && !(size_at_open && size == 0)
         {
             if let Err(e) = file_truncate_zero(file_cap, ipc_buf)
             {
@@ -1920,13 +2004,23 @@ impl NodeFile
 
     pub fn file_attr(&self) -> io::Result<FileAttr>
     {
-        // File handles are always files (the open walk rejects dir
-        // leaves). Carry the live size; mtime is zero until #85.
-        Ok(FileAttr {
-            size: self.size.load(Ordering::Relaxed),
-            kind: NodeKind::File,
-            mtime_us: 0,
-        })
+        let ipc_buf = crate::os::seraph::current_ipc_buf();
+        if ipc_buf.is_null()
+        {
+            return Err(io::Error::other("seraph fs: IPC buffer not registered"));
+        }
+        // On the open cap, which the driver resolves to the open's node; an
+        // open made without `STAT` is refused.
+        let attr = node_stat(self.file_cap, ipc_buf)?;
+        self.size.store(attr.size, Ordering::Relaxed);
+        Ok(attr)
+    }
+
+    /// The file's length now, which the driver alone knows
+    /// ([`Self::file_attr`]).
+    fn length(&self) -> io::Result<u64>
+    {
+        Ok(self.file_attr()?.size)
     }
 
     pub fn truncate(&self, new_len: u64) -> io::Result<()>
@@ -1953,13 +2047,16 @@ impl NodeFile
             return Err(io::Error::other("seraph fs: IPC buffer not registered"));
         }
         file_truncate_zero(self.file_cap, ipc_buf)?;
+        // The position stays where it is, past the new end.
         self.size.store(0, Ordering::Relaxed);
-        // Clamp pos to the new (zero) length; subsequent reads/writes
-        // start from offset 0.
-        self.pos.store(0, Ordering::Relaxed);
         Ok(())
     }
 
+    /// Read at the position: inline what one reply carries within a page, and
+    /// by a lent page more. How much there is to read is what `buf` holds,
+    /// bounded below the length last seen by the bytes up to it. At or past
+    /// that length nothing else bounds it, since another writer may have made
+    /// the file longer: only the driver's answer of no bytes is its end.
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize>
     {
         if buf.is_empty()
@@ -1967,13 +2064,13 @@ impl NodeFile
             return Ok(0);
         }
         let pos = self.pos.load(Ordering::Relaxed);
-        let cur_size = self.size.load(Ordering::Relaxed);
-        if pos >= cur_size
+        let page_off = (pos % PAGE_SIZE) as usize;
+        let inline_max = READ_INLINE_THRESHOLD.min(PAGE_SIZE_USIZE - page_off);
+        let want = match self.size.load(Ordering::Relaxed).saturating_sub(pos)
         {
-            return Ok(0);
-        }
-        let remaining = cur_size - pos;
-        let want = (buf.len() as u64).min(remaining) as usize;
+            0 => buf.len(),
+            remaining => (buf.len() as u64).min(remaining) as usize,
+        };
 
         // Inline path: small reads or page-tail reads that don't cross a
         // page boundary. Threshold equals the FS_READ IPC payload
@@ -1983,8 +2080,7 @@ impl NodeFile
         // per-call cost is strictly cheaper than the frame path on both
         // x86_64 and riscv64 (≈ 2× factor; see fsbench numbers recorded
         // in `services/fs/docs/fs-driver-protocol.md`).
-        let page_off = (pos % PAGE_SIZE) as usize;
-        if want <= READ_INLINE_THRESHOLD && page_off + want <= PAGE_SIZE_USIZE
+        if want <= inline_max
         {
             return self.read_inline(buf, pos, want);
         }
@@ -1992,14 +2088,20 @@ impl NodeFile
         {
             Some(n) => Ok(n),
             // The driver lends no page now: the read goes on inline.
-            None =>
-            {
-                let want = want.min(READ_INLINE_THRESHOLD).min(PAGE_SIZE_USIZE - page_off);
-                self.read_inline(buf, pos, want)
-            }
+            None => self.read_inline(buf, pos, want.min(inline_max)),
         }
     }
 
+    /// Advance the position past the `count` bytes read at `pos`, which the
+    /// file is therefore at least as long as.
+    fn read_past(&self, pos: u64, count: usize)
+    {
+        self.pos.fetch_add(count as u64, Ordering::Relaxed);
+        self.size.fetch_max(pos.saturating_add(count as u64), Ordering::Relaxed);
+    }
+
+    /// `FS_READ` of `want` bytes at `pos`, at most `buf` and one reply hold:
+    /// how many the driver gave, 0 at or past the file's end.
     fn read_inline(&self, buf: &mut [u8], pos: u64, want: usize) -> io::Result<usize>
     {
         let ipc_buf = crate::os::seraph::current_ipc_buf();
@@ -2010,24 +2112,24 @@ impl NodeFile
         // SAFETY: ipc_buf is the registered IPC buffer.
         let reply = unsafe { deadline_call(self.file_cap, &msg, ipc_buf) }
             .map_err(|e| call_error(self.file_cap, e, "seraph fs: FS_READ ipc_call failed"))?;
-        if reply.label != fs_errors::SUCCESS
+        let Some(bytes) = fs_labels::read_reply(&reply, want)
+        else
         {
-            return Err(map_fs_error(&reply));
-        }
-        let bytes_read = reply.word(0) as usize;
-        let payload = reply
-            .data_bytes()
-            .get(core::mem::size_of::<u64>()..)
-            .unwrap_or(&[]);
-        let copy_len = bytes_read.min(buf.len()).min(payload.len());
-        buf[..copy_len].copy_from_slice(&payload[..copy_len]);
-        self.pos.fetch_add(copy_len as u64, Ordering::Relaxed);
-        Ok(copy_len)
+            delete_reply_caps(&reply);
+            return Err(refused_or_malformed(&reply, "seraph fs: malformed FS_READ reply"));
+        };
+        // At most `want` bytes, which `buf` holds.
+        buf[..bytes.len()].copy_from_slice(bytes);
+        self.read_past(pos, bytes.len());
+        Ok(bytes.len())
     }
 
-    /// Read through the page `FS_READ_MEMORY` lends. `None` when the driver
-    /// refuses to lend one for want of memory (`OUT_OF_MEMORY`) or at a bound
-    /// (`LIMIT` of the session's node, `TOO_MANY_OPEN`): the page is this
+    /// Read through the page `FS_READ_MEMORY` lends: how many bytes, 0 at or
+    /// past the file's end, where the driver lends none. A reply of another
+    /// shape than § Label 7 gives one is `InvalidData`, its caps deleted and
+    /// the cookie released, before anything is mapped or read. `None` when the
+    /// driver refuses to lend one for want of memory (`OUT_OF_MEMORY`) or at a
+    /// bound (`LIMIT` of the session's node, `TOO_MANY_OPEN`): the page is this
     /// process's to pay for, and an inline read needs none.
     fn read_frame(&self, buf: &mut [u8], pos: u64) -> io::Result<Option<usize>>
     {
@@ -2046,22 +2148,33 @@ impl NodeFile
             .map_err(|e| {
                 call_error(self.file_cap, e, "seraph fs: FS_READ_MEMORY ipc_call failed")
             })?;
-        match reply.label
-        {
-            fs_errors::SUCCESS =>
-            {}
-            fs_errors::OUT_OF_MEMORY | fs_errors::LIMIT | fs_errors::TOO_MANY_OPEN =>
+        let (memory_cap, memory_data_offset, bytes_valid) =
+            match fs_labels::read_memory_reply(&reply, cookie)
             {
-                return Ok(None);
-            }
-            _ => return Err(map_fs_error(&reply)),
-        }
-        let Some((memory_cap, memory_data_offset, bytes_valid)) =
-            self.checked_frame_reply(&reply, cookie)?
-        else
-        {
-            return Ok(Some(0));
-        };
+                Some(MemoryRead::Page { cap, at, len }) => (cap, at, len),
+                Some(MemoryRead::End) => return Ok(Some(0)),
+                None =>
+                {
+                    delete_reply_caps(&reply);
+                    return match reply.label
+                    {
+                        fs_errors::OUT_OF_MEMORY
+                        | fs_errors::LIMIT
+                        | fs_errors::TOO_MANY_OPEN => Ok(None),
+                        label =>
+                        {
+                            if label == fs_errors::SUCCESS
+                            {
+                                self.release_frame(cookie);
+                            }
+                            Err(refused_or_malformed(
+                                &reply,
+                                "seraph fs: malformed FS_READ_MEMORY reply",
+                            ))
+                        }
+                    };
+                }
+            };
 
         let range = self.map_frame(memory_cap, cookie)?;
         let va = range.va_start();
@@ -2071,11 +2184,11 @@ impl NodeFile
         for (i, byte) in buf[..copy_len].iter_mut().enumerate()
         {
             // SAFETY: VA is mapped read-only for one page and
-            // `checked_frame_reply` holds `memory_data_offset + bytes_valid
-            // <= PAGE_SIZE`, so `src + i` lies in the mapped page for every
-            // `i < copy_len <= bytes_valid`. The driver holds the page too and
-            // can write it, though the protocol has it fill a page again only
-            // once no mapping but its own remains
+            // `read_memory_reply` gives only a page whose `memory_data_offset +
+            // bytes_valid <= PAGE_SIZE`, so `src + i` lies in the mapped page
+            // for every `i < copy_len <= bytes_valid`. The driver holds the
+            // page too and can write it, though the protocol has it fill a page
+            // again only once no mapping but its own remains
             // (services/fs/docs/fs-driver-protocol.md § Label 7): volatile
             // reads keep a write that breaks that rule a defined read rather
             // than a data race.
@@ -2088,7 +2201,7 @@ impl NodeFile
         // call to memmgr.
         self.unmap_frame(memory_cap, range);
         self.release_frame(cookie);
-        self.pos.fetch_add(copy_len as u64, Ordering::Relaxed);
+        self.read_past(pos, copy_len);
         Ok(Some(copy_len))
     }
 
@@ -2157,49 +2270,7 @@ impl NodeFile
         }
     }
 
-    /// Validate an `FS_READ_MEMORY` success reply as wire input before the
-    /// client maps or slices anything. Returns the frame cap, the data offset
-    /// in it, and the valid byte count; `None` for end of file (no bytes and
-    /// no cap); or `InvalidData` for bytes without a cap, or a span the driver
-    /// should have bounded by the page tail (services/fs/docs/fs-driver-protocol.md
-    /// § Label 7) that runs past the one page the client maps. Every outcome
-    /// but the first deletes the reply's cap and releases `cookie`.
-    fn checked_frame_reply(
-        &self,
-        reply: &IpcMessage,
-        cookie: u64,
-    ) -> io::Result<Option<(u64, usize, usize)>>
-    {
-        let bytes_valid = reply.word(0) as usize;
-        let memory_data_offset = reply.word(2) as usize;
-        let memory_cap = reply.caps().first().copied();
-        let in_page = memory_data_offset
-            .checked_add(bytes_valid)
-            .is_some_and(|end| end <= PAGE_SIZE_USIZE);
-        match memory_cap
-        {
-            Some(cap) if bytes_valid != 0 && in_page =>
-            {
-                return Ok(Some((cap, memory_data_offset, bytes_valid)));
-            }
-            Some(cap) =>
-            {
-                let _ = syscall::cap_delete(cap);
-            }
-            None =>
-            {}
-        }
-        self.release_frame(cookie);
-        if bytes_valid == 0
-        {
-            return Ok(None);
-        }
-        Err(io::const_error!(
-            io::ErrorKind::InvalidData,
-            "seraph fs: FS_READ_MEMORY reply carries no frame or a span past its page",
-        ))
-    }
-
+    /// Give back the page lent as `cookie`, which this client has unmapped.
     fn release_frame(&self, cookie: u64)
     {
         let ipc_buf = crate::os::seraph::current_ipc_buf();
@@ -2208,7 +2279,11 @@ impl NodeFile
             .build();
         // SAFETY: ipc_buf is the registered IPC buffer. Failure is
         // non-fatal — the fs reclaims the page at this open's FS_CLOSE.
-        let _ = unsafe { deadline_call(self.file_cap, &msg, ipc_buf) };
+        if let Ok(reply) = unsafe { deadline_call(self.file_cap, &msg, ipc_buf) }
+        {
+            // A release is answered by its label alone.
+            delete_reply_caps(&reply);
+        }
     }
 
     pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize>
@@ -2250,25 +2325,21 @@ impl NodeFile
             return Err(io::Error::other("seraph fs: IPC buffer not registered"));
         }
 
-        // Compute the effective offset: append always lands at EOF; a
-        // racing extender may have moved EOF since the last position
-        // update, so we clamp pos up to the live size.
-        let offset = if self.append
+        // An append goes to the end of the file, which the driver finds.
+        let at = if self.append
         {
-            let cur_pos = self.pos.load(Ordering::Relaxed);
-            let cur_size = self.size.load(Ordering::Relaxed);
-            cur_pos.max(cur_size)
+            WriteAt::End
         }
         else
         {
-            self.pos.load(Ordering::Relaxed)
+            WriteAt::Offset(self.pos.load(Ordering::Relaxed))
         };
 
         // Hybrid: inline ≤ 504 bytes, frame path larger. Threshold is
         // the FS_WRITE IPC payload ceiling — see `WRITE_INLINE_THRESHOLD`.
-        let n = if buf.len() <= WRITE_INLINE_THRESHOLD
+        let (n, end) = if buf.len() <= WRITE_INLINE_THRESHOLD
         {
-            write_inline(self.file_cap, &self.size, offset, buf, ipc_buf)?
+            write_inline(self.file_cap, &self.size, at, buf, ipc_buf)?
         }
         else
         {
@@ -2278,16 +2349,14 @@ impl NodeFile
                 &self.write_frame,
                 self.aspace,
                 self.memmgr_ep,
-                offset,
+                at,
                 buf,
                 ipc_buf,
             )?
         };
 
-        // Advance position and extend live size if needed.
-        let new_offset = offset.saturating_add(n as u64);
-        self.pos.store(new_offset, Ordering::Relaxed);
-        let _ = self.size.fetch_max(new_offset, Ordering::Relaxed);
+        self.pos.store(end, Ordering::Relaxed);
+        let _ = self.size.fetch_max(end, Ordering::Relaxed);
         Ok(n)
     }
     pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize>
@@ -2302,29 +2371,27 @@ impl NodeFile
         Ok(0)
     }
 
+    /// Move the position. One before byte 0 or past `u64::MAX` is
+    /// `InvalidInput`, and an end the driver does not tell is its error: both
+    /// leave the position as it was.
     pub fn seek(&self, pos: SeekFrom) -> io::Result<u64>
     {
         let new = match pos
         {
-            SeekFrom::Start(o) => o,
-            SeekFrom::End(o) =>
-            {
-                let cur_size = self.size.load(Ordering::Relaxed) as i64;
-                cur_size.saturating_add(o).max(0) as u64
-            }
-            SeekFrom::Current(o) =>
-            {
-                let cur = self.pos.load(Ordering::Relaxed) as i64;
-                cur.saturating_add(o).max(0) as u64
-            }
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::End(by) => self.length()?.checked_add_signed(by),
+            SeekFrom::Current(by) => self.pos.load(Ordering::Relaxed).checked_add_signed(by),
         };
+        let new = new.ok_or_else(|| {
+            io::const_error!(
+                io::ErrorKind::InvalidInput,
+                "seraph fs: seek to a negative or overflowing position",
+            )
+        })?;
         self.pos.store(new, Ordering::Relaxed);
         Ok(new)
     }
-    pub fn size(&self) -> Option<io::Result<u64>>
-    {
-        Some(Ok(self.size.load(Ordering::Relaxed)))
-    }
+    pub fn size(&self) -> Option<io::Result<u64>> { Some(self.length()) }
     pub fn tell(&self) -> io::Result<u64> { Ok(self.pos.load(Ordering::Relaxed)) }
 }
 
@@ -2645,11 +2712,7 @@ fn remove_leaf(path: &Path, expected: NodeKind) -> io::Result<()>
     let reply = unsafe { deadline_call(split.parent_cap, &msg, ipc_buf) }
         .map_err(|e| call_error(split.parent_cap, e, "seraph fs: FS_REMOVE ipc_call failed"));
     release_split_parent(&split);
-    let reply = reply?;
-    if reply.label != fs_errors::SUCCESS
-    {
-        return Err(map_fs_error(&reply));
-    }
+    let ([], []) = take_reply(&reply?, "seraph fs: malformed FS_REMOVE reply")?;
     Ok(())
 }
 
@@ -2670,21 +2733,9 @@ pub fn mkdir(path: &Path) -> io::Result<()>
         .map_err(|e| call_error(split.parent_cap, e, "seraph fs: FS_MKDIR ipc_call failed"));
     release_split_parent(&split);
     let reply = reply?;
-    // Taken whole or not at all, every cap of a reply not taken deleted
-    // (`ipc::reply`); a refusal's label is read for its error after that.
-    match ipc::reply::take::<1, 1>(&reply, &[])
-    {
-        Ok((_, [cap])) =>
-        {
-            let _ = syscall::cap_delete(cap);
-            Ok(())
-        }
-        Err(_) if reply.label != fs_errors::SUCCESS => Err(map_fs_error(&reply)),
-        Err(_) => Err(io::const_error!(
-            io::ErrorKind::Other,
-            "seraph fs: malformed FS_MKDIR reply",
-        )),
-    }
+    let ([_kind], [cap]) = take_reply(&reply, "seraph fs: malformed FS_MKDIR reply")?;
+    let _ = syscall::cap_delete(cap);
+    Ok(())
 }
 
 /// Rename an entry within a single directory. Cross-directory rename
@@ -2712,17 +2763,11 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()>
         }
     };
 
-    // Same-parent enforcement. We compare cap slot ids: if both were
-    // walked from the same anchor with no intermediate split (i.e.
-    // both `parent_owned=false`) the anchors match by construction;
-    // when both are owned they are distinct freshly-derived sub-caps
-    // even if the path components are identical, so we cannot
-    // syntactically compare them. Instead use the source path strings.
-    let src_str = from.to_str().unwrap_or("");
-    let dst_str = to.to_str().unwrap_or("");
-    let src_parent = src_str.rsplitn(2, '/').nth(1).unwrap_or("");
-    let dst_parent = dst_str.rsplitn(2, '/').nth(1).unwrap_or("");
-    if src_parent != dst_parent
+    // Same-parent enforcement: the request goes to the source's parent alone,
+    // so the destination's must be the same directory. Each walk derives a cap
+    // of its own, so the walks are compared, not the caps: one directory
+    // reached by two ways is refused too.
+    if !src.same_walk(&dst)
     {
         release_split_parent(&src);
         release_split_parent(&dst);
@@ -2761,11 +2806,7 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()>
         .map_err(|e| call_error(src.parent_cap, e, "seraph fs: FS_RENAME ipc_call failed"));
     release_split_parent(&src);
     release_split_parent(&dst);
-    let reply = reply?;
-    if reply.label != fs_errors::SUCCESS
-    {
-        return Err(map_fs_error(&reply));
-    }
+    let ([], []) = take_reply(&reply?, "seraph fs: malformed FS_RENAME reply")?;
     Ok(())
 }
 
@@ -2843,11 +2884,7 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()>
     let reply = unsafe { deadline_call(split.parent_cap, &msg, ipc_buf) }
         .map_err(|e| call_error(split.parent_cap, e, "seraph fs: FS_REMOVE ipc_call failed"));
     release_split_parent(&split);
-    let reply = reply?;
-    if reply.label != fs_errors::SUCCESS
-    {
-        return Err(map_fs_error(&reply));
-    }
+    let ([], []) = take_reply(&reply?, "seraph fs: malformed FS_REMOVE reply")?;
     Ok(())
 }
 
@@ -2904,10 +2941,7 @@ fn drain_dir_recursive(dir_cap: u64, ipc_buf: *mut u64) -> io::Result<()>
         // SAFETY: ipc_buf is the registered IPC buffer.
         let reply = unsafe { deadline_call(dir_cap, &msg, ipc_buf) }
             .map_err(|e| call_error(dir_cap, e, "seraph fs: FS_REMOVE ipc_call failed"))?;
-        if reply.label != fs_errors::SUCCESS
-        {
-            return Err(map_fs_error(&reply));
-        }
+        let ([], []) = take_reply(&reply, "seraph fs: malformed FS_REMOVE reply")?;
         idx = 0;
     }
 }
@@ -3018,7 +3052,8 @@ pub fn stat(path: &Path) -> io::Result<FileAttr>
     attr
 }
 
-/// `NS_STAT` against the node cap `node_cap`: its size, kind and mtime.
+/// `NS_STAT` against `node_cap`, a node cap or an open cap: the node's size,
+/// kind and mtime.
 fn node_stat(node_cap: u64, ipc_buf: *mut u64) -> io::Result<FileAttr>
 {
     let msg = IpcMessage::new(ns_labels::NS_STAT);

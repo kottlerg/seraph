@@ -110,17 +110,9 @@ pub(crate) fn forget_open(open_cap: u64)
     opens().remove(&open_cap);
 }
 
-/// The open caps noted and not forgotten: a copy, so the caller's IPC runs with
-/// the lock free.
-pub(crate) fn open_caps() -> Vec<u64>
-{
-    opens().iter().copied().collect()
-}
-
-/// Keep `open_cap`, an open cap whose `FS_CLOSE` the dropping thread could
-/// not send, for [`close_unclosed`] to close. When the list cannot grow, the
-/// cap is deleted and the open left to its session, which ends with the
-/// process.
+/// Keep `open_cap`, an open cap whose `FS_CLOSE` the dropping thread could not
+/// send, for [`close_unclosed`] to close. When the list cannot grow, the cap is
+/// deleted and the open left to its session, which ends with the process.
 pub(crate) fn keep_unclosed(open_cap: u64)
 {
     let mut kept = unclosed();
@@ -133,13 +125,55 @@ pub(crate) fn keep_unclosed(open_cap: u64)
     let _ = syscall::cap_delete(open_cap);
 }
 
-/// The time one drain of the kept closes ([`close_unclosed`]) may take. A
-/// close is kept because its driver did not answer within a thread's call
-/// deadline, so a drain is bounded of its own, whatever the draining thread's
-/// deadline: a thread with none, opening a file on another driver or exiting,
-/// does not wait without limit on a driver that may never answer. A tuning
-/// value, far above a driver's time to answer an `FS_CLOSE`.
+/// The time one drain may take: of the kept closes ([`close_unclosed`]), and of
+/// the opens an exiting process leaves ([`close_noted`]). A close is kept
+/// because its driver did not answer within a thread's call deadline, and an
+/// exiting process's drivers may be as silent, so a drain is bounded of its
+/// own, whatever the draining thread's deadline: a thread with none, opening a
+/// file on another driver or exiting, does not wait without limit on a driver
+/// that may never answer. A tuning value, far above a driver's time to answer
+/// an `FS_CLOSE`.
 const KEPT_CLOSE_DRAIN: Duration = Duration::from_millis(50);
+
+/// Send `FS_CLOSE` on `cap` as part of the drain that began at `started`,
+/// within what is left of [`KEPT_CLOSE_DRAIN`] and of the calling thread's call
+/// deadline, and delete every cap its reply carries: whether the call ended
+/// otherwise than at that bound. `ipc_buf` is the registered IPC buffer page.
+fn close_within(cap: u64, started: Instant, ipc_buf: *mut u64) -> bool
+{
+    let drain_left = KEPT_CLOSE_DRAIN.saturating_sub(started.elapsed());
+    let left = call_time_left().map_or(drain_left, |left| left.min(drain_left));
+    let close = IpcMessage::new(fs_labels::FS_CLOSE);
+    // SAFETY: the caller passes the registered IPC buffer page.
+    match unsafe { ipc::ipc_call_within(cap, &close, ipc_buf, Some(left)) }
+    {
+        Ok(reply) =>
+        {
+            // A close is answered by its label alone.
+            super::delete_reply_caps(&reply);
+            true
+        }
+        Err(code) => code != SyscallError::WouldBlock as i64,
+    }
+}
+
+/// Send `FS_CLOSE` on each open cap noted and not forgotten, for the exit hook,
+/// within [`KEPT_CLOSE_DRAIN`] for all of them. The caps are copied out first,
+/// so the calls run with the lock free. One the bound stopped is left to the
+/// driver, which releases the open with its session once this process is gone.
+pub(crate) fn close_noted(ipc_buf: *mut u64)
+{
+    if ipc_buf.is_null()
+    {
+        return;
+    }
+    let noted: Vec<u64> = opens().iter().copied().collect();
+    let started = Instant::now();
+    for cap in noted
+    {
+        let _ = close_within(cap, started, ipc_buf);
+    }
+}
 
 /// Send `FS_CLOSE` on each open cap [`keep_unclosed`] kept, within
 /// [`KEPT_CLOSE_DRAIN`] for the whole drain and the calling thread's call
@@ -160,14 +194,9 @@ pub(crate) fn close_unclosed(ipc_buf: *mut u64)
     {
         return;
     }
-    let close = IpcMessage::new(fs_labels::FS_CLOSE);
     let started = Instant::now();
     pending.retain(|&(cap, _)| {
-        let drain_left = KEPT_CLOSE_DRAIN.saturating_sub(started.elapsed());
-        let left = call_time_left().map_or(drain_left, |left| left.min(drain_left));
-        // SAFETY: the caller passes the registered IPC buffer page.
-        let sent = unsafe { ipc::ipc_call_within(cap, &close, ipc_buf, Some(left)) };
-        if sent.err() == Some(SyscallError::WouldBlock as i64)
+        if !close_within(cap, started, ipc_buf)
         {
             return true;
         }

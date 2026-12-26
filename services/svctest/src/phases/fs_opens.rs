@@ -17,7 +17,7 @@ use ipc::{fs_labels, ns_labels};
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{
     fs_close, fs_open, fs_open_in, fs_read_bytes, fs_read_memory, fs_release_memory, fs_remove,
-    fs_session, second_open_cap_refused, svctest_dir_cap,
+    fs_session, opens_append_and_stat, second_open_cap_refused, svctest_dir_cap,
 };
 use crate::ipc_util::gate::driver_gate;
 use crate::ipc_util::ns::{ns_lookup, ns_stat};
@@ -72,7 +72,8 @@ fn cap_live(cap: u64) -> bool
 /// revoked and the other's is not, and the other can still release its own
 /// page. The closed open's cap then names no open, even once a new open
 /// reuses its table index. A node cap refuses the labels of an open, and an
-/// open cap refuses `NS_*` and `FS_OPEN`.
+/// open cap refuses `FS_OPEN` and every `NS_*` label but `NS_STAT`. Appends and
+/// `NS_STAT` on two opens ([`opens_append_and_stat`]) come last.
 pub fn fs_close_isolates_opens_phase(_: &Caps)
 {
     const COOKIE_A: u64 = 0xA1;
@@ -124,9 +125,12 @@ pub fn fs_close_isolates_opens_phase(_: &Caps)
     second_open_cap_refused(node, "fatfs", phase, ipc_buf);
     let on_open = driver_gate(b, "fatfs", phase);
     on_open.refuses_wrong_kind(fs_labels::FS_OPEN);
-    on_open.refuses_wrong_kind(ns_labels::NS_STAT);
+    on_open.refuses_wrong_kind(ns_labels::NS_LOOKUP);
+    on_open.refuses_wrong_kind(ns_labels::NS_READDIR);
     // An open cap never carries MUTATE_DIR; the kind is checked first.
     on_open.refuses_wrong_kind(fs_labels::FS_CREATE);
+
+    opens_append_and_stat(svctest, "fatfs", phase, ipc_buf);
 
     for cap in [page_a, page_b, page_c]
     {

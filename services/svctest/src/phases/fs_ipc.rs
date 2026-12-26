@@ -121,10 +121,16 @@ pub fn phases_pre_relative() -> &'static [Phase]
 /// TCG-emulated arches affects subsequent phases.
 pub fn relative_only() -> &'static [Phase]
 {
-    &[Phase {
-        name: "fs_open_relative",
-        run: fs_open_relative_phase,
-    }]
+    &[
+        Phase {
+            name: "fs_open_relative",
+            run: fs_open_relative_phase,
+        },
+        Phase {
+            name: "std_rename_anchors",
+            run: std_rename_anchors_phase,
+        },
+    ]
 }
 
 pub fn fs_open_phase(_: &Caps)
@@ -1252,6 +1258,33 @@ pub fn fs_open_relative_phase(_: &Caps)
     // The cwd svctest starts with, on the data partition, which the unmount
     // phases rely on.
     super::unmount::set_cwd_to_owners();
+}
+
+/// `std::fs::rename` stays within one directory: a relative and an absolute
+/// name of one component each have an empty parent text but name different
+/// directories, so the rename is refused and moves nothing. A repeated
+/// separator names no other directory.
+pub fn std_rename_anchors_phase(_: &Caps)
+{
+    const DIR: &str = "/data/owners/svctest";
+    let kept = format!("{DIR}/anchored.bin");
+    std::fs::write(&kept, b"anchored").expect("std_rename_anchors: seed");
+    std::env::set_current_dir(DIR).expect("std_rename_anchors: set_current_dir");
+    let refused = std::fs::rename("anchored.bin", "/anchored2.bin");
+    super::unmount::set_cwd_to_owners();
+    assert_eq!(
+        refused.map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::InvalidInput),
+        "std_rename_anchors: a rename from the current directory to the root's"
+    );
+    assert_eq!(
+        std::fs::read(&kept).expect("std_rename_anchors: the source is gone"),
+        b"anchored"
+    );
+    let moved = format!("{DIR}/anchored2.bin");
+    std::fs::rename(format!("{DIR}//anchored.bin"), &moved)
+        .expect("std_rename_anchors: a rename whose source path repeats a separator");
+    std::fs::remove_file(&moved).expect("std_rename_anchors: cleanup");
 }
 
 /// A name that needs an LFN run, created in a fresh directory whose

@@ -1143,10 +1143,12 @@ other client's SEND is gone, a client opened before and started after holds no S
 opened after holds none ([sessiond](../sessiond/README.md) § Server endpoints;
 `src/phases/session_endpoints.rs`). An operator session's leader writes a file in `/temp`, in
 `/scratch` and in `/runtime` through its `write`, reads each back, and each tree lists its own file
-alone; the `/temp` file removed reads as missing. The roots of the three trees, walked to from the
-view's root, serve a directory while the session runs and none answers `NS_STAT` within 5 s of its
-end. A session of the `scratch` profile, `persist = none`, writes and reads back `/files/kept`, and
-a second session of it reads it as missing: its owner storage is its view's, in memory
+alone; the `/temp` file removed reads as missing. On `/temp`, two opens and two `std::fs::File`s of
+one file append in turn with no byte lost, and each sees the length the other's writes made; an open
+of an app's file answers `NS_STAT` as the file does. The roots of the three trees, walked to from
+the view's root, serve a directory while the session runs and none answers `NS_STAT` within 5 s of
+its end. A session of the `scratch` profile, `persist = none`, writes and reads back `/files/kept`,
+and a second session of it reads it as missing: its owner storage is its view's, in memory
 ([viewd](../viewd/docs/tmpfs.md); `src/phases/session_scratch.rs`). A session of `keep-client`,
 whose profile uses the endpoint `echo` of `app-server` (an app-led server,
 `leader = app test.seraph.server server`, which admits it by its own `clients`, restarted once, its
@@ -1276,6 +1278,9 @@ unmatched token falls through to the normal run.
 | `exit-fault-child`          | `process_tree` | `process_tree_end_posted_once` (one post)  |
 | `logd-name-probe-child`     | `logd_restart` | `logd_restart` (named-sender refusals)      |
 | `session-files-child`       | `fs_std`       | `std_files_in_one_session` (fake fs)        |
+| `silent-close-child`        | `fs_std`       | `std_exit_past_silent_driver` (fake fs)     |
+| `one-file-child`            | `fs_std`       | `sessiond_operator` (`/temp` of a session)  |
+| `write-child`               | `fs_std`       | `std_frame_write_interrupted` (fake fs)     |
 | `open-reclaim-child`        | `fs_opens`     | `fs_reclaims_dead_opens` (killed client)    |
 | `session-undeliverable-child` | `fs_opens` | `fs_reclaims_dead_opens` (failed session reply) |
 | `read-undeliverable-child` | `fs_opens` | `fs_reclaims_dead_opens` (failed memory-cap read replies) |

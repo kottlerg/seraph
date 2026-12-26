@@ -90,16 +90,18 @@ if that fails), registers the process for memmgr's memory-pressure signal, and t
 slot reserve ([§ CSpace slot headroom](#cspace-slot-headroom)), and, when the page carries a
 pager and the image is `ET_DYN`, registers the main-thread stack's demand-growth range
 ([§ Bootstrap-cross-boundary VAs](#bootstrap-cross-boundary-vas)). Last it runs the
-rustc-synthesised `main`, which drives `std::rt::lang_start` and the binary's idiomatic
-`fn main()`; when `main` returns, `_start` sends `FS_CLOSE` for every `std::fs::File` still open,
-and for every open of a `File` dropped past its thread's call deadline (§ Call deadline),
-closes the stdio pipes, and exits the process with its return code. `std::process::exit` runs the
-same two steps before its exit syscall, so the fs driver drops the opens of `File`s the process
-never drops ([services/fs/docs/fs-driver-protocol.md](../../services/fs/docs/fs-driver-protocol.md)
-§ Label 18). A crash or a kill runs neither, and sends no `FS_CLOSE`. Each open is made in the
-process's session with its driver, whose liveness cap the process's `CSpace` takes with it, so the
-driver releases such an open when it ends the session at the sweep memmgr's signal of the process's
-death starts (§ Filesystem sessions).
+rustc-synthesised `main`, which drives `std::rt::lang_start` and the binary's idiomatic `fn main()`;
+when `main` returns, `_start` sends `FS_CLOSE` for every open of a `File` dropped past its thread's
+call deadline (§ Call deadline), then for every `std::fs::File` still open, each group within
+`KEPT_CLOSE_DRAIN` (50 ms) as a whole, so an exit does not wait on a driver that does not answer,
+and leaves an open whose close did not fit to its session's end; it then closes the stdio pipes, and
+exits the process with its return code. `std::process::exit` runs the same two steps before its exit
+syscall, so the fs driver drops the opens of `File`s the process never drops
+([services/fs/docs/fs-driver-protocol.md](../../services/fs/docs/fs-driver-protocol.md) § Label 18).
+A crash or a kill runs neither, and sends no `FS_CLOSE`. Each open is made in the process's session
+with its driver, whose liveness cap the process's `CSpace` takes with it, so the driver releases
+such an open when it ends the session at the sweep memmgr's signal of the process's death starts (§
+Filesystem sessions).
 
 `std::os::seraph::StartupInfo` is std's own type, not a re-export of `process_abi::StartupInfo`
 (which only memmgr's bespoke runtime constructs); a binary reads it through
@@ -679,6 +681,35 @@ only in a session, which names that node
 `std::os::seraph::fs::session_for(node_cap)` returns a SEND-only copy of the process's session cap
 with the driver of `node_cap`, starting the session as `File::open` would, for a client that sends
 `FS_OPEN` itself.
+
+---
+
+## Files
+
+A `std::fs::File` holds the open cap of one open and no other cap of its file, and shares the file
+with every other open of it, in this process and others. What the file holds is the driver's to say,
+so nothing here depends on what a `File` saw earlier:
+
+- **Length.** `File::metadata`, a seek from the end and `stream_len` ask the driver, with `NS_STAT`
+  on the open cap, each time. The open needs `STAT` for them: without it they fail
+  `PermissionDenied`, and no older length stands in. Reads and writes need no length. The one a
+  `File` keeps only chooses the request of a read below it, inline for a short rest and a lent page
+  otherwise; a read at or past it asks the driver all the same, whose answer of no bytes is the end
+  of the file.
+- **Append.** Each write of a `File` opened with `append` is an append of the protocol ([Filesystem
+  Driver Protocol](../../services/fs/docs/fs-driver-protocol.md) § Label 4), which the driver places
+  at the file's end, and the position moves to the end the reply gives. A write longer than a page
+  is several appends, between which another writer's bytes can lie.
+- **Position.** `set_len(0)` leaves it where it was. A seek to a position before byte 0 or past
+  `u64::MAX` fails `InvalidInput` and moves nothing. `set_len` of any other length is unsupported.
+- **Truncating open.** An open with `truncate` sends `FS_TRUNCATE` whatever length the walk read,
+  since the file can have grown after it; only a file the open itself created or opened in the one
+  request, whose reply gives no bytes, needs none.
+- **Rename.** `rename` stays within one directory: it refuses `InvalidInput` a source and a
+  destination whose parents are not one path from one starting directory, the root or the working
+  directory.
+- **Replies.** A reply is taken whole or not at all: one with other words or capabilities than its
+  request's success carries is `InvalidData`, and every capability of a reply not taken is deleted.
 
 ---
 

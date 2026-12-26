@@ -21,7 +21,10 @@ use std::time::Instant;
 use svctest_fixtures::apps::LEADER_APP;
 
 use super::sessiond::{POLL, ROOT_DEATH_WAIT, Session, answers, hold_roots, serves_a_directory};
-use crate::ipc_util::fs::second_open_cap_refused;
+use crate::ipc_util::fs::{
+    dead_open_refuses_stat, fs_close, fs_open, opens_append_and_stat, second_open_cap_refused,
+};
+use crate::ipc_util::ns::{ns_lookup, ns_readdir, ns_stat};
 
 /// The services layer's profile whose sessions keep their owner's storage in
 /// memory (`rootfs/system/config/sessiond/tests/scratch.profile`).
@@ -61,7 +64,40 @@ fn second_open_caps_refused(view: u64, tree: u64, phase: &str)
         .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of apps/{LEADER_APP} replied {e:#x}"));
     second_open_cap_refused(tree, "the view's tree server", phase, ipc_buf);
     second_open_cap_refused(app, "the view's app server", phase, ipc_buf);
+    app_open_stats(app, phase, ipc_buf);
     for cap in [apps, app]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// Check `NS_STAT` on an open of the first file the app tree `app` lists: what
+/// it answers on the file's node, and `NotFound` once the open is closed.
+fn app_open_stats(app: u64, phase: &str, ipc_buf: *mut u64)
+{
+    let file = namespace_protocol::NodeKind::File as u64;
+    let name = (0..)
+        .map_while(|at| ns_readdir(app, at, ipc_buf).expect("NS_READDIR on an app tree"))
+        .find_map(|(kind, name)| (kind == file).then_some(name))
+        .unwrap_or_else(|| panic!("{phase}: the app tree lists no file"));
+    let rights = u64::from(namespace_protocol::NamespaceRights::ALL.raw());
+    let (node, _, size) = ns_lookup(app, &name, rights, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of an app's file replied {e:#x}"));
+    let open = fs_open(node, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: FS_OPEN of an app's file replied {e:#x}"));
+    let stat = ns_stat(open, ipc_buf);
+    assert_eq!(
+        stat,
+        ns_stat(node, ipc_buf),
+        "{phase}: an app file's NS_STAT"
+    );
+    assert!(
+        stat.is_ok_and(|(len, _, kind)| len == size && kind == file),
+        "{phase}: NS_STAT on an open of an app's file of {size} bytes replied {stat:?}"
+    );
+    assert_eq!(fs_close(open, ipc_buf), ipc::fs_errors::SUCCESS);
+    dead_open_refuses_stat(open, "the view's app server", phase, ipc_buf);
+    for cap in [open, node]
     {
         let _ = syscall::cap_delete(cap);
     }
@@ -73,8 +109,11 @@ fn second_open_caps_refused(view: u64, tree: u64, phase: &str)
 ///   `/scratch` and one in `/runtime`, and each tree lists its own file
 ///   alone, so no tree is another's directory; the `/temp` file removed
 ///   reads as missing;
-/// - the server of these trees, and the one of the view's app trees, each refuse
-///   an `FS_OPEN` that carries a second capability;
+/// - the server of these trees, and the one of the view's app trees, each
+///   refuse an `FS_OPEN` that carries a second capability, and each answers
+///   `NS_STAT` on an open;
+/// - two opens and two `File`s of one file in `/temp` append in turn and see
+///   each other's changes, as on fatfs;
 /// - the root of each tree, walked to from the view's root, serves a
 ///   directory while the session runs, and none answers once the session
 ///   has ended: sessiond revoked the original of the view service's tmpfs
@@ -106,6 +145,8 @@ fn trees_apart(operator: u64, phase: &str)
         cap
     });
     second_open_caps_refused(view, roots[0], phase);
+    opens_append_and_stat(roots[0], "the view's tree server", phase, ipc_buf);
+    super::fs_std::files_of_one_file_in(roots[0], phase);
     let _ = syscall::cap_delete(view);
     run(
         &mut session,

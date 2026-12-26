@@ -526,7 +526,7 @@ zero.
 | `caps[17]` | `devmgr.class.hwrng-deny` | drivers deny phase: an `hwrng` class SEND without the driver's rights |
 | `caps[18]` | `memmgr.swap` (`SEND\|GRANT`) | `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases: memmgr's swap labels, as a second swap client beside swapd, registering nothing, over a RAM slot store |
 | `caps[19]` | `devmgr.class.rtc` | `rtc_create_retry` phase: the `rtc` class SEND, on which it waits for devmgr to serve the RTC driver its create retry started; drivers request-gate phase: its RTC case |
-| `caps[20]` | `svcmgr.grant` | `svcmgr_gate` phase: svcmgr's gate refuses `QUERY_ENDPOINT` of a wrong shape through it; svcmgr stray-cap phase: the `SEND\|GRANT` on svcmgr's service endpoint, under the published `svcmgr` SEND's badge, on which it sends requests that carry caps |
+| `caps[20]` | `svcmgr.grant` | `svcmgr_gate` phase: svcmgr's gate refuses `QUERY_ENDPOINT` of a wrong shape through it; svcmgr stray-cap phase: the `SEND\|GRANT` on svcmgr's service endpoint, under the published `svcmgr` SEND's badge, on which it sends requests that carry caps; `svcmgr_worker_fault_restart` phase: the call it lets expire, whose cap shows that svcmgr never received it |
 | `caps[21]` | `crashd.core` (`SEND\|GRANT`) | `crashd_gate` phase: crashd's gate refuses `LIVE_CORE` of a wrong shape through it, caps deleted; `crashd_live_core` phase: `LIVE_CORE` of `crashme live`, `crashme live-no-core` and `crashme live-declare`; zero in a boot that stages no crashd |
 | `caps[22]` | `logd.flush`      | `logd_flush` phase: checks logd's flush barrier; `logd_gate` phase: the refusals of logd's request gate on it; `logd_sinks` phase: waits on it before its framebuffer cases, before its serial case and after it; `logd_flood` phase: its probe waits on it for room in its hold window, beside `SINK_LIST` on `caps[24]`; svcmgr seed-only check |
 | `caps[23]` | `logd.follow` (`SEND\|GRANT`) | `logd_follow` phase: `LOG_FOLLOW_AUTHORITY`-badged cap on the master log endpoint; fills the external sinks' subscription pool beside the subscription logdisk holds, requires one more refused `QUERY_FULL`, and a subscription accepted once logd has ended one whose token was deleted; svcmgr seed-only check |
@@ -956,8 +956,11 @@ The `svcmgr_worker_fault_restart` phase skips when the staged fixture set does n
 instance's nonce with `PROBE_INSTANCE`, sends `PROBE_FAULT_WORKER` so a worker thread of the fixture
 faults, and requires a different nonce from the instance svcmgr restarts, within 30 s
 ([crasher](../fixtures/service-modes/README.md#crasher)). Before the fault it sends svcmgr a request
-that expires unreceived, while threads at svcmgr's level hold every CPU, so svcmgr's next receive
-finds nothing queued and must return to the wait set that reports the death.
+through `svcmgr.grant` that expires unreceived, while two threads at svcmgr's level spin on every
+CPU, so a woken svcmgr waits out a whole time slice of one of them, past the call's 1 ms. The
+request carries a cap, still svctest's after the expiry, which shows that svcmgr never received it.
+svcmgr's next receive so finds nothing queued and must return to the wait set that reports the
+death.
 
 The `svcmgr_boot_death` phase skips when the staged fixture set does not declare `crasher-boot`;
 declared, it fails if `crasher.boot` is not published within 10 s. It checks that svcmgr routes the

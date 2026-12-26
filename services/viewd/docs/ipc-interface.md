@@ -439,13 +439,17 @@ the means to read the leader's app. sessiond mints the installer on its session 
 | cap[0] | The view installer (`procmgr_labels::VIEW_INSTALLER`) |
 | cap[1] | The leader's launcher handle, narrowed to `LAUNCHER_RIGHT_QUERY` alone |
 
-A request with any other cap count is refused by the gate. On cap[1] the view service reads
-procmgr's record of the leader's app (`QUERY_IDENTITY`), never sessiond's word, maps it to an app of
-the view as a launch does, and reads the entry's manifest under the recorded seal: the session view
-then serves the leader its app's own storage as its entry declares it ([view.md](view.md) § The
-tree). With `INIT`'s `VIEW_SERVER`, the view service also composes here the holdings the server's
-session view holds from then on, the leader's entry's asks granted by the session's rules within
-the whole session ([view.md](view.md) § The tree).
+A request with any other cap count is refused by the gate. The kernel first confirms that both caps
+are on procmgr's endpoint (`SYS_ENDPOINT_IDENTIFY`): cap[0], which procmgr mints with the right to
+be the key of that question, against the procmgr capability procmgr gave the view service at its
+creation, then cap[1] against cap[0]. So no call waits on a server the sender chose, and the record
+is procmgr's. On cap[1] the view service then reads procmgr's record of the leader's app
+(`QUERY_IDENTITY`), never sessiond's word, maps it to an app of the view as a launch does, and reads
+the entry's manifest under the recorded seal: the session view then serves the leader its app's own
+storage as its entry declares it ([view.md](view.md) § The tree). With `INIT`'s `VIEW_SERVER`, the
+view service also composes here the holdings the server's session view holds from then on, the
+leader's entry's asks granted by the session's rules within the whole session
+([view.md](view.md) § The tree).
 
 The view service answers within `ADOPT_DEADLINE_MS` (50 s) of the start of its answer: each call
 it makes is bounded by what remains of it, and a call the deadline ends fails the request
@@ -459,7 +463,7 @@ Reply `SUCCESS` with no word and no cap. cap[1] is deleted on every path.
 | `INVALID_ARGUMENT` | The instance does not decode or is not of the entry-name form; the installer is deleted |
 | `NOT_INIT` | No `INIT` has composed the view; the installer is deleted |
 | `ALREADY_ADOPTED` | An installer was adopted already; the installer is deleted |
-| `NOT_ADMITTED` | procmgr recorded no app identity for the leader, or no set row of the session maps it; the installer is deleted |
+| `NOT_ADMITTED` | A cap is not on procmgr's endpoint, or cap[0] cannot be the key; procmgr recorded no app identity for the leader, or no set row of the session maps it; the installer is deleted |
 | `MANIFEST_REFUSED` | As for `LAUNCH_VIEW`; the installer is deleted |
 | `LIMIT` | The groups of the leader's app do not fit the session's `GROUPS_HELD_MAX` (256); the installer is deleted |
 | `IO_ERROR` | A call to procmgr or a read failed or ran past the deadline; the installer is deleted |

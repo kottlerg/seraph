@@ -347,12 +347,14 @@ service executes as built, since procmgr verified it.
   its launcher handle before the kernel confirms, through the view service's installer
   (`SYS_ENDPOINT_IDENTIFY`), that the handle is on procmgr's endpoint, and only then has procmgr
   narrow it and confirm on the installer that the child is one of the leader's tree not yet started,
-  so no request holds the request endpoint's thread on a server its caller chose, and a launch
-  view's calls through a forwarded entry and walks are admitted by job and in all, so no job holds
-  the leader's thread ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Threads); a
-  job's launch views and the processes observed for it are bounded by a share of its own
-  (`PROCESSES_PER_JOB`), so no job's processes refuse another job's launch or the leader's; a launch
-  beyond its job's ceiling is referred to the leader without holding a thread, a `TICKET`
+  and an `ADOPT_LEADER` makes none on either of its handles before the kernel confirms the installer
+  against the procmgr capability the view service was created with, and the leader's handle against
+  the installer, so no request holds the request endpoint's thread on a server its caller chose, and
+  a launch view's calls through a forwarded entry and walks are admitted by job and in all, so no
+  job holds the leader's thread ([services/viewd/docs/view.md](../services/viewd/docs/view.md)
+  § Threads); a job's launch views and the processes observed for it are bounded by a share of its
+  own (`PROCESSES_PER_JOB`), so no job's processes refuse another job's launch or the leader's; a
+  launch beyond its job's ceiling is referred to the leader without holding a thread, a `TICKET`
   reads only its own job's and view's tickets, and a job holds `REFERRALS_PER_JOB` (4) tickets at
   most, so no job fills the leader's queue, while the one capability a referral keeps of its caller,
   a Notification's notify right alone, checked by `cap_info`, is only sent to, without blocking; a

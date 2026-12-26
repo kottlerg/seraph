@@ -8,7 +8,8 @@
 //! (`READ_APP_FILE`), the install of the child's view (`INSTALL_VIEW`), its
 //! job badge and named capabilities among it, and the observer of its end
 //! (`OBSERVE`). The kernel confirms that the handle the launcher passed is
-//! procmgr's before any call on it, and every round names the child by a
+//! procmgr's before any call on it, as it confirms that the view installer
+//! sessiond handed over is ([`check_adoption`]), and every round names the child by a
 //! handle of the view service's own ([`Child`]). A call on either is bounded
 //! by `walk::CALL_TIMEOUT_MS` (`walk::call_left`). Under the call deadline of
 //! an `ADOPT_LEADER`'s answer every call of these is bounded by what remains
@@ -34,6 +35,32 @@ pub(super) struct Identity
     pub(super) entry: Vec<u8>,
     /// The record's flags (`procmgr_labels::IDENTITY_FLAGS`).
     pub(super) flags: u64,
+}
+
+/// Check that `installer` and `query`, the capabilities of an
+/// `ADOPT_LEADER`, are both on procmgr's endpoint, before a call on either:
+/// the kernel compares `installer`, which procmgr mints with the right to be
+/// a key (`RIGHTS_EP_IDENTIFY`), with the procmgr capability procmgr itself
+/// gave the view service at its creation, then `query` with `installer`. The
+/// record `query` is asked for is then procmgr's, and every later check
+/// against the installer ([`Child::of`]) one against procmgr.
+///
+/// # Errors
+///
+/// `NOT_ADMITTED` for a capability on another endpoint, and for an
+/// `installer` that is no key, logged.
+pub(super) fn check_adoption(installer: u64, query: u64) -> Result<(), u64>
+{
+    if [startup_info().procmgr_endpoint, query]
+        .into_iter()
+        .all(|cap| syscall::endpoint_identify(installer, cap) == Ok(true))
+    {
+        return Ok(());
+    }
+    std::os::seraph::log!(
+        warn: "adopt: the installer or the leader's handle is not procmgr's"
+    );
+    Err(viewd_errors::NOT_ADMITTED)
 }
 
 /// Delete each of `caps`, a reply's, which no caller keeps.

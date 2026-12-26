@@ -259,7 +259,8 @@ pub const LAUNCH_VIEW: u64 = 5;
 /// `SUCCESS` with no word and no cap. `INVALID_ARGUMENT` for a request
 /// [`decode_adopt`] refuses or an instance that is not of the entry-name
 /// form, `NOT_INIT` before [`INIT`], `ALREADY_ADOPTED` for a second,
-/// `NOT_ADMITTED` for a handle procmgr does not answer on or for a leader
+/// `NOT_ADMITTED` for an installer or a handle that is not on procmgr's
+/// endpoint, for a handle procmgr does not answer on or for a leader
 /// it records an app of that no set row of the session maps, `LIMIT` for
 /// an app whose groups do not fit the session's table, and
 /// `MANIFEST_REFUSED` and `IO_ERROR` as for [`LAUNCH_VIEW`]'s manifest.

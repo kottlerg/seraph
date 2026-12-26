@@ -742,7 +742,7 @@ pub(crate) fn adopt_leader(
     {
         return Err(viewd_errors::INVALID_ARGUMENT);
     };
-    let outcome = adopted(viewd, admitted, query, ipc_buf)
+    let outcome = adopted(viewd, admitted, [installer, query], ipc_buf)
         .and_then(|adopted| viewd.launches().adopt(installer, adopted));
     let _ = syscall::cap_delete(query);
     if outcome.is_err()
@@ -754,13 +754,14 @@ pub(crate) fn adopt_leader(
 
 /// What the `ADOPT_LEADER` `admitted` hands over beside its installer:
 /// its instance, and the leader's own app, read on the launcher handle
-/// `query` its request carries; in a server session, what its view holds,
+/// `query` its request carries, once the kernel confirms it and `installer`
+/// procmgr's (`calls::check_adoption`); in a server session, what its view holds,
 /// composed from the leader's entry before the leader runs
 /// (`viewd_compose::launch::server_view`).
 fn adopted(
     viewd: &Viewd,
     admitted: &Admitted<'_, ViewOp>,
-    query: u64,
+    [installer, query]: [u64; 2],
     ipc_buf: *mut u64,
 ) -> Result<(Adopted, Option<ServerView>), u64>
 {
@@ -774,7 +775,9 @@ fn adopted(
         return Err(viewd_errors::ALREADY_ADOPTED);
     }
     // The leader's app is procmgr's record, never sessiond's word: an
-    // unrecorded one is refused.
+    // unrecorded one is refused, and so is a record another server would
+    // give.
+    calls::check_adoption(installer, query)?;
     let identity = calls::identity(query, procmgr_labels::IDENTITY_OF_APP, ipc_buf)?
         .ok_or(viewd_errors::NOT_ADMITTED)?;
     let app = admitted_app(viewd, &identity)?;

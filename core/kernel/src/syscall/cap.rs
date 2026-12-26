@@ -541,7 +541,7 @@ pub fn sys_cap_create_thread(tf: UserFrame) -> Result<u64, SyscallError>
             tcb_ptr,
             ThreadControlBlock {
                 state: ThreadState::Created,
-                priority: creation_priority,
+                priority: core::sync::atomic::AtomicU8::new(creation_priority),
                 slice_remaining: quantum_ticks(creation_priority),
                 lent_turn: core::sync::atomic::AtomicU64::new(0),
                 cpu_affinity: AFFINITY_ANY,

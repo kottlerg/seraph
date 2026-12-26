@@ -550,28 +550,28 @@ admitting further extensions does not compete with any other type's rights.
 
 A capability granting authority to assign thread priorities within a bounded band. Like
 `Interrupt`/`Mmio`/`IoPort`, it is a **range authority**: the object carries a `[min, max]` priority
-band, and holding the cap authorises creating a thread at any priority in that band via
-`SYS_CAP_CREATE_THREAD`'s priority arguments (creation at the floor, `PRIORITY_MIN`, needs no
-`SchedControl` at all). A thread's priority holds for its life. The cap carries **no rights bit**
-— presence of the cap plus its band *is* the priority authority, and presence alone the run-limit
-authority below, so no rights bit has anything to gate. A range derivation (`SYS_CAP_DERIVE`)
-narrows a band; the source keeps its own.
+band, and holding the cap authorises setting any priority in that band via
+`SYS_THREAD_SET_PRIORITY`, or placing a new thread at it via `SYS_CAP_CREATE_THREAD`'s priority
+arguments (creation at the floor, `PRIORITY_MIN`, needs no `SchedControl` at all). The cap carries
+**no rights bit** — presence of the cap plus its band *is* the priority authority, and presence
+alone the run-limit authority below, so no rights bit has anything to gate. A range derivation
+(`SYS_CAP_DERIVE`) narrows a band; the source keeps its own.
 
 Holding a `SchedControl` cap, whatever its band, also authorises setting the run limit of a thread
 the holder has Control on (`SYS_THREAD_SET_RUN_LIMIT`,
 [core/kernel/docs/scheduler.md § Run Limit](../core/kernel/docs/scheduler.md#run-limit)): the
 limit bounds a thread's running and grants it nothing, so no band applies to it.
 
-There is no ambient priority authority: a process holding no `SchedControl` cannot create a thread
-above the floor. The kernel does not define a normal/elevated boundary — that partition is userspace
-policy expressed through cap distribution. The root cap spans the full userspace range `[1,
-PRIORITY_MAX]` and is created at boot. Init derives from it the baseline band (`[1,
-sched_policy::BASELINE_PRIORITY_MAX]`, i.e. `[1, 28]`) it delegates; the root, the only cap over the
-levels above, never leaves init and is gone after its reap (see § SbiControl above). Every spawned
-process receives a band via `ProcessInfo.sched_control_cap`: procmgr fans its baseline out per child
-at create time, deriving `[1, band_max]` from it into the child's CSpace (`SYS_CAP_DERIVE` with a
-range), the spawner's own band when it requested none (the create label's `CREATE_BAND_MAX` field,
-validated against the spawner's own band; see
+There is no ambient priority authority: a process holding no `SchedControl` cannot set *any* thread
+priority, nor create a thread above the floor. The kernel does not define a normal/elevated boundary
+— that partition is userspace policy expressed through cap distribution. The root cap spans the full
+userspace range `[1, PRIORITY_MAX]` and is created at boot. Init derives from it the baseline band
+(`[1, sched_policy::BASELINE_PRIORITY_MAX]`, i.e. `[1, 28]`) it delegates; the root, the only cap
+over the levels above, never leaves init and is gone after its reap (see § SbiControl above). Every
+spawned process receives a band via `ProcessInfo.sched_control_cap`: procmgr fans its baseline out
+per child at create time, deriving `[1, band_max]` from it into the child's CSpace (`SYS_CAP_DERIVE`
+with a range), the spawner's own band when it requested none (the create label's `CREATE_BAND_MAX`
+field, validated against the spawner's own band; see
 [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md)). The
 per-service level assignments live in `shared/ipc`'s `sched_policy` module and the svcmgr `.svc`
 recipes. For priority levels, ranges, and constants, see [core/kernel/docs/scheduler.md § Priority

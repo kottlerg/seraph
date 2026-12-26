@@ -10,7 +10,6 @@
 //! Each stress test uses [`run_integration_test!`](crate::run_integration_test)
 //! for logging and PASS/FAIL counting.
 
-mod affinity_dealloc_race;
 mod affinity_park_handoff;
 mod affinity_swap_handoff;
 mod anchored_create_pinned;
@@ -41,6 +40,7 @@ mod lifecycle_storm;
 mod load_balance_handoff_steal;
 mod msg_inject_delete_race;
 mod mutual_hold;
+mod priority_dealloc_race;
 mod recv_thread_delete_call;
 mod reply_caller_delete;
 mod reply_pair_delete;
@@ -205,8 +205,8 @@ pub fn run_all(ctx: &TestContext)
         cap_delete_reply_wake::run(ctx)
     );
     run_integration_test!(
-        "stress::affinity_dealloc_race",
-        affinity_dealloc_race::run(ctx)
+        "stress::priority_dealloc_race",
+        priority_dealloc_race::run(ctx)
     );
     run_integration_test!(
         "stress::configure_start_race",

@@ -125,8 +125,8 @@ pub fn number_reaches_its_own_handler(_ctx: &TestContext) -> TestResult
 /// Numbers below `SYSCALL_NR_BOUND` that name no syscall
 /// (core/kernel/docs/syscalls.md § Dispatch), each beside or between numbers
 /// that do.
-const VACANT: [u64; 21] = [
-    9, 11, 12, 13, 20, 23, 24, 37, 41, 42, 45, 48, 49, 51, 52, 53, 57, 59, 68, 70, 80,
+const VACANT: [u64; 20] = [
+    9, 11, 12, 13, 20, 23, 24, 41, 42, 45, 48, 49, 51, 52, 53, 57, 59, 68, 70, 80,
 ];
 
 /// Every vacant number returns `UnknownSyscall`.

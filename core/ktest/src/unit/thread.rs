@@ -7,8 +7,8 @@
 //!
 //! Covers: `SYS_THREAD_WRITE_REGS` on a thread that has not started
 //! (`thread_configure`), `SYS_THREAD_START`, `SYS_THREAD_YIELD`,
-//! `SYS_THREAD_EXIT`, `SYS_THREAD_READ_REGS`, `SYS_THREAD_SET_AFFINITY`,
-//! `SYS_THREAD_SLEEP`, `SYS_CAP_BIND_DEATH`, the priority arguments of
+//! `SYS_THREAD_EXIT`, `SYS_THREAD_READ_REGS`, `SYS_THREAD_SET_PRIORITY`,
+//! `SYS_THREAD_SET_AFFINITY`, `SYS_THREAD_SLEEP`, `SYS_CAP_BIND_DEATH`, the priority arguments of
 //! `SYS_CAP_CREATE_THREAD`, and `SYS_CAP_DERIVE` over part of a priority band.
 //!
 //! `SYS_THREAD_EXIT` is exercised implicitly — every child thread entry
@@ -21,7 +21,7 @@ use syscall::{
     RIGHTS_ALL, cap_bind_death, cap_copy, cap_create_cspace, cap_create_notification,
     cap_create_thread, cap_delete, cap_derive, cap_derive_range, notification_send,
     notification_wait, notification_wait_timeout, system_info, thread_configure, thread_exit,
-    thread_read_regs, thread_set_affinity, thread_sleep, thread_start,
+    thread_read_regs, thread_set_affinity, thread_set_priority, thread_sleep, thread_start,
 };
 use syscall_abi::{MAX_THREAD_MEM_COPY, SyscallError, SystemInfoType, THREAD_REGS_SYSCALL};
 
@@ -51,6 +51,8 @@ static mut STACK_REWRITE: ChildStack = ChildStack::ZERO;
 static mut STACK_CONFIGURE_ERR: ChildStack = ChildStack::ZERO;
 static mut STACK_CONFIGURE_NON_USER: ChildStack = ChildStack::ZERO;
 static mut STACK_RANGE_ROLLBACK: ChildStack = ChildStack::ZERO;
+static mut STACK_SET_PRIORITY: ChildStack = ChildStack::ZERO;
+static mut STACK_SET_PRIORITY_QUEUED: ChildStack = ChildStack::ZERO;
 static mut STACK_AFFINITY_CPU1: ChildStack = ChildStack::ZERO;
 static mut STACK_AFFINITY_RESPECTED: ChildStack = ChildStack::ZERO;
 static mut STACK_DEFAULT_AFFINITY: ChildStack = ChildStack::ZERO;
@@ -126,13 +128,22 @@ struct BlockerArgs
 
 /// One [`BlockerArgs`] entry per test that starts a [`blocker_entry`] child,
 /// so no entry is rewritten while an earlier test's child may still read it.
-static BLOCKER_ARGS: crate::spawn::ArgBlock<BlockerArgs, 2> =
+static BLOCKER_ARGS: crate::spawn::ArgBlock<BlockerArgs, 3> =
     crate::spawn::ArgBlock::new(BlockerArgs { ready: 0, block: 0 });
 
 /// [`BLOCKER_ARGS`] entry of [`read_regs_windows`].
 const BLOCKER_READ_REGS: usize = 0;
 /// [`BLOCKER_ARGS`] entry of [`configure_running_thread_err`].
 const BLOCKER_CONFIGURE_ERR: usize = 1;
+/// [`BLOCKER_ARGS`] entry of [`set_priority_parked_and_exited`].
+const BLOCKER_SET_PRIORITY: usize = 2;
+
+/// The harness thread's own priority, the kernel's `INIT_PRIORITY`, which a test
+/// that lowers it restores.
+const HARNESS_PRIORITY: u8 = syscall_abi::PRIORITY_MAX;
+
+/// Set by [`mark_ran_entry`].
+static SET_PRIORITY_RAN: AtomicU32 = AtomicU32::new(0);
 
 /// [`full_cspace_entry`]'s caps, handed to it by address.
 #[derive(Clone, Copy)]
@@ -726,6 +737,343 @@ pub fn create_priority_args(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
+// ── SYS_THREAD_SET_PRIORITY ───────────────────────────────────────────────────
+
+/// `thread_set_priority` succeeds when the `SchedControl` cap's band covers the
+/// requested level. ktest holds the root cap spanning the full range.
+pub fn set_priority_in_band(ctx: &TestContext) -> TestResult
+{
+    let mut child = crate::spawn::new_child(ctx)
+        .map_err(|_| "thread::set_priority_in_band: spawn::new_child failed")?;
+
+    // 5 and PRIORITY_MAX (30) are both inside the root band [1, PRIORITY_MAX].
+    thread_set_priority(child.th, 5, ctx.sched_control_cap)
+        .map_err(|_| "thread_set_priority(5, root) failed")?;
+    thread_set_priority(child.th, 30, ctx.sched_control_cap)
+        .map_err(|_| "thread_set_priority(30, root) failed")?;
+
+    child
+        .delete_thread()
+        .map_err(|_| "cap_delete th after set_priority_in_band failed")?;
+    child
+        .delete_cspace()
+        .map_err(|_| "cap_delete cs after set_priority_in_band failed")?;
+    Ok(())
+}
+
+/// Setting any priority without a `SchedControl` cap fails
+/// (`core/kernel/docs/scheduler.md` § Priority Authority). (`sched_idx = 0`
+/// holds no `SchedControl`.)
+pub fn set_priority_no_cap_err(ctx: &TestContext) -> TestResult
+{
+    let mut child = crate::spawn::new_child(ctx)
+        .map_err(|_| "thread::set_priority_no_cap_err: spawn::new_child failed")?;
+
+    let err = thread_set_priority(child.th, 5, 0);
+    if err.is_ok()
+    {
+        return Err("thread_set_priority(5, no_cap) should fail without SchedControl");
+    }
+
+    child
+        .delete_thread()
+        .map_err(|_| "cap_delete th after no_cap test failed")?;
+    child
+        .delete_cspace()
+        .map_err(|_| "cap_delete cs after no_cap test failed")?;
+    Ok(())
+}
+
+/// A raw `SYS_THREAD_SET_PRIORITY` whose priority register exceeds 255 returns
+/// `InvalidArgument` even when its low byte is a level the `SchedControl` band
+/// covers (0x105 would otherwise set priority 5).
+pub fn set_priority_wide_arg_err(ctx: &TestContext) -> TestResult
+{
+    let mut child = crate::spawn::new_child(ctx)
+        .map_err(|_| "thread::set_priority_wide_arg_err: spawn::new_child failed")?;
+
+    // SAFETY: raw_syscall3's four conditions hold. SYS_THREAD_SET_PRIORITY takes
+    // no pointer and uses no IPC buffer; it changes no mapping; besides the
+    // registers the call clobbers in this thread, the only thread it changes is
+    // the child, which was never started; and it changes no CSpace slot.
+    let ret = unsafe {
+        syscall::raw_syscall3(
+            syscall_abi::SYS_THREAD_SET_PRIORITY,
+            child.th,
+            0x105,
+            ctx.sched_control_cap,
+        )
+    };
+    if ret != SyscallError::InvalidArgument as i64
+    {
+        return Err("thread_set_priority(0x105) did not return InvalidArgument");
+    }
+
+    child
+        .delete_thread()
+        .map_err(|_| "cap_delete th after set_priority_wide_arg_err failed")?;
+    child
+        .delete_cspace()
+        .map_err(|_| "cap_delete cs after set_priority_wide_arg_err failed")?;
+    Ok(())
+}
+
+/// `thread_set_priority(th, 0, 0)` must return `InvalidArgument`.
+///
+/// Priority 0 is reserved (`core/kernel/docs/scheduler.md` § Priority Levels).
+pub fn set_priority_zero_err(ctx: &TestContext) -> TestResult
+{
+    let mut child = crate::spawn::new_child(ctx)
+        .map_err(|_| "thread::set_priority_zero_err: spawn::new_child failed")?;
+
+    let err = thread_set_priority(child.th, 0, 0);
+    if err != Err(SyscallError::InvalidArgument as i64)
+    {
+        return Err("thread_set_priority(0) did not return InvalidArgument");
+    }
+
+    child
+        .delete_thread()
+        .map_err(|_| "cap_delete th after set_priority_zero_err failed")?;
+    child
+        .delete_cspace()
+        .map_err(|_| "cap_delete cs after set_priority_zero_err failed")?;
+    Ok(())
+}
+
+/// `thread_set_priority(th, 31, 0)` must return `InvalidArgument`.
+///
+/// Priority 31 is reserved (`core/kernel/docs/scheduler.md` § Priority Levels).
+pub fn set_priority_31_err(ctx: &TestContext) -> TestResult
+{
+    let mut child = crate::spawn::new_child(ctx)
+        .map_err(|_| "thread::set_priority_31_err: spawn::new_child failed")?;
+
+    let err = thread_set_priority(child.th, 31, 0);
+    if err != Err(SyscallError::InvalidArgument as i64)
+    {
+        return Err("thread_set_priority(31) did not return InvalidArgument");
+    }
+
+    child
+        .delete_thread()
+        .map_err(|_| "cap_delete th after set_priority_31_err failed")?;
+    child
+        .delete_cspace()
+        .map_err(|_| "cap_delete cs after set_priority_31_err failed")?;
+    Ok(())
+}
+
+/// `thread_set_priority` succeeds whatever the thread's state: a thread that
+/// parked, and one that exited.
+pub fn set_priority_parked_and_exited(ctx: &TestContext) -> TestResult
+{
+    let ready = cap_create_notification(ctx.memory_base)
+        .map_err(|_| "create_notification (ready) for set_priority_parked_and_exited failed")?;
+    let block = cap_create_notification(ctx.memory_base)
+        .map_err(|_| "create_notification (block) for set_priority_parked_and_exited failed")?;
+    let mut child = crate::spawn::new_child(ctx)
+        .map_err(|_| "thread::set_priority_parked_and_exited: spawn::new_child failed")?;
+    let child_ready = cap_copy(ready, child.cs, RIGHTS_NOTIFY)
+        .map_err(|_| "cap_copy (ready) for set_priority_parked_and_exited failed")?;
+    let child_block = cap_copy(block, child.cs, RIGHTS_WAIT)
+        .map_err(|_| "cap_copy (block) for set_priority_parked_and_exited failed")?;
+
+    // SAFETY: `STACK_SET_PRIORITY` is a static stack, reached only through `addr_of!`.
+    let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(STACK_SET_PRIORITY)) };
+    let args = BlockerArgs {
+        ready: child_ready,
+        block: child_block,
+    };
+    // SAFETY: the entry is this test's own, and no child reads it: any child
+    // an earlier run of this test started on it was deleted before it returned.
+    let blocker_arg = unsafe { BLOCKER_ARGS.publish(BLOCKER_SET_PRIORITY, args) };
+    // SAFETY: the stack is `STACK_SET_PRIORITY`, on which no other live thread
+    // runs (`ChildStack`'s rule): each test that uses it deletes its child.
+    unsafe { crate::spawn::configure_and_start(&child, blocker_entry, stack_top, blocker_arg) }
+        .map_err(|_| "thread::set_priority_parked_and_exited: configure_and_start failed")?;
+    notification_wait(ready).map_err(|_| "notification_wait for readiness failed")?;
+
+    // The sleep lets the child park after its readiness send.
+    thread_sleep(5).ok();
+    for level in [20, 30, 1]
+    {
+        thread_set_priority(child.th, level, ctx.sched_control_cap)
+            .map_err(|_| "thread_set_priority on a parked thread failed")?;
+    }
+
+    // Woken at the level it was given, it runs and exits.
+    notification_send(block, 0x1).map_err(|_| "notification_send to the parked child failed")?;
+    thread_sleep(5).ok();
+    thread_set_priority(child.th, 5, ctx.sched_control_cap)
+        .map_err(|_| "thread_set_priority on an exited thread failed")?;
+
+    child
+        .delete_thread()
+        .map_err(|_| "cap_delete th after set_priority_parked_and_exited failed")?;
+    cap_delete(ready).map_err(|_| "cap_delete ready after set_priority_parked_and_exited")?;
+    cap_delete(block).map_err(|_| "cap_delete block after set_priority_parked_and_exited")?;
+    child
+        .delete_cspace()
+        .map_err(|_| "cap_delete cs after set_priority_parked_and_exited failed")?;
+    Ok(())
+}
+
+/// A thread that lowers itself below a queued thread gives way to it at the
+/// return of the call (`core/kernel/docs/scheduler.md` § Changing a Thread's
+/// Priority).
+///
+/// This thread, pinned to CPU 0, starts a child there at a level below its own,
+/// so the child is queued and cannot run; it then lowers itself below the child,
+/// which must have run by the time the call returns.
+pub fn set_priority_lowers_the_caller(ctx: &TestContext) -> TestResult
+{
+    thread_set_affinity(ctx.thread_cap, 0)
+        .map_err(|_| "thread_set_affinity(self, 0) for set_priority_lowers_the_caller failed")?;
+    syscall::thread_yield().map_err(|_| "thread_yield to land parent on CPU 0 failed")?;
+
+    let result = set_priority_lowers_the_caller_body(ctx);
+
+    // Both are restored whatever the outcome, so later tests start from the
+    // harness's own level and any-CPU placement.
+    let level = thread_set_priority(ctx.thread_cap, HARNESS_PRIORITY, ctx.sched_control_cap)
+        .map_err(|_| "restoring the harness's priority failed");
+    let affinity = thread_set_affinity(ctx.thread_cap, u32::MAX)
+        .map_err(|_| "restoring parent affinity to AFFINITY_ANY failed");
+    result.and(level).and(affinity)
+}
+
+fn set_priority_lowers_the_caller_body(ctx: &TestContext) -> TestResult
+{
+    SET_PRIORITY_RAN.store(0, Ordering::Relaxed);
+    let mut child = crate::spawn::new_child_at(ctx, ctx.sched_control_cap, 25, 0)
+        .map_err(|_| "thread::set_priority_lowers_the_caller: spawn::new_child_at failed")?;
+    // SAFETY: `STACK_SET_PRIORITY` is a static stack, reached only through `addr_of!`.
+    let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(STACK_SET_PRIORITY)) };
+    // SAFETY: the stack is `STACK_SET_PRIORITY`, on which no other live thread
+    // runs (`ChildStack`'s rule): each test that uses it deletes its child.
+    unsafe { crate::spawn::configure_and_start_pinned(&child, mark_ran_entry, stack_top, 0, 0) }
+        .map_err(|_| "thread::set_priority_lowers_the_caller: start failed")?;
+    if SET_PRIORITY_RAN.load(Ordering::Relaxed) != 0
+    {
+        return Err("a child below the caller ran before the caller was lowered");
+    }
+
+    thread_set_priority(ctx.thread_cap, 5, ctx.sched_control_cap)
+        .map_err(|_| "thread_set_priority(self, 5) failed")?;
+    if SET_PRIORITY_RAN.load(Ordering::Relaxed) == 0
+    {
+        return Err("a lowered caller returned before the thread that outranks it ran");
+    }
+
+    child
+        .delete_thread()
+        .map_err(|_| "cap_delete th after set_priority_lowers_the_caller failed")?;
+    child
+        .delete_cspace()
+        .map_err(|_| "cap_delete cs after set_priority_lowers_the_caller failed")?;
+    Ok(())
+}
+
+/// A thread lowered while it runs on another CPU gives way there to a queued
+/// thread that then outranks it, and one raised above the running thread takes
+/// the CPU from it.
+///
+/// On CPU 1 a thread spins at 25 and a second is queued at 20, which strict
+/// priority keeps from running until the first is lowered to 5 (the lowering
+/// half) or the second is raised to 28 (the raising half). Requires SMP; skips
+/// otherwise.
+pub fn set_priority_changes_the_order_on_another_cpu(ctx: &TestContext) -> TestResult
+{
+    let cpus =
+        system_info(SystemInfoType::CpuCount as u64).map_err(|_| "system_info(CpuCount) failed")?;
+    if cpus < 2
+    {
+        crate::log("thread::set_priority_changes_the_order_on_another_cpu SKIP (requires SMP)");
+        return Ok(());
+    }
+    set_priority_order_round(ctx, |spinner, _| {
+        thread_set_priority(spinner, 5, ctx.sched_control_cap)
+    })?;
+    set_priority_order_round(ctx, |_, queued| {
+        thread_set_priority(queued, 28, ctx.sched_control_cap)
+    })
+}
+
+/// One half of [`set_priority_changes_the_order_on_another_cpu`]: `change`
+/// takes the spinner and the queued thread.
+fn set_priority_order_round(
+    ctx: &TestContext,
+    change: impl FnOnce(u64, u64) -> Result<(), i64>,
+) -> TestResult
+{
+    MIGRATE_OBSERVED_CPU.store(u32::MAX, Ordering::Relaxed);
+    MIGRATE_SHOULD_EXIT.store(0, Ordering::Relaxed);
+    let sig = cap_create_notification(ctx.memory_base)
+        .map_err(|_| "create_notification for set_priority_order_round failed")?;
+    let start = |level, entry, stack| {
+        let child = crate::spawn::new_child_at(ctx, ctx.sched_control_cap, level, 0)
+            .map_err(|_| "set_priority_order_round: spawn::new_child_at failed")?;
+        let child_sig = cap_copy(sig, child.cs, RIGHTS_NOTIFY)
+            .map_err(|_| "cap_copy for set_priority_order_round failed")?;
+        // SAFETY: each stack is a static one, reached only through `addr_of!`.
+        let stack_top = unsafe { ChildStack::top(stack) };
+        // SAFETY: no other live thread runs on the stack (`ChildStack`'s rule):
+        // each test that uses it deletes its child, this one both of its own.
+        unsafe { crate::spawn::configure_and_start_pinned(&child, entry, stack_top, child_sig, 1) }
+            .map_err(|_| "set_priority_order_round: start failed")?;
+        Ok(child)
+    };
+
+    let mut spinner = start(
+        25,
+        migrate_spinner_entry as extern "C" fn(u64) -> !,
+        core::ptr::addr_of!(STACK_SET_PRIORITY),
+    )?;
+    for _ in 0..crate::scaled_bound(MIGRATE_POLLS)
+    {
+        if MIGRATE_OBSERVED_CPU.load(Ordering::Relaxed) == 1
+        {
+            break;
+        }
+        thread_sleep(1).ok();
+    }
+    if MIGRATE_OBSERVED_CPU.load(Ordering::Relaxed) != 1
+    {
+        return Err("the spinner never ran on CPU 1");
+    }
+    let mut queued = start(
+        20,
+        sender_entry,
+        core::ptr::addr_of!(STACK_SET_PRIORITY_QUEUED),
+    )?;
+    if notification_wait_timeout(sig, 5) != Ok(0)
+    {
+        return Err("a thread queued below the spinner ran before the change");
+    }
+
+    change(spinner.th, queued.th).map_err(|_| "thread_set_priority on CPU 1 failed")?;
+    let bits = notification_wait_timeout(sig, crate::scaled_bound(READY_MIGRATE_REPORT_MS))
+        .map_err(|_| "notification_wait for set_priority_order_round failed")?;
+    if bits != 0xBEEF
+    {
+        return Err("the thread that outranks the spinner did not take CPU 1");
+    }
+
+    // The spinner spins on: it is still current on CPU 1 when it is deleted.
+    for child in [&mut spinner, &mut queued]
+    {
+        child
+            .delete_thread()
+            .map_err(|_| "cap_delete th after set_priority_order_round failed")?;
+        child
+            .delete_cspace()
+            .map_err(|_| "cap_delete cs after set_priority_order_round failed")?;
+    }
+    cap_delete(sig).map_err(|_| "cap_delete sig after set_priority_order_round failed")?;
+    Ok(())
+}
+
 // ── SYS_THREAD_SET_AFFINITY ───────────────────────────────────────────────────
 
 /// `thread_set_affinity` with a valid CPU ID succeeds.
@@ -986,10 +1334,8 @@ pub fn affinity_bind_cpu1(ctx: &TestContext) -> TestResult
 /// 2. **T at priority 1 (below the parent's `INIT_PRIORITY` of 30).**
 ///    `cap_create_thread` creates at the floor (`PRIORITY_MIN` = 1) unless
 ///    a `SchedControl`-validated level is passed, while the harness runs at
-///    `INIT_PRIORITY`; the explicit set below keeps the invariant stated
-///    rather than inherited from the creation default. Strict-lower
-///    priority guarantees CPU 0's `dequeue_highest` always returns parent,
-///    leaving T queued.
+///    `INIT_PRIORITY`. Strict-lower priority guarantees CPU 0's
+///    `dequeue_highest` always returns parent, leaving T queued.
 ///
 /// Together these make `sys_thread_set_affinity` deterministically observe
 /// `state == Ready` for T on CPU 0, exercising `migrate_ready_thread`. When
@@ -1507,6 +1853,13 @@ extern "C" fn affinity_sender_entry(sig_slot: u64) -> !
     thread_exit()
 }
 
+/// Sets [`SET_PRIORITY_RAN`] and exits.
+extern "C" fn mark_ran_entry(_: u64) -> !
+{
+    SET_PRIORITY_RAN.store(1, Ordering::Relaxed);
+    thread_exit()
+}
+
 /// Simple sender: sends 0xBEEF and exits.
 extern "C" fn sender_entry(sig_slot: u64) -> !
 {
@@ -1594,7 +1947,8 @@ extern "C" fn balance_spinner_entry(arg: u64) -> !
     }
 }
 
-/// Tight `CurrentCpu` observation loop used by [`affinity_migrate_running`].
+/// Tight `CurrentCpu` observation loop used by [`affinity_migrate_running`] and
+/// [`set_priority_changes_the_order_on_another_cpu`].
 ///
 /// Publishes the latest observed CPU id into [`MIGRATE_OBSERVED_CPU`] on
 /// every iteration. Exits when [`MIGRATE_SHOULD_EXIT`] is set, notifying

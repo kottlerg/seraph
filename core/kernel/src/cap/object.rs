@@ -6157,8 +6157,9 @@ unsafe fn dealloc_thread(
         unsafe { core::ptr::write_volatile(magic, 0) };
         // SAFETY: tcb is valid; we are about to free it.
         let priority = unsafe { core::ptr::addr_of_mut!((*tcb).priority) };
-        // SAFETY: `priority` addresses a field of the valid tcb, aligned for the store.
-        unsafe { core::ptr::write_volatile(priority, 0xFF) };
+        // SAFETY: `priority` addresses a field of the valid tcb, aligned for the store,
+        // and an AtomicU8 has the representation of the u8 written.
+        unsafe { core::ptr::write_volatile(priority.cast::<u8>(), 0xFF) };
 
         // SAFETY: tcb lives in-place inside the retype slot;
         // refcount has reached 0, no scheduler holds it.

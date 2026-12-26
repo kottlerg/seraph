@@ -15,15 +15,18 @@
 //! work and the caller's leave mark ([`stops_after_batch`]) and ends early as
 //! a continuation (core/kernel/docs/syscalls.md § Continued Syscalls), when the
 //! return to user mode has work that may not wait for the rest of the call: the
-//! caller's exit or hold, an upcall, a run-limit fault, a thread that outranks the caller or
+//! caller's exit or hold, an upcall, a run-limit fault, a changed priority, a
+//! thread that outranks the caller or
 //! that a home pass asked this CPU to run, or a thread queued in the caller's
 //! run queue or a higher one owed the CPU for a slice that expired in a window
 //! (core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points).
 
 /// The return-work bits on which a caller-sized call stops between two
 /// batches whatever else holds: the caller is exited (`STOPPED`), it has an
-/// upcall to take (`UPCALL_SYSCALL`, `UPCALL_ANY`), or a run-limit fault
-/// (`RUN_LIMIT`). The return to user mode that follows handles each.
+/// upcall to take (`UPCALL_SYSCALL`, `UPCALL_ANY`), a run-limit fault
+/// (`RUN_LIMIT`), or a changed priority (`LEVEL`), without which this CPU
+/// compares queued threads against the caller's old level. The return to user
+/// mode that follows handles each.
 /// `PREEMPT` (posted by a local or a remote link, a home pass,
 /// a slice that expired in a window, or the wake IPI) stops the call only when
 /// a thread queued on this CPU outranks the caller, a home pass's
@@ -38,8 +41,8 @@
 /// the call reads the caller's mark itself ([`end_after_batch`],
 /// [`End::Leave`]).
 pub(super) const STOP_WORK: u32 = {
-    use crate::percpu::return_work::{RUN_LIMIT, STOPPED, UPCALL_ANY, UPCALL_SYSCALL};
-    STOPPED | UPCALL_SYSCALL | UPCALL_ANY | RUN_LIMIT
+    use crate::percpu::return_work::{LEVEL, RUN_LIMIT, STOPPED, UPCALL_ANY, UPCALL_SYSCALL};
+    STOPPED | UPCALL_SYSCALL | UPCALL_ANY | RUN_LIMIT | LEVEL
 };
 
 /// What a caller-sized call does after a batch ([`end_after_batch`]).
@@ -191,17 +194,18 @@ mod tests
         end_after_batch(pending, outranked, || false) == End::Return
     }
 
-    /// A call stops between batches for the caller's exit, an upcall or a
-    /// run-limit fault, alone or with others and whatever the scheduler says, and for
+    /// A call stops between batches for the caller's exit, an upcall, a run-limit
+    /// fault or a changed priority, alone or with others and whatever the scheduler says, and for
     /// none of the housekeeping kinds.
     #[test]
-    fn a_call_stops_for_an_exit_an_upcall_and_a_run_limit_alone()
+    fn a_call_stops_for_an_exit_an_upcall_a_run_limit_and_a_level_alone()
     {
         for bit in [
             return_work::STOPPED,
             return_work::UPCALL_SYSCALL,
             return_work::UPCALL_ANY,
             return_work::RUN_LIMIT,
+            return_work::LEVEL,
         ]
         {
             assert!(ends(bit, not_consulted), "bit {bit:#x}");
@@ -276,6 +280,7 @@ mod tests
             return_work::UPCALL_SYSCALL,
             return_work::UPCALL_ANY,
             return_work::RUN_LIMIT,
+            return_work::LEVEL,
         ]
         {
             assert_eq!(

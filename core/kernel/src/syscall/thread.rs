@@ -1504,6 +1504,88 @@ pub fn sys_thread_set_run_limit(tf: UserFrame) -> Result<u64, SyscallError>
     Ok(0)
 }
 
+/// `SYS_THREAD_SET_PRIORITY` (37): change a thread's priority.
+///
+/// arg0 = Thread cap index (must have CONTROL).
+/// arg1 = the level, in `[PRIORITY_MIN, PRIORITY_MAX]`.
+/// arg2 = `SchedControl` cap index, whose `[min, max]` band covers the level.
+///
+/// The Thread cap authorises the change of that thread, and the `SchedControl`
+/// cap the level, always: no thread sets a level by itself. The change is
+/// `sched::set_priority`'s.
+///
+/// Returns 0 on success, whatever the thread's state.
+///
+/// # Errors
+/// - `InvalidArgument`: the level is outside `[PRIORITY_MIN, PRIORITY_MAX]`.
+/// - `InvalidCapability`: no current thread, arg2 names no `SchedControl` cap,
+///   or arg0 no Thread cap.
+/// - `InsufficientRights`: the band does not cover the level, or the Thread cap
+///   lacks CONTROL.
+#[cfg(not(test))]
+pub fn sys_thread_set_priority(tf: UserFrame) -> Result<u64, SyscallError>
+{
+    use crate::cap::object::{SchedControlObject, ThreadObject};
+    use crate::cap::slot::{SchedRights, ThreadRights};
+    use syscall::{PRIORITY_MAX, PRIORITY_MIN};
+
+    let thread_idx = tf.arg(0);
+    // A value above u8 is out of range, not its low byte.
+    let level = u8::try_from(tf.arg(1)).map_err(|_| SyscallError::InvalidArgument)?;
+    let sched_idx = tf.arg(2);
+
+    if !(PRIORITY_MIN..=PRIORITY_MAX).contains(&level)
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    // Every later use, the run-queue index among them, reads the level clamped
+    // as data, so a path past a mispredicted refusal links level 0, never a
+    // queue past the array (core/kernel/docs/capability-internals.md
+    // § Speculative-Execution Hardening). The clamped level is at most
+    // `PRIORITY_MAX`, so the narrowing cannot fail.
+    let level = u8::try_from(crate::arch::nospec::mask_index(
+        usize::from(level),
+        usize::from(PRIORITY_MAX).saturating_add(1),
+    ))
+    .unwrap_or(0);
+
+    // SAFETY: current_tcb() returns the current thread; syscall context.
+    let caller_tcb = unsafe { crate::syscall::current_tcb() };
+    if caller_tcb.is_null()
+    {
+        return Err(SyscallError::InvalidCapability);
+    }
+    // SAFETY: caller_tcb validated non-null; cspace set at thread creation.
+    let caller_cspace = unsafe { (*caller_tcb).cspace };
+
+    // Presence only: a SchedControl cap has no rights bit to check.
+    // SAFETY: caller_cspace validated; lookup_cap checks the tag.
+    let sched_slot = unsafe { super::lookup_cap(caller_cspace, sched_idx, SchedRights::NONE) }?;
+    let sched_obj = sched_slot.object.ok_or(SyscallError::InvalidCapability)?;
+    // SAFETY: tag confirmed SchedControl; pointer is a valid SchedControlObject.
+    let sched = unsafe { &*(sched_obj.as_ptr().cast::<SchedControlObject>()) };
+    if level < sched.min || level > sched.max
+    {
+        return Err(SyscallError::InsufficientRights);
+    }
+
+    // SAFETY: caller_cspace validated; lookup_cap checks tag and rights.
+    let thread_slot =
+        unsafe { super::lookup_cap(caller_cspace, thread_idx, ThreadRights::CONTROL) }?;
+    let thread_obj = thread_slot.object.ok_or(SyscallError::InvalidCapability)?;
+    // SAFETY: tag confirmed Thread; pointer is a valid ThreadObject.
+    let target_tcb = unsafe { &*(thread_obj.as_ptr().cast::<ThreadObject>()) }.tcb;
+    if target_tcb.is_null()
+    {
+        return Err(SyscallError::InvalidCapability);
+    }
+
+    // SAFETY: target_tcb is the TCB of the Thread object `thread_slot` pins for
+    // the call; the level is settable; no lock is held.
+    unsafe { crate::sched::set_priority(target_tcb, level) };
+    Ok(0)
+}
+
 /// `SYS_THREAD_SET_AFFINITY` (38): set a thread's CPU affinity.
 ///
 /// arg0 = Thread cap index (must have CONTROL).
@@ -2281,6 +2363,12 @@ fn validate_write_regs(
 // Test stubs.
 #[cfg(test)]
 pub fn sys_thread_start(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
+{
+    Err(SyscallError::NotSupported)
+}
+
+#[cfg(test)]
+pub fn sys_thread_set_priority(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 {
     Err(SyscallError::NotSupported)
 }

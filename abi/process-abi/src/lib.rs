@@ -625,13 +625,14 @@ pub struct ProcessInfo
 
     /// `CSpace` slot of a baseline `SchedControl` capability, or zero.
     ///
-    /// Authorises creation-time thread placement
-    /// (`SYS_CAP_CREATE_THREAD`) for the priority band the cap
+    /// Authorises `SYS_THREAD_SET_PRIORITY` and creation-time thread
+    /// placement (`SYS_CAP_CREATE_THREAD`) for the priority band the cap
     /// spans — `[1, band_max]`, where `band_max` is chosen by the creator
     /// (the `CREATE_BAND_MAX` label field; defaults to a copy of the
     /// creator's own band). Pass this slot as the `SchedControl` argument
-    /// when creating a thread. Zero when no scheduling authority is
-    /// delegated (the process's threads then start at the floor). See
+    /// when creating a thread or setting one's priority. Zero when no scheduling
+    /// authority is delegated (the process's threads then start at the floor,
+    /// and it cannot set any priority). See
     /// [capability-model.md](../../../docs/capability-model.md).
     pub sched_control_cap: u64,
 

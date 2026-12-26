@@ -714,6 +714,8 @@ pub const CAP_TAG_CSPACE: u8 = 9;
 pub const CAP_TAG_WAIT_SET: u8 = 10;
 
 // ── Syscall numbers (continued) ──────────────────────────────────────────────
+/// Thread: set scheduling priority.
+pub const SYS_THREAD_SET_PRIORITY: u64 = 37;
 /// Thread: set CPU affinity.
 pub const SYS_THREAD_SET_AFFINITY: u64 = 38;
 /// Thread: copy a window of a held or blocked thread's registers, the general

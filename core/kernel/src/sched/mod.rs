@@ -1938,7 +1938,7 @@ unsafe fn watchdog_snapshot_cpu(cpu: usize) -> CpuSnapshot
                         state: (*cur).state,
                         ipc: (*cur).ipc_state,
                         bound: !(*cur).blocked_on_object.is_null(),
-                        prio: (*cur).priority,
+                        prio: (*cur).priority.load(core::sync::atomic::Ordering::Relaxed),
                         pref: (*cur).resident_cpu,
                     }
                 };
@@ -2365,7 +2365,7 @@ unsafe fn watchdog_dump_thread(t: *mut ThreadControlBlock) -> thread_registry::V
                 state: (*t).state,
                 ipc: (*t).ipc_state,
                 bound: !(*t).blocked_on_object.is_null(),
-                prio: (*t).priority,
+                prio: (*t).priority.load(core::sync::atomic::Ordering::Relaxed),
                 pref: (*t).resident_cpu,
                 aff: (*t).cpu_affinity,
                 wake_pending: (*t).wake_pending,
@@ -3773,7 +3773,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
 {
     ThreadControlBlock {
         state: ThreadState::Running,
-        priority: IDLE_PRIORITY,
+        priority: core::sync::atomic::AtomicU8::new(IDLE_PRIORITY),
         slice_remaining: 0,
         lent_turn: core::sync::atomic::AtomicU64::new(0),
         cpu_affinity: cpu as u32,
@@ -5260,8 +5260,9 @@ unsafe fn commit_resident(
     // TCB as it found it for the fallback. See
     // core/kernel/docs/scheduling-internals.md § `ThreadState` Transitions,
     // "Stopped/Exited drain".
-    // SAFETY: tcb validated by caller; priority is fixed at creation.
-    let priority = unsafe { (*tcb).priority };
+    // SAFETY: tcb validated by caller; priority is written under the
+    // sched_lock held here, so it names the queue that links the thread.
+    let priority = unsafe { ThreadControlBlock::locked_level(tcb) };
     // SAFETY: tcb validated by caller; queued_on is atomic, and no path
     // links the thread while its sched_lock is held.
     let linked = unsafe { (*tcb).queued_on.load(Ordering::Relaxed) } >= 0;
@@ -5369,8 +5370,9 @@ unsafe fn commit_all_locks(
     // SAFETY: tcb validated by caller; its sched_lock and every CPU's lock are
     // held.
     unsafe { write_exit(tcb, exit_reason) };
-    // SAFETY: tcb validated by caller; priority is fixed at creation.
-    let priority = unsafe { (*tcb).priority };
+    // SAFETY: tcb validated by caller; priority is written under the
+    // sched_lock held here, so it names the queue that links the thread.
+    let priority = unsafe { ThreadControlBlock::locked_level(tcb) };
     // SAFETY: every CPU's lock is held; tcb valid.
     unsafe { drain_from_every_queue(tcb, priority, cpu_count) };
     // SAFETY: every CPU lock is held (above).
@@ -6452,8 +6454,10 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
 ///
 /// Used wherever a path needs a remote CPU running a thread to take a trap: the
 /// object-teardown stop (`stop_threads_bound_to`) on a CPU running a target it
-/// marked `Exited`, and `sys_thread_set_affinity` on a CPU running a
-/// target whose affinity it changed. The IPI's handler deschedules nothing: the trap
+/// marked `Exited`, `sys_thread_set_affinity` on a CPU running a
+/// target whose affinity it changed, and [`set_priority`] on a CPU whose
+/// running thread's priority it changed, whose return from the trap applies
+/// it. The IPI's handler deschedules nothing: the trap
 /// it forces snapshots the target's user registers and returns to user mode,
 /// and the CPU acts on the target at its next reschedule (its next timer tick
 /// with preemption enabled, which deschedules a marked running thread whatever
@@ -6465,7 +6469,8 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
 /// wait of an idle CPU. `sys_thread_set_affinity` also uses it as the wake-protocol prod
 /// of the destination CPU after `migrate_ready_thread` moved a `Ready` thread
 /// there (the move linked the thread on that CPU's run queue; the prod wakes it
-/// from idle to dispatch the thread).
+/// from idle to dispatch the thread), and `set_priority` as the prod of the CPU
+/// on which it moved a queued thread to another run queue.
 ///
 /// # Safety
 /// `target_cpu` must be a valid online CPU index (< `CPU_COUNT`). Self-IPI
@@ -6480,6 +6485,102 @@ pub unsafe fn prod_remote_cpu(target_cpu: usize)
 /// Test stub.
 #[cfg(test)]
 pub unsafe fn prod_remote_cpu(_target_cpu: usize) {}
+
+/// Set the priority of `tcb` to `level` (`SYS_THREAD_SET_PRIORITY`): the one
+/// write of a thread's priority after its creation
+/// (core/kernel/docs/scheduler.md § Changing a Thread's Priority).
+///
+/// Under the thread's `sched_lock` and the lock of the CPU it resides on,
+/// [`fair::change_level`] moves a queued thread to its new queue, writes the
+/// priority, and cuts what a thread `current` nowhere holds. A thread that is
+/// `current` has the level applied by its CPU, which this asks with
+/// `percpu::return_work::LEVEL` and an interrupt: at that CPU's next return to
+/// user mode, this syscall's own for the caller's. A `Created` thread takes no
+/// CPU lock, and an `Exited` one nothing. The caller learns nothing of
+/// which case held.
+///
+/// # Safety
+/// `tcb` is a valid TCB the caller pins, `level` a settable level
+/// (`[PRIORITY_MIN, PRIORITY_MAX]`); no lock is held.
+#[cfg(not(test))]
+pub unsafe fn set_priority(tcb: *mut ThreadControlBlock, level: u8)
+{
+    // SAFETY: tcb valid (contract).
+    let tcb_lock = unsafe { &(*tcb).sched_lock };
+    // SAFETY: no lock is held (contract); paired with the unlock_raw below.
+    let saved = unsafe { tcb_lock.lock_raw() };
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "two reads of one valid TCB under its held sched_lock"
+    )]
+    // SAFETY: tcb valid; both are written under its sched_lock, held.
+    let (state, resident_cpu) = unsafe { ((*tcb).state, (*tcb).resident_cpu) };
+    let prod = match residence::commit_lock(state, resident_cpu)
+    {
+        residence::CommitLock::Refused => None,
+        residence::CommitLock::SchedLockOnly =>
+        {
+            // SAFETY: tcb valid; priority is atomic, written under the held
+            // sched_lock.
+            unsafe { &(*tcb).priority }.store(level, core::sync::atomic::Ordering::Relaxed);
+            // SAFETY: tcb valid, its sched_lock held, and a `Created` thread is
+            // current on no CPU (R0).
+            unsafe { turn::cut_to_level(tcb, level) };
+            None
+        }
+        residence::CommitLock::Resident(cpu) =>
+        {
+            // SAFETY: tcb valid with a residence, its sched_lock held.
+            unsafe { set_priority_on(tcb, level, cpu) }.then_some(cpu)
+        }
+    };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { tcb_lock.unlock_raw(saved) };
+    if let Some(cpu) = prod
+    {
+        // SAFETY: a resident_cpu names a started CPU.
+        unsafe { prod_remote_cpu(cpu) };
+    }
+}
+
+/// The part of [`set_priority`] under the lock of `cpu`, the CPU `tcb` resides
+/// on: returns whether that CPU is to be prodded once the `sched_lock` is
+/// released.
+///
+/// # Safety
+/// As for [`fair::change_level`], `cpu` being the thread's `resident_cpu`, whose
+/// lock the caller does not hold.
+#[cfg(not(test))]
+unsafe fn set_priority_on(tcb: *mut ThreadControlBlock, level: u8, cpu: usize) -> bool
+{
+    // SAFETY: resident_cpu names a started CPU; the scheduler slab is
+    // initialised.
+    let sched = unsafe { scheduler_for(cpu) };
+    // SAFETY: taken under the held sched_lock, the canonical order; paired with
+    // the unlock_raw below.
+    let f = unsafe { sched.lock.lock_raw() };
+    // SAFETY: both locks are held; the rest is the contract.
+    let change = unsafe { fair::change_level(sched, tcb, level) };
+    if change == fair::LevelChange::AtReturn
+    {
+        // Under both locks, after the write of the priority: a dispatch flip of
+        // the thread before it is followed by the post, and one after it reads
+        // the new priority.
+        // SAFETY: cpu is a started CPU, and threads run once
+        // percpu::init_storage has.
+        unsafe { crate::percpu::post_return_work_to(cpu, crate::percpu::return_work::LEVEL) };
+    }
+    // SAFETY: paired with the lock_raw above.
+    unsafe { sched.lock.unlock_raw(f) };
+    debug_assert!(
+        change != fair::LevelChange::OffResident,
+        "set_priority: a thread linked off its resident CPU"
+    );
+    matches!(
+        change,
+        fair::LevelChange::Queued | fair::LevelChange::AtReturn
+    )
+}
 
 /// Migrate a `Ready` thread from `src_cpu`'s run queue onto `dst_cpu`'s
 /// run queue.
@@ -6563,8 +6664,8 @@ pub unsafe fn migrate_ready_thread(
 
     // The candidate is the caller-named `tcb`, located on `src` by
     // `relocate_ready_thread`'s `remove_from_queue(src)`.
-    // SAFETY: tcb valid; priority is fixed at creation.
-    let priority = unsafe { (*tcb).priority };
+    // SAFETY: tcb valid; priority is written under its sched_lock, held here.
+    let priority = unsafe { ThreadControlBlock::locked_level(tcb) };
 
     // Validate (Ready && context_saved==1 && affinity permits dst) and move
     // src→dst, all under the held locks. Here the caller (sys_thread_set_affinity)
@@ -8240,7 +8341,7 @@ pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
     // SAFETY: tcb valid; its sched_lock is held.
     let link_cpu = unsafe { locked_link_cpu(tcb, cpu) };
     // SAFETY: tcb valid; priority is written under its sched_lock, held here.
-    let priority = unsafe { (*tcb).priority };
+    let priority = unsafe { ThreadControlBlock::locked_level(tcb) };
     if !links_front_here(link_cpu, cpu, priority)
     {
         // SAFETY: tcb is valid and its sched_lock held, with the flags
@@ -8272,7 +8373,7 @@ pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
     // the reservation's stores, it costs every call callee-saved register
     // saves.
     // SAFETY: tcb valid; priority is written under its sched_lock, held here.
-    let level = unsafe { (*tcb).priority };
+    let level = unsafe { ThreadControlBlock::locked_level(tcb) };
     // SAFETY: tcb is valid (the caller's contract).
     let tcb_lock = unsafe { &(*tcb).sched_lock };
     // SAFETY: paired with lock_for_wake's lock_raw.
@@ -8523,8 +8624,8 @@ unsafe fn link_woken<const LINK: u8>(
         }
         .link_on(link_cpu)
     };
-    // SAFETY: tcb valid; priority is fixed at creation.
-    let priority = unsafe { (*tcb).priority };
+    // SAFETY: tcb valid; priority is written under its sched_lock, held here.
+    let priority = unsafe { ThreadControlBlock::locked_level(tcb) };
     if link == WakeLink::Tail && run_queue::on_fair_queue(priority)
     {
         // SAFETY: the caller's contract is link_woken_fair_tail's.
@@ -8863,7 +8964,7 @@ pub unsafe fn enqueue_ready_thread(
         (*tcb).ipc_state = thread::IpcThreadState::None;
         (*tcb).blocked_on_object = core::ptr::null_mut();
         (*tcb).wake_pending = false;
-        (*tcb).priority
+        ThreadControlBlock::locked_level(tcb)
     };
 
     // SAFETY: both locks held; tcb valid.
@@ -9641,7 +9742,11 @@ impl WakeView for KernelWake
     {
         // SAFETY: tcb is valid; priority is read as a placement hint, which
         // enqueue_and_wake re-reads under sched_lock for the link.
-        unsafe { (*self.tcb).priority }
+        unsafe {
+            (*self.tcb)
+                .priority
+                .load(core::sync::atomic::Ordering::Relaxed)
+        }
     }
 
     fn cpu_count(&self) -> usize
@@ -9671,10 +9776,18 @@ impl WakeView for KernelWake
         }
         // SAFETY: tcb is valid; priority is read as a placement hint, which
         // enqueue_and_wake re-reads under sched_lock for the link.
-        let level = unsafe { (*self.tcb).priority };
+        let level = unsafe {
+            (*self.tcb)
+                .priority
+                .load(core::sync::atomic::Ordering::Relaxed)
+        };
         // SAFETY: waker is the thread running on this CPU, which the wake runs
         // on, so it stays allocated across the read; read as for `level`.
-        let waker_level = unsafe { (*waker).priority };
+        let waker_level = unsafe {
+            (*waker)
+                .priority
+                .load(core::sync::atomic::Ordering::Relaxed)
+        };
         run_queue::outranks(level, waker_level)
     }
 
@@ -9971,7 +10084,7 @@ unsafe fn flip_passed(
     )]
     // SAFETY: passed valid; state and priority are written under its
     // sched_lock, held here.
-    let (state, priority) = unsafe { ((*passed).state, (*passed).priority) };
+    let (state, priority) = unsafe { ((*passed).state, ThreadControlBlock::locked_level(passed)) };
     let runs_here = state == ThreadState::Ready
         // SAFETY: passed valid; its sched_lock is held.
         && links_front_here(unsafe { locked_link_cpu(passed, cpu) }, cpu, priority);
@@ -10119,7 +10232,7 @@ unsafe fn link_passed_held(passed: *mut ThreadControlBlock, cpu: usize) -> After
             let saved = unsafe { target.lock.lock_raw() };
             // SAFETY: passed valid; priority is written under its sched_lock,
             // held here.
-            let priority = unsafe { (*passed).priority };
+            let priority = unsafe { ThreadControlBlock::locked_level(passed) };
             // SAFETY: link_cpu's run-queue lock and passed's sched_lock are held.
             if unsafe { fair::link_reserved(target, passed, priority, link) }
             {
@@ -10441,7 +10554,7 @@ unsafe fn mark_dispatched(
             .store(true, core::sync::atomic::Ordering::Relaxed);
         // The level its slice is measured by (`timer_tick` may not read
         // `priority` without this sched_lock).
-        sched.set_current_level((*tcb).priority);
+        sched.set_current_level(ThreadControlBlock::locked_level(tcb));
         let was_pending = (*tcb).wake_pending;
         (*tcb).wake_pending = false;
         (was_pending, (*tcb).thread_id)
@@ -10708,7 +10821,7 @@ unsafe fn schedule_dispatch<const PASS: bool>(
         {
             // SAFETY: current is a valid TCB; its priority is written under its
             // sched_lock, held here.
-            let prio = unsafe { (*current).priority };
+            let prio = unsafe { ThreadControlBlock::locked_level(current) };
             debug_assert!(
                 (prio as usize) < NUM_PRIORITY_LEVELS,
                 "schedule: current priority {prio} out of range on cpu {cpu}"
@@ -11069,7 +11182,7 @@ unsafe fn schedule_dispatch<const PASS: bool>(
             let relock = unsafe { sched.lock.lock_raw() };
             // SAFETY: next valid; its sched_lock is held, so its priority is
             // stable.
-            let next_priority = unsafe { (*next).priority };
+            let next_priority = unsafe { ThreadControlBlock::locked_level(next) };
             // SAFETY: this CPU's run-queue lock is held; next, its claimed
             // current thread, is a valid TCB, and its held sched_lock keeps every
             // other path from linking it.
@@ -12324,7 +12437,8 @@ pub unsafe fn interrupt_return_work(deliver: impl FnMut())
 
 /// [`interrupt_return_work`]'s out-of-line path: take this CPU's
 /// `AT_INTERRUPT` bits, then the counter-read grant when its bit was set
-/// (`perfmon::sync_grant`), a sole-reference pass, `deliver` and the
+/// (`perfmon::sync_grant`), the running thread's changed priority when its bit
+/// was ([`apply_changed_level`]), a sole-reference pass, `deliver` and the
 /// preemption decision, each deciding from its own state; again on the CPU the
 /// thread returns on after a reschedule, while its bits are set
 /// ([`run_return_work`]).
@@ -12348,6 +12462,12 @@ unsafe fn interrupt_return_slow(mut deliver: impl FnMut())
                 // no lock held (contract).
                 unsafe { crate::perfmon::sync_grant() };
             }
+            if work & crate::percpu::return_work::LEVEL != 0
+            {
+                // SAFETY: a return to user mode with interrupts disabled
+                // (contract).
+                unsafe { apply_changed_level() };
+            }
             // A pass of the sole-reference posts this CPU marked, an earlier
             // pass on it left, or a tick found pending on any CPU, so a CPU
             // that runs only user code still makes a pass of at most
@@ -12366,10 +12486,29 @@ unsafe fn interrupt_return_slow(mut deliver: impl FnMut())
     );
 }
 
+/// Apply the priority of the thread running here to this CPU's running level
+/// and to what the thread holds ([`fair::apply_level`]): the return work of
+/// `percpu::return_work::LEVEL`, which [`set_priority`] posts, run before the
+/// preemption decision of the same return.
+///
+/// # Safety
+/// A return to user mode, with interrupts disabled.
+#[cfg(not(test))]
+pub unsafe fn apply_changed_level()
+{
+    // SAFETY: a return to user mode runs on a CPU whose per-CPU pointer is
+    // installed, and percpu::init_storage, before it, named its scheduler.
+    let sched = unsafe { crate::percpu::current_scheduler() };
+    // SAFETY: interrupts are disabled (contract), so current is the thread
+    // that returns, running here.
+    unsafe { fair::apply_level(sched, sched.current()) };
+}
+
 /// The end of an exception taken from user mode, which is no upcall delivery
 /// point: the one-load test of `percpu::return_work::AT_EXCEPTION`, the
-/// counter-read grant when its bit is set (`perfmon::sync_grant`), the
-/// preemption decision when either is, and, only for a thread that decision
+/// counter-read grant when its bit is set (`perfmon::sync_grant`), the running
+/// thread's changed priority when its bit is ([`apply_changed_level`]), the
+/// preemption decision when any is, and, only for a thread that decision
 /// rescheduled, [`interrupt_return_work`] with `deliver`, the interrupt
 /// delivery point, as for a thread an interrupt preempted
 /// (docs/fault-handling.md § Delivery points).
@@ -12404,7 +12543,7 @@ pub unsafe fn exception_return_work(deliver: impl FnMut())
 #[inline(never)]
 unsafe fn exception_return_slow(deliver: impl FnMut())
 {
-    use crate::percpu::return_work::{AT_EXCEPTION, PMU_GRANT};
+    use crate::percpu::return_work::{AT_EXCEPTION, LEVEL, PMU_GRANT};
     // SAFETY: a return to user mode with interrupts disabled (contract).
     let work = unsafe { crate::percpu::take_return_work(AT_EXCEPTION) };
     if work & PMU_GRANT != 0
@@ -12412,6 +12551,11 @@ unsafe fn exception_return_slow(deliver: impl FnMut())
         // SAFETY: a return to user mode with interrupts disabled and no lock
         // held (contract).
         unsafe { crate::perfmon::sync_grant() };
+    }
+    if work & LEVEL != 0
+    {
+        // SAFETY: a return to user mode with interrupts disabled (contract).
+        unsafe { apply_changed_level() };
     }
     // SAFETY: the caller's contract is preempt_if_outranked's.
     if unsafe { preempt_if_outranked() }
@@ -12540,7 +12684,7 @@ pub unsafe fn enter() -> !
     unsafe { set_running(sched, tcb) };
     // SAFETY: tcb is the non-null init TCB dequeued above, which nothing else
     // references in this once-only boot context.
-    let init_level = unsafe { (*tcb).priority };
+    let init_level = unsafe { (*tcb).priority.load(core::sync::atomic::Ordering::Relaxed) };
     sched.set_current_level(init_level);
     // SAFETY: as for the priority read above.
     unsafe { (*tcb).state = thread::ThreadState::Running };
@@ -13899,6 +14043,70 @@ mod idle_pull_tests
         }
         assert_eq!(model.moved_from, Some(1));
         assert!(pulled_at.is_some_and(|tick| tick <= 2 + 2 * 2));
+    }
+
+    // The defect caught: the only thread queued behind one that never yields,
+    // its level changed between every two idle ticks, never pulled: the
+    // priority change's move started a new backlog episode, so every
+    // confirmation found the backlog broken (#1565).
+    #[test]
+    fn a_queued_thread_whose_level_changes_every_tick_is_still_pulled()
+    {
+        use super::run_queue::PerCpuScheduler;
+        use super::thread::{TCB_MAGIC, ThreadControlBlock};
+        use super::{IDLE_PRIORITY, RT_PRIORITY_MIN};
+
+        /// A zeroed, unlinked TCB.
+        fn tcb() -> Box<ThreadControlBlock>
+        {
+            // SAFETY: the run queue reads only `run_queue_next`, `queued_on`,
+            // `last_enqueue`, `ipc_state`, `resident_cpu`, `thread_id` and
+            // `magic`; every other field stays zero/null, and the debug-only
+            // `last_enqueue` zeroes to `None` through its niche.
+            let mut tcb: ThreadControlBlock = unsafe { core::mem::zeroed() };
+            tcb.magic = TCB_MAGIC;
+            tcb.queued_on = core::sync::atomic::AtomicI16::new(-1);
+            Box::new(tcb)
+        }
+
+        // CPU 1's queues: its idle thread linked (it runs a thread that never
+        // yields) and one queued thread, whose level a priority change moves
+        // between a fair and an RT level after every idle tick of CPU 0.
+        let sched = PerCpuScheduler::new();
+        let mut idle = tcb();
+        let mut queued = tcb();
+        let p_idle = &raw mut *idle;
+        let p_queued = &raw mut *queued;
+        sched.set_idle(p_idle);
+        // SAFETY: single-threaded test, which owns `sched`; p_idle is a live box.
+        assert!(unsafe { sched.enqueue(p_idle, IDLE_PRIORITY) });
+        let mut levels = [syscall::PRIORITY_MIN, RT_PRIORITY_MIN];
+        // SAFETY: as above; p_queued is a live box.
+        assert!(unsafe { sched.enqueue(p_queued, levels[0]) });
+
+        let mut model = Model::new(&[IDLE, busy(0, 1)]);
+        let mut memory = IdlePullMemory {
+            candidate: None,
+            held: false,
+            cursor: 0,
+        };
+        let mut pulled_at = None;
+        for tick in 1..=6u32
+        {
+            model.cpus[1].episode = sched.backlog().unwrap();
+            memory = idle_pull_tick(&mut model, 0, 2, memory);
+            if model.moved_from.is_some()
+            {
+                pulled_at = Some(tick);
+                break;
+            }
+            // `fair::change_level`'s move on the same CPU.
+            // SAFETY: as above.
+            assert!(unsafe { sched.relink(p_queued, levels[0], levels[1]) });
+            levels.swap(0, 1);
+        }
+        assert_eq!(model.moved_from, Some(1));
+        assert!(pulled_at.is_some_and(|tick| tick <= 2));
     }
 
     /// CPU counts at and past the window's edge, where an idle CPU's window
@@ -15609,7 +15817,11 @@ mod outgoing_requeue_tests
             // SAFETY: current is a live boxed TCB; single-threaded test.
             unsafe { (*current).state = ThreadState::Ready };
             // SAFETY: as above.
-            let prio = unsafe { (*current).priority };
+            let prio = unsafe {
+                (*current)
+                    .priority
+                    .load(core::sync::atomic::Ordering::Relaxed)
+            };
             // SAFETY: current is unlinked (`requeue` read it); the test stands
             // in for the run-queue lock.
             assert!(unsafe { requeue_local(sched, current, prio, requeue) });
@@ -15640,7 +15852,7 @@ mod outgoing_requeue_tests
     fn ready_at(priority: u8) -> (Box<ThreadControlBlock>, *mut ThreadControlBlock)
     {
         let mut tcb = make_tcb(ThreadState::Ready, CPU);
-        tcb.priority = priority;
+        tcb.priority = core::sync::atomic::AtomicU8::new(priority);
         let ptr: *mut ThreadControlBlock = &raw mut *tcb;
         (tcb, ptr)
     }
@@ -15896,11 +16108,11 @@ mod outgoing_requeue_tests
     {
         let sched = PerCpuScheduler::new();
         let mut idle = make_tcb(ThreadState::Running, CPU);
-        idle.priority = IDLE_PRIORITY;
+        idle.priority = core::sync::atomic::AtomicU8::new(IDLE_PRIORITY);
         let idle: *mut ThreadControlBlock = &raw mut *idle;
         sched.set_idle(idle);
         let mut worker = make_tcb(ThreadState::Ready, CPU);
-        worker.priority = 10;
+        worker.priority = core::sync::atomic::AtomicU8::new(10);
         let worker: *mut ThreadControlBlock = &raw mut *worker;
 
         // The CPU leaves its idle thread for itself (nothing else queued), so

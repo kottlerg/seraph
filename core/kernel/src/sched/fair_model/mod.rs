@@ -136,6 +136,10 @@ pub struct Thread
     pub pin: Option<usize>,
     pub slice: u32,
     pub turn: Turn,
+    /// How many ticks it may yet take from a turn or slice longer than the
+    /// quantum of the level it runs at: at most the longest quantum its level
+    /// changes since took it from.
+    late: u64,
     /// The fair ticks it has run, on whatever turns, since the threads queued
     /// on its CPU last went ahead of it.
     pub ran: u64,
@@ -147,6 +151,10 @@ pub struct Thread
 }
 
 /// A CPU: its fair queue, its real-time queues, and what it runs.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is one fact of the CPU, and all their combinations occur"
+)]
 #[derive(Clone, Debug, Default)]
 pub struct Cpu
 {
@@ -166,6 +174,9 @@ pub struct Cpu
     pub runs: Option<Tid>,
     /// The level recorded for the running thread.
     pub level: u8,
+    /// A change of a running thread's level is posted to the CPU, whose next
+    /// return to user mode applies it to the thread it then runs.
+    pub stale: bool,
     /// The running thread was taken from the tail.
     pub from_tail: bool,
     /// The running thread is asked to leave for the front segment.
@@ -244,6 +255,8 @@ pub enum Event
     Cancel(Tid, Amid),
     /// The second CPU pulls a thread from the first.
     Pull(usize, usize),
+    /// A thread's level changes.
+    Level(Tid, u8),
     /// A thread exits.
     Exit(Tid),
 }
@@ -339,9 +352,12 @@ struct Promise
     since: u64,
     /// The turn of the queue it was linked behind.
     turn: u64,
+    /// What threads whose level changed may have added to it.
+    relevelled: u64,
     /// Whether a thread ran, or was linked to run, ahead of it for longer than
-    /// the quantum that turn counts it at: a passed one, or one on a caller's
-    /// turn.
+    /// the quantum that turn counts it at: a passed one, one on a caller's
+    /// turn, or one whose level was raised, or lowered into the class, as it
+    /// ran.
     outrun: bool,
     /// The fair clock when it was found due, and the turn of the queue then.
     due: Option<(u64, u64)>,
@@ -395,6 +411,7 @@ impl Model
                     pin,
                     slice: quantum_ticks(level),
                     turn: Turn::default(),
+                    late: 0,
                     ran: 0,
                     place: Place::Waits,
                     binding: None,
@@ -470,6 +487,7 @@ impl Model
             linked,
             since: self.cpus[cpu].clock,
             turn,
+            relevelled: 0,
             outrun: false,
             due: None,
         });
@@ -715,6 +733,23 @@ impl Model
     }
 
     // ── The turn ──────────────────────────────────────────────────────────
+
+    /// Cut what `t` holds to its level: its slice, and its turn, a caller's
+    /// only out of the class, where it is spent.
+    fn cut(&mut self, t: Tid)
+    {
+        let thread = &mut self.threads[t];
+        let quantum = quantum_ticks(thread.level);
+        thread.slice = thread.slice.min(quantum);
+        if !is_fair_level(thread.level)
+        {
+            thread.turn.ticks = 0;
+        }
+        else if thread.turn.owner.is_none()
+        {
+            thread.turn.ticks = thread.turn.ticks.min(u64::from(quantum));
+        }
+    }
 
     /// A wake at the tail starts a turn, unless the thread runs on a caller's.
     fn start_turn(&mut self, t: Tid)
@@ -967,6 +1002,10 @@ impl Model
                 _ => false,
             },
             Event::Pull(src, dst) => src != dst && self.pulled(src, dst).is_some(),
+            Event::Level(t, level) =>
+            {
+                self.threads[t].place != Place::Gone && self.threads[t].level != level
+            }
             Event::Exit(t) => self.threads[t].place != Place::Gone,
         }
     }
@@ -1046,6 +1085,7 @@ impl Model
             }
             Event::Cancel(caller, amid) => self.cancel(caller, amid, place),
             Event::Pull(src, dst) => self.pull(src, dst),
+            Event::Level(t, level) => self.set_level(t, level),
             Event::Exit(t) => self.exit(t, place),
         }
         self.check(e, budget);
@@ -1093,6 +1133,7 @@ impl Model
         {
             self.outrun(cpu);
         }
+        self.overruns(t, cpu, quantum);
         let thread = &mut self.threads[t];
         let expired = if thread.turn.ticks > 0
         {
@@ -1123,9 +1164,18 @@ impl Model
     }
 
     /// The running thread's return to user mode: it leaves for an expired slice
-    /// it owes, for a displacement, or for a thread that outranks it.
+    /// it owes, for a displacement, or for a thread that outranks it. A level
+    /// posted to the CPU is applied first.
     fn returns(&mut self, cpu: usize)
     {
+        if self.cpus[cpu].stale
+        {
+            let t = self.runner(cpu);
+            self.relevelled(t, cpu);
+            self.cpus[cpu].level = self.threads[t].level;
+            self.cpus[cpu].stale = false;
+            self.cut(t);
+        }
         let c = &mut self.cpus[cpu];
         let outranked =
             c.rt.first()
@@ -1370,6 +1420,33 @@ impl Model
         }
     }
 
+    /// The level of `t` changes. A queued thread moves to its queue's tail, and
+    /// one on no CPU is cut to its level at once. A running one is cut, and its
+    /// level recorded, at its CPU's next return to user mode; one that leaves
+    /// the CPU before that keeps what it holds.
+    fn set_level(&mut self, t: Tid, level: u8)
+    {
+        let old = self.threads[t].level;
+        self.threads[t].level = level;
+        self.threads[t].late = self.threads[t].late.max(u64::from(quantum_ticks(old)));
+        match self.threads[t].place
+        {
+            Place::Runs(cpu) =>
+            {
+                self.cpus[cpu].stale = true;
+                self.cpus[cpu].from_tail &= level < old;
+                return;
+            }
+            Place::Queued(cpu) =>
+            {
+                self.unlink(t, cpu);
+                self.link_tail(t, cpu);
+            }
+            Place::Waits | Place::Receives | Place::Sends(_) | Place::Called(_) | Place::Gone => (),
+        }
+        self.cut(t);
+    }
+
     /// `t` exits: its own call ends, and the caller it owes a reply is woken.
     fn exit(&mut self, t: Tid, place: PlaceTail<'_>)
     {
@@ -1441,13 +1518,76 @@ impl Model
                 (Linked::GaveWay, None) => continue,
             };
             let (p, waited) = (*p, clock - from);
-            if waited > bound
+            if waited > bound + p.relevelled
             {
                 self.breaks(format!(
                     "thread {t} waits {waited} ticks, past {bound}: {p:?}"
                 ));
             }
         }
+    }
+
+    /// The CPU `cpu` finds the level of `t`, which it runs, changed: one raised,
+    /// or lowered into the class, runs a turn at its level from here on, which
+    /// is longer than those that wait behind it counted, or one none counted. A
+    /// due tail displaces it at its first tick there.
+    fn relevelled(&mut self, t: Tid, cpu: usize)
+    {
+        let (from, level) = (self.cpus[cpu].level, self.threads[t].level);
+        let lowered = !is_fair_level(from);
+        if !is_fair_level(level) || (level <= from && !lowered)
+        {
+            return;
+        }
+        self.outrun(cpu);
+        self.adds(cpu, |linked| match linked
+        {
+            Linked::Tail => u64::from(lowered),
+            Linked::Passed | Linked::GaveWay => u64::from(level),
+        });
+    }
+
+    /// What a thread `cpu` runs adds to the waits of the threads queued there,
+    /// by how each was linked.
+    fn adds(&mut self, cpu: usize, ticks: impl Fn(Linked) -> u64)
+    {
+        let waiting = self.promises.iter_mut().zip(&self.threads);
+        for (promise, _) in waiting.filter(|(_, q)| q.place == Place::Queued(cpu))
+        {
+            if let Some(promise) = promise
+            {
+                promise.relevelled += ticks(promise.linked);
+            }
+        }
+    }
+
+    /// `t` takes a tick on `cpu` from a turn or slice of its own longer than
+    /// the `quantum` of the level it runs at: one it held when its level
+    /// changed and that no cut reached, as it left its CPU first or had lent it
+    /// to a server. A change leaves it one quantum of the old level at most, and
+    /// the threads behind it wait that much longer.
+    fn overruns(&mut self, t: Tid, cpu: usize, quantum: u32)
+    {
+        let thread = &mut self.threads[t];
+        let own = match (thread.turn.ticks, thread.turn.owner)
+        {
+            (0, _) => u64::from(thread.slice),
+            (ticks, None) => ticks,
+            (_, Some(_)) => return,
+        };
+        if own <= u64::from(quantum)
+        {
+            return;
+        }
+        if thread.late == 0
+        {
+            self.breaks(format!(
+                "thread {t} runs {own} ticks at a level of {quantum}, past what its old level left"
+            ));
+            return;
+        }
+        thread.late -= 1;
+        self.adds(cpu, |_| 1);
     }
 
     /// `t` takes a due turn on `cpu`. Between two of one thread the clock

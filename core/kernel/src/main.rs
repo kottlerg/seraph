@@ -1733,7 +1733,7 @@ unsafe fn kernel_entry_post_rebase(
                     tcb_ptr,
                     sched::thread::ThreadControlBlock {
                         state: sched::thread::ThreadState::Ready,
-                        priority: sched::INIT_PRIORITY,
+                        priority: core::sync::atomic::AtomicU8::new(sched::INIT_PRIORITY),
                         slice_remaining: sched::quantum_ticks(sched::INIT_PRIORITY),
                         lent_turn: core::sync::atomic::AtomicU64::new(0),
                         cpu_affinity: sched::AFFINITY_ANY,

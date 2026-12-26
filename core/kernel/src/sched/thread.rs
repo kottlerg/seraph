@@ -899,16 +899,25 @@ pub struct ThreadControlBlock
     pub state: ThreadState,
 
     /// Scheduling priority; levels and their reservations per
-    /// core/kernel/docs/scheduler.md § Priority Levels. Fixed at creation, so
-    /// any holder of a live thread reads it with no lock.
-    pub priority: u8,
+    /// core/kernel/docs/scheduler.md § Priority Levels. Written after creation
+    /// by `sched::set_priority` alone, under [`sched_lock`](Self::sched_lock),
+    /// and, for a thread with a residence, the resident CPU's
+    /// `scheduler.lock`, in the hold that moves a queued thread to its new
+    /// level's run queue: under both locks it names the queue that links the
+    /// thread. Atomic, accessed Relaxed, since any holder of a live thread
+    /// reads it with no lock, as a hint a write may overtake; a holder of the
+    /// `sched_lock` reads it with [`locked_level`](Self::locked_level).
+    pub priority: core::sync::atomic::AtomicU8,
 
     /// Remaining preemption timer ticks before this thread is descheduled.
     /// Owned by the CPU the thread is current on: that CPU's `timer_tick`
     /// writes it under that CPU's `scheduler.lock`, and the thread's own call
     /// moves it into [`lent_turn`](Self::lent_turn) and its receive back
     /// (`sched::turn::lend_turn_out`, `keep_own_turn`), with interrupts masked,
-    /// so no tick runs between.
+    /// so no tick runs between. A change of the thread's priority cuts it
+    /// (`sched::turn::cut_to_level`): on that CPU at a return to user mode, or,
+    /// for a thread `current` on none (`sched::residence`, R3), under its
+    /// [`sched_lock`](Self::sched_lock).
     pub slice_remaining: u32,
 
     /// The turn this thread runs on before its slice, tagged with whose turn
@@ -1683,6 +1692,28 @@ pub struct ThreadControlBlock
     /// Immutable from construction until the `dealloc_object(Thread)` poison
     /// (the Identity row).
     pub magic: u64,
+}
+
+impl ThreadControlBlock
+{
+    /// The level of `tcb`, for a holder of its
+    /// [`sched_lock`](Self::sched_lock), which keeps out the one writer of
+    /// [`priority`](Self::priority) after creation: a plain read, which the
+    /// compiler merges with its neighbours as it does no atomic one, on every
+    /// wake and dispatch. A reader without the lock loads the atomic.
+    ///
+    /// # Safety
+    /// `tcb` is valid, and the caller holds its `sched_lock`, or runs in boot
+    /// before any other CPU or thread can reach it.
+    #[inline]
+    pub unsafe fn locked_level(tcb: *const Self) -> u8
+    {
+        // SAFETY: tcb is valid (contract).
+        let level = unsafe { &(*tcb).priority };
+        // SAFETY: no write runs beside this read (contract), and the atomic
+        // loads other CPUs may make meanwhile are no race with it.
+        unsafe { level.as_ptr().read() }
+    }
 }
 
 /// Expected value of `ThreadControlBlock::magic` for a live TCB.

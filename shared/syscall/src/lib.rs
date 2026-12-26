@@ -64,10 +64,10 @@ use syscall_abi::{
     SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_PMU_BIND, SYS_PMU_CONFIGURE, SYS_POOL_DONATE,
     SYS_SBI_CALL, SYS_SYSTEM_INFO, SYS_THREAD_EXIT, SYS_THREAD_GET_FAULT_HANDLER,
     SYS_THREAD_LIST_PAGES, SYS_THREAD_POST_UPCALL, SYS_THREAD_READ_MEM, SYS_THREAD_READ_REGS,
-    SYS_THREAD_SET_AFFINITY, SYS_THREAD_SET_FAULT_HANDLER, SYS_THREAD_SET_RUN_LIMIT,
-    SYS_THREAD_SLEEP, SYS_THREAD_START, SYS_THREAD_WRITE_MEM, SYS_THREAD_WRITE_REGS,
-    SYS_THREAD_YIELD, SYS_WAIT_SET_ADD, SYS_WAIT_SET_REMOVE, SYS_WAIT_SET_WAIT, SyscallError,
-    ipc_delivered_cap_count, ipc_delivered_data_count,
+    SYS_THREAD_SET_AFFINITY, SYS_THREAD_SET_FAULT_HANDLER, SYS_THREAD_SET_PRIORITY,
+    SYS_THREAD_SET_RUN_LIMIT, SYS_THREAD_SLEEP, SYS_THREAD_START, SYS_THREAD_WRITE_MEM,
+    SYS_THREAD_WRITE_REGS, SYS_THREAD_YIELD, SYS_WAIT_SET_ADD, SYS_WAIT_SET_REMOVE,
+    SYS_WAIT_SET_WAIT, SyscallError, ipc_delivered_cap_count, ipc_delivered_data_count,
 };
 
 pub use syscall_abi::MAP_SHARED_TEXT;
@@ -117,8 +117,8 @@ use arch::current::{
 /// (negative = error code). Any secondary return values are discarded.
 ///
 /// For harness tests of the kernel's own argument validation, which must hand
-/// it register values no typed wrapper can express (a CPU id above
-/// `u32::MAX`). Everything else uses the typed wrappers. No
+/// it register values no typed wrapper can express (a priority above 255, a
+/// CPU id above `u32::MAX`). Everything else uses the typed wrappers. No
 /// register the kernel can write on return is assumed preserved.
 ///
 /// # Safety
@@ -134,8 +134,8 @@ use arch::current::{
 ///   arguments name and in fresh slots the kernel fills.
 ///
 /// The calls the kernel's validation tests make meet all four:
-/// `SYS_THREAD_SET_AFFINITY` on a thread never started, and `SYS_CAP_CREATE`
-/// and `SYS_POOL_DONATE` of memory nothing maps. Every argument is then a value
+/// `SYS_THREAD_SET_PRIORITY` and `SYS_THREAD_SET_AFFINITY` on a thread never
+/// started, and `SYS_CAP_CREATE` and `SYS_POOL_DONATE` of memory nothing maps. Every argument is then a value
 /// the kernel validates, so any value is admissible. `nr` need not be a defined syscall:
 /// an undefined number returns `UnknownSyscall` in the primary return register
 /// and changes nothing else.
@@ -804,7 +804,7 @@ pub fn pool_donate(memory_cap: u64, target_cap: u64, pages: u64) -> Result<(), i
 /// the thread is created at `PRIORITY_MIN` (floor-only creation needs no
 /// scheduling authority). With a `SchedControl` cap, `priority == 0` selects
 /// the cap's band floor; a nonzero `priority` must lie within the cap's
-/// `[min, max]` band. The priority holds for the thread's life.
+/// `[min, max]` band. [`thread_set_priority`] changes it.
 ///
 /// `ipc_buffer` is the user address of the thread's IPC buffer page
 /// (`core/kernel/docs/syscalls.md` § IPC Buffer), page-aligned, or 0 for a
@@ -2933,6 +2933,37 @@ pub fn thread_set_run_limit(thread_cap: u64, sched_cap: u64, ticks: u32) -> Resu
             thread_cap,
             sched_cap,
             u64::from(ticks),
+        )
+    };
+    if ret < 0 { Err(ret) } else { Ok(()) }
+}
+
+/// Change a thread's scheduling priority.
+///
+/// `priority` must be in `[PRIORITY_MIN, PRIORITY_MAX]`, and `sched_cap` a
+/// `SchedControl` cap whose `[min, max]` band covers it: no thread sets a
+/// priority without one, its own included. `thread_cap` must carry Control
+/// rights. The call succeeds whatever the thread's state.
+///
+/// See `core/kernel/docs/syscalls.md` § `SYS_THREAD_SET_PRIORITY` for when a
+/// running thread takes the new priority.
+///
+/// # Errors
+/// Returns a negative `i64` error code: `InvalidArgument` if `priority` is out
+/// of range, `InvalidCapability` if `sched_cap` names no `SchedControl` cap or
+/// `thread_cap` no Thread cap, or `InsufficientRights` if the band does not
+/// cover `priority` or the thread cap lacks Control rights.
+#[inline]
+pub fn thread_set_priority(thread_cap: u64, priority: u8, sched_cap: u64) -> Result<(), i64>
+{
+    // SAFETY: syscall3 issues the raw syscall; the arguments are two cap handles
+    // and a level, which the kernel validates.
+    let ret = unsafe {
+        syscall3(
+            SYS_THREAD_SET_PRIORITY,
+            thread_cap,
+            u64::from(priority),
+            sched_cap,
         )
     };
     if ret < 0 { Err(ret) } else { Ok(()) }

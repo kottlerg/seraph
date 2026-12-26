@@ -1006,6 +1006,38 @@ pub fn run_all(ctx: &TestContext)
         thread::create_priority_args(ctx)
     );
     run_test!(
+        "thread::set_priority_in_band",
+        thread::set_priority_in_band(ctx)
+    );
+    run_test!(
+        "thread::set_priority_no_cap_err",
+        thread::set_priority_no_cap_err(ctx)
+    );
+    run_test!(
+        "thread::set_priority_wide_arg_err",
+        thread::set_priority_wide_arg_err(ctx)
+    );
+    run_test!(
+        "thread::set_priority_zero_err",
+        thread::set_priority_zero_err(ctx)
+    );
+    run_test!(
+        "thread::set_priority_31_err",
+        thread::set_priority_31_err(ctx)
+    );
+    run_test!(
+        "thread::set_priority_parked_and_exited",
+        thread::set_priority_parked_and_exited(ctx)
+    );
+    run_test!(
+        "thread::set_priority_lowers_the_caller",
+        thread::set_priority_lowers_the_caller(ctx)
+    );
+    run_test!(
+        "thread::set_priority_changes_the_order_on_another_cpu",
+        thread::set_priority_changes_the_order_on_another_cpu(ctx)
+    );
+    run_test!(
         "thread::set_affinity_valid",
         thread::set_affinity_valid(ctx)
     );

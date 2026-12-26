@@ -492,8 +492,8 @@ unsafe fn stop_ready_resident(tcb: *mut ThreadControlBlock)
     // SAFETY: only the sched_lock is held, which orders before every CPU lock;
     // paired with the unlock_raw below.
     let f = unsafe { sched.lock.lock_raw() };
-    // SAFETY: tcb valid; priority is fixed at creation.
-    let priority = unsafe { (*tcb).priority };
+    // SAFETY: tcb valid; priority is written under its sched_lock, held.
+    let priority = unsafe { ThreadControlBlock::locked_level(tcb) };
     // SAFETY: tcb valid; queued_on is atomic, and no path links the thread
     // while its sched_lock is held.
     let linked = unsafe { (*tcb).queued_on.load(Ordering::Relaxed) } >= 0;
@@ -543,11 +543,11 @@ unsafe fn stop_ready_all_locks(tcb: *mut ThreadControlBlock)
         clippy::multiple_unsafe_ops_per_block,
         reason = "fields of one valid TCB under its held sched_lock and every CPU lock"
     )]
-    // SAFETY: tcb valid; state is written under its sched_lock, held, and
-    // priority is fixed at creation.
+    // SAFETY: tcb valid; state and priority are written under its sched_lock,
+    // held.
     let priority = unsafe {
         (*tcb).state = ThreadState::Stopped;
-        (*tcb).priority
+        ThreadControlBlock::locked_level(tcb)
     };
     // SAFETY: every CPU's lock is held; tcb valid.
     unsafe { super::drain_from_every_queue(tcb, priority, cpu_count) };

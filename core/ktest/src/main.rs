@@ -265,7 +265,7 @@ pub struct TestContext
     /// cap set, spanning the full userspace priority range `[1, PRIORITY_MAX]`.
     /// ktest is loaded as init, so it holds the unsplit root. Priority tests
     /// pass it (or a narrower derivation) as the `SchedControl` argument of
-    /// `SYS_CAP_CREATE_THREAD`.
+    /// `SYS_THREAD_SET_PRIORITY` and `SYS_CAP_CREATE_THREAD`.
     pub sched_control_cap: u64,
 
     /// Root `EntropyControl` cap (Contribute), kernel-minted in init's initial

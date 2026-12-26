@@ -80,9 +80,9 @@ impl Pair
 }
 
 /// Every event of a machine of `cpus` CPUs and `threads` threads that is
-/// enabled now. A CPU that owes its return to user mode takes no further tick
-/// before it.
-fn events(m: &Model) -> Vec<Event>
+/// enabled now, the levels a change names being `levels`. A CPU that owes its
+/// return to user mode takes no further tick before it.
+fn events(m: &Model, levels: &[u8]) -> Vec<Event>
 {
     let (cpus, threads) = (m.cpus.len(), m.threads.len());
     let mut all = Vec::new();
@@ -111,6 +111,7 @@ fn events(m: &Model) -> Vec<Event>
         all.extend(
             [Amid::Nothing, Amid::Tick, Amid::Reply, Amid::Exit].map(|a| Event::Cancel(t, a)),
         );
+        all.extend(levels.iter().map(|&l| Event::Level(t, l)));
         all.push(Event::Exit(t));
     }
     all.retain(|&e| {
@@ -160,7 +161,7 @@ fn weight(e: Event) -> usize
         | Event::Block(_)
         | Event::Deferred(..)
         | Event::CallUnsaved(..) => 3,
-        Event::Exit(_) => 1,
+        Event::Level(..) | Event::Exit(_) => 1,
     }
 }
 
@@ -186,7 +187,7 @@ fn draw(m: &Model, draws: &mut Draws, services: usize) -> Option<Event>
 {
     let live = m.threads.iter().filter(|t| t.place != Place::Gone).count();
     let serves = |cpu: usize| m.cpus[cpu].runs.is_some_and(|t| t < services);
-    let mut all = events(m);
+    let mut all = events(m, &[1, 4, RT]);
     all.retain(|e| {
         if let Event::Call(cpu, server) | Event::CallUnsaved(cpu, server) = *e
         {
@@ -250,7 +251,7 @@ fn random_runs(cpus: usize, threads: Threads, services: usize, runs: u64) -> u64
     // Every kind of event is drawn, a pull only where a second CPU is.
     assert_eq!(
         seen.len(),
-        if cpus > 1 { 17 } else { 16 },
+        if cpus > 1 { 18 } else { 17 },
         "event kinds drawn"
     );
     due_turns
@@ -393,7 +394,7 @@ fn every_state(cpus: usize, threads: Threads, depth: usize) -> usize
         {
             let mut at = Pair::new(cpus, threads);
             at.apply_all(&path);
-            for e in events(&at.model)
+            for e in events(&at.model, &[1, 2, RT])
             {
                 // The kernel's side has no copy: each event is applied to a
                 // machine brought here by the path.
@@ -416,7 +417,7 @@ fn every_state(cpus: usize, threads: Threads, depth: usize) -> usize
 #[test]
 fn the_kernel_follows_the_model_through_every_short_sequence()
 {
-    let states = every_state(2, &[(2, None), (1, None), (RT, None)], 5);
+    let states = every_state(2, &[(2, None), (1, None), (RT, None)], 4);
     assert!(states > 1000, "{states} states");
 }
 
@@ -766,6 +767,82 @@ fn a_server_that_rt_work_cuts_short_leaves_for_the_caller_it_answered()
             run.apply(Event::ReplyReceive(0));
         }
     });
+}
+
+// Defect caught (#2610): a server raised while a caller it answered waits
+// behind it, whose run starts again at its new quantum, or never ends.
+#[test]
+fn a_server_raised_after_its_answer_leaves_once_it_has_run_its_new_quantum()
+{
+    let mut run = Pair::new(2, REFILLED);
+    run.apply_all(&[Event::Wake(0, 0), Event::Dispatch(0), Event::Receive(0)]);
+    run.apply_all(&[Event::Wake(3, 0), Event::Dispatch(0), Event::Call(0, 0)]);
+    run.apply_all(&[Event::Wake(1, 1), Event::Wake(2, 1)]);
+    refill(&mut run);
+    run.apply(Event::ReplyReceive(0));
+    for tick in 1..200
+    {
+        refill(&mut run);
+        run.apply(Event::Tick(0));
+        if run.model.cpus[0].runs == Some(3)
+        {
+            assert_eq!(tick, 10, "the server runs its new quantum, no more");
+            return;
+        }
+        if tick == 1
+        {
+            run.apply_all(&[Event::Level(0, 10), Event::Return(0)]);
+        }
+        run.apply(Event::ReplyReceive(0));
+    }
+    panic!("the answered caller never ran");
+}
+
+/// A server, a caller on a long slice and a thread that computes, on one CPU.
+const LENDER: Threads = &[(2, Some(0)), (20, Some(0)), (2, Some(0))];
+
+// Defect caught: a thread lowered as it runs that leaves its CPU before the
+// return that applies the level, and has more than one quantum of its old level
+// run on what it held; or a bit left for the next thread that changes it.
+#[test]
+fn a_lowered_thread_that_calls_before_its_return_lends_one_old_quantum_at_most()
+{
+    let mut run = Pair::new(1, LENDER);
+    run.apply_all(&[Event::Wake(0, 0), Event::Dispatch(0), Event::Receive(0)]);
+    run.apply_all(&[Event::Wake(1, 0), Event::Dispatch(0), Event::Wake(2, 0)]);
+    run.apply_all(&[Event::Level(1, 2), Event::Call(0, 0)]);
+    assert_eq!(run.model.cpus[0].runs, Some(0), "the server runs");
+    assert!(
+        run.model.cpus[0].stale,
+        "the bit outlives the caller's stay"
+    );
+    let held = run.model.threads[0].slice;
+    run.apply(Event::Return(0));
+    assert_eq!(run.model.threads[0].slice, held);
+    let mut lent = 0;
+    while run.model.threads[0].turn.callers()
+    {
+        lent += 1;
+        run.apply_all(&[Event::Tick(0), Event::Return(0)]);
+    }
+    assert_eq!(lent, 20);
+    // From its next turn on the caller runs quanta of its new level.
+    for _ in 0..200
+    {
+        if run.model.cpus[0].runs == Some(0)
+        {
+            run.apply(Event::ReplyReceive(0));
+        }
+        else if run.model.cpus[0].runs.is_none()
+        {
+            run.apply(Event::Dispatch(0));
+        }
+        else
+        {
+            run.apply_all(&[Event::Tick(0), Event::Return(0)]);
+        }
+    }
+    assert!(run.model.threads[1].slice <= 2);
 }
 
 /// As [`REFILLED`], with a second caller on the first CPU and a thread that

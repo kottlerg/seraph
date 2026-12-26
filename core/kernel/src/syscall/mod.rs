@@ -59,9 +59,10 @@ use syscall::{
     SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_PMU_BIND, SYS_PMU_CONFIGURE, SYS_POOL_DONATE,
     SYS_SBI_CALL, SYS_SYSTEM_INFO, SYS_THREAD_EXIT, SYS_THREAD_GET_FAULT_HANDLER,
     SYS_THREAD_LIST_PAGES, SYS_THREAD_POST_UPCALL, SYS_THREAD_READ_MEM, SYS_THREAD_READ_REGS,
-    SYS_THREAD_SET_AFFINITY, SYS_THREAD_SET_FAULT_HANDLER, SYS_THREAD_SET_RUN_LIMIT,
-    SYS_THREAD_SLEEP, SYS_THREAD_START, SYS_THREAD_WRITE_MEM, SYS_THREAD_WRITE_REGS,
-    SYS_THREAD_YIELD, SYS_WAIT_SET_ADD, SYS_WAIT_SET_REMOVE, SYS_WAIT_SET_WAIT, SYSCALL_NR_BOUND,
+    SYS_THREAD_SET_AFFINITY, SYS_THREAD_SET_FAULT_HANDLER, SYS_THREAD_SET_PRIORITY,
+    SYS_THREAD_SET_RUN_LIMIT, SYS_THREAD_SLEEP, SYS_THREAD_START, SYS_THREAD_WRITE_MEM,
+    SYS_THREAD_WRITE_REGS, SYS_THREAD_YIELD, SYS_WAIT_SET_ADD, SYS_WAIT_SET_REMOVE,
+    SYS_WAIT_SET_WAIT, SYSCALL_NR_BOUND,
 };
 
 // ── Syscall dispatch ──────────────────────────────────────────────────────────
@@ -575,7 +576,9 @@ unsafe fn leave_syscall()
 /// drains this CPU's deferred-reclaim stack and the sole-reference posts, and
 /// a thread found `Exited` (before or after the drain) reschedules away and
 /// never returns to userspace (core/kernel/docs/thread-lifecycle-and-sleep.md
-/// § Self-teardown); the syscall delivery point of a pending upcall
+/// § Self-teardown); the caller's changed counter-read grant and priority
+/// (`perfmon::sync_grant`, `sched::apply_changed_level`); the syscall delivery
+/// point of a pending upcall
 /// (docs/fault-handling.md § Asynchronous Upcalls); the store that marks the
 /// thread out of its syscall; the departure of a thread marked to leave its
 /// CPU, for a `STOPPED` that a continued call posted
@@ -597,7 +600,8 @@ unsafe fn leave_syscall()
 unsafe fn finish_syscall_work(exit: SyscallExit)
 {
     use crate::percpu::return_work::{
-        AT_SYSCALL, PMU_GRANT, RECLAIM, RUN_LIMIT, SOLE_REF, STOPPED, UPCALL_ANY, UPCALL_SYSCALL,
+        AT_SYSCALL, LEVEL, PMU_GRANT, RECLAIM, RUN_LIMIT, SOLE_REF, STOPPED, UPCALL_ANY,
+        UPCALL_SYSCALL,
     };
     let mut deliveries_taken = 0;
     crate::sched::run_return_work(
@@ -641,6 +645,11 @@ unsafe fn finish_syscall_work(exit: SyscallExit)
                 // SAFETY: a return to user mode with interrupts disabled and
                 // no lock held.
                 unsafe { crate::perfmon::sync_grant() };
+            }
+            if work & LEVEL != 0
+            {
+                // SAFETY: a return to user mode with interrupts disabled.
+                unsafe { crate::sched::apply_changed_level() };
             }
             if exit != SyscallExit::Restart
             {
@@ -810,6 +819,7 @@ syscall_handlers! {
         SYS_MEMORY_SPLIT => plain mem::sys_memory_split,
         SYS_MEMORY_MERGE => plain mem::sys_memory_merge,
         SYS_THREAD_START => plain thread::sys_thread_start,
+        SYS_THREAD_SET_PRIORITY => plain thread::sys_thread_set_priority,
         SYS_THREAD_SET_AFFINITY => plain thread::sys_thread_set_affinity,
         SYS_THREAD_READ_REGS => restartable thread::sys_thread_read_regs,
         SYS_THREAD_WRITE_REGS => restartable thread::sys_thread_write_regs,
@@ -851,7 +861,7 @@ syscall_handlers! {
         SYS_MEMORY_WRITE => restartable_continuing mem::sys_memory_write,
         SYS_MEMORY_COPY => continuing mem::sys_memory_copy,
     }
-    vacant { 9, 11, 12, 13, 20, 23, 24, 37, 41, 42, 45, 48, 49, 51, 52, 53, 57, 59, 68, 70, 80, }
+    vacant { 9, 11, 12, 13, 20, 23, 24, 41, 42, 45, 48, 49, 51, 52, 53, 57, 59, 68, 70, 80, }
 }
 
 /// Whether entry to syscall `nr` sets the caller's run-limit count to zero:

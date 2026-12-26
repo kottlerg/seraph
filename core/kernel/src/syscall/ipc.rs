@@ -1615,9 +1615,17 @@ unsafe fn wake_replied(
 {
     // SAFETY: caller is pinned by the claim (contract); priority is read as a
     // hint, as the placement reads it.
-    let caller_level = unsafe { (*caller).priority };
+    let caller_level = unsafe {
+        (*caller)
+            .priority
+            .load(core::sync::atomic::Ordering::Relaxed)
+    };
     // SAFETY: server is the running thread (contract).
-    let server_level = unsafe { (*server).priority };
+    let server_level = unsafe {
+        (*server)
+            .priority
+            .load(core::sync::atomic::Ordering::Relaxed)
+    };
     let this_cpu = crate::arch::current::cpu::current_cpu() as usize;
     let exclude = crate::sched::reply_wake_exclusion(hint, server_level, caller_level, this_cpu);
     // SAFETY: the contract, which is select_reply_target's.

@@ -103,8 +103,8 @@ pub struct StartupInfo {
     pub self_cspace: u64,
     /// Cap slot of a baseline `SchedControl` cap, or zero. Pass it as the
     /// `sched_cap` argument to [`crate::os::seraph::syscall`]-level
-    /// `cap_create_thread` to give a thread a priority within the cap's band
-    /// (`[1, band_max]`, chosen by the spawner — see `CommandExt::sched_max`).
+    /// `cap_create_thread` or `thread_set_priority` to give a thread a priority
+    /// within the cap's band (`[1, band_max]`, chosen by the spawner — see `CommandExt::sched_max`).
     /// Zero means no scheduling authority was delegated.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub sched_control_cap: u64,

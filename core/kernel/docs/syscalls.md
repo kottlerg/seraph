@@ -190,27 +190,27 @@ restartable: their faults fail or lose the transfer as § IPC Buffer states.
 
 ### Continued Syscalls
 
-`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP` work on the pages the
-caller names in 2 MiB pieces: each piece is at most 512 pages and ends at a 2 MiB boundary of the
-virtual address or at the span's end. `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
-`SYS_MEMORY_COPY`, the stores, work on the pages the caller names in batches of 16 pages. Between
-two pieces or batches the call takes the interrupts pending on its CPU, then tests the CPU's return
-work (a kill, a hold or an affinity move of the caller, an upcall, a run-limit fault, a thread that
-outranks the caller or that a displacement names, or a thread owed the CPU for a slice that expired
-during the call; § `SYS_MEMORY_ZERO` (79)). When the test finds work that may not wait, the call is
-continued: `dispatch` writes no return value, rewrites the argument registers that name the span
-so that they name the pages not yet done, and leaves the frame's instruction pointer at the syscall
-instruction, as for a restarted syscall. The return work runs (it switches, holds or delivers),
-and when the thread next runs in user mode it executes the syscall instruction again, which makes
-the rest of the call as a new entry: the capabilities are resolved and the arguments checked
-again. Every entry does at least one piece or batch, so a call always advances. To its caller a
-continued call is one call, which returns once, with the result of its last entry. An entry that
-fails ends the call with that error, the pages of the pieces before it done. A store's entry that
-has stored pages and then meets a batch it cannot store (the batch's checks fail, or, for
+`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP` work on the pages the caller
+names in 2 MiB pieces: each piece is at most 512 pages and ends at a 2 MiB boundary of the virtual
+address or at the span's end. `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, the
+stores, work on the pages the caller names in batches of 16 pages. Between two pieces or batches the
+call takes the interrupts pending on its CPU, then tests the CPU's return work (a kill, a hold or an
+affinity move of the caller, an upcall, a run-limit fault, a change of the caller's priority, a
+thread that outranks the caller or that a displacement names, or a thread owed the CPU for a slice
+that expired during the call; § `SYS_MEMORY_ZERO` (79)). When the test finds work that may not wait,
+the call is continued: `dispatch` writes no return value, rewrites the argument registers that name
+the span so that they name the pages not yet done, and leaves the frame's instruction pointer at the
+syscall instruction, as for a restarted syscall. The return work runs (it switches, holds or
+delivers), and when the thread next runs in user mode it executes the syscall instruction again,
+which makes the rest of the call as a new entry: the capabilities are resolved and the arguments
+checked again. Every entry does at least one piece or batch, so a call always advances. To its
+caller a continued call is one call, which returns once, with the result of its last entry. An entry
+that fails ends the call with that error, the pages of the pieces before it done. A store's entry
+that has stored pages and then meets a batch it cannot store (the batch's checks fail, or, for
 `SYS_MEMORY_WRITE`, a source page stops the walk) is continued the same way, at the first page it
-did not store, and the next entry, whose first page that is, returns the error or takes the fault:
-a store's error comes only from an entry that stored nothing, the pages before that entry's first
-page stored.
+did not store, and the next entry, whose first page that is, returns the error or takes the fault: a
+store's error comes only from an entry that stored nothing, the pages before that entry's first page
+stored.
 
 | Syscall | Arguments a continuation advances by the pages done |
 |---|---|
@@ -279,12 +279,13 @@ reclaimed for a new one, but a number in active use is never reassigned.
 34  SYS_MMIO_MAP                    79  SYS_MEMORY_ZERO
 35  SYS_IOPORT_BIND                 81  SYS_PMU_CONFIGURE
 36  SYS_CAP_INFO                    82  SYS_PMU_BIND
-38  SYS_THREAD_SET_AFFINITY         83  SYS_MEMORY_WRITE
-39  SYS_THREAD_READ_REGS            84  SYS_MEMORY_COPY
+37  SYS_THREAD_SET_PRIORITY         83  SYS_MEMORY_WRITE
+38  SYS_THREAD_SET_AFFINITY         84  SYS_MEMORY_COPY
+39  SYS_THREAD_READ_REGS
 ```
 
-**Implementation status.** Each of the 64 numbers above has a handler. The vacant numbers below
-the bound (9, 11, 12, 13, 20, 23, 24, 37, 41, 42, 45, 48, 49, 51, 52, 53, 57, 59, 68, 70 and 80) and
+**Implementation status.** Each of the 65 numbers above has a handler. The vacant numbers below
+the bound (9, 11, 12, 13, 20, 23, 24, 41, 42, 45, 48, 49, 51, 52, 53, 57, 59, 68, 70 and 80) and
 every number at or past `SYSCALL_NR_BOUND` (85) return `UnknownSyscall`.
 
 The set holds one call per mechanism. Calls are one when they share their checks and their kernel
@@ -1007,14 +1008,13 @@ CSpace.
 **Return:** `rax`/`a0`: new thread capability (Control + Observe + Upcall rights) on success;
 `SyscallError` on failure.
 
-The thread is created in the `Created` state; it does not begin execution until
-`SYS_THREAD_START` is called. The entry point, stack pointer, argument register, and
-TLS base are not set here: `SYS_THREAD_WRITE_REGS` writes them before the start.
-The priority is stated here and holds for the thread's life: with `sched_cap` = 0, `priority` must
-also be 0 and the thread is created at the floor (`PRIORITY_MIN`) — floor-only
-creation needs no scheduling authority. With a `SchedControl` cap, `priority` = 0
-selects the cap's band floor (`min`), and a nonzero `priority` must lie within the
-cap's `[min, max]` band.
+The thread is created in the `Created` state; it does not begin execution until `SYS_THREAD_START`
+is called. The entry point, stack pointer, argument register, and TLS base are not set here:
+`SYS_THREAD_WRITE_REGS` writes them before the start. The priority is stated here, and
+`SYS_THREAD_SET_PRIORITY` changes it afterwards: with `sched_cap` = 0, `priority` must also be 0 and
+the thread is created at the floor (`PRIORITY_MIN`) — floor-only creation needs no scheduling
+authority. With a `SchedControl` cap, `priority` = 0 selects the cap's band floor (`min`), and a
+nonzero `priority` must lie within the cap's `[min, max]` band.
 
 `ipc_buffer` is recorded in the thread and holds for its life. The call checks the address, not
 that a page is mapped there, so a creator can map the page after the create and before the
@@ -1980,33 +1980,33 @@ and the handle must still name the same object with Map and Write; only then are
 one batch to the next.
 
 Between two batches the call takes the interrupts pending on its CPU and then, when that CPU's
-return work holds a hold or a kill, an upcall, or a run-limit fault, or a preemption with a thread
-queued on the CPU that outranks the caller, with a displacement request naming the caller
-([scheduler.md](scheduler.md) § Wake Preemption, A displacement), or with the caller owing the CPU
-for a slice that expired during the call ([scheduler.md](scheduler.md) § Kernel-Mode Preemption
-Points), or when the caller is marked to leave the CPU (killed by an object teardown, held by
-`SYS_ASPACE_HOLD`, or moved by a hard-affinity change;
-[scheduling-internals.md](scheduling-internals.md) § Return Work), ends the entry as a continuation
-at the next batch (§ Continued Syscalls); the return to user mode that follows switches, holds or
-delivers, and deschedules a caller marked to leave before it runs in user mode again. The return
-work is read only between batches, so every entry zeroes at least one batch, and a caller that is
-always outranked still advances. A tick that lands in a window between batches refills an expired
-slice without rescheduling, as in every preemption-disabled window (§ `SYS_ASPACE_HOLD`, Latency),
-and when a thread other than the idle thread is queued on the CPU in the caller's run queue or a
-higher one (for a fair caller, any fair thread, whatever its level) it records that the caller owes
-the CPU, which ends the entry at its next batch. The return switches to a thread that outranks the
-caller; when the caller owes an expired slice, to the thread the CPU's dispatch takes with the
-caller at its queue's tail, so every thread of the caller's queue queued at the expiry runs before
-it; or, when a displacement names the caller, to the thread the CPU's dispatch takes then: for a
-home pass, a pull, or a tick that found the caller past its quantum with a passed thread waiting,
-the head of the CPU's front segment, whose passes run in the order of their links before the caller,
-which is linked behind them; for a tick that found a thread at the tail of the fair queue due, the
-first thread behind the segment ([scheduler.md](scheduler.md) § Run Queue Structure). A thread of
-the caller's own queue therefore runs within the rest of the caller's slice and one batch, or,
-linked just after an expiry, within one more slice and one batch, not when the call returns. A batch
-after an entry's first whose checks fail (a split shrank the region, a retype reached the range, the
-handle was revoked or deleted) also ends the entry as a continuation at that batch, and the next
-entry, whose first batch it is, returns the error.
+return work holds a hold or a kill, an upcall, a run-limit fault or a change of the caller's
+priority, or a preemption with a thread queued on the CPU that outranks the caller, with a
+displacement request naming the caller ([scheduler.md](scheduler.md) § Wake Preemption, A
+displacement), or with the caller owing the CPU for a slice that expired during the call
+([scheduler.md](scheduler.md) § Kernel-Mode Preemption Points), or when the caller is marked to
+leave the CPU (killed by an object teardown, held by `SYS_ASPACE_HOLD`, or moved by a hard-affinity
+change; [scheduling-internals.md](scheduling-internals.md) § Return Work), ends the entry as a
+continuation at the next batch (§ Continued Syscalls); the return to user mode that follows
+switches, holds or delivers, and deschedules a caller marked to leave before it runs in user mode
+again. The return work is read only between batches, so every entry zeroes at least one batch, and a
+caller that is always outranked still advances. A tick that lands in a window between batches
+refills an expired slice without rescheduling, as in every preemption-disabled window (§
+`SYS_ASPACE_HOLD`, Latency), and when a thread other than the idle thread is queued on the CPU in
+the caller's run queue or a higher one (for a fair caller, any fair thread, whatever its level) it
+records that the caller owes the CPU, which ends the entry at its next batch. The return switches to
+a thread that outranks the caller; when the caller owes an expired slice, to the thread the CPU's
+dispatch takes with the caller at its queue's tail, so every thread of the caller's queue queued at
+the expiry runs before it; or, when a displacement names the caller, to the thread the CPU's
+dispatch takes then: for a home pass, a pull, or a tick that found the caller past its quantum with
+a passed thread waiting, the head of the CPU's front segment, whose passes run in the order of their
+links before the caller, which is linked behind them; for a tick that found a thread at the tail of
+the fair queue due, the first thread behind the segment ([scheduler.md](scheduler.md) § Run Queue
+Structure). A thread of the caller's own queue therefore runs within the rest of the caller's slice
+and one batch, or, linked just after an expiry, within one more slice and one batch, not when the
+call returns. A batch after an entry's first whose checks fail (a split shrank the region, a retype
+reached the range, the handle was revoked or deleted) also ends the entry as a continuation at that
+batch, and the next entry, whose first batch it is, returns the error.
 
 The call issues no instruction-fetch synchronisation. A page it zeroes that a mapping shows
 executable holds code written through a writable alias, which the holder synchronises with
@@ -2276,6 +2276,54 @@ enumerate or stop the other threads of the space: procmgr's cap-revoke teardown 
 
 ---
 
+### `SYS_THREAD_SET_PRIORITY` (37)
+
+Change a thread's scheduling priority after creation.
+
+**Arguments:**
+
+| # | Name | Description |
+|---|---|---|
+| 0 | `thread_cap` | Thread capability (Control rights): selects *which* thread |
+| 1 | `priority` | New priority (1–`PRIORITY_MAX`); a register value above 255 is out of range |
+| 2 | `sched_cap` | `SchedControl` capability whose `[min, max]` band covers `priority`: governs *which level*. Always required |
+
+**Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
+
+There is no ambient authority to assign a priority: a process holding no `SchedControl`, or one
+whose band excludes the requested level, cannot set it, a lowering and a change of its own thread's
+level included. The partition of the levels is userspace policy, expressed through the bands it
+distributes ([scheduler.md § Priority Authority](scheduler.md#priority-authority)). Priority 0
+(idle) and priority 31 (reserved) cannot be requested. Levels 21–`PRIORITY_MAX` are scheduled by
+strict priority and levels 1–20 fairly, at a weight of the level ([scheduler.md § Scheduling
+Classes](scheduler.md#scheduling-classes)).
+
+The call succeeds whatever the thread's state, and does not report how the change reached it:
+
+- A thread queued on a CPU moves to the tail of its new level's queue at once, and preempts that
+  CPU's running thread if it now outranks it.
+- A thread that is running takes the new level at its CPU's next return to user mode: the caller's
+  own change at this call's return, another CPU's at the return from the interrupt the call sends,
+  or at the end of the syscall the thread is in. From that return the thread yields to a queued
+  thread that outranks it, wakes on that CPU compare with the new level, and its time slice is at
+  most the new level's.
+- A thread that blocks, or otherwise leaves its CPU, before that return keeps what is left of its
+  time slice, one quantum of its old level at most, which is never more than 20 timer ticks; so does
+  a server it lends that time to by a call. Every later slice is the new level's.
+- A blocked, stopped or not yet started thread takes the level when it next becomes ready.
+- An exited thread is left as it is.
+
+[scheduler.md § Changing a Thread's Priority](scheduler.md#changing-a-threads-priority) states the
+mechanism and what a change adds to the scheduling bounds.
+
+**Capability requirements:** `thread_cap` (Control rights); `sched_cap` (a `SchedControl` whose band
+covers `priority`).
+
+**Errors:** `InvalidCapability` (bad `thread_cap`, or no valid `SchedControl` at `sched_cap`),
+`InsufficientRights` (`thread_cap` lacks Control, or the band does not cover `priority`),
+`InvalidArgument` (priority 0, priority 31, or out of range).
+
+---
 ### `SYS_THREAD_SET_RUN_LIMIT` (78)
 
 Set a thread's run limit: the timer ticks it may run between two reset points before the kernel

@@ -599,9 +599,9 @@ pub unsafe fn reply_error(code: u64, ipc_buf: *mut u64) -> Result<(), i64>
 /// child's bootstrap request ([`serve_round_watched`]) reads whether the
 /// child has died. A tuning value that bounds no capacity: a request wakes the
 /// wait at once, so the interval is only how late a child that died before its
-/// request is seen, at one liveness read per expiry while a live child is slow
-/// to ask. Every creator that serves through [`serve_round_watched`] waits at
-/// this interval.
+/// request is seen, at one liveness read per expiry, and per other sender's
+/// request, while a live child is slow to ask. Every creator that serves
+/// through [`serve_round_watched`] waits at this interval.
 pub const WATCH_POLL_MS: u64 = 50;
 
 /// The longest, in milliseconds, from a child's `START_PROCESS` to the end of

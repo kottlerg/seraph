@@ -417,9 +417,12 @@ svcmgr bounds its own part of a file operation, since past vfsd the filesystem d
 partition serves it, which svcmgr does not trust: the calls of one operation end within
 `FILE_OP_BOUND_MS` (20 s) in all, and one the bound ends fails with `TimedOut`. A create's walk is
 made once, since these retries make the whole create again. An operation no retry follows, the walk
-to a drivers directory or a recipe, a recipe directory's listing, and the walk to a service's
-subtree, working directory or state directory, is made up to 3 times (`FILE_OP_TRIES`), so a driver
-that never answers holds the main loop for 60 s per operation at most (`svcmgr_defs::file_ops`).
+to a drivers directory or a configuration file, a configuration directory's listing, and the walk to
+a service's subtree, working directory or state directory, is made again while it fails with either
+error of the walk above, up to 3 times in all (`FILE_OP_TRIES`), so a driver that never answers
+holds the main loop for 60 s per operation at most (`svcmgr_defs::file_ops`). A configuration file's
+walk is made again together with procmgr's verified read of it, which procmgr bounds (31 s for the
+largest) and whose failed read is `Other` too, so the two hold it for about 155 s per file at most.
 
 The same answers come from a failure no retry outlives, a corrupt directory entry or a device gone.
 Such a launch is retried within the bound all the same and given up at its end, about a minute

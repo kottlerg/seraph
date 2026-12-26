@@ -11,6 +11,8 @@ use std::os::seraph::{
     CSpaceHeadroom, cspace_slot_headroom, fund_cspace_slot_budget, startup_info,
 };
 
+use svcmgr_defs::memory_wait::Waiters;
+
 /// Slots a create takes: the argv/env cap and its copy for procmgr, the
 /// badged creator, the walk's directory and file caps, and the four caps of
 /// procmgr's reply (process, thread, node handle, session creator).
@@ -61,13 +63,16 @@ pub fn hold() -> bool
     HEADROOM.hold(startup_info().self_cspace)
 }
 
-/// [`hold`], for the main loop: log a run of failed top-ups once.
-pub fn hold_and_report()
+/// [`hold`], for the main loop: log a run of failed top-ups once. While the
+/// log sink is among `waiters` no log sink receives, so the line of a run is
+/// written at the first turn after the wait that finds the run still on
+/// ([`Waiters::takes_line`]); a run that ends within the wait writes none.
+pub fn hold_and_report(waiters: Waiters)
 {
     // Not acted on: a turn's requests keep no cap but a publish's, which
     // holds again and is refused on `false`, as each launch and restart is.
     let _ = hold();
-    if HEADROOM.failure_to_report()
+    if waiters.takes_line(|| HEADROOM.failure_to_report())
     {
         crate::log!(warn: "CSpace headroom top-up failed");
     }

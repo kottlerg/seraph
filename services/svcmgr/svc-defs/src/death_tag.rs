@@ -16,7 +16,12 @@
 /// The slot and instance a death post names.
 ///
 /// Packed into the correlator word as `(instance << 32) | slot`. The kernel
-/// treats the word as opaque, and only svcmgr's own death queues receive it.
+/// treats the word as opaque, and only svcmgr's own death queues receive it. The
+/// same word is the key by which a `stop_labels::LIST_CANDIDATES` reply names a
+/// service and a `STOP_CANDIDATE` asks for its stop, so [`from_correlator`]
+/// reads any word a stop-authority holder sends.
+///
+/// [`from_correlator`]: Self::from_correlator
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeathTag
 {
@@ -47,7 +52,9 @@ impl DeathTag
         ((self.instance as u64) << 32) | self.slot as u64
     }
 
-    /// The tag a post's correlator word carries.
+    /// The tag a post's correlator word, or a `STOP_CANDIDATE`'s key, carries.
+    /// Every word is one; whether its slot holds a service, and runs its
+    /// instance, is the caller's to check.
     #[must_use]
     pub const fn from_correlator(correlator: u64) -> Self
     {
@@ -85,6 +92,22 @@ impl DeathTag
 pub fn routes(tag: DeathTag, active: bool, current_instance: u32) -> bool
 {
     active && tag.instance == current_instance
+}
+
+/// The proof of `property::stop_key_holds`, which the fuzz target
+/// `svcmgr-defs` drives, over every key a `STOP_CANDIDATE` can carry.
+#[cfg(kani)]
+mod proofs
+{
+    use crate::property;
+
+    /// Every word is read as the slot and the instance it packs. A word has no
+    /// loop to unwind.
+    #[kani::proof]
+    fn every_stop_key_is_read_exactly()
+    {
+        property::stop_key_holds(kani::any());
+    }
 }
 
 #[cfg(test)]

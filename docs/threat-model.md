@@ -567,8 +567,12 @@ service executes as built, since procmgr verified it.
   partition-table decoder (`services/vfsd/gpt`, § Disk Images), devmgr's decoder of acpid's requests
   (`services/devmgr/firmware/src/acpid_request.rs`), its decoders of a class request's ordinal, of
   the words of a `QUERY_ACPI_TABLE`, a `QUERY_ACPI_RESOURCES`, a `DMA_MAP` and a `DMA_UNMAP`
-  (`services/devmgr/firmware/src/worker_request.rs`), and its PCI scan (§ Devices). (2) Each wait on
-  a less-trusted server is bounded, by a time derived from the server's own bounds or from an honest
+  (`services/devmgr/firmware/src/worker_request.rs`), its PCI scan (§ Devices), and svcmgr's
+  decoders of a stop-authority holder's requests: the key of a `STOP_CANDIDATE`
+  (`DeathTag::from_correlator` in `services/svcmgr/svc-defs/src/death_tag.rs`) and the cursor of a
+  `LIST_CANDIDATES` and of a `LIST_STOP_SOURCES` (`ListCursor` in
+  `services/svcmgr/svc-defs/src/stop.rs`). (2) Each wait on a less-trusted server is bounded, by a
+  time derived from the server's own bounds or from an honest
   server's slowest answer: a request of devmgr's, vfsd's or procmgr's to a filesystem driver
   (`FS_ANSWER_TIMEOUT_MS` in `shared/ipc/src/fs_labels.rs`), devmgr's listing of a directory
   (`LIST_TIMEOUT` in `services/devmgr/src/decls.rs`), vfsd's mount probe and its `FS_UNMOUNT`
@@ -577,7 +581,8 @@ service executes as built, since procmgr verified it.
   together (`BLK_ANSWER_TIMEOUT_MS` in `shared/ipc/src/blk_labels.rs`), devmgr's requests to the
   IOMMU driver (`IOMMU_ANSWER_TIMEOUT_MS` in `shared/ipc/src/iommu_labels.rs`), a child's bootstrap
   rounds (`ROUNDS_BOUND_MS` in `shared/ipc/src/bootstrap.rs`), svcmgr's file operations
-  (`FILE_OP_BOUND_MS` in `services/svcmgr/svc-defs/src/file_ops.rs`), its `SHUTDOWN`
+  (`FILE_OP_BOUND_MS` in `services/svcmgr/svc-defs/src/file_ops.rs`; a listing also ends at
+  `MAX_DIR_ENTRIES` entries, `services/svcmgr/svc-defs/src/unnamed.rs`), its `SHUTDOWN`
   (`SHUTDOWN_ANSWER_TIMEOUT_MS` in `shared/ipc/src/pwrmgr_labels.rs`) and its emergency writes to
   the serial driver (`services/svcmgr/src/emergency.rs`), and every log call (`LOG_CALL_TIMEOUT_MS`
   in `shared/log/src/lib.rs`). procmgr also gives each request that waits on a server its sender
@@ -766,6 +771,15 @@ service executes as built, since procmgr verified it.
   `services/devmgr/firmware/src/worker_request.rs` proves the same decoders on every request of at
   most 4 words beside a capability of any rights ([testing.md](testing.md) § Bounded verification);
   CI's `kani` jobs run it.
+- `svcmgr-defs` (`xtask/fuzz/targets/src/bin/svcmgr-defs.rs`) drives
+  `svcmgr_defs::property::svcmgr_defs_holds` over svcmgr's parsers of its recipes and class files
+  and over the words of a stop-authority holder's requests, read as keys (`DeathTag`) and as list
+  cursors (`ListCursor`), from the seeds in `services/svcmgr/svc-defs/fuzz/svcmgr-defs/seeds/`; a
+  pull request whose change can affect it runs it locally (`cargo xtask fuzz svcmgr-defs`), and
+  `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`. The `proofs` modules of
+  `services/svcmgr/svc-defs/src/death_tag.rs` and `services/svcmgr/svc-defs/src/stop.rs` prove the
+  key's decode on every word and the cursor's on every word and table length
+  ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 
 **Gaps.**
 
@@ -795,13 +809,10 @@ service executes as built, since procmgr verified it.
   [#2649](https://github.com/kottlerg/seraph/issues/2649),
   [#2658](https://github.com/kottlerg/seraph/issues/2658)).
 - Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
-  (1). Many handlers of memmgr and svcmgr read words of their requests themselves, outside the
-  decoders rule (1) names: in memmgr, `REGISTER_REGION`'s range, protection and flags and, through
+  (1). Many handlers of memmgr read words of their requests themselves, outside the decoders rule
+  (1) names: `REGISTER_REGION`'s range, protection and flags and, through
   `PressureBits::from_words`, `REGISTER_PRESSURE`'s
-  ([#2644](https://github.com/kottlerg/seraph/issues/2644)); and in svcmgr, the key of a
-  `STOP_CANDIDATE` (`DeathTag::from_correlator`) and the cursors of `LIST_CANDIDATES` and
-  `LIST_STOP_SOURCES` ([#2645](https://github.com/kottlerg/seraph/issues/2645)). These are examples,
-  not the whole list.
+  ([#2644](https://github.com/kottlerg/seraph/issues/2644)). These are examples, not the whole list.
 - Revoking a receive capability does not end a receive already waiting on its endpoint
   ([#2612](https://github.com/kottlerg/seraph/issues/2612)), so each thread left in one can take one
   message more. At the take-back of the crash endpoint, each thread of the crash service still

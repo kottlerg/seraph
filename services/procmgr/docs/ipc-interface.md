@@ -572,7 +572,9 @@ a child declared undebuggable no-lend first as Label 21 does (a failed mark fail
 exists it makes every region of the checkpoint again on the child's memmgr record and backs each
 page the checkpoint holds bytes of (`REGISTER_REGION`, `ATTACH_OBJECT` of the zero object,
 `FILL_REGION` on a copy of the child's memmgr SEND), charged to the child; a refusal there destroys
-the child and fails the create with memmgr's code. procmgr deletes its copy of the handle on every
+the child and fails the create: with `LIMIT` when the max of the child's node or of an ancestor
+refused it, with `NOT_RESTORABLE` when memmgr refuses a fill as malformed or backs fewer pages than
+it names, and with `OUT_OF_MEMORY` for any other. procmgr deletes its copy of the handle on every
 path. A request that sets the flag with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or
 `CREATE_DMA_HOLD` is refused `INVALID_ARGUMENT` before any resource is acquired, as is one whose
 handle memmgr takes for no object handle.

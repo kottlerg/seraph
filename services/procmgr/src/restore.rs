@@ -339,10 +339,10 @@ impl Regions
     /// image's own, made by the create.
     ///
     /// # Errors
-    /// memmgr's refusal of a region, `LIMIT` for a max
-    /// ([`process_table::memmgr_refusal`]); `NOT_RESTORABLE` when a
-    /// fill is refused or backs fewer pages than it names; `OUT_OF_MEMORY`
-    /// when a call fails.
+    /// memmgr's refusal of a region or a fill, `LIMIT` for a max
+    /// ([`process_table::memmgr_refusal`]); `NOT_RESTORABLE` when memmgr
+    /// refuses a fill as malformed or backs fewer pages than it names;
+    /// `OUT_OF_MEMORY` when a call fails.
     pub fn remake(&self, child_memmgr: u64, ipc_buf: *mut u64) -> Result<(), u64>
     {
         for region in &self.layout.regions

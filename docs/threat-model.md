@@ -546,7 +546,7 @@ service executes as built, since procmgr verified it.
   `emitted_at` in `services/logd/src/main.rs`, `ipc::stream_labels::age_of`).
 - A fatal service's inputs follow the four rules of [supervision.md](supervision.md) § Fatal
   Services, against this attacker as client and as server. (1) These decoders of less-trusted input
-  carry a property, a fuzz target and proofs, and the gaps below state which do not: the request
+  carry a property, a fuzz target and proofs, and others do not (the gaps below): the request
   decoders of `shared/ipc` and `shared/namespace-protocol` listed below, procmgr's decoders of a
   create request's argv, env and memory max (`decode_header`, `checked_total` and `ArgvEnvTally` in
   `services/procmgr/process-table/src/create_blobs.rs`, `decode_memory_max` in
@@ -759,15 +759,20 @@ service executes as built, since procmgr verified it.
   [#2649](https://github.com/kottlerg/seraph/issues/2649),
   [#2658](https://github.com/kottlerg/seraph/issues/2658)).
 - Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
-  (1). Many of memmgr's handlers read their request's words themselves, `REGISTER_REGION`'s range,
-  protection and flags among them, and `PressureBits::from_words` reads `REGISTER_PRESSURE`'s
-  ([#2644](https://github.com/kottlerg/seraph/issues/2644)). In procmgr they are the split of a
-  create's capabilities into their roles (`split_create_caps`, `CreateTailCaps::of_create` and
-  `split_app_caps`) and the words its handlers read themselves, the cursors of `LIST_PROCESSES`,
-  `LIST_CHILDREN` and `QUERY_LIVE_PROCESSES` among them
-  ([#2648](https://github.com/kottlerg/seraph/issues/2648)), and in devmgr the reading of a
+  (1). Many handlers of memmgr, procmgr, devmgr and svcmgr read words of their requests themselves,
+  outside the decoders rule (1) names: in memmgr, `REGISTER_REGION`'s range, protection and flags
+  and, through `PressureBits::from_words`, `REGISTER_PRESSURE`'s
+  ([#2644](https://github.com/kottlerg/seraph/issues/2644)); in procmgr, the cursors of
+  `LIST_PROCESSES`, `LIST_CHILDREN` and `QUERY_LIVE_PROCESSES`
+  ([#2648](https://github.com/kottlerg/seraph/issues/2648)); in devmgr, the access word of a
+  `DMA_MAP` (`check_access`), the ordinal of a class request (`instance_ordinal`) and the words of a
   `QUERY_ACPI_TABLE` and a `QUERY_ACPI_RESOURCES` (`locate_acpi_table`, `query_resources`,
-  [#2647](https://github.com/kottlerg/seraph/issues/2647)). The fuzz target drives logd's
+  [#2647](https://github.com/kottlerg/seraph/issues/2647)); and in svcmgr, the key of a
+  `STOP_CANDIDATE` (`DeathTag::from_correlator`) and the cursors of `LIST_CANDIDATES` and
+  `LIST_STOP_SOURCES` ([#2645](https://github.com/kottlerg/seraph/issues/2645)). These are examples,
+  not the whole list. procmgr's split of a create's capabilities into their roles has none either
+  (`split_create_caps`, `CreateTailCaps::of_create` and `split_app_caps`,
+  [#2648](https://github.com/kottlerg/seraph/issues/2648)). The fuzz target drives logd's
   `QUERY_ORIGIN` and slot identity decoders (`decode_origin_request`, `origin_entry` and
   `SlotIdentity::decode` in `shared/ipc/src/log_query.rs`), and no proof covers them
   ([#2646](https://github.com/kottlerg/seraph/issues/2646)).

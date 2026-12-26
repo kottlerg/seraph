@@ -1238,23 +1238,19 @@ fn attach_reply(entry: &process::ProcessEntry, named: u64, caps: &[u64]) -> IpcM
 /// `INVALID_ARGUMENT` for a `data[0]` other than 0 or 1.
 fn handle_list_processes(req: &Request<'_>, table: &process::ProcessTable, reply: &mut Reply)
 {
-    let after = match req.word(0)
+    let Some(after) = procmgr_labels::list_after(req.message())
+    else
     {
-        0 => None,
-        1 => Some(req.word(1)),
-        _ =>
-        {
-            reply.set_status(procmgr_errors::INVALID_ARGUMENT);
-            return;
-        }
+        reply.set_status(procmgr_errors::INVALID_ARGUMENT);
+        return;
     };
     let mut words = [0u64; syscall_abi::MSG_DATA_WORDS_MAX];
     let mut count = 0;
-    for entry in table
-        .entries_after(after)
+    for (badge, name) in table
+        .listed_after(after)
         .take(procmgr_labels::LIST_PROCESSES_PAGE)
     {
-        if procmgr_labels::pack_list_entry(&mut words, count, entry.badge(), entry.name.as_bytes())
+        if procmgr_labels::pack_list_entry(&mut words, count, badge, name.as_bytes())
         {
             // `count` is below `LIST_PROCESSES_PAGE`, the number of entries taken.
             count = count.saturating_add(1);
@@ -1765,15 +1761,11 @@ fn start_in_job(badge: u64, numbers: Option<(u32, u32)>, ctx: &ProcmgrCtx) -> u6
 /// `INVALID_ARGUMENT` for a `data[0]` other than 0 or 1.
 fn handle_list_children(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    let after = match req.word(0)
+    let Some(after) = procmgr_labels::list_after(req.message())
+    else
     {
-        0 => None,
-        1 => Some(req.word(1)),
-        _ =>
-        {
-            reply.set_status(procmgr_errors::INVALID_ARGUMENT);
-            return;
-        }
+        reply.set_status(procmgr_errors::INVALID_ARGUMENT);
+        return;
     };
     let mut page =
         [(0u64, process_table::ProcessName::EMPTY, 0u64); procmgr_labels::LIST_CHILDREN_PAGE];
@@ -1889,15 +1881,11 @@ fn handle_register_end_queue(
 /// or 1.
 fn handle_query_live_processes(req: &Request<'_>, table: &process::ProcessTable, reply: &mut Reply)
 {
-    let after = match req.word(0)
+    let Some(after) = procmgr_labels::list_after(req.message())
+    else
     {
-        0 => None,
-        1 => Some(req.word(1)),
-        _ =>
-        {
-            reply.set_status(procmgr_errors::INVALID_ARGUMENT);
-            return;
-        }
+        reply.set_status(procmgr_errors::INVALID_ARGUMENT);
+        return;
     };
     let mut page = [0u64; procmgr_labels::LIVE_PROCESSES_PAGE];
     let count = table.live_badges_after(after, &mut page);
@@ -2095,16 +2083,20 @@ fn handle_configure_pipe(
 )
 {
     let badge = req.badge();
-    let direction = req.word(0);
     let (memory_cap, data_notification, space_notification) = (req.cap(0), req.cap(1), req.cap(2));
-    let code = match table.configure_pipe(
-        badge,
-        self_aspace,
-        direction,
-        memory_cap,
-        data_notification,
-        space_notification,
-    )
+    let configured = procmgr_labels::pipe_direction(req.message())
+        .ok_or(procmgr_errors::INVALID_ARGUMENT)
+        .and_then(|direction| {
+            table.configure_pipe(
+                badge,
+                self_aspace,
+                direction,
+                memory_cap,
+                data_notification,
+                space_notification,
+            )
+        });
+    let code = match configured
     {
         Ok(()) => procmgr_errors::SUCCESS,
         Err(code) => code,
@@ -2953,12 +2945,10 @@ fn reply_verified_run(
 /// ([`snapshot::capture`]; `services/procmgr/docs/ipc-interface.md`
 /// § Label 33: `SNAPSHOT`). Wire layout: [`procmgr_labels::SNAPSHOT`].
 ///
-/// The request is checked, and the target's address-space and thread caps
-/// derived (the main thread, then each registered thread the sweep leaves
-/// listed), under the table lock, so a teardown of the target meanwhile
-/// leaves caps that name its objects or that the kernel refuses, never
-/// another cap that took the slot. The capture calls the account, a server
-/// its sender chose: a checked request is admitted under the bound on such
+/// The request is checked, and the target taken ([`capture_target`]), under
+/// the table lock, so a teardown of the target meanwhile leaves caps that name
+/// its objects or that the kernel refuses, never another cap that took the
+/// slot. The capture calls the account, a server its sender chose: a checked request is admitted under the bound on such
 /// requests, or refused `BUSY` with every cap it delivered
 /// ([`client_wait::ClientWait::admit`]), and stays counted until its reply
 /// and the release of an object the reply did not deliver are done. The
@@ -3014,11 +3004,10 @@ fn handle_snapshot(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply
 fn handle_quiesce(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let notify = process::CapGuard::new(req.cap(0));
-    let restore_sp = req.word(0);
     let mut recorded = None;
-    let code = match (restore_sp, notify.cap())
+    let code = match procmgr_labels::QuiesceRequest::decode(req.message())
     {
-        (0, 0) =>
+        Some(procmgr_labels::QuiesceRequest::End) =>
         {
             let ended = ctx.tables.lock().table.quiesce_end(req.badge());
             ended.map_or_else(
@@ -3029,9 +3018,10 @@ fn handle_quiesce(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply:
                 },
             )
         }
-        (0, _) | (_, 0) => procmgr_errors::INVALID_ARGUMENT,
-        (_, cap) if !is_notify_cap(cap) => procmgr_errors::INVALID_ARGUMENT,
-        (_, cap) =>
+        Some(procmgr_labels::QuiesceRequest::Enter {
+            restore_sp,
+            notify: cap,
+        }) if is_notify_cap(cap) =>
         {
             let entered = ctx
                 .tables
@@ -3050,6 +3040,7 @@ fn handle_quiesce(req: &Request<'_>, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply:
                 Err(code) => code,
             }
         }
+        _ => procmgr_errors::INVALID_ARGUMENT,
     };
     let delivered = reply_status_now(reply, code, ctx.self_endpoint, ipc_buf);
     if let Some(generation) = recorded.filter(|_| !delivered)
@@ -3205,16 +3196,15 @@ fn capture_context(ctx: &ProcmgrCtx, ipc_buf: *mut u64) -> snapshot::Context<'_>
 {
     snapshot::Context {
         tables: &ctx.tables,
-        self_aspace: ctx.self_aspace,
         memmgr_ep: ctx.memmgr_ep,
         ipc_buf,
     }
 }
 
-/// The capture target of `entry`, its caps derived under the table lock the
-/// caller holds: its address space and main thread, and its registered
-/// threads ([`derive_registered`]). The image is attached after the lock
-/// ([`with_image`]).
+/// The capture target of `entry`, taken under the table lock the caller
+/// holds: the caps of its address space and main thread, derived, and the
+/// handles of its registered threads ([`registered_threads`]). The image is
+/// attached after the lock ([`with_image`]).
 ///
 /// # Errors
 /// `OUT_OF_MEMORY` when a cap cannot be derived or the heap refuses the
@@ -3233,7 +3223,7 @@ fn capture_target(entry: &mut process::ProcessEntry)
         badge: entry.badge,
         aspace,
         thread,
-        registered: derive_registered(entry)?,
+        registered: registered_threads(entry)?,
         memmgr_badge: entry.memmgr_badge,
         load_bias: entry.image.load_bias,
         image: None,
@@ -3290,7 +3280,7 @@ fn reply_captured(
             let delivered = reply_now(reply, &answer, service_ep, ipc_buf);
             if !delivered
             {
-                snapshot::release_object(captured.handle, ipc_buf);
+                snapshot::release_object(captured.handle, captured.budget, ipc_buf);
             }
             delivered
         }
@@ -3302,14 +3292,13 @@ fn reply_captured(
     }
 }
 
-/// Observe caps to `entry`'s registered threads, swept first so no thread
-/// that exited is listed, each with its `ATTACH_PROCESS` index, for a
-/// `SNAPSHOT` to record their state. A thread whose cap the runtime revoked
-/// since the sweep has none, as one that exited.
+/// The handles of `entry`'s registered threads, swept first so no thread
+/// that exited is listed, each with its `ATTACH_PROCESS` index, for a capture
+/// to record their state ([`snapshot::TargetThread::cap`]).
 ///
 /// # Errors
 /// `OUT_OF_MEMORY` when the heap refuses the list.
-fn derive_registered(
+fn registered_threads(
     entry: &mut process::ProcessEntry,
 ) -> Result<Vec<snapshot::TargetThread>, snapshot::Failure>
 {
@@ -3327,13 +3316,10 @@ fn derive_registered(
         {
             break;
         };
-        if let Ok(cap) = syscall::cap_derive(thread.cap, syscall_abi::RIGHTS_THREAD_OBSERVE)
-        {
-            out.push(snapshot::TargetThread {
-                index: (i as u64).saturating_add(1),
-                cap: process::CapGuard::new(cap),
-            });
-        }
+        out.push(snapshot::TargetThread {
+            index: (i as u64).saturating_add(1),
+            cap: thread.cap,
+        });
     }
     Ok(out)
 }
@@ -3532,7 +3518,7 @@ fn create_child(
     // may make neither declaration (`procmgr_labels::TREE_NO_OPT_OUT`).
     if source
         .as_ref()
-        .is_some_and(|s| s.layout().checkpoint.declarations != 0)
+        .is_some_and(|s| s.layout().checkpoint.opted_out())
         && let Err(code) = ctx.tables.lock().table.restores_declared(sched.creator)
     {
         return Err(code);
@@ -3934,7 +3920,7 @@ fn log_spawn(result: &process::CreateResult, sched: process::ChildSched)
         std::os::seraph::log!(
             "spawn image bias=0x{:x} ({})",
             result.image_bias,
-            String::from_utf8_lossy(result.name.as_bytes())
+            result.name
         );
     }
     std::os::seraph::log!(

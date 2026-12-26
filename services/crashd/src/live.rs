@@ -18,15 +18,17 @@
 //! a time, lays the core out within the per-core budget from the object's
 //! layout and thread records, writes it to the core directory as a crash core
 //! is written, and releases the object. The whole runs under the dump's bound
-//! ([`dump::DUMP_BOUND`]).
+//! ([`dump::DUMP_BOUND`]), the release under its own ([`RELEASE_BOUND`]).
 
 use std::fs::File;
+use std::time::{Duration, Instant};
 
 use core_file::layout;
-use core_file::notes::{self, Auxv, Cause, Process, Thread};
-use core_file::snapshot::Snapshot;
+use core_file::notes::{Auxv, Cause, Process, Thread};
+use core_file::snapshot::{Snapshot, SnapshotError};
 use core_file::store::Owner;
 use ipc::gate::{Admitted, gate};
+use ipc::procmgr_snapshot::{ENTRIES_MAX, ENTRY_BYTES, HEADER_BYTES};
 use ipc::{
     IpcMessage, crashd_errors, crashd_labels, memmgr_errors, memmgr_labels, procmgr_errors,
     procmgr_labels, procmgr_snapshot, svcmgr_labels,
@@ -42,6 +44,24 @@ use crate::{Dump, Slot, arch, deadline_in, delete_caps, expired, word_at};
 /// `ATTACH_OBJECT`), so it bounds what a live core holds of crashd's
 /// budget besides the layout and the thread records.
 const WINDOW_PAGES: u64 = 64;
+
+/// Most pages of an object's layout crashd attaches: every region and run a
+/// layout holds, and thread records of as many bytes as a core may take. The
+/// server behind the requester's account can hand crashd an object it sealed
+/// itself, whose layout says how long it is, and attached pages count against
+/// crashd's budget node's max. A longer layout is no error: the records past
+/// it are those of threads a core has no room for, or that
+/// [`CORE_THREADS_MAX`] leaves out.
+const LAYOUT_PAGES_MAX: u64 =
+    1 + (ENTRIES_MAX * ENTRY_BYTES as u64 + CORE_BYTES_MAX).div_ceil(PAGE_SIZE);
+const _: () = assert!(HEADER_BYTES as u64 <= PAGE_SIZE);
+
+/// How long the release of a snapshot object may take: 10 s, as procmgr
+/// waits on the same call (services/procmgr/docs/ipc-interface.md § Label 33:
+/// `SNAPSHOT`). The object's handle is a cap of the server behind the
+/// requester's account, which may never answer, so the wait has a bound of
+/// its own past the live core's ([`dump::DUMP_BOUND`]).
+const RELEASE_BOUND: Duration = Duration::from_secs(10);
 
 /// A live core written.
 struct Written
@@ -378,23 +398,33 @@ struct Object
 impl Object
 {
     /// Drop the object (`OBJECT_RELEASE`) and delete its handle, so its
-    /// pages go back to the account once no window attaches them.
+    /// pages go back to the account once no window attaches them. A server
+    /// that does not answer within [`RELEASE_BOUND`] keeps the pages charged
+    /// to the account, which is its own.
     fn release(self, ipc_buf: *mut u64)
     {
         // The release is not bounded by the dump's deadline, as a window's
         // detach is not: the handle is crashd's only one, so a request past
         // its bound still returns the capture's pages to the account. An
-        // interrupted call is sent again; a second release of a released
-        // object is refused, and changes nothing.
+        // interrupted call is sent again, within the release's own bound; a
+        // second release of a released object is refused, and changes nothing.
         let msg = IpcMessage::new(memmgr_labels::OBJECT_RELEASE);
+        let deadline = deadline_in(RELEASE_BOUND);
         loop
         {
+            let left = deadline.saturating_duration_since(Instant::now());
             // SAFETY: ipc_buf is the registered IPC buffer page.
-            match unsafe { ipc::ipc_call(self.handle, &msg, ipc_buf) }
+            match unsafe { ipc::ipc_call_within(self.handle, &msg, ipc_buf, Some(left)) }
             {
                 Err(e) if e == SyscallError::Interrupted as i64 =>
                 {}
-                _ => break,
+                Ok(reply) =>
+                {
+                    // memmgr's reply carries no cap; another server's may.
+                    delete_caps(reply.caps());
+                    break;
+                }
+                Err(_) => break,
             }
         }
         let _ = syscall::cap_delete(self.handle);
@@ -467,7 +497,7 @@ fn refusal(code: u64) -> &'static str
     {
         procmgr_errors::NOT_ATTACHABLE => "undebuggable",
         procmgr_errors::SPACE_HELD => "held by another capture",
-        procmgr_errors::LIMIT => "snapshot over the account's max",
+        procmgr_errors::LIMIT => "snapshot over the account's max or a layout's most entries",
         procmgr_errors::OUT_OF_MEMORY => "snapshot not funded",
         _ => "snapshot refused",
     }
@@ -498,14 +528,13 @@ fn write_object(
 ) -> Outcome
 {
     let (snap, window) = layout;
-    let Ok(records) = snap.threads(window.bytes())
-    else
+    let records = match snap.threads(window.bytes(), CORE_THREADS_MAX)
     {
-        return Outcome::Failed("the snapshot's thread records do not decode");
+        Ok(records) => records,
+        Err(error) => return not_read(error, "the snapshot's thread records do not decode"),
     };
     let threads: Vec<Thread<'_>> = records
         .iter()
-        .take(CORE_THREADS_MAX)
         .map(|r| Thread {
             // The list index, 0 for the main thread, made nonzero.
             tid: u32::try_from(r.index.saturating_add(1)).unwrap_or(u32::MAX),
@@ -525,35 +554,39 @@ fn write_object(
                 .map(|t| word_at(t.regs, arch::current::SP_OFFSET)),
         )
         .collect();
-    let notes = notes::encode(
-        arch::current::MACHINE,
-        &Process {
-            pid: u32::try_from(process & u64::from(u32::MAX)).unwrap_or(0),
-            name,
-            cause: Cause::Live,
-            auxv,
-        },
-        &threads,
-    );
-    let runs: Vec<layout::Run> = snap.runs().collect();
-    let Ok(core) = layout::plan(
-        arch::current::MACHINE,
-        &notes,
-        &runs,
-        &first,
-        CORE_BYTES_MAX,
-    )
-    else
+    let process = Process {
+        pid: u32::try_from(process & u64::from(u32::MAX)).unwrap_or(0),
+        name,
+        cause: Cause::Live,
+        auxv,
+    };
+    let core = match dump::lay_out(&process, &threads, snap.runs(), &first)
     {
-        return Outcome::Failed("the notes alone exceed the core budget");
+        Ok(core) => core,
+        Err(outcome) => return outcome,
     };
     dump::write_core(&core, name, owner, |file| {
         write_loads(file, &core, object, snap, ipc_buf)
     })
 }
 
+/// The outcome of a snapshot whose layout `core_file` refused with `error`,
+/// `malformed` for one that is not laid out as its header says.
+fn not_read(error: SnapshotError, malformed: &'static str) -> Outcome
+{
+    Outcome::Failed(match error
+    {
+        SnapshotError::TooLarge => "the snapshot's layout exceeds the core budget",
+        SnapshotError::Memory => "no memory for the snapshot's layout",
+        SnapshotError::Header
+        | SnapshotError::Truncated
+        | SnapshotError::Run(_)
+        | SnapshotError::Thread(_) => malformed,
+    })
+}
+
 /// The object's layout, checked, and the window that holds it: its first
-/// page, for the header, then all its layout pages.
+/// page, for the header, then its layout pages, at most [`LAYOUT_PAGES_MAX`].
 fn read_layout(object: &Object, ipc_buf: *mut u64) -> Result<(Snapshot, Window), Outcome>
 {
     let pages = {
@@ -562,9 +595,13 @@ fn read_layout(object: &Object, ipc_buf: *mut u64) -> Result<(Snapshot, Window),
             .ok_or(Outcome::Failed("the snapshot's layout does not decode"))?
             .layout_pages
     };
-    let layout = Window::attach(object, 0, pages, ipc_buf)?;
-    let snap = Snapshot::decode(layout.bytes(), object.pages)
-        .map_err(|_| Outcome::Failed("the snapshot's layout does not decode"))?;
+    let layout = Window::attach(object, 0, pages.min(LAYOUT_PAGES_MAX), ipc_buf)?;
+    let snap = Snapshot::decode(
+        layout.bytes(),
+        object.pages,
+        layout::loads_within(CORE_BYTES_MAX),
+    )
+    .map_err(|e| not_read(e, "the snapshot's layout does not decode"))?;
     Ok((snap, layout))
 }
 

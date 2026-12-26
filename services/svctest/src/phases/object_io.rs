@@ -293,7 +293,7 @@ fn read_split(handle: u64)
 /// `FILL_REGION` over svctest's own memmgr cap from object page `first` over
 /// the chunks `chunks`, each its base and its mask, with a copy of `handle`:
 /// the reply's label and its first word.
-fn fill(first: u64, chunks: &[(u64, u64)], handle: u64) -> (u64, u64)
+pub(super) fn fill(first: u64, chunks: &[(u64, u64)], handle: u64) -> (u64, u64)
 {
     let mut b = IpcMessage::builder(memmgr_labels::FILL_REGION)
         .word(0, first)

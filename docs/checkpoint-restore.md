@@ -208,8 +208,10 @@ create with `NOT_RESTORABLE`, having created nothing, unless:
   debugger's `SNAPSHOT`, and a copy of either sealed again carry no mark;
 - the verified body's SHA-512 and length are the checkpoint's: the restore binds to the bytes the
   process ran, whatever name the restorer gives them;
-- every executable run lies in the image's executable segments at the snapshot's load bias, so no
-  executable byte comes from the snapshot.
+- every executable run lies in the image's executable segments at the snapshot's load bias, and no
+  region that is made again on the new process's memmgr record (below) is executable, so no
+  executable byte comes from the snapshot. A process that registered an executable region of its
+  own, over its private text or elsewhere, therefore cannot be restored.
 
 The restored process is then created as any other, with three differences:
 
@@ -246,8 +248,9 @@ The restored process is then created as any other, with three differences:
   the regions made again from the snapshot.
 
 Every page the restore backs is the new process's own, charged to its budget node as its faults
-would be, admitted as `REGISTER_REGION` and a fault admit them; a refusal fails the create with
-`OUT_OF_MEMORY` as any failed allocation does. The restored process shares no frame with the
+would be, admitted as `REGISTER_REGION` and a fault admit them; a refusal by the max of the new
+process's budget node or of an ancestor fails the create with `LIMIT`, and any other refused charge
+with `OUT_OF_MEMORY`, as any failed allocation does. The restored process shares no frame with the
 snapshot or with another restore of it, and the snapshot can be released once the create replies.
 
 memmgr serves the checkpoint and the restore with three labels:

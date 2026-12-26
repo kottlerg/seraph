@@ -55,10 +55,19 @@
 //! thread of the phase makes through it while procmgr snapshots the child is
 //! `InsufficientRights`, the snapshot replying `SUCCESS`, so the delegate
 //! cannot release procmgr's hold.
+//!
+//! And a thread of another space ([`foreign_thread`]): a
+//! `snapshot-registrar` child starts a `snapshot-spinner`, whose one thread
+//! counts in a page the two share and never blocks once the count moves, and
+//! then registers that thread with procmgr as its own. The phase
+//! requires a `SNAPSHOT` of the registrar, whose hold stops the registrar's
+//! threads and not the spinner's, to reply `SUCCESS` with a complete object
+//! that records the registrar's main thread and no other.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::{current_ipc_buf, startup_info};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ipc::procmgr_snapshot::{
@@ -100,6 +109,14 @@ pub fn reentry_main(role: &str)
     {
         delegator_main();
     }
+    if role == REGISTRAR_ROLE
+    {
+        registrar_main();
+    }
+    if role == SPINNER_ROLE
+    {
+        spinner_main();
+    }
 }
 
 const PHASE: &str = "procmgr_snapshot";
@@ -110,11 +127,25 @@ const CHILD_ROLE: &str = "snapshot-child";
 /// argv[1] of the child that hands the phase its own address-space cap.
 const DELEGATOR_ROLE: &str = "snapshot-delegator";
 
+/// argv[1] of the child that registers a thread of the spinner's.
+const REGISTRAR_ROLE: &str = "snapshot-registrar";
+
+/// argv[1] of the registrar's child, whose one thread spins until it is
+/// destroyed.
+const SPINNER_ROLE: &str = "snapshot-spinner";
+
 /// The badge of the delegator's creator endpoint.
 const DELEGATOR_BADGE: u64 = 0xDE1E;
 
 /// Milliseconds the phase waits for the delegator's call.
 const DELEGATOR_WAIT_MS: u64 = 10_000;
+
+/// The badge of the spinner's creator endpoint.
+const SPINNER_BADGE: u64 = 0x5919;
+
+/// Milliseconds the registrar waits for the spinner's request, and then for
+/// its count to move.
+const SPINNER_WAIT_MS: u64 = 10_000;
 
 /// Exit codes of the delegator: no creator endpoint, the derive of its own
 /// space cap refused, the call to the phase failed.
@@ -530,6 +561,7 @@ fn snapshot_phase(caps: &Caps)
     child.finish();
     refusals(authority, badge);
     delegate(authority);
+    foreign_thread(authority);
 }
 
 /// Snapshot the child and check the object; see the module documentation.
@@ -1326,4 +1358,192 @@ fn call_label(handle: u64) -> u64
         "OBJECT_RELEASE",
     )
     .label
+}
+
+// ── A thread of another space ────────────────────────────────────────────────
+
+/// Map the one page `grant` names, writable, at a fresh reservation of this
+/// process, as the word the spinner counts in, or `None` when a step fails.
+/// The mapping lasts until [`unmap_turns`], or the process's end.
+fn map_turns(grant: u64) -> Option<(std::os::seraph::ReservedRange, &'static AtomicU64)>
+{
+    let range = std::os::seraph::reserve_pages(1).ok()?;
+    let va = range.va_start();
+    // SAFETY: `range` is a fresh page reservation from the per-process arena,
+    // owned here: VA no Rust object or IPC page occupies.
+    unsafe {
+        std::os::seraph::mem_map_funded(
+            grant,
+            startup_info().self_aspace,
+            va,
+            0,
+            1,
+            MAP_READ | MAP_WRITABLE,
+        )
+    }
+    .ok()?;
+    // SAFETY: the page is mapped writable at the page-aligned `va` until the
+    // caller unmaps it, and both processes access the word atomically alone.
+    Some((range, unsafe { AtomicU64::from_ptr(va as *mut u64) }))
+}
+
+/// Remove what [`map_turns`] mapped at `range`, whose word nothing in this
+/// process uses any more.
+fn unmap_turns(range: std::os::seraph::ReservedRange)
+{
+    // SAFETY: the page [`map_turns`] mapped, no reference to which is left.
+    unsafe { syscall::mem_unmap(startup_info().self_aspace, range.va_start(), 1) }
+        .unwrap_or_else(|e| panic!("{PHASE}: unmapping the spinner's page failed ({e})"));
+    std::os::seraph::unreserve_pages(range);
+}
+
+/// The `snapshot-spinner` role: ask the registrar for a page, and count in it
+/// until the registrar destroys this process. The loop makes no system call
+/// and touches no page it has not touched in its first turn, so once the word
+/// moves, this thread runs whenever it has a CPU and never waits in the kernel.
+fn spinner_main() -> !
+{
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let round = unsafe {
+        ipc::bootstrap::request_round(startup_info().creator_endpoint, current_ipc_buf())
+    }
+    .unwrap_or_else(|e| panic!("{PHASE}: the spinner's request replied {e:#x}"));
+    let (_, turns) =
+        map_turns(round.caps[0]).unwrap_or_else(|| panic!("{PHASE}: the spinner mapped no page"));
+    loop
+    {
+        turns.fetch_add(1, Ordering::Relaxed);
+        std::hint::spin_loop();
+    }
+}
+
+/// Give the spinner, which asks on `endpoint`, one page, and wait until it
+/// counts in it.
+fn await_spinning(endpoint: u64)
+{
+    let ipc_buf = current_ipc_buf();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_recv_timeout(endpoint, ipc_buf, SPINNER_WAIT_MS) }
+        .unwrap_or_else(|e| panic!("{PHASE}: the spinner never asked for its page ({e})"));
+    let (grant, _) = try_request_contiguous(1)
+        .unwrap_or_else(|e| panic!("{PHASE}: the spinner's page was refused {e:#x}"));
+    let copy = syscall::cap_derive(grant, syscall::RIGHTS_ALL)
+        .unwrap_or_else(|e| panic!("{PHASE}: deriving the spinner's page failed ({e})"));
+    let (range, turns) =
+        map_turns(grant).unwrap_or_else(|| panic!("{PHASE}: the registrar mapped no page"));
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::bootstrap::reply_round(true, &[copy], &[], ipc_buf) }
+        .unwrap_or_else(|e| panic!("{PHASE}: answering the spinner failed ({e})"));
+    let start = Instant::now();
+    // The second turn: the first may still fault.
+    while turns.load(Ordering::Relaxed) < 2
+    {
+        assert!(
+            start.elapsed() < Duration::from_millis(SPINNER_WAIT_MS),
+            "{PHASE}: the spinner did not spin within {SPINNER_WAIT_MS} ms"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    unmap_turns(range);
+}
+
+/// The `snapshot-registrar` role: print `ready` and wait for a line, start a
+/// spinner, wait until it spins ([`await_spinning`]), register its thread with procmgr as a thread of this process, print
+/// `registered`, and destroy the spinner at the next line or the end of stdin.
+fn registrar_main() -> !
+{
+    use super::budget;
+
+    let mut line = String::new();
+    println!("ready");
+    let _ = std::io::stdin().read_line(&mut line);
+    let what = "the spinner";
+    let endpoint = std::os::seraph::create_endpoint().expect("endpoint retype");
+    let send = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND_GRANT, SPINNER_BADGE)
+        .expect("cap_derive_badge of the spinner's creator endpoint");
+    let reply = budget::try_create_role(SPINNER_ROLE, 0, None, None, Some(send), what);
+    let &[process, thread] = reply.caps()
+    else
+    {
+        panic!(
+            "{PHASE}: CREATE_FROM_FILE of {what} replied {:#x}",
+            reply.label
+        )
+    };
+    budget::start(process, what);
+    await_spinning(endpoint);
+    let copy = syscall::cap_derive(thread, syscall::RIGHTS_THREAD)
+        .unwrap_or_else(|e| panic!("{PHASE}: deriving {what}'s thread failed ({e})"));
+    budget::expect_reply(
+        startup_info().procmgr_endpoint,
+        &IpcMessage::builder(procmgr_labels::REGISTER_THREAD)
+            .cap(copy)
+            .build(),
+        procmgr_errors::SUCCESS,
+        "REGISTER_THREAD of the spinner's thread",
+    );
+    println!("registered");
+
+    let _ = std::io::stdin().read_line(&mut line);
+    budget::expect_reply(
+        process,
+        &IpcMessage::new(procmgr_labels::DESTROY_PROCESS),
+        procmgr_errors::SUCCESS,
+        "DESTROY_PROCESS of the spinner",
+    );
+    std::process::exit(0);
+}
+
+/// The check of a registered thread of another space; see the module
+/// documentation.
+fn foreign_thread(authority: u64)
+{
+    let before = listed_badges(authority);
+    let mut child = Command::new("/system/tests/svctest")
+        .arg(REGISTRAR_ROLE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{PHASE}: spawning the registrar failed: {e}"));
+    let mut stdin = child.stdin.take().expect("the registrar's stdin is piped");
+    let mut stdout = BufReader::new(
+        child
+            .stdout
+            .take()
+            .expect("the registrar's stdout is piped"),
+    );
+    let mut expect_line = |want: &str| {
+        let mut line = String::new();
+        stdout
+            .read_line(&mut line)
+            .unwrap_or_else(|e| panic!("{PHASE}: reading the registrar's line failed: {e}"));
+        assert_eq!(line.trim(), want, "{PHASE}: the registrar's line");
+    };
+    expect_line("ready");
+    // Found before the spinner, which is listed under the same name, exists.
+    let badge = super::swap::spawned_badge(authority, &before, PHASE);
+    stdin
+        .write_all(b"start\n")
+        .and_then(|()| stdin.flush())
+        .unwrap_or_else(|e| panic!("{PHASE}: writing to the registrar failed: {e}"));
+    expect_line("registered");
+
+    let reply = snapshot(authority, badge, Some(account()), PHASE);
+    assert_eq!(
+        (reply.label, reply.word(1)),
+        (procmgr_errors::SUCCESS, SNAPSHOT_COMPLETE),
+        "{PHASE}: SNAPSHOT of a process that registered a running thread of another space"
+    );
+    let handle = *reply.caps().first().expect("SNAPSHOT replied no handle");
+    let object = Attached::attach(handle, reply.word(0), PHASE);
+    let indices: Vec<u64> = object.threads().iter().map(|t| t.index).collect();
+    object.release();
+    drop(stdin);
+    let status = child.wait().expect("wait of the registrar");
+    assert!(status.success(), "{PHASE}: the registrar exited {status:?}");
+    assert_eq!(
+        indices,
+        [0],
+        "{PHASE}: the threads recorded of a process with one thread in its space"
+    );
 }

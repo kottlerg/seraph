@@ -19,7 +19,7 @@
 use crate::image::ImageBuffer;
 use crate::process::CapGuard;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
-use process_table::restore::{DecodeError, Layout, Remake, checkpoint_header};
+use process_table::restore::{DecodeError, Layout, Remake, checkpoint_header, layout_parts};
 use syscall_abi::PAGE_SIZE;
 
 /// Pages one read copies: memmgr's bound on one `OBJECT_READ`.
@@ -110,7 +110,8 @@ fn read(
 impl Source
 {
     /// Open the checkpoint whose object handle procmgr holds in `handle`:
-    /// read the object's mark and its layout, through a window of frames on
+    /// read the object's mark and the parts of its layout a restore takes
+    /// (`process_table::restore::Parts`), through a window of frames on
     /// `child_memmgr`, the child's account.
     ///
     /// # Errors
@@ -138,15 +139,13 @@ impl Source
             .get(..PAGE_BYTES)
             .and_then(checkpoint_header)
             .ok_or(procmgr_errors::NOT_RESTORABLE)?;
-        let pages = header.layout_pages;
-        let len = pages
-            .checked_mul(PAGE_SIZE)
-            .and_then(|len| usize::try_from(len).ok())
-            .filter(|_| pages != 0 && pages <= first.total)
+        let parts = layout_parts(&header)
+            .filter(|_| header.layout_pages <= first.total)
             .ok_or(procmgr_errors::NOT_RESTORABLE)?;
+        let pages = parts.entry_pages;
         let mut bytes = Vec::new();
         bytes
-            .try_reserve_exact(len)
+            .try_reserve_exact(page_bytes(pages)?)
             .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
         let mut at = 0;
         while at < pages
@@ -162,7 +161,21 @@ impl Source
             }
             at = at.saturating_add(n);
         }
-        let layout = Layout::decode(&bytes, header).map_err(|e| match e
+        let answer = read(
+            memmgr_ep,
+            handle.cap(),
+            &window,
+            parts.section_page,
+            parts.section_pages,
+            ipc_buf,
+        )?;
+        let section = window
+            .bytes()
+            .get(..page_bytes(parts.section_pages)?)
+            .and_then(|pages| pages.get(parts.section_offset..))
+            .filter(|_| answer.copied == parts.section_pages)
+            .ok_or(procmgr_errors::NOT_RESTORABLE)?;
+        let layout = Layout::decode(&bytes, section, header).map_err(|e| match e
         {
             DecodeError::Malformed => procmgr_errors::NOT_RESTORABLE,
             DecodeError::OutOfMemory => procmgr_errors::OUT_OF_MEMORY,
@@ -326,10 +339,10 @@ impl Regions
     /// image's own, made by the create.
     ///
     /// # Errors
-    /// memmgr's refusal of a region, `LIMIT` for a max
-    /// ([`process_table::memmgr_refusal`]); `NOT_RESTORABLE` when a
-    /// fill is refused or backs fewer pages than it names; `OUT_OF_MEMORY`
-    /// when a call fails or procmgr's heap refuses the requests' room.
+    /// memmgr's refusal of a region or a fill, `LIMIT` for a max
+    /// ([`process_table::memmgr_refusal`]); `NOT_RESTORABLE` when memmgr
+    /// refuses a fill as malformed or backs fewer pages than it names;
+    /// `OUT_OF_MEMORY` when a call fails.
     pub fn remake(&self, child_memmgr: u64, ipc_buf: *mut u64) -> Result<(), u64>
     {
         for region in &self.layout.regions
@@ -339,15 +352,8 @@ impl Regions
                 make_region(remake, child_memmgr, ipc_buf)?;
             }
         }
-        let fills = self
-            .layout
-            .fills()
-            .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
-        for fill in &fills
-        {
-            back_fill(fill, self.handle.cap(), child_memmgr, ipc_buf)?;
-        }
-        Ok(())
+        self.layout
+            .fills(|fill| back_fill(fill, self.handle.cap(), child_memmgr, ipc_buf))
     }
 }
 

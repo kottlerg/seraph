@@ -11,13 +11,14 @@
 //! The object's first [`Header::layout_pages`] pages are the layout: a
 //! [`Header`] at byte 0, then [`Header::region_count`] [`RegionEntry`]s
 //! from byte [`HEADER_BYTES`], then [`Header::run_count`] [`Run`]s, each
-//! entry [`ENTRY_BYTES`] long, both in ascending address order, then
-//! [`Header::thread_count`] [`ThreadRecord`]s, [`Header::thread_bytes`]
-//! long together, each a thread's state as the capture's hold left it, then,
-//! with [`SNAPSHOT_CHECKPOINT`], a [`Checkpoint`] section. Every
-//! field is a little-endian `u64`. The data pages follow the layout: a run
-//! with bytes names its first page's place in the object
-//! ([`Run::object_page`]), and its pages follow one another there.
+//! entry [`ENTRY_BYTES`] long, both in ascending address order and at most
+//! [`ENTRIES_MAX`] together, then [`Header::thread_count`]
+//! [`ThreadRecord`]s, [`Header::thread_bytes`] long together, each a
+//! thread's state as the capture's hold left it, then, with
+//! [`SNAPSHOT_CHECKPOINT`], a [`Checkpoint`] section. Every field is a
+//! little-endian `u64`. The data pages follow the layout: a run with bytes
+//! names its first page's place in the object ([`Run::object_page`]), and its
+//! pages follow one another there.
 //!
 //! Every page of the captured space's user half is either covered by exactly
 //! one run, or outside its content: in no region and not mapped, so that a
@@ -52,6 +53,12 @@ pub const THREAD_HEAD_BYTES: usize = 32;
 
 /// Bytes of one [`RegionEntry`] or [`Run`]: four words.
 pub const ENTRY_BYTES: usize = 32;
+
+/// The most [`RegionEntry`]s and [`Run`]s a layout has together: 131,072,
+/// 4 MiB of layout. A capture that would have more is refused, so what a
+/// layout costs a program that writes or reads one is bounded, whatever the
+/// captured process did to its address space (`docs/limits.md`).
+pub const ENTRIES_MAX: u64 = 1 << 17;
 
 /// [`Header::flags`] bit, and `SNAPSHOT` reply `data[1]` bit: no run is
 /// [`RUN_ABSENT`], so the object holds, or names, the content of every page
@@ -320,6 +327,16 @@ pub fn threads_offset(entries: u64) -> Option<usize>
     entry_offset(usize::try_from(entries).ok()?)
 }
 
+/// Bytes a [`ThreadRecord`] with `regs` bytes of register file and `ext` of
+/// extended state takes in a layout: the head, then each padded to 8 bytes;
+/// `None` on overflow.
+#[must_use]
+pub fn record_bytes(regs: u64, ext: u64) -> Option<u64>
+{
+    let (_, end) = spans(0, usize::try_from(regs).ok()?, usize::try_from(ext).ok()?)?;
+    u64::try_from(end).ok()
+}
+
 /// The little-endian word at byte `at` of `bytes`, if it is all there.
 fn word(bytes: &[u8], at: usize) -> Option<u64>
 {
@@ -368,8 +385,9 @@ impl Header
 
     /// The header at the start of `bytes`: `None` when `bytes` is shorter
     /// than [`HEADER_BYTES`], its magic or version is not this layout's, it
-    /// sets a flag this layout does not define, it counts no layout page, or
-    /// its regions, runs and thread records do not fit its layout pages.
+    /// sets a flag this layout does not define, it counts no layout page or
+    /// more than [`ENTRIES_MAX`] regions and runs, or its regions, runs and
+    /// thread records do not fit its layout pages.
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self>
     {
@@ -402,6 +420,7 @@ impl Header
         let fits = header
             .region_count
             .checked_add(header.run_count)
+            .filter(|entries| *entries <= ENTRIES_MAX)
             .zip(header.thread_bytes.checked_add(section))
             .and_then(|(entries, tail)| layout_pages(entries, tail))
             .is_some_and(|pages| pages <= header.layout_pages && header.layout_pages != 0);
@@ -411,6 +430,16 @@ impl Header
 
 impl Checkpoint
 {
+    /// Whether the process made either declaration a process of a tree marked
+    /// no-opt-out may not make: that it is undebuggable, or on the core path.
+    /// [`CHECKPOINT_PRIVATE_IMAGE`] states how its image was loaded, and is
+    /// neither.
+    #[must_use]
+    pub const fn opted_out(&self) -> bool
+    {
+        self.declarations & (CHECKPOINT_NO_DEBUG | CHECKPOINT_NO_CORE) != 0
+    }
+
     /// Write the section at byte `at` of `bytes`; `None` when it does not
     /// fit.
     pub fn encode(&self, bytes: &mut [u8], at: usize) -> Option<()>
@@ -473,14 +502,25 @@ impl Checkpoint
     }
 }
 
-/// Write the four words `w` as entry `index` of the layout `bytes`.
-fn put_entry(bytes: &mut [u8], index: usize, w: [u64; 4]) -> Option<()>
+/// The bytes of an entry whose four words are `words`.
+fn entry_bytes(words: [u64; 4]) -> [u8; ENTRY_BYTES]
+{
+    let mut out = [0u8; ENTRY_BYTES];
+    for (slot, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(words)
+    {
+        slot.copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+/// Write `entry` as entry `index` of the layout `bytes`; `None` when it does
+/// not fit.
+fn put_entry(bytes: &mut [u8], index: usize, entry: &[u8; ENTRY_BYTES]) -> Option<()>
 {
     let at = entry_offset(index)?;
-    for (i, value) in w.into_iter().enumerate()
-    {
-        put(bytes, at.checked_add(i.checked_mul(8)?)?, value)?;
-    }
+    bytes
+        .get_mut(at..at.checked_add(ENTRY_BYTES)?)?
+        .copy_from_slice(entry);
     Some(())
 }
 
@@ -498,15 +538,18 @@ fn entry(bytes: &[u8], index: usize) -> Option<[u64; 4]>
 
 impl RegionEntry
 {
+    /// The entry's bytes in a layout.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; ENTRY_BYTES]
+    {
+        entry_bytes([self.va, self.pages, self.flags, self.first_page])
+    }
+
     /// Write the region as region `index` of the layout `bytes`, which
     /// starts at the header; `None` when the entry does not fit.
     pub fn encode(&self, bytes: &mut [u8], index: usize) -> Option<()>
     {
-        put_entry(
-            bytes,
-            index,
-            [self.va, self.pages, self.flags, self.first_page],
-        )
+        put_entry(bytes, index, &self.to_bytes())
     }
 
     /// Region `index` of the layout `bytes`; `None` when the entry is not
@@ -526,17 +569,20 @@ impl RegionEntry
 
 impl Run
 {
+    /// The entry's bytes in a layout.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; ENTRY_BYTES]
+    {
+        entry_bytes([self.va, self.pages, self.flags, self.object_page])
+    }
+
     /// Write the run as run `index` of the layout `bytes`, whose header
     /// counts `regions` regions before the runs; `None` when the entry does
     /// not fit.
     pub fn encode(&self, bytes: &mut [u8], regions: u64, index: usize) -> Option<()>
     {
         let at = usize::try_from(regions).ok()?.checked_add(index)?;
-        put_entry(
-            bytes,
-            at,
-            [self.va, self.pages, self.flags, self.object_page],
-        )
+        put_entry(bytes, at, &self.to_bytes())
     }
 
     /// Run `index` of the layout `bytes`, after `regions` regions; `None`
@@ -569,8 +615,7 @@ impl<'a> ThreadRecord<'a>
     #[must_use]
     pub fn bytes(&self) -> Option<u64>
     {
-        let (_, end) = spans(0, self.regs.len(), self.ext.len())?;
-        u64::try_from(end).ok()
+        record_bytes(self.regs.len() as u64, self.ext.len() as u64)
     }
 
     /// Write the record at byte `at` of `bytes`, its padding zeroed, and
@@ -865,6 +910,33 @@ mod tests
         );
     }
 
+    /// A header counts at most `ENTRIES_MAX` regions and runs together, however
+    /// many layout pages it names.
+    #[test]
+    fn a_header_of_more_than_the_most_entries_is_refused()
+    {
+        let mut bytes = layout_of(&[], &[], 0);
+        put(&mut bytes, 24, layout_pages(ENTRIES_MAX, 0).unwrap() + 1).unwrap();
+        put(&mut bytes, 40, 1).unwrap();
+        put(&mut bytes, 48, ENTRIES_MAX - 1).unwrap();
+        assert!(Header::decode(&bytes).is_some());
+        put(&mut bytes, 48, ENTRIES_MAX).unwrap();
+        assert_eq!(Header::decode(&bytes), None);
+        put(&mut bytes, 40, 0).unwrap();
+        assert!(Header::decode(&bytes).is_some());
+        put(&mut bytes, 40, u64::MAX).unwrap();
+        assert_eq!(Header::decode(&bytes), None);
+    }
+
+    #[test]
+    fn a_record_is_counted_as_it_is_written()
+    {
+        assert_eq!(record_bytes(0, 0), Some(THREAD_HEAD_BYTES as u64));
+        assert_eq!(record_bytes(5, 9), Some(THREAD_HEAD_BYTES as u64 + 8 + 16));
+        assert_eq!(record_bytes(u64::MAX, 0), None);
+        assert_eq!(record_bytes(0, u64::MAX), None);
+    }
+
     #[test]
     fn layout_pages_grow_at_the_page_boundary()
     {
@@ -907,6 +979,22 @@ mod tests
         assert_eq!(Checkpoint::decode(&bytes, at), Some(CHECKPOINT));
         // The section's last byte is the hash's.
         assert_eq!(bytes[at + CHECKPOINT_BYTES - 1], 0xa5);
+    }
+
+    // Defect guarded: a checkpoint whose image was loaded private, of a
+    // process that declared nothing, refused below a creator marked
+    // no-opt-out.
+    #[test]
+    fn a_private_image_is_no_opt_out()
+    {
+        let of = |declarations: u64| Checkpoint {
+            declarations,
+            ..CHECKPOINT
+        };
+        assert!(!of(0).opted_out());
+        assert!(!of(CHECKPOINT_PRIVATE_IMAGE).opted_out());
+        assert!(of(CHECKPOINT_NO_DEBUG).opted_out());
+        assert!(of(CHECKPOINT_NO_CORE | CHECKPOINT_PRIVATE_IMAGE).opted_out());
     }
 
     #[test]

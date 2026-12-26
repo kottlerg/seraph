@@ -15,7 +15,8 @@
 //! ([`log_labels::SESSION_TABLE`]).
 
 use super::{
-    BADGE_IDENTITY, Input, WORD, byte, padded, request_gate_holds, same, same_bytes, word_of,
+    BADGE_IDENTITY, Input, WORD, block_at, byte, padded, procmgr, request_gate_holds, same,
+    same_bytes, word_of,
 };
 use crate::gate::{self, BadgeLayout, Table};
 use crate::log_control::{
@@ -25,16 +26,20 @@ use crate::log_control::{
 use crate::log_flush::{
     self as flush, FLUSH_INVALID, FLUSH_PENDING, FLUSHED, Flush, FlushAnswer, FlushRequest, Next,
 };
-use crate::log_labels::LogOp;
+use crate::log_labels::{Class, LogOp, OwnerId};
 use crate::log_query::{
     HISTORY_HEADER_WORDS, HistoryEntries, HistoryEntryView, HistoryPage, HistoryRequest,
-    QUERY_INVALID, QUERY_OK, SLOT_ENTRY_WORDS, SLOT_NAME_MAX, SLOTS_PAGE, SlotCursor, SlotFields,
-    SlotPage, Subscribed, Walk, decode_slots_request, decode_subscribe_request, reply_count,
-    reply_label, reply_more, reply_status, slot_entry, slots_request, subscribe_request,
+    OriginEntry, QUERY_INVALID, QUERY_OK, SLOT_ENTRY_WORDS, SLOT_NAME_MAX, SLOTS_PAGE, SlotCursor,
+    SlotFields, SlotIdentity, SlotPage, Subscribed, Walk, decode_slots_request,
+    decode_subscribe_request, origin_entry, origin_reply, reply_count, reply_label, reply_more,
+    reply_status, slot_entry, slots_request, subscribe_request,
 };
 use crate::log_record::{
     FieldSpan, Fields, KEY_MAX_LEN, Malformed, RECORD_MAX_BYTES, Record, RecordWriter, Span,
     field_at, is_valid_key, len_prefixed_at,
+};
+use crate::procmgr_labels::{
+    CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX, IDENTITY_FLAGS, IDENTITY_RECORDED,
 };
 use crate::stream_labels::{
     LEVEL_INFO, age_bits, age_of, length_bits, length_of, level_bits, level_of, sender_named,
@@ -96,7 +101,8 @@ fn queries_hold(input: &Input<'_>)
         slot_entry_holds(msg, index);
         slot_round_trip_holds(msg, index);
     }
-    origin_wire_holds(msg);
+    origin_request_holds(msg);
+    origin_reply_holds(msg);
     crash_origin_wire_holds(msg);
     slot_identity_request_holds(msg);
     slot_identity_reply_holds(msg);
@@ -776,46 +782,193 @@ pub(crate) fn slot_round_trip_holds(reply: &IpcMessage, index: usize)
     }
 }
 
-/// A [`QUERY_ORIGIN`] request [`log_query::decode_origin_request`] takes
-/// names a session reference other than 0 and is built again the same by
-/// [`log_query::origin_request`]; a reply [`log_query::origin_entry`] reads
-/// is read again the same from what [`log_query::origin_reply`] builds of it.
+/// [`log_query::decode_origin_request`] reads a [`QUERY_ORIGIN`] request's
+/// word 0 as the session reference when it is 1 to `u32::MAX`, and refuses
+/// any other with [`QUERY_INVALID`]; what [`log_query::origin_request`]
+/// builds of a reference it read is read again the same.
 ///
 /// [`QUERY_ORIGIN`]: crate::log_labels::QUERY_ORIGIN
-pub(crate) fn origin_wire_holds(msg: &IpcMessage)
+pub(crate) fn origin_request_holds(msg: &IpcMessage)
 {
-    use crate::log_query::{decode_origin_request, origin_entry, origin_reply, origin_request};
-    if let Ok(session) = decode_origin_request(msg)
+    use crate::log_query::{decode_origin_request, origin_request};
+    let word = word_of(msg, 0);
+    let expected = if word != 0 && word >> 32 == 0
     {
-        assert!(session != 0, "the system's origin was taken as a session's");
+        Ok(word)
+    }
+    else
+    {
+        Err(QUERY_INVALID)
+    };
+    let read = decode_origin_request(msg);
+    assert_eq!(
+        read.map(u64::from),
+        expected,
+        "an origin request was misread"
+    );
+    if let Ok(session) = read
+    {
         assert_eq!(
             decode_origin_request(&origin_request(session)),
             Ok(session),
             "an origin request does not round-trip"
         );
     }
-    if let Some(origin) = origin_entry(msg)
+}
+
+/// Whether a reply's label holds the status 0 ([`QUERY_OK`], bits 0..16) and
+/// the count 1 (bits 16..32).
+fn one_entry(label: u64) -> bool
+{
+    label & 0xFFFF_FFFF == 1 << 16
+}
+
+/// Whether `owner` is the 16 bytes of words 1 and 2 of `reply`,
+/// little-endian.
+fn owner_is(owner: &OwnerId, reply: &IpcMessage) -> bool
+{
+    let [low, high] = [1, 2].map(|at| word_of(reply, at).to_le_bytes());
+    owner.0.first_chunk() == Some(&low) && owner.0.last_chunk() == Some(&high)
+}
+
+/// Whether `len` bytes, byte `i` of them `at(i)`, are of the profile name's
+/// form: 1 to 64 bytes of `a` to `z`, `0` to `9`, `.`, `_`, `+` and `-`, the
+/// first a letter or a digit.
+fn profile_name_ok(len: usize, at: impl Fn(usize) -> u8) -> bool
+{
+    let alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    len != 0
+        && len <= 64
+        && alphanumeric(at(0))
+        && (0..len).all(|i| alphanumeric(at(i)) || matches!(at(i), b'.' | b'_' | b'+' | b'-'))
+}
+
+/// [`log_query::origin_entry`] reads a [`QUERY_ORIGIN`] reply of status 0 and
+/// count 1 from its words: the class (bits 0..8 of word 0, 0 or 1), the
+/// profile name's length (bits 8..16), the ended flag (bit 16), the
+/// previous-boot flag (bit 17), no bit above, and the owner (words 1 and 2).
+/// With the previous-boot flag it reads no session, and only of an ended one
+/// with a length and a word 3 of 0; without it, the session's id, whose slot
+/// is bits 0..16 of word 3 and whose generation, not 0, bits 16..48, no bit
+/// above, and the name of [`profile_name_ok`]'s form from word 4 on, which
+/// the reply's words cover. It refuses every other reply. Returns what was
+/// read, for the round trip.
+///
+/// [`QUERY_ORIGIN`]: crate::log_labels::QUERY_ORIGIN
+pub(crate) fn origin_decoded(reply: &IpcMessage) -> Option<OriginEntry>
+{
+    let head = word_of(reply, 0);
+    let len = usize::from(byte(head, 1));
+    let ended = head & (1 << 16) != 0;
+    let previous = head & (1 << 17) != 0;
+    let id = word_of(reply, 3);
+    let name = |i: usize| byte(word_of(reply, (i / WORD).saturating_add(4)), i % WORD);
+    let named = if previous
     {
-        assert_eq!(
-            origin_entry(&origin_reply(&origin)),
-            Some(origin),
-            "an origin does not round-trip"
-        );
+        ended && len == 0 && id == 0
+    }
+    else
+    {
+        id >> 48 == 0
+            && id >> 16 != 0
+            && len.div_ceil(WORD).saturating_add(4) <= reply.words().len()
+            && profile_name_ok(len, name)
+    };
+    let taken = one_entry(reply.label) && head >> 18 == 0 && byte(head, 0) <= 1 && named;
+    let Some(origin) = origin_entry(reply)
+    else
+    {
+        assert!(!taken, "a well-formed origin was refused");
+        return None;
+    };
+    assert!(taken, "an ill-formed origin was taken");
+    assert!(
+        origin.class == class_of(byte(head, 0))
+            && origin.ended == ended
+            && owner_is(&origin.owner, reply),
+        "an origin's class, end or owner was misread"
+    );
+    assert_eq!(
+        origin
+            .session
+            .map(|session| (u64::from(session.id.slot), u64::from(session.id.generation))),
+        (!previous).then_some((id & 0xFFFF, id >> 16)),
+        "an origin's session was misread"
+    );
+    let profile = origin.profile();
+    assert!(
+        profile.len() == len && profile.iter().enumerate().all(|(i, &b)| b == name(i)),
+        "an origin's profile name was misread"
+    );
+    Some(origin)
+}
+
+/// [`log_query::origin_entry`] reads a `QUERY_ORIGIN` reply as
+/// [`origin_decoded`] states, and what [`origin_reply`] builds of an origin
+/// it read is read again the same.
+pub(crate) fn origin_reply_holds(reply: &IpcMessage)
+{
+    if let Some(origin) = origin_decoded(reply)
+    {
+        origin_round_trip_holds(&origin);
     }
 }
 
-/// A `CRASH_ORIGIN` reply [`log_query::crash_origin`] reads is read again the
-/// same from what [`log_query::crash_origin_reply`] builds of it, and names
-/// the system's origin only with no owner.
+/// The reply [`origin_reply`] builds of `origin`, one a reply can carry, is
+/// read back by [`origin_entry`] as `origin`.
+pub(crate) fn origin_round_trip_holds(origin: &OriginEntry)
+{
+    let same = origin_entry(&origin_reply(origin)).is_some_and(|read| {
+        read.class == origin.class
+            && read.ended == origin.ended
+            && read.owner.words() == origin.owner.words()
+            && read.session.map(|session| session.id) == origin.session.map(|session| session.id)
+            && same_bytes(read.profile(), origin.profile())
+    });
+    assert!(same, "an origin does not round-trip");
+}
+
+/// The class of code `code`: a server's for 1, an interactive session's
+/// else.
+fn class_of(code: u8) -> Class
+{
+    if code == 1
+    {
+        Class::Server
+    }
+    else
+    {
+        Class::Interactive
+    }
+}
+
+/// [`log_query::crash_origin`] reads a `CRASH_ORIGIN` reply of status 0 and
+/// count 1 with no capability from its words: the system's origin when words
+/// 0 to 2 are 0, a session's of the class word 0 less one and the owner of
+/// words 1 and 2 when word 0 is 1 or 2, and refuses every other reply. What
+/// [`log_query::crash_origin_reply`] builds of an origin it read is read
+/// again the same.
 pub(crate) fn crash_origin_wire_holds(msg: &IpcMessage)
 {
     use crate::log_query::{CrashOrigin, crash_origin, crash_origin_reply};
-    if let Some(origin) = crash_origin(msg)
+    let whole = one_entry(msg.label) && msg.caps().is_empty();
+    let unowned = word_of(msg, 1) == 0 && word_of(msg, 2) == 0;
+    let read = crash_origin(msg);
+    let holds = match (word_of(msg, 0), read)
     {
-        assert!(
-            origin != CrashOrigin::System || (msg.word(1) == 0 && msg.word(2) == 0),
-            "the system's origin was read with an owner"
-        );
+        (0, Some(CrashOrigin::System)) => whole && unowned,
+        (0, None) => !(whole && unowned),
+        (head @ (1 | 2), Some(CrashOrigin::Session { class, owner })) =>
+        {
+            whole && class == class_of(u8::from(head == 2)) && owner_is(&owner, msg)
+        }
+        (1 | 2, None) => !whole,
+        (3.., None) => true,
+        _ => false,
+    };
+    assert!(holds, "a crash origin was judged otherwise");
+    if let Some(origin) = read
+    {
         assert_eq!(
             crash_origin(&crash_origin_reply(&origin)),
             Some(origin),
@@ -824,47 +977,129 @@ pub(crate) fn crash_origin_wire_holds(msg: &IpcMessage)
     }
 }
 
-/// A [`QUERY_SLOT_IDENTITY`] request [`log_query::decode_slot_identity_request`]
-/// takes names a slot serial other than 0 and is built again the same by
-/// [`log_query::slot_identity_request`].
+/// [`log_query::decode_slot_identity_request`] reads a
+/// [`QUERY_SLOT_IDENTITY`] request's word 0 as the slot's serial, and refuses
+/// 0 with [`QUERY_INVALID`]; what [`log_query::slot_identity_request`] builds
+/// of a serial it read is read again the same.
 ///
 /// [`QUERY_SLOT_IDENTITY`]: crate::log_labels::QUERY_SLOT_IDENTITY
 pub(crate) fn slot_identity_request_holds(msg: &IpcMessage)
 {
     use crate::log_query::{decode_slot_identity_request, slot_identity_request};
-    if let Ok(serial) = decode_slot_identity_request(msg)
+    let word = word_of(msg, 0);
+    let expected = if word == 0
     {
-        assert!(serial != 0, "serial 0 was taken as a slot's");
+        Err(QUERY_INVALID)
+    }
+    else
+    {
+        Ok(word)
+    };
+    assert_eq!(
+        decode_slot_identity_request(msg),
+        expected,
+        "a slot identity request was misread"
+    );
+    if expected.is_ok()
+    {
         assert_eq!(
-            decode_slot_identity_request(&slot_identity_request(serial)),
-            Ok(serial),
+            decode_slot_identity_request(&slot_identity_request(word)),
+            expected,
             "a slot identity request does not round-trip"
         );
     }
 }
 
-/// A [`QUERY_SLOT_IDENTITY`] reply [`log_query::SlotIdentity::decode`] reads
-/// is built again by [`log_query::SlotIdentity::reply`] and read again the
-/// same.
+/// [`SlotIdentity::decode`] reads a [`QUERY_SLOT_IDENTITY`] reply as
+/// [`slot_identity_decoded`] states, and what [`SlotIdentity::reply`] builds
+/// of an identity it read is read again the same.
 ///
 /// [`QUERY_SLOT_IDENTITY`]: crate::log_labels::QUERY_SLOT_IDENTITY
 pub(crate) fn slot_identity_reply_holds(msg: &IpcMessage)
 {
-    if let Some(identity) = crate::log_query::SlotIdentity::decode(msg)
+    if let Some(identity) = slot_identity_decoded(msg)
     {
-        let reply = identity.reply();
-        assert!(
-            reply.is_some(),
-            "a slot identity that decodes does not encode"
-        );
-        if let Some(reply) = reply
+        slot_identity_round_trip_holds(&identity);
+    }
+}
+
+/// [`SlotIdentity::decode`] reads a reply of status 0 and count 1 by word 0,
+/// the state in bits 0..8 and the flags in bits 8..16, no bit above: pending
+/// for state 0, unknown for 1 and no app for 2, each with no flag, and for 3,
+/// with `IDENTITY_RECORDED` among flags inside `IDENTITY_FLAGS`, a record,
+/// exactly when a root scope reads at words 1 to 5
+/// ([`procmgr::root_scope_read`]), the identifier's name block at word 6 and
+/// the entry's at the word after it ([`block_at`]). It refuses every other
+/// reply. Returns what was read, for the round trip.
+pub(crate) fn slot_identity_decoded(reply: &IpcMessage) -> Option<SlotIdentity<'_>>
+{
+    let head = word_of(reply, 0);
+    let flags = u64::from(byte(head, 1));
+    let names = block_at(reply, 6, CREATE_APP_IDENTIFIER_MAX).and_then(|identifier| {
+        let at = identifier.len().div_ceil(WORD).saturating_add(7);
+        Some((identifier, block_at(reply, at, CREATE_APP_ENTRY_MAX)?))
+    });
+    let state = Some(byte(head, 0)).filter(|&state| {
+        one_entry(reply.label)
+            && head >> 16 == 0
+            && match state
+            {
+                0..=2 => flags == 0,
+                3 =>
+                {
+                    flags & IDENTITY_RECORDED != 0
+                        && flags & !IDENTITY_FLAGS == 0
+                        && procmgr::root_scope_read(reply, 1).is_some()
+                        && names.is_some()
+                }
+                _ => false,
+            }
+    });
+    let read = SlotIdentity::decode(reply);
+    let holds = match (state, &read)
+    {
+        (None, None)
+        | (Some(0), Some(SlotIdentity::Pending))
+        | (Some(1), Some(SlotIdentity::Unknown))
+        | (Some(2), Some(SlotIdentity::NoApp)) => true,
+        (
+            Some(3),
+            Some(SlotIdentity::Recorded {
+                flags: read_flags,
+                root,
+                identifier,
+                entry,
+            }),
+        ) =>
         {
-            assert_eq!(
-                crate::log_query::SlotIdentity::decode(&reply),
-                Some(identity),
-                "a slot identity does not round-trip"
-            );
+            *read_flags == flags
+                && procmgr::root_scope_is(root, reply, 1)
+                && names.is_some_and(|(id, name)| {
+                    core::ptr::eq(*identifier, id) && core::ptr::eq(*entry, name)
+                })
         }
+        _ => false,
+    };
+    assert!(holds, "a slot identity was judged otherwise");
+    read
+}
+
+/// The reply [`SlotIdentity::reply`] builds of `identity`, one a reply can
+/// carry, is read back by [`SlotIdentity::decode`] as `identity`.
+pub(crate) fn slot_identity_round_trip_holds(identity: &SlotIdentity<'_>)
+{
+    let reply = identity.reply();
+    assert!(
+        reply.is_some(),
+        "a slot identity that decodes does not encode"
+    );
+    if let Some(reply) = reply
+    {
+        assert_eq!(
+            SlotIdentity::decode(&reply),
+            Some(*identity),
+            "a slot identity does not round-trip"
+        );
     }
 }
 
@@ -1378,7 +1613,7 @@ pub(crate) fn log_minter_requests_hold(msg: &IpcMessage, badge: u64)
 
 /// A session-minter request on `msg` badged `badge` that `table` admits,
 /// [`log_labels::TABLE`] or its session-minter rows alone, is read as its
-/// badge's minter, an `OPEN_SESSION`'s profile name of the name form, or
+/// badge's minter, an `OPEN_SESSION`'s profile name of [`profile_name_ok`]'s form, or
 /// refused with one of the decoder's codes: the read, when there is one.
 pub(crate) fn log_minter_request_decodes(
     table: &Table<LogOp, BadgeLayout>,
@@ -1387,8 +1622,7 @@ pub(crate) fn log_minter_request_decodes(
 ) -> Option<(crate::log_labels::Minter, crate::log_labels::MinterRequest)>
 {
     use crate::log_labels::{
-        Minter, MinterRequest, PROFILE_NAME_MAX, SESSION_INVALID, SESSION_UNAUTHORIZED,
-        decode_minter,
+        Minter, MinterRequest, SESSION_INVALID, SESSION_UNAUTHORIZED, decode_minter,
     };
     let msg = IpcMessage { badge, ..*msg };
     let admitted = gate::gate_with(table, &msg, |_| {}).ok()?;
@@ -1409,11 +1643,7 @@ pub(crate) fn log_minter_request_decodes(
             {
                 let name = open.profile.as_bytes();
                 assert!(
-                    !name.is_empty()
-                        && name.len() <= PROFILE_NAME_MAX
-                        && name.iter().all(|&b| b.is_ascii_lowercase()
-                            || b.is_ascii_digit()
-                            || matches!(b, b'.' | b'_' | b'+' | b'-')),
+                    profile_name_ok(name.len(), |i| name.get(i).copied().unwrap_or(0)),
                     "a profile name outside the name form was read"
                 );
             }
@@ -1472,7 +1702,10 @@ pub(crate) fn log_session_endpoint_holds(msg: &IpcMessage, badge: u64)
                 StreamOp::Record => STREAM_RECORD,
                 StreamOp::RegisterName => STREAM_REGISTER_NAME,
             };
-            stream && opcode == label && msg.caps().is_empty()
+            stream
+                && opcode == label
+                && msg.label & gate::SHARED_LABELS == 0
+                && msg.caps().is_empty()
         }
         SessionOp::End =>
         {
@@ -1493,7 +1726,7 @@ pub(crate) fn log_session_endpoint_holds(msg: &IpcMessage, badge: u64)
                 && msg.word_count() == 0
                 && msg.caps().is_empty()
         }
-    } && msg.label & gate::SHARED_LABELS != gate::SHARED_LABELS;
+    };
     assert!(holds, "a session's log endpoint admitted another message");
 }
 
@@ -1606,6 +1839,13 @@ mod tests
             crate::log_query::SlotIdentity::decode(m),
             Some(crate::log_query::SlotIdentity::Recorded { .. })
         )));
+        let origin = |previous: bool| {
+            reaches(&|m, _| {
+                crate::log_query::origin_entry(m)
+                    .is_some_and(|origin| origin.session.is_none() == previous)
+            })
+        };
+        assert!(origin(false) && origin(true));
         assert!(reaches(&|m, _| SetRequest::decode(m)
             .is_ok_and(|r| !r.name.is_empty() && !r.settings.is_empty())));
         assert!(reaches(

@@ -73,9 +73,9 @@ impl Child
     ///
     /// `NOT_ADMITTED` for a cap on another endpoint and for a `NARROW` that
     /// fails or is refused, as on a handle without Send,
-    /// `LAUNCHER_RIGHT_NARROW` or `LAUNCHER_RIGHT_OBSERVE`, or one naming no
-    /// live process, logged; `OUT_OF_MEMORY` when procmgr cannot make the
-    /// handle.
+    /// `LAUNCHER_RIGHT_NARROW` or `LAUNCHER_RIGHT_OBSERVE`, or one naming
+    /// neither a live process nor a live job, logged; `OUT_OF_MEMORY` when
+    /// procmgr cannot make the handle.
     fn of(installer: u64, launcher: u64, ipc_buf: *mut u64) -> Result<Self, u64>
     {
         if syscall::endpoint_identify(installer, launcher) != Ok(true)

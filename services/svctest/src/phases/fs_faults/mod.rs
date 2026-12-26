@@ -44,6 +44,7 @@
 //! end, are read and written (`last_page`). Every case that ends a driver
 //! ends its own.
 
+mod file_write;
 mod last_page;
 mod own_memory;
 mod pressure;
@@ -126,6 +127,7 @@ pub fn fs_block_faults_phase(_: &Caps)
     mkdir_done_when_failed_entry_write_landed(&fs, &disk);
     mkdir_unsettled_keeps_its_cluster(&fs, &disk);
     mkdir_dropped_entry_write_frees_its_cluster(&fs, &disk);
+    file_write::failed_writes(&fs, &disk);
     error_replies_keep_driver_serving(&fs, &disk);
     revoked_block_cap_ends_driver(&mut fs, &disk);
     fs.stop();

@@ -1314,8 +1314,9 @@ impl PageCache
 /// or the run buffer) from its offset 0; `sectors` fit in the buffer. No cap
 /// moves: the request names the region by the cap it is sent on.
 ///
-/// `false` when the buffer is not registered, the call fails, or the driver
-/// refuses the transfer.
+/// `false` when the buffer is not registered, the call fails, the driver
+/// refuses the transfer, or its reply is none the protocol allows, whose
+/// capabilities are deleted ([`ipc::reply::take`]).
 fn region_transfer(
     transfer: &DeviceBuffer,
     label: u64,
@@ -1336,8 +1337,18 @@ fn region_transfer(
         .build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
     unsafe { block_call(region, &msg, ipc_buf) }
-        .is_some_and(|reply| reply.label == blk_errors::SUCCESS)
+        .is_some_and(|reply| ipc::reply::take::<0, 0>(&reply, &TRANSFER_REFUSALS).is_ok())
 }
+
+/// The codes the block driver refuses a transfer with
+/// (services/drivers/virtio/blk/README.md § Label 7 and § Label 8).
+const TRANSFER_REFUSALS: [u64; 5] = [
+    blk_errors::DEVICE_STATUS_IOERR,
+    blk_errors::DEVICE_STATUS_UNSUPP,
+    blk_errors::OUT_OF_BOUNDS,
+    blk_errors::INVALID_MEMORY_CAP,
+    blk_errors::DEVICE_FAULT,
+];
 
 /// Register device buffer `buffer` with the block device `block_dev`
 /// (`BLK_REGISTER_REGION`, the device reading and writing it), lending the

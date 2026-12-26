@@ -756,7 +756,6 @@ service executes as built, since procmgr verified it.
 - A client of a server it does not trust does not everywhere delete the capabilities of a reply it
   does not take, so such a server can fill the client's `CSpace`
   ([#2646](https://github.com/kottlerg/seraph/issues/2646),
-  [#2649](https://github.com/kottlerg/seraph/issues/2649),
   [#2658](https://github.com/kottlerg/seraph/issues/2658)).
 - Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
   (1). Many handlers of memmgr, procmgr, devmgr and svcmgr read words of their requests themselves,

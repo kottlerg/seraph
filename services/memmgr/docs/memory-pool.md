@@ -1522,8 +1522,12 @@ named also by its owner's list, and `NODE_CREATE` on a handle another process ow
 caller's stripe and not the owner's, so the owner's teardown can drop the handle's state first and
 its slot can hold another by then: the undo drops the state only while it still carries the key the
 request minted; and the other threads' sections that run while G is released for the send (eviction,
-retirement, other processes' requests, the disk tier's labels) reach no frame of a grant before it
-is delivered and no VA of a region its process cannot fault on. They can count the effect: a limit
+retirement, other processes' requests, the disk tier's labels) take back or map no run of a grant
+before it is delivered, and reach no VA of a region its process cannot fault on. They can add to the
+process's frame list: an eviction that maps a chunk back can push a page-table donation there
+(§ Client page-table funding). So the undo takes each run of a grant off the list by the region id
+it was recorded under, wherever it lies by then (`Ledger::withdraw_grant`), and returns to the pool
+only the runs it took off. They can count the effect: a limit
 event sent in that span can count a charge that the undo then takes back, at worst one signal more
 than the ledger then shows. The pressure step, whose pass reaches every registrant, reads the
 level and the draw room again after a send it made, so it signals the ledger past the undo.

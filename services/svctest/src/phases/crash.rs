@@ -245,10 +245,10 @@ impl WatchThread
 
     /// End the helper and wait until its watch cap shows it gone, exited or
     /// the cap revoked, so procmgr's check before it serves any following
-    /// request finds it gone and takes the endpoint back. The join's reclaim
-    /// revokes every cap derived from the helper's, the watch cap and the
-    /// one procmgr keeps among them (runtime/ruststd/README.md § Thread
-    /// capability).
+    /// request finds it gone, and ends the dump or restores the attached
+    /// process's crash bindings. The join's reclaim revokes every cap derived
+    /// from the helper's, the watch cap and the one procmgr keeps among them
+    /// (runtime/ruststd/README.md § Thread capability).
     fn end(self)
     {
         let _ = self.release.send(());

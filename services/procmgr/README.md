@@ -680,11 +680,11 @@ only the teardowns begun before the wait's first advance of the count's epoch ho
 ends.
 
 The reaper checks, after each pass, for a gone crash service, for gone debuggers and for gone
-dumpers, whose deaths woke it. A registered crash service, or the watch of a debugger or a dumper,
-that is a thread other than its process's main thread posts no death when it exits, so a worker
-makes the same checks before it serves each request. A teardown's stop of a process posts no death
-either ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Exit reason), so the worker
-that serves `DESTROY_PROCESS` makes them again after its teardown.
+dumpers, whose deaths woke it. A worker makes the same checks before it serves each request: the
+watch of a debugger or a dumper that is a thread other than its process's main thread posts no death
+when it exits, and a crash service's death may not have reached the reaper yet. A teardown's stop of
+a process posts no death either ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Exit
+reason), so the worker that serves `DESTROY_PROCESS` makes them again after its teardown.
 
 ---
 

@@ -353,8 +353,10 @@ pub const fn authority_badge(rights: Rights) -> u64
 /// [`SESSION_FULL`] when logd holds
 /// [`LOG_SESSIONS_MAX`] sessions; [`SESSION_NO_MEMORY`] when the receive
 /// side does not join logd's session wait set. A refused request's caps are
-/// deleted. A minter that revokes, deletes or moves the receive side while the
-/// session is open ends the session, without the drain of [`END_SESSION`].
+/// deleted. A minter ends each session it opened with [`END_SESSION`] or
+/// [`RESET_SESSIONS`]: to revoke the receive side does not end the session,
+/// which holds its place until logd meets the loss (a call queued on the
+/// endpoint, or the wait set made again).
 pub const OPEN_SESSION: u64 = 24;
 
 /// Drop every session of the calling minter, as [`END_SESSION`] drops one,

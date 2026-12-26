@@ -25,13 +25,14 @@
 //! ([`read_through_owner`]) and the wait set, since the owner makes no
 //! object.
 //!
-//! A minter can revoke, delete or move the receive side it handed over, and
-//! the wait set then still reports the endpoint, whose capability neither the
-//! thread can receive on nor the owner take out of the set. The session of a
-//! receive side that is gone is ended as by an `END_SESSION`, and a removal
-//! that fails ends the whole set, which takes every member out of it; the
-//! session thread makes the next one, which the open sessions join
-//! ([`renew`]).
+//! A minter can revoke the receive side it handed over, and the wait set then
+//! still reports the endpoint while a call is queued on it, whose capability
+//! neither the thread can receive on nor the owner take out of the set. logd
+//! hears of the loss only then: a session whose receive side is gone stays
+//! open until such a report, until the set is made again, or until its minter
+//! ends it. A removal that fails ends the whole set, which takes every member
+//! out of it; the session thread makes the next one, which the open sessions
+//! join ([`renew`]).
 //!
 //! The session thread reads a session's receive side from [`RECEIVES`], by
 //! the slot its wait-set token names, outside the owner's state. The owner
@@ -217,6 +218,15 @@ fn serve(mut grant: Option<ObjectGrant>, ipc_buf: *mut u64) -> !
 /// after [`RENEW_BACKOFF_MS`].
 fn renew(grant: &mut Option<ObjectGrant>)
 {
+    // The owner stores that there is no set before it deletes the set, so the
+    // thread can be here before the delete. A call the owner answers comes
+    // after the request that made both, and the memory is given back only
+    // once the set is deleted.
+    if internal::call_words(internal::SESSION_RENEW, &[0]).is_none()
+    {
+        let _ = syscall::thread_sleep(RENEW_BACKOFF_MS);
+        return;
+    }
     if let Some(ended) = grant.take()
     {
         std::os::seraph::object_slab_release(ended);
@@ -528,10 +538,11 @@ impl Sessions
     /// Take `set`, which the session thread made after the last was ended, as
     /// the wait set, inside its `SESSION_RENEW` call: every open session's
     /// receive side joins it, and a session whose receive side cannot is
-    /// ended, its origin in `table`, and its receive side deleted.
+    /// ended, its origin in `table`, and its receive side deleted. A `set` of
+    /// 0 is none to take: its call only follows the last one's end.
     pub fn renew(&mut self, table: &mut SlotTable, set: u64)
     {
-        if SET.load(Ordering::SeqCst) != 0
+        if set == 0 || SET.load(Ordering::SeqCst) != 0
         {
             return;
         }

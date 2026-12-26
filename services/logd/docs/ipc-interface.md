@@ -901,17 +901,20 @@ deleted only once the thread has left it: the thread names the slot it serves, a
 clears the slot's receive side first, defers the delete of the one the thread is at to its next
 call.
 
-A session whose receive side is gone, which its minter revoked, deleted or moved while the session
-was open, is ended without that drain: the thread's receive on it fails with `InvalidCapability`,
-and the thread has the owner end the session. Neither can take such a receive side out of the wait
-set, which would report the endpoint for as long as a call is queued on it. So when a removal fails
-the owner deletes the set, which takes every member out and wakes the thread, and the thread makes
-the next set and lends it to the owner (`internal::SESSION_RENEW`), which adds each open session's
-receive side to it and ends a session whose receive side cannot join. Meanwhile an `OPEN_SESSION`
-is served, its receive side joining the next set, and the calls queued on the other sessions'
-endpoints wait: the next set reports them. A set the thread cannot make for want of memory it tries
-again after `RENEW_BACKOFF_MS` (100 ms). The wait's other failures follow
-[docs/ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure Policy.
+A minter ends each session it opened with `END_SESSION` or `RESET_SESSIONS`. Revoking the receive
+side ends no session by itself: the session holds its place among the `LOG_SESSIONS_MAX`, its origin
+not ended, until logd meets the loss. It does when a call queued on the endpoint has the wait set
+report it, whose receive then fails with `InvalidCapability`, and the thread has the owner end the
+session without that drain; when the set is made again; or at the minter's own end. Neither thread
+can take such a receive side out of the wait set, which would report the endpoint for as long as a
+call is queued on it. So when a removal fails the owner deletes the set, which takes every member
+out and wakes the thread, and the thread makes the next set and lends it to the owner
+(`internal::SESSION_RENEW`), which adds each open session's receive side to it and ends a session
+whose receive side cannot join. Meanwhile an `OPEN_SESSION` is served, its receive side joining the
+next set, and the calls queued on the other sessions' endpoints wait: the next set reports them. A
+set the thread cannot make for want of memory it tries again after `RENEW_BACKOFF_MS` (100 ms). The
+wait's other failures follow [docs/ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure
+Policy.
 
 The revoke withdraws the session's SENDs, not the calls made on them before it. The kernel takes a
 caller off an endpoint's send queue only when the endpoint's last receive side goes

@@ -72,7 +72,8 @@ pub const SESSION_LINE: u64 = 13;
 pub const SESSION_END: u64 = 14;
 /// Take the session wait set word 0 names, which the session thread made
 /// after the owner ended the last (`crate::sessions::Sessions::renew`); the
-/// owner keeps it when it stores it as `crate::sessions`' set.
+/// owner keeps it when it stores it as `crate::sessions`' set. Word 0 is 0
+/// for a call that only waits until the owner has deleted the last.
 pub const SESSION_RENEW: u64 = 18;
 /// Answer the session reader's request the session thread lends in
 /// [`SESSION_MESSAGE`], with the slot of the session endpoint it arrived on,

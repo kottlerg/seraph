@@ -266,9 +266,11 @@ returns its object's reference as a `FreedRef` (`cap/freed_ref.rs`), which carri
 low bit whether the slot held that right, so a freed capability that did not costs one test of the
 bit, and the endpoint is not read. When it did and `receivers` is not zero, `end_receives` runs
 `interrupt_receives`, after `DERIVATION_LOCK` is dropped and before the freed slot's reference is
-released, which keeps the endpoint to the drain's end: once for a run of capabilities on one
-endpoint that one batch of a revoke freed. A dying CSpace runs none: every thread bound to it is
-stopped before its slots are released, so no receive through one of its capabilities is left.
+released, which keeps the endpoint to the drain's end: once for a run of Receive capabilities on one
+endpoint that one batch of a revoke freed, whatever other capabilities lie between them
+(`DrainRun`). Each drain is preceded by an interrupt window, so a syscall that runs many masks
+interrupts for one batch of one drain at a time. A dying CSpace runs none: every thread bound to it
+is stopped before its slots are released, so no receive through one of its capabilities is left.
 
 The drain (`RecvQueue::next_interrupted`) runs in batches as `release_waiters` does, and stamps each
 receiver `PARK_DISPOSITION_INTERRUPTED`. It visits each CPU's slot once, claiming a live record or
@@ -658,7 +660,7 @@ same `(*tcb).sched_lock`, which carries it to the refusing parker (see
 | `dealloc_object(Notification)` wake of every waiter (`interrupt_all_waiters`) | removal from the waiter queue under `sig.lock` | INTERRUPTED |
 | `event_queue_drop` (`dealloc_object(EventQueue)`) wake of every waiter | removal from the waiter queue under `eq.lock` | INTERRUPTED |
 | `wait_set_drop` (`dealloc_object(WaitSet)`) wake of every waiter | removal from the waiter queue under `ws.lock` | INTERRUPTED |
-| the endpoint's send-queue drain (`release_waiters`, run by `release_if_unreceivable` and by `dealloc_object(Endpoint)`) | dequeue under `ep.lock`, one batch per hold | episode + NO_RECEIVER (faulter: episode, `fault_outcome` = `FAULT_OUTCOME_NO_RECEIVER` (8)) |
+| the endpoint's send-queue drain (`release_waiters`, run by `end_receives` when the last capability with the Receive right left its slot, by `release_if_unreceivable` when a dying CSpace held it, and by `dealloc_object(Endpoint)`) | dequeue under `ep.lock`, one batch per hold | episode + NO_RECEIVER (faulter: episode, `fault_outcome` = `FAULT_OUTCOME_NO_RECEIVER` (8)) |
 | the endpoint's recv-queue drain (`release_waiters`) | dequeue under `ep.lock`, one batch per hold | NO_RECEIVER |
 | the endpoint's interrupt drain (`interrupt_receives`, run by `end_receives` when a capability with the Receive right left its slot and others are left) | the slot record's claim, or the dequeue, under `ep.lock`, one batch per hold | INTERRUPTED |
 | park-helper refused-commit rollbacks (`notification_wait`, `event_queue_recv`, `waitset_wait`, `endpoint_recv`'s recv-queue park) | source lock held continuously from publish to rollback — no waker ever saw the queued entry | INTERRUPTED on `ParkCommit::RefusedCancel` only; a `RefusedWake` rollback must leave the coalesced deposit deliverable |

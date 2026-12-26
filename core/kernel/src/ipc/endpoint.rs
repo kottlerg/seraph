@@ -1706,6 +1706,10 @@ pub unsafe fn end_receives(freed: FreedRef)
     {
         return;
     }
+    // A drain opens no window before its first full batch, and one syscall can
+    // run many (a revoke whose batch holds capabilities on many endpoints), so
+    // each is preceded by one: interrupts are masked for one batch at a time.
+    crate::cap::object::interrupt_window();
     // SAFETY: a non-null state is the endpoint's, live with it.
     if unsafe { (*state).has_receiver() }
     {

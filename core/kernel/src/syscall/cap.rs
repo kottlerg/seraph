@@ -1248,25 +1248,22 @@ const MAX_REVOKE_BATCHES: u32 = 1 << 12;
 /// Release each reference a revoke's batch collected, and deallocate the
 /// objects whose last it was, first ending the receives on an endpoint a
 /// Receive capability of which was revoked: once for a run of such
-/// capabilities on one endpoint, since the batch freed every slot before this
-/// runs. Must run outside `DERIVATION_LOCK` — `dealloc_object` may acquire
-/// the frame allocator and other inner locks, and the endpoint drain takes
-/// `ep.lock`.
+/// capabilities on one endpoint, whatever other capabilities lie between them
+/// ([`DrainRun`](crate::cap::freed_ref::DrainRun)). Must run outside
+/// `DERIVATION_LOCK` — `dealloc_object` may acquire the frame allocator and
+/// other inner locks, and the endpoint drain takes `ep.lock`.
 #[cfg(not(test))]
 fn dealloc_revoked(snapshot: &[Option<crate::cap::freed_ref::FreedRef>])
 {
-    let mut last = None;
+    let mut drains = crate::cap::freed_ref::DrainRun::default();
     for freed in snapshot.iter().flatten()
     {
-        // Two entries that name one endpoint each hold a reference on it, so an
-        // equal entry is the same endpoint, drained since its slot's free.
-        if last != Some(*freed)
+        if drains.owes(*freed)
         {
             // SAFETY: the freed slot's reference, collected by
             // revoke_subtree_batch, is still held; no lock is held.
             unsafe { crate::ipc::endpoint::end_receives(*freed) };
         }
-        last = Some(*freed);
         let obj_ptr = freed.object();
         // SAFETY: obj_ptr from revoke_subtree_batch; was a live capability object.
         let remaining = unsafe { (*obj_ptr.as_ptr()).dec_ref() };

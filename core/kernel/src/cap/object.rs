@@ -1705,7 +1705,9 @@ impl BatchWindows
 /// ([`DerivationLock::write_unlock_between_batches`](crate::cap::derivation::DerivationLock::write_unlock_between_batches))
 /// a dying `CSpace`'s pass over its arena pages
 /// (`CSpaceKernelObject::orphan_arena_pages`), the dealloc cascade between
-/// two teardowns ([`dealloc_object`]), and the teardown walks whose length
+/// two teardowns ([`dealloc_object`]), the end of an endpoint's receives,
+/// before its drain ([`end_receives`](crate::ipc::endpoint::end_receives)),
+/// and the teardown walks whose length
 /// an owner chose: a dying `CSpace`'s release pass and the sort, leases and
 /// release of its kept arena pages, a death-observer chain's release, an
 /// address space's frame release and an Mmio object's mapping withdrawal

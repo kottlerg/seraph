@@ -69,6 +69,32 @@ impl FreedRef
     }
 }
 
+/// Which references of one batch, all still held, owe their endpoint a drain
+/// ([`end_receives`](crate::ipc::endpoint::end_receives)) before their release:
+/// each that carried the Receive right, but one that names the endpoint of the
+/// last such reference before it, whose drain came after the batch had freed
+/// every slot and so ended the receives for both. References that did not
+/// carry the right change nothing, those on the same endpoint included.
+///
+/// Two references of one batch with one address name one object: the later is
+/// held until its release, so the object is not freed between them.
+#[derive(Default)]
+pub struct DrainRun(Option<FreedRef>);
+
+impl DrainRun
+{
+    /// Whether `freed`, the batch's next reference, owes a drain.
+    pub fn owes(&mut self, freed: FreedRef) -> bool
+    {
+        let owes = freed.carried_receive() && self.0 != Some(freed);
+        if owes
+        {
+            self.0 = Some(freed);
+        }
+        owes
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -97,6 +123,32 @@ mod tests
             assert_eq!(freed.object(), object, "{tag:?} {rights:?}");
             assert_eq!(freed.carried_receive(), carried, "{tag:?} {rights:?}");
         }
+    }
+
+    // Guards: a revoke that drains an endpoint once for each Receive capability
+    // of a batch, when it frees another capability on it between them, so one
+    // batch masks interrupts for as many drains as its caller chose; and an
+    // endpoint drained for the first of two endpoints only.
+    #[test]
+    fn a_batch_drains_an_endpoint_once_for_a_run_of_receive_capabilities()
+    {
+        let headers = [const { core::mem::MaybeUninit::<KernelObjectHeader>::uninit() }; 2];
+        let object = |i: usize| NonNull::from(&headers[i]).cast();
+        let receive = |i| FreedRef::new(CapTag::Endpoint, EpRights::RECEIVE.erase(), object(i));
+        let send = |i| FreedRef::new(CapTag::Endpoint, EpRights::SEND.erase(), object(i));
+        let mut drains = DrainRun::default();
+        let owed = [
+            send(0),
+            receive(0),
+            send(0),
+            receive(0),
+            receive(1),
+            send(0),
+            receive(1),
+            receive(0),
+        ]
+        .map(|freed| drains.owes(freed));
+        assert_eq!(owed, [false, true, false, false, true, false, false, true]);
     }
 
     // Guards: the revoke buffers' size, one word an entry, None included.

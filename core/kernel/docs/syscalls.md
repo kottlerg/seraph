@@ -4158,10 +4158,12 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   returns it when the receiving thread receives again before replying or is destroyed before
   replying. `SYS_IPC_CALL`, `SYS_IPC_RECV` and `SYS_IPC_REPLY_RECV` queued on an endpoint return
   `NoReceiver`, not `Interrupted`, when the last capability with the Receive right goes or the
-  endpoint is destroyed under them. `SYS_IPC_REPLY_RECV` returns these errors, and `WouldBlock`,
-  from its receive, after its reply was delivered and its caller woken: a retry receives with
-  `SYS_IPC_RECV` and does not reply again. A hold of the thread's address space interrupts none of
-  them (§ `SYS_ASPACE_HOLD`).
+  endpoint is destroyed under them; while others are left, a capability with the right that leaves
+  its slot ends both receives with `Interrupted`, and a receiver that still holds the right receives
+  again ([ipc-design.md](../../../docs/ipc-design.md) § Endpoints). `SYS_IPC_REPLY_RECV` returns
+  these errors, and `WouldBlock`, from its receive, after its reply was delivered and its caller
+  woken: a retry receives with `SYS_IPC_RECV` and does not reply again. A hold of the thread's
+  address space interrupts none of them (§ `SYS_ASPACE_HOLD`).
 
 - **Blocking syscalls and `SYS_THREAD_YIELD` reset the run-limit count.** Entry to each syscall
   the bullet above names as one that can block, whether or not it then blocks, and to

@@ -1347,8 +1347,8 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
     // else: No caller; server is now Blocked on recv queue. Yield.
 
     // Release the endpoint pin before parking (the pin-before-park rule of
-    // `PinnedCap`); the endpoint's drain claims this receiver from its recv
-    // queue once no capability with the Receive right is left.
+    // `PinnedCap`); a drain of the endpoint claims this receiver when a
+    // capability with the Receive right leaves its slot, the last or not.
     drop(slot);
 
     // SAFETY: tcb is the running receiver, whose receive parked it (or had its
@@ -1406,9 +1406,10 @@ unsafe fn preallocate_receive(
 /// the park's cancellation or deliver the message a waking caller deposited.
 ///
 /// # Errors
-/// `Interrupted` (an upcall cancelled the park), `WouldBlock` (a
-/// timed receive expired), and `NoReceiver` (the endpoint's last capability
-/// with the Receive right went).
+/// `Interrupted` (an upcall cancelled the park, or a capability with the
+/// Receive right on the endpoint left its slot and others are left),
+/// `WouldBlock` (a timed receive expired), and `NoReceiver` (the endpoint's
+/// last capability with the Receive right went).
 ///
 /// # Safety
 /// `tcb` must be the running thread, whose receive in this syscall opened a
@@ -1445,11 +1446,12 @@ unsafe fn deliver_after_park(
     }
 
     // A cancellation claim (an upcall or a teardown while parked, or one that
-    // refused the park commit) stamped the episode INTERRUPTED, the endpoint's recv-queue
-    // drain (no receiver left) NO_RECEIVER, and a timed receive's expiry
-    // TIMED_OUT; consume it before
-    // the ipc_msg read — publishing the stale message into the server's
-    // userspace buffer as a success was the #363 recv surface.
+    // refused the park commit) stamped the episode INTERRUPTED, as the
+    // endpoint's interrupt drain did (a Receive capability went, others are
+    // left); its recv-queue drain (none is left) stamped it NO_RECEIVER, and a
+    // timed receive's expiry TIMED_OUT; consume it before the ipc_msg read —
+    // publishing the stale message into the server's userspace buffer as a
+    // success was the #363 recv surface.
     // SAFETY: tcb still valid after resume.
     match unsafe { crate::sched::thread::consume_park_cancel(tcb) }
     {

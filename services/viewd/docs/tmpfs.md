@@ -200,8 +200,9 @@ forwards its `/scratch` to, read and write ([launch.md](launch.md) § The launch
   session, the pages handed over on them given back, and ends the tree: its sockets' and FIFOs'
   objects ended, its pages given back, and the generation each slot takes next kept for the id's
   next tree (§ Trees, Ids). It then deletes the job's charge handle and drops the cap the view held
-  for the job's `/scratch`. A cap on a node of the tree answers not found from then on, in every
-  process that holds one, and a walk to the `/scratch` of a view of the job finds it absent.
+  for the job's `/scratch`. A request on a node of the tree is refused from then on, `INVALID_BADGE`
+  on an `FS_*` label and `NotFound` on an `NS_*` label, in every process that holds a cap on one,
+  and a walk to the `/scratch` of a view of the job finds it absent.
 - **Its id.** A job tree id is reused by later jobs. Each id keeps the next generation of each slot
   an ended tree of it took (`viewd_tmpfs::Generations`), two bytes a slot in the view service's
   heap, charged to the session's services node: at most `viewd_tmpfs::NODES_MAX` (65535) slots,

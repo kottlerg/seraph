@@ -85,6 +85,8 @@ follows the rules.
 |---|---|---|
 | `SpscReader`/`SpscWriter` capacity check (`checked_mask`) | `shared/shmem/src/lib.rs` | Following: one atomic load of the header's capacity, checked against the mapped capacity |
 | `SpscReader::read` body copy | `shared/shmem/src/lib.rs` | Following: one `PeerMemory::read` of each of the copy's two segments |
+| `SpscWriter::write`, `SpscWriter::used`, `SpscReader::read`, `SpscReader::is_empty`, and each end's `peer_progressed` (the header's `head` and `tail`) | `shared/shmem/src/lib.rs` | Following: one atomic load of each index; `write` and `read` bound the copy by the mapped capacity, whatever the peer stored |
+| `SpscHeader::is_closed`, and each end's `peer_waiting` and `take_peer_word` (the `closed` flag and the waiter words) | `shared/shmem/src/lib.rs` | Following: one atomic load or swap, compared with 0 |
 | `File::read_frame` | `runtime/ruststd/src/sys/fs/seraph.rs` | Following: one volatile read per byte into the caller's buffer |
 | `compress` | `services/memmgr/src/evict.rs` | Following: one `PeerMemory::read` of each page of an evicting chunk, which a fault can map back into its process meanwhile, into memmgr's own page buffer; the compressor reads that copy |
 | `read_raw` | `services/memmgr/src/evict.rs` | Following: one `PeerMemory::read` of each page into memmgr's own buffer |
@@ -99,6 +101,7 @@ follows the rules.
 | `with_mapped` | `services/devmgr/src/tables.rs` | Following: `copy_mapped`, one `PeerMemory::read` of the bytes asked for; the parsers read that copy |
 | `Region::copy`, `Region::load` (the pstore region, read by `Writer::append` in `services/logd/codec/src/pstore.rs`) | `services/logd/src/pstore.rs` | Following: `Region::copy` is one `PeerMemory::read` of the ring, and `Region::load` one atomic load; `Writer::append` checks the word it loaded for a record's tag and length before it moves `tail` by that length |
 | `copy_in` | `services/viewd/src/tmpfs/files.rs` | Following: one `PeerMemory::read` of the client's lent page into viewd's own memory |
+| `ring_closed` (a FIFO ring's `closed` flag) | `services/viewd/src/tmpfs/pages.rs` | Following: one atomic load through `SpscHeader::is_closed`, compared with 0 |
 | `copy_out` | `services/sessiond/src/statement.rs` | Following: one `PeerMemory::read` of the configuration reader's buffer; sessiond decodes that copy |
 
 ### Device-written memory

@@ -1532,7 +1532,7 @@ the configured periodic interval on each CPU. The tick handler, `timer_tick`, ru
 
 ```
 timer_tick():
-    if SHADOW_STACKS_BY_EPOCH && shadow_stack::enabled():   // riscv64
+    if shadow_stack::enabled():
         stack_guard::flush_if_behind()        // memory-internals.md § Shadow-Stack Pages
     if sole_reference::work_pending():        // the table has work, left on any CPU
         post_return_work(SOLE_REF)            // this CPU's next return makes a pass

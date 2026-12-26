@@ -18,16 +18,15 @@
 //! (`core/kernel/docs/memory-internals.md` § Shadow-Stack Pages): each CPU's
 //! and the handoff stack's in Phase 4 and 5 ([`shadow_on_boot_cpu`]), and each
 //! Thread slot's with its guard ([`hole`], [`close`]). A stale translation of
-//! a thread's shadow page is ended by a shootdown at its creation on x86-64 and
-//! by the guard epoch on riscv64 (`paging::SHADOW_STACKS_BY_EPOCH`), where every
-//! CPU also compares its record with the epoch at each timer tick
-//! ([`flush_if_behind`]).
+//! a thread's shadow page is a hazard on every CPU, not only on the one that
+//! runs the thread, so with shadow stacks on every CPU also compares its record
+//! with the guard epoch at each timer tick ([`flush_if_behind`]).
 //!
-//! Neither a Thread guard's hole nor its fill sends a shootdown. [`hole`]
-//! advances the guard epoch and returns it for the new thread's TCB; every
-//! switch-in compares the incoming thread's stamp with the epoch the CPU last
-//! flushed at and flushes the CPU's whole TLB first when the stamp is newer
-//! ([`flush_before_run`]). A stale translation of a thread's guard lets an
+//! Neither [`hole`] nor [`close`] sends a shootdown, whose cost would grow with
+//! the CPU count at every thread creation. [`hole`] advances the guard epoch
+//! and returns it for the new thread's TCB; every switch-in compares the
+//! incoming thread's stamp with the epoch the CPU last flushed at and flushes
+//! the CPU's whole TLB first when the stamp is newer ([`flush_before_run`]). A stale translation of a thread's guard lets an
 //! overflow through only while that thread runs on that CPU, and every run
 //! starts with a switch-in, or, for init's first, with `sched::enter`, which
 //! makes the same check. A fill ([`close`]) flushes only its own CPU; see its
@@ -93,7 +92,7 @@ mod live
 
     use super::is_behind;
     use crate::arch::current::paging::{
-        CACHES_NOT_PRESENT_ENTRIES, SHADOW_STACKS_BY_EPOCH, fill_direct_map_page, flush_kernel_page,
+        CACHES_NOT_PRESENT_ENTRIES, fill_direct_map_page, flush_kernel_page,
     };
     use crate::mm::paging::{PagingError, phys_to_virt};
     use crate::sync::Spinlock;
@@ -183,13 +182,12 @@ mod live
     static REMAINING: AtomicUsize = AtomicUsize::new(0);
 
     /// The guard epoch: [`hole`] advances it after each edit and stamps the new
-    /// value in the thread's TCB, and where `SHADOW_STACKS_BY_EPOCH` holds
-    /// [`close`] advances it after a fill that ends a shadow stack. A CPU whose
-    /// last flush read an epoch at or past a thread's stamp holds no stale
-    /// translation of that thread's guard or shadow page, nor a stale entry for
-    /// a page a [`close`] filled before that hole (both edits are made under
-    /// the reserve's lock, so the fill precedes the advance;
-    /// [`flush_before_run`]).
+    /// value in the thread's TCB, and [`close`] advances it after a fill that
+    /// ends a shadow stack. A CPU whose last flush read an epoch at or past a
+    /// thread's stamp holds no stale translation of that thread's guard or
+    /// shadow page, nor a stale entry for a page a [`close`] filled before that
+    /// hole (both edits are made under the reserve's lock, so the fill precedes
+    /// the advance; [`flush_before_run`]).
     static GUARD_EPOCH: AtomicU64 = AtomicU64::new(0);
 
     /// Seed the reserve with `frames` frames from the buddy.
@@ -325,10 +323,12 @@ mod live
     ///
     /// A stale writable translation of the shadow page on any CPU, not only on
     /// the one that runs the thread, lets an ordinary store reach the thread's
-    /// shadow stack. On x86-64 every online CPU drops its translation before
-    /// this returns (a kernel-page shootdown). On riscv64
-    /// (`SHADOW_STACKS_BY_EPOCH`) this CPU does, and every other one flushes at
-    /// its next timer tick ([`flush_if_behind`]), or before it runs the thread.
+    /// shadow stack. This CPU drops its translation before this returns, and
+    /// every other one at its next timer tick ([`flush_if_behind`]), or before
+    /// it runs the thread, whichever is first. Until then only a store through
+    /// a corrupted pointer uses such a translation: the page is the new
+    /// thread's alone (`core/kernel/docs/memory-internals.md` § Shadow-Stack
+    /// Pages).
     ///
     /// # Errors
     /// As [`hole_on_boot_cpu`].
@@ -347,55 +347,16 @@ mod live
         debug_assert!(!is_mapped(guard), "stack_guard: a holed guard is mapped");
         if let Some(shadow) = shadow
         {
-            if SHADOW_STACKS_BY_EPOCH
-            {
-                // A migration since the edit is harmless: the epoch covers the
-                // CPU left behind.
-                // SAFETY: ring 0 / S-mode; dropping this CPU's cached entry for
-                // a kernel address is always safe.
-                unsafe { flush_kernel_page(phys_to_virt(shadow)) };
-            }
-            else
-            {
-                // SAFETY: after SMP bringup with no lock held (caller contract).
-                unsafe { flush_everywhere(phys_to_virt(shadow)) };
-            }
+            // A migration since the edit is harmless: the epoch covers the CPU
+            // left behind.
+            // SAFETY: ring 0 / S-mode; dropping this CPU's cached entry for a
+            // kernel address is always safe.
+            unsafe { flush_kernel_page(phys_to_virt(shadow)) };
         }
         // After the edit, which the reserve lock's release published: a CPU
         // that reads this epoch or a later one sees the hole.
         // The epoch wraps, as `fetch_add` does.
         Ok(GUARD_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1))
-    }
-
-    /// Drop every CPU's cached translation of the direct-map page at `virt`:
-    /// this CPU's by a local flush, every other online CPU's by a kernel-page
-    /// shootdown (`mm::tlb_shootdown::shootdown` on the kernel root, tag 0).
-    ///
-    /// # Safety
-    /// After SMP bringup, with no lock held: the shootdown waits for the other
-    /// CPUs with interrupts enabled.
-    unsafe fn flush_everywhere(virt: u64)
-    {
-        // SAFETY: ring 0 / S-mode; dropping this CPU's cached entry for a
-        // kernel address is always safe.
-        unsafe { crate::arch::current::paging::flush_kernel_page(virt) };
-        let cpu_count = crate::sched::CPU_COUNT.load(Ordering::Relaxed) as usize;
-        let remote = crate::cpu_mask::MaskSource::Below(cpu_count);
-        crate::percpu::preempt_disable();
-        // SAFETY: the kernel root is the active root's kernel half on every
-        // CPU; `remote` names only online CPUs (the shootdown leaves this one
-        // out); preemption is disabled around the call and no lock is held
-        // (caller contract). A one-page request on the kernel root with tag 0
-        // drops the kernel mapping in every address space.
-        unsafe {
-            crate::mm::tlb_shootdown::shootdown(
-                crate::mm::paging::kernel_root_table_pa(),
-                &remote,
-                virt,
-                0,
-            );
-        }
-        crate::percpu::preempt_enable();
     }
 
     /// Flush this CPU's whole TLB, in every address space, when `stamp`, the
@@ -440,8 +401,10 @@ mod live
     }
 
     /// Flush this CPU's whole TLB when the guard epoch has advanced since its
-    /// last such flush, and return whether it did. riscv64 calls it at every
-    /// timer tick and at a store access fault (`SHADOW_STACKS_BY_EPOCH`).
+    /// last such flush, and return whether it did. With shadow stacks on, every
+    /// CPU calls it at each timer tick, which ends its stale translations of
+    /// the pages that became shadow stacks since the last one, and riscv64
+    /// calls it at a store access fault too.
     ///
     /// `false` proves that this CPU keeps no stale translation from a [`hole`]
     /// or [`close`] that happened before this call: each edits the page tables
@@ -480,11 +443,13 @@ mod live
     /// entry and re-executes (`core/kernel/docs/memory-internals.md` § Kernel
     /// Stack Guards).
     ///
-    /// Where a store through a stale shadow-stack entry raises a fault that has
-    /// other causes too (`SHADOW_STACKS_BY_EPOCH`: riscv64), the retry needs
-    /// proof that the entry can be stale: this advances the guard epoch after
-    /// the fill, so a CPU that kept the entry is behind it, and only such a
-    /// CPU retries ([`flush_if_behind`]).
+    /// Ending a shadow stack advances the guard epoch after the fill, so a CPU
+    /// that kept the page's shadow-stack entry is behind it and drops the entry
+    /// at its next tick. riscv64 needs the advance: a store through the entry
+    /// raises a fault there that has other causes too, so only a CPU behind the
+    /// epoch retries it ([`flush_if_behind`]). On x86-64 the fault is a page
+    /// fault, which the live leaf alone decides
+    /// (`paging::kernel_write_fault_is_spurious`).
     ///
     /// # Safety
     /// After SMP bringup, with no lock held. `guard` and `shadow` were holed
@@ -514,12 +479,9 @@ mod live
         {
             // SAFETY: as above.
             unsafe { flush_kernel_page(phys_to_virt(shadow)) };
-            if SHADOW_STACKS_BY_EPOCH
-            {
-                // After the fill, which this Release publishes, and before the
-                // page can be reused. Wraps, as `fetch_add` does.
-                GUARD_EPOCH.fetch_add(1, Ordering::AcqRel);
-            }
+            // After the fill, which this Release publishes, and before the
+            // page can be reused. Wraps, as `fetch_add` does.
+            GUARD_EPOCH.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -662,7 +624,8 @@ mod tests
         }
 
         /// The other CPU's store to the reusable page: whether it goes through,
-        /// or the fault finds the CPU up to date and halts it.
+        /// or the fault finds the CPU up to date and halts it. riscv64's rule;
+        /// x86-64 retries such a store whatever the epoch says.
         fn store_succeeds(self) -> bool
         {
             self.cached != Some(Leaf::Shadow) || is_behind(self.flushed, self.epoch)

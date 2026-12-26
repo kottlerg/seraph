@@ -1145,24 +1145,31 @@ same leaf lock and guard-table reserve as the holes:
   Guards). All of these are permanent.
 - A Thread slab's last page is its shadow stack. Thread creation writes the page's first
   words, then converts it together with the guard hole (`stack_guard::hole`). Freeing the
-  slab maps the page read-write again with the guard (`stack_guard::close`) and flushes this
-  CPU's entry. A CPU that runs the page as a new kernel stack flushes first by the guard
-  epoch, as above. How the other CPUs' stale translations end differs by architecture
-  (`paging::SHADOW_STACKS_BY_EPOCH`):
+  slab maps the page read-write again with the guard (`stack_guard::close`), flushes this
+  CPU's entry and advances the guard epoch. A CPU that runs the page as a new kernel stack
+  flushes first by the guard epoch, as above. The other CPUs' stale translations end by the
+  same epoch, with no shootdown:
   - A stale writable translation of a new shadow stack, on any CPU and not only the one that
-    runs the thread, lets an ordinary store reach it.
-    - x86-64 flushes the page on every online CPU, by a kernel-page shootdown, before creation
-      returns.
-    - riscv64 sends no shootdown, whose cost grows with the hart count. The creating hart
-      flushes its own entry. Every hart compares the guard epoch with its record at each timer
-      tick and flushes its whole TLB when the epoch is newer
-      (`stack_guard::flush_if_behind`). Another hart can therefore keep a writable
-      translation of a live shadow stack until its next tick, and longer while it runs with
-      interrupts masked. No correct store uses it: only a store through a corrupted pointer,
-      on a hart that had the page cached before the conversion, reaches the shadow stack in
-      that window. The hart that runs the thread flushes before it does.
+    runs the thread, lets an ordinary store reach it. The creating CPU flushes its own entry.
+    While shadow stacks are on, every CPU compares the guard epoch with its record at each
+    timer tick and flushes its whole TLB when the epoch is newer
+    (`stack_guard::flush_if_behind`), so at most once a tick; the CPU that runs the thread
+    flushes before it does. Another CPU can therefore keep a writable translation of a live
+    shadow stack until its next tick. The tick period is 1 ms and an idle CPU takes its ticks
+    too, so the window is at most 1 ms, and longer while that CPU runs with interrupts masked.
+    No correct store uses the translation: only a store through a corrupted pointer, on a CPU
+    that had the page cached before the conversion, reaches the shadow stack in that window,
+    and a pointer whose value an attacker chooses can as well name the page tables, which the
+    direct map maps writable.
+    A shootdown at creation would end the window once every online CPU had answered, for one
+    interrupt to each of them at every creation. Measured on x86-64, it raises the cost of
+    creating, running and deleting a thread from 17,000 to 61,000 cycles at 4 CPUs and from
+    18,000 to 277,000 at 16, on a host that is itself a guest, where an interrupt between CPUs
+    is dearer than on bare metal
+    ([return-address-integrity.md](return-address-integrity.md) § Verification Record,
+    check 9). What the refill after the tick's flush costs was not measured.
   - A stale shadow-stack translation, kept after the slab was freed, faults the CPU's first
-    ordinary store to the reused page.
+    ordinary store to the reused page, until the CPU's next tick ends it too.
     - x86-64 raises a page fault. The ring-0 page-fault path finds the live 4 KiB leaf
       writable, flushes the entry and retries the store
       (`paging::kernel_write_fault_is_spurious`).

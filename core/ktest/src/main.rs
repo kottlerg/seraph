@@ -1126,6 +1126,8 @@ fn wait_us(target_us: u64)
 /// cap (docs/fault-handling.md § Security), so this binds a cap derived from
 /// `endpoint` with `badge` attached, then deletes that cap: the binding holds
 /// its own reference on the endpoint object and the badge it was bound with.
+/// The derived cap carries no Receive right, since the delete of one that does
+/// ends every receive on the endpoint (docs/ipc-design.md § Endpoints).
 ///
 /// # Errors
 /// The failing syscall's error code.
@@ -1146,7 +1148,7 @@ pub fn bind_fault_handler_classes(
     classes: u64,
 ) -> Result<(), i64>
 {
-    let badged = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_ALL, badge)?;
+    let badged = syscall::cap_derive_badge(endpoint, syscall_abi::RIGHTS_EP_SEND, badge)?;
     let bound = syscall::thread_set_fault_handler(thread, badged, classes);
     let deleted = syscall::cap_delete(badged);
     bound.and(deleted)

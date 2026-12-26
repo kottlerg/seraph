@@ -37,11 +37,13 @@
 //! `DERIVATION_LOCK`, which every delete in the kernel takes. That lock is not
 //! FIFO, but its holder's wait for the `CSpace` lock is a wait for every other
 //! delete too, with interrupts disabled, and one long enough makes the
-//! watchdog report a stalled CPU. So a slow storm whose create or delete step
-//! grew can be a queue at these two locks; one where another call grew points
-//! at another lock. The cell does not measure the time the host keeps a vCPU
-//! off, and a storm slowed by the host alone shows only in the step times too:
-//! rule that out before looking for a lock.
+//! watchdog report a stalled CPU. So a slow storm whose create, delete or
+//! suspend step grew (the suspend step times the receive of its upcall too) can
+//! be a queue at the `CSpace` lock, and one whose delete step grew also a queue
+//! at `DERIVATION_LOCK`; growth in the other steps alone points at another
+//! lock. The cell does not measure the time the host keeps a vCPU off, and a
+//! storm slowed by the host alone shows only in the step times too: rule that
+//! out before looking for a lock.
 //!
 //! The kernel design it exercises is core/kernel/docs/scheduling-internals.md
 //! § Lock Hierarchy and § `ThreadState` Transitions.

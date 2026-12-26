@@ -256,7 +256,7 @@ publisher MUST NOT publish through this label a cap whose badge carries a kind o
 | `0` (`SUCCESS`) | Stored |
 | `INVALID_NAME` | `name_len` is 0 or exceeds `svcmgr_labels::NAME_MAX` (64), the message carries more or fewer words than `name_len` needs, or a byte past the name is not zero |
 | `INSUFFICIENT_CAPS` | `caps[0]` is zero |
-| `REGISTER_REJECTED` | Name already registered, or svcmgr's heap cannot grow the registry |
+| `REGISTER_REJECTED` | Name already registered, or svcmgr has no memory to keep the entry: its heap cannot grow the registry, or its `CSpace` headroom is refused ([README.md § CSpace headroom](../README.md#cspace-headroom)) |
 
 ### Label 4: `QUERY_ENDPOINT`
 
@@ -308,7 +308,7 @@ pwrmgr's and acpid's test recipes (an svctest image or a test image), `pwrmgr.de
 |---|---|---|
 | `0` (`SUCCESS`) | `[derived_send]` | Name resolved; cap transferred |
 | `UNKNOWN_NAME` | — | No mapping for `name`, or `name` is seed-only |
-| `INSUFFICIENT_CAPS` | — | Stored cap could not be derived (publisher gone); entry evicted |
+| `INSUFFICIENT_CAPS` | — | Stored cap could not be derived. When it is gone (the publisher's endpoint was revoked), the entry is removed and a later query answers `UNKNOWN_NAME`; on any other failure (svcmgr's `CSpace` short of a slot) the entry stays and a later query may succeed |
 | `INVALID_NAME` | — | `name_len` is 0 or exceeds `svcmgr_labels::NAME_MAX` (64), or the message carries fewer name words than `name_len` needs |
 
 ### Label 5: `STOP_CANDIDATE`

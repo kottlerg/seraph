@@ -226,8 +226,9 @@ pub const PUBLISH_ENDPOINT: u64 = 3;
 /// carry none; a seed-only name reaches only the recipes seeding it;
 /// see [`crate::published_names`]);
 /// or `svcmgr_errors::INSUFFICIENT_CAPS` if svcmgr cannot derive a SEND
-/// from the published endpoint, in which case it drops the entry, so a
-/// later query of the name gets `UNKNOWN_NAME`.
+/// from the published endpoint: when the endpoint is gone it drops the
+/// entry, so a later query of the name gets `UNKNOWN_NAME`, and when svcmgr
+/// is short of a slot the entry stays and a later query may succeed.
 pub const QUERY_ENDPOINT: u64 = 4;
 
 /// Right of a client badge on svcmgr's service endpoint, right 0 of kind 0,

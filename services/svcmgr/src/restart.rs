@@ -1993,7 +1993,9 @@ fn failure_line(recipe: Option<&RestartRecipe>) -> FailureLine
 
 /// Spawn a fresh instance of `svc` via procmgr from its recorded
 /// `vfs_path` ([`create_from_file`]), with the recipe's create
-/// flags. After create, applies the per-service namespace policy recorded at
+/// flags, once svcmgr's `CSpace` has headroom for the restart
+/// ([`crate::headroom::hold_for`]; `CreateStep::Headroom` when it has not).
+/// After create, applies the per-service namespace policy recorded at
 /// registration via `CONFIGURE_NAMESPACE`; on its failure the child is
 /// destroyed and its node handle released. The error is the cause of the
 /// failure ([`create_from_file`]), a failure after the create its
@@ -2015,6 +2017,14 @@ fn create_process(
         }
         return Err(CreateCause::since(
             CreateStep::Prepare,
+            started_ns,
+            crate::now_ns(),
+        ));
+    }
+    if !crate::headroom::hold_for(recipe.map_or(0, |r| r.seed.len()))
+    {
+        return Err(CreateCause::since(
+            CreateStep::Headroom,
             started_ns,
             crate::now_ns(),
         ));

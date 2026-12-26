@@ -17,7 +17,7 @@ fat/
 │                               #   walk; the decoders' property, fuzz seeds and proofs
 ├── docs/
 │   ├── crash-safety.md         # Per-op write ordering and post-crash visible states
-│   └── storage-layout.md       # Allocator, directory mutation, page cache, NodeTable, eviction
+│   └── storage-layout.md       # Allocator, directory mutation, page cache, NodeTable, sessions
 └── src/
     ├── main.rs                 # Service loop, pressure thread, FS_* handlers, write engine
     ├── held.rs                 # Slow-request line of a dispatching thread
@@ -26,8 +26,7 @@ fat/
     ├── dir.rs                  # Directory walks and mutation (insert/remove/rename)
     ├── fat.rs                  # FAT-entry reads and chain walks
     ├── cache.rs                # PageCache: read/write through BLK_*_FROM_MEMORY
-    ├── eviction.rs             # Cooperative-release eviction worker
-    ├── file.rs                 # OutstandingPage, ReadState, the cache as the sessions' Driver
+    ├── file.rs                 # ReadState, the cache as the sessions' Driver
     ├── charge.rs               # Store node: tables and cache, charged outside the reserve
     └── backend.rs              # NamespaceBackend impl + NodeTable
 ```
@@ -49,8 +48,8 @@ Each label's wire shape and error set are specified in
 | `FS_SESSION` | no | start a session whose records live in pages charged to the client's node, on a node cap |
 | `FS_OPEN` | no | mint a per-open cap on a file cap, in the session the request's session cap names |
 | `FS_READ` | no | inline read on a file cap or open cap |
-| `FS_READ_MEMORY` | no | zero-copy read via a returned `Memory` cap, on an open cap |
-| `FS_RELEASE_MEMORY` | no | synchronous client release of an `FS_READ_MEMORY` page (the eviction worker sends the cooperative release; fatfs does not receive it) |
+| `FS_READ_MEMORY` | no | read into a page charged to the client's node and lent by a `Memory` cap, on an open cap |
+| `FS_RELEASE_MEMORY` | no | the client gives an `FS_READ_MEMORY` page back |
 | `FS_CLOSE` | no | end one open, releasing its pages, its release SEND and its records |
 | `FS_WRITE` | no | inline write on a file cap or open cap |
 | `FS_WRITE_MEMORY` | no | caller-supplied source `Memory` cap |
@@ -96,9 +95,8 @@ contiguous sectors a page at a time in one block request (`src/cache.rs`), a
 node table that dedupes by on-disk slot, keeps a node while its entry exists and recycles the nodes
 of removed or renamed entries (`src/backend.rs`), the cache's pages, the node table and the session
 index all in pages charged to a sub-node of the driver's own outside the system reserve
-(`src/charge.rs`), the sessions and the opens made in them, whose records live in pages charged
-to a node of their client (`fs-session`, `src/file.rs`), and a cooperative-release
-eviction worker (`src/eviction.rs`). Sectors are the
+(`src/charge.rs`), and the sessions and the opens made in them, whose records and the pages they are
+lent are charged to a node of their client (`fs-session`, `src/file.rs`). Sectors are the
 device's logical blocks, 512 to 4096 bytes. Each component's behavior is specified in
 [docs/storage-layout.md](docs/storage-layout.md).
 
@@ -126,7 +124,7 @@ to the node its `FS_SESSION` names.
 
 The service loop, on `main`'s thread, receives on the service endpoint, and each wait set's receive
 thread on its per-session endpoints. A thread serves a request, sends its reply and does the work
-between turns (an eviction enqueue, a session sweep, a pressure release) under one driver lock, so
+between turns (a session sweep, a pressure release) under one driver lock, so
 one request of a mount is served at a time, whichever endpoint it came in on. A receive thread whose
 request found the block device gone wakes the service loop, which ends the driver once that reply is
 sent ([fs-driver-protocol.md](../docs/fs-driver-protocol.md) § Loss of the block device).

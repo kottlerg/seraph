@@ -12,11 +12,8 @@
 //!
 //! 1. [`startup`] first — argv/env/stack/TLS bring-up before anything
 //!    else touches them.
-//! 2. [`fs_opens`], [`fs_ipc`], [`fs_std`], [`fs_sessions`], [`fs_create_open`], and
-//!    [`fs_faults`] near the end (but before [`pwrmgr`]). [`fs_opens`] comes before
-//!    [`fs_ipc`]: its eviction phase needs `/data/owners`'s page cache cold (slots
-//!    not yet provisioned), and it writes the slot-reuse file that
-//!    `fs_ipc`'s slot-reuse phase reads and removes.
+//! 2. [`fs_opens`], [`fs_ipc`], [`fs_lent_pages`], [`fs_std`], [`fs_sessions`],
+//!    [`fs_create_open`], and [`fs_faults`] near the end (but before [`pwrmgr`]).
 //! 3. `fs_open_relative_phase` last inside [`fs_ipc`]: it installs a
 //!    process-global `current_dir_cap` whose cap-derivation pressure
 //!    on TCG-emulated arches affects subsequent phases.
@@ -160,6 +157,7 @@ pub mod fixtures;
 pub mod fs_create_open;
 pub mod fs_faults;
 pub mod fs_ipc;
+pub mod fs_lent_pages;
 pub mod fs_opens;
 pub mod fs_sessions;
 pub mod fs_std;
@@ -288,6 +286,18 @@ pub fn all() -> Vec<Phase>
         .collect()
 }
 
+/// The phases of the filesystem driver, in order.
+fn fs_driver_phases(out: &mut Vec<Phase>)
+{
+    out.extend_from_slice(fs_opens::phases());
+    out.extend_from_slice(fs_ipc::phases_pre_relative());
+    out.extend_from_slice(fs_lent_pages::phases());
+    out.extend_from_slice(fs_std::phases());
+    out.extend_from_slice(fs_sessions::phases());
+    out.extend_from_slice(fs_create_open::phases());
+    out.extend_from_slice(fs_faults::phases());
+}
+
 /// The phases of logd's session endpoints, in order: the test minter's
 /// sessions, their readers, and crash reports' senders on them.
 fn logd_session_phases(out: &mut Vec<Phase>)
@@ -361,15 +371,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(shmem::phases());
     stdio_phases(&mut out);
     out.extend_from_slice(namespace::early());
-    // fs_opens runs while the data partition's cache is still cold (its
-    // eviction phase's CSpace case needs slots not yet provisioned) and writes
-    // the file the slot-reuse phase of fs_ipc reads and removes.
-    out.extend_from_slice(fs_opens::phases());
-    out.extend_from_slice(fs_ipc::phases_pre_relative());
-    out.extend_from_slice(fs_std::phases());
-    out.extend_from_slice(fs_sessions::phases());
-    out.extend_from_slice(fs_create_open::phases());
-    out.extend_from_slice(fs_faults::phases());
+    fs_driver_phases(&mut out);
     out.extend_from_slice(blk_regions::phases());
     out.extend_from_slice(verified_read::phases());
     out.extend_from_slice(app_read::phases());

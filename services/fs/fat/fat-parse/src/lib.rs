@@ -92,12 +92,6 @@ pub fn slot_ceiling(system_ram_pages: u64) -> usize
         .max(SLOT_COUNT)
 }
 
-/// Most pages the `fatfs` cache holds beyond its slot ceiling: it requests a
-/// replacement page from memmgr only while its quarantined pages (still
-/// mapped by a client) and clean spares number fewer than this. Shared with
-/// svctest as [`slot_ceiling`] is.
-pub const QUARANTINE_MAX: usize = 32;
-
 /// One `fatfs` cache slot as [`lru_victim`] sees it.
 #[derive(Clone, Copy, Debug)]
 pub struct VictimView
@@ -105,26 +99,23 @@ pub struct VictimView
     /// A reference holds the slot: a read or write is inside its page.
     pub referenced: bool,
     /// The slot holds a page cap to refill. One without holds no page: it
-    /// gave its page back to memmgr, or a page swap lost it.
+    /// gave its page back to memmgr.
     pub has_cap: bool,
-    /// The caller excludes the slot: the pick in progress has passed over it
-    /// already, or a client may still map its page.
-    pub skipped: bool,
     /// The slot's last-use sequence number; lower is older.
     pub lru_seq: u64,
 }
 
 /// The index of the slot a `fatfs` cache refills on a miss it cannot meet
 /// by growing: the least recently used one (the lowest `lru_seq`, the first
-/// of a tie) that no reference holds, that holds a page cap, and that the
-/// pick has not skipped. `None` when no slot qualifies.
+/// of a tie) that no reference holds and that holds a page cap. `None` when
+/// no slot qualifies.
 #[must_use]
 pub fn lru_victim(slots: impl IntoIterator<Item = VictimView>) -> Option<usize>
 {
     let mut best: Option<(usize, u64)> = None;
     for (i, slot) in slots.into_iter().enumerate()
     {
-        if slot.referenced || !slot.has_cap || slot.skipped
+        if slot.referenced || !slot.has_cap
         {
             continue;
         }
@@ -145,12 +136,11 @@ pub fn lru_victim(slots: impl IntoIterator<Item = VictimView>) -> Option<usize>
 /// [`slot_ceiling`] is.
 pub const RELEASE_KEEP: usize = 4;
 
-/// Mark in `kept` the `keep` most recently used slots (the highest
-/// `lru_seq`, the first of a tie) that no reference holds, that hold a page
-/// cap, and that the caller does not skip, or every such slot when there are
-/// fewer: the idle pages a `fatfs` cache keeps when it gives the others back.
-/// `kept` holds a mark per slot and is cleared first; a slot past its length
-/// is never marked.
+/// Mark in `kept` the `keep` most recently used slots (the highest `lru_seq`,
+/// the first of a tie) that no reference holds and that hold a page cap, or
+/// every such slot when there are fewer: the idle pages a `fatfs` cache keeps
+/// when it gives the others back. `kept` holds a mark per slot and is cleared
+/// first; a slot past its length is never marked.
 pub fn keep_most_recent(
     slots: &(impl IntoIterator<Item = VictimView> + Clone),
     keep: usize,
@@ -163,10 +153,8 @@ pub fn keep_most_recent(
         let mut best: Option<(usize, u64)> = None;
         for (i, slot) in slots.clone().into_iter().enumerate()
         {
-            let eligible = !slot.referenced
-                && slot.has_cap
-                && !slot.skipped
-                && kept.get(i).is_some_and(|&mark| !mark);
+            let eligible =
+                !slot.referenced && slot.has_cap && kept.get(i).is_some_and(|&mark| !mark);
             if eligible && best.is_none_or(|(_, seq)| slot.lru_seq > seq)
             {
                 best = Some((i, slot.lru_seq));
@@ -2656,13 +2644,12 @@ mod tests
         );
     }
 
-    /// An unreferenced, unskipped slot with a page cap, last used at `lru_seq`.
+    /// An unreferenced slot with a page cap, last used at `lru_seq`.
     fn idle(lru_seq: u64) -> VictimView
     {
         VictimView {
             referenced: false,
             has_cap: true,
-            skipped: false,
             lru_seq,
         }
     }
@@ -2683,18 +2670,10 @@ mod tests
         }
     }
 
-    fn skipped(lru_seq: u64) -> VictimView
-    {
-        VictimView {
-            skipped: true,
-            ..idle(lru_seq)
-        }
-    }
-
     // The defect caught: a slot with no page cap (given back under memory
-    // pressure, or lost by a swap) chosen as the victim. Its
-    // last-use number never moves, so once the cache is full it would be
-    // every miss's pick, and every refill of it fails.
+    // pressure) chosen as the victim. Its last-use number never moves, so
+    // once the cache is full it would be every miss's pick, and every refill
+    // of it fails.
     #[test]
     fn lru_victim_passes_over_a_slot_with_no_page_cap()
     {
@@ -2703,12 +2682,12 @@ mod tests
     }
 
     #[test]
-    fn lru_victim_takes_the_oldest_unreferenced_unskipped_slot_first_of_a_tie()
+    fn lru_victim_takes_the_oldest_unreferenced_slot_first_of_a_tie()
     {
-        let slots = [referenced(1), skipped(2), idle(4), idle(3), idle(3)];
-        assert_eq!(lru_victim(slots), Some(3));
+        let slots = [referenced(1), idle(4), idle(3), idle(3)];
+        assert_eq!(lru_victim(slots), Some(2));
         assert_eq!(lru_victim([]), None);
-        assert_eq!(lru_victim([referenced(0), skipped(0)]), None);
+        assert_eq!(lru_victim([referenced(0)]), None);
     }
 
     // The defect caught: a release under memory pressure that gives back
@@ -2726,12 +2705,12 @@ mod tests
     }
 
     #[test]
-    fn keep_most_recent_keeps_only_idle_slots_with_a_cap_the_caller_does_not_skip()
+    fn keep_most_recent_keeps_only_idle_slots_with_a_cap()
     {
-        let slots = [referenced(9), capless(8), skipped(7), idle(2), idle(1)];
-        let mut kept = [false; 5];
+        let slots = [referenced(9), capless(8), idle(2), idle(1)];
+        let mut kept = [false; 4];
         keep_most_recent(&slots, 4, &mut kept);
-        assert_eq!(kept, [false, false, false, true, true]);
+        assert_eq!(kept, [false, false, true, true]);
     }
 
     #[test]

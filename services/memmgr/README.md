@@ -56,7 +56,7 @@ memmgr/
 
 memmgr is the sole holder of the userspace RAM memory-cap pool. Every std-built
 process bootstraps its heap by calling memmgr; drivers acquiring DMA-capable
-memory call memmgr; vfsd and fs drivers backing zero-copy file pages call
+memory call memmgr; vfsd and fs drivers backing the file pages they lend call
 memmgr. memmgr returns Memory capabilities; callers map them into their own
 address space at virtual addresses they choose themselves (see
 [`docs/userspace-memory-model.md`](../../docs/userspace-memory-model.md) §"Memory

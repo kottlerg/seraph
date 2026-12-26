@@ -5,8 +5,8 @@
 
 //! The steps of the session requests that hold no storage: `FS_SESSION`
 //! after the driver's check of its node, the session and the record of an
-//! `FS_OPEN` (and of an `FS_CREATE` with `CREATE_OPEN`), and the room an
-//! `FS_READ_MEMORY` needs for its held page
+//! `FS_OPEN` (and of an `FS_CREATE` with `CREATE_OPEN`), and the page an
+//! `FS_READ_MEMORY` lends
 //! (services/fs/docs/fs-driver-protocol.md § Label 18, § Label 23).
 //!
 //! Each step takes the driver's sessions under their lock, and unlocks them
@@ -18,14 +18,16 @@
 //! minted on is an argument, so the steps hold none of the driver's endpoints, and each
 //! memmgr call is made on the calling thread's IPC buffer.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use namespace_protocol::{NamespaceRights, NodeId, OpenRef, pack_open, pack_session, session_id};
 
 use crate::Driver;
 use crate::charged;
+use crate::lent::{Lent, LentBytes};
+use crate::page::Page;
 use crate::paged::PageSource;
-use crate::sessions::{SessionRefusal, Sessions};
+use crate::sessions::{LendFrom, SessionRefusal, Sessions};
 use crate::sweep::SweepSchedule;
 
 // A session's ids and the badges that carry them are one width.
@@ -77,7 +79,7 @@ pub fn start_session<I: PageSource>(
     };
     if sweeps.note_new()
     {
-        sweep_sessions(sessions, sweeps, driver);
+        sweep_sessions(sessions, sweeps);
     }
     if !driver.fund_headroom()
     {
@@ -129,7 +131,7 @@ pub fn start_session<I: PageSource>(
         sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .end_session_by_id(id, driver);
+            .end_session_by_id(id);
         return Err(ipc::fs_errors::IO_ERROR);
     };
     Ok(Started {
@@ -141,26 +143,23 @@ pub fn start_session<I: PageSource>(
 
 /// End every session whose client holds no copy of its liveness cap any
 /// more, and restart `sweeps` from the sessions left.
-pub fn sweep_sessions<I: PageSource>(
-    sessions: &Mutex<Sessions<I>>,
-    sweeps: &mut SweepSchedule,
-    driver: &impl Driver,
-)
+pub fn sweep_sessions<I: PageSource>(sessions: &Mutex<Sessions<I>>, sweeps: &mut SweepSchedule)
 {
     let left = sessions
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .sweep_sessions(driver);
+        .sweep_sessions();
     sweeps.swept(left);
 }
 
 /// The session the first of a request's `caps` names, and the release SEND
-/// the second is (0 for none): the caps of `FS_OPEN` and of `FS_CREATE`
-/// with `CREATE_OPEN`, of which the request gate admits two at most. Every open is made in a session. On success the
-/// session cap is deleted, and the SEND is the caller's. On a refusal every cap is left for the caller to delete
-/// with its reply, and the error is the `fs_errors` code: `INVALID_ARGUMENT`
-/// for no `caps[0]` or one on another endpoint than `service`,
-/// `INVALID_BADGE` for one on `service` that is no session cap.
+/// the second is (0 for none): the caps of `FS_OPEN` and of `FS_CREATE` with
+/// `CREATE_OPEN`, of which the request gate admits two at most. Every open is
+/// made in a session. On success the session cap is deleted, and the SEND is
+/// the caller's. On a refusal every cap is left for the caller to delete with
+/// its reply, and the error is the `fs_errors` code: `INVALID_ARGUMENT` for
+/// no `caps[0]` or one on another endpoint than `service`, `INVALID_BADGE`
+/// for one on `service` that is no session cap.
 ///
 /// # Errors
 /// As above.
@@ -262,9 +261,9 @@ pub fn record_open<I: PageSource>(
     }
 }
 
-/// When `refusal` asks for a page, take the session `session` names one,
-/// charged through the handle the refusal carries, with the sessions
-/// unlocked for the memmgr call, and add it.
+/// When `refusal` asks for a page, take the session `session` names one: the
+/// page it keeps for its next read, or else one charged through the handle
+/// the refusal carries, with the sessions unlocked for the memmgr call.
 ///
 /// # Errors
 /// The refusal to answer when no page could be added.
@@ -279,6 +278,14 @@ fn take_page<I: PageSource>(
     {
         return Err(refusal);
     };
+    let kept = sessions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_kept(session);
+    if kept
+    {
+        return Ok(());
+    }
     // Only the thread holding the driver lock ends a session, so the handle
     // outlives the call.
     // SAFETY: current_ipc_buf is this thread's registered IPC buffer.
@@ -309,48 +316,66 @@ pub const fn refusal_code(refusal: SessionRefusal) -> u64
     }
 }
 
-/// Before a memory-cap read on `open`, make room in its session for the
-/// record of the page the read holds ([`take_page`]), as
-/// [`lock_with_held_room`] does, for a driver whose held pages no other
-/// thread takes off: the room then stays until the read uses it, though the
-/// sessions are unlocked. `Ok` for an open that is not live, which the read
-/// refuses.
+/// Lend the client of `open` a page under `cookie`, as `FS_READ_MEMORY` does
+/// ([`crate::lent`]): `fill` writes the bytes of the file the page is to hold
+/// into a zeroed page no client reaches, and answers where they lie, or
+/// `None` when there is no byte to lend. The answer is what
+/// [`crate::lent::reply`] takes.
+///
+/// The page is the one the session keeps, or else one memmgr charges through
+/// the session's handle, asked for with the sessions unlocked. `fill` runs
+/// with the sessions locked, so it takes no lock that is held while the
+/// sessions are locked.
 ///
 /// # Errors
-/// The `fs_errors` code to answer.
-pub fn fund_held_page<I: PageSource>(
+/// The `fs_errors` code to answer, nothing then held: `fill`'s own;
+/// `INVALID_BADGE` for an open that is not live; `TOO_MANY_OPEN` when the open
+/// holds [`crate::lent::PAGES_PER_OPEN`] pages or the driver's `CSpace` or
+/// page window is full; and memmgr's refusal of a page as
+/// [`charged::request_page`] maps it.
+pub fn lend_page<I: PageSource>(
     open: OpenRef,
+    cookie: u64,
     sessions: &Mutex<Sessions<I>>,
-) -> Result<(), u64>
+    driver: &impl Driver,
+    fill: impl FnOnce(&mut Page) -> Result<Option<LentBytes>, u64>,
+) -> Result<Option<Lent>, u64>
 {
-    lock_with_held_room(open, sessions).map(drop)
-}
-
-/// The driver's sessions, locked, with room in the session of `open` for the
-/// record of one held page, taking the session a page with the sessions
-/// unlocked when it needs one ([`take_page`]). The room stays while the lock
-/// is held: once it is let go, another thread that takes a held page off
-/// (`Sessions::take_held`) can take the room's page with it. An open that is
-/// not live needs no room; the read refuses it.
-///
-/// # Errors
-/// The `fs_errors` code to answer.
-pub fn lock_with_held_room<I: PageSource>(
-    open: OpenRef,
-    sessions: &Mutex<Sessions<I>>,
-) -> Result<MutexGuard<'_, Sessions<I>>, u64>
-{
-    loop
+    if !driver.fund_headroom()
     {
-        let locked = sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        let (Err(refusal), Some(session)) = (locked.room_for_held(open), locked.session_of(open))
-        else
-        {
-            return Ok(locked);
-        };
-        drop(locked);
-        take_page(session, refusal, sessions).map_err(refusal_code)?;
+        return Err(ipc::fs_errors::TOO_MANY_OPEN);
     }
+    let lock = || sessions.lock().unwrap_or_else(PoisonError::into_inner);
+    let from = loop
+    {
+        let mut locked = lock();
+        let session = locked.session_of(open);
+        match (locked.lend_from(open), session)
+        {
+            (Ok(from), _) => break from,
+            (Err(refusal), Some(session)) =>
+            {
+                drop(locked);
+                // Asked again after a page is added: only this thread records
+                // a page, so the second try finds the added page's room.
+                take_page(session, refusal, sessions).map_err(refusal_code)?;
+            }
+            (Err(refusal), None) => return Err(refusal_code(refusal)),
+        }
+    };
+    let frame = match from
+    {
+        LendFrom::Kept(frame) => frame,
+        LendFrom::Memmgr(handle) =>
+        {
+            // As in `take_page`, the handle outlives the call.
+            // SAFETY: current_ipc_buf is this thread's registered IPC buffer.
+            let grant =
+                unsafe { charged::request_page(handle, std::os::seraph::current_ipc_buf()) }?;
+            lock().map_lent(grant).map_err(refusal_code)?
+        }
+    };
+    lock().lend(open, cookie, frame, fill).map_err(refusal_code)
 }
 
 /// The two caps of a new session's liveness Notification: the parent the

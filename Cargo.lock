@@ -1312,6 +1312,7 @@ dependencies = [
  "driver-binding",
  "elf",
  "fatfs-parse",
+ "fs-session",
  "hwrng-protocol",
  "iommu-core",
  "ipc",

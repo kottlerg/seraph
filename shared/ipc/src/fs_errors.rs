@@ -9,21 +9,20 @@
 pub const SUCCESS: u64 = 0;
 /// File not found, or filesystem failed to validate on mount.
 pub const NOT_FOUND: u64 = 1;
-/// A failure: a block access failed, the volume is corrupt, every cache page
-/// is held by clients' reads, the driver could not mint a capability, a call
-/// to memmgr failed or its reply carried no usable page, or the kernel
-/// refused a session page's map for a reason other than memory. Never a want
-/// of memory (`OUT_OF_MEMORY`) or a bound (`TOO_MANY_OPEN`, `LIMIT`);
-/// services/fs/docs/fs-driver-protocol.md § Refusals: memory, bounds, and
-/// failures.
+/// A failure: a block access failed, the volume is corrupt, the driver could
+/// not mint a capability, a call to memmgr failed or its reply carried no
+/// usable page, or the kernel refused a session page's map for a reason other
+/// than memory. Never a want of memory (`OUT_OF_MEMORY`) or a bound
+/// (`TOO_MANY_OPEN`, `LIMIT`); services/fs/docs/fs-driver-protocol.md §
+/// Refusals: memory, bounds, and failures.
 pub const IO_ERROR: u64 = 2;
 /// Refused at a bound of the driver's: its per-client bookkeeping, which
 /// clients' sessions and opens hold, is full or cannot grow however it would
 /// be funded. It lifts as other clients close, or, where its growth was
 /// refused (the session index's first page, a `CSpace` top-up), as memory
 /// comes back, so a client may retry it later. Its session or open ids are
-/// spent, its window for session pages is full, an open's outstanding-page
-/// table is full, its session index cannot have its first page, or its
+/// spent, its window for session pages is full, an open is lent its
+/// most pages, its session index cannot have its first page, or its
 /// `CSpace` takes no more capabilities (it has fewer free slots than the
 /// request takes and cannot grow, whether memmgr refuses the page or the
 /// kernel the growth, or it has no slot for a capability the request keeps);
@@ -32,11 +31,9 @@ pub const IO_ERROR: u64 = 2;
 pub const TOO_MANY_OPEN: u64 = 3;
 /// File badge is invalid or expired.
 pub const INVALID_BADGE: u64 = 4;
-/// Reserved; not emitted by the current fs driver (the fat driver's
-/// cooperative-release watchdog revokes without replying this code).
+/// Reserved; no driver replies it.
 pub const RELEASE_TIMEOUT: u64 = 5;
-/// `FS_READ_MEMORY` cookie is invalid (zero — collides with the
-/// `OutstandingPage::None` sentinel in fs driver tracking), or an
+/// `FS_READ_MEMORY` cookie is zero, which names no page, or an
 /// `FS_WRITE_MEMORY` byte range does not fit its source page (zero
 /// count, or offset plus count past the page).
 pub const BAD_MEMORY_OFFSET: u64 = 6;
@@ -92,5 +89,11 @@ pub const INVALID_ARGUMENT: u64 = 15;
 /// page tables the map of a session page or of an `FS_WRITE_MEMORY` source
 /// page needs are refused.
 pub const OUT_OF_MEMORY: u64 = 16;
+/// The bytes of an `FS_WRITE` or `FS_WRITE_MEMORY` were not written: they lie
+/// farther past the file's end than the driver fills in one request. The file
+/// is longer than before, its new bytes read as zeros, and `data[0]` carries
+/// its new length, still below the request's offset. The client sends the same
+/// request again until it answers another code.
+pub const EXTENDED: u64 = 17;
 /// Unknown opcode on fs-driver endpoint.
 pub const UNKNOWN_OPCODE: u64 = 0xFF;

@@ -2065,7 +2065,7 @@ fn serve_read_session(endpoint: u64, session: u64, liveness: u64, open: u64, ipc
 /// Serve procmgr's first read of a read-stall create on `endpoint`, and the
 /// release that follows it: spawn-target's first page, `page` with
 /// `first_page` valid bytes, lent from a page of svctest's own as an fs
-/// driver lends a cache page, the request's release cookie echoed.
+/// driver lends a page, the request's release cookie echoed.
 fn serve_first_page(endpoint: u64, page: u64, first_page: usize, ipc_buf: *mut u64)
 {
     use ipc::IpcMessage;

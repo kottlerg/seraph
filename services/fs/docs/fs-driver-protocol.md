@@ -17,8 +17,9 @@ this document covers the labels that remain fs-driver-specific:
 - `FS_OPEN` — mint a per-open cap on a file node cap, in a session the
   request names.
 - `FS_READ` — inline read on a file node cap or open cap.
-- `FS_READ_MEMORY` / `FS_RELEASE_MEMORY` / `FS_RELEASE_ACK` — memory-cap
-  read protocol with cooperative release, per open.
+- `FS_READ_MEMORY` / `FS_RELEASE_MEMORY` — memory-cap reads of an open, each
+  lent in a page of its own that the client pays for (`FS_RELEASE_ACK`
+  answers a release no driver sends, § Label 9).
 - `FS_CLOSE` — release an open's driver-side bookkeeping; the holder
   still `cap_delete`s its open cap.
 - `FS_WRITE` / `FS_WRITE_MEMORY` — inline and memory-cap writes on a
@@ -120,7 +121,7 @@ A refusal the client did not cause by what it asked (a malformed request,
 missing rights, a name taken) is one of four labels, each with its own
 causes; no cause is answered under two of them. Memory and bounds split by
 one rule: `OUT_OF_MEMORY` is memory refused for what the request itself
-makes or reads (a buffer, the session's page, a node kept while its entry
+makes or reads (a buffer, a page of the session's, a node kept while its entry
 exists, the liveness object, the page tables of its maps), and
 `TOO_MANY_OPEN` is the driver's per-client bookkeeping that clients'
 sessions and opens hold (its ids, its capability slots, its session index,
@@ -156,10 +157,11 @@ below list each cause that applies to them.
   sees them at `CRITICAL`
   ([storage-layout.md](../fat/docs/storage-layout.md) § Components).
 - `IO_ERROR` (2): a failure: a block access failed, the volume is corrupt,
-  every cache page is held (the client MAY retry, since the driver queues a
-  held page for eviction), the driver could not mint a capability, a call to
-  memmgr failed or its reply carried no usable page, or the kernel refused a
-  session page's map for a reason other than memory.
+  the driver's cache has no page to read a block into (memmgr refuses it one
+  and it holds none it can reuse; the client MAY retry), the driver could not
+  mint a capability, a call to memmgr failed or its reply carried no usable
+  page, or the kernel refused a session page's map for a reason other than
+  memory.
 
 ---
 
@@ -363,17 +365,16 @@ refused.
 | `label` | `18` |
 | body | empty (target identified by the node cap's badge) |
 | `caps[0]` | A copy of the session cap, with any rights (std and procmgr send a `SEND`-only copy) |
-| `caps[1]` | Optional release-endpoint SEND for the open's cooperative [`FS_RELEASE_MEMORY`](#driver-to-client-release) |
+| `caps[1]` | Optional release-endpoint SEND for a [driver-to-client release](#driver-to-client-release), which no driver sends |
 
 The badge must carry a non-empty rights mask and name a file. The driver
 reads the badge of `caps[0]` on its own endpoint and deletes the cap
 once read. No `caps[0]`, or a capability on any other endpoint, is
 refused `INVALID_ARGUMENT`; a capability on the driver's endpoint whose
 badge names no live session (an ended session's cap, an open cap, a node
-cap) is refused `INVALID_BADGE`. The driver records the release SEND on
-the open; a client that omits it opts out of cooperative release for
-this open, and eviction then revokes the open's pages without the round
-trip.
+cap) is refused `INVALID_BADGE`. The driver keeps the release SEND on
+the open until the open ends, and sends nothing on it; a client MAY omit
+it.
 
 **Reply (success)**
 
@@ -415,8 +416,9 @@ of the node, or until its session ends ([§ Label 23](#label-23-fs_session)).
 Its id is drawn from one 54-bit counter, shared with session ids, that never
 repeats in the driver's life, so an open cap kept past its open's end is
 answered `INVALID_BADGE`, never with another open's state; once the counter
-is spent the driver answers `TOO_MANY_OPEN`. Its client pays for its record,
-in its session's pages, and holds it to the session node's max. An open cap
+is spent the driver answers `TOO_MANY_OPEN`. Its client pays for its record
+and for each page a read lends it, on its session's node, whose max bounds
+both. An open cap
 alone does not keep the open alive: its session does (§ Label 23,
 **Delegation**).
 
@@ -509,16 +511,19 @@ so a client with several sessions finds the one a file's node cap opens
 in without asking any server; the copy an `FS_OPEN` carries needs only
 `SEND`.
 
-**Pages and records.** A session's pages hold its records and nothing of the
-driver's own. Each page is 64 slots of 64 bytes, the first a header. The
-session's first page, taken at `FS_SESSION`, holds the session's record and
-is held for the session's life. An open's record takes two slots, and each
-page an open holds from [`FS_READ_MEMORY`](#label-7-fs_read_memory) one
-more, in the lowest page of the session with room. When no page has room,
-the driver takes the session another page charged to the node, and an
-`FS_OPEN` or `FS_READ_MEMORY` whose page the node's max refuses is answered
-`LIMIT`. A page other than the first goes back to memmgr, its charge to the
-node with it, when its last record goes.
+**Pages and records.** A session's node pays for its record pages and for
+each page a read lends its opens ([§ Label 7](#label-7-fs_read_memory)), the
+one the driver may keep for the session's next read among them. The record
+pages hold the session's records and nothing of the driver's own. Each page
+is 64 slots of 64 bytes, the first a header. The session's first page, taken
+at `FS_SESSION`, holds the session's record and is held for the session's
+life. An open's record takes two slots, and each page an open holds from
+[`FS_READ_MEMORY`](#label-7-fs_read_memory) one more, in the lowest page of
+the session with room. When no page has room, the driver takes the session
+another page charged to the node, and an `FS_OPEN` or `FS_READ_MEMORY` whose
+page the node's max refuses is answered `LIMIT`. A page other than the first
+goes back to memmgr, its charge to the node with it, when its last record
+goes.
 
 What stays on the driver's own node: for each session the slots of three
 capabilities (the handle, the liveness object's parent, the first page's
@@ -627,35 +632,64 @@ A read at or past end of file succeeds with `data[0] = 0`.
 
 **Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (the
 badge names no node, a directory, or a closed open), `IO_ERROR` (the
-file's cluster chain is corrupt, a block read failed, or every cache
-page is held; the client MAY retry, since the driver queues a held page
-for eviction whenever a request finds the cache full).
+file's cluster chain is corrupt, a block read failed, or the driver's
+cache has no page to read the block into).
 
 ---
 
 ## Label 7: `FS_READ_MEMORY`
 
-Memory-cap read. The driver returns a single-page Memory cap with
-attenuated rights (`MAP` only: read-only mapping authority) covering the
-cached page that contains the requested byte. The client maps the memory
-cap, reads up to `bytes_valid` bytes starting at `memory_data_offset`,
-then releases the page either synchronously after the read, by sending
-[`FS_RELEASE_MEMORY`](#client-to-driver-release) on the open cap, or in
-response to a driver-initiated
-[`FS_RELEASE_MEMORY`](#driver-to-client-release) arriving on the release
-endpoint the open's [`FS_OPEN`](#label-18-fs_open) carried. The request
-MUST be sent on an open cap whose badge carries `READ`.
+Memory-cap read. The driver copies the file's bytes around the requested one
+into a page of their own and lends the client that page: a single-page
+Memory cap with attenuated rights (`MAP` only: read-only mapping
+authority). The client maps the memory cap, reads up to `bytes_valid`
+bytes starting at `memory_data_offset`, unmaps it, and gives it back by
+sending [`FS_RELEASE_MEMORY`](#client-to-driver-release) on the open cap.
+The request MUST be sent on an open cap whose badge carries `READ`.
 
 The request `offset` has no alignment requirement; the driver reports
-where the file's content for `offset` lives within the returned memory cap
+where the file's content for `offset` lies within the lent page
 (`memory_data_offset`) and how many contiguous valid bytes follow
 (`bytes_valid`). `bytes_valid` is bounded by file end, the underlying
 filesystem cluster boundary, and the page tail
 (`PAGE_SIZE - memory_data_offset`).
 
+**What a lent page holds.** These rules bind every driver of this
+protocol:
+
+- A lent page MUST hold bytes of the file, as they stood at the read, and
+  zeros in every other byte. It MUST NOT show a byte of another file, of the
+  filesystem's structures, or of what the file held before its present
+  content. A driver therefore never lends a page of its cache.
+- A lent page's bytes MUST NOT change while the client can see them,
+  whatever the client does after the release: a later write, truncate or
+  removal of the file does not reach it, so a client that needs the new
+  bytes reads again.
+- A driver MUST NOT fill a released page again, or give it to another
+  client, until every capability derived for the client is revoked and no
+  address space but the driver's own maps it. A page that a client still maps
+  goes back to memmgr, which keeps it out of its pool while it is mapped.
+
+**Who pays.** The lent page is a one-page grant charged to the node of the
+open's session, through the session's charge handle, and an open is always
+in a session, so no lent page is the driver's to pay for. It stays charged
+until memmgr has it back, a page the client never unmaps included. A driver MAY
+keep one released page for each session, still charged to the session's node,
+to fill for that session's next read with no call to memmgr; it gives the page
+back at the session's end and when memmgr's memory-pressure level turns `Low`
+or `Critical`.
+
+**How many.** An open holds at most 16 lent pages at once
+(`fs_session::lent::PAGES_PER_OPEN`); a read past that is refused
+`TOO_MANY_OPEN` until the client releases one.
+
+A refusal for want of memory or at a bound (`OUT_OF_MEMORY`, `LIMIT`,
+`TOO_MANY_OPEN`) refuses the page, not the bytes: a client MAY read them
+with [`FS_READ`](#label-2-fs_read), which takes no page, and std's `File`
+does.
+
 The cookie is client-chosen, opaque to the driver, and MUST be non-
-zero (`0` collides with the driver-side `OutstandingPage::None`
-sentinel).
+zero.
 
 **Request**
 
@@ -665,15 +699,13 @@ sentinel).
 | `data[0]` | Byte offset (any) |
 | `data[1]` | Release cookie (non-zero, client-chosen) |
 
-The request carries no caps. The returned page is an outstanding page of
+The request carries no caps. The lent page is an outstanding page of
 the open the badge names, and of no other: the open's own
 [`FS_RELEASE_MEMORY`](#client-to-driver-release) or
-[`FS_CLOSE`](#label-3-fs_close) releases it, and eviction sends its
-cooperative release to that open's release endpoint. One open holds at
-most as many outstanding pages as the cache has slots. A success reply
-whose memory cap the client's `CSpace` cannot take arrives as
-`IPC_REPLY_TRANSFER_FAILED` with no cap, and the driver then releases
-the page as `FS_RELEASE_MEMORY` would, so the open holds no page the
+[`FS_CLOSE`](#label-3-fs_close), or its session's end, gives it back. A
+success reply whose memory cap the client's `CSpace` cannot take arrives as
+`IPC_REPLY_TRANSFER_FAILED` with no cap, and the driver then takes the page
+back as `FS_RELEASE_MEMORY` would, so the open holds no page the
 client never received.
 
 **Reply (success)**
@@ -688,17 +720,13 @@ client never received.
 
 **Reply (error)**: `label = ipc::fs_errors::*`: `INVALID_BADGE` (a
 closed open, or an open whose node was freed), `BAD_MEMORY_OFFSET`
-(cookie zero), `TOO_MANY_OPEN` (the open's outstanding-page table is
-full, the driver's `CSpace` takes no more capabilities, or, in a
-session, the page's record needs another session page and the driver's
-window for session pages is full), `LIMIT` and `INVALID_ARGUMENT` (in a
-session: the page's record needs another session page, refused as for
-[`FS_OPEN`](#label-18-fs_open)), `OUT_OF_MEMORY` (in a session, the
-page's record needs another session page, refused as for `FS_OPEN`),
-`IO_ERROR` (the file's cluster chain is corrupt, a block read failed,
-every cache page is held, or, in a session, another session page fails
-as for `FS_OPEN`; the client MAY retry a held cache, since the driver
-queues a held page for eviction).
+(cookie zero), `TOO_MANY_OPEN` (the open holds its most lent pages, the
+driver's `CSpace` takes no more capabilities, or its window for session
+pages is full), `LIMIT`, `OUT_OF_MEMORY` and `INVALID_ARGUMENT` (the lent
+page, or the session page its record needs, is refused as for
+[`FS_OPEN`](#label-18-fs_open)), `IO_ERROR` (the file's cluster chain is
+corrupt, a block read failed, the driver's cache has no page to read the
+block into, or a page of the session's fails as for `FS_OPEN`).
 
 ---
 
@@ -773,26 +801,15 @@ TCG (no KVM); the *ratio* between paths is what informs the policy.
 
 ## Label 8: `FS_RELEASE_MEMORY`
 
-Release of a previously-returned Memory cap, in either direction:
-driver-to-client for cooperative eviction, and client-to-driver for
-synchronous release after a read.
+Gives back a page a [`FS_READ_MEMORY`](#label-7-fs_read_memory) lent. The
+client sends it after a read.
 
 ### Driver-to-client release
 
-Sent by the driver's eviction worker on the release endpoint SEND the
-[`FS_OPEN`](#label-18-fs_open) of the open that read the page carried, so
-each page's release reaches the client that read it. Opens that carried
-a SEND get the cooperative path: the driver waits up to
-100 ms for [`FS_RELEASE_ACK`](#label-9-fs_release_ack), then
-`cap_revoke`s the parent Memory cap and deletes it whether or not the
-ack came. Opens that omitted the SEND (opt-out) skip straight to the
-revoke on every eviction, and so does an open whose SEND the driver
-cannot copy, or whose release finds none of the driver's watchdog threads
-idle. The driver sends no
-release for a page the client's own release or `FS_CLOSE` has already
-removed from its open. See
-[`runtime/ruststd/src/sys/fs/release_handler.rs`](../../../runtime/ruststd/src/sys/fs/release_handler.rs)
-for the receive-side state machine.
+No driver sends this. A lent page takes nothing from its driver, so a driver never asks for one
+back. The request is specified because a client MAY pass a release SEND with its
+[`FS_OPEN`](#label-18-fs_open), and std's `File` does, and serves it in
+[release_handler.rs](../../../runtime/ruststd/src/sys/fs/release_handler.rs).
 
 **Request**
 
@@ -803,56 +820,23 @@ for the receive-side state machine.
 
 The release endpoint serves this request alone. The client checks it through the request gate
 against `ipc::fs_release::TABLE` ([IPC Design](../../../docs/ipc-design.md) § Request Contract): any
-other label, another word count or a capability is refused `REQUEST_REFUSED`, which the driver takes
-as any reply.
+other label, another word count or a capability is refused `REQUEST_REFUSED`.
 
 The client unmaps the matching Memory cap and replies with
 [`FS_RELEASE_ACK`](#label-9-fs_release_ack). The release arrives on the
 SEND of the open that read the page, whose badge the client chose, so the
 client can match the cookie among that open's pages. If a local copy
 from the page is still in progress, the client holds its reply until
-the copy ends, within the window below and once per cookie (a repeated
+the copy ends, for at most 100 ms and once per cookie (a repeated
 release of a cookie whose wait ran out is refused at once); this covers
-a release the driver sends before its reply to the cookie's
-[`FS_READ_MEMORY`](#label-7-fs_read_memory) arrives. After the reply,
-or after the cooperative-release watchdog window (100 ms) with none,
-the driver revokes every cap derived from the parent Memory cap,
-deletes the parent, and releases the page-cache slot, unless the
-client's [client-to-driver release](#client-to-driver-release) or
-[`FS_CLOSE`](#label-3-fs_close) has already done so: each page is
-cleaned up once, by whichever path removes it from its open first.
-The ack tells the driver the client unmapped in time.
-The revoke invalidates the client's derived cap but removes no mapping
-([Capability Model § Revocation](../../../docs/capability-model.md#revocation)).
-The driver still never refills the page under a live client mapping. Before it
-reuses a released slot whose page it handed out, on any of the three release
-paths, it revokes every derivation of the slot's cap and reads the page's
-mapping count (`SYS_CAP_INFO` `CAP_INFO_MEMORY_MAPPINGS`). It refills the page only
-when the count shows its own mapping alone. Otherwise it moves the slot onto a
-replacement page and quarantines the still-mapped one, which is never refilled
-and never returned to memmgr until no address space maps it. A client that keeps
-a page mapped after the release, or whose copy outlasts the window, therefore
-never sees the page refilled with other data. Until the page is quarantined, its bytes
-change only by write-through of the sectors it caches; those may belong to other files
-or to the FAT. A
-client SHOULD still unmap before it acks: the driver takes at most 32 pages
-beyond its cache slots to replace still-mapped ones, and past that a still-mapped
-slot stays out of service, so a client that never unmaps shrinks the cache, and a
-read that finds no reusable slot is answered `IO_ERROR` (2). A slot whose revoke
-does not complete keeps its page and still serves cache hits, but the page is not
-refilled with other data until a later revoke completes. A quarantined page
-likewise becomes a spare only after a revoke of it completes.
-A reply with any other label is not an
-acknowledgement; a client that cannot unmap the page, or whose copy
-outlasts the window, replies `IO_ERROR` (2).
+a release that arrives before the reply to the cookie's
+[`FS_READ_MEMORY`](#label-7-fs_read_memory). A client that cannot unmap the
+page, or whose copy outlasts the wait, replies `IO_ERROR` (2).
 
 ### Client-to-driver release
 
 Sent by the client on the open cap the page was read through, once it
-has finished reading the page and torn down its local
-mapping: a page still mapped when the driver next reuses its slot costs
-the driver a quarantined page (see [Label 8](#label-8-fs_release_memory)).
-No release endpoint and no
+has finished reading the page and unmapped it. No release endpoint and no
 [`FS_RELEASE_ACK`](#label-9-fs_release_ack) are involved.
 
 **Request**
@@ -862,9 +846,13 @@ No release endpoint and no
 | `label` | `8` |
 | `data[0]` | Release cookie from the [`FS_READ_MEMORY`](#label-7-fs_read_memory) reply |
 
-The driver revokes every cap derived from the matching outstanding
-page's parent Memory cap, deletes that parent, and releases the
-page-cache slot.
+The driver revokes every capability derived from the page for the client and
+gives the page back to memmgr, or keeps it for the session's next read
+([§ Label 7](#label-7-fs_read_memory)). A revoke removes no mapping
+([Capability Model § Revocation](../../../docs/capability-model.md#revocation)),
+so a client that did not unmap the page keeps reading the bytes it was lent.
+Its node then stays charged for the page until it unmaps it or dies, and the
+session's next read takes a new page from memmgr.
 
 **Reply (success)**: `label = 0`, empty body. A cookie that matches
 no outstanding page of the open is a no-op success.
@@ -876,12 +864,9 @@ open.
 
 ## Label 9: `FS_RELEASE_ACK`
 
-Synchronous client-to-driver reply to
-[`FS_RELEASE_MEMORY`](#label-8-fs_release_memory). Empty body. It
-tells the driver the client unmapped the page in time; the driver
-revokes the parent cap and drops its page-cache refcount after any
-reply, or after the window with none, per
-[§ Label 8](#label-8-fs_release_memory).
+Synchronous client-to-driver reply to a
+[driver-to-client release](#driver-to-client-release), which no driver sends.
+Empty body. It tells the driver the client unmapped the page in time.
 
 **Reply**
 
@@ -893,8 +878,9 @@ reply, or after the window with none, per
 
 ## Label 3: `FS_CLOSE`
 
-End the open the open cap names: the driver revokes that open's
-outstanding [`FS_READ_MEMORY`](#label-7-fs_read_memory) pages, deletes its
+End the open the open cap names: the driver takes back that open's
+outstanding [`FS_READ_MEMORY`](#label-7-fs_read_memory) pages as
+[`FS_RELEASE_MEMORY`](#client-to-driver-release) would, deletes its
 recorded release endpoint, and retires its id, so the open cap answers
 `INVALID_BADGE` from then on. Other opens of the file, by this client or
 another, keep their pages. The node itself is not freed: every holder of
@@ -949,6 +935,16 @@ end and the offset read as zeros, through [`FS_READ`](#label-2-fs_read) and
 never held, whatever its on-disk format leaves in the storage the write takes: a freed file's
 data, or a block past the old end.
 
+**Reply (extended)**: `label = EXTENDED` (17), `data[0]` = the file's new length. A driver that
+serves one request at a time bounds how much of the gap one request fills: the FAT driver fills at
+most 64 KiB (`fat_parse::file_write::GAP_MAX`). A request whose offset lies farther past the end
+writes none of its payload. The driver makes the file longer by the bound, its new bytes reading as
+zeros, and replies `EXTENDED` with a length that is still below the offset. The client sends the
+same request again until the reply is another one; the std client does so inside one `write`. A
+client that stops before that, or whose repeat fails, leaves the file as long as the last `EXTENDED`
+said, zeros past its old end. A write far past the end of a file on a volume without room for it is
+such a case: the requests extend the file until one is refused `NO_SPACE`.
+
 **Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `INVALID_ARGUMENT` (a
 `byte_len` of zero, or one past the payload bytes the message carries),
 `IO_ERROR` (a failed block access, or a corrupt chain), `OUT_OF_MEMORY`
@@ -956,6 +952,10 @@ data, or a block past the old end.
 being written is left as it was, cached and on the device), `NO_SPACE`
 (no free cluster, or the write would end past `u32::MAX` bytes, the
 largest FAT file size; the driver refuses the latter before allocating).
+A failed write leaves the file's length as it was, and the driver gives
+back the storage it took for it
+([crash-safety.md](../fat/docs/crash-safety.md) § Write ordering); bytes
+of the file the write covers may already hold the new data.
 
 ---
 
@@ -989,8 +989,9 @@ arrives the caller may write the page again and lend it for its next
 write, or return it to memmgr's pool, which another process can then be
 granted.
 
-A write whose offset lies past the file's end leaves the gap reading as zeros, as for
-[`FS_WRITE`](#label-4-fs_write).
+A write whose offset lies past the file's end leaves the gap reading as zeros, and one farther past
+it than the driver fills in one request is answered `EXTENDED`, as for
+[`FS_WRITE`](#label-4-fs_write); `caps[0]` of that reply is the source Memory cap moved back.
 
 **Errors**: `INVALID_BADGE`, `IS_A_DIRECTORY`, `IO_ERROR` and
 `OUT_OF_MEMORY` (as for [`FS_WRITE`](#label-4-fs_write); `OUT_OF_MEMORY`

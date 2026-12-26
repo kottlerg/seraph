@@ -8,7 +8,7 @@
 //! `FORCE` (the driver's unmount line, logged under its lock, reaching logd
 //! before it exits), the `StaleNetworkFileHandle` std reports on every cap
 //! the unmount killed, the fall-through to the root filesystem while unmounted, a remount,
-//! and what a client that mapped a cache page reads across a forced unmount;
+//! and what a client that mapped a lent page reads across a forced unmount;
 //! then vfsd's restart of the mount's fs driver when it dies, and the
 //! teardown of the mount once its restart budget is spent
 //! (services/vfsd/docs/namespace-composition.md § Driver restart).
@@ -581,7 +581,7 @@ pub(super) fn set_cwd_to_owners()
         .unwrap_or_else(|e| panic!("set_current_dir({OWNERS}) after the remount: {e:?}"));
 }
 
-/// A child maps a cache page of [`DATA_FILE`] read-only and records its
+/// A child maps a page lent of [`DATA_FILE`] read-only and records its
 /// bytes; [`OWNERS`] is force-unmounted under it, which revokes the page's caps
 /// and ends the driver; the child then reads the page again. An established
 /// mapping outlives the revoke of the cap it was made through
@@ -975,7 +975,7 @@ pub fn reentry_main(role: &str)
 }
 
 /// The `stale-map-child`: open [`DATA_FILE`] (no release SEND), take its
-/// first cache page with `FS_READ_MEMORY`, map it read-only, record its first
+/// first page with `FS_READ_MEMORY`, map it read-only, record its first
 /// [`MAPPED_BYTES`] bytes, and print `mapped`; then, once stdin gives a line,
 /// read the page again. Exit codes: 0 = the same bytes, 3 = other bytes, 2 =
 /// the setup failed. A fault on the read kills it.
@@ -995,7 +995,7 @@ fn stale_map_child_main() -> !
     std::process::exit(if after == before { 0 } else { 3 })
 }
 
-/// Map the first cache page of [`DATA_FILE`] read-only and return the
+/// Map a page lent of the start of [`DATA_FILE`] read-only and return the
 /// page's address with its first [`MAPPED_BYTES`] bytes.
 fn map_test_page(ipc_buf: *mut u64) -> Option<(u64, [u8; MAPPED_BYTES])>
 {

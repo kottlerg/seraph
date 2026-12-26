@@ -254,8 +254,9 @@ impl PageStore for PageWindow
         let va = self.va(no)?;
         // SAFETY: page `no` of the window is mapped writable (its bit is
         // set) at a page-aligned VA, the size and alignment of a `Page`, and
-        // every bit pattern is a valid `Page`. Only this store reaches it,
-        // and the borrow of `self` the reference carries keeps `unmap` and
+        // every bit pattern is a valid `Page`. Only this store writes it: a
+        // client a page is lent to holds a map-only cap, which maps it to be
+        // read. The borrow of `self` the reference carries keeps `unmap` and
         // `page_mut`, which take `&mut self`, from unmapping or aliasing it
         // while the reference lives.
         Some(unsafe { &*(va as *const Page) })
@@ -269,7 +270,10 @@ impl PageStore for PageWindow
         }
         let va = self.va(no)?;
         // SAFETY: as for `page`; the `&mut self` borrow the reference carries
-        // makes it the only reference to the page while it lives.
+        // makes it the only reference to the page while it lives. A lent page
+        // is written before its client's cap is derived, and again only once
+        // the kernel counts no mapping of it but this one
+        // (`Sessions::release_held`), so no client reads it meanwhile.
         Some(unsafe { &mut *(va as *mut Page) })
     }
 }

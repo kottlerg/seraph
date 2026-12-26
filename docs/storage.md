@@ -452,8 +452,8 @@ The supported failure-handling primitives are:
 - **Stale handles.** A call on a cap that died with its mount fails;
   std reports it as `ErrorKind::StaleNetworkFileHandle`
   ([`runtime/ruststd/README.md`](../runtime/ruststd/README.md)
-  § Namespace capabilities). A page-cache page a client mapped stays
-  mapped and readable, holding the bytes it held at the unmount, until
+  § Namespace capabilities). A page a driver lent a client stays
+  mapped and readable, holding the bytes it was lent with, until
   the client unmaps it: memmgr keeps the dead driver's frame while a
   mapping of it remains
   ([`services/memmgr/README.md`](../services/memmgr/README.md)

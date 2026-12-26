@@ -18,10 +18,10 @@
 //!
 //! ## Read path
 //! - Inline reads carry the payload in the IPC buffer.
-//! - Memory-cap reads: the driver returns a Memory cap covering one cached
-//!   page; we reserve VA, `mem_map` it read-only, copy out, tear the
-//!   mapping down locally, then proactively release the cache slot via
-//!   `FS_RELEASE_MEMORY`.
+//! - Memory-cap reads: the driver lends a page holding a copy of the file's
+//!   bytes, charged to this process's node; we reserve VA, `mem_map` it
+//!   read-only, copy out, tear the mapping down locally, then give the page
+//!   back via `FS_RELEASE_MEMORY`.
 //!
 //! ## Write path
 //! - Inline writes carry the payload in the IPC buffer.
@@ -74,10 +74,10 @@
 //! through which alone the kernel moves the caps.
 //! In `caps[1]` it carries a badged SEND on the per-process release endpoint
 //! owned by [`release_handler`], with a badge drawn for this `File`; the
-//! driver keeps it on the open, and its eviction worker sends each
-//! cooperative [`fs_labels::FS_RELEASE_MEMORY`] for this `File`'s pages on
-//! it, then revokes the page's caps whether or not the reply is an ack. The
-//! session's liveness cap, which the session table keeps for the process's
+//! driver keeps it on the open. A driver's [`fs_labels::FS_RELEASE_MEMORY`]
+//! for this `File`'s pages would come on it; no driver sends one
+//! (services/fs/docs/fs-driver-protocol.md § Label 8). The session's
+//! liveness cap, which the session table keeps for the process's
 //! life, keeps every open made in it: a process that dies without closing a
 //! `File` loses its sessions, and their opens, with its `CSpace`.
 //!
@@ -131,7 +131,7 @@ use session::keep_unclosed;
 const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
 
 /// Per-call crossover threshold between the inline FS_READ path and the
-/// zero-copy FS_READ_MEMORY path. A `read()` of at most this many bytes
+/// lent-page FS_READ_MEMORY path. A `read()` of at most this many bytes
 /// that also fits within the current page goes inline; anything larger
 /// or page-straddling takes the frame path.
 ///
@@ -909,12 +909,34 @@ fn release_split_parent(split: &SplitParent)
 
 // ── Write helpers ─────────────────────────────────────────────────────────
 
+/// Take `reply`, a server's `EXTENDED` answer to a write at `offset` past the
+/// file's end: it wrote no byte of the payload and made the file longer, and
+/// the write is sent again (fs-driver-protocol.md § Label 4). `size`, the
+/// `File`'s live size, takes the length the reply gives, so it stays right
+/// when the write is abandoned there. A length that reaches `offset` is
+/// `InvalidData`: the server had no gap left to fill.
+fn take_extended(reply: &IpcMessage, offset: u64, size: &AtomicU64) -> io::Result<()>
+{
+    let len = reply.word(0);
+    if len >= offset
+    {
+        return Err(io::const_error!(
+            io::ErrorKind::InvalidData,
+            "seraph fs: a write past the end extended the file past its offset",
+        ));
+    }
+    let _ = size.fetch_max(len, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Inline `FS_WRITE` of at most `WRITE_INLINE_THRESHOLD` bytes at
-/// `offset` against `file_cap`. Returns `bytes_written` reported by
-/// the server (may be short; callers iterate), or `InvalidData` when the
-/// server reports more bytes than `payload` holds.
+/// `offset` against `file_cap`, sent again while the server answers that it
+/// extended the file toward `offset` ([`take_extended`]). Returns
+/// `bytes_written` reported by the server (may be short; callers iterate), or
+/// `InvalidData` when the server reports more bytes than `payload` holds.
 fn write_inline(
     file_cap: u64,
+    size: &AtomicU64,
     offset: u64,
     payload: &[u8],
     ipc_buf: *mut u64,
@@ -926,9 +948,17 @@ fn write_inline(
         .word(0, offset)
         .bytes(1, payload)
         .build();
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { deadline_call(file_cap, &msg, ipc_buf) }
-        .map_err(|e| call_error(file_cap, e, "seraph fs: FS_WRITE ipc_call failed"))?;
+    let reply = loop
+    {
+        // SAFETY: ipc_buf is the registered IPC buffer.
+        let reply = unsafe { deadline_call(file_cap, &msg, ipc_buf) }
+            .map_err(|e| call_error(file_cap, e, "seraph fs: FS_WRITE ipc_call failed"))?;
+        if reply.label != fs_errors::EXTENDED
+        {
+            break reply;
+        }
+        take_extended(&reply, offset, size)?;
+    };
     if reply.label != fs_errors::SUCCESS
     {
         return Err(map_fs_error(&reply));
@@ -1039,13 +1069,13 @@ fn acquire_write_frame(aspace: u64, memmgr_ep: u64) -> io::Result<WriteFrame>
     Ok(WriteFrame { cap, region_id, range })
 }
 
-/// A cookie's read-in-progress mark in the release registry, from before
-/// its `FS_READ_MEMORY` until the local copy from the mapped page is done.
-/// A driver release of the cookie waits on the mark, up to the driver's
-/// release window, so the page is not unmapped, or acked back to the
-/// driver, mid-copy; a copy outlasting the window gets no ack, and the
-/// driver quarantines the page rather than refill it while it stays mapped
-/// here. Dropping the mark ends the read on every early return.
+/// A cookie's read-in-progress mark in the release registry, from before its
+/// `FS_READ_MEMORY` until the local copy from the mapped page is done. A
+/// driver release of the cookie waits on the mark, up to the driver's release
+/// window, so the page is not unmapped, or acked back to the driver,
+/// mid-copy; a copy outlasting the window gets no ack, and the driver never
+/// fills the page again while it stays mapped here. Dropping the mark ends
+/// the read on every early return.
 struct ReadMark<'a>
 {
     entry: &'a FileEntry,
@@ -1132,13 +1162,15 @@ enum ChunkError
 /// so it is left mapped and accounted to this process until it exits instead,
 /// and the next write takes a fresh one. A call that ended before the driver
 /// received it, or was not sent under a deadline already passed, or that the
-/// driver answered, leaves the frame idle.
+/// driver answered, leaves the frame idle. A chunk the driver answers by
+/// extending the file toward it is sent again.
 ///
 /// Returns the bytes written. An error after some chunks reached the file
 /// returns their count instead, as a short write, so the caller's position
 /// stays in step with the file; the error recurs on the next call.
 fn write_memory_chunks(
     file_cap: u64,
+    size: &AtomicU64,
     slot: &Mutex<Option<Box<WriteFrame>>>,
     aspace: u64,
     memmgr_ep: u64,
@@ -1160,9 +1192,11 @@ fn write_memory_chunks(
     {
         let chunk = &payload[total..(payload.len().min(total + PAGE_SIZE_USIZE))];
         let chunk_offset = base_offset.saturating_add(total as u64);
-        match write_frame_chunk(file_cap, &frame, chunk_offset, chunk, ipc_buf)
+        match write_frame_chunk(file_cap, size, &frame, chunk_offset, chunk, ipc_buf)
         {
-            Ok(n) =>
+            Ok(None) =>
+            {}
+            Ok(Some(n)) =>
             {
                 total += n;
                 if n < chunk.len()
@@ -1214,15 +1248,17 @@ fn write_memory_chunks(
 /// its slot empty and succeeds doing nothing, while one the kernel left here
 /// is freed.
 ///
-/// Returns the bytes written, or `InvalidData` when the driver reports more
-/// than `chunk` holds.
+/// Returns the bytes written, `None` when the driver extended the file toward
+/// `offset` instead ([`take_extended`]) and the chunk is to be sent again, or
+/// `InvalidData` when the driver reports more than `chunk` holds.
 fn write_frame_chunk(
     file_cap: u64,
+    size: &AtomicU64,
     frame: &WriteFrame,
     offset: u64,
     chunk: &[u8],
     ipc_buf: *mut u64,
-) -> Result<usize, ChunkError>
+) -> Result<Option<usize>, ChunkError>
 {
     // SAFETY: the frame is mapped writable for one page at `frame.va()` and
     // used by this write alone; `chunk.len() <= PAGE_SIZE`.
@@ -1293,6 +1329,11 @@ fn write_frame_chunk(
             ChunkError::Settled(err)
         }
     })?;
+    if reply.label == fs_errors::EXTENDED
+    {
+        take_extended(&reply, offset, size).map_err(ChunkError::Settled)?;
+        return Ok(None);
+    }
     if reply.label != fs_errors::SUCCESS
     {
         return Err(ChunkError::Settled(map_fs_error(&reply)));
@@ -1305,7 +1346,7 @@ fn write_frame_chunk(
             "seraph fs: FS_WRITE_MEMORY reported more bytes than were sent",
         )));
     }
-    Ok(n)
+    Ok(Some(n))
 }
 
 /// Send `FS_CLOSE` on the open cap of every `File` not yet dropped, and of
@@ -1912,8 +1953,8 @@ impl NodeFile
         //
         // `FS_OPEN`, or the `FS_CREATE` that opens a new file, moves a copy
         // of this process's session cap with the node's driver, and a badged
-        // SEND on the release endpoint, to the driver, which keeps the SEND on this `File`'s open so its eviction
-        // worker can route cooperative `FS_RELEASE_MEMORY` back here.
+        // SEND on the release endpoint, to the driver, which keeps the SEND
+        // on this `File`'s open.
         // A refused open registers nothing with the release handler. Set up
         // before the file cap is resolved, so that a failure here creates
         // no file.
@@ -2060,7 +2101,16 @@ impl NodeFile
         {
             return self.read_inline(buf, pos, want);
         }
-        self.read_frame(buf, pos)
+        match self.read_frame(buf, pos)?
+        {
+            Some(n) => Ok(n),
+            // The driver lends no page now: the read goes on inline.
+            None =>
+            {
+                let want = want.min(READ_INLINE_THRESHOLD).min(PAGE_SIZE_USIZE - page_off);
+                self.read_inline(buf, pos, want)
+            }
+        }
     }
 
     fn read_inline(&self, buf: &mut [u8], pos: u64, want: usize) -> io::Result<usize>
@@ -2088,7 +2138,11 @@ impl NodeFile
         Ok(copy_len)
     }
 
-    fn read_frame(&self, buf: &mut [u8], pos: u64) -> io::Result<usize>
+    /// Read through the page `FS_READ_MEMORY` lends. `None` when the driver
+    /// refuses to lend one for want of memory (`OUT_OF_MEMORY`) or at a bound
+    /// (`LIMIT` of the session's node, `TOO_MANY_OPEN`): the page is this
+    /// process's to pay for, and an inline read needs none.
+    fn read_frame(&self, buf: &mut [u8], pos: u64) -> io::Result<Option<usize>>
     {
         let ipc_buf = crate::os::seraph::current_ipc_buf();
         let Some(cookie) = next_cookie()
@@ -2109,15 +2163,21 @@ impl NodeFile
             .map_err(|e| {
                 call_error(self.file_cap, e, "seraph fs: FS_READ_MEMORY ipc_call failed")
             })?;
-        if reply.label != fs_errors::SUCCESS
+        match reply.label
         {
-            return Err(map_fs_error(&reply));
+            fs_errors::SUCCESS =>
+            {}
+            fs_errors::OUT_OF_MEMORY | fs_errors::LIMIT | fs_errors::TOO_MANY_OPEN =>
+            {
+                return Ok(None);
+            }
+            _ => return Err(map_fs_error(&reply)),
         }
         let Some((memory_cap, memory_data_offset, bytes_valid)) =
             self.checked_frame_reply(&reply, cookie)?
         else
         {
-            return Ok(0);
+            return Ok(Some(0));
         };
 
         let range = self.map_frame(memory_cap, cookie)?;
@@ -2130,17 +2190,12 @@ impl NodeFile
             // SAFETY: VA is mapped read-only for one page and
             // `checked_frame_reply` holds `memory_data_offset + bytes_valid
             // <= PAGE_SIZE`, so `src + i` lies in the mapped page for every
-            // `i < copy_len <= bytes_valid`. The page is the driver's and
-            // another process may write it. The driver writes it in place only
-            // by write-through of the sectors it caches, which may include
-            // other files' or the FAT's sectors; it refills a released page
-            // only once no mapping but its own remains, so a copy that
-            // outlasts the release window never reads a refilled page, and
-            // this read's own bytes [memory_data_offset, + bytes_valid) are
-            // this file's. Volatile reads keep a concurrent
-            // driver write a defined read rather than a data race; a copy
-            // known to have outlasted the window is still discarded below,
-            // as defence in depth.
+            // `i < copy_len <= bytes_valid`. The driver holds the page too and
+            // can write it, though the protocol has it fill a page again only
+            // once no mapping but its own remains
+            // (services/fs/docs/fs-driver-protocol.md § Label 7): volatile
+            // reads keep a write that breaks that rule a defined read rather
+            // than a data race.
             *byte = unsafe { core::ptr::read_volatile(src.add(i)) };
         }
         // The copy is done: hand the mapping to the registry, where a driver
@@ -2153,10 +2208,9 @@ impl NodeFile
 
         // Unmap first (take_mapping is a no-op if the handler thread already
         // took the mapping on a forced release), then the proactive
-        // FS_RELEASE_MEMORY on the file cap, which clears the fs-side
-        // outstanding entry and drops the cache slot's refcount. In this
-        // order the driver finds the page mapped by itself alone when it next
-        // reuses the slot, and need not quarantine it.
+        // FS_RELEASE_MEMORY on the file cap, which gives the page back. In
+        // this order the driver finds the page mapped by itself alone and can
+        // fill it for the session's next read, with no call to memmgr.
         release_handler::release_one_local(self.entry.as_ref(), self.aspace, cookie);
         self.release_frame(cookie);
 
@@ -2173,7 +2227,7 @@ impl NodeFile
             ));
         }
         self.pos.fetch_add(copy_len as u64, Ordering::Relaxed);
-        Ok(copy_len)
+        Ok(Some(copy_len))
     }
 
     /// Reserve a page and map the read frame `memory_cap` read-only there,
@@ -2332,12 +2386,13 @@ impl NodeFile
         // the FS_WRITE IPC payload ceiling — see `WRITE_INLINE_THRESHOLD`.
         let n = if buf.len() <= WRITE_INLINE_THRESHOLD
         {
-            write_inline(self.file_cap, offset, buf, ipc_buf)?
+            write_inline(self.file_cap, &self.size, offset, buf, ipc_buf)?
         }
         else
         {
             write_memory_chunks(
                 self.file_cap,
+                &self.size,
                 &self.write_frame,
                 self.aspace,
                 self.memmgr_ep,
@@ -2445,7 +2500,7 @@ impl Drop for NodeFile
 
 /// Per-request correlation cookie for `FS_READ_MEMORY`: a random `u64` from the
 /// kernel entropy pool, redrawn off the reserved `0` value (the driver rejects
-/// cookie 0 as its outstanding-page `None` sentinel). Random rather than
+/// cookie 0, which names no page). Random rather than
 /// monotonic so the read-memory request count it would otherwise leak to the fs
 /// driver stays unguessable; the cookie is opaque and matched by value, never an
 /// index. Returns `None` if the entropy draw fails (a kernel-contract violation).

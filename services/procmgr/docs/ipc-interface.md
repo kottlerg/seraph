@@ -227,7 +227,7 @@ creates the child only from an object that verifies under that name
 - **One copy.** Once the child is registered with memmgr and its argv and env are copied, procmgr
   reads the object once, `[0, length)`, into frames it requests on the child's memmgr account
   and maps only in its own address space: a Memory cap's pages whole (`CREATE_PROCESS`), or a
-  file's cache pages one `FS_READ_MEMORY` at a time (`CREATE_FROM_FILE`). The cap's holder and
+  file's lent pages one `FS_READ_MEMORY` at a time (`CREATE_FROM_FILE`). The cap's holder and
   the file's server can still write their pages; they cannot write the copy. The child's budget
   therefore bounds an object's size, and its node must have room for the copy beside the child's
   own pages while it is created.
@@ -1069,11 +1069,11 @@ open, the session's last, so the server ends the session before it replies (fs-d
 Label 3) and the charge is back on the account before procmgr answers the request; it then releases
 the sub-node (`NODE_RELEASE`) and deletes its handle, which ends the session at the server's next
 sweep when the close did not reach it. The max is what one read costs on a file server that checks
-what it serves: on a driver, one page holds the session, its one open and the one page procmgr
-holds at a time; the view service, which checks each block of an app's file against its seal before
-it hands it over, also charges the open a page for each level of the file's hash tree (at most
-`objsig::app::tree::MAX_NODE_LEVELS`, 9) and the page each `FS_READ_MEMORY` copies a checked block
-into, of which procmgr holds one at a time
+what it serves: on every file server, one page records the session, its one open and the lent page
+procmgr holds, and the lent page itself is a second, of which procmgr holds one at a time; the view
+service, which checks each block of an app's file against its seal before it hands it over, also
+charges the open a page for each level of the file's hash tree (at most
+`objsig::app::tree::MAX_NODE_LEVELS`, 9)
 ([services/viewd/docs/apps.md](../../viewd/docs/apps.md) § Charging). procmgr sets the max because
 the node is not its own but the creator's, charged per read; it bounds what a server procmgr does
 not trust can charge the account for a read, and so what one read can take of the reserve, at most

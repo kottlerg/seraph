@@ -257,7 +257,9 @@ services/svctest/
         │                      #   `ns-client` and by std with no capability kept, and a walk
         │                      #   it never answers, ended at the caller's bound
         ├── fs_ipc.rs          # Raw `FS_*` IPC against vfsd and fatfs
-        ├── fs_opens.rs        # Per-open fatfs state: dead-open reclaim, close, eviction routing
+        ├── fs_opens.rs        # Per-open fatfs state: dead-open reclaim, close
+        ├── fs_lent_pages.rs   # The pages FS_READ_MEMORY lends: what they show, their bounds, no
+        │                      #   cache slot held
         ├── fs_sessions.rs     # fatfs sessions: charge on the client's node, LIMIT, return
         ├── fs_create_open.rs  # A create that opens its file in one request: no entry left at
         │                      #   the node's max; a create through a grant-less root refused
@@ -1420,7 +1422,12 @@ boot. The `fs_block_faults` phase spawns a fatfs of its own from `/system/servic
 procmgr, delivers it a block endpoint a thread of its own serves from a RAM FAT16 volume, and tears
 it down with `DESTROY_PROCESS`. Its first case checks from the block server's log of writes that a 4
 KiB `FS_WRITE_MEMORY` over consecutive clusters is one `BLK_WRITE_REGION` of its sectors, and that a
-run write the server drops fails the write and leaves the run's cached sectors as they were. A later
+run write the server drops fails the write and leaves the run's cached sectors as they were. Later
+cases drop the data write, the FAT link or the directory-entry write of an `FS_WRITE` that takes a
+cluster and read the volume's FAT: the cluster must be free again, unless the entry reached the
+device (the write then succeeds) or cannot be read back (the cluster stays claimed). An `FS_WRITE`
+far past a file's end must be answered `EXTENDED` until one request can fill the gap, and a block
+reply that carries a capability must fail the write that got it. A later
 case mounts a second driver on a volume the first one wrote and fails the read of a directory's
 sector: `NS_LOOKUP` and `NS_READDIR` must answer `IoError`, and `FS_REMOVE`, `FS_RENAME` and an
 `FS_CREATE` that opens an existing file `IO_ERROR`, never an absent name, the end of the listing, or
@@ -1439,9 +1446,10 @@ length is no multiple of a cache page's sectors, reads a file on the volume's la
 fill of the page holding those sectors reads up to the partition's end, past which the server
 refuses a request. The `fs_pressure_release` phase before it starts a fatfs the same way, reads a
 file twice, drives memmgr's level to `Low` and back as `memmgr_pressure` does, and checks from the
-block server's log of reads that the driver gave back every idle cache page but the one svctest
-still maps and the few it keeps, with its children's charge falling to match and memmgr's pool total
-unchanged. The `fs_run_fill` phase after it starts fatfs the same way four times on one volume: from
+block server's log of reads that the driver gave back every idle cache page but the few it keeps,
+with its children's charge falling to match and memmgr's pool total unchanged, and from the usage
+of the session's node that it gave back the page the session kept for its next read. The
+`fs_run_fill` phase after it starts fatfs the same way four times on one volume: from
 the block server's log of reads, a sequential `FS_READ_MEMORY` scan of a file fills runs of more
 than a page and at most `fat_parse::RUN_PAGES` pages, and a read off the sequence fills one page; a
 scan whose first run read the device fails is served by its page's own fill (a run of one page
@@ -1449,12 +1457,12 @@ through the run buffer's region), and later misses of the scan fill runs again; 
 chain cursor stands deep in the file reads the file's new bytes after a truncate and rewrite give
 the file the same first cluster and different later links. The FS, namespace, and procmgr phases
 read `/system/tests/data/test.txt` on the root volume; the FS phases also read the build-synthesised
-`/data/owners/svctest/large.bin`, which the `fs_eviction_routes_release_to_its_open` phase also
-holds open, and write their scratch files under `/data/owners/svctest/`; `fsbench`, spawned by the
-`fs_crossover_bench` phase, reads the build-synthesised `/system/tests/data/bench.bin` and creates,
-rewrites and removes the scratch file `/data/owners/svctest/fsbench-write.bin`. svctest's cwd is
-`/data/owners`. The vfsd unmount phases hold `/data/owners/svctest/large.bin` open twice across an
-unforced and a forced unmount of `/data/owners`, and a `stale-map-child` maps a cache page of it.
+`/data/owners/svctest/large.bin`, and write their scratch files under `/data/owners/svctest/`;
+`fsbench`, spawned by the `fs_crossover_bench` phase, reads the build-synthesised
+`/system/tests/data/bench.bin` and creates, rewrites and removes the scratch file
+`/data/owners/svctest/fsbench-write.bin`. svctest's cwd is `/data/owners`. The vfsd unmount phases
+hold `/data/owners/svctest/large.bin` open twice across an unforced and a forced unmount of
+`/data/owners`, and a `stale-map-child` maps a page a read of it lends.
 While the data partition is unmounted, `/data/owners` is vfsd's empty synthetic directory:
 `/data/owners/svctest` is not found, though the root volume of the services image carries a decoy
 copy of it, no spelling of the file's path that the root volume's FAT driver would match (another

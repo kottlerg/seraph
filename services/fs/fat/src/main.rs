@@ -33,7 +33,7 @@
 //! `file::Opens`). Per-open badges are minted by `FS_OPEN`, which a session
 //! cap must accompany (badge = `(open id, NamespaceRights)` with
 //! `namespace_protocol::OPEN_INSTANCE` set): each names one open made in that
-//! session, which holds that open's read-side memory caps and release SEND, and
+//! session, which holds the pages that open was lent and its release SEND, and
 //! resolves to its node for the stateless file ops. A session keeps one
 //! liveness Notification for all its opens, and ends, with them, once its
 //! client holds no copy of it (`fs_session::sessions::Sessions::sweep_sessions`), at the latest
@@ -72,13 +72,13 @@
 //! loop with an unbadged call on the service endpoint. The next dispatching
 //! thread, after its turn's reply, gives memmgr back the pages the cache holds
 //! idle but the few most recently used, which a miss evicts when memmgr
-//! refuses a page ([`cache::PageCache::release_idle_pages`]), and goes on
+//! refuses a page ([`cache::PageCache::release_idle_pages`]), and the page
+//! each session keeps for its next read (`Sessions::release_kept`), and goes on
 //! serving; the cache grows again on demand, within what memmgr grants. The
 //! service loop receives on the service endpoint, so a revocation of that
 //! endpoint ends the driver at its next receive.
 //!
-//! Helper start: the eviction worker, the pressure thread, the donation-end
-//! thread and the [`eviction::MAX_WATCHDOGS`] release watchdogs are each
+//! Helper start: the pressure thread and the donation-end thread are each
 //! spawned through `std::os::seraph::thread::BuilderExt::spawn_backed`,
 //! whose spawn returns only once the new thread has touched
 //! [`HELPER_STACK_TOUCH_BYTES`] of its demand-paged stack; `main` enters
@@ -102,9 +102,9 @@
 //! gone (`Sessions::close`).
 //!
 //! Cache coherence: writes go through write-through
-//! ([`cache::PageCache::write_run`]) so any outstanding
-//! `FS_READ_MEMORY` cap aliasing the same page observes new bytes
-//! immediately. FAT-entry mutations invalidate the per-`FatState`
+//! ([`cache::PageCache::write_run`]), so a read through any cap finds the
+//! bytes of the last write; a page `FS_READ_MEMORY` lent holds a copy, and
+//! keeps the bytes of its read. FAT-entry mutations invalidate the per-`FatState`
 //! private `cached_fat_sector` to prevent stale FAT chain walks.
 //! Crash window discussion lives in
 //! `services/fs/fat/docs/crash-safety.md`.
@@ -115,7 +115,6 @@ mod bpb;
 mod cache;
 mod charge;
 mod dir;
-mod eviction;
 mod fat;
 mod file;
 mod held;
@@ -124,9 +123,9 @@ use core::num::NonZeroU64;
 use std::os::seraph::thread::BuilderExt;
 use std::os::seraph::{MemoryPressure, StartupInfo, startup_info};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use alloc::{FatError, allocate_cluster};
+use alloc::{FatError, allocate_cluster, release_added};
 use backend::{FatfsBackend, NodeTable};
 use bpb::{FatState, MAX_SECTOR_SIZE};
 use cache::PageCache;
@@ -136,17 +135,17 @@ use dir::{
     find_in_directory, free_entry_data, insert_entry, remove_entry, update_entry_metadata,
     write_dot_entries,
 };
-use eviction::{EvictReq, EvictionState};
 use fat::{chain_next, next_cluster, read_file_data};
-use file::{Opens, OutstandingPage, ReadState};
+use fat_parse::file_write;
+use file::{Opens, ReadState};
 use fs_session::charged::PageWindow;
 use fs_session::donation::{spawn_donation_end_thread, take_sweep, wake_loop};
 use fs_session::endpoints::{
     ENDPOINTS_PER_SET, Endpoints, MAX_ENDPOINT_SETS, Refusal as EndpointRefusal, set_of, tag_of,
 };
+use fs_session::lent::{self, Lent, LentBytes};
 use fs_session::request::{
-    OpenRequest, Started, lock_with_held_room, record_open, request_session, start_session,
-    sweep_sessions,
+    OpenRequest, Started, lend_page, record_open, request_session, start_session, sweep_sessions,
 };
 use fs_session::sweep::SweepSchedule;
 use ipc::fs_labels::{EndpointOp, EndpointRequest};
@@ -247,35 +246,11 @@ fn main() -> !
     let window = || PageWindow::reserve(ram_pages, info.self_aspace);
 
     let nodes = NodeTable::new(ChargedPages::new(window(), charge_node));
-    let opens = Arc::new(Mutex::new(Opens::new(
-        window(),
-        ChargedPages::new(window(), charge_node),
-    )));
+    // A page a session keeps between reads goes back under memory pressure
+    // ([`release_under_pressure`]).
+    let opens =
+        Mutex::new(Opens::new(window(), ChargedPages::new(window(), charge_node)).keeping());
 
-    let eviction = Arc::new(EvictionState::new());
-
-    // Spawn the cache-pressure eviction worker. The worker owns
-    // outbound `FS_RELEASE_MEMORY` issuance, which it hands to the
-    // release watchdogs; main only enqueues. Spawn failure is
-    // process-fatal — without the worker, cache pressure cannot
-    // be relieved and reads degrade to permanent IO_ERROR once
-    // every slot is held.
-    {
-        let ev = eviction.clone();
-        let f = opens.clone();
-        if std::thread::Builder::new()
-            .name("fatfs-eviction-worker".into())
-            .spawn_backed::<HELPER_STACK_TOUCH_BYTES, _, _>(move || {
-                eviction::worker_loop(&ev, &f, cache)
-            })
-            .is_err()
-        {
-            std::os::seraph::log!(error: "eviction worker spawn failed");
-            setup_failed();
-        }
-    }
-
-    eviction::start_watchdogs();
     spawn_pressure_thread(caps.service);
     spawn_donation_end_thread::<HELPER_STACK_TOUCH_BYTES>("fatfs-donation-end", caps.service);
 
@@ -299,7 +274,6 @@ fn main() -> !
         dispatch: Mutex::new(Dispatch::new(nodes, endpoints)),
         opens,
         cache,
-        eviction,
         wake,
     });
 
@@ -321,8 +295,7 @@ fn setup_failed() -> !
 
 /// Bytes of stack each helper thread touches at its spawn, below the frame
 /// of its loop (module docs, Helper start): more than its waits, its wake
-/// call, a release's hand-off to a watchdog, a watchdog's call and a log line
-/// go down. Each helper's stack is demand-paged, and this lies within the
+/// call and a log line go down. Each helper's stack is demand-paged, and this lies within the
 /// stack's first demand chunk, which the thread's first instruction backs
 /// (`std::os::seraph::thread::MAX_STACK_TOUCH_BYTES`).
 const HELPER_STACK_TOUCH_BYTES: usize = 32 * 1024;
@@ -401,9 +374,9 @@ fn pressure_thread(wake: u64)
 
 /// Read memmgr's level again, since it can have recovered since the
 /// pressure thread's wake, and at `Low` or `Critical` give memmgr back the
-/// cache's idle pages. Run by a dispatching thread between turns
-/// ([`PageCache::release_idle_pages`]).
-fn release_under_pressure(cache: &PageCache, ipc_buf: *mut u64)
+/// cache's idle pages ([`PageCache::release_idle_pages`]) and the page each
+/// session keeps for its next read. Run by a dispatching thread between turns.
+fn release_under_pressure(opens: &Mutex<Opens>, cache: &PageCache, ipc_buf: *mut u64)
 {
     let Some(level @ (MemoryPressure::Low | MemoryPressure::Critical)) =
         std::os::seraph::memory_pressure()
@@ -411,6 +384,10 @@ fn release_under_pressure(cache: &PageCache, ipc_buf: *mut u64)
     {
         return;
     };
+    opens
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .release_kept();
     let released = cache.release_idle_pages(ipc_buf);
     std::os::seraph::log!("memory pressure {level:?}: {released} cache pages given back");
 }
@@ -599,10 +576,10 @@ struct Shared
     /// Taken by a dispatching thread for the whole of a request's turn (module
     /// docs, Dispatch).
     dispatch: Mutex<Box<Dispatch>>,
-    /// Shared with the eviction worker.
-    opens: Arc<Mutex<Opens>>,
+    /// Taken inside the driver lock, by the dispatching thread alone; the
+    /// session steps (`fs_session::request`) lock and unlock it themselves.
+    opens: Mutex<Opens>,
     cache: &'static PageCache,
-    eviction: Arc<EvictionState>,
     /// An unbadged `SEND` on the service endpoint, with which a receive
     /// thread whose request found the block device gone wakes the service loop
     /// to end the driver ([`set_loop`]).
@@ -694,7 +671,7 @@ fn service_loop(sh: &'static Shared, ipc_buf: *mut u64) -> !
         // SAFETY: ipc_buf is the registered IPC buffer page.
         let received = unsafe { next_request(ep.receive, &mut reply, ipc_buf) };
         let mut d = sh.lock();
-        settle_pending(&mut pending, &reply, &sh.opens, sh.cache);
+        settle_pending(&mut pending, &reply, &sh.opens);
         let msg = match received
         {
             Ok(msg) => msg,
@@ -714,10 +691,10 @@ fn service_loop(sh: &'static Shared, ipc_buf: *mut u64) -> !
 }
 
 /// The work a dispatching thread does after its turn's reply, under the
-/// driver lock: the eviction a full cache asked for, a session sweep the
-/// donation-end thread marked (module docs, Session end), and a release the
-/// pressure thread marked (module docs, Memory pressure). Each sends the
-/// thread's reply first, through `ep`, and settles its undo.
+/// driver lock: a session sweep the donation-end thread marked (module docs,
+/// Session end), and a release the pressure thread marked (module docs,
+/// Memory pressure). Each sends the thread's reply first, through `ep`, and
+/// settles its undo.
 fn between_turns(
     sh: &Shared,
     d: &mut Dispatch,
@@ -727,38 +704,19 @@ fn between_turns(
     ipc_buf: *mut u64,
 )
 {
-    let cache = sh.cache;
-    // The last request may have met a full cache on a path that does not
-    // hold the opens' lock (relieve_pressure).
-    if cache.take_pressure()
-    {
-        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        unsafe { reply.flush(ep.receive, ipc_buf) };
-        settle_pending(pending, reply, &sh.opens, cache);
-        let req = sh
-            .opens
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pick_eviction_candidate();
-        if let Some((open, page)) = req
-        {
-            sh.eviction
-                .enqueue(EvictReq::new(open, &OutstandingPage::from_held(page)));
-        }
-    }
     if take_sweep()
     {
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
         unsafe { reply.flush(ep.receive, ipc_buf) };
-        settle_pending(pending, reply, &sh.opens, cache);
-        sweep_sessions(&sh.opens, &mut d.sweeps, cache);
+        settle_pending(pending, reply, &sh.opens);
+        sweep_sessions(&sh.opens, &mut d.sweeps);
     }
     if RELEASE_PENDING.swap(false, Ordering::AcqRel)
     {
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
         unsafe { reply.flush(ep.receive, ipc_buf) };
-        settle_pending(pending, reply, &sh.opens, cache);
-        release_under_pressure(cache, ipc_buf);
+        settle_pending(pending, reply, &sh.opens);
+        release_under_pressure(&sh.opens, sh.cache, ipc_buf);
     }
 }
 
@@ -769,10 +727,11 @@ fn between_turns(
 /// reported it is not served, and neither is one whose caller left before the
 /// receive. A request that found the block device gone wakes the service
 /// loop, which ends the driver (module docs, Dispatch), and the thread ends.
-/// The set is never deleted while the driver runs, so its wait fails only
-/// when the thread is interrupted, which is waited out, or for good, which
-/// ends the driver (docs/ipc-design.md § Receive-Failure Policy): one thread's
-/// end alone would leave the set's endpoints unserved.
+/// A wait or a receive that fails goes to the guard, which paces the next one
+/// and ends the driver when the failure lasts (docs/ipc-design.md §
+/// Receive-Failure Policy): the set reports a waiting caller again at once,
+/// so a receive that keeps failing would otherwise spin. One thread's end
+/// alone would leave the set's endpoints unserved.
 fn set_loop(sh: &'static Shared, set: u64) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -795,7 +754,6 @@ fn set_loop(sh: &'static Shared, set: u64) -> !
                 continue;
             }
         };
-        guard.on_success();
         let mut d = sh.lock();
         let found = u16::try_from(token).ok().and_then(|slot| {
             d.endpoints.get(slot).map(|(_, held)| Ep {
@@ -810,16 +768,26 @@ fn set_loop(sh: &'static Shared, set: u64) -> !
             continue;
         };
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        let Ok(msg) = (unsafe { ipc::ipc_try_recv(ep.receive, ipc_buf) })
-        else
+        let msg = match unsafe { ipc::ipc_try_recv(ep.receive, ipc_buf) }
         {
-            continue;
+            Ok(msg) => msg,
+            // The caller left before the receive.
+            Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 => continue,
+            Err(e) =>
+            {
+                // With the lock free, as in the service loop: the guard
+                // sleeps, and at a wedge ends the driver.
+                drop(d);
+                guard.on_failure(e);
+                continue;
+            }
         };
+        guard.on_success();
         serve(&msg, ep, &mut d, sh, ipc_buf, &mut reply, &mut pending);
         // The slot sends alone, so the endpoint is not read.
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
         unsafe { reply.flush(ep.receive, ipc_buf) };
-        settle_pending(&mut pending, &reply, &sh.opens, sh.cache);
+        settle_pending(&mut pending, &reply, &sh.opens);
         if cache::device_gone()
         {
             // The service loop exits once it takes the lock: the lines this
@@ -856,14 +824,11 @@ fn set_loop(sh: &'static Shared, set: u64) -> !
 /// labels, the socket and FIFO ones, name nodes FAT cannot hold and are
 /// answered `UNKNOWN_OPCODE`.
 ///
-/// The opens are shared with the eviction worker via a `Mutex`. A turn takes
-/// that lock to resolve an open cap; `FS_SESSION` and `FS_OPEN` take it only
-/// around a sweep and their records' update, and release it for each memmgr
-/// call that takes a session a page; `FS_READ_MEMORY` releases it the same
-/// way before it holds it for the whole dispatch, as `FS_RELEASE_MEMORY` and
-/// `FS_CLOSE` do. A session page given back is returned to memmgr under the
-/// lock. Lock contention with the worker is only material during
-/// cache-pressure releases.
+/// A turn takes the opens' lock to resolve an open cap and around each
+/// change of their records, never across a call to memmgr that takes a
+/// session a page: the steps of `FS_SESSION`, `FS_OPEN` and
+/// `FS_READ_MEMORY` release it for that call (`fs_session::request`). A
+/// session page given back is returned to memmgr under the lock.
 #[expect(
     clippy::too_many_lines,
     reason = "one dispatch over every label the driver serves, each arm a call into its handler; \
@@ -881,7 +846,6 @@ fn serve(
 {
     let opens = &sh.opens;
     let cache = sh.cache;
-    let eviction = &*sh.eviction;
     // Logs the request when the turn ends, if it was held too long: ahead of
     // the reply when the handler left it for the next receive (`held`
     // module).
@@ -1039,27 +1003,27 @@ fn serve(
             handle_remove_node_cap(
                 node_id, admitted, state, nodes, cache, ipc_buf, reply, ep.receive,
             );
-            release_orphaned_open_files(nodes, opens, cache);
+            release_orphaned_open_files(nodes, opens);
         }
         (DriverOp::Rename, None) =>
         {
             handle_rename_node_cap(
                 node_id, admitted, state, nodes, cache, ipc_buf, reply, ep.receive,
             );
-            release_orphaned_open_files(nodes, opens, cache);
+            release_orphaned_open_files(nodes, opens);
         }
         (DriverOp::ReadMemory, Some(open)) =>
         {
             *pending = handle_read_memory_open_cap(
-                node_id, open, admitted, state, nodes, opens, cache, ipc_buf, eviction, reply,
+                node_id, open, admitted, state, nodes, opens, cache, ipc_buf, reply,
             )
             .map(|cookie| Undo::Page { open, cookie });
         }
         (DriverOp::ReleaseMemory, Some(open)) =>
         {
-            handle_release_memory_open_cap(open, admitted, opens, cache, reply);
+            handle_release_memory_open_cap(open, admitted, opens, reply);
         }
-        (DriverOp::Close, Some(open)) => handle_close_open_cap(open, opens, cache, reply),
+        (DriverOp::Close, Some(open)) => handle_close_open_cap(open, opens, reply),
         // A FAT volume holds no socket and no FIFO. The rest is never
         // reached: the table admits the service labels only on the un-badged
         // SEND, the open's own labels only on an open cap, and the session,
@@ -1282,7 +1246,7 @@ fn end_session_endpoint(
     sh.opens
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .end_sessions_on(tag_of(slot), sh.cache);
+        .end_sessions_on(tag_of(slot));
     ipc::fs_errors::SUCCESS
 }
 
@@ -1300,8 +1264,7 @@ fn drop_caps(caps: &[u64])
 
 /// `FS_READ` against a node cap or an open cap, `node_id` being the node
 /// either names. Resolves `node_id` against the `NodeTable` and reads from
-/// the FAT cluster chain. Inline reads touch no open: no outstanding pages,
-/// no release bookkeeping.
+/// the FAT cluster chain. Inline reads touch no open and lend no page.
 fn handle_read(
     node_id: NodeId,
     admitted: &Admitted<'_, DriverOp>,
@@ -1355,80 +1318,45 @@ fn handle_read(
     reply.set(answer);
 }
 
-/// `FS_READ_MEMORY` body, parameterised by the resolved node and the open
-/// the page is read for. `handle_read_memory_open_cap` checks both and
-/// delegates here for the cluster walk, cache acquisition, two-step cap
-/// derivation, and outstanding-page tracking on that open. The file's size
-/// and first cluster come from `node`, the node table's current view, so a
-/// write or truncate through any cap on the node is seen at once.
-///
-/// Returns the cookie of the page it handed the client, which the loop
-/// gives back if the reply is not delivered ([`Undo::Page`]); `None`
-/// when the reply hands over no page.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the read is one sequence (validate, resolve the sector, pin a cache page, mint and \
-              record the cap, reply) whose steps share the slot state"
-)]
+/// The page an `FS_READ_MEMORY` at `offset` of the file `node` lends the
+/// client of `open` under `cookie` (`fs_session::lent`), or `None` at or past
+/// the file's end: the cluster walk, the cache page the byte lies in, and the
+/// copy of the file's bytes in it. The file's size and first cluster come from
+/// `node`, the node table's current view, so a write or truncate through any
+/// cap on the node is seen at once. The `fs_errors` code to answer otherwise,
+/// nothing kept.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the request, its node and open, and each piece of driver state the memory-cap read \
-              touches (FAT state, opens, cache, block device, IPC buffer, eviction state)"
+    reason = "the read's node, open, offset and cookie, and each piece of driver state it touches \
+              (FAT state, opens, cache, IPC buffer)"
 )]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "the `reply` `IpcMessage`s (568 B each) of its eight reply paths and the builder's \
-              copy; on the 32 KiB main-thread stack of fatfs"
-)]
-fn read_memory_for_open(
-    admitted: &Admitted<'_, DriverOp>,
+fn lend_file_page(
     node: &backend::FatNode,
     open: OpenRef,
+    offset: u64,
+    cookie: u64,
     state: &mut FatState,
-    opens: &mut Opens,
+    opens: &Mutex<Opens>,
     cache: &PageCache,
     ipc_buf: *mut u64,
-    eviction: &EvictionState,
-    reply: &mut Reply,
-) -> Option<u64>
+) -> Result<Option<Lent>, u64>
 {
-    // Cookie 0, which the decoder refuses, is the OutstandingPage::None
-    // sentinel.
-    let (offset, cookie) = match driver::decode_read_memory(admitted)
-    {
-        Ok(asked) => asked,
-        Err(code) =>
-        {
-            reply_err(code, reply);
-            return None;
-        }
-    };
-
     let Some(left_in_file) = u64::from(node.size).checked_sub(offset).filter(|&n| n > 0)
     else
     {
-        // EOF: zero bytes valid, no cap.
-        let answer = IpcMessage::builder(ipc::fs_errors::SUCCESS)
-            .word(0, 0)
-            .word(1, cookie)
-            .build();
-        reply.set(answer);
-        return None;
+        return Ok(None);
     };
 
     // A non-empty file's first cluster comes from its directory entry,
     // untrusted on-disk input; one outside the data region is corrupt.
-    let Some(pos) = state
+    let pos = state
         .file_position(offset)
         .filter(|_| state.is_data_cluster(node.cluster))
-    else
-    {
-        reply_err(ipc::fs_errors::IO_ERROR, reply);
-        return None;
-    };
+        .ok_or(ipc::fs_errors::IO_ERROR)?;
+    let lock = || opens.lock().unwrap_or_else(PoisonError::into_inner);
     // Walk the cluster chain to find the sector at `offset`, from the open's
     // cursor when it still serves (storage-layout.md, Open table).
-    let read_state = ReadState::of(opens, open);
+    let read_state = ReadState::of(&lock(), open);
     let (walked, mut cluster) = fat_parse::walk_start(
         read_state.and_then(|s| s.cursor),
         state.chain_epoch,
@@ -1439,53 +1367,35 @@ fn read_memory_for_open(
     // `u32::MAX / cluster_size` steps even on a cyclic chain.
     for _ in walked..pos.cluster_index
     {
-        if let Some(c) = next_cluster(state, cluster, cache, ipc_buf)
-        {
-            cluster = c;
-        }
-        else
-        {
-            // A FAT sector read that met a full cache fails the walk.
-            relieve_pressure(opens, cache, eviction);
-            reply_err(ipc::fs_errors::IO_ERROR, reply);
-            return None;
-        }
+        cluster = next_cluster(state, cluster, cache, ipc_buf).ok_or(ipc::fs_errors::IO_ERROR)?;
     }
-    let cursor = fat_parse::ChainCursor {
-        epoch: state.chain_epoch,
-        first_cluster: node.cluster,
-        cluster_index: pos.cluster_index,
-        cluster,
-    };
     // The cursor is where the open's read stands from here; the read
     // continues a sequential scan when `offset` is where its last read ended.
     let read_state = ReadState {
-        cursor: Some(cursor),
+        cursor: Some(fat_parse::ChainCursor {
+            epoch: state.chain_epoch,
+            first_cluster: node.cluster,
+            cluster_index: pos.cluster_index,
+            cluster,
+        }),
         ..read_state.unwrap_or_default()
     };
-    let sequential = opens.write_state(open, read_state.words()) && read_state.next_read == offset;
+    let sequential = lock().write_state(open, read_state.words()) && read_state.next_read == offset;
     let sector = u64::from(
         state
             .cluster_to_sector(cluster)
             .saturating_add(pos.sector_in_cluster),
     );
-    // The file's byte at `offset` lives at memory-cap offset
-    // `sector_offset + offset_in_sector` within the returned slot: the
-    // sector's place in its page, then the byte's in its sector. For sector-
-    // and page-aligned data areas the sector term folds to zero; for
-    // misaligned data areas (data area starting mid-page) it is non-zero on
-    // the page boundary. The sector lies inside its page, so the byte does
-    // and the page holds at least one byte from it; the check only keeps
-    // the arithmetic total.
+    // The file's byte at `offset` lies at the sector's place in its cache
+    // page, then the byte's in its sector. The sector term is non-zero for
+    // a sector that starts no page. The sector lies inside its page, so the
+    // byte does and the page holds at least one byte from it; the check only
+    // keeps the arithmetic total.
     let (page_base, sector_offset) = cache.page_of(sector);
-    let Some((memory_data_offset, page_left)) = sector_offset
+    let (at, page_left) = sector_offset
         .checked_add(pos.offset_in_sector as u64)
-        .and_then(|off| Some((off, PAGE_SIZE.checked_sub(off).filter(|&n| n > 0)?)))
-    else
-    {
-        reply_err(ipc::fs_errors::IO_ERROR, reply);
-        return None;
-    };
+        .and_then(|at| Some((at, PAGE_SIZE.checked_sub(at).filter(|&n| n > 0)?)))
+        .ok_or(ipc::fs_errors::IO_ERROR)?;
 
     // A sequential scan that misses fills a run of the pages it reads next
     // (storage-layout.md, Page cache); sizing the run walks the chain, so
@@ -1509,85 +1419,39 @@ fn read_memory_for_open(
     {
         1
     };
-    let Some(slot_idx) = cache.acquire_page_run(page_base, run, ipc_buf)
-    else
-    {
-        // Cache pressure, when every slot is held by an outstanding page:
-        // the client retries this read on IO_ERROR.
-        relieve_pressure(opens, cache, eviction);
-        reply.set_status(ipc::fs_errors::IO_ERROR);
-        return None;
+    let slot = cache
+        .acquire_page_run(page_base, run, ipc_buf)
+        .ok_or(ipc::fs_errors::IO_ERROR)?;
+    // The bytes of the file the cache page holds from `at`: up to the file's
+    // end, the cluster's, since the next cluster of the chain can lie
+    // anywhere, and the page's. The page's other bytes are not the file's to
+    // show, so they are not copied and the lent page holds zeros there. None
+    // of the bounds is the file's: the client reads on with further calls.
+    let bytes = LentBytes {
+        at,
+        len: left_in_file.min(pos.left_in_cluster).min(page_left),
     };
-    let slot_cap = cache.slot_memory_cap(slot_idx);
-    if slot_cap == 0
+    let lent = lend_page(open, cookie, opens, cache, |page| {
+        let run = usize::try_from(bytes.at)
+            .ok()
+            .zip(usize::try_from(bytes.len).ok())
+            .and_then(|(at, len)| Some((at, page.bytes_mut().get_mut(at..at.checked_add(len)?)?)));
+        let copied = run.is_some_and(|(at, out)| cache.copy_out(slot, at, out));
+        copied
+            .then_some(Some(bytes))
+            .ok_or(ipc::fs_errors::IO_ERROR)
+    });
+    cache.release_slot(slot);
+    if matches!(lent, Ok(Some(_)))
     {
-        cache.release_slot(slot_idx);
-        reply.set_status(ipc::fs_errors::IO_ERROR);
-        return None;
+        let read_state = ReadState {
+            // Below the `u32` file size, so it never saturates.
+            next_read: offset.saturating_add(bytes.len),
+            ..read_state
+        };
+        lock().write_state(open, read_state.words());
     }
-
-    let Ok(ancestor) = syscall::cap_derive(slot_cap, RIGHTS_MEM_MAP)
-    else
-    {
-        cache.release_slot(slot_idx);
-        reply.set_status(ipc::fs_errors::IO_ERROR);
-        return None;
-    };
-    let Ok(child) = syscall::cap_derive(ancestor, RIGHTS_MEM_MAP)
-    else
-    {
-        let _ = syscall::cap_delete(ancestor);
-        cache.release_slot(slot_idx);
-        reply.set_status(ipc::fs_errors::IO_ERROR);
-        return None;
-    };
-
-    // From here the client may map the page; the slot is reused only once
-    // that mapping is gone (cache module docs § Reuse of a page a client
-    // mapped).
-    cache.mark_exposed(slot_idx);
-    let entry = OutstandingPage {
-        cookie,
-        slot_idx,
-        ancestor_cap: ancestor,
-        eviction_queued: false,
-    };
-    // bytes_valid is bounded by:
-    //   - file end:    file_size - offset
-    //   - one cluster: cluster_size - offset_in_cluster
-    //                  (we only read sectors from one cluster per call)
-    //   - memory-cap tail:  PAGE_SIZE - memory_data_offset
-    //                  (bytes before memory_data_offset belong to other files
-    //                   or the previous cluster's leftover sectors)
-    // None bounds a file: the client reads on with further calls.
-    let bytes_valid = left_in_file.min(pos.left_in_cluster).min(page_left);
-    let ceiling = cache.slot_ceiling();
-    // Below the `u32` file size, so it never saturates.
-    let next_read = offset.saturating_add(bytes_valid);
-    let read_state = ReadState {
-        next_read,
-        ..read_state
-    };
-    if !opens.track(open, entry.held(), ceiling, read_state.words())
-    {
-        let _ = syscall::cap_delete(child);
-        let _ = syscall::cap_delete(ancestor);
-        cache.release_slot(slot_idx);
-        reply.set_status(ipc::fs_errors::TOO_MANY_OPEN);
-        return None;
-    }
-
-    let answer = IpcMessage::builder(ipc::fs_errors::SUCCESS)
-        .word(0, bytes_valid)
-        .word(1, cookie)
-        .word(2, memory_data_offset)
-        .cap(child)
-        .build();
-    // A reply the client's `CSpace` cannot take leaves the child cap here,
-    // and the send deletes it; the loop then gives the page back
-    // ([`Undo::Page`]).
-    reply.set_or_delete_caps(answer);
-    Some(cookie)
+    lent
 }
 
 /// Where a memory-cap read's sector lies, for sizing its run fill
@@ -1640,25 +1504,6 @@ fn read_run_pages(
         bps,
     );
     fat_parse::run_pages(read.page_base, chain_end.min(file_end), spp, max_pages)
-}
-
-/// When a page acquisition found every cache slot held since the last check
-/// ([`PageCache::take_pressure`]), queue one held page for eviction
-/// ([`Opens::pick_eviction_candidate`]): the eviction worker frees its slot
-/// within `eviction::RELEASE_TIMEOUT_MS`, and the client retries the request
-/// it was answered `IO_ERROR`. Called before the reply on the memory-cap read
-/// path, and before each receive for every other path that reads through the
-/// cache (FAT walks, directory reads, inline reads). `None` from the pick
-/// means every held page is queued already, or none is held (then the
-/// acquisition's failure is a cache-state bug rather than client-held
-/// pressure).
-fn relieve_pressure(opens: &mut Opens, cache: &PageCache, eviction: &EvictionState)
-{
-    if cache.take_pressure()
-        && let Some((open, page)) = opens.pick_eviction_candidate()
-    {
-        eviction.enqueue(EvictReq::new(open, &OutstandingPage::from_held(page)));
-    }
 }
 
 /// `FS_SESSION` against a node cap (services/fs/docs/fs-driver-protocol.md
@@ -1803,7 +1648,7 @@ fn open_in_session(
         opens
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .close(OpenRef(id), cache);
+            .close(OpenRef(id));
         reply_err(ipc::fs_errors::IO_ERROR, reply);
         return None;
     };
@@ -1825,9 +1670,7 @@ fn open_in_session(
 /// and exits the process; a refused unmount leaves its refusal in `reply`,
 /// for the loop's next receive, and returns `false`. The
 /// dispatching thread runs this between requests, so no request of this driver
-/// is in flight, as it holds the driver lock; the eviction worker finds the opens gone when it
-/// next takes
-/// their lock.
+/// is in flight, as it holds the driver lock.
 fn handle_unmount(
     admitted: &Admitted<'_, DriverOp>,
     state: &mut FatState,
@@ -1838,7 +1681,7 @@ fn handle_unmount(
 ) -> bool
 {
     let mut opens_g = opens.lock().unwrap_or_else(PoisonError::into_inner);
-    opens_g.sweep_sessions(cache);
+    opens_g.sweep_sessions();
     let live = opens_g.live_opens();
     if live != 0 && admitted.label() & fs_labels::UNMOUNT_FORCE == 0
     {
@@ -1850,7 +1693,7 @@ fn handle_unmount(
         );
         return false;
     }
-    opens_g.release_all(cache);
+    opens_g.release_all();
     drop(opens_g);
     if state.fat_size != 0
     {
@@ -1862,12 +1705,15 @@ fn handle_unmount(
     true
 }
 
-/// `FS_READ_MEMORY` against an open cap: the page is tracked
-/// on that open and its cooperative release goes to that open's release SEND. Delegates
-/// to [`read_memory_for_open`].
+/// `FS_READ_MEMORY` against an open cap: lend the client the page of the file
+/// [`lend_file_page`] copies, held on the open under the request's cookie.
+///
+/// Returns the cookie of the page the reply hands over, which the loop gives
+/// back if the reply is not delivered ([`Undo::Page`]); `None` when the reply
+/// hands over no page.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the request, its node and open, plus the driver state `read_memory_for_open` needs, \
+    reason = "the request, its node and open, plus the driver state `lend_file_page` needs, \
               which this handler forwards"
 )]
 fn handle_read_memory_open_cap(
@@ -1879,57 +1725,39 @@ fn handle_read_memory_open_cap(
     opens: &Mutex<Opens>,
     cache: &PageCache,
     ipc_buf: *mut u64,
-    eviction: &EvictionState,
     reply: &mut Reply,
 ) -> Option<u64>
 {
-    // The read takes general slots for its page's ancestor and, in a
-    // session, its record's page: top the CSpace up first, as FS_SESSION and
-    // FS_OPEN do, since the pages outstanding across opens, each open bounded
-    // alone by the slot ceiling, can outnumber the per-slot ancestors the
-    // funding counts.
-    if !cache.fund_run_time_headroom(startup_info().self_cspace)
+    let live = opens
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .node(open)
+        .is_some();
+    let node = nodes
+        .get(node_id)
+        .filter(|node| live && node.kind == NodeKind::File)
+        .ok_or(ipc::fs_errors::INVALID_BADGE);
+    let read = node.and_then(|node| {
+        let (offset, cookie) = driver::decode_read_memory(admitted)?;
+        lend_file_page(&node, open, offset, cookie, state, opens, cache, ipc_buf)
+            .map(|page| (cookie, page))
+    });
+    match read
     {
-        reply_err(ipc::fs_errors::TOO_MANY_OPEN, reply);
-        return None;
-    }
-    // Make room for the record of the page first, taking the session a page
-    // with the lock released, and read under the lock the room was found
-    // under: the eviction worker, which holds that lock alone, could otherwise
-    // take a held page off and the room's page with it.
-    let mut opens_g = match lock_with_held_room(open, opens)
-    {
-        Ok(locked) => locked,
+        Ok((cookie, page)) =>
+        {
+            // A reply the client's `CSpace` cannot take leaves the client's
+            // cap here, and the send deletes it; the loop then gives the page
+            // back ([`Undo::Page`]).
+            reply.set_or_delete_caps(lent::reply(cookie, page));
+            page.map(|_| cookie)
+        }
         Err(code) =>
         {
             reply_err(code, reply);
-            return None;
+            None
         }
-    };
-    let Some(node) = nodes.get(node_id)
-    else
-    {
-        reply_err(ipc::fs_errors::INVALID_BADGE, reply);
-        return None;
-    };
-    if node.kind != NodeKind::File || opens_g.node(open).is_none()
-    {
-        reply_err(ipc::fs_errors::INVALID_BADGE, reply);
-        return None;
     }
-    let read = read_memory_for_open(
-        admitted,
-        &node,
-        open,
-        state,
-        &mut opens_g,
-        cache,
-        ipc_buf,
-        eviction,
-        reply,
-    );
-    drop(opens_g);
-    read
 }
 
 /// Reply `code` to a request the gate admitted, holding none of the caps it
@@ -1955,21 +1783,20 @@ fn reply_dropping_caps(admitted: &Admitted<'_, DriverOp>, code: u64, reply: &mut
     reply.set_or_delete_caps(builder.build());
 }
 
-/// `FS_RELEASE_MEMORY` against an open cap: drop the open's outstanding
-/// page `data[0]` names. A cookie matching no page of the open is a no-op
+/// `FS_RELEASE_MEMORY` against an open cap: take back the page `data[0]`
+/// names, lent to the open. A cookie matching no page of the open is a no-op
 /// success (release is idempotent); a closed open is `INVALID_BADGE`.
 fn handle_release_memory_open_cap(
     open: OpenRef,
     admitted: &Admitted<'_, DriverOp>,
     opens: &Mutex<Opens>,
-    cache: &PageCache,
     reply: &mut Reply,
 )
 {
     let released = opens
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .release_held(open, admitted.word(0), cache);
+        .release_held(open, admitted.word(0));
     let code = if released
     {
         ipc::fs_errors::SUCCESS
@@ -1982,16 +1809,16 @@ fn handle_release_memory_open_cap(
 }
 
 /// `FS_CLOSE` against an open cap: remove the open, which retires its
-/// identifier, and release its pages and release SEND. Other opens of the
+/// identifier, and take back its pages and its release SEND. Other opens of the
 /// node are untouched, and the node lives until its entry is removed
 /// ([`NodeTable`]); a session lives on with its other opens. The kernel-side
 /// cap reference is dropped by the caller's paired `cap_delete`.
-fn handle_close_open_cap(open: OpenRef, opens: &Mutex<Opens>, cache: &PageCache, reply: &mut Reply)
+fn handle_close_open_cap(open: OpenRef, opens: &Mutex<Opens>, reply: &mut Reply)
 {
     let closed = opens
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .close(open, cache);
+        .close(open);
     let code = if closed
     {
         ipc::fs_errors::SUCCESS
@@ -2004,9 +1831,8 @@ fn handle_close_open_cap(open: OpenRef, opens: &Mutex<Opens>, cache: &PageCache,
 }
 
 /// Release every open of the node an `FS_REMOVE` or
-/// `FS_RENAME` freed ([`NodeTable::take_orphaned_node`]), under the opens'
-/// lock the eviction worker shares.
-fn release_orphaned_open_files(nodes: &mut NodeTable, opens: &Mutex<Opens>, cache: &PageCache)
+/// `FS_RENAME` freed ([`NodeTable::take_orphaned_node`]).
+fn release_orphaned_open_files(nodes: &mut NodeTable, opens: &Mutex<Opens>)
 {
     let Some(node_id) = nodes.take_orphaned_node()
     else
@@ -2016,7 +1842,7 @@ fn release_orphaned_open_files(nodes: &mut NodeTable, opens: &Mutex<Opens>, cach
     opens
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .close_node(node_id, cache);
+        .close_node(node_id);
 }
 
 // ── Write / mutation handlers ──────────────────────────────────────────────
@@ -2086,12 +1912,7 @@ enum Undo
 /// the sessions or give pages back between the reply and its undo. An undo
 /// does nothing for what has gone meanwhile: ids of opens and sessions are
 /// never used again, and a page is looked up by its cookie in its own open.
-fn settle_pending(
-    pending: &mut Option<Undo>,
-    reply: &Reply,
-    opens: &Mutex<Opens>,
-    cache: &PageCache,
-)
+fn settle_pending(pending: &mut Option<Undo>, reply: &Reply, opens: &Mutex<Opens>)
 {
     if reply.is_set()
     {
@@ -2111,15 +1932,15 @@ fn settle_pending(
     {
         Undo::Page { open, cookie } =>
         {
-            opens_g.release_held(open, cookie, cache);
+            opens_g.release_held(open, cookie);
         }
         Undo::Open(open) =>
         {
-            opens_g.close(open, cache);
+            opens_g.close(open);
         }
         Undo::Session(id) =>
         {
-            opens_g.end_session_by_id(id, cache);
+            opens_g.end_session_by_id(id);
         }
     }
 }
@@ -2185,28 +2006,96 @@ fn resolve_dir_cluster(node_id: NodeId, state: &FatState, nodes: &NodeTable) -> 
     Ok(node.cluster)
 }
 
-/// Common cluster-walk-and-write engine used by `FS_WRITE` and
-/// `FS_WRITE_MEMORY`. Walks the file's cluster chain from `offset`, or
-/// from the file's old size when that is lower, allocating new clusters as
-/// needed, and writes zeros up to `offset`, then `data`, in runs of
-/// contiguous sectors of at most a page, one block write each, through
-/// [`PageCache::write_run`] (read-modify-write for a sector holding old
-/// bytes of the file the write leaves, [`fat_parse::sector_write`]; the
-/// sector walk is [`fat_parse::file_write::write_range`]). Returns the
-/// file's (possibly-updated) first cluster and its new size.
+/// What a file write left ([`write_file`]).
+enum WriteOutcome
+{
+    /// The payload is in the file.
+    Whole,
+    /// The payload lies farther past the file's end than one write fills
+    /// ([`file_write::GAP_MAX`]): the file is that much longer, now
+    /// of this size, and holds nothing of the payload.
+    Extended(u32),
+}
+
+/// The write `FS_WRITE` and `FS_WRITE_MEMORY` make: `data` at `offset` of the
+/// file `node`, whose id is `node_id`. The sectors and the chain are
+/// [`write_file_bytes`]'s; then the file's directory entry and its node take
+/// the new first cluster and size. When the entry cannot take them, the
+/// clusters the write allocated are given back, unless the device may hold the
+/// entry that names them ([`dir::UpdateFailure::entry_may_be_new`]): they then
+/// stay claimed (services/fs/fat/docs/crash-safety.md § Write ordering).
 ///
-/// The chain is extended only at its end-of-chain marker: a failed FAT
-/// read or a corrupt link is an error, never a place to link a new
-/// cluster (which would cut the chain's tail off).
+/// # Errors
+/// The `fs_errors` code to reply.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the file's node, the write's place and bytes, and the driver state it writes through, \
+              which fatfs passes unbundled throughout"
+)]
+fn write_file(
+    node_id: NodeId,
+    node: &backend::FatNode,
+    offset: u64,
+    data: &[u8],
+    state: &mut FatState,
+    nodes: &mut NodeTable,
+    cache: &PageCache,
+    ipc_buf: *mut u64,
+) -> Result<WriteOutcome, u64>
+{
+    let written = write_file_bytes(node.cluster, node.size, offset, data, state, cache, ipc_buf)
+        .map_err(FatError::fs_code)?;
+    let cluster = written.first_cluster.unwrap_or(0);
+    // The write ends within `u32::MAX`, as `write_file_bytes` checked.
+    let size = u32::try_from(written.size).map_err(|_| FatError::FileTooLarge.fs_code())?;
+    if (cluster != node.cluster || size != node.size) && node.loc.sector_lba != 0
+    {
+        if let Err(failure) = update_entry_metadata(node.loc, cluster, size, cache, ipc_buf)
+        {
+            if let Some(added) = written.added
+                && !failure.entry_may_be_new
+            {
+                release_added(state, added, cache, ipc_buf);
+            }
+            return Err(failure.error.fs_code());
+        }
+        nodes.update_size_and_cluster(node_id, cluster, size);
+    }
+    Ok(
+        if written.whole
+        {
+            WriteOutcome::Whole
+        }
+        else
+        {
+            WriteOutcome::Extended(size)
+        },
+    )
+}
+
+/// The bytes of a file write, through [`file_write::write_range`]:
+/// from `offset`, or from the file's old size when that is lower, zeros up to
+/// `offset`, then `data`, in runs of contiguous sectors of at most a page,
+/// one block write each, through [`PageCache::write_run`]. The gap below
+/// `offset` is written as zeros because the clusters and sectors it covers may
+/// hold an earlier owner's bytes, and every byte below the new size must read
+/// as written or as zero (services/fs/docs/fs-driver-protocol.md § Label 4:
+/// `FS_WRITE`). A gap past what one write fills leaves `data` unwritten.
+///
+/// The chain is extended only at its end-of-chain marker, past the clusters
+/// the old size needs: a failed FAT read, a corrupt link, or a chain the size
+/// runs past is an error, never a place to link a new cluster. A failed write
+/// gives back the clusters it allocated.
 ///
 /// # Errors
 /// [`FatError::FileTooLarge`] when the write would end past `u32::MAX`
 /// bytes, the largest size a FAT directory entry records, checked before
 /// any cluster is allocated; [`FatError::Corrupt`] when the file's first
-/// cluster or a chain link lies outside the data region; otherwise the
-/// errors of [`allocate_cluster`], [`FatError::Io`] for a failed FAT or
-/// data sector read or write, and [`FatError::NoMemory`] when the heap
-/// cannot hold the write's run buffer.
+/// cluster or a chain link lies outside the data region, or the chain ends
+/// before the clusters the old size needs; otherwise the errors of
+/// [`allocate_cluster`], [`FatError::Io`] for a failed FAT or data sector read
+/// or write, and [`FatError::NoMemory`] when the heap cannot hold the write's
+/// run buffer.
 fn write_file_bytes(
     start_cluster: u32,
     file_size: u32,
@@ -2215,61 +2104,31 @@ fn write_file_bytes(
     state: &mut FatState,
     cache: &PageCache,
     ipc_buf: *mut u64,
-) -> Result<(u32, u32), FatError>
+) -> Result<file_write::Written, FatError>
 {
-    if data.is_empty()
-    {
-        return Ok((start_cluster, file_size));
-    }
-    // The client chooses `offset`: bound the end before the walk below
-    // allocates one cluster per index up to it.
-    let end = offset
+    offset
         .checked_add(data.len() as u64)
         .and_then(|end| u32::try_from(end).ok())
         .ok_or(FatError::FileTooLarge)?;
-
-    // Bootstrap: if the file currently holds no chain (size 0 / cluster
-    // 0), allocate the first cluster now.
-    let mut chain_head = start_cluster;
-    if chain_head < 2
+    // The first cluster comes from the directory entry, untrusted on-disk
+    // input; 0 there means the file has no chain.
+    let first_cluster = (start_cluster != 0).then_some(start_cluster);
+    if first_cluster.is_some_and(|first| !state.is_data_cluster(first))
     {
-        chain_head = allocate_cluster(state, None, cache, ipc_buf)?;
-    }
-    else if !state.is_data_cluster(chain_head)
-    {
-        // The first cluster comes from the directory entry, untrusted
-        // on-disk input.
         return Err(FatError::Corrupt);
-    }
-
-    // A write past the file's end writes the gap between the old end and
-    // `offset` as zeros, in the same pass as the payload: the clusters and
-    // sectors it covers may hold an earlier owner's bytes, and every byte
-    // below the new size must read as written or as zero
-    // (services/fs/docs/fs-driver-protocol.md § Label 4: `FS_WRITE`).
-    let start = offset.min(u64::from(file_size));
-    let mut cluster = chain_head;
-    let first = state.file_position(start).ok_or(FatError::Corrupt)?;
-
-    // Walk to the cluster holding `start`. When we hit EOC, the current
-    // `cluster` is the terminal one — `allocate_cluster(Some(cluster))`
-    // links the new cluster after it. `end` fits a `u32`, so the walk ends
-    // within `u32::MAX / cluster_size` steps even on a cyclic chain.
-    for _ in 0..first.cluster_index
-    {
-        cluster = next_or_new_cluster(state, cluster, cache, ipc_buf)?;
     }
 
     // The run buffer: a page, the most one run write carries
     // (`PageCache::write_run`). Heap-allocated to keep the write-path frame
     // within the default 32 KiB stack envelope when release LTO inlines the
-    // nested helpers.
+    // nested helpers, and taken before the write allocates a cluster.
     let mut run = bpb::zeroed(PAGE_BYTES)?;
-    let geometry = fat_parse::file_write::Geometry {
+    let geometry = file_write::Geometry {
         sectors_per_cluster: state.sectors_per_cluster,
         bytes_per_sector: state.bytes_per_sector,
     };
-    let write = fat_parse::file_write::FileWrite {
+    let write = file_write::FileWrite {
+        first_cluster,
         offset,
         old_size: u64::from(file_size),
         data,
@@ -2279,39 +2138,18 @@ fn write_file_bytes(
         cache,
         ipc_buf,
     };
-    fat_parse::file_write::write_range(&mut io, geometry, cluster, &write, &mut run).map_err(
-        |e| match e
-        {
-            fat_parse::file_write::WriteError::Geometry => FatError::Corrupt,
-            fat_parse::file_write::WriteError::Io(e) => e,
-        },
-    )?;
-
-    let new_size = file_size.max(end);
-    Ok((chain_head, new_size))
-}
-
-/// The cluster after `cluster` in its chain, or a cluster allocated and
-/// linked after it when `cluster` ends the chain.
-///
-/// # Errors
-/// As [`chain_next`] and [`allocate_cluster`].
-fn next_or_new_cluster(
-    state: &mut FatState,
-    cluster: u32,
-    cache: &PageCache,
-    ipc_buf: *mut u64,
-) -> Result<u32, FatError>
-{
-    match chain_next(state, cluster, cache, ipc_buf)?
+    // Each cluster is reached once, by its index below `end`, which fits a
+    // `u32`, so the walk ends within `u32::MAX / cluster_size` steps even on a
+    // cyclic chain.
+    file_write::write_range(&mut io, geometry, &write, &mut run).map_err(|e| match e
     {
-        Some(next) => Ok(next),
-        None => allocate_cluster(state, Some(cluster), cache, ipc_buf),
-    }
+        file_write::WriteError::Geometry | file_write::WriteError::ShortChain => FatError::Corrupt,
+        file_write::WriteError::Io(e) => e,
+    })
 }
 
 /// The driver's side of a file write's sector walk
-/// ([`fat_parse::file_write::write_range`]): the chain and the allocator
+/// ([`file_write::write_range`]): the chain and the allocator
 /// through `state`, the sectors through the page cache.
 struct CacheIo<'s>
 {
@@ -2320,13 +2158,23 @@ struct CacheIo<'s>
     ipc_buf: *mut u64,
 }
 
-impl fat_parse::file_write::SectorIo for CacheIo<'_>
+impl file_write::SectorIo for CacheIo<'_>
 {
     type Error = FatError;
 
-    fn next_cluster(&mut self, cluster: u32) -> Result<u32, FatError>
+    fn next_cluster(&mut self, cluster: u32) -> Result<Option<u32>, FatError>
     {
-        next_or_new_cluster(self.state, cluster, self.cache, self.ipc_buf)
+        chain_next(self.state, cluster, self.cache, self.ipc_buf)
+    }
+
+    fn allocate(&mut self, last: Option<u32>) -> Result<u32, FatError>
+    {
+        allocate_cluster(self.state, last, self.cache, self.ipc_buf)
+    }
+
+    fn release(&mut self, added: file_write::Added)
+    {
+        release_added(self.state, added, self.cache, self.ipc_buf);
     }
 
     fn cluster_sector(&self, cluster: u32) -> u64
@@ -2387,38 +2235,27 @@ fn handle_write(
         }
     };
 
-    let (new_cluster, new_size) = match write_file_bytes(
-        node.cluster,
-        node.size,
-        offset,
-        payload,
-        state,
-        cache,
-        ipc_buf,
+    match write_file(
+        node_id, &node, offset, payload, state, nodes, cache, ipc_buf,
     )
     {
-        Ok(r) => r,
-        Err(e) =>
-        {
-            reply_err(e.fs_code(), reply);
-            return;
-        }
-    };
-
-    if (new_cluster != node.cluster || new_size != node.size) && node.loc.sector_lba != 0
-    {
-        if let Err(e) = update_entry_metadata(node.loc, new_cluster, new_size, cache, ipc_buf)
-        {
-            reply_err(e.fs_code(), reply);
-            return;
-        }
-        nodes.update_size_and_cluster(node_id, new_cluster, new_size);
+        Ok(outcome) => reply.set(write_answer(&outcome, payload.len()).build()),
+        Err(code) => reply_err(code, reply),
     }
+}
 
-    let answer = IpcMessage::builder(ipc::fs_errors::SUCCESS)
-        .word(0, payload.len() as u64)
-        .build();
-    reply.set(answer);
+/// The reply to a write of `len` bytes that left `outcome`: `SUCCESS` with
+/// the bytes written, or `EXTENDED` with the file's new size.
+fn write_answer(outcome: &WriteOutcome, len: usize) -> ipc::IpcMessageBuilder
+{
+    match *outcome
+    {
+        WriteOutcome::Whole => IpcMessage::builder(ipc::fs_errors::SUCCESS).word(0, len as u64),
+        WriteOutcome::Extended(size) =>
+        {
+            IpcMessage::builder(ipc::fs_errors::EXTENDED).word(0, u64::from(size))
+        }
+    }
 }
 
 /// `FS_WRITE_MEMORY`: caller supplies a source Memory cap; data lives
@@ -2592,32 +2429,14 @@ fn handle_write_memory(
         return;
     }
 
-    let (new_cluster, new_size) =
-        match write_file_bytes(node.cluster, node.size, offset, &buf, state, cache, ipc_buf)
-        {
-            Ok(r) => r,
-            Err(e) =>
-            {
-                reply_with(e.fs_code(), reply);
-                return;
-            }
-        };
-
-    if (new_cluster != node.cluster || new_size != node.size) && node.loc.sector_lba != 0
+    match write_file(node_id, &node, offset, &buf, state, nodes, cache, ipc_buf)
     {
-        if let Err(e) = update_entry_metadata(node.loc, new_cluster, new_size, cache, ipc_buf)
+        Ok(outcome) =>
         {
-            reply_with(e.fs_code(), reply);
-            return;
+            reply.set_or_delete_caps(write_answer(&outcome, byte_count).cap(src_cap).build());
         }
-        nodes.update_size_and_cluster(node_id, new_cluster, new_size);
+        Err(code) => reply_with(code, reply),
     }
-
-    let answer = IpcMessage::builder(ipc::fs_errors::SUCCESS)
-        .word(0, byte_count as u64)
-        .cap(src_cap)
-        .build();
-    reply.set_or_delete_caps(answer);
 }
 
 /// Lazy process-local VA reservation for `FS_WRITE_MEMORY` source-memory-cap
@@ -2994,7 +2813,7 @@ fn create_and_open(
         opens
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .close(OpenRef(prepared.id), cache);
+            .close(OpenRef(prepared.id));
         reply_err(code, reply);
     };
     let open_existing = (open == CreateOpen::NewOrExisting).then_some(parent_rights);
@@ -3131,7 +2950,7 @@ fn prepare_create_open(
             opens
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .close(OpenRef(id), cache);
+                .close(OpenRef(id));
             reply_err(code, reply);
             None
         }
@@ -3563,9 +3382,9 @@ fn handle_truncate(
     let entry_loc = node.loc;
 
     if entry_loc.sector_lba != 0
-        && let Err(e) = update_entry_metadata(entry_loc, 0, 0, cache, ipc_buf)
+        && let Err(failure) = update_entry_metadata(entry_loc, 0, 0, cache, ipc_buf)
     {
-        reply_err(e.fs_code(), reply);
+        reply_err(failure.error.fs_code(), reply);
         return;
     }
     nodes.update_size_and_cluster(node_id, 0, 0);

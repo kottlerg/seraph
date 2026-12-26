@@ -2701,13 +2701,13 @@ only background eviction takes one, for a short committed draw once a whole pass
 and never a committed or lent chunk restored while that draw is short (Selection, above). Any
 eligible process's chunk may be taken, the faulting process's own included. For each, memmgr unmaps
 the chunk, maps its runs at the input window of a synchronous slot of its own, compresses it into
-that slot's output buffer with a hash table of its own, so it shares nothing with the worker, unmaps
-the window, takes the store pages, writes the stream and swaps the chunk, whose runs return to the
-free pool in the same turn; a stream that gains nothing keeps the chunk raw, or maps it back, as
-above (States). It stops when the restore is admitted, or after a bounded number of victims
-([docs/limits.md](../../../docs/limits.md) § memmgr), and the restore is then declined with code 7.
-The store pages a victim takes can dip below the reserve for the rest of the turn, where no other
-admission runs, and each victim kept leaves more free pages than it took. Only a restore and a
+that slot's output buffer with a hash table and a page buffer of its own, so it shares nothing with
+the worker, unmaps the window, takes the store pages, writes the stream and swaps the chunk, whose
+runs return to the free pool in the same turn; a stream that gains nothing keeps the chunk raw, or
+maps it back, as above (States). It stops when the restore is admitted, or after a bounded number of
+victims ([docs/limits.md](../../../docs/limits.md) § memmgr), and the restore is then declined with
+code 7. The store pages a victim takes can dip below the reserve for the rest of the turn, where no
+other admission runs, and each victim kept leaves more free pages than it took. Only a restore and a
 committed draw ([Commit](#commit), Overcommit) reclaim directly: a first touch of an unbacked page
 of an uncommitted region grows its node's charge, and at the growth floor that growth stays the
 out-of-memory path's, while a restore returns pages its node is charged for already and a committed
@@ -2777,11 +2777,14 @@ host-tested `free-pool` ledger's (`Ledger::begin_evict`, `lends`, `mark_no_lend`
 fair class (`ipc::sched_policy::MEMMGR_WORKER_PRIORITY`), below the receive threads' priority. It
 touches no ledger state: it waits on a Notification, takes each job a receive thread posted,
 compresses the chunk from the slot's input window into the slot's own output buffer in memmgr's
-image, and marks the slot done. A slot's state word, written with release and read with acquire
-ordering, hands the slot's buffer from one thread to the other. A receive thread drains the done
-slots at each turn: it unmaps the input window, takes exactly the store pages the stream needs from
-the free pool, has the kernel write the stream into them ([Frame contents](#frame-contents)), and
-swaps the chunk. No
+image, and marks the slot done. A fault can map the chunk back, writable, while the worker reads it
+(States, above), so the worker copies each page once into a buffer of its own and compresses the
+copy ([docs/coding-standards.md](../../../docs/coding-standards.md) § Peer-Writable Memory); the
+stream of a chunk mapped back is stale and is dropped. A slot's state word, written with release
+and read with acquire ordering, hands the slot's buffer from one thread to the other. A receive
+thread drains the done slots at each turn: it unmaps the input window, takes exactly the store pages
+the stream needs from the free pool, has the kernel write the stream into them
+([Frame contents](#frame-contents)), and swaps the chunk. No
 Notification can wake a receive on an endpoint, so while a job is in flight the main thread's
 receive waits a bounded time ([docs/limits.md](../../../docs/limits.md) § memmgr), and a receive
 with no job in flight and no reclaim waits for a message as before. The compressor is LZ4-class,

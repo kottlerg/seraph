@@ -38,15 +38,18 @@ const _: () = assert!(PAGE_BYTES <= u16::MAX as usize);
 const HEADER_BYTES: usize = 2;
 
 /// Encode the pages of a chunk whose backed mask is `backed` into the start of
-/// `out`, reading page `i` through `page(i)` for each bit `i` set, and using
-/// `table` as the compressor's ([`compress::compress`]). Returns the
-/// stream's length, 0 when every page is zero (the empty stream, which fits
-/// any `out`, an empty one too), or `None` when it does not fit `out`, so a
-/// caller that sizes `out` below what the chunk's pages take in RAM learns
-/// that storing them gains nothing.
-pub fn encode_chunk<'a>(
+/// `out`, using `table` as the compressor's ([`compress::compress`]).
+/// `read(i, page)` copies page `i` into `page`, once for each bit `i` set and
+/// in page order, and every step on the page works on that copy, so the chunk
+/// may be written meanwhile: the stream then holds what each read took.
+/// Returns the stream's length, 0 when every page is zero (the empty stream,
+/// which fits any `out`, an empty one too), or `None` when it does not fit
+/// `out`, so a caller that sizes `out` below what the chunk's pages take in
+/// RAM learns that storing them gains nothing, or when `read` returns `None`.
+pub fn encode_chunk(
     backed: u16,
-    mut page: impl FnMut(u32) -> &'a [u8; PAGE_BYTES],
+    mut read: impl FnMut(u32, &mut [u8; PAGE_BYTES]) -> Option<()>,
+    page: &mut [u8; PAGE_BYTES],
     out: &mut [u8],
     table: &mut HashTable,
 ) -> Option<usize>
@@ -55,7 +58,8 @@ pub fn encode_chunk<'a>(
     let mut nonzero = false;
     for i in (0..u16::BITS).filter(|&i| backed.checked_shr(i).is_some_and(|b| b & 1 != 0))
     {
-        let bytes = page(i);
+        read(i, page)?;
+        let bytes: &[u8; PAGE_BYTES] = page;
         let body = len.checked_add(HEADER_BYTES)?;
         let header = if bytes.iter().all(|&b| b == 0)
         {
@@ -266,6 +270,18 @@ mod tests
         v
     }
 
+    /// [`encode_chunk`] of the chunk `pages`, through a page buffer and a hash
+    /// table of its own.
+    fn encode(backed: u16, pages: &[[u8; PAGE_BYTES]], out: &mut [u8]) -> Option<usize>
+    {
+        let read = |i: u32, page: &mut [u8; PAGE_BYTES]| {
+            *page = pages[i as usize];
+            Some(())
+        };
+        let mut table = Box::new([0u16; HASH_ENTRIES]);
+        encode_chunk(backed, read, &mut [0xEE; PAGE_BYTES], out, &mut table)
+    }
+
     fn decode(stream: &[u8], backed: u16) -> Vec<(u32, [u8; PAGE_BYTES])>
     {
         let mut d = Decoder::new(stream);
@@ -285,8 +301,7 @@ mod tests
         let pages = pages();
         let backed: u16 = 0b1000_0000_0000_1111;
         let mut out = vec![0u8; 16 * PAGE_BYTES];
-        let mut table = Box::new([0u16; HASH_ENTRIES]);
-        let len = encode_chunk(backed, |i| &pages[i as usize], &mut out, &mut table).unwrap();
+        let len = encode(backed, &pages, &mut out).unwrap();
         // Two zero pages take their headers; the raw page a page; the two
         // compressible pages far less.
         assert!(len > PAGE_BYTES + 10 && len < PAGE_BYTES + 400, "{len}");
@@ -304,8 +319,7 @@ mod tests
     {
         let zero = [0u8; PAGE_BYTES];
         let mut out = vec![0u8; 64];
-        let mut table = Box::new([0u16; HASH_ENTRIES]);
-        let len = encode_chunk(0xFFFF, |_| &zero, &mut out, &mut table).unwrap();
+        let len = encode(0xFFFF, &vec![zero; 16], &mut out).unwrap();
         assert_eq!(len, 0);
         assert_eq!(store_pages(len), 0);
         // The empty stream reads back as zero pages.
@@ -318,36 +332,62 @@ mod tests
     #[test]
     fn an_all_zero_chunk_is_the_empty_stream_whatever_the_output_length()
     {
-        let zero = [0u8; PAGE_BYTES];
-        let mut table = Box::new([0u16; HASH_ENTRIES]);
+        let zero = vec![[0u8; PAGE_BYTES]; 16];
         // One backed page, whose gain limit leaves no output byte at all.
-        assert_eq!(encode_chunk(0b1, |_| &zero, &mut [], &mut table), Some(0));
+        assert_eq!(encode(0b1, &zero, &mut []), Some(0));
         // A whole chunk, into less than its pages' headers take.
         let mut out = [0u8; 3];
-        assert_eq!(
-            encode_chunk(0xFFFF, |_| &zero, &mut out, &mut table),
-            Some(0)
-        );
+        assert_eq!(encode(0xFFFF, &zero, &mut out), Some(0));
     }
 
     #[test]
     fn a_zero_page_header_past_the_output_refuses_a_stream_with_data()
     {
         let pages = pages();
-        let mut table = Box::new([0u16; HASH_ENTRIES]);
         // Page 0 is zero and page 3 compressible: the zero page's header fits
         // no empty output, and the stream is not empty.
-        assert_eq!(
-            encode_chunk(0b1001, |i| &pages[i as usize], &mut [], &mut table),
-            None
-        );
+        assert_eq!(encode(0b1001, &pages, &mut []), None);
         // Page 3, then the zero page 4, whose header lands past an output
         // that holds page 3's stream alone.
         let mut out = vec![0u8; PAGE_BYTES];
-        let len = encode_chunk(0b1000, |i| &pages[i as usize], &mut out, &mut table).unwrap();
+        let len = encode(0b1000, &pages, &mut out).unwrap();
         let mut out = vec![0u8; len];
+        assert_eq!(encode(0b1_1000, &pages, &mut out), None);
+    }
+
+    /// A chunk whose every read finds other bytes, as one its process writes
+    /// meanwhile gives, and a source that cannot be read.
+    #[test]
+    fn each_backed_page_is_read_once_and_the_stream_holds_that_read()
+    {
+        // Pages that take each path: zero, raw and compressed.
+        let first = pages();
+        let backed: u16 = 0b1011;
+        let mut reads = Vec::new();
+        let read = |i: u32, page: &mut [u8; PAGE_BYTES]| {
+            *page = if reads.contains(&i)
+            {
+                [0x5A; PAGE_BYTES]
+            }
+            else
+            {
+                first[i as usize]
+            };
+            reads.push(i);
+            Some(())
+        };
+        let mut out = vec![0u8; 3 * PAGE_BYTES];
+        let mut table = Box::new([0u16; HASH_ENTRIES]);
+        let mut page = [0u8; PAGE_BYTES];
+        assert!(encode_chunk(backed, read, &mut page, &mut out, &mut table).is_some());
+        assert_eq!(reads, [0, 1, 3]);
+        for (i, p) in decode(&out, backed)
+        {
+            assert_eq!(p, first[i as usize], "page {i}");
+        }
+        let refused = |_: u32, _: &mut [u8; PAGE_BYTES]| None;
         assert_eq!(
-            encode_chunk(0b1_1000, |i| &pages[i as usize], &mut out, &mut table),
+            encode_chunk(0b1, refused, &mut page, &mut out, &mut table),
             None
         );
     }
@@ -356,18 +396,11 @@ mod tests
     fn a_stream_that_does_not_fit_is_refused()
     {
         let pages = pages();
-        let mut table = Box::new([0u16; HASH_ENTRIES]);
         // The random page alone needs a page and its header.
         let mut out = vec![0u8; PAGE_BYTES];
-        assert_eq!(
-            encode_chunk(0b10, |i| &pages[i as usize], &mut out, &mut table),
-            None
-        );
+        assert_eq!(encode(0b10, &pages, &mut out), None);
         let mut out = vec![0u8; PAGE_BYTES + 2];
-        assert_eq!(
-            encode_chunk(0b10, |i| &pages[i as usize], &mut out, &mut table),
-            Some(PAGE_BYTES + 2)
-        );
+        assert_eq!(encode(0b10, &pages, &mut out), Some(PAGE_BYTES + 2));
     }
 
     #[test]

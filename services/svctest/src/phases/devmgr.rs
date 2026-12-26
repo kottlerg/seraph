@@ -145,6 +145,7 @@
 //! last of the phases that use the fixture.
 
 use std::os::seraph::startup_info;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ipc::devmgr_labels::{REGISTRY_TABLE, RegistryOp};
@@ -1173,11 +1174,16 @@ struct DmaProbe
     confined: bool,
 }
 
+/// The fault count of the last [`assert_dma_probe`] of a confined device; 0
+/// before the first.
+static PROBED_FAULTS: AtomicU64 = AtomicU64::new(0);
+
 /// Run `DMA_PROBE` on the fixture and assert what the DMA confinement phase
 /// does: a copy through a mapped page arrives; for a device an IOMMU confines,
 /// a copy to the page's device address after its unmap does not reach the
-/// page, and devmgr took a fault for the device at that address; for one it
-/// does not, devmgr counted no fault. `phase` names the caller in a failure.
+/// page, and devmgr took a fault for the device at that address, counted above
+/// the count before the copy, which is no lower than the last probe's; for one
+/// it does not, devmgr counted no fault. `phase` names the caller in a failure.
 fn assert_dma_probe(caps: &Caps, phase: &str) -> DmaProbe
 {
     use ipc::test_dma_labels::{DMA_PROBE, PROBE_PASSED, PROBE_SKIPPED};
@@ -1213,6 +1219,12 @@ fn assert_dma_probe(caps: &Caps, phase: &str) -> DmaProbe
     assert!(
         !landed,
         "{phase}: a copy to IOVA {iova:#x} after its unmap reached the page"
+    );
+    let probed = PROBED_FAULTS.swap(faults, Ordering::Relaxed);
+    assert!(
+        before >= probed,
+        "{phase}: {before} faults counted before the unmapped copy, fewer than the {probed} after \
+         the last probe's"
     );
     assert!(
         faults > before,

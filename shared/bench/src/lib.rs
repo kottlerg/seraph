@@ -11,7 +11,8 @@
 //! [`parse_line`]), the windows of a window row ([`WindowShape`]), and the
 //! check that a window whose CPU may halt counted its elapsed time
 //! ([`CycleRate`]), the rate of concurrent workers' own spans
-//! ([`SpanTally`]), and the settle of a CPU before a measured loop
+//! ([`SpanTally`]), the windows of a threshold row ([`ThresholdLoop`]), and
+//! the settle of a CPU before a measured loop
 //! ([`settle`]). `shared/bench/README.md` specifies the line.
 //!
 //! `no_std`, no allocation. The architecture-specific counter reads live under
@@ -32,6 +33,7 @@ mod rate;
 mod settle;
 mod spans;
 mod stats;
+mod threshold;
 mod window;
 
 #[cfg(feature = "counters")]
@@ -50,4 +52,5 @@ pub use rate::{CycleRate, RATE_SLACK_MICROS, RATE_TOLERANCE_PERCENT};
 pub use settle::{SETTLE_SLEEP_MS, SETTLE_SLEEPS, Unsettled, settle};
 pub use spans::{Span, SpanError, SpanTally};
 pub use stats::{Samples, Summary, mean, summarize};
+pub use threshold::{Observed, THRESHOLD_FACTOR, ThresholdCalibration, ThresholdLoop};
 pub use window::{HALTED, MOVED, WINDOW_OPS, WINDOW_OPS_KEY, WindowEnd, WindowShape, WindowTally};

@@ -963,8 +963,9 @@ pub unsafe fn wait_set_drop(ws: *mut WaitSetState)
 
 /// Detach a source being torn down from the wait set its back-pointer names,
 /// if any: vacate its member and clear the back-pointer, under the source's
-/// lock and then the set's, the canonical order. The source's dealloc arm
-/// calls it before the source's free, so no member names a freed source; a
+/// lock, which the caller holds, and then the set's, the canonical order. The
+/// source's teardown calls it in the first hold of the lock its waiter drain
+/// takes, before the source's free, so no member names a freed source; a
 /// concurrent [`wait_set_drop`] that reached the member first has cleared the
 /// back-pointer, and this finds it null.
 ///
@@ -975,48 +976,41 @@ pub unsafe fn wait_set_drop(ws: *mut WaitSetState)
 ///
 /// # Safety
 /// `source_ptr` is the state of a source of kind `tag` whose last reference
-/// is gone, live until the caller's free. The caller holds no lock.
+/// is gone, live until the caller's free. The caller holds the source's lock
+/// and no other.
 #[cfg(not(test))]
 pub unsafe fn detach_dying_source(source_ptr: *mut u8, tag: WaitSetSourceTag)
 {
-    // SAFETY: the source is live (contract).
-    let source_lock = unsafe { member_source_lock(source_ptr, tag) };
-    // SAFETY: the source is live until the caller's free (contract).
-    let source_lock = unsafe { &*source_lock };
-    // SAFETY: the caller holds no lock (contract); paired with the
-    // unlock_raw below.
-    let saved = unsafe { source_lock.lock_raw() };
     // SAFETY: the source is live, and its held lock serialises the
-    // back-pointer.
+    // back-pointer (contract).
     let (ws_opaque, idx) = unsafe { back_pointer(source_ptr, tag) };
-    if !ws_opaque.is_null()
+    if ws_opaque.is_null()
     {
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "WaitSetState lives 24 B (the WaitSetObject wrapper) past an 8-aligned \
-                      retype slot base, so it is 8-aligned"
-        )]
-        // SAFETY: a back-pointer read under the source's lock names a set not
-        // yet freed (see above).
-        let ws_ref = unsafe { &mut *ws_opaque.cast::<WaitSetState>() };
-        // SAFETY: the canonical order, source -> ws; paired with the
-        // unlock_raw below.
-        let ws_saved = unsafe { ws_ref.lock.lock_raw() };
-        debug_assert!(
-            ws_ref
-                .members()
-                .get(usize::from(idx))
-                .is_some_and(|m| m.is_occupied() && core::ptr::eq(m.source_ptr, source_ptr)),
-            "detach_dying_source: the back-pointer names no member of this source"
-        );
-        // SAFETY: both locks are held; the back-pointer names this member,
-        // which a member and its back-pointer, changed together, keep.
-        unsafe { detach_locked(ws_ref, usize::from(idx), source_ptr, tag) };
-        // SAFETY: paired with the lock_raw above.
-        unsafe { ws_ref.lock.unlock_raw(ws_saved) };
+        return;
     }
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "WaitSetState lives 24 B (the WaitSetObject wrapper) past an 8-aligned retype \
+                  slot base, so it is 8-aligned"
+    )]
+    // SAFETY: a back-pointer read under the source's lock names a set not
+    // yet freed (see above).
+    let ws_ref = unsafe { &mut *ws_opaque.cast::<WaitSetState>() };
+    // SAFETY: the canonical order, source -> ws; paired with the unlock_raw
+    // below.
+    let ws_saved = unsafe { ws_ref.lock.lock_raw() };
+    debug_assert!(
+        ws_ref
+            .members()
+            .get(usize::from(idx))
+            .is_some_and(|m| m.is_occupied() && core::ptr::eq(m.source_ptr, source_ptr)),
+        "detach_dying_source: the back-pointer names no member of this source"
+    );
+    // SAFETY: both locks are held; the back-pointer names this member, which a
+    // member and its back-pointer, changed together, keep.
+    unsafe { detach_locked(ws_ref, usize::from(idx), source_ptr, tag) };
     // SAFETY: paired with the lock_raw above.
-    unsafe { source_lock.unlock_raw(saved) };
+    unsafe { ws_ref.lock.unlock_raw(ws_saved) };
 }
 
 /// Vacate member `idx` of `ws` and clear its source's back-pointer.

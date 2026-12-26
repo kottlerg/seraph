@@ -965,10 +965,10 @@ The principal kernel-internal owners:
 - **Not a reference: wait-set membership.** A wait-set member holds no reference on its source,
   and a source's back-pointer none on its set, so neither keeps the other, or the Memory
   capability that funds it, allocated. Whichever is torn down first detaches the member under
-  both locks: the Endpoint, Notification and EventQueue dealloc arms call
-  `wait_set::detach_dying_source` before the free, and `wait_set_drop` detaches every member
-  that remains. The protocol, and the two invariants it keeps, are in
-  [ipc-internals.md](ipc-internals.md) § Wait Set Add/Remove (Member Lifetime).
+  both locks: the Endpoint, Notification and EventQueue teardowns call
+  `wait_set::detach_dying_source` in their waiter drain's first lock hold, before the free, and
+  `wait_set_drop` detaches every member that remains. The protocol, and the two invariants it
+  keeps, are in [ipc-internals.md](ipc-internals.md) § Wait Set Add/Remove (Member Lifetime).
 
 **Pin invariant.** A syscall pin may be taken only on an object whose count is not zero, so
 `pin_slot` takes it inside the slot's read section, entered on a header word that is occupied, of

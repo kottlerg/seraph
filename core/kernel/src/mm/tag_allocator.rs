@@ -513,7 +513,8 @@ mod glue
     ///
     /// The current CPU must already be marked active on `as_ref` (the scheduler
     /// does this before `activate`), so this space cannot be chosen as its own
-    /// eviction victim.
+    /// eviction victim, and on no other space, whose tag this call's wait for
+    /// the pool would keep from the eviction that holds it.
     pub fn claim(as_ref: &AddressSpace) -> u16
     {
         with_tag_pool(|pool| {

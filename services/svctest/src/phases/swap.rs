@@ -85,7 +85,7 @@ use std::time::{Duration, Instant};
 
 use ipc::procmgr_snapshot::SNAPSHOT_COMPLETE;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
-use syscall_abi::{PAGE_SIZE, SyscallError};
+use syscall_abi::{FAULT_ACCESS_READ, FAULT_KIND_VM, FAULT_LABEL, PAGE_SIZE, SyscallError};
 
 use crate::arch::current::REGS_SIZE;
 use crate::bootstrap::Caps;
@@ -2147,7 +2147,7 @@ fn fixture_args() -> (u64, Fill)
 
 /// Child role: register the main region, which `argv[3]` fills ([`Fill`]),
 /// and the no-evict region and fill them, start [`FIXTURE_THREADS`] threads, print `ready <region> <len> <hole>
-/// <noevict> <len>` in hex, and serve `swapped`, `verify` and `exit` lines
+/// <noevict> <len>` in hex, and serve `swapped`, `verify`, `touch`, `forge` and `exit` lines
 /// on stdin until one of `exit` or the end of the input, then exit 0.
 fn fixture_main() -> !
 {
@@ -2241,11 +2241,41 @@ fn fixture_main() -> !
                         && page_intact(va & !(PAGE_SIZE - 1), base, MAIN_XOR, fill);
                     println!("touched {}", if ok { "ok" } else { "bad" });
                 }
+                // `forge <hex va>`: call memmgr with the message the kernel
+                // sends for a read of the page at that address.
+                if let Some(va) = other
+                    .strip_prefix("forge ")
+                    .and_then(|v| u64::from_str_radix(v, 16).ok())
+                {
+                    println!("forged {}", forge_fault(va));
+                }
             }
         }
         let _ = std::io::stdout().flush();
     }
     exit(0);
+}
+
+/// Call memmgr, on this process's own cap to it, with the fault message the
+/// kernel sends for a read of the page at `va`: `refused` when the kernel
+/// refuses the call for its label with `InvalidArgument`, else what came of
+/// it, the caps memmgr's reply gave this process counted.
+fn forge_fault(va: u64) -> String
+{
+    let msg = IpcMessage::builder(FAULT_LABEL)
+        .words(0, &[FAULT_KIND_VM, va, FAULT_ACCESS_READ, 0])
+        .build();
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    match unsafe { ipc::ipc_call(startup_info().memmgr_endpoint, &msg, current_ipc_buf()) }
+    {
+        Err(e) if e == SyscallError::InvalidArgument as i64 => "refused".to_owned(),
+        Err(e) => format!("failed {e}"),
+        Ok(reply) => format!(
+            "answered {:#x} with {} caps",
+            reply.label,
+            reply.caps().len()
+        ),
+    }
 }
 
 /// Read every page of both regions, the main one of `main_pages` pages filled

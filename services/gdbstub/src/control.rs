@@ -7,14 +7,15 @@
 //! out: which thread a binding's badge names, whether a stop is that
 //! thread's own and what becomes of one that is not, which slot a new
 //! thread takes, how a breakpoint hit the stub does not report is undone,
-//! and what a resume packet asks of which thread
+//! which packets a running target refuses, and what a resume packet asks of
+//! which thread
 //! (`services/gdbstub/README.md` § Stop Model).
 
 extern crate alloc;
 
 use alloc::vec::Vec;
 
-use gdb_rsp::command::{Resume, ThreadId, VContAction};
+use gdb_rsp::command::{BreakpointType, Command, Resume, ThreadId, VContAction};
 
 use ipc::badge::{Badge, Rights};
 use ipc::procmgr_labels::DEBUGGER_BINDING;
@@ -266,6 +267,36 @@ pub fn rewound_pc(
     breakpoint_at(at).then_some(at)
 }
 
+/// Whether `command` reads or writes the target, plants a breakpoint in it,
+/// or resumes it, so the stub refuses it while the target runs: GDB sends
+/// one only to a target it was told has stopped, and the session holds no
+/// thread to act on (docs/fault-handling.md § Debugging, Text writes).
+#[must_use]
+pub fn needs_stopped(command: &Command<'_>) -> bool
+{
+    matches!(
+        command,
+        Command::ReadRegisters
+            | Command::ReadRegister(_)
+            | Command::WriteRegisters(_)
+            | Command::WriteRegister { .. }
+            | Command::ReadMemory { .. }
+            | Command::WriteMemory { .. }
+            | Command::WriteMemoryBinary { .. }
+            | Command::InsertBreakpoint {
+                ty: BreakpointType::Software,
+                ..
+            }
+            | Command::RemoveBreakpoint {
+                ty: BreakpointType::Software,
+                ..
+            }
+            | Command::Continue { .. }
+            | Command::Step { .. }
+            | Command::VCont(_)
+    )
+}
+
 /// One held thread a continue resumes, and the signal passed to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Release
@@ -437,6 +468,53 @@ pub fn plan_vcont(
 mod tests
 {
     use super::*;
+
+    // Defect caught: a breakpoint planted in, or memory written to, a target
+    // whose threads ran, or a query of a running target refused, so GDB lost
+    // its connection's start.
+    #[test]
+    fn a_running_target_refuses_the_packets_that_touch_it()
+    {
+        let needs = |body: &[u8]| needs_stopped(&Command::parse(body).unwrap());
+        for body in [
+            &b"g"[..],
+            b"p1",
+            b"G00",
+            b"P1=00",
+            b"m1000,8",
+            b"M1000,1:90",
+            b"X1000,1:a",
+            b"Z0,1000,1",
+            b"z0,1000,1",
+            b"c",
+            b"C05",
+            b"s",
+            b"S05",
+            b"vCont;c",
+        ]
+        {
+            assert!(needs(body), "{:?}", core::str::from_utf8(body));
+        }
+        for body in [
+            &b"qSupported"[..],
+            b"?",
+            b"qAttached",
+            b"qOffsets",
+            b"qC",
+            b"QStartNoAckMode",
+            b"qfThreadInfo",
+            b"Hg1",
+            b"T1",
+            b"vCont?",
+            b"Z1,1000,1",
+            b"D",
+            b"k",
+            b"qUnknown",
+        ]
+        {
+            assert!(!needs(body), "{:?}", core::str::from_utf8(body));
+        }
+    }
 
     // Defect caught: a thread bound under one index and stored at another,
     // so its stops name the wrong table entry.

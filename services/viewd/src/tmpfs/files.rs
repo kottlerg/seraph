@@ -5,12 +5,11 @@
 
 //! The file labels of the tmpfs backend: `FS_READ`, `FS_WRITE`,
 //! `FS_WRITE_MEMORY` and `FS_TRUNCATE` on a node cap or an open cap, and
-//! `FS_READ_MEMORY` on an open cap, which hands the client a page of its own
+//! `FS_READ_MEMORY` on an open cap, which lends the client a page of its own
 //! holding a copy of the file's (services/fs/docs/fs-driver-protocol.md).
 
-use std::sync::PoisonError;
-
-use fs_session::charged::{Grant, release_page};
+use fs_session::lent::{self, Lent, LentBytes};
+use fs_session::request::lend_page;
 use ipc::IpcMessage;
 use ipc::gate::Admitted;
 use ipc::serve::Reply;
@@ -21,7 +20,6 @@ use viewd_tmpfs::NodeRef;
 
 use super::backend::node_ref;
 use super::{Request, Tmpfs, Undo};
-use crate::handed;
 
 /// Reply `code` holding none of the request's caps: an `FS_WRITE_MEMORY`
 /// source page goes back, as the protocol promises in every outcome, and
@@ -263,14 +261,14 @@ impl Tmpfs
             reply.set_status(ipc::fs_errors::INVALID_BADGE);
             return None;
         };
-        match self.hand_over(open, file, offset, cookie)
+        match self.lend(open, file, offset, cookie)
         {
             Ok(page) =>
             {
                 // A reply the client's `CSpace` cannot take leaves the
                 // client's cap here, and the send deletes it; the loop then
                 // gives the page back.
-                reply.set_or_delete_caps(handed::answer(offset, cookie, page));
+                reply.set_or_delete_caps(lent::reply(cookie, page));
                 page.map(|_| Undo::Page { open, cookie })
             }
             Err(code) =>
@@ -282,16 +280,15 @@ impl Tmpfs
     }
 
     /// [`Self::read_memory`]'s steps for the page of `file` at `offset`: the
-    /// bytes of the file the page holds and the client's cap on it, held on
-    /// `open` under `cookie`, or `None` at or past the file's end; the code
-    /// to answer otherwise, nothing kept.
-    fn hand_over(
+    /// page lent, held on `open` under `cookie`, or `None` at or past the
+    /// file's end; the code to answer otherwise, nothing kept.
+    fn lend(
         &self,
         open: OpenRef,
         file: NodeRef,
         offset: u64,
         cookie: u64,
-    ) -> Result<Option<(usize, u64)>, u64>
+    ) -> Result<Option<Lent>, u64>
     {
         let size = self
             .trees()
@@ -301,39 +298,13 @@ impl Tmpfs
         {
             return Ok(None);
         }
-        let handle = handed::fund(open, &self.sessions)?;
-        let Some((grant, held)) = self.copy_out(file, offset, handle)?
-        else
-        {
-            return Ok(None);
-        };
-        let child = self.handed.hand_over(grant, open, cookie, &self.sessions)?;
-        Ok(Some((held, child)))
-    }
-
-    /// A page charged through `handle` holding a copy of the page of `file` at
-    /// `offset`, mapped nowhere, and the bytes of the file it holds; `None`
-    /// at or past the file's end.
-    fn copy_out(
-        &self,
-        file: NodeRef,
-        offset: u64,
-        handle: u64,
-    ) -> Result<Option<(Grant, usize)>, u64>
-    {
-        let mut window = self.copies.lock().unwrap_or_else(PoisonError::into_inner);
-        let copied = handed::filled_page(&mut window, handle, |page| {
-            self.trees().apply(file.tree, |tree, src| {
+        let at = offset % PAGE_SIZE;
+        lend_page(open, cookie, &self.sessions, self, |page| {
+            let held = self.trees().apply(file.tree, |tree, src| {
                 tree.copy_page(src, file, offset, page)
-            })
-        });
-        drop(window);
-        let (grant, held) = copied?;
-        if held == 0
-        {
-            release_page(grant);
-            return Ok(None);
-        }
-        Ok(Some((grant, held)))
+            })?;
+            let len = (held as u64).saturating_sub(at);
+            Ok((len > 0).then_some(LentBytes { at, len }))
+        })
     }
 }

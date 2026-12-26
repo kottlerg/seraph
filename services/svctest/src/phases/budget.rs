@@ -78,18 +78,15 @@ const CHILD_FILL_FAILED: i32 = 9;
 const CHILD_FILL_NOT_AT_MAX: i32 = 10;
 /// Exit code: a one-page grant past the max was not refused with `LIMIT`.
 const CHILD_NO_LIMIT: i32 = 11;
-/// Exit code: memmgr's reply to a forged fault on the demand region was not
-/// a forward with decline 10.
-const CHILD_FORGED_NOT_DECLINED: i32 = 12;
 /// Exit code: the touch of the demand region came back with no fault handed
 /// to the handler.
-const CHILD_TOUCH_NOT_FORWARDED: i32 = 13;
+const CHILD_TOUCH_NOT_FORWARDED: i32 = 12;
 /// Exit code: the handler received a fault other than the touch's, or one
 /// whose reason is not decline 10.
-const CHILD_WRONG_FAULT: i32 = 14;
+const CHILD_WRONG_FAULT: i32 = 13;
 /// Exit code: the handler could not return a grant to make room for the
 /// touched page.
-const CHILD_RELEASE_FAILED: i32 = 15;
+const CHILD_RELEASE_FAILED: i32 = 14;
 
 /// memmgr's decline code for a fault over a budget node's max
 /// (services/memmgr/docs/ipc-interface.md § Kernel-origin fault message).
@@ -369,7 +366,6 @@ fn run_budget_child()
          grandchild's charge stayed, {CHILD_SETUP_FAILED}=setup failed, {CHILD_FILL_FAILED}=a \
          grant under the max failed, {CHILD_FILL_NOT_AT_MAX}=usage not at the max after the fill, \
          {CHILD_NO_LIMIT}=a grant past the max not refused with LIMIT, \
-         {CHILD_FORGED_NOT_DECLINED}=a forged fault not declined with 10, \
          {CHILD_TOUCH_NOT_FORWARDED}=the touch reached no handler, {CHILD_WRONG_FAULT}=the \
          handler received another fault or reason, {CHILD_RELEASE_FAILED}=the handler's release \
          failed, a fault reason=the child was killed"
@@ -594,8 +590,7 @@ fn pool_settles_to(level: u64) -> bool
 ///    region ([`arm_handler`]).
 /// 4. Grants fill the node to its max ([`fill_to_max`]), and one page more is
 ///    refused with `LIMIT`, not `OUT_OF_MEMORY`.
-/// 5. memmgr declines a forged fault on the region with code 10.
-/// 6. The touch of the region faults, memmgr declines it with code 10 and the
+/// 5. The touch of the region faults, memmgr declines it with code 10 and the
 ///    kernel forwards it to the handler, which checks it, returns a grant to
 ///    make room, and resumes the touch.
 ///
@@ -620,11 +615,6 @@ fn budget_child_main() -> !
         Err(label) if label == ipc::memmgr_errors::LIMIT =>
         {}
         _ => exit(CHILD_NO_LIMIT),
-    }
-    if crate::phases::pager::forged_vm_fault(va, syscall_abi::FAULT_ACCESS_WRITE)
-        != (syscall_abi::FAULT_REPLY_FORWARD, DECLINE_OVER_MAX)
-    {
-        exit(CHILD_FORGED_NOT_DECLINED);
     }
     // SAFETY: `va` is the page of a demand region this process registered and
     // owns, which no reference covers; the write is volatile so that it is

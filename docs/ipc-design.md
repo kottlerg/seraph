@@ -388,11 +388,13 @@ An endpoint that receives fault messages has a `FAULT_LABEL` row in its table fo
 a fault reaches it with: the kind of each binding of a thread's faults to it, inherited bindings
 included, and the kind of each capability a handler's `FAULT_REPLY_REDIRECT` names to it
 ([fault-handling.md](fault-handling.md) § Fault Message). Each row has the kernel's shape: the data
-words of a fault message (four, or five for a forward or a redirect) and no capabilities. The gate
-answers a `FAULT_LABEL` message it refuses with `FAULT_REPLY_KILL`, not `REQUEST_REFUSED`: the
-kernel reads every reply label to a fault-blocked thread it does not define as
-`FAULT_REPLY_RESUME` ([fault-handling.md](fault-handling.md) § Reply), which would deliver the
-fault again.
+words of a fault message (four, or five for a forward or a redirect) and no capabilities. Only the
+kernel sends a fault message, but any holder of a capability to an endpoint can bind its own
+threads' faults to it ([fault-handling.md](fault-handling.md) § Security), so an endpoint that
+serves no fault can still receive one, which its gate refuses. The gate answers a `FAULT_LABEL`
+message it refuses with `FAULT_REPLY_KILL`, not `REQUEST_REFUSED`: the kernel reads every
+reply label to a fault-blocked thread it does not define as `FAULT_REPLY_RESUME`
+([fault-handling.md](fault-handling.md) § Reply), which would deliver the fault again.
 
 ---
 

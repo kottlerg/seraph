@@ -4,8 +4,8 @@
 // services/svctest/src/arch/x86_64/mod.rs
 
 //! x86-64 register-file layout, as `SYS_THREAD_READ_REGS` fills it, with the
-//! registers a syscall reads, the exit reason of a store page fault, and the
-//! process name of the machine's RTC driver.
+//! registers a syscall reads, the exit reason of a store page fault, an illegal
+//! instruction, and the process name of the machine's RTC driver.
 
 /// Bytes of the register file.
 pub const REGS_SIZE: usize = syscall_abi::REGS_X86_64_SIZE;
@@ -39,3 +39,17 @@ pub const STORE_PAGE_FAULT: u64 = 14;
 /// The RTC driver's process name: its install path, which devmgr creates it
 /// with as its `argv[0]`.
 pub const RTC_DRIVER_NAME: &[u8] = b"/system/services/drivers/cmos-rtc";
+
+/// Execute `ud2`, which raises `#UD`; the thread never returns from it.
+pub fn illegal_instruction() -> !
+{
+    loop
+    {
+        // SAFETY: `ud2` raises the exception and does nothing else: it has no
+        // operands and touches no memory or stack or flag. The trap is the intended
+        // effect.
+        unsafe {
+            core::arch::asm!("ud2", options(nomem, nostack, preserves_flags));
+        }
+    }
+}

@@ -417,10 +417,16 @@ timeout elapses.
 | # | Name | Description |
 |---|---|---|
 | 0 | `endpoint_cap` | Send capability to an IPC endpoint |
-| 1 | `label` | Message label (opaque word; passed to server as-is) |
+| 1 | `label` | Message label (opaque word; passed to server as-is), any but `FAULT_LABEL` |
 | 2 | `data_count`, `timeout_ms` | Bits 0–31: number of data words (0–MSG_DATA_WORDS_MAX). Bits 32–63: `timeout_ms`, `0` = no timeout (`syscall_abi::ipc_call_count_arg` packs both) |
 | 3 | `cap_count` | Number of capabilities to transfer (0–MSG_CAP_SLOTS_MAX) |
 | 4, 5 | (unused) | Ignored as arguments: their registers are MR0 and MR1 (**Data words** below) |
+
+**Reserved label:** `FAULT_LABEL` marks the fault messages the kernel sends
+([fault-handling.md](../../../docs/fault-handling.md) § Fault Message). A call with it fails with
+`InvalidArgument` before any other check and without effect: the endpoint is not looked up, no
+message is staged, and the caller keeps its capabilities. A reply may carry any label, this one
+included, since it reaches only the caller it answers, never a receiver.
 
 **Timeout:** A non-zero `timeout_ms` bounds the whole call, its wait for a receiver and its
 wait for the reply, at timer-tick granularity. On expiry the call returns `WouldBlock`: a
@@ -464,8 +470,9 @@ otherwise. No arbitrary user pointer is dereferenced (see
 when the message carries capabilities.
 
 **Errors:** `InvalidCapability` (also: a cap slot is stale or Null),
-`InsufficientRights`, `InvalidArgument` (a cap slot repeated in one message, or
-`data_count` above `MSG_REGS_DATA_MAX` or `cap_count` > 0 from a thread with no IPC buffer page;
+`InsufficientRights`, `InvalidArgument` (the label is `FAULT_LABEL`, which is checked first; a cap
+slot repeated in one message; or `data_count` above `MSG_REGS_DATA_MAX` or `cap_count` > 0 from a
+thread with no IPC buffer page;
 a `data_count` or `cap_count` above its maximum is clamped, not refused),
 `InvalidAddress` (registered IPC buffer page unmapped), `InvalidState` (a cap
 slot is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
@@ -2770,10 +2777,10 @@ the same endpoint with the same badge cancels nothing (see
 only a valid `Endpoint` cap — `Control` on the thread is the authority; the endpoint cap names where
 the thread's faults are delivered and, by its derivation badge (`0` for an unbadged cap), how they
 are attributed: the fault message carries that badge, which the binder cannot choose. The kernel
-synthesizes fault delivery via the binding and distributes no send capability to the endpoint, so a
-handler that hands out no `SEND` to it receives `FAULT_LABEL` only from the kernel; a handler that
-also serves clients on that
-endpoint attributes the message by badge, with the guarantees of an ordinary send's badge (see
+synthesizes fault delivery via the binding and distributes no send capability to the endpoint. A
+handler receives `FAULT_LABEL` only from the kernel (`SYS_IPC_CALL` refuses it); a handler that also
+serves clients on that endpoint, whose holders can bind their own threads to it, attributes the
+message by badge, with the guarantees of an ordinary send's badge (see
 [fault-handling.md](../../../docs/fault-handling.md) § Security).
 
 Page faults (`FAULT_KIND_VM`), the faults of a restartable syscall's user copy among them

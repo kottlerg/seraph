@@ -192,8 +192,11 @@ A **tree creator** is badged with a badge of kind `procmgr_labels::TREE_CREATOR`
 identity names its record in procmgr: the anchor set it binds and the process that holds the session
 creator it was minted on. A `TRUST_EXTEND` reply (§ Label 57) carries one, a `SEND|GRANT`, with the
 rights of that session creator less `SESSION_RIGHT_TRUST_EXTEND`
-(`procmgr_labels::TREE_CREATOR_RIGHTS` at most). Of them a create reads
-`SESSION_RIGHT_HIDDEN_ENTRY` alone.
+(`procmgr_labels::TREE_CREATOR_RIGHTS` at most). Of them a create reads `SESSION_RIGHT_HIDDEN_ENTRY`
+alone. A process holds at most `procmgr_labels::TREE_CREATORS_PER_PROCESS` (1024) tree creators at
+once, as many as vfsd serves sessions: procmgr keeps a record of about a hundred bytes for each and
+for its set on its own heap, apart from the set's roots, which the session pays for. A
+`TRUST_EXTEND` past that is refused `LIMIT`.
 
 procmgr serves a create on a tree creator as a create on that session creator (§ Session creator),
 and records each child it creates with the set. The request gate serves the kind `CREATE_PROCESS`,
@@ -227,7 +230,7 @@ creates the child only from an object that verifies under that name
 - **One copy.** Once the child is registered with memmgr and its argv and env are copied, procmgr
   reads the object once, `[0, length)`, into frames it requests on the child's memmgr account
   and maps only in its own address space: a Memory cap's pages whole (`CREATE_PROCESS`), or a
-  file's cache pages one `FS_READ_MEMORY` at a time (`CREATE_FROM_FILE`). The cap's holder and
+  file's lent pages one `FS_READ_MEMORY` at a time (`CREATE_FROM_FILE`). The cap's holder and
   the file's server can still write their pages; they cannot write the copy. The child's budget
   therefore bounds an object's size, and its node must have room for the copy beside the child's
   own pages while it is created.
@@ -392,7 +395,7 @@ handle (`CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`, `CONFIGURE_CREATOR`).
 | label bit 41 | `CREATE_SESSION_CREATOR` (**Session-creator flag** below) |
 | label bit 42 | `CREATE_CREATOR_NAMED` (**Named-creator flag** below) |
 | label bits `[43..64]` | Reserved, zero |
-| data[0] | The object's exact length in bytes, at byte 0 of cap[0] (§ Image Verification) |
+| data[0] | The object's exact length in bytes, at byte 0 of cap[0], 1 to `procmgr_labels::READ_VERIFIED_IMAGE_MAX` (16 MiB) (§ Image Verification) |
 | data[1..5] | When `CREATE_ARGV_ENV` is set: the `ArgvEnvHeader`, `args_bytes`, `args_count`, `env_bytes`, `env_count`, one `u64` each |
 | data[1], or data[5] with `CREATE_ARGV_ENV` | When `CREATE_MEMORY_MAX` is set: the child's memory max in pages (**Memory max and reserve** below) |
 | the words after them | The name block: the name the object is signed under (§ Image Verification) |
@@ -451,7 +454,7 @@ holds a handle to it.
 |---|---|---|
 | 1 | `INVALID_ELF` | The verified body's ELF validation or relocation failed (the TLS block's checks aside, see `OUT_OF_MEMORY`), or the image has more than `LOAD_SEGMENTS_MAX` (64) `PT_LOAD` segments or takes more than `IMAGE_PAGES_MAX` (16,384) pages in memory ([docs/limits.md](../../../docs/limits.md) § 2.4 Userspace Compile-Time Constants), or two of its segments touch one page |
 | 2 | `OUT_OF_MEMORY` | procmgr's own `CSpace` is short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), or memory-cap, kernel-object, heap or badge allocation failed, the copy of the object among them, for a reason other than a max (`LIMIT`), the main thread's TLS block could not be built, the stack or IPC-buffer pages could not be mapped, the pager of a child that attaches a shared image or is restored could not be bound (**Pinned flag** below), or, with `CREATE_DMA_HOLD`, the room for the child's held reclaim or the derivation of its release token (the child, never started, is destroyed and its pages returned) |
-| 7 | `INVALID_ARGUMENT` | cap[0] is null, the length is zero or past the cap's pages, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY`, `CREATE_ARGV_ENV`, `CREATE_CHARGE_NODE` or `CREATE_RESTORE` set without a cap of its own that is not null (**Death relay** below), reserved label bits below 48 (38, 39, `[43..48]`) set (the request gate refuses one from 48 up as an unknown label, § Messages), `CREATE_CREATOR_NAMED` without a creator endpoint or with `CREATE_RESTORE` (**Named-creator flag** below), the scheduling fields violate the resolution rules below (band above the creator's ceiling, or priority above the resolved band), the argv and env violate the rules of **argv and env** below, `CREATE_PHYS_ACCESS` comes from a creator that is not phys-class (**Physical-address flag** below), or the request's badge names no live process or one a destroy has begun on (§ Process Tree), as when the creator's destroy begins before the child is recorded or before procmgr's reply delivers it, or a destroy marked the child itself (`DESTROY_CHILD`, or a destroy of a subtree it is in) before procmgr's reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` comes without its data word, or `CREATE_RESERVE` comes from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (**Memory max and reserve** below), `CREATE_FATAL` comes from a creator other than the un-badged one (**Fatal flag** below), `CREATE_SESSION_CREATOR` comes from a creator that is not a fatal service or with `CREATE_DMA_HOLD` (**Session-creator flag** below), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore** below) |
+| 7 | `INVALID_ARGUMENT` | cap[0] is null, the length is zero, past `READ_VERIFIED_IMAGE_MAX` or past the cap's pages, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY`, `CREATE_ARGV_ENV`, `CREATE_CHARGE_NODE` or `CREATE_RESTORE` set without a cap of its own that is not null (**Death relay** below), reserved label bits below 48 (38, 39, `[43..48]`) set (the request gate refuses one from 48 up as an unknown label, § Messages), `CREATE_CREATOR_NAMED` without a creator endpoint or with `CREATE_RESTORE` (**Named-creator flag** below), the scheduling fields violate the resolution rules below (band above the creator's ceiling, or priority above the resolved band), the argv and env violate the rules of **argv and env** below, `CREATE_PHYS_ACCESS` comes from a creator that is not phys-class (**Physical-address flag** below), or the request's badge names no live process or one a destroy has begun on (§ Process Tree), as when the creator's destroy begins before the child is recorded or before procmgr's reply delivers it, or a destroy marked the child itself (`DESTROY_CHILD`, or a destroy of a subtree it is in) before procmgr's reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` comes without its data word, or `CREATE_RESERVE` comes from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (**Memory max and reserve** below), `CREATE_FATAL` comes from a creator other than the un-badged one (**Fatal flag** below), `CREATE_SESSION_CREATOR` comes from a creator that is not a fatal service or with `CREATE_DMA_HOLD` (**Session-creator flag** below), `CREATE_DMA_HOLD` comes from a creator that is not a fatal service (**DMA hold flag** below), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore** below) |
 | 11 | `MAP_FAILED` | The module cap, a copy frame or a segment could not be mapped |
 | 12 | `INSUFFICIENT_RIGHTS` | The module cap lacks the map right, or a rights derivation failed during segment load |
 | 13 | `UNAUTHORIZED` | With `CREATE_RESTORE`: the checkpoint declares its process undebuggable or on the core path, and the creator is of a tree marked no-opt-out (§ Label 51) |
@@ -589,7 +592,11 @@ for a driver whose device may DMA into its frames after it dies: the creator rel
 it has confirmed the device's DMA stopped, and never when it cannot, which leaves the frames
 quarantined for the rest of the boot
 ([docs/device-management.md](../../../docs/device-management.md#dma-safe-teardown) § DMA-Safe
-Teardown). The release token is the create reply's cap[2], a SEND badged with a badge of kind
+Teardown). procmgr honours it only from a fatal service or the un-badged creator (**Fatal flag**
+below), and from any other creator replies `INVALID_ARGUMENT` before any resource is acquired: a
+hold keeps the child's memory and its record past the creator's own end, and only a fatal service's
+end is the system's. devmgr, the one creator with devices to give a driver, is a fatal service. The
+release token is the create reply's cap[2], a SEND badged with a badge of kind
 `procmgr_labels::RELEASE_TOKEN` (kind 2, no rights) whose identity is the child's process badge;
 procmgr mints it only here, so only the creator, or a process the creator hands it to, can release
 the hold. The request gate serves the token no label but `RELEASE_HOLD` (§ Messages). A child
@@ -644,14 +651,14 @@ thread's exception handler
 message).
 
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
-entry (800 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer
-nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot
-and 24 bytes each), for a child created from an app, its identity record (at most 894 bytes) and,
-for the first process of a job, the job's record (144 bytes) and up to 8 observers of the job
-(§ Jobs), about 1.2 to 4.5 KiB with the growth of their containers, and
-96 bytes for each thread it registers (Label 22). Every page of the child itself, at least 55, is
-charged to the child's node, so that state is at most 2.0% of what the child's node already pays,
-and it goes with the child
+entry (824 bytes), 6 to 14 capability slots in procmgr's `CSpace` (72 bytes each), two observer
+nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot and
+24 bytes each), for a child created from an app, its identity record (at most 894 bytes) and, for
+the first process of a job, the job's record (144 bytes) and up to 8 observers of the job (§ Jobs),
+about 1.2 to 4.5 KiB with the growth of their containers, and 96 bytes for each of the first
+`REGISTERED_THREADS_FREE` (16) threads it registers, the rest being paid for by its node (Label 22).
+Every page of the child itself, at least 55, is charged to the child's node, so that state is at
+most 2.8% of what the child's node already pays, and it goes with the child
 ([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md) § Distribution policy,
 Server-side charges).
 
@@ -1039,7 +1046,7 @@ are as for `CREATE_PROCESS`.
 | label bit 41 | `CREATE_SESSION_CREATOR`, as for `CREATE_PROCESS` (**Session-creator flag**, § Label 1) |
 | label bit 42 | `CREATE_CREATOR_NAMED`, as for `CREATE_PROCESS` (**Named-creator flag**, § Label 1) |
 | label bits `[43..64]` | Reserved, zero |
-| data[0] | `file_size` in bytes, from the caller's `NS_LOOKUP` size hint: the signed object's length (§ Image Verification) |
+| data[0] | `file_size` in bytes, from the caller's `NS_LOOKUP` size hint: the signed object's length, 1 to `procmgr_labels::READ_VERIFIED_IMAGE_MAX` (16 MiB) (§ Image Verification) |
 | data[1..5] | When `CREATE_ARGV_ENV` is set: the `ArgvEnvHeader`, as for `CREATE_PROCESS` |
 | data[1], or data[5] with `CREATE_ARGV_ENV` | When `CREATE_MEMORY_MAX` is set: the child's memory max in pages, as for `CREATE_PROCESS` |
 | the words after them | The name block: the file's install path (§ Image Verification) |
@@ -1074,11 +1081,11 @@ open, the session's last, so the server ends the session before it replies (fs-d
 Label 3) and the charge is back on the account before procmgr answers the request; it then releases
 the sub-node (`NODE_RELEASE`) and deletes its handle, which ends the session at the server's next
 sweep when the close did not reach it. The max is what one read costs on a file server that checks
-what it serves: on a driver, one page holds the session, its one open and the one page procmgr
-holds at a time; the view service, which checks each block of an app's file against its seal before
-it hands it over, also charges the open a page for each level of the file's hash tree (at most
-`objsig::app::tree::MAX_NODE_LEVELS`, 9) and the page each `FS_READ_MEMORY` copies a checked block
-into, of which procmgr holds one at a time
+what it serves: on every file server, one page records the session, its one open and the lent page
+procmgr holds, and the lent page itself is a second, of which procmgr holds one at a time; the view
+service, which checks each block of an app's file against its seal before it hands it over, also
+charges the open a page for each level of the file's hash tree (at most
+`objsig::app::tree::MAX_NODE_LEVELS`, 9)
 ([services/viewd/docs/apps.md](../../viewd/docs/apps.md) § Charging). procmgr sets the max because
 the node is not its own but the creator's, charged per read; it bounds what a server procmgr does
 not trust can charge the account for a read, and so what one read can take of the reserve, at most
@@ -1114,7 +1121,7 @@ included, as for `CREATE_PROCESS`.
 |---|---|---|
 | 1 | `INVALID_ELF` | The verified body's ELF validation or relocation failed (the TLS block's checks aside, see `OUT_OF_MEMORY`), or the image has more than `LOAD_SEGMENTS_MAX` (64) `PT_LOAD` segments or takes more than `IMAGE_PAGES_MAX` (16,384) pages in memory ([docs/limits.md](../../../docs/limits.md) § 2.4 Userspace Compile-Time Constants), or two of its segments touch one page |
 | 2 | `OUT_OF_MEMORY` | procmgr's own `CSpace` is short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), or memory-cap, kernel-object, heap or badge allocation failed, the copy of the object among them, for a reason other than a max (`LIMIT`), the main thread's TLS block could not be built (an oversized or overaligned `PT_TLS`, or a mapping), the stack or IPC-buffer pages could not be mapped, the pager of a child that attaches a shared image or is restored could not be bound (§ Label 1, **Pinned flag**), the file's server refused the read session, its open or a read for want of memory, the session's page or its own (`fs_errors::OUT_OF_MEMORY`, **Read session**), or, with `CREATE_DMA_HOLD`, the room for the child's held reclaim or the derivation of its release token (the child, never started, is destroyed and its pages returned) |
-| 7 | `INVALID_ARGUMENT` | cap[0] is null, `file_size` zero, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY`, `CREATE_ARGV_ENV`, `CREATE_CHARGE_NODE` or `CREATE_RESTORE` set without a cap of its own that is not null, reserved label bits below 48 (38, 39, `[43..48]`) set (the request gate refuses one from 48 up as an unknown label, § Messages), `CREATE_CREATOR_NAMED` without a creator endpoint or with `CREATE_RESTORE` (Label 1's **Named-creator flag**), `CREATE_PHYS_ACCESS` from a creator that is not phys-class (Label 1's **Physical-address flag**), a badge that names no live process or one a destroy has begun on before the reply delivers the child, a destroy that marked the child itself before the reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` without its data word, or `CREATE_RESERVE` from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (Label 1's **Memory max and reserve**), `CREATE_FATAL` from a creator other than the un-badged one (Label 1's **Fatal flag**), `CREATE_SESSION_CREATOR` from a creator that is not a fatal service or with `CREATE_DMA_HOLD` (Label 1's **Session-creator flag**), the scheduling fields violate the resolution rules (band above the creator's ceiling, or priority above the resolved band), or the argv and env violate the rules of **argv and env** (§ Label 1), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore**, § Label 1) |
+| 7 | `INVALID_ARGUMENT` | cap[0] is null, `file_size` zero or past `READ_VERIFIED_IMAGE_MAX`, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY`, `CREATE_ARGV_ENV`, `CREATE_CHARGE_NODE` or `CREATE_RESTORE` set without a cap of its own that is not null, reserved label bits below 48 (38, 39, `[43..48]`) set (the request gate refuses one from 48 up as an unknown label, § Messages), `CREATE_CREATOR_NAMED` without a creator endpoint or with `CREATE_RESTORE` (Label 1's **Named-creator flag**), `CREATE_PHYS_ACCESS` from a creator that is not phys-class (Label 1's **Physical-address flag**), a badge that names no live process or one a destroy has begun on before the reply delivers the child, a destroy that marked the child itself before the reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` without its data word, or `CREATE_RESERVE` from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (Label 1's **Memory max and reserve**), `CREATE_FATAL` from a creator other than the un-badged one (Label 1's **Fatal flag**), `CREATE_SESSION_CREATOR` from a creator that is not a fatal service or with `CREATE_DMA_HOLD` (Label 1's **Session-creator flag**), `CREATE_DMA_HOLD` from a creator that is not a fatal service (Label 1's **DMA hold flag**), the scheduling fields violate the resolution rules (band above the creator's ceiling, or priority above the resolved band), or the argv and env violate the rules of **argv and env** (§ Label 1), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore**, § Label 1) |
 | 10 | `IO_ERROR` | The `FS_SESSION` or the `FS_OPEN` of the file cap failed, for a reason other than a max (`LIMIT`) or a want of memory (`OUT_OF_MEMORY`), or went unanswered for `FILE_CAP_CALL_TIMEOUT_MS`, or the whole read passed its deadline (`FILE_REQUEST_DEADLINE_MS`, 30 s from admission, and more for a fatal service; § Requests that wait on a sender's server, **The file read's deadline**), or the object's bytes did not all arrive: an `FS_READ_MEMORY` against procmgr's open failed for such another reason, went unanswered for that long or returned zero bytes before `file_size`, its cache page could not be mapped, or its reply named a range past that page |
 | 11 | `MAP_FAILED` | A copy frame or a segment could not be mapped |
 | 12 | `INSUFFICIENT_RIGHTS` | Rights derivation failed during segment load |
@@ -1527,29 +1534,36 @@ stages no such service has no attach path. The crash service
 |---|---|
 | label | `procmgr_labels::REGISTER_CRASH_SERVICE` (19) |
 | caller's cap badge | A client badge (kind 0) carrying `DEBUG_AUTHORITY` |
-| `caps[0]` | A Thread cap of the service's main thread (any rights) |
+| `caps[0]` | A copy of the service's own cap on procmgr's endpoint (its `ProcessInfo.procmgr_endpoint_cap`, any rights), whose badge names its process |
 
-procmgr parks the decliner, keeps the thread cap, and replies `SUCCESS` with one cap, `RECV` on the
-crash endpoint. The park sends nothing on the endpoint: the request worker serving the registration
-signals the decliner, which looks for the signal between two receives, each of at most
-`PARK_CHECK_MS` (100 ms), so it holds no fault when it parks, and signals back. The worker so waits
-on procmgr's own thread alone, for a bounded time, whatever an earlier crash service does. The
-service then receives every fault on the endpoint, those already queued included. procmgr checks the
-kept cap on every pass of its reaper, which the service's own death wakes, before it serves any
-request, and after the teardown of a `DESTROY_PROCESS`, which posts no death ([README](../README.md)
-§ Concurrency): once the cap is gone (procmgr's teardown of the service revokes every cap derived
-from its main thread) or its thread has exited, procmgr revokes the service's `RECV` cap, deletes
-the kept cap and signals the decliner, which receives again, declining the faults already queued.
-The revoke ends every receive waiting on the endpoint
-([docs/ipc-design.md](../../../docs/ipc-design.md) § Endpoints), so no thread of the service, one
-that outlives the registered one included, takes a fault after it. Replies: `INVALID_ARGUMENT` for a
-null `caps[0]`, or when procmgr has no crash endpoint; `CRASH_SERVICE_PRESENT` while a registered
-service lives; `OUT_OF_MEMORY` when the `RECV` cap cannot be derived. A refused request's caps are
-deleted. A `SUCCESS` reply that cannot deliver the `RECV` cap (the caller's `CSpace` cannot take it,
-or the caller is gone) registers nothing: procmgr deletes the `RECV` cap and the kept thread cap and
+procmgr parks the decliner, keeps a cap of the service's main thread, derived from its own of that
+thread, and replies `SUCCESS` with one cap, `RECV` on the crash endpoint. The service is a process,
+and its end is what gives the endpoint back, so the request names the process and not a thread:
+procmgr cannot ask the kernel whose thread a Thread cap names, and one that outlived the service
+would keep the endpoint from the decliner. The debug authority's own badge names no process. The
+park sends nothing on the endpoint: the request worker serving the registration signals the
+decliner, which looks for the signal between two receives, each of at most `PARK_CHECK_MS` (100 ms),
+so it holds no fault when it parks, and signals back. The worker so waits on procmgr's own thread
+alone, for a bounded time, whatever an earlier crash service does, and holds no lock meanwhile, so
+the other workers go on serving; a second registration made then is refused. The service then
+receives every fault on the endpoint, those already queued included. procmgr checks the kept cap on
+every pass of its reaper, which the service's own death wakes, before it serves any request, after
+the teardown of a `DESTROY_PROCESS`, which posts no death ([README](../README.md) § Concurrency),
+and at the end of the registration itself: once the cap is gone (procmgr's teardown of the service
+revokes every cap derived from its main thread) or its thread has exited, procmgr revokes the
+service's `RECV` cap, deletes the kept cap and signals the decliner, which receives again, declining
+the faults already queued. The revoke ends every receive waiting on the endpoint
+([docs/ipc-design.md](../../../docs/ipc-design.md) § Endpoints), so a thread that outlives the
+service takes no fault after it. Replies: `INVALID_ARGUMENT` for a `caps[0]` that is not on
+procmgr's endpoint, or when procmgr has no crash endpoint; `INVALID_BADGE` when `caps[0]` names no
+live process; `CRASH_SERVICE_PRESENT` while a registered service lives or another registration is
+being made; `OUT_OF_MEMORY` when a cap cannot be derived. `caps[0]` is deleted whatever the outcome.
+A `SUCCESS` reply that cannot deliver the `RECV` cap (the caller's `CSpace` cannot take it, or the
+caller is gone) registers nothing: procmgr deletes the `RECV` cap and the kept thread cap and
 signals the decliner, as at the take-back. svctest's `crash_endpoint` phase drives the registration,
-the refusal of a second one, the handover, the take-back, which ends the receive of a thread of the
-service that outlives the registered one, and a registration after it.
+the refusals of a second one, of a Thread cap and of a process that has ended, the handover, the
+take-back, which ends the receive a thread still waits in under the cap, and a registration after
+it.
 
 ### Label 20: `ATTACH_PROCESS`
 
@@ -1596,24 +1610,24 @@ earlier attach left; a watch that is not a Thread cap, or that a refused attach 
 procmgr holds the watch before it sends the reply, so a debugger that binds the target's threads and
 dies as soon as it has its reply is found gone by the next check below. An attach whose reply cannot
 deliver its caps (the caller's `CSpace` cannot take them, or the caller is gone) has not succeeded:
-procmgr deletes the caps derived for it and the watch, and keeps the earlier one.
-procmgr reads the watched thread's state on every pass of its reaper, which a process's death
-wakes, before it serves any request, and after every `DESTROY_PROCESS`: once the thread has exited,
-or its cap went with its process's teardown, procmgr logs `debugger gone; crash bindings restored`
-and restores the target's crash bindings as `DETACH_PROCESS` does
-(Label 24). So a debugger that dies attached leaves no thread of its target bound to an endpoint no
-one receives on: a fault the target takes meanwhile waits there, and the restore delivers it again
-to the crash endpoint ([docs/fault-handling.md](../../../docs/fault-handling.md) § Delivery, Resume,
-and Kill, Rebind), and an upcall the debugger posted is dropped and its thread resumes. A thread the
-target spawned while the debugger's binding was on its spawner copies that binding: when it
-registers after the restore, procmgr binds it back then, and when its registration is refused at the
-registry's bound or for procmgr's heap, at the refusal, under the process badge (§ Label 22). A
-thread whose registration never reached procmgr, its cap derivation or its IPC buffer having
-failed, the kernel having cancelled its call before procmgr received it, or its runtime having
-stopped registering after a `NOT_ATTACHABLE` refusal, keeps the binding it copied, which procmgr
-cannot reach. The target's `DECLARE_NO_DEBUG` deletes the watch (§ Label 21). The restore cannot
-undo the dead debugger's own changes to the target, a breakpoint it planted among them. procmgr
-only reads the watched thread's state, which takes no right.
+procmgr deletes the caps derived for it and the watch, and keeps the earlier one. procmgr reads the
+watched thread's state on every pass of its reaper, which a process's death wakes, before it serves
+any request, and after every `DESTROY_PROCESS`: once the thread has exited, or its cap went with its
+process's teardown, procmgr logs `debugger gone; crash bindings restored` and restores the target's
+crash bindings as `DETACH_PROCESS` does (Label 24). So a debugger that dies attached leaves no
+thread of its target bound to an endpoint no one receives on: a fault the target takes meanwhile
+waits there, and the restore delivers it again to the crash endpoint
+([docs/fault-handling.md](../../../docs/fault-handling.md) § Delivery, Resume, and Kill, Rebind),
+and an upcall the debugger posted is dropped and its thread resumes. A thread the target spawned
+while the debugger's binding was on its spawner copies that binding: when it registers after the
+restore, procmgr binds it back then, and when its registration is refused at the registry's bound,
+for procmgr's heap or for a page of its process's account, at the refusal, under the process badge
+(§ Label 22). A thread whose registration never reached procmgr, its cap derivation or its IPC
+buffer having failed, the kernel having cancelled its call before procmgr received it, or its
+runtime having stopped registering after a `NOT_ATTACHABLE` refusal, keeps the binding it copied,
+which procmgr cannot reach. The target's `DECLARE_NO_DEBUG` deletes the watch (§ Label 21). The
+restore cannot undo the dead debugger's own changes to the target, a breakpoint it planted among
+them. procmgr only reads the watched thread's state, which takes no right.
 
 `data[5]` to `data[7]`, the crash-badge form of `data[0]`, and the watch extend the reply and the
 target's domain without changing what an earlier request means: a request that carries no cap is
@@ -1657,20 +1671,21 @@ process sends it before it spawns a thread: a thread spawned before that copies 
 binding, and the declaration reaches it only once it is registered. One whose registration reaches
 procmgr after the declaration is unbound then (Label 22). One procmgr does not hold at the
 declaration, its runtime having sent no registration, or its registration having been refused at the
-registry's bound or for procmgr's heap, keeps a binding: the one it copied, or procmgr's under the
-process badge when that was a debugger's (Label 22). The senders are the processes a stop of which
-would hold a debug-authority holder, which waits on them for its own progress: the debug port's
-virtio-console driver, through which the GDB stub reaches its host for every packet, and every
-debug-authority holder, so none attaches to itself. logd does not declare: every log call to it is
-bounded, so a holder that stops it waits on its own log output for at most that bound. Nor do the
-serial and framebuffer drivers: no thread of logd's but a sink's own writer waits on either for
-longer than `SINK_STALL_MS` ([logd IPC interface](../../logd/docs/ipc-interface.md#output-sinks) §
-Output sinks). Replies `SUCCESS`; `UNAUTHORIZED` from a process of a tree marked no-opt-out (§ Label
-51), checked before anything is marked; `INVALID_BADGE` when the badge names no live process, or
-when memmgr holds no record of the sender, as for a process being torn down; or `OUT_OF_MEMORY` when
-the call to memmgr failed. Either failure makes no declaration: the sender stays debuggable. crashd
-ignores the reply, which leaves it bound after a failure, never lendable: its budget node is in the
-system reserve, whose chunks memmgr never evicts.
+registry's bound, for procmgr's heap or for a page of its process's account, keeps a binding: the
+one it copied, or procmgr's under the process badge when that was a debugger's (Label 22). The
+senders are the processes a stop of which would hold a debug-authority holder, which waits on them
+for its own progress: the debug port's virtio-console driver, through which the GDB stub reaches its
+host for every packet, and every debug-authority holder, so none attaches to itself. logd does not
+declare: every log call to it is bounded, so a holder that stops it waits on its own log output for
+at most that bound. Nor do the serial and framebuffer drivers: no thread of logd's but a sink's own
+writer waits on either for longer than `SINK_STALL_MS` ([logd IPC
+interface](../../logd/docs/ipc-interface.md#output-sinks) § Output sinks). Replies `SUCCESS`;
+`UNAUTHORIZED` from a process of a tree marked no-opt-out (§ Label 51), checked before anything is
+marked; `INVALID_BADGE` when the badge names no live process, or when memmgr holds no record of the
+sender, as for a process being torn down; or `OUT_OF_MEMORY` when the call to memmgr failed. Either
+failure makes no declaration: the sender stays debuggable. crashd ignores the reply, which leaves it
+bound after a failure, never lendable: its budget node is in the system reserve, whose chunks memmgr
+never evicts.
 
 Any process may declare itself, on its own cap alone: the badge names the sender, and the process
 handle its creator holds is of kind `procmgr_labels::PROCESS_HANDLE`, on which procmgr refuses the
@@ -1716,23 +1731,30 @@ or its own.
 
 Before it adds the thread, procmgr drops from the registry the threads that have exited or whose cap
 was revoked, when the registry has reached the count its last sweep set (64 at first, then twice
-what the sweep kept, at least 64), or the bound when that count lies past it, and at least half as
-many registrations as it holds, refused ones included, came since the last sweep. A sweep therefore
-comes after at least half as many requests as threads it reads, so the sweeps cost at most two
-thread-state reads per request on average, and threads that are gone hold the bound for at most
-half a registry's worth of requests.
+what the sweep kept, at least 64), all that the pages below cover, or the bound, whichever is least,
+and at least half as many registrations as it holds, refused ones included, came since the last
+sweep. A sweep therefore comes after at least half as many requests as threads it reads, so the
+sweeps cost at most two thread-state reads per request on average, and threads that are gone hold
+the bound, or the room the pages cover, for at most half as many requests as the registry holds.
 
 The registry holds at most `procmgr_labels::REGISTERED_THREADS_MAX` (16384) threads per process
 ([docs/limits.md](../../../docs/limits.md) § Shared IPC and protocol crates); past it a thread runs
-unregistered, so no spawn fails for the bound. A thread refused there, for procmgr's heap, or while
-procmgr's own `CSpace` is short of its headroom, that carries a debugger's binding, a
-watched debugger's included, is bound back to the crash endpoint under the process badge at the
-refusal, with a debugger's upcall binding unbound, since no attach lists an unregistered thread and
-no restore reaches it. procmgr does not compare a
-registration against the threads it holds: a thread registered twice takes two entries, both
-counting toward the bound, and the runtime registers each thread once: it does not repeat a call
-that failed, since the kernel can cancel a call with `Interrupted` after procmgr received it and
-carried it out, so the runtime cannot tell such a thread registered or not
+unregistered, so no spawn fails for the bound. The process pays for what procmgr holds for its
+threads: procmgr holds the first `procmgr_labels::REGISTERED_THREADS_FREE` (16) at its own expense,
+and past them takes one page on the process's account for every
+`procmgr_labels::REGISTERED_THREADS_PER_PAGE` (32), whose 128 bytes a thread cover the capability
+slot and the entry a thread takes. A registration that needs a page asks memmgr for it, and is
+refused with `LIMIT` when the max of the process's budget node or of an ancestor refuses it. procmgr
+keeps each page unmapped, whatever threads end meanwhile, until the process is torn down, so a
+process pays for the most threads its registry has held at once. A thread refused at the bound, for
+such a page, for procmgr's heap, or while procmgr's own `CSpace` is short of its headroom, that
+carries a debugger's binding, a watched debugger's included, is bound back to the crash endpoint
+under the process badge at the refusal, with a debugger's upcall binding unbound, since no attach
+lists an unregistered thread and no restore reaches it. procmgr does not compare a registration
+against the threads it holds: a thread registered twice takes two entries, both counting toward the
+bound, and the runtime registers each thread once: it does not repeat a call that failed, since the
+kernel can cancel a call with `Interrupted` after procmgr received it and carried it out, so the
+runtime cannot tell such a thread registered or not
 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Thread registration).
 
 procmgr does not check that the thread runs in the sender's address space, which no kernel query
@@ -1778,9 +1800,11 @@ Replies `SUCCESS`; refusals, in order: `INVALID_BADGE` when the badge names no l
 `NOT_ATTACHABLE` when the process declared itself undebuggable (Label 21), after procmgr unbinds the
 thread as the declaration unbinds the declarer's threads, and on which the runtime sends no further
 registration; `INVALID_ARGUMENT` for a cap[0] that is no Thread cap carrying `RIGHTS_THREAD`;
-`THREAD_LIMIT` at the bound, after any sweep due; `OUT_OF_MEMORY` when procmgr's heap cannot hold
-the entry, or when procmgr's own `CSpace` is short of its headroom and its top-up was refused
-([README.md](../README.md) § CSpace headroom). A refused request's caps are deleted.
+`THREAD_LIMIT` at the bound, after any sweep due; `OUT_OF_MEMORY` when procmgr's own `CSpace` is
+short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), or
+when procmgr's heap cannot hold the entry or memmgr refuses the page it needs; `LIMIT` when memmgr
+refuses that page at the max of the process's budget node or of an ancestor. A refused request's
+caps are deleted.
 
 ### Label 23: `LIST_PROCESSES`
 
@@ -3108,8 +3132,9 @@ procmgr serves it as follows:
 
 1. **Checks.** A `data[0]` that `trust_dirs` does not take, or a cap[0] that is no handle on
    procmgr's endpoint, is refused with `INVALID_ARGUMENT`, and a handle of another kind or one
-   closed with `INVALID_BADGE`. The session creator's holder with no memmgr SEND is refused with
-   `OUT_OF_MEMORY`.
+   closed with `INVALID_BADGE`. The session creator's holder with
+   `procmgr_labels::TREE_CREATORS_PER_PROCESS` (1024) tree creators is refused with `LIMIT`, and
+   one with no memmgr SEND with `OUT_OF_MEMORY`.
 2. **Admission.** As for `OPEN_INDEX`, step 2.
 3. **The trust files.** procmgr reads each trust file of each named directory through the handle as
    `READ_MEMBER` does (§ Label 55), and takes the root each holds (`objsig::parse_trust_file`). A
@@ -3138,7 +3163,7 @@ procmgr serves it as follows:
 | 10 | `IO_ERROR` | As for `CREATE_FROM_FILE` (§ Label 13) |
 | 11 | `MAP_FAILED` | The set's run could not be mapped in procmgr |
 | 18 | `SIGNATURE_REFUSED` | A member read's code, as for `READ_MEMBER` (§ Label 55) |
-| 21 | `LIMIT` | A directory past its count, a set past `objsig::SET_MAX` roots, or memmgr refused the grant at the max of the node or of an ancestor |
+| 21 | `LIMIT` | The session creator's holder holds `TREE_CREATORS_PER_PROCESS` tree creators, a directory past its count, a set past `objsig::SET_MAX` roots, or memmgr refused the grant at the max of the node or of an ancestor |
 | 26 | `FILE_MISMATCH` | A member read's code, as for `READ_MEMBER` |
 | 29 | `BUSY` | As for `CREATE_FROM_FILE` (§ Label 13) |
 | 32 | `NOT_ADMITTED` | A member read's code, as for `READ_MEMBER` |

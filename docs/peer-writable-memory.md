@@ -91,7 +91,7 @@ follows the rules.
 | `compress` | `services/memmgr/src/evict.rs` | Following: one `PeerMemory::read` of each page of an evicting chunk, which a fault can map back into its process meanwhile, into memmgr's own page buffer; the compressor reads that copy |
 | `read_raw` | `services/memmgr/src/evict.rs` | Following: one `PeerMemory::read` of each page into memmgr's own buffer |
 | `copy_argv_chunk` | `services/procmgr/src/process.rs` | Following: one `PeerMemory::read` of each chunk into the child's pages; the strings are checked on that copy |
-| `copy_cache_page`, `read_module` | `services/procmgr/src/image.rs` | Following: one `PeerMemory::read` into procmgr's own buffer |
+| `copy_lent_page`, `read_module` | `services/procmgr/src/image.rs` | Following: one `PeerMemory::read` into procmgr's own buffer |
 | `copy_out` | `services/procmgr/src/trust_store.rs` | Following: one `PeerMemory::read` into procmgr's own memory |
 | `read_block_sector` | `services/vfsd/src/partition.rs` | Following: one `PeerMemory::read` of the block into the caller's buffer |
 | `handle_write_memory` | `services/fs/fat/src/main.rs` | Following: one `PeerMemory::read` into fatfs's own memory, from which the bytes are written |

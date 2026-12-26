@@ -13,6 +13,9 @@
 /// Words of one page.
 pub const PAGE_WORDS: usize = 512;
 
+/// Bytes of one page.
+pub const PAGE_BYTES: usize = 4096;
+
 /// One page, as the caller maps it.
 #[repr(C, align(4096))]
 pub struct Page(pub [u64; PAGE_WORDS]);
@@ -20,7 +23,7 @@ pub struct Page(pub [u64; PAGE_WORDS]);
 // Hard size budget: a page is mapped from one one-page memmgr grant
 // (`crate::charged::PageWindow`), and every record layout of the crate
 // places its words within it.
-const _: () = assert!(core::mem::size_of::<Page>() == 4096);
+const _: () = assert!(core::mem::size_of::<Page>() == PAGE_BYTES);
 
 impl Page
 {
@@ -29,6 +32,16 @@ impl Page
     pub const fn zeroed() -> Self
     {
         Self([0; PAGE_WORDS])
+    }
+
+    /// The page's bytes, in address order.
+    #[must_use]
+    pub const fn bytes_mut(&mut self) -> &mut [u8; PAGE_BYTES]
+    {
+        // SAFETY: the array has the size of a `Page` (asserted above) and an
+        // alignment of 1, every bit pattern is valid as bytes and as words,
+        // and the borrow of `self` makes this the only reference to them.
+        unsafe { &mut *core::ptr::from_mut(&mut self.0).cast::<[u8; PAGE_BYTES]>() }
     }
 }
 

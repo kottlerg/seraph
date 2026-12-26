@@ -257,12 +257,12 @@ procmgr/
   memory object charged to the holder; and `DECLARE_NO_DEBUG`, by which a process opts out of the
   crash endpoint and the attach. See [docs/ipc-interface.md](docs/ipc-interface.md) § Crash Endpoint
   and Debug Authority.
-- **Thread registry** — keep a cap of each thread a process's runtime
-  spawns, which the thread hands over itself (`REGISTER_THREAD`), bounded
-  per process, so `ATTACH_PROCESS` lists every live thread; bind each such
-  thread's exception class under a crash badge of its own, so a fault names
-  its thread. See [docs/ipc-interface.md](docs/ipc-interface.md) § Label 22:
-  `REGISTER_THREAD`.
+- **Thread registry** — keep a cap of each thread a process's runtime spawns,
+  which the thread hands over itself (`REGISTER_THREAD`), bounded per process
+  and past the first few paid for by it, so `ATTACH_PROCESS` lists every live
+  thread; bind each such thread's exception class under a crash badge of its
+  own, so a fault names its thread. See
+  [docs/ipc-interface.md](docs/ipc-interface.md) § Label 22: `REGISTER_THREAD`.
 - **Death observer binding** — serve `BIND_DEATH_OBSERVER` on a process
   handle: bind the caller's `EventQueue` on that process's address space,
   so the first terminal end of any of its threads, a fault or an exit, posts the caller's
@@ -540,10 +540,12 @@ memmgr badge and procmgr's badged memmgr SEND) in a held list (`DmaHolds`) inste
 `PROCESS_DIED`; the creator's `RELEASE_HOLD` on the release token takes the record and sends it. The
 token is the create reply's third cap, badged with a badge of kind `RELEASE_TOKEN` over the child's
 badge; the request gate's row for `RELEASE_HOLD` (`procmgr_labels::TABLE`) admits it on no other.
-The room each record takes is reserved when the create arms the hold, so a create the heap cannot
-reserve it for fails with `OUT_OF_MEMORY`, and a teardown never has to free a held child's frames
-for want of a record. A held record keeps its badge in use, so badge minting never hands it to a new
-child, whose release token would otherwise release it.
+procmgr honours the flag only from a fatal service or the un-badged creator
+(`process_table::child_dma_hold`), since a held record and its frames outlive the creator. The room
+each record takes is reserved when the create arms the hold, so a create the heap cannot reserve it
+for fails with `OUT_OF_MEMORY`, and a teardown never has to free a held child's frames for want of a
+record. A held record keeps its badge in use, so badge minting never hands it to a new child, whose
+release token would otherwise release it.
 
 ---
 
@@ -599,11 +601,13 @@ The shared state is behind these locks:
   that call cannot wait on a lock procmgr holds.
 - The init-reap lock guards the init-reap state (§ Init reap). `REGISTER_INIT_TEARDOWN` binds init's
   death observers on the death set while it holds it.
-- The crash-registration lock is held by `REGISTER_CRASH_SERVICE`, by the undoing of a refused
-  registration, and by the check that takes the crash endpoint back from a crash service that is
-  gone, so two registrations cannot both find no registrant. A registration holds it while it waits
-  for the crash decliner to park, at most about `PARK_CHECK_MS`: the decliner is procmgr's own
-  thread and parks without taking any lock.
+- The crash-registration lock guards the record of the registered crash service. It is taken by
+  `REGISTER_CRASH_SERVICE`, by the undoing of a registration whose reply failed, and by the check
+  that takes the crash endpoint back from a crash service that is gone, which every worker makes
+  before it serves a request. A registration claims the record under the lock, waits for the crash
+  decliner to park, at most about `PARK_CHECK_MS`, with no lock held, and takes the lock again to
+  record its service; a second registration is refused meanwhile, and a check finds none to take
+  back.
 - The table lock also guards each process's space holds (`process_table::holds`), a stop's, a
   capture's and a dump's share of the one kernel hold of its address space. A `STOP`, `CONTINUE`,
   capture or dump marks the change in flight under the lock, releases it, makes its
@@ -678,11 +682,11 @@ only the teardowns begun before the wait's first advance of the count's epoch ho
 ends.
 
 The reaper checks, after each pass, for a gone crash service, for gone debuggers and for gone
-dumpers, whose deaths woke it. A registered crash service, or the watch of a debugger or a dumper,
-that is a thread other than its process's main thread posts no death when it exits, so a worker
-makes the same checks before it serves each request. A teardown's stop of a process posts no death
-either ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Exit reason), so the worker
-that serves `DESTROY_PROCESS` makes them again after its teardown.
+dumpers, whose deaths woke it. A worker makes the same checks before it serves each request: the
+watch of a debugger or a dumper that is a thread other than its process's main thread posts no death
+when it exits, and a crash service's death may not have reached the reaper yet. A teardown's stop of
+a process posts no death either ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Exit
+reason), so the worker that serves `DESTROY_PROCESS` makes them again after its teardown.
 
 ---
 
@@ -705,14 +709,16 @@ once. While the headroom is short of the mark and its top-up was refused, procmg
 `OBSERVE`, an event queue for each of up to `OBSERVERS_MAX` observers of every process and every
 job, `INSTALL_VIEW`, the caps of the view it stages for each process an app's entry made,
 `OPEN_INDEX`, the caps of each of up to `INDEX_HANDLES_PER_PROCESS` open indexes of every process,
-and `TRUST_EXTEND`, those of each anchor set a tree creator binds, before they are served
-(`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread,
-at its reservation, after the label's own checks, so a debugger's binding on the refused thread is
-taken back as for any refusal there (`ThreadRegistry::reserve_within`). Every other request keeps no
-capability, or a fixed few per process or for the boot, so the slots left and the IPC receive
-reserve the next top-up's reply needs stay free. A segment load holds a capability of each of the
-segment's pages until the segment is mapped, up to `IMAGE_PAGES_MAX` of them, so it holds the
-headroom again before every 16 pages (`loader`).
+and `TRUST_EXTEND`, those of each anchor set a tree creator binds, up to `TREE_CREATORS_PER_PROCESS`
+of every process that holds a session creator, before they are served
+(`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread and for each page
+the process pays for its threads, at its reservation, after the label's own checks, so a debugger's
+binding on the refused thread is taken back as for any refusal there
+(`ThreadRegistry::reserve_within`). Every other request keeps no capability, or a fixed few per
+process or for the boot, so the slots left and the IPC receive reserve the next top-up's reply needs
+stay free. A segment load holds a capability of each of the segment's pages until the segment is
+mapped, up to `IMAGE_PAGES_MAX` of them, so it holds the headroom again before every 16 pages
+(`loader`).
 
 ---
 

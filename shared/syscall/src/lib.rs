@@ -292,9 +292,10 @@ impl IpcDelivery
 /// Returns a negative `i64` error code, per `SYS_IPC_CALL` in
 /// `core/kernel/docs/syscalls.md`: `InvalidCapability` (`ep` is not a live
 /// Endpoint cap, or a cap slot is stale or Null), `InsufficientRights` (`ep`
-/// lacks Send, or Grant on a cap-bearing call), `InvalidArgument` (a cap
-/// slot repeated in one message, or `data_count > MSG_REGS_DATA_MAX` or
-/// `cap_count > 0` from a thread with no IPC buffer page), `InvalidAddress` (the
+/// lacks Send, or Grant on a cap-bearing call), `InvalidArgument` (the label
+/// is `FAULT_LABEL`, which only the kernel sends, a cap slot repeated in one
+/// message, or `data_count > MSG_REGS_DATA_MAX` or `cap_count > 0` from a
+/// thread with no IPC buffer page), `InvalidAddress` (the
 /// IPC buffer page is unmapped), `InvalidState` (a cap slot is
 /// pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
 /// transfer), `NoReceiver` (no capability with the Receive right on the

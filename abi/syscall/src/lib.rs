@@ -1908,15 +1908,15 @@ pub const fn encode_exit_code(code: u32) -> u64
 // badge of the bound endpoint cap (of the named one for a redirect), and four
 // data words: `[kind, d1, d2, ip]`, with a fifth for a forward or a redirect.
 
-/// Reserved IPC label marking a kernel-originated fault message. Distinct so a
-/// handler can recognise a fault message. The label proves kernel origin only
-/// on an endpoint whose handler hands out no SEND. The badge of a fault message
-/// is the derivation badge of the Endpoint cap bound by
-/// `SYS_THREAD_SET_FAULT_HANDLER`, or of the cap a [`FAULT_REPLY_REDIRECT`]
-/// reply names, so it is as derivation-locked as the badge of an ordinary send
+/// Reserved IPC label marking a fault message, which the kernel alone sends:
+/// `SYS_IPC_CALL` refuses the label with `InvalidArgument`, so on any endpoint
+/// it proves that the message is the kernel's. It does not say whose fault it
+/// is, since any holder of a cap to the endpoint can bind its own threads'
+/// faults there: the badge does, the derivation badge of the Endpoint cap bound
+/// by `SYS_THREAD_SET_FAULT_HANDLER`, or of the cap a [`FAULT_REPLY_REDIRECT`]
+/// reply names. It is as derivation-locked as the badge of an ordinary send
 /// through that cap; neither a binder nor a redirector can choose it (see
-/// `docs/fault-handling.md` § Security). Reserved by the kernel; servers must
-/// not produce this label themselves. Chosen adjacent to [`IPC_REPLY_TRANSFER_FAILED`] (`u64::MAX`)
+/// `docs/fault-handling.md` § Security). Chosen adjacent to [`IPC_REPLY_TRANSFER_FAILED`] (`u64::MAX`)
 /// in the reserved high range.
 pub const FAULT_LABEL: u64 = u64::MAX - 1;
 

@@ -477,14 +477,7 @@ fn record_index(
                 .table
                 .trust_mut()
                 .open_index(*record)
-                .map_err(|refusal| match refusal
-                {
-                    TrustRefusal::HandleLimit => procmgr_errors::LIMIT,
-                    TrustRefusal::NotFound | TrustRefusal::OutOfMemory =>
-                    {
-                        procmgr_errors::OUT_OF_MEMORY
-                    }
-                })
+                .map_err(TrustRefusal::code)
         }
     };
     let id = match inserted
@@ -805,6 +798,14 @@ pub fn handle_trust_extend(
         }
     };
     let minter = req.badge();
+    // Refused before any trust file is read; `add_set` holds the bound.
+    let held = ctx.tables.lock().table.trust().creators_of(minter);
+    if held >= procmgr_labels::TREE_CREATORS_PER_PROCESS
+    {
+        release_caps(caps);
+        reply.set_status(procmgr_errors::LIMIT);
+        return;
+    }
     let (memmgr, reserve) = match crate::sender_account(minter, ctx, |_| true)
     {
         Ok(account) => account,
@@ -889,7 +890,7 @@ fn record_set(
                 .table
                 .trust_mut()
                 .add_set(run, roots, minter, rights)
-                .map_err(|_| procmgr_errors::OUT_OF_MEMORY)
+                .map_err(TrustRefusal::code)
         }
     };
     let id = match added

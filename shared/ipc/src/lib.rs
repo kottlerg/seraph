@@ -869,7 +869,8 @@ impl IpcMessageBuilder
 /// Returns a negative `i64` error code if the endpoint cap is invalid, the
 /// caller has insufficient rights (`GRANT` missing on a cap-bearing call),
 /// a cap slot is stale or Null (`InvalidCapability`), a cap slot is
-/// repeated in the message (`InvalidArgument`), a cap slot is pinned by an
+/// repeated in the message or its label is `syscall_abi::FAULT_LABEL`, which
+/// only the kernel sends (`InvalidArgument`), a cap slot is pinned by an
 /// in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability transfer
 /// (`InvalidState`), a cap's object has its reference count at its 2^30
 /// ceiling (`QuotaExceeded`), no capability with the Receive right on the

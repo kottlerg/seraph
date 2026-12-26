@@ -22,7 +22,7 @@ use device_tracker::Device;
 use gdb_rsp::command::Command;
 use gdb_rsp::frame::{AckMode, Event, PacketReader, PacketWriter, unescape};
 use gdb_rsp::{Error, PACKET_SIZE};
-use ipc::{IpcMessage, serial_errors, serial_labels};
+use ipc::{IpcMessage, reply, serial_labels};
 
 /// Logged once the fixture holds the debug port and waits for packets: the
 /// host test connects on seeing it. Kept in sync with
@@ -174,7 +174,7 @@ fn register_rx_notify(port: u64, notif: u64, ipc_buf: *mut u64)
     let _ = syscall::cap_delete(copy);
     match reply
     {
-        Ok(reply) if reply.label == serial_errors::SUCCESS =>
+        Ok(reply) if reply::take::<0, 0>(&reply, &[]).is_ok() =>
         {}
         _ => std::os::seraph::log!("RX notification not registered"),
     }
@@ -195,21 +195,18 @@ fn read(port: &mut Port, buf: &mut [u8; MAX_MESSAGE_BYTES], ipc_buf: *mut u64) -
     {
         return 0;
     };
-    if reply.label & 0xFFFF != serial_errors::SUCCESS
-    {
-        return 0;
-    }
-    // The count rides the label's bits 16-31; clamp it to the bytes carried.
-    let count = usize::try_from((reply.label >> 16) & 0xFFFF).unwrap_or(0);
-    let bytes = reply.data_bytes();
-    let n = count.min(bytes.len()).min(buf.len());
-    let (Some(dst), Some(src)) = (buf.get_mut(..n), bytes.get(..n))
+    let Ok(bytes) = serial_labels::read_reply(&reply)
     else
     {
         return 0;
     };
-    dst.copy_from_slice(src);
-    n
+    let Some(dst) = buf.get_mut(..bytes.len())
+    else
+    {
+        return 0;
+    };
+    dst.copy_from_slice(bytes);
+    bytes.len()
 }
 
 /// Write `bytes` to the port, one message's worth per call; dropped while
@@ -228,7 +225,11 @@ fn write(port: &mut Port, bytes: &[u8], ipc_buf: *mut u64)
                 .bytes(0, chunk)
                 .build();
         // SAFETY: ipc_buf is the registered IPC buffer.
-        let _ = unsafe { ipc::ipc_call(cap, &req, ipc_buf) };
+        if let Ok(reply) = unsafe { ipc::ipc_call(cap, &req, ipc_buf) }
+        {
+            // Deletes the caps of a reply that carries any.
+            let _ = reply::take::<0, 0>(&reply, &[]);
+        }
     }
 }
 

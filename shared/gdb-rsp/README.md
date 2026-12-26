@@ -29,7 +29,7 @@ gdb-rsp/
 | Item | Purpose |
 |---|---|
 | `frame::PacketReader<N>` | Splits a received byte stream into `Event`s one byte at a time: a packet's body (checksum checked), `+`, `-`, the interrupt byte `0x03`, a bad checksum, or a packet past its `N`-byte buffer. |
-| `frame::AckMode` | The acknowledgement a stub sends for each event, until it accepts `QStartNoAckMode`. |
+| `frame::AckMode` | The acknowledgement a stub sends for each event, until it accepts `QStartNoAckMode`; a `qSupported`, a connection's first packet, acknowledges again. |
 | `frame::PacketWriter` | Writes one packet (`$`, escaped body, `#`, checksum) into a caller's buffer, with the reply bodies a stub sends: `OK`, `E`, stop replies, exit replies, thread lists, `qOffsets`, `qSupported`, `vCont?`, and `qXfer` chunks. |
 | `frame::unescape`, `frame::unescaped_len` | Undo the binary escaping of `X` data. |
 | `command::Command::parse` | Parses a packet body into a `Command`: `?`, `g`, `G`, `p`, `P`, `m`, `M`, `X`, `c`, `C`, `s`, `S`, `vCont?`, `vCont`, `Z`, `z`, `H`, `T`, `qfThreadInfo`, `qsThreadInfo`, `qC`, `qThreadExtraInfo`, `qSupported`, `qAttached`, `qOffsets`, `QStartNoAckMode`, `qXfer:features:read`, `vAttach`, `D`, `k`; any other body is `Unknown`, answered with an empty reply. A resume (`c`, `C`, `s`, `S`, and each `vCont` action) carries its optional address and the signal it delivers, `C`, `S`, and `vCont`'s `C` and `S` actions giving one, so a stub tells a plain resume from one that passes the stop's signal on. |

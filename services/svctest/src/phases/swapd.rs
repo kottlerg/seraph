@@ -443,8 +443,9 @@ fn part_c(
 
 /// The request gate of swapd's endpoint, through `send`, svctest's
 /// `swapd.restore` seed of the client kind, which the table admits nothing on:
-/// a label it does not serve, and a forged fault, which only the redirect kind
-/// may deliver, are refused, and the caps each carried deleted.
+/// a label it does not serve is refused and the caps it carried deleted, and a
+/// fault delivered with that badge is refused, since the table admits one with
+/// the redirect kind's alone.
 fn refusals(send: u64)
 {
     assert_ne!(send, 0, "{PHASE}: no swapd.restore seed");

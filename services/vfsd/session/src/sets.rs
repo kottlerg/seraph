@@ -12,8 +12,8 @@
 //! revoke it. The endpoint then stays in the set with no cap of vfsd's to take
 //! it out by, holds a place there, and is reported for as long as a call is
 //! queued on it. Such a set is *stray*. It is replaced whole
-//! ([`WaitSet::renew`]): the old set's end lets every member go, and each
-//! receive side that is still live joins the new one.
+//! ([`WaitSet::renew`]): each receive side that is still live moves to the new
+//! one, and the old set's end lets the rest go.
 
 use crate::SESSIONS_PER_SET;
 
@@ -111,32 +111,34 @@ impl<G> WaitSet<G>
         self.stray = true;
     }
 
-    /// Replace the set with `cap`, whose memory `grant` gives back. `end`
-    /// deletes the old set, given its cap, before `add` puts the receive side
-    /// of each member, given its index, in the new one: an endpoint is in one
-    /// set at a time. A member `add` fails for is a member no more. Returns the
-    /// old set's grant.
+    /// Replace the set with `cap`, whose memory `grant` gives back. `carry`
+    /// takes the receive side of each member out of the old set and puts it in
+    /// the new one, given the old set's cap and the member's index; one it
+    /// fails for is a member no more. `end` then deletes the old set.
+    ///
+    /// An endpoint is in one set at a time, and the delete does not say when
+    /// the old set lets its members go: a wait on it under way holds it past
+    /// the delete. So each member is taken out before. Returns the old set's
+    /// grant.
     pub fn renew(
         &mut self,
         cap: u64,
         grant: G,
+        mut carry: impl FnMut(u64, usize) -> bool,
         end: impl FnOnce(u64),
-        mut add: impl FnMut(usize) -> bool,
     ) -> Option<G>
     {
-        let old = self.made.replace((cap, grant)).map(|(old, grant)| {
-            end(old);
-            grant
-        });
-        self.stray = false;
+        let (old, old_grant) = self.made.replace((cap, grant))?;
         for index in 0..SESSIONS_PER_SET
         {
-            if self.members & bit(index) != 0 && !add(index)
+            if self.members & bit(index) != 0 && !carry(old, index)
             {
                 self.members &= !bit(index);
             }
         }
-        old
+        end(old);
+        self.stray = false;
+        Some(old_grant)
     }
 }
 
@@ -176,25 +178,46 @@ mod tests
         set.leave(63, |_| false);
         assert!(set.is_stray());
 
-        let ended = core::cell::Cell::new(false);
-        let mut added = Vec::new();
+        let mut carried = Vec::new();
         let old = set.renew(
             20,
             "second",
-            |cap| {
-                assert_eq!(cap, 10);
-                ended.set(true);
-            },
-            |index| {
-                assert!(ended.get(), "the old set lets its members go first");
-                added.push(index);
+            |_, index| {
+                carried.push(index);
                 true
             },
+            |_| {},
         );
         assert_eq!(old, Some("first"));
-        assert_eq!(added, [0], "the ended session's place is free");
+        assert_eq!(carried, [0], "the ended session's place is free");
         assert_eq!(set.cap(), Some(20));
         assert!(!set.is_stray());
+    }
+
+    // Defect caught: the old set deleted before its members are taken out of it.
+    // A wait under way keeps the set past its delete, so the new set refuses
+    // each of them, and every session of the set is served no more.
+    #[test]
+    fn a_member_leaves_the_old_set_before_the_set_is_deleted()
+    {
+        let mut set = made();
+        set.joined(4);
+        set.joined(5);
+        set.mark_stray();
+        let ended = core::cell::Cell::new(None);
+        let mut carried = Vec::new();
+        let _ = set.renew(
+            20,
+            "second",
+            |old, index| {
+                assert_eq!(ended.get(), None, "the old set is there to leave");
+                carried.push((old, index));
+                true
+            },
+            |old| ended.set(Some(old)),
+        );
+        assert_eq!(carried, [(10, 4), (10, 5)]);
+        assert_eq!(ended.get(), Some(10));
     }
 
     // Defect caught: a session whose receive side is gone counted a member of
@@ -207,7 +230,7 @@ mod tests
         set.joined(2);
         set.mark_stray();
         assert!(set.is_stray());
-        let _ = set.renew(20, "second", |_| {}, |index| index == 2);
+        let _ = set.renew(20, "second", |_, index| index == 2, |_| {});
         set.leave(1, |_| panic!("no member is taken out"));
         assert!(!set.is_stray());
         set.leave(2, |_| true);
@@ -223,17 +246,17 @@ mod tests
         set.joined(0);
         set.leave(64, |_| panic!("no member"));
         set.joined(64);
-        let mut added = Vec::new();
+        let mut carried = Vec::new();
         let _ = set.renew(
             20,
             "second",
-            |_| {},
-            |index| {
-                added.push(index);
+            |_, index| {
+                carried.push(index);
                 true
             },
+            |_| {},
         );
-        assert_eq!(added, [0]);
+        assert_eq!(carried, [0]);
     }
 
     #[test]

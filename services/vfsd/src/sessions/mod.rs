@@ -509,12 +509,15 @@ fn session_set(rt: &'static VfsdRuntime, set: usize) -> bool
 }
 
 /// Replace the wait set of index `set` when it is stray
-/// ([`WaitSet::renew`]): the old set is deleted, which lets the member no cap
-/// takes out go, and each open session's receive side joins the new one, in one
-/// hold of [`Sessions::state`]. A call queued on an endpoint is reported by the
-/// set it joins, so none is missed; the set's receive thread, waiting on the
-/// old set, is woken by its end and waits on the new one. `false` when a stray
-/// set could not be replaced, and stays.
+/// ([`WaitSet::renew`]): each open session's receive side moves from the old
+/// set to the new one, and the old one is deleted, which lets the member no cap
+/// takes out go, in one hold of [`Sessions::state`]. The receive sides are
+/// taken out first because the delete alone may not do it yet: the set's
+/// receive thread can be entering a wait, which holds the old set past its
+/// delete. A call queued on an endpoint is reported by the set it joins, so
+/// none is missed; the receive thread, waiting on the old set, is woken by its
+/// end and waits on the new one. `false` when a stray set could not be
+/// replaced, and stays.
 fn renew_set(rt: &VfsdRuntime, set: usize) -> bool
 {
     let sessions = &rt.sessions;
@@ -537,26 +540,30 @@ fn renew_set(rt: &VfsdRuntime, set: usize) -> bool
         known.renew(
             cap,
             grant,
-            |old| {
-                let _ = syscall::cap_delete(old);
-            },
-            |index| {
+            |old, index| {
                 let slot = set
                     .checked_mul(SESSIONS_PER_SET)
                     .and_then(|first| first.checked_add(index))
                     .and_then(|slot| u16::try_from(slot).ok());
-                let added = slot.is_some_and(|slot| {
+                let carried = slot.is_some_and(|slot| {
                     table.at(slot).is_some_and(|(_, open)| {
-                        syscall::wait_set_add(cap, open.receive, u64::from(slot)).is_ok()
+                        syscall::wait_set_remove(old, open.receive)
+                            .and_then(|()| {
+                                syscall::wait_set_add(cap, open.receive, u64::from(slot))
+                            })
+                            .is_ok()
                     })
                 });
-                if !added
+                if !carried
                 {
                     std::os::seraph::log!(
                         warn: "session: a receive side is gone, its session is served no more"
                     );
                 }
-                added
+                carried
+            },
+            |old| {
+                let _ = syscall::cap_delete(old);
             },
         )
     });

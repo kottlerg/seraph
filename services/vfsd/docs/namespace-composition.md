@@ -547,9 +547,10 @@ the endpoint then stays in the set, with a place there, and is reported for as l
 queued on it. Such a set is *stray* (`session::sets::WaitSet`), and vfsd replaces it: the set's
 receive thread before its next wait, when a receive finds the receive side gone, and an
 `OPEN_SESSION` before a session joins the set, when an ended session's receive side could not be
-taken out. A new set takes the receive side of each open session that still has one, and the old one
-is deleted, which lets every member go and wakes the thread to wait on the new one. A session whose
-receive side is gone is served no more, and stays open until its minter ends it.
+taken out. The receive side of each open session that still has one moves from the old set to a new
+one; the old one is then deleted, which lets the stray member go and wakes the thread to wait on the
+new one. A session whose receive side is gone is served no more, and stays open until its minter
+ends it.
 
 The session state's lock (`Sessions::state`) is held across no IPC. It is taken inside
 `root_backend`'s where one step needs both, a request on a synthetic node and the owners notices of

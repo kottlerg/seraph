@@ -601,7 +601,7 @@ pub fn register_end_queue(procmgr_ep: u64, ipc_buf: *mut u64) -> u64
         .build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer page; the
     // call moves `post` into procmgr's capability space.
-    let reply = unsafe { ipc::ipc_call(procmgr_ep, &msg, ipc_buf) };
+    let reply = crate::capless(unsafe { ipc::ipc_call(procmgr_ep, &msg, ipc_buf) });
     // The copy is gone whatever the outcome, as for REGISTER_DEATH_EQ's.
     let _ = syscall::cap_delete(post);
     if reply.is_ok_and(|reply| reply.label == ipc::procmgr_errors::SUCCESS)

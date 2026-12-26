@@ -424,13 +424,13 @@ fn main() -> !
 fn declare_no_core(procmgr_ep: u64, ipc_buf: *mut u64)
 {
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let _ = unsafe {
+    let _ = capless(unsafe {
         ipc::ipc_call(
             procmgr_ep,
             &ipc::IpcMessage::new(ipc::procmgr_labels::DECLARE_NO_CORE),
             ipc_buf,
         )
-    };
+    });
 }
 
 /// After the gate, make the driver calls [`resolve_output_drivers`] left past
@@ -786,7 +786,7 @@ fn history_bounds(memmgr: u64, ipc_buf: *mut u64) -> Bounds
     }
     let msg = IpcMessage::new(memmgr_labels::QUERY_POOL_STATUS);
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    match unsafe { ipc::ipc_call_timeout(memmgr, &msg, ipc_buf, SINK_STALL_MS) }
+    match capless(unsafe { ipc::ipc_call_timeout(memmgr, &msg, ipc_buf, SINK_STALL_MS) })
     {
         Ok(reply) if reply.label == ipc::memmgr_errors::SUCCESS => Bounds::for_ram(reply.word(0)),
         _ => Bounds::FLOOR,
@@ -982,7 +982,7 @@ fn register_with_procmgr(procmgr_send: u64, death_eq: u64, ipc_buf: *mut u64)
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page; the cap
     // transfer moves `post_cap` into procmgr's CSpace.
-    let reply = unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) };
+    let reply = capless(unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) });
     // The copy is gone whatever the outcome: one the call moved has a stale
     // handle, whose delete fails, and one a failed call or a refused
     // transfer left here is freed (docs/ipc-design.md § Message Format).
@@ -1438,7 +1438,7 @@ fn ask_procmgr(procmgr_send: u64, ask: internal::Ask, ipc_buf: *mut u64) -> Opti
         .words(0, &request.words())
         .build();
     // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) }.ok()?;
+    let reply = capless(unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) }).ok()?;
     (reply.label == procmgr_errors::SUCCESS).then_some(reply)
 }
 
@@ -1516,7 +1516,7 @@ fn walk_live_processes(procmgr_send: u64) -> Option<Vec<u64>>
             .word(1, after.unwrap_or(0))
             .build();
         // SAFETY: ipc_buf is this thread's registered IPC buffer.
-        let reply = unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) }.ok()?;
+        let reply = capless(unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) }).ok()?;
         let (page, more) = logd_codec::resync::decode_live_page(&reply, after)?;
         live.try_reserve(page.len()).ok()?;
         live.extend_from_slice(page);
@@ -1764,6 +1764,19 @@ fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut 
             revoke_ended_readers(st);
         }
     }
+}
+
+/// The answer `reply` with every capability it carries deleted: the answers
+/// these calls await carry none, and one a server puts in would hold a slot
+/// of logd's capability space for its life (docs/ipc-design.md § Message
+/// Format).
+fn capless<E>(reply: Result<IpcMessage, E>) -> Result<IpcMessage, E>
+{
+    if let Ok(reply) = &reply
+    {
+        delete_caps(reply.caps());
+    }
+    reply
 }
 
 /// Delete each of `caps` from logd's capability space.
@@ -2985,7 +2998,7 @@ fn read_wall_clock(timed: u64)
     let ipc_buf = emit_ipc_buf();
     let msg = IpcMessage::new(ipc::timed_labels::GET_WALL_TIME);
     // SAFETY: ipc_buf is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(timed, &msg, ipc_buf) };
+    let reply = capless(unsafe { ipc::ipc_call(timed, &msg, ipc_buf) });
     let uptime = elapsed_us();
     let _ = syscall::cap_delete(timed);
     let mut buf = SerialFmt::new();
@@ -4713,7 +4726,7 @@ fn call_chunk(cap: u64, label: u64, chunk: &[u8], ipc_buf: *mut u64, timeout_ms:
     // which the thread holds no request: a writer, the main thread's halt
     // write, or the panic sink, which writes after a request was copied out of
     // the page as it was received.
-    match unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, timeout_ms) }
+    match capless(unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, timeout_ms) })
     {
         Ok(reply) if reply.label == WRITE_SUCCESS => Answer::Taken,
         Ok(reply) if reply.label == ipc::serial_errors::STALLED => Answer::Stalled(reply.word(0)),

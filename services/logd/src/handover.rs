@@ -81,7 +81,7 @@ unsafe fn pull_all(handover_send_cap: u64, ipc_buf: *mut u64, table: &mut SlotTa
         let req = IpcMessage::new(HANDOVER_PULL);
         // SAFETY: caller's invariant — ipc_buf is the registered IPC
         // buffer page.
-        let Ok(reply) = (unsafe {
+        let Ok(reply) = crate::capless(unsafe {
             ipc::ipc_call_timeout(
                 handover_send_cap,
                 &req,
@@ -175,14 +175,14 @@ unsafe fn send_release(handover_send_cap: u64, ipc_buf: *mut u64) -> Release
     let mut last_err = 0;
     let attempt = || {
         // SAFETY: caller's invariant — ipc_buf is the registered IPC buffer.
-        unsafe {
+        crate::capless(unsafe {
             ipc::ipc_call_timeout(
                 handover_send_cap,
                 &req,
                 ipc_buf,
                 wire::HANDOVER_CALL_TIMEOUT_MS,
             )
-        }
+        })
         .map_err(|e| last_err = e)
         .ok()
     };

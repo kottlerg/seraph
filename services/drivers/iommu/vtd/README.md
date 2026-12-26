@@ -47,11 +47,12 @@ The driver runs the units in legacy translation mode:
   address.
 
 Restart. A driver devmgr restarts adopts each unit (`FLAG_ADOPT`): the unit must be translating from
-its anchor in legacy mode, and the backend waits for the dead instance's invalidation queue to
-drain and replaces it with its own (`QIE` off and on again, translation and interrupt remapping
-left on), then builds devmgr's replayed domains under a staging root table. `REMAP_SETUP` requires
-each unit to remap from the table given, in the destination width a setup would give, and adopts the
-table with its entries as they stand; `REMAP_SET` and `REMAP_CLEAR` record the entry they touch.
+its anchor in legacy mode, and the backend waits for the dead instance's invalidation queue to drain
+and replaces it with its own (`QIE` off and on again, translation and interrupt remapping left on),
+then builds devmgr's replayed domains under a staging root table. Before the commit `REMAP_SETUP`
+requires each unit to remap from the table given, in the destination width a setup would give, and
+adopts the table with its entries as they stand; after a commit that turned remapping off, it sets a
+new table up, as on a boot instance; `REMAP_SET` and `REMAP_CLEAR` record the entry they touch.
 `COMMIT` copies each staged root entry into the anchor, one aligned 64-bit store (a legacy root
 entry's upper word is reserved zero, and the context table it names holds the same domain IDs and
 ranges), runs the context-cache and then the IOTLB global invalidations, draining reads and writes,
@@ -66,7 +67,8 @@ the caches when a unit does not snoop them. It reads their physical bases, and t
 the frames each `MAP` installs, with `CAP_INFO_MEMORY_PHYS_BASE`: the units are programmed with
 physical addresses, which makes the IOMMU driver the one driver class that reads them. devmgr
 spawns it phys-class, so its grants carry the Memory `Phys` right, and it reads a driver's frames,
-whose caps lack it, presenting a page of its own as the credential (`iommu_core::KernelCaps`; see
+whose caps lack it, presenting a page of its own as the credential (`iommu_core::KernelCaps`), but
+takes the base of a `MAP_HELD` range from the request, which devmgr read the same way (see
 [docs/device-management.md](../../../../docs/device-management.md#physical-addresses)
 § Physical Addresses). No table page is
 ever returned, and devmgr spawns the driver `CREATE_DMA_HOLD` and releases a dead instance's hold

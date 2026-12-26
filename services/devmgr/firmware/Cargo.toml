@@ -23,6 +23,8 @@ virtio-core = { path = "../../drivers/virtio/core" }
 driver-binding = { path = "../../../shared/driver-binding" }
 # The `DMA_MAP` access bits the DMA table checks.
 ipc = { path = "../../../shared/ipc" }
+# `validate_name`, the rule for the entry names a file server lists.
+namespace-protocol = { path = "../../../shared/namespace-protocol" }
 # `split`: a platform description table's boot module is a signed object,
 # whose body is the table.
 objsig = { path = "../../../shared/objsig" }

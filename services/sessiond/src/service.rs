@@ -200,9 +200,11 @@ impl Sessiond
 
     /// The end queue of the interface in `slot` is ready: an entry is the
     /// interface's end, which ends its sessions. A wake for a slot with no
-    /// live interface is of a queue whose capability its interface revoked, so
-    /// it could not leave the wait set, which wakes for it as long as the queue
-    /// holds an entry: the set is replaced without it.
+    /// live interface, or whose interface's queue is empty, is of a queue whose
+    /// capability its interface revoked, so it could not leave the wait set,
+    /// which wakes for it as long as the queue holds an entry, under the badge
+    /// of the slot a later interface may have taken: the set is replaced
+    /// without it.
     pub(crate) fn interface_woke(&self, slot: usize)
     {
         let pinned = {
@@ -217,12 +219,7 @@ impl Sessiond
         {
             // Nothing is replaced when the interface is ending and another
             // thread has yet to take its queue out.
-            let dropped = self.deaths().drop_strays();
-            if dropped.is_err()
-            {
-                // Out of memory for the new set: the wake comes again.
-                let _ = syscall::thread_sleep(STRAY_RETRY_MS);
-            }
+            self.drop_strays();
             return;
         };
         let ended = match syscall::event_recv_entry(queue, syscall::WAIT_TRY_ONCE)
@@ -242,6 +239,23 @@ impl Sessiond
             self.end_interface(key);
         }
         self.release_interface(pin);
+        if !ended
+        {
+            // Nothing is replaced when another thread took the wake's entry.
+            self.drop_strays();
+        }
+    }
+
+    /// Replace the wait set when it holds a source that could not be taken out
+    /// of it, and wait `STRAY_RETRY_MS` when memory is short for the new set:
+    /// the source wakes the threads again.
+    fn drop_strays(&self)
+    {
+        let dropped = self.deaths().drop_strays();
+        if dropped.is_err()
+        {
+            let _ = syscall::thread_sleep(STRAY_RETRY_MS);
+        }
     }
 
     /// The wait set to wait on next, once every interface whose end queue the

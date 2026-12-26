@@ -1041,6 +1041,7 @@ fn sessiond_phase(caps: &Caps)
 fn bindings(caps: &Caps, operator: u64, phase: &str)
 {
     let nonce = nonce(operator, phase);
+    let since = super::session_trust::Since::now(caps.logd_query);
     for (profile, what) in [
         (
             &b"unbound"[..],
@@ -1058,12 +1059,10 @@ fn bindings(caps: &Caps, operator: u64, phase: &str)
             "{phase}: OPEN_SESSION of {what} replied {got:#x}"
         );
     }
-    let logged = super::procmgr::logd_history(caps.logd_query, None)
-        .iter()
-        .any(|(_, bytes)| holds(bytes, "an open of profile \"unbound\" refused"));
-    assert!(
-        logged,
-        "{phase}: sessiond logged no refused open of profile unbound"
+    since.logged(
+        phase,
+        "an open of profile \"unbound\" refused",
+        "the refused open of profile unbound",
     );
 }
 

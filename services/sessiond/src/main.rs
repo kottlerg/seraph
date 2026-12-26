@@ -383,8 +383,7 @@ impl Slots
 }
 
 /// Spawn the threads that tell vfsd and logd of the sessions' ends and the
-/// logd restart thread; end sessiond's main thread, so sessiond serves no
-/// stop, when one does not start.
+/// logd restart thread; end sessiond when one does not start.
 fn spawn_end_threads(sessiond: &'static Sessiond)
 {
     // Without the end thread no session's end reaches vfsd, which then holds
@@ -392,14 +391,14 @@ fn spawn_end_threads(sessiond: &'static Sessiond)
     if let Err(e) = headroom::spawn(headroom::Thread::End, move || sessiond.vfsd.serve_ends())
     {
         std::os::seraph::log!(error: "end thread not started: {e}");
-        syscall::thread_exit();
+        setup_failed();
     }
     // Without the log end thread no session's end reaches logd, which then
     // serves every ended session until sessiond's next instance resets them.
     if let Err(e) = headroom::spawn(headroom::Thread::LogEnd, move || sessiond.logd.serve_ends())
     {
         std::os::seraph::log!(error: "log end thread not started: {e}");
-        syscall::thread_exit();
+        setup_failed();
     }
     // Without the restart thread the sessions' log endpoints go unserved
     // once logd restarts, and their processes' lines are kept nowhere.
@@ -408,7 +407,7 @@ fn spawn_end_threads(sessiond: &'static Sessiond)
     })
     {
         std::os::seraph::log!(error: "logd restart thread not started: {e}");
-        syscall::thread_exit();
+        setup_failed();
     }
 }
 
@@ -459,6 +458,15 @@ impl Drop for InFlight<'_>
     }
 }
 
+/// End sessiond for a setup failure its caller has logged, with
+/// `EXIT_SETUP_FAILED` (docs/supervision.md § Setup Failure): through
+/// `std::process::exit`, since the log sender still holds the line, which an
+/// exit by system call would lose.
+pub(crate) fn setup_failed() -> !
+{
+    std::process::exit(ipc::setup_failure::EXIT_SETUP_FAILED.cast_signed())
+}
+
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"sessiond");
@@ -487,7 +495,7 @@ fn main() -> !
     let slots = Slots::read(&slots, if test_seeds { sl::TEST_SEEDS.len() } else { 0 });
     if !slots.complete()
     {
-        syscall::thread_exit();
+        setup_failed();
     }
     let Slots {
         service,
@@ -519,12 +527,12 @@ fn main() -> !
     let Some(vfsd) = vfsd::Vfsd::start(vfsd_sessions)
     else
     {
-        syscall::thread_exit();
+        setup_failed();
     };
     let Some(logd) = logd::Logd::start(logd_sessions)
     else
     {
-        syscall::thread_exit();
+        setup_failed();
     };
     let Some(sessiond) = named.and_then(|named| {
         Sessiond::start(
@@ -536,7 +544,7 @@ fn main() -> !
     })
     else
     {
-        syscall::thread_exit();
+        setup_failed();
     };
     let spawned = (0..SERVICE_THREADS)
         .filter(|_| {
@@ -548,7 +556,7 @@ fn main() -> !
     if spawned == 0
     {
         std::os::seraph::log!(error: "no service thread started");
-        syscall::thread_exit();
+        setup_failed();
     }
     spawn_end_threads(sessiond);
     // Without the view round thread no view service starts, so no session.
@@ -557,7 +565,7 @@ fn main() -> !
     })
     {
         std::os::seraph::log!(error: "view round thread not started: {e}");
-        syscall::thread_exit();
+        setup_failed();
     }
     spawn_resolve(sessiond);
     // After the view round thread, which each session's view service takes its

@@ -357,8 +357,10 @@ every holder of one name shares one count, and the holders of two names never do
   no one, so `END_SESSIONS` waits only for such answers.
 - **A revoked end queue.** An interface can revoke the end queue it registered, which the kernel
   then leaves in the wait set, ready while the interface posts to it. A service thread it wakes
-  finds no interface for it and replaces the wait set by one without it (`DeathSet::drop_strays`); a
-  replacement that finds a registered queue revoked ends that interface, as the queue's post would.
+  finds no interface for it, or a later interface of the slot whose queue is empty, and replaces the
+  wait set by one without it (`DeathSet::drop_strays`), trying again after `STRAY_RETRY_MS` when
+  memory is short; a replacement that finds a registered queue revoked ends that interface, as the
+  queue's post would.
 - **Logging.** sessiond starts its log sender first, so none of its threads waits on logd to log a
   line; `END_SESSIONS` gives the sender `SHUTDOWN_LOG_MS` to send what it holds before it
   answers.

@@ -310,9 +310,9 @@ below it runs again, logd included. devmgr, virtio-rng and virtio-input, and a V
 ring or buffer cannot be mapped for its device (`virtio_core::dma::map_or_exit`), log the reason and
 end the whole process with the voluntary exit code `EXIT_SETUP_FAILED` (`0x0F11`) through
 `ipc::setup_failure::exit`, which is `SYS_ASPACE_EXIT` from whichever thread fails, so a thread
-already started ends with the rest. vfsd, fatfs and virtio-blk, whose lines a log sender thread
-sends, log the reason and end with the same code through `std::process::exit`, which drains the
-sender first. The line comes first, at the level [logd IPC interface §
+already started ends with the rest. vfsd, sessiond, fatfs and virtio-blk, whose lines a log sender
+thread sends, log the reason and end with the same code through `std::process::exit`, which drains
+the sender first. The line comes first, at the level [logd IPC interface §
 Levels](../services/logd/docs/ipc-interface.md#levels) gives a fatal line, since the exit cannot
 log. A process that ends is one its supervisor can act on, and its end releases its endpoints' last
 Receive right, so a call to it fails `NoReceiver` instead of waiting unreceived (§ Core Set and

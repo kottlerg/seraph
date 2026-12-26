@@ -448,7 +448,7 @@ fn keep_texts(
 fn unreachable_policy() -> policy::Policy<'static>
 {
     std::os::seraph::log!(error: "the empty image policy did not decode");
-    syscall::thread_exit()
+    crate::setup_failed()
 }
 
 /// Decode the profile `name` from `data` and judge it alone, against

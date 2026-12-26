@@ -504,10 +504,11 @@ pub(super) fn candidate_count(send: u64, phase: &str) -> u64
     reply.word(0)
 }
 
-/// Call `label` on `cap` with the data words `words` and the caps `caps`:
-/// the reply's label and first data word. Its own frame holds the message.
+/// Call `label` on `cap` with the data words `words` and the caps `caps`,
+/// again while it is refused `BUSY`: the reply's label and first data word.
+/// Its own frame holds the message.
 #[inline(never)]
-fn call(cap: u64, label: u64, words: &[u64], caps: &[u64], phase: &str) -> (u64, u64)
+pub(super) fn call(cap: u64, label: u64, words: &[u64], caps: &[u64], phase: &str) -> (u64, u64)
 {
     let mut builder = IpcMessage::builder(label).words(0, words);
     for &held in caps
@@ -516,24 +517,25 @@ fn call(cap: u64, label: u64, words: &[u64], caps: &[u64], phase: &str) -> (u64,
     }
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(cap, &builder.build(), ipc_buf) }
+    let reply = unsafe { ipc::procmgr_busy::call(cap, &mut builder.build(), ipc_buf, || None) }
         .unwrap_or_else(|e| panic!("{phase}: call of label {label} failed: {e:?}"));
     (reply.label, reply.word(0))
 }
 
 /// Call `OPEN_SESSION` on `cap` with the data words `words` and the relay
-/// `relay`: the reply's label and its first two data words, the key and the
-/// profile opened on `SUCCESS`. Its own frame holds the message.
+/// `relay`, again while it is refused `BUSY`: the reply's label and its first
+/// two data words, the key and the profile opened on `SUCCESS`. Its own frame
+/// holds the message.
 #[inline(never)]
 fn open_call(cap: u64, words: &[u64], relay: u64, phase: &str) -> (u64, u64, u64)
 {
-    let msg = IpcMessage::builder(sl::OPEN_SESSION)
+    let mut msg = IpcMessage::builder(sl::OPEN_SESSION)
         .words(0, words)
         .cap(relay)
         .build();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(cap, &msg, ipc_buf) }
+    let reply = unsafe { ipc::procmgr_busy::call(cap, &mut msg, ipc_buf, || None) }
         .unwrap_or_else(|e| panic!("{phase}: OPEN_SESSION failed: {e:?}"));
     (reply.label, reply.word(0), reply.word(1))
 }
@@ -602,7 +604,7 @@ pub(super) fn forget_interface()
 }
 
 /// A nonzero random nonce.
-fn fresh_nonce(phase: &str) -> u64
+pub(super) fn fresh_nonce(phase: &str) -> u64
 {
     loop
     {
@@ -617,7 +619,7 @@ fn fresh_nonce(phase: &str) -> u64
 
 /// `OPEN_SESSION`'s data words for an open of `profile` by the interface
 /// registered under `nonce` (`sessiond_labels::pack_open`).
-fn open_words(nonce: u64, profile: &[u8]) -> Vec<u64>
+pub(super) fn open_words(nonce: u64, profile: &[u8]) -> Vec<u64>
 {
     let (words, count) = sl::pack_open(nonce, profile)
         .unwrap_or_else(|| panic!("a profile name of {} bytes does not pack", profile.len()));

@@ -177,7 +177,7 @@ document's § Load Balancing), wait forever.
 ### Page reservations
 
 For foreign Memory caps (MMIO from devmgr, DMA buffers from drivers, shmem
-backings, zero-copy file pages from fs drivers, ELF-load scratch in
+backings, file pages lent by fs drivers, ELF-load scratch in
 procmgr), `std::sys::seraph` exposes a page-granular reservation allocator. A
 reservation of 16 pages or more starts 64 KiB-aligned wherever a free run holds
 it so (`process_layout::reservation_align`), and a shorter one page-aligned; a
@@ -1160,15 +1160,11 @@ while every worker is blocked does a new thread wait in its registration until o
 running any of its code. Two processes that procmgr's requests can wait on spawn threads of their
 own, and neither spawn can deadlock with such a request:
 
-- **fatfs's helper threads.** procmgr reads a binary through fatfs (`CREATE_FROM_FILE`), and
-  fatfs's main thread spawns its eviction worker, its pressure and donation-end threads and its
-  `MAX_WATCHDOGS` release watchdogs backed, waiting for each one's stack touch, and so for its
-  registration, before it answers `FS_MOUNT` (`services/fs/fat/src/main.rs` module docs,
-  Helper start). No namespace path reaches a filesystem whose mount is not answered, so no
-  request of procmgr's waits on fatfs while those registrations wait on procmgr. A release's
-  `FS_RELEASE_MEMORY` later runs on a watchdog that is already registered
-  ([Filesystem Driver Protocol](../../services/fs/docs/fs-driver-protocol.md) § Driver-to-client
-  release; `services/fs/fat/src/eviction.rs`).
+- **fatfs's helper threads.** procmgr reads a binary through fatfs (`CREATE_FROM_FILE`), and fatfs's
+  main thread spawns its pressure and donation-end threads backed, waiting for each one's stack
+  touch, and so for its registration, before it answers `FS_MOUNT` (`services/fs/fat/src/main.rs`
+  module docs, Helper start). No namespace path reaches a filesystem whose mount is not answered, so
+  no request of procmgr's waits on fatfs while those registrations wait on procmgr.
 - **logd's resync helper.** procmgr writes its log through logd, and logd's main thread spawns the
   helper that walks `QUERY_LIVE_PROCESSES` after its death queue may have dropped a post
   ([services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) § Death-queue
@@ -1207,14 +1203,15 @@ process's log sender (§ Held log lines), which waits for messages to send. `Com
 child's death bridge for a child with any piped standard stream (`bridge_main` in
 `src/sys/process/seraph.rs`): it waits on the child's end, then marks the pipes' peer dead, rings
 their notifications, and completes `Child::wait` (§ Pipes). The process's first `std::fs::File` open
-starts the fs release handler, which serves the filesystem drivers' `FS_RELEASE_MEMORY`, each
-checked through the request gate first (`src/sys/fs/release_handler.rs`, `ipc::fs_release`). All
-three are spawned through `thread::runtime_spawn` (`src/os/seraph.rs`), which leaves them out of the
-application's thread count (§ Checkpoint) and returns only once the new thread is at its wait: the
-thread's main signals its spawner right before its first blocking wait, and runs nothing between the
-signal and the wait but the signal's own store and wake. What the wait itself needs it makes before
-the signal: the log sender, which waits on a condition variable, makes its park notification (§
-Synchronization primitives) by a park of no time, so the wait takes no memory from the heap.
+starts the fs release handler, which serves a filesystem driver's `FS_RELEASE_MEMORY`, checked
+through the request gate first (`src/sys/fs/release_handler.rs`, `ipc::fs_release`), though no
+driver sends one. All three are spawned through `thread::runtime_spawn` (`src/os/seraph.rs`), which
+leaves them out of the application's thread count (§ Checkpoint) and returns only once the new
+thread is at its wait: the thread's main signals its spawner right before its first blocking wait,
+and runs nothing between the signal and the wait but the signal's own store and wake. What the wait
+itself needs it makes before the signal: the log sender, which waits on a condition variable, makes
+its park notification (§ Synchronization primitives) by a park of no time, so the wait takes no
+memory from the heap.
 
 Every page a runtime thread touches on its way to its wait is therefore charged to the process
 before `Command::spawn`, the first open, or `send_from_thread` returns: its demand stack's top chunk

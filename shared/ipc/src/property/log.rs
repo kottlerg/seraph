@@ -1683,7 +1683,10 @@ pub(crate) fn log_session_endpoint_holds(msg: &IpcMessage, badge: u64)
                 StreamOp::Record => STREAM_RECORD,
                 StreamOp::RegisterName => STREAM_REGISTER_NAME,
             };
-            stream && opcode == label && msg.caps().is_empty()
+            stream
+                && opcode == label
+                && msg.label & gate::SHARED_LABELS == 0
+                && msg.caps().is_empty()
         }
         SessionOp::End =>
         {
@@ -1704,7 +1707,7 @@ pub(crate) fn log_session_endpoint_holds(msg: &IpcMessage, badge: u64)
                 && msg.word_count() == 0
                 && msg.caps().is_empty()
         }
-    } && msg.label & gate::SHARED_LABELS != gate::SHARED_LABELS;
+    };
     assert!(holds, "a session's log endpoint admitted another message");
 }
 

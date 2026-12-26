@@ -142,7 +142,8 @@ pub fn start_numbers(data: &[u64]) -> Result<Option<(u32, u32)>, u64>
 /// LAST cap in the message (procmgr peels it off the tail, so the
 /// `creator_endpoint` slot stays positionally fixed regardless of
 /// relay presence), and it is a cap of its own: a relay request whose
-/// only cap is `file_cap` is refused with `INVALID_ARGUMENT`. Stdio
+/// only cap is `file_cap`, or whose relay arrives null, is refused with
+/// `INVALID_ARGUMENT`. Stdio
 /// pipes are installed via separate [`CONFIGURE_PIPE`] calls between
 /// create and start. A create past procmgr's bound on the requests that wait
 /// on a server their sender chose is refused `procmgr_errors::BUSY` as
@@ -326,9 +327,11 @@ pub const CREATE_RESTORE: u64 = 1 << 37;
 /// child is a fatal service (docs/supervision.md § Fatal Services), which
 /// procmgr records on its entry. The bound on the requests that wait on
 /// servers their senders chose then keeps it a place that no other sender
-/// takes, and puts no deadline in all on its file creates and verified reads
-/// (`process_table::client_waits`); each child it creates roots a process
-/// tree of its own; and it may set [`CREATE_SESSION_CREATOR`]. Honoured only
+/// takes, and gives its file creates and verified reads a longer deadline in
+/// all than another sender's, 40 ms more for each page of the file and at most
+/// 194 s, past which the request fails with `IO_ERROR` as another's does
+/// (`process_table::client_waits::file_deadline`); each child it creates roots
+/// a process tree of its own; and it may set [`CREATE_SESSION_CREATOR`]. Honoured only
 /// from the un-badged creator; procmgr refuses it from any other
 /// (`INVALID_ARGUMENT`). The standing is the child's alone: the child's own
 /// children do not take it. init sets it on the fatal services it creates. Bits 38 and 39
@@ -654,18 +657,16 @@ pub const PIPE_DIR_STDERR: u64 = 2;
 /// * `caps[1]` — cwd cap to deliver to the child (optional). When
 ///   absent the child's `current_dir_cap` slot stays zero.
 ///
-/// Spawners obtain these caps by `cap_copy` of their own
-/// `root_dir_cap()` / `current_dir_cap()` (parent-inherit default)
-/// or by walk-and-attenuate against a sub-tree. procmgr does not
-/// validate cap shape — any badged SEND on a namespace endpoint
-/// is accepted.
+/// The call moves the caps out of the caller's `CSpace`, and procmgr
+/// consumes them on success and on failure, so a caller that keeps its
+/// own `root_dir_cap()` or `current_dir_cap()` derives a copy and sends
+/// that (the parent-inherit default); one that gives its child less walks
+/// to a sub-tree and sends the cap the walk returned. procmgr does not
+/// validate cap shape: any badged SEND on a namespace endpoint is
+/// accepted.
 ///
-/// procmgr stores the IPC-delivered copies in per-process state
-/// and `cap_copy`s each into the child's `CSpace` at
-/// `START_PROCESS` time. The caller's source slots are independent
-/// of this transfer (kernel `cap_derive` semantics); callers that
-/// wanted to relinquish authority over a cap MUST `cap_delete` the
-/// source slot themselves after the call.
+/// procmgr keeps the caps in per-process state and copies each into the
+/// child's `CSpace` at `START_PROCESS`.
 ///
 /// Ordering: valid only between create and `START_PROCESS`.
 /// Replies `ALREADY_STARTED` if the target is running.
@@ -1415,7 +1416,9 @@ pub const MAKE_PRIVATE: u64 = 32;
 /// or the hold was interrupted (a stop refuses no capture: the capture of a
 /// stopped process shares the stop's hold and leaves it stopped); `LIMIT`
 /// when the max of the account's budget node or of an ancestor refused its
-/// frames; `OUT_OF_MEMORY` when the account refused otherwise or failed a
+/// frames, or its layout would have more than
+/// `crate::procmgr_snapshot::ENTRIES_MAX` regions and runs, which no node's
+/// max moves; `OUT_OF_MEMORY` when the account refused otherwise or failed a
 /// call, granted a run procmgr refuses, or the object would take more grants
 /// than one seal names; `procmgr_errors::BUSY`, after the checks before the
 /// capture and before any call on the account, for the causes that code
@@ -2577,8 +2580,11 @@ pub(crate) fn digest_at(req: &crate::IpcMessage, first: usize) -> [u8; 64]
 /// nothing for it. Refusals: `INVALID_ARGUMENT` for a kind procmgr does not
 /// narrow to, or a rights bit that kind does not define; `UNAUTHORIZED` for
 /// a right the sender's handle lacks, so no handle is wider than the one it
-/// was narrowed from; `INVALID_BADGE` when the handle names no live process;
-/// `OUT_OF_MEMORY` when the handle cannot be derived. Specified in
+/// was narrowed from; `INVALID_BADGE` when the handle names neither a live
+/// process nor a live job, so a success is no proof that the process lives:
+/// the job a process was the first of is still named by its handle once the
+/// process has ended; `OUT_OF_MEMORY` when the handle cannot be derived.
+/// Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 45: `NARROW`.
 pub const NARROW: u64 = 45;
 
@@ -3408,11 +3414,20 @@ impl TreeRound
     /// cap, the handle
     /// naming the process; or two data words, [`TREE_LOG_SOURCE`] and
     /// [`LOG_SOURCE_SYSTEM`] with that one cap, or [`LOG_SOURCE_SESSION`] or
-    /// [`LOG_SOURCE_SERVICE`] with the handle and the endpoint.
+    /// [`LOG_SOURCE_SERVICE`] with the handle and the endpoint. No cap is
+    /// `0`, the handle the kernel delivers for a cap a revoke freed in
+    /// transfer, so no process is given a log source that names nothing.
     #[must_use]
     pub fn decode(req: &crate::IpcMessage) -> Option<Self>
     {
-        match (req.words(), req.caps())
+        let caps = req.caps();
+        // A fixed walk of every slot a message holds, which a proof unrolls
+        // whatever the count.
+        if (0..crate::MSG_CAP_SLOTS_MAX).any(|i| caps.get(i) == Some(&0))
+        {
+            return None;
+        }
+        match (req.words(), caps)
         {
             (&[TREE_JOB_ROOT], &[_]) => Some(Self::JobRoot),
             (&[TREE_COMMIT], &[_]) => Some(Self::Commit),
@@ -4092,6 +4107,71 @@ pub fn list_jobs_after(req: &crate::IpcMessage) -> Option<Option<u64>>
         [0] => Some(None),
         [1, key] => Some(Some(*key)),
         _ => None,
+    }
+}
+
+/// Where a [`LIST_PROCESSES`], [`LIST_CHILDREN`] or
+/// [`QUERY_LIVE_PROCESSES`] request `req` starts: `Some(None)` for the
+/// listing's first page (`data[0]` 0, whatever `data[1]` holds),
+/// `Some(Some(badge))` to resume after `badge` (`data[0]` 1, `data[1]` the
+/// badge, 0 when it was not sent); `None` for any other `data[0]`, which
+/// procmgr refuses `INVALID_ARGUMENT`.
+#[must_use]
+pub fn list_after(req: &crate::IpcMessage) -> Option<Option<u64>>
+{
+    match req.word(0)
+    {
+        0 => Some(None),
+        1 => Some(Some(req.word(1))),
+        _ => None,
+    }
+}
+
+/// The direction a [`CONFIGURE_PIPE`] request `req` names, `data[0]`:
+/// [`PIPE_DIR_STDIN`], [`PIPE_DIR_STDOUT`] or [`PIPE_DIR_STDERR`]; `None`
+/// for any other word, which procmgr refuses `INVALID_ARGUMENT`.
+#[must_use]
+pub fn pipe_direction(req: &crate::IpcMessage) -> Option<u64>
+{
+    match req.word(0)
+    {
+        direction @ (PIPE_DIR_STDIN | PIPE_DIR_STDOUT | PIPE_DIR_STDERR) => Some(direction),
+        _ => None,
+    }
+}
+
+/// What a [`QUIESCE`] request asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuiesceRequest
+{
+    /// Record a quiesce point: the restore stack pointer `data[0]` and the
+    /// Notification `caps[0]`, each nonzero.
+    Enter
+    {
+        /// The stack pointer a restore resumes the main thread on.
+        restore_sp: u64,
+        /// The cap signalled once a complete checkpoint has been delivered,
+        /// whose kind and rights the handler checks.
+        notify: u64,
+    },
+    /// End the point, if any: `data[0]` zero and no cap, or a null one.
+    End,
+}
+
+impl QuiesceRequest
+{
+    /// What `req` asks, or `None`, which procmgr refuses
+    /// `INVALID_ARGUMENT`: a stack pointer without a cap, or a cap without a
+    /// stack pointer.
+    #[must_use]
+    pub fn decode(req: &crate::IpcMessage) -> Option<Self>
+    {
+        match (req.word(0), req.caps().first().copied().unwrap_or(0))
+        {
+            (0, 0) => Some(Self::End),
+            (0, _) | (_, 0) => None,
+            (restore_sp, notify) => Some(Self::Enter { restore_sp, notify }),
+        }
     }
 }
 
@@ -5734,6 +5814,25 @@ mod proofs
         property::procmgr::list_jobs_request_holds(&property::any_message::<3>());
     }
 
+    /// Every request of up to 3 data words has its cursor read as a
+    /// `LIST_PROCESSES`, `LIST_CHILDREN` or `QUERY_LIVE_PROCESSES` request's
+    /// (`property::procmgr::list_request_holds`), its pipe direction as a
+    /// `CONFIGURE_PIPE` request's (`property::procmgr::pipe_direction_holds`),
+    /// and is read as a `QUIESCE` request
+    /// (`property::procmgr::quiesce_request_holds`); 3 words reach a request
+    /// one word too long. The longest loop is the builder's walk of the
+    /// message's caps, up to `MSG_CAP_SLOTS_MAX` (4), so an unwind bound of 5
+    /// covers it.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_cursor_pipe_and_quiesce_request_is_read_exactly()
+    {
+        let req = property::any_message::<3>();
+        property::procmgr::list_request_holds(&req);
+        property::procmgr::pipe_direction_holds(&req);
+        property::procmgr::quiesce_request_holds(&req);
+    }
+
     /// Every reply of up to `EVENTS_MAX` + 2 data words is read as a
     /// `TAKE_EVENTS` reply exactly when it holds the count and at most
     /// `EVENTS_MAX` codes below 2^32, and written back as it was read
@@ -5878,6 +5977,51 @@ mod tests
     use crate::{IpcMessage, MSG_DATA_WORDS_MAX, procmgr_labels, svcmgr_labels};
 
     use super::LocalRoot;
+
+    // Defect guarded: a listing resumed from its first page or started past
+    // it, a pipe installed for a direction the child has no stream for, or a
+    // quiesce point recorded with no stack pointer or no Notification.
+    #[test]
+    fn a_cursor_a_pipe_direction_and_a_quiesce_are_read_from_their_words()
+    {
+        use super::{
+            CONFIGURE_PIPE, LIST_PROCESSES, PIPE_DIR_STDERR, QUIESCE, QuiesceRequest, list_after,
+            pipe_direction,
+        };
+        let msg = |label: u64, words: &[u64], caps: &[u64]| {
+            let mut msg = IpcMessage::builder(label);
+            for (i, &word) in words.iter().enumerate()
+            {
+                msg = msg.word(i, word);
+            }
+            for &cap in caps
+            {
+                msg = msg.cap(cap);
+            }
+            msg.build()
+        };
+        let list = |words: &[u64]| list_after(&msg(LIST_PROCESSES, words, &[]));
+        assert_eq!(list(&[0]), Some(None));
+        assert_eq!(list(&[0, 9]), Some(None));
+        assert_eq!(list(&[1, 9]), Some(Some(9)));
+        assert_eq!(list(&[2, 9]), None);
+        let pipe = |word: u64| pipe_direction(&msg(CONFIGURE_PIPE, &[word, 4096], &[5, 6, 7]));
+        assert_eq!(pipe(PIPE_DIR_STDERR), Some(PIPE_DIR_STDERR));
+        assert_eq!(pipe(3), None);
+        assert_eq!(pipe(1 << 32), None);
+        let quiesce =
+            |words: &[u64], caps: &[u64]| QuiesceRequest::decode(&msg(QUIESCE, words, caps));
+        assert_eq!(quiesce(&[], &[]), Some(QuiesceRequest::End));
+        assert_eq!(
+            quiesce(&[0x7000], &[5]),
+            Some(QuiesceRequest::Enter {
+                restore_sp: 0x7000,
+                notify: 5
+            })
+        );
+        assert_eq!(quiesce(&[0x7000], &[]), None);
+        assert_eq!(quiesce(&[0], &[5]), None);
+    }
 
     /// A request of label `label` with `words` data words and `caps` caps,
     /// on the badge `badge`.
@@ -7092,6 +7236,39 @@ mod tests
         ]
         {
             assert!(InstallRound::decode(&msg).is_none(), "{:?}", msg.caps());
+        }
+    }
+
+    // Defect caught: a log source whose session endpoint a revoke freed in
+    // transfer, delivered as 0, read as a round, so procmgr staged a source
+    // that names nothing, replied SUCCESS, started the session's leader with
+    // no log capability and gave its children one on the system's log. The
+    // fuzz target's regression input
+    // `fuzz/ipc/regressions/configure-tree-null-endpoint` is such a round.
+    #[test]
+    fn a_tree_round_refuses_a_cap_delivered_as_null()
+    {
+        use procmgr_labels::{LogSource, TreeRound, tree_round};
+        for service in [false, true]
+        {
+            let source = |endpoint| TreeRound::LogSource(LogSource::Session { endpoint, service });
+            assert_eq!(
+                TreeRound::decode(&tree_round(9, source(20))),
+                Some(source(20))
+            );
+            assert_eq!(TreeRound::decode(&tree_round(9, source(0))), None);
+            assert_eq!(TreeRound::decode(&tree_round(0, source(20))), None);
+        }
+        for round in [
+            TreeRound::JobRoot,
+            TreeRound::Commit,
+            TreeRound::NoOptOut,
+            TreeRound::Unsealed,
+            TreeRound::LogSource(LogSource::System),
+        ]
+        {
+            assert_eq!(TreeRound::decode(&tree_round(9, round)), Some(round));
+            assert_eq!(TreeRound::decode(&tree_round(0, round)), None);
         }
     }
 

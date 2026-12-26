@@ -15,8 +15,12 @@ device's BAR 2 (`ipc::test_fault_labels`):
   `FAULT_WORKER` (reply `SUCCESS`, then receive nothing more while a thread it starts faults
   after `FAULT_EXIT_DELAY_MS`, so procmgr tears the driver down with its main thread alive).
 - A BAR 2 of `HANG_BAR_BYTES` (4 KiB): it takes the whole list, then holds `HOLD_BYTES`
-  (4 MiB) of touched memory and neither reports ready nor exits, so the bind's settle ends at
-  its bound and devmgr destroys it, returning the memory, which svctest observes.
+  (4 MiB) of touched memory, leaves the settle a wake whose call has expired, and neither
+  reports ready nor exits, so the bind's settle ends at its bound and devmgr destroys it,
+  returning the memory, which svctest observes. For that wake it makes a call the settle
+  answers, holds every CPU with threads at its own level, which is above devmgr's, and makes a
+  second call bounded at 1 ms, which expires before devmgr runs; it logs `CALL_LAPSED` once it
+  has.
 - A BAR 2 of `ORPHAN_BAR_BYTES` (8 KiB): once that BAR's round arrives it holds `HOLD_BYTES`
   and answers the next round with a request devmgr's bootstrap server refuses, so devmgr
   withdraws the device and destroys the process before its bootstrap ends, returning the

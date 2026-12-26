@@ -19,6 +19,7 @@ use syscall_abi::{
     FAULT_EXC_DIVIDE, FAULT_EXC_FP, FAULT_EXC_ILLEGAL_INSTRUCTION, FAULT_EXC_OVERFLOW,
 };
 
+use crate::layout::LayoutError;
 use crate::{Machine, pad_to, put_u32, put_u64};
 
 /// `NT_PRSTATUS`: a thread's signal and general registers.
@@ -171,16 +172,35 @@ pub struct Thread<'a>
     pub ext: &'a [u8],
 }
 
+/// Bytes [`extended`] writes before the riscv64 vector registers: the four
+/// control words and `vlenb`.
+const RISCV_VSTATE_HEAD: usize = 5 * 8;
+
 /// The `PT_NOTE` contents for `process` and its `threads`, the faulting
-/// thread first, on `machine`.
-#[must_use]
-pub fn encode(machine: Machine, process: &Process<'_>, threads: &[Thread<'_>]) -> Vec<u8>
+/// thread first, on `machine`, within `budget` bytes. The register images are
+/// as long as their source says, so each is held to what the budget leaves
+/// before a byte of it is copied, and the memory for it is asked for
+/// fallibly.
+///
+/// # Errors
+/// [`LayoutError::HeadOverBudget`] when the notes exceed `budget`;
+/// [`LayoutError::Memory`] when the heap refuses their memory.
+pub fn encode(
+    machine: Machine,
+    process: &Process<'_>,
+    threads: &[Thread<'_>],
+    budget: u64,
+) -> Result<Vec<u8>, LayoutError>
 {
-    let mut out = Vec::new();
-    note(&mut out, b"CORE", NT_PRPSINFO, &psinfo(process));
+    let mut out = Notes {
+        bytes: Vec::new(),
+        budget: usize::try_from(budget).unwrap_or(usize::MAX),
+    };
+    let mut vector = Vec::new();
+    out.note(b"CORE", NT_PRPSINFO, &psinfo(process))?;
     if let Some(auxv) = process.auxv
     {
-        note(&mut out, b"CORE", NT_AUXV, &auxv_desc(auxv));
+        out.note(b"CORE", NT_AUXV, &auxv_desc(auxv))?;
     }
     for (index, thread) in threads.iter().enumerate()
     {
@@ -193,40 +213,78 @@ pub fn encode(machine: Machine, process: &Process<'_>, threads: &[Thread<'_>]) -
             0
         };
         let fp = fpregset(machine, thread.ext);
-        note(
-            &mut out,
+        out.note(
             b"CORE",
             NT_PRSTATUS,
             &prstatus(machine, process.pid, thread, signal, fp.is_some()),
-        );
+        )?;
         if let Some(fp) = fp
         {
-            note(&mut out, b"CORE", NT_FPREGSET, &fp);
+            out.note(b"CORE", NT_FPREGSET, &fp)?;
         }
-        if let Some((kind, desc)) = extended(machine, thread.ext)
+        if let Some(len) = extended_len(machine, thread.ext)
         {
-            note(&mut out, b"LINUX", kind, &desc);
+            out.fits(len)?;
+            vector.clear();
+            vector.try_reserve(len).map_err(|_| LayoutError::Memory)?;
+        }
+        if let Some(kind) = extended(machine, thread.ext, &mut vector)
+        {
+            out.note(b"LINUX", kind, &vector)?;
         }
     }
-    out
+    Ok(out.bytes)
 }
 
-/// Append one note: its name and descriptor, each padded to 4 bytes.
-fn note(out: &mut Vec<u8>, name: &[u8], kind: u32, desc: &[u8])
+/// The notes written so far, and the bytes they may take in all.
+struct Notes
 {
-    // A name and a descriptor this module builds are far below 4 GiB.
-    put_u32(
-        out,
-        u32::try_from(name.len().saturating_add(1)).unwrap_or(u32::MAX),
-    );
-    put_u32(out, u32::try_from(desc.len()).unwrap_or(u32::MAX));
-    put_u32(out, kind);
-    out.extend_from_slice(name);
-    out.push(0);
-    pad_to(out, 4);
-    out.extend_from_slice(desc);
-    pad_to(out, 4);
+    bytes: Vec<u8>,
+    budget: usize,
 }
+
+impl Notes
+{
+    /// Whether `more` bytes fit what the budget leaves:
+    /// [`LayoutError::HeadOverBudget`] when they do not.
+    fn fits(&self, more: usize) -> Result<(), LayoutError>
+    {
+        self.bytes
+            .len()
+            .checked_add(more)
+            .filter(|len| *len <= self.budget)
+            .map(|_| ())
+            .ok_or(LayoutError::HeadOverBudget)
+    }
+
+    /// Append one note: its name and descriptor, each padded to 4 bytes.
+    ///
+    /// # Errors
+    /// As [`encode`], nothing of the note then written.
+    fn note(&mut self, name: &[u8], kind: u32, desc: &[u8]) -> Result<(), LayoutError>
+    {
+        let name_len = name.len().saturating_add(1);
+        let len = NOTE_HEAD
+            .saturating_add(name_len.next_multiple_of(4))
+            .saturating_add(desc.len().next_multiple_of(4));
+        self.fits(len)?;
+        let out = &mut self.bytes;
+        out.try_reserve(len).map_err(|_| LayoutError::Memory)?;
+        // A name and a descriptor this module builds are far below 4 GiB.
+        put_u32(out, u32::try_from(name_len).unwrap_or(u32::MAX));
+        put_u32(out, u32::try_from(desc.len()).unwrap_or(u32::MAX));
+        put_u32(out, kind);
+        out.extend_from_slice(name);
+        out.push(0);
+        pad_to(out, 4);
+        out.extend_from_slice(desc);
+        pad_to(out, 4);
+        Ok(())
+    }
+}
+
+/// Bytes of a note before its name: the two lengths and the type.
+const NOTE_HEAD: usize = 12;
 
 /// `elf_prstatus`: the signal, the ids, the general registers in
 /// `user_regs_struct` (x86-64) or `pc`, `x1`-`x31` (riscv64) order, and
@@ -314,35 +372,43 @@ fn fpregset(machine: Machine, ext: &[u8]) -> Option<Vec<u8>>
     }
 }
 
-/// The vector-state note's type and descriptor; `None` when the image holds
-/// no such state.
-fn extended(machine: Machine, ext: &[u8]) -> Option<(u32, Vec<u8>)>
+/// The bytes of the vector-state note's descriptor [`extended`] writes for
+/// the image `ext`; `None` when it holds no such state.
+fn extended_len(machine: Machine, ext: &[u8]) -> Option<usize>
 {
+    match machine
+    {
+        Machine::X86_64 => (ext.len() > FXSAVE_BYTES).then_some(ext.len()),
+        Machine::Riscv64 => ext
+            .len()
+            .checked_sub(EXT_REGS_RISCV64_V0_OFFSET)
+            .filter(|vregs| *vregs >= RISCV_VREGS)
+            .and_then(|vregs| vregs.checked_add(RISCV_VSTATE_HEAD)),
+    }
+}
+
+/// Write the vector-state note's descriptor to `out`, empty and with room for
+/// [`extended_len`] bytes, and return its type; `None` when the
+/// image holds no such state.
+fn extended(machine: Machine, ext: &[u8], out: &mut Vec<u8>) -> Option<u32>
+{
+    let _ = extended_len(machine, ext)?;
     match machine
     {
         Machine::X86_64 =>
         {
             // The kernel saves the XSAVE area for EXT_REGS_X86_64_XCR0; gdb
             // reads which components it holds from the software-reserved word.
-            if ext.len() <= FXSAVE_BYTES
-            {
-                return None;
-            }
-            let mut out = ext.to_vec();
+            out.extend_from_slice(ext);
             let end = XSTATE_XCR0_OFFSET.checked_add(8)?;
             out.get_mut(XSTATE_XCR0_OFFSET..end)?
                 .copy_from_slice(&EXT_REGS_X86_64_XCR0.to_le_bytes());
-            Some((NT_X86_XSTATE, out))
+            Some(NT_X86_XSTATE)
         }
         Machine::Riscv64 =>
         {
             let vregs = ext.get(EXT_REGS_RISCV64_V0_OFFSET..)?;
             let vlenb = vregs.len().checked_div(RISCV_VREGS)?;
-            if vlenb == 0
-            {
-                return None;
-            }
-            let mut out = Vec::new();
             for offset in [
                 EXT_REGS_RISCV64_VSTART_OFFSET,
                 EXT_REGS_RISCV64_VL_OFFSET,
@@ -350,11 +416,11 @@ fn extended(machine: Machine, ext: &[u8]) -> Option<(u32, Vec<u8>)>
                 EXT_REGS_RISCV64_VCSR_OFFSET,
             ]
             {
-                put_u64(&mut out, word(ext, offset)?);
+                put_u64(out, word(ext, offset)?);
             }
-            put_u64(&mut out, u64::try_from(vlenb).ok()?);
+            put_u64(out, u64::try_from(vlenb).ok()?);
             out.extend_from_slice(vregs);
-            Some((NT_RISCV_VECTOR, out))
+            Some(NT_RISCV_VECTOR)
         }
     }
 }
@@ -490,7 +556,7 @@ mod tests
                 ext: &[],
             },
         ];
-        let notes = parse(&encode(Machine::X86_64, &process(b"svc"), &threads));
+        let notes = parse(&encode(Machine::X86_64, &process(b"svc"), &threads, u64::MAX).unwrap());
         let kinds: Vec<u32> = notes.iter().map(|n| n.1).collect();
         assert_eq!(
             kinds,
@@ -563,7 +629,7 @@ mod tests
             regs: &file,
             ext: &ext,
         }];
-        let notes = parse(&encode(Machine::Riscv64, &process(b"svc"), &threads));
+        let notes = parse(&encode(Machine::Riscv64, &process(b"svc"), &threads, u64::MAX).unwrap());
         let kinds: Vec<u32> = notes.iter().map(|n| n.1).collect();
         assert_eq!(
             kinds,
@@ -599,7 +665,7 @@ mod tests
             regs: &file,
             ext: &ext,
         }];
-        let notes = parse(&encode(Machine::Riscv64, &process(b"svc"), &threads));
+        let notes = parse(&encode(Machine::Riscv64, &process(b"svc"), &threads, u64::MAX).unwrap());
         assert!(notes.iter().all(|n| n.1 != NT_RISCV_VECTOR));
         assert!(notes.iter().any(|n| n.1 == NT_FPREGSET));
     }
@@ -645,14 +711,18 @@ mod tests
                 entry: 0x4000_1234
             }
         );
-        let notes = parse(&encode(
-            Machine::X86_64,
-            &Process {
-                auxv: Some(auxv),
-                ..process(b"svc")
-            },
-            &[],
-        ));
+        let notes = parse(
+            &encode(
+                Machine::X86_64,
+                &Process {
+                    auxv: Some(auxv),
+                    ..process(b"svc")
+                },
+                &[],
+                u64::MAX,
+            )
+            .unwrap(),
+        );
         let desc = &notes[1].2;
         assert_eq!(notes[1].1, NT_AUXV);
         assert_eq!(
@@ -668,11 +738,15 @@ mod tests
     #[test]
     fn psinfo_names_the_process_by_its_last_path_component_cut_to_fit()
     {
-        let notes = parse(&encode(
-            Machine::X86_64,
-            &process(b"/system/services/a-rather-long-service-name"),
-            &[],
-        ));
+        let notes = parse(
+            &encode(
+                Machine::X86_64,
+                &process(b"/system/services/a-rather-long-service-name"),
+                &[],
+                u64::MAX,
+            )
+            .unwrap(),
+        );
         let desc = &notes[0].2;
         assert_eq!(
             desc.len(),
@@ -681,5 +755,28 @@ mod tests
         );
         assert_eq!(&desc[40..56], b"a-rather-long-s\0");
         assert!(desc[56..].starts_with(b"/system/services/a-rather-long-service-name\0"));
+    }
+
+    #[test]
+    fn notes_past_the_budget_are_refused()
+    {
+        let regs = [0u8; 21 * 8];
+        let ext = [7u8; 832];
+        for machine in [Machine::X86_64, Machine::Riscv64]
+        {
+            let threads = [Thread {
+                tid: 1,
+                regs: &regs,
+                ext: &ext,
+            }];
+            let encoded = |budget| encode(machine, &process(b"svc"), &threads, budget);
+            let whole = encoded(u64::MAX).unwrap();
+            let len = whole.len() as u64;
+            assert_eq!(encoded(len).unwrap(), whole);
+            for budget in [0, 832, len - 1]
+            {
+                assert_eq!(encoded(budget), Err(LayoutError::HeadOverBudget));
+            }
+        }
     }
 }

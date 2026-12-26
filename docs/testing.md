@@ -1214,15 +1214,17 @@ fixture's faulting deaths also leaves an ELF core in `/data/machine/crash`, whic
 pointer and stack pointer against the page runs it holds, the illegal instruction's bytes, and the
 `worker` core's threads
 ([services/fixtures/crashme/README.md](../services/fixtures/crashme/README.md)). Its
-`crashd_live_core` phase asks crashd, through the `crashd.core` seed, for a live core of the
-running fixture and checks that the fixture ran on unchanged and that the core records its threads,
-their stacks and a page it marked, and none of the binary's text; asks for one of a fixture on the
-core path, on an account that cannot fund a snapshot, and checks the refusal asked for none; and
-asks for one that procmgr refuses after it took frames and one that crashd refuses after the
-capture, for a declaration made during the request, and checks that each left svctest's charge as
-it was ([crashd Operation § Live Core](../services/crashd/docs/operation.md#live-core)). The phase
-also checks that a spawn returns with its death bridge's pages charged. A core is checked in the
-boot, not in the log; `gdb` reading one is checked by hand
+`crashd_live_core` phase asks crashd, through the `crashd.core` seed, for a live core of the running
+fixture and checks that the fixture ran on unchanged and that the core records its threads, their
+stacks and a page it marked, and none of the binary's text; asks for one of a fixture on the core
+path, on an account that cannot fund a snapshot, and checks the refusal asked for none; and asks for
+one that procmgr refuses after it took frames, one that procmgr refuses while it holds the fixture,
+which must run again before the frames are returned, and one that crashd refuses after the capture,
+for a declaration made during the request, and checks that each left svctest's charge as it was; and
+asks for one on an account whose server never answers the release of the snapshot, and checks that
+crashd answers ([crashd Operation § Live Core](../services/crashd/docs/operation.md#live-core)). The
+phase also checks that a spawn returns with its death bridge's pages charged. A core is checked in
+the boot, not in the log; `gdb` reading one is checked by hand
 ([services/crashd/docs/core-format.md](../services/crashd/docs/core-format.md) § Reading a Core).
 
 The svctest boot's crashd also holds a page fault memmgr declined for want of memory, for up to
@@ -1346,12 +1348,11 @@ hardware-reduced ACPI with no fixed power button) checks it host-side:
 1. Boot the current sysroot once with a QMP socket, and wait for acpid's `events armed` line,
    which it logs once it has taken the SCI and enabled the fixed power-button event, and the
    terminal's READY line.
-2. Send QMP `system_powerdown`, which on q35 sets `PWRBTN_STS` in the PM1 event block and
-   raises the SCI. acpid's event thread finds the press and logs `power button pressed`; pwrmgr,
+2. Send QMP `system_powerdown`, which on q35 sets `PWRBTN_STS` in the PM1 event block and raises the
+   SCI. acpid's event thread finds the press, which acpid logs as `power button pressed`; pwrmgr,
    waiting in acpid's `WAIT_EVENT`, logs `power button: shutting down`, ends every session through
-   sessiond's `END_SESSIONS` (sessiond logs `every session ended for shutdown`, pwrmgr
-   `sessions ended: `) and powers off through acpid's `SLEEP(5)` (acpid logs
-   `sleep: entering S5, PM1a_CNT=`).
+   sessiond's `END_SESSIONS` (sessiond logs `every session ended for shutdown`, pwrmgr `sessions
+   ended: `) and powers off through acpid's `SLEEP(5)` (acpid logs `sleep: entering S5, PM1a_CNT=`).
 3. The test passes on those lines, awaited in order (acpid's press line and pwrmgr's `power button:
    shutting down`, then sessiond's line, then pwrmgr's `sessions ended: `, then acpid's sleep
    line), a QMP `SHUTDOWN` event whose reason is `guest-shutdown`, and QEMU's own exit.

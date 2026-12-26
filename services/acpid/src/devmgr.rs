@@ -8,7 +8,10 @@
 //! accesses the evaluator asks for, and the pushes of each host bridge's
 //! results.
 
-use ipc::{IpcMessage, devmgr_errors, devmgr_labels};
+use std::cell::Cell;
+use std::marker::PhantomData;
+
+use ipc::{IpcMessage, devmgr_busy, devmgr_errors, devmgr_labels};
 
 pub use acpid::CallError;
 
@@ -37,32 +40,42 @@ pub struct Grant
     pub len: u64,
 }
 
-/// acpid's SEND on devmgr's registry endpoint; each thread that calls
-/// through it calls from its own IPC buffer.
-#[derive(Clone)]
+/// One thread's calls through acpid's SEND on devmgr's registry endpoint, from
+/// that thread's IPC buffer. A handle is neither copied nor shared between
+/// threads, and there are [`devmgr_labels::ACPI_CALLERS`] of them
+/// ([`Self::handles`]), the requests of acpid's badge devmgr admits at a time,
+/// so a further calling thread needs that count raised with it.
 pub struct Devmgr
 {
     registry: u64,
+    /// Keeps a handle to one thread at a time.
+    _one_thread: PhantomData<Cell<()>>,
 }
 
 impl Devmgr
 {
-    /// Calls through the `devmgr.acpi` SEND `registry`.
-    pub const fn new(registry: u64) -> Self
+    /// A handle on the `devmgr.acpi` SEND `registry` for each thread that
+    /// calls devmgr. acpid makes them once.
+    pub fn handles(registry: u64) -> [Self; devmgr_labels::ACPI_CALLERS]
     {
-        Self { registry }
+        std::array::from_fn(|_| Self {
+            registry,
+            _one_thread: PhantomData,
+        })
     }
 
     /// Call `label` with `words` from the calling thread's IPC buffer; the
-    /// reply when devmgr answers `SUCCESS`.
+    /// reply when devmgr answers `SUCCESS`. A devmgr that is `BUSY`, with
+    /// other clients' requests waiting, is asked again until it admits the
+    /// request ([`devmgr_busy::call`]).
     pub fn call(&self, label: u64, words: &[u64]) -> Result<IpcMessage, CallError>
     {
         let msg = IpcMessage::builder(label).words(0, words).build();
         let ipc_buf = std::os::seraph::current_ipc_buf();
         // SAFETY: `current_ipc_buf` is the calling thread's registered IPC
         // buffer.
-        let reply =
-            unsafe { ipc::ipc_call(self.registry, &msg, ipc_buf) }.map_err(CallError::Transport)?;
+        let reply = unsafe { devmgr_busy::call(self.registry, &msg, ipc_buf, None) }
+            .map_err(CallError::Transport)?;
         if reply.label == devmgr_errors::SUCCESS
         {
             Ok(reply)

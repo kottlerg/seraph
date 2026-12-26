@@ -13,7 +13,7 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::{IpcMessage, devmgr_errors, devmgr_labels, ipc_call, ipc_call_timeout};
+use crate::{IpcMessage, devmgr_busy, devmgr_errors, devmgr_labels, ipc_call, ipc_call_timeout};
 
 /// Why [`report_driver_ready`] failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,7 +109,9 @@ impl core::fmt::Display for ClassCallError
 
 /// Send [`devmgr_labels::QUERY_DEVICE`] on the class SEND `class_send` for
 /// instance ordinal `ordinal`, and return the `SEND_GRANT` cap on the
-/// driver's service endpoint. Logs nothing, so logd calls it too.
+/// driver's service endpoint. A devmgr that is `BUSY` is asked again until it
+/// admits the query ([`devmgr_busy::call`]). Logs nothing, so logd calls it
+/// too.
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's registered IPC buffer page.
@@ -133,7 +135,8 @@ pub unsafe fn query_device(
         .word(0, ordinal)
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
-    let reply = unsafe { ipc_call(class_send, &request, ipc_buf) }.map_err(ClassCallError::Call)?;
+    let reply = unsafe { devmgr_busy::call(class_send, &request, ipc_buf, None) }
+        .map_err(ClassCallError::Call)?;
     class_call_cap(&reply)
 }
 
@@ -156,8 +159,8 @@ pub struct ClassWatch
 /// `ipc_buf` must point to the calling thread's registered IPC buffer page.
 ///
 /// # Errors
-/// [`ClassCallError`]: [`devmgr_errors::WATCHERS_FULL`] for a class that
-/// holds its most watches, and the other refusals
+/// [`ClassCallError`]: [`devmgr_errors::WATCHERS_FULL`] when the class SEND's
+/// holder, or the class, has its most watches, and the other refusals
 /// [`devmgr_labels::WATCH_CLASS`] names.
 pub unsafe fn watch_class(class_send: u64, ipc_buf: *mut u64)
 -> Result<ClassWatch, ClassCallError>
@@ -248,7 +251,8 @@ pub(crate) fn decline_reply(reply: &IpcMessage) -> Result<(), ClassCallError>
 
 /// Send [`devmgr_labels::QUERY_DEVICE_LOCATION`] on the class SEND
 /// `class_send` for the driver at instance ordinal `ordinal`, and return
-/// where its device sits. Logs nothing.
+/// where its device sits. A `BUSY` devmgr is asked again, as [`query_device`]
+/// does. Logs nothing.
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's registered IPC buffer page.
@@ -275,13 +279,14 @@ pub unsafe fn query_device_location(
         .word(0, ordinal)
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
-    let reply = unsafe { ipc_call(class_send, &request, ipc_buf) }.map_err(ClassCallError::Call)?;
+    let reply = unsafe { devmgr_busy::call(class_send, &request, ipc_buf, None) }
+        .map_err(ClassCallError::Call)?;
     class_call_location(&reply)
 }
 
-/// [`query_device`] with its call bounded by `timeout_ms` milliseconds
-/// (`ipc_call_timeout`), for a caller that must not wait on a devmgr that
-/// does not answer. A `timeout_ms` of 0 is a bound already passed: no call
+/// [`query_device`] bounded by `timeout_ms` milliseconds, its retries of a
+/// `BUSY` devmgr included ([`devmgr_busy::call`]), for a caller that must not
+/// wait on a devmgr that does not answer. A `timeout_ms` of 0 is a bound already passed: no call
 /// is made. Logs nothing.
 ///
 /// # Safety
@@ -307,7 +312,7 @@ pub unsafe fn query_device_timeout(
         .word(0, ordinal)
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
-    let reply = unsafe { ipc_call_timeout(class_send, &request, ipc_buf, timeout_ms) }
+    let reply = unsafe { devmgr_busy::call(class_send, &request, ipc_buf, Some(timeout_ms)) }
         .map_err(ClassCallError::Call)?;
     class_call_cap(&reply)
 }
@@ -618,6 +623,16 @@ fn unwatched_outcome(
     }
 }
 
+/// A class SEND devmgr minted ([`devmgr_labels::MINT_CLASS_SEND`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassSend
+{
+    /// The SEND, of holder 0.
+    pub cap: u64,
+    /// Its badge ([`devmgr_labels::class_badge`]).
+    pub badge: u64,
+}
+
 /// Send [`devmgr_labels::MINT_CLASS_SEND`] on `registry`, a registry SEND
 /// carrying [`devmgr_labels::CLASS_AUTHORITY`], for the class named `class`
 /// granting `rights` on its drivers' endpoints, and return the class SEND.
@@ -639,13 +654,25 @@ pub unsafe fn mint_class_send(
     class: &[u8],
     rights: crate::badge::Rights,
     ipc_buf: *mut u64,
-) -> Result<u64, ClassCallError>
+) -> Result<ClassSend, ClassCallError>
 {
     let request = devmgr_labels::mint_message(class, rights)
         .ok_or(ClassCallError::Refused(devmgr_errors::INVALID_REQUEST))?;
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(registry, &request, ipc_buf) }.map_err(ClassCallError::Call)?;
-    class_call_cap(&reply)
+    mint_reply(&reply)
+}
+
+/// The class SEND a [`devmgr_labels::MINT_CLASS_SEND`] reply gives: its cap
+/// and the badge in its `data[0]` when the reply is `SUCCESS` with a cap; as
+/// [`class_call_cap`] otherwise.
+pub(crate) fn mint_reply(reply: &IpcMessage) -> Result<ClassSend, ClassCallError>
+{
+    let cap = class_call_cap(reply)?;
+    Ok(ClassSend {
+        cap,
+        badge: reply.word(0),
+    })
 }
 
 /// The cap of a class call's `SUCCESS` reply: its first cap, which must not

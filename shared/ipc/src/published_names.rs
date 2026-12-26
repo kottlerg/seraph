@@ -120,9 +120,10 @@ pub const DEVMGR_REGISTRY: &[u8] = b"devmgr.registry";
 
 /// Prefix of the names svcmgr publishes devmgr's class SENDs under:
 /// `devmgr.class.<stem>`, one for each class file of
-/// `/system/config/devmgr/classes/`, each the SEND
-/// `devmgr_labels::MINT_CLASS_SEND` returns for the class with the rights
-/// its file grants. Seed-only: a service reaches a class's drivers
+/// `/system/config/devmgr/classes/`. Each seed is a SEND on devmgr's registry
+/// endpoint with the badge `devmgr_labels::MINT_CLASS_SEND` returns for the
+/// class with the rights its file grants, and a holder number of its own
+/// (`devmgr_labels::class_badge`). Seed-only: a service reaches a class's drivers
 /// only when its definition seeds the class's name, or, for logd, when
 /// svcmgr fills its bootstrap slots from them.
 pub const DEVMGR_CLASS_PREFIX: &[u8] = b"devmgr.class.";

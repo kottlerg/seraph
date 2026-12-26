@@ -45,6 +45,8 @@ use firmware::roster::Roster;
 use restart_budget::RestartBudget;
 use syscall_abi::PAGE_SIZE;
 
+use objsig::index::Digest;
+
 use crate::decls::{self, Binary, DriverFile, IndexUnread, Unread};
 use crate::spawn::{self, MAX_BOUND_RESOURCES};
 use crate::{
@@ -113,7 +115,7 @@ impl Records
 
     /// The number of records, PCI and platform, removed ones included: the
     /// most drivers the bind passes can start over them, each record being
-    /// bound at most once.
+    /// bound at most once for each function that holds it.
     pub fn count(&self) -> usize
     {
         self.pci
@@ -344,10 +346,27 @@ fn dir_pass(
     let mut table = MatchTable::new();
     for entry in index.entries()
     {
-        let Some(file) = indexed_file(dir_cap, dir_path, entry.name, entry.digest, ipc_buf)
+        let Some(install) = decls::install_path(dir_path, entry.name)
         else
         {
+            std::os::seraph::log!(
+                warn: "{}: install path too long or not allocated",
+                entry.name.escape_ascii()
+            );
             continue;
+        };
+        let file = match walk_entry(dir_cap, install, entry.digest, ipc_buf)
+        {
+            Ok(file) => file,
+            Err(Some(install)) =>
+            {
+                if let Some(entry) = UnwalkedEntry::keep(dir_cap, install, entry.digest)
+                {
+                    queue_entry_retry(UnreadEntry::Unwalked(entry), 0, pass);
+                }
+                continue;
+            }
+            Err(None) => continue,
         };
         match decls::verified_decl(file)
         {
@@ -357,7 +376,7 @@ fn dir_pass(
             }
             Err(Unread::Transient(file)) =>
             {
-                queue_entry_retry(file, 0, pass);
+                queue_entry_retry(UnreadEntry::File(file), 0, pass);
             }
             Err(Unread::Final) =>
             {}
@@ -370,27 +389,23 @@ fn dir_pass(
     }
 }
 
-/// The entry `name` of the drivers directory at `dir_path`, whose cap is
-/// `dir_cap`, unread, with `digest`, the SHA-512 its index holds for it.
-/// `None`, logged, when its install path is too long or cannot be allocated,
-/// or the directory lacks it.
-fn indexed_file(
+/// The drivers-directory entry installed at `install`, whose directory's cap
+/// is `dir_cap`, unread, with `digest`, the SHA-512 the directory's index
+/// holds for it. The entry is the last component of `install`: an index names
+/// no other (`objsig::index`).
+///
+/// # Errors
+/// Logged: `install` back when the walk to the entry failed with an error a
+/// later one can outlive ([`decls::walk_unread`]), and `None` when the
+/// directory lacks the entry or the walk failed otherwise.
+fn walk_entry(
     dir_cap: u64,
-    dir_path: &[u8],
-    name: &[u8],
-    digest: objsig::index::Digest,
+    install: Box<[u8]>,
+    digest: Digest,
     ipc_buf: *mut u64,
-) -> Option<DriverFile>
+) -> Result<DriverFile, Option<Box<[u8]>>>
 {
-    let Some(install) = decls::install_path(dir_path, name)
-    else
-    {
-        std::os::seraph::log!(
-            warn: "{}: install path too long or not allocated",
-            name.escape_ascii()
-        );
-        return None;
-    };
+    let name = install.rsplit(|&b| b == b'/').next().unwrap_or(&[]);
     let requested_rights = u64::from(namespace_protocol::rights::READ);
     // SAFETY: `ipc_buf` is devmgr's registered IPC buffer.
     let walked = unsafe {
@@ -411,10 +426,10 @@ fn indexed_file(
                 warn: "{}: named by the index, not read, err={e:?}",
                 install.escape_ascii()
             );
-            return None;
+            return Err((decls::walk_unread(e) == IndexUnread::Transient).then_some(install));
         }
     };
-    Some(DriverFile::new(
+    Ok(DriverFile::new(
         walked.file_cap,
         walked.size,
         install,
@@ -677,10 +692,10 @@ fn start_record(
     };
     let started = match source.record
     {
-        RecordId::Pci(at) =>
+        RecordId::Pci(id) =>
         {
-            let all = records.pci.devices();
-            if let Some(pci_dev) = all.get(at).filter(|d| same(&keys(d)))
+            let all = &records.pci;
+            if let Some(pci_dev) = all.devices().get(id.index()).filter(|d| same(&keys(d)))
             {
                 bind_pci(pci_dev, all, &candidate, Some(source), carve, pass, ipc_buf)
             }
@@ -746,7 +761,7 @@ impl Retry
         match self
         {
             Self::Create(retry) => retry.source.name.as_str(),
-            Self::Entry(retry) => retry.file.label(),
+            Self::Entry(retry) => retry.entry.label(),
             Self::Restart(source) => source.name.as_str(),
             Self::Dir(retry) =>
             {
@@ -766,7 +781,7 @@ impl Retry
                 retry.file.release();
                 retry.source.release();
             }
-            Self::Entry(retry) => retry.file.release(),
+            Self::Entry(retry) => retry.entry.release(),
             Self::Restart(source) => source.release(),
             Self::Dir(retry) =>
             {
@@ -789,14 +804,88 @@ pub struct CreateRetry
     source: RestartSource,
 }
 
-/// A drivers-directory entry whose read procmgr refused, in a pass, with an
-/// error a later read can outlive: devmgr's copy of the entry's file cap and
-/// its install path, and the retries made so far. The records its driver
-/// could bind stay unbound meanwhile, for any pass to bind.
+/// A drivers-directory entry a pass could not walk to, or whose read procmgr
+/// refused, with an error a later attempt can outlive, and the retries made
+/// so far, of its walk and of its read. The records its driver could bind
+/// stay unbound meanwhile, for any pass to bind.
 pub struct EntryRetry
 {
-    file: DriverFile,
+    entry: UnreadEntry,
     reads: u32,
+}
+
+/// A drivers-directory entry not read yet, by how far the read got.
+enum UnreadEntry
+{
+    /// Walked to: devmgr's copy of the entry's file cap and its install path.
+    File(DriverFile),
+    /// Not walked to.
+    Unwalked(UnwalkedEntry),
+}
+
+impl UnreadEntry
+{
+    /// The entry's install path, as the log names it.
+    fn label(&self) -> &str
+    {
+        match self
+        {
+            Self::File(file) => file.label(),
+            Self::Unwalked(entry) =>
+            {
+                core::str::from_utf8(&entry.install).unwrap_or("drivers-directory entry")
+            }
+        }
+    }
+
+    /// Delete the cap the entry is held by.
+    fn release(&self)
+    {
+        match self
+        {
+            Self::File(file) => file.release(),
+            Self::Unwalked(entry) =>
+            {
+                let _ = syscall::cap_delete(entry.dir_cap);
+            }
+        }
+    }
+}
+
+/// What a later walk to a drivers-directory entry takes: devmgr's own copy of
+/// the directory's cap, the entry's install path, and the SHA-512 the index
+/// its pass read holds for it.
+struct UnwalkedEntry
+{
+    dir_cap: u64,
+    install: Box<[u8]>,
+    digest: Digest,
+}
+
+impl UnwalkedEntry
+{
+    /// The entry installed at `install`, held by a copy of its directory's cap
+    /// `dir_cap`, which the caller may delete once the pass ends (a
+    /// `BIND_DRIVERS` directory's). `None`, logged, when no copy is derived.
+    fn keep(dir_cap: u64, install: Box<[u8]>, digest: Digest) -> Option<Self>
+    {
+        match syscall::cap_derive(dir_cap, syscall::RIGHTS_ALL)
+        {
+            Ok(dir_cap) => Some(Self {
+                dir_cap,
+                install,
+                digest,
+            }),
+            Err(e) =>
+            {
+                std::os::seraph::log!(
+                    warn: "{}: directory cap not copied for the read retry, err={e}",
+                    install.escape_ascii()
+                );
+                None
+            }
+        }
+    }
 }
 
 /// A drivers-directory pass whose read of the directory's index procmgr
@@ -880,8 +969,8 @@ pub fn retry(
     }
 }
 
-/// Read the entry `retry` holds again, into `pass`: have procmgr read and
-/// verify it, and bind the records still unbound that its declaration
+/// Read the entry `retry` holds again, into `pass`: walk to it when the pass
+/// did not get that far, have procmgr read and verify it, and bind the records still unbound that its declaration
 /// matches, as the drivers-directory pass binds them. Returns whether its
 /// declaration was read or its read queued again.
 fn retry_entry(
@@ -892,18 +981,48 @@ fn retry_entry(
     ipc_buf: *mut u64,
 ) -> bool
 {
-    let EntryRetry { file, reads } = retry;
+    let EntryRetry { entry, reads } = retry;
     std::os::seraph::log!(
         debug: "{}: read retry attempt={} limit={}",
-        file.label(),
+        entry.label(),
         reads,
         CREATE_RETRY_LIMIT
     );
     if records.none_unbound()
     {
-        file.release();
+        entry.release();
         return false;
     }
+    let file = match entry
+    {
+        UnreadEntry::File(file) => file,
+        UnreadEntry::Unwalked(UnwalkedEntry {
+            dir_cap,
+            install,
+            digest,
+        }) => match walk_entry(dir_cap, install, digest, ipc_buf)
+        {
+            Ok(file) =>
+            {
+                let _ = syscall::cap_delete(dir_cap);
+                file
+            }
+            Err(Some(install)) =>
+            {
+                let entry = UnreadEntry::Unwalked(UnwalkedEntry {
+                    dir_cap,
+                    install,
+                    digest,
+                });
+                return queue_entry_retry(entry, reads, pass);
+            }
+            Err(None) =>
+            {
+                let _ = syscall::cap_delete(dir_cap);
+                return false;
+            }
+        },
+    };
     match decls::verified_decl(file)
     {
         Ok((decl, binary)) =>
@@ -917,7 +1036,7 @@ fn retry_entry(
             }
             true
         }
-        Err(Unread::Transient(file)) => queue_entry_retry(file, reads, pass),
+        Err(Unread::Transient(file)) => queue_entry_retry(UnreadEntry::File(file), reads, pass),
         Err(Unread::Final) => false,
     }
 }
@@ -1031,13 +1150,13 @@ fn queue_read_retry(file: DriverFile, mut source: RestartSource, pass: &mut Pass
     hold_retry(pass, delay_ms, Retry::Create(CreateRetry { file, source }))
 }
 
-/// Queue a retry of the read of the drivers-directory entry `file`, which
-/// procmgr refused in a pass with an error a later read can outlive
-/// ([`decls::Unread::Transient`]), after `reads` retries of it, into
-/// `pass`, when it has retries left (`firmware::restart::retry_delay_ms`).
-/// Returns whether the retry is queued; on `false`, logged, `file` is
-/// released.
-fn queue_entry_retry(file: DriverFile, reads: u32, pass: &mut Pass) -> bool
+/// Queue a retry of the read of the drivers-directory entry `entry`, whose
+/// walk, or whose read by procmgr ([`decls::Unread::Transient`]), failed in a
+/// pass with an error a later attempt can outlive, after `reads` retries of
+/// it, into `pass`, when it has retries left
+/// (`firmware::restart::retry_delay_ms`). Returns whether the retry is
+/// queued; on `false`, logged, `entry` is released.
+fn queue_entry_retry(entry: UnreadEntry, reads: u32, pass: &mut Pass) -> bool
 {
     let retry = reads.saturating_add(1);
     let Some(delay_ms) = firmware::restart::retry_delay_ms(retry)
@@ -1045,15 +1164,15 @@ fn queue_entry_retry(file: DriverFile, reads: u32, pass: &mut Pass) -> bool
     {
         std::os::seraph::log!(
             warn: "{}: driver image read given up after {} retries",
-            file.label(),
+            entry.label(),
             CREATE_RETRY_LIMIT
         );
-        file.release();
+        entry.release();
         return false;
     };
     std::os::seraph::log!(
         warn: "{}: driver image not read, retry queued attempt={} limit={} delay={} ms",
-        file.label(),
+        entry.label(),
         retry,
         CREATE_RETRY_LIMIT,
         delay_ms
@@ -1061,7 +1180,10 @@ fn queue_entry_retry(file: DriverFile, reads: u32, pass: &mut Pass) -> bool
     hold_retry(
         pass,
         delay_ms,
-        Retry::Entry(EntryRetry { file, reads: retry }),
+        Retry::Entry(EntryRetry {
+            entry,
+            reads: retry,
+        }),
     )
 }
 
@@ -1319,16 +1441,10 @@ fn bind_pci_records(
                 {
                     continue;
                 };
-                let restart = RestartSource::of(RecordId::Pci(at), candidate, RestartBudget::new());
-                if bind_pci(
-                    pci_dev,
-                    records.devices(),
-                    candidate,
-                    restart,
-                    carve,
-                    pass,
-                    ipc_buf,
-                )
+                let restart = records.id(at).and_then(|id| {
+                    RestartSource::of(RecordId::Pci(id), candidate, RestartBudget::new())
+                });
+                if bind_pci(pci_dev, records, candidate, restart, carve, pass, ipc_buf)
                 {
                     records.mark_bound(at);
                     table.note_bound(index);
@@ -1765,7 +1881,7 @@ fn push_bound(resources: &mut Vec<Resource>, resource: Resource) -> bool
 /// or the spawn fails before the start and is not retried.
 fn bind_pci(
     pci_dev: &pci::PciDevice,
-    records: &[pci::PciDevice],
+    records: &PciRecords,
     candidate: &Candidate<Binary>,
     restart: Option<RestartSource>,
     carve: &mut Carve,
@@ -1895,7 +2011,7 @@ fn bind_pci(
 fn carve_pci_device(
     name: &str,
     pci_dev: &pci::PciDevice,
-    records: &[pci::PciDevice],
+    records: &PciRecords,
     decl: &DriverDecl,
     carve: &mut Carve,
 ) -> Option<PciDeviceCaps>
@@ -1944,7 +2060,7 @@ fn carve_pci_device(
 fn fill_pci_device(
     name: &str,
     pci_dev: &pci::PciDevice,
-    records: &[pci::PciDevice],
+    records: &PciRecords,
     decl: &DriverDecl,
     virtio: Option<&virtio_core::RegisterLayout>,
     carve: &mut Carve,
@@ -1954,7 +2070,7 @@ fn fill_pci_device(
     let (msi, msix) = firmware::pci::deliverable_messages(pci_dev.msi, pci_dev.msix, virtio);
     let spans = msix.map(|m| m.withheld());
     let withheld = spans.as_ref().map_or(&[][..], |w| w.as_slice());
-    carve_bars(name, pci_dev, virtio, withheld, carve.caps, dev)?;
+    carve_bars(name, (pci_dev, records), virtio, withheld, carve.caps, dev)?;
     dev.config = carve_function_config(name, pci_dev, carve.caps)?;
     let Some(badge) = catalog_entry(pci_dev, virtio, carve.catalog)
     else
@@ -1967,9 +2083,27 @@ fn fill_pci_device(
     {
         dev.dma = Some(grant_dma(name, pci_dev, decl.dma_width, carve.caps, badge)?);
     }
+    // The driver is given the messages devmgr programs and no other: what the
+    // firmware left enabled is off before bus mastering is on, whichever
+    // interrupt the driver gets.
+    if !dev.config.disable_messages()
+    {
+        std::os::seraph::log!(
+            warn: "{}: not bound, configuration page not mapped to disable its messages",
+            name
+        );
+        return None;
+    }
     // After the DMA grant: on riscv64 a message-signaled target's interrupt
     // file enters the device's IOMMU domain before its vectors are enabled.
-    let Ok(given) = give_interrupt(name, (pci_dev, records), (msi, msix), decl, carve, dev)
+    let Ok(given) = give_interrupt(
+        name,
+        (pci_dev, records.devices()),
+        (msi, msix),
+        decl,
+        carve,
+        dev,
+    )
     else
     {
         std::os::seraph::log!(
@@ -2076,11 +2210,13 @@ fn catalog_entry(
 /// ([`firmware::pci::delivered_ranges`]), at most three for a BAR and two
 /// more than the BARs in all, each naming its offset in its BAR. A BAR the
 /// withheld pages cover whole is not delivered. `None`, logged, when a BAR
-/// the `VirtIO` layout names is not an MMIO BAR or no aperture covers a
-/// range. I/O BARs are not delivered.
+/// the `VirtIO` layout names is not an MMIO BAR, no aperture covers a
+/// range, or another function of `records` has an MMIO BAR in a page of one
+/// ([`PciRecords::page_sharer`]), whose registers the driver would reach. I/O
+/// BARs are not delivered.
 fn carve_bars(
     name: &str,
-    pci_dev: &pci::PciDevice,
+    (pci_dev, records): (&pci::PciDevice, &PciRecords),
     virtio: Option<&virtio_core::RegisterLayout>,
     withheld: &[BarSpan],
     caps: &mut caps::DevmgrCaps,
@@ -2101,6 +2237,19 @@ fn carve_bars(
         for &(offset, bytes) in ranges.get(..count).unwrap_or(&[])
         {
             let phys = bar_phys.checked_add(offset)?;
+            if let Some(other) = records.page_sharer(pci_dev, phys, bytes)
+            {
+                std::os::seraph::log!(
+                    warn: "{}: not bound, BAR {} shares a page with a BAR of {}:{}:{}.{}",
+                    name,
+                    index,
+                    other.segment,
+                    other.bus,
+                    other.dev,
+                    other.func
+                );
+                return None;
+            }
             std::os::seraph::log!(
                 debug: "{}: BAR {} offset={:#x} phys={:#x}..{:#x}",
                 name,
@@ -2389,16 +2538,30 @@ struct Message
     data: u64,
 }
 
+/// Revoke every copy derived from `cap`, an `Interrupt` cap devmgr gave a
+/// driver a copy of, wherever the driver sent it: a holder of one could keep
+/// a shared line masked for the other devices on it, or a message target from
+/// being freed, for as long as it lived. Logged when a copy could not be
+/// revoked.
+fn revoke_interrupt(cap: u64)
+{
+    if let Err(e) = syscall::cap_revoke_all(cap)
+    {
+        std::os::seraph::log!(warn: "a copy of a device's interrupt cap not revoked, err={e}");
+    }
+}
+
 /// Release devmgr's cap `cap` on a message target: clear the target's
 /// remapping entry when remapping is on (`remap`), so the function it was
-/// given to reaches no later source through it, then delete the cap, which
-/// frees the target once no copy remains.
+/// given to reaches no later source through it, then revoke every copy of the
+/// cap ([`revoke_interrupt`]) and delete it, which frees the target.
 pub fn release_message(remap: Option<&crate::intremap::InterruptRemap>, cap: u64)
 {
     if let Some(remap) = remap
     {
         let _ = remap.clear(cap);
     }
+    revoke_interrupt(cap);
     let _ = syscall::cap_delete(cap);
 }
 
@@ -2802,21 +2965,37 @@ pub fn carve_function_config(
     })
 }
 
+/// How acpid's configuration access went ([`acpi_config_access`]).
+pub enum ConfigDone
+{
+    /// It was made: the value read, 0 for a write.
+    Value(u64),
+    /// It was a write that overlaps a capability acpid may not write
+    /// (`firmware::config_guard`), and was not made.
+    Reserved,
+    /// The function's configuration page cannot be carved or mapped, or the
+    /// width is not 1, 2 or 4: nothing was read or written.
+    Unreached,
+}
+
 /// Make acpid's `width`-byte configuration access (1, 2 or 4) at `offset` of
 /// the function at `address`: a read when `write` is `None`, else a write
-/// of its low `width` bytes. The caller has checked the access
-/// (`firmware::acpid::config_access`). Returns the value read (0 for a
-/// write), or `None` when the function's configuration page cannot be
-/// carved or mapped, or the width is not 1, 2 or 4.
+/// of its low `width` bytes, unless the function's own capability lists, read
+/// first, place a capability acpid may not write there. The caller has checked
+/// the access (`firmware::acpid::config_access`).
 pub fn acpi_config_access(
     caps: &mut caps::DevmgrCaps,
     address: (u16, u8, u8, u8),
     offset: u16,
     width: u16,
     write: Option<u64>,
-) -> Option<u64>
+) -> ConfigDone
 {
-    let page = config_page(caps, address)?;
+    let Some(page) = config_page(caps, address)
+    else
+    {
+        return ConfigDone::Unreached;
+    };
     crate::with_mmio_mapped(
         caps.self_aspace,
         page,
@@ -2827,7 +3006,12 @@ pub fn acpi_config_access(
             // `va` for this closure, which reaches it only through `regs`'s raw
             // volatile accesses.
             let regs = unsafe { ConfigRegs::new(va) };
-            match (width, write)
+            if write.is_some()
+                && firmware::config_guard::reserved(offset, width, |at| regs.read32(at))
+            {
+                return ConfigDone::Reserved;
+            }
+            let done = match (width, write)
             {
                 (1, None) => Some(u64::from(regs.read8(offset))),
                 (2, None) => Some(u64::from(regs.read16(offset))),
@@ -2845,10 +3029,11 @@ pub fn acpi_config_access(
                     0
                 }),
                 _ => None,
-            }
+            };
+            done.map_or(ConfigDone::Unreached, ConfigDone::Value)
         },
     )
-    .flatten()
+    .unwrap_or(ConfigDone::Unreached)
 }
 
 // ── The bound device ────────────────────────────────────────────────────────
@@ -2975,17 +3160,19 @@ impl PciDeviceCaps
         self.dma.as_ref().is_some_and(dma::DmaGrant::confined)
     }
 
-    /// Release every cap devmgr keeps for the device: its resources, its
-    /// MSI-X table's pages, its DMA grant, and its configuration page. A
-    /// device given message-signaled vectors first has them disabled
+    /// Release every cap devmgr keeps for the device: its resources, its MSI-X
+    /// table's pages, its DMA grant, and its configuration page. A device given
+    /// message-signaled vectors first has them disabled
     /// ([`FunctionConfig::disable_messages`]), so it signals none of its
     /// targets once they are freed and minted for another device, and each
     /// target's remapping entry is cleared before its cap is deleted
-    /// ([`release_message`]), so a message the device writes all the same
-    /// is blocked. The caps on its BARs, its `Mmio` resources' and its MSI-X
-    /// table's, are deleted and their pages given back to the held BAR pages
-    /// `held` ([`return_bar`]), so the pages stay devmgr's: a later bind carves
-    /// them again, and a hotplug removal returns them to the apertures.
+    /// ([`release_message`]), so a message the device writes all the same is
+    /// blocked. Every copy of an `Interrupt` cap is revoked before the cap is
+    /// deleted ([`revoke_interrupt`]). The caps on its BARs, its `Mmio`
+    /// resources' and its MSI-X table's, are deleted and their pages given back
+    /// to the held BAR pages `held` ([`return_bar`]), so the pages stay
+    /// devmgr's: a later bind carves them again, and a hotplug removal returns
+    /// them to the apertures.
     pub fn release(&self, held: &mut SpanTable<u64>)
     {
         if self.config.cap != 0 && self.has_messages()
@@ -3002,12 +3189,18 @@ impl PciDeviceCaps
                     ..
                 } => release_message(self.remap.as_deref(), *cap),
                 Resource::Interrupt {
+                    cap,
                     kind: InterruptKind::Wired,
                     ..
-                }
-                | Resource::IoPort { .. } =>
+                } =>
                 {
-                    let _ = syscall::cap_delete(resource.cap());
+                    revoke_interrupt(*cap);
+                    let _ = syscall::cap_delete(*cap);
+                }
+                Resource::IoPort { cap, .. } =>
+                {
+                    let _ = syscall::cap_revoke_all(*cap);
+                    let _ = syscall::cap_delete(*cap);
                 }
                 // Released with the other BAR caps below; one not recorded
                 // there is deleted here.
@@ -3084,12 +3277,13 @@ impl PciDeviceCaps
     /// revocation removes before it returns), set the function's Interrupt
     /// Disable, so it no longer asserts a line it may share, clear its MSI
     /// Enable and MSI-X Enable, so it signals no message-signaled interrupt,
+    /// revoke every copy of its interrupt caps ([`revoke_interrupt`]),
     /// and reset the device as its driver declared, in that order. Returns
     /// whether the device is confirmed quiet: Bus Master Enable read back
     /// clear, every BAR copy revoked, and the reset confirmed. A device with
     /// no declared reset is never confirmed quiet. Interrupt Disable is logged
-    /// when it is not confirmed; neither it nor the message disable decides
-    /// quiet, which concerns DMA alone.
+    /// when it is not confirmed; neither it, nor the message disable, nor the
+    /// interrupt caps' revocation decides quiet, which concerns DMA alone.
     fn stop_and_reset(&self) -> bool
     {
         let bus_master_clear = self.config.clear_bus_master();
@@ -3108,6 +3302,13 @@ impl PciDeviceCaps
         }
         let _ = self.config.disable_interrupt();
         let _ = self.config.disable_messages();
+        for resource in self.resources()
+        {
+            if let Resource::Interrupt { cap, .. } = *resource
+            {
+                revoke_interrupt(cap);
+            }
+        }
         let reset = match self.reset
         {
             StopReset::Virtio(reset) => reset.reset(),
@@ -3433,6 +3634,34 @@ impl ConfigRegs
     }
 }
 
+impl firmware::flr::Registers for ConfigRegs
+{
+    fn read8(&self, offset: u16) -> u8
+    {
+        Self::read8(self, offset)
+    }
+
+    fn read16(&self, offset: u16) -> u16
+    {
+        Self::read16(self, offset)
+    }
+
+    fn read32(&self, offset: u16) -> u32
+    {
+        Self::read32(self, offset)
+    }
+
+    fn write16(&self, offset: u16, value: u16)
+    {
+        Self::write16(self, offset, value);
+    }
+
+    fn write32(&self, offset: u16, value: u32)
+    {
+        Self::write32(self, offset, value);
+    }
+}
+
 /// The `Mmio` cap of one PCI function's configuration page, which devmgr
 /// keeps and delegates to no driver, and devmgr's own address space to map
 /// it in.
@@ -3673,10 +3902,17 @@ impl FunctionConfig
 
     /// Turn on the function's Memory Space Enable and Bus Master Enable, so
     /// it decodes its MMIO BARs and may issue DMA: for the RISC-V IOMMU,
-    /// which reads its tables by DMA (`iommu::riscv_round`). Returns whether
-    /// the configuration page could be mapped.
+    /// which reads its tables by DMA (`iommu::riscv_round`). The messages
+    /// the firmware left enabled are turned off first
+    /// ([`FunctionConfig::disable_messages`]), since a bus master sends
+    /// them. Returns whether the configuration page could be mapped for both;
+    /// without the first the function is not made a bus master.
     pub fn enable_memory_and_bus_master(&self) -> bool
     {
+        if !self.disable_messages()
+        {
+            return false;
+        }
         self.mapped("bus master", |va| {
             let command = va.wrapping_add(u64::from(firmware::pci::COMMAND)) as *mut u16;
             // SAFETY: the Command register lies in the configuration page
@@ -3765,83 +4001,43 @@ impl FunctionConfig
         confirmed
     }
 
-    /// Reset the function with a PCI Express Function Level Reset: find its
-    /// PCI Express capability, check Device Capabilities for the reset, set
-    /// Initiate Function Level Reset in Device Control, wait
+    /// Reset the function with a PCI Express Function Level Reset
+    /// ([`firmware::flr`]): initiate it, wait
     /// [`firmware::pci::FLR_COMPLETION_MS`] (PCI Express Base Specification
-    /// r4.0 § 6.6.2), and read the Vendor ID back. A completed reset leaves
-    /// the function's Command register clear, so it neither performs DMA nor
-    /// asserts its line. Returns whether the function answers after the wait
-    /// ([`firmware::pci::flr_completed`]); `false`, logged, when the page
-    /// cannot be mapped, the function has no PCI Express capability or does
-    /// not support the reset, or it does not answer.
+    /// r4.0 § 6.6.2), and write back the BARs and Device Control it cleared.
+    /// A completed reset leaves the function's Command register clear, so it
+    /// neither performs DMA nor asserts its line. Returns whether the function
+    /// answers after the wait with its BARs restored; `false`, logged, when
+    /// the page cannot be mapped, the function does not support the reset,
+    /// it does not answer, or its BARs do not read back.
     fn function_level_reset(&self) -> bool
     {
-        let initiated = self.mapped("function level reset", |va| {
-            let read8 = |at: u16| {
-                // SAFETY: `at` is below the 256 bytes of the standard and
-                // capability header (`find_capability` reads pointers that a
-                // byte holds), inside the page mapped from `va` for this
-                // closure.
-                unsafe { core::ptr::read_volatile(va.wrapping_add(u64::from(at)) as *const u8) }
-            };
-            // SAFETY: the Status register lies in the configuration page
-            // mapped from `va` for this closure, and is a 16-bit register.
-            let status = unsafe {
-                core::ptr::read_volatile(
-                    va.wrapping_add(u64::from(firmware::pci::STATUS)) as *const u16
-                )
-            };
-            let express =
-                firmware::pci::find_capability(status, firmware::pci::CAP_ID_PCI_EXPRESS, read8)?;
-            let devcap_at = express.checked_add(firmware::pci::PCIE_DEVICE_CAPABILITIES)?;
-            // SAFETY: the capability's Device Capabilities register lies in
-            // the mapped page (a capability starts below byte 256 and the
-            // register 4 bytes into it), dword-aligned, a 32-bit register.
-            let devcap = unsafe {
-                core::ptr::read_volatile(va.wrapping_add(u64::from(devcap_at)) as *const u32)
-            };
-            if !firmware::pci::flr_capable(devcap)
-            {
-                return None;
-            }
-            let control_at = express.checked_add(firmware::pci::PCIE_DEVICE_CONTROL)?;
-            let control = va.wrapping_add(u64::from(control_at)) as *mut u16;
-            // SAFETY: Device Control lies 8 bytes into the capability, in the
-            // mapped page, and is a 16-bit register.
-            let current = unsafe { core::ptr::read_volatile(control) };
-            // SAFETY: as for the read above.
-            unsafe {
-                core::ptr::write_volatile(
-                    control,
-                    current | firmware::pci::PCIE_DEVCTL_INITIATE_FLR,
-                );
-            }
-            Some(())
+        const RESET: &str = "function level reset";
+        let kept = self.mapped(RESET, |va| {
+            // SAFETY: `va` is the configuration page mapped for this closure.
+            firmware::flr::initiate(&unsafe { ConfigRegs::new(va) })
         });
-        if !matches!(initiated, Some(Some(())))
+        let Some(Some(kept)) = kept
+        else
         {
             std::os::seraph::log!(warn: "function level reset: not supported by the device");
             return false;
-        }
+        };
         let _ = syscall::thread_sleep(firmware::pci::FLR_COMPLETION_MS);
-        let vendor = self.mapped("function level reset", |va| {
-            // SAFETY: the Vendor ID register lies in the configuration page
-            // mapped from `va` for this closure, and is a 16-bit register.
-            unsafe {
-                core::ptr::read_volatile(
-                    va.wrapping_add(u64::from(firmware::pci::VENDOR_ID)) as *const u16
-                )
-            }
+        let completed = self.mapped(RESET, |va| {
+            // SAFETY: `va` is the configuration page mapped for this closure.
+            firmware::flr::complete(&unsafe { ConfigRegs::new(va) }, &kept)
         });
-        let completed = vendor.is_some_and(firmware::pci::flr_completed);
-        if !completed
+        match completed
         {
-            std::os::seraph::log!(
-                warn: "function level reset: the device does not answer after it"
-            );
+            Some(Ok(())) => true,
+            Some(Err(e)) =>
+            {
+                std::os::seraph::log!(warn: "function level reset: {e}");
+                false
+            }
+            None => false,
         }
-        completed
     }
 }
 

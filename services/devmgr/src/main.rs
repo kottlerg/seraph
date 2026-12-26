@@ -196,6 +196,17 @@ fn main() -> !
     {
         d.set_iommu(Arc::clone(i));
     }
+    recover_boot_iommu(
+        &registry,
+        &mut bind::Carve {
+            caps: &mut caps,
+            irq_range: &mut irq_range,
+            catalog: &mut catalog,
+            bridges: acpi.bridges(),
+        },
+        &mut watch,
+        ipc_buf,
+    );
 
     // The PCI Express hotplug slots the scan found, taken while the IOMMU
     // pass's records are the only ones bound, none managed until its grant
@@ -563,6 +574,45 @@ fn restart_iommu_if_due(
         restart_iommu(registry, tables, watch, ipc_buf);
         registry.finish_job(|_| ());
     }
+}
+
+/// Restart the boot instance of the IOMMU driver when it died, or devmgr
+/// destroyed it, once it had reported ready, before interrupt remapping is
+/// set up on it and the boot batch attaches its devices: each of those calls
+/// is made once, on the instance then serving. The instance's own death
+/// watch can report the death before devmgr's death queue holds its post, on
+/// which the restart runs, so the post is waited for, up to
+/// [`iommu::DEATH_REPORT_WAIT`].
+fn recover_boot_iommu(
+    registry: &Registry,
+    tables: &mut bind::Carve,
+    watch: &mut settle::DriverWatch,
+    ipc_buf: *mut u64,
+)
+{
+    let Some(iommu) = tables.caps.iommu.clone()
+    else
+    {
+        return;
+    };
+    let deadline = std::time::Instant::now().checked_add(iommu::DEATH_REPORT_WAIT);
+    loop
+    {
+        registry.withdraw_deaths(watch, &mut tables.caps.slot_bars, ipc_buf);
+        let left = deadline.map_or(core::time::Duration::ZERO, |end| {
+            end.saturating_duration_since(std::time::Instant::now())
+        });
+        if registry.lock().jobs.iommu || !iommu.client().restarting() || left.is_zero()
+        {
+            break;
+        }
+        let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+        if watch.wait(Some(left_ms)).is_err()
+        {
+            break;
+        }
+    }
+    restart_iommu_if_due(registry, tables, watch, ipc_buf);
 }
 
 /// Restart the IOMMU driver ([`iommu::Iommu::restart`]), and withdraw,

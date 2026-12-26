@@ -29,6 +29,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::fmt;
 
+use driver_binding::resources::MAX_IOMMU_UNITS;
 use ipc::reply::Fault;
 use syscall_abi::EXIT_FAULT_BASE;
 
@@ -98,6 +99,63 @@ pub fn attempt(kept: bool, charge: impl FnOnce() -> bool) -> Result<(), Refusal>
         return Err(Refusal::BudgetSpent);
     }
     Ok(())
+}
+
+/// Each unit's IOVA width, by the unit's index in the driver, as an instance
+/// of the driver reported it (`QUERY_UNIT`); a unit no instance has reported
+/// has none, and no device behind it is given a mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Widths([Option<u8>; MAX_IOMMU_UNITS]);
+
+impl Widths
+{
+    /// The width of the unit `unit`; `None` when none was reported.
+    #[must_use]
+    pub fn get(&self, unit: usize) -> Option<u8>
+    {
+        self.0.get(unit).copied().flatten()
+    }
+
+    /// Record the width `bits` a driver replied for the unit `unit`, one of
+    /// the at most [`MAX_IOMMU_UNITS`] it was handed.
+    ///
+    /// # Errors
+    /// [`Fault::Malformed`] for a width no unit translates: 0, or more than
+    /// the 64 bits of an address.
+    pub fn report(&mut self, unit: usize, bits: u64) -> Result<(), Fault>
+    {
+        let width = u8::try_from(bits)
+            .ok()
+            .filter(|w| (1..=64).contains(w))
+            .ok_or(Fault::Malformed)?;
+        if let Some(slot) = self.0.get_mut(unit)
+        {
+            *slot = Some(width);
+        }
+        Ok(())
+    }
+
+    /// Whether a restarted instance that reported `now` drives the same
+    /// units: it reports every width known, the same. A unit with no width
+    /// known holds no mapping the instance could fail to reach.
+    #[must_use]
+    pub fn agrees_with(&self, now: &Self) -> bool
+    {
+        self.0
+            .iter()
+            .zip(&now.0)
+            .all(|(known, now)| known.is_none() || known == now)
+    }
+
+    /// Take from `now`, which the instance that serves from now on reported,
+    /// the width of each unit none is known for.
+    pub fn learn(&mut self, now: &Self)
+    {
+        for (known, now) in self.0.iter_mut().zip(now.0)
+        {
+            *known = known.or(now);
+        }
+    }
 }
 
 /// One domain the IOMMU driver attached: a function of one unit.
@@ -647,6 +705,56 @@ mod tests
             let mut outcome = Outcome::default();
             assert_eq!(outcome.add(9, REPLAYED.handle, replay), Err(EndsAttempt));
         }
+    }
+
+    /// Widths of which unit 0 reported `first` and unit 1 `second`.
+    fn widths(first: Option<u64>, second: Option<u64>) -> Widths
+    {
+        let mut widths = Widths::default();
+        for (unit, bits) in [first, second].into_iter().enumerate()
+        {
+            if let Some(bits) = bits
+            {
+                assert_eq!(widths.report(unit, bits), Ok(()));
+            }
+        }
+        widths
+    }
+
+    // Defect caught: a unit the boot instance died before reporting is kept
+    // as one of width 0, so every restarted instance reports another width and
+    // no restart succeeds.
+    #[test]
+    fn a_unit_no_instance_reported_is_learned_from_the_one_that_serves()
+    {
+        let mut known = widths(Some(39), None);
+        let now = widths(Some(39), Some(48));
+        assert_eq!(known.get(1), None);
+        assert!(known.agrees_with(&now));
+        known.learn(&now);
+        assert_eq!((known.get(0), known.get(1)), (Some(39), Some(48)));
+    }
+
+    #[test]
+    fn a_restarted_instance_must_report_every_known_width_again()
+    {
+        let known = widths(Some(39), Some(48));
+        assert!(known.agrees_with(&known));
+        assert!(!known.agrees_with(&widths(Some(39), Some(39))));
+        assert!(!known.agrees_with(&widths(Some(39), None)));
+    }
+
+    #[test]
+    fn a_width_no_unit_translates_is_malformed()
+    {
+        let mut widths = Widths::default();
+        for bits in [0, 65, 256 + 39, u64::MAX]
+        {
+            assert_eq!(widths.report(0, bits), Err(Fault::Malformed), "{bits}");
+        }
+        assert_eq!(widths, Widths::default());
+        assert_eq!(widths.report(0, 64), Ok(()));
+        assert_eq!(widths.get(0), Some(64));
     }
 
     // Defect caught: a reply that names another function's handle or domain ID

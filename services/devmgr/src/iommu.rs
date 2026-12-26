@@ -75,7 +75,7 @@
 
 use std::os::seraph::thread::BuilderExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use boot_policy::DmaConfinement;
@@ -91,7 +91,7 @@ use firmware::dma::{
 use firmware::dmar::{self, Bdf, Resolved};
 use firmware::iommu_link::{Called, Link, Step, Stopped};
 use firmware::iommu_restart::{
-    self, Domain, Domains, Holds, Outcome, Refusal, RemapEntry, RemapTable, Remaps, Replay,
+    self, Domain, Domains, Holds, Outcome, Refusal, RemapEntry, RemapTable, Remaps, Replay, Widths,
 };
 use firmware::rimt;
 use firmware_tables::dmar::drhd_units;
@@ -205,7 +205,7 @@ const FAULT_TAKES: usize =
 /// death ([`IommuClient::await_death_report`]). The call fails when the
 /// instance's thread is torn down, which can come before the watch thread
 /// receives the death post; the report itself takes a scheduling turn.
-const DEATH_REPORT_WAIT: Duration = Duration::from_secs(1);
+pub const DEATH_REPORT_WAIT: Duration = Duration::from_secs(1);
 
 /// The calls a DMA-thread request makes at most ([`crate::dma`]): each
 /// repeat follows the death of the instance the previous one reached, and
@@ -252,9 +252,9 @@ pub struct IommuClient
     /// The control thread's job notification
     /// (`settle::DriverWatch::job_note`), which a stop signals.
     job_note: u64,
-    /// Each unit's IOVA width (`QUERY_UNIT`), by unit index; set once the
-    /// boot instance is ready. A restarted instance must report the same.
-    widths: OnceLock<Vec<u8>>,
+    /// Each unit's IOVA width: what the boot instance reported, and for a unit
+    /// it did not, what the first instance that served again did.
+    widths: Mutex<Widths>,
     /// Every domain the driver holds, by handle.
     domains: Mutex<Domains>,
     /// The interrupt remapping table and the entries written to it.
@@ -277,7 +277,7 @@ impl IommuClient
             link: Mutex::new(Link::new()),
             link_moved: Condvar::new(),
             job_note,
-            widths: OnceLock::new(),
+            widths: Mutex::new(Widths::default()),
             domains: Mutex::new(Domains::new()),
             remaps: Mutex::new(Remaps::new()),
             next_handle: AtomicU64::new(1),
@@ -301,6 +301,11 @@ impl IommuClient
             self.link_moved.notify_all();
         }
         outcome
+    }
+
+    fn widths(&self) -> MutexGuard<'_, Widths>
+    {
+        self.widths.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn domains(&self) -> MutexGuard<'_, Domains>
@@ -345,6 +350,12 @@ impl IommuClient
                 .0;
         }
         link.serving()
+    }
+
+    /// Whether a restart of the driver is due or runs.
+    pub fn restarting(&self) -> bool
+    {
+        self.link().restarting()
     }
 
     /// Whether the instance `to` serves now. A DMA-thread
@@ -743,11 +754,7 @@ impl IommuClient
     /// The IOVA width of unit `unit`; 0 when unknown.
     fn width(&self, unit: usize) -> u8
     {
-        self.widths
-            .get()
-            .and_then(|w| w.get(unit))
-            .copied()
-            .unwrap_or(0)
+        self.widths().get(unit).unwrap_or(0)
     }
 
     /// Take the faults the driver recorded since the last take, passing each
@@ -2226,8 +2233,8 @@ fn launch(
 fn take_ready(client: &IommuClient, to: Called, badge: u64, dead: &AtomicBool, units: usize)
 {
     client.serve(to, badge, dead);
-    let widths = query_widths(client, to, units, Until::answer());
-    let _ = client.widths.set(widths);
+    let reported = query_widths(client, to, units, Until::answer());
+    client.widths().learn(&reported);
 }
 
 /// Copy the IOMMU driver's boot module `module` into pages devmgr allocates
@@ -2395,24 +2402,24 @@ fn bridges(devices: &[pci::PciDevice]) -> Vec<(u16, Bdf, (u8, u8))>
 }
 
 /// The IOVA width of each of the `units` units of the instance `to`
-/// (`QUERY_UNIT`), all asked by `until`; 0 for one it does not report, which
-/// then takes no mapping.
-fn query_widths(client: &IommuClient, to: Called, units: usize, until: Until) -> Vec<u8>
+/// (`QUERY_UNIT`), all asked by `until`; none for one it does not report. An
+/// instance that reports a width no unit has is destroyed
+/// ([`IommuClient::judged`]).
+fn query_widths(client: &IommuClient, to: Called, units: usize, until: Until) -> Widths
 {
-    let mut widths = Vec::new();
-    if widths.try_reserve(units).is_err()
-    {
-        return widths;
-    }
+    let mut widths = Widths::default();
     for unit in 0..units
     {
         let msg = IpcMessage::builder(iommu_labels::QUERY_UNIT)
             .word(0, unit as u64)
             .build();
-        let width = client
-            .call_on(to, &msg, until)
-            .map_or(0, |[width]| u8::try_from(width).unwrap_or(0));
-        widths.push(width);
+        let Ok([bits]) = client.call_on(to, &msg, until)
+        else
+        {
+            continue;
+        };
+        // A refusal is logged by the destroy it causes.
+        let _ = client.judged(to, widths.report(unit, bits));
     }
     widths
 }
@@ -2647,7 +2654,7 @@ impl Iommu
     /// Restart). The dead instance's hold is kept until a commit. Each
     /// attempt ([`iommu_restart::attempt`]) is charged to the driver's
     /// budget and starts an instance from devmgr's image copy over the same
-    /// units, each to be adopted; once it reports ready with the same unit
+    /// units, each to be adopted; once it reports ready with the known unit
     /// widths, devmgr replays its records into it ([`Self::replay`]) and has
     /// it commit its tables into the anchors (`COMMIT`). The instance then
     /// serves, every call waiting for it is made on it, and every dead hold
@@ -2806,12 +2813,15 @@ impl Iommu
         Some(replayed)
     }
 
-    /// Replay devmgr's records into the restarted instance `to`
+    /// Check that the restarted instance `to`, which drives `units` units,
+    /// reports every unit width known, replay devmgr's records into it
     /// ([`Self::replay`]), then have it commit its tables (`COMMIT`), within
-    /// one [`Until`].
+    /// one [`Until`]. The width of a unit no instance had reported is taken
+    /// from it once it committed ([`Widths::learn`]).
     ///
     /// # Errors
-    /// The replay failed, or the instance refused the commit; logged.
+    /// The widths differ, the replay failed, or the instance refused the
+    /// commit; logged.
     fn replay_and_commit(
         &self,
         to: Called,
@@ -2820,18 +2830,24 @@ impl Iommu
     ) -> Result<Outcome, ()>
     {
         let until = Until::answer();
-        let outcome = self.replay(to, until, units, dma)?;
+        let reported = query_widths(&self.client, to, units, until);
+        if !self.client.widths().agrees_with(&reported)
+        {
+            std::os::seraph::log!(warn: "IOMMU restart: the instance reports other unit widths");
+            return Err(());
+        }
+        let outcome = self.replay(to, until, dma)?;
         self.client
             .send(to, &IpcMessage::new(iommu_labels::COMMIT), until)
             .map_err(|code| {
                 std::os::seraph::log!(warn: "IOMMU restart: COMMIT failed, err={}", code);
             })?;
+        self.client.widths().learn(&reported);
         Ok(outcome)
     }
 
-    /// Replay devmgr's records into the restarted instance `to`, which drives
-    /// `units` units and answers by `until`: check that it reports the widths
-    /// the boot instance did, then for each confined device of the DMA table
+    /// Replay devmgr's records into the restarted instance `to`, which answers
+    /// by `until`: for each confined device of the DMA table
     /// (`firmware::dma::DmaTable::replay`) `ATTACH` its function with its
     /// recorded handle and domain ID, `MAP_RESERVED` each firmware-reserved
     /// range, `MAP_MSI` each held interrupt file and `MAP` each mapping it
@@ -2841,22 +2857,15 @@ impl Iommu
     /// forgets its domain once the attempt commits.
     ///
     /// # Errors
-    /// The widths differ, the table cannot be read, a device's domain is
-    /// neither rebuilt nor blocked or is answered under another name, or the
+    /// The table cannot be read, a device's domain is neither rebuilt nor blocked or is answered under another name, or the
     /// remapping table or an entry is refused; logged.
     fn replay(
         &self,
         to: Called,
         until: Until,
-        units: usize,
         dma: Option<&crate::dma::DmaService>,
     ) -> Result<Outcome, ()>
     {
-        if Some(&query_widths(&self.client, to, units, until)) != self.client.widths.get()
-        {
-            std::os::seraph::log!(warn: "IOMMU restart: the instance reports other unit widths");
-            return Err(());
-        }
         let Some(Ok(plan)) = dma.map(crate::dma::DmaService::replay)
         else
         {

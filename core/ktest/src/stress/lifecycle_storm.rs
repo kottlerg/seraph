@@ -28,6 +28,16 @@
 //! create, the bind of its upcalls, the configure, the pin and the start) are
 //! steps of their own.
 //!
+//! A storm of seconds on a wide boot whose image also takes well under one may
+//! be a queue. When a boot has more vCPUs than the host runs at once, a FIFO
+//! lock that every CPU takes keeps passing to a vCPU the host is not running,
+//! and everyone behind it waits for that vCPU's next turn. No lifecycle call
+//! waits on a lock of that kind that the whole machine shares, so such a storm
+//! can point at a new one, taken by a call whose step time grew. The cell does
+//! not measure the time the host keeps a vCPU off, and a storm slowed by the
+//! host alone shows only in the step times too: rule that out before looking
+//! for a lock.
+//!
 //! The kernel design it exercises is core/kernel/docs/scheduling-internals.md
 //! § Lock Hierarchy and § `ThreadState` Transitions.
 //!
@@ -192,7 +202,7 @@ fn step_message(step: u32) -> &'static str
     {
         STEP_CREATE => "stress::lifecycle_storm: a controller's cap_create_thread failed",
         STEP_BIND => "stress::lifecycle_storm: a worker's SYS_THREAD_SET_FAULT_HANDLER failed",
-        STEP_CONFIGURE => "stress::lifecycle_storm: a worker's SYS_THREAD_CONFIGURE failed",
+        STEP_CONFIGURE => "stress::lifecycle_storm: a worker's thread_configure failed",
         STEP_PIN => "stress::lifecycle_storm: a worker's SYS_THREAD_SET_AFFINITY failed",
         STEP_FIRST_START => "stress::lifecycle_storm: a worker's SYS_THREAD_START failed",
         STEP_SUSPEND => "stress::lifecycle_storm: a controller's upcall post or receive failed",

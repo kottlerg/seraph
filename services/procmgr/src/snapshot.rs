@@ -307,6 +307,10 @@ fn take(
     })?;
     let mut data = Grants::new(&account);
     data.cover(mapped.saturating_add(unmapped))?;
+    // The layout's frames, requested under the hold. Declared before it, as
+    // `data` is: a capture that fails ends the hold before it calls the
+    // account to return its grants.
+    let mut head = Grants::new(&account);
 
     let hold = Hold::take(ctx.tables, target)?;
     // The process cannot leave its quiesce point while held: one that left it
@@ -341,7 +345,6 @@ fn take(
         .builder
         .finish(tail_bytes)
         .map_err(refused("layout"))?;
-    let mut head = Grants::new(&account);
     head.cover(layout.layout_pages)?;
     let about = About {
         target,
@@ -1256,13 +1259,18 @@ struct Grant
 
 /// Grants taken on the account, in the order of the object's pages.
 ///
-/// Invariant: every grant received is in `list` from the moment its reply
-/// arrives, so [`Drop`] deletes procmgr's caps and returns each to the
-/// account whatever step failed.
+/// Invariant: every grant received is in `list` or named by `unkept` from the
+/// moment its reply arrives, so [`Drop`] deletes procmgr's caps and returns
+/// each to the account whatever step failed. A failure calls the account
+/// nowhere else, so grants declared before a [`Hold`] return after it ends.
 struct Grants<'a>
 {
     account: &'a Account,
     list: Vec<Grant>,
+    /// The regions of the reply [`Self::cover`] refused, its caps deleted,
+    /// which go back with `list`'s: a reply names one for each cap it
+    /// carries. Nothing is requested after one.
+    unkept: [Option<u64>; MSG_CAP_SLOTS_MAX],
     /// Pages of every grant in `list`.
     pages: u64,
 }
@@ -1274,6 +1282,7 @@ impl<'a> Grants<'a>
         Self {
             account,
             list: Vec::new(),
+            unkept: [None; MSG_CAP_SLOTS_MAX],
             pages: 0,
         }
     }
@@ -1334,10 +1343,14 @@ impl<'a> Grants<'a>
             };
             if let Some(step) = refused
             {
-                // The grants of a reply that is not kept go back at once:
-                // none of them is in `list` for `Drop` to return.
+                // None of its grants is in `list`, so `Drop` returns them by
+                // their regions: a call on the account here would wait on
+                // its server while the target may be held.
                 crate::release_caps(reply.caps());
-                release_regions(self.account, regions.iter().copied());
+                for (kept, &region) in self.unkept.iter_mut().zip(regions)
+                {
+                    *kept = Some(region);
+                }
                 return Err(Failure::oom(step));
             }
             let mut whole = true;
@@ -1475,6 +1488,7 @@ impl Drop for Grants<'_>
     fn drop(&mut self)
     {
         release(self.account, &self.list);
+        release_regions(self.account, self.unkept.iter().flatten().copied());
     }
 }
 

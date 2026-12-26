@@ -29,13 +29,10 @@
 //! a decliner that does not run.
 //!
 //! The service's `RECV` cap is derived from one procmgr keeps
-//! ([`Registrant`]) and revokes when it takes the endpoint back, so no later
-//! receive of that service succeeds. A receive a thread of it was already
-//! waiting in does not end, since procmgr's own cap still carries the right:
-//! that thread, if it outlives the registered one, can take one fault after
-//! the take-back, and the faulting thread waits until it answers or ends. The
-//! service could hold the same fault while it was registered, and its debug
-//! authority stops any process it can hold a fault of.
+//! ([`Registrant`]) and revokes when it takes the endpoint back. The revoke
+//! ends every receive waiting on the endpoint (docs/ipc-design.md
+//! § Endpoints), so a thread of the service that outlives the registered one
+//! takes no fault after the take-back.
 //!
 //! A registration, its undoing, and the check that takes the endpoint back
 //! run on procmgr's request workers and on its reaper thread, so each holds

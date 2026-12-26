@@ -1557,10 +1557,12 @@ pub(crate) fn running_cspace() -> Result<*mut crate::cap::cspace::CSpace, Syscal
 ///
 /// # Safety
 /// `cspace` must be null or the `CSpace` bound to the calling (running)
-/// thread, and the caller must be in syscall context with interrupts disabled
-/// and hold no lock: the slot's read section is entered here, and the
-/// `CSpace` lock is taken when the slot is too busy to enter without it. A bound `CSpace`
-/// outlives the call, because its refcount-0 teardown first stops every bound
+/// thread, and the caller must be in syscall context with interrupts disabled:
+/// the slot's read section is entered here, and the `CSpace` lock is taken when
+/// the slot is too busy to enter without it. The caller must hold no lock but
+/// the read locks of the `MemoryObject`s its zero, write or copy batch touches,
+/// which come before the `CSpace` lock (core/kernel/docs/scheduling-internals.md
+/// § Lock Hierarchy). A bound `CSpace` outlives the call, because its refcount-0 teardown first stops every bound
 /// thread and waits until it is off every CPU (`sched::stop_threads_bound_to`).
 #[cfg(not(test))]
 pub(crate) unsafe fn pin_slot(

@@ -1873,8 +1873,8 @@ pub unsafe fn release_if_unreceivable(
 /// evicting CPU still reaches.
 ///
 /// Run by [`end_receives`], by [`release_if_unreceivable`] and by the
-/// endpoint's dealloc ([`endpoint_drop`]), where no slot names the endpoint, so none with the
-/// Receive right does.
+/// endpoint's dealloc ([`endpoint_drop`]), where no slot names the endpoint,
+/// so none with the Receive right does.
 ///
 /// Each waiter is popped from its queue under `ep.lock` (its episode claim),
 /// pinned (`wake_in_flight = 1`, the #160 discipline, so a

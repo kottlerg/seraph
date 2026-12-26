@@ -1539,18 +1539,17 @@ kept cap on every pass of its reaper, which the service's own death wakes, befor
 request, and after the teardown of a `DESTROY_PROCESS`, which posts no death ([README](../README.md)
 § Concurrency): once the cap is gone (procmgr's teardown of the service revokes every cap derived
 from its main thread) or its thread has exited, procmgr revokes the service's `RECV` cap, deletes
-the kept cap and signals the decliner, which receives again, declining the faults already queued. A
-receive a thread of the service was already waiting in does not end with the revoke: each such
-thread that outlives the registered one can take one fault more, and the faulting thread, which can
-be svcmgr's, devmgr's or vfsd's, then waits until that thread answers or ends. Replies:
-`INVALID_ARGUMENT` for a null `caps[0]`, or when procmgr has no crash endpoint;
-`CRASH_SERVICE_PRESENT` while a registered service lives; `OUT_OF_MEMORY` when the `RECV` cap cannot
-be derived. A refused request's caps are deleted. A `SUCCESS` reply that cannot deliver the `RECV`
-cap (the caller's `CSpace` cannot take it, or the caller is gone) registers nothing: procmgr deletes
-the `RECV` cap and the kept thread cap and signals the decliner, as at the take-back. svctest's
-`crash_endpoint` phase drives the registration, the refusal of a second one, the handover, the
-take-back, and a registration after it, with a thread of the service before it still waiting in a
-receive.
+the kept cap and signals the decliner, which receives again, declining the faults already queued.
+The revoke ends every receive waiting on the endpoint
+([docs/ipc-design.md](../../../docs/ipc-design.md) § Endpoints), so no thread of the service, one
+that outlives the registered one included, takes a fault after it. Replies: `INVALID_ARGUMENT` for a
+null `caps[0]`, or when procmgr has no crash endpoint; `CRASH_SERVICE_PRESENT` while a registered
+service lives; `OUT_OF_MEMORY` when the `RECV` cap cannot be derived. A refused request's caps are
+deleted. A `SUCCESS` reply that cannot deliver the `RECV` cap (the caller's `CSpace` cannot take it,
+or the caller is gone) registers nothing: procmgr deletes the `RECV` cap and the kept thread cap and
+signals the decliner, as at the take-back. svctest's `crash_endpoint` phase drives the registration,
+the refusal of a second one, the handover, the take-back, which ends the receive of a thread of the
+service that outlives the registered one, and a registration after it.
 
 ### Label 20: `ATTACH_PROCESS`
 

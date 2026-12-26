@@ -190,6 +190,11 @@ free it announces will: `InvalidCapability`. The first try is inline and tests t
 (`HeaderWord::admits`); when it fails, an out-of-line path loads the word again, decides what
 refused it, and makes the other tries (`CSpace::enter_slot`).
 
+A receive also reads the word without entering (`NamedCap::held`, a `SeqCst` load): it asks whether
+the capability it resolved is still in its slot, after it has published itself as a receiver or
+taken the endpoint's lock, and reads neither the badge nor the object
+([ipc-internals.md](ipc-internals.md) § Wait Queues, Ordering).
+
 **The locked fallback.** A held word, a full reader count, or a fourth lost compare-and-swap sends
 the lookup to the `CSpace` lock (`CSpace::enter_slot`), under which it enters the same read section:
 the lock gives it no hold on the slot, which a free can take beside it. It sets the held bit, which
@@ -878,16 +883,19 @@ drop runs outside it but only lowers the count. `SYS_MEMORY_SPLIT` and `SYS_MEMO
 to refuse an object another slot names
 ([syscalls.md](syscalls.md#sys_memory_split-33) § `SYS_MEMORY_SPLIT`).
 
-An Endpoint counts the slots that name it with the Receive right
-(`EndpointState::receivers`) through the same hooks: `SlotPermit::fill` calls `note_slot_filled`,
-and `CSpace::free_slot` and a dying `CSpace`'s object drop call `note_slot_released`, each of which
-dispatches on the slot's tag and rights (a Memory slot to `slot_count`, an Endpoint slot with the
-Receive right to `receivers`). A slot without the Receive right and a fault-handler binding are
-not counted, and a wait-set membership is no reference at all. Where a release leaves the count at
-zero (`SYS_CAP_DELETE`,
-a revoke's `dealloc_revoked`, `release_moved_object`, and a dying `CSpace`'s drop),
-`release_if_unreceivable` releases the endpoint's queued callers and parked receivers before the
-reference goes ([ipc-internals.md](ipc-internals.md) § Endpoint).
+An Endpoint counts the slots that name it with the Receive right (`EndpointState::receivers`)
+through the same hooks: `SlotPermit::fill` calls `note_slot_filled`, and `CSpace::free_slot` and a
+dying `CSpace`'s object drop call `note_slot_released`, each of which dispatches on the slot's tag
+and rights (a Memory slot to `slot_count`, an Endpoint slot with the Receive right to `receivers`).
+A slot without the Receive right and a fault-handler binding are not counted, and a wait-set
+membership is no reference at all. Where a release leaves the count at zero, the endpoint's queued
+callers and parked receivers are released before the reference goes: by `end_receives` in
+`SYS_CAP_DELETE`, a revoke's `dealloc_revoked` and `release_moved_object`, and by
+`release_if_unreceivable` in a dying `CSpace`'s drop. `CSpace::free_slot` returns the slot's
+reference as a `FreedRef` (`cap/freed_ref.rs`), which carries whether the slot held the Receive
+right on an endpoint, so when others are left `end_receives` ends the receives parked on it, and
+costs any other freed capability one test ([ipc-internals.md](ipc-internals.md) § Wait Queues,
+Interrupt drain).
 
 The count is the low 31 bits of the 32-bit word and cannot wrap; bit 31 is `REF_OBSERVED`, set while
 a sole-reference observer is bound (§ Sole-Reference Observers), and every reader masks it

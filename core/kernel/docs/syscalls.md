@@ -608,19 +608,19 @@ Endpoint capability bound by `SYS_THREAD_SET_FAULT_HANDLER` (see
 
 **Capability requirement:** `endpoint_cap` must have Receive rights.
 
-**Errors:** `InvalidCapability`, `InsufficientRights`, `QuotaExceeded` (server's CSpace
-directory cannot supply `MSG_CAP_SLOTS_MAX` free slots), `OutOfMemory` (fewer than
-`MSG_CAP_SLOTS_MAX` slots free and the slot-page pool exhausted) — both checked before the
-receive parks, whether or not a message carries caps. The free slots counted include the IPC
-receive reserve that general allocations leave free
-([capability-internals.md](capability-internals.md) § IPC Receive Reserve), so only received
-caps that have spent the reserve fail a receive
-(see [ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure Policy),
-`NoReceiver` (the last capability with the Receive right on the endpoint went while the
-receive was parked, in any timeout mode), `Interrupted`, `WouldBlock` (a try-once found no
-caller, or a bounded wait elapsed). If an
-already-queued sender's cap transfer is refused (a source slot went stale
-or is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
+**Errors:** `InvalidCapability`, `InsufficientRights`, `QuotaExceeded` (server's CSpace directory
+cannot supply `MSG_CAP_SLOTS_MAX` free slots), `OutOfMemory` (fewer than `MSG_CAP_SLOTS_MAX` slots
+free and the slot-page pool exhausted) — both checked before the receive parks, whether or not a
+message carries caps. The free slots counted include the IPC receive reserve that general
+allocations leave free ([capability-internals.md](capability-internals.md) § IPC Receive Reserve),
+so only received caps that have spent the reserve fail a receive (see
+[ipc-design.md](../../../docs/ipc-design.md) § Receive-Failure Policy), `NoReceiver` (the last
+capability with the Receive right on the endpoint went during the receive, in any timeout mode),
+`Interrupted` (an upcall ended the receive's park, or a capability with the Receive right on the
+endpoint, `endpoint_cap` or another, was deleted, revoked or moved during the receive and others are
+left: [ipc-design.md](../../../docs/ipc-design.md) § Endpoints), `WouldBlock` (a try-once found no
+caller, or a bounded wait elapsed). If an already-queued sender's cap transfer is refused (a source
+slot went stale or is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
 transfer, a cap's object has its reference count at its 2^30 ceiling, or the server's CSpace cannot
 supply the destination slots, which the pre-park grow makes unlikely but does not reserve), the
 message is still delivered — with zero caps; the sender keeps its capabilities (see
@@ -1150,6 +1150,11 @@ the source. When the source CSpace dies, the move completes where it stands, and
 the drain re-links the destination and the source's unmigrated children under
 the source's parent.
 
+Moving a capability with the Receive right on an endpoint ends the receives waiting on that
+endpoint, as `SYS_CAP_DELETE` describes, before the call returns; so does its transfer in a message,
+before the syscall that made the transfer returns. The right is not lost, so they return
+`Interrupted`.
+
 **Arguments:**
 
 | # | Name | Description |
@@ -1379,6 +1384,9 @@ with `InvalidState`. A `SYS_CAP_MOVE` or IPC transfer in flight pins its source 
 slots the same way (see
 [capability-internals.md](capability-internals.md) § Revocation Algorithm).
 
+Revoking a capability with the Receive right on an endpoint ends the receives waiting on that
+endpoint, as `SYS_CAP_DELETE` describes, before the call returns.
+
 **Errors:** `InvalidCapability`; `InvalidState` (another revoke, a move, or an IPC
 capability transfer is already in flight on this slot, or a corrupted derivation
 link was found — the revoke is incomplete and the dangling chain was cut); `Interrupted` (liveness
@@ -1431,6 +1439,11 @@ Notification, fault delivery through its pin on the endpoint, the death post thr
 binding's reference; see
 [capability-internals.md](capability-internals.md#kernel-object-reference-counting) § Kernel Object
 Reference Counting). The caller's own `Thread` object is treated differently, as below.
+
+Deleting a capability with the Receive right on an endpoint ends every receive waiting on that
+endpoint, whichever capability it was made through, before the call returns: with `Interrupted`, or,
+when the capability was the last such one, with `NoReceiver`, as every queued call ends then
+([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
 
 Refused for two cases, both returning `InvalidState` with the capability left in
 place: a thread may not delete any capability to its **own running**

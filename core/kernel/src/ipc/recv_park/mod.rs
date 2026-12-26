@@ -215,7 +215,8 @@ impl RecvParkSlot
         self.stamp.store(stamp | PARK_TENTATIVE, SeqCst);
     }
 
-    /// Settle the tentative record `stamp` as `how` says. A plain store, since no other CPU writes a tentative stamp.
+    /// Settle the tentative record `stamp` as `how` says. A plain store, since
+    /// no other CPU writes a tentative stamp.
     /// Release: a claimant that reads the live stamp sees the record's words,
     /// and what the receiver wrote before its publish.
     ///
@@ -543,8 +544,9 @@ impl RecvParkTable
     /// Publish `receiver`, parking on the receive queue `queue` names, in
     /// slot `index`, tentative until [`Self::settle`], pointing this CPU's hint
     /// in `hints` at the slot first when it names another, and return the
-    /// record's stamp. `queue` is the queue's address, carrying the provenance of its endpoint's whole retype slot,
-    /// which an eviction of the record turns back into the endpoint.
+    /// record's stamp. `queue` is the queue's address, carrying the provenance
+    /// of its endpoint's whole retype slot, which an eviction of the record
+    /// turns back into the endpoint.
     ///
     /// # Safety
     /// The caller is this table's CPU, with interrupts off, and `receiver` is

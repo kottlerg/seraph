@@ -54,7 +54,10 @@ use crate::{
 /// whose answer would name no driver, waits until that pass and the
 /// settle of its drivers are done and is then answered from the settled
 /// drivers; so does one received once devmgr has taken the death of a
-/// driver it restarts, until the restart's settle is done. A query that
+/// driver it restarts, until the restart's settle is done. devmgr bounds the
+/// queries and acpid requests that wait, per badge ([`ACPI_CALLERS`]) and in
+/// all, and replies [`super::devmgr_errors::BUSY`] to one past the bound, which
+/// its caller sends again ([`super::devmgr_busy::call`]). A query that
 /// names a served driver is answered at once.
 ///
 /// The handler logs nothing: logd is a caller, blocked in this call
@@ -283,8 +286,9 @@ pub const QUERY_SHUTDOWN_DEVICE: u64 = 8;
 /// cannot be read, or the carve or the derivation fails, and
 /// [`super::devmgr_errors::INVALID_REQUEST`] for an unknown block.
 /// The SCI, `RESET_REG` and the sleep registers are answered on devmgr's
-/// control thread, the other blocks on the registry worker that receives the
-/// request.
+/// control thread, [`super::devmgr_errors::BUSY`] past the requests it admits
+/// to wait there ([`ACPI_CALLERS`]), the other blocks on the registry worker
+/// that receives the request.
 pub const QUERY_ACPI_RESOURCES: u64 = 24;
 /// [`QUERY_ACPI_RESOURCES`] block: `PM1a_EVT_BLK`, `PM1_EVT_LEN` ports.
 pub const ACPI_PM1A_EVT: u64 = 1;
@@ -550,7 +554,8 @@ pub const PRT_TABLE_WORDS: usize = 4 + 32;
 /// routes check covered; `data[7]` = 1 when devmgr holds its
 /// [`BRIDGE_WINDOWS`]; `data[8]` = the boot functions the windows check
 /// covered. Replies [`super::devmgr_errors::NO_DEVICE`] past the last
-/// bridge.
+/// bridge, and [`super::devmgr_errors::BUSY`] past the requests devmgr admits
+/// to wait for its control thread ([`ACPI_CALLERS`]).
 pub const QUERY_HOST_BRIDGE: u64 = 30;
 
 /// A hotplug event of a slot whose firmware drives hotplug, from acpid:
@@ -663,7 +668,8 @@ pub const DECLINE_RESTART: u64 = 32;
 /// function (the serial, framebuffer and RTC drivers' devices);
 /// [`super::devmgr_errors::WITHDRAWN`] at a withdrawn driver's ordinal; and
 /// [`super::devmgr_errors::NO_DEVICE`] past the last served driver. A query
-/// whose answer would name no driver waits as [`QUERY_DEVICE`]'s does. The
+/// whose answer would name no driver waits, or is refused
+/// [`super::devmgr_errors::BUSY`], as [`QUERY_DEVICE`]'s does. The
 /// handler logs nothing, as [`QUERY_DEVICE`]'s does not.
 pub const QUERY_DEVICE_LOCATION: u64 = 33;
 /// The bound of a bind pass's settle, in milliseconds: how long devmgr
@@ -726,6 +732,13 @@ pub const CLASS_AUTHORITY: Rights = Rights::bit::<4>();
 /// the SEND it publishes seed-only as
 /// [`crate::published_names::DEVMGR_ACPI`], which acpid alone seeds.
 pub const ACPI_AUTHORITY: Rights = Rights::bit::<5>();
+/// The threads of acpid that call devmgr, each with one request at a time: its
+/// evaluation thread and its hotplug thread. acpid makes exactly this many
+/// handles on its SEND, one per thread, and devmgr admits as many requests of
+/// one badge at a time to wait for its control thread or for a job, so an
+/// acpid that runs as built is refused [`super::devmgr_errors::BUSY`] only
+/// while other clients' requests wait.
+pub const ACPI_CALLERS: usize = 2;
 
 /// Every right a client badge on the registry endpoint may carry.
 pub const CLIENT_RIGHTS: Rights = REGISTRY_QUERY_AUTHORITY

@@ -348,7 +348,8 @@ fn registry_gate_phase(caps: &Caps)
     }
 }
 
-/// `QUERY_DEVICE` on the `input` class SEND selecting `ordinal`.
+/// `QUERY_DEVICE` on the `input` class SEND selecting `ordinal`, asked again
+/// while devmgr is `BUSY`.
 fn query_input(input_class: u64, ordinal: u64) -> ipc::IpcMessage
 {
     let req = ipc::IpcMessage::builder(ipc::devmgr_labels::QUERY_DEVICE)
@@ -356,7 +357,7 @@ fn query_input(input_class: u64, ordinal: u64) -> ipc::IpcMessage
         .build();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    unsafe { ipc::ipc_call(input_class, &req, ipc_buf) }
+    unsafe { ipc::devmgr_busy::call(input_class, &req, ipc_buf, None) }
         .unwrap_or_else(|_| panic!("input QUERY_DEVICE ordinal {ordinal} ipc_call failed"))
 }
 

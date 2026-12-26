@@ -33,11 +33,18 @@ use crate::server;
 /// QEMU machine lists one.
 const MAX_SSDTS: u64 = 64;
 
-/// Run the start-up sequence, reaching devmgr through `devmgr` and mapping
+/// Run the start-up sequence, reaching devmgr through `devmgr`, with
+/// `hotplug_devmgr` left for the hotplug thread's calls, and mapping
 /// into the address space `aspace`, then serve the requests received on
 /// `service`, acpid's service endpoint, for acpid's lifetime; `ended` is
 /// where each thread acpid watches reports its end.
-pub fn run(devmgr: &Devmgr, aspace: u64, service: u64, ended: &Sender<&'static str>) -> !
+pub fn run(
+    devmgr: &Devmgr,
+    hotplug_devmgr: Devmgr,
+    aspace: u64,
+    service: u64,
+    ended: &Sender<&'static str>,
+) -> !
 {
     let thread = std::os::seraph::thread::current_thread_cap();
     let power = arch::current::Power::acquire(devmgr, aspace, thread);
@@ -61,7 +68,10 @@ pub fn run(devmgr: &Devmgr, aspace: u64, service: u64, ended: &Sender<&'static s
         &mut platform,
         &power,
         events,
-        hotplug_slots,
+        server::HotplugSource {
+            devmgr: hotplug_devmgr,
+            slots: hotplug_slots,
+        },
         ended,
     );
 }

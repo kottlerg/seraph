@@ -43,6 +43,7 @@ use firmware::resource::{CarveError, Carved, DeriveError, Span, SpanTable};
 use firmware::restart::{Decline, Teardown};
 use firmware::roster::{DeathPost, DriverState, Roster};
 use firmware::served::{Lookup, Served};
+use firmware::waits::{REGISTRY_WORKERS, Waits};
 use ipc::IpcMessage;
 use ipc::badge::{Badge, Rights};
 use ipc::devmgr_labels::{DriverOp, MintRequest, RegistryOp};
@@ -243,9 +244,9 @@ fn main() -> !
             &mut watch,
             ipc_buf,
         );
-        acpi.run(&records, &mut caps, &mut irq_range, &hotplug);
+        let acpi_queued = acpi.run(&records, &mut caps, &mut irq_range, &hotplug);
         hotplug.grant(acpi.bridges(), &mut records, &mut caps);
-        hotplug.run(
+        let hotplug_queued = hotplug.run(
             &registry,
             &mut records,
             &mut bind::Carve {
@@ -259,8 +260,17 @@ fn main() -> !
         );
         registry.withdraw_deaths(&watch, &mut caps.slot_bars, ipc_buf);
         // No longer than the earliest create retry is due, so it runs then
-        // whatever else wakes the thread meanwhile.
-        match watch.wait(registry.retry_wait_ms(now_ns()))
+        // whatever else wakes the thread meanwhile; and not for a wake while
+        // a queue may still hold jobs, whose signals an earlier turn took.
+        let timeout_ms = if acpi_queued || hotplug_queued
+        {
+            Some(0)
+        }
+        else
+        {
+            registry.retry_wait_ms(now_ns())
+        };
+        match watch.wait(timeout_ms)
         {
             Ok(_) => guard.on_success(),
             Err(e) => guard.on_failure(e),
@@ -355,7 +365,8 @@ fn now_ns() -> u64
 /// endpoint, each serving the requests the request gate admits
 /// (`ipc::devmgr_labels::REGISTRY_TABLE`) with [`Registry::handle`], which
 /// first holds devmgr's `CSpace` headroom ([`headroom::hold`]). Exits,
-/// logged, when none can be started; fewer serve, logged, when some cannot.
+/// logged, when none can be started; fewer serve, logged, when some cannot,
+/// and admit fewer requests that wait ([`Waits::set_workers`]).
 fn start_registry_workers(registry: &Arc<Registry>)
 {
     let pool = {
@@ -373,12 +384,16 @@ fn start_registry_workers(registry: &Arc<Registry>)
     {
         Ok(_) =>
         {}
-        Err(e) if e.running > 0 => std::os::seraph::log!(
-            warn: "registry workers started: {} of {}, err={}",
-            e.running as u64,
-            REGISTRY_WORKERS as u64,
-            e.error
-        ),
+        Err(e) if e.running > 0 =>
+        {
+            registry.lock().waits.set_workers(e.running);
+            std::os::seraph::log!(
+                warn: "registry workers started: {} of {}, err={}",
+                e.running as u64,
+                REGISTRY_WORKERS as u64,
+                e.error
+            );
+        }
         Err(e) =>
         {
             std::os::seraph::log!(emergency: "FATAL: no registry worker started, err={}", e.error);
@@ -387,10 +402,6 @@ fn start_registry_workers(registry: &Arc<Registry>)
     }
     pool.open();
 }
-
-/// The registry's worker count: a concurrency setting, which bounds no
-/// capacity (callers beyond it queue on the registry endpoint).
-const REGISTRY_WORKERS: usize = 4;
 
 /// Run the work registry requests left for the control thread, in this
 /// order: the drivers-directory job, the restarts of drivers that died, each
@@ -645,6 +656,9 @@ struct RegistryState
     /// Jobs posted and not yet done. While it is not 0, a query whose
     /// answer a job could still change waits for it ([`Registry::lock_settled`]).
     unsettled: usize,
+    /// The requests that hold a worker while they wait, for a job to be done
+    /// or for the control thread to answer them.
+    waits: Waits,
     /// The `LOOKUP | READ | READDIR`-attenuated `/system/services/drivers/` subtree
     /// cap svcmgr delivers with `SET_DRIVERS_DIR`; 0 until then. Kept once,
     /// so the drivers-directory pass it posts runs at most once per boot, and
@@ -775,6 +789,7 @@ impl Registry
                 served: ServedDrivers::default(),
                 jobs: Jobs::default(),
                 unsettled: 0,
+                waits: Waits::new(),
                 drivers_dir_cap: 0,
                 drivers_dir_path: DirPath::EMPTY,
                 tables_dir_cap: 0,
@@ -807,10 +822,26 @@ impl Registry
     /// receive gave it. An answer naming a driver, live or withdrawn, is
     /// final once given, since a class's ordinals only grow, so it does not
     /// wait.
-    fn lock_settled(&self, absent: impl Fn(&RegistryState) -> bool)
-    -> MutexGuard<'_, RegistryState>
+    ///
+    /// # Errors
+    /// Returns `BUSY` when the query, of `badge`, would wait and the
+    /// requests that wait already hold every place it could take
+    /// ([`Waits::enter`]).
+    fn lock_settled(
+        &self,
+        badge: u64,
+        absent: impl Fn(&RegistryState) -> bool,
+    ) -> Result<MutexGuard<'_, RegistryState>, u64>
     {
         let mut state = self.lock();
+        if state.unsettled == 0 || !absent(&state)
+        {
+            return Ok(state);
+        }
+        if !state.waits.enter(badge)
+        {
+            return Err(ipc::devmgr_errors::BUSY);
+        }
         while state.unsettled > 0 && absent(&state)
         {
             state = self
@@ -818,7 +849,8 @@ impl Registry
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        state
+        state.waits.leave(badge);
+        Ok(state)
     }
 
     /// Post a job, counted unsettled, when `due` (its flag in [`Jobs`]) is
@@ -1369,8 +1401,8 @@ impl Registry
     /// the requested ordinal of the class the caller's class badge names, with
     /// the rights the class grants ([`reply_served`]), so a SEND not minted by
     /// `MINT_CLASS_SEND` reaches no driver. A query whose answer would name no
-    /// driver waits while one can still come ([`Registry::lock_settled`]).
-    /// Logs nothing: logd is a caller, blocked in this call outside its log
+    /// driver waits while one can still come ([`Registry::lock_settled`]), or
+    /// is refused `BUSY`. Logs nothing: logd is a caller, blocked in this call outside its log
     /// loop, so a log line, a call to logd, would deadlock.
     fn query_device(&self, req: &Admitted<'_, RegistryOp>, ipc_buf: *mut u64, reply: &mut Reply)
     {
@@ -1380,8 +1412,13 @@ impl Registry
             Err(code) => return reply.set_status(code),
         };
         let ordinal = instance_ordinal(req);
-        let state =
-            self.lock_settled(|s| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent));
+        let absent =
+            |s: &RegistryState| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent);
+        let state = match self.lock_settled(badge_of(req), absent)
+        {
+            Ok(state) => state,
+            Err(code) => return reply.set_status(code),
+        };
         reply_served(
             state.served.slot_lookup(slot, ordinal),
             rights,
@@ -1399,14 +1436,24 @@ impl Registry
     }
 
     /// An acpid request the control thread runs: decoded here, run there
-    /// ([`acpi::run_on_control`]), and replied to from here.
+    /// ([`acpi::run_on_control`]), and replied to from here. It holds this
+    /// worker until the control thread answers, so it takes a place among the
+    /// requests that wait first, and is refused `BUSY` when there is none
+    /// ([`Waits::enter`]).
     fn acpi_request(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
     {
         match firmware::acpid_request::decode(req.op(), req.words())
         {
             Ok(request) =>
             {
+                let badge = badge_of(req);
+                if !self.lock().waits.enter(badge)
+                {
+                    reply.set_status(ipc::devmgr_errors::BUSY);
+                    return;
+                }
                 acpi::run_on_control(&self.acpi, || self.signal_jobs(), request, reply);
+                self.lock().waits.leave(badge);
             }
             Err(code) => reply.set_status(code),
         }
@@ -1565,8 +1612,8 @@ impl Registry
     /// `QUERY_DEVICE_LOCATION`: reply where the device of the driver at the
     /// requested ordinal of the class the caller's class badge names sits,
     /// the address of the PCI function devmgr bound it to, or why there is
-    /// none. A query whose answer would name no driver waits as
-    /// `QUERY_DEVICE`'s does. Logs nothing, as `QUERY_DEVICE` does not.
+    /// none. A query whose answer would name no driver waits, or is refused
+    /// `BUSY`, as `QUERY_DEVICE`'s is. Logs nothing, as `QUERY_DEVICE` does not.
     fn query_device_location(&self, req: &Admitted<'_, RegistryOp>, reply: &mut Reply)
     {
         let (slot, _) = match self.class_of(req)
@@ -1575,9 +1622,14 @@ impl Registry
             Err(code) => return reply.set_status(code),
         };
         let ordinal = instance_ordinal(req);
+        let absent =
+            |s: &RegistryState| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent);
         let located = {
-            let state = self
-                .lock_settled(|s| matches!(s.served.slot_lookup(slot, ordinal), Lookup::Absent));
+            let state = match self.lock_settled(badge_of(req), absent)
+            {
+                Ok(state) => state,
+                Err(code) => return reply.set_status(code),
+            };
             match state.served.slot_lookup(slot, ordinal)
             {
                 Lookup::Live(driver) => driver

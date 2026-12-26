@@ -184,9 +184,17 @@ registry worker that receives it, from the FADT alone. The SCI, `RESET_REG`, the
 every other acpid request run on devmgr's control thread, which owns the interrupt lines, the device
 records, the apertures and the configuration space: a region check and its carve, a configuration
 access and a push are decided against records no bind changes meanwhile. A request waits while the
-control thread runs a bind pass and its settle. devmgr never calls acpid, so a dead or stalled acpid
-blocks no devmgr work. A request runs to its end whatever happens to acpid: a reply that cannot be
-delivered deletes only the capability copy it carried.
+control thread runs a bind pass and its settle, and holds one of devmgr's registry workers
+meanwhile. devmgr admits as many of acpid's requests at a time as acpid has threads that call it
+(`devmgr_labels::ACPI_CALLERS`): the evaluation thread and the hotplug thread, one request each.
+acpid makes a `Devmgr` handle for each of those threads, no more, and a handle is neither copied nor
+shared (`src/devmgr.rs`), so a third calling thread needs the count raised. A request that finds no
+place, since other clients' requests hold them, is refused `BUSY`, and acpid sends it again until
+devmgr admits it
+([services/devmgr/docs/responsibilities.md](../../devmgr/docs/responsibilities.md#registry-workers)
+§ Registry Workers). devmgr never calls acpid, so a dead or stalled acpid blocks no devmgr work. A
+request runs to its end whatever happens to acpid: a reply that cannot be delivered deletes only the
+capability copy it carried.
 
 ---
 

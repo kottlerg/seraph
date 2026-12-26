@@ -70,3 +70,10 @@ pub const OUT_OF_RESOURCES: u64 = 8;
 /// one the firmware tables describe, which is no PCI function and so has no
 /// PCI location.
 pub const NO_LOCATION: u64 = 9;
+/// The request would hold a registry worker while it waits, for devmgr's
+/// control thread or for a job that can still change its answer, and the
+/// caller, or all callers together, already have as many waiting as devmgr
+/// admits (services/devmgr/docs/responsibilities.md § Registry Workers).
+/// devmgr did not act on it: the caller sends it again after a pause, as
+/// [`super::devmgr_busy::call`] does.
+pub const BUSY: u64 = 10;

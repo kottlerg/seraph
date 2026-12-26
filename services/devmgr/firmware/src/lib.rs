@@ -41,7 +41,9 @@
 //! and finds the PCI Express hotplug slots, decides their native-control
 //! grant and their poller's actions, and places, programs and admits a
 //! hot-added function's BARs and record (`hotplug`), and names the requests
-//! refused while devmgr's `CSpace` is short of its headroom (`headroom`). The
+//! refused while devmgr's `CSpace` is short of its headroom (`headroom`),
+//! and bounds the registry requests that hold a worker while they wait
+//! (`waits`) and the jobs the control thread takes in one turn (`turn`). The
 //! contract of the interpretations, the FADT and the MADT, the DMAR's device
 //! scopes, the AML walk with its resource templates and the device tree's
 //! ECAM windows, is one property, that of the configuration-space walk
@@ -81,6 +83,8 @@ pub mod root_routes;
 pub mod roster;
 pub mod scan;
 pub mod served;
+pub mod turn;
+pub mod waits;
 pub mod watchers;
 
 #[cfg(test)]

@@ -493,7 +493,8 @@ responsibilities are:
   batch's drivers, at most the settle bound plus the bound of each withdrawn
   device's reset (above) after its pass. A query whose answer names a
   driver, live or withdrawn, is answered at once, during a settle too: a
-  class's ordinals only grow, so that answer is final. The workers and the
+  class's ordinals only grow, so that answer is final. The requests that wait
+  are bounded, so they never hold every worker (§ Registry Workers). The workers and the
   control thread share the served drivers under one lock, under which no
   thread makes an IPC call or logs; a reply carrying a SEND derived from a
   driver's endpoint is sent while the lock is held, so a withdrawal, which
@@ -747,6 +748,38 @@ the RISC-V IOMMUs from the RIMT, carves the first page of each one's BAR 0,
 which lies in a PCI window the bootloader seeds already, and delivers each to
 the RISC-V IOMMU driver, keeping its own cap of each for a restart (see
 [docs/device-management.md § IOMMU Discovery and Programming](../../../docs/device-management.md#iommu-discovery-and-programming)).
+
+---
+
+## Registry Workers
+
+A registry worker is held by its request until it replies. Two kinds of request wait for the control
+thread meanwhile: each acpid request it answers (`ACPI_REGION_GRANT`, `ACPI_PCI_CONFIG`,
+`OSC_RESULT`, `BRIDGE_WINDOWS`, `PRT_TABLE`, `ACPI_HOTPLUG`, `QUERY_ACPI_RESOURCES` for the SCI,
+the reset and the sleep registers) with `QUERY_HOST_BRIDGE`, and a `QUERY_DEVICE` or
+`QUERY_DEVICE_LOCATION` whose answer a posted job can still change. devmgr bounds them, so neither a
+compromised acpid nor the holders of a class SEND can hold every worker
+(`firmware::waits::Waits`, under the registry's lock):
+
+- at most `REGISTRY_WORKERS - 1` of them hold a worker at a time, so one worker is always left for
+  the requests answered at once. When fewer workers started the bound falls with them, to one
+  waiting request at least: a registry with one worker still serves acpid;
+- at most `devmgr_labels::ACPI_CALLERS` of them are of one badge, so one client never holds every
+  place. The count is the number of threads acpid calls devmgr from, one request each, its
+  evaluation thread and its hotplug thread ([acpid's devmgr.md](../../acpid/docs/devmgr.md#ordering)
+  § Ordering), so acpid alone is never past it.
+
+A request past either bound is refused `devmgr_errors::BUSY` before devmgr acts on it, and leaves
+its worker at once. Its client sends it again after a pause (`shared/ipc/src/devmgr_busy.rs`, which
+`ipc::devmgr_client` and acpid call through). The bound is on the requests that wait, not on what
+they ask for: a client whose request is refused is served once another's ends.
+
+The control thread takes a bounded number of jobs from each queue on each turn of its loop
+(`firmware::turn::Turn`): `ACPI_JOBS`, as many acpid requests as can wait, and `HOTPLUG_JOBS`, one,
+since an add job runs a bind pass and its settle. A client that posts a job as each of its jobs ends
+therefore delays the withdrawals, restarts, registry jobs and passes of the same loop by one turn's
+jobs, not for as long as it goes on. While a queue may still hold jobs the loop goes round without
+waiting.
 
 ---
 

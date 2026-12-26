@@ -516,7 +516,10 @@ service executes as built, since procmgr verified it.
   session or a process a fatal service created with all it creates, one, a freed place going to the
   trees refused one oldest first, so no tree holds another's request off past one request of each
   tree queued before it (`ClientWaits` in the same file), a device's DMA mappings in devmgr
-  (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the drivers a session
+  (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the requests that hold one
+  of its registry workers while they wait for its control thread, at most as many of one badge as
+  acpid has threads that call it and one fewer in all than the workers (`Waits` in
+  `services/devmgr/firmware/src/waits.rs`), the drivers a session
   reaches on endpoints of its own in vfsd (`MAX_SESSION_DRIVERS` in
   `services/vfsd/session/src/drivers.rs`), the per-session endpoints a filesystem driver serves
   (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), the observers procmgr binds

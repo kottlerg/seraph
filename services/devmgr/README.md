@@ -90,7 +90,7 @@ capabilities devmgr receives at bootstrap, and its relationship to driver proces
 
 | Document | Content |
 |---|---|
-| [docs/responsibilities.md](docs/responsibilities.md) | Responsibilities, bootstrap capabilities, CSpace headroom, authority over drivers |
+| [docs/responsibilities.md](docs/responsibilities.md) | Responsibilities, bootstrap capabilities, registry workers, CSpace headroom, authority over drivers |
 | [docs/pci-enumeration.md](docs/pci-enumeration.md) | PCI enumeration via ECAM MMIO |
 | [docs/hotplug.md](docs/hotplug.md) | Hotplug event sources, native and ACPI hotplug slots, the add and removal paths |
 | [docs/device-management.md](../../docs/device-management.md) | Full device management design, DMA safety, security boundary |

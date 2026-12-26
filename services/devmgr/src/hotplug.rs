@@ -23,6 +23,7 @@ use firmware::hotplug::{
 use firmware::pci_records::RecordState;
 use firmware::resource::SpanTable;
 use firmware::scan::{ConfigSpace, MAX_BARS, PciDevice};
+use firmware::turn::{HOTPLUG_JOBS, Turn};
 use std::os::seraph::thread::BuilderExt;
 use syscall_abi::PAGE_SIZE;
 
@@ -472,9 +473,11 @@ impl Hotplug
         Grant::Managed
     }
 
-    /// Run every job the poller and acpid posted, in the order they were
-    /// posted, each to its end before the next: one slot's removal job posted
-    /// while its add job waits runs after it, and withdraws what it bound.
+    /// Run the jobs the poller and acpid posted, at most [`HOTPLUG_JOBS`], in
+    /// the order they were posted, each to its end before the next: one slot's
+    /// removal job posted while its add job waits runs after it, and withdraws
+    /// what it bound. Returns whether more can be posted, so the control loop
+    /// goes round without waiting.
     ///
     /// An add job records the functions behind the slot ([`add`]), then,
     /// once the drivers directory is installed, binds them in a
@@ -501,9 +504,10 @@ impl Hotplug
         carve: &mut bind::Carve,
         watch: &mut settle::DriverWatch,
         ipc_buf: *mut u64,
-    )
+    ) -> bool
     {
-        while let Ok(job) = self.jobs.try_recv()
+        let mut turn = Turn::new(HOTPLUG_JOBS);
+        while let Some(job) = turn.next(|| self.jobs.try_recv().ok())
         {
             // A settle of an earlier job's batch can take the IOMMU driver's
             // death; its restart runs before this job binds or withdraws.
@@ -578,6 +582,7 @@ impl Hotplug
             }
             run_add(&slot, &owner, registry, records, carve, watch, ipc_buf);
         }
+        turn.spent()
     }
 }
 

@@ -188,6 +188,8 @@ pub mod stopsrc_labels;
 
 pub mod test_dma_labels;
 
+pub mod devmgr_busy;
+
 mod devmgr_client;
 
 pub use devmgr_client::{

@@ -14,7 +14,9 @@
 //! replies with what it hands back, so a region grant, a configuration
 //! access or a push is decided against records no bind changes meanwhile,
 //! with no lock beyond the ones devmgr already has. A request waits while the
-//! control thread runs a pass and its settle.
+//! control thread runs a pass and its settle, and holds its worker, so the
+//! registry admits a bounded number of them ([`firmware::waits`]), and the
+//! control thread takes a bounded number in one turn ([`firmware::turn`]).
 //!
 //! A job runs to its end whatever happens to acpid: a reply that fails
 //! deletes only the copy it carried, and a memory grant stays kept for a
@@ -33,6 +35,7 @@ use firmware::acpid::{
 };
 use firmware::acpid_request::Request;
 use firmware::resource::CarveError;
+use firmware::turn::{ACPI_JOBS, Turn};
 use ipc::IpcMessage;
 use ipc::devmgr_errors as errors;
 use ipc::devmgr_labels as labels;
@@ -98,11 +101,11 @@ pub struct Job
 /// The worker's end of the control thread's job channel.
 pub type Jobs = mpsc::Sender<Job>;
 
-/// Post `request` to the control thread through `jobs`, wake it with
-/// `signal`, wait for its reply, and leave that in `reply`. A reply that
-/// is not delivered deletes the cap it carried, a copy of what devmgr
-/// keeps. Replies `INVALID_REQUEST` when the control thread
-/// cannot take the job.
+/// Post `request` to the control thread through `jobs`, wake it with `signal`,
+/// wait for its reply, and leave that in `reply`: the caller holds a place
+/// among the requests that wait ([`firmware::waits::Waits`]). A reply that is
+/// not delivered deletes the cap it carried, a copy of what devmgr keeps.
+/// Replies `INVALID_REQUEST` when the control thread cannot take the job.
 pub fn run_on_control(
     jobs: &Jobs,
     signal: impl FnOnce(),
@@ -318,19 +321,21 @@ impl AcpiService
         &self.boot_apertures
     }
 
-    /// Run every job posted, each to its end, handing its reply back. A
-    /// reply the worker can no longer take has its cap deleted. An
-    /// `ACPI_HOTPLUG` job is posted to `hotplug` instead, whose job replies
-    /// ([`Hotplug::post_acpi`]).
+    /// Run the jobs posted, at most [`ACPI_JOBS`], each to its end, handing
+    /// its reply back. A reply the worker can no longer take has its cap
+    /// deleted. An `ACPI_HOTPLUG` job is posted to `hotplug` instead, whose
+    /// job replies ([`Hotplug::post_acpi`]). Returns whether more can be
+    /// posted, so the control loop goes round without waiting.
     pub fn run(
         &mut self,
         records: &bind::Records,
         caps: &mut DevmgrCaps,
         irq_range: &mut IrqRangeAllocator,
         hotplug: &Hotplug,
-    )
+    ) -> bool
     {
-        while let Ok(Job { request, reply }) = self.jobs.try_recv()
+        let mut turn = Turn::new(ACPI_JOBS);
+        while let Some(Job { request, reply }) = turn.next(|| self.jobs.try_recv().ok())
         {
             if let Request::Hotplug { event, port } = request
             {
@@ -344,6 +349,7 @@ impl AcpiService
                 let _ = syscall::cap_delete(cap);
             }
         }
+        turn.spent()
     }
 
     fn answer(

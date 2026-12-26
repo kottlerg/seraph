@@ -144,6 +144,15 @@ pub struct EventSource
     pub power_button: bool,
 }
 
+/// What start-up hands the hotplug thread.
+pub struct HotplugSource
+{
+    /// Its handle for its calls to devmgr.
+    pub devmgr: Devmgr,
+    /// The hotplug slots behind the PCI host bridges start-up found.
+    pub slots: HotplugSlots,
+}
+
 /// What the evaluation thread holds of the events once they are armed.
 struct Armed
 {
@@ -160,20 +169,20 @@ struct Armed
 /// `ns` is the namespace start-up loaded, `None` when the DSDT could not
 /// be; `platform` the evaluator's host; `power` the sleep and reset
 /// registers; `events` what start-up acquired of the events;
-/// `hotplug_slots` the hotplug slots behind the PCI host bridges start-up
-/// found; `ended` where each watched thread's end is sent.
+/// `hotplug` the hotplug slots start-up found and that thread's calls to
+/// devmgr; `ended` where each watched thread's end is sent.
 pub fn serve(
     service: u64,
     mut ns: Option<&mut Namespace>,
     platform: &mut Platform<'_>,
     power: &Power,
     events: Option<EventSource>,
-    hotplug_slots: HotplugSlots,
+    hotplug: HotplugSource,
     ended: &Sender<&'static str>,
 ) -> !
 {
     let (work, jobs) = mpsc::channel();
-    let mut hotplug = start_hotplug(platform.devmgr().clone(), hotplug_slots, &work, ended);
+    let mut hotplug = start_hotplug(hotplug, &work, ended);
     let mailbox = Arc::new(Mailbox {
         mail: Mutex::new(Mail {
             waitable: false,
@@ -271,18 +280,19 @@ struct HotplugServer
     asks: Sender<HotplugJob>,
 }
 
-/// Start the hotplug thread, which asks devmgr, through `devmgr`, for the
-/// job of each event it is sent, one at a time, and posts each job's end to
-/// `work`; the server of `hotplug_slots` that sends it the events. A
+/// Start the hotplug thread, which asks devmgr, through the handle of
+/// `source`, for the job of each event it is sent, one at a time, and posts
+/// each job's end to `work`; the server of the slots of `source` that sends
+/// it the events. A
 /// thread that cannot start exits acpid, as a receiver's does, and svcmgr
 /// restarts it.
 fn start_hotplug(
-    devmgr: Devmgr,
-    hotplug_slots: HotplugSlots,
+    source: HotplugSource,
     work: &Sender<Work>,
     ended: &Sender<&'static str>,
 ) -> HotplugServer
 {
+    let HotplugSource { devmgr, slots } = source;
     let (asks, asked) = mpsc::channel::<HotplugJob>();
     let (work, ended) = (work.clone(), ended.clone());
     let spawned = std::thread::Builder::new()
@@ -309,10 +319,7 @@ fn start_hotplug(
         std::os::seraph::log!(error: "hotplug thread not spawned: {e}");
         syscall::process_exit(1);
     }
-    HotplugServer {
-        slots: hotplug_slots,
-        asks,
-    }
+    HotplugServer { slots, asks }
 }
 
 impl HotplugServer

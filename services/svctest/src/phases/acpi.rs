@@ -101,8 +101,8 @@ impl Bridge
     }
 }
 
-/// `QUERY_HOST_BRIDGE(ordinal)` on `devmgr`: the bridge, or devmgr's
-/// status.
+/// `QUERY_HOST_BRIDGE(ordinal)` on `devmgr`, asked again while it is `BUSY`:
+/// the bridge, or devmgr's status.
 fn query_bridge(devmgr: u64, ordinal: u64) -> Result<Bridge, u64>
 {
     let req = ipc::IpcMessage::builder(ipc::devmgr_labels::QUERY_HOST_BRIDGE)
@@ -110,7 +110,7 @@ fn query_bridge(devmgr: u64, ordinal: u64) -> Result<Bridge, u64>
         .build();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(devmgr, &req, ipc_buf) }
+    let reply = unsafe { ipc::devmgr_busy::call(devmgr, &req, ipc_buf, None) }
         .unwrap_or_else(|_| panic!("QUERY_HOST_BRIDGE({ordinal}) ipc_call failed"));
     if reply.label != ipc::devmgr_errors::SUCCESS
     {

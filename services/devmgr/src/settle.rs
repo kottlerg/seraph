@@ -408,9 +408,16 @@ impl<T> SettleEvents<T> for BatchEvents<'_>
 
     fn serve_driver(&mut self, roster: &mut Roster<T>)
     {
+        // Without blocking: the call that made the endpoint ready can have
+        // left it since (a caller that died), and a receive that then waited
+        // would outlast the settle bound.
         // SAFETY: ipc_buf is the registered IPC buffer.
-        match unsafe { ipc::ipc_recv(self.batch.driver_ep, self.ipc_buf) }
+        match unsafe { ipc::ipc_try_recv(self.batch.driver_ep, self.ipc_buf) }
         {
+            Err(e)
+                if e == SyscallError::WouldBlock as i64
+                    || e == SyscallError::Interrupted as i64 =>
+            {}
             Ok(msg) =>
             {
                 self.guard.on_success();

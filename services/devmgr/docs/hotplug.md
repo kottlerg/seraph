@@ -165,7 +165,8 @@ operator asks to remove. acpid turns each into a job it posts to devmgr with `AC
 Device Check or Bus Check as `HOTPLUG_ADDED` and an Eject Request as `HOTPLUG_REMOVED`, naming the
 port whose secondary bus the slot is on ([acpid's README](../../acpid/README.md#hotplug) § Hotplug).
 devmgr posts the job on the channel the poller posts on (`hotplug::Hotplug::post_acpi`), so the
-control thread runs it in order with the others, each to its end before the next:
+control thread runs it in order with the others, each to its end before the next, one on each turn
+of its loop ([responsibilities.md](responsibilities.md#registry-workers) § Registry Workers):
 
 - a port that is no slot of the boot scan is answered `NO_DEVICE`, and a job for a slot the
   firmware does not drive (managed, waiting for its grant, or not managed) `REFUSED`, each logged;

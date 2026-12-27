@@ -7,9 +7,10 @@
 //! (`services/svcmgr/README.md` § Log sender, `services/procmgr/README.md`
 //! § Log sender).
 //!
-//! Each phase stops every thread of logd's through the debug authority and has
-//! its server log a line for each of a few requests before the reply: svcmgr,
-//! which answers on the one thread that also serves its deaths and timers, and
+//! Each phase stops every thread of logd's through the debug authority.
+//!
+//! Two have their server log a line for each of a few requests before the
+//! reply: svcmgr's stop thread, the one thread that serves its stops, and
 //! procmgr, whose creates and ends a restart of logd waits on. Each request must
 //! be answered well inside the bound a log call to a receiver that does not
 //! answer waits out (`log::LOG_CALL_TIMEOUT_MS`), and once logd runs again its
@@ -21,11 +22,18 @@
 //! so no exact stamp is required: the phase holds logd stopped for [`HOLD`] after
 //! the last request, and a line must be stamped before logd ran again, as one
 //! stamped at its receipt is not.
+//!
+//! The third has svcmgr's main thread, which serves its deaths, clients and
+//! timers and logs no line for a client's request, route the death of a
+//! fixture, which it logs before and after the restart, and then requires it to
+//! answer a client.
 
 use std::time::{Duration, Instant};
 
 use ipc::procmgr_labels;
+use svctest_fixtures::Fixture;
 
+use super::fixtures;
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 use crate::suspend::Suspended;
@@ -37,6 +45,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: SVCMGR.phase,
             run: |caps| log_sink_stopped(caps, &SVCMGR),
+        },
+        Phase {
+            name: DEATH_PHASE,
+            run: death_with_log_sink_stopped,
         },
         Phase {
             name: PROCMGR.phase,
@@ -60,7 +72,7 @@ struct Server
 }
 
 /// svcmgr refuses a stop of a table slot far past its table, `n`, and logs the
-/// key and the slot (`services/svcmgr/src/stop.rs` `handle_stop_candidate`).
+/// key and the slot (`services/svcmgr/src/stop.rs` `refuse`).
 const SVCMGR: Server = Server {
     phase: "svcmgr_log_sink_stopped",
     name: "svcmgr",
@@ -188,6 +200,107 @@ fn log_sink_stopped(caps: &Caps, server: &Server)
         "{phase}: {name} answered {} requests with logd stopped, longest={} ms",
         REQUESTS.len(),
         longest.unwrap_or(0)
+    );
+}
+
+/// The phase of svcmgr's main thread.
+const DEATH_PHASE: &str = "svcmgr_log_sink_stopped_death";
+
+/// The fixture whose death the phase has svcmgr route. Its instance takes its
+/// bootstrap round, which svcmgr's main thread serves, before its first log
+/// call, so the restart does not wait on logd through it.
+const DEATH_FIXTURE: &str = "crasher-worker";
+
+/// How long svcmgr's main thread may take, from the reply to the stop, to
+/// restart the fixture and answer a client with logd stopped: less than one log
+/// call to a silent receiver takes (`log::LOG_CALL_TIMEOUT_MS`, 5 s), and
+/// otherwise as long as can be, since a restart waits on procmgr and vfsd. A
+/// test wait bound.
+const DEATH_BOUND: Duration = Duration::from_millis(4500);
+
+/// How often the phase looks for the restarted instance.
+const DEATH_POLL: Duration = Duration::from_millis(10);
+
+/// With logd stopped, have a stop end [`DEATH_FIXTURE`]: svcmgr's main thread
+/// must restart it, logging the death first and the restart last, and then
+/// answer a client, within [`DEATH_BOUND`]. The restarted instance's key in
+/// `LIST_CANDIDATES`, which the stop thread answers, shows that the main thread
+/// is past the first line, and the answer that it is past the last.
+fn death_with_log_sink_stopped(caps: &Caps)
+{
+    let phase = DEATH_PHASE;
+    if !fixtures::staged(Fixture::CrasherWorker)
+    {
+        fixtures::skip(phase, Fixture::CrasherWorker);
+        return;
+    }
+    let authority = caps.debug_authority;
+    assert_ne!(authority, 0, "{phase}: no debug authority");
+    assert_ne!(caps.stop_authority, 0, "{phase}: no stop authority");
+    assert_ne!(caps.logd_query, 0, "{phase}: no logd.query seed");
+    let logd = super::crash::badge_named(authority, b"logd")
+        .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no logd"));
+    let listed_key = || {
+        super::svcmgr::list_candidates(caps.stop_authority, phase)
+            .iter()
+            .find(|c| c.name == DEATH_FIXTURE)
+            .map(|c| c.key)
+    };
+    let key =
+        listed_key().unwrap_or_else(|| panic!("{phase}: LIST_CANDIDATES lists no {DEATH_FIXTURE}"));
+
+    // As in `log_sink_stopped`.
+    let answered_us = super::oom::elapsed_us();
+    refused_stop(caps, BEFORE);
+    super::logd_restart::await_line_after(
+        caps.logd_query,
+        (SVCMGR.line)(BEFORE).as_bytes(),
+        answered_us,
+        phase,
+    );
+
+    let (threads, _) = super::logd_restart::attach(authority, logd, phase);
+    let suspended = Suspended::new(&threads, phase);
+    let from_us = super::oom::elapsed_us();
+    let label = super::svcmgr::stop_candidate(caps.stop_authority, key);
+    let stopped = Instant::now();
+    let mut restarted = false;
+    while !restarted && stopped.elapsed() < DEATH_BOUND
+    {
+        std::thread::sleep(DEATH_POLL);
+        restarted = listed_key().is_some_and(|now| now != key);
+    }
+    let left = DEATH_BOUND.saturating_sub(stopped.elapsed()).as_millis();
+    let answered = super::svcmgr::answers_query(u32::try_from(left).unwrap_or(u32::MAX).max(1));
+    let took = stopped.elapsed();
+    drop(suspended);
+    super::logd_restart::detach(authority, logd, threads, phase);
+
+    assert_eq!(
+        label,
+        ipc::stop_labels::SUCCESS,
+        "{phase}: STOP_CANDIDATE({DEATH_FIXTURE}) replied {label:#x}"
+    );
+    assert!(
+        restarted && answered,
+        "{phase}: with logd stopped, svcmgr's main thread did not restart {DEATH_FIXTURE} \
+         ({restarted}) and answer a client ({answered}) within {} ms, took={} ms",
+        DEATH_BOUND.as_millis(),
+        took.as_millis()
+    );
+    for line in ["service died: ", "service restarted: "]
+    {
+        super::logd_restart::await_line_after(
+            caps.logd_query,
+            format!("{line}{DEATH_FIXTURE}").as_bytes(),
+            from_us,
+            phase,
+        );
+    }
+    std::os::seraph::log!(
+        "{phase}: svcmgr's main thread restarted {DEATH_FIXTURE} and answered with logd stopped, \
+         took={} ms",
+        took.as_millis()
     );
 }
 

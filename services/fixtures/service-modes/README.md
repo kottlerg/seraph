@@ -51,17 +51,18 @@ routes the fault of a thread other than the main thread. Its recipe,
 state`, `restart = on_failure`, `critical = no`, `namespace =
 subtree:/data/machine/state/crasher-worker:LOOKUP+STAT+READ+WRITE+MUTATE_DIR`, `state = yes`,
 `provides = crasher.worker`, `oom_stop = yes`), is co-staged with `svctest` wherever `crasher.svc`
-is. The role takes the provided name's service endpoint from bootstrap slot 0, logs `worker-fault:
-serving`, and serves `ipc::restart_probe_labels`: `PROBE_INSTANCE` replies a per-instance random
-nonce in word 0, and `PROBE_FAULT_WORKER` replies, then receives nothing more while a worker thread
-takes a terminal fault after `FAULT_DELAY_MS` (200 ms), logging `worker-fault: worker thread
-faulting`. Its request gate (`ipc::restart_probe_labels::TABLE`) admits each on a client badge, with
-no data word and no capability, and refuses any other request `REQUEST_REFUSED`. The role starts
-that thread before it serves and lets it go on the request, so the fault takes no memory when it is
-asked for, and one asked for while memory is critical still happens. An instance that cannot start
-the thread (memmgr refuses its IPC buffer's grant while memory is critical) logs `worker-fault:
-worker thread not started` at warn level and tries again every 50 ms, serving once it runs. procmgr
-tears the process down, and svcmgr restarts it through its address-space observer; svctest's
+is. The role takes the provided name's service endpoint from bootstrap slot 0 before its first log
+call, so its restart does not wait on logd, logs `worker-fault: serving`, and serves
+`ipc::restart_probe_labels`: `PROBE_INSTANCE` replies a per-instance random nonce in word 0, and
+`PROBE_FAULT_WORKER` replies, then receives nothing more while a worker thread takes a terminal
+fault after `FAULT_DELAY_MS` (200 ms), logging `worker-fault: worker thread faulting`. Its request
+gate (`ipc::restart_probe_labels::TABLE`) admits each on a client badge, with no data word and no
+capability, and refuses any other request `REQUEST_REFUSED`. The role starts that thread before it
+serves and lets it go on the request, so the fault takes no memory when it is asked for, and one
+asked for while memory is critical still happens. An instance that cannot start the thread (memmgr
+refuses its IPC buffer's grant while memory is critical) logs `worker-fault: worker thread not
+started` at warn level and tries again every 50 ms, serving once it runs. procmgr tears the process
+down, and svcmgr restarts it through its address-space observer; svctest's
 `svcmgr_worker_fault_restart` phase, which skips when the staged fixture set does not declare
 `crasher-worker`, reads a new nonce from the restarted instance. `oom_stop = yes` makes it a service
 of that boot a stop-authority holder may stop, as the `memhog` fixture does ([memhog](#memhog)):

@@ -25,12 +25,20 @@ use ipc::IpcMessage;
 use ipc::gate::gate;
 use ipc::restart_probe_labels::{self, Op};
 
+/// The name of the fixture's log stream.
+const LOG_NAME: &[u8] = b"crasher";
+
 pub fn main()
 {
-    std::os::seraph::log::register_name(b"crasher");
     let info = startup_info();
 
     let role = std::env::args().nth(2);
+    // A `worker-fault` instance makes no log call before its bootstrap round,
+    // which svcmgr's main thread serves, so a silent logd delays no restart of it.
+    if role.as_deref() != Some("worker-fault")
+    {
+        std::os::seraph::log::register_name(LOG_NAME);
+    }
     if matches!(role.as_deref(), Some("worker-fault" | "boot-fault"))
     {
         #[expect(
@@ -312,6 +320,7 @@ fn worker_fault_role(creator_ep: u64, ipc_buf: *mut u64, record: NonceRecord) ->
         // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
         unsafe { ipc::bootstrap::request_slots::<1>(creator_ep, ipc_buf) }.map_or(0, |[cap]| cap)
     };
+    std::os::seraph::log::register_name(LOG_NAME);
     let nonce = syscall::random_u64().unwrap_or(0);
     if service_ep == 0 || nonce == 0
     {

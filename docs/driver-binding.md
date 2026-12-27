@@ -430,7 +430,7 @@ at `BIND_DRIVERS`, and for a hot-added device:
 replies at once and its control thread runs a drivers-directory pass over it against the records
 still unbound, through that directory's signed index and under the declaration bounds of the
 `SET_DRIVERS_DIR` pass (§ Driver Declarations), and settles the drivers
-it binds within the production settle bound. A pass binds a record at most once for the function
+it binds under the production settle bound. A pass binds a record at most once for the function
 that holds it, and none binds it again once that function's driver is withdrawn, until a hotplug
 arrival at the function's address takes the record over, which a pass may then bind again. So a
 second request over the same directory binds nothing unless a function has arrived since. Only

@@ -219,7 +219,7 @@ pub(crate) enum LaunchKind
 ///     same for the framebuffer driver;
 ///   * `[5]` a `KernelLog` cap carrying `Read`, through which logd reads the
 ///     kernel's console lines (`services/logd/README.md` § Bootstrap caps);
-///   * `[6]` the `timed` SEND, through which logd reads the wall clock once
+///   * `[6]` the `timed` SEND, through which logd reads the wall clock
 ///     (`services/logd/docs/sinks.md` § Wall time);
 ///   * `[7]` a signal-only copy of the Notification svcmgr waits on for the
 ///     serial clients (`RestartCtx::sink_open_notification`), which logd

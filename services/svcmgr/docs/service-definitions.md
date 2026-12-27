@@ -404,7 +404,7 @@ as [`seed`](#seed) describes, so an absent slot rides as no cap:
 | 3 | the `serial` class SEND, derived from the `devmgr.class.serial` publication (logd resolves the serial driver via `QUERY_DEVICE`; see [logd README](../../logd/README.md#bootstrap-caps)) |
 | 4 | the `framebuffer` class SEND, derived from the `devmgr.class.framebuffer` publication (logd resolves the framebuffer driver via `QUERY_DEVICE`) |
 | 5 | a `KernelLog` cap carrying `Read`, derived with `RIGHTS_KLOG_READ` from the endowed `KernelLog` source (logd reads the kernel's console lines through it; see [logd handover protocol](../../logd/docs/handover-protocol.md#kernel-log)) |
-| 6 | the `timed` SEND, derived from the `timed` publication (logd reads the wall clock once through it; see [logd sinks](../../logd/docs/sinks.md#wall-time)) |
+| 6 | the `timed` SEND, derived from the `timed` publication (logd reads the wall clock through it; see [logd sinks](../../logd/docs/sinks.md#wall-time)) |
 | 7 | a signal-only copy of svcmgr's log-sink open Notification, derived with `RIGHTS_NTF_NOTIFY` (logd signals one bit per step of its start, `OWNER_STARTED`, `CONSOLE_WRITERS_OPEN` and `GATE_OPEN`, then deletes it after `GATE_OPEN`; see [Serial clients](#serial-clients) and [Restart Protocol § Log sink start and emergency print](restart-protocol.md#log-sink-start-and-emergency-print)) |
 | 8 | a `Memory` cap carrying Map and Write over the persistent-store region, derived with `RIGHTS_MEM_MAP_RW` from the endowed persistent-store source (logd keeps its ring of the log in it; see [logd sinks](../../logd/docs/sinks.md#persistent-store)) |
 

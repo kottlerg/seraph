@@ -16,6 +16,8 @@ process-abi = { workspace = true }
 syscall = { path = "../../../shared/syscall" }
 # The endpoint commands speak to an endpoint, and the leader serves one.
 ipc = { path = "../../../shared/ipc" }
+# The `RecvGuard` diagnostic hook of the endpoint it serves.
+recv-pool = { path = "../../../shared/recv-pool" }
 syscall-abi = { path = "../../../abi/syscall" }
 
 [lints]

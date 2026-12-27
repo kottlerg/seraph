@@ -26,6 +26,8 @@ pub(crate) mod hardlockup;
 pub mod hold;
 pub mod idle_wake;
 pub mod late_tick;
+#[cfg(not(test))]
+pub mod reaper_thread;
 pub mod registry_list;
 pub mod residence;
 pub mod run_limit;
@@ -101,7 +103,7 @@ pub fn quantum_ticks(level: u8) -> u32
     }
 }
 
-/// Number of 4 KiB pages in each idle and thread kernel stack (16 KiB total),
+/// Number of 4 KiB pages in each idle, reaper and user thread's kernel stack (16 KiB total),
 /// each above one guard page the direct map leaves unmapped, so a path past
 /// the bound faults and halts instead of writing below the stack
 /// (`mm::stack_guard`).
@@ -271,8 +273,8 @@ unsafe fn idle_stack_top_slot(cpu: usize) -> *mut u64
     unsafe { base.add(cpu) }
 }
 
-/// Order of the buddy block an idle-thread kernel stack, and each riscv64 SSE
-/// stack (`arch::riscv64::sse`), is carved from: the smallest
+/// Order of the buddy block an idle thread's and the reaper's kernel stack, and
+/// each riscv64 SSE stack (`arch::riscv64::sse`), is carved from: the smallest
 /// `2^order >= KERNEL_STACK_PAGES + 1`, the stack and its guard page. With
 /// `KERNEL_STACK_PAGES = 4` this is order 3.
 #[cfg(not(test))]
@@ -283,7 +285,7 @@ pub(crate) const fn idle_block_order() -> usize
         .trailing_zeros() as usize
 }
 
-/// An idle or SSE stack's place in its buddy block of `2^order` pages at `block`:
+/// An idle, reaper or SSE stack's place in its buddy block of `2^order` pages at `block`:
 /// `(guard, stack_base, spare_bytes)`. The stack is the block's top
 /// `KERNEL_STACK_PAGES` pages, the guard the page below it, and the
 /// `spare_bytes` below the guard, from `block`, go back to the buddy. `None`
@@ -326,9 +328,9 @@ pub(crate) const fn idle_block_layout(block: u64, order: usize) -> Option<(u64, 
     Some((guard, stack_base, spare))
 }
 
-/// The first of the `cpu_pages` shadow-stack pages a CPU keeps from its idle
-/// block (`arch::current::shadow_stack::CPU_PAGES`), given the idle stack's
-/// top `stack_top`: the spare pages directly below the guard, so the rest of
+/// The first of the `cpu_pages` shadow-stack pages a boot stack's block keeps
+/// (a CPU's `arch::current::shadow_stack::CPU_PAGES`, the reaper's one), given
+/// the stack's top `stack_top`: the spare pages directly below the guard, so the rest of
 /// the spare still goes back to the buddy as one range. The block's spare
 /// holds them: [`init_per_cpu_storage`] asserts it.
 const fn idle_shadow_pages(stack_top: u64, cpu_pages: usize) -> u64
@@ -716,7 +718,7 @@ pub(crate) struct CpuDiag
     /// The kind ([`LockKind`]) of the bare spin lock this CPU is waiting for
     /// ([`lock_wait_enter`]). These locks spin with interrupts masked (syscall
     /// context), inside a preempt-disabled window, or inside the idle thread's
-    /// deferred reclaim, so a CPU wedged on one shows no protocol spin site
+    /// sole-reference drain, so a CPU wedged on one shows no protocol spin site
     /// and looks silent or idle; this breadcrumb and `lock_wait_word` name the
     /// lock and its state word's address for the dump. Recorded only once the
     /// first acquisition attempt fails, so the uncontended fast path stores
@@ -3636,23 +3638,15 @@ fn idle_thread_entry(_cpu_id: u64) -> !
     {
         #[cfg(not(test))]
         {
-            // Reclaim the objects queued on this CPU (#341): what a thread's
-            // self-teardown queued (the thread itself, marked Exited, or the
-            // `CSpace` or `AddressSpace` it tore down under itself; see
-            // `cap::object::push_deferred_reclaim`), the last references a
-            // syscall pin or a capability move dropped, and the
-            // `AddressSpace` an Mmio object's mapping record held, released
-            // by that object's teardown (`MmioObject::withdraw_mappings`; all
-            // but the self-teardown through `cap::object::release_ref`),
-            // whose `CSpace` or `AddressSpace` may still have live bound
-            // threads that the teardown stops here.
-            // The idle thread is a safe context: never one of the queued dead
-            // threads, bound to nothing, and — its time slice permanently
-            // zero — never descheduled inside the teardown's cross-CPU waits.
+            // Post the sole-reference observers a release on this CPU fired.
+            // The idle thread is a safe context for it: bound to nothing, and,
+            // its time slice permanently zero, never descheduled inside the
+            // cross-CPU waits of a teardown the release of a queue starts.
             // Done with interrupts enabled, before the halt-decision masking
             // below.
-            // SAFETY: idle context on a valid kernel stack.
-            unsafe { crate::cap::object::drain_deferred_reclaim() };
+            // SAFETY: the idle thread, holding no lock, on a valid kernel
+            // stack.
+            unsafe { crate::cap::sole_reference::drain() };
             // A drain pass posts at most `cap::sole_reference::POST_BUDGET`
             // observers. While the run queues are empty, post the rest a pass
             // at a time before the halt decision, so a death that fired more
@@ -3768,7 +3762,7 @@ fn idle_saved_state(cpu: usize, stack_top: u64) -> crate::arch::current::context
         idle_thread_entry as *const () as u64,
         stack_top,
         cpu as u64,
-        crate::arch::ThreadKind::Kernel,
+        crate::arch::ThreadKind::Idle,
     );
     crate::arch::current::context::set_stack_floor(&mut saved, kernel_stack_floor(stack_top));
     if crate::arch::current::shadow_stack::enabled()
@@ -3954,8 +3948,9 @@ pub unsafe fn init(cpu_count: u32) -> u32
 }
 
 /// Fix every CPU set's width at `cpu_count` (`cpu_mask::set_boot_cpu_count`),
-/// allocate the per-CPU storage slabs sized to `cpu_count` (schedulers, idle
-/// TCBs, idle kernel stacks and their tops, watchdog ticks and breadcrumbs (`CPU_DIAG`),
+/// allocate the reaper's kernel stack ([`reaper_thread`]) and the per-CPU storage
+/// slabs sized to `cpu_count` (schedulers, idle TCBs, idle kernel stacks and
+/// their tops, watchdog ticks and breadcrumbs (`CPU_DIAG`),
 /// per-CPU arch data, the TLB-shootdown request slots and their
 /// acknowledgement sets, and the x86 AP GDT/TSS/IST tables and NMI-backtrace
 /// storage), publish `CPU_COUNT`, and arm the BSP boot transient. Must run
@@ -4037,27 +4032,23 @@ const _: () = assert!(
     "CPU_DIAG slab overflows"
 );
 
-/// Give one CPU's shadow-stack pages at `shadow_phys`, the top of its idle
-/// block's spare (`idle_shadow_pages`), their initial contents and the
-/// shadow-stack encoding in the direct map. Phase 4, boot CPU only, with
-/// shadow stacks on.
+/// Give the `pages` shadow-stack pages at `shadow_phys`, the top of a boot
+/// stack block's spare (`idle_shadow_pages`), the contents `lay_out` writes at
+/// their direct-map address, then the shadow-stack encoding in the direct map.
+///
+/// # Safety
+/// Phase 4, on the boot CPU, with shadow stacks on. The pages are RAM the
+/// caller owns, still ordinary memory, which nothing but the shadow stacks
+/// `lay_out` puts there writes from here on.
 #[cfg(not(test))]
-fn make_cpu_shadow_pages(shadow_phys: u64)
+unsafe fn make_shadow_pages(shadow_phys: u64, pages: usize, lay_out: impl FnOnce(u64))
 {
-    // SAFETY: the pages are this CPU's idle block's spare, kept by the
-    // caller, owned here and still ordinary memory; the idle thread first
-    // runs at `idle_thread_entry` (`init` gives its TCB that entry).
-    unsafe {
-        crate::arch::current::shadow_stack::init_cpu_pages(
-            phys_to_virt(shadow_phys),
-            idle_thread_entry as *const () as u64,
-        );
-    }
-    for page in 0..crate::arch::current::shadow_stack::CPU_PAGES as u64
+    lay_out(phys_to_virt(shadow_phys));
+    for page in 0..pages as u64
     {
-        // SAFETY: Phase 4, only the boot CPU runs; the page is this CPU's,
+        // SAFETY: Phase 4, only the boot CPU runs; the page is the caller's,
         // written above, and nothing but its shadow stack writes it from
-        // here on.
+        // here on (contract).
         let made = unsafe {
             crate::mm::stack_guard::shadow_on_boot_cpu(
                 shadow_phys.wrapping_add(page.wrapping_mul(PAGE_SIZE as u64)),
@@ -4065,9 +4056,73 @@ fn make_cpu_shadow_pages(shadow_phys: u64)
         };
         if made.is_err()
         {
-            crate::fatal("init_per_cpu_storage: cannot make a CPU's shadow-stack page");
+            crate::fatal("sched: cannot make a boot stack's shadow-stack page");
         }
     }
+}
+
+/// Allocate one kernel stack from the pristine buddy, above a guard page the
+/// direct map leaves unmapped (`mm::stack_guard`), so an overflow faults, and
+/// painted for the depth report (`crate::stack_depth`); returns its top, a
+/// direct-map address. With shadow stacks on it keeps `shadow_pages` pages of
+/// the block's spare for them, directly below the guard (`idle_shadow_pages`),
+/// which `lay_out` fills given their direct-map address.
+///
+/// Done in Phase 4, rather than when the stack's thread is built: before the
+/// Phase-7 user-cap drain the buddy still holds large contiguous blocks, so
+/// each order-3 block is a clean split, and no other CPU runs yet, so the
+/// guard's hole needs no cross-CPU flush.
+///
+/// # Safety
+/// Phase 4, on the boot CPU, before the buddy is sealed. `shadow_pages` fits
+/// the block's spare, and `lay_out` writes only the pages it is given.
+#[cfg(not(test))]
+unsafe fn alloc_boot_stack(
+    allocator: &mut BuddyAllocator,
+    shadow_pages: usize,
+    lay_out: impl FnOnce(u64),
+) -> u64
+{
+    let order = idle_block_order();
+    let block = allocator
+        .alloc(order)
+        .unwrap_or_else(|| crate::fatal("sched: out of memory for a boot kernel stack"));
+    let (guard, stack_phys, spare) = idle_block_layout(block, order)
+        .unwrap_or_else(|| crate::fatal("sched: boot kernel stack block too small"));
+    let shadow_on = crate::arch::current::shadow_stack::enabled();
+    let shadow_bytes = if shadow_on
+    {
+        (shadow_pages as u64).wrapping_mul(PAGE_SIZE as u64)
+    }
+    else
+    {
+        0
+    };
+    // The caller's contract bounds the shadow pages by the spare.
+    let freed = spare.wrapping_sub(shadow_bytes);
+    // SAFETY: the pages below the guard are this fresh block's, never
+    // reached, and the buddy is unsealed until Phase 7; the shadow-stack
+    // pages kept are the top `shadow_bytes` of them.
+    unsafe { allocator.free_range(block, freed) };
+    if shadow_on
+    {
+        // SAFETY: Phase 4 (contract); the pages are the spare's kept top.
+        unsafe { make_shadow_pages(block.wrapping_add(freed), shadow_pages, lay_out) };
+    }
+    // SAFETY: Phase 4, only the boot CPU runs; the guard is this block's
+    // page, which nothing reaches through the direct map from here on.
+    if unsafe { crate::mm::stack_guard::hole_on_boot_cpu(guard) }.is_err()
+    {
+        crate::fatal("sched: cannot unmap a boot kernel stack's guard page");
+    }
+    // SAFETY: the stack pages are this block's alone, mapped through the
+    // direct map; no thread runs on them yet.
+    unsafe {
+        crate::stack_depth::paint(phys_to_virt(stack_phys), KERNEL_STACK_PAGES * PAGE_SIZE);
+    }
+    // Stack grows downward; top = base + size (direct map). The stack is the
+    // block's top pages, so the top is the block's end, a direct-map address.
+    phys_to_virt(stack_phys).wrapping_add(KERNEL_STACK_BYTES)
 }
 
 /// Allocate the SCHEDULERS slab, one empty scheduler for each of `n` CPUs.
@@ -4102,17 +4157,12 @@ fn init_per_cpu_storage(cpu_count: u32, allocator: &mut BuddyAllocator)
         alloc_per_cpu_slab::<MaybeUninit<ThreadControlBlock>>(IDLE_TCBS_SLAB, n, allocator);
     IDLE_TCBS_PTR.store(tcb_ptr, core::sync::atomic::Ordering::Release);
 
-    // Idle-stack-top slab, then one idle kernel stack per CPU drawn from the
-    // pristine buddy, above a guard page the direct map leaves unmapped
-    // (`mm::stack_guard`), so an overflow faults. Done here, in Phase 4,
-    // rather than in `init` (Phase 8): before the Phase-7 user-cap drain the
-    // buddy still holds large contiguous blocks, so each order-3 block is a
-    // clean split, and no other CPU runs yet, so the guard's hole needs no
-    // cross-CPU flush. `init` reads the tops back from this slab.
+    // Idle-stack-top slab, then one idle kernel stack per CPU. `init` reads
+    // the tops back from this slab.
     let tops_ptr = alloc_per_cpu_slab::<u64>(IDLE_STACK_TOPS_SLAB, n, allocator);
-    let block_order = idle_block_order();
     // With shadow stacks on, each CPU keeps the top of its block's spare for
-    // its shadow stacks (`idle_shadow_pages`); the spare holds them.
+    // its shadow stacks (`idle_shadow_pages`); the spare holds them, and the
+    // one page the reaper's keeps.
     const {
         assert!(
             (1usize << idle_block_order())
@@ -4120,49 +4170,25 @@ fn init_per_cpu_storage(cpu_count: u32, allocator: &mut BuddyAllocator)
                 .is_some(),
             "an idle block's spare cannot hold a CPU's shadow-stack pages"
         );
+        assert!(crate::arch::current::shadow_stack::CPU_PAGES >= 1);
     }
-    let shadow_on = crate::arch::current::shadow_stack::enabled();
-    let shadow_bytes = if shadow_on
-    {
-        (crate::arch::current::shadow_stack::CPU_PAGES * PAGE_SIZE) as u64
-    }
-    else
-    {
-        0
-    };
     for cpu in 0..n
     {
-        let block = allocator
-            .alloc(block_order)
-            .unwrap_or_else(|| crate::fatal("init_per_cpu_storage: out of memory for idle stack"));
-        let (guard, stack_phys, spare) = idle_block_layout(block, block_order)
-            .unwrap_or_else(|| crate::fatal("init_per_cpu_storage: idle stack block too small"));
-        // The const assertion above bounds the shadow pages by the spare.
-        let freed = spare.wrapping_sub(shadow_bytes);
-        // SAFETY: the pages below the guard are this fresh block's, never
-        // reached, and the buddy is unsealed until Phase 7; the shadow-stack
-        // pages kept are the top `shadow_bytes` of them.
-        unsafe { allocator.free_range(block, freed) };
-        if shadow_on
-        {
-            make_cpu_shadow_pages(block.wrapping_add(freed));
-        }
-        // SAFETY: Phase 4, only the boot CPU runs; the guard is this block's
-        // page, which nothing reaches through the direct map from here on.
-        if unsafe { crate::mm::stack_guard::hole_on_boot_cpu(guard) }.is_err()
-        {
-            crate::fatal("init_per_cpu_storage: cannot unmap an idle stack's guard page");
-        }
-        // Stack grows downward; top = base + size (direct map). The stack is
-        // the block's top pages, so the top is the block's end, a direct-map
-        // address.
-        let stack_top = phys_to_virt(stack_phys).wrapping_add(KERNEL_STACK_BYTES);
-        // Paint it for the depth report (crate::stack_depth).
-        // SAFETY: the stack pages are this CPU's idle stack alone, mapped
-        // through the direct map; no thread runs on it yet.
-        unsafe {
-            crate::stack_depth::paint(phys_to_virt(stack_phys), KERNEL_STACK_PAGES * PAGE_SIZE);
-        }
+        let lay_out = |pages| {
+            // SAFETY: `alloc_boot_stack` gives this CPU's own pages, still
+            // ordinary memory; the idle thread first runs at
+            // `idle_thread_entry` (`init` gives its TCB that entry).
+            unsafe {
+                crate::arch::current::shadow_stack::init_cpu_pages(
+                    pages,
+                    idle_thread_entry as *const () as u64,
+                );
+            }
+        };
+        let shadow_pages = crate::arch::current::shadow_stack::CPU_PAGES;
+        // SAFETY: Phase 4 on the boot thread; the const assertion above bounds
+        // the shadow pages by the spare; init_cpu_pages writes only them.
+        let stack_top = unsafe { alloc_boot_stack(allocator, shadow_pages, lay_out) };
         // SAFETY: tops_ptr covers n slots; cpu < n.
         let top_slot = unsafe { tops_ptr.add(cpu) };
         // SAFETY: top_slot is an aligned slot of the fresh slab, which nothing
@@ -4170,6 +4196,9 @@ fn init_per_cpu_storage(cpu_count: u32, allocator: &mut BuddyAllocator)
         unsafe { core::ptr::write(top_slot, stack_top) };
     }
     IDLE_STACK_TOPS_PTR.store(tops_ptr, core::sync::atomic::Ordering::Release);
+
+    // SAFETY: Phase 4 on the boot thread, once, before the buddy is sealed.
+    unsafe { reaper_thread::init_storage(allocator) };
 
     // Per-CPU watchdog last-non-idle-tick slab (zeroed AtomicU64 per CPU).
     let tick_ptr =
@@ -5718,10 +5747,7 @@ struct BoundMark
 /// # Safety
 /// As for [`stop_threads_bound_to`].
 #[cfg(not(test))]
-unsafe fn mark_bound_threads(
-    bound: &impl Fn(*mut ThreadControlBlock) -> bool,
-    this_cpu: usize,
-) -> BoundMark
+unsafe fn mark_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -> BoundMark
 {
     let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
     let mut found = BoundMark::default();
@@ -5770,12 +5796,15 @@ unsafe fn mark_bound_threads(
             found.self_bound = true;
         }
         else if let ExitCommit::Committed(Some(cpu)) = committed
-            && cpu != this_cpu
+            && cpu != crate::arch::current::cpu::current_cpu() as usize
         {
             // Prodded here, inside the walk: the prod sends an IPI and
             // waits on no other CPU, which the registry walk allows, so
             // no set of CPUs to prod is held. A CPU running several bound
             // threads is prodded once per thread; the prod is idempotent.
+            // This CPU's number is read for each thread: the walk opens an
+            // interrupt window between its batches, where the reaper may be
+            // switched out and resume on another CPU.
             debug_assert!(
                 cpu < cpu_count,
                 "mark_bound_threads: a thread runs past cpu_count"
@@ -5799,25 +5828,21 @@ unsafe fn mark_bound_threads(
 /// held across the release of its lock: a thread a later walk reaches is
 /// registered, and so valid, for its visit, and one freed meanwhile was
 /// unregistered first, after its own `dealloc_object(Thread)` committed it
-/// `Exited`. Returns whether the running thread on `this_cpu` was among the
-/// bound threads. A walk that finds it among them ends the phase at once,
-/// with no window, a refused thread left or not: the caller then defers the
-/// object's free ([`crate::cap::object`]'s deferred reclaim), which runs the
-/// whole teardown again, this phase included, where no thread it stops is
-/// running it.
+/// `Exited`. Returns whether the running thread was among the bound threads. A
+/// walk that finds it among them ends the phase at once, with no window, a
+/// refused thread left or not: the caller then gives the object to the reaper
+/// ([`crate::cap::reaper`]), which runs the whole teardown again, this phase
+/// included, and is bound to nothing.
 ///
 /// # Safety
 /// As for [`stop_threads_bound_to`].
 #[cfg(not(test))]
-unsafe fn mark_all_bound_threads(
-    bound: &impl Fn(*mut ThreadControlBlock) -> bool,
-    this_cpu: usize,
-) -> bool
+unsafe fn mark_all_bound_threads(bound: &impl Fn(*mut ThreadControlBlock) -> bool) -> bool
 {
     loop
     {
         // SAFETY: caller contract.
-        let found = unsafe { mark_bound_threads(bound, this_cpu) };
+        let found = unsafe { mark_bound_threads(bound) };
         if found.self_bound || !found.refused
         {
             return found.self_bound;
@@ -5945,9 +5970,9 @@ unsafe fn scan_bound_current(
 /// while this one waited (two teardowns each bound to the other's object
 /// would otherwise wait on each other forever, both preempt-disabled). In
 /// that case no wait is performed and the caller MUST NOT free the object:
-/// it queues it for off-CPU reclaim (`push_deferred_reclaim`) and returns,
-/// the syscall epilogue schedules this thread away, and the deferred drain
-/// re-enters the teardown from a context that is not a bound thread.
+/// it gives it to the reaper ([`crate::cap::reaper`]) and returns, the syscall
+/// epilogue schedules this thread away, and the reaper, bound to no object,
+/// runs the teardown again.
 ///
 /// Phase 1 holds the registry lock, with interrupts disabled on this CPU, for
 /// one batch at a time ([`thread_registry::REGISTRY_BATCH_COST`]: 64 threads
@@ -5965,17 +5990,17 @@ unsafe fn scan_bound_current(
 #[cfg(not(test))]
 pub unsafe fn stop_threads_bound_to(bound: impl Fn(*mut ThreadControlBlock) -> bool) -> bool
 {
-    let this_cpu = crate::arch::current::cpu::current_cpu() as usize;
-
     // SAFETY: caller contract.
-    if unsafe { mark_all_bound_threads(&bound, this_cpu) }
+    if unsafe { mark_all_bound_threads(&bound) }
     {
         return true;
     }
 
     // Phase 2: wait with interrupts enabled and preemption disabled, as the
-    // dealloc UAF gate does (see `wait_until_off_cpu`).
+    // dealloc UAF gate does (see `wait_until_off_cpu`). The CPU is this
+    // thread's from here on; phase 1's windows can move the reaper.
     crate::percpu::preempt_disable();
+    let this_cpu = crate::arch::current::cpu::current_cpu() as usize;
     // SAFETY: ring 0; restored below.
     let saved_int = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
     // SAFETY: ring 0; IDT loaded; preempt disabled.
@@ -6005,7 +6030,7 @@ pub unsafe fn stop_threads_bound_to(bound: impl Fn(*mut ThreadControlBlock) -> b
             BoundScan::Unmarked =>
             {
                 // SAFETY: caller contract.
-                if unsafe { mark_all_bound_threads(&bound, this_cpu) }
+                if unsafe { mark_all_bound_threads(&bound) }
                 {
                     stopped = true;
                     break;
@@ -12365,7 +12390,9 @@ pub unsafe fn leave_if_marked() -> bool
 /// # Safety
 /// The end of a syscall, or of an interrupt or exception taken from user mode,
 /// on the running thread's kernel stack with interrupts disabled and no lock
-/// held, the thread's frame holding what it returns to user mode with.
+/// held, the thread's frame holding what it returns to user mode with; or the
+/// same place in the reaper, which returns to no user mode and has no frame
+/// ([`reaper_thread::yield_if_outranked`]).
 #[cfg(not(test))]
 pub unsafe fn preempt_if_outranked() -> bool
 {
@@ -12725,8 +12752,9 @@ pub unsafe fn enter() -> !
     // its scheduler was initialised at Phase 8 and is only ever reached
     // through shared references.
     let sched = unsafe { crate::percpu::current_scheduler() };
-    // Dequeue the highest-priority ready thread (init, at INIT_PRIORITY).
-    // SAFETY: no other thread exists yet, and the idle APs reach CPU 0's queue
+    // Dequeue the highest-priority ready thread: init, at INIT_PRIORITY, above
+    // the reaper, which nothing dispatches before the transient below ends.
+    // SAFETY: only the reaper is queued beside init, and the idle APs reach CPU 0's queue
     // only through the load balancer, which runs from `timer_tick` and so not
     // until the `BOOT_TRANSIENT_ACTIVE` clear below, after this dequeue: this is
     // the single-threaded boot dispatch of init that `dequeue_highest` admits.

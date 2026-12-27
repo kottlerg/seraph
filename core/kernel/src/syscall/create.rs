@@ -521,7 +521,13 @@ unsafe fn insert_root(
     // the call.
     let permit = unsafe { &*cspace }.general_permit()?;
     Ok(permit
-        .fill(new.tag, new.rights, new.badge, new.object)
+        .fill(
+            new.tag,
+            new.rights,
+            new.badge,
+            new.object,
+            crate::cap::slot_header::Origin::Own,
+        )
         .handle())
 }
 
@@ -556,6 +562,7 @@ unsafe fn build_endpoint(carve: &Carve) -> NonNull<KernelObjectHeader>
             EndpointObject {
                 header: KernelObjectHeader::with_ancestor(ObjectType::Endpoint, carve.source),
                 state,
+                deferred_next: core::ptr::null_mut(),
             },
         )
     }

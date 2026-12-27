@@ -6,11 +6,14 @@
 //! Every interleaving of the slot hand-off's paths, enumerated over the real
 //! [`RecvParkSlot`] claim word: a receiver's lock-free park into its CPU's
 //! slot, with its eviction of another endpoint's receiver; a call's local
-//! claim; a call's locked slow path, with its scan of the slots and its
-//! queue as a sender; a remover's claim; the free of an endpoint's last Receive
-//! capability, its drain and dealloc; and the drain that ends the receives when a Receive capability is freed, with
-//! the free before it and a window between its holds
-//! (core/kernel/docs/ipc-internals.md § Wait Queues).
+//! claim; a call's locked slow path, with its scan of the slots and its queue
+//! as a sender; a remover's claim; the free of an endpoint's last Receive
+//! capability, its drain and dealloc; the drain that ends the receives when a
+//! Receive capability that a receive came through is freed, with the free
+//! before it and a window between its holds; and a call that carries a Receive
+//! capability, with its bar, its drain, the end of its bar, and the transfer
+//! that frees the capability (core/kernel/docs/ipc-internals.md § Wait Queues;
+//! `cap::slot_header` § Which receives a Receive capability owes an end).
 //!
 //! Each step is one access of shared memory or one lock operation. Each
 //! agent stores through a store buffer of its own, as x86-64's TSO does: a
@@ -20,8 +23,10 @@
 //! `SeqCst` in the kernel, so the model checks the algorithm under them, and
 //! each variant that weakens one loses a wake. Three orderings that TSO gives
 //! for nothing, and riscv64 does not, are modelled by their effect: the free's
-//! change of the slot's header, no `SeqCst` access in the kernel, waits in the
-//! buffer until the fence after it; a header load that is not `SeqCst` runs
+//! or the bar's change of the slot's header, no `SeqCst` access in the kernel,
+//! waits in the buffer until the fence after it, when a drain follows (a change
+//! that finds the capability unused has none, and is one point of the word's
+//! modification order against a receive's mark); a header load that is not `SeqCst` runs
 //! before the publish it follows; and a close of the header that is not a
 //! Release is seen before the count's decrement that it follows.
 //!
@@ -32,7 +37,8 @@
 //! that loses a receiver to a lock-free claim returns only once the claimant
 //! has pinned it; once a free of a Receive capability and its drain are over,
 //! no call has a receive made through that capability, none waits, and no
-//! receive that waited before the free still does; no receive whose capability
+//! receive that waited before a free that drained still does; the same holds
+//! of a call's transfer that moved the capability; no receive whose capability
 //! was the endpoint's last is refused as if another were left; no step touches
 //! a freed endpoint; no agent waits on a slot
 //! in transit while it holds an endpoint lock; and no state but a final one
@@ -111,6 +117,17 @@ struct Protocol
     /// The free's close of the slot's header is a Release, so whoever reads it
     /// reads the count's decrement; when false it is seen before the decrement.
     release_close: bool,
+    /// A receive marks its capability as used in its lookup.
+    mark_used: bool,
+    /// The parker's header read asks for a used and unbarred capability too;
+    /// when false, only for one in its slot.
+    recheck_use: bool,
+    /// A call bars the capability it carries until its drain is over; when
+    /// false it clears the use before the drain.
+    bar_drain: bool,
+    /// A call's transfer bars the capability as it reads its use; when false
+    /// it reads the use alone.
+    bar_transfer: bool,
 }
 
 impl Protocol
@@ -135,6 +152,10 @@ impl Protocol
         raise_after_slots: true,
         cap_before_count: true,
         release_close: true,
+        mark_used: true,
+        recheck_use: true,
+        bar_drain: true,
+        bar_transfer: true,
     };
 }
 
@@ -210,6 +231,60 @@ enum Store
     {
         cap: usize
     },
+    /// A receive's mark on capability `cap`.
+    Used
+    {
+        cap: usize
+    },
+    /// A call's bar on capability `cap`.
+    Barred
+    {
+        cap: usize
+    },
+}
+
+/// What a capability's slot header says of it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Cap
+{
+    /// It is in its slot, no free of it begun.
+    held: bool,
+    used: bool,
+    barred: bool,
+}
+
+impl Cap
+{
+    /// `HeaderWord::owes_end`.
+    fn owes_end(self) -> bool
+    {
+        self.used || self.barred
+    }
+
+    /// `HeaderWord::receivable`, or a read of the slot alone in the variant
+    /// that asks for no more.
+    fn receivable(self, p: Protocol) -> bool
+    {
+        self.held && (!p.recheck_use || (self.used && !self.barred))
+    }
+
+    fn apply(&mut self, s: Store, cap: usize)
+    {
+        match s
+        {
+            Store::Freed { cap: c } if c == cap => self.held = false,
+            Store::Used { cap: c } if c == cap => self.used = true,
+            Store::Barred { cap: c } if c == cap => self.barred = true,
+            Store::Freed { .. }
+            | Store::Used { .. }
+            | Store::Barred { .. }
+            | Store::Slot { .. }
+            | Store::Hint { .. }
+            | Store::SendNonempty { .. }
+            | Store::Receivers { .. } =>
+            {}
+        }
+    }
 }
 
 /// One endpoint.
@@ -314,8 +389,16 @@ enum Role
         dealloc: Free,
     },
     /// The free of the Receive capability `cap` on `ep`, which has another,
-    /// and the drain that ends the endpoint's receives, one a hold.
+    /// and the drain that ends the endpoint's receives, one a hold, when a
+    /// receive came through `cap`.
     Interrupt
+    {
+        ep: usize, cap: usize
+    },
+    /// A call that carries `cap` on `ep`, which has another: the end of the
+    /// receives as [`Role::Interrupt`]'s, behind a bar, then the transfer,
+    /// which moves the capability or refuses.
+    Send
     {
         ep: usize, cap: usize
     },
@@ -364,6 +447,8 @@ enum Pc
 {
     Init,
     // The park.
+    /// The lookup's mark on the capability.
+    PMark,
     PChoose,
     PEvict
     {
@@ -556,6 +641,13 @@ enum Pc
     {
         at: At,
     },
+    // The call that carries a capability, after its drain.
+    /// The end of the use and of the bar.
+    XEnd,
+    /// The transfer's bar, under the derivation lock.
+    XBar,
+    /// The transfer's free, under the derivation lock.
+    XFree,
     // Every role.
     Unlock
     {
@@ -586,10 +678,12 @@ struct State
     bufs: Vec<Vec<Store>>,
     /// The agent whose interrupts-off section runs on each CPU.
     cpu_owner: [Option<usize>; CPUS],
-    /// Whether each capability is still in its slot, as memory holds it.
-    held: [bool; CAPS],
+    /// Each capability's slot header, as memory holds it.
+    caps: [Cap; CAPS],
+    /// The agent that holds `DERIVATION_LOCK` for more than one step.
+    deriv: Option<usize>,
     /// Whether the free of each capability that left another on its endpoint
-    /// is over, its drain included.
+    /// is over, its drain included, by a delete or by a call's transfer.
     ended: [bool; CAPS],
     /// The first property broken.
     bad: Option<&'static str>,
@@ -636,7 +730,12 @@ impl State
                 .collect(),
             bufs: vec![Vec::new(); agents.len()],
             cpu_owner: [None; CPUS],
-            held: [true; CAPS],
+            caps: [Cap {
+                held: true,
+                used: false,
+                barred: false,
+            }; CAPS],
+            deriv: None,
             ended: [false; CAPS],
             bad: None,
         }
@@ -646,6 +745,13 @@ impl State
     fn through(mut self, t: usize, cap: usize) -> Self
     {
         self.threads[t].cap = cap;
+        self
+    }
+
+    /// Have a receive have come through capability `cap`.
+    fn used(mut self, cap: usize) -> Self
+    {
+        self.caps[cap].used = true;
         self
     }
 
@@ -671,6 +777,7 @@ impl State
             receiver: th.addr + 1,
         };
         self.eps[th.ep].hint[cpu] = idx;
+        self.caps[th.cap].used = true;
         self
     }
 
@@ -700,7 +807,9 @@ impl State
                 | Store::Hint { .. }
                 | Store::SendNonempty { .. }
                 | Store::Receivers { .. }
-                | Store::Freed { .. } => None,
+                | Store::Freed { .. }
+                | Store::Used { .. }
+                | Store::Barred { .. } => None,
             })
             .unwrap_or(self.slots[cpu][idx])
     }
@@ -717,7 +826,9 @@ impl State
                 | Store::Hint { .. }
                 | Store::SendNonempty { .. }
                 | Store::Receivers { .. }
-                | Store::Freed { .. } => None,
+                | Store::Freed { .. }
+                | Store::Used { .. }
+                | Store::Barred { .. } => None,
             })
             .unwrap_or(self.eps[ep].hint[cpu])
     }
@@ -734,7 +845,9 @@ impl State
                 | Store::Hint { .. }
                 | Store::SendNonempty { .. }
                 | Store::Receivers { .. }
-                | Store::Freed { .. } => None,
+                | Store::Freed { .. }
+                | Store::Used { .. }
+                | Store::Barred { .. } => None,
             })
             .unwrap_or(self.eps[ep].send_nonempty)
     }
@@ -751,14 +864,69 @@ impl State
                 | Store::Hint { .. }
                 | Store::SendNonempty { .. }
                 | Store::Receivers { .. }
-                | Store::Freed { .. } => None,
+                | Store::Freed { .. }
+                | Store::Used { .. }
+                | Store::Barred { .. } => None,
             })
             .unwrap_or(self.eps[ep].receivers)
     }
 
-    fn load_held(&self, a: usize, cap: usize) -> bool
+    fn load_cap(&self, a: usize, cap: usize) -> Cap
     {
-        self.held[cap] && !self.bufs[a].contains(&Store::Freed { cap })
+        let mut word = self.caps[cap];
+        for &s in &self.bufs[a]
+        {
+            word.apply(s, cap);
+        }
+        word
+    }
+
+    /// Agent `a`'s read-modify-write of capability `cap`'s header, whose
+    /// store is `s`; returns the word before. A word that owes an end is
+    /// changed when the agent's next fence, or the buffer, gets to it.
+    fn change_cap(&mut self, a: usize, cap: usize, s: Store) -> Cap
+    {
+        self.drain_buffer(a);
+        let before = self.caps[cap];
+        let order = order(!before.owes_end());
+        self.store(a, s, order);
+        before
+    }
+
+    /// Whether the slot or the queue holds thread `t`, its record settled.
+    fn waits(&self, t: usize) -> bool
+    {
+        match self.threads[t].loc
+        {
+            Loc::Slot { cpu, idx, stamp } =>
+            {
+                self.slots[cpu][idx].stamp & !super::PARK_TRANSIT == stamp
+            }
+            Loc::Fifo => true,
+            Loc::Running | Loc::Claimed => false,
+        }
+    }
+
+    /// The free of capability `cap` is over: no receive made through it waits.
+    fn end_cap(&mut self, cap: usize)
+    {
+        self.ended[cap] = true;
+        if (0..self.threads.len()).any(|t| self.threads[t].cap == cap && self.waits(t))
+        {
+            self.fail(STALE_WAITS);
+        }
+    }
+
+    /// Charge agent `a` with the end of every receive that waits on `ep`.
+    fn owe_waiting(&mut self, a: usize, ep: usize)
+    {
+        for t in 0..self.threads.len()
+        {
+            if self.threads[t].ep == ep && self.waits(t)
+            {
+                self.threads[t].owed |= 1 << a;
+            }
+        }
     }
 
     fn commit(&mut self, s: Store)
@@ -769,7 +937,10 @@ impl State
             Store::Hint { ep, cpu, idx } => self.eps[ep].hint[cpu] = idx,
             Store::SendNonempty { ep, set } => self.eps[ep].send_nonempty = set,
             Store::Receivers { ep, count } => self.eps[ep].receivers = count,
-            Store::Freed { cap } => self.held[cap] = false,
+            Store::Freed { cap } | Store::Used { cap } | Store::Barred { cap } =>
+            {
+                self.caps[cap].apply(s, cap);
+            }
         }
     }
 
@@ -1012,14 +1183,26 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             ns.threads[t].delivered = false;
             ns.threads[t].refused = None;
             ns.threads[t].owed = 0;
-            if ns.load_receivers(a, ep) == 0 || !ns.load_held(a, ns.threads[t].cap)
+            let cap = ns.load_cap(a, ns.threads[t].cap);
+            if ns.load_receivers(a, ep) == 0 || !cap.held
             {
                 Pc::Done
+            }
+            else if p.mark_used && !cap.owes_end()
+            {
+                Pc::PMark
             }
             else
             {
                 Pc::PChoose
             }
+        }
+        (Role::Park { t, .. }, Pc::PMark) =>
+        {
+            // The publish, or the locked path's lock, orders it.
+            let cap = ns.threads[t].cap;
+            ns.store(a, Store::Used { cap }, Order::Buffered);
+            Pc::PChoose
         }
         (Role::Park { t, ep }, Pc::PChoose) =>
         {
@@ -1035,7 +1218,8 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             {
                 Pc::PPublish {
                     idx: hint,
-                    early: (!p.sc_cap_load).then(|| ns.load_held(a, ns.threads[t].cap)),
+                    early: (!p.sc_cap_load)
+                        .then(|| ns.load_cap(a, ns.threads[t].cap).receivable(p)),
                 }
             }
             else if let Some(idx) = (0..SLOTS).find(|&i| ns.load_slot(a, cpu, i).stamp == 0)
@@ -1118,7 +1302,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             }
             Pc::PPublish {
                 idx,
-                early: (!p.sc_cap_load).then(|| ns.load_held(a, ns.threads[t].cap)),
+                early: (!p.sc_cap_load).then(|| ns.load_cap(a, ns.threads[t].cap).receivable(p)),
             }
         }
         (Role::Park { t, ep }, Pc::PPublish { idx, early }) =>
@@ -1189,7 +1373,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
         (Role::Park { t, .. }, Pc::PReadCap { idx, stamp }) => Pc::PSettle {
             idx,
             stamp,
-            waits: ns.load_held(a, ns.threads[t].cap),
+            waits: ns.load_cap(a, ns.threads[t].cap).receivable(p),
         },
         (Role::Park { .. }, Pc::PSettle { idx, stamp, waits }) if !p.tentative && !waits =>
         {
@@ -1278,6 +1462,8 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             {
                 return None;
             }
+            // The lock's read-modify-write.
+            ns.drain_buffer(a);
             Pc::PSlow {
                 held: (!p.recheck_cap_locked).then_some(true),
                 left: None,
@@ -1287,7 +1473,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             if p.cap_before_count || left.is_some() =>
         {
             Pc::PSlow {
-                held: Some(ns.load_held(a, ns.threads[t].cap)),
+                held: Some(ns.load_cap(a, ns.threads[t].cap).receivable(p)),
                 left,
             }
         }
@@ -1518,6 +1704,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 Pc::Done
             }
             Pc::Init
+            | Pc::PMark
             | Pc::PChoose
             | Pc::PEvict { .. }
             | Pc::PEvictLock { .. }
@@ -1559,6 +1746,9 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             | Pc::ISlot { .. }
             | Pc::IClaim { .. }
             | Pc::IUnlock { .. }
+            | Pc::XEnd
+            | Pc::XBar
+            | Pc::XFree
             | Pc::Done => unreachable!("{pc:?} is not a call's"),
         },
 
@@ -1786,30 +1976,104 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             Pc::Done
         }
 
-        // The free of cap on ep, then the drain that ends ep's receives.
+        // The free of cap on ep, then the drain that ends ep's receives when
+        // one came through cap.
         (Role::Interrupt { ep, cap }, Pc::Init) =>
         {
-            for t in 0..ns.threads.len()
+            if ns.deriv.is_some()
             {
-                let th = ns.threads[t];
-                let waits = match th.loc
-                {
-                    Loc::Slot { cpu, idx, stamp } =>
-                    {
-                        ns.slots[cpu][idx].stamp & !super::PARK_TRANSIT == stamp
-                    }
-                    Loc::Fifo => true,
-                    Loc::Running | Loc::Claimed => false,
-                };
-                if th.ep == ep && waits
-                {
-                    ns.threads[t].owed |= 1 << a;
-                }
+                return None;
             }
-            ns.store(a, Store::Freed { cap }, Order::Buffered);
-            Pc::IFence
+            if !ns.caps[cap].held
+            {
+                Pc::Done
+            }
+            else if ns.change_cap(a, cap, Store::Freed { cap }).owes_end()
+            {
+                ns.owe_waiting(a, ep);
+                Pc::IFence
+            }
+            else
+            {
+                ns.end_cap(cap);
+                Pc::Done
+            }
         }
-        (Role::Interrupt { .. }, Pc::IFence) =>
+        // The call's bar on cap, in its slot's read section, then the same
+        // drain; none when no receive came through cap, or when another call
+        // has barred it, which refuses this one.
+        (Role::Send { ep, cap }, Pc::Init) =>
+        {
+            let seen = ns.load_cap(a, cap);
+            if !seen.held
+            {
+                Pc::Done
+            }
+            else if !seen.owes_end()
+            {
+                Pc::XBar
+            }
+            else if !p.bar_drain
+            {
+                ns.drain_buffer(a);
+                ns.caps[cap].used = false;
+                ns.owe_waiting(a, ep);
+                Pc::IFence
+            }
+            else if ns.change_cap(a, cap, Store::Barred { cap }).barred
+            {
+                Pc::Done
+            }
+            else
+            {
+                ns.owe_waiting(a, ep);
+                Pc::IFence
+            }
+        }
+        (Role::Send { cap, .. }, Pc::XEnd) =>
+        {
+            ns.drain_buffer(a);
+            // A slot freed meanwhile has no bar to lift.
+            if p.bar_drain && ns.caps[cap].held
+            {
+                ns.caps[cap].used = false;
+                ns.caps[cap].barred = false;
+            }
+            // The transfer can come later, in the receiver's thread.
+            ns.cpu_owner[cpu] = None;
+            ns.agents[a].pc = Pc::XBar;
+            return Some(ns);
+        }
+        (Role::Send { cap, .. }, Pc::XBar) =>
+        {
+            if ns.deriv.is_some()
+            {
+                return None;
+            }
+            ns.drain_buffer(a);
+            let seen = ns.caps[cap];
+            if !seen.held || seen.owes_end()
+            {
+                // Refused; the bar set beside another's stays that one's, and
+                // one set here is lifted under the same lock hold.
+                Pc::Done
+            }
+            else
+            {
+                ns.caps[cap].barred = p.bar_transfer;
+                ns.deriv = Some(a);
+                Pc::XFree
+            }
+        }
+        (Role::Send { cap, .. }, Pc::XFree) =>
+        {
+            ns.drain_buffer(a);
+            ns.caps[cap].held = false;
+            ns.end_cap(cap);
+            ns.deriv = None;
+            Pc::Done
+        }
+        (Role::Interrupt { .. } | Role::Send { .. }, Pc::IFence) =>
         {
             if p.free_fence
             {
@@ -1819,7 +2083,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 at: At::Slots { k: 0, own: None },
             }
         }
-        (Role::Interrupt { ep, .. }, Pc::ILock { at }) =>
+        (Role::Interrupt { ep, .. } | Role::Send { ep, .. }, Pc::ILock { at }) =>
         {
             if !ns.lock(a, ep)
             {
@@ -1828,7 +2092,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             Pc::INext { at }
         }
         (
-            Role::Interrupt { ep, .. },
+            Role::Interrupt { ep, .. } | Role::Send { ep, .. },
             Pc::INext {
                 at: At::Slots { k, own },
             },
@@ -1860,7 +2124,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 }
             }
         }
-        (Role::Interrupt { ep, .. }, Pc::ISlot { k, idx, own }) =>
+        (Role::Interrupt { ep, .. } | Role::Send { ep, .. }, Pc::ISlot { k, idx, own }) =>
         {
             let (queue, _, rec) = ns.load_slot(a, k, idx).record();
             let named = usize::from(queue) == ep + 1;
@@ -1884,7 +2148,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 }
             }
         }
-        (Role::Interrupt { ep, .. }, Pc::IClaim { k, idx, stamp, own }) =>
+        (Role::Interrupt { ep, .. } | Role::Send { ep, .. }, Pc::IClaim { k, idx, stamp, own }) =>
         {
             let (_, receiver, rec) = ns.load_slot(a, k, idx).record();
             let seen = ParkRecord { stamp, ..rec };
@@ -1900,7 +2164,7 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             }
         }
         (
-            Role::Interrupt { ep, cap },
+            role @ (Role::Interrupt { ep, cap } | Role::Send { ep, cap }),
             Pc::INext {
                 at: At::Queue { own },
             },
@@ -1922,7 +2186,11 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
             else
             {
                 ns.eps[ep].lock = None;
-                ns.ended[cap] = true;
+                let frees = matches!(role, Role::Interrupt { .. });
+                if frees
+                {
+                    ns.end_cap(cap);
+                }
                 let left = |t: &Thread| {
                     t.owed & (1 << a) != 0 && matches!(t.loc, Loc::Slot { .. } | Loc::Fifo)
                 };
@@ -1930,10 +2198,10 @@ fn step(p: Protocol, s: &State, a: usize) -> Option<State>
                 {
                     ns.fail(NOT_ENDED);
                 }
-                Pc::Done
+                if frees { Pc::Done } else { Pc::XEnd }
             }
         }
-        (Role::Interrupt { ep, .. }, Pc::IUnlock { at }) =>
+        (Role::Interrupt { ep, .. } | Role::Send { ep, .. }, Pc::IUnlock { at }) =>
         {
             // The window between two holds, which gives the CPU up.
             ns.eps[ep].lock = None;
@@ -2317,6 +2585,63 @@ fn free_against_queued_park() -> State
     .parked(1, 0, 0)
 }
 
+/// 6f: a call that carries capability 0 on E0, which has another, against a
+/// park through it, and a call on E0 once the capability has moved.
+fn send_against_park() -> State
+{
+    State::new(
+        &[(0, E0)],
+        &[
+            (Role::Park { t: 0, ep: E0 }, C0, Start::Now),
+            (Role::Send { ep: E0, cap: 0 }, C1, Start::Now),
+            (Role::Slow { ep: E0 }, C2, Start::After(1)),
+        ],
+    )
+}
+
+/// 6g: 6f with thread 1 waiting through the same capability in CPU 2's slot,
+/// so the call drains, and thread 0's park finds the capability used.
+fn send_against_used_park() -> State
+{
+    State::new(
+        &[(0, E0), (1, E0)],
+        &[
+            (Role::Park { t: 0, ep: E0 }, C0, Start::Now),
+            (Role::Send { ep: E0, cap: 0 }, C1, Start::Now),
+        ],
+    )
+    .parked(1, 2, 0)
+}
+
+/// 6h: 6g with thread 1 in the slot of the park's CPU, through capability 1,
+/// so the park takes the queue.
+fn send_against_queued_park() -> State
+{
+    State::new(
+        &[(0, E0), (1, E0)],
+        &[
+            (Role::Park { t: 0, ep: E0 }, C0, Start::Now),
+            (Role::Send { ep: E0, cap: 0 }, C1, Start::Now),
+        ],
+    )
+    .through(1, 1)
+    .parked(1, 0, 0)
+}
+
+/// 6i: a call that carries capability 0 on E0, through which thread 0 waits,
+/// against `other`, from CPU 2, on the same capability.
+fn send_against(other: Role) -> State
+{
+    State::new(
+        &[(0, E0)],
+        &[
+            (Role::Send { ep: E0, cap: 0 }, C1, Start::Now),
+            (other, C2, Start::Now),
+        ],
+    )
+    .parked(0, 0, 0)
+}
+
 /// 6e: receivers of E1 through capability 1 in the slots of CPU 0 (thread 3)
 /// and CPU 1 (X, thread 0), whose table is full with X its oldest record. The
 /// free of capability 0 on E1, from CPU 2, ends both, and between the two
@@ -2334,6 +2659,7 @@ fn free_against_eviction(frees: usize) -> State
         agents.push((Role::Interrupt { ep: E1, cap: 1 }, C0, Start::Now));
     }
     State::new(&[(0, E1), (1, E2), (2, E0), (3, E1)], &agents)
+        .used(0)
         .through(0, 1)
         .through(3, 1)
         .through(1, 2)
@@ -2637,6 +2963,78 @@ fn a_queued_receive_that_reads_no_capability_under_the_lock_is_left()
         free_against_queued_park(),
         STALE_WAITS,
     );
+}
+
+#[test]
+fn a_moved_capability_leaves_no_receive_made_through_it()
+{
+    let moved = |s: &State| s.ended[0];
+    let refused = |s: &State| s.agents[1].pc == Pc::Done && !s.ended[0];
+    for start in [
+        send_against_park,
+        send_against_used_park,
+        send_against_queued_park,
+    ]
+    {
+        holds(Protocol::KERNEL, start());
+        assert!(reaches(Protocol::KERNEL, start(), moved));
+        assert!(reaches(Protocol::KERNEL, start(), refused));
+    }
+}
+
+#[test]
+fn a_receive_or_a_transfer_that_skips_its_part_leaves_a_stale_receive()
+{
+    for (what, p) in [
+        (
+            "mark and its read",
+            Protocol {
+                mark_used: false,
+                recheck_use: false,
+                ..Protocol::KERNEL
+            },
+        ),
+        (
+            "read of the use",
+            Protocol {
+                recheck_use: false,
+                ..Protocol::KERNEL
+            },
+        ),
+        (
+            "transfer's bar",
+            Protocol {
+                bar_transfer: false,
+                ..Protocol::KERNEL
+            },
+        ),
+    ]
+    {
+        let why = explore(p, send_against_park()).map(|(why, _)| why);
+        assert!(
+            matches!(why, Some(STALE_TOOK_CALL | STALE_WAITS)),
+            "{what}: {why:?}"
+        );
+    }
+}
+
+#[test]
+fn a_free_beside_a_call_that_ends_the_receives_waits_for_none_and_leaves_none()
+{
+    for other in [
+        Role::Interrupt { ep: E0, cap: 0 },
+        Role::Send { ep: E0, cap: 0 },
+    ]
+    {
+        holds(Protocol::KERNEL, send_against(other));
+        // The use cleared before the drain hides the receive from the other.
+        let p = Protocol {
+            bar_drain: false,
+            ..Protocol::KERNEL
+        };
+        let why = explore(p, send_against(other)).map(|(why, _)| why);
+        assert_eq!(why, Some(STALE_WAITS));
+    }
 }
 
 #[test]

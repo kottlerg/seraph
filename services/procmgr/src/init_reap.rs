@@ -49,20 +49,31 @@ use death_set::DeathSet;
 use ipc::serve::Reply;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 use process_table::{CapDisposition, DeathOutcome, InitReap, Refusal, poll_within};
-use syscall_abi::{CAP_INFO_MEMORY_AVAILABLE, MSG_CAP_SLOTS_MAX};
+use syscall_abi::{
+    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES, CAP_INFO_MEMORY_SIZE,
+    MSG_CAP_SLOTS_MAX, PAGE_SIZE,
+};
 
 /// The release probe's outcome (a `procmgr_labels::INIT_REAP_PROBE_*`
 /// value), set once the reap has run, for `QUERY_INIT_REAP`. One value holds
 /// both facts the reply states, so no query sees a reap without its outcome.
 static REAPED: OnceLock<u64> = OnceLock::new();
 
-/// Wall-clock time procmgr reads the probe page for after the deletion before
-/// the probe is judged held: 500 ms. The kernel normally frees init's `CSpace`
-/// inside procmgr's `cap_delete`; a concurrent syscall pin on it defers the
-/// free to that pin's release, which the yields between reads wait out. The
-/// bound is time rather than a count of yields, so a loaded system that
-/// stretches each yield does not run it out while a pin is still releasing.
-const PROBE_SETTLE_BUDGET_NS: u64 = 500_000_000;
+/// Wall-clock time procmgr waits for the kernel to tear down each object the
+/// reap depends on, init's `AddressSpace` and its `CSpace`: 500 ms. Init sent
+/// procmgr both capabilities, so the kernel's reaper thread tears the objects
+/// down after procmgr's `cap_delete` has returned, in the order of the deletes
+/// ([core/kernel/docs/capability-internals.md § Reaper](../../../core/kernel/docs/capability-internals.md#reaper)).
+/// The bound is time rather than a count of reads, so a loaded system that
+/// stretches each pause does not run it out while the reaper is still working.
+const TEARDOWN_BUDGET_NS: u64 = 500_000_000;
+
+/// Wait between two reads of what a teardown changes: 1 ms, which leaves the
+/// CPU to the kernel's reaper.
+fn pause()
+{
+    let _ = syscall::thread_sleep(1);
+}
 
 /// An Endpoint procmgr retypes from a fresh one-page grant and moves into
 /// init's `CSpace` just before deleting its cap on that `CSpace`. Freeing the
@@ -123,15 +134,13 @@ impl ReleaseProbe
     fn settle(self, memmgr_ep: u64, ipc_buf: *mut u64) -> u64
     {
         let released = poll_within(
-            PROBE_SETTLE_BUDGET_NS,
+            TEARDOWN_BUDGET_NS,
             crate::now_ns,
             || {
                 syscall::cap_info(self.page, CAP_INFO_MEMORY_AVAILABLE)
                     .is_ok_and(|after| after > self.available_before)
             },
-            || {
-                let _ = syscall::thread_yield();
-            },
+            pause,
         );
         if released
         {
@@ -377,12 +386,12 @@ fn do_reap(state: InitReapState, memmgr_ep: u64, ipc_buf: *mut u64)
     } = state;
 
     // 1. Reap init-logd's TCB. It is `Exited` (it released on real-logd's
-    //    `HANDOVER_RELEASE` and exited); `dealloc_object` removes it from
-    //    scheduler queues and frees the slot.
+    //    `HANDOVER_RELEASE` and exited); the kernel's teardown removes it
+    //    from scheduler queues and frees its memory.
     let _ = syscall::cap_delete(logd_thread);
 
     // 2. Reap init's main thread TCB; it exited earlier in the countdown, so
-    //    the cap_delete just drives the dealloc.
+    //    the cap_delete just starts its teardown.
     let _ = syscall::cap_delete(main_thread);
 
     // 3. Destroy init's AddressSpace. Revoke first to clear any
@@ -390,24 +399,27 @@ fn do_reap(state: InitReapState, memmgr_ep: u64, ipc_buf: *mut u64)
     //    (the last one: init's CSpace moved its copy over via IPC, and
     //    on riscv64 init-logd deleted the UART Mmio cap whose mapping
     //    record also referenced the space as it exited).
-    //    `dealloc_object` for AddressSpace returns its pool donations
-    //    via `retype_free`; user-page mappings disappear at the same
-    //    moment.
+    //    The teardown returns its pool donations and ends its user-page
+    //    mappings, after the delete has returned.
     let _ = syscall::cap_revoke_all(aspace);
     let _ = syscall::cap_delete(aspace);
 
-    // 4. Donate every reclaim Memory cap to memmgr. Safe now that
-    //    init's AS is dead: no live mapping references the phys
-    //    ranges, so memmgr can reissue them without aliasing, and the
-    //    kernel, which refuses to retype a mapped page, lets their
-    //    holders retype them.
+    // 4. Donate every reclaim Memory cap to memmgr, once no mapping names
+    //    its pages: the kernel refuses to retype a mapped page, so a
+    //    range memmgr reissued earlier could fail its holder. Init is
+    //    threadless, so a wait that ran out gives nobody access to a
+    //    reissued page, and the donation goes ahead.
+    if !await_unmapped(&donate_caps)
+    {
+        std::os::seraph::log!(warn: "init-reap: init's pages are still mapped, donating them");
+    }
     let (donated_caps, donated_pages, pool_total) =
         donate_to_memmgr(memmgr_ep, &donate_caps, ipc_buf);
 
     // 5. Revoke and delete procmgr's cap on init's CSpace last. It is the
     //    last reference to that CSpace (the kernel keeps none once init
-    //    runs), so the deletion frees it and the kernel's CSpace teardown
-    //    releases the caps init still holds (described in
+    //    runs), so the deletion starts its teardown, which releases the
+    //    caps init still holds (described in
     //    `docs/process-lifecycle.md` § Init reap). The probe is placed
     //    first and read on either side of this step only, so it observes
     //    exactly this release and changes the order of nothing else.
@@ -431,6 +443,43 @@ fn do_reap(state: InitReapState, memmgr_ep: u64, ipc_buf: *mut u64)
         donated_pages,
         pool_total,
     );
+}
+
+/// Wait until no user mapping names a page of the Memory regions `caps`, for
+/// at most [`TEARDOWN_BUDGET_NS`]. A window found unmapped is not read again:
+/// nothing maps init's pages once init is threadless. Returns whether the wait
+/// ended in time.
+fn await_unmapped(caps: &[u64]) -> bool
+{
+    let mut index = 0usize;
+    let mut page = 0u64;
+    poll_within(
+        TEARDOWN_BUDGET_NS,
+        crate::now_ns,
+        || {
+            while let Some(&cap) = caps.get(index)
+            {
+                // A cap that names no Memory has no page to wait for.
+                let pages = syscall::cap_info(cap, CAP_INFO_MEMORY_SIZE).unwrap_or(0) / PAGE_SIZE;
+                let window = pages
+                    .saturating_sub(page)
+                    .min(CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES);
+                if window == 0
+                {
+                    index = index.saturating_add(1);
+                    page = 0;
+                    continue;
+                }
+                if syscall::cap_info_memory_mappings(cap, page, window).is_ok_and(|n| n != 0)
+                {
+                    return false;
+                }
+                page = page.saturating_add(window);
+            }
+            true
+        },
+        pause,
+    )
 }
 
 fn donate_to_memmgr(memmgr_ep: u64, caps: &[u64], ipc_buf: *mut u64) -> (u32, u64, u64)

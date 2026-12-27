@@ -11,7 +11,7 @@
 
 use std::fmt::Write as _;
 
-use ipc::{IpcMessage, fs_errors, fs_labels};
+use ipc::{IpcMessage, fs_errors, fs_labels, reply};
 
 /// The bytes the read asks for.
 const PEEK_LEN: u64 = 16;
@@ -52,16 +52,13 @@ fn peek(name: &str, path: &str) -> Result<Vec<u8>, String>
     let _ = syscall::cap_delete(node);
     let open = open.map_err(|code| format!("not opened: {code:#x}"))?;
     let read = read(open);
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
-    let _ = unsafe { ipc::ipc_call(open, &IpcMessage::new(fs_labels::FS_CLOSE), ipc_buf) };
-    let _ = syscall::cap_delete(open);
+    crate::bundle::close(open);
     read
 }
 
 /// `FS_READ` of [`PEEK_LEN`] bytes at offset 0 on the open `open`: the
 /// bytes the reply carries, or `refused <code>` (`u64::MAX` when the call
-/// fails or the reply's count passes its payload).
+/// fails, the reply carries a capability, or its count passes its payload).
 fn read(open: u64) -> Result<Vec<u8>, String>
 {
     let msg = IpcMessage::builder(fs_labels::FS_READ)
@@ -72,6 +69,8 @@ fn read(open: u64) -> Result<Vec<u8>, String>
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(open, &msg, ipc_buf) }
         .map_err(|_| format!("refused {:#x}", u64::MAX))?;
+    // No reply to it carries a capability; what one delivers is deleted.
+    let reply = reply::capless(&reply).map_err(|_| format!("refused {:#x}", u64::MAX))?;
     if reply.label != fs_errors::SUCCESS
     {
         return Err(format!("refused {:#x}", reply.label));

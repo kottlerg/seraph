@@ -69,11 +69,11 @@ use crate::sched::thread::{IpcThreadState, ThreadControlBlock, ThreadState};
 /// serialises every non-atomic field that changes after construction (the
 /// bare-field exception of docs/coding-standards.md § Concurrency).
 ///
-/// The state follows the 24-byte `EndpointObject` wrapper in the endpoint's
+/// The state follows the 32-byte `EndpointObject` wrapper in the endpoint's
 /// retype slot, and the endpoint's slot hints follow the state ([`hints`],
 /// [`retype_bytes`]). `repr(C)` fixes the order asserted below: the fields a
 /// call or a receive touches (`lock`, `send`, `send_nonempty`, `receivers`,
-/// and the receive queue) take bytes 24 to 55 of the slot, inside its first
+/// and the receive queue) take bytes 32 to 63 of the slot, inside its first
 /// 64-byte cache line, and the wait-set back-pointer and its index, which a
 /// call reads only when it queues, end the state.
 #[repr(C)]
@@ -97,8 +97,8 @@ pub struct EndpointState
     /// another one (a derive, copy, or move) or at creation, so once none is
     /// left no thread can receive on the endpoint again. A call or receive
     /// reads it under `lock` and fails with `NoReceiver` at zero; the release
-    /// that made it zero then drains the queues ([`end_receives`],
-    /// [`release_if_unreceivable`]).
+    /// that made it zero then drains the queues, or leaves that to the reaper
+    /// ([`end_receives`]).
     pub receivers: core::sync::atomic::AtomicU32,
     /// The blocked receivers (servers waiting for a caller).
     pub recv: RecvQueue,
@@ -135,14 +135,14 @@ unsafe impl Sync for EndpointState {}
 const FIXED_BYTES: usize = core::mem::size_of::<crate::cap::object::EndpointObject>()
     + core::mem::size_of::<EndpointState>();
 
-// Pins the layout above: the wrapper is 24 bytes, the fields a call or a
+// Pins the layout above: the wrapper is 32 bytes, the fields a call or a
 // receive touches end inside the slot's first cache line (a retype slot is
 // aligned to at least 128 bytes), and the wrapper and state fit BIN_128, so a
-// boot of up to 224 CPUs debits one 128-byte bin per endpoint.
+// boot of up to 192 CPUs debits one 128-byte bin per endpoint.
 const _: () = {
     use core::mem::{offset_of, size_of};
-    assert!(size_of::<crate::cap::object::EndpointObject>() == 24);
-    assert!(24 + offset_of!(EndpointState, recv) + size_of::<RecvQueue>() <= 64);
+    assert!(size_of::<crate::cap::object::EndpointObject>() == 32);
+    assert!(32 + offset_of!(EndpointState, recv) + size_of::<RecvQueue>() <= 64);
     assert!(offset_of!(EndpointState, wait_set) > offset_of!(EndpointState, recv));
     assert!(FIXED_BYTES <= 128);
 };
@@ -150,7 +150,7 @@ const _: () = {
 /// The raw retype debit of one endpoint on a boot of `cpu_count` CPUs: the
 /// wrapper, the state, and the slot hints, two bits per CPU
 /// ([`recv_park_hint_bytes`]). Rounded to its size class by the retype, it is
-/// one 128-byte bin up to 224 CPUs, one 512-byte bin up to 1760, and whole
+/// one 128-byte bin up to 192 CPUs, one 512-byte bin up to 1728, and whole
 /// pages above.
 pub const fn retype_bytes_for(cpu_count: usize) -> u64
 {
@@ -218,8 +218,8 @@ impl EndpointState
 
     /// Uncount a slot with the Receive right on this endpoint that is being
     /// freed, or whose dying `CSpace` releases it
-    /// ([`EndpointState::receivers`]).
-    pub fn note_receiver_released(&self)
+    /// ([`EndpointState::receivers`]). Returns whether it was the last.
+    pub fn note_receiver_released(&self) -> bool
     {
         // SeqCst: the decrement is a rendezvous access, ordered against a
         // receiver's lock-free publish (recv_park § Ordering). The close of
@@ -228,6 +228,7 @@ impl EndpointState
             .receivers
             .fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
         debug_assert!(before > 0, "EndpointState receivers underflow");
+        before == 1
     }
 
     /// Whether a capability slot with the Receive right on this endpoint is
@@ -1014,8 +1015,10 @@ pub enum RecvMiss
 /// Returns, without parking or binding a sender, [`RecvMiss::NoReceiver`] when
 /// no capability with the Receive right on the endpoint is left, and
 /// [`RecvMiss::Interrupted`] when another is but `cap`, the one this receive
-/// came through, has left its slot: the drain that ends the endpoint's
-/// receives ([`end_receives`]) may have passed already.
+/// came through, has left its slot, or a call that carries it is ending its
+/// receives or has ended them ([`NamedCap::receivable`]): the drain that ends
+/// the endpoint's receives ([`end_receives`], [`interrupt_receives`]) may have
+/// passed already.
 ///
 /// A receive that finds no caller queued publishes the server in its CPU's
 /// slot for the endpoint without the endpoint's lock, then reads
@@ -1183,18 +1186,20 @@ pub unsafe fn endpoint_recv(
 /// again, and commit the park. Returns the receive's outcome, or `None` when
 /// the receive takes the locked path: this CPU's slot for the endpoint holds a
 /// receiver already, or the reads after the publish found a caller queued, no
-/// receive right left, or `cap` gone from its slot.
+/// receive right left, or `cap` gone from its slot or its receives ended by a
+/// call that carries it ([`NamedCap::receivable`]).
 ///
 /// The server's record is tentative until those reads pass, so no call takes a
-/// receive whose capability had gone; then it is claimable, by a call on
-/// another CPU or a drain, before its park commits: such a claim deposits and wakes,
-/// the wake coalesces, and the commit refuses (`ParkCommit::RefusedWake`), so
-/// the resume reads the deposit. A commit refused for a teardown or an upcall
-/// withdraws the record; when a claimant won it first, the server commits
-/// again with the upcall ignored ([`crate::sched::commit_blocked_claimed`]),
-/// so that it resumes only at the claimant's wake, after the deposit. A timed
-/// receive's deadline is stored before the publish, so a claim clears it and
-/// the sleep-list add after the commit refuses.
+/// receive that its capability no longer covers; then it is claimable, by a
+/// call on another CPU or a drain, before its park commits: such a claim
+/// deposits and wakes, the wake coalesces, and the commit refuses
+/// (`ParkCommit::RefusedWake`), so the resume reads the deposit. A commit
+/// refused for a teardown or an upcall withdraws the record; when a claimant
+/// won it first, the server commits again with the upcall ignored
+/// ([`crate::sched::commit_blocked_claimed`]), so that it resumes only at the
+/// claimant's wake, after the deposit. A timed receive's deadline is stored
+/// before the publish, so a claim clears it and the sleep-list add after the
+/// commit refuses.
 ///
 /// # Safety
 /// `ep` is a live endpoint's state pointer with provenance over its retype
@@ -1256,7 +1261,7 @@ unsafe fn park_in_slot(
     let caller_queued = unsafe { (*ep).send_nonempty.load(SeqCst) } != 0;
     // SAFETY: as above.
     let unreceivable = unsafe { (*ep).receivers.load(SeqCst) } == 0;
-    let settled = Settle::of(|| !caller_queued && !unreceivable && cap.held());
+    let settled = Settle::of(|| !caller_queued && !unreceivable && cap.receivable());
     table.settle(index, stamp, settled);
     if settled == Settle::Retracted
     {
@@ -1534,7 +1539,7 @@ unsafe fn claim_slot_receiver_near(
 #[cfg(not(test))]
 fn receive_refused(ep: &EndpointState, cap: NamedCap<'_>) -> Option<RecvMiss>
 {
-    Refusal::of(|| cap.held(), || ep.has_receiver()).map(|refusal| match refusal
+    Refusal::of(|| cap.receivable(), || ep.has_receiver()).map(|refusal| match refusal
     {
         Refusal::NoReceiver => RecvMiss::NoReceiver,
         Refusal::Interrupted => RecvMiss::Interrupted,
@@ -1658,76 +1663,102 @@ pub unsafe fn endpoint_reply(server: *mut ThreadControlBlock) -> Option<*mut Thr
 
 // ── The end of the receives when a Receive capability goes ───────────────────
 
-/// End the receives of the endpoint whose Receive capability left its slot,
-/// `freed` being the reference that slot held; a no-op when the slot held any
-/// other capability, which costs one test.
+/// Pay what the free of a Receive capability leaves its endpoint owed, `freed`
+/// being the reference its slot held ([`FreedRef::receives`]): the end of the
+/// receives, when one may wait that came through the capability, and the
+/// release of every waiter, when it was the last with the Receive right.
+/// Returns whether the reference went to the reaper with the endpoint; the
+/// caller still owns it otherwise.
 ///
-/// Called before the release of the reference, once the caller holds no lock:
-/// by `SYS_CAP_DELETE`, by a revoke's `dealloc_revoked`, and by a move's
-/// source release (`cap::transfer::release_moved_object`). With another
-/// Receive capability left, every receive that waits on the endpoint returns
+/// A capability that no receive came through ends none, so a server that was
+/// sent one and never received through it pays nothing to pass it on or delete
+/// it, however many threads its sender keeps waiting on the endpoint.
+///
+/// Called before the release of the reference, once the caller holds no lock,
+/// by `cap::object::release_freed` and by a dying `CSpace`'s release of its
+/// slots, which owes no end: every thread bound to it was stopped first, so no
+/// receive through one of its capabilities is left. With another Receive
+/// capability left, every receive that waits on the endpoint returns
 /// `Interrupted` ([`interrupt_receives`]), whichever capability it came
-/// through, and a receiver that still holds one receives again; with none
-/// left, every waiter returns `NoReceiver` ([`release_waiters`]). A receive
-/// that resolved the capability before the free and has not parked ends the
-/// same way ([`endpoint_recv`]), so once the syscall that freed the slot
-/// returns, no receive made through that capability takes a call.
+/// through, and a receiver that still holds one receives again; with none left,
+/// every waiter returns `NoReceiver` ([`release_waiters`]). A receive that
+/// resolved the capability before the free and has not parked ends the same way
+/// ([`endpoint_recv`]), so once the syscall that freed the slot returns, no
+/// receive made through that capability takes a call. A call that carries the
+/// capability ends its receives before it sends
+/// (`syscall::ipc::end_carried_receives`), so the transfer of its message,
+/// which can run in the receiving server's thread, never owes this.
 ///
-/// A dying `CSpace`'s slots do not come here but to
-/// [`release_if_unreceivable`]: every thread bound to it was stopped first, so
-/// no receive through one of its capabilities is left to end.
+/// The waiters of a sent capability's endpoint are its sender's to choose, so
+/// the thread that frees the last Receive capability does not release them: it
+/// ends only the receives that came through the capability, and gives an
+/// endpoint that still has a waiter to the reaper ([`crate::cap::reaper`]),
+/// with the reference that keeps it live, which releases the others.
 ///
-/// The free whose decrement made `receivers` zero reads zero here, after its
-/// own decrement, so it drains the queues. A free that reads another receiver
-/// left while a second one makes the count zero ends the receives alongside
-/// that second one's drain; each waiter is claimed once, by either.
+/// The free whose decrement made `receivers` zero is one free, and reads zero
+/// here, after its own decrement, so it releases the waiters. A free that reads
+/// another receiver left while a second one makes the count zero ends the
+/// receives alongside that second one's drain; each waiter is claimed once, by
+/// either.
 ///
 /// # Safety
 /// `freed` must carry a reference the caller owns and keeps until this
-/// returns. Call with no `DERIVATION_LOCK`, `CSpace`, IPC, scheduler, or
-/// sleep-list lock held, where interrupts may be taken (the drain opens
-/// interrupt windows).
+/// returns, and gives up when this returns `true`. Call with no
+/// `DERIVATION_LOCK`, `CSpace`, IPC, scheduler, or sleep-list lock held, where
+/// interrupts may be taken (the drain opens interrupt windows).
 #[cfg(not(test))]
-pub unsafe fn end_receives(freed: FreedRef)
+pub unsafe fn end_receives(freed: FreedRef) -> bool
 {
-    if !freed.carried_receive()
-    {
-        return;
-    }
+    let owed = freed.receives();
+    debug_assert!(freed.ends_receives(), "end_receives: no end is owed");
     let obj = freed.object();
-    // SAFETY: a reference that carried the Receive right is an endpoint's,
-    // whose header is at offset 0 of its EndpointObject, live by the caller's
-    // reference.
+    // SAFETY: a reference that ends receives is an endpoint's, whose header is
+    // at offset 0 of its EndpointObject, live by the caller's reference.
     let state = unsafe { (*obj.as_ptr().cast::<crate::cap::object::EndpointObject>()).state };
     if state.is_null()
     {
-        return;
+        return false;
     }
     // A drain opens no window before its first full batch, and one syscall can
     // run many (a revoke whose batch holds capabilities on many endpoints), so
     // each is preceded by one: interrupts are masked for one batch at a time.
     crate::cap::object::interrupt_window();
+    let sent = freed.origin() == crate::cap::slot_header::Origin::Sent;
     // SAFETY: a non-null state is the endpoint's, live with it.
-    if unsafe { (*state).has_receiver() }
+    if !sent && !unsafe { (*state).has_receiver() }
     {
         // SAFETY: state is live (above); the lock preconditions are the
         // caller's.
-        unsafe { interrupt_receives(state) };
+        unsafe { release_waiters(state) };
+        return false;
     }
-    else
+    if owed.used
     {
         // SAFETY: as above.
-        unsafe { release_waiters(state) };
+        unsafe { interrupt_receives(state) };
     }
+    // SAFETY: as above.
+    if !owed.last || !unsafe { has_waiter(state) }
+    {
+        return false;
+    }
+    // SAFETY: the reference is the caller's, which gives it up with `true`; no
+    // lock is held (contract), and no Receive capability on the endpoint is
+    // left.
+    unsafe { crate::cap::reaper::hand_over(obj) };
+    true
 }
 
 /// End every receive that waited on `ep` before the caller freed a Receive
-/// capability on it: each receiver parked in a CPU's slot or queued is
-/// claimed, its park stamped `INTERRUPTED`, a timed park's sleep-list entry
-/// removed, and the receiver woken ([`RecvQueue::next_interrupted`], which
-/// says which receives that is, and why the drain ends). Queued callers stay
-/// queued. A receive through another capability that begins meanwhile may be
-/// ended too, once, and receives again.
+/// capability on it, or barred one it is about to send
+/// ([`SlotHeader::bar`](crate::cap::slot_header::SlotHeader::bar)): each
+/// receiver parked in a CPU's slot or queued is claimed, its park stamped
+/// `INTERRUPTED`, or `NO_RECEIVER` once no Receive capability on `ep` is left,
+/// as a receive that begins then fails, a timed park's sleep-list entry
+/// removed, and the receiver woken ([`RecvQueue::next_interrupted`], which says
+/// which receives that is, and why the drain ends). Queued callers stay queued. A receive through
+/// another capability that begins meanwhile may be ended too, once, and
+/// receives again.
 ///
 /// The drain holds the lock for [`super::DRAIN_BATCH_WAITERS`] receivers at a
 /// time ([`super::drain_in_batches`]), and pins and wakes each as
@@ -1742,12 +1773,12 @@ pub unsafe fn end_receives(freed: FreedRef)
 #[cfg(not(test))]
 #[cold]
 #[inline(never)]
-unsafe fn interrupt_receives(ep: *mut EndpointState)
+pub unsafe fn interrupt_receives(ep: *mut EndpointState)
 {
-    // The free's change of the slot's header, a read-modify-write that came
-    // before, is ordered by this fence before the drain's reads of the hints
-    // and the slots: a receiver those miss reads the free after its publish
-    // and withdraws (recv_park § Ordering).
+    // The free's or the bar's change of the slot's header, a read-modify-write
+    // that came before, is ordered by this fence before the drain's reads of
+    // the hints and the slots: a receiver those miss reads the change after its
+    // publish and withdraws (recv_park § Ordering).
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     // SAFETY: ep is live (contract).
     let lock = unsafe { &(*ep).lock };
@@ -1774,14 +1805,17 @@ unsafe fn interrupt_receives(ep: *mut EndpointState)
             ended.set(true);
             return;
         }
+        let disposition = if state.has_receiver()
+        {
+            crate::sched::thread::PARK_DISPOSITION_INTERRUPTED
+        }
+        else
+        {
+            crate::sched::thread::PARK_DISPOSITION_NO_RECEIVER
+        };
         // SAFETY: tcb is a valid TCB whose park episode this drain has just
         // claimed under ep.lock; this is its one stamp.
-        unsafe {
-            crate::sched::thread::stamp_park_deposit(
-                tcb,
-                crate::sched::thread::PARK_DISPOSITION_INTERRUPTED,
-            );
-        }
+        unsafe { crate::sched::thread::stamp_park_deposit(tcb, disposition) };
         // SAFETY: as above, its deposit stamped; ep.lock is held.
         unsafe { wake_drained(tcb) };
     };
@@ -1821,42 +1855,44 @@ unsafe fn wake_drained(tcb: *mut ThreadControlBlock)
     unsafe { crate::sched::enqueue_and_wake(tcb, target_cpu) };
 }
 
-/// Release the waiters of the endpoint `obj` when no capability with the
-/// Receive right on it is left ([`EndpointState::receivers`]); a no-op for
-/// any other object, or an endpoint that still has one.
-///
-/// Called by a dying `CSpace`'s release of its slots, before the release of
-/// the reference each held and after the slot was uncounted; every other free
-/// of a slot goes through [`end_receives`]. The release whose decrement made
-/// the count zero reads it here, after its own decrement, so it drains the
-/// queues ([`release_waiters`]). A later one drains, alongside it, the waiters
-/// its batches have not yet released, if any: a call or receive that reads
-/// zero under `ep.lock` queues nothing.
+/// Whether `ep`, which has no receiver left, has a waiter: read under
+/// `ep.lock`, after which none joins ([`release_waiters`]). One that a
+/// concurrent claim or withdrawal takes meanwhile may be counted.
 ///
 /// # Safety
-/// `obj` must carry a reference the caller owns. Call with no
-/// `DERIVATION_LOCK`, `CSpace`, IPC, scheduler, or sleep-list lock held, where
-/// interrupts may be taken (the drain opens interrupt windows).
+/// As for [`release_waiters`].
 #[cfg(not(test))]
-pub unsafe fn release_if_unreceivable(
-    obj: core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
-)
+unsafe fn has_waiter(ep: *mut EndpointState) -> bool
 {
-    // SAFETY: the caller's reference keeps obj live.
-    if unsafe { obj.as_ref() }.obj_type != crate::cap::object::ObjectType::Endpoint
-    {
-        return;
-    }
-    // SAFETY: an Endpoint header is at offset 0 of its EndpointObject, live by
-    // the caller's reference.
-    let state = unsafe { (*obj.as_ptr().cast::<crate::cap::object::EndpointObject>()).state };
-    // SAFETY: a non-null state is the endpoint's, live with it.
-    if state.is_null() || unsafe { (*state).has_receiver() }
-    {
-        return;
-    }
-    // SAFETY: state is live (above); the lock preconditions are the caller's.
-    unsafe { release_waiters(state) };
+    // SAFETY: ep is live (contract).
+    let lock = unsafe { &(*ep).lock };
+    // SAFETY: paired with unlock_raw below; no other lock is held (contract).
+    let saved = unsafe { lock.lock_raw() };
+    // SAFETY: ep is live and its lock is held.
+    let waits = unsafe { has_waiter_locked(ep) };
+    // SAFETY: `saved` is this hold's flags.
+    unsafe { lock.unlock_raw(saved) };
+    waits
+}
+
+/// Whether a caller or a receiver waits on `ep`, queued or published in a CPU's
+/// parked-receiver slot.
+///
+/// # Safety
+/// `ep` is a live endpoint's `EndpointObject::state` pointer, whose lock the
+/// caller holds.
+#[cfg(not(test))]
+unsafe fn has_waiter_locked(ep: *mut EndpointState) -> bool
+{
+    // SAFETY: ep names the live endpoint with provenance over its slot
+    // (contract).
+    let hints = unsafe { hints(ep) };
+    // SAFETY: ep is live and its lock is held (contract).
+    let state = unsafe { &*ep };
+    !state.send.is_empty()
+        || !state.recv.is_empty()
+        // SAFETY: as above; hints are the endpoint's.
+        || unsafe { state.recv.has_parked(hints, boot_cpu_count(), recv_parked_of) }
 }
 
 /// Release every thread queued on `ep`, which no thread can receive on
@@ -1873,7 +1909,7 @@ pub unsafe fn release_if_unreceivable(
 /// ([`RecvQueue::wait_transits`]), so the endpoint's dealloc frees nothing an
 /// evicting CPU still reaches.
 ///
-/// Run by [`end_receives`], by [`release_if_unreceivable`] and by the
+/// Run by [`end_receives`], by the reaper for an endpoint handed to it, and by the
 /// endpoint's dealloc ([`endpoint_drop`]), where no slot names the endpoint,
 /// so none with the Receive right does.
 ///
@@ -1959,14 +1995,8 @@ unsafe fn release_waiters_locked(ep: *mut EndpointState, mut saved: u64)
     // SAFETY: ep names the live endpoint with provenance over its slot
     // (contract).
     let hints = unsafe { hints(ep) };
-    let has_waiter = || {
-        // SAFETY: ep is live; ep.lock is held while the drain calls this.
-        let state = unsafe { &*ep };
-        !state.send.is_empty()
-            || !state.recv.is_empty()
-            // SAFETY: as above; hints are the endpoint's.
-            || unsafe { state.recv.has_parked(hints, boot_cpu_count(), recv_parked_of) }
-    };
+    // SAFETY: ep is live; ep.lock is held while the drain calls this.
+    let has_waiter = || unsafe { has_waiter_locked(ep) };
     // A queued fault sender (its handler never received) takes the
     // no-receiver kill outcome when woken (its copy fault fails the syscall,
     // its upcall is dropped): its resume runs the fault helper, which reads

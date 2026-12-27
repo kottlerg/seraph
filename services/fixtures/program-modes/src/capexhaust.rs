@@ -163,7 +163,7 @@ pub fn main() -> !
 
     // An Endpoint costs the kernel's raw retype debit for this boot
     // (`std::os::seraph::endpoint_retype_bytes`: wrapper, state and slot
-    // hints), served from the 128 B `BIN_128` size class up to 224 CPUs.
+    // hints), served from the 128 B `BIN_128` size class up to 192 CPUs.
     let Some(ep) = std::os::seraph::create_endpoint()
     else
     {

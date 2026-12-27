@@ -16,14 +16,19 @@
 //! total work is linear in the slots the dying `CSpace` holds, whatever was
 //! derived from them elsewhere.
 //!
+//! Ahead of the drain, the slots of device capabilities are freed one at a time
+//! ([`next_device_slot`], [`free_device_slot`]), so that the mappings and
+//! bindings made through one end while a revoke of its ancestor still reaches it.
+//!
 //! Design: [capability-internals.md](../../docs/capability-internals.md)
 //! § Teardown Drain.
 
 use core::num::NonZeroU32;
 
 use super::cspace::{CSpace, L2_SIZE};
-use super::derivation::splice_out;
-use super::slot::{CSpaceId, SlotId};
+use super::derivation::{DERIVATION_LOCK, splice_out};
+use super::freed_ref::FreedRef;
+use super::slot::{CSpaceId, CapTag, CapabilitySlot, SlotId};
 
 /// Maximum slots per `DERIVATION_LOCK` hold while draining a dying
 /// `CSpace` (mirrors `MAX_REVOKE_EDITS`), so the teardown of an arbitrarily
@@ -31,6 +36,110 @@ use super::slot::{CSpaceId, SlotId};
 /// concurrent derivation traffic never stalls behind more than a constant
 /// amount of drain work.
 pub const MAX_DRAIN_EDITS: u32 = 256;
+
+/// Close a dying `CSpace` to IPC capability transfer
+/// ([`CSpace::set_draining`]): from the return on, no capability is put into it,
+/// and every slot can only be emptied.
+///
+/// # Safety
+/// `cs_ptr` is a valid `CSpace` whose refcount has reached zero, every thread
+/// bound to it stopped. `DERIVATION_LOCK` is not held.
+pub unsafe fn close_dying_cspace(cs_ptr: *mut CSpace)
+{
+    // A transfer reads the mark under this lock, so one that missed it has
+    // moved its capabilities before the hold.
+    DERIVATION_LOCK.write_lock();
+    // SAFETY: cs_ptr is valid (contract).
+    unsafe { &*cs_ptr }.set_draining();
+    DERIVATION_LOCK.write_unlock();
+}
+
+/// The slot count of `cs`. Leaves are contiguous behind the grow cursor, so the
+/// leaf count bounds the slot range exactly. `MAX_SLOTS_STRUCTURAL` fits a slot
+/// index, so the conversion never fails.
+fn slot_count(cs: &CSpace) -> u32
+{
+    u32::try_from(cs.leaf_count().saturating_mul(L2_SIZE)).unwrap_or(u32::MAX)
+}
+
+/// Whether `slot` holds a capability whose object records mappings or
+/// bindings made through it.
+fn names_device(slot: &CapabilitySlot) -> bool
+{
+    matches!(
+        slot.tag(),
+        CapTag::Mmio | CapTag::IoPort | CapTag::Interrupt
+    )
+}
+
+/// The next slot of `cs` from `cursor` on, which starts at 0, that holds a
+/// device capability (`Mmio`, `IoPort`, `Interrupt`); `None` when no more does.
+/// `leaf` runs before each leaf the scan enters, with no lock held. In a closed
+/// `CSpace` ([`close_dying_cspace`]) a slot the scan passed never holds one
+/// again; one it returns can be emptied by a revoke until
+/// [`free_device_slot`] takes it.
+pub fn next_device_slot(cs: &CSpace, cursor: &mut u32, mut leaf: impl FnMut())
+-> Option<NonZeroU32>
+{
+    let end = slot_count(cs);
+    while *cursor < end
+    {
+        let from = *cursor as usize;
+        let (page, first) = (from / L2_SIZE, from % L2_SIZE);
+        if first == 0
+        {
+            leaf();
+        }
+        let left = cs.leaf_slots(page).get(first..).unwrap_or_default();
+        // A leaf is far shorter than a `u32` counts.
+        let passed = |slots: usize| cursor.saturating_add(slots as u32);
+        let Some(at) = left.iter().position(names_device)
+        else
+        {
+            *cursor = passed(L2_SIZE.saturating_sub(first));
+            continue;
+        };
+        let found = passed(at);
+        *cursor = found.saturating_add(1);
+        if let Some(found) = NonZeroU32::new(found)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Free slot `index` of a dying `CSpace`, as a delete does: its children take
+/// its place in the forest, and the reference it held is the caller's to
+/// release. `None` when a revoke freed it first.
+///
+/// # Safety
+/// `cs_ptr` is a valid `CSpace` closed by [`close_dying_cspace`], whose
+/// registry entry (`dying_id`, `dying_epoch`) is live, and
+/// [`next_device_slot`] returned `index`. `DERIVATION_LOCK` is not held.
+pub unsafe fn free_device_slot(
+    cs_ptr: *mut CSpace,
+    dying_id: CSpaceId,
+    dying_epoch: u32,
+    index: NonZeroU32,
+) -> Option<FreedRef>
+{
+    // SAFETY: cs_ptr is valid (contract).
+    let cs = unsafe { &*cs_ptr };
+    DERIVATION_LOCK.write_lock();
+    let freed = cs
+        .slot(index.get())
+        .filter(|slot| names_device(slot))
+        .and_then(|slot| {
+            let node = SlotId::with_epoch(dying_id, dying_epoch, index);
+            // SAFETY: DERIVATION_LOCK held; slot is the occupied slot node
+            // names.
+            let _ = unsafe { splice_out(node, slot) };
+            cs.free_found(index, slot)
+        });
+    DERIVATION_LOCK.write_unlock();
+    freed
+}
 
 /// Drain one batch of a dying `CSpace`'s derivation state: the next
 /// [`MAX_DRAIN_EDITS`] slots from `cursor` on, which the caller starts at 0
@@ -87,10 +196,7 @@ pub(super) unsafe fn drain_batch(
     // SAFETY: caller contract: cs_ptr is valid.
     let cs = unsafe { &*cs_ptr };
     cs.set_draining();
-    // Leaves are contiguous behind the grow cursor, so the leaf count bounds
-    // the slot range exactly. `MAX_SLOTS_STRUCTURAL` fits a slot index, so the
-    // conversion never fails.
-    let slot_count = u32::try_from(cs.leaf_count().saturating_mul(L2_SIZE)).unwrap_or(u32::MAX);
+    let slot_count = slot_count(cs);
     let end = cursor.saturating_add(budget).min(slot_count);
     // Most slots of a small CSpace are empty.
     let linked = |index: NonZeroU32| {
@@ -123,7 +229,7 @@ mod tests
         BatchStatus, DERIVATION_LOCK, link_child, resolve_slot, revoke_subtree_batch,
     };
     use crate::cap::registry_epoch;
-    use crate::cap::slot::CapabilitySlot;
+    use crate::cap::slot::Rights;
 
     /// More drain calls than any test needs: a drain that has not finished by
     /// then does not terminate.
@@ -195,10 +301,10 @@ mod tests
         linked
     }
 
-    fn slot_count(cs: *mut CSpace) -> usize
+    fn slots_of(cs: *mut CSpace) -> usize
     {
         // SAFETY: single-threaded test ownership of the leaked CSpace.
-        (unsafe { (*cs).leaf_count() }) * L2_SIZE
+        slot_count(unsafe { &*cs }) as usize
     }
 
     // Defect guarded: a drain that detaches a dying slot's children into
@@ -226,7 +332,7 @@ mod tests
 
         assert_eq!(
             calls,
-            Some(slot_count(d_cs).div_ceil(MAX_DRAIN_EDITS as usize)),
+            Some(slots_of(d_cs).div_ceil(MAX_DRAIN_EDITS as usize)),
             "the holds follow from the dying CSpace's slots alone"
         );
         let mut under = children(a).expect("a's list is sound");
@@ -497,5 +603,81 @@ mod tests
         assert!(!after, "a draining CSpace resolves to nothing for IPC");
         assert!(registered, "the drain, delete and revoke still resolve it");
         crate::cap::unregister_cspace(ID_D);
+    }
+
+    // Defect guarded: a device capability of a dying CSpace out of its
+    // ancestor's reach before its own free: here the revoke that runs while the
+    // scan stands between two of them frees the rest. And a pass that takes
+    // another type's slot, frees one the revoke has freed, or loses the child
+    // of one it frees.
+    #[test]
+    fn a_dying_cspaces_device_capabilities_stay_revocable_until_each_is_freed()
+    {
+        const ID_F: CSpaceId = 3390;
+        const ID_D: CSpaceId = 3391;
+        let f_cs = mk_registered_cspace(ID_F);
+        let d_cs = mk_registered_cspace(ID_D);
+        // SAFETY: single-threaded test ownership of the leaked CSpace.
+        let dying = unsafe { &*d_cs };
+        let device = |tag| {
+            let object = core::ptr::NonNull::dangling();
+            SlotId::current(
+                ID_D,
+                dying.insert_cap(tag, Rights::NONE, 0, object).unwrap(),
+            )
+        };
+        let anc = occupy(f_cs, ID_F);
+        let other = occupy(d_cs, ID_D);
+        let first = device(CapTag::Mmio);
+        // A second leaf, so the scan crosses one.
+        let filler = occupy_many(d_cs, ID_D, L2_SIZE);
+        let second = device(CapTag::IoPort);
+        let third = device(CapTag::Interrupt);
+        let child = occupy(f_cs, ID_F);
+        assert!(link_all(&[
+            (anc, first),
+            (anc, second),
+            (anc, third),
+            (first, child),
+        ]));
+        let epoch = registry_epoch(ID_D);
+        // SAFETY: the test CSpace is unshared.
+        unsafe { close_dying_cspace(d_cs) };
+        assert!(dying.is_draining());
+
+        let mut cursor = 0;
+        let mut leaves = 0;
+        let found = next_device_slot(dying, &mut cursor, || leaves += 1);
+        assert_eq!(found, Some(first.index));
+        // SAFETY: closed above; the index came from the scan.
+        let freed = unsafe { free_device_slot(d_cs, ID_D, epoch, first.index) };
+        assert!(freed.is_some(), "the scan's slot is freed once");
+        // SAFETY: as above.
+        let again = unsafe { free_device_slot(d_cs, ID_D, epoch, first.index) };
+        assert_eq!(again, None, "a freed slot has nothing to release");
+        assert!(!live(first));
+        assert_eq!(
+            parent(child),
+            Some(anc),
+            "its child stays under the ancestor"
+        );
+
+        let found = next_device_slot(dying, &mut cursor, || leaves += 1);
+        assert_eq!(found, Some(second.index));
+        // The ancestor's revoke runs before the found slot is freed.
+        let (count, status) = locked(|| {
+            // SAFETY: DERIVATION_LOCK held; anc is live.
+            let (objects, status) = unsafe { revoke_subtree_batch(anc) };
+            (objects.len(), status)
+        });
+        assert_eq!((count, status), (3, BatchStatus::Cleared));
+        // SAFETY: as above.
+        let late = unsafe { free_device_slot(d_cs, ID_D, epoch, second.index) };
+        assert_eq!(late, None, "the revoke's free is not repeated");
+        assert_eq!(next_device_slot(dying, &mut cursor, || leaves += 1), None);
+        assert_eq!(leaves, slots_of(d_cs) / L2_SIZE, "one call a leaf");
+        assert!(live(other) && filler.iter().all(|&s| live(s)));
+        crate::cap::unregister_cspace(ID_D);
+        crate::cap::unregister_cspace(ID_F);
     }
 }

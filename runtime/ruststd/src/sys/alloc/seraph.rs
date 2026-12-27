@@ -898,7 +898,7 @@ pub fn heap_in_regions() -> bool {
 // request from blocking a 128-byte request that could otherwise have been
 // served from the same slab without refresh. Page-aligned requests bypass
 // the cache — every retype consumes ≥ 1 page — except an Endpoint's: its
-// class follows the boot's CPU count and is page-sized above 1760 CPUs, and a
+// class follows the boot's CPU count and is page-sized above 1728 CPUs, and a
 // third pool serves it then, so endpoints made and deleted per unit of work
 // reuse the pool's pages at every class instead of each drawing a dedicated
 // grant that deleting the endpoint leaves charged to the process.
@@ -949,15 +949,15 @@ const fn empty_slab() -> ObjectSlab {
 }
 
 /// Slab serving sub-page requests `<= 128 B` (Notification, and Endpoint up to
-/// 224 CPUs).
+/// 192 CPUs).
 // restore: rebound
 static SLAB_BIN_128: ObjectSlab = empty_slab();
 /// Slab serving sub-page requests `> 128 B && <= 512 B` (WaitSet, and Endpoint
-/// from 225 to 1760 CPUs).
+/// from 193 to 1728 CPUs).
 // restore: rebound
 static SLAB_BIN_512: ObjectSlab = empty_slab();
 /// Slab serving Endpoints when the boot's endpoint debit is page-sized
-/// (above 1760 CPUs; [`create_endpoint`]).
+/// (above 1728 CPUs; [`create_endpoint`]).
 // restore: rebound
 static SLAB_ENDPOINT_PAGES: ObjectSlab = empty_slab();
 
@@ -1569,7 +1569,7 @@ pub fn endpoint_retype_bytes() -> Option<u64> {
 /// Create one Endpoint out of the slab machinery: `cap_create_endpoint` with
 /// [`endpoint_retype_bytes`] rounded to its class, from a pool at every class.
 /// A sub-page class takes [`object_slab_retype`]'s pool; a page-sized one
-/// (above 1760 CPUs) takes [`SLAB_ENDPOINT_PAGES`], so an endpoint deleted
+/// (above 1728 CPUs) takes [`SLAB_ENDPOINT_PAGES`], so an endpoint deleted
 /// mid-life gives its page back to the pool as a sub-page one does, rather
 /// than leaving a dedicated grant charged to the process. Returns the new
 /// endpoint's cap slot, which holds every endpoint right; `None` if the debit

@@ -1042,7 +1042,7 @@ unsafe fn source_is_ready(source_ptr: *mut u8, tag: WaitSetSourceTag) -> bool
     use core::sync::atomic::Ordering;
     #[expect(
         clippy::cast_ptr_alignment,
-        reason = "each source_ptr addresses a ConcreteType constructed 24 B (the wrapper size) \
+        reason = "each source_ptr addresses a ConcreteType constructed a wrapper (24 B or 32 B) \
                   past a size-class-aligned retype slot base, so it is 8-aligned, which covers \
                   align_of::<ConcreteType>(). The casts below restore that type"
     )]
@@ -1082,7 +1082,7 @@ unsafe fn source_is_ready(source_ptr: *mut u8, tag: WaitSetSourceTag) -> bool
 #[cfg(not(test))]
 #[expect(
     clippy::cast_ptr_alignment,
-    reason = "each source_ptr addresses a ConcreteType constructed 24 B (the wrapper size) past a \
+    reason = "each source_ptr addresses a ConcreteType constructed a wrapper (24 B or 32 B) past a \
               size-class-aligned retype slot base, so it is 8-aligned, which covers \
               align_of::<ConcreteType>(). The casts below restore that type"
 )]
@@ -1123,7 +1123,7 @@ unsafe fn member_source_lock(
 #[cfg(not(test))]
 #[expect(
     clippy::cast_ptr_alignment,
-    reason = "each source_ptr addresses a ConcreteType constructed 24 B (the wrapper size) past a \
+    reason = "each source_ptr addresses a ConcreteType constructed a wrapper (24 B or 32 B) past a \
               size-class-aligned retype slot base, so it is 8-aligned, which covers \
               align_of::<ConcreteType>(). The casts below restore that type"
 )]
@@ -1166,7 +1166,7 @@ unsafe fn back_pointer(source_ptr: *mut u8, tag: WaitSetSourceTag) -> (*mut u8, 
 #[cfg(not(test))]
 #[expect(
     clippy::cast_ptr_alignment,
-    reason = "each source_ptr addresses a ConcreteType constructed 24 B (the wrapper size) past a \
+    reason = "each source_ptr addresses a ConcreteType constructed a wrapper (24 B or 32 B) past a \
               size-class-aligned retype slot base, so it is 8-aligned, which covers \
               align_of::<ConcreteType>(). The casts below restore that type"
 )]

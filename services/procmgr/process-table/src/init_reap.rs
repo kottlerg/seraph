@@ -224,8 +224,8 @@ impl<T> Default for InitReap<T>
 ///
 /// The bound is wall-clock time, not a count of tries, so a loaded system
 /// that stretches each pause does not exhaust it early; the first try always
-/// runs, whatever the budget. procmgr's init reap waits out the release of
-/// init's `CSpace` with it.
+/// runs, whatever the budget. procmgr's init reap waits out the
+/// teardown of init's `AddressSpace` and `CSpace` with it.
 pub fn poll_within(
     budget_ns: u64,
     mut now_ns: impl FnMut() -> u64,

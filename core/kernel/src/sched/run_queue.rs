@@ -1406,15 +1406,6 @@ pub struct PerCpuScheduler
     /// Ceiling-Sized Arrays.
     saved_lock_flags: AtomicU64,
 
-    /// Head of this CPU's deferred reclaim stack (#341): objects whose free
-    /// `crate::cap::object::push_deferred_reclaim` defers (its rustdoc lists the
-    /// producers: self-teardowns and `cap::object::release_ref`),
-    /// completed later by `crate::cap::object::drain_deferred_reclaim`. Typed
-    /// opaquely (`*mut u8`, really `*mut cap::object::KernelObjectHeader`) to
-    /// avoid a sched→cap layering edge; the object module owns the cast and the
-    /// per-type intrusive link field.
-    pub deferred_reclaim_head: AtomicPtr<u8>,
-
     /// This CPU's `PerCpuData::return_work` word, in which a link that leaves
     /// a queued thread outranking the running one posts
     /// `percpu::return_work::PREEMPT` ([`post_preempt`](Self::post_preempt)).
@@ -1519,7 +1510,6 @@ impl PerCpuScheduler
             balance_cursor: AtomicUsize::new(0),
             wake_cursor: AtomicUsize::new(0),
             saved_lock_flags: AtomicU64::new(0),
-            deferred_reclaim_head: AtomicPtr::new(core::ptr::null_mut()),
             return_work: AtomicPtr::new(core::ptr::null_mut()),
             displace: AtomicPtr::new(core::ptr::null_mut()),
             slice_owed: AtomicPtr::new(core::ptr::null_mut()),

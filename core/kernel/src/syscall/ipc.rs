@@ -34,6 +34,10 @@ use crate::cap::CSpace;
 #[cfg(not(test))]
 use crate::cap::slot::{CapTag, EpRights, EqRights, NtfRights, WsRights};
 #[cfg(not(test))]
+use crate::cap::slot_header::SlotHeader;
+#[cfg(not(test))]
+use crate::cap::transfer::MoveKind;
+#[cfg(not(test))]
 use crate::ipc::message::Message;
 #[cfg(not(test))]
 use crate::mm::user_span::UserPage;
@@ -275,16 +279,21 @@ fn prevalidate_transfer_slots(cs: &CSpace, handles: &[u64]) -> Result<(), Syscal
 /// can be freed, or gain an in-flight pin, before the transfer);
 /// `transfer_caps` repeats both under the lock it moves under.
 ///
+/// Returns whether one of them is a Receive capability that a receive came
+/// through, whose receives a call ends before it sends
+/// ([`end_carried_receives`]).
+///
 /// # Safety
 ///
 /// `cs` must be the running thread's bound, live `CSpace`, in syscall context
 /// with interrupts disabled and no `CSpace` lock or `DERIVATION_LOCK` held.
 #[cfg(not(test))]
-unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<(), SyscallError>
+unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<bool, SyscallError>
 {
     // SAFETY: caller contract: cs is the running thread's live CSpace.
     let cs = unsafe { &*cs };
     prevalidate_transfer_slots(cs, handles)?;
+    let mut received_through = false;
     for &handle in handles
     {
         let slot = cs
@@ -294,6 +303,7 @@ unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<()
         let word = cs
             .enter_slot(slot, generation)
             .ok_or(SyscallError::InvalidCapability)?;
+        received_through |= word.owes_end();
         let at_limit = slot
             .object_for(word, generation)
             // SAFETY: inside the slot's read section, so the slot keeps its
@@ -304,6 +314,75 @@ unsafe fn prevalidate_sender_caps(cs: *mut CSpace, handles: &[u64]) -> Result<()
         {
             return Err(SyscallError::QuotaExceeded);
         }
+    }
+    Ok(received_through)
+}
+
+/// End, in the caller's thread, the receives made through the Receive
+/// capabilities among the `handles` its call is about to send
+/// ([`interrupt_receives`](crate::ipc::endpoint::interrupt_receives)), so that
+/// their transfer, which the receiving server's thread may run, ends none:
+/// the client pays for the threads it kept waiting, and the server for none.
+///
+/// Every capability is barred before the first drain, so a refused call has
+/// interrupted no thread. The bar stays for the whole drain: a sibling's
+/// transfer or free of the capability meanwhile finds it, and refuses the
+/// message or ends the receives itself, and a receive made meanwhile returns
+/// `Interrupted` (`cap::slot_header` § Which receives a Receive capability
+/// owes an end).
+///
+/// Runs once the call's other checks have passed and before the caller's park
+/// episode opens, since it opens interrupt windows.
+///
+/// # Errors
+/// `InvalidState` while another call that carries one of the capabilities ends
+/// its receives. Transient, as for a slot a revoke has pinned.
+///
+/// # Safety
+/// `cspace` must be the running thread's bound, live `CSpace`, in syscall
+/// context with interrupts disabled and no lock held.
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+unsafe fn end_carried_receives(cspace: *mut CSpace, handles: &[u64]) -> Result<(), SyscallError>
+{
+    // SAFETY: the running thread's live CSpace (contract).
+    let cs = unsafe { &*cspace };
+    let mut barred = [const { None }; MSG_CAP_SLOTS_MAX];
+    for (i, (&handle, pin)) in handles.iter().zip(barred.iter_mut()).enumerate()
+    {
+        // SAFETY: the contract, which is the lookup's.
+        match unsafe { super::bar_used_receiver(cspace, handle) }
+        {
+            Ok(barred) => *pin = barred,
+            Err(refusal) =>
+            {
+                for (&handle, _) in handles
+                    .iter()
+                    .zip(&barred)
+                    .take(i)
+                    .filter(|(_, p)| p.is_some())
+                {
+                    cs.with_header(handle, SlotHeader::unbar);
+                }
+                return Err(refusal);
+            }
+        }
+    }
+    for (&handle, pin) in handles.iter().zip(&barred)
+    {
+        let Some(obj) = pin.as_ref().and_then(|pin| pin.object)
+        else
+        {
+            continue;
+        };
+        // SAFETY: the pin keeps the endpoint live, whose wrapper holds its
+        // header first; its state is set at creation and never changes.
+        let ep = unsafe { (*obj.as_ptr().cast::<crate::cap::object::EndpointObject>()).state };
+        // SAFETY: ep is the pinned endpoint's state; syscall context with no
+        // lock held (contract).
+        unsafe { crate::ipc::endpoint::interrupt_receives(ep) };
+        cs.with_header(handle, SlotHeader::end_use);
     }
     Ok(())
 }
@@ -377,6 +456,10 @@ impl Drop for ReceiverPin
 /// One `DERIVATION_LOCK` hold of [`transfer_caps`]: resolve both `CSpace`s,
 /// validate every source slot, and move every cap, into the slots of
 /// `permits` or, when that is `None`, of permits taken here without a grow.
+/// `kind` says whose message it is ([`MoveKind::Call`] or
+/// [`MoveKind::Reply`]). A call's Receive capabilities are barred last, once
+/// nothing else can refuse the message or put its move off, so a hold that
+/// moves nothing leaves none barred.
 ///
 /// The handles carry the sender's generation, so a stale, recycled handle is
 /// rejected rather than transmitting the slot's current occupant (#349). The
@@ -391,6 +474,7 @@ impl Drop for ReceiverPin
 /// `CSpace` that `dst` names, which the caller pins.
 #[cfg(not(test))]
 unsafe fn transfer_in_one_hold(
+    kind: MoveKind,
     src: crate::cap::CSpaceIdentity,
     src_handles: &[u64],
     dst: crate::cap::CSpaceIdentity,
@@ -399,7 +483,7 @@ unsafe fn transfer_in_one_hold(
     releases: &mut SourceRefs,
 ) -> Result<HoldOutcome, SyscallError>
 {
-    use crate::cap::transfer::{DestRef, check_transfer_ref_limits, move_cap};
+    use crate::cap::transfer::{bar_receives, check_transfer_ref_limits, move_cap};
 
     crate::cap::DERIVATION_LOCK.write_lock();
     let settled = (|| {
@@ -421,14 +505,20 @@ unsafe fn transfer_in_one_hold(
                 .ok_or(SyscallError::InvalidCapability);
         };
 
+        if kind == MoveKind::Call
+        {
+            // SAFETY: DERIVATION_LOCK is held, and every handle moves below.
+            unsafe { bar_receives(src_ref, src_handles) }?;
+        }
+
         // `src_handles` holds at most MSG_CAP_SLOTS_MAX handles, so each has
         // its entry in the two per-cap arrays, and its permit.
         let per_cap = dst_handles_out.iter_mut().zip(releases.iter_mut());
         for ((&src_handle, permit), (out, release)) in src_handles.iter().zip(permits).zip(per_cap)
         {
             // SAFETY: DERIVATION_LOCK is held; both CSpaces were resolved
-            // through the registry under it.
-            let moved = unsafe { move_cap(src_cspace, src_handle, permit, DestRef::Prechecked) };
+            // through the registry under it; a call's were barred above.
+            let moved = unsafe { move_cap(src_cspace, src_handle, permit, kind) };
             // The validation above passed and every destination slot is held,
             // so no move fails in correct operation.
             debug_assert!(moved.is_ok(), "a move failed after its validation");
@@ -449,7 +539,10 @@ unsafe fn transfer_in_one_hold(
 /// flight on it (`CapabilitySlot::pinned`), names
 /// an object whose reference count is at `REF_COUNT_LIMIT` (`QuotaExceeded`),
 /// or the destination is full and cannot grow, returns an error and no caps
-/// are transferred.
+/// are transferred. So does a call's message that carries a Receive capability
+/// a receive came through since the call ended its receives
+/// ([`bar_receives`](crate::cap::transfer::bar_receives), `InvalidState`):
+/// the receives are the sender's to end, not the receiver's.
 /// Validation and every move run under one
 /// `DERIVATION_LOCK` hold with both `CSpace`s resolved through the registry from
 /// the identities the caller copied out of each thread while it was live
@@ -472,18 +565,17 @@ unsafe fn transfer_in_one_hold(
 /// # Safety
 /// Syscall context with interrupts disabled and no lock held: the lock is
 /// taken here, and each freed source slot's reference is dropped
-/// through `release_moved_object`, whose contract excludes every lock it
+/// through `cap::object::release_freed`, whose contract excludes every lock it
 /// names.
 #[cfg(not(test))]
 unsafe fn transfer_caps(
+    kind: MoveKind,
     src: crate::cap::CSpaceIdentity,
     src_handles: &[u64],
     dst: crate::cap::CSpaceIdentity,
     dst_handles_out: &mut [u64; MSG_CAP_SLOTS_MAX],
 ) -> Result<usize, SyscallError>
 {
-    use crate::cap::transfer::release_moved_object;
-
     let src_handles = leading(src_handles, MSG_CAP_SLOTS_MAX);
     let cap_count = src_handles.len();
     if cap_count == 0
@@ -494,7 +586,15 @@ unsafe fn transfer_caps(
     let mut releases: SourceRefs = [None; MSG_CAP_SLOTS_MAX];
     // SAFETY: this function's contract; no permits are passed.
     let first = unsafe {
-        transfer_in_one_hold(src, src_handles, dst, None, dst_handles_out, &mut releases)
+        transfer_in_one_hold(
+            kind,
+            src,
+            src_handles,
+            dst,
+            None,
+            dst_handles_out,
+            &mut releases,
+        )
     }?;
     if let HoldOutcome::Short(receiver) = first
     {
@@ -503,6 +603,7 @@ unsafe fn transfer_caps(
         // `receiver` pins, which `dst` named in the first hold.
         let second = unsafe {
             transfer_in_one_hold(
+                kind,
                 src,
                 src_handles,
                 dst,
@@ -522,7 +623,7 @@ unsafe fn transfer_caps(
         // SAFETY: each is a freed source slot's reference; syscall context
         // with no lock held (`DERIVATION_LOCK` was released above; the caller
         // holds none, per this function's contract).
-        unsafe { release_moved_object(*freed) };
+        unsafe { crate::cap::object::release_freed(*freed) };
     }
 
     Ok(cap_count)
@@ -542,6 +643,7 @@ unsafe fn transfer_caps(
 /// `wake_in_flight` pin keeps. [`transfer_caps`]'s contract holds.
 #[cfg(not(test))]
 unsafe fn transfer_caps_between_threads(
+    kind: MoveKind,
     src_tcb: *const crate::sched::thread::ThreadControlBlock,
     src_handles: &[u64],
     dst_tcb: *const crate::sched::thread::ThreadControlBlock,
@@ -553,7 +655,7 @@ unsafe fn transfer_caps_between_threads(
     // SAFETY: dst_tcb is valid for the call (contract).
     let dst = unsafe { crate::cap::CSpaceIdentity::of_thread(dst_tcb) };
     // SAFETY: transfer_caps's contract holds (contract).
-    unsafe { transfer_caps(src, src_handles, dst, dst_handles_out) }
+    unsafe { transfer_caps(kind, src, src_handles, dst, dst_handles_out) }
 }
 
 /// Move the caps carried by a `SYS_IPC_CALL` message from the running caller's
@@ -565,17 +667,17 @@ unsafe fn transfer_caps_between_threads(
 /// running thread) and `server_tcb` is pinned by the `wake_in_flight` claim
 /// `endpoint_call` set with its claim, under `ep.lock` or, on the local claim
 /// of a receiver parked in this CPU's slot, under no lock (not yet enqueued, so
-/// it cannot run).
-/// Doing the move here keeps the server's resumed `sys_ipc_recv` off the
-/// hazardous path of re-deriving the caller from `reply_tcb`, which a concurrent
-/// `cancel_ipc_block` / `dealloc_object(Thread)` can clear to null or free. The
-/// server found worst-case headroom before blocking, and a move that finds less,
-/// since other transfers into the same `CSpace` took it, grows the `CSpace`. On
-/// failure — reachable when that growth is refused, or when a source cap goes
-/// stale or is pinned by an in-flight revoke between the send and this transfer, or its
-/// object reaches the reference ceiling meanwhile — the message is delivered without caps
-/// (the sender keeps them; the transfer fails atomically) rather than stranding the
-/// already-parked caller.
+/// it cannot run). Doing the move here keeps the server's resumed
+/// `sys_ipc_recv` off the hazardous path of re-deriving the caller from
+/// `reply_tcb`, which a concurrent `cancel_ipc_block` /
+/// `dealloc_object(Thread)` can clear to null or free. The server found
+/// worst-case headroom before blocking, and a move that finds less, since other
+/// transfers into the same `CSpace` took it, grows the `CSpace`. On failure —
+/// reachable when that growth is refused, or when a source cap goes stale, is
+/// pinned by an in-flight revoke or is received through between the send and
+/// this transfer, or its object reaches the reference ceiling meanwhile — the
+/// message is delivered without caps (the sender keeps them; the transfer fails
+/// atomically) rather than stranding the already-parked caller.
 ///
 /// # Safety
 /// `caller_tcb` must be the running thread; `server_tcb` a valid TCB pinned by
@@ -597,9 +699,16 @@ unsafe fn deliver_call_caps(
     let mut dst_handles = [0u64; MSG_CAP_SLOTS_MAX];
     // SAFETY: caller_tcb is the running caller; server_tcb a valid TCB
     // pinned by wake_in_flight; this function's caller holds no lock.
-    let transferred =
-        unsafe { transfer_caps_between_threads(caller_tcb, handles, server_tcb, &mut dst_handles) }
-            .unwrap_or(0);
+    let transferred = unsafe {
+        transfer_caps_between_threads(
+            MoveKind::Call,
+            caller_tcb,
+            handles,
+            server_tcb,
+            &mut dst_handles,
+        )
+    }
+    .unwrap_or(0);
     // SAFETY: as for the read above; finalizing its cap results is race-free.
     unsafe {
         (*server_tcb)
@@ -966,7 +1075,13 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
         let handles = leading(&handles, cap_count);
         // Fail-fast reject before blocking (see prevalidate_sender_caps).
         // SAFETY: cspace_ptr validated above; no CSpace lock is held.
-        unsafe { prevalidate_sender_caps(cspace_ptr, handles) }?;
+        let received_through = unsafe { prevalidate_sender_caps(cspace_ptr, handles) }?;
+        if received_through
+        {
+            // SAFETY: cspace_ptr validated above; no lock is held, and no park
+            // episode is open.
+            unsafe { end_carried_receives(cspace_ptr, handles) }?;
+        }
         msg.set_caps(handles);
     }
 
@@ -1162,7 +1277,7 @@ enum ReceiveOf
 /// refused), `Err(WouldBlock)` for an empty try-once, `Err(NoReceiver)` when
 /// no capability with the Receive right on the endpoint is left, and
 /// `Err(Interrupted)` when one is but `cap`, the one the syscall resolved, has
-/// left its slot.
+/// left its slot or a call that carries it has ended its receives.
 ///
 /// `of` names the syscall the receive belongs to; whether it is
 /// `SYS_IPC_REPLY_RECV` is recorded in `tcb`'s `serves_reply_recv` before
@@ -1243,9 +1358,9 @@ unsafe fn receive_on(
 /// cap-slot pre-allocation pass. A try-once receive releases it only when it
 /// binds the next caller, and an empty one leaves it bound.
 /// Fails with `Interrupted`, at once or when parked, when a capability with the
-/// Receive right on the endpoint leaves its slot by a delete, a revoke or a
-/// move, the caller's own or another's, and with `NoReceiver` when it was the
-/// last one.
+/// Receive right on the endpoint that a receive came through leaves its slot by
+/// a delete, a revoke or a move, or is sent in a call, the caller's own or
+/// another's, and with `NoReceiver` when the last one leaves its slot.
 /// Blocks server until a caller sends. On return, the message label, badge,
 /// and delivered count word (`syscall::ipc_delivered_counts`) are in the
 /// return registers, and the data words in the server's message registers or
@@ -1307,8 +1422,8 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
         //
         // Transfer caps from caller to server (if any). The pre-allocation
         // above makes a destination OOM unlikely but does not reserve the
-        // headroom. A failure here (a source cap gone stale or pinned by an
-        // in-flight revoke, a cap's object at
+        // headroom. A failure here (a source cap gone stale, pinned by an
+        // in-flight revoke or received through since the call, a cap's object at
         // the reference ceiling, or a destination OOM) is post-commit —
         // endpoint_recv already dequeued the sender and rebound it
         // BlockedOnReply — so the message MUST still be delivered: degrade to
@@ -1326,8 +1441,8 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
     // else: No caller; server is now Blocked on recv queue. Yield.
 
     // Release the endpoint pin before parking (the pin-before-park rule of
-    // `PinnedCap`); a drain of the endpoint claims this receiver when a
-    // capability with the Receive right leaves its slot, the last or not.
+    // `PinnedCap`); a drain of the endpoint claims this receiver when its
+    // capability leaves its slot or is sent in a call.
     drop(slot);
 
     // SAFETY: tcb is the running receiver, whose receive parked it (or had its
@@ -1385,8 +1500,8 @@ unsafe fn preallocate_receive(
 /// the park's cancellation or deliver the message a waking caller deposited.
 ///
 /// # Errors
-/// `Interrupted` (an upcall cancelled the park, or a capability with the
-/// Receive right on the endpoint left its slot and others are left),
+/// `Interrupted` (an upcall cancelled the park, or the endpoint's receives were
+/// ended as its capability left its slot or was sent, and others are left),
 /// `WouldBlock` (a timed receive expired), and `NoReceiver` (the endpoint's
 /// last capability with the Receive right went).
 ///
@@ -1483,7 +1598,8 @@ unsafe fn take_bound_caps(
     let dst = unsafe { crate::cap::CSpaceIdentity::of_thread(tcb) };
     let mut dst_handles = [0u64; MSG_CAP_SLOTS_MAX];
     // SAFETY: no lock is held (contract).
-    let transferred = unsafe { transfer_caps(src, handles, dst, &mut dst_handles) }.unwrap_or(0);
+    let transferred =
+        unsafe { transfer_caps(MoveKind::Call, src, handles, dst, &mut dst_handles) }.unwrap_or(0);
     // SAFETY: as for the read above.
     unsafe { (*tcb).ipc_msg.set_caps(leading(&dst_handles, transferred)) };
 }
@@ -2130,8 +2246,9 @@ unsafe fn stage_call_reply(
     let mut dst_handles = [0u64; MSG_CAP_SLOTS_MAX];
     // SAFETY: server is the running server; caller is pinned by the claim
     // and parked BlockedOnReply; no lock is held.
-    let transferred =
-        unsafe { transfer_caps_between_threads(server, handles, caller, &mut dst_handles) }?;
+    let transferred = unsafe {
+        transfer_caps_between_threads(MoveKind::Reply, server, handles, caller, &mut dst_handles)
+    }?;
     // SAFETY: as for the read above.
     unsafe {
         (*caller)

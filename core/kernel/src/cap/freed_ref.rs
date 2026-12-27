@@ -10,87 +10,158 @@ use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 
 use super::object::KernelObjectHeader;
+use super::slot_header::Origin;
 
-/// The pointer bit that marks a reference whose slot carried the Receive right
-/// on an endpoint: an object's header is aligned beyond it.
-const CARRIED_RECEIVE: usize = 1;
+/// The pointer bit of [`Receives::used`].
+const USED: usize = 1;
+
+/// The pointer bit that marks a reference whose slot's capability was sent
+/// ([`Origin::Sent`]).
+const SENT: usize = 2;
+
+/// The pointer bit of [`Receives::last`].
+const LAST: usize = 4;
+
+/// Every mark a reference's pointer carries.
+const MARKS: usize = USED | SENT | LAST;
 
 const _: () = assert!(
-    core::mem::align_of::<KernelObjectHeader>() > CARRIED_RECEIVE,
-    "an object pointer's low bit is free"
+    core::mem::align_of::<KernelObjectHeader>() > MARKS,
+    "an object pointer's three low bits are free"
 );
 
-/// The reference a freed slot held on its object, with one fact of the slot
-/// that its release needs and that the free erased: whether it carried the
-/// Receive right on an endpoint, in which case the receives on that endpoint
-/// end before the reference goes
-/// ([`end_receives`](crate::ipc::endpoint::end_receives)).
+/// What the free of a slot leaves the endpoint it named owed. The default owes
+/// nothing: the slot held no Receive capability, or one that no receive may
+/// wait through while another is left.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Receives
+{
+    /// A receive may wait that came through the slot's capability: the receives
+    /// on the endpoint end.
+    pub used: bool,
+    /// The slot was the endpoint's last with the Receive right, so nobody can
+    /// receive on it again: its waiters fail. One free of an endpoint's slots
+    /// has this, since a count of zero receivers is final.
+    pub last: bool,
+}
+
+/// The reference a freed slot held on its object, with the facts of the slot
+/// that its release needs and that the free erased: what the endpoint it names
+/// is owed before the reference goes
+/// ([`end_receives`](crate::ipc::endpoint::end_receives)), and where the
+/// capability came from, which decides who tears down an object whose last
+/// reference this is.
 ///
 /// [`CSpace::free_slot`](super::cspace::CSpace::free_slot) returns it, and
-/// whoever freed the slot owns the reference: it calls `end_receives`, then
-/// releases [`Self::object`], once it holds no lock. A value dropped instead
-/// leaks the reference. One word, so a revoke's batch of them stays an array of
-/// words.
+/// whoever freed the slot owns the reference and releases it with
+/// [`release_freed`](super::object::release_freed) once it holds no lock. A
+/// value dropped instead leaks the reference. One word, so a revoke's batch of
+/// them stays an array of words.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
 pub struct FreedRef(NonNull<KernelObjectHeader>);
 
 impl FreedRef
 {
-    /// The reference on `object` of a slot that did not carry the Receive right
-    /// on an endpoint.
-    pub fn new(object: NonNull<KernelObjectHeader>) -> Self
+    /// The reference on `object` of a slot whose capability came from
+    /// `origin`, whose free leaves `receives` owed.
+    pub fn new(object: NonNull<KernelObjectHeader>, receives: Receives, origin: Origin) -> Self
     {
-        Self(object)
-    }
-
-    /// The reference on the endpoint `object` of a slot that carried the Receive
-    /// right on it.
-    pub fn of_receiver(object: NonNull<KernelObjectHeader>) -> Self
-    {
-        Self(object.map_addr(|addr| addr | CARRIED_RECEIVE))
+        let mark = |set, bit| if set { bit } else { 0 };
+        let marks = mark(receives.used, USED)
+            | mark(receives.last, LAST)
+            | mark(origin == Origin::Sent, SENT);
+        Self(object.map_addr(|addr| addr | marks))
     }
 
     /// The object referenced.
     pub fn object(self) -> NonNull<KernelObjectHeader>
     {
-        // A header's address less its low bit is never zero; the fallback
-        // keeps the value.
-        self.0
-            .map_addr(|addr| NonZeroUsize::new(addr.get() & !CARRIED_RECEIVE).unwrap_or(addr))
+        self.without(MARKS).0
     }
 
-    /// Whether the slot carried the Receive right on the endpoint
-    /// [`Self::object`] is.
-    pub fn carried_receive(self) -> bool
+    /// What the endpoint [`Self::object`] is owed before the reference goes.
+    pub fn receives(self) -> Receives
     {
-        self.0.addr().get() & CARRIED_RECEIVE != 0
+        Receives {
+            used: self.marked(USED),
+            last: self.marked(LAST),
+        }
+    }
+
+    /// Whether the endpoint is owed anything ([`Self::receives`]).
+    pub fn ends_receives(self) -> bool
+    {
+        self.marked(USED | LAST)
+    }
+
+    /// Where the slot's capability came from.
+    pub fn origin(self) -> Origin
+    {
+        if self.marked(SENT)
+        {
+            Origin::Sent
+        }
+        else
+        {
+            Origin::Own
+        }
+    }
+
+    /// The same reference as one of a sent capability. A move's freed source
+    /// slot is released as one, whatever its origin: the capability lives on in
+    /// the destination, so the reference is an object's last only when another
+    /// thread deleted it there meanwhile, and the mover is not to pay for that.
+    pub fn as_sent(self) -> Self
+    {
+        Self(self.0.map_addr(|addr| addr | SENT))
+    }
+
+    /// Whether the reference carries one of `marks`.
+    fn marked(self, marks: usize) -> bool
+    {
+        self.0.addr().get() & marks != 0
+    }
+
+    /// The reference less `marks`.
+    fn without(self, marks: usize) -> Self
+    {
+        // A header's address less its low bits is never zero; the fallback
+        // keeps the value.
+        Self(
+            self.0
+                .map_addr(|addr| NonZeroUsize::new(addr.get() & !marks).unwrap_or(addr)),
+        )
     }
 }
 
-/// Which references of one batch, all still held, owe their endpoint a drain
-/// ([`end_receives`](crate::ipc::endpoint::end_receives)) before their release:
-/// each that carried the Receive right, but one that names the endpoint of the
-/// last such reference before it, whose drain came after the batch had freed
-/// every slot and so ended the receives for both. References that did not
-/// carry the right change nothing, those on the same endpoint included.
+/// The references of one batch, all still held, less the ends of receives that
+/// another of them covers ([`Receives::used`]): one that names the endpoint of
+/// the last such reference before it, whose end came after the batch had freed
+/// every slot and so covers both. References that end none change nothing, those
+/// on the same endpoint included.
 ///
 /// Two references of one batch with one address name one object: the later is
 /// held until its release, so the object is not freed between them.
 #[derive(Default)]
-pub struct DrainRun(Option<FreedRef>);
+pub struct DrainRun(Option<NonNull<KernelObjectHeader>>);
 
 impl DrainRun
 {
-    /// Whether `freed`, the batch's next reference, owes a drain.
-    pub fn owes(&mut self, freed: FreedRef) -> bool
+    /// `freed`, the batch's next reference, with what its release still owes.
+    pub fn owed(&mut self, freed: FreedRef) -> FreedRef
     {
-        let owes = freed.carried_receive() && self.0 != Some(freed);
-        if owes
+        if !freed.receives().used
         {
-            self.0 = Some(freed);
+            return freed;
         }
-        owes
+        let object = Some(freed.object());
+        if self.0 == object
+        {
+            return freed.without(USED);
+        }
+        self.0 = object;
+        freed
     }
 }
 
@@ -99,47 +170,83 @@ mod tests
 {
     use super::*;
 
+    const NONE: Receives = Receives {
+        used: false,
+        last: false,
+    };
+    const USED_ONE: Receives = Receives {
+        used: true,
+        last: false,
+    };
+    const LAST_ONE: Receives = Receives {
+        used: false,
+        last: true,
+    };
+
     // Guards: a reference that loses or changes its object's address, and a
-    // mark that is lost or made up. Which slots carry the right:
-    // `cspace::tests::endpoint_receivers_follow_every_fill_and_free_with_receive`.
+    // mark that is lost or made up. Which slots owe an end:
+    // `cspace::tests::a_free_ends_the_receives_it_owes_and_no_others`.
     #[test]
-    fn a_freed_ref_keeps_its_object_and_its_mark()
+    fn a_freed_ref_keeps_its_object_and_its_marks()
     {
         let object = NonNull::<KernelObjectHeader>::dangling();
-        for (freed, carried) in [
-            (FreedRef::new(object), false),
-            (FreedRef::of_receiver(object), true),
-        ]
+        for bits in 0..8
         {
+            let receives = Receives {
+                used: bits & 1 != 0,
+                last: bits & 2 != 0,
+            };
+            let origin = if bits & 4 == 0
+            {
+                Origin::Own
+            }
+            else
+            {
+                Origin::Sent
+            };
+            let freed = FreedRef::new(object, receives, origin);
             assert_eq!(freed.object(), object);
-            assert_eq!(freed.carried_receive(), carried);
+            assert_eq!(freed.receives(), receives);
+            assert_eq!(freed.ends_receives(), receives != NONE);
+            assert_eq!(freed.origin(), origin);
+            let sent = freed.as_sent();
+            assert_eq!(sent, FreedRef::new(object, receives, Origin::Sent));
         }
     }
 
     // Guards: a revoke that drains an endpoint once for each Receive capability
-    // of a batch, when it frees another capability on it between them, so one
-    // batch masks interrupts for as many drains as its caller chose; and an
-    // endpoint drained for the first of two endpoints only.
+    // of a batch, sent or not, when it frees another capability on it between
+    // them, so one batch masks interrupts for as many drains as its caller
+    // chose; an endpoint drained for the first of two endpoints only; and the
+    // release of the last Receive capability dropped with a covered drain,
+    // which leaves the callers of a sent endpoint waiting for ever.
     #[test]
     fn a_batch_drains_an_endpoint_once_for_a_run_of_receive_capabilities()
     {
         let headers = [const { core::mem::MaybeUninit::<KernelObjectHeader>::uninit() }; 2];
         let object = |i: usize| NonNull::from(&headers[i]).cast();
-        let receive = |i| FreedRef::of_receiver(object(i));
-        let send = |i| FreedRef::new(object(i));
+        let own = |i, receives| FreedRef::new(object(i), receives, Origin::Own);
+        let sent = |i, receives| FreedRef::new(object(i), receives, Origin::Sent);
+        let used_and_last = Receives {
+            used: true,
+            last: true,
+        };
         let mut drains = DrainRun::default();
-        let owed = [
-            send(0),
-            receive(0),
-            send(0),
-            receive(0),
-            receive(1),
-            send(0),
-            receive(1),
-            receive(0),
-        ]
-        .map(|freed| drains.owes(freed));
-        assert_eq!(owed, [false, true, false, false, true, false, false, true]);
+        let batch = [
+            (own(0, NONE), own(0, NONE)),
+            (own(0, USED_ONE), own(0, USED_ONE)),
+            (own(0, NONE), own(0, NONE)),
+            (sent(0, USED_ONE), sent(0, NONE)),
+            (own(1, USED_ONE), own(1, USED_ONE)),
+            (own(0, NONE), own(0, NONE)),
+            (own(1, LAST_ONE), own(1, LAST_ONE)),
+            (sent(1, used_and_last), sent(1, LAST_ONE)),
+            (own(0, USED_ONE), own(0, USED_ONE)),
+        ];
+        for (freed, owed) in batch
+        {
+            assert_eq!(drains.owed(freed), owed);
+        }
     }
 
     // Guards: the revoke buffers' size, one word an entry, None included.

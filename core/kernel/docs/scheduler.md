@@ -1936,35 +1936,35 @@ charged to any turn: it preempts fair threads as the RT class does (§ Schedulin
 
 ### Kernel-Mode Preemption Points
 
-Syscall context is not preemptible. Syscall entry masks interrupts, and they stay masked
-for the whole syscall except in bounded preempt-disabled, interrupt-enabled windows. When
-`timer_tick` reaches a slice expiry while `percpu::preemption_disabled()` holds, it resets the slice
-and skips the switch. When a thread other than the idle thread is then queued in the running
-thread's run queue or a higher one (for a fair thread, any fair thread, whatever its level), which
-the expiry would have run, the tick records that the running thread owes the CPU
+Syscall context is not preemptible. Syscall entry masks interrupts, and they stay masked for the
+whole syscall except in bounded preempt-disabled, interrupt-enabled windows. When `timer_tick`
+reaches a slice expiry while `percpu::preemption_disabled()` holds, it resets the slice and skips
+the switch. When a thread other than the idle thread is then queued in the running thread's run
+queue or a higher one (for a fair thread, any fair thread, whatever its level), which the expiry
+would have run, the tick records that the running thread owes the CPU
 (`PerCpuScheduler::owe_expired_slice`): it names the thread in the CPU's owed slice and posts
 `PREEMPT`. With no such thread queued the expiry would have selected the running thread again, and
 nothing is owed. The thread's next return to user mode takes the debt and requeues it at its queue's
 tail (`Requeue::Always`), as the tick would have, which comes before the head requeue of a
-preemption and the requeue of a displacement (`sched::preempt_if_outranked`); a
-caller-sized syscall reads the debt at its next test between two batches and ends its entry there
-as a continuation (`syscall::long_call`): `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and
-`SYS_MEMORY_COPY`, and `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`,
-whose batches are 2 MiB pieces; the thread makes the rest of the call when it runs again
-([syscalls.md](syscalls.md) § Continued Syscalls). A thread of the
-running thread's queue queued at the expiry therefore runs when the running thread next returns to
-user mode, inside a caller-sized syscall at most one batch after the expiry; one linked just after
-an expiry waits for the next expiry. `set_running` clears the debt wherever the CPU makes a thread
-current, and taking it clears it too, so it names the running thread or none. A queued thread that
-outranks the running one is
-decided at its next return to user mode (§ Wake Preemption), and only there. A tick that finds the
-thread marked to leave likewise deschedules nothing there, and deschedules it at the first later
-tick with preemption enabled, or at the return of a caller-sized syscall that reads the mark
-between two batches. Kernel-mode preemption therefore happens only at a slice-expiry or
-marked-thread tick with preemption enabled.
-The model, the spinlock hold-time bound, and lock ordering are specified in
-[scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) (its
-numbered ordering rules and the "Lock primitive" and "Bare spin locks" paragraphs).
+preemption and the requeue of a displacement (`sched::preempt_if_outranked`); a caller-sized syscall
+reads the debt at its next test between two batches and ends its entry there as a continuation
+(`syscall::long_call`): `SYS_MEMORY_ZERO`, `SYS_MEMORY_WRITE` and `SYS_MEMORY_COPY`, and
+`SYS_MEM_MAP`, `SYS_MEM_UNMAP`, `SYS_MEM_PROTECT` and `SYS_MMIO_MAP`, whose batches are 2 MiB
+pieces; the thread makes the rest of the call when it runs again ([syscalls.md](syscalls.md) §
+Continued Syscalls). A thread of the running thread's queue queued at the expiry therefore runs when
+the running thread next returns to user mode, inside a caller-sized syscall at most one batch after
+the expiry; one linked just after an expiry waits for the next expiry. `set_running` clears the debt
+wherever the CPU makes a thread current, and taking it clears it too, so it names the running thread
+or none. A queued thread that outranks the running one is decided at its next return to user mode (§
+Wake Preemption), and only there. A tick that finds the thread marked to leave likewise deschedules
+nothing there, and deschedules it at the first later tick with preemption enabled, or at the return
+of a caller-sized syscall that reads the mark between two batches. Kernel-mode preemption therefore
+happens only at a slice-expiry or marked-thread tick with preemption enabled, and in the reaper, a
+kernel thread that has no return to user mode and makes that return's decision at each interrupt
+window of a teardown ([scheduling-internals.md](scheduling-internals.md) § Reaper Thread). The
+model, the spinlock hold-time bound, and lock ordering are specified in [scheduling-internals.md §
+Lock Hierarchy](scheduling-internals.md#lock-hierarchy) (its numbered ordering rules and the "Lock
+primitive" and "Bare spin locks" paragraphs).
 
 ---
 
@@ -2108,17 +2108,15 @@ A scheduler change keeps these, or changes the run limit's mechanism with them:
 
 Each CPU has one idle thread (priority 0) that runs when no other thread is ready.
 
-Each iteration of `idle_thread_entry` first drains this CPU's deferred-reclaim queue
-(`cap::object::drain_deferred_reclaim`) with interrupts enabled. While its run queues are empty
-and the sole-reference table still has work, it runs further drain passes
-(`cap::sole_reference::drain`), each bounded by `POST_BUDGET`
+Each iteration of `idle_thread_entry` first runs a sole-reference pass
+(`cap::sole_reference::drain`) with interrupts enabled. While its run queues are empty and the
+sole-reference table still has work, it runs further passes, each bounded by `POST_BUDGET`
 ([capability-internals.md](capability-internals.md#sole-reference-observers) § Sole-Reference
-Observers). It then masks interrupts
-and checks `has_runnable`. If the run queues hold work, it re-enables interrupts and calls
-`schedule(Requeue::Always)`, then loops. Otherwise it waits, with interrupts enabled
-atomically at the wait, until an interrupt or a waker ends the wait, and loops.
-Masking before the check means a wake IPI that lands between the check and the wait stays
-pending and ends the wait.
+Observers). It then masks interrupts and checks `has_runnable`. If the run queues hold work, it
+re-enables interrupts and calls `schedule(Requeue::Always)`, then loops. Otherwise it waits, with
+interrupts enabled atomically at the wait, until an interrupt or a waker ends the wait, and loops.
+Masking before the check means a wake IPI that lands between the check and the wait stays pending
+and ends the wait.
 
 The wait is a monitored wait on the CPU's idle wake word where every CPU has one: x86-64
 `MONITOR`/`MWAIT` (CPUID.01H:ECX.MONITOR), riscv64 Zawrs `WRS.NTO` (the bootloader's

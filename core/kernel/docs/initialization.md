@@ -316,7 +316,8 @@ address, the reason, and the span's end.
    kernel stack per CPU, above a guard page the direct map leaves unmapped and, with shadow
    stacks on, the CPU's shadow-stack pages, written
    and given the shadow-stack encoding ([memory-internals.md](memory-internals.md)
-   § Shadow-Stack Pages), watchdog ticks and breadcrumbs), the PerCpuData, APIC-ID,
+   § Shadow-Stack Pages), watchdog ticks and breadcrumbs), one more such stack for the reaper's
+   thread, the PerCpuData, APIC-ID,
    TLB-shootdown request and TLB acknowledgement-set slabs, and on x86-64 the per-AP
    GDT/TSS, IST stacks, and NMI-backtrace storage, on riscv64 each CPU's IMSIC identity
    row, sized from the IMSIC's identity count, halting when the bootloader reported no
@@ -763,7 +764,7 @@ The scratch pages and bundle layout are described in
       Phase 4):
       - Priority: IDLE_PRIORITY (lowest, reserved; never preempted)
       - Entry: arch::current::context::new_state(idle_thread_entry, stack_top, cpu_id,
-        ThreadKind::Kernel)
+        ThreadKind::Idle)
       - Idle thread entry waits in a loop (monitored wait or cpu::halt_until_interrupt(),
         scheduler.md § Idle Thread), checking for pending work before each wait
    c. Register the idle TCB as the CPU scheduler's idle and current thread and as the CPU's
@@ -994,7 +995,9 @@ calls `sched::enter()`.
    last kernel read of the `BootInfo` page (the framebuffer geometry and the boot device record for
    InitInfo in step 3c) precedes it. Entries are read by value and the pages holding the reclaim
    array are zeroed last. Emit: "reclaim scrub: zeroed N pages over M ranges"
-7. Enqueue the init TCB on the BSP's run queue at INIT_PRIORITY
+7. Build the reaper's thread and enqueue it on the BSP's run queue
+   (`sched::reaper_thread::start`; [scheduling-internals.md](scheduling-internals.md) § Reaper
+   Thread), then enqueue the init TCB there at INIT_PRIORITY, which outranks it
 8. Call sched::enter() — does not return:
    a. Dequeue the highest-priority ready thread (init), then, with interrupts disabled,
       flush the BSP's whole TLB when init's guard epoch is newer than its record

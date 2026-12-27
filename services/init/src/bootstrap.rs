@@ -224,7 +224,7 @@ fn front_pages(endpoint_class: u64, endpoints: u64, small: &[u64]) -> u64
 /// besides its own `CSpace`'s fund; it reuses the kernel-supplied
 /// `AddressSpace`/`CSpace` rather than creating its own. An endpoint takes
 /// [`crate::endpoint_retype_class`] bytes, which the boot's CPU count sizes:
-/// 128 up to 224 CPUs, 512 up to 1760, a page above. The reserve is:
+/// 128 up to 192 CPUs, 512 up to 1728, a page above. The reserve is:
 ///
 /// * [`init_cspace_fund_pages`] for the donation [`fund_own_cspace`] makes
 ///   first, page-granular,
@@ -238,7 +238,7 @@ fn front_pages(endpoint_class: u64, endpoints: u64, small: &[u64]) -> u64
 ///   without relying on the allocator reusing the slack of the pages before
 ///   them.
 ///
-/// Up to 224 CPUs each endpoint side takes one page. [`finalize_memmgr`]
+/// Up to 1728 CPUs each endpoint side takes one page. [`finalize_memmgr`]
 /// asserts the front bump never crossed this bound before forwarding the
 /// arena.
 pub(crate) fn init_retype_reserve_pages(info: &InitInfo) -> u64

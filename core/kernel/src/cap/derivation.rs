@@ -249,10 +249,9 @@ impl DerivationLock
     /// Derivation Lock).
     ///
     /// The caller holds no other lock and runs where an interrupt window may
-    /// open: syscall context, or the deferred reclaim of a syscall epilogue
-    /// or of the idle thread. The window keeps preemption disabled, so the
-    /// caller stays on its CPU; what other CPUs change meanwhile is what they
-    /// could change at any release, which the next batch revalidates.
+    /// open: syscall context, or the reaper's (`cap::reaper`), which may resume
+    /// on another CPU. What other CPUs change meanwhile is what they could
+    /// change at any release, which the next batch revalidates.
     pub fn write_unlock_between_batches(&self)
     {
         self.write_unlock();

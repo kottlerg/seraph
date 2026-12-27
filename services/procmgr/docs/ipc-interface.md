@@ -1453,12 +1453,13 @@ machine is already armed. Init proceeds to `sys_thread_exit` immediately (per
 [services/init/docs/bootstrap.md](../../init/docs/bootstrap.md#handover) § Handover). Each death-EQ
 event with `INIT_REAP_CORRELATOR` (reserved `u64::MAX`, which no 48-bit process badge equals) calls
 [`init_reap::run_reap`](../src/init_reap.rs), which counts the death and, on the second, executes
-the six-step teardown (Threads → AddressSpace → DONATE_MEMORY_CAPS → revoke and delete procmgr's
-CSpace capability, the last reference to init's CSpace, which frees it and releases the caps init
-still holds → log), whether or not `INIT_TEARDOWN_DONE` has armed the reap: a threadless init can
-send no further round. init-logd normally exits last, once real-logd's `HANDOVER_RELEASE` releases
-it; procmgr never force-stops it. If the handover never completes, init-logd serves on and init's
-caps stay held until shutdown — a benign hold, not a wedge (see the [logd handover
+the seven-step teardown (Threads → AddressSpace → wait until no mapping names the pages to donate,
+for at most 500 ms, then warn and go on → DONATE_MEMORY_CAPS → revoke and delete procmgr's CSpace
+capability, the last reference to init's CSpace, whose teardown releases the caps init still holds →
+log), whether or not `INIT_TEARDOWN_DONE` has armed the reap: a threadless init can send no further
+round. init-logd normally exits last, once real-logd's `HANDOVER_RELEASE` releases it; procmgr never
+force-stops it. If the handover never completes, init-logd serves on and init's caps stay held until
+shutdown — a benign hold, not a wedge (see the [logd handover
 protocol](../../logd/docs/handover-protocol.md) § Failure modes). The system-scope reap model is in
 [docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Init reap.
 
@@ -1479,18 +1480,17 @@ no state. Reply `SUCCESS` with:
 | `data[0]` | `1` once the reap has run, `0` before |
 | `data[1]` | The release probe's outcome: `INIT_REAP_PROBE_UNCHECKED` (0) before the reap, or when procmgr could not place the probe; `INIT_REAP_PROBE_RELEASED` (1) when deleting procmgr's CSpace capability freed init's CSpace; `INIT_REAP_PROBE_HELD` (2) when it did not |
 
-The probe is an Endpoint procmgr retypes from a one-page memmgr grant and moves
-into init's CSpace through its CSpace capability after the donation step and
-before the revoke and delete. Freeing init's CSpace releases the endpoint, whose
-bytes return to the grant, and nothing else retypes from or returns bytes to the
-grant. procmgr reads the grant's `available_bytes` before the move and again after
-the revoke and delete, re-reading with a yield between reads for up to 500 ms of
-wall-clock time (a concurrent syscall pin on init's CSpace defers its free to the
-pin's release, and a time bound outlasts a loaded scheduler that stretches each
-yield). It
-reports `RELEASED` once the value rose, and returns the page to memmgr
-(`RELEASE_MEMORY_CAPS`); otherwise it reports `HELD` and keeps the page, which the
-endpoint still backs. svctest's `init_cspace_released` phase asserts `RELEASED`.
+The probe is an Endpoint procmgr retypes from a one-page memmgr grant and moves into init's CSpace
+through its CSpace capability after the donation step and before the revoke and delete. Freeing
+init's CSpace releases the endpoint, whose bytes return to the grant, and nothing else retypes from
+or returns bytes to the grant. procmgr reads the grant's `available_bytes` before the move and again
+after the revoke and delete, re-reading with a 1 ms sleep between reads for up to 500 ms of
+wall-clock time: init sent procmgr the capability, so the kernel's reaper frees the CSpace after the
+delete has returned
+([capability-internals.md](../../../core/kernel/docs/capability-internals.md#reaper) § Reaper). It
+reports `RELEASED` once the value rose, and returns the page to memmgr (`RELEASE_MEMORY_CAPS`);
+otherwise it reports `HELD` and keeps the page, which the endpoint still backs. svctest's
+`init_cspace_released` phase asserts `RELEASED`.
 
 Two callers read it. svctest's `init_cspace_released` phase reads both words. svcmgr calls it on
 every restart of the log sink and relies on `data[0] = 1` being reported only after the reap has

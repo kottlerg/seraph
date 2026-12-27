@@ -1021,13 +1021,12 @@ Each kernel thread (the kernel-side execution context for syscall and interrupt
 handling) has a dedicated kernel stack of `KERNEL_STACK_PAGES` pages, above one guard
 page (§ Kernel Stack Guards). Two sources exist:
 
-- The idle threads' stacks come from the buddy allocator in Phase 4, one order-3 block
-  per CPU, while the buddy still holds large contiguous blocks (before the Phase 7
-  drain): the stack is the block's top `KERNEL_STACK_PAGES` pages, the guard the page
-  below it, and the pages below the guard go back to the buddy, apart from the CPU's
-  shadow-stack pages when the kernel runs on shadow stacks (§ Shadow-Stack Pages). They
-  live for the kernel's lifetime ([initialization.md](initialization.md) § Phase 4:
-  Typed-Memory Cap Surface).
+- The idle threads' stacks and the reaper's come from the buddy allocator in Phase 4, one order-3
+  block per CPU and one for the reaper, while the buddy still holds large contiguous blocks (before
+  the Phase 7 drain): the stack is the block's top `KERNEL_STACK_PAGES` pages, the guard the page
+  below it, and the pages below the guard go back to the buddy, apart from the CPU's shadow-stack
+  pages when the kernel runs on shadow stacks (§ Shadow-Stack Pages). They live for the kernel's
+  lifetime ([initialization.md](initialization.md) § Phase 4: Typed-Memory Cap Surface).
 - Every other thread's stack is the `KERNEL_STACK_PAGES` pages above the guard page that
   starts its Thread slab — guard, stack, then the page holding the `ThreadObject` and
   TCB, then the per-thread FPU/SIMD save area, whose pages the boot CPU sizes

@@ -170,7 +170,10 @@ word is its **header word** (`cap::slot_header::SlotHeader`, one `AtomicU64`):
 
 | Bits | Field |
 |---|---|
-| 0-7 | tag (`CapTag`; 0 is `Null`) |
+| 0-4 | tag (`CapTag`; 0 is `Null`) |
+| 5 | used: a receive came through this Receive capability since its receives were last ended ([§ Receives Through a Capability](#receives-through-a-capability)) |
+| 6 | barred: a call that carries the capability is ending its receives, or its transfer is deciding |
+| 7 | sent: the capability came in a message ([§ Origin of a Capability](#origin-of-a-capability)) |
 | 8 | the in-flight pin ([§ Revocation Algorithm](#revocation-algorithm)) |
 | 9 | closing: a free is in progress |
 | 10-15 | the reader count, 0 to `READERS_MAX` (63) |
@@ -189,20 +192,22 @@ answers as the free it announces will: `InvalidCapability`. The first try is inl
 word in one step (`HeaderWord::admits`); when it fails, an out-of-line path loads the word again,
 decides what refused it, and makes the other tries (`CSpace::enter_slot`).
 
-A receive also reads the word without entering (`NamedCap::held`, a `SeqCst` load): it asks whether
-the capability it resolved is still in its slot, after it has published itself as a receiver or
-taken the endpoint's lock, and reads neither the badge nor the object
-([ipc-internals.md](ipc-internals.md) § Wait Queues, Ordering).
+A receive marks the slot used inside its read section, and also reads the word without entering
+(`NamedCap::held`, a `SeqCst` load): it asks whether the capability it resolved is still in its
+slot, used and not barred, after it has published itself as a receiver or taken the endpoint's lock,
+and reads neither the badge nor the object ([ipc-internals.md](ipc-internals.md) § Wait Queues,
+Ordering).
 
 **The locked fallback.** A held word, a full reader count, or a fourth lost compare-and-swap sends
 the lookup to the `CSpace` lock (`CSpace::enter_slot`), under which it enters the same read section:
 the lock gives it no hold on the slot, which a free can take beside it. It sets the held bit, which
 bars every other entry, waits while the reader count is full, and enters with a compare-and-swap
 that adds its reader and clears the bit. From the held bit on, the word changes only when a lookup
-inside leaves, when the in-flight pin changes, or when a free closes the slot, so the fallback waits
-at most one read section of the lookups inside and loses at most one compare-and-swap to each of
-them and to each change of the pin, whatever the rate of new lookups. On a word that no longer holds
-the handle's capability it clears the bit and answers `InvalidCapability`.
+inside leaves, when the in-flight pin or a mark of the capability's receives changes, or when a free
+closes the slot, so the fallback waits at most one read section of the lookups inside and loses at
+most one compare-and-swap to each of them and to each of those changes, whatever the rate of new
+lookups. On a word that no longer holds the handle's capability it clears the bit and answers
+`InvalidCapability`.
 
 **The writers.** A slot changes its tag, rights, generation, badge or object only by a fill or a
 free; no path writes an occupied slot's fields in place.
@@ -224,6 +229,11 @@ free; no path writes an occupied slot's fields in place.
 - The in-flight pin is set and cleared in place (`fetch_or`, `fetch_and` of bit 8) under the
   derivation write lock. A lookup reads no pin, so a pin neither closes the slot nor waits; a
   lookup's compare-and-swap that loses to it is one of its tries.
+- The used and barred bits are set and cleared in place, by one read-modify-write each: used by a
+  receive in its read section, barred by a call that carries the capability in a read section of its
+  own or by a transfer under the derivation write lock ([§ Receives Through a
+  Capability](#receives-through-a-capability)). A lookup reads neither. The sent bit is written by
+  the fill and changes only with the slot's next one.
 - A new leaf's slots are `Null` words of generation 0, written before the leaf is published; the
   derivation links are written under the derivation write lock, or by the CPU that owns a `Null`
   slot, and no lookup reads them.
@@ -527,16 +537,19 @@ teardown orphans.
 The cascade is one stack per `dealloc_object` call (`CascadeStack`), linked through the queued
 objects' own headers: an object on it has a reference count of 0, so its `ref_count` and the
 header's three padding bytes hold the link to the next, while the type and `ancestor` fields its
-teardown reads stay intact, and the link is cleared when it is popped. An `AddressSpace` keeps its
-link in its wrapper's `deferred_next` instead, the deferred-reclaim stack's link, which no other
-stack uses while the cascade holds it: a thread still bound to a queued space reaches its count
-through `pin_thread_aspace` ([§ Kernel Object Reference
-Counting](#kernel-object-reference-counting), "Thread address-space pins"), and a link in the count
-would read there as a live count, which the pin would take and corrupt. An object reaches zero once,
-so only the call that took it there queues it, at most once at a time, and the stack holds any
-number of objects without allocating. The one object queued twice is a `CSpace` wrapper: its arm's
-first run, having popped it, pushes it back beneath the objects its slots held, so its second run,
-which returns its pool, comes after their teardowns and every cascade they start ([§ Body
+teardown reads stay intact, and the link is cleared when it is popped. Four types keep their link in
+their wrapper's `deferred_next` instead (`CascadeStack::outside_link`), because their count can be
+read while they are queued, and a link in it would read as a live count. A thread still bound to a
+queued `AddressSpace` reaches the space's count through `pin_thread_aspace` ([§ Kernel Object
+Reference Counting](#kernel-object-reference-counting), "Thread address-space pins"), an IPC
+transfer reaches a queued `CSpace`'s through the registry when it pins its receiver's
+(`ReceiverPin`), and an `Endpoint` can go to the reaper with a live reference ([§ Reaper](#reaper));
+a `Thread` has the field too, so every type the reaper stops threads for has it. An object reaches
+zero once, so only the call that took it there queues it, at most once at a time, and the stack
+holds any number of objects without allocating. The reaper's queue uses the same links: an object is
+on the queue or on a stack, never on both. The one object queued twice is a `CSpace` wrapper: its
+arm's first run, having popped it, pushes it back beneath the objects its slots held, so its second
+run, which returns its pool, comes after their teardowns and every cascade they start ([§ Body
 Arena](#body-arena)). Every release a teardown makes pushes the object it orphans: an ancestor
 Memory object's retype lease, a donation's lease, the references a dying `CSpace`'s slots hold (a
 nested `CSpace` among them), a thread's fault-handler binding and fault redirect, and the queue
@@ -560,41 +573,101 @@ batches, each batch one hold of its lock. Every context that calls `dealloc_obje
 holding no lock and running where an interrupt may be taken with preemption disabled: a syscall and
 its epilogue, fault delivery between its park commit and its `schedule()`
 ([scheduling-internals.md](scheduling-internals.md) § `ThreadState` Transitions, "Voluntary-block
-window"), the end of an interrupt taken from user mode (§ Return Work there), and the idle thread's
-drain. A window between two teardowns exposes no partial state: the popped object is torn down whole
-before the window, the queued ones are reachable by nothing but their own links, a `CSpace`
-wrapper's arena pages' `owner` back-pointers, which the windows of its arena-page pass expose
-already, and a queued `AddressSpace`'s bound threads, whose pins its count of 0 refuses, and no
-interrupt handler releases a reference, so no cascade runs nested inside another on its CPU.
+window"), the end of an interrupt taken from user mode (§ Return Work there), the idle thread's
+sole-reference pass, and the reaper, which at the same points also gives its CPU to a thread that
+outranks it (§ Reaper Thread there). A window between two teardowns exposes no partial state: the
+popped object is torn down whole before the window, the queued ones are reachable by nothing but
+their own links, a `CSpace` wrapper's arena pages' `owner` back-pointers, which the windows of its
+arena-page pass expose already, and a queued `AddressSpace`'s bound threads, whose pins its count of
+0 refuses, and no interrupt handler releases a reference, so no cascade runs nested inside another
+on its CPU.
 
-The walk holds no lock across groups (each group's return takes only its Memory object's locks,
-its read lock and its retype-allocator lock), and takes the interrupts pending on its CPU after
-every group but the create-time slab's (`interrupt_window`, as seeding does, [§ Donation
+The walk holds no lock across groups (each group's return takes only its Memory object's locks, its
+read lock and its retype-allocator lock), and takes the interrupts pending on its CPU after every
+group but the create-time slab's (`interrupt_window`, as seeding does, [§ Donation
 Records](#donation-records)). Between two windows it therefore masks interrupts for one group: at
 most `RECORDS_PER_PAGE` records of one Memory object, whose return costs one walk of that object's
 page free list (at most one node per page of the object, [docs/limits.md](../../../docs/limits.md)),
-an insertion per run, and the sort of the group. The kept arena pages are a dimension of their
-own, bounded by the bodies that outlive the `CSpace`, one page per body at most, and their sort and
-leases take windows of their own ([§ Body Arena](#body-arena)). Before taking the locks, the
-return zeroes the group's runs
-([memory-internals.md](memory-internals.md) § Kernel Object Memory), taking the pending interrupts
-after every 16 pages it zeroes, so the zeroing adds at most one 16-page batch of stores to a window.
-Neither the donation count nor any `init_pages` lengthens the window; the walk's
-total length still grows with the donation count and, through the zeroing, with the pages donated,
-the create-time slab's `init_pages` included. It runs to completion in whichever context drops
-the last reference: the deleting syscall, with interrupts masked on that CPU except in the windows;
-or, when the owner is handed to the per-CPU deferred-reclaim stack (a thread deleting an object it
-is itself bound to, a syscall pin or a capability move dropping the last reference, or an
-Mmio object's mapping record releasing the address space at that object's teardown; the producer
-list is [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § Self-teardown) — the next
-syscall epilogue on that CPU, with interrupts masked except in the windows, or the idle thread's
-drain, with interrupts enabled ([scheduling-internals.md](scheduling-internals.md) § Lock
-Hierarchy, "Bare spin locks"). So an owner's teardown time scales with how much it donated, which
-the zeroing visits once per page, and with how finely, and can land on an unrelated thread's
-syscall, which is not preempted during it: the same memory donated as single pages costs one record
-per page. The standard runtime's map retry donates one
-page per page-table shortfall (its budget top-up donates the shortfall in one call), so a
-process's count is of the order of its page-table page count, one per 2 MiB of mapped span.
+an insertion per run, and the sort of the group. The kept arena pages are a dimension of their own,
+bounded by the bodies that outlive the `CSpace`, one page per body at most, and their sort and
+leases take windows of their own ([§ Body Arena](#body-arena)). Before taking the locks, the return
+zeroes the group's runs ([memory-internals.md](memory-internals.md) § Kernel Object Memory), taking
+the pending interrupts after every 16 pages it zeroes, so the zeroing adds at most one 16-page batch
+of stores to a window. Neither the donation count nor any `init_pages` lengthens the window; the
+walk's total length still grows with the donation count and, through the zeroing, with the pages
+donated, the create-time slab's `init_pages` included. It runs in the syscall that deletes the
+owner's last capability when that capability was the deleting `CSpace`'s own, with interrupts masked
+on that CPU except in the windows, and otherwise in the reaper ([§ Reaper](#reaper)), which gives up
+its CPU to a thread that outranks it at the same windows. So an owner's teardown time scales with
+how much it donated, which the zeroing visits once per page, and with how finely, and no thread pays
+it for an owner that was sent to it: the same memory donated as single pages costs one record per
+page. The standard runtime's map retry donates one page per page-table shortfall (its budget top-up
+donates the shortfall in one call), so a process's count is of the order of its page-table page
+count, one per 2 MiB of mapped span.
+
+### Reaper
+
+The reaper is a kernel thread that tears down the objects whose teardown the thread that dropped
+their last reference is not to pay for (`cap/reaper.rs`; the thread itself is
+[scheduling-internals.md](scheduling-internals.md) § Reaper Thread). How long a teardown runs is the
+choice of whoever filled the object, and a server that deletes what a client sent it did not choose.
+
+**Who tears an object down.** The free of a slot releases the slot's reference through one function,
+`cap::object::release_freed`, for a delete, each slot of a revoke, and the source of a move; every
+other release of a reference goes through `release_ref`. When the reference was the last one:
+
+| Last reference dropped by | Teardown |
+|---|---|
+| the free of a capability of the `CSpace`'s own ([§ Origin of a Capability](#origin-of-a-capability)) | here, whole (`dealloc_object`) |
+| the free of a capability that came in a message, or the source of a move | `LastRef::teardown` |
+| `release_ref`: a syscall's or a fault delivery's pin, a merge's consumed tail, a mapping record's address space, a replaced binding | `LastRef::teardown` |
+| a dying `CSpace`'s slots | on its own cascade, in whichever thread tears the `CSpace` down; an object of the types below whose capability had been sent to that `CSpace` goes to the reaper |
+| a thread bound to the object it frees, or stopped meanwhile by another teardown | the reaper (`defer_self_teardown`) |
+
+`LastRef::teardown` gives an object whose teardown is as long as its owner made it to the reaper
+whole: a `Thread` (its observers), a `CSpace`, an `AddressSpace`, an `EventQueue`, a `WaitSet`, and
+a `Notification` while it has waiters. Any other object it tears down in place, in a time no client
+chooses, and applies the same rule to each object that leaves unreferenced. A chain of such objects
+is as long as its maker made it, so the first `IN_PLACE_OBJECTS` (8) of the cascade are torn down in
+place and the rest go to the reaper; the limit covers the chains one object leaves as a rule (a
+Memory object, the arena page that held its body, the Memory object that page was carved from), so
+what a delete or a merge gives back is back when the call returns.
+
+**Endpoints.** The free of the last Receive capability on an endpoint releases every thread that
+waits on it. When the capability had been sent, the free ends only the receives that came through
+it, and gives an endpoint that still has a waiter to the reaper together with the slot's reference,
+which keeps it live; the reaper releases the waiters, then the reference
+([ipc-internals.md](ipc-internals.md) § Wait Queues). An endpoint at a reference count of zero has
+no waiter left and is torn down in place.
+
+**Device capabilities never wait.** An `Mmio`, `IoPort` or `Interrupt` object is torn down by the
+thread that frees it, whatever its origin: a delete and a revoke promise that the mappings and
+bindings made through the capability are gone when they return, and once its slot is free no revoke
+reaches the object. A `CSpace` that waits for the reaper keeps its slots in the derivation forest,
+so a revoke above them frees them there meanwhile; when its teardown starts it frees its device
+capabilities first, one at a time, as a delete does ([§ Teardown Drain](#teardown-drain)). A server
+therefore still pays for the mappings its client made through an `Mmio` capability it sent;
+[docs/threat-model.md](../../../docs/threat-model.md) § IPC Handlers states why that is accepted.
+
+**The queue.** One queue for the kernel, first in, first out (`ReapQueue`), so objects one thread
+drops are torn down in the order it dropped them. It is linked through the objects ([§
+Teardown](#teardown)), so handing one over allocates nothing and cannot fail. Its lock is a leaf.
+The push that finds the queue empty signals a static `NotificationState`, the bell the reaper waits
+on; any other push leaves the wake to the one that made it non-empty, since the reaper waits only
+after it has found the queue empty. After each object the reaper runs one sole-reference pass ([§
+Sole-Reference Observers](#sole-reference-observers)), having no return to user mode to run it at.
+
+**What bounds the backlog.** An object on the queue keeps the memory it was funded from, which comes
+back to its funder's Memory object only when the reaper has torn it down. A client that leaves
+objects faster than the reaper frees them therefore runs out of its own memory, and takes nothing
+from another client's; what it can take is the reaper's time, one fair thread's share of a contended
+CPU, and it can delay the reclaim of what others left behind its own
+([docs/threat-model.md](../../../docs/threat-model.md) § IPC Handlers).
+
+**What a caller can rely on.** Once the call that freed the last reference has returned, no handle
+names the object. Its memory, its waiters' release and the stop of a thread bound to it can come
+later. A caller that needs one of them waits for its effect: `CAP_INFO_MEMORY_AVAILABLE` of the
+funding Memory, `CAP_INFO_MEMORY_MAPPINGS` of pages a dead address space mapped, a death event.
 
 ### Body Arena
 
@@ -693,9 +766,10 @@ pages returns later, in the call that frees its last chunk, as a one-page `retyp
 ```rust
 pub struct CapabilitySlot
 {
-    /// Tag, in-flight pin, closing and held bits, reader count, rights (16 bits,
-    /// interpretation tag-dependent) and per-slot generation (wrapping at
-    /// 2^31): the header word of § Lockless Lookup.
+    /// Tag, used, barred and sent marks, in-flight pin, closing and held bits,
+    /// reader count, rights (16 bits, interpretation tag-dependent) and
+    /// per-slot generation (wrapping at 2^31): the header word of § Lockless
+    /// Lookup.
     header: SlotHeader,
 
     /// Caller-identifying badge (0 = unbadged). Set via SYS_CAP_DERIVE.
@@ -767,6 +841,51 @@ bounded ABA window: a handle held across exactly a multiple of 2^31 recycles of 
 the slot's generation again and resolves to the occupant of the moment. The slot index stays in
 service at wrap rather than being retired, since a retired index is a slot leaked for the `CSpace`'s
 life and a hot index on the LIFO recycled stack is recycled at the rate of its create/delete cycle.
+
+### Origin of a Capability
+
+The sent bit records where a slot's capability came from (`slot_header::Origin`), which decides who
+tears the object down when the free of the slot drops its last reference ([§ Reaper](#reaper)).
+
+- An IPC transfer, of a call or a reply, sets it in the slot it fills.
+- `SYS_CAP_MOVE` keeps the source's.
+- A derivation that names the same object as its parent takes the parent's, read under the
+  derivation lock, so a server that copies what it was sent and deletes both is charged no more.
+- Every other capability is the `CSpace`'s own: one a create makes, a split's tail, and a derivation
+  with an object of its own (a sub-range, an `Mmio`, `IoPort` or `Interrupt` derivation, a narrowed
+  `SchedControl`), whose object its maker sized.
+
+The bit is not visible to userspace, and grants and refuses nothing.
+
+### Receives Through a Capability
+
+Once the call that moved, deleted or revoked a Receive capability has returned, no receive made
+through it takes a call ([docs/ipc-design.md](../../../docs/ipc-design.md) § Endpoints). The used
+and barred bits limit what that costs to a capability that a receive came through, and keep the cost
+with the thread that caused it (`cap::slot_header` states the protocol and `ipc/recv_park/mod.rs`
+its ordering against the endpoint):
+
+- A receive sets the used bit of its capability in its lookup's read section, when the word it
+  entered on has neither bit. It waits only if a later read of the word, after it has published its
+  park, finds the capability in place, used and not barred; otherwise it returns `Interrupted`.
+- A `SYS_IPC_CALL` that carries a used Receive capability ends its receives before it sends, in the
+  caller's thread, once every other check of the call has passed: it bars each such capability, ends
+  the receives that wait on the endpoint (`interrupt_receives`), and clears both bits in one step. A
+  capability that another call has barred refuses the call with `InvalidState`, and a refused call
+  has interrupted no thread.
+- The transfer of a call's message, which can run in the receiving server's thread, bars each
+  Receive capability of the message under the derivation lock. One that was used again since the
+  call, or that another call has barred, refuses the message's capabilities to their caller, which
+  keeps them, and the message is delivered without any. So a transfer never owes a receiver's thread
+  a drain.
+- A reply's transfer, `SYS_CAP_MOVE`, `SYS_CAP_DELETE` and a revoke run in the thread that asked for
+  them. They free the slot, and end the receives after it when the word they closed was used or
+  barred.
+
+A server that receives through a capability a client sent it uses it, and so pays for the end of its
+receives when it deletes the capability. That end interrupts every receive that waits on the
+endpoint, the client's own through another capability among them, so such a server does pay for the
+threads its client keeps waiting there.
 
 ### Capability Tags
 
@@ -893,13 +1012,13 @@ dying `CSpace`'s object drop call `note_slot_released`, each of which dispatches
 and rights (a Memory slot to `slot_count`, an Endpoint slot with the Receive right to `receivers`).
 A slot without the Receive right and a fault-handler binding are not counted, and a wait-set
 membership is no reference at all. Where a release leaves the count at zero, the endpoint's queued
-callers and parked receivers are released before the reference goes: by `end_receives` in
-`SYS_CAP_DELETE`, a revoke's `dealloc_revoked` and `release_moved_object`, and by
-`release_if_unreceivable` in a dying `CSpace`'s drop. `CSpace::free_slot` returns the slot's
-reference as a `FreedRef` (`cap/freed_ref.rs`), which carries whether the slot held the Receive
-right on an endpoint, so when others are left `end_receives` ends the receives parked on it, and
-costs any other freed capability one test ([ipc-internals.md](ipc-internals.md) § Wait Queues,
-Interrupt drain).
+callers and parked receivers are released before the reference goes, by `end_receives` or, for a
+capability that had been sent, by the reaper ([§ Reaper](#reaper)). `CSpace::free_slot` returns the
+slot's reference as a `FreedRef` (`cap/freed_ref.rs`), which carries the capability's origin and
+what the free owes the endpoint: the end of the receives, when one may wait that came through the
+capability, and the release of every waiter, when it was the last with the Receive right. Any other
+freed capability costs one test ([§ Receives Through a Capability](#receives-through-a-capability);
+[ipc-internals.md](ipc-internals.md) § Wait Queues, Interrupt drain).
 
 The count is the low 31 bits of the 32-bit word and cannot wrap; bit 31 is `REF_OBSERVED`, set while
 a sole-reference observer is bound (§ Sole-Reference Observers), and every reader masks it
@@ -987,29 +1106,28 @@ The principal kernel-internal owners:
   removal when its Interrupt object is freed, `irq::unregister`), once no delivery can still hold
   the notification. A Notification a binding names is therefore not freed
   ([§ Interrupt Bindings](#interrupt-bindings)).
-- **Syscall pins.** Every syscall that resolves a handle to use the object it names
-  holds a reference on that object for as long as it uses it: `syscall::pin_slot` (and
-  `lookup_cap` through it) takes it inside the slot's read section
-  ([§ Lockless Lookup](#lockless-lookup)), and returns it as a
-  `syscall::PinnedCap`, whose drop releases it through `cap::object::release_ref`, or whose
-  `release` makes the decrement alone and hands a last reference's teardown
-  (`cap::object::LastRef`) to its caller, which runs it later in the same syscall (`sys_ipc_call`,
-  once its direct switch's reservation is settled). A
-  release that drops the last reference queues a `Thread`, `CSpace`, or `AddressSpace` for
-  this CPU's deferred reclaim (it may be bound to the running thread) and frees any other
-  type in place. A pin is dropped before its syscall parks (the pin-before-park rule of
-  [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy)): a
-  thread killed while parked never runs the destructor, and the park's binding, not the
-  pin, keeps the parked thread reachable from the object's teardown.
+- **Syscall pins.** Every syscall that resolves a handle to use the object it names holds a
+  reference on that object for as long as it uses it: `syscall::pin_slot` (and `lookup_cap` through
+  it) takes it inside the slot's read section ([§ Lockless Lookup](#lockless-lookup)), and returns
+  it as a `syscall::PinnedCap`, whose drop releases it through `cap::object::release_ref`, or whose
+  `release` makes the decrement alone and hands a last reference's teardown (`cap::object::LastRef`)
+  to its caller, which runs it later in the same syscall (`sys_ipc_call`, once its direct switch's
+  reservation is settled). A release that drops the last reference tears the object down as
+  `LastRef::teardown` does: an object whose teardown its owner sized goes to the reaper, and any
+  other is freed in place ([§ Reaper](#reaper)). A pin is dropped before its syscall parks (the
+  pin-before-park rule of [scheduling-internals.md § Lock
+  Hierarchy](scheduling-internals.md#lock-hierarchy)): a thread killed while parked never runs the
+  destructor, and the park's binding, not the pin, keeps the parked thread reachable from the
+  object's teardown.
 - **Thread address-space pins.** `SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM` and
-  `SYS_THREAD_LIST_PAGES` reach the address space a thread executes in, which no reference of
-  the thread holds: the space's teardown instead marks every bound thread `Exited`, under the
-  thread's `sched_lock`, before it frees anything. `sched::pin_thread_aspace` reads the thread's
-  state and space under that lock and, while the thread is not `Exited`, takes a reference with
-  `KernelObjectHeader::inc_ref_if_live`, which refuses a count of zero rather than revive an
-  object whose teardown has begun. A space queued on a dealloc cascade reads zero too, since the
-  cascade keeps its link outside the count ([§ Teardown](#teardown)). The reference is released
-  through `release_ref` when the copy or the listing ends, before the syscall returns, as a
+  `SYS_THREAD_LIST_PAGES` reach the address space a thread executes in, which no reference of the
+  thread holds: the space's teardown instead marks every bound thread `Exited`, under the thread's
+  `sched_lock`, before it frees anything. `sched::pin_thread_aspace` reads the thread's state and
+  space under that lock and, while the thread is not `Exited`, takes a reference with
+  `KernelObjectHeader::inc_ref_if_live`, which refuses a count of zero rather than revive an object
+  whose teardown has begun. A space queued on a dealloc cascade reads zero too, since the cascade
+  and the reaper's queue keep its link outside the count ([§ Teardown](#teardown)). The reference is
+  released through `release_ref` when the copy or the listing ends, before the syscall returns, as a
   syscall pin's is.
 - **Not a reference: wait-set membership.** A wait-set member holds no reference on its source,
   and a source's back-pointer none on its set, so neither keeps the other, or the Memory
@@ -1025,12 +1143,12 @@ the handle's generation and not closing; and every path that frees an occupied s
 derivation lock, closes the slot, waits until its read section is empty, and clears the slot before
 it releases the reference the slot held (no path writes an occupied slot's tag, rights, generation,
 badge or object in place): `SYS_CAP_DELETE`, the revoke batch's `unlink_free_collect`, the
-`SYS_MEMORY_MERGE` tail, and a move's freed source (`free_source`, released through
-`release_moved_object`). A slot observed occupied inside the section therefore still holds its
-reference, and the increment lands before any release can reach zero. The one release that clears no
-slot, the dying CSpace's `for_each_object` drop in its `dealloc_object` arm, runs only after every
-thread bound to the CSpace is stopped and off every CPU and the CSpace is unregistered, so no
-`pin_slot` can be reading it.
+`SYS_MEMORY_MERGE` tail, a move's freed source (`free_source`), and a dying `CSpace`'s device
+capabilities (`drain::free_device_slot`). A slot observed occupied inside the section therefore
+still holds its reference, and the increment lands before any release can reach zero. The one
+release that clears no slot, the dying CSpace's `for_each_object` drop in its `dealloc_object` arm,
+runs only after every thread bound to the CSpace is stopped and off every CPU and the CSpace is
+unregistered, so no `pin_slot` can be reading it.
 
 
 ### Sole-Reference Observers
@@ -1069,27 +1187,26 @@ The mechanism is `cap/sole_reference.rs`.
   object. Under the table lock it moves the object's nodes from the chain to the fired list and
   clears the word, before the caller's dealloc cascade reuses it as a link. A flagged object
   reaches zero only this way, so no binding ends without a post.
-- **The drain.** `drain_deferred_reclaim`, after its reclaim, on a syscall return whose CPU's
-  `SOLE_REF` bit is set and in the idle loop, and `sched::interrupt_return_work` on an interrupt
-  return from user mode whose CPU's `SOLE_REF` bit is set (scheduling-internals.md § Return Work),
-  read one summary word when nothing is pending: `sole_reference::drain` is inline, a load and a
-  branch, and its pass is out of line. That load is Relaxed. An ordering would not make it
-  see a newer value, only order the accesses after it, and the pass orders its own through its
-  Acquire load and AcqRel swap of the summary. A bit the CPU set itself, by a release or by a pass
-  that left fired nodes, is seen by its own later load unless a pass that cleared the bit, on any
-  CPU, took its work, so the release is claimed by this CPU's next pass or by that one; either
-  pass may post after the call that made the release returns, and the budget may leave the post
-  to a later pass, as The budget says. A bit set by another CPU that the load misses is drained
-  by that CPU at its own next drain point (its syscall return, its next interrupt from user mode,
-  or its idle loop), or by a CPU after its next timer tick, so the bound under The budget holds.
-  Otherwise, under the table lock, it claims each object of a pending chain whose word is
-  `REF_OBSERVED | 1` by a compare-and-swap to 1, moving its nodes to the fired list, and takes at
-  most `POST_BUDGET` (64) nodes off the fired list. An object on a chain is live,
-  since its death takes it off the chain under the same lock before its memory can be reused. A
-  compare-and-swap that races an increment either fails, and the object stays bound, or wins, and
-  the count was one. After the unlock the drain returns each node to its pool, posts through
-  `sched::post_one_death_event`, and releases the binding's queue reference, so no post is made
-  under `DERIVATION_LOCK` or a CSpace lock, and a binder that receives a post finds its node
+- **The drain.** A syscall return whose CPU's `SOLE_REF` bit is set, the idle loop, the reaper after
+  each object, and `sched::interrupt_return_work` on an interrupt return from user mode whose CPU's
+  `SOLE_REF` bit is set (scheduling-internals.md § Return Work), read one summary word when nothing
+  is pending: `sole_reference::drain` is inline, a load and a branch, and its pass is out of line.
+  That load is Relaxed. An ordering would not make it see a newer value, only order the accesses
+  after it, and the pass orders its own through its Acquire load and AcqRel swap of the summary. A
+  bit the CPU set itself, by a release or by a pass that left fired nodes, is seen by its own later
+  load unless a pass that cleared the bit, on any CPU, took its work, so the release is claimed by
+  this CPU's next pass or by that one; either pass may post after the call that made the release
+  returns, and the budget may leave the post to a later pass, as The budget says. A bit set by
+  another CPU that the load misses is drained by that CPU at its own next drain point (its syscall
+  return, its next interrupt from user mode, or its idle loop), or by a CPU after its next timer
+  tick, so the bound under The budget holds. Otherwise, under the table lock, it claims each object
+  of a pending chain whose word is `REF_OBSERVED | 1` by a compare-and-swap to 1, moving its nodes
+  to the fired list, and takes at most `POST_BUDGET` (64) nodes off the fired list. An object on a
+  chain is live, since its death takes it off the chain under the same lock before its memory can be
+  reused. A compare-and-swap that races an increment either fails, and the object stays bound, or
+  wins, and the count was one. After the unlock the drain returns each node to its pool, posts
+  through `sched::post_one_death_event`, and releases the binding's queue reference, so no post is
+  made under `DERIVATION_LOCK` or a CSpace lock, and a binder that receives a post finds its node
   free.
 - **The budget.** A death fires every node bound to the object, any number of them, each funded by
   its binder's queue. The budget bounds what one pass does for observers its thread did not bind.
@@ -1163,10 +1280,9 @@ every CPU that runs the space, after the lock is released (plus one under the lo
 piece's cleared frames overflow the frame-map release batch; see [memory-internals.md § Frame Map
 Table](memory-internals.md#frame-map-table)); the device frames are never reallocated, so no frame
 reuse waits on the shootdown. The record's address-space reference is then released through
-`release_ref`, so an address space it was the last reference to goes to this CPU's deferred reclaim,
-as for a syscall pin: an Mmio object can be freed in place inside IPC delivery, where an
-address-space teardown must not run. Each spill chunk then returns to the arena that funded it. The
-records and chunks are as many as the owners' mappings, so the withdrawal takes the interrupts
+`release_ref`, so an address space it was the last reference to goes to the reaper ([§
+Reaper](#reaper)), as for a syscall pin. Each spill chunk then returns to the arena that funded it.
+The records and chunks are as many as the owners' mappings, so the withdrawal takes the interrupts
 pending on its CPU between two records, between two pieces of one, and after every
 `SPILL_BATCH_CHUNKS` (64) chunks it returns (`interrupt_window`, with no lock held; [§
 Teardown](#teardown)).
@@ -1417,15 +1533,12 @@ the next CPU in a FIFO queue may not be running, that wait reaches seconds.
 A waiter reads the state word until it is zero and only then tries its compare-and-swap, so the
 waiters share the line and the holder's release is not delayed by failed attempts.
 
-The lock is a bare CAS spin lock. Every context that takes it cannot be
-descheduled — syscall context with interrupts masked, a preempt-disabled
-window, or the idle thread's deferred reclaim, whose time slice is permanently
-zero — and a holder never parks (see
-[scheduling-internals.md](scheduling-internals.md) § Lock Hierarchy, "Bare spin
-locks", for the contexts, the invariant each rests on, and the order in which these
-locks nest). The lock records its write holder's CPU, thread, syscall, and call
-site, and a CPU spinning for it records a lock-wait breadcrumb; the softlockup
-watchdog dump prints both.
+The lock is a bare CAS spin lock. Every context that takes it cannot be descheduled (syscall context
+with interrupts masked, or the reaper, which masks them and gives up its CPU only where it holds no
+lock) and a holder never parks (see [scheduling-internals.md](scheduling-internals.md) § Lock
+Hierarchy, "Bare spin locks", for the contexts, the invariant each rests on, and the order in which
+these locks nest). The lock records its write holder's CPU, thread, syscall, and call site, and a
+CPU spinning for it records a lock-wait breadcrumb; the softlockup watchdog dump prints both.
 
 A loop whose number of holds a caller sizes (revocation and a dying `CSpace`'s teardown drain,
 below) releases the lock between two holds through `DerivationLock::write_unlock_between_batches`,
@@ -1523,21 +1636,21 @@ Registry): each is marked `Exited` and waited off every CPU before any slot page
 thread can be mid-syscall against the dying directory, and none of the dying process's own threads
 can touch the derivation forest during the drain below. If the thread running the teardown is itself
 stopped — it deleted the last capability to its own `CSpace`, or a concurrent teardown stopped it —
-nothing below runs now: the object is queued for off-CPU reclaim and the whole arm re-runs from the
-deferred drain once the thread has been scheduled away. The same discipline applies to an
-`AddressSpace` reaching refcount zero. A syscall on another thread that still uses a `Thread`,
+nothing below runs now: the object goes to the reaper ([§ Reaper](#reaper)), where the whole arm
+runs again, its wait passing once the thread has been scheduled away. The same discipline applies to
+an `AddressSpace` reaching refcount zero. A syscall on another thread that still uses a `Thread`,
 `CSpace`, or `AddressSpace` it resolved holds a syscall pin on it, so the count cannot reach zero
 under that syscall (see [§ Storage: Hybrid Radix Directory](#storage-hybrid-radix-directory)); and
-the stops' cancellations, like a dying thread's own drain, reach the IPC source a stopped thread
-was parked on only through its binding, re-read under the thread's `sched_lock`, which proves the
-source not yet freed (see
-[thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol)
-§ `dealloc_object(Thread)` Drain Protocol, step 11). A waker that claimed the thread holds the
-source live until its wake nulls the binding: device IRQ delivery through the reference its
-binding holds on the Notification, which a change gives up only after waiting out the CPU's
-delivery gate (`irq::DeliveryGate`), fault delivery
-through the reference it pins on the handler endpoint, and the death post through the observer
-binding's reference on its `EventQueue` (§ Kernel Object Reference Counting).
+the stops' cancellations, like a dying thread's own drain, reach the IPC source a stopped thread was
+parked on only through its binding, re-read under the thread's `sched_lock`, which proves the source
+not yet freed (see
+[thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#dealloc_objectthread-drain-protocol) §
+`dealloc_object(Thread)` Drain Protocol, step 11). A waker that claimed the thread holds the source
+live until its wake nulls the binding: device IRQ delivery through the reference its binding holds
+on the Notification, which a change gives up only after waiting out the CPU's delivery gate
+(`irq::DeliveryGate`), fault delivery through the reference it pins on the handler endpoint, and the
+death post through the observer binding's reference on its `EventQueue` (§ Kernel Object Reference
+Counting).
 
 Every link of a live slot leads to a live slot that names it back: before a `CSpace`
 unregisters, its teardown drain takes every one of its slots out of the forest,
@@ -1598,6 +1711,9 @@ cannot take a lineage out of its ancestors' reach by exiting.
 ```
 drain(dying CSpace):
     first hold: mark the CSpace draining
+    for each device capability (Mmio, IoPort, Interrupt), in index order:
+        one hold: splice its slot out and free it, as a delete does
+        tear its object down, with preemption disabled from before the hold
     for each slot index, in order, MAX_DRAIN_EDITS to a hold:
         splice the slot out, if it is occupied and linked
     final hold: unregister the CSpace
@@ -1606,6 +1722,14 @@ drain(dying CSpace):
 The drain's work is linear in the slots the `CSpace` spans, whatever the shape of its trees, the
 order of its indices, or the number of capabilities other processes derived from its own, and each
 hold splices at most `MAX_DRAIN_EDITS` slots. Its position across holds is the next slot index.
+
+The device capabilities go first (`next_device_slot`, `free_device_slot`), each found by a scan that
+takes no lock and freed under one hold, because their teardown ends mappings and bindings that a
+revoke above the slot promises are gone when it returns. Until such a slot's hold the capability is
+in the forest, where a revoke reaches and frees it; from the hold on its object is torn down with no
+other thread able to run on the CPU between, so a revoke that no longer finds the slot runs beside
+the same short stretch it runs beside when another CPU deletes the capability. A `CSpace` that waits
+for the reaper has every slot in the forest still.
 
 Every splice leaves the forest consistent, so the drain releases the derivation lock between holds,
 as revocation does, taking the interrupts pending on its CPU there ([§ Global Derivation
@@ -1650,21 +1774,14 @@ move(src, dst):
     after the hold: dec_ref the object for the freed src slot
 ```
 
-IPC transfer resolves both
-`CSpace`s through the registry under the derivation lock, from the identity
-each TCB carries (`cspace_id`, `cspace_epoch`): a parked sender or receiver
-holds no reference on its `CSpace`, so a raw pointer read from its TCB could
-name storage a teardown has unregistered and freed, whereas a `CSpace` that
-resolves stays allocated for the hold — unregistration happens under the
-same lock and the storage is released only after it. When the freed source
-slot's reference was the last one to a `Thread`, `CSpace`, or
-`AddressSpace`, which another path's release of the destination can make it, the object goes to the
-CPU's deferred reclaim rather than
-being torn down in place — a teardown stops bound threads and waits on
-other CPUs' scheduling, which must not happen inside IPC delivery. Other
-types are freed in place; a Thread first waits for its timed park's expiry pin
-(`sched::expiry_pins_wait`), a bounded wait that needs only that no IPC,
-scheduler, or sleep-list lock is held, as at every move's release.
+IPC transfer resolves both `CSpace`s through the registry under the derivation lock, from the
+identity each TCB carries (`cspace_id`, `cspace_epoch`): a parked sender or receiver holds no
+reference on its `CSpace`, so a raw pointer read from its TCB could name storage a teardown has
+unregistered and freed, whereas a `CSpace` that resolves stays allocated for the hold —
+unregistration happens under the same lock and the storage is released only after it. The freed
+source slot's reference can be the object's last, when another thread freed the destination
+meanwhile. It is then released as a sent capability's is, whatever its origin ([§ Reaper](#reaper)):
+a transfer runs inside IPC delivery, in a thread that asked for no teardown.
 
 ### Safe Delegation: the "Derive Twice" Pattern
 
@@ -1823,8 +1940,10 @@ transfer_caps(sender_cspace, handles, receiver_cspace):
             receive reserve included, unless a first hold brought them;
             too few free → pin the receiver's CSpace, end the hold, take the
             permits outside it, growing the CSpace, and hold once more
-        move every capability (its reference on dst unchecked)
-    drop each freed source slot's reference
+        a call's message: bar each Receive capability; one used since the
+            call, or barred by another call → lift the bars, refuse
+        move every capability (its reference on dst unchecked), marked sent
+    drop each freed source slot's reference as a sent capability's
     deliver the destination handles
     // The moved cap takes the source's position in the derivation tree: the
     // links that name the source (its neighbours', and the ends of its child
@@ -1845,7 +1964,9 @@ in the derivation tree, so it remains reachable by a `cap_revoke` on one of its 
 [docs/capability-model.md](../../../docs/capability-model.md) § Revocation); per-slot generation
 handles make the receiver's handle fail closed if such a revoke frees the receiver's slot (#349).
 The transfer is atomic against revocation, and costs the thread that runs it, the receiver of a
-queued message, the same whatever the sender derived from what it sent (see [Move](#move)).
+queued message, the same whatever the sender derived from what it sent (see [Move](#move)) and
+however many threads receive on an endpoint the message carries (see [Receives Through a
+Capability](#receives-through-a-capability)).
 
 A `CSpace` whose teardown drain has begun resolves as gone (`CSpaceIdentity::lookup`; see
 [Teardown Drain](#teardown-drain)): a transfer into or out of it is refused as one whose `CSpace`

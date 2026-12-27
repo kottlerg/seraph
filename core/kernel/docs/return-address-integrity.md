@@ -197,14 +197,14 @@ Features (FWFT) extension, as § Verification Record cites them.
   the harts it visits and requires the illegal-instruction exception. `SYS_SBI_CALL` refuses the
   FWFT extension (`syscall/sbi.rs`), since a forwarded FWFT call would reach these settings.
 - **Shadow-stack memory.** Every shadow stack is one 4 KiB page, which holds 512 return addresses:
-  one per Thread, the last page of its retype slot (`sched/thread_slot.rs`); one per idle thread,
-  from the spare of its idle-stack block; one for the handoff stack; and one for the overflow stack
-  the trap entry switches to. While shadow stacks are on, the page's direct-map leaf is a
-  shadow-stack (SS) leaf (`W=1`, `R=0`, `X=0`; `PageTableEntry::new_shadow_stack_page`), and no
-  other mapping of the page exists. Only shadow-stack instructions write it. An ordinary load may
-  read it, and an ordinary store raises a store/AMO access fault. When a thread is created, another
-  hart that had the page cached as ordinary memory can still write it until that hart's next timer
-  tick, at most 1 ms later, and longer while it runs with interrupts masked
+  one per Thread, the last page of its retype slot (`sched/thread_slot.rs`); one per idle thread and
+  one for the reaper, from the spare of its stack's block; one for the handoff stack; and one for
+  the overflow stack the trap entry switches to. While shadow stacks are on, the page's direct-map
+  leaf is a shadow-stack (SS) leaf (`W=1`, `R=0`, `X=0`; `PageTableEntry::new_shadow_stack_page`),
+  and no other mapping of the page exists. Only shadow-stack instructions write it. An ordinary load
+  may read it, and an ordinary store raises a store/AMO access fault. When a thread is created,
+  another hart that had the page cached as ordinary memory can still write it until that hart's next
+  timer tick, at most 1 ms later, and longer while it runs with interrupts masked
   ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages). A chain deeper than the page
   runs into the page below, an ordinary page, where the push raises the same fault
   ([memory-internals.md](memory-internals.md) § Shadow-Stack Pages).

@@ -53,10 +53,10 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use super::free_slots::FreeSlots;
-use super::freed_ref::FreedRef;
+use super::freed_ref::{FreedRef, Receives};
 use super::object::{CSpaceKernelObject, KernelObjectHeader};
 use super::slot::{CSpaceId, CapTag, CapabilitySlot, Rights};
-use super::slot_header::{Entry, HeaderWord, SlotHeader};
+use super::slot_header::{Entry, HeaderWord, Origin, SlotHeader};
 use crate::arch::nospec;
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -1140,6 +1140,19 @@ impl CSpace
         page.slots.get(idx % L2_SIZE)
     }
 
+    /// The slots of leaf `leaf`, in index order; none when the leaf is not
+    /// allocated. For a walk of every slot, which looks its leaf up once.
+    pub(crate) fn leaf_slots(&self, leaf: usize) -> &[CapabilitySlot]
+    {
+        let page = self.leaf_ptr(leaf);
+        if page == sentinel_leaf()
+        {
+            return &[];
+        }
+        // SAFETY: page is a live leaf, as in `slot`, whose reasons hold here.
+        unsafe { &(*page).slots }
+    }
+
     /// The slot `handle` names, with its index, while the slot holds the
     /// handle's capability: occupied, and of the handle's generation. For the
     /// paths that work on the slot itself under `DERIVATION_LOCK`, under which
@@ -1191,7 +1204,11 @@ impl CSpace
     /// § Lockless Lookup).
     ///
     /// Returns the reference the slot held on its object, which the caller now
-    /// owns ([`FreedRef`]).
+    /// owns ([`FreedRef`]). It says whether a receive may wait that came
+    /// through the capability
+    /// ([`HeaderWord::owes_end`](super::slot_header::HeaderWord::owes_end)),
+    /// and whether the slot was the last with the Receive right on its endpoint
+    /// ([`Receives`]).
     ///
     /// Silently ignores an out-of-range, unmapped, or zero index. A Null slot
     /// is on the recycled stack, never used, or a sibling's about to be
@@ -1205,6 +1222,27 @@ impl CSpace
     /// [`Self::free_slot`] of `slot`, which the caller found at `index` of
     /// this `CSpace` ([`Self::live_slot`]).
     pub fn free_found(&self, index: NonZeroU32, slot: &CapabilitySlot) -> Option<FreedRef>
+    {
+        self.free_as(index, slot, HeaderWord::owes_end)
+    }
+
+    /// [`Self::free_found`] of a slot whose capability the caller barred while
+    /// it was unused ([`SlotHeader::bar`]), if it is a Receive one: every
+    /// receive that marked it since reads the bar, or the free, and does not
+    /// wait, so the free owes the endpoint no end for them.
+    pub fn free_barred(&self, index: NonZeroU32, slot: &CapabilitySlot) -> Option<FreedRef>
+    {
+        self.free_as(index, slot, |_| false)
+    }
+
+    /// The free of [`Self::free_found`]; `owes` says of the word the close
+    /// found whether a receive may wait that came through the capability.
+    fn free_as(
+        &self,
+        index: NonZeroU32,
+        slot: &CapabilitySlot,
+        owes: impl FnOnce(HeaderWord) -> bool,
+    ) -> Option<FreedRef>
     {
         debug_assert!(
             self.slot(index.get())
@@ -1220,18 +1258,26 @@ impl CSpace
         }
         // Uncounted before the slot closes: a receive reads the two in the
         // other order (core/kernel/src/ipc/recv_park/mod.rs § Ordering).
-        let freed = slot.object().map(|object| {
+        let released = slot.object().map(|object| {
             // SAFETY: an occupied slot holds a reference on its object, so the
             // object it names is live, of the type its tag names, and its fill
             // counted it.
-            unsafe { super::object::note_slot_released(word.tag(), word.rights(), object) }
+            let last =
+                unsafe { super::object::note_slot_released(word.tag(), word.rights(), object) };
+            (object, last)
         });
         // The free bumps the per-slot generation: every outstanding handle to
         // the prior occupant now carries a stale generation and fails
         // lookup_cap (#349).
-        slot.free();
+        let closed = slot.free();
         self.free.push(index, |next| slot.set_next_free(next));
-        freed
+        released.map(|(object, last)| {
+            let receives = Receives {
+                used: owes(closed),
+                last,
+            };
+            FreedRef::new(object, receives, closed.origin())
+        })
     }
 
     /// Enter the read section of `slot`, a slot of this `CSpace`, for a lookup
@@ -1269,6 +1315,23 @@ impl CSpace
         }
     }
 
+    /// Run `f` on the header of the slot of the capability `handle` names,
+    /// inside the slot's read section, which keeps the capability in the slot;
+    /// not at all when it has left the slot. The caller's conditions are
+    /// [`Self::enter_slot`]'s.
+    pub fn with_header(&self, handle: u64, f: impl FnOnce(&SlotHeader))
+    {
+        let entered = self.slot(syscall::cap_handle_index(handle)).filter(|slot| {
+            self.enter_slot(slot, syscall::cap_handle_gen(handle))
+                .is_some()
+        });
+        if let Some(slot) = entered
+        {
+            f(slot.header());
+            slot.header().exit();
+        }
+    }
+
     /// Take a general permit and fill a slot with the given capability and
     /// badge (0 for none); returns the slot index, always non-zero. May take
     /// the `CSpace` lock ([`Self::general_permit`]).
@@ -1282,7 +1345,7 @@ impl CSpace
     {
         Ok(self
             .general_permit()?
-            .fill(tag, rights, badge, object)
+            .fill(tag, rights, badge, object, Origin::Own)
             .index)
     }
 
@@ -1351,11 +1414,11 @@ impl CSpace
         self.next_leaf().saturating_mul(L2_SIZE).saturating_sub(1)
     }
 
-    /// Call `f` with each non-null slot's tag, rights, and kernel object
+    /// Call `f` with each non-null slot's header word and kernel object
     /// pointer. Skips slot 0 (permanently null) and unallocated pages.
     pub fn for_each_object<F>(&self, f: F)
     where
-        F: FnMut(CapTag, Rights, NonNull<KernelObjectHeader>),
+        F: FnMut(HeaderWord, NonNull<KernelObjectHeader>),
     {
         self.for_each_object_by_leaf(|| {}, f);
     }
@@ -1369,7 +1432,7 @@ impl CSpace
     pub fn for_each_object_by_leaf<L, F>(&self, mut leaf: L, mut f: F)
     where
         L: FnMut(),
-        F: FnMut(CapTag, Rights, NonNull<KernelObjectHeader>),
+        F: FnMut(HeaderWord, NonNull<KernelObjectHeader>),
     {
         for leaf_idx in 0..self.next_leaf()
         {
@@ -1388,7 +1451,7 @@ impl CSpace
                     if word.tag() != CapTag::Null
                         && let Some(obj) = slot.object()
                     {
-                        f(word.tag(), word.rights(), obj);
+                        f(word, obj);
                     }
                 }
             }
@@ -1399,8 +1462,8 @@ impl CSpace
 // ── Named capability ──────────────────────────────────────────────────────────
 
 /// A capability a handler resolved in the running thread's `CSpace`, by its
-/// slot's header and its generation, to ask later whether it is still there:
-/// a receive asks after it published its receiver
+/// slot's header and its generation, to ask later whether a receive through it
+/// may still wait: a receive asks after it published its receiver
 /// (`core/kernel/src/ipc/recv_park/mod.rs` § Ordering). It holds nothing, neither
 /// the capability nor its object.
 #[derive(Clone, Copy)]
@@ -1422,11 +1485,15 @@ impl<'a> NamedCap<'a>
         }
     }
 
-    /// Whether the slot still holds the capability and no free of it has
-    /// begun. `SeqCst` ([`SlotHeader::load_rendezvous`]).
-    pub fn held(&self) -> bool
+    /// Whether a receive through the capability, which marked its use in the
+    /// lookup, may still wait or take a caller: the slot holds the capability,
+    /// no free of it has begun, and no call that carries it has ended its
+    /// receives since or is ending them
+    /// ([`HeaderWord::receivable`]). `SeqCst`
+    /// ([`SlotHeader::load_rendezvous`]).
+    pub fn receivable(&self) -> bool
     {
-        self.header.load_rendezvous().resolves(self.generation)
+        self.header.load_rendezvous().receivable(self.generation)
     }
 }
 
@@ -1477,8 +1544,8 @@ impl<'a> SlotPermit<'a>
         self.cspace
     }
 
-    /// Fill a slot with a fresh, unlinked capability and badge (0 for none),
-    /// counting it on the object's slot counts
+    /// Fill a slot with a fresh, unlinked capability from `origin` and badge
+    /// (0 for none), counting it on the object's slot counts
     /// ([`note_slot_filled`](super::object::note_slot_filled)).
     ///
     /// The badge is written with the rest of the slot, before the header word
@@ -1494,6 +1561,7 @@ impl<'a> SlotPermit<'a>
         rights: Rights,
         badge: u64,
         object: NonNull<KernelObjectHeader>,
+        origin: Origin,
     ) -> FilledSlot
     {
         // The slot taken spends the permit: it is not given back.
@@ -1502,19 +1570,19 @@ impl<'a> SlotPermit<'a>
         // SAFETY: the inserting caller hands this slot a reference on the live
         // object, of the type `tag` names.
         unsafe { super::object::note_slot_filled(tag, rights, object) };
-        let generation = slot.fill(tag, rights, badge, object);
+        let generation = slot.fill(tag, rights, badge, object, origin);
         FilledSlot { index, generation }
     }
 
-    /// [`Self::fill`] with no badge and the tag derived from the typed rights,
-    /// as [`CSpace::insert_cap_typed`].
+    /// [`Self::fill`] of a capability the kernel makes, with no badge and the
+    /// tag derived from the typed rights, as [`CSpace::insert_cap_typed`].
     pub fn fill_typed<K: super::slot::CapKind>(
         self,
         rights: super::slot::TypedRights<K>,
         object: NonNull<KernelObjectHeader>,
     ) -> FilledSlot
     {
-        self.fill(K::TAG, rights.erase(), 0, object)
+        self.fill(K::TAG, rights.erase(), 0, object, Origin::Own)
     }
 }
 
@@ -1723,7 +1791,7 @@ pub(super) mod tests
     ) -> Result<NonZeroU32, CapError>
     {
         let permit = cs.transfer_permits(1)?.next().unwrap();
-        Ok(permit.fill(tag, rights, 0, object).index)
+        Ok(permit.fill(tag, rights, 0, object, Origin::Own).index)
     }
 
     #[test]
@@ -1952,9 +2020,9 @@ pub(super) mod tests
         // The slots that name an endpoint with the Receive right are counted
         // on every fill path and uncounted on a free, so a call can tell that
         // no thread can receive again; a slot without the right, a refused
-        // insert, and a double free count nothing. The reference a free returns
-        // says whether its slot carried the right, or a revoked server's parked
-        // receive would go on taking calls.
+        // insert, and a double free count nothing. The free of the last one
+        // owes the endpoint the end of its receives, or its callers would wait
+        // for good.
         use crate::cap::object::EndpointObject;
         use crate::cap::slot::EpRights;
         use crate::ipc::endpoint::EndpointState;
@@ -1962,6 +2030,7 @@ pub(super) mod tests
         let obj = Box::into_raw(Box::new(EndpointObject {
             header: KernelObjectHeader::new(ObjectType::Endpoint),
             state,
+            deferred_next: core::ptr::null_mut(),
         }));
         // SAFETY: Box::into_raw never returns null.
         let obj = unsafe { NonNull::new_unchecked(obj.cast::<KernelObjectHeader>()) };
@@ -1982,16 +2051,32 @@ pub(super) mod tests
         assert_eq!(count(), 3, "the Send-only slot is not counted");
         // SAFETY: the state is leaked, so live for the test.
         assert!(unsafe { (*state).has_receiver() });
-        assert_eq!(cs.free_slot(s.get()), Some(FreedRef::new(obj)));
+        assert_eq!(
+            cs.free_slot(s.get()),
+            Some(FreedRef::new(obj, Receives::default(), Origin::Own))
+        );
         assert_eq!(count(), 3, "freeing the Send-only slot uncounts nothing");
         for slot in [a, b]
         {
-            assert_eq!(cs.free_slot(slot.get()), Some(FreedRef::of_receiver(obj)));
+            assert_eq!(
+                cs.free_slot(slot.get()),
+                Some(FreedRef::new(obj, Receives::default(), Origin::Own))
+            );
         }
         assert_eq!(count(), 1);
         assert_eq!(cs.free_slot(b.get()), None);
         assert_eq!(count(), 1, "a double free must not uncount");
-        assert_eq!(cs.free_slot(c.get()), Some(FreedRef::of_receiver(obj)));
+        assert_eq!(
+            cs.free_slot(c.get()),
+            Some(FreedRef::new(
+                obj,
+                Receives {
+                    used: false,
+                    last: true
+                },
+                Origin::Own
+            ))
+        );
         assert_eq!(count(), 0);
         // The Receive bit's value is another right on another type.
         let other = cs
@@ -1999,10 +2084,69 @@ pub(super) mod tests
             .unwrap();
         assert_eq!(
             cs.free_slot(other.get()),
-            Some(FreedRef::new(NonNull::dangling()))
+            Some(FreedRef::new(
+                NonNull::dangling(),
+                Receives::default(),
+                Origin::Own
+            ))
         );
         // SAFETY: the state is leaked, so live for the test.
         assert!(!unsafe { (*state).has_receiver() });
+    }
+
+    // Defects guarded: a free that leaves a receive waiting that came through
+    // the freed capability, one that a call is still ending included; and a
+    // free that ends the receives of an endpoint none came through this
+    // capability of, which a server would pay for a capability it was sent.
+    #[test]
+    fn a_free_ends_the_receives_it_owes_and_no_others()
+    {
+        use crate::cap::object::EndpointObject;
+        use crate::cap::slot::EpRights;
+        let obj = NonNull::from(Box::leak(Box::new(EndpointObject {
+            header: KernelObjectHeader::new(ObjectType::Endpoint),
+            state: Box::into_raw(Box::new(crate::ipc::endpoint::EndpointState::new())),
+            deferred_next: core::ptr::null_mut(),
+        })))
+        .cast();
+        let cs = CSpace::new(0);
+        let insert = || {
+            let index = cs
+                .insert_cap(CapTag::Endpoint, EpRights::RECEIVE.erase(), 0, obj)
+                .unwrap();
+            (index, cs.cap_handle(index))
+        };
+        let (_kept, _) = insert();
+        let ends = |index: NonZeroU32| cs.free_slot(index.get()).unwrap().ends_receives();
+
+        assert!(!ends(insert().0), "no receive came through it");
+        let (used, handle) = insert();
+        cs.with_header(handle, SlotHeader::mark_used);
+        assert!(ends(used));
+        let (barred, handle) = insert();
+        cs.with_header(handle, SlotHeader::mark_used);
+        cs.with_header(handle, |header| {
+            header.bar();
+        });
+        assert!(
+            ends(barred),
+            "the call that barred it may still be ending them"
+        );
+        let (ended, handle) = insert();
+        cs.with_header(handle, SlotHeader::mark_used);
+        cs.with_header(handle, SlotHeader::end_use);
+        assert!(!ends(ended), "its call ended them");
+        // A call's transfer frees the slot it barred, whatever marked it since.
+        let (moved, handle) = insert();
+        cs.with_header(handle, |header| {
+            header.bar();
+        });
+        cs.with_header(handle, SlotHeader::mark_used);
+        let slot = cs.slot(moved.get()).unwrap();
+        assert!(!cs.free_barred(moved, slot).unwrap().ends_receives());
+        let mut ran = false;
+        cs.with_header(handle, |_| ran = true);
+        assert!(!ran, "a stale handle reaches no header");
     }
 
     #[test]
@@ -2018,9 +2162,9 @@ pub(super) mod tests
         cs.insert_cap(CapTag::Endpoint, EpRights::SEND.erase(), 0, obj)
             .unwrap();
         let mut seen = Vec::new();
-        cs.for_each_object(|tag, rights, o| {
+        cs.for_each_object(|word, o| {
             assert_eq!(o, obj);
-            seen.push((tag, rights));
+            seen.push((word.tag(), word.rights()));
         });
         assert_eq!(
             seen,
@@ -2055,7 +2199,7 @@ pub(super) mod tests
         let mut seen_in_leaf = Vec::new();
         cs.for_each_object_by_leaf(
             || leaves.set(leaves.get() + 1),
-            |_, _, _| seen_in_leaf.push(leaves.get()),
+            |_, _| seen_in_leaf.push(leaves.get()),
         );
         assert_eq!(leaves.get(), cs.next_leaf());
         // Each cap is passed after its own leaf's hook and before the next's.
@@ -2169,10 +2313,13 @@ pub(super) mod tests
         }
         assert_eq!(cs.pre_allocate(IPC_RECV_RESERVE), Ok(()));
         let mut permits = cs.try_transfer_permits(2).unwrap();
-        permits
-            .next()
-            .unwrap()
-            .fill(CapTag::Memory, MemRights::MAP.erase(), 0, dummy_object());
+        permits.next().unwrap().fill(
+            CapTag::Memory,
+            MemRights::MAP.erase(),
+            0,
+            dummy_object(),
+            Origin::Own,
+        );
         drop(permits);
         cs.free_slot(kept.get());
         // SAFETY: paired with the lock_raw above.
@@ -2240,6 +2387,7 @@ pub(super) mod tests
                                     MemRights::MAP.erase(),
                                     0,
                                     object,
+                                    Origin::Own,
                                 )
                             })
                             .collect();

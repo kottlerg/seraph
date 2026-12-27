@@ -301,45 +301,35 @@ pub mod return_work
     /// direct-map store ended between batches for that
     /// (`sched::leave_if_marked`).
     pub const STOPPED: u32 = 1 << 0;
-    /// This CPU's deferred-reclaim stack may hold an object
-    /// (`cap::object::push_deferred_reclaim`).
-    pub const RECLAIM: u32 = 1 << 1;
     /// The sole-reference table may have work this CPU marked or a pass on
     /// it left (`cap::sole_reference::drain`).
-    pub const SOLE_REF: u32 = 1 << 2;
+    pub const SOLE_REF: u32 = 1 << 1;
     /// The running thread may have an upcall pending for a syscall's return
     /// (`ipc::upcall::post`).
-    pub const UPCALL_SYSCALL: u32 = 1 << 3;
+    pub const UPCALL_SYSCALL: u32 = 1 << 2;
     /// The running thread may have an upcall pending for any return to user
     /// mode, posted with `UPCALL_ANY_INSTRUCTION` (`ipc::upcall::post`).
-    pub const UPCALL_ANY: u32 = 1 << 4;
+    pub const UPCALL_ANY: u32 = 1 << 3;
     /// A thread queued on this CPU may outrank the running one
     /// (`sched::preempt_if_outranked`).
-    pub const PREEMPT: u32 = 1 << 5;
+    pub const PREEMPT: u32 = 1 << 4;
     /// The running thread may have a run-limit fault pending
     /// (`sched::run_limit::tick`, and its dispatch through
     /// `sched::run_limit::follow_to_cpu`).
-    pub const RUN_LIMIT: u32 = 1 << 6;
+    pub const RUN_LIMIT: u32 = 1 << 5;
     /// The running thread's counter-read grant may differ from the one in
     /// effect on this CPU (`perfmon::bind`), which the return applies
     /// (`perfmon::sync_grant`).
-    pub const PMU_GRANT: u32 = 1 << 7;
+    pub const PMU_GRANT: u32 = 1 << 6;
     /// The running thread's priority may differ from the level this CPU records
     /// for it, or its slice and turn exceed that priority's quantum
     /// (`sched::set_priority`): the return applies the priority
     /// (`sched::fair::apply_level`) before its preemption decision.
-    pub const LEVEL: u32 = 1 << 8;
+    pub const LEVEL: u32 = 1 << 7;
 
     /// The bits a syscall's return handles: every kind.
-    pub const AT_SYSCALL: u32 = STOPPED
-        | RECLAIM
-        | SOLE_REF
-        | UPCALL_SYSCALL
-        | UPCALL_ANY
-        | PREEMPT
-        | RUN_LIMIT
-        | PMU_GRANT
-        | LEVEL;
+    pub const AT_SYSCALL: u32 =
+        STOPPED | SOLE_REF | UPCALL_SYSCALL | UPCALL_ANY | PREEMPT | RUN_LIMIT | PMU_GRANT | LEVEL;
     /// The bits the return from an interrupt taken in user mode handles: the
     /// sole-reference pass, the delivery of a run-limit fault, the interrupt
     /// delivery point, the counter-read grant, a changed priority and the wake

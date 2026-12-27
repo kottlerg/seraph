@@ -936,17 +936,9 @@ same CSpace likewise keeps the source's position.) To delegate a capability whil
 keeping your own, derive a child into the destination CSpace with `SYS_CAP_DERIVE` instead (see
 [Revocation](#revocation)).
 
-The capabilities derived from a moved capability follow it: the move rewrites
-every child's parent link, in batches with the derivation lock released between
-them when the list is large. While a move is in flight both slots are pinned —
-the same refusal an in-flight revocation imposes on its root — so no other
-operation can tear the migration, and every descendant stays within its
-ancestors' revocation reach throughout. A CSpace torn down while the move is in
-flight takes no further part in it: when the destination's CSpace dies, the move
-fails and the source keeps the capability and every child; when the source's
-CSpace dies, the move ends where it stands, the teardown re-linking the
-destination and the children not yet moved under the source's parent (see
-[Revocation](#revocation)). See
+The capabilities derived from a moved capability follow it. The move is one step, at a cost that
+does not depend on their number, so whoever receives a capability pays nothing for what its sender
+derived from it, and no other operation sees a move half done. See
 [capability-internals.md](../core/kernel/docs/capability-internals.md) § Move.
 
 ---

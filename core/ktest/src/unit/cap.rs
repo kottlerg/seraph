@@ -444,13 +444,12 @@ pub fn revoke_invalidates(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-/// Deleting an intermediate cap re-links its children under its parent in
-/// batches, so grandchildren stay usable after the delete and are still
+/// Deleting an intermediate cap puts its children in its place under its
+/// parent, so grandchildren stay usable after the delete and are still
 /// revoked from the grandparent afterwards.
 ///
-/// 300 grandchildren exceed one `MAX_REPARENT_EDITS` batch, so the delete
-/// crosses a lock release with children still to move. Probes at the head,
-/// middle, and tail of the child list cover both batches; the `USED` count
+/// Probes at the head, middle, and tail of a list of 300 grandchildren cover
+/// its ends, whose links the delete edits, and its inside; the `USED` count
 /// returns to its baseline once the revoke has freed everything.
 pub fn delete_intermediate_keeps_grandchildren_revocable(ctx: &TestContext) -> TestResult
 {
@@ -630,10 +629,10 @@ pub fn revoke_large_subtree(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-/// `cap_move` relocates a cap with more children than one reparent batch
-/// (`MAX_REPARENT_EDITS`; core/kernel/docs/capability-internals.md § Move), and
-/// every child follows: a child deleted afterwards hands its own child to the
-/// moved slot, and a revoke on the moved slot clears them all.
+/// `cap_move` relocates a cap with a long child list
+/// (core/kernel/docs/capability-internals.md § Move), and every child follows: a child
+/// deleted afterwards hands its own child to the moved slot, and a revoke on the moved
+/// slot clears them all.
 ///
 /// The destination is ktest's own `CSpace`, so the moved handle can be
 /// exercised, revoked, and deleted from here.
@@ -682,8 +681,7 @@ pub fn move_large_subtree(ctx: &TestContext) -> TestResult
     }
     notification_send(moved, 0x1).map_err(|_| "moved cap unusable")?;
 
-    // The deleted probe's child re-links under the moved slot only if
-    // the migration rewrote its parent pointer.
+    // The deleted probe's child takes its place in the moved slot's list.
     cap_delete(mid).map_err(|_| "cap_delete (mid probe) failed")?;
     notification_send(grandchild, 0x1).map_err(|_| "grandchild unusable before revoke")?;
     cap_revoke(moved).map_err(|_| "cap_revoke (moved) failed")?;
@@ -1325,10 +1323,9 @@ const TEARDOWN_BATCH_DERIVES: u64 = 300;
 ///
 /// A child thread bound to its own `CSpace` derives ~300 SEND caps from
 /// its copy of the parent's endpoint (300 dying children under one dying
-/// slot, each unlinked by the drain's flatten) and exits; deleting the child
+/// slot) and exits; deleting the child
 /// `CSpace` then drives `drain_dying_cspace_batch` across several
-/// `MAX_DRAIN_EDITS` windows (each derive contributes an unlink step, plus
-/// one per slot scanned). The
+/// `MAX_DRAIN_EDITS` holds. The
 /// parent's endpoint — the derivation ancestor of everything that died —
 /// must afterwards revoke cleanly (no dead-link `InvalidState`) and stay
 /// usable.
@@ -1501,14 +1498,14 @@ pub fn cspace_teardown_keeps_children_revocable(ctx: &TestContext) -> TestResult
 }
 
 /// Length of the [`cspace_teardown_reverse_chain_stays_revocable`] chain:
-/// with one child each, more steps than one drain batch (`MAX_DRAIN_EDITS`).
+/// more slots than one drain batch clears (`MAX_DRAIN_EDITS`).
 const REVERSE_CHAIN_LEN: usize = 300;
 
 /// Slot pages for each of the test's two `CSpace`s: the five leaves 300
 /// slots span, and headroom.
 const REVERSE_CHAIN_PAGES: u64 = 10;
 
-/// A teardown re-links the children of a long chain of dying slots under the
+/// A teardown leaves the children of a long chain of dying slots under the
 /// chain's ancestor whatever the order of the chain's indices
 /// (core/kernel/docs/capability-internals.md § Teardown Drain).
 ///

@@ -934,9 +934,12 @@ format, the contract the host-side symbolizer reads, in
   stages them, svctest and the GDB stub, debug-authority holders, declare too. init, memmgr, and
   procmgr are not created by procmgr and are never bound. A fault of any of these takes the
   outcome it has with no handler bound, and the kernel's `fault unhandled` and `USERSPACE FAULT`
-  lines are its only report. So memmgr lends none of a declared process's chunks to a committed
-  draw, whose restore it would decline with code 11 for the crash service to hold: procmgr marks
-  the process at the declaration, before it unbinds it, and a mark that fails fails the declaration;
+  lines are its only report. A page fault that memmgr declines for want of memory goes first to the
+  crash service's hold while one is registered, a declared process's too, the crash service's own
+  excepted ([crashd Operation](../services/crashd/docs/operation.md#hold) § Hold). memmgr lends none
+  of a declared process's chunks to a committed draw, since it would decline the restore of one with
+  code 11, which would end the crash service, or hold a process it waits on: procmgr marks the
+  process at the declaration, before it unbinds it, and a mark that fails fails the declaration;
   procmgr marks a restore of a checkpoint that declared it before its entry exists, a failed mark
   failing the create
   ([memmgr Memory Pool](../services/memmgr/docs/memory-pool.md#eviction) § Eviction, Lent

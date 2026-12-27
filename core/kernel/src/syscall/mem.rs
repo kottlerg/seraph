@@ -1462,9 +1462,9 @@ pub fn sys_aspace_release(tf: UserFrame) -> Result<u64, SyscallError>
 #[cfg(not(test))]
 pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
 {
-    use crate::cap::derivation::{DERIVATION_LOCK, link_child};
+    use crate::cap::derivation::DERIVATION_LOCK;
     use crate::cap::object::{KernelObjectHeader, MemoryObject, ObjectType};
-    use crate::cap::slot::{CapTag, MemRights, SlotId};
+    use crate::cap::slot::{CapTag, CapabilitySlot, MemRights};
     use crate::syscall::current_tcb;
 
     let memory_handle = tf.arg(0);
@@ -1498,8 +1498,6 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
     let parent_slot = unsafe { super::lookup_cap(caller_cspace, memory_handle, MemRights::MAP) }?;
     let parent_obj_nn = parent_slot.object.ok_or(SyscallError::InvalidCapability)?;
     let parent_rights = parent_slot.rights;
-    // SAFETY: caller_cspace validated non-null; id() reads discriminator.
-    let cspace_id = unsafe { (*caller_cspace).id() };
 
     // The tail's slot is taken before the hold: taking it may grow the CSpace.
     // SAFETY: caller_cspace is the running thread's own CSpace, live while the
@@ -1587,26 +1585,16 @@ pub fn sys_memory_split(tf: UserFrame) -> Result<u64, SyscallError>
     );
 
     let tail = permit.fill(CapTag::Memory, parent_rights, 0, tail_ptr);
-    let tail_id = SlotId::current(cspace_id, tail.index);
-
-    // ── Wire derivation: tail becomes a sibling of parent under parent's parent ──
-
-    // SAFETY: DERIVATION_LOCK held; memory_idx within CSpace bounds.
-    let parent_deriv_parent = unsafe {
-        (*caller_cspace)
-            .slot(memory_idx)
-            .and_then(|s| s.deriv_parent.get())
-    };
-    if let Some(grandparent) = parent_deriv_parent
-    {
-        // SAFETY: DERIVATION_LOCK held; the grandparent link was read from
-        // the checked parent and the tail was inserted under this hold. A
-        // grandparent whose CSpace has since unregistered is a dead link
-        // (see `truncate_dead_link`); the tail then stays a root.
-        let _ = unsafe { link_child(grandparent, tail_id) };
-    }
-    // If the parent was a derivation root, the tail is also a root: no
-    // parent edge needed.
+    // The tail is a derivation root, as the parent is: every child of a Memory
+    // capability names its parent's object, and one slot names the parent's
+    // (checked above; core/kernel/docs/capability-internals.md § Derivation
+    // Tree).
+    debug_assert!(
+        // SAFETY: caller_cspace is the running thread's own; DERIVATION_LOCK
+        // is held.
+        unsafe { (*caller_cspace).slot(memory_idx) }.is_none_or(CapabilitySlot::unlinked),
+        "a Memory slot alone on its object has derivation links"
+    );
 
     // ── Mutate parent in place ────────────────────────────────────────────────
     //
@@ -1783,14 +1771,14 @@ pub fn sys_memory_merge(tf: UserFrame) -> Result<u64, SyscallError>
     DERIVATION_LOCK.write_lock();
     // SAFETY: caller_cspace is the running thread's own CSpace; DERIVATION_LOCK
     // held.
-    let consumed = unsafe {
-        unlink_merged_tail(
+    let checked = unsafe {
+        check_merge_slots(
             caller_cspace,
             (parent_handle, parent_obj_nn),
             (tail_handle, tail_obj_nn),
         )
     };
-    let tail_index = match consumed
+    let tail_index = match checked
     {
         Ok(index) => index,
         Err(e) =>
@@ -1871,23 +1859,24 @@ fn merged_size(
 }
 
 /// Check that `cspace`'s slots `parent` and `tail`, each a handle and the
-/// object `lookup_cap` found there, may be merged, and take the tail out of
-/// the derivation tree. Returns the index of the tail's slot, which the caller
-/// frees.
+/// object `lookup_cap` found there, may be merged. Returns the index of the
+/// tail's slot, which the caller frees.
 ///
 /// Each object must be named by its slot alone: growing the parent would grow
 /// what another slot naming it reaches, and consuming the tail would leave
-/// another slot naming it on a range the parent then owns.
+/// another slot naming it on a range the parent then owns. Neither slot then
+/// has a derivation link, since every child of a Memory capability names its
+/// parent's object (core/kernel/docs/capability-internals.md § Derivation
+/// Tree), so the tail's slot is freed as it is.
 ///
 /// # Errors
 /// `InvalidCapability` when either slot no longer holds its object;
-/// `InvalidArgument` when another slot names either object or the two are not
-/// siblings in the derivation tree. Nothing has changed.
+/// `InvalidArgument` when another slot names either object.
 ///
 /// # Safety
 /// `cspace` is a live `CSpace`; the caller holds `DERIVATION_LOCK`.
 #[cfg(not(test))]
-unsafe fn unlink_merged_tail(
+unsafe fn check_merge_slots(
     cspace: *mut crate::cap::cspace::CSpace,
     parent: (
         u64,
@@ -1903,8 +1892,7 @@ unsafe fn unlink_merged_tail(
 
     // SAFETY: caller contract.
     let slots = unsafe { &*cspace };
-    let mut links = [None; 2];
-    for (link, (handle, object)) in links.iter_mut().zip([parent, tail])
+    for (handle, object) in [parent, tail]
     {
         // SAFETY: caller contract.
         unsafe { super::cap::revalidate_src_under_lock(cspace, handle, object) }?;
@@ -1914,27 +1902,14 @@ unsafe fn unlink_merged_tail(
         {
             return Err(SyscallError::InvalidArgument);
         }
-        *link = slots
-            .slot(syscall::cap_handle_index(handle))
-            .ok_or(SyscallError::InvalidCapability)?
-            .deriv_parent
-            .get();
     }
-    let [parent_link, tail_link] = links;
-    if parent_link != tail_link
-    {
-        return Err(SyscallError::InvalidArgument);
-    }
-    let (tail_index, _) = slots
+    let (tail_index, tail_slot) = slots
         .live_slot(tail.0)
         .ok_or(SyscallError::InvalidCapability)?;
-    // SAFETY: DERIVATION_LOCK held (contract); the slot was checked above.
-    unsafe {
-        crate::cap::derivation::unlink_node(crate::cap::slot::SlotId::current(
-            slots.id(),
-            tail_index,
-        ));
-    }
+    debug_assert!(
+        tail_slot.unlinked(),
+        "a Memory slot alone on its object has derivation links"
+    );
     Ok(tail_index)
 }
 

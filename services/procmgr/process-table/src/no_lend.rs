@@ -12,7 +12,7 @@
 //! A declaration removes the crash binding only once the mark succeeded, and
 //! the mark succeeds only on the reply that says the walk is done: until then
 //! a chunk of the process may still be lent, and memmgr's code-11 decline of
-//! its restore needs the crash service the binding names.
+//! its restore would end the crash service, or hold a process it waits on.
 
 use ipc::{IpcMessage, memmgr_errors, procmgr_errors};
 

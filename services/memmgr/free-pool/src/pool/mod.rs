@@ -2561,7 +2561,7 @@ mod tests
     }
 
     /// A merge the kernel accepts only within a group of ten caps, as it
-    /// refuses runs that are not derivation siblings.
+    /// refuses runs whose rights differ.
     const fn same_group(parent: u64, tail: u64) -> bool
     {
         parent / 10 == tail / 10
@@ -2597,7 +2597,7 @@ mod tests
     const UNIVERSE: usize = 192;
 
     /// Pages of one region of the model's universe: runs of two regions never
-    /// merge, as boot extents of different parents do not.
+    /// merge, as runs whose rights differ do not.
     const REGION: u64 = 64;
 
     /// The model's physical base of page 0.

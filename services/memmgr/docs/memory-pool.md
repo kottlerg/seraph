@@ -1817,7 +1817,7 @@ cap. Eligibility:
 - The physical-base addresses are adjacent (`base_a + size_a == base_b`).
 - The kernel's `memory_merge` accepts the operation (see
   [`core/kernel/docs/syscalls.md`](../../../core/kernel/docs/syscalls.md#sys_memory_merge-50)
-  §"`SYS_MEMORY_MERGE`"): the caps must be derivation siblings with identical
+  §"`SYS_MEMORY_MERGE`"): the caps must have identical
   rights, the tail must be virgin (never retyped or sub-allocated), and no
   other slot may name either cap's object (no derivation or copy of either
   object, linked to it or not).
@@ -1839,23 +1839,20 @@ decline `memory_merge` (the kernel requires a virgin tail; see
 §"`SYS_MEMORY_MERGE`"), but such a run waits on the deferred list, not in the
 pool (see [Reclamation](#reclamation)), so every pooled run is virgin.
 
-The insert's one descent of the address tree (§ Free-Pool Data Structure) finds
-the run's predecessor, the pooled run below it with the highest base, and its
-successor. memmgr attempts `memory_merge` only with a neighbour that is
-physically adjacent (`base_a + size_a == base_b`): at most two calls an insert,
-and none for a run with no adjacent neighbour. When the predecessor ends at the
-run's base and the kernel merges them, the predecessor absorbs the run, and then
-the successor when it starts at the joined run's end and the kernel merges that
-pair too; otherwise, when the successor starts at the run's end and the kernel
-merges them, the run absorbs the successor in the successor's node, whose base
-moves down within its gap. Each merge frees a node and a merging run takes none,
-so a merge never needs a slot. The kernel declines a pair of pooled runs only
-for a reason that does not pass (they are not derivation siblings, or their
-rights or ownership differ: every pooled run is virgin and named by memmgr's
-slot alone), so a declined pair stays as two discrete runs and no pass retries
-it. An insert therefore reads O(log P) arena slots and makes at most two
-`memory_merge` calls under G, and on a machine of more than one node one
-`cap_info` call for the joining run's node, whatever the pool holds.
+The insert's one descent of the address tree (§ Free-Pool Data Structure) finds the run's
+predecessor, the pooled run below it with the highest base, and its successor. memmgr attempts
+`memory_merge` only with a neighbour that is physically adjacent (`base_a + size_a == base_b`): at
+most two calls an insert, and none for a run with no adjacent neighbour. When the predecessor ends
+at the run's base and the kernel merges them, the predecessor absorbs the run, and then the
+successor when it starts at the joined run's end and the kernel merges that pair too; otherwise,
+when the successor starts at the run's end and the kernel merges them, the run absorbs the successor
+in the successor's node, whose base moves down within its gap. Each merge frees a node and a merging
+run takes none, so a merge never needs a slot. The kernel declines a pair of pooled runs only for a
+reason that does not pass (their rights or ownership differ: every pooled run is virgin and named by
+memmgr's slot alone), so a declined pair stays as two discrete runs and no pass retries it. An
+insert therefore reads O(log P) arena slots and makes at most two `memory_merge` calls under G, and
+on a machine of more than one node one `cap_info` call for the joining run's node, whatever the pool
+holds.
 
 ---
 
@@ -2754,16 +2751,19 @@ gives growth no more than another gives it. The committed draws read the floor `
 H_d`, at most the growth floor, which leaves the lent pages out, so a lent eviction opens the draw
 room by the pages it frees, its backed pages less its store pages. Lending goes on past `H = R`
 while `H_d < R`; once `H_d` reaches R an uncommitted chunk's eviction frees pages above both floors,
-and none is lent. No chunk of a process that declared itself undebuggable is lent: memmgr's code-11
-decline of a lent chunk's restore is held by the crash service, which no fault of such a process
-reaches ([docs/fault-handling.md](../../../docs/fault-handling.md) § Crash Reports, Uncovered
-processes), so procmgr marks its record no-lend at the declaration, before it removes the crash
-binding, and at the restore of a checkpoint that declared it, before its entry is inserted
-(`MARK_NO_LEND`, [ipc-interface.md](ipc-interface.md) § Label 38). The mark unlends each
+and none is lent. No chunk of a process that declared itself undebuggable is lent: the restore of a
+lent chunk that memmgr declines with code 11 waits in the crash service's hold, while one is
+registered ([crashd Operation](../../crashd/docs/operation.md#hold) § Hold). The crash service
+itself is such a process, and the one whose faults memmgr redirects to no hold, so a decline would
+end it. The others are held as any process is, but the crash service can wait on them
+([docs/fault-handling.md](../../../docs/fault-handling.md) § Crash Reports, Uncovered processes),
+and the hold of one would delay it. So procmgr marks the record no-lend at the declaration, before
+it removes the crash binding, and at the restore of a checkpoint that declared it, before its entry
+is inserted (`MARK_NO_LEND`, [ipc-interface.md](ipc-interface.md) § Label 38). The mark unlends each
 chunk of the record lent already, a bounded walk a request, procmgr asking again until memmgr
-reports the walk done, so its pages count in `H_d` again and its restore draws on H;
-an uncommitted eviction of a marked record's chunk opens the draw room only once `H_d` reaches R,
-short draw or not. A lent chunk's restore is a committed draw: it reads the draw room above `R +
+reports the walk done, so its pages count in `H_d` again and its restore draws on H; an uncommitted
+eviction of a marked record's chunk opens the draw room only once `H_d` reaches R, short draw or
+not. A lent chunk's restore is a committed draw: it reads the draw room above `R +
 H_d`, is declined with code 11 when it finds too few pages, and its chunk is protected from
 background eviction after the restore while a draw is short (Selection, above). Lending moves
 nothing else: `promised`, `committed_swapped`, the allowance and the free pages outside `promised`

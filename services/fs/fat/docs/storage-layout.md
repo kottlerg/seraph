@@ -124,11 +124,12 @@ each mutation in [crash-safety.md](crash-safety.md).
 * **NodeTable** (`src/backend.rs`): dedupes by on-disk slot
   `(sector_lba, offset_in_sector)`; two distinct on-disk entries
   always allocate distinct `NodeId`s, even when both are empty files
-  at cluster 0. The table is a `fat_parse::node_slab::NodeSlab` in pages of the store node,
-  whose key index hashes with std's `RandomState`, keyed per process from
-  the kernel's random source, since whoever wrote the disk chooses every
-  slot and so could otherwise aim them all at one probe run:
-  a `NodeId` packs a 24-bit index and a 16-bit generation, and every holder
+  at cluster 0. The table is a `fat_parse::node_slab::NodeSlab` in pages of the store node.
+  It finds a slot's node through an ordered index of one page a node
+  (`fat_parse::key_index::KeyIndex`): whoever wrote the disk chooses every slot, and a lookup
+  costs the same whichever slots the table holds, up to 510 nodes one page searched, and a few
+  pages for millions. Nothing in it is random, so a walk costs the same in every boot.
+  A `NodeId` packs a 24-bit index and a 16-bit generation, and every holder
   of an entry shares its one node. `FS_CLOSE` frees an open, never a
   node; `FS_REMOVE` and `FS_RENAME` free the unlinked slot's node, and
   every open of it with it. A freed index is reused under the next

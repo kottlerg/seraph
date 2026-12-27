@@ -131,10 +131,10 @@ pub fn release_fixture(install: &str) -> Option<ReleaseFixture>
 }
 
 /// The number of cold-name files, more than the nodes one page of the root
-/// filesystem driver's node table holds (85: `fs_session::paged::USE_WORDS`
-/// words of six per node), so their first walks need at least one new page
+/// filesystem driver's node table holds (127: `fs_session::paged::USE_WORDS`
+/// words of four per node), so their first walks need at least one new page
 /// of it.
-pub const COLD_NAMES: usize = 128;
+pub const COLD_NAMES: usize = 192;
 
 /// The file name of cold-name file `index`: `c` and the index in three
 /// decimal digits, a short name the FAT volume stores as it is. `index`
@@ -547,7 +547,7 @@ mod tests
         let names: std::collections::HashSet<[u8; 4]> = (0..COLD_NAMES).map(cold_name).collect();
         assert_eq!(names.len(), COLD_NAMES);
         assert_eq!(&cold_name(0), b"c000");
-        assert_eq!(&cold_name(COLD_NAMES - 1), b"c127");
+        assert_eq!(&cold_name(COLD_NAMES - 1), b"c191");
     }
 
     /// The record a staging of `set` writes, as xtask writes it.

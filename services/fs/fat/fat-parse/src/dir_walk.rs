@@ -18,8 +18,8 @@
 //! a name the directory does not hold from one it could not read.
 
 use crate::{
-    ATTR_LFN, DirEntry, FatType, LfnAccum, cluster_to_sector, dir_chain_limit, is_data_cluster,
-    name_matches, parse_dir_entry,
+    ATTR_LFN, DirEntry, FatType, LfnAccum, MAX_SECTOR_SIZE, cluster_to_sector, dir_chain_limit,
+    is_data_cluster, name_matches, parse_dir_entry,
 };
 
 /// Physical location of a 32-byte directory entry on disk: the sector
@@ -30,6 +30,28 @@ pub struct DirEntryLocation
 {
     pub sector_lba: u32,
     pub offset_in_sector: usize,
+}
+
+/// Bytes of one directory entry on disk.
+const DIR_ENTRY_SIZE: usize = 32;
+
+/// Bits of a directory slot's number in its sector, of the largest size.
+const SLOT_BITS: u32 = (MAX_SECTOR_SIZE / DIR_ENTRY_SIZE).trailing_zeros();
+
+const _: () = assert!(u32::BITS + SLOT_BITS == crate::key_index::KEY_BITS);
+
+impl DirEntryLocation
+{
+    /// The location as a number of [`crate::key_index::KEY_BITS`] bits, the key of the
+    /// entry's node: its sector's, then its slot in the sector. Distinct
+    /// entries have distinct keys.
+    #[must_use]
+    pub fn key(self) -> u64
+    {
+        // An entry's offset lies within its sector, so the slot fits its bits.
+        let slot = u64::try_from(self.offset_in_sector / DIR_ENTRY_SIZE).unwrap_or(0);
+        (u64::from(self.sector_lba) << SLOT_BITS) | (slot & ((1 << SLOT_BITS) - 1))
+    }
 }
 
 /// The directory a walk reads.
@@ -619,6 +641,26 @@ mod tests
         vol.fill(5, b'B', 0);
         vol.fill(9, b'C', 0);
         vol
+    }
+
+    #[test]
+    fn a_locations_key_tells_every_slot_of_every_sector_apart()
+    {
+        let mut last = None;
+        for sector_lba in [0, 1, 2, u32::MAX - 1, u32::MAX]
+        {
+            for slot in 0..MAX_SECTOR_SIZE / DIR_ENTRY_SIZE
+            {
+                let key = DirEntryLocation {
+                    sector_lba,
+                    offset_in_sector: slot * DIR_ENTRY_SIZE,
+                }
+                .key();
+                assert!(last < Some(key), "sector {sector_lba}, slot {slot}");
+                last = Some(key);
+            }
+        }
+        assert_eq!(last, Some((1 << crate::key_index::KEY_BITS) - 1));
     }
 
     fn find(vol: &mut Volume, dir: Dir, name: &[u8]) -> Result<Option<DirEntryLocation>, Fail>

@@ -148,9 +148,10 @@ send in units of 1024 µs, rounded down and saturating at `AGE_MAX_US` (about
 (shared/log's held lines and log sender). Bits 48-63 are zero, so no stream
 label reaches the request gate's shared labels (`ipc::gate::SHARED_LABELS`).
 logd stamps the line a message completes with the time it receives the
-message less that age, so a queued line keeps the time it was emitted, less than 1024 µs late.
-The sender sets the age at each call of the message, so the age leaves out only the time that
-call waits for logd to receive it, and the stamp is at most the call's bound after the emit.
+message less that age. The sender sets the age at each call of the message, so the age leaves out
+only its own rounding, less than 1024 µs, and the time that call waits for logd to receive the
+message, which the call's bound limits. A line queued for no longer than `AGE_MAX_US` is so stamped
+with the time it was emitted, late by less than 1024 µs plus that wait, and never early.
 Inline bytes arrive in the IPC message's data words, packed at word 0. logd
 appends the bytes to the slot keyed by the kernel-delivered
 `msg.badge`; every `\n` flushes the slot's partial buffer as one

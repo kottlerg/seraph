@@ -47,7 +47,7 @@ pub fn configure(
 {
     if devmgr_registry == 0
     {
-        crate::log!(warn: "{CLASSES_DIR}: no device class configured, no devmgr-registry source");
+        std::os::seraph::log!(warn: "{CLASSES_DIR}: no device class configured, no devmgr-registry source");
         return;
     }
     if server_dead(pending, endowed_servers::VFSD, ipc_buf).is_break()
@@ -60,7 +60,7 @@ pub fn configure(
         Ok(dir) => dir,
         Err(e) =>
         {
-            crate::log!(
+            std::os::seraph::log!(
                 warn: "{CLASSES_DIR}/index not read, err={:?}",
                 e.kind()
             );
@@ -75,7 +75,7 @@ pub fn configure(
     )
     else
     {
-        crate::log!(warn: "{CLASSES_DIR}: no device class configured, CLASS_AUTHORITY derive failed");
+        std::os::seraph::log!(warn: "{CLASSES_DIR}: no device class configured, CLASS_AUTHORITY derive failed");
         return;
     };
     for filename in dir.names()
@@ -83,7 +83,7 @@ pub fn configure(
         let Some(class) = filename.strip_suffix(CLASS_FILE_SUFFIX)
         else
         {
-            crate::log!(warn: "{CLASSES_DIR}/{filename}: named by the index, not a class file");
+            std::os::seraph::log!(warn: "{CLASSES_DIR}/{filename}: named by the index, not a class file");
             continue;
         };
         let source = Source {
@@ -106,7 +106,7 @@ fn server_dead(pending: &[PendingRegistration], server: &str, ipc_buf: *mut u64)
 {
     if endowed_servers::death(pending, server, ipc_buf).is_some()
     {
-        crate::log!(warn: "{CLASSES_DIR}: device class pass ended, {server} dead");
+        std::os::seraph::log!(warn: "{CLASSES_DIR}: device class pass ended, {server} dead");
         return ControlFlow::Break(());
     }
     ControlFlow::Continue(())
@@ -145,7 +145,7 @@ fn configure_one(
         .try_reserve_exact(class.len().saturating_add(CLASS_FILE_SUFFIX.len()))
         .is_err()
     {
-        crate::log!(warn: "{CLASSES_DIR}/{class}{CLASS_FILE_SUFFIX}: no memory for its file name");
+        std::os::seraph::log!(warn: "{CLASSES_DIR}/{class}{CLASS_FILE_SUFFIX}: no memory for its file name");
         return ControlFlow::Continue(());
     }
     filename.push_str(class);
@@ -155,7 +155,7 @@ fn configure_one(
         Ok(verified) => verified,
         Err(e) =>
         {
-            crate::log!(
+            std::os::seraph::log!(
                 warn: "{CLASSES_DIR}/{filename}: named by the index, not read, err={:?}",
                 e.kind()
             );
@@ -165,7 +165,7 @@ fn configure_one(
     let Ok(contents) = core::str::from_utf8(verified.bytes())
     else
     {
-        crate::log!(warn: "parse {CLASSES_DIR}/{filename}: not UTF-8");
+        std::os::seraph::log!(warn: "parse {CLASSES_DIR}/{filename}: not UTF-8");
         return ControlFlow::Continue(());
     };
     let def = match parse_class(class, contents)
@@ -173,7 +173,7 @@ fn configure_one(
         Ok(d) => d,
         Err(e) =>
         {
-            crate::log!(warn: "parse {CLASSES_DIR}/{filename}: {e}");
+            std::os::seraph::log!(warn: "parse {CLASSES_DIR}/{filename}: {e}");
             return ControlFlow::Continue(());
         }
     };
@@ -189,25 +189,25 @@ fn configure_one(
         }
         Err(e) =>
         {
-            crate::log!(warn: "{CLASSES_DIR}/{filename}: MINT_CLASS_SEND failed, {e}");
+            std::os::seraph::log!(warn: "{CLASSES_DIR}/{filename}: MINT_CLASS_SEND failed, {e}");
             return server_dead(pending, endowed_servers::DEVMGR, ipc_buf);
         }
     };
     let Some(name) = class_publication(def.stem.as_bytes())
     else
     {
-        crate::log!(warn: "{CLASSES_DIR}/{filename}: class not published, no memory for its name");
+        std::os::seraph::log!(warn: "{CLASSES_DIR}/{filename}: class not published, no memory for its name");
         return ControlFlow::Continue(());
     };
     let Ok(cap) = syscall::cap_derive(source.registry, syscall::RIGHTS_EP_SEND)
     else
     {
-        crate::log!(warn: "{CLASSES_DIR}/{filename}: class not published, source derive failed");
+        std::os::seraph::log!(warn: "{CLASSES_DIR}/{filename}: class not published, source derive failed");
         return ControlFlow::Continue(());
     };
     if registry.publish_class(&name, cap, badge).is_err()
     {
-        crate::log!(warn: "{CLASSES_DIR}/{filename}: class publish failed");
+        std::os::seraph::log!(warn: "{CLASSES_DIR}/{filename}: class publish failed");
         let _ = syscall::cap_delete(cap);
     }
     ControlFlow::Continue(())

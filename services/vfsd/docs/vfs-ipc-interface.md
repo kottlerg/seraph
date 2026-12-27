@@ -211,7 +211,9 @@ was removed during the mount, `SPAWN_FAILED`, `IO_ERROR`, the partition's last g
 included, `TABLE_FULL` if the synthetic-root install fails: root already mounted, the path already a
 mount point (one restarting or whose removal is under way included), the path `/data` or at or below
 `/data/machine`, the role's partition already mounted at another path (likewise), a path component
-the namespace protocol's name rule rejects, the tree already holding `MAX_MOUNTS` (1023) mounts
+the namespace protocol's name rule rejects, or that may be another spelling of a name in use beside
+it ([`namespace-composition.md`](namespace-composition.md#spellings-of-one-entry)), the tree already
+holding `MAX_MOUNTS` (1023) mounts, or `MAX_NODES` (4096) nodes of which too few are vacant
 ([`namespace-composition.md`](namespace-composition.md#synthetic-root-state)), or no memory to grow
 the tree).
 
@@ -498,8 +500,10 @@ reuses its anchor.
 
 **Reply**: `SUCCESS` with `caps[0]` the root; `NO_SESSION`; `INVALID_ARGUMENT` for rights outside
 the namespace rights, an empty path, one longer than 240 bytes or than its data words, or one that
-is not absolute or holds an invalid component; `UNAUTHORIZED` for `/data/owners` and below, which
-only `OWNER_ROOT` reaches; `NOT_FOUND` when no directory is at the path, the mount the path meets is
+is not absolute or holds an invalid component; `UNAUTHORIZED` for `/data/owners` and below, and for
+any other spelling of `/data` or of `/data/owners`, since only `OWNER_ROOT` reaches an owner's
+directory; `NOT_FOUND` when no directory is at the path, a component of it is another spelling of a
+name the synthetic tree shows, the mount the path meets is
 being restarted, the walk or the narrowing to the rights fails or goes unanswered within vfsd's
 bound, or the session's endpoint to its driver cannot be made; `TABLE_FULL` when the session holds
 16 anchors, or reaches 8 drivers and the path needs another, or the driver serves its most

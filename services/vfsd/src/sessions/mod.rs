@@ -85,6 +85,11 @@ mod drivers;
 pub(crate) use drivers::instance_gone;
 use drivers::{Driver, Endpoint, Run, Settled, Unreached};
 
+const _: () = assert!(
+    root_backend::MAX_NODE_ID < session::ANCHOR_BASE,
+    "no node of the tree has an anchor's id on a session endpoint"
+);
+
 /// How long a set's receive thread waits before it serves on from a stray set
 /// it could not replace, so the member it cannot take out does not spin it. A
 /// tuning value: it only spaces retries and bounds no capacity.
@@ -140,15 +145,16 @@ pub struct Sessions
     window: u64,
     /// vfsd's own address space.
     aspace: u64,
-    /// The pool index of `/data/owners` in vfsd's tree.
-    owners_node: u32,
+    /// The node of `/data/owners` in vfsd's tree, which stays for the life of
+    /// the tree, sealed.
+    owners_node: NodeId,
 }
 
 impl Sessions
 {
     /// The empty state, with the record-page window reserved; `None` when
     /// the heap cannot hold the tables or the window cannot be reserved.
-    pub fn new(aspace: u64, owners_node: u32) -> Option<Self>
+    pub fn new(aspace: u64, owners_node: NodeId) -> Option<Self>
     {
         let table = Table::new()?;
         let serving = Serving::new()?;
@@ -800,7 +806,7 @@ fn path_root(
     {
         SessionRoot::Invalid => Err(vfsd_errors::INVALID_ARGUMENT),
         SessionRoot::Sealed => Err(vfsd_errors::UNAUTHORIZED),
-        SessionRoot::Local(node) => mint_root(rt, minter, id, u64::from(node), rights),
+        SessionRoot::Local(node) => mint_root(rt, minter, id, node.raw(), rights),
         SessionRoot::Anchor => anchored_root(rt, minter, id, rights, path, ipc_buf, |rt, buf| {
             anchor_cap(rt, id, path.as_bytes(), rights, deadline, buf).map_err(|why| match why
             {
@@ -893,8 +899,8 @@ fn anchor_cap(
 
 /// A full-rights driver cap of session `id` on the directory at `path` of
 /// vfsd's tree: the filesystem entered where the tree says
-/// (`VfsdRootBackend::walk_start`), at a mount's root or at the root
-/// filesystem's directory a node falls through to, minted on the session's
+/// (`VfsdRootBackend::walk_start`), at the root of a mount or, for a path that
+/// falls through, of the root filesystem, on the session's
 /// endpoint to that driver, then the rest of the path walked one component
 /// at a time on the caps the driver mints, all by `deadline`. Every cap of the
 /// walk is the driver's mint on that endpoint, so the session's end ends it.
@@ -904,8 +910,8 @@ fn anchor_cap(
 /// `None` when there is no such directory: the tree has no filesystem at
 /// `path`, or the driver answers the walk so. `Some` when that was not
 /// learned: the session's endpoint to the driver is not there, the mount is
-/// being restarted, the mount's endpoint yields no SEND or badge to reach it
-/// on ([`Unreached::Failed`], logged), or the walk fails ([`walk_failure`]).
+/// being restarted, the root filesystem is not mounted, the mount's endpoint
+/// yields no SEND to reach it on ([`Unreached::Failed`]), or the walk fails ([`walk_failure`]).
 fn enter(
     rt: &VfsdRuntime,
     id: SessionId,
@@ -914,35 +920,20 @@ fn enter(
     ipc_buf: *mut u64,
 ) -> Result<u64, Option<Unreached>>
 {
-    let (start, consumed, fallthrough) = {
+    let (mount, consumed) = {
         let backend = rt.root_backend.lock();
         let (start, consumed) = backend.walk_start(path).ok_or(None)?;
-        let (node, fallthrough) = match start
+        let WalkStart::Mount(node) = start
+        else
         {
-            WalkStart::Mount(idx) => (idx, None),
-            WalkStart::Fallthrough(idx) => (0, Some(backend.fallthrough_of(idx))),
-            WalkStart::Restarting => return Err(Some(Unreached::Failed)),
+            return Err(Some(Unreached::Failed));
         };
-        let mount = backend.mounted(node).ok_or(None)?;
-        drop(backend);
-        ((mount, consumed), consumed, fallthrough)
+        (backend.mounted(node), consumed)
     };
-    let (mount, _) = start;
-    // Read after the lock is let go: a cap a teardown deleted meanwhile names
-    // nothing, and its use fails.
-    let badge = match fallthrough
-    {
-        None => namespace_protocol::pack(NodeId::ROOT, NamespaceRights::ALL),
-        Some(cap) => syscall::endpoint_badge(mount.endpoint, cap).map_err(|e| {
-            std::os::seraph::log!(
-                warn: "session: fall-through badge not read, instance={} err={e}",
-                mount.instance
-            );
-            Some(Unreached::Failed)
-        })?,
-    };
-    let driver = Driver::of(&mount).ok_or(Some(Unreached::Failed))?;
-    let start = driver_cap(rt, id, driver, badge, deadline, ipc_buf).map_err(Some)?;
+    let driver = mount
+        .and_then(|mount| Driver::of(&mount))
+        .ok_or(Some(Unreached::Failed))?;
+    let start = driver_root(rt, id, driver, deadline, ipc_buf).map_err(Some)?;
     let mut rest = Vec::new();
     for component in path
         .split(|&b| b == b'/')
@@ -982,52 +973,45 @@ const fn walk_failure(error: NsError) -> Option<Unreached>
     }
 }
 
-/// A SEND of session `id` on its endpoint to `driver`, carrying `badge`;
-/// the endpoint made first, by `deadline`, when the session holds none.
-fn driver_cap(
+/// A full-rights SEND of session `id` on the root of `driver`'s filesystem,
+/// on its endpoint to it; the endpoint made first, by `deadline`, when the
+/// session holds none.
+fn driver_root(
     rt: &VfsdRuntime,
     id: SessionId,
     driver: Driver,
-    badge: u64,
     deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<u64, Unreached>
 {
+    let badge = namespace_protocol::pack(NodeId::ROOT, NamespaceRights::ALL);
     let instance = driver.instance();
     drivers::reach(rt, id, driver, deadline, ipc_buf)?;
     drivers::mint(rt, id, instance, badge).ok_or(Unreached::Failed)
 }
 
-/// A SEND of session `id` on its endpoint to the root filesystem's driver
-/// carrying the badge of `fallthrough`, a fall-through cap of vfsd's tree:
-/// what a lookup relayed to the root filesystem for the session goes on, so
-/// the cap the driver answers with is the session's. The endpoint is made
-/// first, by `deadline`, when the session holds none.
+/// A full-rights SEND of session `id` on the root filesystem's root, on its
+/// own endpoint to that driver: where the walk and the relay of a request that
+/// falls through start (`crate::fallthrough`), so every cap they make is the
+/// session's. The endpoint is made first, by `deadline`, when the session
+/// holds none.
 ///
 /// # Errors
 ///
 /// The `NsError` to answer: `OutOfResources` at a bound, `IoError`
 /// otherwise.
-pub(crate) fn fallthrough_cap(
+pub(crate) fn root_cap(
     rt: &VfsdRuntime,
     id: SessionId,
-    fallthrough: u64,
     deadline: Deadline,
     ipc_buf: *mut u64,
 ) -> Result<u64, NsError>
 {
-    let root = rt.root_backend.lock().mounted(0).ok_or(NsError::IoError)?;
-    // Read after the lock is let go: a cap a teardown deleted meanwhile names
-    // nothing, and its use fails.
-    let badge = syscall::endpoint_badge(root.endpoint, fallthrough).map_err(|e| {
-        std::os::seraph::log!(
-            warn: "session: fall-through badge not read, instance={} err={e}",
-            root.instance
-        );
-        NsError::IoError
-    })?;
-    let driver = Driver::of(&root).ok_or(NsError::IoError)?;
-    driver_cap(rt, id, driver, badge, deadline, ipc_buf).map_err(ns_error)
+    let root = rt.root_backend.lock().mounted(NodeId::ROOT);
+    let driver = root
+        .and_then(|mount| Driver::of(&mount))
+        .ok_or(NsError::IoError)?;
+    driver_root(rt, id, driver, deadline, ipc_buf).map_err(ns_error)
 }
 
 /// The `NsError` a walk answers when the session's endpoint to a driver is
@@ -1482,8 +1466,7 @@ fn serve_session(
     {
         return;
     };
-    if crate::try_forward_lookup_fallthrough(rt, Some(id), &request, deadline, ipc_buf, reply)
-        || crate::try_forward_readdir_fallthrough(rt, &request, deadline, ipc_buf, reply)
+    if crate::fallthrough::serve(rt, Some(id), &request, deadline, ipc_buf, reply)
     {
         return;
     }

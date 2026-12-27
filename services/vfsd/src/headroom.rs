@@ -26,7 +26,9 @@ const THREADS: u64 = (crate::SERVICE_THREAD_COUNT
 /// for it (the run, the original, the parent, the receive side and the SEND
 /// handed the driver, and the driver's service SEND kept with it) with the
 /// caps of an anchor's walk (its start, the cap of the component walked, the
-/// narrowed cap and the root minted on it).
+/// narrowed cap and the root minted on it), one more than those of the walk of
+/// a request that falls through (its start, the cap of the component walked
+/// and the directory it is relayed to).
 const REQUEST_SLOTS: u64 = 4 * syscall_abi::MSG_CAP_SLOTS_MAX as u64 + 6 + 4;
 
 /// General-allocation headroom of vfsd's `CSpace` below which it tops the

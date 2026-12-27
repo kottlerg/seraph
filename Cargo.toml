@@ -118,6 +118,7 @@ members = [
     "shared/svc-grammar",
     "shared/app-manifest",
     "shared/text",
+    "shared/unnamed-files",
     "services/fixtures/crashme",
     "apps/fb-charset",
     "services/fixtures/debugger",

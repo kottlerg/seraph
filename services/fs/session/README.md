@@ -147,7 +147,7 @@ refuses every page, and an id counter that runs out:
 | Sweeps fall due on their schedule | `src/sweep.rs`: `a_sweep_falls_due_after_the_floor_while_few_sessions_live`, `a_sweep_that_leaves_many_live_sessions_waits_for_as_many_more` |
 | A paged table keeps its records' words and pages | `src/paged.rs`: every test |
 | A session keeps its own endpoint tag | `a_session_keeps_its_own_endpoint_tag` |
-| An endpoint slot is found only once joined; a key names one slot; the bound refuses the next and an end makes room; no slot tags the service endpoint | `src/endpoints.rs`: `a_slot_is_found_only_once_joined`, `a_key_names_at_most_one_endpoint`, `the_bound_refuses_the_next_and_an_end_makes_room`, `end_all_frees_every_open_slot_alone`, `no_slot_tags_the_service_endpoint` |
+| An endpoint slot is found only once joined; a key names one slot; the bound refuses the next and an end makes room; no slot tags the service endpoint | `src/endpoints.rs`: `a_slot_is_found_only_once_joined`, `a_key_names_at_most_one_endpoint`, `the_bound_refuses_the_next_and_an_end_makes_room`, `no_slot_tags_the_service_endpoint` |
 
 Which sessions a sweep ends depends on the kernel's answer to `CAP_INFO_SOLE_REFERENCE`, and the
 release of a lent page on its revocation and its mapping count: the seraph-only part, which

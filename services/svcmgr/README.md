@@ -71,8 +71,6 @@ svcmgr/
 │   │                              # low-water mark
 │   ├── service.rs                 # ServiceEntry, RestartRecipe, SvcmgrCaps,
 │   │                              # restart-policy constants
-│   ├── sink_bound.rs              # svcmgr's log calls (the crate's log!)
-│   │                              # under the log-sink watch's deadline
 │   ├── restart.rs                 # Shared spawn primitives
 │   │                              # (walk_and_create_from_file, mint_child_creator,
 │   │                              # configure_namespace_caps, start_process),
@@ -95,8 +93,7 @@ svcmgr/
 │                                  # parser, the death correlator and
 │                                  # cap decoding (`death_tag`, `death_caps`),
 │                                  # the stop eligibility rule and the lists'
-│                                  # cursor (`stop`), the report of files an
-│                                  # index does not name (`unnamed`), the
+│                                  # cursor (`stop`), the
 │                                  # resolution of a published name
 │                                  # (`resolve`), the order
 │                                  # of the SET_DRIVERS_DIR step and its
@@ -246,6 +243,46 @@ for want of memory before it creates anything, so a restart waits for memory
 ([docs/restart-protocol.md](docs/restart-protocol.md) § Decision tree). Any other request keeps no
 capability. A name's derive that fails for want of a slot all the same leaves the name published
 ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 4: `QUERY_ENDPOINT`).
+
+---
+
+## Log sender
+
+svcmgr serves every death, request and timer on its main thread, the one its own code runs on, and
+it is the process that restarts logd. It therefore starts its log sender
+(`std::os::seraph::log::send_from_thread`,
+[runtime/ruststd/README.md](../../runtime/ruststd/README.md#log-sender) § Log sender) once its setup
+has succeeded, so no log call of that thread waits on the log sink: a line is queued, and the
+sender, a runtime thread, sends it. The lines before that, a setup failure's among them, are sent as
+they are logged, to init-logd, since a setup failure ends svcmgr by a fault, which would lose a
+queued line ([docs/supervision.md](../../docs/supervision.md#setup-failure) § Setup Failure).
+
+- **A line logged while no log sink receives** waits in the queue (16 KiB) and reaches the next
+  instance stamped with the time it was logged, late by up to 1024 µs and the time its own call
+  waits for the log sink; so the one the sender was sending when the log sink stopped receiving is
+  stamped when the next instance receives it
+  ([logd IPC interface](../logd/docs/ipc-interface.md#stream_labelsstream_bytes-10)). Lines past the
+  queue's room are dropped and counted.
+- **A line about the log sink's own death or hang** is not queued until a log sink is certain to
+  take it, since svcmgr prints it on the serial driver when none is, and a queued line cannot be
+  taken back
+  ([docs/restart-protocol.md](docs/restart-protocol.md#log-sink-start-and-emergency-print) § Log
+  sink start and emergency print).
+- **A full queue while init-logd serves.** svcmgr logs the lines about the log sink's own death or
+  hang to init-logd at once, and first gives the sender up to `PRINT_BOUND_MS` (2 s) to send what it
+  holds when the queue has no room for them: the one wait on a receiver of its lines that svcmgr's
+  main thread makes outside a shutdown, on init-logd and not on logd.
+- **Before a graceful shutdown** svcmgr gives the sender up to `PRINT_BOUND_MS` (2 s) to send what
+  it holds, since the machine goes down without svcmgr's exit.
+- **No sender.** A sender that cannot be started leaves svcmgr sending its lines as it logs them,
+  warned once. Its main thread then waits on the log sink in each log call, bounded only by the log
+  library ([shared/log/README.md](../../shared/log/README.md) § Bounds): 5 s in all, and then 10 ms
+  a line, on a log sink that stops answering, and in the worst case, a log sink that answers every
+  call just inside its bound, up to 5 s a line, by which each event svcmgr serves meanwhile is
+  delayed, the watch of a log sink's start included.
+
+svctest's `svcmgr_log_sink_stopped` phase stops logd and requires svcmgr to go on answering
+([services/svctest/README.md](../svctest/README.md)).
 
 ---
 

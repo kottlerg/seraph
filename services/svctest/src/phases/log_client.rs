@@ -160,8 +160,8 @@ fn log_hold_phase(caps: &Caps)
 }
 
 /// A process whose log sender sends its lines
-/// (`std::os::seraph::log::send_from_thread`, which virtio-blk, fatfs, vfsd and
-/// devmgr start): in `program-modes senderpanic`, every line it logs, and the
+/// (`std::os::seraph::log::send_from_thread`, which virtio-blk, fatfs, vfsd,
+/// devmgr, sessiond and svcmgr start): in `program-modes senderpanic`, every line it logs, and the
 /// lines it held when it panicked, reach logd once each, in order, and before
 /// the panic's message.
 fn log_sender_phase(caps: &Caps)

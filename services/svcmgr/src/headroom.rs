@@ -74,7 +74,7 @@ pub fn hold_and_report(waiters: Waiters)
     let _ = hold();
     if waiters.takes_line(|| HEADROOM.failure_to_report())
     {
-        crate::log!(warn: "CSpace headroom top-up failed");
+        std::os::seraph::log!(warn: "CSpace headroom top-up failed");
     }
 }
 

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+[package]
+name = "unnamed-files"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# `std`, no dependency: the bounded scan of a configuration directory's
+# listing, shared by svcmgr and sessiond.
+[lib]
+doctest = false
+
+[lints]
+workspace = true

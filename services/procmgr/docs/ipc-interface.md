@@ -1652,9 +1652,9 @@ refusal order is `process_table::attach_target`, then `ProcessEntry::takes_debug
 The sender declares itself undebuggable. procmgr first has memmgr mark it no-lend
 (`memmgr_labels::MARK_NO_LEND`, asked again from where each reply stopped until one says the walk is
 done), after the table lock is released, so memmgr lends none of its chunks to a committed draw and
-none stays lent: memmgr declines the restore of a lent chunk with code 11, which only the crash
-binding the declaration removes would deliver to a crash service ([memmgr IPC
-Interface](../../memmgr/docs/ipc-interface.md) § Label 38: `MARK_NO_LEND`). A mark that fails fails
+none stays lent: memmgr declines the restore of a lent chunk with code 11, which would end the crash
+service, or hold a process it waits on ([memmgr Memory
+Pool](../../memmgr/docs/memory-pool.md#eviction) § Eviction, Lent chunks). A mark that fails fails
 the declaration, with nothing unbound; a process created while memmgr was unwired, which has no
 memmgr record, takes no mark. Then procmgr marks it; deletes the debugger watch an attach left
 (Label 20), so no debugger's death binds it back; unbinds the exception class of its main thread and

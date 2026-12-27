@@ -5,7 +5,7 @@
 
 //! The deadline of svcmgr's bootstrap rounds of a child it started, on its
 //! launch and on every restart (`services/svcmgr/docs/restart-protocol.md`
-//! § Shared spawn primitives). svcmgr serves the rounds on its only thread,
+//! § Shared spawn primitives). svcmgr serves the rounds on its main thread,
 //! so a live child that never sends its bootstrap request would hold every
 //! death, stop and restart svcmgr makes; the rounds therefore end at a
 //! deadline, and svcmgr routes a child from which it has received no request by
@@ -92,7 +92,7 @@ mod tests
 
     // The defect caught (#1474): only the log sink's rounds had a deadline,
     // so a live child of any other service that never sent its bootstrap
-    // request held svcmgr's only thread for the rest of the boot.
+    // request held svcmgr's main thread for the rest of the boot.
     #[test]
     fn every_service_s_rounds_end_at_a_deadline()
     {

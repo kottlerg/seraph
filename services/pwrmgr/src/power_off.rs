@@ -9,7 +9,8 @@
 //! space, with what is written to it. The x86-64 binary binds the port or
 //! maps the page at pwrmgr's start and makes the write on a core death.
 
-use ipc::acpid_labels;
+use ipc::reply::{self, Fault};
+use ipc::{IpcMessage, acpid_errors, acpid_labels};
 
 /// The size of the page a memory register is mapped in.
 pub const PAGE_SIZE: u64 = 0x1000;
@@ -68,6 +69,30 @@ impl Target
             _ => None,
         }
     }
+}
+
+/// The register acpid's `QUERY_SLEEP` reply `answer` names, and the
+/// capability over it, which the caller then owns.
+///
+/// # Errors
+///
+/// [`Fault::Refused`] with acpid's code (no sleep register, or no usable
+/// `\_S5_`), [`Fault::Malformed`] for any other reply, one whose words
+/// [`Target::from_answer`] refuses among them; every capability the reply
+/// delivered is deleted with `delete` first.
+pub fn read_answer(answer: &IpcMessage, mut delete: impl FnMut(u64))
+-> Result<(Target, u64), Fault>
+{
+    let refusals = [acpid_errors::INVALID_REQUEST, acpid_errors::NO_DEVICE];
+    let ([address, slp_typ, register], [cap]) =
+        reply::take_with::<3, 1>(answer, &refusals, &mut delete)?;
+    let Some(target) = Target::from_answer(register, address, slp_typ)
+    else
+    {
+        delete(cap);
+        return Err(Fault::Malformed);
+    };
+    Ok((target, cap))
 }
 
 /// The page of a memory register at physical `address`, and the register's
@@ -154,6 +179,51 @@ mod tests
         assert_eq!(Target::from_answer(memory, 0, 5), None);
         assert_eq!(Target::from_answer(memory, 0xFEA0_0200, 8), None);
         assert_eq!(Target::from_answer(memory, 0xFEA0_0200, u64::MAX), None);
+    }
+
+    // Defect caught: a capability of an answer pwrmgr does not use left in its
+    // CSpace: the second of two, one on a refusal, or the one of an answer
+    // whose words name no register.
+    #[test]
+    fn an_answer_gives_its_register_and_capability_or_every_capability_is_deleted()
+    {
+        let pm1a = [0x604, 5, acpid_labels::SLEEP_REGISTER_PM1A_CNT];
+        let target = Target::Pm1aCnt {
+            port: 0x604,
+            slp_typ: 5,
+        };
+        let refused = Err(Fault::Refused(acpid_errors::NO_DEVICE));
+        for (label, words, caps, expected) in [
+            (acpid_errors::SUCCESS, &pm1a[..], &[7][..], Ok((target, 7))),
+            (acpid_errors::SUCCESS, &pm1a, &[7, 8], Err(Fault::Malformed)),
+            (acpid_errors::SUCCESS, &pm1a, &[], Err(Fault::Malformed)),
+            (
+                acpid_errors::SUCCESS,
+                &pm1a[..2],
+                &[7],
+                Err(Fault::Malformed),
+            ),
+            (
+                acpid_errors::SUCCESS,
+                &[0x604, 5, 3],
+                &[7],
+                Err(Fault::Malformed),
+            ),
+            (acpid_errors::NO_DEVICE, &[], &[], refused),
+            (acpid_errors::NO_DEVICE, &[], &[7], Err(Fault::Malformed)),
+        ]
+        {
+            let answer = caps
+                .iter()
+                .fold(IpcMessage::builder(label).words(0, words), |b, &cap| {
+                    b.cap(cap)
+                })
+                .build();
+            let mut deleted = Vec::new();
+            assert_eq!(read_answer(&answer, |cap| deleted.push(cap)), expected);
+            let left: &[u64] = if expected.is_ok() { &[] } else { caps };
+            assert_eq!(deleted, left, "label {label}, words {words:?}");
+        }
     }
 
     #[test]

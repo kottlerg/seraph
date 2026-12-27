@@ -577,7 +577,7 @@ Steps 8-9 assume the dealloc caller is a *different* thread than `tcb`: the
 `current`-anywhere scan waits for whichever CPU runs `tcb` to switch away. When
 the caller **is** `tcb` — a thread that deletes the last capability to its own
 `Thread` object via `SYS_CAP_REVOKE` (`SYS_CAP_DELETE` refuses a self thread-cap delete with
-`InvalidState` before the dec-ref), or whose own object a syscall pin's release or a batched move
+`InvalidState` before the dec-ref), or whose own object a syscall pin's release or a move
 queued for deferred reclaim (`cap::object::release_ref`) — the running CPU's
 `current == tcb` can never clear from within the scan (the spin holds preemption
 disabled, so the thread never reschedules). Running steps 8-20 inline would wedge
@@ -612,7 +612,7 @@ found the running thread itself stopped (see
 re-enters their arms the same way.
 
 The stack also receives `Thread`, `CSpace`, and `AddressSpace` objects whose last reference a
-syscall pin or a batched capability move dropped (`cap::object::release_ref`), pushed from a live
+syscall pin or a capability move dropped (`cap::object::release_ref`), pushed from a live
 thread that may itself be the queued thread or bound to the queued object, and an `AddressSpace`
 whose last reference an Mmio object's mapping record held, released by that object's teardown
 (`MmioObject::withdraw_mappings`) from a syscall or from the idle thread's own drain. The drain runs

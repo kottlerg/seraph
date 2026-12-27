@@ -16,7 +16,8 @@ path.
 This document is authoritative for vfsd's namespace-server behavior:
 the shape of the synthetic root, the mount-tree representation and the
 record each mount keeps, the mount-crossing mint that attenuates rights
-across a terminal mount, and fall-through delegation to the root mount.
+across a terminal mount, and what of a request falls through to the root
+mount.
 
 The wire protocol is defined by
 [`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md).
@@ -27,32 +28,54 @@ The cap-as-namespace model is defined by
 
 ## Synthetic root state
 
-`VfsdRootBackend` owns a single tree of `TreeNode`s that grows on
+`VfsdRootBackend` owns a single tree of `TreeNode`s in a bounded pool on
 vfsd's heap. Each node carries:
 
 | Field | Purpose |
 |---|---|
-| `name` / `name_len` | Path component captured at install time |
+| `name` | Path component captured when the node was made |
+| `generation` | Which use of its pool index the node is |
 | `parent` / `first_child` / `next_sibling` | Tree links |
 | `slot` | The node's mount, with its state (§ Mount record): none, mounted, restarting, or being removed |
 | `live` | Count of mounted and restarting mounts in the node's subtree, the node's own included, and one for each sealed node there; a node other than the root is *visible* exactly when it is non-zero |
 | `sealed` / `seals` | Whether the node is sealed, and the count of sealed nodes in its subtree, the node included (§ Sealed nodes) |
 | `kept` / `keeps` | Whether the node is kept on the root filesystem, and the count of kept nodes in its subtree, the node included (§ Kept nodes) |
-| `fallthrough_cap` | Badged SEND on the root mount's namespace endpoint addressing the directory at this node's path in the root filesystem; zero if no such fall-through is available |
+| `held` | Count of what keeps the node in the tree: the mounts in any state, the seals and the keeps in its subtree, the node included |
+| `vacated` | When the node was last left with nothing held, in the tree's count of such events |
 
-The synthetic root is `NodeId::ROOT` (pool index 0) and always exists; its
-`fallthrough_cap` carries the root mount cap captured when
-`MOUNT path="/"` succeeds. An install adds one node per path component not
-yet in the tree, and nodes are never freed: a removed mount leaves its
-node vacant and a later install reuses it, so a node's pool index is its
-`NodeId` for the life of vfsd. A node is a *terminal* when it holds a
-mounted mount, a *synthetic intermediate* when it holds none but is
-visible, and *vacant* otherwise. The tree holds at most `MAX_MOUNTS`
-(1023) mounts, the root mount and those restarting or being removed
-included: each is one member of the watch set beside the class watch (§
-Driver death and device loss). An install past that count, or one that
-cannot allocate its nodes, is refused and leaves the tree unchanged; no
-fixed count bounds the nodes. A component follows the namespace protocol's
+The synthetic root is `NodeId::ROOT` (pool index 0) and always exists. An
+install adds one node per path component not yet in the tree. A node is a
+*terminal* when it holds a mounted mount, a *synthetic intermediate* when it
+holds none but is visible, and *vacant* when nothing is held at or below it.
+
+The tree holds at most `MAX_MOUNTS` (1023) mounts, the root mount and those
+restarting or being removed included: each is one member of the watch set
+beside the class watch (§ Driver death and device loss). It holds at most
+`MAX_NODES` (4096) nodes, the root included. A vacant node stays in the pool,
+since a client may hold a cap on it, and a later install at its path takes it
+again. An install that finds the pool full takes the place of vacant nodes,
+the one vacant the longest first; it takes none on its own path, and never a
+node with a mount, a seal or a keep at or below it. Which nodes it needs is
+planned whole before any is taken, so an install past either bound, or one
+that cannot allocate its nodes, is refused (`TABLE_FULL`) and leaves the tree
+as it was.
+
+A `NodeId` is the node's pool index and, above it, the node's generation,
+which rises each time the index is taken for another node, so a cap on a node
+that left the tree names no other node. A request on such a cap is answered
+`IoError`. A filesystem driver answers `NotFound` for a node it dropped,
+because it drops one only when its directory entry is gone; a node leaves
+vfsd's tree while its directory may still be there, which only a new walk
+learns. An index whose generations are used up keeps its last node for good.
+
+`do_mount` asks `can_install` before it registers a partition or starts a
+driver, and installs once the driver serves. Of two concurrent `MOUNT`s that
+both pass the check, the one that installs second can find its path, the
+partition or the last room taken: its `install` refuses, the tree stays as it
+was, its driver is torn down and its partition grant cut off, and it is
+answered `TABLE_FULL`.
+
+A component follows the namespace protocol's
 name rule (`namespace_protocol::validate_name`, at most `MAX_NAME_LEN`,
 255 bytes), and a `MOUNT` path is bounded only by the bytes the request
 carries (`vfsd_labels::MAX_MOUNT_PATH`; see
@@ -60,20 +83,17 @@ carries (`vfsd_labels::MAX_MOUNT_PATH`; see
 is the `vfsd-root-backend` crate
 ([`services/vfsd/root-backend/src/lib.rs`](../root-backend/src/lib.rs)).
 
-Multi-component mount paths install through the tree by walking
-components, creating synthetic intermediates on demand, and storing the
-mount record on the final node. After install the caller
-(`do_mount`) walks the root mount component-by-component via
-`NS_LOOKUP` to populate the `fallthrough_cap` of each intermediate the
-install made visible (a node it created, or a vacant node it reused) that
-has none. Only one install makes a node visible, so concurrent `MOUNT`s
-never walk for the same node, and the tree refuses a walked cap for a node
-that has one by then, which vfsd deletes.
+The tree keeps no cap for what falls through but the root mount's: a request
+that falls through is answered by a walk from the root mount to the node's
+path (§ NS_LOOKUP composition), so an install or an unmount walks nothing and
+a node has no state in which its names are not yet known.
+
 The in-tree mount set is the root mount (`/`) plus the `/esp` and
 `/data/owners` auto-mounts. `/data` is the synthetic intermediate above
-`/data/owners`, and its fall-through cap reaches the root filesystem's
+`/data/owners`, and its other names fall through to the root filesystem's
 `/data`, where `/data/machine` is. svctest's unmount phases also mount the
-data partition at `/system/config/svcmgr/tests`.
+data partition at `/system/config/svcmgr/tests` and at
+`/svctest-unbacked/dir/data`.
 
 ### Sealed nodes
 
@@ -83,29 +103,45 @@ root filesystem
 ([`docs/storage.md`](../../../docs/storage.md#gpt-role-guid-discovery)).
 A sealed node counts itself in `live`, so it is visible for the life of
 the tree whatever the state of its mount, and its name never falls
-through. It never holds a fall-through cap. With no mount crossed on it,
-it is an empty synthetic directory: a walk below it stays in vfsd and ends
-`NotFound`, and a listing of it is empty. That holds alike when the mount
-was skipped at boot, is being removed, or was torn down; the crate's host
-tests show that one state. While the mount is restarting, a lookup of the
-node is answered `IoError`, as of any restarting mount (§ Driver restart),
-and a capability already held on the node, or a session's endpoint, serves
-the empty directory. No mount is installed below a sealed node:
+through. With no mount crossed on it, it is an empty synthetic
+directory: a walk below it stays in vfsd and ends `NotFound`, and a
+listing of it is empty. That holds alike when the mount was skipped at
+boot, is being removed, or was torn down; the crate's host tests show
+that one state. While the mount is restarting, a lookup of the node is
+answered `IoError`, as of any restarting mount (§ Driver restart), and a
+capability already held on the node, or a session's endpoint, serves the
+empty directory. No mount is installed below a sealed node:
 `can_install` and `install` refuse the path (`TABLE_FULL`, as for a kept
 node), so nothing below it is ever crossed or falls through.
 
-The relay from the parent honours the seal too. The root filesystem's FAT
-driver matches a name whatever its case, ignores trailing dots and spaces,
-and resolves 8.3 aliases, so a name that differs from the sealed node's
-could still reach the root filesystem's directory of that name.
-`VfsdRootBackend::relay_refused` refuses to relay a first component that
-the FAT driver could resolve to a sealed node or to a node above one
-(`fat_may_name`). Such a name is answered `NotFound` (§ NS_LOOKUP
-composition), and the readdir merge shadows it. svctest's unmount phases
-check this at boot. The root filesystem of the svctest image carries a
-decoy copy of the data partition's tree under `/data/owners`, and those
-phases check that no spelling of its path resolves while the data
-partition is unmounted or mounted again.
+No other spelling of its name reaches the root filesystem either
+(§ Spellings of one entry). svctest's unmount phases check this at boot:
+the root filesystem of the svctest image carries a decoy copy of the data
+partition's tree under `/data/owners`, and no spelling of its path resolves
+while the data partition is unmounted or mounted again.
+
+### Spellings of one entry
+
+The root filesystem's FAT driver matches a name whatever its case, ignores
+trailing dots and spaces, and resolves 8.3 aliases, so one directory entry
+has many names, of which the tree holds one. `may_name_same` says whether two
+names may name one entry, and is the only rule by which the tree tells: a name
+that is not a visible child's but may name the same entry never falls
+through. A lookup of it is answered `NotFound`, a listing leaves the root
+filesystem's entry of that name out, and `walk_start` finds nothing there, so
+the root filesystem's own directory under a mount point is shadowed whatever
+its spelling. `install`, `seal` and `keep` refuse a path with a component that
+may name the same entry as another node beside it that is held, so no
+directory has two nodes in use. `PATH_ROOT` refuses a spelling of a sealed node
+or of one above it as it refuses the node (§ Session endpoints).
+
+The rule errs to the safe side. Which 8.3 alias a long name got depends on the
+other entries of its directory, which the tree does not know, so every name
+shaped as an alias the visible child could have is taken for one: beside a
+mount at `/my-storage`, a root-filesystem entry whose own name is `MY-STO~1` is
+not reachable. The crate's host tests hold the rule against the FAT driver's
+own matching (`fatfs-parse`): it is symmetric, and refuses every pair that
+matching resolves to one entry.
 
 ### Kept nodes
 
@@ -130,7 +166,7 @@ the mount's driver and to tear it down:
 
 | Field | Holds |
 |---|---|
-| `cap` | The cap the tree resolves the mount through: below `/`, the *unbadged* SEND on the driver's namespace endpoint (§ Mount-crossing mint); for `/`, the badged SEND on the root fs, also the synthetic root's `fallthrough_cap` |
+| `cap` | The cap the tree resolves the mount through: below `/`, the *unbadged* SEND on the driver's namespace endpoint (§ Mount-crossing mint); for `/`, the badged SEND on the root fs, on which every name that falls through is reached |
 | `endpoint` | The driver's service endpoint as vfsd created it, from which every cap on it derives (§ Revocation) |
 | `process` | procmgr's process handle for the driver, from the create reply |
 | `instance` | The driver's instance number, one per driver vfsd starts, a restart's included; each session's endpoint to the driver is kept under it (§ Per-session driver endpoints) |
@@ -213,16 +249,13 @@ the mount at a path in this order:
    Revocation) and stops a driver still receiving; wait, bounded, for the death on the record's
    `death_queue`; then send `DESTROY_PROCESS` on the record's `process`, which a driver that exited
    takes as a no-op, and delete the process handle and the death queue.
-4. `remove_mount` the record. When the node stays visible because a mount below it remains, it
-   is now a synthetic intermediate with no fall-through cap (`needs_fallthrough`); vfsd walks the
-   root mount for it as an install walks for the intermediates it makes visible, each lookup
-   bounded by `FALLTHROUGH_TIMEOUT_MS`, since a driver's teardown makes this walk on the watch
-   thread, which a root driver that stops answering must not hold. Then reply `SUCCESS`.
+4. `remove_mount` the record and reply `SUCCESS`. When a mount below it remains, the node is
+   now a synthetic intermediate.
 
 Only the request that began a node's removal ends it, so a concurrent `MOUNT` at the path is
 refused (`TABLE_FULL`) and a concurrent `UNMOUNT` of it finds the removal under way (`NO_MOUNT`)
-until then. The node stays in the tree with its index, and a later `MOUNT` at the path installs
-on it.
+until then. The node stays in the tree, vacant unless a mount below it remains, and a later `MOUNT`
+at the path installs on it (§ Synthetic root state).
 
 ### Driver death and device loss
 
@@ -360,37 +393,45 @@ addressed node at the rights it asks for within its badge's
    there, the reply's consumed count telling the client how many
    components remain for the driver. A match on a *synthetic
    intermediate* child returns an `EntryTarget::Local` view; the walk
-   goes on to the next component in that node unless the node has a
-   `fallthrough_cap` (`VfsdRootBackend::continues_walk`), in which case
-   it stops there: the protocol crate mints a `cap_derive_badge` on
-   `namespace_ep` addressing the intermediate's `NodeId`, so the
-   client's next `NS_LOOKUP`, carrying the rest of the path, lands back
-   on vfsd, where stage 2 can forward it.
+   goes on to the next component in that node only when the node is
+   sealed (`VfsdRootBackend::continues_walk`), since the names of any
+   other fall through; else it stops there: the protocol crate mints a
+   `cap_derive_badge` on `namespace_ep` addressing the intermediate's
+   `NodeId`, so the client's next `NS_LOOKUP`, carrying the rest of the
+   path, lands back on vfsd, where stage 2 can forward it.
 
-2. **Fall-through.** If the path's first component matches no local child,
-   `VfsdRootBackend::relay_refused` does not refuse it (§ Sealed nodes),
-   and the parent has a `fallthrough_cap`, vfsd's dispatcher
-   (`try_forward_lookup_fallthrough` in `services/vfsd/src/main.rs`)
-   relays the request to the fall-through cap and replies with the
-   upstream response, or with `IoError` when the call has not returned
-   within `FALLTHROUGH_TIMEOUT_MS` (10 s). The request is relayed as an
-   `NS_FORWARD` carrying the same path, so the root filesystem walks the
-   whole path and the reply travels back unchanged. Its rights word
-   (`namespace_protocol::NodeRequest::relay`) bounds the walk by the
-   caller's rights, the inbound cap's badge rights (within the request's
-   own bound, for a relayed `NS_FORWARD`), and asks for the caller's
-   requested rights. This is required because the fall-through cap was
-   minted by vfsd's own walk and carries full namespace rights: the root
-   filesystem would walk a relayed `NS_LOOKUP` with those rights, minting
-   caps of rights the caller lacks and revealing entries the caller's
-   rights hide. Bounded by the caller's rights, the root filesystem checks
-   `LOOKUP` and visibility at each component, and composes each entry's
-   rights, as for the caller's own cap
+2. **Fall-through.** If the path's first component may name no visible
+   child in any spelling (§ Spellings of one entry) and the parent is not
+   sealed, the name is the root filesystem's, in its directory at the
+   parent's path. vfsd's dispatcher (`fallthrough::serve` in
+   `services/vfsd/src/fallthrough.rs`) copies that path and lets the
+   tree's lock go, walks the root mount to the directory on vfsd's own
+   rights, relays the request there, and replies with the upstream
+   response. A request on the system root itself needs no walk. The
+   request is relayed as an `NS_FORWARD` carrying the same path, so the
+   root filesystem walks the whole path and the reply travels back
+   unchanged. Its rights word (`namespace_protocol::NodeRequest::relay`)
+   bounds the walk by the caller's rights, the inbound cap's badge
+   rights (within the request's own bound, for a relayed `NS_FORWARD`),
+   and asks for the caller's requested rights. This is required because
+   vfsd's walk to the directory gives it a cap of full namespace rights:
+   the root filesystem would walk a relayed `NS_LOOKUP` with those
+   rights, minting caps of rights the caller lacks and revealing entries
+   the caller's rights hide. Bounded by the caller's rights, the root
+   filesystem checks `LOOKUP` and visibility at each component, and
+   composes each entry's rights, as for the caller's own cap
    ([`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md)
-   § NS_FORWARD), which keeps walking monotonically attenuating across the
-   boundary, as
+   § NS_FORWARD), which keeps walking monotonically attenuating across
+   the boundary, as
    [`docs/namespace-model.md`](../../../docs/namespace-model.md#cross-server-entries)
    § Cross-server entries requires of a relay.
+
+   `NotFound` is the root filesystem's own answer, to the relay or to the
+   walk: that it has no such directory. Every other failure is answered as
+   one: the driver's error, or `IoError` when a call fails or has not
+   returned within the request's one bound, `FALLTHROUGH_TIMEOUT_MS` (10 s).
+   What each outcome is answered with is the host-tested
+   `root_backend::fallthrough`.
 
    The fall-through preserves the namespace-model rule that root-fs
    entries remain reachable unless explicitly shadowed by a
@@ -400,21 +441,24 @@ addressed node at the rights it asks for within its badge's
    shadows the root-fs entry without changing the root filesystem's
    on-disk contents.
 
-3. If neither stage matches, the dispatch loop falls through to the
-   protocol crate, which replies `NotFound`.
+3. If neither stage matches, for a name of a sealed node or another
+   spelling of a visible child's, the protocol crate replies `NotFound`.
 
-`NS_READDIR` against a synthetic tree node enumerates its local
-children first, then the fall-through directory's entries (skipping
-any name shadowed by a local child or refused by `relay_refused`), via
-`try_forward_readdir_fallthrough` in `services/vfsd/src/main.rs`. A
+`NS_READDIR` against a synthetic tree node enumerates its local children
+first, then the entries of the root filesystem's directory at the node's
+path, skipping any that may name a local child, through the same
+`fallthrough::serve`. Each request reads that directory from its first
+entry, so a whole listing costs the square of its entries in calls. A
 listing therefore shows both the node's mounts and the underlying
 root-fs contents, consistent with lookup fall-through. The calls one
-request makes to the root filesystem's driver share one bound
-(`FALLTHROUGH_TIMEOUT_MS`, 10 s), and each reply is decoded whole
-(`client::readdir_reply`): past the bound, or at a reply the protocol
-does not allow, the listing is answered `IoError`. `NS_STAT`
-against a synthetic node reports the node itself (a directory) and
-does not consult the fall-through.
+request makes to the root filesystem's driver, the walk to the directory
+included, share one bound (`FALLTHROUGH_TIMEOUT_MS`, 10 s), and each
+reply is decoded whole (`client::readdir_reply`). The listing ends at
+the directory's end, or when the root filesystem has no such directory;
+any other failure is answered as one, as a lookup's is, past the bound
+or at a reply the protocol does not allow `IoError`. `NS_STAT` against a
+synthetic node reports the node itself (a directory) and does not
+consult the fall-through.
 
 ---
 
@@ -443,9 +487,9 @@ badge, and the kernel forbids re-badging an already-badged cap
 § Kernel guarantees), so a stored badged cap
 could only ever be `cap_derive`-copied at its original full rights,
 laundering authority. The root mount is the exception — its
-`fallthrough_cap` is a *badged* SEND on the root fs (see fall-through
-above), safe because the forwarder pre-composes the caller's rights into
-each forwarded request rather than minting a reply cap.
+`cap` is a *badged* SEND on the root fs, safe because the caller's
+rights bound each relayed request (§ NS_LOOKUP composition) and no reply
+cap is minted from it.
 
 ### Revocation
 
@@ -459,7 +503,7 @@ documented in
 That authority is the driver's original endpoint (a driver's service and
 namespace endpoint are one), which vfsd keeps in the mount record
 (`endpoint`, § Mount record): the record's `cap`, the root mount's
-badged fall-through cap, and the driver's own receive copy all derive
+badged cap, and the driver's own receive copy all derive
 from it. The driver's block-device authority is one grant of virtio-blk's,
 which vfsd ends through the record's `grant`: it retires the grant
 (`BLK_RETIRE_PARTITION` on `grant`), after which virtio-blk ends the
@@ -505,11 +549,13 @@ SEND's parent ends each of them, and serves every request on the endpoint itself
   of the mount: owners' storage is reached only through an owner directory's own root
   (`OWNER_ROOT`). A walk that crosses a mount is answered with a cap minted on the session's
   endpoint to the mount's driver, and a name that falls through is relayed to the root filesystem
-  as on the system root, on the session's endpoint to it (§ Per-session driver endpoints).
+  as on the system root, vfsd's walk to the directory and the relay both on the session's endpoint
+  to it (§ Per-session driver endpoints). A listing carries no cap, so it goes on vfsd's own root
+  cap.
 - **An anchor** is a root inside a filesystem: a mount point, a directory below one, or one below a
   name that falls through. When the root is asked for, vfsd enters the filesystem where its tree
-  says (`VfsdRootBackend::walk_start`: the first mount on the path, or the root filesystem's
-  directory the path falls through to) on the session's endpoint to that driver, walks the rest of
+  says (`VfsdRootBackend::walk_start`: the first mount on the path, or the root mount for a path
+  that falls through) on the session's endpoint to that driver, walks the rest of
   the path there one component at a time, keeps the driver's cap on it at the anchor's rights in the
   session's record page, and relays each request on the anchor to that cap: a walk as an
   `NS_FORWARD` at the rights the caller's badge and request allow, `NS_STAT` and `NS_READDIR` as
@@ -524,14 +570,14 @@ SEND's parent ends each of them, and serves every request on the endpoint itself
 
 A path that ends on a synthetic node with no mount on it is a root on that node; one that reaches a
 mount, or a name the tree does not hold, is an anchor (`VfsdRootBackend::session_root`).
-`/data/owners` and below, and a name the fall-through relay refuses (§ Sealed nodes), are refused
-to `PATH_ROOT`.
+`/data/owners` and below, and any spelling of `owners` or `data` that is not the node's (§ Spellings
+of one entry), are refused to `PATH_ROOT`.
 
 Each open session's receive side is a member of one of vfsd's session wait sets, 64 sessions to a
 set, and the set's receive thread serves its sessions' requests in turn; a set and its thread are
 made at the first session of their group and kept. Every wait of one request for filesystem drivers
-(the making of an endpoint, or the wait for another request that is making it, a walk, the relay or
-the fall-through call) ends by one deadline (`src/deadline.rs`), `FALLTHROUGH_TIMEOUT_MS` after the
+(the making of an endpoint, or the wait for another request that is making it, a walk, or the
+relay) ends by one deadline (`src/deadline.rs`), `FALLTHROUGH_TIMEOUT_MS` after the
 request was received. A request so holds the thread up to that bound, and a session's request queued
 behind those of its set's other sessions waits up to the bound for each.
 
@@ -583,12 +629,11 @@ request served for an ended session reaches no row.
   record again; every other request goes on. So a driver that does not answer delays the requests
   that need an endpoint to it, of whichever session, and no request that needs none.
 - **Mint.** vfsd mints every capability of the session on the driver's side on the parent, under
-  `Sessions::state`: a mount crossing (`SessionTree`'s external target is the parent), a
-  fall-through (the fall-through cap's badge, read with `SYS_ENDPOINT_BADGE` through the root
-  mount's `endpoint`), and an anchor's start; the driver mints every reply capability on the
-  endpoint the request came in on, so the rest of each walk is on it too. A capability derived
-  from the parent and used after the lock is let go is ended by the parent's revoke, and its
-  handle then fails closed.
+  `Sessions::state`: a mount crossing (`SessionTree`'s external target is the parent), and the
+  filesystem's root, where a request that falls through and an anchor's walk start; the driver mints
+  every reply capability on the endpoint the request came in on, so the rest of each walk is on it
+  too. A capability derived from the parent and used after the lock is let go is ended by the
+  parent's revoke, and its handle then fails closed.
 - **Bound.** A session reaches at most 8 driver instances (`MAX_SESSION_DRIVERS`). A walk that
   would reach a ninth, or whose driver refuses the endpoint at its own bound (`TOO_MANY_OPEN`) or
   for memory (`OUT_OF_MEMORY`), or for which vfsd's `CSpace` cannot be topped up (§ `CSpace`
@@ -621,11 +666,12 @@ through `std::os::seraph::CSpaceHeadroom`, whose rule
 below `CSPACE_LOW_WATER` plus a page's slots, or a growth budget below a page, it funds the
 slot-page pool from memmgr for `CSPACE_TOPUP_SLOTS`, twice the mark (`src/headroom.rs`).
 
-The mark is the most one request takes at once, for each vfsd thread that can take slots while
-one tops up: the caps the request carries, a relay's derivations of them and its reply's caps, the
+The mark is the most one request takes at once, for each vfsd thread that can take slots while one
+tops up: the caps the request carries, a relay's derivations of them and its reply's caps, the
 caps of a driver's reply to an endpoint's hand-over, a per-session endpoint made for it, and an
-anchor's walk, for the service threads, the namespace thread, a receive thread for each session
-wait set, the watch thread, the workers and a restart's thread: about 680 slots.
+anchor's walk, which holds more than that of a request that falls through, for the service
+threads, the namespace thread, a receive thread for each session wait set, the watch thread, the
+workers and a restart's thread: about 680 slots.
 
 vfsd holds it before each operation that keeps slots for a session: `OPEN_SESSION`, the making
 of a session's endpoint to a driver (§ Per-session driver endpoints), and an anchor's walk. A
@@ -650,26 +696,26 @@ vfsd holds two un-badged endpoints:
   (the worker pool, procmgr's `CREATE_FROM_FILE`, whose `FS_READ_MEMORY`s go to the fs driver that
   minted the file cap, the `/system/services/fs/fatfs` walk the namespace dispatcher serves, the new
   driver's bootstrap round and the `FS_MOUNT` probe, each within a bound) and what an `UNMOUNT`
-  handler blocks on (the driver's `FS_UNMOUNT` and its death, each within a bound, procmgr's
-  `DESTROY_PROCESS`, and the root-mount walk for a fall-through cap) never calls the service
-  endpoint, and neither does the discovery of new disks a `MOUNT` and each `GET_SWAP_PARTITION` run
-  before their role lookup: devmgr's `QUERY_DEVICE` and `QUERY_DEVICE_LOCATION`, the GPT reads of
-  each new disk on its block driver (through a scratch page registered as a region for the disk),
-  and the forced unmount of a mount on a new disk found withdrawn, which blocks as an `UNMOUNT`
-  does. A `GET_SWAP_PARTITION` also waits for the discovery lock, held across one discovery, and for
-  the swap lock, which its holder keeps across a hand-out: one `BLK_RETIRE_PARTITION` and one
-  `REGISTER_PARTITION` call to the block driver and one discovery, each call, and each disk's GPT
-  read, within `BLK_ANSWER_TIMEOUT_MS`. A `PATH_ROOT` waits for filesystem drivers for
-  `FALLTHROUGH_TIMEOUT_MS` in all, the wait for another request that is making the same session's
-  endpoint included (§ Per-session driver endpoints); an `OWNER_ROOT`, which makes directories, for
-  that long at each of its steps; and an `END_SESSION` or a `RESET_SESSIONS` for that long at each
-  driver its sessions reached ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). None of
-  devmgr, memmgr, the block drivers and the filesystem drivers calls vfsd's service endpoint. A
-  request past the last free handler waits in the endpoint queue.
+  handler blocks on (the driver's `FS_UNMOUNT` and its death, each within a bound, and procmgr's
+  `DESTROY_PROCESS`) never calls the service endpoint, and neither does the discovery of new disks a
+  `MOUNT` and each `GET_SWAP_PARTITION` run before their role lookup: devmgr's `QUERY_DEVICE` and
+  `QUERY_DEVICE_LOCATION`, the GPT reads of each new disk on its block driver (through a scratch
+  page registered as a region for the disk), and the forced unmount of a mount on a new disk found
+  withdrawn, which blocks as an `UNMOUNT` does. A `GET_SWAP_PARTITION` also waits for the discovery
+  lock, held across one discovery, and for the swap lock, which its holder keeps across a hand-out:
+  one `BLK_RETIRE_PARTITION` and one `REGISTER_PARTITION` call to the block driver and one
+  discovery, each call, and each disk's GPT read, within `BLK_ANSWER_TIMEOUT_MS`. A `PATH_ROOT`
+  waits for filesystem drivers for `FALLTHROUGH_TIMEOUT_MS` in all, the wait for another request
+  that is making the same session's endpoint included (§ Per-session driver endpoints); an
+  `OWNER_ROOT`, which makes directories, for that long at each of its steps; and an `END_SESSION` or
+  a `RESET_SESSIONS` for that long at each driver its sessions reached
+  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). None of devmgr, memmgr, the block drivers
+  and the filesystem drivers calls vfsd's service endpoint. A request past the last free handler
+  waits in the endpoint queue.
 - **Namespace endpoint** — `NS_LOOKUP`, `NS_FORWARD`, `NS_STAT`,
   `NS_READDIR`. Single dispatcher thread; the `NamespaceBackend` methods are
   in-memory walks of one node's children or ancestors, and the only blocking
-  calls are a request's fall-through calls, which share one bound of
+  calls are those of a request that falls through, which share one bound of
   `FALLTHROUGH_TIMEOUT_MS` (10 s): a root driver that stops answering holds
   the dispatcher up to that bound per request, so a lookup queued behind
   such requests waits up to the bound for each of them, and a lookup that
@@ -725,18 +771,16 @@ Wire-label numbers for both surfaces live in `ipc::vfsd_labels` and
 
 ## Lifetime
 
-A successful `install` stores the mount's record (§ Mount record) and
-any walked `fallthrough_cap`s (synthetic intermediates, plus the root
-mount's badged fall-through cap); the tree keeps them until the mount is
-removed, and the record's caps are vfsd's to release. A mount below `/`
-lasts until an `UNMOUNT` (§ Unmount), its driver's death with its
-restart budget spent, a restart that fails (§ Driver restart), or its
-disk's loss (§ Driver death and device loss) removes it, which releases the
-record's caps, a restart replacing the driver's caps and its partition grant
-in the record: the dead grant is cut off and the new record keeps the new
-grant (§ Driver restart); the root mount, and a node's walked
-`fallthrough_cap`, last until vfsd exits, which the root mount's loss makes
-it do. Per-process `system_root_cap` distribution (different processes
+A successful `install` stores the mount's record (§ Mount record); the
+tree keeps it until the mount is removed, and the record's caps are
+vfsd's to release. A mount below `/` lasts until an `UNMOUNT` (§
+Unmount), its driver's death with its restart budget spent, a restart
+that fails (§ Driver restart), or its disk's loss (§ Driver death and
+device loss) removes it, which releases the record's caps, a restart
+replacing the driver's caps and its partition grant in the record: the
+dead grant is cut off and the new record keeps the new grant (§ Driver
+restart); the root mount lasts until vfsd exits, which its loss makes it
+do. Per-process `system_root_cap` distribution (different processes
 seeing different roots) is not implemented; a session's roots are minted on
 the session's own endpoint (§ Session endpoints).
 

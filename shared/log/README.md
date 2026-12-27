@@ -90,10 +90,13 @@ once.
 Every queued message, held or the sender's, keeps the time it was emitted and goes out
 with its age in its label (`ipc::stream_labels::age_bits`), so the receiver stamps it with that
 time. std's `std::os::seraph::log::send_from_thread` starts the sender and installs its source.
+`queue_takes` says whether the queue has room for a number of further messages, for a process that
+keeps lines of its own until none of them would be dropped (svcmgr's about logd's death).
 `receiver_restarted`, which std exposes as `std::os::seraph::log::receiver_restarted`, returns
 the process to its whole patience when it knows a new receiver has started in place of one that
 stopped receiving: svcmgr calls it once it has restarted logd, before it writes the lines it held
-for logd's death, whose start outlasts the short bound
+for logd's death, since the short bound can end a call of its log sender's whose message the new
+logd then takes, which sends that line twice
 ([Restart Protocol](../../services/svcmgr/docs/restart-protocol.md) § Supervision hierarchy). The
 crate's consumers are std; svctest, whose `log_client` phase drives the wire helpers against an
 endpoint of its own that never answers; init, for its main thread's lines and `level_entry`; and the
@@ -118,22 +121,27 @@ process 5 s, however its messages and its threads split them, and then 10 ms a l
 restores the patience, however late it came, so a receiver slowed by load loses no line; so does
 `receiver_restarted`. A call that began before a restore takes nothing off what it restored.
 
+A call whose thread's call deadline was to end no later than the patience and the message's span
+takes nothing off either: the deadline is the caller's own limit, so its end says nothing of the
+receiver. A step under a short deadline therefore leaves the next step the time its own deadline
+gives it, and a silent receiver costs a process, beside the 5 s, what its callers' deadlines allow:
+a caller whose deadlines never exceed the patience waits each of them out.
+
 A process whose progress goes before its log lines calls `set_no_wait` (procmgr does). It never
-sleeps on the window, and every call takes its wait off the patience, answered or not. An answer
-within `LOG_CALL_PROMPT_MS` (1 s) gives that second back; a later one gives nothing back. So
-whatever the receiver answers, and to whichever thread, the process's calls, one after another, wait
-5 s in all, a second more for each prompt answer, and 10 ms a call.
+sleeps on the window, and every call takes its wait off the patience, answered or not, and one its
+thread's call deadline cut too. An answer within `LOG_CALL_PROMPT_MS` (1 s) gives that second back;
+a later one gives nothing back. So whatever the receiver answers, and to whichever thread, the
+process's calls, one after another, wait 5 s in all, a second more for each prompt answer, and 10 ms
+a call.
 
 **What a receiver can still cost.** A receiver that answers every call just inside the bound, or
 refuses every message `WINDOW_FULL` for ever, cannot be told from an honest one under load. It costs
 a process up to 5 s a message. A process that called `set_no_wait` can still wait up to 5 s in one
 call, but on average, past the first 5 s, about 1 s a call. A caller that
 holds a lock while it logs holds it as long, once for each message, which is why a server whose
-requests need the lock holds its lines or has its log sender send them. svcmgr does neither: it
-logs from its one thread, so such a receiver delays every event svcmgr serves by as much for each
-line it writes
-([svcmgr restart protocol](../../services/svcmgr/docs/restart-protocol.md) § Log sink start
-and emergency print).
+requests need the lock holds its lines or has its log sender send them, and why svcmgr, which serves
+every event on one thread, has its log sender send its lines
+([svcmgr § Log sender](../../services/svcmgr/README.md#log-sender)).
 
 ### Replies
 

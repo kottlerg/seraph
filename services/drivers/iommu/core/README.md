@@ -91,10 +91,13 @@ pages of [`iommu-store`](../store/README.md). The split, and devmgr's side of it
   remapping entry not set since the adoption, or turns interrupt remapping off when no `REMAP_SETUP`
   was made since. The rule orders each entry's stores so a unit reads the old or the new entry, both
   holding the same ranges under the same domain ID: a differing word alone is one aligned 64-bit
-  store, a valid entry made not valid stores its valid word first, a new one its valid word last,
-  and an entry that differs in several words is made not valid and invalidated first. From the reply
-  on no unit reaches a page of the dead instance's. A boot instance builds directly beneath the
-  anchor.
+  store, a valid entry made not valid stores its valid word alone and keeps the others, a new one
+  stores its valid word last, and an entry that differs in several words is made not valid and
+  invalidated first. An entry not valid is filled with no invalidation before it, so an adoption
+  first invalidates what the dead instance may have cleared and not invalidated (the RISC-V
+  directory's entries, VT-d's remapping entries; a VT-d root entry is one word, which no unit reads
+  in part), and a commit that fails refuses every later change. From the reply on no unit reaches a
+  page of the dead instance's. A boot instance builds directly beneath the anchor.
 
 The receive loop and the poll loop reach the one service through a lock the driver supplies, held
 for one request or one poll. Under it a request that needs table pages the store lacks takes them

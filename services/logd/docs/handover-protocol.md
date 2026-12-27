@@ -69,7 +69,7 @@ under the sender's name ([`ipc-interface.md`](ipc-interface.md)
 ## Startup ordering
 
 logd makes its bootstrap request to svcmgr before any other call, its `DECLARE_NO_CORE` to procmgr
-included. svcmgr's only thread waits for that request, until the instance's kill deadline
+included. svcmgr's main thread waits for that request, until the instance's kill deadline
 ([svcmgr restart protocol](../../svcmgr/docs/restart-protocol.md#hung-log-sink) § Hung log sink),
 so the wait depends on logd's runtime start alone, never on another service's answer.
 

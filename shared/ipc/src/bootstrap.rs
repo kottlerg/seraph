@@ -1794,7 +1794,7 @@ mod tests
     }
 
     // The defect caught (#1896): a log-sink instance that hung before its
-    // bootstrap request held svcmgr's round, and with it svcmgr's only thread,
+    // bootstrap request held svcmgr's round, and with it svcmgr's main thread,
     // for good. The creator's stop ends the wait.
     #[test]
     fn a_stop_ends_the_wait_for_a_live_child_after_an_expiry()

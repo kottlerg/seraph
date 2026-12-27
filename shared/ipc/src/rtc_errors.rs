@@ -8,6 +8,9 @@
 /// Request handled.
 pub const SUCCESS: u64 = 0;
 /// Driver could not read the underlying hardware (transient or
-/// permanent device failure). Caller may retry; `timed` treats this
-/// as "wall-clock unavailable" until a subsequent query succeeds.
+/// permanent device failure). The caller may retry. `timed` does not: it
+/// reads the RTC once, at its startup, and after this reply answers
+/// `timed_errors::WALL_CLOCK_UNAVAILABLE` for the life of that instance, so
+/// a driver makes its own bounded retry of a transient failure before it
+/// replies this.
 pub const READ_FAILED: u64 = 1;

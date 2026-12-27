@@ -503,7 +503,7 @@ filtered scan, so a wrong `false` cannot reveal a hidden name.
 `continues_walk` (default `true`) reports whether an `NS_LOOKUP` walk that
 reached a local directory may look its next component up there. A backend
 returns `false` for a directory whose lookups another dispatcher may answer:
-vfsd's synthetic nodes with a fall-through
+vfsd's synthetic nodes other than a sealed one
 ([services/vfsd/docs/namespace-composition.md](../../services/vfsd/docs/namespace-composition.md)).
 The walk then stops at the directory and the client sends the rest of its
 path to the directory's cap, where that dispatcher sees it.

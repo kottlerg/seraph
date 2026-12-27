@@ -586,7 +586,7 @@ a registry walk's batches (`thread_registry::for_each`) and between a multi-wait
 `SYS_MEMORY_WRITE` or a `SYS_MEMORY_COPY` (`syscall::long_call`), the windows between the batches of
 retype's free clear (`FreedClear` in `cap/retype.rs`), the windows between the batches of an
 event-queue creation's ring and observer pool (`zero_event_queue_ring`), and the windows between the
-derivation-lock holds of revocation, deletion, a move, and the teardown drain (`interrupt_window` in
+derivation-lock holds of revocation and the teardown drain (`interrupt_window` in
 `cap/object.rs`, through `DerivationLock::write_unlock_between_batches` for the last) — runs
 preempt-disabled and returns to the saved interrupt state through `restore_interrupts`, which writes
 that state whatever the current one; the contract is stated in

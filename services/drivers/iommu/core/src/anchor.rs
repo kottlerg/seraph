@@ -14,24 +14,37 @@
 //! is one to eight 64-bit words whose first word holds the valid (present)
 //! bit in bit 0, and the unit reads each 64-bit word of it atomically (VT-d
 //! specification chapter 9; RISC-V IOMMU specification § Updating in-memory
-//! data structure entries). [`entry_steps`] gives the stores, and the
-//! invalidation, that make the anchor's entry hold the staged value, from
-//! the value it holds, in an order that never lets the unit read a valid
-//! entry beside a stale word:
+//! data structure entries), but not the whole entry: it may read the first
+//! word valid and the others only after later stores to them. An
+//! invalidation of the entry ends that: once it completes, no read begun
+//! before it is still in flight or cached. [`entry_steps`] gives the stores,
+//! and the invalidation, that make the anchor's entry translate as the staged
+//! value does, from the value it holds, in an order that never lets the unit
+//! put the first word of one valid entry beside another word of any other
+//! value:
 //!
-//! 1. equal: nothing is written;
+//! 1. equal, or valid in neither: nothing is written;
 //! 2. valid in both, differing in one word: that one store, which the unit
 //!    sees whole, old or new, both naming tables of the same ranges under
 //!    the same domain ID;
 //! 3. valid to not valid (a function the replay did not attach again): the
-//!    valid-bearing word first, the function blocked from that store on,
-//!    then the others;
-//! 4. not valid to valid, or not valid in both: the other words first, the
-//!    valid-bearing word last;
+//!    valid-bearing word alone, the function blocked from that store on. The
+//!    others keep their old values, which no unit reads beside a clear valid
+//!    bit;
+//! 4. not valid to valid: the other words first, the valid-bearing word
+//!    last;
 //! 5. valid in both, differing in more than one word, which only an entry
 //!    the dead instance left unlike devmgr's records reaches: the entry is
 //!    made not valid, the unit's cached copy invalidated, then written as in
 //!    case 4. That one function's requests fault for the window.
+//!
+//! The caller invalidates every entry once the steps are made. Case 4 needs
+//! no invalidation of its own because none is owed when it starts: a backend
+//! that adopts a unit whose entries have several words first completes one of
+//! every entry of the anchor, since the dead instance may have made an entry
+//! not valid and died before invalidating it, and a driver stops changing the
+//! entries of a unit that did not complete an invalidation
+//! ([`Service`](crate::Service)).
 //!
 //! [`table_steps`] gives them for a whole table page, entry by entry.
 //!
@@ -52,18 +65,19 @@ pub const MAX_ENTRY_WORDS: usize = 8;
 /// stores of the first word, beside one store of each other word.
 const MAX_STEPS: usize = MAX_ENTRY_WORDS + 2;
 
-/// What making an anchor entry hold its staged value takes
+/// What making an anchor entry translate as its staged value takes
 /// ([`entry_steps`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryUpdate
 {
-    /// The entry holds the staged value already.
-    Equal,
+    /// The entry holds the staged value already, or neither is valid:
+    /// nothing is stored.
+    Unchanged,
     /// Both are valid and differ in the one word at this index.
     Word(usize),
     /// The entry is valid and the staged value is not.
     Clear,
-    /// The entry is not valid.
+    /// The entry is not valid and the staged value is.
     Fill,
     /// Both are valid and differ in more than one word.
     Replace,
@@ -87,8 +101,8 @@ pub enum Step
     Invalidate,
 }
 
-/// The steps that make one anchor entry hold its staged value, and the case
-/// they make.
+/// The steps that make one anchor entry translate as its staged value, and
+/// the case they make.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Steps
 {
@@ -137,7 +151,8 @@ impl Steps
 
 /// The steps that make an anchor entry holding `old` hold `new`, of the
 /// same width, at most [`MAX_ENTRY_WORDS`] words; words past it are not
-/// looked at.
+/// looked at. When `new` is not valid, the entry is left not valid with its
+/// other words as they were.
 #[must_use]
 pub fn entry_steps(old: &[u64], new: &[u64]) -> Steps
 {
@@ -147,7 +162,7 @@ pub fn entry_steps(old: &[u64], new: &[u64]) -> Steps
     let first = new.first().copied().unwrap_or(0);
     let mut differing = old.iter().zip(new).enumerate().filter(|(_, (o, n))| o != n);
     let mut steps = Steps {
-        update: EntryUpdate::Equal,
+        update: EntryUpdate::Unchanged,
         list: [Step::Invalidate; MAX_STEPS],
         len: 0,
     };
@@ -164,19 +179,16 @@ pub fn entry_steps(old: &[u64], new: &[u64]) -> Steps
                 word: 0,
                 value: first,
             });
-            steps.others(old, new);
             EntryUpdate::Clear
         }
-        (false, _) =>
+        (false, false) => EntryUpdate::Unchanged,
+        (false, true) =>
         {
             steps.others(old, new);
-            if old.first() != new.first()
-            {
-                steps.push(Step::Store {
-                    word: 0,
-                    value: first,
-                });
-            }
+            steps.push(Step::Store {
+                word: 0,
+                value: first,
+            });
             EntryUpdate::Fill
         }
         (true, true) if differing.next().is_none() =>
@@ -200,7 +212,7 @@ pub fn entry_steps(old: &[u64], new: &[u64]) -> Steps
     steps
 }
 
-/// Every step that makes the table page `held` hold `staged`, entry by
+/// Every step that makes the table page `held` translate as `staged`, entry by
 /// entry of `width` words ([`entry_steps`]), each with the index of its
 /// entry, a store naming its word's index in the page; none for a `width`
 /// of 0 or past [`MAX_ENTRY_WORDS`]. Entries past the shorter page, and a
@@ -265,7 +277,7 @@ mod tests
     {
         assert_eq!(apply(&[0x1001, 0], &[0x1001, 0]).1, []);
         assert_eq!(apply(&[0, 0], &[0, 0]).1, []);
-        assert_eq!(apply(&[0, 0], &[0, 0]).0, EntryUpdate::Equal);
+        assert_eq!(apply(&[0, 0], &[0, 0]).0, EntryUpdate::Unchanged);
     }
 
     #[test]
@@ -284,12 +296,12 @@ mod tests
     }
 
     #[test]
-    fn a_valid_entry_staged_not_valid_is_blocked_by_its_first_store()
+    fn a_valid_entry_staged_not_valid_takes_the_store_of_its_valid_word_alone()
     {
         let (update, steps, entry) = apply(&[1, 0, 7 << 12, 5], &[0, 0, 0, 0]);
         assert_eq!(update, EntryUpdate::Clear);
-        assert_eq!(steps, [store(0, 0), store(3, 0), store(2, 0)]);
-        assert_eq!(entry, [0, 0, 0, 0]);
+        assert_eq!(steps, [store(0, 0)]);
+        assert_eq!(entry, [0, 0, 7 << 12, 5]);
     }
 
     #[test]
@@ -299,12 +311,97 @@ mod tests
         assert_eq!(update, EntryUpdate::Fill);
         assert_eq!(steps, [store(3, 5), store(2, 7 << 12), store(0, 1)]);
         assert_eq!(entry, [1, 0, 7 << 12, 5]);
-        // Stale words beside a clear valid bit are rewritten, the entry left
-        // not valid and its first word not stored.
+        // The words a cleared entry kept are each rewritten, to 0 too.
+        let (_, steps, entry) = apply(&[0, 2, 3 << 12, 4], &[1, 0, 7 << 12, 5]);
+        assert_eq!(
+            steps,
+            [store(3, 5), store(2, 7 << 12), store(1, 0), store(0, 1)]
+        );
+        assert_eq!(entry, [1, 0, 7 << 12, 5]);
+    }
+
+    #[test]
+    fn an_entry_valid_in_neither_takes_no_step()
+    {
         let (update, steps, entry) = apply(&[0, 0, 3 << 12, 4], &[0, 0, 0, 0]);
-        assert_eq!(update, EntryUpdate::Fill);
-        assert_eq!(steps, [store(3, 0), store(2, 0)]);
-        assert_eq!(entry, [0, 0, 0, 0]);
+        assert_eq!(update, EntryUpdate::Unchanged);
+        assert_eq!(steps, []);
+        assert_eq!(entry, [0, 0, 3 << 12, 4]);
+    }
+
+    /// Every valid entry a unit can put together while `steps` are made from
+    /// `old`: it reads the first word at one time and each other word at that
+    /// time or any later one, up to the next completed invalidation, which
+    /// drops what was read before it.
+    fn readable(old: &[u64], steps: &[Step]) -> Vec<Vec<u64>>
+    {
+        // The entry after each store, one list for each span between two
+        // invalidations.
+        let mut entry = old.to_vec();
+        let mut spans = vec![vec![entry.clone()]];
+        for step in steps
+        {
+            match *step
+            {
+                Step::Store { word, value } =>
+                {
+                    entry[word] = value;
+                    spans.last_mut().unwrap().push(entry.clone());
+                }
+                Step::Invalidate => spans.push(vec![entry.clone()]),
+            }
+        }
+        let mut out = Vec::new();
+        for span in &spans
+        {
+            for (at, first) in span.iter().enumerate()
+            {
+                if first[0] & VALID == 0
+                {
+                    continue;
+                }
+                let mut read = vec![vec![first[0]]];
+                for word in 1..old.len()
+                {
+                    read = read
+                        .iter()
+                        .flat_map(|r| {
+                            span[at..].iter().map(move |later| {
+                                let mut r = r.clone();
+                                r.push(later[word]);
+                                r
+                            })
+                        })
+                        .collect();
+                }
+                out.extend(read);
+            }
+        }
+        out
+    }
+
+    // Defect caught: a cleared entry whose other words are zeroed before an
+    // invalidation completes, which a unit that read the valid word reads as a
+    // valid device context translating nothing.
+    #[test]
+    fn no_read_during_an_update_mixes_the_old_and_the_new_entry()
+    {
+        // Every pair of entries of three words of 0 to 2, 1 alone valid.
+        let entries: Vec<[u64; 3]> = (0..27).map(|n| [n % 3, n / 3 % 3, n / 9]).collect();
+        for old in &entries
+        {
+            for new in &entries
+            {
+                let (_, steps, left) = apply(old, new);
+                for read in readable(old, &steps)
+                {
+                    assert!(read == old || read == new, "{old:?} {new:?} read {read:?}");
+                }
+                let valid = new[0] & VALID != 0;
+                assert_eq!(left[0] & VALID != 0, valid, "{old:?} {new:?}");
+                assert!(!valid || left == new, "{old:?} {new:?} left {left:?}");
+            }
+        }
     }
 
     #[test]

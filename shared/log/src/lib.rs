@@ -100,11 +100,12 @@ const STACK_BUF_LEN: usize = CHUNK_SIZE;
 /// the thread's next line (`services/logd/docs/ipc-interface.md` § Owner
 /// thread). It is also the bound on the messages one thread's held queue
 /// sends when its hold ends, together, and what the process waits in all for
-/// a receiver that answers nothing before it drops to
-/// [`LOG_CALL_UNANSWERED_TIMEOUT_MS`] a call ([`Patience`]). A receiver
-/// that is wedged, or stopped while holding the endpoint, thus stalls a
-/// process for this long once rather than for good (docs/limits.md § Shared
-/// IPC and protocol crates).
+/// a receiver that answers nothing, the calls a thread's call deadline cut
+/// apart, before it drops to [`LOG_CALL_UNANSWERED_TIMEOUT_MS`] a call
+/// ([`Patience`]). A receiver that is wedged, or stopped while holding the
+/// endpoint, thus stalls a process for this long once, beside what its
+/// callers' own deadlines allow, rather than for good (docs/limits.md
+/// § Shared IPC and protocol crates).
 /// Long enough that a receiver merely slowed by load still takes every line.
 pub const LOG_CALL_TIMEOUT_MS: u32 = 5000;
 
@@ -125,19 +126,21 @@ pub const LOG_CALL_PROMPT_MS: u32 = 1000;
 
 /// How long the process still waits for a log receiver that does not answer:
 /// [`LOG_CALL_TIMEOUT_MS`] at first, less the time each call without a valid
-/// answer waited, whatever ended it, but at least
-/// [`LOG_CALL_UNANSWERED_TIMEOUT_MS`]. No call waits longer. A valid answer
-/// restores it whole, however late it came, and so does the start of a new
-/// receiver ([`receiver_restarted`]).
+/// answer waited, but at least [`LOG_CALL_UNANSWERED_TIMEOUT_MS`]. No call
+/// waits longer. A valid answer restores it whole, however late it came, and
+/// so does the start of a new receiver ([`receiver_restarted`]). A call that
+/// its thread's call deadline was to end first takes nothing off
+/// ([`bounded`]).
 ///
 /// So a receiver that answers nothing costs a process
 /// [`LOG_CALL_TIMEOUT_MS`] in all, however its waits are split among calls
-/// and threads, and then the short bound a call; one that answers late loses
-/// no line.
+/// and threads, and then the short bound a call, beside what its callers'
+/// own deadlines allow; one that answers late loses no line.
 ///
 /// In a process that does not wait on the log ([`set_no_wait`]) an answer
-/// restores nothing whole: every call takes its wait off, and a prompt answer
-/// gives [`LOG_CALL_PROMPT_MS`] back. Calls made one after another then wait
+/// restores nothing whole: every call takes its wait off, one its thread's
+/// call deadline cut included, and a prompt answer gives
+/// [`LOG_CALL_PROMPT_MS`] back. Calls made one after another then wait
 /// [`LOG_CALL_TIMEOUT_MS`] in all, [`LOG_CALL_PROMPT_MS`] more for each
 /// prompt answer, and the short bound a call, in whatever order and to
 /// whichever thread the receiver answers.
@@ -321,8 +324,35 @@ struct Limits<'a>
     no_wait: bool,
     /// The span of the message the call is made for.
     span: Span,
+    /// When the call begins, in microseconds since boot, read before `left`,
+    /// so the deadline the two give is never later than the thread's own.
+    begun_us: u64,
     /// The time left of the calling thread's call deadline, `None` for none.
     left: Option<Duration>,
+}
+
+impl Limits<'_>
+{
+    /// Whether the thread's call deadline ends no later than the
+    /// `patience_ms` left to the call and its message's span, in the whole
+    /// milliseconds a call is bounded by, each rounded up. The bound itself
+    /// rounds the span down, by which a deadline of [`LOG_CALL_TIMEOUT_MS`] set
+    /// just before the message began would seem to end after the span.
+    fn deadline_is_first(&self, patience_ms: u32) -> bool
+    {
+        let span_us = self
+            .span
+            .begun_us
+            .saturating_add(u64::from(LOG_CALL_TIMEOUT_MS) * 1000)
+            .saturating_sub(self.begun_us);
+        let receiver_ms = span_us.div_ceil(1000).min(u64::from(patience_ms));
+        match ipc::call_timeout(self.left)
+        {
+            CallTimeout::Expired => true,
+            CallTimeout::Ms(ms) => u64::from(ms) <= receiver_ms,
+            CallTimeout::Unbounded => false,
+        }
+    }
 }
 
 /// One call made by `call`, given its bound in milliseconds: the least of the
@@ -333,6 +363,15 @@ struct Limits<'a>
 /// wait on the log, takes the time it waited off the patience, to which a
 /// prompt answer there gives [`LOG_CALL_PROMPT_MS`] back. `now_us` is the
 /// clock.
+///
+/// A call without a valid answer whose deadline was to end it first
+/// ([`Limits::deadline_is_first`]) takes nothing off: the deadline is the
+/// caller's own limit, so its end says nothing of the receiver, and the
+/// caller's next step, under a deadline of its own, keeps the time that one
+/// gives it. So a caller whose deadlines never exceed the patience waits each
+/// of them out against a silent receiver, and never comes down to the short
+/// bound. A process that does not wait on the log is charged all the same,
+/// since its patience bounds what the log costs it, whoever set the limit.
 fn bounded<T>(
     limits: &Limits<'_>,
     now_us: impl Fn() -> u64,
@@ -340,14 +379,14 @@ fn bounded<T>(
 ) -> Option<T>
 {
     let began = limits.patience.begin();
-    let begun_us = now_us();
-    let bound = Patience::left_ms(began).min(limits.span.rest_ms(begun_us, limits.left));
+    let patience_ms = Patience::left_ms(began);
+    let bound = patience_ms.min(limits.span.rest_ms(limits.begun_us, limits.left));
     if bound == 0
     {
         return None;
     }
     let answer = call(bound);
-    let waited_ms = now_us().saturating_sub(begun_us) / 1000;
+    let waited_ms = now_us().saturating_sub(limits.begun_us) / 1000;
     if answer.is_some()
     {
         DRAIN_RAN_OUT.store(false, Ordering::Relaxed);
@@ -356,7 +395,7 @@ fn bounded<T>(
     {
         limits.patience.restore();
     }
-    else
+    else if limits.no_wait || !limits.deadline_is_first(patience_ms)
     {
         let prompt = answer.is_some() && waited_ms <= u64::from(LOG_CALL_PROMPT_MS);
         let back_ms = if prompt { LOG_CALL_PROMPT_MS } else { 0 };
@@ -385,6 +424,7 @@ unsafe fn bounded_call(
         patience: &PATIENCE,
         no_wait: NO_WAIT.load(Ordering::Relaxed),
         span,
+        begun_us: now_us(),
         left: time_left(),
     };
     bounded(&limits, now_us, |bound| {
@@ -1172,6 +1212,27 @@ impl<const BYTES: usize> MessageQueue<BYTES>
         self.head == self.used && self.cut == 0
     }
 
+    /// Whether `messages` more messages fit the queue now, each of the largest
+    /// payload ([`CHUNK_SIZE`]), with the line end that goes before them when a
+    /// dropped message cut the queued line. The messages already taken off the
+    /// front count as room, since [`MessageQueue::append`] reuses theirs.
+    const fn takes(&self, messages: usize) -> bool
+    {
+        let need = messages
+            .saturating_mul(QUEUE_HEADER.saturating_add(CHUNK_SIZE))
+            .saturating_add(
+                if self.cut == 0
+                {
+                    0
+                }
+                else
+                {
+                    QUEUE_HEADER.saturating_add(1)
+                },
+            );
+        self.used.saturating_sub(self.head).saturating_add(need) <= BYTES
+    }
+
     /// Queue `msg`, emitted at `emitted_us`, after a line end when a dropped
     /// message cut the queued line. `false` when it does not fit, the queue
     /// left as it was but for that line end; a text message dropped so cuts the
@@ -1500,6 +1561,20 @@ fn sender_installed() -> bool
     !SENDER_SOURCE.load(Ordering::Acquire).is_null()
 }
 
+/// Whether the process's log sender has room for `messages` more messages, each
+/// of at most [`CHUNK_SIZE`] bytes, so none of them would be dropped if they
+/// were logged now; `true` in a process with no log sender, which queues
+/// nothing. The room is still there when the caller logs them only if no other
+/// thread of the process logs meanwhile. For a process that keeps lines of its
+/// own until the queue takes them all (svcmgr's lines about logd's death).
+#[must_use]
+pub fn queue_takes(messages: usize) -> bool
+{
+    let mut takes = true;
+    let _ = with_sender(&mut |sender| takes = sender.takes(messages));
+    takes
+}
+
 /// Wait for the log sender through the installed [`SenderDrain`], as
 /// [`drain_within`] bounds it; nothing when the process has no log sender.
 fn drain_sender()
@@ -1570,7 +1645,8 @@ pub unsafe fn release_held(queue: &mut HeldQueue, ipc_buf: *mut u64)
 /// process's installed log cap at `pace`, then a line end when a dropped
 /// message cut the queued line, and empty the queue. Every call and sleep
 /// shares `span`; the messages left when it ends, and all of them on a zero
-/// cap or a null `ipc_buf`, are dropped and their lines counted.
+/// cap or a null `ipc_buf`, are dropped and their lines counted; so are those
+/// left when the calling thread's call deadline ends first.
 ///
 /// # Safety
 /// As for [`release_held`].
@@ -1588,8 +1664,7 @@ unsafe fn send_held<const BYTES: usize>(
         queue.clear();
         return;
     }
-    let left = || span.left_ms(now_us());
-    send_within(queue, left, &DROPPED, &TEXT_LINE, |msg, emitted_us| {
+    let send = |msg: &IpcMessage, emitted_us| {
         let sending = Sending {
             pace,
             owner: Owner::Library,
@@ -1599,16 +1674,21 @@ unsafe fn send_held<const BYTES: usize>(
         // SAFETY: ipc_buf is non-null (checked above), so the caller's
         // contract makes it this thread's registered IPC buffer page.
         let _ = unsafe { send_message(cap, msg, ipc_buf, sending, &mut 0) };
-    });
+    };
+    let clock = (now_us, time_left);
+    send_within(queue, span, clock, &DROPPED, &TEXT_LINE, send);
 }
 
 /// Send each message of `queue` through `send`, given its emit time, while
-/// `left_ms` gives any time, and empty the queue: the lines of the messages
-/// left are counted in `count`, and a line of `line` they would have ended is
-/// cut.
+/// `span` and the calling thread's call deadline leave any time
+/// ([`Span::rest_ms`], by `clock`: the time in microseconds since boot, and
+/// the time left of the deadline), and empty the queue: the lines of the
+/// messages left are counted in `count`, and a line of `line` they would have
+/// ended is cut.
 fn send_within<const BYTES: usize>(
     queue: &mut MessageQueue<BYTES>,
-    left_ms: impl Fn() -> u32,
+    span: Span,
+    (now_us, time_left): (impl Fn() -> u64, impl Fn() -> Option<Duration>),
     count: &AtomicU64,
     line: &TextLine,
     mut send: impl FnMut(&IpcMessage, u64),
@@ -1616,7 +1696,7 @@ fn send_within<const BYTES: usize>(
 {
     while !queue.is_empty()
     {
-        if left_ms() == 0
+        if span.rest_ms(now_us(), time_left()) == 0
         {
             count.fetch_add(queue.queued_lines(), Ordering::Relaxed);
             line.abandon();
@@ -2809,8 +2889,12 @@ mod tests
         /// answer.
         fn call(&self, limits: &Limits<'_>, after_ms: u32, answer: Option<()>) -> bool
         {
+            let limits = Limits {
+                begun_us: self.now_us.get(),
+                ..*limits
+            };
             bounded(
-                limits,
+                &limits,
                 || self.now_us.get(),
                 |bound| {
                     self.bounds.borrow_mut().push(bound);
@@ -2821,17 +2905,24 @@ mod tests
             .is_some()
         }
 
+        /// The limits of a message that begins now, by a thread with `left` of
+        /// its call deadline to run.
+        fn limits<'a>(&self, patience: &'a Patience, left: Option<Duration>) -> Limits<'a>
+        {
+            Limits {
+                patience,
+                no_wait: self.no_wait,
+                span: self.span(),
+                begun_us: self.now_us.get(),
+                left,
+            }
+        }
+
         /// One call of a message of its own, by a thread without a call
         /// deadline.
         fn message(&self, patience: &Patience, after_ms: u32, answer: Option<()>) -> bool
         {
-            let limits = Limits {
-                patience,
-                no_wait: self.no_wait,
-                span: self.span(),
-                left: None,
-            };
-            self.call(&limits, after_ms, answer)
+            self.call(&self.limits(patience, None), after_ms, answer)
         }
 
         /// The bounds since the last look.
@@ -2850,14 +2941,10 @@ mod tests
     {
         const NEVER: u32 = u32::MAX;
         let (receiver, patience) = (Receiver::new(), Patience::new());
-        // No answer, then a malformed one after 2 s, then at once: each takes
-        // the time it waited.
-        let limits = Limits {
-            patience: &patience,
-            no_wait: false,
-            span: receiver.span(),
-            left: Some(Duration::from_secs(1)),
-        };
+        // No answer in the last second of a message's span, then a malformed
+        // one after 2 s, then at once: each takes the time it waited.
+        let limits = receiver.limits(&patience, None);
+        receiver.sleep(LOG_CALL_TIMEOUT_MS - 1000);
         assert!(!receiver.call(&limits, NEVER, Some(())));
         assert!(!receiver.message(&patience, 2000, None));
         assert!(!receiver.message(&patience, 0, None));
@@ -2868,6 +2955,87 @@ mod tests
         assert!(receiver.message(&patience, 10, Some(())));
         assert!(receiver.message(&patience, 0, Some(())));
         assert_eq!(receiver.bounds(), [10, LOG_CALL_TIMEOUT_MS]);
+    }
+
+    // Defect caught: a call that its thread's call deadline cut taking its wait
+    // off the patience, so the caller's next step (crashd's count of the lines
+    // it could not log, and the next fault's report) has the short bound in
+    // place of its own deadline.
+    #[test]
+    fn a_call_its_deadline_cut_takes_nothing_off_the_patience()
+    {
+        const NEVER: u32 = u32::MAX;
+        let ms = Duration::from_millis;
+        let (receiver, patience) = (Receiver::new(), Patience::new());
+        for _ in 0..5
+        {
+            let limits = receiver.limits(&patience, Some(ms(2000)));
+            assert!(!receiver.call(&limits, NEVER, Some(())));
+        }
+        assert!(receiver.message(&patience, 4990, Some(())));
+        assert_eq!(receiver.bounds(), [2000, 2000, 2000, 2000, 2000, 5000]);
+
+        // Nor off what other calls left of it; and a deadline past what is
+        // left does not spare a call.
+        assert!(!receiver.message(&patience, 3000, None));
+        let limits = receiver.limits(&patience, Some(ms(1500)));
+        assert!(!receiver.call(&limits, NEVER, Some(())));
+        for _ in 0..2
+        {
+            let limits = receiver.limits(&patience, Some(ms(3000)));
+            assert!(!receiver.call(&limits, NEVER, Some(())));
+        }
+        assert_eq!(receiver.bounds(), [5000, 1500, 2000, 10]);
+    }
+
+    // Defect caught: a process that does not wait on the log waiting out each
+    // of its callers' deadlines on a silent receiver, for as many as there are.
+    #[test]
+    fn a_no_wait_process_is_charged_for_a_call_its_deadline_cut()
+    {
+        let receiver = Receiver {
+            no_wait: true,
+            ..Receiver::new()
+        };
+        let patience = Patience::new();
+        let limits = receiver.limits(&patience, Some(Duration::from_secs(2)));
+        assert!(!receiver.call(&limits, u32::MAX, Some(())));
+        assert!(receiver.message(&patience, 2990, Some(())));
+        assert_eq!(receiver.bounds(), [2000, 3000]);
+    }
+
+    // Defect caught: a deadline as long as a message's span, set just before the
+    // message began (crashd's for the lines after a decline), taken as later
+    // than the span because the two are equal or round to different
+    // milliseconds; or a deadline past the bound sparing a call.
+    #[test]
+    fn a_deadline_is_first_when_no_later_than_the_patience_and_the_span()
+    {
+        const NEVER: u32 = u32::MAX;
+        let full_us = u64::from(LOG_CALL_TIMEOUT_MS) * 1000;
+        // The bounds of a call made `spent_us` into its message with `left_us`
+        // of its deadline, then of a call without one, answered late.
+        let bounds = |left_us: u64, spent_us: u64| {
+            let (receiver, patience) = (Receiver::new(), Patience::new());
+            let limits = receiver.limits(&patience, Some(Duration::from_micros(left_us)));
+            receiver.now_us.set(receiver.now_us.get() + spent_us);
+            assert!(!receiver.call(&limits, NEVER, Some(())));
+            let answered = receiver.message(&patience, 4990, Some(()));
+            (receiver.bounds(), answered)
+        };
+        // crashd's 5 s, set in the microsecond the message begins, then a few
+        // before it, the call made at once or some microseconds later.
+        for (set_before_us, spent_us) in [(0, 0), (0, 1), (0, 500), (3, 0), (3, 1), (3, 998)]
+        {
+            let (bounds, answered) = bounds(full_us - set_before_us - spent_us, spent_us);
+            assert_eq!(bounds.last(), Some(&LOG_CALL_TIMEOUT_MS));
+            assert!(answered, "{set_before_us} us before, {spent_us} us in");
+        }
+        // Equal to the span alone.
+        assert_eq!(bounds(2_000_000, 3_000_000), (vec![2000, 5000], true));
+        // Past the patience and the span, then past the span alone.
+        assert_eq!(bounds(full_us + 1, 0), (vec![5000, 10], false));
+        assert_eq!(bounds(2_000_001, 3_000_000), (vec![2000, 3000], false));
     }
 
     // Defect caught: a receiver slowed by load, which answers every call
@@ -3027,12 +3195,7 @@ mod tests
         let (receiver, patience) = (Receiver::new(), Patience::new());
         for (begun_ms, left) in [(LOG_CALL_TIMEOUT_MS, None), (0, Some(Duration::ZERO))]
         {
-            let limits = Limits {
-                patience: &patience,
-                no_wait: false,
-                span: receiver.span(),
-                left,
-            };
+            let limits = receiver.limits(&patience, left);
             receiver.sleep(begun_ms);
             assert!(!receiver.call(&limits, 0, Some(())));
         }
@@ -3051,12 +3214,7 @@ mod tests
         for (after_ms, retry_ms) in [(10, 1), (900, 400), (4990, 1), (1, 4000), (0, u32::MAX)]
         {
             let (receiver, patience) = (Receiver::new(), Patience::new());
-            let limits = Limits {
-                patience: &patience,
-                no_wait: false,
-                span: receiver.span(),
-                left: None,
-            };
+            let limits = receiver.limits(&patience, None);
             let begun_us = receiver.now_us.get();
             let mut answers = [StreamAnswer::NameUnknown, StreamAnswer::Taken].into_iter();
             let outcome = deliver(
@@ -3105,12 +3263,55 @@ mod tests
         let mut sent = 0;
         send_within(
             &mut queue,
-            || span.left_ms(receiver.now_us.get()),
+            span,
+            (|| receiver.now_us.get(), || None),
             &count,
             &line,
             |msg, _| {
                 sent += 1;
                 receiver.sleep(2500);
+                line.deliver(msg, &mut 0, |_| Outcome::Answered);
+            },
+        );
+        assert_eq!(sent, 2);
+        assert!(queue.is_empty());
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert_ne!(line.cut.load(Ordering::Relaxed), 0);
+    }
+
+    // Defect caught: the messages left when the thread's call deadline ends
+    // before the span each given to a call that is not made, and lost
+    // uncounted (svcmgr's flush of its queue within a bound of its own).
+    #[test]
+    fn a_queue_sent_at_once_ends_with_the_threads_call_deadline()
+    {
+        let mut queue = empty();
+        for line in [&b"one\n"[..], b"two", b" more\n", b"three\nfour\n"]
+        {
+            assert!(queue.push(&text(line), 1));
+        }
+        let (count, line) = (AtomicU64::new(0), TextLine::new());
+        let receiver = Receiver::new();
+        let span = receiver.span();
+        let deadline_us = receiver.now_us.get() + 2_000_000;
+        const { assert!(LOG_CALL_TIMEOUT_MS > 2000) };
+        let mut sent = 0;
+        send_within(
+            &mut queue,
+            span,
+            (
+                || receiver.now_us.get(),
+                || {
+                    Some(Duration::from_micros(
+                        deadline_us.saturating_sub(receiver.now_us.get()),
+                    ))
+                },
+            ),
+            &count,
+            &line,
+            |msg, _| {
+                sent += 1;
+                receiver.sleep(1000);
                 line.deliver(msg, &mut 0, |_| Outcome::Answered);
             },
         );
@@ -4082,6 +4283,44 @@ mod tests
         assert_eq!(rest.len(), usize::try_from(fitted).unwrap());
         assert_eq!(rest[0].1, 1);
         assert_eq!(rest.last().unwrap(), &(b"after\n".to_vec(), 99));
+    }
+
+    // Defect caught: a queue that says it takes a caller's lines and then drops
+    // one of them, because the count leaves out a header, the line end a cut
+    // line owes, or a message still queued; or one that refuses them for good,
+    // because the room of the messages already sent is not counted.
+    #[test]
+    fn a_queue_takes_exactly_the_messages_it_has_room_for()
+    {
+        let full = text(&[b'f'; CHUNK_SIZE]);
+        let whole = SENDER_BYTES / (QUEUE_HEADER + CHUNK_SIZE);
+        let mut queue = empty_sender();
+        assert!(queue.takes(whole));
+        assert!(!queue.takes(whole + 1));
+
+        for queued in 0..whole
+        {
+            let left = whole - queued;
+            assert!(
+                queue.takes(left) && !queue.takes(left + 1),
+                "{queued} queued"
+            );
+            assert!(queue.push(&full, 1));
+        }
+        assert!(queue.takes(0) && !queue.takes(1));
+
+        // The last line is open, so the refused message cuts it, and the next
+        // one goes after a line end.
+        assert!(!queue.push(&full, 2));
+        assert_ne!(queue.cut, 0);
+        let mut sent = 0;
+        while !queue.takes(1)
+        {
+            assert!(queue.pop().is_some());
+            sent += 1;
+        }
+        assert!(sent <= 2, "{sent} sent before one more fits");
+        assert!(queue.push(&full, 3), "the room it reported is there");
     }
 
     // Defect caught: the line end of a line a dropped message cut, once the

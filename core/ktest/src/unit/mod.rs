@@ -326,12 +326,12 @@ pub fn run_all(ctx: &TestContext)
         cap_batches::cspace_drain_takes_interrupts(ctx)
     );
     run_test!(
-        "sent_children::cost_their_receiver_nothing",
-        sent_children::cost_their_receiver_nothing(ctx)
+        "sent_children::freed_by_the_root_revoke",
+        sent_children::freed_by_the_root_revoke(ctx)
     );
     run_test!(
-        "sent_payer::pays_a_bounded_cost",
-        sent_payer::pays_a_bounded_cost(ctx)
+        "sent_payer::reclaimed_after_the_delete",
+        sent_payer::reclaimed_after_the_delete(ctx)
     );
     run_test!(
         "reaper::finishes_beside_rt_hogs",

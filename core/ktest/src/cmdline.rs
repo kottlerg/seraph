@@ -52,7 +52,7 @@ pub struct KtestConfig
     pub run_integration: bool,
     pub run_stress: bool,
     pub run_bench: bool,
-    /// Run Tier I (`arch::run_icount`), whose cases hold a count exact under
+    /// Run Tier I (`crate::icount`), whose cases judge instruction counts under
     /// icount: the benchmark image and a focused build only.
     pub run_icount: bool,
     pub bench_iters: u32,

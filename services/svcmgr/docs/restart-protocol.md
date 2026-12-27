@@ -267,8 +267,8 @@ below it held ([procmgr IPC interface](../../procmgr/docs/ipc-interface.md) § L
 post the previous instance's memory, devices and interrupts are not back, and a receive it was
 parked in still stands on the service's endpoint, where a request it took would be lost. So svcmgr
 makes no create, for a restart or a retry of one, before the post: it waits for it up to
-`RELEASE_BOUND_MS` (500 ms, [docs/limits.md](../../../docs/limits.md)), serving nothing else
-meanwhile. Past the bound the create fails at the step `release` with nothing made
+`RELEASE_BOUND_MS` (500 ms, [docs/limits.md](../../../docs/limits.md)), its main thread serving
+nothing else meanwhile. Past the bound the create fails at the step `release` with nothing made
 (`CreateStep::Release`), and the service waits in the launch retry, the log sink in its memory wait;
 each attempt there waits for the post again, up to the same bound. A teardown is as long as what the
 instance held and as those procmgr runs before it
@@ -572,9 +572,9 @@ identical across both code paths:
   deadline is logged at warn, `<name> hung in bootstrap, after=<ms> ms`, and routed as a death
   during its bootstrap with `EXIT_KILLED` (§ Decision tree): the routing's release
   (`release_instance`) destroys it, and its restart is charged to the budget as any death's. A
-  service that keeps hanging so holds svcmgr's thread for one bound per round until its budget
-  ends it down, at most `2 x RESTART_BURST - 1` (5) rounds by the arithmetic of § Hung log sink,
-  Counting, and `RESTART_BURST` (3) when its first restart opens the window.
+  service that keeps hanging so holds svcmgr's main thread for one bound per round until its
+  budget ends it down, at most `2 x RESTART_BURST - 1` (5) rounds by the arithmetic of § Hung log
+  sink, Counting, and `RESTART_BURST` (3) when its first restart opens the window.
 
 The launch path is documented in [service-definitions.md](service-definitions.md#reconciliation).
 The `.svc` recipe is the single source of truth for both paths: the fixed fields are recorded on
@@ -840,9 +840,9 @@ was logged. No log call holds svcmgr's main loop, whatever a log sink does, so n
 report or the kill, but for the room svcmgr makes in a full queue for the lines init-logd takes
 (below). svcmgr's other calls keep their own bounds: the create of a restart procmgr's,
 the file operations of a launch `FILE_OP_BOUND_MS` a try (§ Launch retry), a `SHUTDOWN`
-`SHUTDOWN_ANSWER_TIMEOUT_MS`. The bootstrap round of another service's instance holds its thread for
-up to `BOOTSTRAP_ROUND_BOUND_MS` (§ Shared spawn primitives), by which, as by those bounds, the
-report and the kill can come later than their deadlines. svcmgr watches its gate
+`SHUTDOWN_ANSWER_TIMEOUT_MS`. The bootstrap round of another service's instance holds svcmgr's main
+thread for up to `BOOTSTRAP_ROUND_BOUND_MS` (§ Shared spawn primitives), by which, as by those
+bounds, the report and the kill can come later than their deadlines. svcmgr watches its gate
 (`SinkStart::poll`): its main loop's wait is bounded by the time left, beside the memory wait's
 timer and the serial clients' wait. When `SINK_OPEN_BOUND_MS` (8000 ms) have passed since the
 instance's round, svcmgr reads the Notification once more, so a bit the instance sent while svcmgr
@@ -1000,9 +1000,9 @@ when the report was not), the destroy's bound, the wait for the killed instance'
 (`RELEASE_BOUND_MS`), and the next create (2000 ms, the measured worst rounded up): 19.5 s. A line
 svcmgr logs adds nothing to it, since its log sender makes the call; the room svcmgr makes for a
 kill's logged lines (§ Log sink start and emergency print) takes the place of a print and has its
-bound. A bootstrap round of another service's instance does: svcmgr's thread serves it for up to
-`BOOTSTRAP_ROUND_BOUND_MS` (12000 ms), and the watch's deadlines pass unread meanwhile. The 19.5 s
-and the counts below hold while no other service hangs before its bootstrap request; each one that
+bound. A bootstrap round of another service's instance does: svcmgr's main thread serves it for up
+to `BOOTSTRAP_ROUND_BOUND_MS` (12000 ms), and the watch's deadlines pass unread meanwhile. The 19.5
+s and the counts below hold while no other service hangs before its bootstrap request; each one that
 does delays the log sink's kills by at most its own rounds before its budget ends it down, `2 x
 RESTART_BURST - 1` (5) rounds by the same arithmetic, 60 s and their creates, and only while it
 hangs. A file operation of svcmgr's that a filesystem driver does not answer delays them too, by up

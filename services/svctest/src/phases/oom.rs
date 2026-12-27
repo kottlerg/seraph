@@ -520,8 +520,8 @@ const BOOT_HELD: &str = "/data/machine/state/crasher-boot/held";
 /// oomd that waited for svcmgr has logged nothing by then.
 const ACT_MARGIN_MS: u64 = 1500;
 
-/// The longest the stop of the fixture may take while svcmgr is held: the bound
-/// of oomd's calls (`services/oomd/src/source.rs` `CALL_TIMEOUT_MS`).
+/// The longest the stop of the fixture may take while svcmgr's main thread is
+/// held: the bound of oomd's calls (`services/oomd/src/source.rs` `CALL_TIMEOUT_MS`).
 const STOP_BOUND_MS: u32 = 2000;
 
 /// How long the phase waits for svcmgr's main thread to answer, which it must

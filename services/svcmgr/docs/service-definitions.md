@@ -463,12 +463,14 @@ and svcmgr logs `shutdown actuator <service> has no supervised endpoint` at erro
 
 svcmgr calls the actuator only while it runs: its entry is active and the kernel reports its
 thread not exited. The actuator's service endpoint outlives it, so a call to a dead actuator would
-block svcmgr with no receiver to answer. An actuator whose entry is active but whose thread has
-exited has a death svcmgr has not yet routed; svcmgr routes it first, so the actuator restarts
-under its own `restart` policy or ends down, and then checks again. When no actuator is recorded,
-or the recorded one is down (its own permanent death included), svcmgr logs `graceful shutdown
-impossible` and the system continues degraded. An actuator that dies during the call still leaves
-svcmgr blocked.
+hold svcmgr's main thread for the call's whole bound, `SHUTDOWN_ANSWER_TIMEOUT_MS`
+([docs/limits.md](../../../docs/limits.md)), with no receiver to answer. An actuator whose entry is
+active but whose thread has exited has a death svcmgr has not yet routed; svcmgr routes it first, so
+the actuator restarts under its own `restart` policy or ends down, and then checks again. When no
+actuator is recorded, or the recorded one is down (its own permanent death included), svcmgr logs
+`graceful shutdown impossible` and the system continues degraded. An actuator that hangs in the
+call uses up that bound too; one that dies once it has received the call ends it with an error when
+procmgr tears it down.
 
 The recognised actuator owns the death of the core set
 ([Supervision § Observing the Core Set](../../../docs/supervision.md#observing-the-core-set)).

@@ -865,7 +865,7 @@ reserve the create of the next instance and every first touch of its heap and st
 while memhog holds the pool, except from the frames the kill frees until memhog's next tick takes
 them back, so the attach flags, not the timing, are what fail for a logd outside the reserve. It
 attaches to logd before the fill and, when oomd stops memhog, sets stopsrc's gate, which holds every
-act of oomd's off memhog, but for the case below; has memhog fill the pool; faults logd's main
+act of oomd's off memhog; has memhog fill the pool; faults logd's main
 thread once the level reads `CRITICAL` and the cold walks of check 5 and the creates of checks 1, 2
 and 4 below are done; and waits, still in the window, until the new instance's history holds
 svcmgr's `service died: logd` and `service restarted: logd` lines stamped after the kill, which
@@ -879,13 +879,12 @@ svctest stops it through `caps[34]` when no oomd stops it. The phase, not the ti
 the restart before the stop. oomd's own stop, its grace after the level reads `CRITICAL`, would race
 logd's death, which reaches svcmgr only once crashd, which every svctest set but `crash-endpoint`
 stages, has reported the fault, within its `FAULT_BOUND` (2 s): a stop svcmgr served first would let
-the level fall before the restart. The case the gate does not hold is a restart that takes svcmgr 2
-s or more, as one at critical memory can: oomd's request for svcmgr's stop sources then runs out,
-and oomd passes over stopsrc and stops memhog itself, once svcmgr, the restart made, answers again.
-A wait that ends without the instance serving ends the window too, and the phase fails once the
-level has fallen. The phase checks the order inside the window: as soon as `LIST_PROCESSES` names
-the next instance, the memhog instance that filled the pool must still answer `PROBE` that it holds
-pages. svcmgr stops memhog by procmgr's destroy of it, which ends it, so the answer shows
+the level fall before the restart. svcmgr's stop thread lists stopsrc to oomd whatever its main
+thread does, so no restart has oomd miss the gate. A wait that ends without the instance serving
+ends the window too, and the phase fails once the level has fallen. The phase checks the order
+inside the window: as soon as `LIST_PROCESSES` names the next instance, the memhog instance that
+filled the pool must still answer `PROBE` that it holds pages. svcmgr stops memhog by procmgr's
+destroy of it, which ends it, so the answer shows
 that the restart came before the destroy, whoever asked for the stop. It then requires, through
 `caps[6]`, svcmgr's `stop memhog` line in the new instance's history stamped after the kill, and
 memhog's next instance to answer `PROBE` with a new nonce and no pages. The line shows no order:

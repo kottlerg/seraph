@@ -497,7 +497,7 @@ pub struct Definition
     pub oom_stop: bool,
     /// `stop_authority = yes` endows the service with svcmgr's stop
     /// authority: svcmgr mints a SEND of the stop kind (`STOP_AUTHORITY`) on its own
-    /// service endpoint and delivers it in the bootstrap slot after the
+    /// stop endpoint and delivers it in the bootstrap slot after the
     /// `seed` caps and the debug-authority cap. Exclusive of `log_sink`.
     pub stop_authority: bool,
     /// `entropy_authority = yes` endows the service with the kernel's

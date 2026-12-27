@@ -13,7 +13,7 @@
 # Removing this recipe from the image removes the policy: memory then runs out
 # for whichever process asks next, and the reserve keeps the core alive.
 #
-# `stop_authority = yes` makes svcmgr mint a SEND on its own endpoint of the
+# `stop_authority = yes` makes svcmgr mint a SEND on its stop endpoint of the
 # stop kind (STOP_AUTHORITY) and deliver it in the bootstrap slot after the seeds
 # and the debug-authority cap (cap[0] here, with neither): oomd lists and
 # stops services through it, learns the other stop sources through it, and

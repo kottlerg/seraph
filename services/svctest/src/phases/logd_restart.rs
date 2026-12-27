@@ -84,29 +84,27 @@
 //! svcmgr writes once it reads the instance's gate bit, so the instance serves
 //! ([`serves_within`], which allocates nothing and writes no log line). The
 //! window ends only then (`super::oom::critical_window`): `stopsrc`'s gate
-//! holds every act of oomd's off the fixture until svctest withdraws it, but
-//! for one case (below), and svctest stops the fixture itself when no oomd
-//! stops it. The restart thus comes before the stop within [`SERVE_BOUND`] of
-//! the kill, however long crashd's report of the fault takes, which logd's
-//! death reaches svcmgr only after (its `FAULT_BOUND`, 2 s,
+//! holds every act of oomd's off the fixture until svctest withdraws it,
+//! however long the restart takes, since svcmgr's stop thread lists `stopsrc`
+//! to oomd whatever its main thread does, and svctest stops the fixture itself
+//! when no oomd stops it. The restart thus comes before the stop within
+//! [`SERVE_BOUND`] of the kill, however long crashd's report of the fault
+//! takes, which logd's death reaches svcmgr only after (its `FAULT_BOUND`, 2 s,
 //! `services/crashd/docs/operation.md` § Bounds). oomd's own stop, its grace
 //! after the level reads `CRITICAL`, would race that report: a stop svcmgr
-//! served first would let the level fall before the restart. The case is a
-//! restart that takes svcmgr 2 s or more, as one at critical memory can: oomd's
-//! request for svcmgr's stop sources then runs out, and oomd passes over
-//! `stopsrc` and stops the fixture itself, once svcmgr, the restart made,
-//! answers again. A wait that ends without the instance serving ends the window
-//! too, and the phase fails once the level has fallen. The bound leaves the log
-//! sink's memory wait, which counts its retries at `CRITICAL` too and leaves
-//! logd down once they are spent
-//! (`svcmgr_defs::memory_wait::LOG_SINK_RETRY_LIMIT`), [`RETRIES_IN_HAND`]
-//! retries for a restart once the level has fallen.
+//! served first would let the level fall before the restart. A wait that ends
+//! without the instance serving ends the window too, and the phase fails once
+//! the level has fallen. The bound leaves the log sink's memory wait, which
+//! counts its retries at `CRITICAL` too and leaves logd down once they are
+//! spent (`svcmgr_defs::memory_wait::LOG_SINK_RETRY_LIMIT`),
+//! [`RETRIES_IN_HAND`] retries for a restart once the level has fallen.
 //!
 //! The phase checks that order inside the window: as soon as procmgr lists the
 //! next instance ([`created_within`]), the instance of the fixture that filled
 //! memory must still answer that it holds its pages (`super::oom::Hog::holds`).
-//! svcmgr stops the fixture by procmgr's destroy of it, which ends it, so an answer after the create shows the restart made before the
-//! destroy, whoever asks for the stop. No line of svcmgr's shows it: its log
+//! svcmgr stops the fixture by procmgr's destroy of it, which ends it, so an
+//! answer after the create shows the restart made before the destroy, whoever
+//! asks for the stop. No line of svcmgr's shows it: its log
 //! sender keeps a line it logged while no logd received and sends it to the new
 //! instance (`services/svcmgr/README.md` § Log sender), and a queued line's
 //! stamp is late by the time its own call waits. Once the level has fallen, the

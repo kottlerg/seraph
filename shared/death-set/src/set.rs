@@ -287,6 +287,25 @@ impl DeathSet
         self.ws_cap.get()
     }
 
+    /// A `POST` copy of the first death queue, which the set keeps for good,
+    /// for another thread of the service to post a death that makes no kernel
+    /// post (`DeathEvent::into_entry`). A post a full queue drops is reported by
+    /// [`Self::drain`] as a dropped kernel post is; so this is for a set of
+    /// fixed rings, not a counted one, whose rings have an entry for each bind
+    /// alone.
+    ///
+    /// # Errors
+    /// The `SYS_CAP_DERIVE` error; `InvalidArgument` for a counted set.
+    pub fn post_cap(&self) -> Result<u64, i64>
+    {
+        let first = match self.ring
+        {
+            Ring::Fixed(_) => self.queues.borrow().queues().first().copied(),
+            Ring::PerBind => None,
+        };
+        syscall::cap_derive(first.ok_or(INVALID_ARGUMENT)?, syscall::RIGHTS_EQ_POST)
+    }
+
     /// Bind a death observer on `thread_cap`, posting `correlator` at its
     /// death, growing the set when every queue is out of nodes.
     ///

@@ -33,7 +33,7 @@ as follows:
   the thread cap and the Control-only address-space cap the handover endowment
   delivers. The entry keeps both (`ServiceEntry.thread_cap`,
   `ServiceEntry.aspace_cap`) for the liveness reads of a resync and of the
-  check made before each call into procmgr, the stop paths' included, and a
+  check made before each call into procmgr, the stop thread's included, and a
   non-zero `aspace_cap`, which no other entry holds, marks the entry as a core
   member's, whose death `route_death` leaves to pwrmgr (§ Decision tree).
 - For devmgr and vfsd, which init creates through procmgr, svcmgr sends
@@ -53,42 +53,35 @@ still fails fails the launch or restart. An adoption records the service all
 the same, so a death no observer reports is found by a resync (§ Death
 detection).
 
-The WaitSet holds the service endpoint (badge 0), every death queue
-(badge 1), the Notification memmgr signals on a change of its pressure
-level (badge 2; § Decision tree, the memory wait), and the Notification the log sink signals at
-each step of its start (badge 3; § Log sink start and emergency print), whose console writers' bit
-releases the serial clients
-([service-definitions.md § Serial clients](service-definitions.md#serial-clients)). svcmgr's
-death-queue set (`DeathSet`, the
+The WaitSet holds the service endpoint (badge 0), every death queue (badge 1), the Notification
+memmgr signals on a change of its pressure level (badge 2; § Decision tree, the memory wait), and
+the Notification the log sink signals at each step of its start (badge 3; § Log sink start and
+emergency print), whose console writers' bit releases the serial clients ([service-definitions.md §
+Serial clients](service-definitions.md#serial-clients)). svcmgr's death-queue set (`DeathSet`, the
 [`shared/death-set`](../../../shared/death-set/README.md) crate, sized by
-[`src/death_queues.rs`](../src/death_queues.rs)) owns it: it starts with
-room for four members (one queue beside the endpoint and the two Notifications, the
-memory-pressure one and the log sink's open one), and when the
-queues fill it, svcmgr creates one with
-twice the members, up to `WAIT_SET_MAX_MEMBERS` (1024), moves every member
-across, and deletes the old one; the event loop waits on whichever is
-current, and every boot widens it once its queues pass the first. The kernel
-queues a member that is already ready when it is added, so the move loses no
-pending request or death post. A deleted sub-page wait set's bytes return to
-the runtime's pooled object-slab page; a page-sized set's (32 members or
-more) dedicated grant returns to memmgr through
-`std::os::seraph::object_slab_release`. Up to 1021 queues hold more nodes
-than svcmgr's `CSpace` has slots. On wakeup svcmgr drains every queue and
-routes each payload to its `ServiceEntry` via the correlator, then
-dispatches through [`restart::handle_death`](../src/restart.rs). The service
-table grows on the heap and never reuses a slot, so a slot names one
-service for svcmgr's lifetime. `route_death` routes a post only when the
-slot is active and the tag's instance is the slot's current one. The exit reason
-it routes, for a post and for a death svcmgr's own caps show alike (the resync below, the
-shutdown actuator's death found before the shutdown call, and a stop's target found already
-dead), is the one procmgr gives the process, asked through the service's process handle
-(`procmgr_labels::QUERY_PROCESS`, while memmgr and procmgr are active and alive), since a post
-of the main thread's own `sys_thread_exit` carries the process's reason only when it is the
-process's first end ([process-lifecycle.md](../../../docs/process-lifecycle.md#exit-reason)); the
-post's or the caps' own reason stands when procmgr does not answer `EXITED`, while memmgr or
-procmgr is down, and for a service svcmgr holds no process handle of. Any other post is dropped: a
-late post of an instance already routed, and the second of the two posts a main-thread fault or exit
-makes when it is the address space's first terminal end.
+[`src/death_queues.rs`](../src/death_queues.rs)) owns it: it starts with room for four members (one
+queue beside the endpoint and the two Notifications, the memory-pressure one and the log sink's open
+one), and when the queues fill it, svcmgr creates one with twice the members, up to
+`WAIT_SET_MAX_MEMBERS` (1024), moves every member across, and deletes the old one; the event loop
+waits on whichever is current, and every boot widens it once its queues pass the first. The kernel
+queues a member that is already ready when it is added, so the move loses no pending request or
+death post. A deleted sub-page wait set's bytes return to the runtime's pooled object-slab page; a
+page-sized set's (32 members or more) dedicated grant returns to memmgr through
+`std::os::seraph::object_slab_release`. Up to 1021 queues hold more nodes than svcmgr's `CSpace` has
+slots. On wakeup svcmgr drains every queue and routes each payload to its `ServiceEntry` via the
+correlator, then dispatches through [`restart::handle_death`](../src/restart.rs). The service table
+grows on the heap and never reuses a slot, so a slot names one service for svcmgr's lifetime.
+`route_death` routes a post only when the slot is active and the tag's instance is the slot's
+current one. The exit reason it routes, for a post and for a death svcmgr's own caps show alike (the
+resync below, and the shutdown actuator's death found before the shutdown call), is the one procmgr
+gives the process, asked through the service's process handle (`procmgr_labels::QUERY_PROCESS`,
+while memmgr and procmgr are active and alive), since a post of the main thread's own
+`sys_thread_exit` carries the process's reason only when it is the process's first end
+([process-lifecycle.md](../../../docs/process-lifecycle.md#exit-reason)); the post's or the caps'
+own reason stands when procmgr does not answer `EXITED`, while memmgr or procmgr is down, and for a
+service svcmgr holds no process handle of. Any other post is dropped: a late post of an instance
+already routed, and the second of the two posts a main-thread fault or exit makes when it is the
+address space's first terminal end.
 
 Each death queue has a fixed tuning capacity (`DEATHS_EQ_CAPACITY`, 64),
 not one sized from the service count. The kernel drops a post to a full
@@ -175,10 +168,13 @@ how the `on_failure` policy classes each range:
 | `0x2000` (`EXIT_KILLED`) | Killed | failure |
 
 A stop svcmgr makes for a stop-authority holder
-([ipc-interface.md § Label 5](ipc-interface.md#label-5-stop_candidate)) is not posted by the kernel:
-svcmgr destroys the instance through procmgr, then routes the death itself as `EXIT_KILLED`
-under the instance's tag, so it takes this decision tree as a crash does. A post of the destroyed
-instance that arrives after it names the old instance and is dropped.
+([ipc-interface.md § Label 5](ipc-interface.md#label-5-stop_candidate)) is not posted by the kernel,
+since procmgr's teardown stops a process's threads without a post: svcmgr's stop thread, which
+destroyed the instance through procmgr, posts the death itself to svcmgr's first death queue as
+`EXIT_KILLED`, under the instance's tag. The main thread routes it as any post, with the reason
+procmgr gives the destroyed process, `EXIT_KILLED` unless the process had ended first, so it takes
+this decision tree as a crash does. A full queue drops the post, and the resync after the drain that
+empties the queue finds the instance dead, as it does for a kernel post dropped so.
 
 ---
 
@@ -837,7 +833,7 @@ read after the reconciliation's other launches, so its times are upper bounds.
 
 **A slow log sink.** An instance of kind `restart` is the log endpoint's only possible receiver:
 until its gate opens nothing takes svcmgr's lines, so svcmgr holds the death's lines until it reads
-the gate bit (§ Supervision hierarchy). It serves its other events meanwhile, a stop among them. A
+the gate bit (§ Supervision hierarchy). It serves its other events meanwhile. A
 line it logs meanwhile, of any other matter, waits in its log sender's queue ([README § Log
 sender](../README.md#log-sender)) and is taken before the held lines, each stamped with the time it
 was logged. No log call holds svcmgr's main loop, whatever a log sink does, so none delays the

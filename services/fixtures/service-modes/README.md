@@ -94,6 +94,11 @@ partition ships the token (`rootfs/data/machine/state/crasher-boot/die-early`), 
 dies so, and svctest's `svcmgr_boot_death` phase writes it again before it faults a serving
 instance's worker, so a restart dies so too.
 
+While its namespace holds the file `/hold` (`/data/machine/state/crasher-boot/hold`), an instance
+that did not die so writes `/held` and asks for its bootstrap round only once `/hold` is gone.
+svcmgr waits for that request on its main thread, so svctest's `oomd_stop_in_restart` phase, which
+writes and removes the file, has that thread serve nothing else for that time.
+
 The `worker-fault` role also runs under a second recipe,
 `rootfs/system/config/svcmgr/tests/crasher-once.svc` (run without `state`, `restart = never`,
 `critical = no`, `namespace = none`, `provides = crasher.once`), co-staged with `svctest` wherever
@@ -273,19 +278,21 @@ it. The job is the fixture's own binary run as
 procmgr lists it under `/system/tests/fixtures/service-modes`: it touches that many pages
 of heap and sleeps until it is destroyed.
 
-svctest's `svcmgr_stop_service` phase reads that svcmgr lists the fixture as a source of the
-program class, that the stop labels answer on the SEND svcmgr hands out and the fixture's own labels
-are refused there, and that a job the fixture started is gone once the fixture has exited. Its
+svctest's `svcmgr_stop_service` phase reads that svcmgr lists the fixture as a source of the program
+class, that the stop labels answer on the SEND svcmgr hands out and the fixture's own labels are
+refused there, and that a job the fixture started is gone once the fixture has exited. Its
 `stopsrc_gate` phase checks the gate's refusals through `stopsrc.ctl.test`, the client badge with
-`GRANT`. Its `oom_policy` phase has the fixture exit, so the instance svcmgr restarts starts
-after oomd, start a job before memhog fills memory, and, while crashd holds a write, set the gate
-and withdraw it to decide when oomd moves on to memhog: oomd stops the job before memhog, and the
+`GRANT`. Its `oom_policy` phase has the fixture exit, so the instance svcmgr restarts starts after
+oomd, start a job before memhog fills memory, and, while crashd holds a write, set the gate and
+withdraw it to decide when oomd moves on to memhog: oomd stops the job before memhog, and the
 fixture reports it stopped ([services/svctest/README.md](../../svctest/README.md)). Its
 `rtc_create_retry` phase sets the gate before memhog fills memory and withdraws it once devmgr's
 restart of the RTC driver has settled, so oomd stops memhog only after devmgr's create was made
 while memory was critical, and its `logd_reserve` phase sets it the same way and withdraws it once
-svcmgr's restart of logd serves, so oomd stops memhog only after that restart. A fixture that
-lacks its endpoint or nonce logs an error and exits.
+svcmgr's restart of logd serves, so oomd stops memhog only after that restart. Its
+`oomd_stop_in_restart` phase has it set while svcmgr's main thread is held in a restart, and finds
+in oomd's line for it that oomd read the sources. A fixture that lacks its endpoint or nonce logs an
+error and exits.
 
 Source: `src/stopsrc.rs`.
 

@@ -41,6 +41,7 @@ pub fn main()
         if role.as_deref() == Some("boot-fault")
         {
             take_boot_fault_token();
+            wait_out_boot_hold();
         }
         let record = if std::env::args().nth(3).as_deref() == Some("state")
         {
@@ -122,6 +123,42 @@ fn take_boot_fault_token()
             std::os::seraph::log!("FATAL: boot-fault: token not removed: {e}");
             syscall::thread_exit();
         }
+    }
+}
+
+/// The `boot-fault` role's hold, in its namespace: while the file is there, an
+/// instance does not ask for its bootstrap round. svctest's
+/// `oomd_stop_in_restart` phase writes it and removes it.
+const BOOT_FAULT_HOLD: &str = "/hold";
+
+/// What an instance writes once it waits on [`BOOT_FAULT_HOLD`].
+const BOOT_FAULT_HELD: &str = "/held";
+
+/// How often a held instance looks whether [`BOOT_FAULT_HOLD`] is still there.
+const BOOT_HOLD_POLL: Duration = Duration::from_millis(20);
+
+/// The `boot-fault` role's second step: while [`BOOT_FAULT_HOLD`] is there,
+/// write [`BOOT_FAULT_HELD`] and wait for the removal of the first, so svcmgr's
+/// main thread, which serves the round, answers no request and starts no
+/// restart meanwhile. svcmgr ends an instance that waits past its bound on the
+/// round (`BOOTSTRAP_ROUND_BOUND_MS`). It allocates nothing while it waits: the
+/// phase fills the pool meanwhile. A file that cannot be written logs
+/// `FATAL:`.
+fn wait_out_boot_hold()
+{
+    let held = || std::fs::metadata(BOOT_FAULT_HOLD).is_ok();
+    if !held()
+    {
+        return;
+    }
+    if let Err(e) = std::fs::write(BOOT_FAULT_HELD, b"")
+    {
+        std::os::seraph::log!("FATAL: boot-fault: hold not reported: {e}");
+        syscall::thread_exit();
+    }
+    while held()
+    {
+        thread::sleep(BOOT_HOLD_POLL);
     }
 }
 

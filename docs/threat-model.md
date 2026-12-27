@@ -215,7 +215,8 @@ service executes as built, since procmgr verified it.
   pool its table, and the pool's worker hands its handler an admitted request alone
   (`shared/recv-pool/src/lib.rs`).
 - svcmgr, pwrmgr, timed and crashd check every request through the same gate before any handler
-  runs: svcmgr's service endpoint against `svcmgr_labels::TABLE` (`services/svcmgr/src/main.rs`),
+  runs: svcmgr's service endpoint against `svcmgr_labels::TABLE` (`services/svcmgr/src/main.rs`) and
+  its stop endpoint against `svcmgr_labels::STOP_TABLE` (`services/svcmgr/src/stop.rs`),
   pwrmgr's against `pwrmgr_labels::TABLE` (`services/pwrmgr/src/main.rs`), timed's against
   `timed_labels::TABLE` (`services/timed/src/main.rs`), and crashd's live-core endpoint against
   `crashd_labels::TABLE` (`services/crashd/src/live.rs`). The publish, the handover, a shutdown and
@@ -439,6 +440,13 @@ service executes as built, since procmgr verified it.
   refuses none
   ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md); `services/viewd/src/apps`,
   `services/viewd/apps/src`).
+- svcmgr answers the stop calls on a stop endpoint of its own, on which the only SENDs are those it
+  mints for the services whose recipes set `stop_authority`, received by one thread. That thread
+  calls only procmgr and memmgr, logs through svcmgr's log sender, and takes one lock, of its board
+  of services, which the main thread holds across no call. So neither a client of svcmgr's service
+  endpoint nor a service that is slow or hung in its restart can delay a stop
+  ([svcmgr IPC Interface](../services/svcmgr/docs/ipc-interface.md) § Stop authority;
+  `services/svcmgr/src/stop.rs`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no lock
   but that of sessiond's tables, which no thread holds across a call, and that of its configuration

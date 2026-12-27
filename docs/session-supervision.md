@@ -623,9 +623,9 @@ its client (#1100).
 ## Stop Sources
 
 A stop source is a service that holds kill authority over a set of processes and offers oomd the
-stop of them. svcmgr is the source of the service class, through the stop authority it already
-serves. Every other source is a service whose recipe sets `stop_source = <class>`; `program` is
-the one class, and sessiond its one source.
+stop of them. svcmgr is the source of the service class, through the stop authority it serves on a
+stop endpoint of its own. Every other source is a service whose recipe sets `stop_source = <class>`;
+`program` is the one class, and sessiond its one source.
 
 - **Discovery.** oomd asks svcmgr for the sources, on its stop authority. For each running service
   whose recipe sets the key, svcmgr returns a SEND derived from the original of that service's
@@ -673,7 +673,9 @@ the one class, and sessiond its one source.
   has, never across classes, so every job goes before every session, and both before the service
   class's services. Programs are stoppable by default; services stay opt-in under svcmgr's rule.
   oomd bounds each call to a source and passes over a source that does not answer, so a wedged
-  source does not stall the ladder.
+  source does not stall the ladder. It passes over none because svcmgr did not list it: while svcmgr
+  leaves its request for the sources unanswered, oomd asks again, and stops no service meanwhile
+  ([oomd operation](../services/oomd/docs/operation.md) § Bounds).
 - **Growth.** A new kind of session is a new profile and changes no other component. A
   new source is one recipe key, and changes no oomd code.
 

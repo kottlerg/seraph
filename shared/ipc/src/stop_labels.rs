@@ -6,7 +6,7 @@
 //! The stop protocol every stop source serves, one module for every source
 //! (docs/session-supervision.md § Stop Sources): a paged list of the
 //! candidates the source would stop, and the stop of one, named by its key.
-//! svcmgr serves it on its own endpoint for the service class; every other
+//! svcmgr serves it on its stop endpoint for the service class; every other
 //! source is a service whose recipe sets `stop_source`, which serves it on
 //! the endpoint its recipe provides or, when the recipe sets `stop_endpoint =
 //! yes`, on the stop endpoint svcmgr creates for it, whose RECV it receives in
@@ -36,11 +36,11 @@ use super::svcmgr_labels::{NAME_MAX, NAME_WORDS, pack_name, unpack_name};
 use crate::badge::{Badge, Kind, Rights};
 use crate::gate::{Count, Need, Row, WHOLE_LABEL};
 
-/// The stop kind, kind 1 with no rights, on svcmgr's service endpoint and on
+/// The stop kind, kind 1 with no rights, on svcmgr's stop endpoint and on
 /// every stop source's (docs/capability-model.md § Kind and rights pattern):
 /// the authority to call [`STOP_CANDIDATE`] and [`LIST_CANDIDATES`] on a
 /// source's endpoint, and on svcmgr's also `svcmgr_labels::LIST_STOP_SOURCES`.
-/// svcmgr alone mints it, as [`STOP_BADGE`]: on a SEND on its own service
+/// svcmgr alone mints it, as [`STOP_BADGE`]: on a SEND on its own stop
 /// endpoint it delivers to a service whose recipe sets
 /// `stop_authority = yes`, in the bootstrap slot after the seeds and the
 /// debug-authority cap, fresh on every launch and restart; and on each SEND a

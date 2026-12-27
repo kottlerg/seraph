@@ -17,7 +17,8 @@
 //! correlator and the rule that routes a death post by it ([`death_tag`]), the
 //! reading of a service's death from the caps svcmgr holds on it
 //! ([`death_caps`]), the eligibility rule of a stop and the cursor of the lists
-//! of its candidates ([`stop`]), the order of the `SET_DRIVERS_DIR` step and
+//! of its candidates ([`stop`]), the board the stop thread serves them from
+//! ([`stop_board`]), the order of the `SET_DRIVERS_DIR` step and
 //! its liveness reads ([`drivers_dir`]), what follows a restart whose create
 //! failed and when one that waits for memory is retried ([`memory_wait`]), the
 //! create flags a recipe asks procmgr for ([`create_flags`]), the correlator of
@@ -50,6 +51,7 @@ pub mod seed_cycle;
 pub mod serial_clients;
 pub mod sink_watch;
 pub mod stop;
+pub mod stop_board;
 
 pub use death_tag::DeathTag;
 

@@ -1343,16 +1343,17 @@ virtio-blk while logd is down failed so. A hold keeps a lock's holders off the l
 - **A server that logs under a lock its request path needs** takes a hold with the lock: fatfs's
   driver lock and vfsd's `Locked`.
 - **A server with a thread that must answer whatever logd does** opts in to the log sender at its
-  start: sessiond, whose stop thread answers oomd.
+  start: sessiond, whose stop thread answers oomd, and oomd, which acts while memory is critical and
+  logd may be down.
 - **A server that a restart of logd waits on through a bounded call, and that logs before a
   reply,** opts in to the log sender at its start: virtio-blk, fatfs and vfsd, whose callers on
   the path bound their calls (procmgr's file reads, svcmgr's walk), and procmgr, whose stop,
   teardown and create the restart is made of
   ([procmgr § Log sender](../../services/procmgr/README.md#log-sender)); memmgr logs nothing
   ([svcmgr restart protocol](../../services/svcmgr/docs/restart-protocol.md)).
-- **The server that restarts logd** opts in too: svcmgr, whose one thread for deaths, requests and
-  timers would otherwise wait on the logd it is about to restart. It starts its sender once its
-  setup has succeeded ([svcmgr § Log sender](../../services/svcmgr/README.md#log-sender)).
+- **The server that restarts logd** opts in too: svcmgr, whose one thread for deaths, client
+  requests and timers would otherwise wait on the logd it is about to restart. It starts its sender
+  once its setup has succeeded ([svcmgr § Log sender](../../services/svcmgr/README.md#log-sender)).
 - **A server that logs on a thread other processes' requests wait on, as many lines as one of its
   clients causes,** opts in too: devmgr, whose one DMA thread logs the IOMMU faults a driver's
   device raises ([devmgr § Log Sender](../../services/devmgr/docs/responsibilities.md#log-sender)).

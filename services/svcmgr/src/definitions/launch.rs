@@ -21,6 +21,7 @@ use svcmgr_defs::class::class_publication;
 use svcmgr_defs::held_lines::{Down, KillOf};
 use svcmgr_defs::seed_cycle;
 use svcmgr_defs::sink_watch::{Killed, Kind, SinkStart};
+use svcmgr_defs::stop_board::Instance;
 
 use super::{Definition, NamespaceShape, ProvidedName, build_blob, cwd_rights};
 use crate::registry_lookup_derived;
@@ -768,7 +769,13 @@ fn launch_created(
         return None;
     };
 
-    let launched = start_created(def, created, ctx, registry, (role, precreated, end_queue));
+    let launched = start_created(
+        def,
+        created,
+        ctx,
+        registry,
+        (bind_target, role, precreated, end_queue),
+    );
     if launched.is_none()
     {
         delete_caps(&[end_queue]);
@@ -777,14 +784,16 @@ fn launch_created(
 }
 
 /// The steps of [`launch_created`] once the observers are bound, from the
-/// bootstrap caps on. `None` when a step fails, the child destroyed and
+/// bootstrap caps on. The started child is on the stop thread's board
+/// (`crate::stop::publish`) through its rounds, a stop of it a death during
+/// them. `None` when a step fails, the child destroyed and
 /// `end_queue` left to the caller.
 fn start_created(
     def: &Definition,
     created: &CreatedProcess,
     ctx: &RestartCtx,
     registry: &mut registry::Registry,
-    (role, precreated, end_queue): (Role, u64, u64),
+    (bind_target, role, precreated, end_queue): (DeathTag, Role, u64, u64),
 ) -> Option<Launched>
 {
     // Bootstrap cap set + (for providers) the persistent service endpoint.
@@ -816,6 +825,17 @@ fn start_created(
         destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
         return None;
     }
+    crate::stop::publish_instance(
+        bind_target,
+        Instance {
+            number: bind_target.instance,
+            process: created.process_handle,
+            thread: created.thread_cap,
+            aspace: 0,
+            node: created.node_handle,
+            endpoint: crate::stop::source_endpoint(provided_endpoint, stop_endpoint),
+        },
+    );
 
     // The rounds end at their deadline: the log sink's kill deadline
     // (`SinkStart::kill_deadline_ns`), every other service's bound.
@@ -865,9 +885,11 @@ fn start_created(
             // its request when the receive itself failed. Either way it lacks
             // capabilities of its set; destroy it.
             delete_caps(&boot_caps);
+            // First, since it takes the child, whose endpoint these are, off
+            // the stop thread's board.
+            destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
             let provided = created_endpoint(provided_endpoint, precreated);
             delete_caps(&[provided, stop_endpoint]);
-            destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
             return None;
         }
     };

@@ -146,13 +146,13 @@ pub(crate) fn mint_debug_authority(ctx: &RestartCtx) -> u64
 }
 
 /// Mint a SEND of the stop kind (`STOP_AUTHORITY`, badged `STOP_BADGE`) on
-/// svcmgr's own service endpoint for a
+/// svcmgr's own stop endpoint for a
 /// `stop_authority` service's bootstrap round. `0` when the derive fails,
 /// and the slot is then absent.
 pub(crate) fn mint_stop_authority(ctx: &RestartCtx) -> u64
 {
     syscall::cap_derive_badge(
-        ctx.service_ep,
+        ctx.stop_ep,
         syscall::RIGHTS_EP_SEND,
         ipc::stop_labels::STOP_BADGE,
     )
@@ -572,9 +572,9 @@ pub(crate) fn start_process(process_handle: u64, ipc_buf: *mut u64, lines: Failu
 pub struct RestartCtx
 {
     pub procmgr_ep: u64,
-    /// svcmgr's own service endpoint, from which it mints a
+    /// svcmgr's own stop endpoint (`crate::stop`), from which it mints a
     /// `stop_authority = yes` service's SEND of the stop kind (`STOP_AUTHORITY`).
-    pub service_ep: u64,
+    pub stop_ep: u64,
     pub bootstrap_ep: u64,
     pub ipc_buf: *mut u64,
     /// The death-notification queues. A restarted service's observers are
@@ -1554,7 +1554,8 @@ enum Respawn
     NotDestroyed(Down),
 }
 
-/// Release svcmgr's hold on the dead instance of `svc`: `DESTROY_PROCESS`,
+/// Release svcmgr's hold on the dead instance of `svc`: the instance taken off
+/// the stop thread's board (`crate::stop::withdraw`), then `DESTROY_PROCESS`,
 /// at whose reply no thread of it runs and after which procmgr reclaims its
 /// kernel objects (thread, address space, `CSpace`, `ProcessInfo` memory cap),
 /// whose `CSpace` teardown cascades the memory caps handed to the dead process
@@ -1573,6 +1574,7 @@ fn release_instance(svc: &mut ServiceEntry, ctx: &RestartCtx)
 {
     if svc.process_handle != 0
     {
+        crate::stop::withdraw(svc.process_handle);
         let destroy_msg = IpcMessage::new(procmgr_labels::DESTROY_PROCESS);
         // SAFETY: ctx.ipc_buf is the registered IPC buffer.
         let _ = unsafe { ipc::ipc_call(svc.process_handle, &destroy_msg, ctx.ipc_buf) };
@@ -1715,6 +1717,7 @@ pub(crate) fn kill_hung_sink(
     });
     if *process_handle != 0
     {
+        crate::stop::withdraw(*process_handle);
         let _ = syscall::cap_delete(*process_handle);
         *process_handle = 0;
     }
@@ -1778,9 +1781,11 @@ fn end_down(
 /// ([`await_release`]; past the bound no create is made, a
 /// `CreateStep::Release` failure), create a new process via procmgr, bind its
 /// death observers (its main thread's, and its address space's through procmgr)
-/// under the slot's next instance and its end queue, start it, and serve its
-/// bootstrap rounds. The observers are bound before `START_PROCESS`, so no death of the
-/// new instance precedes them. Returns [`Respawn::Started`] on success, and
+/// under the slot's next instance and its end queue, start it, put it on the
+/// stop thread's board (`crate::stop::publish`), and serve its bootstrap
+/// rounds, in which a stop is a death as any other. The observers are bound
+/// before `START_PROCESS`, so no death of the new instance precedes them.
+/// Returns [`Respawn::Started`] on success, and
 /// [`Respawn::DiedInBootstrap`] when the instance dies before its rounds
 /// reach it ([`serve_boot_slots`]); on a failure after the create the new
 /// child is destroyed and the entry holds no instance (`process_handle`,
@@ -1858,6 +1863,7 @@ fn restart_process(
         delete_caps(&[session_creator]);
         return fail(svc);
     }
+    crate::stop::publish(tag, svc);
 
     let Some((boot_caps, sink_kind)) =
         restart_boot_caps(svc, ctx, (recipe, session_creator), registry)
@@ -2450,12 +2456,14 @@ pub(crate) fn configure_namespace_caps(
     }
 }
 
-/// Tear down a partially-created child: send `DESTROY_PROCESS` over its
+/// Tear down a partially-created child: take it off the stop thread's board,
+/// where a started one is, send `DESTROY_PROCESS` over its
 /// badged handle and release procmgr-side cap slots. Called when a step
 /// between procmgr's CREATE and START fails and the partial child must
 /// be reaped before the supervision loop retries.
 pub(crate) fn destroy_partial_child(process_handle: u64, thread_cap: u64, ipc_buf: *mut u64)
 {
+    crate::stop::withdraw(process_handle);
     let destroy_msg = IpcMessage::new(procmgr_labels::DESTROY_PROCESS);
     // SAFETY: ipc_buf is the registered IPC buffer.
     let _ = unsafe { ipc::ipc_call(process_handle, &destroy_msg, ipc_buf) };

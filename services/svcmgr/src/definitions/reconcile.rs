@@ -235,15 +235,21 @@ impl ServiceTable
         self.launches.push(launch);
     }
 
-    /// Reserve the next slot, inactive, and return its index and the death
+    /// Reserve the next slot, inactive, with its row on the stop thread's board
+    /// (`crate::stop::add_row`), and return its index and the death
     /// tag of its first instance. `None`, changing nothing, when the heap
-    /// cannot grow either vector or the index does not fit a tag's slot.
+    /// cannot grow either vector or the board, or the index does not fit a
+    /// tag's slot.
     fn reserve(&mut self) -> Option<(usize, DeathTag)>
     {
         let idx = self.services.len();
         let tag = DeathTag::new(idx, 0)?;
         self.services.try_reserve(1).ok()?;
         self.recipes.try_reserve(1).ok()?;
+        if !crate::stop::add_row()
+        {
+            return None;
+        }
         self.services.push(ServiceEntry::empty());
         self.recipes.push(None);
         Some((idx, tag))
@@ -926,6 +932,8 @@ fn attempt_launch(
         return None;
     };
     recipe.shutdown_actuator = role == launch::Role::ShutdownActuator;
+    entry.launched = true;
+    crate::stop::describe(idx, &entry, &recipe);
 
     let precreated = table.precreated(&def.name);
     let launched = match launch::launch(&def, ctx, registry, tag, role, precreated)
@@ -957,7 +965,6 @@ fn attempt_launch(
     entry.provided_endpoint = launched.provided_endpoint;
     entry.stop_endpoint = launched.stop_endpoint;
     entry.node_handle = launched.node_handle;
-    entry.launched = true;
     if table.install(idx, entry, recipe).is_none()
     {
         record_actuator(&def, role, table, None);
@@ -1113,6 +1120,8 @@ fn bind_only(
             def.name
         );
     }
+    crate::stop::describe(idx, &entry, &recipe);
+    crate::stop::publish(tag, &entry);
     table.install(idx, entry, recipe)?;
     Some(idx)
 }

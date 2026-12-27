@@ -31,15 +31,17 @@ name (`sessiond.operator`, `sessiond.console`, `crashd.core`, and the test twins
 and registry wire format are in [docs/ipc-interface.md](docs/ipc-interface.md).
 
 svcmgr is also the stop authority: a service whose recipe sets `stop_authority = yes` receives a
-SEND on svcmgr's endpoint badged `STOP_BADGE`, of the stop kind, through which it lists the services
-svcmgr would stop, with each one's memory usage, and has svcmgr stop one, through the shared stop
-labels (`LIST_CANDIDATES`, `STOP_CANDIDATE`), and through which it learns the other stop sources,
-the services whose recipes set `stop_source`, each with a stop-badged SEND on its service endpoint,
-or on its stop endpoint when its recipe sets `stop_endpoint = yes` (`LIST_STOP_SOURCES`). svcmgr
-stops only a service it launched whose recipe opts in with `oom_stop = yes` and that is neither
-`critical`, nor `restart = never`, nor in a core role, and routes the stop through the service's
-restart policy ([docs/ipc-interface.md](docs/ipc-interface.md) § Stop authority;
-[docs/service-definitions.md](docs/service-definitions.md) § `oom_stop`).
+SEND on svcmgr's stop endpoint badged `STOP_BADGE`, of the stop kind, through which it lists the
+services svcmgr would stop, with each one's memory usage, and has svcmgr stop one, through the
+shared stop labels (`LIST_CANDIDATES`, `STOP_CANDIDATE`), and through which it learns the other stop
+sources, the services whose recipes set `stop_source`, each with a stop-badged SEND on its service
+endpoint, or on its stop endpoint when its recipe sets `stop_endpoint = yes` (`LIST_STOP_SOURCES`).
+svcmgr stops only a service it launched whose recipe opts in with `oom_stop = yes` and that is
+neither `critical`, nor `restart = never`, nor in a core role, and routes the stop through the
+service's restart policy ([docs/ipc-interface.md](docs/ipc-interface.md) § Stop authority;
+[docs/service-definitions.md](docs/service-definitions.md) § `oom_stop`). The stop endpoint has a
+thread of its own, so a stop never waits for a restart, which can wait for the memory the stop would
+free.
 
 svcmgr supervises the top-level services and is itself in the core set with
 memmgr and procmgr: none of the three restarts, and the death of memmgr or
@@ -76,9 +78,10 @@ svcmgr/
 │   │                              # configure_namespace_caps, start_process),
 │   │                              # restart's apply_namespace_policy,
 │   │                              # death handling, DeathOutcome
-│   ├── stop.rs                    # STOP_CANDIDATE / LIST_CANDIDATES /
-│   │                              # LIST_STOP_SOURCES, the stop authority's
-│   │                              # handlers
+│   ├── stop.rs                    # The stop thread: STOP_CANDIDATE /
+│   │                              # LIST_CANDIDATES / LIST_STOP_SOURCES on
+│   │                              # the stop endpoint, and the board of
+│   │                              # services the main thread keeps for it
 │   ├── definitions/
 │   │   ├── mod.rs                 # On-disk definitions; re-exports svc-defs
 │   │   ├── launch.rs              # First-launch path
@@ -93,7 +96,8 @@ svcmgr/
 │                                  # parser, the death correlator and
 │                                  # cap decoding (`death_tag`, `death_caps`),
 │                                  # the stop eligibility rule and the lists'
-│                                  # cursor (`stop`), the
+│                                  # cursor (`stop`), the stop thread's board
+│                                  # (`stop_board`), the
 │                                  # resolution of a published name
 │                                  # (`resolve`), the order
 │                                  # of the SET_DRIVERS_DIR step and its
@@ -231,7 +235,8 @@ mark through `std::os::seraph::CSpaceHeadroom`, whose rule
 [runtime/ruststd/README.md](../../runtime/ruststd/README.md) § CSpace slot headroom states: below
 `CSPACE_LOW_WATER` plus a page's slots, or a growth budget below a page, it funds the slot-page pool
 from memmgr for `CSPACE_TOPUP_SLOTS` ([`headroom.rs`](src/headroom.rs)). The mark is the slots one
-launch takes apart from its recipe's names, 45.
+launch takes apart from its recipe's names, and the four the stop thread takes for one
+`LIST_STOP_SOURCES` reply, which a launch then leaves free: 49.
 
 svcmgr holds it before each turn of its main loop and before it stores a `PUBLISH_ENDPOINT`'s
 capability, and, with a slot more for each name the recipe seeds or provides, before each launch,
@@ -248,11 +253,11 @@ capability. A name's derive that fails for want of a slot all the same leaves th
 
 ## Log sender
 
-svcmgr serves every death, request and timer on its main thread, the one its own code runs on, and
-it is the process that restarts logd. It therefore starts its log sender
+svcmgr serves every death, client request and timer on its main thread, and every stop on its stop
+thread, and it is the process that restarts logd. It therefore starts its log sender
 (`std::os::seraph::log::send_from_thread`,
 [runtime/ruststd/README.md](../../runtime/ruststd/README.md#log-sender) § Log sender) once its setup
-has succeeded, so no log call of that thread waits on the log sink: a line is queued, and the
+has succeeded, so no log call of either thread waits on the log sink: a line is queued, and the
 sender, a runtime thread, sends it. The lines before that, a setup failure's among them, are sent as
 they are logged, to init-logd, since a setup failure ends svcmgr by a fault, which would lose a
 queued line ([docs/supervision.md](../../docs/supervision.md#setup-failure) § Setup Failure).
@@ -275,10 +280,10 @@ queued line ([docs/supervision.md](../../docs/supervision.md#setup-failure) § S
 - **Before a graceful shutdown** svcmgr gives the sender up to `PRINT_BOUND_MS` (2 s) to send what
   it holds, since the machine goes down without svcmgr's exit.
 - **No sender.** A sender that cannot be started leaves svcmgr sending its lines as it logs them,
-  warned once. Its main thread then waits on the log sink in each log call, bounded only by the log
-  library ([shared/log/README.md](../../shared/log/README.md) § Bounds): 5 s in all, and then 10 ms
-  a line, on a log sink that stops answering, and in the worst case, a log sink that answers every
-  call just inside its bound, up to 5 s a line, by which each event svcmgr serves meanwhile is
+  warned once. Each of its threads then waits on the log sink in each log call, bounded only by the
+  log library ([shared/log/README.md](../../shared/log/README.md) § Bounds): 5 s in all, and then 10
+  ms a line, on a log sink that stops answering, and in the worst case, a log sink that answers
+  every call just inside its bound, up to 5 s a line, by which each event svcmgr serves meanwhile is
   delayed, the watch of a log sink's start included.
 
 svctest's `svcmgr_log_sink_stopped` phase stops logd and requires svcmgr to go on answering

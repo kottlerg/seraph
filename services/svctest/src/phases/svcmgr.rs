@@ -120,16 +120,7 @@ fn svcmgr_worker_fault_restart_phase(caps: &Caps)
     let before = nonce("first PROBE_INSTANCE");
     assert_instance_recorded(WORKER_INSTANCE, before, phase);
     lapse_request(caps.svcmgr_grant, phase);
-    let msg = ipc::IpcMessage::new(probe::PROBE_FAULT_WORKER);
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(fixture, &msg, ipc_buf) }
-        .expect("svcmgr_worker_fault_restart: PROBE_FAULT_WORKER call must return a reply");
-    assert_eq!(
-        reply.label,
-        probe::SUCCESS,
-        "svcmgr_worker_fault_restart: PROBE_FAULT_WORKER reply {:#x}",
-        reply.label
-    );
+    fault_worker(fixture, phase);
     let read = ipc::IpcMessage::new(probe::PROBE_INSTANCE);
     // SAFETY: as above.
     let reply = unsafe { ipc::ipc_call_timeout(fixture, &read, ipc_buf, RESTART_WAIT_MS) }
@@ -301,10 +292,10 @@ fn assert_instance_recorded(path: &str, nonce: u64, phase: &str)
 /// before it dies (`services/fixtures/service-modes/src/crasher.rs` `BOOT_FAULT_TOKEN`, there
 /// named in the fixture's own namespace), in the state directory its recipe's
 /// `state = yes` names.
-const BOOT_FAULT_TOKEN: &str = "/data/machine/state/crasher-boot/die-early";
+pub(super) const BOOT_FAULT_TOKEN: &str = "/data/machine/state/crasher-boot/die-early";
 
 /// The name the boot-fault fixture provides.
-const BOOT_FAULT_NAME: &[u8] = b"crasher.boot";
+pub(super) const BOOT_FAULT_NAME: &[u8] = b"crasher.boot";
 
 /// End to end: svcmgr routes the death of a service that dies before its
 /// bootstrap request, on its first launch and on a restart, by its restart
@@ -332,15 +323,12 @@ const BOOT_FAULT_NAME: &[u8] = b"crasher.boot";
 /// ([`super::fixtures`]) and is skipped otherwise.
 fn svcmgr_boot_death_phase(_caps: &Caps)
 {
-    use ipc::restart_probe_labels as probe;
-
     let phase = "svcmgr_boot_death";
     if !fixtures::staged(Fixture::CrasherBoot)
     {
         fixtures::skip(phase, Fixture::CrasherBoot);
         return;
     }
-    let ipc_buf = std::os::seraph::current_ipc_buf();
     let fixture = provided_endpoint(BOOT_FAULT_NAME, phase);
     let nonce = |what: &str| probe_nonce(fixture, phase, what);
     let write_token = || {
@@ -356,16 +344,7 @@ fn svcmgr_boot_death_phase(_caps: &Caps)
     );
 
     write_token();
-    let msg = ipc::IpcMessage::new(probe::PROBE_FAULT_WORKER);
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(fixture, &msg, ipc_buf) }
-        .expect("svcmgr_boot_death: PROBE_FAULT_WORKER call must return a reply");
-    assert_eq!(
-        reply.label,
-        probe::SUCCESS,
-        "{phase}: PROBE_FAULT_WORKER reply {:#x}",
-        reply.label
-    );
+    fault_worker(fixture, phase);
     let after = nonce("PROBE_INSTANCE after the restart that died before its request");
     assert_ne!(
         before, after,
@@ -418,7 +397,6 @@ fn svcmgr_one_shot_death_phase(caps: &Caps)
         return;
     }
     assert_ne!(caps.logd_query, 0, "{phase}: no logd.query seed");
-    let ipc_buf = std::os::seraph::current_ipc_buf();
     let fixture = provided_endpoint(ONE_SHOT_NAME, phase);
     let _ = probe_nonce(fixture, phase, "PROBE_INSTANCE before the fault");
     // A name's SEND carries no `GRANT`, and no row of the table asks a word or
@@ -433,16 +411,7 @@ fn svcmgr_one_shot_death_phase(caps: &Caps)
     gate.refuses_extra_words(probe::PROBE_INSTANCE);
 
     let faulted_us = super::oom::elapsed_us();
-    let msg = ipc::IpcMessage::new(probe::PROBE_FAULT_WORKER);
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(fixture, &msg, ipc_buf) }
-        .unwrap_or_else(|e| panic!("{phase}: PROBE_FAULT_WORKER call failed: {e:?}"));
-    assert_eq!(
-        reply.label,
-        probe::SUCCESS,
-        "{phase}: PROBE_FAULT_WORKER reply {:#x}",
-        reply.label
-    );
+    fault_worker(fixture, phase);
     let _ = syscall::cap_delete(fixture);
     // Each line after the fault, not after the other: svcmgr's log sender sends
     // them, and a queued line's stamp can be a little late.
@@ -561,6 +530,24 @@ fn probe_restarted(fixture: u64, phase: &str, what: &str) -> u64
     }
 }
 
+/// Have a worker thread of the crasher instance behind `fixture`, one of the
+/// roles that serve `ipc::restart_probe_labels`, fault.
+pub(super) fn fault_worker(fixture: u64, phase: &str)
+{
+    use ipc::restart_probe_labels as probe;
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let msg = ipc::IpcMessage::new(probe::PROBE_FAULT_WORKER);
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call(fixture, &msg, ipc_buf) }
+        .unwrap_or_else(|e| panic!("{phase}: PROBE_FAULT_WORKER call failed: {e:?}"));
+    assert_eq!(
+        reply.label,
+        probe::SUCCESS,
+        "{phase}: PROBE_FAULT_WORKER reply {:#x}",
+        reply.label
+    );
+}
+
 /// One entry of a `LIST_CANDIDATES` walk: the candidate's name, its key,
 /// its rank and the pages its subtree holds.
 #[derive(Debug)]
@@ -605,6 +592,31 @@ fn call_label(cap: u64, label: u64, word: u64, what: &str) -> u64
         let _ = syscall::cap_delete(held);
     }
     reply.label
+}
+
+/// Whether svcmgr's service endpoint answers a query, one the gate refuses,
+/// within `bound_ms` (not 0). Allocates nothing.
+pub(super) fn answers_query(bound_ms: u32) -> bool
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let msg = ipc::IpcMessage::new(svcmgr_labels::QUERY_ENDPOINT);
+    let registry_cap = startup_info().service_registry_cap;
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    unsafe { ipc::ipc_call_timeout(registry_cap, &msg, ipc_buf, bound_ms) }.is_ok()
+}
+
+/// [`stop_candidate`], its reply waited for for `bound_ms` (not 0); `None`
+/// when none came in time.
+pub(super) fn stop_candidate_within(cap: u64, key: u64, bound_ms: u32) -> Option<u64>
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let msg = ipc::IpcMessage::builder(ipc::stop_labels::STOP_CANDIDATE)
+        .word(0, key)
+        .build();
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, bound_ms) }
+        .ok()
+        .map(|reply| reply.label)
 }
 
 /// `STOP_CANDIDATE` of `key` through `cap`: the reply label. Allocates
@@ -988,17 +1000,20 @@ fn svcmgr_check(
     GateCheck {
         table: &svcmgr_labels::TABLE,
         send,
-        server: "svcmgr",
+        server: "svcmgr's service endpoint",
         phase,
     }
 }
 
-/// svcmgr's gate, on each kind of badge svctest holds on its endpoint.
-/// Through the per-process SEND, a client badge with no right, it refuses the
-/// handover and the publish for their missing right and the stop labels for
-/// their kind; through the stop-authority SEND, every client label for its
-/// kind; and through `svcmgr.grant`, a client badge with no right too, an
-/// unknown label, and a query with a word too few or too many or with a cap.
+/// svcmgr's gates, on each SEND svctest holds on its endpoints. On the service
+/// endpoint, through the per-process SEND, a client badge with no right, the
+/// gate refuses the handover and the publish for their missing right and each
+/// stop label as one it does not serve; and through `svcmgr.grant`, a client
+/// badge with no right too, an unknown label, and a query with a word too few or
+/// too many or with a cap. On the stop endpoint, through the stop-authority
+/// SEND, it refuses each client label as one it does not serve, and each stop
+/// label with a word too few or too many. So a stop is asked of the stop thread
+/// alone, and nothing else is.
 ///
 /// Were the handover admitted here, svcmgr would still refuse it, since init
 /// has handed over before svctest runs. The gate decides first, so the refusal
@@ -1016,23 +1031,20 @@ fn svcmgr_gate_phase(caps: &Caps)
         caps.stop_authority, 0,
         "{phase}: no stop-authority cap in slot 34 (stop_authority = yes)"
     );
-    let stop = svcmgr_check(caps.stop_authority, phase);
+    let stop = GateCheck {
+        table: &svcmgr_labels::STOP_TABLE,
+        send: caps.stop_authority,
+        server: "svcmgr's stop endpoint",
+        phase,
+    };
     stop.refuses_unknown_label();
-    for label in [
-        svcmgr_labels::HANDOVER_COMPLETE,
-        svcmgr_labels::PUBLISH_ENDPOINT,
-        svcmgr_labels::QUERY_ENDPOINT,
-    ]
+    for label in svcmgr_labels::LABELS
     {
-        stop.refuses_wrong_kind(label);
+        stop.refuses_other_label(label);
     }
-    for label in [
-        svcmgr_labels::LIST_STOP_SOURCES,
-        stop_labels::STOP_CANDIDATE,
-        stop_labels::LIST_CANDIDATES,
-    ]
+    for label in svcmgr_labels::STOP_LABELS
     {
-        client.refuses_wrong_kind(label);
+        client.refuses_other_label(label);
         stop.refuses_too_few_words(label);
         stop.refuses_extra_words(label);
     }
@@ -1157,12 +1169,13 @@ struct StrayCapCase
     what: &'static str,
 }
 
-/// One case per label svcmgr serves, through a client badge that carries no
-/// right, and one of a label it does not serve: together, each reason its
-/// gate refuses a request carrying caps for but the word count.
+/// One case per label svcmgr's service endpoint serves, through a client badge
+/// that carries no right, and one of a label it does not serve: together, each
+/// reason its gate refuses a client's request carrying caps for but the word
+/// count.
 /// `PUBLISH_ENDPOINT`, the one label that takes a cap, is refused for the
 /// right, so the cap it would have stored is deleted with the rest.
-const STRAY_CAP_CASES: [StrayCapCase; 7] = [
+const STRAY_CAP_CASES: [StrayCapCase; 4] = [
     StrayCapCase {
         label: 0x7FFF,
         name: b"",
@@ -1186,24 +1199,6 @@ const STRAY_CAP_CASES: [StrayCapCase; 7] = [
         name: b"svctest.stray",
         refusal: Refusal::CapCount,
         what: "QUERY_ENDPOINT",
-    },
-    StrayCapCase {
-        label: stop_labels::STOP_CANDIDATE,
-        name: b"",
-        refusal: Refusal::WrongKind,
-        what: "STOP_CANDIDATE",
-    },
-    StrayCapCase {
-        label: stop_labels::LIST_CANDIDATES,
-        name: b"",
-        refusal: Refusal::WrongKind,
-        what: "LIST_CANDIDATES",
-    },
-    StrayCapCase {
-        label: svcmgr_labels::LIST_STOP_SOURCES,
-        name: b"",
-        refusal: Refusal::WrongKind,
-        what: "LIST_STOP_SOURCES",
     },
 ];
 

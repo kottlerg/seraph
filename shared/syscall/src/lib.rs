@@ -2493,6 +2493,17 @@ impl DeathEvent
             correlator: entry.tag,
         }
     }
+
+    /// The entry that carries this event, for a process that posts a death it
+    /// made itself to its own queue. [`Self::from_entry`] is its inverse.
+    #[must_use]
+    pub const fn into_entry(self) -> EventEntry
+    {
+        EventEntry {
+            payload: self.exit_reason,
+            tag: self.correlator,
+        }
+    }
 }
 
 /// Append the entry `(payload, 0)` to an event queue (non-blocking).

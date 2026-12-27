@@ -39,6 +39,7 @@ use sessiond_config::{
 };
 use sessiond_owners::{Label, OwnerId};
 use sessiond_table::OwnerStorage;
+use unnamed_files::{MAX_DIR_ENTRIES, scan};
 
 /// What sessiond keeps of a profile it took.
 pub struct Record
@@ -897,31 +898,56 @@ impl IndexedDir
         Some(data)
     }
 
-    /// Log each file of the directory that is neither the index nor named by
-    /// it: it is not read.
+    /// Log the files of the directory that are neither the index nor named by
+    /// it, which are not read: a line for each of the first
+    /// `unnamed_files::UNNAMED_KEPT`, and one with the count of the others. A
+    /// listing cut at [`MAX_DIR_ENTRIES`], and a directory that cannot be
+    /// listed, are logged once. The whole listing is bounded in time
+    /// ([`crate::trust::bounded`]), so its filesystem driver, which sessiond
+    /// does not trust, holds sessiond's start no longer than that.
     fn report_unnamed(&self)
     {
-        let Ok(entries) = fs::read_dir(self.dir)
-        else
-        {
-            return;
-        };
         let Ok(index) = Index::parse(self.index.bytes())
         else
         {
             return;
         };
-        for entry in entries.flatten()
+        let scanned = crate::trust::bounded(|| {
+            scan(fs::read_dir(self.dir)?, |entry| {
+                let name = entry.file_name_ref().as_encoded_bytes();
+                name == INDEX_NAME || index.contains(name)
+            })
+        });
+        let unnamed = match scanned
         {
-            let name = entry.file_name_ref().as_encoded_bytes();
-            if name == INDEX_NAME || name == b"." || name == b".." || index.contains(name)
+            Ok(unnamed) => unnamed,
+            Err(e) =>
             {
-                continue;
+                std::os::seraph::log!(warn: "cannot list {}: {:?}", self.dir, e.kind());
+                return;
             }
+        };
+        for entry in &unnamed.kept
+        {
             std::os::seraph::log!(
                 warn: "{}/{}: not named by the index",
                 self.dir,
-                String::from_utf8_lossy(name)
+                String::from_utf8_lossy(entry.file_name_ref().as_encoded_bytes())
+            );
+        }
+        if unnamed.more != 0
+        {
+            std::os::seraph::log!(
+                warn: "{}: {} more entries not named by the index",
+                self.dir,
+                unnamed.more
+            );
+        }
+        if unnamed.cut
+        {
+            std::os::seraph::log!(
+                warn: "{}: only its first {MAX_DIR_ENTRIES} entries listed",
+                self.dir
             );
         }
     }
@@ -941,9 +967,12 @@ fn read_in(dir: &str, name: &str) -> io::Result<VerifiedData>
 }
 
 /// Read the file at `path` through procmgr's verified read in the
-/// configuration role, which refuses one signed in another.
+/// configuration role, which refuses one signed in another. The walk to it is
+/// bounded ([`crate::trust::bounded`]); procmgr bounds the read, on a
+/// deadline of its own.
 pub(crate) fn read(path: &str) -> io::Result<VerifiedData>
 {
-    let (cap, size) = namespace_lookup_file(std::os::seraph::root_dir_cap(), path)?;
+    let (cap, size) =
+        crate::trust::bounded(|| namespace_lookup_file(std::os::seraph::root_dir_cap(), path))?;
     read_verified(cap, size, path, VerifiedRole::Configuration)
 }

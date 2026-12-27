@@ -43,6 +43,7 @@ Utility crates shared across components, none of them a kernel/userspace ABI;
 | [`svc-grammar/`](svc-grammar/README.md) | Line grammar of the `.svc` files (`key = value`, `#` comments), shared by svcmgr's definition and class parsers, devmgr's platform table parser, the boot-time policy's parser and the app manifest decoder |
 | [`syscall/`](syscall/README.md) | Userspace syscall wrappers — inline asm over `abi/syscall/` |
 | [`text/`](text/README.md) | Byte-stream → glyph primitives shared by every framebuffer console |
+| [`unnamed-files/`](unnamed-files/README.md) | Bounded scan of a configuration directory's listing for the files its signed index does not name, shared by svcmgr and sessiond |
 
 ---
 

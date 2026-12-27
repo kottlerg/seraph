@@ -26,6 +26,8 @@ recv-pool = { path = "../../shared/recv-pool" }
 namespace-protocol = { path = "../../shared/namespace-protocol" }
 # The signed index of a configuration directory (`objsig::index`).
 objsig = { path = "../../shared/objsig" }
+# The bounded scan of a configuration directory's listing.
+unnamed-files = { path = "../../shared/unnamed-files" }
 
 [lints]
 workspace = true

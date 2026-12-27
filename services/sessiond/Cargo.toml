@@ -36,6 +36,8 @@ shmem = { path = "../../shared/shmem" }
 recv-pool = { path = "../../shared/recv-pool" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }
+# The bounded scan of a configuration directory's listing.
+unnamed-files = { path = "../../shared/unnamed-files" }
 
 [lints]
 workspace = true

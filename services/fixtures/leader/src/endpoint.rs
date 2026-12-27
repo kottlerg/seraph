@@ -44,7 +44,7 @@ use ipc::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL, gat
 use ipc::recv_guard::RecvGuard;
 use ipc::reply::{self, Fault};
 use ipc::serve::{Reply, next_request};
-use ipc::{IpcMessage, sessiond_labels, viewd_errors, viewd_labels};
+use ipc::{IpcMessage, sessiond_labels, viewd_labels};
 use std::os::seraph::current_ipc_buf;
 
 use crate::granted;
@@ -294,32 +294,29 @@ fn looked(path: &str) -> u64
 /// The code the server's view service answers a `RESOLVE_APP` of the
 /// server's own app with, on the job badge minted for it ([`JOB_BADGE`]),
 /// whose view is the server session's; `None` when no badge is minted, or no
-/// answer comes within [`JOB_RESOLVE_MS`]. A badge whose job has ended, which
-/// holds no job place, is replaced once.
+/// answer comes within [`JOB_RESOLVE_MS`]. The badge is minted once: its job is
+/// never launched, so it does not end before the session.
 fn own_app_on_a_job() -> Option<u64>
 {
-    let held = || {
-        JOB_BADGE
+    let held = *JOB_BADGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let badge = if let Some(badge) = held
+    {
+        badge
+    }
+    else
+    {
+        let badge = JOBS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mint(JOB_CEILING)
+            .ok()?;
+        *JOB_BADGE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(badge);
+        badge
     };
-    let badge = held().take();
-    if let Some(badge) = badge
-    {
-        let code = resolve_own_app(badge);
-        if code != Some(viewd_errors::STALE_JOB)
-        {
-            *held() = Some(badge);
-            return code;
-        }
-        let _ = syscall::cap_delete(badge);
-    }
-    let badge = JOBS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .mint(JOB_CEILING)
-        .ok()?;
-    *held() = Some(badge);
     resolve_own_app(badge)
 }
 
@@ -590,6 +587,11 @@ fn refusal_of_extra_cap(endpoint: u64) -> Option<(String, bool)>
         )
     };
     let _ = syscall::cap_delete(send);
+    if let Ok(reply) = &check
+    {
+        // The server kept the right and answered on it.
+        job::delete_caps(reply);
+    }
     let deleted = check.is_err_and(|e| e == syscall_abi::SyscallError::NoReceiver as i64);
     Some((refused, deleted))
 }

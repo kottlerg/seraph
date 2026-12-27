@@ -52,10 +52,7 @@ fn peek(name: &str, path: &str) -> Result<Vec<u8>, String>
     let _ = syscall::cap_delete(node);
     let open = open.map_err(|code| format!("not opened: {code:#x}"))?;
     let read = read(open);
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
-    let _ = unsafe { ipc::ipc_call(open, &IpcMessage::new(fs_labels::FS_CLOSE), ipc_buf) };
-    let _ = syscall::cap_delete(open);
+    crate::bundle::close(open);
     read
 }
 

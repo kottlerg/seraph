@@ -57,11 +57,22 @@ fn reads(path: &str, block: u64) -> Result<(String, String), String>
     let _ = syscall::cap_delete(node);
     let open = open.map_err(|code| format!("not opened: {code:#x}"))?;
     let outcomes = (read(open, 0), read(open, block.saturating_mul(BLOCK_LEN)));
+    close(open);
+    Ok(outcomes)
+}
+
+/// `FS_CLOSE` the open `open` and delete its cap, and what the reply, which
+/// carries no capability, delivers.
+pub(crate) fn close(open: u64)
+{
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
-    let _ = unsafe { ipc::ipc_call(open, &IpcMessage::new(fs_labels::FS_CLOSE), ipc_buf) };
+    let reply = unsafe { ipc::ipc_call(open, &IpcMessage::new(fs_labels::FS_CLOSE), ipc_buf) };
+    if let Ok(reply) = &reply
+    {
+        crate::job::delete_caps(reply);
+    }
     let _ = syscall::cap_delete(open);
-    Ok(outcomes)
 }
 
 /// `FS_OPEN` on the file node `node` in this process's session with its

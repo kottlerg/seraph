@@ -3038,6 +3038,18 @@ pub mod log {
         unsafe { ::log::flush_sender(current_ipc_buf()) };
     }
 
+    /// Whether this process's log sender has room for `messages` more messages,
+    /// each a line of at most `log::CHUNK_SIZE` bytes, so logging them now
+    /// drops none of them (`::log::queue_takes`); `true` without a log sender.
+    /// The answer holds until another thread of the process logs, so it serves
+    /// a process that logs on one thread. svcmgr asks before it logs the lines it
+    /// held for logd's death (runtime/ruststd/README.md § Log sender).
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    #[must_use]
+    pub fn queue_takes(messages: usize) -> bool {
+        ::log::queue_takes(messages)
+    }
+
     /// Forget the log sender in a process a restore created
     /// (docs/checkpoint-restore.md § Restore entry and handle rebinding): its
     /// thread is not in the new process. The captured sender is left unfreed

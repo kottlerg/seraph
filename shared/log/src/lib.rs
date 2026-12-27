@@ -1170,6 +1170,27 @@ impl<const BYTES: usize> MessageQueue<BYTES>
         self.head == self.used && self.cut == 0
     }
 
+    /// Whether `messages` more messages fit the queue now, each of the largest
+    /// payload ([`CHUNK_SIZE`]), with the line end that goes before them when a
+    /// dropped message cut the queued line. The messages already taken off the
+    /// front count as room, since [`MessageQueue::append`] reuses theirs.
+    const fn takes(&self, messages: usize) -> bool
+    {
+        let need = messages
+            .saturating_mul(QUEUE_HEADER.saturating_add(CHUNK_SIZE))
+            .saturating_add(
+                if self.cut == 0
+                {
+                    0
+                }
+                else
+                {
+                    QUEUE_HEADER.saturating_add(1)
+                },
+            );
+        self.used.saturating_sub(self.head).saturating_add(need) <= BYTES
+    }
+
     /// Queue `msg`, emitted at `emitted_us`, after a line end when a dropped
     /// message cut the queued line. `false` when it does not fit, the queue
     /// left as it was but for that line end; a text message dropped so cuts the
@@ -1496,6 +1517,20 @@ fn with_sender(f: &mut dyn FnMut(&mut SenderQueue)) -> bool
 fn sender_installed() -> bool
 {
     !SENDER_SOURCE.load(Ordering::Acquire).is_null()
+}
+
+/// Whether the process's log sender has room for `messages` more messages, each
+/// of at most [`CHUNK_SIZE`] bytes, so none of them would be dropped if they
+/// were logged now; `true` in a process with no log sender, which queues
+/// nothing. The room is still there when the caller logs them only if no other
+/// thread of the process logs meanwhile. For a process that keeps lines of its
+/// own until the queue takes them all (svcmgr's lines about logd's death).
+#[must_use]
+pub fn queue_takes(messages: usize) -> bool
+{
+    let mut takes = true;
+    let _ = with_sender(&mut |sender| takes = sender.takes(messages));
+    takes
 }
 
 /// Wait for the log sender through the installed [`SenderDrain`], as
@@ -4079,6 +4114,44 @@ mod tests
         assert_eq!(rest.len(), usize::try_from(fitted).unwrap());
         assert_eq!(rest[0].1, 1);
         assert_eq!(rest.last().unwrap(), &(b"after\n".to_vec(), 99));
+    }
+
+    // Defect caught: a queue that says it takes a caller's lines and then drops
+    // one of them, because the count leaves out a header, the line end a cut
+    // line owes, or a message still queued; or one that refuses them for good,
+    // because the room of the messages already sent is not counted.
+    #[test]
+    fn a_queue_takes_exactly_the_messages_it_has_room_for()
+    {
+        let full = text(&[b'f'; CHUNK_SIZE]);
+        let whole = SENDER_BYTES / (QUEUE_HEADER + CHUNK_SIZE);
+        let mut queue = empty_sender();
+        assert!(queue.takes(whole));
+        assert!(!queue.takes(whole + 1));
+
+        for queued in 0..whole
+        {
+            let left = whole - queued;
+            assert!(
+                queue.takes(left) && !queue.takes(left + 1),
+                "{queued} queued"
+            );
+            assert!(queue.push(&full, 1));
+        }
+        assert!(queue.takes(0) && !queue.takes(1));
+
+        // The last line is open, so the refused message cuts it, and the next
+        // one goes after a line end.
+        assert!(!queue.push(&full, 2));
+        assert_ne!(queue.cut, 0);
+        let mut sent = 0;
+        while !queue.takes(1)
+        {
+            assert!(queue.pop().is_some());
+            sent += 1;
+        }
+        assert!(sent <= 2, "{sent} sent before one more fits");
+        assert!(queue.push(&full, 3), "the room it reported is there");
     }
 
     // Defect caught: the line end of a line a dropped message cut, once the

@@ -87,10 +87,13 @@ once.
 Every queued message, held or the sender's, keeps the time it was emitted and goes out
 with its age in its label (`ipc::stream_labels::age_bits`), so the receiver stamps it with that
 time. std's `std::os::seraph::log::send_from_thread` starts the sender and installs its source.
+`queue_takes` says whether the queue has room for a number of further messages, for a process that
+keeps lines of its own until none of them would be dropped (svcmgr's about logd's death).
 `receiver_restarted`, which std exposes as `std::os::seraph::log::receiver_restarted`, returns
 the process to its whole patience when it knows a new receiver has started in place of one that
 stopped receiving: svcmgr calls it once it has restarted logd, before it writes the lines it held
-for logd's death, whose start outlasts the short bound
+for logd's death, since the short bound can end a call of its log sender's whose message the new
+logd then takes, which sends that line twice
 ([Restart Protocol](../../services/svcmgr/docs/restart-protocol.md) § Supervision hierarchy). The
 crate's consumers are std; svctest, whose `log_client` phase drives the wire helpers against an
 endpoint of its own that never answers; init, for `level_entry`; and the host-tested
@@ -126,11 +129,9 @@ refuses every message `WINDOW_FULL` for ever, cannot be told from an honest one 
 a process up to 5 s a message. A process that called `set_no_wait` can still wait up to 5 s in one
 call, but on average, past the first 5 s, about 1 s a call. A caller that
 holds a lock while it logs holds it as long, once for each message, which is why a server whose
-requests need the lock holds its lines or has its log sender send them. svcmgr does neither: it
-logs from its one thread, so such a receiver delays every event svcmgr serves by as much for each
-line it writes
-([svcmgr restart protocol](../../services/svcmgr/docs/restart-protocol.md) § Log sink start
-and emergency print).
+requests need the lock holds its lines or has its log sender send them, and why svcmgr, which serves
+every event on one thread, has its log sender send its lines
+([svcmgr § Log sender](../../services/svcmgr/README.md#log-sender)).
 
 ### Replies
 

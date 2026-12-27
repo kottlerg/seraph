@@ -809,7 +809,7 @@ Every entry here is `correct as is`; none is tracked.
 | `ServiceEntry.name`, `PendingRegistration.name` | `services/svcmgr/src/service.rs` | heap strings, at most `svcmgr_labels::NAME_MAX` (64) | the shared svcmgr name limit | their length | correct as is | None |
 | svc-defs argv and env limit (`check_startup_blobs`) | `services/svcmgr/svc-defs/src/parse.rs` | argv and env together at most `ARGV_ENV_MAX_BYTES` | the process ABI's argv/env region | none | correct as is | None |
 | reconcile correlator (`ServiceTable::reserve`) | `services/svcmgr/src/definitions/reconcile.rs` | `DeathTag`, `(instance << 32) \| slot` | encoding artefact (slots are never reused; a stale post for a restarted instance is dropped on its instance) | none | correct as is | None |
-| endowment `CAPS_SLOTS`, `ROUND_DATA_WORDS`, `CAPS_ROUNDS` | `services/svcmgr/endowment/src/lib.rs` | 13 / `SUBSTRATE_HEADER_WORDS` + `NAME_WORDS` / derived | provably unreachable (enumerated roles; a round's name is bounded by the shared svcmgr name limit, `NAME_MAX`) | none | correct as is | None |
+| endowment `CAPS_SLOTS`, `ROUND_DATA_WORDS`, `CAPS_ROUNDS` | `services/svcmgr/endowment/src/lib.rs` | 14 / `SUBSTRATE_HEADER_WORDS` + `NAME_WORDS` / derived | provably unreachable (enumerated roles; a round's name is bounded by the shared svcmgr name limit, `NAME_MAX`) | none | correct as is | None |
 | bootstrap badge | `shared/ipc/src/badge.rs` (`Badge::draw_client`) | 48 random bits of nonzero identity in the `u64` badge, a client badge with no right | ABI width (the badge's identity field) | none | correct as is | None |
 
 ### vfsd and namespace

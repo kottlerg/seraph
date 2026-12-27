@@ -333,12 +333,11 @@ struct Limits<'a>
 
 impl Limits<'_>
 {
-    /// Whether the thread's call deadline ends strictly before both the
-    /// `patience_ms` left to the call and its message's span. By the times
-    /// themselves, not the milliseconds each bounds the call to: those round
-    /// the deadline up and the span down, so a deadline of
-    /// [`LOG_CALL_TIMEOUT_MS`] set just before the message began would never
-    /// be the first.
+    /// Whether the thread's call deadline ends no later than the
+    /// `patience_ms` left to the call and its message's span, in the whole
+    /// milliseconds a call is bounded by, each rounded up. The bound itself
+    /// rounds the span down, by which a deadline of [`LOG_CALL_TIMEOUT_MS`] set
+    /// just before the message began would seem to end after the span.
     fn deadline_is_first(&self, patience_ms: u32) -> bool
     {
         let span_us = self
@@ -346,9 +345,13 @@ impl Limits<'_>
             .begun_us
             .saturating_add(u64::from(LOG_CALL_TIMEOUT_MS) * 1000)
             .saturating_sub(self.begun_us);
-        let receiver_us = span_us.min(u64::from(patience_ms) * 1000);
-        self.left
-            .is_some_and(|left| left.as_micros() < u128::from(receiver_us))
+        let receiver_ms = span_us.div_ceil(1000).min(u64::from(patience_ms));
+        match ipc::call_timeout(self.left)
+        {
+            CallTimeout::Expired => true,
+            CallTimeout::Ms(ms) => u64::from(ms) <= receiver_ms,
+            CallTimeout::Unbounded => false,
+        }
     }
 }
 
@@ -365,7 +368,9 @@ impl Limits<'_>
 /// ([`Limits::deadline_is_first`]) takes nothing off: the deadline is the
 /// caller's own limit, so its end says nothing of the receiver, and the
 /// caller's next step, under a deadline of its own, keeps the time that one
-/// gives it. A process that does not wait on the log is charged all the same,
+/// gives it. So a caller whose deadlines never exceed the patience waits each
+/// of them out against a silent receiver, and never comes down to the short
+/// bound. A process that does not wait on the log is charged all the same,
 /// since its patience bounds what the log costs it, whoever set the limit.
 fn bounded<T>(
     limits: &Limits<'_>,
@@ -2956,29 +2961,38 @@ mod tests
         assert_eq!(receiver.bounds(), [2000, 3000]);
     }
 
-    // Defect caught: a silent receiver never charged because a deadline ended
-    // with the bound it had; or a deadline as long as a message's span, set
-    // just before the message began (crashd's for the lines after a decline),
-    // taken as no shorter since the two round to one millisecond.
+    // Defect caught: a deadline as long as a message's span, set just before the
+    // message began (crashd's for the lines after a decline), taken as later
+    // than the span because the two are equal or round to different
+    // milliseconds; or a deadline past the bound sparing a call.
     #[test]
-    fn a_deadline_is_first_only_strictly_before_the_patience_and_the_span()
+    fn a_deadline_is_first_when_no_later_than_the_patience_and_the_span()
     {
         const NEVER: u32 = u32::MAX;
         let full_us = u64::from(LOG_CALL_TIMEOUT_MS) * 1000;
-        let next_bound = |left_us: u64, begun_ms: u32| {
+        // The bounds of a call made `spent_us` into its message with `left_us`
+        // of its deadline, then of a call without one, answered late.
+        let bounds = |left_us: u64, spent_us: u64| {
             let (receiver, patience) = (Receiver::new(), Patience::new());
             let limits = receiver.limits(&patience, Some(Duration::from_micros(left_us)));
-            receiver.sleep(begun_ms);
+            receiver.now_us.set(receiver.now_us.get() + spent_us);
             assert!(!receiver.call(&limits, NEVER, Some(())));
-            assert!(receiver.message(&patience, 0, Some(())));
-            receiver.bounds()
+            let answered = receiver.message(&patience, 4990, Some(()));
+            (receiver.bounds(), answered)
         };
-        // Equal to both, then to the span alone, begun 3 s before the call.
-        assert_eq!(next_bound(full_us, 0), [5000, 10]);
-        assert_eq!(next_bound(2_000_000, 3000), [2000, 3000]);
-        // A microsecond before each.
-        assert_eq!(next_bound(full_us - 1, 0), [5000, 5000]);
-        assert_eq!(next_bound(1_999_999, 3000), [2000, 5000]);
+        // crashd's 5 s, set in the microsecond the message begins, then a few
+        // before it, the call made at once or some microseconds later.
+        for (set_before_us, spent_us) in [(0, 0), (0, 1), (0, 500), (3, 0), (3, 1), (3, 998)]
+        {
+            let (bounds, answered) = bounds(full_us - set_before_us - spent_us, spent_us);
+            assert_eq!(bounds.last(), Some(&LOG_CALL_TIMEOUT_MS));
+            assert!(answered, "{set_before_us} us before, {spent_us} us in");
+        }
+        // Equal to the span alone.
+        assert_eq!(bounds(2_000_000, 3_000_000), (vec![2000, 5000], true));
+        // Past the patience and the span, then past the span alone.
+        assert_eq!(bounds(full_us + 1, 0), (vec![5000, 10], false));
+        assert_eq!(bounds(2_000_001, 3_000_000), (vec![2000, 3000], false));
     }
 
     // Defect caught: a receiver slowed by load, which answers every call

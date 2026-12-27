@@ -1530,7 +1530,7 @@ unsafe fn claim_slot_receiver_near(
 /// Why a receive through `cap` may neither bind a sender of `ep` nor wait on
 /// it, or `None` when it may. Read under `ep.lock`, which a free of a
 /// capability does not hold: `cap`'s slot is read first and the count after
-/// it, against the order the free writes them in (recv_park § Ordering).
+/// it, against the order the free writes them in (`recv_park` § Ordering).
 #[cfg(not(test))]
 fn receive_refused(ep: &EndpointState, cap: NamedCap<'_>) -> Option<RecvMiss>
 {

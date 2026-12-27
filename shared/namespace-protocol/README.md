@@ -213,7 +213,12 @@ components after it. `client::PathWalk` holds that state, for std's walk
 and `shared/ns-client`'s alike. `PathWalk::take_reply` decodes the whole
 reply first: it refuses a success with other than the three words and one
 cap above or with an unknown kind, and an error with a cap or a label no
-error has, and the client deletes every cap of a reply it refuses.
+error has, and the client deletes every cap of a reply it refuses. The
+request gate's refusal (§ Request gate) it reads as `PermissionDenied` for
+a cap without `LOOKUP`, and as `NotSupported` for any other reason, never as
+`IoError`, since the gate refuses the same request again each time. The
+decoders of the other replies (`client::readdir_reply`, `client::stat_reply`
+and `client::remint_reply`) read it the same.
 
 ---
 

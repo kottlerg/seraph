@@ -111,10 +111,10 @@ pub(crate) struct LookupReply
 ///
 /// # Errors
 ///
-/// The server's error for a refusal; [`NsError::IoError`] for a reply the
-/// protocol does not allow: a label no error has, a refusal that carries a
-/// cap, or a success with other than its three words and one cap, an unknown
-/// kind, or a consumed count outside 1 to `carried`.
+/// The server's error for a refusal ([`refusal`]); [`NsError::IoError`] for a
+/// reply the protocol does not allow: a label no error has, a refusal that
+/// carries a cap, or a success with other than its three words and one cap, an
+/// unknown kind, or a consumed count outside 1 to `carried`.
 pub(crate) fn decode_reply(
     label: u64,
     words: &[u64],
@@ -124,9 +124,11 @@ pub(crate) fn decode_reply(
 {
     if label != 0
     {
-        return Err(NsError::from_label(label)
-            .filter(|_| caps.is_empty())
-            .unwrap_or(NsError::IoError));
+        return Err(match caps
+        {
+            [] => refusal(label, only_word(words)),
+            _ => NsError::IoError,
+        });
     }
     let (&[kind, size, consumed], &[cap]) = (words, caps)
     else
@@ -141,6 +143,50 @@ pub(crate) fn decode_reply(
     })
 }
 
+/// The error of a reply of the nonzero `label` without a cap, whose one data
+/// word is `word` (`None` for a reply of any other count): the server's own;
+/// or, for a request its gate refused before any handler saw it
+/// (docs/ipc-design.md § Refusal reply), [`NsError::PermissionDenied`] when the
+/// badge lacks the right, as a server's own refusal for rights is, and
+/// [`NsError::NotSupported`] for every other reason, since the gate refuses the
+/// same request again each time; or [`NsError::IoError`] for a reply that is
+/// neither.
+fn refusal(label: u64, word: Option<u64>) -> NsError
+{
+    NsError::from_label(label)
+        .or_else(|| gate_error(label, word?))
+        .unwrap_or(NsError::IoError)
+}
+
+/// The data word of a reply that carries one, `None` for any other count.
+const fn only_word(words: &[u64]) -> Option<u64>
+{
+    match words
+    {
+        &[word] => Some(word),
+        _ => None,
+    }
+}
+
+/// [`refusal`]'s error of the request gate's refusal `label` for the reason
+/// `code`, `None` for another label or a code no reason has.
+fn gate_error(label: u64, code: u64) -> Option<NsError>
+{
+    use ipc::gate::{REQUEST_REFUSED, Refusal};
+    if label != REQUEST_REFUSED
+    {
+        return None;
+    }
+    Some(match Refusal::from_code(code)?
+    {
+        Refusal::MissingRight => NsError::PermissionDenied,
+        Refusal::UnknownLabel | Refusal::WrongKind | Refusal::WordCount | Refusal::CapCount =>
+        {
+            NsError::NotSupported
+        }
+    })
+}
+
 /// Decode the server's whole reply to an `NS_FORWARD` with no path, which
 /// asks for a cap of the addressed node at fewer rights: its label, its data
 /// `words` and its `caps` (`shared/namespace-protocol/README.md`
@@ -148,16 +194,17 @@ pub(crate) fn decode_reply(
 ///
 /// # Errors
 ///
-/// The server's error for a refusal; [`NsError::IoError`] for a reply the
-/// protocol does not allow: a success with other than three zero words and one
-/// cap, or an error with a cap or a label no error has. The client then
-/// deletes every cap the reply carries.
+/// The error of a refusal, the request gate's as [`PathWalk::take_reply`]
+/// states; [`NsError::IoError`] for a reply the protocol does not allow: a
+/// success with other than three zero words and one cap, or an error with a cap
+/// or a label no error has. The client then deletes every cap the reply
+/// carries.
 pub fn remint_reply(label: u64, words: &[u64], caps: &[u64]) -> Result<u64, NsError>
 {
     match (label, words, caps)
     {
         (0, [0, 0, 0], &[cap]) => Ok(cap),
-        (1.., _, []) => Err(NsError::from_label(label).unwrap_or(NsError::IoError)),
+        (1.., _, []) => Err(refusal(label, only_word(words))),
         _ => Err(NsError::IoError),
     }
 }
@@ -181,10 +228,11 @@ pub struct DirEntry<'a>
 ///
 /// # Errors
 ///
-/// The server's error for a refusal; [`NsError::IoError`] for a reply the
-/// protocol does not allow: one with a cap, a label no error has, or an entry
-/// of unknown kind, with a name of no byte or of more than [`MAX_NAME_LEN`],
-/// or with other words than those its name's length asks. The client then
+/// The error of a refusal, the request gate's as [`PathWalk::take_reply`]
+/// states with `READ` the right; [`NsError::IoError`] for a reply the protocol
+/// does not allow: one with a cap, a label no error has, or an entry of unknown
+/// kind, with a name of no byte or of more than [`MAX_NAME_LEN`], or with other
+/// words than those its name's length asks. The client then
 /// deletes every cap the reply carries.
 pub fn readdir_reply<'a>(
     label: u64,
@@ -202,7 +250,8 @@ pub fn readdir_reply<'a>(
     }
     if label != 0
     {
-        return Err(NsError::from_label(label).unwrap_or(NsError::IoError));
+        let word = data.try_into().ok().map(u64::from_le_bytes);
+        return Err(refusal(label, word));
     }
     let entry = data.split_first_chunk::<8>().and_then(|(kind, rest)| {
         let kind = NodeKind::from_word(u64::from_le_bytes(*kind))?;
@@ -224,10 +273,11 @@ pub fn readdir_reply<'a>(
 ///
 /// # Errors
 ///
-/// The server's error for a refusal; [`NsError::IoError`] for a reply the
-/// protocol does not allow: one with a cap, a label no error has, or a success
-/// with other than its three words or of unknown kind. The client then deletes
-/// every cap the reply carries.
+/// The error of a refusal, the request gate's as [`PathWalk::take_reply`]
+/// states with `STAT` the right; [`NsError::IoError`] for a reply the protocol
+/// does not allow: one with a cap, a label no error has, or a success with other
+/// than its three words or of unknown kind. The client then deletes every cap
+/// the reply carries.
 pub fn stat_reply(label: u64, words: &[u64], caps: &[u64]) -> Result<NodeStat, NsError>
 {
     if !caps.is_empty()
@@ -236,7 +286,7 @@ pub fn stat_reply(label: u64, words: &[u64], caps: &[u64]) -> Result<NodeStat, N
     }
     if label != 0
     {
-        return Err(NsError::from_label(label).unwrap_or(NsError::IoError));
+        return Err(refusal(label, only_word(words)));
     }
     let &[size, mtime_us, kind] = words
     else
@@ -367,9 +417,12 @@ impl<'a> PathWalk<'a>
     ///
     /// # Errors
     ///
-    /// The server's error for a refusal; [`NsError::NotADirectory`] when the
-    /// reply reached an entry that is not a directory with components left;
-    /// [`NsError::IoError`] for a reply the protocol does not allow.
+    /// The server's error for a refusal, or, when its request gate refused the
+    /// request, [`NsError::PermissionDenied`] for a cap without `LOOKUP` and
+    /// [`NsError::NotSupported`] for any other reason;
+    /// [`NsError::NotADirectory`] when the reply reached an entry that is not a
+    /// directory with components left; [`NsError::IoError`] for a reply the
+    /// protocol does not allow.
     pub fn take_reply(
         &mut self,
         request: &LookupRequest,
@@ -531,6 +584,76 @@ mod tests
         assert_eq!(readdir_reply(END_OF_DIR, &[], &[7]), Err(NsError::IoError));
         let refusal = NsError::PermissionDenied;
         assert_eq!(readdir_reply(refusal.as_label(), &[], &[]), Err(refusal));
+    }
+
+    // Defect caught: a lasting refusal of the server's gate read as a failure
+    // the client may retry (`IoError`), or a reply in a shape no gate sends
+    // read as its refusal.
+    #[test]
+    fn a_gate_refusal_ends_the_walk_with_a_lasting_error()
+    {
+        use ipc::IpcMessage;
+        use ipc::gate::{REQUEST_REFUSED, Refusal, gate};
+
+        use crate::badge::{NodeId, pack};
+        use crate::rights::{NamespaceRights, READ};
+
+        let take = |label, words: &[u64], caps: &[u64]| {
+            let mut walk = PathWalk::new(b"a/b");
+            let request = walk.request().unwrap();
+            walk.take_reply(&request, label, words, caps)
+        };
+        let request = PathWalk::new(b"a/b").request().unwrap();
+        let mut sent = IpcMessage::builder(request.label())
+            .word(0, 0xFFFF)
+            .bytes(1, request.path())
+            .build();
+        sent.badge = pack(
+            NodeId::from_raw_truncated(1),
+            NamespaceRights::from_raw(READ),
+        );
+        let reply = gate(&crate::driver::TABLE, &sent).unwrap_err().reply();
+        assert_eq!(
+            take(reply.label, reply.words(), reply.caps()),
+            Err(NsError::PermissionDenied),
+            "a cap without LOOKUP"
+        );
+        let (label, words, caps) = (reply.label, reply.words(), reply.caps());
+        let denied = NsError::PermissionDenied;
+        assert_eq!(readdir_reply(label, reply.data_bytes(), caps), Err(denied));
+        assert_eq!(stat_reply(label, words, caps), Err(denied));
+        assert_eq!(remint_reply(label, words, caps), Err(denied));
+        for refusal in [
+            Refusal::UnknownLabel,
+            Refusal::WrongKind,
+            Refusal::WordCount,
+            Refusal::CapCount,
+        ]
+        {
+            assert_eq!(
+                take(REQUEST_REFUSED, &[refusal.code()], &[]),
+                Err(NsError::NotSupported),
+                "{refusal:?}"
+            );
+        }
+        for (words, caps) in [
+            (&[][..], &[][..]),
+            (&[3, 0], &[]),
+            (&[0], &[]),
+            (&[6], &[]),
+            (&[3], &[7]),
+        ]
+        {
+            assert_eq!(take(REQUEST_REFUSED, words, caps), Err(NsError::IoError));
+            assert_eq!(
+                stat_reply(REQUEST_REFUSED, words, caps),
+                Err(NsError::IoError)
+            );
+            assert_eq!(
+                remint_reply(REQUEST_REFUSED, words, caps),
+                Err(NsError::IoError)
+            );
+        }
     }
 
     // Defect caught: a kind no entry has read as a file, or a reply with a

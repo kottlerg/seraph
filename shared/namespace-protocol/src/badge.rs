@@ -90,8 +90,10 @@ pub const fn pack(node_id: NodeId, rights: NamespaceRights) -> u64
 /// reserved. It is a badge-kind flag, not a right. On a badge that carries
 /// it the badge holds a [`KIND_ID_BITS`]-bit server-private open
 /// identifier, not a [`NodeId`], so [`crate::driver::DriverLayout`] reads it
-/// as a kind of its own, which no `NS_*` row admits
-/// (`shared/namespace-protocol/README.md` § Badge shape).
+/// as a kind of its own. `NS_STAT` is the one `NS_*` label whose row admits the
+/// kind: the server resolves the open to its node
+/// ([`crate::NodeRequest::resolved`]) and never reads the identifier as a
+/// [`NodeId`] (`shared/namespace-protocol/README.md` § Badge shape).
 pub const OPEN_INSTANCE: u64 = 1 << (NODE_ID_BITS + 8);
 
 /// Badge bit marking a **session cap**: bit 9 of the rights field (badge bit

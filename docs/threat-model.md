@@ -213,8 +213,8 @@ service executes as built, since procmgr verified it.
   labels on a badge of the stop kind alone, so no process's registry SEND reaches one. A name a
   request carries is decoded by `svcmgr_labels::unpack_named_request` and `unpack_name_block`, which
   refuse it unless the message holds exactly the words the name needs and zero past it, under the
-  parser rule. crashd takes a fault, on procmgr's forwards and on the endpoint of a hold, only as
-  `crashd_labels::FAULT_TABLE` admits it (`services/crashd/src/main.rs`,
+  parser rule. crashd takes a fault, on procmgr's crash endpoint and on the endpoints of its hold,
+  only as `crashd_labels::FAULT_TABLE` admits it (`services/crashd/src/main.rs`,
   `services/crashd/src/hold.rs`), and gdbstub a stop only as `procmgr_labels::DEBUGGER_TABLE` does
   (`services/gdbstub/src/main.rs`); a fault neither admits is answered `FAULT_REPLY_KILL`.
 - memmgr checks every message on its one endpoint, the kernel's fault messages included, against
@@ -222,9 +222,23 @@ service executes as built, since procmgr verified it.
   (`services/memmgr/src/main.rs`): the rows name each label's badge kind (a client, a node handle,
   an object handle), its rights, and its word and capability counts. The labels that name another
   process carry the right `memmgr_labels::PROCESS_AUTHORITY`, which init mints into procmgr's badge
-  and memmgr mints into none
+  and memmgr mints into none. The right `memmgr_labels::HOLD_AUTHORITY`, which init mints into one
+  seed-only capability and crashd's recipe alone seeds, registers the endpoint memmgr redirects each
+  fault it has no memory for to: its holder receives such faults of every process but memmgr and its
+  own, and can keep any of their threads waiting, resume it, or end the fault, so it is trusted with
+  the availability of every service that takes a page fault, as the holder of the crash endpoint is
   ([services/memmgr/docs/ipc-interface.md](../services/memmgr/docs/ipc-interface.md) § Badge
-  Discipline).
+  Discipline, § Label 41).
+- crashd decides whether to hold a fault, whose fault it is and what it waits for by nothing the
+  faulting process chooses. A fault on the crash endpoint, whose reason word the process's own
+  page-fault handler can write, is reported and declined whatever that word says; a hold begins only
+  on the hold endpoint, to which memmgr alone holds a capability, and is counted against the process
+  by memmgr's identity of it. A fault past the slots ends the newest hold of the process that holds
+  the most, so a process that fills them loses a hold of its own to the next one
+  ([services/crashd/docs/operation.md](../services/crashd/docs/operation.md) § Hold;
+  `services/crashd/src/hold.rs`, `services/crashd/oom-hold/src/lib.rs`). The share is per process,
+  so an attacker that runs 16 processes can take every slot, and the faults past them are then
+  forwarded at once, as with no hold.
 - devmgr, acpid and the IOMMU drivers check every request through the same gate before any handler
   runs: devmgr's registry endpoint against `devmgr_labels::REGISTRY_TABLE`, the endpoint its drivers
   query it on against `DRIVER_TABLE`, and its DMA endpoint against `devmgr_dma_labels::TABLE`
@@ -253,7 +267,8 @@ service executes as built, since procmgr verified it.
   (`services/sessiond/src/logd.rs`;
   [services/logd/docs/ipc-interface.md](../services/logd/docs/ipc-interface.md) § Endpoint).
 - A device driver checks every request on its service endpoint against its class's constant table,
-  through the same gate before any handler runs: a serial driver `serial_labels::TABLE`
+  through the same gate before any handler runs: a serial driver `serial_labels::TABLE`, and
+  `RECEIVE_TABLE` on the receive side it makes beneath that endpoint
   (`services/drivers/serial/src/main.rs`, `services/drivers/virtio/console/src/main.rs`), the
   framebuffer driver `fb_labels::TABLE` (`services/drivers/framebuffer/src/main.rs`), an RTC driver
   `rtc_labels::TABLE` (`services/drivers/cmos/src/main.rs`,
@@ -261,13 +276,17 @@ service executes as built, since procmgr verified it.
   (`services/drivers/virtio/input/src/main.rs`), an entropy driver `hwrng_protocol::TABLE`
   (`services/drivers/tpm/src/main.rs`, `services/drivers/virtio/rng/src/main.rs`) and the block
   driver `blk_labels::TABLE` (`services/drivers/virtio/blk/src/main.rs`). A write to a serial port
-  or the framebuffer needs the class's write right, and a read of a device its read right. The block
-  driver checks the requests on each partition grant's endpoint against the same table, moves data
-  only on the badge of a region it registered, registers a partition only for a badge that carries
-  `blk_labels::MOUNT_AUTHORITY`, and ends a partition grant only on the grant cap that registration
-  returned, which the partition's holder never has. The requests of its own sweeper thread come on
-  a badge of a kind no client's capability carries, against `SWEEP_TABLE`
-  (`services/drivers/virtio/blk/src/lib.rs`).
+  or the framebuffer needs the class's write right, and a read of a device its read right. No write
+  delays a read on the receive side, except on a serial driver without its interrupt line, by one
+  write at most. The service endpoint is one queue, though, so a holder of the serial write right
+  (logd, the terminal and svcmgr in a default image) that keeps writes waiting delays logd's lines
+  and the opening of a receive side by the time those writes take, each ended after
+  `serial_labels::TX_STALL_MS` without progress. The block driver checks the requests on each
+  partition grant's endpoint against the same table, moves data only on the badge of a region it
+  registered, registers a partition only for a badge that carries `blk_labels::MOUNT_AUTHORITY`, and
+  ends a partition grant only on the grant cap that registration returned, which the partition's
+  holder never has. The requests of its own sweeper thread come on a badge of a kind no client's
+  capability carries, against `SWEEP_TABLE` (`services/drivers/virtio/blk/src/lib.rs`).
 - The test fixtures that serve an endpoint, which no default image holds, check their requests the
   same way: `stopsrc`, `memhog` and `crasher` against `stopsrc_labels::TABLE`,
   `memhog_labels::TABLE` and `restart_probe_labels::TABLE` (`services/fixtures/service-modes/src`),
@@ -594,10 +613,10 @@ service executes as built, since procmgr verified it.
   (`FILE_OP_BOUND_MS` in `services/svcmgr/svc-defs/src/file_ops.rs`; a listing also ends at
   `MAX_DIR_ENTRIES` entries, `services/svcmgr/svc-defs/src/unnamed.rs`), its `SHUTDOWN`
   (`SHUTDOWN_ANSWER_TIMEOUT_MS` in `shared/ipc/src/pwrmgr_labels.rs`) and its emergency writes to
-  the serial driver (`services/svcmgr/src/emergency.rs`), and every log call (`LOG_CALL_TIMEOUT_MS`
-  in `shared/log/src/lib.rs`). procmgr also gives each request that waits on a server its sender
-  chose one deadline in all: a file create or a verified read (`file_deadline` in
-  `services/procmgr/process-table/src/client_waits.rs`), an app's or a signed statement's request
+  the serial driver (`services/svcmgr/src/emergency.rs`), and every log message
+  (`LOG_CALL_TIMEOUT_MS` in `shared/log/src/lib.rs`). procmgr also gives each request that waits on
+  a server its sender chose one deadline in all: a file create or a verified read (`file_deadline`
+  in `services/procmgr/process-table/src/client_waits.rs`), an app's or a signed statement's request
   (`APP_REQUEST_DEADLINE_MS` in `services/procmgr/process-table/src/app_read.rs`), and a capture's
   calls on its account (`ACCOUNT_WAIT_MS` in `services/procmgr/src/snapshot.rs`), and it waits on
   the swap service, before it holds the target and under the hold, for a time of its own
@@ -662,8 +681,10 @@ service executes as built, since procmgr verified it.
   lookup, listing, `NS_STAT` and re-mint replies by the decoders of
   `shared/namespace-protocol/src/client.rs`, which the runtime's walks and listings also run, its
   unmount and session endpoint replies by `unmount_reply` and `endpoint_reply` in
-  `shared/ipc/src/fs_labels.rs`, a memory grant's by `memmgr_grant_layout`, and every other by the
-  reply gate, `take` and `take_items` in `shared/ipc/src/reply.rs`.
+  `shared/ipc/src/fs_labels.rs`, a memory grant's by `memmgr_grant_layout`, logd's answer to a log
+  message by `StreamAnswer::take` in `shared/ipc/src/stream_labels.rs` and to a flush by
+  `FlushAnswer::take` in `shared/ipc/src/log_flush.rs`, and every other by the reply gate, `take`,
+  `take_items` and, for a reply that carries no capability, `capless` in `shared/ipc/src/reply.rs`.
 
 **Fuzz targets and proof harnesses.**
 
@@ -700,13 +721,13 @@ service executes as built, since procmgr verified it.
   `shared/ipc/fuzz/ipc/seeds/`: logd's decode of a `STREAM_RECORD` payload and of its query
   requests, a client's decode of logd's query replies, the snapshot object's header, entries, thread
   records and checkpoint section, svcmgr's name and stop-source codecs, memmgr's capture descriptors
-  and destination and its requests of a variable length (`shared/ipc/src/memmgr_requests.rs`: the
-  region ids of `RELEASE_MEMORY_CAPS` and `SEAL_OBJECT`, `CAPTURE_CHUNKS`, `OBJECT_READ` and
-  `FILL_REGION`), a request's name block (`name_block`), procmgr's create name, its `READ_VERIFIED`
-  request and reply (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`),
-  its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app
-  block (`AppTarget::decode`), its `CREATE_UNSEALED` request's path (`unsealed_path`), a creator's
-  decode of its `QUERY_IDENTITY` answer (`IdentityAnswer::decode`), its `QUERY_ROOT` request
+  and destination and its requests (`shared/ipc/src/memmgr_requests.rs`: every request with a word
+  it checks or more than one word, and the address and access of a page fault), a request's name
+  block (`name_block`), procmgr's create name, its `READ_VERIFIED` request and reply
+  (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`), its `READ_APP_FILE`
+  request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app block
+  (`AppTarget::decode`), its `CREATE_UNSEALED` request's path (`unsealed_path`), a creator's decode
+  of its `QUERY_IDENTITY` answer (`IdentityAnswer::decode`), its `QUERY_ROOT` request
   (`QueryRootRequest::decode`), its `QUERY_SENDER_IDENTITY` request
   (`SenderIdentityRequest::decode`) and the root scope the answers carry (`RootScope::decode`), its
   `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT` and `EXIT_AS` requests
@@ -748,6 +769,9 @@ service executes as built, since procmgr verified it.
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); a pull
   request whose change can affect it runs it locally (`cargo xtask fuzz ipc`), as it runs
   `hwrng-protocol`, and `kani-fuzz.yml`'s `fuzz` job runs it on each push to `master`.
+  The same target reads the table of a serial driver's receive side
+  (`serial_labels::RECEIVE_TABLE`), a serial client's read of a write's reply
+  (`serial_labels::write_reply`) and an input client's of its events (`input_labels::read_reply`).
 - The `proofs` modules of `shared/ipc/src` prove the same decoders, but for those the gaps below
   name: a record and a history reply by their steps (each field at any offset of a payload past its
   longest key, and its length prefixes and each entry at any offset of any payload or reply) and
@@ -811,8 +835,7 @@ service executes as built, since procmgr verified it.
   mitigation above holds only as far as those items leave it. The gaps below name those that leave
   this attacker the most.
 - Some requests hold a service's threads or fill its records past any bound, in the fatal services
-  against rule (3): hold requests in crashd
-  ([#2651](https://github.com/kottlerg/seraph/issues/2651)) and requests of procmgr
+  against rule (3): requests of procmgr
   ([#2648](https://github.com/kottlerg/seraph/issues/2648)).
 - A session's compromised view service chooses which verified seal of the profile's leader runs.
   sessiond checks that its answer names the app and the entry asked for, and procmgr that the seal
@@ -821,13 +844,13 @@ service executes as built, since procmgr verified it.
   older one included, can run as the leader, wherever its bytes come from.
 - A client of a server it does not trust does not everywhere delete the capabilities of a reply it
   does not take, so such a server can fill the client's `CSpace`
-  ([#2646](https://github.com/kottlerg/seraph/issues/2646),
+  ([#2657](https://github.com/kottlerg/seraph/issues/2657),
+  [#2666](https://github.com/kottlerg/seraph/issues/2666),
   [#2658](https://github.com/kottlerg/seraph/issues/2658)).
-- Some decoders of a fatal service's input carry no property, fuzz target or proof, against rule
-  (1). Many handlers of memmgr read words of their requests themselves, outside the decoders rule
-  (1) names: `REGISTER_REGION`'s range, protection and flags and, through
-  `PressureBits::from_words`, `REGISTER_PRESSURE`'s
-  ([#2644](https://github.com/kottlerg/seraph/issues/2644)). These are examples, not the whole list.
+- procmgr reads the first thread an `ATTACH_PROCESS` asks for in its handler, outside the decoders
+  rule (1) names, with no property, fuzz target or proof
+  ([#2648](https://github.com/kottlerg/seraph/issues/2648)). This is an example: no list of the
+  fatal services' decoders shows that no other is without one.
 - A holder of the Receive right on an endpoint can end the waiting receives of its other receivers
   at will, by deriving receive capabilities and deleting them ([IPC Design §
   Endpoints](ipc-design.md#endpoints)). Each receives again, so the cost is their CPU time; the

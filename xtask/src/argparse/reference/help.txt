@@ -510,7 +510,7 @@ Arguments:
           The host-driven QEMU case to run against the populated sysroot (see xtask/README.md for each). Without a case or `--cell`, `test` checks formatting, lints the test code (and over the whole workspace the host crates) and runs the unit tests
 
           Possible values:
-          - terminal:        Keyboard and serial input through the terminal, and keyboard input again after a restart of the input driver
+          - terminal:        Keyboard and serial input through the terminal, and each again after a restart of its driver
           - kaslr:           The kernel's randomized layout differs between boots, and the `nokaslr` knob gives the deterministic one
           - pstore:          The persistent-store region keeps its bytes across a warm reset and its boot count rises, and the `nopstore` knob switches it off
           - varstore:        Whether the running system can change and delete a firmware variable written with the boot-chain lock's attributes, on each firmware the case boots, read from the launch's variable store

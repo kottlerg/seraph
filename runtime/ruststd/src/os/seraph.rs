@@ -3019,8 +3019,9 @@ pub mod log {
 
     /// Send what the process's log sender has not sent, after the calling
     /// thread's held lines, and return once logd took each line, or once the
-    /// bound ran out: `log::LOG_CALL_TIMEOUT_MS`, less when the calling thread's
-    /// call deadline ([`super::with_call_deadline`]) is nearer
+    /// bound ran out: `log::LOG_CALL_TIMEOUT_MS` for the sender and as long
+    /// again for what this thread then sends itself, less when the calling
+    /// thread's call deadline ([`super::with_call_deadline`]) is nearer
     /// (runtime/ruststd/README.md § Log sender). Without a log sender only the
     /// thread's held lines are sent. A line logd has not taken by the end of
     /// the bound is lost.
@@ -3108,8 +3109,11 @@ pub mod log {
 
     /// Make every log call of this process send its line once, dropping and
     /// counting a line logd refuses past the process's window rather than
-    /// waiting to send it again (`::log::set_no_wait`): for a service logd's
-    /// own progress waits on, which calls it once at start.
+    /// waiting to send it again, and charge every call's wait to the process's
+    /// patience with logd, to which an answer within
+    /// `::log::LOG_CALL_PROMPT_MS` gives that much back
+    /// (`::log::set_no_wait`): for a service logd's own progress waits on,
+    /// which calls it once at start.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub fn set_no_wait() {
         ::log::set_no_wait();

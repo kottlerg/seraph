@@ -73,7 +73,8 @@ impl Follower
     ///
     /// # Errors
     /// [`Error::Call`] for a failed call or syscall, [`Error::Refused`] with
-    /// logd's status for a refused subscription.
+    /// logd's status for a refused subscription, [`Error::Malformed`] for a
+    /// reply that is neither ([`Subscribed::take`]).
     pub fn subscribe(&mut self, call: &mut Call<'_>) -> Result<Subscribed, Error>
     {
         if self.token != 0
@@ -85,8 +86,13 @@ impl Follower
         }
         let signal =
             syscall::cap_derive(self.signal, syscall::RIGHTS_NTF_NOTIFY).map_err(Error::Call)?;
-        let reply = call(&subscribe_request(signal)).map_err(Error::Call)?;
-        let sub = Subscribed::decode(&reply).map_err(Error::Refused)?;
+        let reply = call(&subscribe_request(signal));
+        // The call moves the derived signal to logd. One that failed before
+        // logd received it, or was delivered without its capability, leaves
+        // it here; a handle that moved is stale and its delete fails
+        // harmlessly.
+        let _ = syscall::cap_delete(signal);
+        let sub = Subscribed::take(&reply.map_err(Error::Call)?)?;
         self.token = sub.token;
         self.binding = self.binding.wrapping_add(1);
         syscall::cap_bind_sole_reference(sub.token, self.events, self.binding)

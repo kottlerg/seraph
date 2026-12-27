@@ -105,9 +105,8 @@ fn main() -> !
     let kbd_tx = tx.clone();
     let kbd_input = input.clone();
     std::thread::spawn(move || input::keyboard_loop(&kbd_input, input_driver, &kbd_tx));
-    // Second input producer: serial RX. The serial driver multiplexes read and
-    // write on one endpoint, so the RX thread and the Sink's TX share the
-    // device.
+    // Second input producer: serial RX. It opens the driver's receive side on
+    // the SEND the Sink writes through, so the two share the device.
     let serial_rx_tx = tx.clone();
     let rx_serial = serial.clone();
     std::thread::spawn(move || input::serial_loop(&rx_serial, serial_driver, &serial_rx_tx));

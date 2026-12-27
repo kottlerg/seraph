@@ -185,9 +185,9 @@ direct console paths remain as fallbacks for the life of the system.
    restarted logd re-resolves the serial driver via `QUERY_DEVICE` on the serial class SEND (under a
    new `WATCH_CLASS` watch) and resumes serial-mediated output. While logd is down, a sender's
    `STREAM_BYTES` call waits at the kernel endpoint for at most its bound (`LOG_CALL_TIMEOUT_MS`,
-   then `LOG_CALL_UNANSWERED_TIMEOUT_MS` once one of the process's calls has gone unanswered, per
-   [shared/log](../shared/log/README.md)), and a line no logd takes within it is dropped; the kernel
-   panic console remains the guaranteed output path for any fault in that window, and the
+   then `LOG_CALL_UNANSWERED_TIMEOUT_MS` once the process's calls have waited that long unanswered,
+   per [shared/log](../shared/log/README.md)), and a line no logd takes within it is dropped; the
+   kernel panic console remains the guaranteed output path for any fault in that window, and the
    kernel's own lines wait as records only until one has gone unread for `KLOG_STALL_MS`, after
    which the kernel writes them directly until the restarted logd reads again. svcmgr writes no
    line of logd's death before the respawn, so none of its own waits on those bounds (but for a
@@ -271,7 +271,8 @@ UART interrupt cap — delegated by devmgr at spawn. It is a device driver, not 
 console daemon: no name registry, no log routing, no VT/ANSI. With the interrupt it moves bytes
 through a transmit ring and a receive ring: a write is answered once its bytes are in the
 transmit ring, or with `SERIAL_WRITE_SENT` once they have left the UART, and a read, the
-terminal's serial input source, takes what the receive ring holds without waiting on a write
+terminal's serial input source, is served on an endpoint of its own and takes what the receive ring
+holds without waiting on a write
 ([services/drivers/serial/README.md](../services/drivers/serial/README.md#transmit-and-receive)
 § Transmit and receive). It has no line editing or cooked-mode processing — those live in the
 terminal. Clients

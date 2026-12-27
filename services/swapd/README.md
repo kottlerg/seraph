@@ -13,7 +13,8 @@ chunk to a slot of a swap partition ([memmgr Memory Pool](../memmgr/docs/memory-
 § Disk tier). memmgr performs no device I/O and waits on no swap service: it seals a chunk's stream
 into a buffer the swap service lends it, redirects a fault on a chunk on disk to the swap service's
 endpoint, and opens a slot's bytes the swap service hands back ([memmgr IPC
-Interface](../memmgr/docs/ipc-interface.md) § Labels 22 to 26). swapd is that swap service.
+Interface](../memmgr/docs/ipc-interface.md) § Labels 22 to 26, § Label 42). swapd is that swap
+service.
 
 swapd holds the swap partition, a partition-badged SEND on the block driver of the disk that holds
 it, which vfsd hands out for the swap GPT type GUID ([vfsd IPC

@@ -14,7 +14,7 @@ virtio/rng/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs                 # Read length arithmetic (host-tested)
+    ├── lib.rs                 # Read length arithmetic and a read's turns (host-tested)
     └── main.rs                # Driver entry, PCI bring-up, requestq, IPC service loop
 ```
 
@@ -56,7 +56,9 @@ carry `READ_AUTHORITY`.
 **Reply (`SUCCESS`):** `data[0]` is the byte count `k`, at most `min(n, MAX_READ_BYTES)` (504),
 and the bytes follow from `data[1]`, packed little-endian. `READ(0)` answers `k` = 0 without
 touching the device. **Reply `NOT_READY` (`3`)**, with no data, when the device fills nothing
-within the driver's wait bound (`READ_WAIT`, 1 s); the caller asks again later.
+within the driver's wait bound (`READ_WAIT`, 1 s); the caller asks again later. A buffer the
+device returns with no byte in it is not an answer: the driver pauses 10 ms and posts it again,
+within the same bound.
 
 The driver serves one request at a time, so a read waits at most `READ_WAIT` behind the one before
 it.

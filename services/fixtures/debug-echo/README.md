@@ -28,9 +28,14 @@ The fixture follows the debug port through a
 driver (the virtio-console driver loads with devmgr's on-disk batch), and logs
 `READY on the debug port`. It exits, logging why, when the seed is absent; on a boot without
 `--debug-port` it waits. The device's tracker keeps the port across devmgr's restart of its driver
-(logged `debug port driver at ordinal <n>`), and before each read or write the fixture registers
-its RX notification with a driver instance it has not registered with; the `debug-port` case kills
-the driver under it and echoes through the restarted one.
+(logged `debug port driver at ordinal <n>`), and before each read the fixture opens the receive side
+of a driver instance it has not opened, and registers its RX notification there; the `debug-port`
+case kills the driver under it and echoes through the restarted one.
+
+Before it logs that it is ready, it checks the driver's registration on a receive side of its own:
+the driver takes a working notification, and answers `REGISTER_FAILED` to an endpoint, to a
+notification with the `WAIT` right alone, and to a registration with no capability. A driver that
+answers otherwise ends the fixture, which logs why, so the `debug-port` case fails.
 
 It then frames the bytes it reads with `shared/gdb-rsp`
 ([shared/gdb-rsp/README.md](../../../shared/gdb-rsp/README.md)), acknowledging each packet with `+`

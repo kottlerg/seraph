@@ -79,9 +79,8 @@ and svcmgr decodes with.
 
 **First rounds — `CAPS` (`data[0] = 1`, not terminal):** a positional
 slot list, split into windows of `MSG_CAP_SLOTS_MAX` slots, one `CAPS`
-round per window (`ipc::bootstrap::slot_rounds`); the twelve slots below
-take three rounds (slots 0-3, 4-7, then 8-11), and a longer list takes more with
-no change to the encoding.
+round per window (`ipc::bootstrap::slot_rounds`); the thirteen slots below take four rounds (slots
+0-3, 4-7, 8-11, then 12), and a longer list takes more with no change to the encoding.
 
 | Field | Value |
 |---|---|
@@ -97,6 +96,7 @@ no change to the encoding.
 | slot 9 | `PmuControl` source carrying `Configure`, derived from the root capability the kernel mints into init; svcmgr never publishes it, derives the [`pmu_authority`](service-definitions.md#pmu_authority) service's copy from it on every launch, and deletes it once the recipes are read when no recipe holds the key (absent if init holds none or its derive fails) |
 | slot 10 | `vfsd_sessions`: SEND on vfsd's service endpoint badged `vfsd_labels::SESSION_MINTER_BADGE` (a session-minter kind, no rights, identity 0), minted by init from its vfsd source with `GRANT` since svcmgr holds none to mint it from (published seed-only, its seeds keeping `GRANT`, as `vfsd.sessions`; absent if its derive fails) |
 | slot 11 | `vfsd_sessions_test`: SEND on vfsd's service endpoint badged `vfsd_labels::SESSION_MINTER_TEST_BADGE` (a session-minter kind, no rights, identity 1), minted by init like slot 10 (published seed-only, its seeds keeping `GRANT`, as `vfsd.sessions.test`; absent if its derive fails) |
+| slot 12 | `memmgr_labels::HOLD_AUTHORITY`-badged `SEND\|GRANT` on memmgr's endpoint (published seed-only, its seeds keeping `GRANT`, as `memmgr.hold`; absent if its derive fails) |
 | caps[..] | the present slots of the round's window, in slot order |
 | data[0] | `1` (`CAPS`) |
 | data[1] | presence word, relative to the round's window: bit `i` is set when window slot `i` is present |
@@ -165,11 +165,11 @@ definition is paired at reconciliation, on
 endowment svcmgr publishes the well-known names it owns (`rootfs.root`,
 `svcmgr`, `svcmgr.grant`, `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind`, `devmgr.acpi`,
 `vfsd.mount`, `vfsd.deny`, `vfsd.swap`, `vfsd.sessions`, `vfsd.sessions.test`, `memmgr.swap`,
-`logd.query`, `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`, `logd.sessions.test`)
-into its own registry,
-configures devmgr's device classes and publishes each as `devmgr.class.<stem>` (the class file's
-name without `.class`), and installs devmgr's `/system/services/drivers/` cap via `SET_DRIVERS_DIR`,
-with the cap of `/system/config/devmgr/platform/` as its optional second cap when the walk to it
+`memmgr.hold`, `logd.query`, `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`,
+`logd.sessions.test`) into its own registry, configures devmgr's device classes and publishes each
+as `devmgr.class.<stem>` (the class file's name without `.class`), and installs devmgr's
+`/system/services/drivers/` cap via `SET_DRIVERS_DIR`, with the cap of
+`/system/config/devmgr/platform/` as its optional second cap when the walk to it
 succeeds, before entering the event loop. Both read through vfsd and call devmgr, and are skipped
 when either is dead ([restart-protocol.md § Death detection](restart-protocol.md#death-detection)).
 
@@ -267,30 +267,31 @@ freshly-derived `RIGHTS_EP_SEND` cap on the published endpoint. `QUERY_ENDPOINT`
 Only public names resolve. A name whose cap carries authority is published seed-only and answers
 `UNKNOWN_NAME`, as an unknown name does: `rootfs.root`, the five `devmgr.*` names (`devmgr.bind` and
 `devmgr.acpi` included), `vfsd.mount`, `vfsd.swap`, `vfsd.sessions`, `vfsd.sessions.test`,
-`memmgr.swap`, `logd.query`, `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`,
-`logd.sessions.test`, and each provider name whose badge carries a kind or rights bit, or whose SEND
-carries `GRANT` (today `pwrmgr.shutdown`, `pwrmgr.shutdown.test`, `acpid.power`, `acpid.power.test`,
-`timed.test`, `stopsrc.ctl.test`, `swapd.restore`, `sessiond.operator`, `sessiond.console`,
-`sessiond.shutdown` and `crashd.core`). `vfsd.deny` and `svcmgr.grant` carry no authority but are
-seed-only too: they are svctest's test twins, reached only through svctest's recipe. `vfsd.sessions`
-and `logd.sessions` are SENDs of the session-minter kind of vfsd and logd; sessiond's recipes seed
-both, and `timed` besides, and svctest's seeds `vfsd.sessions.test` and `logd.sessions.test`. vfsd
-and logd serve their session-minter labels on their minter kinds ([vfsd's IPC
-interface](../../vfsd/docs/vfs-ipc-interface.md) § Session minter; [logd's IPC
+`memmgr.swap`, `memmgr.hold`, `logd.query`, `logd.follow`, `logd.control`, `logd.flush`,
+`logd.sessions`, `logd.sessions.test`, and each provider name whose badge carries a kind or rights
+bit, or whose SEND carries `GRANT` (today `pwrmgr.shutdown`, `pwrmgr.shutdown.test`, `acpid.power`,
+`acpid.power.test`, `timed.test`, `stopsrc.ctl.test`, `swapd.restore`, `sessiond.operator`,
+`sessiond.console`, `sessiond.shutdown` and `crashd.core`). `vfsd.deny` and `svcmgr.grant` carry no
+authority but are seed-only too: they are svctest's test twins, reached only through svctest's
+recipe. `vfsd.sessions` and `logd.sessions` are SENDs of the session-minter kind of vfsd and logd;
+sessiond's recipes seed both, and `timed` besides, and svctest's seeds `vfsd.sessions.test` and
+`logd.sessions.test`. vfsd and logd serve their session-minter labels on their minter kinds ([vfsd's
+IPC interface](../../vfsd/docs/vfs-ipc-interface.md) § Session minter; [logd's IPC
 interface](../../logd/docs/ipc-interface.md) § Session minter), on which sessiond opens every
 session's vfsd endpoint and log endpoint. `svcmgr.grant` is a `SEND|GRANT` on svcmgr's own service
 endpoint under the published `svcmgr` badge, through which svctest sends requests that carry caps,
 which svcmgr deletes. A seed-only name reaches a process only through a recipe's `seed = ...` line,
 which svcmgr resolves itself, so its authority stays with the recipes that seed it
 ([service-definitions.md § `seed`](service-definitions.md#seed)). A seed is `SEND` except
-`devmgr.bind`, `memmgr.swap`, `logd.query`, `logd.follow`, `svcmgr.grant`, the four session-minter
-names (`vfsd.sessions`, `logd.sessions` and their `.test` twins) and each `:grant` entry
-(`sessiond.operator`, `sessiond.console`, `crashd.core`, and the test twins `acpid.power.test`,
-`pwrmgr.shutdown.test`, `timed.test` and `stopsrc.ctl.test`), which are `SEND|GRANT`: `BIND_DRIVERS`
-moves a directory cap and the kernel requires `GRANT` for that, the swap labels move caps to memmgr,
-`LOG_SUBSCRIBE` moves a signal to logd, `OPEN_SESSION` moves a session's caps to vfsd or logd, and a
-`:grant` name's seeds move caps to its provider. The public names are `svcmgr`, `timed`, any name
-published through [`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, only in an image that stages
+`devmgr.bind`, `memmgr.swap`, `memmgr.hold`, `logd.query`, `logd.follow`, `svcmgr.grant`, the four
+session-minter names (`vfsd.sessions`, `logd.sessions` and their `.test` twins) and each `:grant`
+entry (`sessiond.operator`, `sessiond.console`, `crashd.core`, and the test twins
+`acpid.power.test`, `pwrmgr.shutdown.test`, `timed.test` and `stopsrc.ctl.test`), which are
+`SEND|GRANT`: `BIND_DRIVERS` moves a directory cap and the kernel requires `GRANT` for that, the
+swap labels and `HOLD_REGISTER` move caps to memmgr, `LOG_SUBSCRIBE` moves a signal to logd,
+`OPEN_SESSION` moves a session's caps to vfsd or logd, and a `:grant` name's seeds move caps to its
+provider. The public names are `svcmgr`, `timed`, any name published through
+[`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, only in an image that stages
 pwrmgr's and acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and
 `acpid.deny`, only in an image that stages sessiond's test recipe (an svctest or ubench image),
 `sessiond.deny`, and only in an svctest image, which stages crashd's test recipe, `crashd.deny`.

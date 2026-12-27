@@ -54,7 +54,8 @@ pub const LIMIT: u64 = 8;
 /// `SWAP_TAKE`: memmgr's walk found no evicted chunk to take within its bound;
 /// a later call goes on from where it stopped.
 pub const NOTHING_TO_TAKE: u64 = 9;
-/// `SWAP_TAKE`: every registered swap slot is taken.
+/// `SWAP_TAKE`: no swap slot is free: every registered one is taken, or the
+/// partition is lost (`memmgr_labels::SWAP_LOST`).
 pub const SWAP_FULL: u64 = 10;
 /// `SWAP_RESTORE`: memmgr could not make the slot's chunk resident; the
 /// reply's `data[0]` is the fault decline word the swap service forwards the
@@ -62,6 +63,9 @@ pub const SWAP_FULL: u64 = 10;
 pub const RESTORE_DECLINED: u64 = 11;
 /// `SWAP_RESTORE`: the slot word names no chunk on disk, its slot holding
 /// none or one of a later seal: the request was made for a use of the slot
-/// that has ended. Nothing changes; the swap service resumes the held fault,
-/// which faults again and is served as its chunk now stands.
+/// that has ended; or memmgr had no memory for the restore a held fault waits
+/// on and redirects the chunk's next fault to the registered hold
+/// (`memmgr_labels::HOLD_REGISTER`).
+/// The chunk is unchanged; the swap service resumes the held fault, which
+/// faults again and is served as its chunk now stands.
 pub const RESTORE_STALE: u64 = 12;

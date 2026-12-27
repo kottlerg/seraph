@@ -25,13 +25,15 @@
 //! the `devmgr.class.serial`, `devmgr.class.input`, `devmgr.class.hwrng`, and
 //! `devmgr.class.rtc` class SENDs: a label the driver does not serve, a
 //! fault delivered to it, and a data word or a capability more or fewer than
-//! the label admits. The framebuffer driver's gate decides those of its own labels after
+//! the label admits, on the serial driver's receive side too, whose labels its
+//! service endpoint refuses. The framebuffer driver's gate decides those of its own labels after
 //! the right, so `devmgr.class.framebuffer-deny`'s SEND shows its unknown label
 //! and fault refusals alone. The phase also checks that the serial driver
 //! refuses a write whose data words do not carry its length.
 //!
-//! The rx-notify flood phase checks that the serial driver keeps one capability
-//! alone, the notification of the last registration it accepted: the one an
+//! The rx-notify flood phase checks that the serial driver keeps nothing of an
+//! open of its receive side, and one capability alone of the registrations
+//! there, the notification of the last registration it accepted: the one an
 //! accepted `SERIAL_REGISTER_RX_NOTIFY` replaces is deleted, and so is a
 //! capability it may not signal.
 //!
@@ -227,8 +229,24 @@ fn serial_refusals(send: u64)
     {
         gate.refuses_extra_caps(label);
     }
-    gate.refuses_extra_words(serial_labels::SERIAL_READ_BYTES);
-    gate.refuses_extra_words(serial_labels::SERIAL_REGISTER_RX_NOTIFY);
+    gate.refuses_extra_words(serial_labels::SERIAL_OPEN_RECEIVE);
+    let receive_side = opened_receive_side(send);
+    let receive_gate = driver_gate(
+        receive_side,
+        "the serial driver's receive side",
+        &serial_labels::RECEIVE_TABLE,
+    );
+    for label in serial_labels::RECEIVE_LABELS
+    {
+        gate.refuses_other_label(label);
+        receive_gate.refuses_extra_caps(label);
+        receive_gate.refuses_extra_words(label);
+    }
+    for label in serial_labels::LABELS
+    {
+        receive_gate.refuses_other_label(label);
+    }
+    let _ = syscall::cap_delete(receive_side);
 
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let short = ipc::IpcMessage::builder(serial_labels::SERIAL_WRITE_BYTES | (9 << 16))
@@ -242,6 +260,16 @@ fn serial_refusals(send: u64)
         serial_errors::BAD_LENGTH,
         "drivers request gate: SERIAL_WRITE_BYTES of 9 bytes in one word"
     );
+}
+
+/// The receive side of the serial driver behind `serial`
+/// (`SERIAL_OPEN_RECEIVE`).
+fn opened_receive_side(serial: u64) -> u64
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
+    unsafe { serial_labels::open_receive(serial, ipc_buf) }
+        .expect("the serial driver gave no receive side")
 }
 
 fn request_gate_phase(caps: &Caps)
@@ -298,7 +326,7 @@ fn request_gate_phase(caps: &Caps)
 /// thread), with margin.
 const FLOOD_CALLS: usize = 512;
 
-/// Send `SERIAL_REGISTER_RX_NOTIFY` on `serial` [`FLOOD_CALLS`] times, each
+/// Send `SERIAL_REGISTER_RX_NOTIFY` on `receive_side` [`FLOOD_CALLS`] times, each
 /// call carrying a cap `fresh` makes, and check that each gets the reply
 /// `expected` and moves the cap out of svctest's `CSpace`.
 ///
@@ -308,7 +336,7 @@ const FLOOD_CALLS: usize = 512;
 /// (docs/ipc-design.md § Receive-Failure Policy). It carries logd's writes,
 /// which stall on it before then, and devmgr logs the withdrawal through logd,
 /// so the boot stalls, and its run timeout classifies it as a `HANG`.
-fn flood_registrations(serial: u64, what: &str, expected: u64, fresh: impl Fn() -> u64)
+fn flood_registrations(receive_side: u64, what: &str, expected: u64, fresh: impl Fn() -> u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     for call in 0..FLOOD_CALLS
@@ -318,7 +346,7 @@ fn flood_registrations(serial: u64, what: &str, expected: u64, fresh: impl Fn() 
             .cap(cap)
             .build();
         // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-        let reply = unsafe { ipc::ipc_call(serial, &register, ipc_buf) }
+        let reply = unsafe { ipc::ipc_call(receive_side, &register, ipc_buf) }
             .unwrap_or_else(|e| panic!("rx notify flood: {what}, call {call}: ipc_call: {e}"));
         assert_eq!(
             (reply.label, reply.caps().len()),
@@ -334,7 +362,20 @@ fn flood_registrations(serial: u64, what: &str, expected: u64, fresh: impl Fn() 
     }
 }
 
-/// The serial driver's registrations: one whose cap is a SEND, not a
+/// Ask the serial driver behind `serial` for its receive side
+/// [`FLOOD_CALLS`] times, giving each back: a driver that kept anything of an
+/// open would run out of `CSpace` slots, as in [`flood_registrations`], or
+/// answer `OPEN_FAILED`.
+fn flood_opens(serial: u64)
+{
+    for _ in 0..FLOOD_CALLS
+    {
+        let _ = syscall::cap_delete(opened_receive_side(serial));
+    }
+}
+
+/// The serial driver's opens of its receive side, of which it keeps nothing,
+/// and its registrations there: one whose cap is a SEND, not a
 /// notification the driver may signal, which it deletes, keeping the one
 /// registered before; and one whose fresh notification replaces, and so deletes,
 /// the one kept before. The UART line stays bound to the driver's transmitter.
@@ -346,8 +387,10 @@ fn rx_notify_flood_phase(caps: &Caps)
     );
     let serial =
         granted_send(caps.serial_class, "serial", None).expect("rx notify flood: no serial driver");
+    flood_opens(serial);
+    let receive_side = opened_receive_side(serial);
     flood_registrations(
-        serial,
+        receive_side,
         "a stray SEND",
         serial_errors::REGISTER_FAILED,
         || {
@@ -355,12 +398,19 @@ fn rx_notify_flood_phase(caps: &Caps)
                 .expect("rx notify flood: cap_derive of a stray cap")
         },
     );
-    flood_registrations(serial, "a notification", serial_errors::SUCCESS, || {
-        std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |slab| {
-            syscall::cap_create_notification(slab).ok()
-        })
-        .expect("rx notify flood: a notification to register")
-    });
+    flood_registrations(
+        receive_side,
+        "a notification",
+        serial_errors::SUCCESS,
+        || {
+            std::os::seraph::object_slab_retype(
+                std::os::seraph::NOTIFICATION_RETYPE_BYTES,
+                |slab| syscall::cap_create_notification(slab).ok(),
+            )
+            .expect("rx notify flood: a notification to register")
+        },
+    );
+    let _ = syscall::cap_delete(receive_side);
     let _ = syscall::cap_delete(serial);
 }
 

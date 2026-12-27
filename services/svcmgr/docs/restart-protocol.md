@@ -819,8 +819,11 @@ loop past the report or the kill: a line the deadline cuts is dropped, and once 
 line is not sent until the main loop has read the open Notification. That holds for an instance
 init-logd stood beside at its start too, since past its owner step its handover may have released
 init-logd; before that step init-logd answers at once, and the bound costs nothing. The kill's own
-lines are written once the kill is taken, under its `PRINT_BOUND_MS` alone. Its other calls keep
-their own bounds: the create of a restart procmgr's, the file operations of a launch
+lines are written once the kill is taken, under its `PRINT_BOUND_MS` alone. Outside the watch a log
+call has the log library's bound alone ([shared/log](../../../shared/log/README.md) § Bounds), and
+svcmgr makes it from its one thread: a log sink whose gate is open and that answers each call just
+inside the bound delays every event svcmgr serves by up to `LOG_CALL_TIMEOUT_MS` a line. Its other
+calls keep their own bounds: the create of a restart procmgr's, the file operations of a launch
 `FILE_OP_BOUND_MS` a try (§ Launch retry), a `SHUTDOWN` `SHUTDOWN_ANSWER_TIMEOUT_MS`. The bootstrap
 round of another service's instance holds its thread for up to `BOOTSTRAP_ROUND_BOUND_MS` (§ Shared
 spawn primitives), by which, as by those bounds, the report and the kill can come later than their

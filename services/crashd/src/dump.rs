@@ -34,7 +34,9 @@ use core_file::store::{self, Kind, Owner, StoreError};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, svcmgr_labels};
 use syscall_abi::{MAX_PAGE_RUNS, MAX_THREAD_MEM_COPY, PAGE_SIZE, PageRun, SyscallError};
 
-use crate::{AttachFailed, arch, attach, deadline_in, expired, held_at_fault, word_at};
+use crate::{
+    AttachFailed, FAULT_BOUND, arch, attach, deadline_in, expired, held_at_fault, word_at,
+};
 
 /// How long one dump may take: the call deadline it runs under, which ends
 /// the request it waits in. The faulting thread stays held for its length, so the bound
@@ -112,13 +114,20 @@ pub enum Outcome
     Cancelled,
 }
 
-/// Dump `target` under `policy`, under a call deadline of [`DUMP_BOUND`] of
-/// its own. A dump that fails because the deadline passed ends
+/// Dump `target` under `policy`, under a call deadline of its own:
+/// [`DUMP_BOUND`], or [`FAULT_BOUND`] when no core may be written, since the
+/// dump then only asks procmgr for the process's name, and crashd may hold a
+/// fault of procmgr's. A dump that fails because the deadline passed ends
 /// [`Outcome::Cancelled`].
 pub fn dump(policy: &Policy, target: &Target, authority: u64, ipc_buf: *mut u64) -> Outcome
 {
     let mut held = Vec::new();
-    let (outcome, cancelled) = std::os::seraph::with_call_deadline(deadline_in(DUMP_BOUND), || {
+    let bound = match target.dump
+    {
+        crate::Dump::Allowed => DUMP_BOUND,
+        crate::Dump::MemoryShort => FAULT_BOUND,
+    };
+    let (outcome, cancelled) = std::os::seraph::with_call_deadline(deadline_in(bound), || {
         let outcome = capture(policy, target, authority, ipc_buf, &mut held);
         (outcome, expired())
     });

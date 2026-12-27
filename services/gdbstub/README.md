@@ -74,8 +74,9 @@ Framing, command parsing, and the target descriptions are `shared/gdb-rsp`
    [`device_tracker::Device`](../../shared/device-tracker/README.md) on the class, waiting without
    a bound until devmgr serves the class's first live driver, since the port's driver loads with
    devmgr's on-disk batch. The device's tracker keeps the port across devmgr's restart of its
-   driver (logged `debug port driver at ordinal <n>`), and before each read or write the stub
-   registers its RX notification with a driver instance it has not registered with. Bytes the stub
+   driver (logged `debug port driver at ordinal <n>`), and before each read the stub opens the
+   receive side of a driver instance it has not opened, and registers its RX notification there
+   ([services/drivers/serial/README.md](../drivers/serial/README.md) § Messages). Bytes the stub
    writes while the class serves no driver are dropped, as bytes written to a dead one are. A
    missing seed or authority, or a missing target name ends the stub, which logs why; a boot
    without `--debug-port` leaves it waiting.
@@ -143,7 +144,7 @@ stub's endpoint.
   with the reply in its registers ([docs/fault-handling.md](../../docs/fault-handling.md)
   § Asynchronous Upcalls, Blocking syscalls), and runs no instruction before it. The stub reads
   each posted thread's upcall state (`CAP_INFO_THREAD_UPCALL`) as often, and counts a thread held
-  in a call, its upcall pending and not masked, as stopped at once; its upcall, when it arrives
+  in a call, its upcall pending, as stopped at once; its upcall, when it arrives
   while the target is still stopped, is held as any stop, so a register request of the thread
   waits up to `STOP_WAIT` for it once the call has returned. Once none is awaited, it
   refreshes its table once (below), posts an upcall to each thread the refresh adds,
@@ -157,9 +158,7 @@ stub's endpoint.
   hold (**Resuming** below). A thread the upcall finds
   blocked in any other interruptible syscall returns from it with `Interrupted`
   ([docs/fault-handling.md](../../docs/fault-handling.md) § Asynchronous Upcalls, Blocking
-  syscalls), so each all-stop can end a sleep or a wait of the target early, as any stop can. A
-  thread that masks upcalls takes its upcall when it unmasks, and one still masked past
-  `STOP_WAIT` runs on, unheld.
+  syscalls), so each all-stop can end a sleep or a wait of the target early, as any stop can.
 - **Crediting a stop.** A thread the target spawns after the attach copies its spawner's bindings,
   the stub's badge among them, so its stops arrive under its spawner's badge. The stub credits a
   stop to the thread its badge names only when that thread is not already held and its register

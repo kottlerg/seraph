@@ -872,7 +872,7 @@ number of rights it defines:
 |---|---|---|---|
 | procmgr main | client (2: death event queue, which also lists the live badges and answers a sender's app identity; debug, which also mints a process's crash-report sender); process handle (0); release token (0); launcher (11); job control (4); view installer (0); session creator (4); job root (2: list jobs, destroy a job); verified-index handle (0); tree creator (3: a session creator's but trust extension) | 10 | 11 |
 | procmgr crash endpoint | process binding (0); thread crash binding (0); debugger binding (0) | 3 | 0 |
-| memmgr | client (4: phys class, swap, pool status, process authority); node handle (8: its 7 node labels and registering a process under the node, a charge-only handle holding a subset); object handle (0) | 3 | 8 |
+| memmgr | client (5: phys class, swap, pool status, process authority, hold); node handle (8: its 7 node labels and registering a process under the node, a charge-only handle holding a subset); object handle (0) | 3 | 8 |
 | svcmgr | client (2: publish, handover); stop (0) | 2 | 2 |
 | sessiond service endpoint | client (4: operator, shutdown, console, remote) | 1 | 4 |
 | sessiond stop endpoint (a stop source) | client (0); stop (0) | 2 | 0 |
@@ -887,7 +887,7 @@ number of rights it defines:
 | virtio-blk's service and grant endpoints, and svctest's ramdisk | client, a partition or the whole disk (1: mount); region (0); the driver's own threads (0); grant (0) | 4 | 1 |
 | swapd | client (0); redirect (0) | 2 | 0 |
 | pwrmgr, acpid, crashd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
-| serial | client (2: write, read) | 1 | 2 |
+| serial's service endpoint, and its receive side (read alone) | client (2: write, read) | 1 | 2 |
 | timed | client (0) | 1 | 0 |
 
 The widths hold the largest of each with room: 10 kinds of 16, and 11 rights of 12 on an endpoint

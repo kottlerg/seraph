@@ -186,11 +186,12 @@ from `stop_labels::rows`. The requests served this way are:
 - acpid's on its service endpoint (`acpid_labels::TABLE`);
 - an IOMMU driver's on its service endpoint (`iommu_labels::TABLE`);
 - the other device drivers', each on its service endpoint: the serial and virtio-console drivers'
-  (`serial_labels::TABLE`), the framebuffer driver's (`fb_labels::TABLE`), the virtio-input driver's
-  (`input_labels::TABLE`), the RTC drivers' (`rtc_labels::TABLE`), the virtio-rng and TPM drivers'
-  (`hwrng_protocol::TABLE`), virtio-blk's (`blk_labels::TABLE`, on its grant endpoints too, and
-  `virtio_blk::SWEEP_TABLE` for the call its own sweep thread makes), and the `test-fault` and
-  `test-dma` fixtures' (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`).
+  (`serial_labels::TABLE`, and `RECEIVE_TABLE` on the receive side each makes), the framebuffer
+  driver's (`fb_labels::TABLE`), the virtio-input driver's (`input_labels::TABLE`), the RTC drivers'
+  (`rtc_labels::TABLE`), the virtio-rng and TPM drivers' (`hwrng_protocol::TABLE`), virtio-blk's
+  (`blk_labels::TABLE`, on its grant endpoints too, and `virtio_blk::SWEEP_TABLE` for the call its
+  own sweep thread makes), and the `test-fault` and `test-dma` fixtures'
+  (`test_fault_labels::TABLE`, `test_dma_labels::TABLE`).
 
 A receive that serves no protocol has no table. devmgr answers every call queued on a dead IOMMU
 driver's endpoint with one status, and reads none of them (`drain` in

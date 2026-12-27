@@ -66,7 +66,7 @@ const FOLLOWED_MARKER: &str = "[debug-echo] debug port driver at ordinal 1";
 /// `services/drivers/virtio/console/src/main.rs`.
 const PORT_DRIVER_NAME: &str = "/system/services/drivers/virtio-console";
 const PORT_DRIVER_BINARY: &str = "system/services/drivers/virtio-console";
-const PORT_DRIVER_FUNCTION: &str = "<virtio_console::Console>::drain_rx";
+const PORT_DRIVER_FUNCTION: &str = "<virtio_console::Receiver>::drain_rx";
 
 /// Budget for the restart, from the kill to [`FOLLOWED_MARKER`].
 const RESTART_TIMEOUT: Duration = Duration::from_mins(1);

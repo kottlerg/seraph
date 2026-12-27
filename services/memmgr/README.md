@@ -107,7 +107,7 @@ Allocation Contract").
   key that never leaves memmgr, redirect a fault on a chunk on disk to it, and restore the chunk
   from the bytes it hands back once their tag checks (see
   [`docs/memory-pool.md`](docs/memory-pool.md#disk-tier) § Disk tier and
-  [`docs/ipc-interface.md`](docs/ipc-interface.md) § Labels 22 to 26).
+  [`docs/ipc-interface.md`](docs/ipc-interface.md) § Labels 22 to 26, § Label 42).
 - **Memory objects** — seal a process's grants into an immutable memory object, and attach
   it, or the zero object, as a region of any process holding its handle, shared read-only or
   private, a write then copying the page, executable for an object, each attacher charged for what

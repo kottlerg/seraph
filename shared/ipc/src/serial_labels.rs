@@ -6,19 +6,29 @@
 //! IPC labels of the serial protocol: byte write, byte read, and RX-notify
 //! registration on a byte transport.
 //!
+//! A driver serves it on two endpoints. Its service endpoint takes the writes
+//! ([`SERIAL_WRITE_BYTES`]), which can wait on the transmitter. The receive
+//! side, a second endpoint the driver makes, takes the reads
+//! ([`SERIAL_READ_BYTES`]) and the registrations
+//! ([`SERIAL_REGISTER_RX_NOTIFY`]), so no number of waiting writes keeps a
+//! read waiting. A client asks for a SEND on it once for each instance of the
+//! driver ([`SERIAL_OPEN_RECEIVE`], [`open_receive`]).
+//!
 //! Two drivers serve it. The serial (UART) driver (`services/drivers/serial`)
 //! owns the platform UART hardware authority (an `IoPort` for COM1 on x86-64,
 //! an `Mmio` for the QEMU `virt` NS16550 at its platform-static address on
 //! RISC-V) and is the sole driver-mediated path for userspace console serial
 //! bytes in both directions; devmgr hands clients a cap on it badged with
-//! [`serial_labels::WRITE_AUTHORITY`](crate::serial_labels::WRITE_AUTHORITY) | [`serial_labels::READ_AUTHORITY`](crate::serial_labels::READ_AUTHORITY) via
-//! [`devmgr_labels::QUERY_DEVICE`](crate::devmgr_labels::QUERY_DEVICE) on the `serial` class. The virtio-console
-//! driver (`services/drivers/virtio/console`) serves the debug port, handed
-//! out the same way on the `debug-port` class. Line-control and flow-control
+//! [`WRITE_AUTHORITY`] | [`READ_AUTHORITY`] via
+//! [`devmgr_labels::QUERY_DEVICE`](crate::devmgr_labels::QUERY_DEVICE) on the
+//! `serial` class. The virtio-console driver
+//! (`services/drivers/virtio/console`) serves the debug port, handed out the
+//! same way on the `debug-port` class. Line-control and flow-control
 //! surfaces are planned but unimplemented (see the driver `README.md`); they
 //! are not on the wire.
 //!
-//! Either driver's request gate admits a request by [`TABLE`] and refuses any
+//! Either driver's request gates admit a request by [`TABLE`] on the service
+//! endpoint and by [`RECEIVE_TABLE`] on the receive side, and refuse any
 //! other with [`crate::gate::REQUEST_REFUSED`], deleting its capabilities.
 
 // Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
@@ -26,12 +36,29 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use syscall_abi::MSG_DATA_WORDS_MAX;
+use syscall_abi::{
+    CAP_INFO_TAG_RIGHTS, CAP_TAG_NOTIFICATION, MSG_DATA_WORDS_MAX, RIGHTS_NTF_NOTIFY,
+};
 
 use crate::badge::{Kind, Rights};
-use crate::gate::{Admitted, BadgeLayout, Count, Need, REQUEST_REFUSED, Row, Table, WHOLE_LABEL};
+use crate::devmgr_labels::driver_badge;
+use crate::gate::{
+    Admitted, BadgeLayout, Count, Need, REQUEST_REFUSED, Row, Table, WHOLE_LABEL, gate,
+};
 use crate::reply::{self, Fault};
+use crate::serve::Reply;
 use crate::{IpcMessage, serial_errors};
+
+/// How long, in milliseconds, a write waits on a transmitter that makes no
+/// progress before it is answered [`super::serial_errors::STALLED`], on
+/// either driver: logd's sink stall bound (`SINK_STALL_MS`), so a stalled
+/// UART is reported by its driver no later than logd would give up on it
+/// (`docs/limits.md`).
+pub const TX_STALL_MS: u64 = 1000;
+
+/// The most bytes one message carries either way: a whole message's data
+/// words. A client splits a longer write, and reads more with further reads.
+pub const MESSAGE_BYTES: usize = MSG_DATA_WORDS_MAX * 8;
 
 /// Write bytes to the transport (the UART, or the debug port).
 ///
@@ -46,15 +73,15 @@ use crate::{IpcMessage, serial_errors};
 /// label.
 ///
 /// The reply means the bytes are queued in order behind every earlier
-/// write: the serial driver answers once they are in its transmit ring, and
-/// the transmit interrupt drains the ring. A caller that must know its bytes
-/// are on the line (output a power-off or reset may follow) sets
-/// [`SERIAL_WRITE_SENT`]. A write that waits on a transmitter that makes no
-/// progress (a full ring, or a `SERIAL_WRITE_SENT` wait) is answered
-/// [`super::serial_errors::STALLED`] after the driver's stall bound, with
-/// `data[0]` the count of the call's bytes the driver took: written, or in
-/// its transmit ring to be written. Those bytes are never sent again; the
-/// rest, if any, were not taken.
+/// write: the serial driver answers once they are in its transmit ring, which
+/// the transmit interrupt drains, and the virtio-console driver once the
+/// device has taken them. A caller that must know its bytes are on the line
+/// (output a power-off or reset may follow) sets [`SERIAL_WRITE_SENT`]. A
+/// write that waits on a transmitter that makes no progress is answered
+/// [`super::serial_errors::STALLED`] after [`TX_STALL_MS`], with `data[0]`
+/// the count of the call's bytes the driver took: written, or held by it or
+/// its device to be written. Those bytes are never sent again; the
+/// rest, if any, were not taken. [`write_reply`] reads the reply.
 ///
 /// # Label encoding
 /// - Bits 0-15: label ID (`SERIAL_WRITE_BYTES`)
@@ -73,8 +100,8 @@ pub const SERIAL_WRITE_BYTES: u64 = 1;
 /// flag is a barrier for everything written before it. logd's writer sends
 /// each line as plain chunks and sets the flag only on the zero-length
 /// barrier that ends the line, so the line is on the wire before logd moves
-/// on to the next. The virtio-console driver answers every write once the device has
-/// taken it, and needs no flag.
+/// on to the next. The virtio-console driver answers every write once the
+/// device has taken it, and needs no flag.
 pub const SERIAL_WRITE_SENT: u64 = 1 << 32;
 
 /// Read the bytes currently received: the UART receive FIFO, or the debug
@@ -83,8 +110,9 @@ pub const SERIAL_WRITE_SENT: u64 = 1 << 32;
 /// Non-blocking: the driver drains whatever is ready and replies at once,
 /// possibly with zero bytes. Callers that want to sleep until input arrives
 /// register a notification via [`SERIAL_REGISTER_RX_NOTIFY`] and wait on it
-/// between reads. Request: no data word and no capability; the caller's badge
-/// must carry [`READ_AUTHORITY`].
+/// between reads. Request, on the receive side ([`SERIAL_OPEN_RECEIVE`]): no
+/// data word and no capability; the caller's badge must carry
+/// [`READ_AUTHORITY`].
 ///
 /// Reply ([`super::serial_errors::SUCCESS`]): the byte count rides bits
 /// 16-31 of the reply label (0..=512), the bytes are packed via
@@ -95,10 +123,11 @@ pub const SERIAL_READ_BYTES: u64 = 2;
 
 /// Register a notification kicked when receive data becomes ready.
 ///
-/// Request: no data word, and the client's notification cap in cap slot 0; the
-/// caller's badge must carry [`READ_AUTHORITY`]. The table admits a request
-/// without the cap too, since the kernel delivers a request whose transfer
-/// failed with none (docs/ipc-design.md § Receive-Failure Policy). The driver
+/// Request, on the receive side ([`SERIAL_OPEN_RECEIVE`]): no data word, and
+/// the client's notification cap in cap slot 0; the caller's badge must carry
+/// [`READ_AUTHORITY`]. The table admits a request without the cap too, since
+/// the kernel delivers a request whose transfer failed with none
+/// (docs/ipc-design.md § Receive-Failure Policy). The driver
 /// keeps the notification and signals it when received bytes arrive: the serial
 /// (UART) driver from its transmitter thread, which takes bytes out of the UART
 /// on its receive interrupt, the virtio-console driver from its
@@ -113,6 +142,18 @@ pub const SERIAL_READ_BYTES: u64 = 2;
 /// notification it may signal).
 pub const SERIAL_REGISTER_RX_NOTIFY: u64 = 3;
 
+/// Ask for a SEND on the driver's receive side, the endpoint
+/// [`SERIAL_READ_BYTES`] and [`SERIAL_REGISTER_RX_NOTIFY`] are served on.
+///
+/// Request, on the service endpoint: no data word and no capability; the
+/// caller's badge must carry [`READ_AUTHORITY`]. Reply
+/// ([`super::serial_errors::SUCCESS`]): one capability, a SEND with the grant
+/// right a registration's transfer needs, badged with [`READ_AUTHORITY`]
+/// alone; or [`super::serial_errors::OPEN_FAILED`]. The capability ends with
+/// the driver, so a client that takes up another instance of it opens that
+/// one's receive side.
+pub const SERIAL_OPEN_RECEIVE: u64 = 4;
+
 /// Right of a client badge on a serial driver's service endpoint, right 0 of
 /// kind 0 (docs/capability-model.md § Kind and rights pattern). devmgr mints
 /// it on the SEND a [`devmgr_labels::QUERY_DEVICE`] on the `serial` and
@@ -121,7 +162,8 @@ pub const SERIAL_REGISTER_RX_NOTIFY: u64 = 3;
 pub const WRITE_AUTHORITY: Rights = Rights::bit::<0>();
 
 /// Right 1 of a client badge on a serial driver's service endpoint, gating
-/// [`SERIAL_READ_BYTES`] and [`SERIAL_REGISTER_RX_NOTIFY`]. The `serial`
+/// [`SERIAL_OPEN_RECEIVE`], and the one right of the badge on the receive side,
+/// gating [`SERIAL_READ_BYTES`] and [`SERIAL_REGISTER_RX_NOTIFY`]. The `serial`
 /// and `debug-port` class files grant it beside [`WRITE_AUTHORITY`].
 pub const READ_AUTHORITY: Rights = Rights::bit::<1>();
 
@@ -129,12 +171,20 @@ pub const READ_AUTHORITY: Rights = Rights::bit::<1>();
 /// [`WRITE_AUTHORITY`] and [`READ_AUTHORITY`].
 pub const CLIENT_RIGHTS: Rights = WRITE_AUTHORITY.union(READ_AUTHORITY);
 
-/// The operations of the serial protocol.
+/// The operations of a serial driver's service endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op
 {
     /// [`SERIAL_WRITE_BYTES`].
     Write,
+    /// [`SERIAL_OPEN_RECEIVE`].
+    OpenReceive,
+}
+
+/// The operations of a serial driver's receive side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiveOp
+{
     /// [`SERIAL_READ_BYTES`].
     Read,
     /// [`SERIAL_REGISTER_RX_NOTIFY`].
@@ -151,8 +201,9 @@ pub(crate) const LENGTH_FIELD: u64 = 0xFFFF << 16;
 )]
 pub(crate) const ALL_WORDS: u8 = MSG_DATA_WORDS_MAX as u8;
 
-/// The endpoint's gate rows, the write, which every console line sends, first.
-const ROWS: [Row<Op>; 3] = [
+/// The service endpoint's gate rows, the write, which every console line sends,
+/// first.
+const ROWS: [Row<Op>; 2] = [
     Row {
         op: Op::Write,
         opcode: SERIAL_WRITE_BYTES,
@@ -163,7 +214,21 @@ const ROWS: [Row<Op>; 3] = [
         caps: Count::exactly(0),
     },
     Row {
-        op: Op::Read,
+        op: Op::OpenReceive,
+        opcode: SERIAL_OPEN_RECEIVE,
+        mask: WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: Need::Every(READ_AUTHORITY),
+        words: Count::exactly(0),
+        caps: Count::exactly(0),
+    },
+];
+
+/// The receive side's gate rows, the read, which every wake of a client sends,
+/// first.
+const RECEIVE_ROWS: [Row<ReceiveOp>; 2] = [
+    Row {
+        op: ReceiveOp::Read,
         opcode: SERIAL_READ_BYTES,
         mask: WHOLE_LABEL,
         kind: Kind::CLIENT,
@@ -172,7 +237,7 @@ const ROWS: [Row<Op>; 3] = [
         caps: Count::exactly(0),
     },
     Row {
-        op: Op::RegisterRxNotify,
+        op: ReceiveOp::RegisterRxNotify,
         opcode: SERIAL_REGISTER_RX_NOTIFY,
         mask: WHOLE_LABEL,
         kind: Kind::CLIENT,
@@ -186,15 +251,17 @@ const ROWS: [Row<Op>; 3] = [
 /// against.
 pub const TABLE: Table<Op, BadgeLayout> = Table::new(&ROWS);
 
+/// The table a serial driver checks every request on its receive side against.
+pub const RECEIVE_TABLE: Table<ReceiveOp, BadgeLayout> = Table::new(&RECEIVE_ROWS);
+
 /// Every label a serial driver's service endpoint serves.
-pub const LABELS: [u64; 3] = [
-    SERIAL_WRITE_BYTES,
-    SERIAL_READ_BYTES,
-    SERIAL_REGISTER_RX_NOTIFY,
-];
+pub const LABELS: [u64; 2] = [SERIAL_WRITE_BYTES, SERIAL_OPEN_RECEIVE];
+
+/// Every label a serial driver's receive side serves.
+pub const RECEIVE_LABELS: [u64; 2] = [SERIAL_READ_BYTES, SERIAL_REGISTER_RX_NOTIFY];
 
 const _: () = core::assert!(
-    TABLE.serves_labels(&LABELS),
+    TABLE.serves_labels(&LABELS) && RECEIVE_TABLE.serves_labels(&RECEIVE_LABELS),
     "a serial label has no row, or a row no label"
 );
 
@@ -235,6 +302,351 @@ pub(crate) fn payload(label: u64, data: &[u8]) -> Option<&[u8]>
     data.get(..len)
 }
 
+/// Serve `msg`, a request on a serial driver's service endpoint, and leave its
+/// answer in `reply`. `write` makes a write: `Ok` once the driver has it as
+/// [`SERIAL_WRITE_BYTES`] says, `Err` with the bytes taken when it stalled. A
+/// client that asks for the receive side gets a SEND on `receive_side`, the
+/// driver's second endpoint, deleted again when the reply does not reach it.
+pub fn serve(
+    msg: &IpcMessage,
+    receive_side: u64,
+    reply: &mut Reply,
+    write: impl FnOnce(Write<'_>) -> Result<(), usize>,
+)
+{
+    match gate(&TABLE, msg)
+    {
+        Ok(admitted) => match admitted.op()
+        {
+            Op::Write => reply.set(match decode_write(&admitted).map(write)
+            {
+                Ok(Ok(())) => IpcMessage::new(serial_errors::SUCCESS),
+                Ok(Err(taken)) => stalled(taken),
+                Err(code) => IpcMessage::new(code),
+            }),
+            Op::OpenReceive => reply.set_or_delete_caps(receive_side_reply(receive_side)),
+        },
+        Err(refused) => reply.set(refused.reply()),
+    }
+}
+
+/// The answer to a [`SERIAL_READ_BYTES`] that took `bytes`, at most a whole
+/// message's 512.
+#[must_use]
+pub fn received(bytes: &[u8]) -> IpcMessage
+{
+    // At most 512, so the count fits the label's 16 bits.
+    IpcMessage::builder(serial_errors::SUCCESS | ((bytes.len() as u64) << 16))
+        .bytes(0, bytes)
+        .build()
+}
+
+/// The answer to a write whose wait on the transmitter ended with `taken` of
+/// its bytes taken: [`serial_errors::STALLED`] with that count.
+fn stalled(taken: usize) -> IpcMessage
+{
+    IpcMessage::builder(serial_errors::STALLED)
+        .word(0, taken as u64)
+        .build()
+}
+
+/// How many of a write's `len` bytes the driver took, by `reply`, its answer
+/// to the [`SERIAL_WRITE_BYTES`]: all of them, or the count of a
+/// [`serial_errors::STALLED`], whose caller may send the rest.
+///
+/// # Errors
+///
+/// [`Fault::Refused`] for a bare [`serial_errors::BAD_LENGTH`] or
+/// [`REQUEST_REFUSED`], [`Fault::Malformed`] for any other reply, a count past
+/// `len` among them; every capability the reply delivered is deleted first.
+pub fn write_reply(reply: &IpcMessage, len: usize) -> Result<usize, Fault>
+{
+    write_reply_with(reply, len, |cap| {
+        // As in [`read_reply`].
+        let _ = syscall::cap_delete(cap);
+    })
+}
+
+/// [`write_reply`], deleting each capability of a reply it does not take with
+/// `delete`.
+pub(crate) fn write_reply_with(
+    reply: &IpcMessage,
+    len: usize,
+    delete: impl FnMut(u64),
+) -> Result<usize, Fault>
+{
+    if reply.caps().is_empty()
+    {
+        match (reply.label, reply.words())
+        {
+            (serial_errors::SUCCESS, []) => return Ok(len),
+            (serial_errors::STALLED, &[taken]) =>
+            {
+                if let Ok(taken) = usize::try_from(taken)
+                    && taken <= len
+                {
+                    return Ok(taken);
+                }
+            }
+            _ =>
+            {}
+        }
+    }
+    Err(reply::refuse(
+        reply,
+        &[serial_errors::BAD_LENGTH, REQUEST_REFUSED],
+        delete,
+    ))
+}
+
+/// The driver's answer to a [`SERIAL_OPEN_RECEIVE`]: a SEND derived from
+/// `receive_side`, its receive endpoint, badged with [`READ_AUTHORITY`] alone.
+fn receive_side_reply(receive_side: u64) -> IpcMessage
+{
+    syscall::cap_derive_badge(
+        receive_side,
+        syscall::RIGHTS_EP_SEND_GRANT,
+        driver_badge(READ_AUTHORITY),
+    )
+    .map_or_else(
+        |_| IpcMessage::new(serial_errors::OPEN_FAILED),
+        |send| {
+            IpcMessage::builder(serial_errors::SUCCESS)
+                .cap(send)
+                .build()
+        },
+    )
+}
+
+/// Write `bytes` through `driver`, a SEND whose badge carries
+/// [`WRITE_AUTHORITY`], in as many messages as they take. The bytes a stalled
+/// write did not take are sent again until the driver takes them, so a
+/// transmitter that makes no progress holds the caller.
+///
+/// # Errors
+///
+/// The status of the failed call or the fault of the refused or malformed
+/// reply that ended the write: the bytes after it are not written.
+///
+/// # Safety
+/// As for [`open_receive`].
+pub unsafe fn write_all(driver: u64, bytes: &[u8], ipc_buf: *mut u64) -> Result<(), WriteError>
+{
+    for chunk in bytes.chunks(MESSAGE_BYTES)
+    {
+        let mut rest = chunk;
+        while !rest.is_empty()
+        {
+            // SAFETY: `ipc_buf` per this function's contract.
+            let taken = unsafe { write_once(driver, rest, ipc_buf) }?;
+            rest = rest.get(taken..).unwrap_or_default();
+        }
+    }
+    Ok(())
+}
+
+/// The [`SERIAL_WRITE_BYTES`] of `bytes`, at most [`MESSAGE_BYTES`].
+fn write_request(bytes: &[u8]) -> IpcMessage
+{
+    IpcMessage::builder(SERIAL_WRITE_BYTES | ((bytes.len() as u64) << 16))
+        .bytes(0, bytes)
+        .build()
+}
+
+/// Send one write of `bytes`, at most [`MESSAGE_BYTES`], and return how many of
+/// them the driver took.
+///
+/// # Errors
+///
+/// As for [`write_all`].
+///
+/// # Safety
+/// As for [`open_receive`].
+unsafe fn write_once(driver: u64, bytes: &[u8], ipc_buf: *mut u64) -> Result<usize, WriteError>
+{
+    // SAFETY: `ipc_buf` per this function's contract.
+    let reply = match unsafe { crate::ipc_call(driver, &write_request(bytes), ipc_buf) }
+    {
+        Ok(reply) => reply,
+        Err(e) => return Err(WriteError::Call(e)),
+    };
+    write_reply(&reply, bytes.len()).map_err(WriteError::Reply)
+}
+
+/// Why [`write_all`] ended before its last byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteError
+{
+    /// The call failed, with the syscall's error.
+    Call(i64),
+    /// The reply took no bytes.
+    Reply(Fault),
+}
+
+/// A client's receive side of the serial driver it follows: the SEND of the
+/// instance it last read from, opened on the first read from each instance,
+/// and the notification registered there.
+pub struct ReceiveSide
+{
+    /// The notification the client waits on, 0 when it has none.
+    notification: u64,
+    /// The SEND, and the generation of the driver it leads to.
+    open: Option<(u64, u64)>,
+}
+
+impl ReceiveSide
+{
+    /// No receive side open yet; `notification`, 0 for none, is registered with
+    /// each that is.
+    #[must_use]
+    pub const fn new(notification: u64) -> Self
+    {
+        Self {
+            notification,
+            open: None,
+        }
+    }
+
+    /// Read the bytes received by the driver behind `driver`, its SEND and its
+    /// generation, into `buf`, and return their count. `None` when the read
+    /// failed, or the open before it: the next read opens the receive side
+    /// again.
+    ///
+    /// # Safety
+    /// As for [`open_receive`].
+    pub unsafe fn read(
+        &mut self,
+        driver: (u64, u64),
+        buf: &mut [u8; MESSAGE_BYTES],
+        ipc_buf: *mut u64,
+    ) -> Option<usize>
+    {
+        // SAFETY: `ipc_buf` per this function's contract.
+        let side = unsafe { self.side(driver, ipc_buf) }?;
+        // SAFETY: as above.
+        let reply = unsafe { crate::ipc_call(side, &IpcMessage::new(SERIAL_READ_BYTES), ipc_buf) };
+        let taken = reply.ok().and_then(|reply| {
+            let bytes = read_reply(&reply).ok()?;
+            buf.get_mut(..bytes.len())?.copy_from_slice(bytes);
+            Some(bytes.len())
+        });
+        if taken.is_none()
+        {
+            self.close();
+        }
+        taken
+    }
+
+    /// The SEND on the receive side of the driver `(driver, generation)`: the
+    /// one held, or, for an instance none is held of, one opened now, with the
+    /// notification registered. A refused registration leaves the client's
+    /// bounded wait to find the bytes.
+    ///
+    /// # Safety
+    /// As for [`open_receive`].
+    unsafe fn side(&mut self, (driver, generation): (u64, u64), ipc_buf: *mut u64) -> Option<u64>
+    {
+        if let Some((side, of)) = self.open
+            && of == generation
+        {
+            return Some(side);
+        }
+        self.close();
+        // SAFETY: `ipc_buf` per this function's contract.
+        let side = unsafe { open_receive(driver, ipc_buf) }?;
+        self.open = Some((side, generation));
+        if self.notification != 0
+        {
+            // SAFETY: as above.
+            let _ = unsafe { register_rx_notify(side, self.notification, ipc_buf) };
+        }
+        Some(side)
+    }
+
+    /// Give up the SEND held.
+    fn close(&mut self)
+    {
+        if let Some((side, _)) = self.open.take()
+        {
+            // A dead driver's is already revoked, and its delete then fails.
+            let _ = syscall::cap_delete(side);
+        }
+    }
+}
+
+/// Ask the serial driver behind `driver`, a SEND whose badge carries
+/// [`READ_AUTHORITY`], for its receive side ([`SERIAL_OPEN_RECEIVE`]): a SEND
+/// the caller then owns, or `None` when the driver is gone or gave none.
+///
+/// # Safety
+/// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer
+/// page as given to `syscall::cap_create_thread`.
+#[must_use]
+pub unsafe fn open_receive(driver: u64, ipc_buf: *mut u64) -> Option<u64>
+{
+    // SAFETY: `ipc_buf` per this function's contract.
+    let reply =
+        unsafe { crate::ipc_call(driver, &IpcMessage::new(SERIAL_OPEN_RECEIVE), ipc_buf) }.ok()?;
+    let ([], [receive_side]) =
+        reply::take(&reply, &[serial_errors::OPEN_FAILED, REQUEST_REFUSED]).ok()?;
+    Some(receive_side)
+}
+
+/// Register a copy of `notification`, which the caller keeps to wait on, as
+/// the receive notification of the driver whose receive side `receive_side`
+/// is ([`SERIAL_REGISTER_RX_NOTIFY`]): whether the driver took it. A client
+/// it was not taken from polls on its bounded wait.
+///
+/// # Safety
+/// As for [`open_receive`].
+#[must_use]
+pub unsafe fn register_rx_notify(receive_side: u64, notification: u64, ipc_buf: *mut u64) -> bool
+{
+    // IPC moves capabilities, so a copy is sent, with the one right the
+    // driver uses.
+    let Ok(copy) = syscall::cap_derive(notification, syscall::RIGHTS_NTF_NOTIFY)
+    else
+    {
+        return false;
+    };
+    let request = IpcMessage::builder(SERIAL_REGISTER_RX_NOTIFY)
+        .cap(copy)
+        .build();
+    // SAFETY: `ipc_buf` per this function's contract.
+    let reply = unsafe { crate::ipc_call(receive_side, &request, ipc_buf) };
+    // The copy is gone whatever the outcome: one the call moved has a stale
+    // handle, whose delete fails, and one a failed call or a refused transfer
+    // left here is freed (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(copy);
+    reply.is_ok_and(|reply| {
+        reply::take::<0, 0>(&reply, &[serial_errors::REGISTER_FAILED, REQUEST_REFUSED]).is_ok()
+    })
+}
+
+/// The notification `admitted`, a [`ReceiveOp::RegisterRxNotify`], carries,
+/// which the driver then owns: `None` when its transfer delivered none, or
+/// when what it delivered is not a notification the driver may signal, which
+/// is deleted.
+#[must_use]
+pub fn rx_notification(admitted: &Admitted<'_, ReceiveOp>) -> Option<u64>
+{
+    let &cap = admitted.caps().first()?;
+    if syscall::cap_info(cap, CAP_INFO_TAG_RIGHTS).is_ok_and(signalable)
+    {
+        return Some(cap);
+    }
+    // As in [`read_reply`].
+    let _ = syscall::cap_delete(cap);
+    None
+}
+
+/// Whether `info`, a capability's `CAP_INFO_TAG_RIGHTS` word, is that of a
+/// notification its holder may signal.
+const fn signalable(info: u64) -> bool
+{
+    info >> 32 == CAP_TAG_NOTIFICATION as u64 && info & RIGHTS_NTF_NOTIFY != 0
+}
+
 /// The bytes of `reply`, a serial driver's answer to a
 /// [`SERIAL_READ_BYTES`].
 ///
@@ -270,8 +682,9 @@ pub(crate) fn read_reply_with(reply: &IpcMessage, delete: impl FnMut(u64)) -> Re
 #[cfg(kani)]
 mod proofs
 {
-    //! The endpoint's gate table, through `property::request_gate_holds`,
-    //! and the reads of a write and of a read's reply.
+    //! The gate tables of the two endpoints, through
+    //! `property::request_gate_holds`, and the reads of a write, of its reply
+    //! and of a read's reply.
 
     use crate::property;
 
@@ -292,6 +705,31 @@ mod proofs
             kani::any(),
             kani::any(),
         );
+    }
+
+    /// The receive side's table, as
+    /// [`every_request_is_decided_by_the_first_failing_check`].
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_receive_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::RECEIVE_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// A write's reply of any label, capability set and up to 6 data words, for
+    /// a write of any length, is taken as a count within that length or not
+    /// at all, its capabilities deleted. The longest loop is the walk of the 4
+    /// capabilities, so an unwind bound of 5 covers it.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_write_reply_is_taken_as_a_count_within_the_write()
+    {
+        property::drivers::serial_write_reply_holds(&property::any_message::<6>(), kani::any());
     }
 
     /// A write of any label, badge and up to 6 data words is read as the bytes
@@ -325,58 +763,164 @@ mod tests
     use crate::badge::Badge;
     use crate::gate::Refusal;
 
+    /// Whether `table` admits `label` as `op`, with up to `caps` capabilities, on
+    /// the badge `holder` and refuses it on `lacking`, on the un-badged 0, on
+    /// another kind and with one capability more.
+    fn admitted_on_its_right_alone<O: Copy + core::fmt::Debug + PartialEq>(
+        table: &Table<O, BadgeLayout>,
+        (label, op): (u64, O),
+        (holder, lacking): (u64, u64),
+        caps: usize,
+    )
+    {
+        let other_kind = Badge::new(Kind::new::<1>(), Rights::first::<12>(), 1)
+            .unwrap()
+            .raw();
+        let decide = |badge, caps| {
+            table
+                .admit(label, badge, 0, caps)
+                .map(|admitted| admitted.op)
+        };
+        assert_eq!(decide(holder, caps), Ok(op), "label {label:#x}");
+        assert_eq!(decide(holder, 0), Ok(op), "label {label:#x}");
+        assert_eq!(decide(lacking, 0), Err(Refusal::MissingRight));
+        assert_eq!(decide(0, 0), Err(Refusal::MissingRight));
+        assert_eq!(decide(other_kind, 0), Err(Refusal::WrongKind));
+        assert_eq!(decide(holder, caps + 1), Err(Refusal::CapCount));
+    }
+
     // Defect caught: a row that serves the write label on the read right or a
     // read label on the write right, one that serves another kind or the
-    // un-badged 0, or one that takes a cap its operation does not keep.
+    // un-badged 0, or one that takes a cap its operation does not keep; or a
+    // read served on the service endpoint, where it waits behind the writes.
     #[test]
     fn each_label_is_admitted_on_its_right_alone()
     {
-        let badge = |kind, rights| Badge::new(kind, rights, 1).unwrap().raw();
-        let write = badge(Kind::CLIENT, WRITE_AUTHORITY);
-        let read = badge(Kind::CLIENT, READ_AUTHORITY);
-        let other_kind = badge(Kind::new::<1>(), Rights::first::<12>());
-        for (label, op, holder, lacking, caps) in [
-            (
-                SERIAL_WRITE_BYTES | SERIAL_WRITE_SENT | LENGTH_FIELD,
-                Op::Write,
-                write,
-                read,
-                0,
-            ),
-            (SERIAL_READ_BYTES, Op::Read, read, write, 0),
-            (
-                SERIAL_REGISTER_RX_NOTIFY,
-                Op::RegisterRxNotify,
-                read,
-                write,
-                1,
-            ),
-        ]
-        {
-            let decide = |badge, words, caps| {
-                TABLE
-                    .admit(label, badge, words, caps)
-                    .map(|admitted| admitted.op)
-            };
-            assert_eq!(decide(holder, 0, caps), Ok(op), "label {label:#x}");
-            assert_eq!(decide(holder, 0, 0), Ok(op), "label {label:#x}");
-            assert_eq!(decide(lacking, 0, 0), Err(Refusal::MissingRight));
-            assert_eq!(decide(0, 0, 0), Err(Refusal::MissingRight));
-            assert_eq!(decide(other_kind, 0, 0), Err(Refusal::WrongKind));
-            assert_eq!(decide(holder, 0, caps + 1), Err(Refusal::CapCount));
-        }
-        let words = |label, words| {
-            TABLE
-                .admit(label, read, words, 0)
-                .map(|admitted| admitted.op)
-        };
-        assert_eq!(words(SERIAL_READ_BYTES, 1), Err(Refusal::WordCount));
-        assert_eq!(words(SERIAL_REGISTER_RX_NOTIFY, 1), Err(Refusal::WordCount));
+        let badge = |rights| Badge::new(Kind::CLIENT, rights, 1).unwrap().raw();
+        let (write, read) = (badge(WRITE_AUTHORITY), badge(READ_AUTHORITY));
+        let whole_write = SERIAL_WRITE_BYTES | SERIAL_WRITE_SENT | LENGTH_FIELD;
+        admitted_on_its_right_alone(&TABLE, (whole_write, Op::Write), (write, read), 0);
+        admitted_on_its_right_alone(
+            &TABLE,
+            (SERIAL_OPEN_RECEIVE, Op::OpenReceive),
+            (read, write),
+            0,
+        );
+        admitted_on_its_right_alone(
+            &RECEIVE_TABLE,
+            (SERIAL_READ_BYTES, ReceiveOp::Read),
+            (read, write),
+            0,
+        );
+        admitted_on_its_right_alone(
+            &RECEIVE_TABLE,
+            (SERIAL_REGISTER_RX_NOTIFY, ReceiveOp::RegisterRxNotify),
+            (read, write),
+            1,
+        );
+        let refused = |label, badge, words| TABLE.admit(label, badge, words, 0).err();
+        assert_eq!(
+            refused(SERIAL_OPEN_RECEIVE, read, 1),
+            Some(Refusal::WordCount)
+        );
         // The label's bits above the length and the flag name no request.
         assert_eq!(
-            TABLE.admit(SERIAL_WRITE_BYTES | (1 << 33), write, 0, 0),
-            Err(Refusal::UnknownLabel)
+            refused(SERIAL_WRITE_BYTES | (1 << 33), write, 0),
+            Some(Refusal::UnknownLabel)
         );
+        for label in RECEIVE_LABELS
+        {
+            assert_eq!(
+                RECEIVE_TABLE.admit(label, read, 1, 0).err(),
+                Some(Refusal::WordCount)
+            );
+            assert_eq!(refused(label, read, 0), Some(Refusal::UnknownLabel));
+        }
+        for label in LABELS
+        {
+            assert_eq!(
+                RECEIVE_TABLE.admit(label, badge(CLIENT_RIGHTS), 0, 0).err(),
+                Some(Refusal::UnknownLabel)
+            );
+        }
+    }
+
+    // Defect caught: a capability that is no notification, or one the driver
+    // may only wait on, kept as the client's receive notification in place of
+    // the working one.
+    #[test]
+    fn only_a_notification_the_driver_may_signal_stands_as_one()
+    {
+        let info = |tag: u8, rights: u64| (u64::from(tag) << 32) | rights;
+        let both = RIGHTS_NTF_NOTIFY | syscall_abi::RIGHTS_NTF_WAIT;
+        assert!(signalable(info(CAP_TAG_NOTIFICATION, RIGHTS_NTF_NOTIFY)));
+        assert!(signalable(info(CAP_TAG_NOTIFICATION, both)));
+        assert!(!signalable(info(
+            CAP_TAG_NOTIFICATION,
+            syscall_abi::RIGHTS_NTF_WAIT
+        )));
+        assert!(!signalable(info(
+            syscall_abi::CAP_TAG_ENDPOINT,
+            syscall_abi::RIGHTS_EP_SEND
+        )));
+        assert!(!signalable(info(
+            syscall_abi::CAP_TAG_MEMORY,
+            u64::from(u32::MAX)
+        )));
+    }
+
+    // Defect caught: a stalled write's bytes sent again though the driver took
+    // them, a count past the write taken at its word, so the client's next
+    // slice starts past its end, or the capabilities of a reply left in the
+    // client's CSpace.
+    #[test]
+    fn a_write_reply_is_a_count_within_the_write_or_its_capabilities_are_deleted()
+    {
+        extern crate std;
+
+        let reply = |label: u64, words: &[u64], caps: &[u64]| {
+            caps.iter()
+                .fold(IpcMessage::builder(label).words(0, words), |b, &c| b.cap(c))
+                .build()
+        };
+        let cases = [
+            (reply(serial_errors::SUCCESS, &[], &[]), Ok(10)),
+            (stalled(0), Ok(0)),
+            (stalled(10), Ok(10)),
+            (stalled(11), Err(Fault::Malformed)),
+            (stalled(usize::MAX), Err(Fault::Malformed)),
+            (
+                reply(serial_errors::STALLED, &[], &[]),
+                Err(Fault::Malformed),
+            ),
+            (
+                reply(serial_errors::STALLED, &[3], &[7, 8]),
+                Err(Fault::Malformed),
+            ),
+            (
+                reply(serial_errors::SUCCESS, &[3], &[]),
+                Err(Fault::Malformed),
+            ),
+            (
+                reply(serial_errors::SUCCESS, &[], &[7]),
+                Err(Fault::Malformed),
+            ),
+            (
+                reply(serial_errors::BAD_LENGTH, &[], &[]),
+                Err(Fault::Refused(serial_errors::BAD_LENGTH)),
+            ),
+            (
+                IpcMessage::new(REQUEST_REFUSED),
+                Err(Fault::Refused(REQUEST_REFUSED)),
+            ),
+        ];
+        for (msg, expected) in cases
+        {
+            let mut deleted = std::vec::Vec::new();
+            let got = write_reply_with(&msg, 10, |cap| deleted.push(cap));
+            assert_eq!(got, expected, "label {:#x}", msg.label);
+            assert_eq!(deleted, msg.caps(), "label {:#x}", msg.label);
+        }
     }
 
     // Defect caught: a length cut to the bytes delivered, so a client believes

@@ -8,13 +8,15 @@
 //! the reply names and zero elsewhere, never what a freed file left in the
 //! cluster, never what a later owner of the cluster writes, and never what the
 //! driver lends next. And what such pages cost: the client's own node, never a
-//! slot of the driver's cache, and at most
-//! `fs_session::lent::PAGES_PER_OPEN` held at once by one open.
+//! slot of the driver's cache, at most
+//! `fs_session::lent::PAGES_PER_OPEN` held at once by one open, and no more
+//! than procmgr allows the read of an image.
 
 use std::os::seraph::{ReservedRange, current_ipc_buf, startup_info};
 
 use crate::bootstrap::Caps;
 use fs_session::lent::PAGES_PER_OPEN;
+use process_table::fs_reads::READ_SESSION_MAX_PAGES;
 
 use crate::ipc_util::fs::{
     fs_close, fs_create, fs_open, fs_open_in, fs_read_memory, fs_release_memory, fs_remove,
@@ -52,6 +54,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "fs_lent_pages_per_open",
             run: fs_lent_pages_per_open_phase,
+        },
+        Phase {
+            name: "fs_image_read_fits_its_max",
+            run: fs_image_read_fits_its_max_phase,
         },
     ]
 }
@@ -572,5 +578,81 @@ fn fs_lent_pages_per_open_phase(_: &Caps)
     }
     let _ = syscall::cap_delete(node);
     fs_remove(svctest, b"lentmany.bin", ipc_buf).expect("lent pages: remove");
+    let _ = syscall::cap_delete(svctest);
+}
+
+/// Whole pages [`image_read_fits_its_max`] reads of its file, one after
+/// another.
+const IMAGE_PAGES: usize = 4;
+
+/// The length of those pages in bytes.
+pub(super) const IMAGE_BYTES: usize = IMAGE_PAGES * PAGE;
+
+/// Read `file`, a node cap of `server` on a file of at least
+/// [`IMAGE_PAGES`] pages, as procmgr reads an image
+/// (services/procmgr/docs/ipc-interface.md § Label 13, **Read session**): in a
+/// session charged to a node of the max procmgr sets, one page after another,
+/// each unmapped and given back before the next is asked for. Every read is
+/// served, so no page is still charged when the next one is; and one page
+/// held leaves the node at its max, where another read is refused `LIMIT`, so
+/// the max holds nothing a read does not use.
+pub(super) fn image_read_fits_its_max(file: u64, server: &str, ipc_buf: *mut u64)
+{
+    let what = format!("image read of {server}");
+    let node = sub_node(
+        startup_info().memmgr_endpoint,
+        READ_SESSION_MAX_PAGES,
+        &what,
+    );
+    let handle = charge_handle(node, &what);
+    let (session, liveness) = fs_session(file, handle, ipc_buf)
+        .unwrap_or_else(|e| panic!("{what}: FS_SESSION replied {e:#x}"));
+    let open = fs_open_in(file, session, ipc_buf)
+        .unwrap_or_else(|e| panic!("{what}: FS_OPEN replied {e:#x}"));
+    for index in 0..IMAGE_PAGES
+    {
+        let (cap, valid) = fs_read_memory(open, page_offset(index), 1, ipc_buf)
+            .unwrap_or_else(|e| panic!("{what}: the read of page {index} replied {e:#x}"));
+        let page = Mapped::map(cap);
+        assert_eq!(valid, PAGE as u64, "{what}: page {index}'s length");
+        page.unmap();
+        assert_eq!(
+            fs_release_memory(open, 1, ipc_buf),
+            ipc::fs_errors::SUCCESS,
+            "{what}: FS_RELEASE_MEMORY of page {index}"
+        );
+    }
+    let (held, _) = fs_read_memory(open, 0, 1, ipc_buf)
+        .unwrap_or_else(|e| panic!("{what}: the read of the page held replied {e:#x}"));
+    let charged = node_usage(node, &what).2;
+    let past = fs_read_memory(open, page_offset(1), 2, ipc_buf);
+    let _ = fs_close(open, ipc_buf);
+    for cap in [held, open, session, liveness]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    release_refused(node, &what);
+    std::os::seraph::log!("{what}: charged={charged} max={READ_SESSION_MAX_PAGES}");
+    assert_eq!(
+        charged, READ_SESSION_MAX_PAGES,
+        "{what}: the pages charged with one page held"
+    );
+    assert_eq!(
+        past,
+        Err(ipc::fs_errors::LIMIT),
+        "{what}: a second page held at once"
+    );
+}
+
+/// [`image_read_fits_its_max`] on a file of fatfs.
+fn fs_image_read_fits_its_max_phase(_: &Caps)
+{
+    let ipc_buf = current_ipc_buf();
+    write_tagged(IMAGE_PAGES);
+    let svctest = svctest_dir_cap(ipc_buf);
+    let (file, _, _) = ns_lookup(svctest, TAGGED, 0xFFFF, ipc_buf).expect("image read: lookup");
+    image_read_fits_its_max(file, "fatfs", ipc_buf);
+    let _ = syscall::cap_delete(file);
+    fs_remove(svctest, TAGGED, ipc_buf).expect("image read: remove");
     let _ = syscall::cap_delete(svctest);
 }

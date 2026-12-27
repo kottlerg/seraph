@@ -194,16 +194,21 @@ and the receiver's load of the header is `SeqCst`. A receiver the drain's scan m
 reads its capability as gone, or holds another. A receive that takes the endpoint's lock reads its
 capability's header again under it (`receive_refused`) before it binds a caller or joins the queue:
 a hold that comes before the drain's first leaves the receiver where the drain finds it, and a later
-one reads the free. The model in `ipc/recv_park/model.rs` runs every interleaving of a park, an
-eviction, a local and a locked call, a removal, the free of a receiver's capability with its
-interrupt drain, two such drains at once, and the last receiver's drain and dealloc, over the slots'
-real claim words, under x86-64's store buffering, and checks that each episode is claimed once and
-only for its endpoint, that no queued caller and parked receiver are left apart and no waiter is
-left on a drained endpoint, that no receive made through a freed capability takes a call or stays
-parked once the free's drain has returned, that such a drain loses no other receiver, that no
-claimed receiver is linked to a queue, that a removal that loses to a local claim returns only after
-the pin, that no step touches a freed endpoint, and that no path waits on a transit holding a lock;
-each weakened variant of the protocol breaks one of these.
+one reads the free. The free takes no endpoint lock, so such a hold can also meet it half done. The
+free lowers `receivers`, then closes the header with Release, and the receive loads the header, then
+the count (`Refusal::of`): a load that reads the capability gone acquires that close, so the count
+it reads next is the one the free lowered. A receive whose capability was the last therefore returns
+`NoReceiver`, and `Interrupted` only while another was left. The model in `ipc/recv_park/model.rs`
+runs every interleaving of a park, an eviction, a local and a locked call, a removal, the free of a
+receiver's capability with its interrupt drain, two such drains at once, and the last receiver's
+drain and dealloc, over the slots' real claim words, under x86-64's store buffering, and checks that
+each episode is claimed once and only for its endpoint, that no queued caller and parked receiver
+are left apart and no waiter is left on a drained endpoint, that no receive made through a freed
+capability takes a call or stays parked once the free's drain has returned, that such a drain loses
+no other receiver, that no receive made through the last capability is refused with `Interrupted`,
+that no claimed receiver is linked to a queue, that a removal that loses to a local claim returns
+only after the pin, that no step touches a freed endpoint, and that no path waits on a transit
+holding a lock; each weakened variant of the protocol breaks one of these.
 
 **Commit after publish.** A receiver publishes and settles its record before its park commits, so a
 call can claim it, copy its message and wake it first; the wake coalesces, and the commit refuses
@@ -426,10 +431,11 @@ no syscall on either side. Nothing is allocated on the path.
    RecvMiss::NoSender; on a refusal, the withdrawal (a won one stamps
    INTERRUPTED for a RefusedCancel; a lost one leaves the claimant's
    deposit), and RecvMiss::ParkRefused; then step 5d
-   Otherwise acquire endpoint lock; if receivers == 0, release it and
-   return NoReceiver (RecvMiss::NoReceiver); if endpoint_cap's slot no
-   longer holds the capability, release it and return Interrupted
-   (RecvMiss::Interrupted)
+   Otherwise acquire endpoint lock and read the header of endpoint_cap's
+   slot, then receivers, in that order (§ Wait Queues, Ordering); if
+   receivers == 0, release the lock and return NoReceiver
+   (RecvMiss::NoReceiver); if the slot no longer holds the capability,
+   release it and return Interrupted (RecvMiss::Interrupted)
 4. if the send queue is non-empty (bind_next_sender):
    // Fast path: a sender is waiting
    a. sender_tcb = head of the send queue (dequeued); copy its staged

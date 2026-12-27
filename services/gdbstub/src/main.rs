@@ -45,8 +45,9 @@ use gdbstub::control::{self, Plan, ResumeSelect};
 use gdbstub::session::{self, Idle, Kernel, Page, RegisterAccess, Resumed, Session, Stop};
 use gdbstub::{regs, signal, stop_signal};
 use ipc::gate::gate;
+use ipc::serial_labels::MESSAGE_BYTES;
 use ipc::serve::{Reply, next_request};
-use ipc::{IpcMessage, procmgr_errors, procmgr_labels, reply, serial_labels, svcmgr_labels};
+use ipc::{IpcMessage, procmgr_errors, procmgr_labels, serial_labels, svcmgr_labels};
 
 /// Logged once the stub is attached and serves the debug port; the batch
 /// test connects GDB on seeing it. Kept in sync with
@@ -66,9 +67,6 @@ const REATTACH_ATTEMPTS: u32 = 50;
 /// How long the serve loop waits for the port between looks at the threads'
 /// events, in milliseconds.
 const POLL_MS: u64 = 10;
-
-/// The most bytes one serial-protocol message carries.
-const MAX_MESSAGE_BYTES: usize = syscall_abi::MSG_DATA_WORDS_MAX * 8;
 
 #[cfg_attr(
     not(test),
@@ -172,14 +170,13 @@ fn main()
 // ── The debug port ───────────────────────────────────────────────────────────
 
 /// The debug port: the `debug-port` class's current driver, followed across
-/// devmgr's restart of it (`device_tracker`), and the notification its driver
-/// signals on receive (`0` with none), registered with each new instance.
+/// devmgr's restart of it (`device_tracker`), its receive side, and the
+/// notification its driver signals on receive (`0` with none).
 struct Port
 {
     device: Device,
     rx: u64,
-    /// The generation of the driver `rx` was last registered with.
-    registered: Option<u64>,
+    receive_side: serial_labels::ReceiveSide,
 }
 
 impl Port
@@ -201,94 +198,34 @@ impl Port
         Some(Self {
             device,
             rx,
-            registered: None,
+            receive_side: serial_labels::ReceiveSide::new(rx),
         })
     }
 
-    /// The current driver's SEND, after registering the RX notification with
-    /// it when it is an instance the notification was not registered with:
-    /// a restarted driver knows nothing of the dead one's registration.
-    /// `None` while the class serves none.
-    fn driver(&mut self, ipc_buf: *mut u64) -> Option<u64>
+    /// Read the bytes the port holds into `buf`; returns the count, 0 when the
+    /// class serves no driver or the read failed.
+    fn read(&mut self, buf: &mut [u8; MESSAGE_BYTES], ipc_buf: *mut u64) -> usize
     {
-        let driver = self.device.current()?;
-        if self.registered != Some(driver.generation)
-        {
-            // Once per instance: a refused registration leaves the bounded
-            // wait to find the bytes.
-            self.registered = Some(driver.generation);
-            if self.rx != 0
-                && let Ok(copy) = syscall::cap_derive(self.rx, syscall::RIGHTS_ALL)
-            {
-                let req = IpcMessage::builder(serial_labels::SERIAL_REGISTER_RX_NOTIFY)
-                    .cap(copy)
-                    .build();
+        self.device
+            .current()
+            .and_then(|driver| {
                 // SAFETY: ipc_buf is the registered IPC buffer.
-                if let Ok(reply) = unsafe { ipc::ipc_call(driver.cap, &req, ipc_buf) }
-                {
-                    // Deletes the caps of a reply that carries any.
-                    let _ = reply::take::<0, 0>(&reply, &[]);
+                unsafe {
+                    self.receive_side
+                        .read((driver.cap, driver.generation), buf, ipc_buf)
                 }
-                // The copy is gone whatever the outcome: one the call moved
-                // has a stale handle, whose delete fails, and one a failed
-                // call or a refused transfer left here is freed
-                // (docs/ipc-design.md § Message Format).
-                let _ = syscall::cap_delete(copy);
-            }
-        }
-        Some(driver.cap)
+            })
+            .unwrap_or(0)
     }
 
-    /// Read the bytes the port holds into `buf`; returns the count.
-    fn read(&mut self, buf: &mut [u8; MAX_MESSAGE_BYTES], ipc_buf: *mut u64) -> usize
+    /// Write `bytes`. Dropped while the class serves no driver, as bytes
+    /// written to a dead one, or refused by it, are.
+    fn write(&self, bytes: &[u8], ipc_buf: *mut u64)
     {
-        let Some(cap) = self.driver(ipc_buf)
-        else
+        if let Some(driver) = self.device.current()
         {
-            return 0;
-        };
-        let req = IpcMessage::new(serial_labels::SERIAL_READ_BYTES);
-        // SAFETY: ipc_buf is the registered IPC buffer.
-        let Ok(reply) = (unsafe { ipc::ipc_call(cap, &req, ipc_buf) })
-        else
-        {
-            return 0;
-        };
-        let Ok(bytes) = serial_labels::read_reply(&reply)
-        else
-        {
-            return 0;
-        };
-        let Some(dst) = buf.get_mut(..bytes.len())
-        else
-        {
-            return 0;
-        };
-        dst.copy_from_slice(bytes);
-        bytes.len()
-    }
-
-    /// Write `bytes`, one message's worth per call. Dropped while the class
-    /// serves no driver, as bytes written to a dead one are.
-    fn write(&mut self, bytes: &[u8], ipc_buf: *mut u64)
-    {
-        let Some(cap) = self.driver(ipc_buf)
-        else
-        {
-            return;
-        };
-        for chunk in bytes.chunks(MAX_MESSAGE_BYTES)
-        {
-            let label = serial_labels::SERIAL_WRITE_BYTES | ((chunk.len() as u64) << 16);
-            let req = IpcMessage::builder(label).bytes(0, chunk).build();
             // SAFETY: ipc_buf is the registered IPC buffer.
-            if let Ok(reply) = unsafe { ipc::ipc_call(cap, &req, ipc_buf) }
-            {
-                // The bytes of a refused write are dropped, as those written
-                // to a dead driver are; the call deletes the caps of a reply
-                // that carries any.
-                let _ = reply::take::<0, 0>(&reply, &[]);
-            }
+            let _ = unsafe { serial_labels::write_all(driver.cap, bytes, ipc_buf) };
         }
     }
 
@@ -918,7 +855,7 @@ impl Stub
 
     fn serve(&mut self, ipc_buf: *mut u64) -> !
     {
-        let mut buf = [0u8; MAX_MESSAGE_BYTES];
+        let mut buf = [0u8; MESSAGE_BYTES];
         loop
         {
             let n = self.port.read(&mut buf, ipc_buf);

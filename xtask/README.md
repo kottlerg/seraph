@@ -1239,43 +1239,40 @@ boot keeps about one of the runner's four vCPUs busy. The cases no cell runs, wh
 
 #### The `terminal` case
 
-Boot the terminal interactive test, exercising keyboard input end-to-end
-through the live virtio-input driver and the autostarted `terminal`. Stages the
-GDB stub on the virtio-input driver (`/system/services/drivers/virtio-input`), as
-`run --debug-target` stages it, launches QEMU headless with a QMP control socket
-and the debug port, connects to the stub once it attaches and detaches, which
-releases the driver, waits for the guest to print
-`terminal: READY for injection` on the serial log, injects a known key
-sequence (`help`, a stray `x`, Backspace, Return) via QMP `input-send-event`,
-and asserts — host-side — that the terminal's local echo, the shell's `$ `
-prompt, and the relayed `help` output (`shell built-ins:`) appear on the serial
-stream. The shell's first prompt goes to the serial driver directly while the
-terminal's READY line passes through logd's journal, so the prompt can come
-first; the keyboard round counts a prompt seen before the READY line. After the
-keyboard round passes, the transcript is cleared and the same
-sequence is written to the guest UART over QEMU's bidirectional `-serial stdio`,
-with the same echo, prompt, and `shell built-ins:` assertions (the serial RX
-round, #291). On the serial line it then writes `hello`, `absent` and `commands`, each on a
-cleared transcript once the one before shows its output, and asserts `hello from seraph
-userspace`, `shell: command not found: absent`, and the listing's first line, `cat: seraph.commands
-cat, system root` (the app round: the shell launches a base app's command through the view
-service, refuses a name `/commands` does not hold, and lists the commands with their roots). It
-then kills the virtio-input driver through the stub, moving its
-main thread to program counter 0, waits for the terminal's
-`[terminal] input driver at ordinal 1` line once devmgr has restarted it, and
-injects the key sequence again on a cleared transcript, with the echo and
-`shell built-ins:` assertions (the input restart round). The stub's recipe is
-removed and the disk images repacked in the layout they had afterwards. Once the rounds pass, the
-case checks the boot's serial log: init-logd's window, from its first line to
-`handover complete; init-logd thread exiting`, holds whole console lines only, and svcmgr's
-`serial clients released: log sink open` line follows that last line, so the terminal was
-launched on logd's signal and not on the bound; that line is read wherever it starts on a console
-line, since the shell's first prompt, which ends no line, can stand before it
-([svcmgr service definitions](../services/svcmgr/docs/service-definitions.md#serial-clients)
-§ Serial clients). The case fails on an injection or stub error, a failed log check, or the
-300 s timeout. This
-subsumes the former standalone keyboard smoke test: the echoed `help` proves
-keysym decode, and Return/Backspace prove the named-key decodes.
+Boot the terminal interactive test, exercising keyboard input end-to-end through the live
+virtio-input driver and the autostarted `terminal`. Stages the GDB stub on the virtio-input driver
+(`/system/services/drivers/virtio-input`), as `run --debug-target` stages it, launches QEMU headless
+with a QMP control socket and the debug port, connects to the stub once it attaches and detaches,
+which releases the driver, waits for the guest to print `terminal: READY for injection` on the
+serial log, injects a known key sequence (`help`, a stray `x`, Backspace, Return) via QMP
+`input-send-event`, and asserts — host-side — that the terminal's local echo, the shell's `$ `
+prompt, and the relayed `help` output (`shell built-ins:`) appear on the serial stream. The shell's
+first prompt goes to the serial driver directly while the terminal's READY line passes through
+logd's journal, so the prompt can come first; the keyboard round counts a prompt seen before the
+READY line. After the keyboard round passes, the transcript is cleared and the same sequence is
+written to the guest UART over QEMU's bidirectional `-serial stdio`, with the same echo, prompt, and
+`shell built-ins:` assertions (the serial RX round, #291). On the serial line it then writes
+`hello`, `absent` and `commands`, each on a cleared transcript once the one before shows its output,
+and asserts `hello from seraph userspace`, `shell: command not found: absent`, and the listing's
+first line, `cat: seraph.commands cat, system root` (the app round: the shell launches a base app's
+command through the view service, refuses a name `/commands` does not hold, and lists the commands
+with their roots). It then kills the virtio-input driver through the stub, moving its main thread to
+program counter 0, waits for the terminal's `[terminal] input driver at ordinal 1` line once devmgr
+has restarted it, and injects the key sequence again on a cleared transcript, with the echo and
+`shell built-ins:` assertions (the input restart round). Last it kills the serial driver through
+QEMU's gdbstub, at a hardware breakpoint in the function that driver runs on each of the terminal's
+reads, waits for `[terminal] serial driver at ordinal 1`, and writes the sequence to the guest UART
+again on a cleared transcript, with the same assertions (the serial restart round). The stub's
+recipe is removed and the disk images repacked in the layout they had afterwards. Once the rounds
+pass, the case checks the boot's serial log: init-logd's window, from its first line to `handover
+complete; init-logd thread exiting`, holds whole console lines only, and svcmgr's `serial clients
+released: log sink open` line follows that last line, so the terminal was launched on logd's signal
+and not on the bound; that line is read wherever it starts on a console line, since the shell's
+first prompt, which ends no line, can stand before it ([svcmgr service
+definitions](../services/svcmgr/docs/service-definitions.md#serial-clients) § Serial clients). The
+case fails on an injection or stub error, a failed log check, or the 300 s timeout. This subsumes
+the former standalone keyboard smoke test: the echoed `help` proves keysym decode, and
+Return/Backspace prove the named-key decodes.
 
 It stages only the GDB stub, which it removes again. `terminal.svc` is in the default
 boot set, so the terminal autostarts
@@ -1593,11 +1590,11 @@ path is. The QMP socket is `reboot.qmp` in the case's socket directory ([§ Case
 **Power button** (x86_64 only: QEMU's riscv64 `virt` machine has no fixed power button). Boots the
 current sysroot, and waits up to five minutes for acpid's `events armed` line and the terminal's
 READY line. It then presses the ACPI power button with QMP `system_powerdown` and waits on the same
-connection for QMP's `SHUTDOWN` event. It passes when acpid's `power button pressed` line and
-pwrmgr's `power button: shutting down` line, then sessiond's `every session ended for shutdown`
-line, then pwrmgr's `sessions ended: ` line, then acpid's `sleep: entering S5, PM1a_CNT=` line
-appear, in that order, within a minute of the press, the `SHUTDOWN` event's reason is
-`guest-shutdown`, and QEMU exits on its own within 30 seconds;
+connection for QMP's `SHUTDOWN` event. It passes when pwrmgr's `power button: shutting down` line,
+then sessiond's `every session ended for shutdown` line, then pwrmgr's `sessions ended: ` line,
+then acpid's `sleep: entering S5, PM1a_CNT=` line appear, in that order, within a minute of the
+press, with acpid's `power button pressed` line anywhere before the last, the `SHUTDOWN` event's
+reason is `guest-shutdown`, and QEMU exits on its own within 30 seconds;
 [docs/testing.md](../docs/testing.md#power-button-shutdown-case) § Power button says what the
 press runs through. The QMP socket is `power-button.qmp` in the case's socket directory
 ([§ Cases](#cases)).

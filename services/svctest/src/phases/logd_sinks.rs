@@ -676,8 +676,7 @@ fn flush_answer(flush: u64, token: Option<u64>) -> Result<FlushAnswer, String>
         flush,
         &ipc::log_flush::request(token, ipc::log_flush::Flush::Barrier),
     )?;
-    FlushAnswer::decode(&reply)
-        .map_err(|status| format!("logd_flush: LOG_FLUSH refused ({status:#x})"))
+    FlushAnswer::take(&reply).map_err(|fault| format!("logd_flush: LOG_FLUSH: {fault}"))
 }
 
 /// Call `cap` with `msg`, bounded by the log client's bound, which logd,

@@ -63,8 +63,8 @@
 //! 15. [`fixtures`] right after [`startup`]: it reads the staged fixture
 //!     set, which every later phase that drives a fixture consults, and fails
 //!     the run before any of them when the image disagrees with it.
-//! 16. The `crashd_oom_hold` phase of [`crashd`] after [`swap_commit`]: it
-//!     fills memory until memmgr declines a fault crashd holds, so oomd stops
+//! 16. [`crashd_hold`] after [`swap_commit`]: two of its phases
+//!     fill memory until memmgr declines a fault crashd holds, so oomd stops
 //!     the `memhog` fixture, whose restart while the level reads `CRITICAL`
 //!     fails, as in item 12.
 //! 17. [`memory_objects::early`] right after [`memmgr`]'s phases: it seals
@@ -144,6 +144,7 @@ pub mod crash;
 pub mod crash_origin;
 pub mod crash_reports;
 pub mod crashd;
+pub mod crashd_hold;
 pub mod critical_creates;
 pub mod deadline;
 pub mod debugger;
@@ -425,7 +426,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(superpage::phases());
     out.extend_from_slice(swapd::phases());
     out.extend_from_slice(swap_commit::phases());
-    out.extend_from_slice(crashd::oom_hold());
+    out.extend_from_slice(crashd_hold::phases());
     out.extend_from_slice(drivers::phases());
     // Before logd_sinks, whose stopped serial driver stalls logd's serial sink
     // until its writer completes its write: a sender's lines past its share

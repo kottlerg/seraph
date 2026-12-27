@@ -59,7 +59,8 @@ terminal/
   resolve, a tracker thread that looks at the class again on each signal, and
   a generation per driver it resolves. A thread whose call on a
   driver fails waits up to a second for a newer one, then calls again; the
-  serial receive thread registers its notification with each new instance, and
+  serial receive thread opens the receive side of each new instance and registers its notification
+  there, and
   the sink starts its SGR parser again with a new framebuffer instance, which
   starts at the driver's default attributes. The terminal logs each driver it
   holds (`<class> driver at ordinal <n>`, under its `[terminal]` tag) and the first write that
@@ -148,14 +149,16 @@ and a further source would be just another producer.
 Driven host-side by `cargo xtask test terminal`, which boots with a QMP control
 socket and the GDB stub staged on the virtio-input driver, waits for the
 `terminal: READY for injection` marker, then exercises both input sources and a
-restart of the input driver in one boot: a keyboard round (key sequence
+restart of the input and of the serial driver in one boot: a keyboard round (key sequence
 injected through the real virtio-input driver over QMP), a serial round (the same
 sequence written to the guest UART via QEMU's bidirectional `-serial stdio`), an
 app round (lines on the serial line that launch a base app's command, name one
 `/commands` does not hold, and list the commands), and an input restart round
 (the host kills the virtio-input driver through the stub, the terminal must hold
 devmgr's restarted instance at ordinal 1, and the key sequence is injected
-again). Each round asserts the leader's output on the serial stream, and the
+again), and a serial restart round (the host kills the serial driver through QEMU's gdbstub, the
+terminal must hold its restarted instance, and the sequence is written to the guest UART again).
+Each round asserts the leader's output on the serial stream, and the
 keyboard, serial and restart rounds the echoed input too. It runs as a boot in the `usertest`
 cell. See
 [xtask/README.md](../../xtask/README.md#the-terminal-case) for the command and
@@ -172,7 +175,7 @@ cell. See
 | [services/sessiond/docs/ipc-interface.md](../../services/sessiond/docs/ipc-interface.md) | The labels the terminal opens its sessions with |
 | [docs/testing.md](../../docs/testing.md) | The `terminal` case's interactive input test |
 | [xtask/README.md](../../xtask/README.md) | `cargo xtask test terminal` and the devices `run` attaches |
-| [serial driver](../../services/drivers/serial/README.md) | `SERIAL_WRITE_BYTES`, `SERIAL_READ_BYTES`, `SERIAL_REGISTER_RX_NOTIFY` |
+| [serial driver](../../services/drivers/serial/README.md) | `SERIAL_WRITE_BYTES`, `SERIAL_OPEN_RECEIVE`, `SERIAL_READ_BYTES`, `SERIAL_REGISTER_RX_NOTIFY` |
 | [framebuffer driver](../../services/drivers/framebuffer/README.md) | `FB_WRITE_BYTES` and `FB_SET_ATTRS` |
 | [shared/ansi/README.md](../../shared/ansi/README.md) | SGR parser for the framebuffer path |
 

@@ -1119,7 +1119,9 @@ label has no row in. The owner receives on its own IPC buffer page and keeps
   the slot. The owner neither calls the asker nor waits on procmgr, so procmgr's own log calls,
   which the owner serves, never wait on an ask. logd spawns the asker beside the session thread,
   before the handover pull; with no such SEND, or when its notification or its thread cannot be
-  made, no slot is asked about and each reads unknown.
+  made, no slot is asked about and each reads unknown. A stop of the asker by a debugger interrupts
+  its wait, which it makes again. A wait that fails otherwise ends it: it tells the owner so, and
+  the slots it had not answered, and those made after, read unknown.
 - **Lent buffers.** A writer lends the owner a buffer for each of its calls: the owner copies the
   entry at the writer's cursor, the walk back before an emergency entry and the sink's settings
   into it, and the writer renders and writes the entry outside the owner (§ Output sinks). The
@@ -1448,8 +1450,9 @@ The owner asks for one too each time it has made `RESYNC_SLOTS` (128) slots sinc
    during the walk keeps its slot. A failed walk evicts nothing. The owner drains
    the death queue before it evicts, so a death posted by then is taken as one.
    procmgr posts a death after its teardown, once the process is out of its
-   table: a slot the resync evicted first takes the later death's exit reason,
-   and logd logs the `reclaim:` line beside the resync's.
+   table: a slot the resync evicted first, the process's or its crash
+   report's, takes the later death's exit reason, and logd logs the
+   `reclaim:` line beside the resync's.
 
 One walk runs at a time. A request for a resync while one is in flight marks
 another due, and it starts as soon as the current walk ends, so the deaths

@@ -1214,7 +1214,7 @@ struct Asks
     /// [`IDENTITY_ASKS`]; its room is reserved at start.
     queue: std::collections::VecDeque<internal::Ask>,
     /// The asker thread's notification; 0 when no asker runs
-    /// ([`spawn_asker`]).
+    /// ([`spawn_asker`], [`end_asks`]).
     note: u64,
 }
 
@@ -1401,8 +1401,9 @@ fn spawn_asker(procmgr_send: u64) -> u64
 
 /// The asker thread's loop: on each signal of `note`, take the queued asks
 /// from the owner, ask procmgr each on `procmgr_send`
-/// (`QUERY_SENDER_IDENTITY`), and hand each answer back to the owner. It
-/// ends when its wait fails; the slots asked after that stay pending.
+/// (`QUERY_SENDER_IDENTITY`), and hand each answer back to the owner. A wait
+/// a stop of the thread interrupts is waited again; one that fails otherwise
+/// ends the thread, which tells the owner so ([`internal::IDENTITY_END`]).
 fn run_asker(procmgr_send: u64, note: u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -1412,7 +1413,7 @@ fn run_asker(procmgr_send: u64, note: u64)
     }
     let mut asks: Vec<internal::Ask> = Vec::new();
     let _ = asks.try_reserve(IDENTITY_ASKS);
-    while syscall::notification_wait(note).is_ok()
+    while logd_codec::wait::uninterrupted(|| syscall::notification_wait(note)).is_ok()
     {
         *internal::ASKS.lender() = core::mem::take(&mut asks);
         let _ = internal::call_words(internal::IDENTITY_TAKE, &[]);
@@ -1425,6 +1426,17 @@ fn run_asker(procmgr_send: u64, note: u64)
         }
         asks.clear();
     }
+    let _ = internal::call_words(internal::IDENTITY_END, &[]);
+}
+
+/// The asker thread has ended: queue no further ask, so each slot made from
+/// here is unknown ([`ask_identity`]), and give up those not answered.
+fn end_asks(st: &mut LogdState)
+{
+    delete_caps(&[core::mem::take(&mut st.asks.note)]);
+    st.asks.queue.clear();
+    st.table.give_up_asks();
+    st.retain_own(LEVEL_WARN, b"identity asker ended: wait failed");
 }
 
 /// Ask procmgr on `procmgr_send` which app the process that held
@@ -1564,25 +1576,12 @@ fn evict(st: &mut LogdState, badge: u64, eviction: Eviction, cause: Cause)
     }
 }
 
-/// The badge of the live slot of the crash report of the process whose badge
-/// is `badge` (`ipc::log_labels::crash_report_badge`), which goes with the
-/// process's; `None` when it has none. Only a live slot is retired, so a
-/// death leaves the recent evictions (`EVICTED_BADGES`) to the badges that
-/// wrote: a crash report written after its process's death makes a slot the
-/// next resync evicts (`logd_codec::resync::resync_key`).
-fn crash_report_of(st: &LogdState, badge: u64) -> Option<u64>
-{
-    let report = ipc::log_labels::crash_report_badge(badge);
-    (logd_codec::resync::resync_key(report).is_some() && st.table.slots.contains_key(&report))
-        .then_some(report)
-}
-
 /// Non-blocking drain of the death event queue, run by the owner before each
 /// client's request and when the main thread finds the queue ready
 /// ([`internal::DRAIN_DEATHS`]). Each death event procmgr posts carries the
 /// exit reason and the dead process's full badge as the correlator
 /// (`syscall::DeathEvent`); the drain evicts the slot of exactly that badge,
-/// and the live slot of its crash report ([`crash_report_of`]), and logs
+/// and the slot of its crash report (`SlotTable::crash_report_of`), and logs
 /// each reclaim line.
 ///
 /// [`LogdState::deaths`] counts the takes since one last found the queue
@@ -1608,7 +1607,7 @@ fn drain_deaths(st: &mut LogdState, logd: &Logd)
             Eviction::Death { exit_reason },
             Cause::Death { exit_reason },
         );
-        if let Some(report) = crash_report_of(st, death.correlator)
+        if let Some(report) = st.table.crash_report_of(death.correlator)
         {
             evict(
                 st,
@@ -2035,6 +2034,11 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
             {
                 store_identity(&mut st.table, lent.0, lent.1.as_ref());
             }
+            0
+        }
+        InternalOp::IdentityEnd =>
+        {
+            end_asks(st);
             0
         }
         InternalOp::ResyncEvict =>

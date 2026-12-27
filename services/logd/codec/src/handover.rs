@@ -89,8 +89,11 @@ pub const DRAINING_FLUSH_RETRY_MS: u32 = 10;
 /// * `LOG_FLUSH`: the request's own refusal for one that does not decode, and
 ///   otherwise, before `drain_begun` (real-logd's first `HANDOVER_PULL` or
 ///   `HANDOVER_RELEASE`), `FLUSHED`, the answer that holds: init-logd
-///   writes each line it takes before it answers the sender, and holds no
-///   persistent store. Once the drain has begun real-logd may have opened its
+///   writes each line it takes, or leaves it off the console past its bounds
+///   ([handover-protocol.md](../../docs/handover-protocol.md) § Console
+///   budget), before it answers the sender, and holds no persistent store. So
+///   no line waits to be written, though a line left off never reached the
+///   console. Once the drain has begun real-logd may have opened its
 ///   sinks and its persistent store, which only it ends or reopens, so the
 ///   answer is `FLUSH_PENDING` with token 0, which no logd issues, and a
 ///   retry hint of [`DRAINING_FLUSH_RETRY_MS`]: the client asks again, for a
@@ -400,7 +403,7 @@ pub fn encode_done() -> IpcMessage
 /// would hold real-logd's start for ever without it; one that has exited has
 /// revoked every SEND on the handover endpoint, so a call to it fails at once.
 /// A tuning bound: it bounds no capacity. It is long enough that init-logd,
-/// which answers each call after the one message and the one read of the kernel
+/// which answers each call after the one message or the one read of the kernel
 /// log it may have in hand, answers within it on a loaded system; a call that
 /// runs out ends the drain as a failed call does
 /// ([handover-protocol.md](../../docs/handover-protocol.md) § Failure modes).
@@ -786,8 +789,9 @@ mod tests
         assert_eq!(reply_status(reply.label), QUERY_STALE);
     }
 
-    /// init-logd writes each line it takes before it answers, so a flush it
-    /// answers is flushed; a request logd refuses, it refuses the same way.
+    /// init-logd writes each line it takes, or leaves it off the console past
+    /// its bounds, before it answers, so no line waits when it answers a flush
+    /// flushed; a request logd refuses, it refuses the same way.
     #[test]
     fn init_logd_answers_an_authorised_flush_flushed()
     {

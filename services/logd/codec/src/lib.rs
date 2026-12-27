@@ -15,7 +15,7 @@
 //! bound, retry hint, backlog and drop line ([`sink`]); a device sink's
 //! settings and the recipe syntax that sets them ([`settings`]); the RFC
 //! 3339 wall time a sink shows and the text of logd's notice of the wall
-//! clock ([`wall`]);
+//! clock ([`wall`]); the wait of a thread a debugger may stop ([`wait`]);
 //! the level tag both log receivers render ([`level`]) and the console-line
 //! prefix both write ([`prefix`]); the stored form, instance numbering and
 //! label of a display name both apply ([`instance`]); how both write and
@@ -52,6 +52,7 @@ pub mod rfc5424;
 pub mod settings;
 pub mod sink;
 pub mod sink_open;
+pub mod wait;
 pub mod wall;
 
 #[cfg(any(test, kani, fuzzing))]

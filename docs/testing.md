@@ -3513,10 +3513,10 @@ path, a crate's slow harnesses fall together by chance: ipc's 96 harnesses, 4413
 run 49513072415, gave a largest shard of 406 s at 17 shards and 827 s at 18, and a few more
 harnesses could move either past 600 s. Dealt by weight, its 120 harnesses, 6495 s in `build-test`
 run 50116663585, took 312 to 400 s in 18 shards; its 132 harnesses, 7916 s in `kani-fuzz.yml` run
-50935159438, took 363 to 439 s in 20 shards; its 186 harnesses, 9906 s in the newest `kani-fuzz.yml`
-runs that proved each (52101495159, 52127907292 and 52134516095), take 307 to 449 s in 26 shards,
-which leaves about 1790 s of new harnesses before its mean shard reaches 450 s. Every run closes
-with each harness's time and each crate's sum, a shard job's labelled with its shard
+50935159438, took 363 to 439 s in 20 shards; its 186 harnesses, 9906 s by the newest closing report
+that gives each, of `kani-fuzz.yml` runs 52101495159, 52127907292 and 52134516095, take 307 to 449 s
+in 26 shards, which leaves about 1790 s of new harnesses before its mean shard reaches 450 s. Every
+run closes with each harness's time and each crate's sum, a shard job's labelled with its shard
 (`<package> k/n`), so a split crate's sum is the total over its shard jobs, and names each harness
 of a split crate whose time lies past twice its weight or under half of it, by at least 30 s
 (`WEIGHT_SLACK_SECS`), or that took 60 s or more with no weight. The sums and those names keep the

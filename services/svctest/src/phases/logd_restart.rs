@@ -84,30 +84,35 @@
 //! svcmgr writes once it reads the instance's gate bit, so the instance serves
 //! ([`serves_within`], which allocates nothing and writes no log line). The
 //! window ends only then (`super::oom::critical_window`): `stopsrc`'s gate
-//! holds every act of oomd's off the fixture until svctest withdraws it, and
-//! svctest stops the fixture itself when no oomd stops it. The restart thus
-//! comes before the stop within [`SERVE_BOUND`] of the kill, however long
-//! crashd's report of the fault takes, which logd's death reaches svcmgr only
-//! after (its `FAULT_BOUND`, 2 s, `services/crashd/docs/operation.md`
-//! § Bounds). oomd's own stop, its grace after the level reads `CRITICAL`,
-//! would race that report: a stop svcmgr served first would let the level fall
-//! before the restart. A wait that ends without the instance serving
-//! ends the window too, and the phase fails once the level has fallen. The
-//! bound leaves the log sink's memory wait, which counts its retries at
-//! `CRITICAL` too and leaves logd down once they are spent
+//! holds every act of oomd's off the fixture until svctest withdraws it, but
+//! for one case (below), and svctest stops the fixture itself when no oomd
+//! stops it. The restart thus comes before the stop within [`SERVE_BOUND`] of
+//! the kill, however long crashd's report of the fault takes, which logd's
+//! death reaches svcmgr only after (its `FAULT_BOUND`, 2 s,
+//! `services/crashd/docs/operation.md` § Bounds). oomd's own stop, its grace
+//! after the level reads `CRITICAL`, would race that report: a stop svcmgr
+//! served first would let the level fall before the restart. The case is a
+//! restart that takes svcmgr 2 s or more, as one at critical memory can: oomd's
+//! request for svcmgr's stop sources then runs out, and oomd passes over
+//! `stopsrc` and stops the fixture itself, once svcmgr, the restart made,
+//! answers again. A wait that ends without the instance serving ends the window
+//! too, and the phase fails once the level has fallen. The bound leaves the log
+//! sink's memory wait, which counts its retries at `CRITICAL` too and leaves
+//! logd down once they are spent
 //! (`svcmgr_defs::memory_wait::LOG_SINK_RETRY_LIMIT`), [`RETRIES_IN_HAND`]
 //! retries for a restart once the level has fallen.
 //!
-//! Once the level has fallen, the phase requires the new instance's history to
-//! hold svcmgr's line for its stop of the fixture, stamped no earlier than the
-//! time the phase saw the instance serve, inside the window. svcmgr writes the
-//! stop line once procmgr has destroyed the fixture, which frees the memory,
-//! so the stamp shows that the restart was made before the destroy. The line's
-//! presence does not: svcmgr's log sender keeps a line it logged while no logd
-//! received and sends it to the new instance (`services/svcmgr/README.md` §
-//! Log sender), as every process with a log sender does. Such a line is
-//! stamped at most when the instance received it, which is before the phase
-//! saw svcmgr's later lines in the history ([`serves_within`]). A create of
+//! The phase checks that order inside the window: as soon as procmgr lists the
+//! next instance ([`created_within`]), the instance of the fixture that filled
+//! memory must still answer that it holds its pages (`super::oom::Hog::holds`).
+//! svcmgr stops the fixture by procmgr's destroy of it, which ends it and frees
+//! the memory, so an answer after the create shows the restart made before the
+//! destroy, whoever asks for the stop. No line of svcmgr's shows it: its log
+//! sender keeps a line it logged while no logd received and sends it to the new
+//! instance (`services/svcmgr/README.md` § Log sender), and a queued line's
+//! stamp is late by the time its own call waits. Once the level has fallen, the
+//! phase requires the new instance's history to hold svcmgr's line for its stop
+//! of the fixture, stamped after the kill, whose stamp it reports. A create of
 //! the next instance that fails in any way, procmgr's refusal for want of
 //! memory or any other failure, moves logd's restart into the log sink's
 //! memory wait (`svcmgr_defs::memory_wait`), whose timed retry at `CRITICAL`
@@ -272,18 +277,20 @@ pub fn logd_reserve_phase(caps: &Caps)
     require_reserve(flags, phase, "the running");
     let mut creates = super::critical_creates::Checks::prepare(phase, authority);
     let suspender = Suspender::new(phase);
+    let memhog = super::oom::Hog::find(phase);
     let mut killed_us = 0;
+    let mut held = false;
     let mut served = false;
-    let mut served_us = 0;
     super::oom::critical_window(caps, up, phase, || {
         creates.cold_walks();
         creates.creates();
         killed_us = super::oom::elapsed_us();
         fault_main(&suspender, &threads, phase);
         creates.fault_worker(ms_left(killed_us));
+        held = created_within(authority, killed, killed_us) && memhog.holds(ms_left(killed_us));
         served = serves_within(caps.logd_query, killed_us);
-        served_us = super::oom::elapsed_us();
     });
+    drop(memhog);
     // The level has fallen, so memhog has been stopped by now.
     let fallen_us = super::oom::elapsed_us();
     for cap in threads
@@ -311,10 +318,11 @@ pub fn logd_reserve_phase(caps: &Caps)
             )
         });
     assert!(
-        stopped_us >= served_us,
-        "{phase}: svcmgr's stop of memhog is stamped {stopped_us} us, before logd's next instance, \
-         created at {created_us} us, was seen serving at {served_us} us, so the restart was not \
-         made while memory was critical (the level read fallen by {fallen_us} us)"
+        held,
+        "{phase}: memhog no longer held its pages once procmgr listed logd's next instance, \
+         created at {created_us} us, so the restart was not made while memory was critical \
+         (svcmgr's stop of memhog is stamped {stopped_us} us, and the level read fallen by \
+         {fallen_us} us)"
     );
     let next = super::crash::badge_named(authority, LOGD_NAME)
         .filter(|&badge| badge != killed)
@@ -922,6 +930,72 @@ fn ms_left(killed_us: u64) -> u32
 {
     let left_ms = serve_deadline_us(killed_us).saturating_sub(super::oom::elapsed_us()) / 1000;
     u32::try_from(left_ms.max(1)).unwrap_or(u32::MAX)
+}
+
+/// Whether procmgr, asked through `authority` every [`POLL_INTERVAL`] until
+/// [`SERVE_BOUND`] after `killed_us`, comes to list a logd other than `killed`:
+/// the next instance, which a create lists before it replies. It asks at least
+/// once, and an ask not answered within the time left is one that lists none.
+/// Allocates nothing and writes no log line, as [`serves_within`].
+fn created_within(authority: u64, killed: u64, killed_us: u64) -> bool
+{
+    loop
+    {
+        if lists_next(authority, killed, killed_us)
+        {
+            return true;
+        }
+        if super::oom::elapsed_us() >= serve_deadline_us(killed_us)
+        {
+            return false;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// One walk of `LIST_PROCESSES` for [`created_within`].
+fn lists_next(authority: u64, killed: u64, killed_us: u64) -> bool
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let mut cursor: Option<u64> = None;
+    loop
+    {
+        let msg = IpcMessage::builder(procmgr_labels::LIST_PROCESSES)
+            .word(0, u64::from(cursor.is_some()))
+            .word(1, cursor.unwrap_or(0))
+            .build();
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        let reply = unsafe { ipc::ipc_call_timeout(authority, &msg, ipc_buf, ms_left(killed_us)) };
+        let Ok(reply) = reply
+        else
+        {
+            return false;
+        };
+        if reply.label != procmgr_errors::SUCCESS
+        {
+            return false;
+        }
+        let words = reply.words();
+        let count = usize::try_from(words.first().copied().unwrap_or(0)).unwrap_or(0);
+        let mut name = [0u8; ipc::svcmgr_labels::NAME_MAX];
+        for index in 0..count
+        {
+            let Some((badge, len)) = procmgr_labels::unpack_list_entry(words, index, &mut name)
+            else
+            {
+                return false;
+            };
+            if badge != killed && name.get(..len) == Some(LOGD_NAME)
+            {
+                return true;
+            }
+            cursor = Some(badge);
+        }
+        if count < procmgr_labels::LIST_PROCESSES_PAGE
+        {
+            return false;
+        }
+    }
 }
 
 /// Whether logd's history, read through `query` every [`POLL_INTERVAL`]

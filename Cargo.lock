@@ -1158,6 +1158,7 @@ dependencies = [
  "shmem",
  "syscall",
  "syscall-abi",
+ "unnamed-files",
 ]
 
 [[package]]
@@ -1275,6 +1276,7 @@ dependencies = [
  "svcmgr-endowment",
  "syscall",
  "syscall-abi",
+ "unnamed-files",
 ]
 
 [[package]]
@@ -1487,6 +1489,10 @@ dependencies = [
  "syscall",
  "syscall-abi",
 ]
+
+[[package]]
+name = "unnamed-files"
+version = "0.1.7"
 
 [[package]]
 name = "uptime"

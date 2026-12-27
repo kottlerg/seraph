@@ -36,6 +36,7 @@ pub mod mm;
 pub mod notification;
 pub mod pstore;
 pub mod retype;
+pub mod sent_children;
 pub mod sole_reference;
 pub mod sysinfo;
 pub mod teardown_windows;
@@ -319,16 +320,12 @@ pub fn run_all(ctx: &TestContext)
         cap_batches::revoke_takes_interrupts(ctx)
     );
     run_test!(
-        "cap_batches::delete_reparent_takes_interrupts",
-        cap_batches::delete_reparent_takes_interrupts(ctx)
-    );
-    run_test!(
-        "cap_batches::move_takes_interrupts",
-        cap_batches::move_takes_interrupts(ctx)
-    );
-    run_test!(
         "cap_batches::cspace_drain_takes_interrupts",
         cap_batches::cspace_drain_takes_interrupts(ctx)
+    );
+    run_test!(
+        "sent_children::cost_their_receiver_nothing",
+        sent_children::cost_their_receiver_nothing(ctx)
     );
     run_test!(
         "latency::judgement_separates_masking_from_a_held_probe",
@@ -753,6 +750,10 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "sole_reference::leftover_posts_while_their_cpu_stays_in_the_kernel",
         sole_reference::leftover_posts_while_their_cpu_stays_in_the_kernel(ctx)
+    );
+    run_test!(
+        "sole_reference::stay_late_polls_use_up_no_attempt",
+        sole_reference::stay_late_polls_use_up_no_attempt(ctx)
     );
     run_test!(
         "sole_reference::stay_source_funds_its_largest_pool",

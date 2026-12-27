@@ -385,9 +385,8 @@ pub enum SyscallError
     /// its blocked syscall. `SYS_ASPACE_HOLD` also returns it when a hold of
     /// its caller's own space reaches the caller while it waits (the hold it
     /// asked for is undone).
-    /// Batched capability operations (revoke, delete, move) also return it at
-    /// their liveness backstop; each syscall's entry in
-    /// core/kernel/docs/syscalls.md gives the state the backstop leaves.
+    /// `SYS_CAP_REVOKE` also returns it at its liveness backstop, and its entry
+    /// in core/kernel/docs/syscalls.md gives the state the backstop leaves.
     Interrupted = -16,
     /// A structural per-object ceiling was reached (e.g. a `CSpace`'s
     /// directory is full, or the object a new capability or a retype would
@@ -469,26 +468,20 @@ otherwise. No arbitrary user pointer is dereferenced (see
 **Capability requirement:** `endpoint_cap` must have Send rights, plus Grant
 when the message carries capabilities.
 
-**Errors:** `InvalidCapability` (also: a cap slot is stale or Null),
-`InsufficientRights`, `InvalidArgument` (the label is `FAULT_LABEL`, which is checked first; a cap
-slot repeated in one message; or `data_count` above `MSG_REGS_DATA_MAX` or `cap_count` > 0 from a
-thread with no IPC buffer page;
-a `data_count` or `cap_count` above its maximum is clamped, not refused),
-`InvalidAddress` (registered IPC buffer page unmapped), `InvalidState` (a cap
-slot is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
-transfer), `QuotaExceeded` (a cap's object has its reference count at its 2^30
+**Errors:** `InvalidCapability` (also: a cap slot is stale or Null), `InsufficientRights`,
+`InvalidArgument` (the label is `FAULT_LABEL`, which is checked first; a cap slot repeated in one
+message; or `data_count` above `MSG_REGS_DATA_MAX` or `cap_count` > 0 from a thread with no IPC
+buffer page; a `data_count` or `cap_count` above its maximum is clamped, not refused),
+`InvalidAddress` (registered IPC buffer page unmapped), `InvalidState` (a cap slot is pinned by an
+in-flight `SYS_CAP_REVOKE`), `QuotaExceeded` (a cap's object has its reference count at its 2^30
 ceiling), `NoReceiver` (no capability with the Receive right on the endpoint exists when the call
 begins, or the last one goes while the call is queued and not yet received), `Interrupted` (the call
 was cancelled while blocked, including by the receiving thread receiving again before it replied;
 see `SYS_IPC_RECV`), `WouldBlock` (the timeout elapsed before the reply). Cap-slot problems are
 rejected before the caller blocks; a refusal that arises only afterwards degrades to delivery with
 zero caps (the caller keeps its capabilities; see [ipc-design.md](../../../docs/ipc-design.md) §
-Message Format). A capability whose derived children take more than one lock hold to migrate is
-moved in batches after the message commits (see [capability-internals.md](capability-internals.md) §
-Move); if an ancestor's revoke frees it meanwhile it arrives as handle 0 (the permanently null
-slot), as it does when the receiver's CSpace is torn down meanwhile — the sender then keeps it; if a
-concurrent deriver keeps its child list growing past the batch backstop it arrives live while the
-sender's slot survives as its derivation parent.
+Message Format). What was derived from a capability moves with it, at no cost that grows with the
+number of derivations (see [capability-internals.md](capability-internals.md) § Move).
 
 ---
 
@@ -535,7 +528,7 @@ cap block.
 stale), `InvalidArgument` (a cap slot repeated in one reply, or `data_count` above
 `MSG_REGS_DATA_MAX` or `cap_count` > 0 from a thread with no IPC buffer page), `InvalidAddress`
 (registered IPC buffer page unmapped), `InvalidState` (a reply cap slot is
-pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability transfer),
+pinned by an in-flight `SYS_CAP_REVOKE`),
 `QuotaExceeded` (caller's CSpace
 directory structurally full for reply cap transfer, or a transferred cap's object has its
 reference count at its 2^30 ceiling), `OutOfMemory`
@@ -606,6 +599,9 @@ blocked in an upcall delivery has its upcall dropped and resumes
 The binding is therefore never overwritten ([ipc-design.md](../../../docs/ipc-design.md) § The
 Call/Reply Model).
 
+When the message was queued, the receive moves the capabilities it carries. Each costs the receiving
+thread the same whatever its sender derived from it, as § `SYS_CAP_MOVE` says.
+
 For a call, the badge is the value attached to the sender's endpoint capability via
 `SYS_CAP_DERIVE`; it identifies the caller without a forgeable PID. For a
 kernel-synthesized fault message (`FAULT_LABEL`), the badge is the one attached to the
@@ -627,11 +623,11 @@ capability with the Receive right on the endpoint went during the receive, in an
 endpoint, `endpoint_cap` or another, was deleted, revoked or moved during the receive and others are
 left: [ipc-design.md](../../../docs/ipc-design.md) § Endpoints), `WouldBlock` (a try-once found no
 caller, or a bounded wait elapsed). If an already-queued sender's cap transfer is refused (a source
-slot went stale or is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability
-transfer, a cap's object has its reference count at its 2^30 ceiling, or the server's CSpace cannot
-supply the destination slots, which the pre-park grow makes unlikely but does not reserve), the
-message is still delivered — with zero caps; the sender keeps its capabilities (see
-[ipc-design.md](../../../docs/ipc-design.md) § Message Format and § Receive-Failure Policy).
+slot went stale or is pinned by an in-flight `SYS_CAP_REVOKE`, a cap's object has its reference
+count at its 2^30 ceiling, or the server's CSpace cannot supply the destination slots, which the
+pre-park grow makes unlikely but does not reserve), the message is still delivered — with zero caps;
+the sender keeps its capabilities (see [ipc-design.md](../../../docs/ipc-design.md) § Message Format
+and § Receive-Failure Policy).
 
 ---
 
@@ -940,8 +936,7 @@ rights are the creation rights above, not narrowed by the anchor's. The anchor i
 anything is carved, so a stale, null, or non-Endpoint anchor fails with `InvalidCapability` and
 debits nothing. It is revalidated under the derivation lock before the new slot is linked beneath
 it, as `SYS_CAP_DERIVE` revalidates its source: an anchor freed meanwhile fails with
-`InvalidCapability`, and one with a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, or an IPC capability
-transfer in flight with `InvalidState`.
+`InvalidCapability`, and one with a `SYS_CAP_REVOKE` in flight with `InvalidState`.
 
 Only an endpoint or a notification is created beneath an anchor. The revoke that frees the object
 may be another process's, which pays for its teardown, and these two are the types whose teardown
@@ -955,8 +950,8 @@ Endpoint capability, of any rights.
 **Errors:** `InvalidArgument` (`object_type` is none of the table's, an argument the type does not
 use is non-zero, `size`, the full register, is outside the type's range, or `observers` exceeds
 `EVENT_QUEUE_MAX_CAPACITY`), `InvalidCapability` (`memory_cap` invalid, or a non-zero `anchor`
-stale, null, not an Endpoint, or freed meanwhile), `InvalidState` (a `SYS_CAP_REVOKE`, a
-`SYS_CAP_MOVE`, or an IPC capability transfer is in flight on the anchor), `InsufficientRights`
+stale, null, not an Endpoint, or freed meanwhile), `InvalidState` (a `SYS_CAP_REVOKE` is in
+flight on the anchor), `InsufficientRights`
 (`memory_cap` lacks Retype), `OutOfMemory` (Memory cap region or slot-page pool exhausted, or, for a
 CSpace, every id of the kernel's `CSpace` registry live, which the registry's one id per DRAM page
 puts past the memory that pays for the `CSpace`s; see
@@ -1111,8 +1106,8 @@ band references a fresh object holding that band.
 The source is revalidated under the derivation lock before the new slot is
 linked beneath it (see [capability-internals.md](capability-internals.md)
 § Global Derivation Lock): a source a concurrent delete, move, or revoke freed
-meanwhile fails with `InvalidCapability`, and one with a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, or
-an IPC capability transfer in flight with `InvalidState`, rather than leaving the new capability an
+meanwhile fails with `InvalidCapability`, and one with a `SYS_CAP_REVOKE` in flight with
+`InvalidState`, rather than leaving the new capability an
 unlinked derivation root.
 
 **Capability requirements:** `source_cap` (any non-null capability; no right is checked);
@@ -1122,10 +1117,9 @@ unlinked derivation root.
 CSpace, or the source freed meanwhile), `InsufficientRights` (`dst_cspace_cap` lacks Insert),
 `InvalidArgument` (a non-zero `badge` with a source already badged; a range on a type that has none,
 one that is not page-aligned for `Mmio`, one that does not lie in the source's, or a non-zero
-`offset` with `length` 0), `InvalidState` (a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, or an IPC
-capability transfer is in flight on the source), `OutOfMemory` (the receiving CSpace's slot-page
-pool is exhausted, or cannot back the fresh object; see
-[capability-internals.md](capability-internals.md) § Body Arena), `QuotaExceeded` (the receiving
+`offset` with `length` 0), `InvalidState` (a `SYS_CAP_REVOKE` is in flight on the source),
+`OutOfMemory` (the receiving CSpace's slot-page pool is exhausted, or cannot back the fresh object;
+see [capability-internals.md](capability-internals.md) § Body Arena), `QuotaExceeded` (the receiving
 CSpace's directory is structurally full; for an `Mmio`, `IoPort`, or `Interrupt` source, its lineage
 already has `RANGE_COPY_LIMIT` (2^31 - 1) live objects; for any other source, the object's reference
 count is at its 2^30 ceiling).
@@ -1139,23 +1133,9 @@ own). Transfer semantics: the source slot is cleared; the destination inherits
 the source's derivation position, including every capability derived from it.
 A derivation instead leaves the source where it is (§ `SYS_CAP_DERIVE`).
 
-The derived children are re-linked under the destination in batches with the
-derivation lock released between them (a slot can have arbitrarily many
-children; see [capability-internals.md](capability-internals.md) § Move).
-Between batches both slots are pinned exactly as a `SYS_CAP_REVOKE` root is, so
-the operations listed under `SYS_CAP_REVOKE` refuse them with `InvalidState`; a
-`SYS_CAP_REVOKE` on an ancestor still reaches every node. A concurrent deriver
-extending the child list faster than it is moved returns `Interrupted`, leaving
-the capability live in both slots with the destination a derived child of the
-source — a `SYS_CAP_REVOKE` on the source reclaims it, so nothing is left
-outside the caller's reach. A CSpace whose teardown drain has begun is draining,
-and the move treats it as gone (see
-[capability-internals.md](capability-internals.md) § Teardown Drain). When the
-destination CSpace dies, the move fails with `InvalidState`: the source keeps
-the capability and every child, the drain re-linking the migrated children under
-the source. When the source CSpace dies, the move completes where it stands, and
-the drain re-links the destination and the source's unmigrated children under
-the source's parent.
+The move is one step under the derivation lock, whatever was derived from the capability: no other
+call sees it half done, and it leaves a concurrent `SYS_CAP_REVOKE` on an ancestor its whole reach
+(see [capability-internals.md](capability-internals.md) § Move).
 
 Moving a capability with the Receive right on an endpoint ends the receives waiting on that
 endpoint, as `SYS_CAP_DELETE` describes, before the call returns; so does its transfer in a message,
@@ -1174,14 +1154,12 @@ before the syscall that made the transfer returns. The right is not lost, so the
 
 **Capability requirements:** `src_cap` (any), `dst_cspace_cap` (Insert).
 
-**Errors:** `InvalidCapability` (also: an ancestor's revoke freed the
-capability while the move was in flight), `InsufficientRights` (dst CSpace
+**Errors:** `InvalidCapability` (also: a concurrent delete, move, or revoke freed the
+capability first), `InsufficientRights` (dst CSpace
 lacks Insert), `OutOfMemory` (slot-page pool exhausted), `QuotaExceeded` (dst CSpace directory
 structurally full, or the object's reference count is at its 2^30 ceiling: the destination takes
-its reference before the source releases its own), `InvalidState` (a `SYS_CAP_REVOKE`, another
-`SYS_CAP_MOVE`, or an IPC capability transfer is in flight on the source slot; or
-the destination slot was freed while the move was in flight — the source keeps the capability),
-`Interrupted` (liveness backstop, per above).
+its reference before the source releases its own), `InvalidState` (a `SYS_CAP_REVOKE` is in flight
+on the source slot). The source keeps the capability on an error.
 
 ---
 
@@ -1387,18 +1365,17 @@ on a halted CPU. While the revoke is in flight, `SYS_CAP_DELETE`, `SYS_CAP_MOVE`
 `SYS_CAP_DERIVE`, `SYS_CAP_CREATE` naming it as its anchor, `SYS_MEMORY_SPLIT`,
 `SYS_MEMORY_MERGE`, `SYS_IRQ_MSG_ALLOC` naming it as its
 authority, and a further `SYS_CAP_REVOKE` on the target slot (and IPC transfer of it) are refused
-with `InvalidState`. A `SYS_CAP_MOVE` or IPC transfer in flight pins its source and destination
-slots the same way (see
+with `InvalidState` (see
 [capability-internals.md](capability-internals.md) § Revocation Algorithm).
 
 Revoking a capability with the Receive right on an endpoint ends the receives waiting on that
 endpoint, as `SYS_CAP_DELETE` describes, before the call returns.
 
-**Errors:** `InvalidCapability`; `InvalidState` (another revoke, a move, or an IPC
-capability transfer is already in flight on this slot, or a corrupted derivation
-link was found — the revoke is incomplete and the dangling chain was cut); `Interrupted` (liveness
-backstop, after `MAX_REVOKE_BATCHES` batches: the subtree was larger than they cover, or concurrent
-derivation kept extending it — everything revoked so far stays revoked; retry to continue).
+**Errors:** `InvalidCapability`; `InvalidState` (another revoke is already in flight on this slot,
+or a corrupted derivation link was found — the revoke is incomplete and the dangling chain was cut);
+`Interrupted` (liveness backstop, after `MAX_REVOKE_BATCHES` batches: the subtree was larger than
+they cover, or concurrent derivation kept extending it — everything revoked so far stays revoked;
+retry to continue).
 
 ---
 
@@ -1457,23 +1434,15 @@ place: a thread may not delete any capability to its **own running**
 `Thread` object, last reference or not (always an aliased/stale-cap bug — deleting
 the last one would tear the calling thread down mid-syscall; the object is reclaimed
 normally when a different thread later releases it), and a slot with a
-`SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability transfer
-in flight may not be deleted until that operation completes.
+`SYS_CAP_REVOKE` in flight may not be deleted until that revoke completes.
 
 Capabilities derived from the deleted slot are re-linked under its own derivation parent, so
-they stay revocable from above (see
-[capability-internals.md](capability-internals.md) § Revocation Algorithm). That re-linking runs
-in batches with the derivation lock released between them (a slot can have arbitrarily many
-children); between batches the slot stays live with its remaining children still under it. A
-`SYS_CAP_REVOKE` that starts on the slot between batches stops the delete with `InvalidState`
-(children already moved stay under the parent — still inside every ancestor's subtree); a
+they stay revocable from above, at a cost that does not depend on their number (see
+[capability-internals.md](capability-internals.md) § Structure). A
 concurrent delete or move of the same slot that frees it first makes this call return 0 (the
-generation no longer matches; nothing is released). A concurrent deriver extending the child
-list faster than one batch per hold returns `Interrupted`; a retry continues from the remaining
-children.
+generation no longer matches; nothing is released).
 
-**Errors:** `InvalidCapability`; `InvalidState` (per above); `Interrupted`
-(concurrent re-derivation backstop).
+**Errors:** `InvalidCapability`; `InvalidState` (per above).
 
 ---
 
@@ -1847,25 +1816,24 @@ The parent's `size` shrinks to `split_offset`. The carved length moves from the 
 where both stay zero. The object decides, not the rights of `memory_cap`: a capability narrowed
 without `RETYPE` can name an object that others retyped, whose ledger the split must still keep
 equal to its size less its live retypes. The tail inherits the parent's rights and ownership flag
-and is linked as a derivation sibling of the parent (a child of the parent's derivation parent; a
-root when the parent is one). Live retypes against the parent always sit below its bump offset, so
-the tail is virgin.
+and is a derivation root, as the parent is: a Memory object that one slot alone names has no
+derivation relative ([capability-internals.md](capability-internals.md) § Structure). Live retypes
+against the parent always sit below its bump offset, so the tail is virgin.
 
 A Memory object is split only through the one capability slot that names it. A derivation or
 copy of a Memory cap names the source's object, so shrinking that object in place would shrink
 what every other slot naming it reaches; the call refuses `memory_cap` while any other slot, in
 any `CSpace`, names its object: a derivation parent, a sibling, a child, or a slot that still
 shares the object once the derivation edge between them is gone (deleting a parentless root
-leaves its children as unlinked roots). The kernel counts the slots that name each Memory object
+leaves its children without a parent). The kernel counts the slots that name each Memory object
 (`MemoryObject::slot_count`, exact under the derivation lock the call holds). Retype leases,
 donations, and other syscalls' pins are not slots and do not refuse the split.
 
 The parent is revalidated under the derivation lock before its object is
-touched and the tail is linked beside it (see
+touched and the tail is inserted (see
 [capability-internals.md](capability-internals.md) § Global Derivation Lock): a
 parent a concurrent delete freed meanwhile fails with `InvalidCapability`, and
-one with a `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability transfer in flight
-with `InvalidState`.
+one with a `SYS_CAP_REVOKE` in flight with `InvalidState`.
 
 **Capability requirement:** `memory_cap` must have Map rights.
 
@@ -1944,7 +1912,7 @@ capability is consumed and its slot freed.
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
-The two capabilities must be derivation siblings with identical rights, be physically
+The two capabilities must have identical rights, be physically
 contiguous (`parent.base + parent.size == tail.base`), and the tail must be virgin
 (no live retypes: its retype bump cursor is at its base and its `available_bytes` is what a
 split of the parent would give it, its size, or zero when the parent was minted without
@@ -1961,14 +1929,13 @@ the parent's cursor.
 **Capability requirements:** `parent_cap` (Map), `tail_cap` (Map); rights must match.
 
 Both capabilities are revalidated under the derivation lock before either
-object is touched and the tail is unlinked and freed (see
+object is touched and the tail is freed (see
 [capability-internals.md](capability-internals.md) § Global Derivation Lock): a
 cap a concurrent delete freed meanwhile fails with `InvalidCapability`, and one
-with a `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, or IPC capability transfer in flight with
-`InvalidState`.
+with a `SYS_CAP_REVOKE` in flight with `InvalidState`.
 
 **Errors:** `InvalidArgument` (same slot/object, rights mismatch, ownership-flag
-mismatch, not contiguous, tail not virgin, not siblings, or another slot names either
+mismatch, not contiguous, tail not virgin, or another slot names either
 object),
 `InvalidCapability`,
 `InvalidState` (per above), `InsufficientRights` (either cap lacks Map).
@@ -3229,7 +3196,7 @@ not carry it.
 `InsufficientRights` (it lacks Mint), `QuotaExceeded` (no CPU a message can reach has a free slot;
 or the caller's `CSpace` directory is structurally full), `OutOfMemory` (the caller's `CSpace` pool
 cannot fund the capability's body or slot; a refill cures it), `InvalidState` (the authority's slot
-is held by an in-flight revoke, move, or transfer). Nothing changes on an error.
+is held by an in-flight revoke). Nothing changes on an error.
 
 ---
 
@@ -4108,21 +4075,20 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
 
 ## Atomicity and Preemption Guarantees
 
-- **Capability transfer is all-or-nothing at commit.** Either every capability's
-  move begins with the message or none does. A refusal that arises after the sender
-  blocked delivers the message with zero capabilities, and the sender keeps them (see
-  [ipc-design.md](../../../docs/ipc-design.md) § Message Format). The per-capability
-  outcomes of a move batched after commit are specified in
-  [capability-internals.md](capability-internals.md) § Move.
+- **Capability transfer is all-or-nothing at commit.** Either every capability
+  moves with the message, in one step under the derivation lock, or none does (see
+  [capability-internals.md](capability-internals.md) § Move). A refusal that arises after the
+  sender blocked delivers the message with zero capabilities, and the sender keeps them (see
+  [ipc-design.md](../../../docs/ipc-design.md) § Message Format).
 
 - **Capability operations complete before a successful return.** Derivation, deletion, and
-  revocation each complete fully before the syscall returns success; the `Interrupted` and
-  `InvalidState` returns of `SYS_CAP_DELETE` and `SYS_CAP_REVOKE` leave the work partially
-  done (see those sections). A revocation that affects capabilities in other processes
-  completes before `SYS_CAP_REVOKE` returns success; a large revocation proceeds in bounded
-  batches, so other CPUs can observe not-yet-revoked descendants (still usable) mid-syscall —
-  the fully revoked state is guaranteed only at a successful return (see
-  [capability-internals.md](capability-internals.md) § Revocation Algorithm).
+  revocation each complete fully before the syscall returns success. A refused derivation, move or
+  deletion changes nothing; the `Interrupted` return of `SYS_CAP_REVOKE`, and its `InvalidState`
+  return for a corrupted derivation link, leave the work partially done (see § `SYS_CAP_REVOKE`). A
+  revocation that affects capabilities in other processes completes before `SYS_CAP_REVOKE` returns
+  success; a large revocation proceeds in bounded batches, so other CPUs can observe not-yet-revoked
+  descendants (still usable) mid-syscall — the fully revoked state is guaranteed only at a
+  successful return (see [capability-internals.md](capability-internals.md) § Revocation Algorithm).
 
 - **Memory mapping operations are atomic with respect to the address space.** After
   `SYS_MEM_MAP`, `SYS_MEM_UNMAP`, or `SYS_MEM_PROTECT` returns, every CPU observes the

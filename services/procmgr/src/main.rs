@@ -1610,9 +1610,9 @@ fn derive_attach_page(
 /// Handle `DECLARE_NO_DEBUG` from the process `badge` names, on its own
 /// procmgr cap. First have memmgr mark it no-lend (`process::mark_no_lend`),
 /// outside the table lock, as for `MAKE_RESIDENT`: memmgr declines the
-/// restore of a lent chunk with code 11, which only the crash binding the
-/// declaration removes would serve, so the mark comes before the unbinding,
-/// and a failed mark fails the declaration with nothing removed. A process
+/// restore of a lent chunk with code 11, which would end the crash service, or
+/// hold a process it waits on, so the mark comes before the unbinding, and a
+/// failed mark fails the declaration with nothing removed. A process
 /// created while memmgr was unwired (memmgr badge 0) has no memmgr record,
 /// lends nothing and takes no mark. Then, under the lock, mark it undebuggable, delete the debugger
 /// watch an attach left, unbind its main thread and every thread it

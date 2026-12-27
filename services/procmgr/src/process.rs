@@ -3693,9 +3693,9 @@ pub fn create_process_from_bytes(
 
     // A restored child its checkpoint declared undebuggable is marked no-lend
     // before its entry's insert, as `DECLARE_NO_DEBUG` marks a declarer
-    // (`mark_no_lend`): no crash service holds memmgr's code-11 decline of a
-    // lent chunk's restore for it (docs/checkpoint-restore.md § Restore
-    // creation). The guards release every resource on a failed mark.
+    // (`mark_no_lend`), so that no restore of a lent chunk of it is declined
+    // with code 11 (docs/checkpoint-restore.md § Restore creation). The guards
+    // release every resource on a failed mark.
     if restore.is_some_and(|source| {
         source.layout().checkpoint.declarations & ipc::procmgr_snapshot::CHECKPOINT_NO_DEBUG != 0
     }) && mark_no_lend(universals.self_memmgr_ep, universals.memmgr_badge, ipc_buf)
@@ -4757,9 +4757,10 @@ pub fn make_resident(
 /// Have memmgr mark the process its badge `memmgr_badge` names no-lend
 /// (`memmgr_labels::MARK_NO_LEND`), so no eviction lends a chunk of it to a
 /// short committed draw and none of it stays lent: memmgr declines the
-/// restore of a lent chunk with code 11, which no crash service holds for a
-/// process that declared itself undebuggable, at its declaration and at the
-/// restore of a checkpoint that declared it. memmgr unlends a bounded number
+/// restore of a lent chunk with code 11, which would end the crash service, or
+/// hold a process it waits on. Asked for a process that declared itself
+/// undebuggable, at its declaration and at the restore of a checkpoint that
+/// declared it. memmgr unlends a bounded number
 /// of chunks a request, so this asks again from where each reply stopped,
 /// and succeeds only on the reply that says the walk is done
 /// (`process_table::no_lend::mark`). Returns `SUCCESS`, `INVALID_BADGE` when

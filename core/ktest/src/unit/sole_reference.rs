@@ -27,6 +27,7 @@ use syscall_abi::{
 };
 
 use super::sysinfo::{LATE_TICKS_DRAIN, TICK_PERIOD_US};
+use crate::latency;
 use crate::{ChildStack, TestContext, TestResult};
 
 /// Correlator of the first binding of a case; a case's other bindings set a
@@ -654,9 +655,14 @@ const STAY_TARGET_MS: u64 = STAY_WINDOW_MS + STAY_MARGIN_US / 1000 + 2;
 /// measure well does not size the next pool past memory at once.
 const STAY_MAX_GROWTH: u64 = 16;
 
-/// Attempts of [`leftover_posts_while_their_cpu_stays_in_the_kernel`]; the
-/// case fails when they end before [`STAY_POSTED`] polls inside a delete
-/// found a leftover posted.
+/// Attempts of [`leftover_posts_while_their_cpu_stays_in_the_kernel`] whose
+/// observer polled inside the delete; the case fails when they end before
+/// [`STAY_POSTED`] of them found a leftover posted. A poll that came late, which
+/// a loaded host makes by holding the observer's CPU off, counts against
+/// nothing but the case's time ([`latency::ATTEMPT_BUDGET_US`], which ends the
+/// case only once it made this many attempts of any kind): it says nothing of
+/// the kernel. The attempts inside a delete stay few, since each gives a
+/// kernel whose leftovers wait another chance of a stray post.
 const STAY_ATTEMPTS: u32 = 8;
 
 /// Polls inside a delete that must find a leftover posted for
@@ -1011,9 +1017,12 @@ fn tick_after_poll() -> bool
 /// a window its CPU took no tick in, which a loaded host makes by holding the
 /// vCPU's timer interrupt while the vCPU runs, or whose record cannot tell, is
 /// inconclusive. The pools come from a Memory of their own ([`StaySource`]),
-/// so the largest one is always there to donate. [`STAY_ATTEMPTS`] attempts
-/// that reach no count fail the case, and it says so when the largest pool's
-/// delete was too short for the window. The case logs each
+/// so the largest one is always there to donate. [`STAY_ATTEMPTS`] polls
+/// inside a delete that reach neither count fail the case, and so does the end
+/// of its time ([`latency::ATTEMPT_BUDGET_US`], or as many attempts of any kind
+/// when those take longer) with too few of them, which the observer's late
+/// polls use up; it says so when the largest pool's delete was
+/// too short for the window. The case logs each
 /// attempt's outcome, its window and what the record showed of it, and the
 /// attempt that concluded with how many polls inside a delete found no post.
 /// Fails if the leftovers wait for the CPU that left them, or for an idle CPU.
@@ -1166,52 +1175,125 @@ fn stay_attempts(
     // Whether the last late attempt's pool was the largest and its delete
     // still too short.
     let mut too_short = false;
-    let (mut posted, mut empty, mut unticked) = (0u32, 0u32, 0u32);
-    for attempt in 1..=STAY_ATTEMPTS
+    let mut tally = StayTally::default();
+    let budget = crate::scaled_bound(latency::ATTEMPT_BUDGET_US);
+    let begun = crate::elapsed_us();
+    while tally.attempts() < STAY_ATTEMPTS || crate::elapsed_us().saturating_sub(begun) < budget
     {
         let (outcome, took) = stay_attempt(ctx, source, queues, spinners, per_ms, pages)?;
-        log_stay_attempt(attempt, outcome, pages);
-        match outcome
+        log_stay_attempt(tally.attempts().saturating_add(1), outcome, pages);
+        if let Some(verdict) = tally.count(outcome)
         {
-            StayPoll::Posted =>
+            if verdict.is_ok()
             {
-                posted = posted.saturating_add(1);
-                if posted >= STAY_POSTED
-                {
-                    crate::log_args(format_args!(
-                        "sole_reference::leftover_posts_while_their_cpu_stays_in_the_kernel conclusive at attempt {attempt} of {STAY_ATTEMPTS} ({pages} pages, {empty} empty, {unticked} unticked)"
-                    ));
-                    return Ok(());
-                }
+                crate::log_args(format_args!(
+                    "sole_reference::leftover_posts_while_their_cpu_stays_in_the_kernel conclusive at attempt {} ({pages} pages, {} empty, {} unticked, {} late)",
+                    tally.attempts(),
+                    tally.empty,
+                    tally.unticked,
+                    tally.late
+                ));
             }
-            // The delete outlasted the poll, so the pool stays as it is.
-            StayPoll::Empty =>
-            {
-                empty = empty.saturating_add(1);
-                if empty >= STAY_EMPTY
-                {
-                    return Err(STAY_NO_POST);
-                }
-            }
-            // As for Empty, the delete outlasted the poll.
-            StayPoll::Unticked => unticked = unticked.saturating_add(1),
-            StayPoll::Late =>
-            {
-                too_short = took < target && pages == source.pages;
-                pages = stay_pages_after_late(pages, took, target, source.pages);
-            }
+            return verdict;
+        }
+        // A delete that outlasted the poll keeps its pool.
+        if matches!(outcome, StayPoll::Late)
+        {
+            too_short = took < target && pages == source.pages;
+            pages = stay_pages_after_late(pages, took, target, source.pages);
         }
     }
-    Err(
-        if too_short
+    Err(if too_short { STAY_NO_MEMORY } else { STAY_LATE })
+}
+
+/// The attempts of [`leftover_posts_while_their_cpu_stays_in_the_kernel`] so
+/// far, by what their observers' polls found.
+#[derive(Default)]
+struct StayTally
+{
+    posted: u32,
+    empty: u32,
+    unticked: u32,
+    late: u32,
+}
+
+impl StayTally
+{
+    /// Every attempt made.
+    fn attempts(&self) -> u32
+    {
+        self.inside().saturating_add(self.late)
+    }
+
+    /// The attempts whose observer polled inside the delete.
+    fn inside(&self) -> u32
+    {
+        self.posted
+            .saturating_add(self.empty)
+            .saturating_add(self.unticked)
+    }
+
+    /// Count one attempt; the case's result once the attempts give one.
+    fn count(&mut self, outcome: StayPoll) -> Option<TestResult>
+    {
+        let counted = match outcome
         {
-            STAY_NO_MEMORY
+            StayPoll::Posted => &mut self.posted,
+            StayPoll::Empty => &mut self.empty,
+            StayPoll::Unticked => &mut self.unticked,
+            StayPoll::Late => &mut self.late,
+        };
+        *counted = counted.saturating_add(1);
+        if self.posted >= STAY_POSTED
+        {
+            return Some(Ok(()));
         }
-        else
+        if self.empty >= STAY_EMPTY
         {
-            STAY_INCONCLUSIVE
-        },
-    )
+            return Some(Err(STAY_NO_POST));
+        }
+        (self.inside() >= STAY_ATTEMPTS).then_some(Err(STAY_INCONCLUSIVE))
+    }
+}
+
+/// Late polls use up none of the case's [`STAY_ATTEMPTS`], and the attempts
+/// inside a delete still conclude it: it passes on [`STAY_POSTED`] posts, fails
+/// on [`STAY_EMPTY`] empty polls, and fails when its attempts end with
+/// neither. Fails if a late poll counts as an attempt, or if a kernel that
+/// leaves its leftovers unposted could pass by late polls.
+pub fn stay_late_polls_use_up_no_attempt(_ctx: &TestContext) -> TestResult
+{
+    let after_late = |outcomes: &[StayPoll]| {
+        let mut tally = StayTally::default();
+        for &outcome in outcomes
+        {
+            for _ in 0..=STAY_ATTEMPTS
+            {
+                if tally.count(StayPoll::Late).is_some()
+                {
+                    return Some(Err("stay_tally: a late poll ended the attempts"));
+                }
+            }
+            if let Some(verdict) = tally.count(outcome)
+            {
+                return Some(verdict);
+            }
+        }
+        None
+    };
+    if after_late(&[StayPoll::Posted; STAY_POSTED as usize]) != Some(Ok(()))
+    {
+        return Err("stay_tally: posts between late polls did not pass the case");
+    }
+    if after_late(&[StayPoll::Empty; STAY_EMPTY as usize]) != Some(Err(STAY_NO_POST))
+    {
+        return Err("stay_tally: empty polls between late polls did not fail the case");
+    }
+    if after_late(&[StayPoll::Unticked; STAY_ATTEMPTS as usize]) != Some(Err(STAY_INCONCLUSIVE))
+    {
+        return Err("stay_tally: attempts that concluded nothing did not end the case");
+    }
+    Ok(())
 }
 
 /// Where the observer's poll of one attempt of
@@ -1242,11 +1324,15 @@ const STAY_NO_POST: &str = "stay: no leftover posted while their CPU stayed in t
      whose observer's CPU took a tick";
 
 /// The failure of [`leftover_posts_while_their_cpu_stays_in_the_kernel`] when
-/// its [`STAY_ATTEMPTS`] attempts ended before [`STAY_POSTED`] polls inside
-/// a delete found a post, or [`STAY_EMPTY`] found none: the case did not
-/// reach its subject often enough to judge it.
+/// its [`STAY_ATTEMPTS`] polls inside a delete ended before [`STAY_POSTED`]
+/// found a post, or [`STAY_EMPTY`] found none after a tick.
 const STAY_INCONCLUSIVE: &str =
-    "stay: inconclusive after every attempt (too few observer polls inside a delete)";
+    "stay: inconclusive (polls inside a delete gave neither enough posts nor enough ticks)";
+
+/// The failure of [`leftover_posts_while_their_cpu_stays_in_the_kernel`] when
+/// its time ended before enough observers polled inside a delete to judge it.
+const STAY_LATE: &str =
+    "stay: inconclusive in the case's time (too few observer polls inside a delete)";
 
 /// Log one attempt of [`leftover_posts_while_their_cpu_stays_in_the_kernel`]:
 /// its outcome and pool, its observer's window in microseconds, what the late-
@@ -1277,7 +1363,7 @@ fn log_stay_attempt(attempt: u32, outcome: StayPoll, pages: u64)
 }
 
 /// The failure of [`leftover_posts_while_their_cpu_stays_in_the_kernel`] when
-/// memory has no room for the pools' source, or its attempts ended with the
+/// memory has no room for the pools' source, or its time ended with the
 /// largest pool's delete shorter than the observer's window needs.
 const STAY_NO_MEMORY: &str = "stay: memory cannot fund a pool whose delete outlasts the window";
 

@@ -1,26 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/svcmgr/svc-defs/src/unnamed.rs
+// shared/unnamed-files/src/lib.rs
 
-//! What svcmgr reports of the files a configuration directory holds and its
-//! signed index does not name (docs/signing.md § Configuration).
+//! What a service that reads a configuration directory by its signed index
+//! reports of the files the directory holds and the index does not name
+//! (docs/signing.md § Configuration).
 //!
-//! The filesystem driver that serves the directory gives the listing, and
-//! svcmgr does not trust it (docs/supervision.md § Fatal Services): it can name
+//! The filesystem driver that serves the directory gives the listing, and the
+//! service does not trust it (docs/threat-model.md § IPC Handlers): it can name
 //! entries without end, and each at the rate it likes. So a scan of the listing
 //! ([`scan`]) reads at most [`MAX_DIR_ENTRIES`] entries, keeps at most
 //! [`UNNAMED_KEPT`] of those the index does not name, and counts the others,
-//! which bounds what svcmgr holds and the lines it logs whatever the driver
-//! answers. The time a listing takes is bounded apart ([`crate::file_ops`]).
+//! which bounds what the service holds and the lines it logs whatever the
+//! driver answers. The time a listing takes is the caller's to bound, with one
+//! deadline over the whole scan.
 
 use std::io;
 
-/// The entries of one listing svcmgr reads: 4096, as devmgr reads of a drivers
+/// The entries of one listing a scan reads: 4096, as devmgr reads of a drivers
 /// directory, far above any directory the build signs.
 pub const MAX_DIR_ENTRIES: usize = 4096;
 
-/// The entries the index does not name that svcmgr keeps, each reported on a
+/// The entries the index does not name that a scan keeps, each reported on a
 /// line of its own: 16. The rest are reported as a count.
 pub const UNNAMED_KEPT: usize = 16;
 
@@ -112,8 +114,8 @@ mod tests
         );
     }
 
-    // Defect caught: a driver that names entries without end fills svcmgr's
-    // heap, holds it in the listing, or has it log a line for each.
+    // Defect caught: a driver that names entries without end fills its
+    // reader's heap, holds it in the listing, or has it log a line for each.
     #[test]
     fn a_listing_without_end_is_read_and_kept_only_so_far()
     {

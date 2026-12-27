@@ -737,7 +737,8 @@ pub const SYS_THREAD_SLEEP: u64 = 46;
 /// Capability: bind an `EventQueue` to the end of a thread or of an address
 /// space. See `core/kernel/docs/syscalls.md` § `SYS_CAP_BIND_DEATH` (47).
 pub const SYS_CAP_BIND_DEATH: u64 = 47;
-/// Merge two adjacent sibling Memory caps into one covering both ranges.
+/// Merge two Memory caps of adjacent ranges, with the same rights, into one
+/// covering both.
 pub const SYS_MEMORY_MERGE: u64 = 50;
 /// End the caller's address space with a caller-chosen exit code: the calling
 /// thread exits, and the code becomes the space's terminal end
@@ -1141,9 +1142,8 @@ pub enum SyscallError
     /// blocked syscall. `SYS_ASPACE_HOLD` also returns it when a hold of
     /// its caller's own space reaches the caller while it waits (the hold it
     /// asked for is undone).
-    /// Batched capability operations (revoke, delete, move) also return it at
-    /// their liveness backstop; each syscall's entry in
-    /// core/kernel/docs/syscalls.md gives the state the backstop leaves.
+    /// `SYS_CAP_REVOKE` also returns it at its liveness backstop, and its entry
+    /// in core/kernel/docs/syscalls.md gives the state the backstop leaves.
     Interrupted = -16,
     /// A structural per-object ceiling was reached (e.g. a `CSpace`'s
     /// directory is full, or the object a new capability or a retype would
@@ -1422,11 +1422,10 @@ const _: () = assert!(
 /// before delivery (caller's `CSpace` cannot accept reply caps, server
 /// cap-slot lookup failed, malformed IPC buffer), or the reply-cap transfer
 /// refused after the caller was claimed (a reply cap slot went stale, was
-/// repeated, or is pinned by an in-flight `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`,
-/// or IPC capability transfer) — in the latter case this label replaces the
-/// already-staged reply. The caller un-parks with this label so it can
-/// surface a graceful failure instead of dead-locking. Reserved by the
-/// kernel; servers must not produce this label themselves.
+/// repeated, or is pinned by an in-flight `SYS_CAP_REVOKE`) — in the latter case this
+/// label replaces the already-staged reply. The caller un-parks with this label so it can
+/// surface a graceful failure instead of dead-locking. Reserved by the kernel; servers
+/// must not produce this label themselves.
 pub const IPC_REPLY_TRANSFER_FAILED: u64 = u64::MAX;
 
 // ── Mapping protection bits ──────────────────────────────────────────────────

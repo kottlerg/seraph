@@ -854,21 +854,21 @@ At `HANDOVER_COMPLETE` svcmgr reads the recipes of `/system/config/svcmgr/servic
 | absent | present | **warn** — `registered without definition: <name>`, and svcmgr does not bind it. svcmgr has no recipe; an endowed name without a matching `.svc` is a configuration error. |
 
 svcmgr reads the directory's signed `index` file through procmgr's `READ_VERIFIED` in the
-configuration role, then each file the index names the same way, refuses a body whose SHA-512 is
-not the one its index line holds, and parses only the bodies it accepts. It reports and passes over
-a named file that is missing, refused, or whose body does not match its line, as it does a file
-that does not parse, and reports the files of the directory the index does not name without reading
-them. The filesystem driver, which svcmgr does not trust, gives the listing, so svcmgr reads its
-first `MAX_DIR_ENTRIES` (4096) entries, reports a longer one as cut, names the first
-`UNNAMED_KEPT` (16) files the index does not name on a line each, and gives the others as a count
-(`svcmgr_defs::unnamed`); a listing that fails is reported as such. When the index is missing or
-refused it reads no file of the directory: no recipe is launched, and each service init registered
-is reported as registered without definition. Each of these reports is a line at warn naming the
-install path of the file, or of the index or the directory, and svcmgr logs no line naming a path of
-the directory at warn or a more severe level for any other event: `cargo xtask run --runs` fails a
-boot that logs one, before or after its pass marker
-([xtask/README.md](../../../xtask/README.md#cargo-xtask-run) § `cargo xtask run`), so the level and
-the path are fixed parts of these lines.
+configuration role, then each file the index names the same way, refuses a body whose SHA-512 is not
+the one its index line holds, and parses only the bodies it accepts. It reports and passes over a
+named file that is missing, refused, or whose body does not match its line, as it does a file that
+does not parse, and reports the files of the directory the index does not name without reading them.
+The filesystem driver, which svcmgr does not trust, gives the listing, so svcmgr reads its first
+`MAX_DIR_ENTRIES` (4096) entries, reports a longer one as cut, names the first `UNNAMED_KEPT` (16)
+files the index does not name on a line each, and gives the others as a count
+([`shared/unnamed-files`](../../../shared/unnamed-files/README.md)); a listing that fails is
+reported as such. When the index is missing or refused it reads no file of the directory: no recipe
+is launched, and each service init registered is reported as registered without definition. Each of
+these reports is a line at warn naming the install path of the file, or of the index or the
+directory, and svcmgr logs no line naming a path of the directory at warn or a more severe level for
+any other event: `cargo xtask run --runs` fails a boot that logs one, before or after its pass
+marker ([xtask/README.md](../../../xtask/README.md#cargo-xtask-run) § `cargo xtask run`), so the
+level and the path are fixed parts of these lines.
 
 svcmgr launches the **launching** entries in launch order, which
 `svcmgr_defs::launch_order` computes over every parsed recipe: providers (a non-empty

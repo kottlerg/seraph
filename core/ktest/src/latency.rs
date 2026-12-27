@@ -54,9 +54,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use syscall::{
     aspace_hold, cap_bind_death, cap_create_aspace, cap_create_cspace, cap_create_thread,
-    cap_delete, cap_move, cap_revoke, event_queue_create_observed, event_recv_entry, mem_map,
-    mem_protect, mem_unmap, mem_unmap_reclaim, system_info, thread_configure, thread_set_affinity,
-    thread_start, thread_yield,
+    cap_delete, cap_revoke, event_queue_create_observed, event_recv_entry, mem_map, mem_protect,
+    mem_unmap, mem_unmap_reclaim, system_info, thread_configure, thread_set_affinity, thread_start,
+    thread_yield,
 };
 use syscall_abi::{MAP_WRITABLE, SystemInfoType};
 
@@ -164,11 +164,6 @@ pub enum Call
     {
         memory: u64, pages: u64
     },
-    /// `SYS_CAP_MOVE` of `cap` into `cspace`.
-    Move
-    {
-        cap: u64, cspace: u64
-    },
     /// `SYS_ASPACE_HOLD` of the address-space cap.
     Hold(u64),
     /// `SYS_MEMORY_ZERO` of `pages` pages of `memory` from page `offset`, a
@@ -234,7 +229,6 @@ impl Call
             Call::Revoke(cap) => (2, [cap, 0, 0, 0]),
             Call::CreateCSpace { memory, pages } => (3, [memory, pages, 0, 0]),
             Call::CreateAspace { memory, pages } => (4, [memory, pages, 0, 0]),
-            Call::Move { cap, cspace } => (6, [cap, cspace, 0, 0]),
             Call::Exit => (8, [0; 4]),
             Call::Hold(cap) => (9, [cap, 0, 0, 0]),
             Call::Zero {
@@ -276,7 +270,6 @@ fn make_call(op: u64, args: [u64; 4]) -> Result<(u64, u64), i64>
         2 => cap_revoke(a0).map(|()| (0, 0)),
         3 => cap_create_cspace(a0, a1).map(|c| (c, 0)),
         4 => cap_create_aspace(a0, a1).map(|c| (c, 0)),
-        6 => cap_move(a0, a1).map(|c| (c, 0)),
         8 => syscall::thread_exit(),
         9 => aspace_hold(a0).map(|()| (0, 0)),
         // SAFETY: a `Call::Zero` names a piece mapped nowhere in ktest, so the

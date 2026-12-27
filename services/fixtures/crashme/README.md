@@ -32,8 +32,8 @@ install path.
 | `debugger-tag` | None: in steps svctest sets up as its debugger, each let go by a line on stdin, it checks that a thread it spawns while its main thread carries a debugger's binding, with no debugger watched, is bound back to the crash endpoint under a crash badge and its upcall class unbound at its registration, then that its `DECLARE_NO_DEBUG`, with a debugger attached and watched, unbinds the debugger's exception and upcall bindings of its main thread; it prints one line per step and exits 0 when both hold |
 | `oom-touch <pages>` | A write to each page of a demand region of `<pages>` pages it registered before, in turn, made on its second line of stdin while the `oom-fill` mode or the `memhog` fixture keeps memory critical: the writes spend whatever free pages lie above the growth floor (the system reserve and, while pages are swapped, the restore headroom), and memmgr declines the first past them for want of memory, which the crash service holds. It prints `ready region=<address>` after the first line, the region's first address, and `touched held_ms=<ms>`, its longest write, and exits 0 when the writes complete; it dies of the fault when the hold times out |
 | `oom-crowd <threads> <pages>` | As `oom-touch`, with `<threads>` threads that each write an equal part of the region at once, so the crash service holds a fault of each; it prints `crowd done` and exits 0 when every write completes, and dies of the first fault whose hold ends with it declined |
-| `oom-handle <pages>` | As `oom-touch`, with the main thread's exception class bound to an endpoint of the process's own, as a debugger's is; its handler thread prints `handled reason=<code> held_ms=<ms>`, memmgr's decline code and how long the write took to reach it, and exits 0 when the fault is a page fault in the region |
-| `oom-copy <pages>` | None: as `oom-touch`, with the kernel writing each page (`SYS_GETRANDOM`), so the fault is a kernel copy's; it prints `copy refused err=<error> held_ms=<ms>` at the first call refused and exits 0 when the error is `InvalidAddress` |
+| `oom-handle <pages>` | As `oom-touch`, with the main thread's exception class bound to an endpoint of the process's own, as a debugger's is; its handler thread prints `handled reason=<code> held_ms=<ms>`, memmgr's decline code and how long the write took to reach it, keeps its pages until a third line of stdin, and exits 0 when the fault is a page fault in the region |
+| `oom-copy <pages>` | None: as `oom-touch`, with the kernel writing each page (`SYS_GETRANDOM`), so the fault is a kernel copy's; it prints `copy refused err=<error> held_ms=<ms>` at the first call refused, keeps its pages until a third line of stdin, and exits 0 when the error is `InvalidAddress` |
 | `oom-forge <code>` | A write to an address nothing backs, its page-fault class bound to a handler of the process's own that forwards the fault with `<code>`, one of memmgr's decline codes for want of memory, though memmgr never saw it; it declares itself on the core path first (`DECLARE_NO_CORE`) and prints `ready region=<address>` |
 | `oom-fill <ms>` | None: through [`mem-fill`](../../../shared/mem-fill/README.md), shared with the `memhog` fixture, it commits what memmgr can still promise a process outside the system reserve, through its heap and then by one-page grants, until nothing is left and the pressure level has read `CRITICAL` for 500 ms, prints `full`, keeps taking what other processes free for `<ms>` milliseconds, and exits 0, which gives it all back |
 | `oom-hold <pages>` | None: it touches `<pages>` pages of heap, prints `holding <pages>`, and waits to be destroyed: a job of an operator session, which oomd stops before any service ([docs/session-supervision.md](../../../docs/session-supervision.md)) |
@@ -148,25 +148,29 @@ success; and no core is new in `/data/machine/crash`.
 
 It runs after the swap phases and checks the crash service's hold of a fault memmgr has no memory
 for ([services/crashd/docs/operation.md](../../crashd/docs/operation.md) § Hold). The stall it uses
-is the one the staged crash service's recipe sets, read from the recipe. In each of two cases it
+is the one the staged crash service's recipe sets, read from the recipe. In each of three cases it
 starts the fixtures that reach memory, each with 4096 pages, waits for their `ready`, touches 16 KiB
 of its own stack so its window faults no new stack page, starts `oom-fill <ms>` and waits for
 `full`, and tells the fixtures to go. A fixture still running 30 s after it was waited on, and the
-stall more in the second case, is killed and the phase panics.
+stall more in the other two cases, is killed and the phase panics.
 
 - Resume: the filler keeps memory critical for 1000 ms after `full`. It asserts that the filler
   exits with a success, that `oom-touch` exits with a success, and that its line is `touched
   held_ms=<ms>` with at least 500 ms.
-- Timeout: the filler keeps memory critical until `oom-touch`, and after it `oom-handle` and
-  `oom-copy`, have ended, and the phase then kills it, since an oomd stop that frees memory ends the
-  hold it finds and the fixture's next access is held anew. The other two are told to write once
-  `oom-touch` has died, since an exit of theirs frees memory, and a core is then allowed. It asserts
-  that the filler was still running then; that `oom-touch` died of a fault, its exit reason in the
-  fault range, at least the stall after it was told to write, and that a crash report names an
-  address of its region; that `oom-handle` exits with a success, having received the fault at least
-  the stall after its write with one of memmgr's codes for want of memory; that `oom-copy` exits
-  with a success, its call having failed with `InvalidAddress` no sooner; and that no core is new in
-  `/data/machine/crash`, since memory was still critical.
+- Timeout, reported: the filler keeps memory critical until `oom-touch` has ended, and the phase
+  then kills it, since an oomd stop that frees memory ends the hold it finds and the fixture's next
+  access is held anew. It asserts that the filler was still running then; that `oom-touch` died of a
+  fault, its exit reason in the fault range, at least the stall after it was told to write, and that
+  a crash report names an address of its region; and that no core is new in `/data/machine/crash`,
+  since memory was still critical. `oom-touch` has the fill to itself, since another fixture's exit
+  frees memory.
+- Timeout, no report: the filler keeps memory critical until the crash service has logged that the
+  holds of `oom-handle` and `oom-copy` timed out. The phase then kills it, and tells the two, which
+  keep their pages until then so that neither's exit ends the other's hold, to exit. It asserts that
+  the filler was still running when both had timed out; that `oom-handle` exits with a success,
+  having received the fault at least the stall after its write with one of memmgr's codes for want
+  of memory; and that `oom-copy` exits with a success, its call having failed with `InvalidAddress`
+  no sooner.
 
 ### `crashd_hold_share`
 

@@ -1065,7 +1065,7 @@ Each phase that fills memmgr's pool first waits for the boot servers `revoke-ser
 `memmgr_node_reclaim`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`, `swapd`,
 `memmgr_swap_commit` and `memmgr_commit_lend` when crashd holds faults, `crashd_oom_hold`
 and `crashd_hold_share`. `swapd` waits again before each of its two write-outs, `crashd_oom_hold`
-before its second fill, and `crashd_hold_share` before each attempt.
+before its second and third fills, and `crashd_hold_share` before each attempt.
 oomd stops both in a phase that holds memory critical for its grace, and sessiond starts each again
 10 s later once the level is below critical; a leader whose start met the next fill would find no
 page for its heap and log a `FATAL:` line, which fails the boot. The wait lasts, for at most 60 s,

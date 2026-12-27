@@ -22,7 +22,8 @@
 //! region of its own. `crashme oom-handle <pages>` binds its main thread's
 //! exception class to a handler of its own first, which receives the fault when
 //! the hold times out, and `crashme oom-copy <pages>` has the kernel write the
-//! pages, whose call fails then: both print what they got and exit 0.
+//! pages, whose call fails then: both print what they got, keep their pages
+//! until a third line of stdin, and exit 0.
 //! None allocates while the level is `CRITICAL`. The fill is `mem_fill`'s, shared
 //! with the `memhog` fixture.
 //!
@@ -200,6 +201,14 @@ impl Region
     }
 }
 
+/// Keep the pages a mode reached until the tester sends a third line, or is
+/// gone: an exit frees them, which would end the hold of another fixture. Reads
+/// into the buffer stdin has, allocating nothing.
+fn await_end()
+{
+    let _ = std::io::stdin().lock().fill_buf();
+}
+
 /// The kernel's time in milliseconds.
 fn now_ms() -> u64
 {
@@ -304,7 +313,7 @@ static WRITE_AT: AtomicU64 = AtomicU64::new(0);
 /// `crashme oom-handle <pages>`: as `oom-touch`, with the main thread's
 /// exception class bound to an endpoint of the process's own, as a debugger's
 /// or a runtime's is. Its handler thread prints the reason the pager's decline
-/// carries and how long the write took, and exits 0.
+/// carries and how long the write took, and exits 0 on the third line of stdin.
 pub fn handle(arg: Option<&str>) -> !
 {
     let region = Region::new(count(arg, "oom-handle <pages>"));
@@ -359,6 +368,7 @@ fn take_declined(region: Region, endpoint: u64) -> !
         .is_ok_and(|addr| (region.base..region.base.saturating_add(bytes)).contains(&addr));
     let reason = fault.word(FAULT_FORWARD_REASON_WORD) & 0xFFFF_FFFF;
     println!("handled reason={reason} held_ms={held}");
+    await_end();
     exit(
         if fault.label == FAULT_LABEL && fault.word(0) == FAULT_KIND_VM && in_region
         {
@@ -373,7 +383,8 @@ fn take_declined(region: Region, endpoint: u64) -> !
 
 /// `crashme oom-copy <pages>`: as `oom-touch`, with the kernel writing each
 /// page (`SYS_GETRANDOM`) until it refuses one, whose error it prints with how
-/// long the call took; it exits 0 when the error is `InvalidAddress`.
+/// long the call took; on the third line of stdin it exits, with 0 when the
+/// error is `InvalidAddress`.
 pub fn copy(arg: Option<&str>) -> !
 {
     let region = Region::new(count(arg, "oom-copy <pages>"));
@@ -390,6 +401,7 @@ pub fn copy(arg: Option<&str>) -> !
         };
         let held = now_ms().saturating_sub(start);
         println!("copy refused err={err} held_ms={held}");
+        await_end();
         exit(
             if err == SyscallError::InvalidAddress as i64
             {

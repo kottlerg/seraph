@@ -9,10 +9,10 @@
 //!
 //! `crashd_oom_hold` fills memory down to the growth floor and has a fixture's
 //! write held: memory given back within the stall resumes it ([`check_resume`]),
-//! and a stall that passes first ends it as memmgr's own decline would
-//! ([`check_endings`]): a crash report for a process with no exception handler
-//! of its own, the process's own handler for one that has it, and a failed
-//! syscall for a kernel copy's fault.
+//! and a stall that passes first ends it as memmgr's own decline would: a
+//! crash report for a process with no exception handler of its own
+//! ([`check_reported`]), the process's own handler for one that has it, and a
+//! failed syscall for a kernel copy's fault ([`check_handed_on`]).
 //!
 //! `crashd_hold_share` has one process fill every slot of the hold and checks
 //! that another process's fault is held all the same.
@@ -107,6 +107,8 @@ const MEMORY_CODES: [u64; 4] = [6, 7, 8, 11];
 const HELD_LINE: &[u8] = b"fault held: ";
 /// The part of its line for a hold it cut to free a slot.
 const CUT_LINE: &[u8] = b"fault hold cut: slot needed";
+/// The part of its line for a hold whose stall passed.
+const TIMED_OUT_LINE: &[u8] = b"fault hold timed out";
 /// The start of a field line of a crash report.
 const CRASH_LINE: &[u8] = b"CRASH id=";
 
@@ -181,6 +183,15 @@ impl Faulter
         }
     }
 
+    /// Have a mode that keeps its pages exit.
+    fn end(&mut self)
+    {
+        if let Err(e) = self.stdin.write_all(b"end\n")
+        {
+            panic!("{}: write to {}: {e:?}", self.phase, self.mode);
+        }
+    }
+
     /// Lines of logd's history since the child's spawn that hold `needle` and
     /// name an address of `part` of its region. Allocates nothing.
     fn logged_in(&self, needle: &[u8], part: &Range<u64>) -> usize
@@ -207,8 +218,8 @@ impl Faulter
     }
 
     /// Whether [`Self::logged`] counts a line, read until it does or for
-    /// [`LOG_WAIT`].
-    fn await_logged(&self, needle: &[u8]) -> bool
+    /// `bound`. Allocates nothing.
+    fn await_logged(&self, needle: &[u8], bound: Duration) -> bool
     {
         let start = Instant::now();
         loop
@@ -217,7 +228,7 @@ impl Faulter
             {
                 return true;
             }
-            if start.elapsed() > LOG_WAIT
+            if start.elapsed() > bound
             {
                 return false;
             }
@@ -369,13 +380,15 @@ fn stall(phase: &str) -> Duration
     )
 }
 
-/// The two cases of the hold's end, resumed and timed out.
+/// The cases of the hold's end: resumed, and timed out with a crash report and
+/// without one.
 fn oom_hold_phase(caps: &Caps)
 {
     let phase = "crashd_oom_hold";
     let stall = stall(phase);
     check_resume(caps, phase);
-    check_endings(caps, phase, stall);
+    check_reported(caps, phase, stall);
+    check_handed_on(caps, phase, stall);
 }
 
 /// A fixture writes the pages of a demand region while a filler keeps the pool
@@ -410,69 +423,105 @@ fn start_toucher(phase: &str, query: u64, mode: &str) -> Faulter
     Faulter::start(phase, query, &[mode, &TOUCH_PAGES.to_string()], TOUCH_PAGES)
 }
 
-/// Three fixtures reach the pages of a region each while a filler holds the
-/// pool until they have ended, so each one's hold times out, and the fault goes
-/// on as memmgr's decline would have:
-///
-/// - `oom-touch`, whose exception class is bound to the crash endpoint, dies of
-///   the fault, reported, at least the stall after its go, with no core
-///   written, since memory was still critical;
-/// - `oom-handle`, whose exception class is its own, receives the fault with
-///   one of memmgr's codes for want of memory, at least the stall after it
-///   began the write;
-/// - `oom-copy`, whose fault is a kernel copy's, has its syscall fail with
-///   `InvalidAddress` no sooner, and its thread lives.
-///
-/// `oom-touch` goes first, and the other two once it has died: a fixture's exit
-/// frees its pages, and one between the end of `oom-touch`'s hold and its
-/// report would lift the level, so the crash service would write the core.
+/// The filler's window for a case whose holds time out: longer than the phase
+/// waits in it, two waits of `bound` at most, so only the phase's kill ends it.
+fn fill_past(bound: Duration) -> u64
+{
+    u64::try_from(bound.saturating_mul(4).as_millis()).unwrap_or(u64::MAX)
+}
+
+/// End the filler of a case whose holds time out, which fails the phase when it
+/// ended before.
+fn end_filler(filler: &mut Child, phase: &str)
+{
+    let filling = filler.try_wait().expect("try_wait").is_none();
+    let _ = filler.kill();
+    let _ = wait_within(filler, phase, "oom-fill (timeout)", OOM_WAIT);
+    assert!(
+        filling,
+        "{phase}: oom-fill (timeout): exited before the holds ended"
+    );
+}
+
+/// `oom-touch`, whose exception class is bound to the crash endpoint, reaches
+/// its pages while a filler holds the pool until it has ended, so its hold
+/// times out, and the fault goes on as memmgr's decline would have: it dies of
+/// the fault, reported, at least the stall after its go, with no core written,
+/// since memory was still critical.
 ///
 /// oomd stops its candidates while the level reads `CRITICAL`, a grace and
 /// then a cooldown apart, and a stop that frees memory ends the hold it finds;
 /// the fixture's next access is then held anew. The filler therefore keeps the
-/// pool full until the fixtures have ended, and the phase then kills it: only
-/// the last hold of each has to outlast the stall.
-fn check_endings(caps: &Caps, phase: &str, stall: Duration)
+/// pool full until the fixture has ended, and the phase then kills it: only
+/// the last hold has to outlast the stall. The fixture has a fill to itself,
+/// since another's exit frees memory: at the end of its hold that would let
+/// the crash service write the core.
+fn check_reported(caps: &Caps, phase: &str, stall: Duration)
 {
     let up = ServersUp::await_all(caps, phase);
-    let query = caps.logd_query;
     let bound = OOM_WAIT.saturating_add(stall);
-    // Longer than the phase waits for the fixtures, so only the phase's kill
-    // ends it.
-    let fill_ms = bound.saturating_mul(4).as_millis();
-    let least = u64::try_from(stall.as_millis())
-        .unwrap_or(u64::MAX)
-        .saturating_sub(CLOCK_SLACK_MS);
     let before = cores();
-    let mut toucher = start_toucher(phase, query, "oom-touch");
-    let mut handler = start_toucher(phase, query, "oom-handle");
-    let mut copier = start_toucher(phase, query, "oom-copy");
+    let mut toucher = start_toucher(phase, caps.logd_query, "oom-touch");
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
-    let mut filler = start_filler(up, phase, u64::try_from(fill_ms).unwrap_or(u64::MAX));
+    let mut filler = start_filler(up, phase, fill_past(bound));
     let start = Instant::now();
     toucher.go();
     let died = toucher.finish(bound);
     let died_after = start.elapsed();
-    handler.go();
-    copier.go();
-    let own_exit = handler.finish(bound);
-    let copy_exit = copier.finish(bound);
-    let filling = filler.try_wait().expect("try_wait").is_none();
-    let _ = filler.kill();
-    let _ = wait_within(&mut filler, phase, "oom-fill (timeout)", OOM_WAIT);
-    assert!(
-        filling,
-        "{phase}: oom-fill (timeout): exited before the fixtures ended"
-    );
+    end_filler(&mut filler, phase);
     assert!(
         is_fault_exit(died) && died_after >= stall,
         "{phase}: oom-touch (timeout): {died} after {died_after:?}: the fault was not held and \
          declined"
     );
     assert!(
-        toucher.await_logged(CRASH_LINE),
+        toucher.await_logged(CRASH_LINE, LOG_WAIT),
         "{phase}: oom-touch (timeout): no crash report names an address it wrote"
     );
+    let new: Vec<String> = cores().difference(&before).cloned().collect();
+    assert!(
+        new.is_empty(),
+        "{phase}: oom-touch (timeout): a core was written while memory was critical: {new:?}"
+    );
+}
+
+/// Two fixtures whose faults go to no crash report reach their pages while a
+/// filler holds the pool until both holds have timed out, as in
+/// [`check_reported`]:
+///
+/// - `oom-handle`, whose exception class is its own, receives the fault with
+///   one of memmgr's codes for want of memory, at least the stall after it
+///   began the write;
+/// - `oom-copy`, whose fault is a kernel copy's, has its syscall fail with
+///   `InvalidAddress` no sooner, and its thread lives.
+///
+/// Each keeps its pages until the phase ends it, after the filler, so the end
+/// of one's hold frees nothing that ends the other's. The phase reads the ends
+/// in the crash service's lines.
+fn check_handed_on(caps: &Caps, phase: &str, stall: Duration)
+{
+    let up = ServersUp::await_all(caps, phase);
+    let bound = OOM_WAIT.saturating_add(stall);
+    let least = u64::try_from(stall.as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_sub(CLOCK_SLACK_MS);
+    let mut handler = start_toucher(phase, caps.logd_query, "oom-handle");
+    let mut copier = start_toucher(phase, caps.logd_query, "oom-copy");
+    std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
+    let mut filler = start_filler(up, phase, fill_past(bound));
+    handler.go();
+    copier.go();
+    let handler_timed_out = handler.await_logged(TIMED_OUT_LINE, bound);
+    let copier_timed_out = copier.await_logged(TIMED_OUT_LINE, bound);
+    end_filler(&mut filler, phase);
+    assert!(
+        handler_timed_out && copier_timed_out,
+        "{phase}: holds timed out: oom-handle {handler_timed_out}, oom-copy {copier_timed_out}"
+    );
+    handler.end();
+    copier.end();
+    let own_exit = handler.finish(OOM_WAIT);
+    let copy_exit = copier.finish(OOM_WAIT);
     let reason = handler
         .line()
         .strip_prefix("handled reason=")
@@ -493,11 +542,6 @@ fn check_endings(caps: &Caps, phase: &str, stall: Duration)
         "{phase}: oom-copy (timeout): {copy_exit}, {:?}: the held copy did not fail with \
          InvalidAddress",
         copier.line()
-    );
-    let new: Vec<String> = cores().difference(&before).cloned().collect();
-    assert!(
-        new.is_empty(),
-        "{phase}: oom-touch (timeout): a core was written while memory was critical: {new:?}"
     );
 }
 
@@ -558,7 +602,7 @@ fn share_once(caps: &Caps, phase: &str) -> bool
          needed",
         toucher.line()
     );
-    if toucher.logged(HELD_LINE) == 0 || !crowd.await_logged(CUT_LINE)
+    if toucher.logged(HELD_LINE) == 0 || !crowd.await_logged(CUT_LINE, LOG_WAIT)
     {
         return false;
     }
@@ -587,7 +631,7 @@ fn hold_forged_phase(caps: &Caps)
             forger.line()
         );
         assert!(
-            forger.await_logged(CRASH_LINE),
+            forger.await_logged(CRASH_LINE, LOG_WAIT),
             "{phase}: oom-forge {code}: no crash report names the address it wrote"
         );
         assert_eq!(

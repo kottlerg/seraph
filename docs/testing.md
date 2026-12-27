@@ -1231,10 +1231,11 @@ The svctest boot's crashd also holds a page fault memmgr has no memory for, for 
 ([crashd Operation § Hold](../services/crashd/docs/operation.md#hold)). The `crashd_oom_hold` phase,
 which runs after `swap_commit`, fills memory down to memmgr's growth floor and has the fixture write
 a page it has not touched, reading the stall from the staged crashd recipe: once the filler gives
-the memory back within the stall, and the write completes after the hold; once the filler keeps it
-until three fixtures have ended, at least the stall after each reached its page: one dies of the
-fault, reported, with no core written, one receives the fault on a handler of its own with memmgr's
-code, and one has its syscall fail with `InvalidAddress` and lives. The `crashd_hold_share` phase
+the memory back within the stall, and the write completes after the hold; then the filler keeps it
+until the holds have timed out, at least the stall after each fixture reached its page: one, in a
+fill of its own, dies of the fault, reported, with no core written; and in another, one receives the
+fault on a handler of its own with memmgr's code, and one has its syscall fail with
+`InvalidAddress` and lives. The `crashd_hold_share` phase
 has one process hold a fault in every slot and checks that another's is held and resumed all the
 same. The `crashd_hold_forged` phase has a process forward a fault of its own to the crash endpoint
 with each of memmgr's codes for want of memory, and checks that it is reported and not held.

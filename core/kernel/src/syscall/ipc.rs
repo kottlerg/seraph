@@ -1541,11 +1541,11 @@ unsafe fn deliver_after_park(
 
     // A cancellation claim (an upcall or a teardown while parked, or one that
     // refused the park commit) stamped the episode INTERRUPTED, as the
-    // endpoint's interrupt drain did (a Receive capability went, others are
-    // left); its recv-queue drain (none is left) stamped it NO_RECEIVER, and a
-    // timed receive's expiry TIMED_OUT; consume it before the ipc_msg read —
-    // publishing the stale message into the server's userspace buffer as a
-    // success was the #363 recv surface.
+    // endpoint's interrupt drain did (a Receive capability that a receive came
+    // through went or was sent, others are left); its recv-queue drain (none is
+    // left) stamped it NO_RECEIVER, and a timed receive's expiry TIMED_OUT;
+    // consume it before the ipc_msg read — publishing the stale message into
+    // the server's userspace buffer as a success was the #363 recv surface.
     // SAFETY: tcb still valid after resume.
     match unsafe { crate::sched::thread::consume_park_cancel(tcb) }
     {

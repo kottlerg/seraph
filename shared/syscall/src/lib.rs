@@ -1734,8 +1734,9 @@ pub fn cap_bind_sole_reference(cap: u64, event_queue_cap: u64, correlator: u64) 
 /// capability it was made through ([`raw_ipc_recv`]); deleting one that no
 /// receive was made through ends none. Deleting the endpoint's last capability
 /// with the right also ends every call queued on it, with `NoReceiver`: before
-/// the delete returns, or, when that capability came in a message, soon after,
-/// by the kernel's reaper (`docs/ipc-design.md` § Endpoints).
+/// the delete returns, or, when that capability came in a message or was
+/// derived from one that did, soon after, by the kernel's reaper
+/// (`docs/ipc-design.md` § Endpoints).
 ///
 /// # Errors
 /// Returns a negative `i64` error code: `InvalidCapability` if the handle

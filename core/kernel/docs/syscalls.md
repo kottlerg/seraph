@@ -1443,8 +1443,9 @@ Reference Counting). The caller's own `Thread` object is treated differently, as
 Deleting a capability with the Receive right on an endpoint that a receive was made through ends
 every receive waiting on that endpoint, whichever capability it was made through, before the call
 returns: with `Interrupted`, or, when the capability was the last such one, with `NoReceiver`, as
-every queued call ends then. When the last one had come in a message, the reaper ends the queued
-calls, soon after the call returns ([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
+every queued call ends then. When the last one had come in a message, or was derived from one that
+had, the reaper ends the queued calls, soon after the call returns
+([ipc-design.md](../../../docs/ipc-design.md) § Endpoints).
 
 Refused for two cases, both returning `InvalidState` with the capability left in
 place: a thread may not delete any capability to its **own running**

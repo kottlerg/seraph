@@ -56,12 +56,12 @@ A call that carries a capability a receive was made through ends the receives be
 the caller's thread, so the server that takes the message ends none. A receive made through the
 capability after that, by another thread of the caller, and before the server takes the message
 keeps the message's capabilities with the caller: the message arrives without them. When the last
-capability with the Receive right is one that came in a message, its delete returns before the
-endpoint's queued callers have their `NoReceiver`: the kernel's reaper wakes them
-([capability-model.md](capability-model.md) § Auto-reclaim). A server that receives through a
-capability a client sent it does pay for the end of the endpoint's receives when it deletes the
-capability, the client's among them, so a server receives only on endpoints whose receivers it
-trusts.
+capability with the Receive right is one that came in a message, or was derived from one that did,
+its delete returns before the endpoint's queued callers have their `NoReceiver`: the kernel's reaper
+wakes them ([capability-model.md](capability-model.md) § Auto-reclaim). A server that receives
+through a capability a client sent it does pay for the end of the endpoint's receives when it
+deletes the capability, the client's among them, so a server receives only on endpoints whose
+receivers it trusts.
 
 ### The Call/Reply Model
 

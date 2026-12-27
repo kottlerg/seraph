@@ -7,11 +7,12 @@
 //! request that moved a capability.
 //!
 //! The capability a `MAP` moves is derived from a client's, so the client can
-//! revoke it at any moment. Revoked before the kernel takes the request, it has
-//! the kernel refuse the call, and nothing is sent. Revoked once the request is
+//! revoke it at any moment. Revoked before the derivation, it has the kernel
+//! refuse that; revoked before the kernel takes the request, it has the kernel
+//! refuse the call. Nothing is sent. Revoked once the request is
 //! queued, it leaves the driver a request with no capability
 //! (docs/ipc-design.md § Message Format), which the driver's gate refuses.
-//! In both cases the driver has installed nothing and is not at fault, so the
+//! In each case the driver has installed nothing and is not at fault, so the
 //! failure is of that request alone.
 
 use ipc::gate::{Refusal, refusal_of};
@@ -70,6 +71,22 @@ pub fn transfer_failure(msg: &IpcMessage, answer: &Result<IpcMessage, i64>) -> O
     }
 }
 
+/// Why a request was not made, when the kernel refused with `err` to derive
+/// the capability it was to move from the one devmgr holds: the client revoked
+/// it, or something ran out.
+#[must_use]
+pub fn derive_failure(err: i64) -> CallError
+{
+    if err == SyscallError::InvalidCapability as i64 || err == SyscallError::InvalidState as i64
+    {
+        CallError::CapLost
+    }
+    else
+    {
+        CallError::Code(iommu_errors::OUT_OF_RESOURCES)
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -110,6 +127,24 @@ mod tests
         assert_eq!(transfer_failure(&map(1), &Ok(other)), None);
         let own = IpcMessage::new(iommu_errors::INVALID_REQUEST);
         assert_eq!(transfer_failure(&map(1), &Ok(own)), None);
+    }
+
+    // Defect caught: a capability revoked before its derivation reported to its
+    // client as a want of room.
+    #[test]
+    fn a_derivation_refused_for_a_revoke_is_told_from_one_that_lacked_room()
+    {
+        for lost in [SyscallError::InvalidCapability, SyscallError::InvalidState]
+        {
+            assert_eq!(derive_failure(lost as i64), CallError::CapLost);
+        }
+        for short in [SyscallError::OutOfMemory, SyscallError::QuotaExceeded]
+        {
+            assert_eq!(
+                derive_failure(short as i64),
+                CallError::Code(iommu_errors::OUT_OF_RESOURCES)
+            );
+        }
     }
 
     // Defect caught: a call the kernel refused with nothing sent taken for a

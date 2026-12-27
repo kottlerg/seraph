@@ -89,7 +89,7 @@ use firmware::dma::{
     reserved_ranges,
 };
 use firmware::dmar::{self, Bdf, Resolved};
-use firmware::iommu_call::{CallError, transfer_failure};
+use firmware::iommu_call::{CallError, derive_failure, transfer_failure};
 use firmware::iommu_link::{Called, Link, Step, Stopped};
 use firmware::iommu_restart::{
     self, Domain, Domains, Holds, Outcome, Refusal, RemapEntry, RemapTable, Remaps, Replay, Widths,
@@ -562,7 +562,7 @@ impl IommuClient
     /// # Errors
     /// [`CallError::CapLost`] when `source`'s lender revoked the derivation
     /// before the driver had it; the driver's error label; `OUT_OF_RESOURCES`
-    /// when no derivation can be made; `HARDWARE_TIMEOUT` when the call fails.
+    /// when a derivation of a standing `source` cannot be made; `HARDWARE_TIMEOUT` when the call fails.
     /// After each, devmgr holds no derivation ([`Self::ask`]).
     pub fn map_on(
         &self,
@@ -573,8 +573,7 @@ impl IommuClient
         source: u64,
     ) -> Result<(), CallError>
     {
-        let msg = map_msg(handle, iova, access, source)
-            .ok_or(CallError::Code(iommu_errors::OUT_OF_RESOURCES))?;
+        let msg = map_msg(handle, iova, access, source)?;
         self.request(to, &msg, Until::answer()).map(|[]| ())
     }
 
@@ -873,18 +872,16 @@ fn attach_msg(unit: usize, rid: u64, handle: u64, did: u64) -> IpcMessage
 }
 
 /// `MAP` of a derivation of `source` at `iova` in the domain `handle`;
-/// `None` when the derivation fails.
-fn map_msg(handle: u64, iova: u64, access: u64, source: u64) -> Option<IpcMessage>
+/// [`derive_failure`]'s error when the derivation fails.
+fn map_msg(handle: u64, iova: u64, access: u64, source: u64) -> Result<IpcMessage, CallError>
 {
-    let copy = syscall::cap_derive(source, syscall::RIGHTS_ALL).ok()?;
-    Some(
-        IpcMessage::builder(iommu_labels::MAP)
-            .word(0, handle)
-            .word(1, iova)
-            .word(2, access)
-            .cap(copy)
-            .build(),
-    )
+    let copy = syscall::cap_derive(source, syscall::RIGHTS_ALL).map_err(derive_failure)?;
+    Ok(IpcMessage::builder(iommu_labels::MAP)
+        .word(0, handle)
+        .word(1, iova)
+        .word(2, access)
+        .cap(copy)
+        .build())
 }
 
 /// `MAP_HELD` of `range` in the domain `handle`.

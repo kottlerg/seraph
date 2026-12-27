@@ -66,8 +66,8 @@ use crate::DeviceCatalog;
 /// the bound is withdrawn like a hung one.
 ///
 /// The registry protocol publishes the bound as
-/// `ipc::devmgr_labels::SETTLE_TIMEOUT_MS`, which a client waiting on a settle
-/// reads; the two are asserted equal.
+/// `ipc::devmgr_labels::SETTLE_TIMEOUT_MS`, which tells a client that waits on a
+/// settle what it waits for; the two are asserted equal.
 pub const SETTLE_TIMEOUT: Duration =
     Duration::from_secs(2 * virtio_core::pci::RESET_TIMEOUT.as_secs());
 const _: () = assert!(SETTLE_TIMEOUT.as_millis() == ipc::devmgr_labels::SETTLE_TIMEOUT_MS as u128);

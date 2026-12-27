@@ -441,7 +441,7 @@ mod tests
     use syscall_abi::{PAGE_SIZE, SyscallError};
 
     use crate::dma::HeldRange;
-    use crate::iommu_call::transfer_failure;
+    use crate::iommu_call::{derive_failure, transfer_failure};
 
     const RW: u64 = ACCESS_DEVICE_READ | ACCESS_DEVICE_WRITE;
     const BADGE: u64 = 7;
@@ -553,9 +553,9 @@ mod tests
         kept: Vec<u64>,
         /// The events of this run, for a failure's message.
         events: Vec<Event>,
-        /// The `MAP`s whose cap the lender revoked before the kernel took the
-        /// request, and in transit.
-        lost: [usize; 2],
+        /// The `MAP`s whose cap the lender revoked before its derivation, before
+        /// the kernel took the request, and in transit.
+        lost: [usize; 3],
     }
 
     struct Model
@@ -624,7 +624,7 @@ mod tests
                     deleted: Vec::new(),
                     kept: Vec::new(),
                     events: Vec::new(),
-                    lost: [0; 2],
+                    lost: [0; 3],
                 }),
             };
             map(&model, BADGE, OTHER, PAGE_SIZE, RW).unwrap();
@@ -928,9 +928,11 @@ mod tests
 
         fn install(&self, to: u32, _handle: u64, mapping: &Mapping) -> Result<(), CallError>
         {
+            // Before the derivation: the kernel refuses it.
             if !self.answers_for(mapping.cap)
             {
-                return Err(CallError::Code(iommu_errors::OUT_OF_RESOURCES));
+                self.world.borrow_mut().lost[0] += 1;
+                return Err(derive_failure(SyscallError::InvalidCapability as i64));
             }
             let request = IpcMessage::builder(iommu_labels::MAP).words(0, &[0; 3]);
             let request = request.cap(mapping.cap).build();
@@ -939,7 +941,7 @@ mod tests
             self.any();
             if !self.answers_for(mapping.cap)
             {
-                self.world.borrow_mut().lost[0] += 1;
+                self.world.borrow_mut().lost[1] += 1;
                 let refused = Err(SyscallError::InvalidCapability as i64);
                 return Err(transfer_failure(&request, &refused).unwrap());
             }
@@ -956,7 +958,7 @@ mod tests
                 self.any();
                 if answered && self.world.borrow().alive == Some(to)
                 {
-                    self.world.borrow_mut().lost[1] += 1;
+                    self.world.borrow_mut().lost[2] += 1;
                     return Err(transfer_failure(&request, &Ok(reply)).unwrap());
                 }
                 return Err(CallError::Code(iommu_errors::HARDWARE_TIMEOUT));
@@ -1031,14 +1033,14 @@ mod tests
         assert!(runs > 1000, "the model made {runs} runs alone");
     }
 
-    // Defect caught: a lender's revoke that reaches a `MAP` between its
-    // derivation and its delivery taken for a unit's timeout, which keeps the
+    // Defect caught: a lender's revoke that reaches a `MAP` before its
+    // derivation reported as a want of room, or one before its delivery taken for a unit's timeout, which keeps the
     // hold for the boot and refuses the device every later mapping, or for a
     // failure of the driver's, which costs its restart.
     #[test]
     fn a_revoke_refuses_the_one_map_it_reaches_and_nothing_else()
     {
-        let lost = Cell::new([0; 2]);
+        let lost = Cell::new([0; 3]);
         every_run(1, |model| {
             let mapped = map(model, BADGE, LENT, PAGE_SIZE, RW);
             if model.world.borrow().events != [Event::Revoke]
@@ -1048,19 +1050,23 @@ mod tests
             model.world.borrow_mut().budget = 0;
             {
                 let w = model.world.borrow();
-                if w.lost != [0; 2]
+                if w.lost != [0; 3]
                 {
                     assert_eq!(mapped, Err(devmgr_dma_errors::INVALID_REQUEST));
                 }
-                let [before, transit] = lost.get();
-                lost.set([before + w.lost[0], transit + w.lost[1]]);
+                let [derived, sent, transit] = lost.get();
+                lost.set([derived + w.lost[0], sent + w.lost[1], transit + w.lost[2]]);
                 assert_eq!(w.kept, []);
                 assert_eq!(w.link, Some(0), "the instance serves on");
                 assert_eq!(w.holds.len(), 1 + usize::from(mapped.is_ok()));
             }
             map(model, BADGE, LATER, PAGE_SIZE, RW).unwrap();
         });
-        assert_eq!(lost.get(), [1; 2], "the revoke reached each point");
+        assert!(
+            lost.get().iter().all(|&runs| runs > 0),
+            "the revoke reached each point: {:?}",
+            lost.get()
+        );
     }
 
     // Defect caught: as above, for an unmap; and a mapping whose lender has

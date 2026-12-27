@@ -434,14 +434,14 @@ responsibilities are:
   `DRIVERS_DIR_PATH_WORD` (`decode_dir_path`), under the same declaration bounds as the
   `SET_DRIVERS_DIR` pass (auxiliary tier, no physical access, no IOMMU family key) against the
   device records still unbound, starts the drivers it binds in a settle batch of its own, and serves
-  them once it settles, within `SETTLE_TIMEOUT`. A pass binds a record at most once for the function
-  that holds it, and none binds it again once its driver is withdrawn, until a hotplug arrival takes
-  the record over, so a second request over the same directory binds nothing; a limited driver's
-  bound devices are counted across passes by driver name (`BoundCounts`), so each pass binds it only
-  to the devices its limit leaves, and a device's hotplug removal returns its instance. A request
-  with no directory cap or no path, before `SET_DRIVERS_DIR`, or while an earlier one is not done
-  gets `INVALID_REQUEST`. A `QUERY_DEVICE` whose answer would name no driver waits until the pass
-  and its settle end, or is refused `BUSY` (§ Registry Workers).
+  them once it settles, under the settle bound above. A pass binds a record at most once for the
+  function that holds it, and none binds it again once its driver is withdrawn, until a hotplug
+  arrival takes the record over, so a second request over the same directory binds nothing; a
+  limited driver's bound devices are counted across passes by driver name (`BoundCounts`), so each
+  pass binds it only to the devices its limit leaves, and a device's hotplug removal returns its
+  instance. A request with no directory cap or no path, before `SET_DRIVERS_DIR`, or while an
+  earlier one is not done gets `INVALID_REQUEST`. A `QUERY_DEVICE` whose answer would name no driver
+  waits until the pass and its settle end, or is refused `BUSY` (§ Registry Workers).
 
   The [`test-dma`](../../drivers/test-dma/README.md) fixture is bound like any
   driver: its declaration matches QEMU's `edu` device (PCI `1234:11e8`, which
